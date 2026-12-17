@@ -37,7 +37,7 @@ fn journal(progress: Option<(u64, u64)>) -> Result<MigrationJournal, Box<dyn Err
 }
 
 fn observed(path: &Path) -> Result<StoreObservation, StoreLocationError> {
-    observe(path, |name| name == "earlier")
+    observe(path)
 }
 
 fn recorded(header: StoreHeader, journal: JournalState) -> StoreObservation {
@@ -194,24 +194,20 @@ fn a_location_without_a_header_is_empty_only_when_nothing_is_there() -> Result<(
     let unrecognized = StoreObservation::new(StoreContents::Unrecognized);
     assert_eq!(observed(&file)?, unrecognized);
     assert_eq!(observed(root.path())?, unrecognized);
-    fs::write(root.path().join("earlier"), b"")?;
-    assert_eq!(
-        observed(root.path())?,
-        StoreObservation::new(StoreContents::PreBaseline)
-    );
     Ok(())
 }
 
-/// The name check runs during the directory scan, so it stands in for a
-/// writer that installs a finished store there meanwhile.
+/// A writer can install a finished store after the first read.
 #[test]
 fn a_store_installed_during_the_scan_is_read_as_that_store() -> Result<(), Box<dyn Error>> {
     let store = tempfile::tempdir()?;
     fs::write(store.path().join("CURRENT"), b"MANIFEST-000001\n")?;
     let installed = header(1)?;
-    let found = observe(store.path(), |_| {
-        replace(store.path(), installed, Rebuild::Finished, None).is_err()
+    let mut replaced = Ok(());
+    let found = observe_with(store.path(), || {
+        replaced = replace(store.path(), installed, Rebuild::Finished, None);
     })?;
+    replaced?;
     assert_eq!(found, recorded(installed, JournalState::Absent));
     Ok(())
 }

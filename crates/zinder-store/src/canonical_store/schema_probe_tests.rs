@@ -59,8 +59,7 @@ fn directory_bytes(path: &Path) -> io::Result<BTreeMap<String, Vec<u8>>> {
 }
 
 #[test]
-fn a_store_this_release_writes_is_pre_baseline_until_it_has_a_header() -> Result<(), Box<dyn Error>>
-{
+fn a_store_is_unrecognized_until_it_has_a_header() -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("canonical");
     let writer = published_store(&path, 2, BlockHeight::new(4), BlockHeight::new(2))?;
@@ -70,7 +69,7 @@ fn a_store_this_release_writes_is_pre_baseline_until_it_has_a_header() -> Result
     // changes its files.
     assert_eq!(
         RocksDbCanonicalStore::observe_schema(&path)?,
-        StoreObservation::new(StoreContents::PreBaseline)
+        StoreObservation::new(StoreContents::Unrecognized)
     );
     assert_refused(&path, ReasonCode::RebuildRequired)?;
     assert_eq!(directory_bytes(&path)?, before);
@@ -156,24 +155,6 @@ fn a_damaged_or_foreign_header_is_refused() -> Result<(), Box<dyn Error>> {
     // Only derived stores are rebuilt, so this record contradicts itself.
     replace(path, baseline_header()?, Rebuild::Unfinished, None)?;
     assert_refused(path, ReasonCode::RebuildRequired)
-}
-
-#[test]
-fn only_a_numbered_construction_manifest_names_an_earlier_store() {
-    for name in [
-        "canonical-construction-manifest.v1.json",
-        "canonical-construction-manifest.v12.json",
-    ] {
-        assert!(is_construction_manifest(name), "{name}");
-    }
-    for name in [
-        "canonical-construction-manifest.v.json",
-        "canonical-construction-manifest.vx.json",
-        "canonical-construction-manifest.v2.json.tmp",
-        "segments-manifest.json",
-    ] {
-        assert!(!is_construction_manifest(name), "{name}");
-    }
 }
 
 #[test]

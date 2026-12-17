@@ -77,9 +77,16 @@ impl RebuildTrigger {
 /// 8): it must carry the serving store's lineage, and the event it numbers
 /// must have committed the cursor's tip in that store. Only then do its
 /// event sequence numbers mean anything beside the source's, so every
-/// comparison of raw event numbers waits on [`Self::Verified`]. The engine
-/// compares recorded identifiers and does no cryptographic work; it reports
-/// only the outcome, never the lineage or the tip itself.
+/// comparison of raw event numbers waits on [`Self::Verified`].
+///
+/// A materialized-view stage has one cursor for shared replay and one for
+/// each consumer that follows its own. Any of them can lead into a history
+/// the source abandoned while the others still verify, so the stage is
+/// [`Self::Verified`] only when all of them are, with or without a READY
+/// active generation. Otherwise the engine reports a failing one's verdict.
+///
+/// The engine compares recorded identifiers and does no cryptographic work;
+/// it reports only the outcome, never the lineage or the tip itself.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -181,9 +188,14 @@ pub enum TransitionProgress {
 /// [`SourceEvidence`] cursor says nothing about it.
 ///
 /// The engine compares the rows the active generation retains for each
-/// such consumer with the stage's. When the engine verified the active
-/// cursor in the serving history, it also compares that consumer's cursor
-/// in the two generations. It reports [`Self::Covered`],
+/// such consumer with the stage's. It verifies each such consumer's own
+/// active cursor in the serving history, because that cursor can lead the
+/// shared one into a history the source abandoned while the shared cursor
+/// still verifies. A consumer whose cursor does not verify follows the
+/// rules for another history below, whatever the shared cursor's verdict,
+/// and the engine then never reports [`Self::Covered`] or
+/// [`Self::Behind`]. When a consumer's cursor verifies, the engine also
+/// compares it in the two generations. It reports [`Self::Covered`],
 /// [`Self::Transferred`], or [`Self::Behind`] only on that comparison, and
 /// omits the proof when it could not make it. Only a
 /// materialized-view stage beside a READY active generation needs the

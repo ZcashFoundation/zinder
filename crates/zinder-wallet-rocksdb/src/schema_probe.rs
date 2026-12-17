@@ -21,15 +21,15 @@ impl RocksDbWalletStore {
     ///
     /// It reads the store's header file and never opens the database, so it
     /// changes nothing, takes no lock, and can run beside a live writer. A
-    /// store still being rebuilt is reported as unfinished. A 0.x store has no
-    /// file that names its layout, so it is
+    /// store still being rebuilt is reported as unfinished. A store
+    /// without a header file is
     /// [`Unrecognized`](zinder_store::schema_admission::StoreContents::Unrecognized).
     ///
     /// # Errors
     ///
     /// Returns [`StoreLocationError`] when the location cannot be read.
     pub fn observe_schema(path: impl AsRef<Path>) -> Result<StoreObservation, StoreLocationError> {
-        store_header_file::observe(path.as_ref(), |_| false)
+        store_header_file::observe(path.as_ref())
     }
 }
 

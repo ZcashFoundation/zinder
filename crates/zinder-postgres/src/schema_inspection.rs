@@ -114,11 +114,6 @@ const HEADER_TABLE: &str = "store_header";
 /// unfinished step that fences every normal open.
 const LEDGER_TABLE: &str = "schema_migrations";
 
-/// The 0.x canonical control table. Its presence without any 1.x metadata
-/// marks a store written before the 1.0 baseline, whatever schema it
-/// recorded.
-const PRE_BASELINE_TABLE: &str = "store_metadata";
-
 /// Columns the frozen header table must have, by name and catalog type.
 /// Further columns are a newer release's compatible additions and are kept.
 const HEADER_COLUMNS: &[(&str, &str)] = &[
@@ -138,14 +133,6 @@ const LEDGER_COLUMNS: &[(&str, &str)] = &[
     ("completed_units", "bigint"),
     ("total_units", "bigint"),
     ("finished_at", "timestamp with time zone"),
-];
-
-/// Columns every 0.x canonical `store_metadata` table has had, from the first
-/// release, including stores that recorded schema 1.
-const PRE_BASELINE_COLUMNS: &[(&str, &str)] = &[
-    ("canonical_identity", "text"),
-    ("schema_version", "integer"),
-    ("network", "text"),
 ];
 
 /// The savepoint around one table's lock, checks, and read.
@@ -271,39 +258,20 @@ async fn observe(
     if !census.namespace_exists || !census.holds_objects {
         return Ok(StoreObservation::new(StoreContents::Empty));
     }
-    // A relation of any kind under a 1.x metadata name rules out the 0.x
-    // layout. The name alone proves no 1.x store: only a table with the
-    // owner's frozen shape does, and any other relation is unrecognized.
+    // A 1.x metadata name alone proves no 1.x store: only a table with the
+    // owner's frozen shape does, and anything else is unrecognized.
     let (Some(header_table), ledger_table) = (census.header, census.ledger) else {
-        let contents = if let Some(ledger) = census.ledger {
-            // Without a header relation, a ledger with the owner's frozen
-            // shape is a record only a 1.x store writes, so the header it
-            // requires is missing. Any other relation under the ledger's
-            // name proves no 1.x store.
-            if ledger.is_readable_table()
-                && SnapshotTable::find(txn, schema, LEDGER_TABLE, ledger, LEDGER_COLUMNS)
-                    .await?
-                    .is_some()
-            {
-                return Ok(missing_header(census.ledger));
-            }
-            StoreContents::Unrecognized
-        } else if let Some(pre_baseline) = census.pre_baseline.filter(|table| table.is_table())
-            && SnapshotTable::find(
-                txn,
-                schema,
-                PRE_BASELINE_TABLE,
-                pre_baseline,
-                PRE_BASELINE_COLUMNS,
-            )
-            .await?
-            .is_some()
+        // Without a header relation, a ledger with the owner's frozen shape
+        // is a record only a 1.x store writes, so the header it requires is
+        // missing.
+        if let Some(ledger) = census.ledger.filter(|table| table.is_readable_table())
+            && SnapshotTable::find(txn, schema, LEDGER_TABLE, ledger, LEDGER_COLUMNS)
+                .await?
+                .is_some()
         {
-            StoreContents::PreBaseline
-        } else {
-            StoreContents::Unrecognized
-        };
-        return Ok(StoreObservation::new(contents));
+            return Ok(missing_header(census.ledger));
+        }
+        return Ok(StoreObservation::new(StoreContents::Unrecognized));
     };
     // A header relation without the frozen shape proves no 1.x store.
     let header_table = if header_table.is_readable_table() {
@@ -865,12 +833,6 @@ struct Relation {
 }
 
 impl Relation {
-    /// Whether the relation is an ordinary or partitioned table. Views,
-    /// sequences, indexes, and composite types are not.
-    fn is_table(self) -> bool {
-        self.kind == b'r'.cast_signed() || self.kind == b'p'.cast_signed()
-    }
-
     /// Whether inspection can read the relation's rows as one snapshot that
     /// survives a crash: a permanent ordinary table with no children, so its
     /// own storage holds every row and shows any rewrite. The owner
@@ -894,7 +856,6 @@ struct Census {
     holds_objects: bool,
     header: Option<Relation>,
     ledger: Option<Relation>,
-    pre_baseline: Option<Relation>,
 }
 
 impl Census {
@@ -902,7 +863,7 @@ impl Census {
     ///
     /// The catalogs list a schema's objects to any role, but only a role that
     /// can use the schema may classify it; otherwise a missing grant would
-    /// become an empty, pre-baseline, or unrecognized observation. An
+    /// become an empty or unrecognized observation. An
     /// existing schema without `USAGE` is therefore an
     /// `insufficient_privilege` error. A missing schema has no grant to
     /// check.
@@ -913,7 +874,7 @@ impl Census {
     /// schema changed after the snapshot, a retryable serialization failure,
     /// never a denial.
     async fn read(txn: &Transaction<'_>, schema: &str) -> Result<Self, PostgresStoreError> {
-        let names = [HEADER_TABLE, LEDGER_TABLE, PRE_BASELINE_TABLE];
+        let names = [HEADER_TABLE, LEDGER_TABLE];
         // At most one row per name: a namespace holds one relation per name.
         let relations = txn
             .query_typed(
@@ -956,7 +917,6 @@ impl Census {
             holds_objects: catalog_field(&row, 2)?,
             header: None,
             ledger: None,
-            pre_baseline: None,
         };
         for found in &relations {
             let relation = Relation {
@@ -969,7 +929,6 @@ impl Census {
             let slot = match catalog_field::<&str>(found, 0)? {
                 HEADER_TABLE => &mut census.header,
                 LEDGER_TABLE => &mut census.ledger,
-                PRE_BASELINE_TABLE => &mut census.pre_baseline,
                 _ => continue,
             };
             *slot = Some(relation);
