@@ -313,13 +313,13 @@ impl StoreObservation {
     /// without a staged generation. Only an active generation with a valid
     /// header and no unfinished or unreadable readiness record is READY and
     /// serving a position the stage must not fall behind.
-    pub(super) fn staged_standing(&self) -> Option<SourceStanding> {
+    pub(super) fn staged_standing(&self, identity: StoreIdentity) -> Option<SourceStanding> {
         let active_ready = self.active.rebuild == RebuildState::Absent
             && matches!(self.active.contents, StoreContents::Header(_));
         self.staged.map(|_| {
             self.staged_source
                 .map_or(SourceStanding::Unknown, |evidence| {
-                    evidence.standing(active_ready)
+                    evidence.standing(identity, active_ready)
                 })
         })
     }
@@ -1055,7 +1055,7 @@ impl AdmissionContext {
             Err(defect) => return invalid_request(defect),
         };
         let standing = observation
-            .staged_standing()
+            .staged_standing(self.support.identity())
             .unwrap_or(SourceStanding::Unknown);
         let at_binary = target.schema() == binary;
         // The stage's own standing says why it is replaced; a request
@@ -1329,8 +1329,9 @@ enum StagedGeneration {
 /// to it: the switch needs current source evidence. With none, the writer
 /// validates the source first ([`SchemaWork::CheckStagedSource`]); behind
 /// the READY active generation, behind the source's tip when the active
-/// fence left the source's branch, or on a branch a recoverable reorg
-/// abandoned, it catches up first ([`SchemaWork::CatchUpDerived`]); a stage
+/// fence left the source's branch, on a branch a recoverable reorg
+/// abandoned, or partway through a materialized-view transition, it
+/// catches up first ([`SchemaWork::CatchUpDerived`]); a stage
 /// that can never become current, such as a materialized-view stage whose
 /// replay stopped, is replaced ([`SchemaWork::ReplaceDerived`]); and only
 /// current evidence promotes it.
@@ -1339,7 +1340,8 @@ const fn promotion_work(target: StoreHeader, standing: SourceStanding) -> Schema
         SourceStanding::Current => SchemaWork::PromoteDerived(target),
         SourceStanding::BehindActive
         | SourceStanding::BehindSource
-        | SourceStanding::FenceReorganized => SchemaWork::CatchUpDerived(target),
+        | SourceStanding::FenceReorganized
+        | SourceStanding::TransitionUnfinished => SchemaWork::CatchUpDerived(target),
         SourceStanding::Unknown => SchemaWork::CheckStagedSource(target),
         SourceStanding::CursorExpired
         | SourceStanding::CursorExhausted
@@ -1678,6 +1680,8 @@ pub enum SchemaWork {
     /// assess again. A stage whose own fence a recoverable reorg left
     /// behind ([`SourceStanding::FenceReorganized`]) is first unwound to the
     /// fork point with its undo data and then follows the current branch.
+    /// A materialized-view stage partway through a multi-batch transition
+    /// ([`SourceStanding::TransitionUnfinished`]) finishes it first.
     /// It reads the rebuild's sources but reserves no rebuild space, and it
     /// never switches the pointer.
     CatchUpDerived(StoreHeader),

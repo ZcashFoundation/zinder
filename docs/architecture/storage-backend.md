@@ -1630,14 +1630,38 @@ as that generation. It records these facts:
   optionally, a `fence_order`. `at_or_ahead` and `behind` compare the
   staged fence with the active fence on the source's current branch.
   `active_off_branch` states that the active fence is not on the source's
-  current branch, so no height on that branch orders it.
+  current branch, so no height on that branch orders it. The engine
+  compares published positions: the block a generation's rows end at,
+  which for a materialized-view generation partway through a multi-batch
+  transition is the last block that transition applied, not the fence its
+  cursor records;
+- for a materialized-view generation, optionally, each generation's
+  transition progress (`transition`, on the stage and on `active_cursor`):
+  `finished` when the engine read no transition record in the same snapshot
+  as the cursor, and `unfinished` when a record shows that the generation
+  published rows of the event after its cursor. A wallet generation applies
+  each event in one commit, so its engine reports no progress. The status
+  document omits the field when the engine reported none.
 
 Event numbers compare only inside one history. The decision compares the
 stage's applied event with the retained floor only when the stage's
 history is `verified`. It compares the stage's applied event with the
 active generation's only when the active cursor is `verified` too, and
-then a fence order changes nothing. When the active cursor belongs to
-another history, only a fence order places the stage. For example, a
+then a strictly lower or higher event decides. When the active cursor
+belongs to another history, only a fence order places the stage. A
+`behind` fence order keeps any stage from switching, whatever the event
+numbers say.
+
+A level verified event places a wallet stage, because a wallet cursor is
+its position. A materialized-view transition wider than one replay batch
+publishes rows batch by batch and advances the cursor only with its last
+batch ([Materialized-view plane](materialized-view-plane.md#replay-and-coverage)),
+so two view generations at the same event can publish different positions.
+Beside a level verified view cursor, the stage is current only on an
+`at_or_ahead` fence order, or when both generations report `finished`. An
+`active_off_branch` fence order places it against the source's tip, as
+below. An `unfinished` active generation leads the stage, which is
+`behind_active`. Without any of these the stage's position is `unknown`. For example, a
 replacement at event 50 of a new history can be current beside an active
 generation at event 1000 of the replaced one.
 
@@ -1689,8 +1713,9 @@ The decision classifies the evidence in this order:
 | `cursor_exhausted` | The applied event is the largest event sequence, so the cursor cannot advance. |
 | `cursor_expired` | The oldest retained event is above the applied event plus one. |
 | `fence_reorganized` | The binding is `fence_reorganized`. |
-| `unknown` | No evidence, or evidence beside a READY active generation that omits its cursor, or whose cursor is from another history and has no fence order, or whose fence order is `active_off_branch` without a source tip at or above the applied event. |
-| `behind_active` | The applied event is below the verified active cursor's, or the fence order is `behind`. |
+| `transition_unfinished` | The stage reports `unfinished` transition progress: it is partway through a multi-batch view transition, whatever its position. |
+| `behind_active` | The fence order is `behind`, the applied event is below the verified active cursor's, or a materialized-view active generation at the stage's verified event reports `unfinished`. |
+| `unknown` | No evidence, or evidence beside a READY active generation that omits its cursor, or whose cursor is from another history and has no fence order, or whose fence order is `active_off_branch` without a source tip at or above the applied event, or a materialized-view stage at the active generation's verified event without an `at_or_ahead` or `active_off_branch` fence order and without `finished` progress from both. |
 | `behind_source` | The fence order is `active_off_branch` and the applied event is below the source tip's. |
 | `current` | Every other case. |
 
@@ -1726,14 +1751,16 @@ switches only on evidence:
 
 - `unknown`: the writer performs `check_staged_source`, which records
   evidence and switches nothing.
-- `behind_active`, `behind_source`, or `fence_reorganized`: the writer
-  performs `catch_up_derived`, because switching would move readers
-  backwards, serve a position the source has already passed, or serve a
-  branch the source abandoned. A reorganized stage is unwound to the fork
+- `behind_active`, `behind_source`, `fence_reorganized`, or
+  `transition_unfinished`: the writer performs `catch_up_derived`, because
+  switching would move readers backwards, serve a position the source has
+  already passed, serve a branch the source abandoned, or serve a view
+  transition partway through. A reorganized stage is unwound to the fork
   point first, and it catches up even when its applied event is level with
   or past the active generation's, or no active generation is READY,
   because until it follows the reorg it has no position on the current
-  branch.
+  branch. A stage partway through a transition finishes it first, under
+  the same rule.
 - `current`: the writer performs `promote_derived`, and revalidates under
   exclusivity before it switches.
 

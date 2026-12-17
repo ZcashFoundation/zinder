@@ -70,7 +70,11 @@ fn a_short_replacement_at_the_source_tip_is_promoted_after_restart() -> TestResu
         for history in REPLACED_HISTORIES {
             let label = format!("{identity:?} {history:?}");
             let found = abandoned_fence(history, SOURCE_TIP, Some(SOURCE_TIP))?;
-            assert_eq!(found.standing(true), SourceStanding::Current, "{label}");
+            assert_eq!(
+                found.standing(StoreIdentity::Wallet, true),
+                SourceStanding::Current,
+                "{label}"
+            );
             let assessment = context.assess(restarted_replacement(active, history, found)?);
             assert_eq!(
                 assessment.disposition(AdmissionRole::Writer),
@@ -117,7 +121,11 @@ fn an_abandoned_fence_without_tip_proof_stays_unknown() -> TestResult {
             ];
             for (found, case) in cases {
                 let label = format!("{identity:?} {history:?} {case}");
-                assert_eq!(found.standing(true), SourceStanding::Unknown, "{label}");
+                assert_eq!(
+                    found.standing(StoreIdentity::Wallet, true),
+                    SourceStanding::Unknown,
+                    "{label}"
+                );
                 assert_eq!(
                     context
                         .assess(restarted_replacement(active, history, found)?)
@@ -151,7 +159,10 @@ fn a_replacement_lagging_the_source_tip_catches_up() -> TestResult {
         let active = header(identity, 1, 1)?;
         for history in REPLACED_HISTORIES {
             let lagging = abandoned_fence(history, SOURCE_TIP - 2, Some(SOURCE_TIP))?;
-            assert_eq!(lagging.standing(true), SourceStanding::BehindSource);
+            assert_eq!(
+                lagging.standing(StoreIdentity::Wallet, true),
+                SourceStanding::BehindSource
+            );
             assert_eq!(
                 ReplacementRequest::for_staged_source(active, SourceStanding::BehindSource),
                 None
@@ -230,7 +241,11 @@ fn divergence_never_promotes_a_stage_from_another_history_or_past_retention() ->
         ];
         for (found, standing) in cases {
             let label = format!("{identity:?} {standing:?}");
-            assert_eq!(found.standing(true), standing, "{label}");
+            assert_eq!(
+                found.standing(StoreIdentity::Wallet, true),
+                standing,
+                "{label}"
+            );
             assert_eq!(
                 context
                     .assess(restarted_replacement(
@@ -272,14 +287,17 @@ fn a_verified_active_cursor_keeps_comparing_event_numbers() -> TestResult {
             SOURCE_TIP,
             shared.with_fence_order(FenceOrder::ActiveOffBranch)
         )
-        .standing(true),
+        .standing(StoreIdentity::Wallet, true),
         SourceStanding::BehindActive,
         "an off-branch order never overrides shared event numbers"
     );
     // Block 105A committed at event 105, the reorg to fork B at events 106
     // through 110, and the source no longer retains the transitions back.
     let past_fork = stage(110, shared);
-    assert_eq!(past_fork.standing(true), SourceStanding::Current);
+    assert_eq!(
+        past_fork.standing(StoreIdentity::Wallet, true),
+        SourceStanding::Current
+    );
     for identity in DERIVED {
         let active = header(identity, 1, 1)?;
         let context = derived_context(StoreEngine::RocksDb, identity, 1, 1)?;

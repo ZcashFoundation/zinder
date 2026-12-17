@@ -113,7 +113,7 @@ fn a_same_schema_replacement_keeps_the_active_floor() -> TestResult {
 #[test]
 fn a_replacement_stage_with_another_floor_never_resumes_or_switches() -> TestResult {
     let trigger = RebuildTrigger::SourceCursorExpired;
-    let current = evidence(SourceBinding::Matches, 9, 1, Some(9))?;
+    let current = finished_evidence(SourceBinding::Matches, 9, 1)?;
     for engine in ENGINES {
         for identity in DERIVED {
             let active = header(identity, 2, 1)?;
@@ -228,8 +228,16 @@ fn a_stage_from_another_history_is_replaced_never_promoted() -> TestResult {
             let floor = NonZeroU64::new(1).ok_or("nonzero")?;
             let found = SourceEvidence::new(history, SourceBinding::Matches, 50, floor)
                 .with_active_cursor(ActiveCursor::new(CursorHistory::Verified, 9));
-            assert_eq!(found.standing(true), standing, "{history:?}");
-            assert_eq!(found.standing(false), standing, "{history:?}: unserved too");
+            assert_eq!(
+                found.standing(StoreIdentity::Wallet, true),
+                standing,
+                "{history:?}"
+            );
+            assert_eq!(
+                found.standing(StoreIdentity::Wallet, false),
+                standing,
+                "{history:?}: unserved too"
+            );
             let observation = StoreObservation::new(StoreContents::Header(active))
                 .with_staged_generation(ready(staged))
                 .with_staged_source_evidence(found);
@@ -297,12 +305,17 @@ fn event_numbers_compare_only_on_a_shared_history() -> TestResult {
         let context = derived_context(StoreEngine::RocksDb, identity, 2, 2)?;
         for (cursor, standing, label) in cases {
             let found = verified_evidence(50, cursor)?;
-            assert_eq!(found.standing(true), standing, "{label}");
+            assert_eq!(
+                found.standing(StoreIdentity::Wallet, true),
+                standing,
+                "{label}"
+            );
             let work = match standing {
                 SourceStanding::Current => SchemaWork::PromoteDerived(staged),
                 SourceStanding::BehindActive
                 | SourceStanding::BehindSource
-                | SourceStanding::FenceReorganized => SchemaWork::CatchUpDerived(staged),
+                | SourceStanding::FenceReorganized
+                | SourceStanding::TransitionUnfinished => SchemaWork::CatchUpDerived(staged),
                 SourceStanding::Unknown
                 | SourceStanding::CursorExpired
                 | SourceStanding::CursorExhausted
@@ -327,7 +340,7 @@ fn event_numbers_compare_only_on_a_shared_history() -> TestResult {
     }
     // A stage ahead on the shared history is current.
     assert_eq!(
-        verified_evidence(1001, shared)?.standing(true),
+        verified_evidence(1001, shared)?.standing(StoreIdentity::Wallet, true),
         SourceStanding::Current
     );
     Ok(())
@@ -375,9 +388,15 @@ fn no_builder_order_promotes_without_proof() -> TestResult {
             ActiveCursor::new(CursorHistory::LineageDiffers, 1000)
                 .with_fence_order(FenceOrder::AtOrAhead),
         );
-    assert_eq!(gapped.standing(true), SourceStanding::CursorExpired);
+    assert_eq!(
+        gapped.standing(StoreIdentity::Wallet, true),
+        SourceStanding::CursorExpired
+    );
     let exhausted = verified_evidence(u64::MAX, ActiveCursor::new(CursorHistory::Verified, 1))?;
-    assert_eq!(exhausted.standing(true), SourceStanding::CursorExhausted);
+    assert_eq!(
+        exhausted.standing(StoreIdentity::Wallet, true),
+        SourceStanding::CursorExhausted
+    );
     Ok(())
 }
 
