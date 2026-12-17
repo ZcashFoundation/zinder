@@ -176,6 +176,26 @@ fn a_state_that_does_not_decode_is_unreadable_beside_its_header() -> Result<(), 
     Ok(())
 }
 
+/// A later release may add a class or a progress tag. Read as a known one, it
+/// could admit a reader beside a step that must block it.
+#[test]
+fn an_unknown_class_or_progress_tag_leaves_the_journal_unreadable() -> Result<(), Box<dyn Error>> {
+    for progress in [None, Some((3, 9))] {
+        let encoded = encode(header(2)?, Rebuild::Finished, Some(journal(progress)?));
+        let class = header(2)?.encode().len() + 1 + JOURNAL_MAGIC.len() + 6 + 32;
+        for (index, field) in [(class, "class"), (class + 1, "progress tag")] {
+            let mut recorded = encoded[..encoded.len() - CHECKSUM_LENGTH].to_vec();
+            recorded[index] = 2;
+            assert_eq!(
+                decode(&[&recorded[..], &checksum(&recorded)].concat()),
+                self::recorded(header(2)?, JournalState::Unreadable),
+                "{field} beside {progress:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn an_unfinished_rebuild_reads_back_until_it_is_finished() -> Result<(), Box<dyn Error>> {
     let store = tempfile::tempdir()?;
