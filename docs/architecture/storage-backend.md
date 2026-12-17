@@ -1703,7 +1703,9 @@ only the owner can stage, the two hand off through a replacement request
    serving a READY active generation the request retires, and otherwise
    wait.
 2. The engine reports the request to every role beside the pair it was
-   recorded against. The owner performs `prepare_rebuild` at exactly the
+   recorded against. The wallet store keeps it in the pointer row itself,
+   as [wallet store inspection](#wallet-store-inspection) describes, so the
+   request and the pair always come from one snapshot. The owner performs `prepare_rebuild` at exactly the
    recorded target, and the writer waits instead of requesting again. The
    owner never recomputes the header from its own binary: a writer and an
    owner built for the same S may declare different F, and the store gets
@@ -2214,11 +2216,36 @@ single-row table `generation_pointer`. Each generation holds its own
 | --- | --- | --- | --- |
 | `generation_pointer` | `active_schema` | `text` | The generation readers serve. |
 | `generation_pointer` | `staged_schema` | `text` | The generation a rebuild fills, or null. |
+| `generation_pointer` | `request_identity`, `request_network` | `text` | The [replacement request](#writer-requests-to-the-schema-owner)'s target identity and network, written as in `store_header`, or null. |
+| `generation_pointer` | `request_schema_version`, `request_compat_floor` | `integer` | The target's S and F, or null. |
+| `generation_pointer` | `request_reason` | `text` | `rebuild_trigger` or `staged_source`, or null. |
+| `generation_pointer` | `request_reason_detail` | `text` | The trigger or the staged standing, by its status document name, or null. |
 | `wallet_control` | `id`, `build_state` | `smallint` | `1` while building, `2` when READY. |
 
 Each name in the pointer must be a valid, non-reserved schema identifier. It
 must differ from the root, and the staged name must differ from the active
-one. Inspection reads nothing else from `wallet_control`. The wallet's
+one.
+
+The six request columns are all null when no request is recorded.
+Otherwise every one is set and together they name exactly one request
+this binary's writer can record. The target must decode as a valid
+header, as the `store_header` row does. The reason and detail must be the
+status document's form of the request's reason: `rebuild_trigger` with a
+trigger, or `staged_source` with a standing that rules the stage out. A
+`staged_source` request also needs a staged name beside it. Any other
+values damage the pointer: a partly null row, an unknown identity,
+network, reason, or detail, an invalid S or F, a standing that does not
+rule the stage out, or a `staged_source` request with no stage. A text
+longer than 64 characters is read cut to 64 and matches nothing. A
+damaged pointer makes the root `Unrecognized`, so no role reads such
+columns as no request, and no owner initializes the location. A request
+whose target is a valid header is reported even when it names another
+identity or network or does not fit the pair. The
+[header admission](#header-admission) decision then refuses the writer
+and owner that would act on it, and readers of a READY active generation
+that admits them keep serving it.
+
+Inspection reads nothing else from `wallet_control`. The wallet's
 canonical binding stays in the control record and is never read as a
 header.
 
@@ -2338,13 +2365,15 @@ The root is classified in this order:
    header without a pointer is `Unrecognized`.
 5. A root that holds both a pointer and a header table is `Unrecognized`, in
    either inspection. So is a pointer that is not a permanent ordinary
-   table without children, lacks a column or has a virtual one, has zero or two rows, or
-   names invalid generations.
+   table without children, lacks a column or has a virtual one, has zero or two rows,
+   names invalid generations, or holds request columns that name no request.
 6. Otherwise the observation pairs the active generation with the staged
-   one, whenever the pointer names one.
+   one, whenever the pointer names one, and adds the request the same row
+   records, if any.
 
 Every role assesses the same `observation()`: the active generation and,
-when the pointer names one, the staged generation beside it, as found. A
+when the pointer names one, the staged generation beside it, as found,
+with any recorded request. A
 missing, damaged, READY, or foreign staged generation is reported, never
 dropped. Inspection chooses no disposition. The
 [header admission](#header-admission) decision checks both generations'
@@ -2357,8 +2386,9 @@ pointer names, with its slot and its own `GenerationObservation`, even when
 the schema is missing or damaged. Both are `None` when the root holds no
 readable pointer.
 
-The pointer and readiness reads return at most two rows. Pointer names are
-read up to 64 characters, longer than any valid identifier.
+The pointer and readiness reads return at most two rows. Pointer names and
+request text are read up to 64 characters, longer than any valid
+identifier, known identity or network, or reason name.
 
 Inspection needs `USAGE` on the root and `SELECT` on `generation_pointer`.
 It also needs `USAGE` on each existing generation the pointer names, active

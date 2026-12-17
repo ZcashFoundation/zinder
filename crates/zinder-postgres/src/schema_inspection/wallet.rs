@@ -10,6 +10,14 @@
 //! role (writer, reader, readiness probe, schema owner, and `zinder migrate`)
 //! assesses the same pair, and the decision alone says what each one does.
 //!
+//! The pointer row also holds any [`ReplacementRequest`] the derived writer
+//! recorded against that pair, in six typed columns that are all null when
+//! there is none. Inspection reports the request beside the pair the same
+//! row names, even a valid target the decision refuses as foreign or as not
+//! fitting the pair. Columns that are partly null or name no request a
+//! writer records damage the pointer, so the root is unrecognized and no
+//! role takes them for no request.
+//!
 //! Everything comes from one repeatable-read, read-only transaction, so the
 //! pointer and both generations it names come from one snapshot even while a
 //! writer switches generations. The transaction pins its `search_path` and
@@ -36,8 +44,9 @@
 
 use tokio_postgres::{Row, Transaction};
 use zinder_store::schema_admission::{
-    GenerationObservation, HeaderDefect, JournalState, RebuildState, SchemaSupport, StoreContents,
-    StoreEngine, StoreIdentity, StoreObservation,
+    GenerationObservation, HeaderDefect, JournalState, RebuildState, RebuildTrigger,
+    ReplacementReason, ReplacementRequest, SchemaSupport, SourceStanding, StoreContents,
+    StoreEngine, StoreHeader, StoreIdentity, StoreObservation,
 };
 
 use super::{
@@ -54,9 +63,47 @@ use crate::wallet_schema::{BUILD_STATE_BUILDING, BUILD_STATE_READY, validate_pos
 /// layout.
 const CONTROL_TABLE: &str = "wallet_control";
 
-/// Columns of the generation pointer that inspection reads. `staged_schema`
-/// is null when no rebuild is staged.
-const POINTER_COLUMNS: &[(&str, &str)] = &[("active_schema", "text"), ("staged_schema", "text")];
+/// Columns of the generation pointer that inspection reads.
+///
+/// `staged_schema` is null when no rebuild is staged. The `request_*`
+/// columns hold the derived writer's [`ReplacementRequest`]: the target
+/// header's fields, as in `store_header`, and the reason's serialized tag
+/// and detail. All six are null when no request is recorded.
+const POINTER_COLUMNS: &[(&str, &str)] = &[
+    ("active_schema", "text"),
+    ("staged_schema", "text"),
+    ("request_identity", "text"),
+    ("request_network", "text"),
+    ("request_schema_version", "integer"),
+    ("request_compat_floor", "integer"),
+    ("request_reason", "text"),
+    ("request_reason_detail", "text"),
+];
+
+/// Every trigger a writer can request a replacement for.
+const REQUEST_TRIGGERS: [RebuildTrigger; 4] = [
+    RebuildTrigger::ReplayContractChanged,
+    RebuildTrigger::SourceCursorExpired,
+    RebuildTrigger::SourceHistoryReplaced,
+    RebuildTrigger::FenceDiverged,
+];
+
+/// Every staged standing. Only those that require a fresh generation yield
+/// a request ([`ReplacementRequest::for_staged_source`]).
+const REQUEST_STANDINGS: [SourceStanding; 12] = [
+    SourceStanding::Unknown,
+    SourceStanding::Current,
+    SourceStanding::BehindActive,
+    SourceStanding::BehindSource,
+    SourceStanding::CursorExpired,
+    SourceStanding::CursorExhausted,
+    SourceStanding::FenceDiverged,
+    SourceStanding::FenceReorganized,
+    SourceStanding::ReplayContractDiffers,
+    SourceStanding::LineageDiffers,
+    SourceStanding::CursorEventDiffers,
+    SourceStanding::CursorUnrecorded,
+];
 
 /// Columns of the readiness record that inspection reads.
 const READINESS_COLUMNS: &[(&str, &str)] = &[("id", "smallint"), ("build_state", "smallint")];
@@ -137,7 +184,9 @@ impl WalletStoreInspection {
     /// active generation, paired with the staged generation
     /// ([`StoreObservation::with_staged_generation`]) whenever the pointer
     /// names one, or the root schema's own contents when it holds no
-    /// readable generation pointer.
+    /// readable generation pointer. A [`ReplacementRequest`] the pointer
+    /// row records is added with
+    /// [`StoreObservation::with_replacement_request`].
     ///
     /// A staged generation is reported as found, even when it is missing,
     /// damaged, READY, or foreign, so the decision validates both
@@ -299,6 +348,12 @@ async fn observe(
         }
         None => None,
     };
+    // The request comes from the same pointer row as the pair, so it is
+    // bound to exactly the pair this snapshot observed. The decision, not
+    // inspection, checks that its target fits that pair.
+    if let Some(request) = pointer.request {
+        observation = observation.with_replacement_request(request);
+    }
     Ok(WalletStoreInspection {
         observation,
         active: Some(active),
@@ -479,28 +534,124 @@ fn unread_behind_header(
         .with_rebuild(rebuild)
 }
 
-/// The decoded pointer row: the active generation and any staged one.
+/// The decoded pointer row: the active generation, any staged one, and any
+/// replacement request recorded against that pair.
 struct GenerationPointer {
     active: String,
     staged: Option<String>,
+    request: Option<ReplacementRequest>,
 }
 
 impl GenerationPointer {
     /// Decodes a pointer row. Each name must be a valid, non-reserved schema
     /// identifier other than the root, and the staged generation must differ
-    /// from the active one; otherwise the pointer is damaged.
-    fn decode(root: &str, active: Option<String>, staged: Option<String>) -> Option<Self> {
+    /// from the active one. The request columns must be all null or name a
+    /// request this binary can represent, and a staged-source request needs
+    /// a staged generation to describe. Otherwise the pointer is damaged.
+    fn decode(root: &str, fields: PointerFields) -> Option<Self> {
         let valid = |name: &str| {
             validate_postgres_identifier(name, "generation schema name").is_ok() && name != root
         };
-        let active = active.filter(|name| valid(name))?;
-        let staged = match staged {
+        let active = fields.active.filter(|name| valid(name))?;
+        let staged = match fields.staged {
             None => None,
             Some(name) if valid(&name) && name != active => Some(name),
             Some(_) => return None,
         };
-        Some(Self { active, staged })
+        let request = fields.request.decode().ok()?;
+        if staged.is_none()
+            && request.is_some_and(|request| {
+                matches!(request.reason(), ReplacementReason::StagedSource { .. })
+            })
+        {
+            return None;
+        }
+        Some(Self {
+            active,
+            staged,
+            request,
+        })
     }
+}
+
+/// A pointer row as read: each text bounded to [`HEADER_TEXT_LIMIT`]
+/// characters, every value a nullable built-in type.
+struct PointerFields {
+    active: Option<String>,
+    staged: Option<String>,
+    request: RequestFields,
+}
+
+/// The request columns of a pointer row, as read.
+struct RequestFields {
+    identity: Option<String>,
+    network: Option<String>,
+    schema_version: Option<i32>,
+    compat_floor: Option<i32>,
+    reason: Option<String>,
+    reason_detail: Option<String>,
+}
+
+/// Request columns that neither are all null nor name a request this binary
+/// can represent.
+struct MalformedRequest;
+
+impl RequestFields {
+    /// The recorded request, `None` when every column is null, or
+    /// [`MalformedRequest`] for a partial row, a target that is not a valid
+    /// header, or a reason no writer records.
+    ///
+    /// A valid target of another identity or network, or one that does not
+    /// fit the observed pair, is still a request: the decision refuses it
+    /// with the matching defect. The reason must equal the serialized form
+    /// of a request this binary can build for the target, so a standing
+    /// that never requires a fresh generation, an unknown name, or a value
+    /// cut at [`HEADER_TEXT_LIMIT`] matches nothing.
+    fn decode(self) -> Result<Option<ReplacementRequest>, MalformedRequest> {
+        let fields = (
+            self.identity,
+            self.network,
+            self.schema_version,
+            self.compat_floor,
+            self.reason,
+            self.reason_detail,
+        );
+        let (identity, network, schema, floor, reason, detail) = match fields {
+            (None, None, None, None, None, None) => return Ok(None),
+            (
+                Some(identity),
+                Some(network),
+                Some(schema),
+                Some(floor),
+                Some(reason),
+                Some(detail),
+            ) => (identity, network, schema, floor, reason, detail),
+            _ => return Err(MalformedRequest),
+        };
+        let target = StoreHeader::from_postgres_row(&identity, &network, schema, floor)
+            .map_err(|_| MalformedRequest)?;
+        let mut encoded = serde_json::Map::new();
+        encoded.insert(reason, serde_json::Value::String(detail));
+        let encoded = serde_json::Value::Object(encoded);
+        requests_for(target)
+            .find(|request| {
+                serde_json::to_value(request.reason()).is_ok_and(|reason| reason == encoded)
+            })
+            .map(Some)
+            .ok_or(MalformedRequest)
+    }
+}
+
+/// Every request a writer can record for `target`.
+fn requests_for(target: StoreHeader) -> impl Iterator<Item = ReplacementRequest> {
+    REQUEST_TRIGGERS
+        .into_iter()
+        .map(move |trigger| ReplacementRequest::for_trigger(target, trigger))
+        .chain(
+            REQUEST_STANDINGS.into_iter().filter_map(move |standing| {
+                ReplacementRequest::for_staged_source(target, standing)
+            }),
+        )
 }
 
 /// Reads the single pointer row, or `None` when the pointer is damaged.
@@ -516,7 +667,12 @@ async fn read_pointer(
             txn,
             bound,
             &format!(
-                "left(active_schema, {HEADER_TEXT_LIMIT}), left(staged_schema, {HEADER_TEXT_LIMIT})"
+                "left(active_schema, {HEADER_TEXT_LIMIT}), left(staged_schema, {HEADER_TEXT_LIMIT}), \
+                 left(request_identity, {HEADER_TEXT_LIMIT}), \
+                 left(request_network, {HEADER_TEXT_LIMIT}), \
+                 request_schema_version::int4, request_compat_floor::int4, \
+                 left(request_reason, {HEADER_TEXT_LIMIT}), \
+                 left(request_reason_detail, {HEADER_TEXT_LIMIT})"
             ),
             2,
         )
@@ -525,12 +681,22 @@ async fn read_pointer(
     let [row] = rows.as_slice() else {
         return Ok(None);
     };
-    Ok(pointer_names(row)
-        .and_then(|(active, staged)| GenerationPointer::decode(root, active, staged)))
+    Ok(pointer_fields(row).and_then(|fields| GenerationPointer::decode(root, fields)))
 }
 
-fn pointer_names(row: &Row) -> Option<(Option<String>, Option<String>)> {
-    Some((row.try_get(0).ok()?, row.try_get(1).ok()?))
+fn pointer_fields(row: &Row) -> Option<PointerFields> {
+    Some(PointerFields {
+        active: row.try_get(0).ok()?,
+        staged: row.try_get(1).ok()?,
+        request: RequestFields {
+            identity: row.try_get(2).ok()?,
+            network: row.try_get(3).ok()?,
+            schema_version: row.try_get(4).ok()?,
+            compat_floor: row.try_get(5).ok()?,
+            reason: row.try_get(6).ok()?,
+            reason_detail: row.try_get(7).ok()?,
+        },
+    })
 }
 
 /// Projects the rebuild state from the generation's readiness record.
@@ -594,16 +760,295 @@ mod concurrent_change_tests;
 
 #[cfg(test)]
 mod tests {
-    use zinder_store::schema_admission::RebuildState;
+    use zinder_core::Network;
+    use zinder_store::schema_admission::{
+        RebuildState, RebuildTrigger, ReplacementRequest, SchemaVersion, SourceStanding,
+        StoreHeader, StoreIdentity,
+    };
 
-    use super::{BUILD_STATE_BUILDING, BUILD_STATE_READY, GenerationPointer, readiness_state};
+    use super::{
+        BUILD_STATE_BUILDING, BUILD_STATE_READY, GenerationPointer, HEADER_TEXT_LIMIT,
+        PointerFields, REQUEST_STANDINGS, REQUEST_TRIGGERS, RequestFields, readiness_state,
+        requests_for,
+    };
 
-    fn decode(active: Option<&str>, staged: Option<&str>) -> Option<GenerationPointer> {
+    const NO_REQUEST: RequestFields = RequestFields {
+        identity: None,
+        network: None,
+        schema_version: None,
+        compat_floor: None,
+        reason: None,
+        reason_detail: None,
+    };
+
+    fn regtest() -> String {
+        zinder_core::wire::encode_zinder_native_chain_name(Network::ZcashRegtest).to_owned()
+    }
+
+    /// Request columns naming a wallet target at schema 2, floor 1.
+    fn request_fields(reason: &str, detail: &str) -> RequestFields {
+        RequestFields {
+            identity: Some("wallet".to_owned()),
+            network: Some(regtest()),
+            schema_version: Some(2),
+            compat_floor: Some(1),
+            reason: Some(reason.to_owned()),
+            reason_detail: Some(detail.to_owned()),
+        }
+    }
+
+    fn target(identity: StoreIdentity, network: Network) -> Option<StoreHeader> {
+        StoreHeader::new(
+            identity,
+            network,
+            SchemaVersion::new(2)?,
+            SchemaVersion::new(1)?,
+        )
+    }
+
+    fn pointer(
+        active: Option<&str>,
+        staged: Option<&str>,
+        request: RequestFields,
+    ) -> Option<GenerationPointer> {
         GenerationPointer::decode(
             "wallet",
-            active.map(str::to_owned),
-            staged.map(str::to_owned),
+            PointerFields {
+                active: active.map(str::to_owned),
+                staged: staged.map(str::to_owned),
+                request,
+            },
         )
+    }
+
+    fn decode(active: Option<&str>, staged: Option<&str>) -> Option<GenerationPointer> {
+        pointer(active, staged, NO_REQUEST)
+    }
+
+    /// The request a pointer with `request` names beside a stage, or
+    /// `Err` when the pointer is damaged.
+    fn decoded_request(request: RequestFields) -> Result<Option<ReplacementRequest>, ()> {
+        pointer(Some("wallet_g1"), Some("wallet_g2"), request)
+            .map(|pointer| pointer.request)
+            .ok_or(())
+    }
+
+    #[test]
+    fn every_request_a_writer_records_round_trips_through_its_serialized_reason()
+    -> Result<(), String> {
+        let target =
+            target(StoreIdentity::Wallet, Network::ZcashRegtest).ok_or("a valid target")?;
+        let requests: Vec<ReplacementRequest> = requests_for(target).collect();
+        let requestable = REQUEST_STANDINGS
+            .into_iter()
+            .filter(|standing| standing.requires_fresh_generation())
+            .count();
+        assert_eq!(requests.len(), REQUEST_TRIGGERS.len() + requestable);
+        for request in requests {
+            let Ok(serde_json::Value::Object(encoded)) = serde_json::to_value(request.reason())
+            else {
+                return Err(format!("{request:?} serializes as an object"));
+            };
+            let entries: Vec<_> = encoded.iter().collect();
+            let [(reason, serde_json::Value::String(detail))] = entries.as_slice() else {
+                return Err(format!("{request:?} serializes as one tag and detail"));
+            };
+            assert_eq!(
+                decoded_request(request_fields(reason, detail)),
+                Ok(Some(request)),
+                "{reason} {detail}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_valid_foreign_target_is_reported_for_the_decision_to_refuse() -> Result<(), String> {
+        assert_eq!(decoded_request(NO_REQUEST), Ok(None));
+        for (identity, network) in [
+            (StoreIdentity::Canonical, Network::ZcashRegtest),
+            (StoreIdentity::MaterializedViews, Network::ZcashRegtest),
+            (StoreIdentity::Wallet, Network::ZcashTestnet),
+        ] {
+            let fields = RequestFields {
+                identity: Some(identity.as_str().to_owned()),
+                network: Some(
+                    zinder_core::wire::encode_zinder_native_chain_name(network).to_owned(),
+                ),
+                ..request_fields("rebuild_trigger", "source_cursor_expired")
+            };
+            let target = target(identity, network).ok_or("a valid target")?;
+            assert_eq!(
+                decoded_request(fields),
+                Ok(Some(ReplacementRequest::for_trigger(
+                    target,
+                    RebuildTrigger::SourceCursorExpired
+                ))),
+                "{identity:?} {network:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// [`request_fields`] for a trigger, changed by `change`.
+    fn trigger_with(change: impl FnOnce(&mut RequestFields)) -> RequestFields {
+        let mut fields = request_fields("rebuild_trigger", "fence_diverged");
+        change(&mut fields);
+        fields
+    }
+
+    /// Request columns that are neither all null nor complete.
+    fn partial_requests() -> Vec<(&'static str, RequestFields)> {
+        vec![
+            (
+                "identity only",
+                RequestFields {
+                    identity: Some("wallet".to_owned()),
+                    ..NO_REQUEST
+                },
+            ),
+            ("no identity", trigger_with(|fields| fields.identity = None)),
+            ("no network", trigger_with(|fields| fields.network = None)),
+            (
+                "no schema",
+                trigger_with(|fields| fields.schema_version = None),
+            ),
+            (
+                "no floor",
+                trigger_with(|fields| fields.compat_floor = None),
+            ),
+            ("no reason", trigger_with(|fields| fields.reason = None)),
+            (
+                "no detail",
+                trigger_with(|fields| fields.reason_detail = None),
+            ),
+            (
+                "reason only",
+                trigger_with(|fields| {
+                    *fields = RequestFields {
+                        reason: fields.reason.take(),
+                        reason_detail: fields.reason_detail.take(),
+                        ..NO_REQUEST
+                    };
+                }),
+            ),
+        ]
+    }
+
+    /// Complete request columns that name no request a writer records.
+    fn unrepresentable_requests() -> Vec<(&'static str, RequestFields)> {
+        let text = |text: &str| Some(text.to_owned());
+        let cut = "cursor_expired".repeat(10);
+        let cut = cut.get(..usize::try_from(HEADER_TEXT_LIMIT).unwrap_or(64));
+        let mut cases = vec![
+            (
+                "unknown identity",
+                trigger_with(|fields| fields.identity = text("wallets")),
+            ),
+            (
+                "empty identity",
+                trigger_with(|fields| fields.identity = text("")),
+            ),
+            (
+                "unknown network",
+                trigger_with(|fields| fields.network = text("zcash-regtest ")),
+            ),
+            (
+                "schema zero",
+                trigger_with(|fields| fields.schema_version = Some(0)),
+            ),
+            (
+                "schema past u16",
+                trigger_with(|fields| fields.schema_version = Some(65_537)),
+            ),
+            (
+                "floor above schema",
+                trigger_with(|fields| fields.compat_floor = Some(3)),
+            ),
+            (
+                "negative floor",
+                trigger_with(|fields| fields.compat_floor = Some(-1)),
+            ),
+            (
+                "unknown reason",
+                request_fields("rebuild", "fence_diverged"),
+            ),
+            (
+                "unknown trigger",
+                request_fields("rebuild_trigger", "cursor_expired"),
+            ),
+            (
+                "trigger as a standing",
+                request_fields("staged_source", "source_cursor_expired"),
+            ),
+            (
+                "camel case",
+                request_fields("rebuild_trigger", "FenceDiverged"),
+            ),
+            (
+                "padded detail",
+                request_fields("rebuild_trigger", "fence_diverged "),
+            ),
+            (
+                "cut detail",
+                request_fields("staged_source", cut.unwrap_or_default()),
+            ),
+            (
+                "serialized reason",
+                request_fields("rebuild_trigger", r#"{"rebuild_trigger":"fence_diverged"}"#),
+            ),
+        ];
+        // A standing that does not rule the stage out never yields a request.
+        for standing in REQUEST_STANDINGS {
+            if let Ok(serde_json::Value::String(detail)) = serde_json::to_value(standing)
+                && !standing.requires_fresh_generation()
+            {
+                cases.push((
+                    "unrequestable standing",
+                    request_fields("staged_source", &detail),
+                ));
+            }
+        }
+        cases
+    }
+
+    #[test]
+    fn a_partial_unknown_or_unrequestable_request_damages_the_pointer() {
+        let mut cases = partial_requests();
+        cases.extend(unrepresentable_requests());
+        assert_eq!(cases.len(), 8 + 14 + 5);
+        for (case, fields) in cases {
+            assert_eq!(decoded_request(fields).map(|_| ()), Err(()), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_staged_source_request_needs_a_stage_and_a_trigger_request_is_reported_beside_one()
+    -> Result<(), String> {
+        let staged_source = || request_fields("staged_source", "cursor_expired");
+        let trigger = || request_fields("rebuild_trigger", "fence_diverged");
+        assert!(pointer(Some("wallet_g1"), None, staged_source()).is_none());
+        assert!(
+            pointer(Some("wallet_g1"), Some("wallet_g2"), staged_source())
+                .is_some_and(|pointer| pointer.request.is_some())
+        );
+        for staged in [None, Some("wallet_g2")] {
+            assert!(
+                pointer(Some("wallet_g1"), staged, trigger())
+                    .is_some_and(|pointer| pointer.request.is_some()),
+                "{staged:?}"
+            );
+        }
+        let target =
+            target(StoreIdentity::Wallet, Network::ZcashRegtest).ok_or("a valid target")?;
+        assert_eq!(
+            decoded_request(staged_source()),
+            Ok(ReplacementRequest::for_staged_source(
+                target,
+                SourceStanding::CursorExpired
+            ))
+        );
+        Ok(())
     }
     #[test]
     fn a_pointer_names_distinct_valid_generations_other_than_the_root() {

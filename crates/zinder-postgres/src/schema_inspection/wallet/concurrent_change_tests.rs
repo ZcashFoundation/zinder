@@ -25,16 +25,24 @@ use tokio_postgres::types::{FromSql, Type};
 use super::super::concurrent_change_tests::{
     Change, change_hook, create_role, database_url, execute, labels, regtest, server_version,
 };
+use zinder_store::schema_admission::{
+    GenerationObservation, RebuildState, ReplacementRequest, SchemaVersion, SourceStanding,
+    StoreContents, StoreHeader, StoreIdentity, StoreObservation,
+};
+
 use super::super::{BOUND_ROW, CHECKPOINT, empty_check_statement};
 use super::{WalletStoreInspection, inspect_wallet_store_with_pool};
 use crate::PostgresStoreError;
 use crate::connection::{PostgresClientPool, PostgresPoolConfig};
 
-/// A root whose pointer names `@active@` and `@staged@`, each with an empty
-/// header and readiness table. The readiness tables carry a spare column.
+/// A root whose pointer names `@active@` and `@staged@`, with no request,
+/// each with an empty header and readiness table. The pointer and the
+/// readiness tables carry a spare column.
 const STORE: &str = "CREATE SCHEMA @root@;
     CREATE TABLE @root@.generation_pointer (
-        id SMALLINT, active_schema TEXT, staged_schema TEXT, spare_schema TEXT
+        id SMALLINT, active_schema TEXT, staged_schema TEXT, spare_schema TEXT,
+        request_identity TEXT, request_network TEXT, request_schema_version INT4,
+        request_compat_floor INT4, request_reason TEXT, request_reason_detail TEXT
     );
     INSERT INTO @root@.generation_pointer VALUES (1, '@active@', '@staged@', NULL);
     CREATE SCHEMA @active@;
@@ -803,7 +811,9 @@ async fn a_replaced_pointer_or_a_retired_generation_is_read_again() -> eyre::Res
             sql: "ALTER SCHEMA @root@ RENAME TO @root@_held;
                   CREATE SCHEMA @root@;
                   CREATE TABLE @root@.generation_pointer (
-                      id SMALLINT, active_schema TEXT, staged_schema TEXT, spare_schema TEXT
+                      id SMALLINT, active_schema TEXT, staged_schema TEXT, spare_schema TEXT,
+                      request_identity TEXT, request_network TEXT, request_schema_version INT4,
+                      request_compat_floor INT4, request_reason TEXT, request_reason_detail TEXT
                   );",
         },
         Change {
@@ -904,6 +914,165 @@ async fn a_wallet_column_swapped_after_the_snapshot_is_never_read_in_its_place()
                  INSERT INTO @staged@.wallet_control VALUES (1, 2, 3);",
                 &READINESS_SWAP,
                 Expected::After,
+            ),
+        ],
+    )
+    .await
+}
+
+/// Records the schema-2 writer's request for a fresh stage at floor 2 in
+/// place of the building stage of [`SERVING_AND_BUILDING`].
+const STAGE_REQUESTED: &str = "UPDATE @root@.generation_pointer SET
+    request_identity = 'wallet', request_network = '@regtest@',
+    request_schema_version = 2, request_compat_floor = 2,
+    request_reason = 'staged_source', request_reason_detail = 'cursor_expired';";
+
+/// The owner's staging: the pointer moves onto a fresh stage under the
+/// decoy's name and clears the request in the same update.
+const OWNER_STAGES: &str = "UPDATE @root@.generation_pointer SET staged_schema = '@root@_decoy',
+    request_identity = NULL, request_network = NULL, request_schema_version = NULL,
+    request_compat_floor = NULL, request_reason = NULL, request_reason_detail = NULL;";
+
+/// A fresh stage the owner provisions before it moves the pointer.
+const FRESH_STAGE: &str = "CREATE SCHEMA @root@_decoy;
+    CREATE TABLE @root@_decoy.store_header (
+        id SMALLINT, identity TEXT, network TEXT, schema_version INT4, compat_floor INT4
+    );
+    CREATE TABLE @root@_decoy.wallet_control (id SMALLINT, build_state SMALLINT);
+    INSERT INTO @root@_decoy.store_header VALUES (1, 'wallet', '@regtest@', 2, 2);";
+
+/// A Regtest wallet header.
+fn wallet_header(schema: u16, floor: u16) -> eyre::Result<StoreHeader> {
+    SchemaVersion::new(schema)
+        .zip(SchemaVersion::new(floor))
+        .and_then(|(schema, floor)| {
+            StoreHeader::new(
+                StoreIdentity::Wallet,
+                zinder_core::Network::ZcashRegtest,
+                schema,
+                floor,
+            )
+        })
+        .ok_or_else(|| eyre::eyre!("an invalid header"))
+}
+
+/// [`SERVING_AND_BUILDING`] as the snapshot observes it, with `request`.
+fn serving_and_building(request: Option<ReplacementRequest>) -> eyre::Result<StoreObservation> {
+    let observation = StoreObservation::new(StoreContents::Header(wallet_header(1, 1)?))
+        .with_staged_generation(
+            GenerationObservation::new(StoreContents::Header(wallet_header(2, 1)?))
+                .with_rebuild(RebuildState::Unfinished),
+        );
+    Ok(request.map_or(observation, |request| {
+        observation.with_replacement_request(request)
+    }))
+}
+
+/// One snapshot case: the store's rows, the changes, and the observation
+/// the inspection must report.
+type SnapshotCase<'a> = (&'a str, &'a str, &'static [Change], &'a StoreObservation);
+
+/// Runs each case and checks the inspection's observation, and that the
+/// store differs from it afterwards, so the snapshot hid a real change.
+async fn run_snapshot_cases(slug: &str, cases: &[SnapshotCase<'_>]) -> eyre::Result<()> {
+    let admin = database_url()?;
+    let root = format!("zpg_wallet_{slug}_{}", std::process::id());
+    let mut failures = Vec::new();
+    for (case, rows, changes, expected) in cases {
+        reset(&admin, &root).await?;
+        let outcome = async {
+            execute(&admin, &render(&format!("{STORE} {rows}"), &root)).await?;
+            let (inspected, ran) = inspect(&admin, &root, changes).await?;
+            let (after, _) = inspect(&admin, &root, &[]).await?;
+            Ok::<_, eyre::Report>((inspected?, ran, after?))
+        }
+        .await;
+        reset(&admin, &root).await?;
+        let (inspected, ran, after) = outcome?;
+        if inspected.observation() != **expected {
+            failures.push(format!("{case}: inspected {inspected:?}"));
+        }
+        if after.observation() == **expected {
+            failures.push(format!("{case}: the change left {after:?}"));
+        }
+        if ran != labels(changes) {
+            failures.push(format!("{case}: ran {ran:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+    Ok(())
+}
+
+static RECORDED_BEFORE_THE_READ: [Change; 1] = [Change {
+    checkpoint: "generation_pointer",
+    occurrence: 1,
+    sql: STAGE_REQUESTED,
+}];
+
+static RECORDED_AFTER_THE_READ: [Change; 1] = [Change {
+    checkpoint: "store_header",
+    occurrence: 1,
+    sql: STAGE_REQUESTED,
+}];
+
+static STAGED_BEFORE_THE_READ: [Change; 1] = [Change {
+    checkpoint: "generation_pointer",
+    occurrence: 1,
+    sql: OWNER_STAGES,
+}];
+
+static STAGED_AFTER_THE_READ: [Change; 1] = [Change {
+    checkpoint: "wallet_control",
+    occurrence: 2,
+    sql: OWNER_STAGES,
+}];
+
+/// A request recorded or cleared after the snapshot never mixes with the
+/// pair the snapshot's pointer row names.
+///
+/// The request and both generation names come from the one pointer row the
+/// snapshot holds. The writer records a request, and the owner stages a
+/// fresh generation and clears the request in one update, after the
+/// snapshot but before the pointer is read, and after it is read. Each
+/// update takes no lock that conflicts with inspection's, so it commits
+/// during the attempt, and inspection reports the store as it was.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_request_recorded_or_cleared_after_the_snapshot_never_mixes_with_its_pair()
+-> eyre::Result<()> {
+    let target = wallet_header(2, 2)?;
+    let request = ReplacementRequest::for_staged_source(target, SourceStanding::CursorExpired)
+        .ok_or_else(|| eyre::eyre!("an expired cursor requires a fresh generation"))?;
+    let unrequested = serving_and_building(None)?;
+    let requested = serving_and_building(Some(request))?;
+    let recorded = format!("{SERVING_AND_BUILDING} {FRESH_STAGE}");
+    let pending = format!("{recorded} {STAGE_REQUESTED}");
+    run_snapshot_cases(
+        "request",
+        &[
+            (
+                "recorded before the read",
+                &recorded,
+                &RECORDED_BEFORE_THE_READ,
+                &unrequested,
+            ),
+            (
+                "recorded after the read",
+                &recorded,
+                &RECORDED_AFTER_THE_READ,
+                &unrequested,
+            ),
+            (
+                "staged before the read",
+                &pending,
+                &STAGED_BEFORE_THE_READ,
+                &requested,
+            ),
+            (
+                "staged after the read",
+                &pending,
+                &STAGED_AFTER_THE_READ,
+                &requested,
             ),
         ],
     )

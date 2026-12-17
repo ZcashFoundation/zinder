@@ -41,13 +41,31 @@ const ROLES: [AdmissionRole; 3] = [
 ];
 
 /// The owner's pointer, without constraints so fixtures can also record
-/// values a correct owner never writes.
+/// values a correct owner never writes. The request columns are null until
+/// a case records a writer's request.
 const POINTER_TABLE: &str = "CREATE SCHEMA IF NOT EXISTS {root};
     CREATE TABLE {root}.generation_pointer (
         id SMALLINT,
         active_schema TEXT,
-        staged_schema TEXT
+        staged_schema TEXT,
+        request_identity TEXT,
+        request_network TEXT,
+        request_schema_version INT4,
+        request_compat_floor INT4,
+        request_reason TEXT,
+        request_reason_detail TEXT
     );";
+
+/// The pointer's request columns, for decoys that must differ from the
+/// owner's pointer only in what a case names.
+const REQUEST_COLUMNS: &str = "request_identity TEXT, request_network TEXT, \
+    request_schema_version INT4, request_compat_floor INT4, \
+    request_reason TEXT, request_reason_detail TEXT";
+
+/// [`REQUEST_COLUMNS`] as all-null view columns.
+const NULL_REQUEST_COLUMNS: &str = "NULL::TEXT AS request_identity, NULL::TEXT AS request_network, \
+    NULL::INT4 AS request_schema_version, NULL::INT4 AS request_compat_floor, \
+    NULL::TEXT AS request_reason, NULL::TEXT AS request_reason_detail";
 
 /// One generation's header table and readiness record, also unconstrained.
 const GENERATION_TABLES: &str = "CREATE SCHEMA IF NOT EXISTS GENERATION_SCHEMA;
@@ -1175,9 +1193,11 @@ fn pointer_cases(regtest: &str) -> Vec<DamagedCase> {
         ),
         case(
             "pointer view",
-            "CREATE SCHEMA {root}; CREATE VIEW {root}.generation_pointer AS \
-             SELECT 'x'::text AS active_schema, NULL::text AS staged_schema;"
-                .to_owned(),
+            format!(
+                "CREATE SCHEMA {{root}}; CREATE VIEW {{root}}.generation_pointer AS \
+                 SELECT 1::SMALLINT AS id, '{{g1}}'::TEXT AS active_schema, \
+                 NULL::TEXT AS staged_schema, {NULL_REQUEST_COLUMNS};"
+            ) + &generation("{g1}"),
         ),
         case(
             "pointer inherited by another table",
@@ -1187,9 +1207,31 @@ fn pointer_cases(regtest: &str) -> Vec<DamagedCase> {
         ),
         case(
             "pointer without its staged column",
-            "CREATE SCHEMA {root}; CREATE TABLE {root}.generation_pointer (active_schema TEXT);"
-                .to_owned()
-                + &generation("{g1}"),
+            format!(
+                "CREATE SCHEMA {{root}}; CREATE TABLE {{root}}.generation_pointer \
+                 (id SMALLINT, active_schema TEXT, {REQUEST_COLUMNS}); \
+                 INSERT INTO {{root}}.generation_pointer (id, active_schema) VALUES (1, '{{g1}}');"
+            ) + &generation("{g1}"),
+        ),
+        case(
+            "pointer without a request column",
+            pointer("(1, '{g1}', NULL)")
+                + &generation("{g1}")
+                + "ALTER TABLE {root}.generation_pointer DROP COLUMN request_reason_detail;",
+        ),
+        case(
+            "pointer with a text request schema",
+            pointer("(1, '{g1}', NULL)")
+                + &generation("{g1}")
+                + "ALTER TABLE {root}.generation_pointer \
+                   ALTER COLUMN request_schema_version TYPE TEXT;",
+        ),
+        case(
+            "pointer with a bigint request floor",
+            pointer("(1, '{g1}', NULL)")
+                + &generation("{g1}")
+                + "ALTER TABLE {root}.generation_pointer \
+                   ALTER COLUMN request_compat_floor TYPE INT8;",
         ),
     ]
 }
@@ -1391,7 +1433,8 @@ fn damaged_stage_cases() -> Result<Vec<(&'static str, String, GenerationObservat
         (
             "staged generation holding a pointer",
             format!(
-                "{staged} CREATE TABLE {{g2}}.generation_pointer (active_schema TEXT, staged_schema TEXT);"
+                "{staged} CREATE TABLE {{g2}}.generation_pointer \
+                 (id SMALLINT, active_schema TEXT, staged_schema TEXT, {REQUEST_COLUMNS});"
             ),
             UNRECOGNIZED,
             RebuildCause::Unrecognized,
@@ -2123,17 +2166,22 @@ async fn a_root_holding_any_object_is_unrecognized_and_needs_usage() -> Result<(
 }
 
 /// A `generation_pointer` relation of each kind a generation might hold, in
-/// `TARGET_SCHEMA`.
+/// `TARGET_SCHEMA`, each with the owner pointer's full column set.
 const GENERATION_POINTER_RELATIONS: &[(&str, &str)] = &[
     (
         "table",
         "CREATE TABLE TARGET_SCHEMA.generation_pointer \
-         (id SMALLINT, active_schema TEXT, staged_schema TEXT)",
+         (id SMALLINT, active_schema TEXT, staged_schema TEXT, \
+          request_identity TEXT, request_network TEXT, request_schema_version INT4, \
+          request_compat_floor INT4, request_reason TEXT, request_reason_detail TEXT)",
     ),
     (
         "view",
         "CREATE VIEW TARGET_SCHEMA.generation_pointer AS \
-         SELECT 1::SMALLINT AS id, NULL::TEXT AS active_schema, NULL::TEXT AS staged_schema",
+         SELECT 1::SMALLINT AS id, NULL::TEXT AS active_schema, NULL::TEXT AS staged_schema, \
+         NULL::TEXT AS request_identity, NULL::TEXT AS request_network, \
+         NULL::INT4 AS request_schema_version, NULL::INT4 AS request_compat_floor, \
+         NULL::TEXT AS request_reason, NULL::TEXT AS request_reason_detail",
     ),
     (
         "sequence",
@@ -2884,3 +2932,5 @@ async fn a_generation_pointer_outranks_a_shaped_ledger_without_a_header() -> Res
     );
     fixture.cleanup().await
 }
+
+mod replacement_requests;
