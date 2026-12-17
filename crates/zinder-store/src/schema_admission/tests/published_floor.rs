@@ -302,3 +302,119 @@ fn the_owner_never_stages_a_target_below_the_published_floor() -> TestResult {
     }
     Ok(())
 }
+
+/// An older binary blocked on replacing a failed newer stage never
+/// proposes a target below the published floor.
+///
+/// Beside a READY schema-2 active generation at floor 2 and a schema-4
+/// stage at floor 1 whose cursor expired, a schema-3 binary the stage
+/// admits is blocked on its replacement. Without a request, the blocked
+/// work names the observed stage's identity, network, and schema with the
+/// floor raised to 2, a lower bound on the floor the schema-4 writer will
+/// build, never the stage's floor 1. A stage floor already at or above 2
+/// is reported unchanged, and beside an unfinished active generation,
+/// which published nothing, floor 1 stays. Once a request is recorded, its
+/// exact target is reported instead, in either owner mode.
+#[test]
+fn an_older_binary_never_proposes_a_target_below_the_published_floor() -> TestResult {
+    let expired = evidence(SourceBinding::Matches, 8, 10, Some(9))?;
+    let unmet = vec![RefusalReason::RebuildUnfinished {
+        rebuild_schema: schema(4),
+    }];
+    let blocked_work = |engine: StoreEngine, target: StoreHeader| -> TestResult<SchemaWork> {
+        Ok(match engine {
+            StoreEngine::RocksDb => SchemaWork::ReplaceDerived(target),
+            StoreEngine::Postgres => SchemaWork::RequestReplacement(expired_request(target)?),
+        })
+    };
+    for identity in DERIVED {
+        let active = header(identity, 2, 2)?;
+        for engine in ENGINES {
+            let (actor, _) = data_writer(engine);
+            for writer_floor in [1, 2, 3] {
+                let older = derived_context(engine, identity, 3, writer_floor)?;
+                let label = format!("{identity:?} {engine:?} B3 F{writer_floor}");
+                for (stage_floor, reported_floor) in [(1, 2), (2, 2), (3, 3)] {
+                    let stage = header(identity, 4, stage_floor)?;
+                    let failed = staged_beside(active, stage).with_staged_source_evidence(expired);
+                    let assessment = older.assess(failed);
+                    assert_eq!(
+                        assessment.decision(),
+                        &AdmissionDecision::Blocked {
+                            actor,
+                            work: blocked_work(engine, header(identity, 4, reported_floor)?)?,
+                            unmet: unmet.clone(),
+                        },
+                        "{label} stage F{stage_floor}"
+                    );
+                    assert!(
+                        json(&assessment)?.contains(&format!(
+                            r#""target":{{"schema":4,"compat_floor":{reported_floor}}},"#
+                        )),
+                        "{label} stage F{stage_floor}"
+                    );
+                }
+                // An unfinished active generation published no floor.
+                let lowered = header(identity, 4, 1)?;
+                let unpublished = StoreObservation::from(unfinished(active))
+                    .with_staged_generation(unfinished(lowered))
+                    .with_staged_source_evidence(expired);
+                assert_eq!(
+                    older.assess(unpublished).decision(),
+                    &AdmissionDecision::Blocked {
+                        actor,
+                        work: blocked_work(engine, lowered)?,
+                        unmet: unmet.clone(),
+                    },
+                    "{label}: an unpublished floor binds nothing"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A recorded request names the exact target an older binary reports.
+///
+/// Beside the same READY schema-2 active generation at floor 2 and failed
+/// schema-4 stage at floor 1, a schema-3 binary blocked on the replacement
+/// reports the recorded request's exact target, whatever its own floor or
+/// the stage's, in either owner mode.
+#[test]
+fn an_older_binary_reports_the_recorded_target_exactly() -> TestResult {
+    let expired = evidence(SourceBinding::Matches, 8, 10, Some(9))?;
+    let unmet = vec![RefusalReason::RebuildUnfinished {
+        rebuild_schema: schema(4),
+    }];
+    for identity in DERIVED {
+        let active = header(identity, 2, 2)?;
+        let failed =
+            staged_beside(active, header(identity, 4, 1)?).with_staged_source_evidence(expired);
+        for floor in [2, 3, 4] {
+            let target = header(identity, 4, floor)?;
+            let recorded = failed.with_replacement_request(expired_request(target)?);
+            let owners = [Actor::OwnerCommand, Actor::OwnerJob];
+            let contexts = engine_contexts(
+                &support(StoreEngine::Postgres, identity, 3, 1, Vec::new())?,
+                StoreEngine::Postgres,
+            );
+            assert_eq!(
+                contexts.len(),
+                owners.len(),
+                "{identity:?}: both owner modes"
+            );
+            for (older, owner) in contexts.into_iter().zip(owners) {
+                assert_eq!(
+                    older.assess(recorded).decision(),
+                    &AdmissionDecision::Blocked {
+                        actor: owner,
+                        work: SchemaWork::PrepareRebuild(target),
+                        unmet: unmet.clone(),
+                    },
+                    "{identity:?} {owner:?} request F{floor}"
+                );
+            }
+        }
+    }
+    Ok(())
+}

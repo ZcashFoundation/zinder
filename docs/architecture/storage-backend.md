@@ -1217,7 +1217,7 @@ pick the actor:
 | Initialize, upgrade, or resume | The store's writer on its normal start, or `zinder migrate apply` holding the writer's exclusive ownership. | The schema owner: the configured owner job, or else an operator running `zinder migrate apply`. |
 | Prepare an obsolete derived store | Not separate: the writer rebuilds. | The schema owner (`prepare_rebuild`), as a new staged generation schema. |
 | Rebuild derived data | The store's writer, beside the active store, switching at READY. | The projector or materializer (`derived_writer`), under its own role, in the staged generation, switching the active-generation pointer at READY. |
-| Replace a generation with a fresh one (`replace_derived`) | The store's writer built for exactly the target schema, building a fresh store beside the active one, READY or unfinished, and discarding any staged store. An older binary blocked on a newer stage's replacement reports the observed stage header, whose F need not match the header that writer will build. | Not separate: the writer requests a fresh generation at an exact target (`request_replacement`), and the schema owner stages that target (`prepare_rebuild`). |
+| Replace a generation with a fresh one (`replace_derived`) | The store's writer built for exactly the target schema, building a fresh store beside the active one, READY or unfinished, and discarding any staged store. An older binary blocked on a newer stage's replacement reports the observed stage header with its F raised to a READY active generation's F above it, a lower bound that need not match the header that writer will build. | Not separate: the writer requests a fresh generation at an exact target (`request_replacement`), and the schema owner stages that target (`prepare_rebuild`). |
 | Request a fresh generation (`request_replacement`) | Never: the writer stages its own replacement. | The projector or materializer (`derived_writer`), with DML on the active-generation pointer, when only it observed why. |
 | Validate a READY staged store's source (`check_staged_source`) | The store's writer built for exactly the staged schema. It records source evidence and switches nothing. | Never: a READY staged generation is refused. |
 | Catch up a READY staged store (`catch_up_derived`) | The store's writer built for exactly the staged schema. | Never. |
@@ -1747,9 +1747,14 @@ failed stage superseded. Only a READY active generation keeps serving the
 readers it admits meanwhile; beside an unfinished one they wait. An older
 binary that the stage's F admits is blocked on this replacement. Until a
 request is recorded it reports the observed stage header as its target,
-which only describes the stage and need not equal the header B's writer
-will build. On PostgreSQL, once a request that fits the pair is recorded,
-the blocked binary reports that request's target, like every role.
+its identity, network, and S unchanged and its F raised to a READY active
+generation's F when that is higher, because B's writer never builds below
+the published F. That target is a lower bound: it describes the stage and
+need not equal the header B's writer will build. For example, a schema-3
+binary beside a READY S2/F2 active generation and a failed S4/F1 stage
+reports S4/F2. On PostgreSQL, once a request that fits the pair is
+recorded, the blocked binary reports that request's exact target, like
+every role.
 
 On PostgreSQL the owner cannot read that evidence, so the writer requests
 the fresh generation as described under
