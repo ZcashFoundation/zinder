@@ -37,6 +37,9 @@ mod publication;
 mod reader;
 mod replay_tail;
 mod rocksdb;
+mod schema_open;
+#[cfg(test)]
+mod schema_open_tests;
 mod schema_probe;
 mod secondary;
 #[cfg(test)]
@@ -898,6 +901,21 @@ pub enum CanonicalStoreError {
         source: getrandom::Error,
     },
 
+    /// The store's header file did not open it for this role.
+    ///
+    /// It is reported before the database is opened, or after a secondary's
+    /// catch-up. [`Self::awaits_schema_admission`] says whether to try again.
+    #[error(
+        "canonical store schema admission did not open {path:?}: {}",
+        describe_disposition(disposition)
+    )]
+    SchemaNotAdmitted {
+        /// The store whose header was assessed.
+        path: PathBuf,
+        /// What the shared decision told this role to do.
+        disposition: Box<crate::schema_admission::Disposition>,
+    },
+
     /// An existing path does not exactly match the clean canonical contract.
     #[error("canonical store admission refused for {path:?}: {reason}")]
     AdmissionRefused {
@@ -1381,6 +1399,18 @@ impl CanonicalStoreError {
         )
     }
 
+    /// Reports whether schema admission told this open to wait, because
+    /// another actor's pending work will admit it. The caller stays unready
+    /// and opens again.
+    #[must_use]
+    pub fn awaits_schema_admission(&self) -> bool {
+        matches!(
+            self,
+            Self::SchemaNotAdmitted { disposition, .. }
+                if matches!(**disposition, crate::schema_admission::Disposition::Wait(_))
+        )
+    }
+
     fn admission(path: &std::path::Path, reason: impl Into<String>) -> Self {
         Self::AdmissionRefused {
             path: path.to_path_buf(),
@@ -1427,6 +1457,20 @@ impl CanonicalStoreError {
     fn displaced_archive(reason: impl Into<String>) -> Self {
         Self::DisplacedArchiveInvalid {
             reason: reason.into(),
+        }
+    }
+}
+
+/// Describes a schema disposition that did not open the store.
+fn describe_disposition(disposition: &crate::schema_admission::Disposition) -> String {
+    use crate::schema_admission::Disposition;
+    match disposition {
+        Disposition::Wait(code) => format!("{code}: waiting for another actor to finish"),
+        Disposition::Refuse(reason) => format!("{reason} (remedy: {:?})", reason.remedy()),
+        Disposition::Perform(work) => format!("{}: this open does not perform it", work.code()),
+        Disposition::CheckInputs(inputs) => format!("this open does not check {inputs:?}"),
+        Disposition::Open(_) | Disposition::NoOwnerWork | Disposition::Report => {
+            format!("{disposition:?}")
         }
     }
 }

@@ -971,7 +971,8 @@ the [metrics reference](../reference/metrics.md) lists them.
 
 ## Schema admission
 
-Every open validates the store before it returns a handle. Existing canonical and materialized-view stores use a bounded
+A canonical RocksDB open first reads the store's
+[header file](#rocksdb-header-file). Every open then validates the store before it returns a handle. Existing canonical and materialized-view stores use a bounded
 read-only probe before a primary opens for writes. Their secondaries validate
 through the bounded secondary handle. The open fails without changing anything when any of these
 differ from what the process expects:
@@ -1052,13 +1053,12 @@ A materialized-view store with the wrong format returns
 
 ### Header admission
 
-Header admission is planned for 1.x. The 0.x runtime does not use it: the
-`zinder_store::schema_admission` model below exists as a pure decision,
-but no 0.x release provisions headers or journals, wires the decision
-into any engine open or runtime role, ships the `zinder migrate`
-command, or converts a 0.x store to 1.x. The engine and CLI behavior this section
-describes is the planned 1.x behavior. A 0.x store is admitted by the
-rules and remedies in [Schema admission](#schema-admission).
+Canonical RocksDB stores use header admission: every build records a
+[header file](#rocksdb-header-file), and every open requires one before it
+applies the checks in [Schema admission](#schema-admission). Wallet stores,
+materialized views, and PostgreSQL schemas do not record a header yet, and
+no release has an upgrade step or ships the `zinder migrate` command. For
+those, this section describes the planned 1.x behavior.
 
 `zinder_store::schema_admission` defines one admission decision for
 writers, readers, the schema owner, restore, readiness, health probes, and
@@ -1613,8 +1613,9 @@ affect it.
 
 Only the store's exclusive writer replaces the file, always whole: it syncs
 a temporary file, renames it, then syncs the directory. RocksDB's own lock
-does not exist until RocksDB opens the store, so a fresh build needs a lock
-outside the store directory for its first header. A reader therefore
+does not exist until RocksDB opens the store, so a fresh build must own the
+directory another way before its first header: either it creates the
+directory and fails if one exists, or it holds a lock outside it. A reader
 sees the old record or the new one, and its parts always belong
 together. The writer follows four rules, so a crash never leaves changed
 data beside a record that does not mention the change:
@@ -1626,8 +1627,9 @@ data beside a record that does not mention the change:
 4. Clear the rebuild byte of a wallet or view store only after the built data
    is durable.
 
-An owner checkpoint must copy the file, as it copies the construction
-manifest.
+An owner checkpoint writes the header into the copy last, so an interrupted
+copy has no header and is refused. State bundles, recovery archives, and edge
+snapshots are made from owner checkpoints, so each carries the header.
 
 A location without the file is classified by what is there:
 
@@ -1641,10 +1643,37 @@ never changed. A symbolic link whose target is missing is a read error, never
 an empty location, because the volume may only be unmounted. `CanonicalStoreError::is_transient_read_failure` says
 whether a bounded retry can help.
 
-An observation describes the header, not the database beside it. A 1.x
-open reads the file again once it holds its own handle, refuses the store if
-the record changed, and then validates the column families and control record
-as [Schema admission](#schema-admission) describes.
+An observation describes the header, not the database beside it. The
+canonical opens apply it as follows:
+
+1. Read the file and apply the shared decision for the role. Anything but
+   open stops here with `CanonicalStoreError::SchemaNotAdmitted`, before
+   RocksDB opens. `awaits_schema_admission` is true only for a wait.
+2. Read the file again: a writer once it holds RocksDB's lock, and a
+   secondary after its first catch-up and every later one. A different
+   header refuses the open or the catch-up. A journal makes a secondary wait.
+   Because a journal is durable before its step changes anything, a secondary
+   that can see a step's writes also sees its journal.
+3. Run the control, column-family, manifest, and READY checks in
+   [Schema admission](#schema-admission).
+
+Step 3 refuses a column family or a `default` key that the binary does not
+know, even when a newer header admits the binary. A canonical step that adds
+either must therefore raise the floor to its own schema.
+
+A fresh canonical build requires an empty location and creates the store
+directory itself, so it refuses a path that exists, even an empty directory. It
+records the header before RocksDB creates a file, and reads it again when it
+reopens the store for publication. If the build stops before READY, the header
+admits the store, but the control checks refuse to serve it.
+
+Ingest builds in a staging directory beside the store. If it stops after the
+header and before RocksDB creates a file, the next start removes that
+directory and builds again.
+
+`RocksDbCanonicalStore::read_ready_summary`, which roles call before they open
+a store, applies the same decision to the network the header names. An edge
+snapshot without the header file is refused.
 
 #### Rebuild triggers and source evidence
 
@@ -2407,9 +2436,9 @@ configuration, is refused on either engine before any connection, and so is
 such a `storage.path` before RocksDB is read. Connection URLs and passwords
 never appear in either output.
 
-This build's support is the 1.x baseline: schema 1 with no steps. A current
-0.x store therefore reports `unrecognized` with `REBUILD_REQUIRED` and names
-no command.
+This build's support is the 1.x baseline: schema 1 with no steps. A
+PostgreSQL schema, and a RocksDB store built before the header file existed,
+report `unrecognized` with `REBUILD_REQUIRED` and name no command.
 
 For `rebuild_on_fresh_path`, the `Remedy` line of both text forms names the
 empty location that this candidate binary needs:

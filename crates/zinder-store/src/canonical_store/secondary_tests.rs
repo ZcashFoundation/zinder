@@ -1283,7 +1283,7 @@ fn secondary_admission_rejects_another_network_activation_table()
     .err()
     .ok_or("a secondary for another network must be refused")?;
     assert!(
-        matches!(error, CanonicalStoreError::AdmissionRefused { .. }),
+        matches!(error, CanonicalStoreError::SchemaNotAdmitted { .. }),
         "unexpected network-mismatch error: {error:?}"
     );
     Ok(())
@@ -1385,7 +1385,7 @@ fn a_secondary_adopting_the_writer_schedule_refuses_another_network()
     .err()
     .ok_or("a node-free reader for another network must be refused")?;
     assert!(
-        matches!(error, CanonicalStoreError::AdmissionRefused { .. }),
+        matches!(error, CanonicalStoreError::SchemaNotAdmitted { .. }),
         "unexpected network-mismatch error: {error:?}"
     );
     Ok(())

@@ -334,6 +334,31 @@ fn only_a_regular_temporary_file_is_an_interrupted_record() -> Result<(), Box<dy
     Ok(())
 }
 
+/// A canonical build removes its staging directory when this holds, so any other
+/// entry must keep the directory.
+#[test]
+fn only_header_files_leave_a_directory_without_a_database() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path();
+    assert!(holds_no_database(path)?);
+    for name in [STORE_HEADER_FILE_NAME, TEMPORARY_FILE_NAME] {
+        fs::write(path.join(name), b"")?;
+        assert!(holds_no_database(path)?, "{name}");
+    }
+
+    fs::write(path.join("CURRENT"), b"")?;
+    assert!(!holds_no_database(path)?);
+    fs::remove_file(path.join("CURRENT"))?;
+
+    for name in [STORE_HEADER_FILE_NAME, TEMPORARY_FILE_NAME] {
+        fs::remove_file(path.join(name))?;
+        fs::create_dir(path.join(name))?;
+        assert!(!holds_no_database(path)?, "{name}");
+        fs::remove_dir(path.join(name))?;
+    }
+    Ok(())
+}
+
 /// The caller learns why the leftover could not be removed, not that its name
 /// is taken.
 #[test]

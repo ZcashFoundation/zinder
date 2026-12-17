@@ -142,6 +142,28 @@ fn observe_with(
         .unwrap_or_else(|| StoreObservation::new(StoreContents::Unrecognized)))
 }
 
+/// Reports whether `directory` holds nothing but a header record.
+///
+/// A build records its header before `RocksDB` creates any file, so a crash in
+/// between leaves such a directory, or one with only the replacement's
+/// temporary file. It holds no data, and the writer that owns it may remove it.
+///
+/// # Errors
+///
+/// Returns [`StoreLocationError`] when the directory cannot be read.
+pub fn holds_no_database(directory: &Path) -> Result<bool, StoreLocationError> {
+    for entry in std::fs::read_dir(directory).map_err(unavailable(directory))? {
+        let entry = entry.map_err(unavailable(directory))?;
+        let name = entry.file_name();
+        if (name != STORE_HEADER_FILE_NAME && name != TEMPORARY_FILE_NAME)
+            || !entry.file_type().map_err(unavailable(directory))?.is_file()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Whether the store's data is complete, as its writer records it.
 ///
 /// A wallet or view store is built under its final header, so its first record
@@ -161,9 +183,10 @@ pub enum Rebuild {
 /// The caller must be the only process that can write this store, because
 /// replacements share one temporary name. For an existing store, `RocksDB`'s
 /// own lock provides that. `RocksDB` has no lock yet when a fresh store records
-/// its first header, so its builder needs a lock outside the directory, and
-/// observes the location again once it holds that lock. The builder also syncs
-/// the parent of a directory it created.
+/// its first header. A builder that creates the directory, and fails if it
+/// exists, is the only writer. Any other builder needs a lock outside the
+/// directory, and observes the location again once it holds that lock. The
+/// builder also syncs the parent of a directory it created.
 ///
 /// A writer records the header before `RocksDB` creates its first file,
 /// records a journal before the step it describes changes anything, and

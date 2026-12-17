@@ -248,6 +248,7 @@ fn signature_and_paths_are_strict() -> TestResult {
             "MANIFEST-00001",
             CANONICAL_CONSTRUCTION_MANIFEST_FILE_NAME,
             crate::SEGMENTS_MANIFEST_FILE_NAME,
+            crate::store_header_file::STORE_HEADER_FILE_NAME,
         ]
         .into_iter()
         .map(|file| SnapshotFile {

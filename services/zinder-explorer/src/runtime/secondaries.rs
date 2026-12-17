@@ -526,6 +526,7 @@ const fn catch_up_failure_cause(error: &MaterializedViewStoreError) -> Readiness
             | MaterializedViewStoreError::ColumnFamilyIdentityMismatch { .. }
             | MaterializedViewStoreError::CanonicalSecondary {
                 source: CanonicalStoreError::AdmissionRefused { .. }
+                    | CanonicalStoreError::SchemaNotAdmitted { .. }
                     | CanonicalStoreError::ReorgWindowMismatch { .. },
                 ..
             }
