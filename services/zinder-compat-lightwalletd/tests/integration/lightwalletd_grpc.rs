@@ -3987,7 +3987,15 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
         self.inner.upstream_node_capabilities()
     }
 
-    async fn network_upgrade_activations(&self) -> Result<NetworkUpgradeActivations, QueryError> {
+    async fn network_upgrade_schedule(
+        &self,
+    ) -> Result<zinder_query::NetworkUpgradeSchedule, QueryError> {
+        self.inner.network_upgrade_schedule().await
+    }
+
+    async fn network_upgrade_activations(
+        &self,
+    ) -> Result<zinder_core::NetworkUpgradeActivations, QueryError> {
         self.inner.network_upgrade_activations().await
     }
 

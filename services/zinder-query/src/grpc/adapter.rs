@@ -1167,15 +1167,43 @@ where
 
     async fn network_upgrade_activations(
         &self,
-        _request: Request<chain::NetworkUpgradeActivationsRequest>,
+        request: Request<chain::NetworkUpgradeActivationsRequest>,
     ) -> Result<Response<chain::NetworkUpgradeActivationsResponse>, Status> {
         self.require_endpoint_capability(capabilities::CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1)?;
-        unary_response(
-            self.query_api
+        // The table alone names no epoch, so it is read without keeping the
+        // serving pair readable for pins. Only a request for the view takes
+        // the observing schedule read.
+        if !request.into_inner().include_chain_view {
+            let activations = self
+                .query_api
                 .network_upgrade_activations()
                 .await
-                .map(|activations| build_network_upgrade_activations_response(&activations)),
-        )
+                .map_err(query_status)?;
+            return Ok(Response::new(build_network_upgrade_activations_response(
+                &activations,
+                None,
+            )));
+        }
+        let schedule = self
+            .query_api
+            .network_upgrade_schedule()
+            .await
+            .map_err(query_status)?;
+        let mut response = build_network_upgrade_activations_response(
+            &schedule.activations,
+            Some(self.chain_view(schedule.chain_epoch)),
+        );
+        // The writer can admit a schedule revision without moving its tip, so
+        // its attestation speaks for this table only when it was made with
+        // the revision the serving pair holds.
+        let freshness = self
+            .query_api
+            .writer_attestation()
+            .await
+            .for_network_upgrade_schedule(schedule.schedule_identity)
+            .expire_after(freshness_max_age(self.follow_idle_interval));
+        response.stamp_freshness(&zinder_proto::wire::chain_freshness_message(&freshness));
+        Ok(Response::new(response))
     }
 }
 

@@ -26,7 +26,7 @@ pub use error_policy::{
 /// existing wire surface are revised in place. Consumers require the minimum
 /// revision they implement and may accept newer revisions when the server's
 /// advertised capabilities satisfy their requirements.
-pub const CONTRACT_REVISION: u32 = 22;
+pub const CONTRACT_REVISION: u32 = 23;
 
 pub use zinder_core::history::{MAX_HISTORY_PROOF_HEADERS, MAX_HISTORY_PROOF_LEAVES};
 /// Maximum number of encoded nodes, counting repeated nodes on shared paths.
