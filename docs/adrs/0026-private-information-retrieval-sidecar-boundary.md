@@ -36,7 +36,13 @@ protocol. [#708](https://github.com/ZcashFoundation/zinder/issues/708).
    When the client also needs IP unlinkability, route the private queries
    through a compatible transport such as Tor. The lightwalletd
    [OHTTP gateway](0025-oblivious-http-gateway-boundary.md) covers a
-   separate connection.
+   separate connection. Position-keyed records, such as the note
+   enhancement records below, stay in the sidecar's own datasets.
+   [ADR-0014](0014-consumer-neutral-wallet-data-plane.md) decision 13 keeps
+   them out of canonical storage and refuses a plaintext nullifier lookup on
+   every Zinder surface. A private spend lookup distributes the whole
+   nullifier set or uses a separately reviewed PIR protocol under this
+   boundary.
 4. **Compare independently published datasets on demand.** The operator
    supplies both endpoints to [`zinder pir check`](../runbooks/private-wallet-lookup.md).
    An external publisher can follow the live chain under its own reorg
@@ -193,6 +199,10 @@ inner request. Private queries need their own transport protection.
 
 ## Revision history
 
+- 2026-12-17. Decision 3 keeps position-keyed records in the sidecar and
+  limits a private spend lookup to whole-set distribution or a separately
+  reviewed PIR protocol
+  ([ADR-0014](0014-consumer-neutral-wallet-data-plane.md) decision 13).
 - 2026-12-14. Recorded the five wallet operations, their disclosure and
   coverage limits, and the evidence for keeping the exporter deferred
   ([#881](https://github.com/ZcashFoundation/zinder/issues/881)).

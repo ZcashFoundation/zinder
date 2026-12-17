@@ -146,6 +146,9 @@ precede writer `READY` and publication. Each host generates a fresh
 the object layout and use the TLS-authenticated Zinder length and digest pins in
 [ADR-0014](0014-consumer-neutral-wallet-data-plane.md).
 [#697](https://github.com/ZcashFoundation/zinder/issues/697).
+These height-aligned settled segments are the only static bulk artifact for
+shielded history. The pool publishes no position-keyed note chunks and no
+mutable tail objects, as ADR-0014 decision 13 records.
 
 ## Publication and recovery
 
@@ -241,6 +244,7 @@ its validator. Run `zinder-ingest bootstrap-from-snapshot --source BUNDLE
 
 ## Revision history
 
+- 2026-12-17. The shared pool's settled segments are the only static bulk artifact for shielded history ([ADR-0014](0014-consumer-neutral-wallet-data-plane.md) decision 13).
 - 2026-12-12. Snapshot anchors and catalog tracks use the 1.x canonical replay binding.
 
 - 2026-11-28. Added the ratified shared HTTPS segment pool, resumable transfers, and signed availability for regional bootstrap and wallet downloads.

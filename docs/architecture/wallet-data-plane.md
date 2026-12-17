@@ -243,6 +243,18 @@ Step 3 reads from one epoch whose chain contains the cutoff block, so the result
 
 The client learns an unpinned range's cutoff only when the range ends. To save progress durably while a range runs, pin it to a snapshot, whose settled tip is known before the first block, and verify the saved block against the chain before keeping state built on it after a restart.
 
+### Restore newest-first
+
+A restoring wallet can scan from the tip down to its birthday and show a spendable balance before the oldest blocks arrive. No request names a nullifier, a note, or a transaction ID, so the server learns only which heights and pools the wallet read. Zinder never accepts a wallet's shielded nullifiers; [ADR-0014](../adrs/0014-consumer-neutral-wallet-data-plane.md) decision 13 explains why.
+
+1. Read `CompactBlocksInRange` with `start_height` above `end_height` and `pool_types` set to the pools the wallet holds. Trial-decrypt each block's outputs and actions.
+2. Keep every nullifier you scan, whether or not it belongs to a note you have found yet. Newest-first, a spend arrives before the note it spends, so a note found later is checked against nullifiers already scanned.
+3. Defer a range that is too dense to scan now, and continue below it. Record the deferred range.
+4. Before using a note as spendable, check its nullifier against every block above its height. This is the skipped-range rule: a note found below a deferred range stays pending until that range is checked. `CompactNullifiersInRange` checks a deferred range for spends without downloading outputs.
+5. Scan each deferred range for outputs before treating the balance as complete, because a deferred range can hold notes the wallet received.
+
+A note found above every deferred range is spendable as soon as the scan passes it, unless a scanned nullifier spends it. Pin each range to one snapshot and [resume on one branch](#resume-a-range-on-one-branch) after an interruption, exactly as for an ascending scan.
+
 <a id="follow-blocks"></a>
 
 ## Handle forks with FollowBlocks
