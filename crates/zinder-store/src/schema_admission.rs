@@ -11,8 +11,9 @@
 //! owner, a readiness probe, or `zinder migrate status`. It serializes as the
 //! status document, and [`SchemaAssessment::disposition`] says what one
 //! process in its [`AdmissionRole`] does. Only an open decision, or for
-//! readers the READY active generation an observed [`RebuildTrigger`]
-//! retires, yields [`Disposition::Open`], and the actor performs work that
+//! readers the READY active generation an observed [`RebuildTrigger`] or a
+//! writer's [`ReplacementRequest`] retires, yields [`Disposition::Open`],
+//! and the actor performs work that
 //! reads inputs only after its process observed them
 //! ([`AdmissionContext::with_available_inputs`]). Deciding never changes the
 //! store.
@@ -163,6 +164,50 @@
 //!     Disposition::Perform(SchemaWork::PromoteDerived(active))
 //! );
 //! ```
+//!
+//! On PostgreSQL only the derived writer reads the canonical source, so only
+//! it observes a trigger or source evidence. When either requires a fresh
+//! generation that only the source-blind schema owner can stage, the writer
+//! records a [`ReplacementRequest`] bound to the observed pair, and the owner
+//! stages on that request:
+//!
+//! ```
+//! use zinder_core::Network;
+//! use zinder_store::schema_admission::{
+//!     AdmissionContext, AdmissionRole, Disposition, RebuildTrigger, ReplacementRequest,
+//!     SchemaSupport, SchemaVersion, SchemaWork, StoreContents, StoreEngine, StoreHeader,
+//!     StoreIdentity, StoreObservation,
+//! };
+//!
+//! let baseline = SchemaVersion::BASELINE;
+//! let Some(active) =
+//!     StoreHeader::new(StoreIdentity::Wallet, Network::ZcashRegtest, baseline, baseline)
+//! else {
+//!     return;
+//! };
+//! let support = SchemaSupport::baseline(StoreEngine::Postgres, StoreIdentity::Wallet);
+//! let context = AdmissionContext::new(support, Network::ZcashRegtest).with_owner_job();
+//! let owner_view = StoreObservation::new(StoreContents::Header(active));
+//! let trigger = RebuildTrigger::ReplayContractChanged;
+//! // The writer observed the trigger and asks; the owner has nothing yet.
+//! let writer_view = owner_view.with_rebuild_trigger(trigger);
+//! assert_eq!(
+//!     context.assess(writer_view).disposition(AdmissionRole::Writer),
+//!     Disposition::Perform(SchemaWork::RequestReplacement(active))
+//! );
+//! // The recorded request is what the owner stages on, while readers keep
+//! // serving the active generation and the writer waits.
+//! let request = ReplacementRequest::for_trigger(trigger);
+//! let requested = context.assess(owner_view.with_replacement_request(request));
+//! assert_eq!(
+//!     requested.disposition(AdmissionRole::SchemaOwner),
+//!     Disposition::Perform(SchemaWork::PrepareRebuild(active))
+//! );
+//! assert!(matches!(
+//!     requested.disposition(AdmissionRole::Reader),
+//!     Disposition::Open(admitted) if admitted.store() == active
+//! ));
+//! ```
 
 mod assess;
 mod header;
@@ -185,4 +230,6 @@ pub use plan::{
     Estimate, MigrationJournal, MigrationStep, RebuildRequirements, RequiredInput, SchemaSupport,
     StepCompatibility, StepProgress, StoreEngine, UpgradePlan,
 };
-pub use source::{RebuildTrigger, SourceBinding, SourceEvidence, SourceStanding};
+pub use source::{
+    RebuildTrigger, ReplacementRequest, SourceBinding, SourceEvidence, SourceStanding,
+};

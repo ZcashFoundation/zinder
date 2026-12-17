@@ -171,8 +171,9 @@ fn a_finished_stage_never_switches_without_reading_its_source() -> TestResult {
 /// Its writer validates the source as it builds and again at the switch, so
 /// unknown, current, and lagging evidence all resume it. Evidence that it
 /// can never become current replaces it with a fresh generation: the
-/// `RocksDB` writer builds one beside the active store, and the PostgreSQL
-/// owner stages one, which fences off the stale stage's writer.
+/// `RocksDB` writer builds one beside the active store, and on PostgreSQL
+/// the writer requests one that the owner then stages, which fences off the
+/// stale stage's writer.
 #[test]
 fn an_unfinished_stage_resumes_unless_evidence_rules_it_out() -> TestResult {
     for engine in ENGINES {
@@ -193,14 +194,13 @@ fn an_unfinished_stage_resumes_unless_evidence_rules_it_out() -> TestResult {
                     if standing.requires_fresh_generation() {
                         let expected = match engine {
                             StoreEngine::RocksDb => SchemaWork::ReplaceDerived(staged),
-                            StoreEngine::Postgres => SchemaWork::PrepareRebuild(staged),
+                            StoreEngine::Postgres => SchemaWork::RequestReplacement(staged),
                         };
                         assert_eq!(work, &expected, "{label}");
-                        assert_ne!(*actor, Actor::DerivedWriter, "{label}");
                     } else {
                         assert_eq!(work, &SchemaWork::RebuildDerived(staged), "{label}");
-                        assert_eq!(*actor, writer, "{label}");
                     }
+                    assert_eq!(*actor, writer, "{label}");
                     assert_eq!(
                         assessment.disposition(AdmissionRole::Reader),
                         Disposition::Wait(ReasonCode::RebuildRequired),
@@ -220,14 +220,25 @@ fn evidence_never_lets_another_schema_switch_or_replace() -> TestResult {
         let active = header(identity, 1, 1)?;
         let newer = header(identity, 3, 2)?;
         let context = derived_context(StoreEngine::RocksDb, identity, 2, 2)?;
-        for (found, _) in standings()? {
+        for (found, standing) in standings()? {
             let beside = StoreObservation::new(StoreContents::Header(active));
             let assessment = context.assess(staged_with(beside, ready(newer), found));
+            // The blocked work is what the stage's own writer would do with
+            // this evidence, never a promotion the evidence does not allow.
+            let work = match standing {
+                SourceStanding::Unknown => SchemaWork::CheckStagedSource(newer),
+                SourceStanding::Current => SchemaWork::PromoteDerived(newer),
+                SourceStanding::BehindActive => SchemaWork::CatchUpDerived(newer),
+                SourceStanding::CursorExpired
+                | SourceStanding::CursorExhausted
+                | SourceStanding::FenceDiverged
+                | SourceStanding::ReplayContractDiffers => SchemaWork::ReplaceDerived(newer),
+            };
             assert_eq!(
                 assessment.decision(),
                 &AdmissionDecision::Blocked {
                     actor: Actor::StoreWriter,
-                    work: SchemaWork::PromoteDerived(newer),
+                    work,
                     unmet: vec![RefusalReason::RebuildUnfinished {
                         rebuild_schema: schema(3),
                     }],
@@ -254,7 +265,7 @@ fn staged_evidence_is_reported_as_observed() -> TestResult {
         document.contains(concat!(
             r#""rebuild":{"state":"absent"}},"staged_source":{"binding":"matches","#,
             r#""applied_event":8,"oldest_retained_event":9,"active_applied_event":9},"#,
-            r#""staged_standing":"behind_active","outcome":"pending","code":"REBUILD_REQUIRED","#,
+            r#""staged_standing":"behind_active","replacement_request":null,"outcome":"pending","code":"REBUILD_REQUIRED","#,
             r#""serving":null,"actor":"store_writer","command":null,"work":"catch_up_derived","#,
             r#""target":{"schema":2,"compat_floor":2},"plan":null,"#,
             r#""rebuild_requirements":{"space_bytes":null,"required_inputs":["canonical_store"]},"#

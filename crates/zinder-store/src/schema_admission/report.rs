@@ -2,6 +2,8 @@
 //! and appears once; `null` means not applicable or, for an estimate,
 //! unmeasured.
 
+use std::borrow::Cow;
+
 use serde::Serialize;
 use zinder_core::Network;
 
@@ -13,7 +15,7 @@ use super::header::{SchemaVersion, StoreHeader, StoreIdentity, serialize_network
 use super::plan::{
     Estimate, MigrationStep, RebuildRequirements, RequiredInput, StoreEngine, UpgradePlan,
 };
-use super::source::{RebuildTrigger, SourceEvidence, SourceStanding};
+use super::source::{RebuildTrigger, ReplacementRequest, SourceEvidence, SourceStanding};
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,6 +35,7 @@ enum Work {
     Upgrade,
     Resume,
     PrepareRebuild,
+    RequestReplacement,
     RebuildDerived,
     ReplaceDerived,
     CheckStagedSource,
@@ -98,6 +101,7 @@ pub(super) struct Report<'a> {
     staged: Option<&'a GenerationObservation>,
     staged_source: Option<SourceEvidence>,
     staged_standing: Option<SourceStanding>,
+    replacement_request: Option<ReplacementRequest>,
     outcome: Outcome,
     code: Option<ReasonCode>,
     /// The READY active generation readers keep serving while the work
@@ -108,7 +112,7 @@ pub(super) struct Report<'a> {
     work: Option<Work>,
     target: Option<Target>,
     plan: Option<Plan<'a>>,
-    rebuild_requirements: Option<&'a RebuildRequirements>,
+    rebuild_requirements: Option<Cow<'a, RebuildRequirements>>,
     unmet: Option<Vec<Unmet<'a>>>,
     remedy: Option<Remedy>,
     refusal: Option<RefusalReason>,
@@ -132,6 +136,7 @@ impl<'a> Report<'a> {
             staged: observation.staged(),
             staged_source: observation.staged_source(),
             staged_standing: observation.staged_standing(),
+            replacement_request: observation.request(),
             outcome: Outcome::Open,
             code: assessment.code(),
             serving: assessment
@@ -187,21 +192,31 @@ impl<'a> Report<'a> {
     }
 
     /// Describes pending or blocked work. Derived-store work that builds
-    /// data, or provisions a generation for it, also reports what the
-    /// rebuild needs, even when another actor performs it. Validating a
-    /// finished staged store and switching to it build nothing.
+    /// data, provisions or requests a generation for it, or catches it up
+    /// also reports what the rebuild needs, even when another actor performs
+    /// it. Catching up reads the rebuild's sources but reserves no rebuild
+    /// space, so its `space_bytes` is `null`. Validating a finished staged
+    /// store and switching to it build nothing.
     fn describe(&mut self, work: &'a SchemaWork, requirements: Option<&'a RebuildRequirements>) {
-        if !matches!(
-            work,
+        self.rebuild_requirements = match work {
             SchemaWork::Upgrade(_)
-                | SchemaWork::CheckStagedSource(_)
-                | SchemaWork::PromoteDerived(_)
-        ) {
-            self.rebuild_requirements = requirements;
-        }
+            | SchemaWork::CheckStagedSource(_)
+            | SchemaWork::PromoteDerived(_) => None,
+            SchemaWork::CatchUpDerived(_) => requirements.map(|requirements| {
+                Cow::Owned(requirements.clone().with_space_bytes(Estimate::Unknown))
+            }),
+            SchemaWork::Initialize(_)
+            | SchemaWork::PrepareRebuild(_)
+            | SchemaWork::RequestReplacement(_)
+            | SchemaWork::RebuildDerived(_)
+            | SchemaWork::ReplaceDerived(_) => requirements.map(Cow::Borrowed),
+        };
         let (kind, target) = match work {
             SchemaWork::Initialize(header) => (Work::Initialize, Target::from(*header)),
             SchemaWork::PrepareRebuild(header) => (Work::PrepareRebuild, Target::from(*header)),
+            SchemaWork::RequestReplacement(header) => {
+                (Work::RequestReplacement, Target::from(*header))
+            }
             SchemaWork::RebuildDerived(header) => (Work::RebuildDerived, Target::from(*header)),
             SchemaWork::ReplaceDerived(header) => (Work::ReplaceDerived, Target::from(*header)),
             SchemaWork::CheckStagedSource(header) => {

@@ -1,12 +1,13 @@
 //! What an engine validated about a derived generation's source.
 //!
 //! It covers an observed trigger that retires a READY active generation at
-//! an unchanged schema, and the evidence a staged generation needs before it
-//! replaces the active one.
+//! an unchanged schema, the evidence a staged generation needs before it
+//! replaces the active one, and the request a PostgreSQL derived writer
+//! records so that its source-blind schema owner learns of either.
 //!
-//! Neither is a header fact. A trigger and source evidence are observed
-//! beside the headers, in the same snapshot, and never change S or F. The
-//! decision never infers either from a schema comparison.
+//! None is a header fact. A trigger, source evidence, and a request are
+//! observed beside the headers, in the same snapshot, and never change S or
+//! F. The decision never infers any of them from a schema comparison.
 
 use std::num::NonZeroU64;
 
@@ -175,5 +176,64 @@ impl SourceStanding {
             | Self::ReplayContractDiffers => true,
             Self::Unknown | Self::Current | Self::BehindActive => false,
         }
+    }
+}
+
+/// A PostgreSQL derived writer's request that the schema owner stage a fresh
+/// generation in place of the observed pair's staged slot.
+///
+/// The owner cannot read the canonical source, so it never observes a
+/// [`RebuildTrigger`] or [`SourceEvidence`]. When the writer's own
+/// observation requires a fresh generation that only the owner can stage,
+/// the writer performs [`super::SchemaWork::RequestReplacement`]: with DML
+/// on the owner-provisioned active-generation pointer, and only while the
+/// pointer still names the active and staged generations it assessed, it
+/// records this request bound to that pair. The owner reads it in its own
+/// snapshot and stages the fresh generation
+/// ([`super::SchemaWork::PrepareRebuild`]), whose pointer update clears the
+/// request in the same transaction. The engine reports a request only while
+/// the pointer still names the pair it was recorded against.
+///
+/// A request is not evidence. It never changes the staged generation's
+/// [`SourceStanding`], never admits or promotes a generation, and grants
+/// the owner no access to the source: it only names the fresh generation
+/// the writer asked for and why. A `RocksDB` writer stages its own
+/// replacement, so no `RocksDB` engine records one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ReplacementRequest {
+    /// The writer observed this trigger retire the READY active generation.
+    RebuildTrigger(RebuildTrigger),
+    /// The writer validated that the staged generation can never become
+    /// current, with this standing. Build it with
+    /// [`Self::for_staged_source`].
+    #[non_exhaustive]
+    StagedSource(SourceStanding),
+}
+
+impl ReplacementRequest {
+    /// A request for the fresh generation an observed trigger requires.
+    #[must_use]
+    pub const fn for_trigger(trigger: RebuildTrigger) -> Self {
+        Self::RebuildTrigger(trigger)
+    }
+
+    /// A request to replace a staged generation whose validated standing
+    /// shows it can never become current, or `None` for a standing that
+    /// does not require a fresh generation.
+    #[must_use]
+    pub const fn for_staged_source(standing: SourceStanding) -> Option<Self> {
+        if standing.requires_fresh_generation() {
+            Some(Self::StagedSource(standing))
+        } else {
+            None
+        }
+    }
+
+    /// Whether the request describes the staged generation, which it can
+    /// only do beside one.
+    pub(super) const fn names_staged_generation(self) -> bool {
+        matches!(self, Self::StagedSource(_))
     }
 }

@@ -87,8 +87,10 @@ fn without_a_trigger_a_ready_admitting_generation_opens_for_every_role() -> Test
 ///
 /// On `RocksDB` the writer, which is also what `zinder migrate apply` runs
 /// as, builds a fresh store beside the active one at the same header. On
-/// PostgreSQL the owner stages a fresh generation and the writer waits for
-/// it. Readers keep serving the active generation throughout.
+/// PostgreSQL the writer that observed the trigger requests a fresh
+/// generation, and the owner, which cannot observe the trigger, has no work
+/// until that request is recorded. Readers keep serving the active
+/// generation throughout.
 #[test]
 fn a_trigger_replaces_a_ready_generation_side_by_side_at_its_schema() -> TestResult {
     for engine in ENGINES {
@@ -115,20 +117,20 @@ fn a_trigger_replaces_a_ready_generation_side_by_side_at_its_schema() -> TestRes
                         }
                         StoreEngine::Postgres => {
                             assert_eq!(
-                                assessment.disposition(AdmissionRole::SchemaOwner),
-                                Disposition::Perform(SchemaWork::PrepareRebuild(active)),
-                                "{label}"
+                                assessment.disposition(AdmissionRole::Writer),
+                                Disposition::Perform(SchemaWork::RequestReplacement(active)),
+                                "{label}: the writer asks the source-blind owner"
                             );
                             assert_eq!(
-                                assessment.disposition(AdmissionRole::Writer),
-                                Disposition::Wait(ReasonCode::RebuildRequired),
-                                "{label}: the writer fills only an owner-staged generation"
+                                assessment.disposition(AdmissionRole::SchemaOwner),
+                                Disposition::NoOwnerWork,
+                                "{label}"
                             );
                         }
                     }
                     let work_name = match engine {
                         StoreEngine::RocksDb => "replace_derived",
-                        StoreEngine::Postgres => "prepare_rebuild",
+                        StoreEngine::Postgres => "request_replacement",
                     };
                     let document = json(&assessment)?;
                     let trigger_name = match trigger {
@@ -279,45 +281,73 @@ fn an_older_binary_never_replaces_newer_data() -> TestResult {
             let binary = support(engine, identity, 2, 2, Vec::new())?;
             for context in engine_contexts(&binary, engine) {
                 let label = format!("{engine:?} {identity:?}");
-                let assessment = context.assess(
-                    ready_active(active)
-                        .with_rebuild_trigger(RebuildTrigger::ReplayContractChanged),
-                );
+                let triggered = ready_active(active)
+                    .with_rebuild_trigger(RebuildTrigger::ReplayContractChanged);
                 let unmet = vec![RefusalReason::RebuildUnfinished {
                     rebuild_schema: schema(3),
                 }];
-                let (actor, work, acting_roles) = match engine {
-                    StoreEngine::RocksDb => (
-                        Actor::StoreWriter,
-                        SchemaWork::ReplaceDerived(active),
-                        vec![AdmissionRole::Writer, AdmissionRole::SchemaOwner],
-                    ),
-                    StoreEngine::Postgres => (
-                        postgres_owner(&context, &label)?,
-                        SchemaWork::PrepareRebuild(active),
-                        vec![AdmissionRole::SchemaOwner],
-                    ),
-                };
-                assert_eq!(
-                    assessment.decision(),
-                    &AdmissionDecision::Blocked { actor, work, unmet },
-                    "{label}: the target stays the active schema, never the binary's"
-                );
-                for role in acting_roles {
-                    assert_eq!(
-                        refusal(&assessment.disposition(role)).map(RefusalReason::remedy),
-                        Some(Remedy::RunRebuildSchema),
-                        "{label}: {role:?}"
-                    );
-                }
+                // On PostgreSQL the blocked work follows the handoff: the
+                // schema-3 writer requests the replacement, then the
+                // schema-3 owner stages it.
+                let mut cases = vec![(
+                    triggered,
+                    match engine {
+                        StoreEngine::RocksDb => (
+                            Actor::StoreWriter,
+                            SchemaWork::ReplaceDerived(active),
+                            vec![AdmissionRole::Writer, AdmissionRole::SchemaOwner],
+                        ),
+                        StoreEngine::Postgres => (
+                            Actor::DerivedWriter,
+                            SchemaWork::RequestReplacement(active),
+                            vec![AdmissionRole::Writer],
+                        ),
+                    },
+                )];
                 if engine == StoreEngine::Postgres {
-                    assert_eq!(
-                        assessment.disposition(AdmissionRole::Writer),
-                        Disposition::Wait(ReasonCode::RebuildRequired),
-                        "{label}"
-                    );
+                    cases.push((
+                        triggered.with_replacement_request(ReplacementRequest::for_trigger(
+                            RebuildTrigger::ReplayContractChanged,
+                        )),
+                        (
+                            postgres_owner(&context, &label)?,
+                            SchemaWork::PrepareRebuild(active),
+                            vec![AdmissionRole::SchemaOwner],
+                        ),
+                    ));
                 }
-                assert_readers_serve(&assessment, active, &label);
+                for (observation, (actor, work, acting_roles)) in cases {
+                    let assessment = context.assess(observation);
+                    assert_eq!(
+                        assessment.decision(),
+                        &AdmissionDecision::Blocked {
+                            actor,
+                            work,
+                            unmet: unmet.clone(),
+                        },
+                        "{label}: the target stays the active schema, never the binary's"
+                    );
+                    for role in [AdmissionRole::Writer, AdmissionRole::SchemaOwner] {
+                        let disposition = assessment.disposition(role);
+                        if acting_roles.contains(&role) {
+                            assert_eq!(
+                                refusal(&disposition).map(RefusalReason::remedy),
+                                Some(Remedy::RunRebuildSchema),
+                                "{label}: {role:?}"
+                            );
+                        } else {
+                            assert!(
+                                matches!(
+                                    disposition,
+                                    Disposition::Wait(ReasonCode::RebuildRequired)
+                                        | Disposition::NoOwnerWork
+                                ),
+                                "{label}: {role:?} {disposition:?}"
+                            );
+                        }
+                    }
+                    assert_readers_serve(&assessment, active, &label);
+                }
             }
         }
     }
