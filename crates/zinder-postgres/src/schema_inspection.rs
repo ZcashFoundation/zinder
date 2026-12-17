@@ -1232,18 +1232,23 @@ async fn read_header(
             2,
         )
         .await?;
+    // Every row the bounded read returned is decoded before the count is
+    // judged. A value the client cannot decode is a read error, not an
+    // unrecognized header: reporting it as unrecognized would hide a foreign
+    // identity or network that reads on its own and recommend a rebuild.
+    let fields = rows
+        .iter()
+        .map(header_fields)
+        .collect::<Result<Vec<_>, _>>()?;
     // The header is one row. The owner creates the frozen table only to
     // hold it, so an empty one is a 1.x store missing its required header.
     // More than one row cannot name a single store, and is not missing one.
-    let row = match rows.as_slice() {
-        [] => return Ok(MISSING_HEADER),
-        [row] => row,
-        _ => return Ok(StoreContents::Unrecognized),
-    };
-    // A value the client cannot decode is a read error, not an unrecognized
-    // header: reporting it as unrecognized would hide a foreign identity or
-    // network that reads on its own and recommend a rebuild.
-    let (identity, network, schema_version, compat_floor) = header_fields(row)?;
+    let (identity, network, schema_version, compat_floor) =
+        match <[HeaderFields; 1]>::try_from(fields) {
+            Ok([fields]) => fields,
+            Err(fields) if fields.is_empty() => return Ok(MISSING_HEADER),
+            Err(_) => return Ok(StoreContents::Unrecognized),
+        };
     // A null reads as an empty name or as schema 0, so it is a defect, and
     // a defective row keeps the identity and network it names on their own:
     // the decision refuses a foreign one as foreign before the defect.
@@ -1753,7 +1758,9 @@ mod tests {
     ///
     /// Even beside a foreign identity or network that reads on its own,
     /// reporting the row as unrecognized would recommend a rebuild instead
-    /// of checking the store path.
+    /// of checking the store path. A second header row must not hide it
+    /// either, while the same two rows the client decodes are still
+    /// unrecognized.
     ///
     /// A UTF-8 session writes a valid `é`. The pool's only connection then
     /// switches to `LATIN1`, so the server sends `é` as one byte the client
@@ -1769,36 +1776,39 @@ mod tests {
         let mut config = PostgresPoolConfig::new(SecretString::from(url), &schema);
         config.max_connections = NonZeroU16::MIN;
         let pool = PostgresClientPool::new(config)?;
-        // A foreign network beside an undecodable identity, then a foreign
-        // identity beside an undecodable network.
+        // A foreign network beside an undecodable identity, a foreign
+        // identity beside an undecodable network, and a readable header row
+        // before a second one with an undecodable identity. Each entry is
+        // the column that fails and the rows' `(identity, network)` values.
+        let canonical = "'canonical', 'zcash-regtest'";
         let cases = [
-            (0, "'cafémarker', 'zcash-mainnet'"),
-            (1, "'wallet', 'cafémarker'"),
+            (0, "('cafémarker', 'zcash-mainnet')".to_owned()),
+            (1, "('wallet', 'cafémarker')".to_owned()),
+            (0, format!("({canonical}), ('cafémarker', 'zcash-regtest')")),
         ];
         let mut outcomes = Vec::new();
-        for (column, fields) in cases {
-            let tables = format!(
-                "CREATE TABLE {schema}.store_header (
-                     id SMALLINT, identity TEXT, network TEXT,
-                     schema_version INT4, compat_floor INT4
-                 );
-                 INSERT INTO {schema}.store_header VALUES (1, {fields}, 1, 1);"
-            );
-            let multibyte = format!(
-                "SELECT (octet_length(identity) - length(identity) \
-                         + octet_length(network) - length(network))::int4 \
-                 FROM {schema}.store_header"
-            );
-            outcomes.push((
-                column,
-                inspect_in_latin1(&pool, &schema, &tables, (&multibyte, 1)).await,
-            ));
+        for (column, rows) in cases {
+            let outcome = inspect_header_in_latin1(&pool, &schema, &rows, 1).await;
+            outcomes.push((column, outcome));
         }
+        // The same duplicate without its multibyte character decodes, and
+        // two rows still name no single store.
+        let duplicate = inspect_header_in_latin1(
+            &pool,
+            &schema,
+            &format!("({canonical}), ('cafemarker', 'zcash-regtest')"),
+            0,
+        )
+        .await;
         pool.batch_execute(
             "dropping the header schema",
             &format!("DROP SCHEMA {schema} CASCADE"),
         )
         .await?;
+        assert_eq!(
+            duplicate??,
+            StoreObservation::new(StoreContents::Unrecognized)
+        );
         for (column, outcome) in outcomes {
             let error = match outcome? {
                 Err(error @ PostgresStoreError::Sql { code: None, .. }) => error,
@@ -1814,6 +1824,30 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    /// Inspects a header table holding `rows`, each `(identity, network)`
+    /// at schema 1, floor 1, in `LATIN1`. The rows hold `multibyte` two-byte
+    /// characters.
+    async fn inspect_header_in_latin1(
+        pool: &PostgresClientPool,
+        schema: &str,
+        rows: &str,
+        multibyte: i32,
+    ) -> eyre::Result<Result<StoreObservation, PostgresStoreError>> {
+        let tables = format!(
+            "CREATE TABLE {schema}.store_header (
+                 id SMALLINT, identity TEXT, network TEXT,
+                 schema_version INT4 DEFAULT 1, compat_floor INT4 DEFAULT 1
+             );
+             INSERT INTO {schema}.store_header (identity, network) VALUES {rows};"
+        );
+        let check = format!(
+            "SELECT coalesce(sum(octet_length(identity) - length(identity) \
+                                 + octet_length(network) - length(network)), 0)::int4 \
+             FROM {schema}.store_header"
+        );
+        inspect_in_latin1(pool, schema, &tables, (&check, multibyte)).await
     }
 
     /// Ledger text the client cannot decode is a read error, never an
