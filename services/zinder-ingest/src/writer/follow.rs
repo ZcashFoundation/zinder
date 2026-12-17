@@ -1879,14 +1879,11 @@ where
     let requested_target = config.target_height.map_or(observed_tip.height, |target| {
         target.min(observed_tip.height)
     });
-    let replacement_window_tip = BlockHeight::new(
-        settled_tip
-            .height
-            .value()
-            .saturating_add(configured_window_blocks),
-    );
     let replacement_tip_height = requested_target
-        .min(replacement_window_tip)
+        .min(replacement_window_tip(
+            settled_tip.height,
+            configured_window_blocks,
+        ))
         .min(below_boundary.unwrap_or(BlockHeight::new(u32::MAX)));
     if let Some(boundary) = boundary.filter(|boundary| first_replacement_height >= boundary.height)
     {
@@ -2016,6 +2013,22 @@ where
         observed_tip,
         tip_polled_at,
     })
+}
+
+/// Returns the highest block one replacement may commit.
+///
+/// A replacement keeps the settled tip, so a longer branch is committed only up
+/// to the reorg window above it. The follower appends the remaining blocks, and
+/// each append advances settlement.
+pub(crate) fn replacement_window_tip(
+    settled_tip_height: BlockHeight,
+    reorg_window_blocks: u32,
+) -> BlockHeight {
+    BlockHeight::new(
+        settled_tip_height
+            .value()
+            .saturating_add(reorg_window_blocks),
+    )
 }
 
 /// Refuses a replacement that would hold no block.
@@ -2961,7 +2974,8 @@ mod tests {
         CanonicalFollowError, CheckpointComponent, ControlInbox, ReplacementMemory, SourceError,
         await_follow_preparation_or_mempool_change, differing_checkpoint_component,
         follow_readiness, live_subtree_root_ranges, next_settled_height, publish_follow_readiness,
-        require_nonempty_replacement, update_follow_wait, wait_for_mempool_hydration_change,
+        replacement_window_tip, require_nonempty_replacement, update_follow_wait,
+        wait_for_mempool_hydration_change,
     };
     use crate::{
         mempool_ready_channel,
@@ -3134,6 +3148,17 @@ mod tests {
             })
             .await?;
         Ok(response)
+    }
+
+    #[test]
+    fn a_replacement_stops_at_the_reorg_window_and_leaves_the_rest_to_appends() {
+        let settled = BlockHeight::new(500);
+        assert_eq!(replacement_window_tip(settled, 100), BlockHeight::new(600));
+        // The first append above a full window settles one block.
+        assert_eq!(
+            next_settled_height(BlockHeight::new(1), settled, BlockHeight::new(601), 100),
+            BlockHeight::new(501)
+        );
     }
 
     #[test]

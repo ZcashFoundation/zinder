@@ -69,8 +69,9 @@ use crate::{
         follow::{
             ReplacementMemory, confirm_live_subtree_roots, follow_readiness, next_settled_height,
             prepare_live_block, prepared_replacement_bytes, publish_follow_readiness,
-            reorg_window_exceeded, require_nonempty_replacement, source_behind_settled_tip,
-            source_block_bytes, source_forks_below_settlement, source_request,
+            reorg_window_exceeded, replacement_window_tip, require_nonempty_replacement,
+            source_behind_settled_tip, source_block_bytes, source_forks_below_settlement,
+            source_request,
         },
         freshness::{WriterAttestation, upstream_heights},
         ingest_control::writer_upstream_tip,
@@ -1912,6 +1913,10 @@ async fn apply_postgres_replacement(
         .map_or(observed_tip.height, |target| {
             target.min(observed_tip.height)
         })
+        .min(replacement_window_tip(
+            writer.visible_epoch().settled_tip_height,
+            writer.reorg_policy().reorg_window_blocks(),
+        ))
         .min(below_boundary.unwrap_or(BlockHeight::new(u32::MAX)));
     require_nonempty_replacement(
         first_replaced_height,

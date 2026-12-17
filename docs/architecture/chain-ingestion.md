@@ -179,7 +179,10 @@ default matches the node's own finalization bound.
 On a reorg, ingest walks back to the last block both chains share, prepares the
 replacement suffix in memory, and commits it atomically. The memory held is
 capped by `ingest.follow.max_replacement_bytes` (2 GiB by default). A larger
-replacement stops the writer with an error that names the setting. When the
+replacement stops the writer with an error that names the setting. The settled
+tip does not move in a replacement, so a longer branch is committed only up to
+one window above it. Ingest appends the remaining blocks, which settles the
+oldest ones. When the
 walk reaches the cap after the node's branch has already left the settled tip,
 the fork is deeper than the window, and ingest parks as described next.
 

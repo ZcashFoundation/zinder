@@ -1337,14 +1337,10 @@ async fn a_displaced_mixed_coinbase_reads_back_every_output_in_order() -> Result
     let activations = sample_regtest_upgrade_activations();
     let network = activations.network();
     let initial = build_synthetic_chain(network, 3, 1, true)?;
-    let build_tip = BlockId::new(
-        BlockHeight::new(3),
-        initial[2].facts.block_header.block_hash,
-    );
-    let settled_tip = BlockId::new(
-        BlockHeight::new(2),
-        initial[1].facts.block_header.block_hash,
-    );
+    let [settled_tip, build_tip] = [1, 2].map(|index: usize| {
+        let header = &initial[index].facts.block_header;
+        BlockId::new(header.height, header.block_hash)
+    });
     let plan = CanonicalStoreBuildPlan::complete(
         &activations,
         0,
@@ -1386,6 +1382,8 @@ async fn a_displaced_mixed_coinbase_reads_back_every_output_in_order() -> Result
             },
             &activations,
         )
+        .await?;
+    refuse_replacement_beyond_the_window(&mut writer, (build_tip, settled_tip), &activations)
         .await?;
     let fork_4 = build_synthetic_block(4, 9, build_tip.hash, true)?;
     let fork_5 = build_synthetic_block(5, 9, fork_4.facts.block_header.block_hash, true)?;
@@ -1595,6 +1593,38 @@ async fn assert_uncertified_reorg_hides_mempool(
         reader.uncertified_for().await?,
         Some(uncertified) if uncertified > Duration::from_secs(30)
     ));
+    Ok(())
+}
+
+/// Replaces block 4 with a branch that ends 11 blocks above the settled tip, one
+/// more than the store's reorg window.
+async fn refuse_replacement_beyond_the_window(
+    writer: &mut PostgresCanonicalWriter,
+    (parent, settled_tip): (BlockId, BlockId),
+    activations: &zinder_core::NetworkUpgradeActivations,
+) -> Result<()> {
+    let first = BlockHeight::new(4);
+    let mut parent_hash = parent.hash;
+    let mut branch = Vec::new();
+    for height in first.value()..=settled_tip.height.value() + 11 {
+        let block = build_synthetic_block(height, 9, parent_hash, true)?;
+        parent_hash = block.facts.block_header.block_hash;
+        branch.push((block, Vec::new()));
+    }
+    let refused = writer
+        .commit_live_replacement(
+            first,
+            branch,
+            activations,
+            UnixTimestampMillis::new(1_700_000_000_002),
+        )
+        .await;
+    assert!(
+        matches!(&refused, Err(PostgresStoreError::InvalidRequest { reason })
+            if reason.contains("beyond its 10-block reorg window")),
+        "{:?}",
+        refused.err()
+    );
     Ok(())
 }
 
