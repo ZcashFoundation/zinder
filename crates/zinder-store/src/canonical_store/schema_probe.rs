@@ -24,7 +24,8 @@ impl RocksDbCanonicalStore {
     /// changes nothing, takes no lock, uses a fixed amount of memory, and can
     /// run beside a live writer.
     ///
-    /// Without a header file, a missing path or an empty directory is
+    /// Without a header file, a missing path or an empty directory, or one
+    /// with only the remains of an interrupted first header, is
     /// [`StoreContents::Empty`], a directory with a 0.x construction manifest
     /// is [`StoreContents::PreBaseline`], and anything else is
     /// [`StoreContents::Unrecognized`].
@@ -82,8 +83,8 @@ impl CanonicalStoreError {
     }
 }
 
-/// Whether `name` is the construction manifest every published 0.x canonical
-/// store keeps, in any of its formats.
+/// Whether `name` is the construction manifest a published canonical store has
+/// kept since v0.5.0, in any of its formats.
 fn is_construction_manifest(name: &str) -> bool {
     name.strip_prefix("canonical-construction-manifest.v")
         .and_then(|rest| rest.strip_suffix(".json"))

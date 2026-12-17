@@ -1527,10 +1527,10 @@ rebuilt in its place.
 
 #### RocksDB header file
 
-A 1.x RocksDB store keeps its header in `store-header.bin`, a file beside
+A 1.x canonical RocksDB store keeps its header in `store-header.bin`, a file beside
 the database files. Admission decides whether a process may open a store, so
 it reads this file and never opens the database to decide.
-`RocksDbCanonicalStore::observe_schema` reads at most 368 bytes, takes no
+`RocksDbCanonicalStore::observe_schema` reads at most 369 bytes, takes no
 lock, changes nothing, and runs beside a live writer. Damage to the
 database, a large write-ahead log, or a writer that is flushing cannot
 affect it.
@@ -1538,11 +1538,13 @@ affect it.
 | Part | Bytes |
 | --- | --- |
 | Header | The encoded `StoreHeader`, `ZNDRSTHD` first. |
-| Journal, only while a step is unfinished | The magic `ZNDRMJNL`; the step's source, target, and floor as big-endian u16s; its 32-byte checksum; and a progress tag, `0` for unknown progress or `1` followed by the completed and total units as big-endian u64s. |
+| Journal, only while a step is unfinished | The magic `ZNDRMJNL`; the step's source, target, and floor as big-endian u16s; its 32-byte checksum; its class, `0` for `blocking` or `1` for `online`; and a progress tag, `0` for unknown progress or `1` followed by the completed and total units as big-endian u64s. |
 | Checksum | SHA-256 of `zinder.store-header.file.v1\0` followed by the parts above. |
 
-A writer replaces the whole file under the store's writer lock: it syncs a
-temporary file, renames it, then syncs the directory. A reader therefore
+Only the store's exclusive writer replaces the file, always whole: it syncs
+a temporary file, renames it, then syncs the directory. RocksDB's own lock
+does not exist until RocksDB opens the store, so a fresh build needs a lock
+outside the store directory for its first header. A reader therefore
 sees the old record or the new one, and the header and journal always belong
 together. The writer follows three rules, so a crash never leaves changed
 data beside a record that does not mention the change:
@@ -1557,16 +1559,21 @@ manifest.
 
 A location without the file is classified by what is there:
 
-- A missing path or an empty directory is empty.
+- A missing path or an empty directory is empty. So is a directory that
+  holds only the temporary file of an interrupted first header.
 - A directory with a `canonical-construction-manifest.v<n>.json` file is
-  pre-baseline. Every published 0.x canonical store has one.
-- Anything else is unrecognized.
+  pre-baseline. Published canonical stores have had one since v0.5.0.
+- Anything else is unrecognized, including an older canonical store.
 
-A 1.x store that lost its header file looks pre-baseline. Both are refused
-with `REBUILD_REQUIRED` and neither is changed. A symbolic link whose target
+A published 1.x store that lost its header file looks pre-baseline. All of
+these stores are refused with `REBUILD_REQUIRED` and none is changed. A symbolic link whose target
 is missing is a read error, never an empty location, because the volume may
 only be unmounted. `CanonicalStoreError::is_transient_read_failure` says
 whether a bounded retry can help.
+
+The file does not record whether a derived store has finished its rebuild.
+That readiness stays in the derived store's database, which its processes
+open only after the header admits them.
 
 An observation describes the header, not the database beside it. A 1.x
 open reads the file again once it holds its own handle, refuses the store if

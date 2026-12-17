@@ -1,7 +1,7 @@
 //! The file that holds a `RocksDB` store's frozen header and journal.
 //!
 //! Admission decides whether a process may open a store, so it must not open
-//! the database to find out. Every 1.x `RocksDB` store therefore keeps its
+//! the database to find out. A 1.x `RocksDB` store therefore keeps its
 //! [`StoreHeader`], and the journal of
 //! an unfinished upgrade step, in [`STORE_HEADER_FILE_NAME`] beside the
 //! database files. Reading it costs one bounded read of a regular file,
@@ -11,6 +11,10 @@
 //! unfinished, then a SHA-256 checksum of both. [`replace`] swaps the whole
 //! file by rename, so a reader sees either the old record or the new one, and
 //! the header and journal never disagree.
+//!
+//! The file does not say whether a derived store has finished its rebuild.
+//! That readiness stays in the derived store's own database, so only code
+//! that has read it may assess a derived store.
 
 use std::{
     fs::{File, Metadata},
@@ -21,8 +25,8 @@ use std::{
 use sha2::{Digest as _, Sha256};
 
 use crate::schema_admission::{
-    HeaderDefect, JournalState, MigrationJournal, STORE_HEADER_MAGIC, SchemaVersion, StepProgress,
-    StoreContents, StoreHeader,
+    HeaderDefect, JournalState, MigrationJournal, STORE_HEADER_MAGIC, SchemaVersion,
+    StepCompatibility, StepProgress, StoreContents, StoreHeader,
 };
 
 /// Name of the header file in a store directory.
@@ -30,14 +34,19 @@ pub(crate) const STORE_HEADER_FILE_NAME: &str = "store-header.bin";
 const CHECKSUM_DOMAIN: &[u8] = b"zinder.store-header.file.v1\0";
 const CHECKSUM_LENGTH: usize = 32;
 const JOURNAL_MAGIC: [u8; 8] = *b"ZNDRMJNL";
+/// Name of the file a replacement writes before its rename.
+const TEMPORARY_FILE_NAME: &str = "store-header.bin.tmp";
+const STEP_BLOCKING: u8 = 0;
+const STEP_ONLINE: u8 = 1;
 const PROGRESS_ABSENT: u8 = 0;
 const PROGRESS_PRESENT: u8 = 1;
 /// Header bytes that follow the identity: network, schema, and floor.
 const HEADER_TAIL_LENGTH: usize = 4 + 2 + 2;
 const HEADER_MAXIMUM_LENGTH: usize =
     STORE_HEADER_MAGIC.len() + 1 + u8::MAX as usize + HEADER_TAIL_LENGTH;
-/// Magic, three schemas, step checksum, progress tag, and both unit counts.
-const JOURNAL_MAXIMUM_LENGTH: usize = JOURNAL_MAGIC.len() + 6 + 32 + 1 + 16;
+/// Magic, three schemas, step checksum, compatibility class, progress tag, and
+/// both unit counts.
+const JOURNAL_MAXIMUM_LENGTH: usize = JOURNAL_MAGIC.len() + 6 + 32 + 1 + 1 + 16;
 const FILE_MAXIMUM_LENGTH: usize = HEADER_MAXIMUM_LENGTH + JOURNAL_MAXIMUM_LENGTH + CHECKSUM_LENGTH;
 /// One byte past the limit tells a longer file from one that fits exactly.
 const FILE_READ_LIMIT: u64 = FILE_MAXIMUM_LENGTH as u64 + 1;
@@ -56,7 +65,8 @@ pub(crate) struct StoreLocationError {
 /// What a store location holds, judged by its header file alone.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StoreLocation {
-    /// Nothing exists there, or an empty directory does.
+    /// Nothing exists there, or a directory does that is empty or holds only
+    /// what an interrupted first [`replace`] left.
     Empty,
     /// Something exists there without a header file.
     Headerless {
@@ -100,6 +110,11 @@ pub(crate) fn observe(
     let mut earlier_layout = false;
     for entry in std::fs::read_dir(path).map_err(unavailable(path))? {
         let entry = entry.map_err(unavailable(path))?;
+        // The header precedes every other file, so a lone temporary file means
+        // a crash stopped the first one before any store existed.
+        if entry.file_name() == TEMPORARY_FILE_NAME {
+            continue;
+        }
         is_empty = false;
         if entry.file_name().to_str().is_some_and(&is_earlier_layout) {
             earlier_layout = true;
@@ -116,11 +131,19 @@ pub(crate) fn observe(
 
 /// Durably replaces the header file in the store directory `directory`.
 ///
-/// The caller holds the store's writer lock. A writer records the header
-/// before `RocksDB` creates its first file, records a journal before the step
-/// it describes changes anything, and removes the journal only after that
-/// step's writes are durable. A crash therefore never leaves changed data
-/// beside a record that does not mention the change.
+/// The caller must be the only process that can write this store, because
+/// replacements share one temporary name. For an existing store, `RocksDB`'s
+/// own lock provides that. `RocksDB` has no lock yet when a fresh store records
+/// its first header, so its builder needs a lock outside the directory, and
+/// observes the location again once it holds that lock. The builder also syncs
+/// the parent of a directory it created.
+///
+/// A writer records the header before `RocksDB` creates its first file,
+/// records a journal before the step it describes changes anything, and
+/// removes the journal only after that step's writes are durable. A crash
+/// therefore never leaves changed data beside a record that does not mention
+/// the change. After an error the new record may already be in place, so the
+/// caller repeats the call or stops.
 #[cfg_attr(
     not(test),
     expect(
@@ -134,7 +157,7 @@ pub(crate) fn replace(
     journal: Option<MigrationJournal>,
 ) -> Result<(), StoreLocationError> {
     let target = directory.join(STORE_HEADER_FILE_NAME);
-    let temporary = target.with_extension("bin.tmp");
+    let temporary = directory.join(TEMPORARY_FILE_NAME);
     let mut file = File::create(&temporary).map_err(unavailable(&temporary))?;
     file.write_all(&encode(header, journal))
         .and_then(|()| file.sync_all())
@@ -206,6 +229,10 @@ fn encode(header: StoreHeader, journal: Option<MigrationJournal>) -> Vec<u8> {
             encoded.extend_from_slice(&schema.get().to_be_bytes());
         }
         encoded.extend_from_slice(&journal.checksum());
+        encoded.push(match journal.compatibility() {
+            StepCompatibility::Blocking => STEP_BLOCKING,
+            StepCompatibility::Online => STEP_ONLINE,
+        });
         match journal.progress() {
             None => encoded.push(PROGRESS_ABSENT),
             Some(progress) => {
@@ -264,6 +291,12 @@ fn decode_journal(encoded: &[u8]) -> Option<MigrationJournal> {
     let rest = encoded.strip_prefix(&JOURNAL_MAGIC)?;
     let (schemas, rest) = rest.split_first_chunk::<6>()?;
     let (step_checksum, rest) = rest.split_first_chunk::<32>()?;
+    let (&class, rest) = rest.split_first()?;
+    let compatibility = match class {
+        STEP_BLOCKING => StepCompatibility::Blocking,
+        STEP_ONLINE => StepCompatibility::Online,
+        _ => return None,
+    };
     let [from_high, from_low, to_high, to_low, floor_high, floor_low] = *schemas;
     let schema = |high, low| SchemaVersion::new(u16::from_be_bytes([high, low]));
     let journal = MigrationJournal::new(
@@ -271,7 +304,8 @@ fn decode_journal(encoded: &[u8]) -> Option<MigrationJournal> {
         schema(to_high, to_low)?,
         schema(floor_high, floor_low)?,
         *step_checksum,
-    )?;
+    )?
+    .with_compatibility(compatibility);
     match rest.split_first()? {
         (&PROGRESS_ABSENT, []) => Some(journal),
         (&PROGRESS_PRESENT, units) => {

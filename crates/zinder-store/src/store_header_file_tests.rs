@@ -50,10 +50,12 @@ fn recorded(header: StoreHeader, journal: JournalState) -> StoreLocation {
 #[test]
 fn a_replaced_record_reads_back_with_and_without_a_journal() -> Result<(), Box<dyn Error>> {
     let store = tempfile::tempdir()?;
+    let online = journal(None)?.with_compatibility(StepCompatibility::Online);
     for journal in [
         None,
         Some(journal(None)?),
         Some(journal(Some((3, 9)))?),
+        Some(online),
         None,
     ] {
         replace(store.path(), header(1)?, journal)?;
@@ -77,7 +79,7 @@ fn the_file_layout_is_frozen() -> Result<(), Box<dyn Error>> {
     expected.extend_from_slice(&[0, 2, 0, 1]);
     expected.extend_from_slice(b"ZNDRMJNL\x00\x01\x00\x02\x00\x02");
     expected.extend_from_slice(&[7; 32]);
-    expected.push(1);
+    expected.extend_from_slice(&[0, 1]);
     expected.extend_from_slice(&3_u64.to_be_bytes());
     expected.extend_from_slice(&9_u64.to_be_bytes());
     let mut digest = Sha256::new();
@@ -140,7 +142,7 @@ fn the_longest_possible_record_is_read_and_one_byte_more_is_not() -> Result<(), 
         observe_sealed(&longest)?,
         StoreLocation::Recorded {
             contents: StoreContents::InvalidHeader {
-                defect: HeaderDefect::Length { found: 368 }
+                defect: HeaderDefect::Length { found: 369 }
             },
             journal: JournalState::Absent,
         }
@@ -201,12 +203,26 @@ fn a_store_installed_during_the_scan_is_read_as_that_store() -> Result<(), Box<d
     Ok(())
 }
 
-/// A temporary file is all a crash before the first rename leaves.
+#[test]
+fn an_interrupted_first_record_leaves_the_location_empty() -> Result<(), Box<dyn Error>> {
+    let store = tempfile::tempdir()?;
+    fs::write(store.path().join(TEMPORARY_FILE_NAME), b"ZNDR")?;
+    assert_eq!(observed(store.path())?, StoreLocation::Empty);
+    fs::write(store.path().join("CURRENT"), b"MANIFEST-000001\n")?;
+    assert_eq!(
+        observed(store.path())?,
+        StoreLocation::Headerless {
+            earlier_layout: false
+        }
+    );
+    Ok(())
+}
+
 #[test]
 fn an_interrupted_replacement_keeps_the_previous_record() -> Result<(), Box<dyn Error>> {
     let store = tempfile::tempdir()?;
     replace(store.path(), header(1)?, None)?;
-    fs::write(store.path().join("store-header.bin.tmp"), b"ZNDR")?;
+    fs::write(store.path().join(TEMPORARY_FILE_NAME), b"ZNDR")?;
     assert_eq!(
         observed(store.path())?,
         recorded(header(1)?, JournalState::Absent)
