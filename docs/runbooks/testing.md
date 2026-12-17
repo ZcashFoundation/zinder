@@ -33,7 +33,7 @@ test is `#[ignore]`d for the same reason.
 
 The T4 parity tier checks the request and error shapes that consumers depend
 on: lightwalletd clients, Zallet, lightwalletd operators, and explorers. Real
-wallets are checked as [External wallets](#external-wallets) describes.
+wallets are certified as [Certify a consumer](#certify-a-consumer) describes.
 The Zallet `ChainView` suite (`tests/parity/zallet_chain_view/`) serves a
 Regtest chain across Ironwood activation and a reorg from the wallet
 composition with full blocks. It checks every read Zallet's backend makes on a
@@ -631,7 +631,6 @@ are set:
 | `ZINDER_TEST_NU7_BURST` | Set to `1` to run the lightwalletd NU7 broadcast burst on a fresh Regtest chain. |
 | `ZINDER_TEST_NU7_BURST_REPORT` | Set to `1` to log the NU7 broadcast measurements when running against Zebra. |
 | `ZINDER_TEST_PARITY_ZINDER_ADDR`, `ZINDER_TEST_PARITY_LIGHTWALLETD_ADDR` | The `live::parity_against_lightwalletd` tests |
-| `ZINDER_TEST_ZINGOLIB_BIN`, `ZINDER_TEST_ZINGOLIB_SERVER` | The Zingolib real-client flow |
 | `ZINDER_TEST_CANONICAL_BLOCK_COUNT` | The block count of the Testnet or Mainnet checkpoint tracer (default 1,000) |
 
 When you record evidence, count only the tests that exercised the node.
@@ -861,8 +860,11 @@ proxy to the node at `[node]` and the node itself at `[node_fallbacks.1]`,
 stops the proxy, and checks that a broadcast moves to the fallback with cause
 `node_unreachable`.
 
-The Zingolib flow cannot run on this chain. Zingolib 5.0.0 supports upgrades
-only through NU6.2, and the test refuses a tip at or past NU6.3.
+On this chain the [wallet handshake gate](#wallet-handshake-gate-at-nu7)
+replays wallet client checks at heights 139, 140, and 141, across NU7
+activation. Every sampled height is past Ironwood activation, so the gate does
+not check the Ironwood transition. Real clients cross NU7 in the lanes under
+[Certify a consumer](#certify-a-consumer).
 
 #### NU7 broadcast burst
 
@@ -1706,25 +1708,78 @@ must reopen at the same fence. If you disconnect only the ingest container
 from the node's network, readiness must report `node_unavailable` without
 changing the fence, and following must resume when you reconnect it.
 
-### External wallets
+### Certify a consumer
+
+Every consumer certification follows the same steps. The claim levels it
+supports are defined in
+[Claim boundary](../reference/lightwalletd-compatibility.md#claim-boundary).
+This section holds the commands; other pages link here instead of
+restating them.
 
 `services/zinder-compat-lightwalletd/tests/integration/lightwalletd_scan_contract.rs`
 runs in the `ci` profile. It scans a populated store through the generated
 `CompactTxStreamer` client and checks transaction alignment, tree sizes, and
-that no key material reaches the server.
+that no key material reaches the server. It supports `protocol-compatible`
+only.
 
-Before you claim support for a real lightwalletd-compatible wallet, deploy a
-Testnet stack as in [Deploying Zinder](deploying.md), expose it as in
-[Exposing Zinder over TLS](exposing-over-tls.md), and point the wallet at the
-compatibility endpoint. Check each of these with every runtime's `/readyz`
-ready:
+To certify a named consumer:
 
-1. A new wallet syncs to the advertised tip.
-2. A restored wallet syncs. Tree-state and subtree-root requests at or above
-   the store floor succeed.
-3. `GetAddressUtxosStream` returns the wallet's transparent outputs.
-4. A sent transaction appears in `GetMempoolStream`, then in
-   `GetTransaction` after it is mined.
+1. Pin a build of the consumer that crosses NU7. Record its version, source
+   revision, and artifact or executable SHA-256. A build whose Regtest schedule
+   disables NU7 cannot certify against a current release.
+2. Run the [Regtest through NU7](#regtest-through-nu7) activation test and the
+   [wallet handshake gate](#wallet-handshake-gate-at-nu7) on
+   [`deploy/zebra/regtest.toml`](../../deploy/zebra/regtest.toml), which
+   activates Ironwood (NU6.3) at height 6 and NU7 at height 140. The gate
+   replays the client checks of ZODL Android, ZODL iOS, pepper-sync (Zingo and
+   Edge), and librustzcash across heights 139 to 141. It shows the serving
+   side crosses NU7 for those clients; it does not replace the lane's own run.
+3. Run the consumer's lane from the table below against the release under
+   test. Engine and app lanes produce the
+   [schema-v2 lifecycle receipt](#gate-a-real-wallet-lifecycle) with
+   `implementation` set to `engine` or `app`.
+4. For a Testnet or Mainnet claim, deploy as in [Deploying Zinder](deploying.md),
+   expose the endpoint as in [Exposing Zinder over TLS](exposing-over-tls.md),
+   and confirm with every runtime's `/readyz` ready that:
+   1. A new wallet syncs to the advertised tip.
+   2. A restored wallet syncs. Tree-state and subtree-root requests at or
+      above the store floor succeed.
+   3. The wallet's transparent outputs are returned: `GetAddressUtxosStream`
+      for a lightwalletd consumer, `TransparentAddressUnspentOutputs` for a
+      native `ChainIndex` and `WalletIndex` consumer such as Zallet.
+   4. A sent transaction is visible in the mempool, then as a mined
+      transaction: `GetMempoolStream` then `GetTransaction` over lightwalletd,
+      `MempoolEvents` then `Transaction` over the native services.
+5. [Attribute the consumer's traffic and exclude fallback](exposing-over-tls.md#attribute-wallet-traffic-and-exclude-fallback)
+   before you record `fallback_used: false`.
+
+| Consumer | Interface | Lane |
+| --- | --- | --- |
+| ZODL Android | lightwalletd | [Signed app qualification](../../scripts/wallet-clients/mobile-qualification.md), once per sync engine |
+| ZODL iOS | lightwalletd | [Signed app qualification](../../scripts/wallet-clients/mobile-qualification.md); the certificate chain must also pass Apple platform trust |
+| Slipstream | lightwalletd | [Schema-v2 lifecycle](#gate-a-real-wallet-lifecycle) with an engine adapter built from the Slipstream revision the ZODL release ships, recorded separately from the app |
+| ZODL OHTTP gateway route | lightwalletd behind a gateway | [Qualify a route](oblivious-http-gateway.md#qualify-a-route) |
+| Zingo and Edge | lightwalletd | [Zingolib engine lifecycle](../../scripts/wallet-clients/README.md), built from the zingolib revision the NU7-era Zingo or Edge release pins |
+| Zkool | lightwalletd | [Zkool engine lifecycle](../../scripts/wallet-clients/README.md), one case per internal-address setting |
+| Vizor | lightwalletd | [Vizor engine build and replay](../../scripts/wallet-clients/vizor.md), with an NU7-era Vizor build in place of the pinned pre-NU7 comparison build |
+| Zallet | Native `ChainIndex` and `WalletIndex` | [Native lifecycle adapter](#gate-a-real-wallet-lifecycle) and the [stale-view recovery case](#compare-wallet-correctness-across-releases) |
+| zcash-devtool | lightwalletd | [zcash-devtool case](#gate-a-real-wallet-lifecycle), with an NU7-era revision on `deploy/zebra/regtest.toml` in place of the pinned pre-NU7 comparison revision. First update the adapter's schedule check, as that case describes |
+| librustzcash | lightwalletd | Schema-v2 lifecycle that drives an NU7-era `zcash_client_backend` `sync::run` over `zcash_client_sqlite`. [Darkside in wallet SDK CI](#run-darkside-in-wallet-sdk-ci) and the wallet handshake gate support it but do not by themselves certify a client |
+
+Keep these claims apart, each with its own receipt:
+
+- **ZODL trusted-TLS certification and protocol parity.** A ZODL app lane runs
+  the signed app against a Zinder endpoint over TLS that the app trusts with
+  its normal configuration, with the endpoint selected manually and fallback
+  excluded. [Parity against a reference lightwalletd](#parity-against-a-reference-lightwalletd)
+  compares wire answers and supports `reference-parity-compatible` only. A
+  parity pass does not certify a ZODL app, and a ZODL app run does not prove
+  parity for methods the app never called.
+- **Zallet source-built certification and official packaging.** The Zallet lane
+  builds Zallet with its Zinder backend from an exact upstream source revision
+  and pins that binary's SHA-256. That run certifies the source revision only.
+  An officially packaged Zallet release needs its own run against the packaged
+  artifact.
 
 #### Measure a Zkool restore on a fixed fixture
 
@@ -2261,10 +2316,20 @@ a new wallet and output directory on each run.
 | Cake Wallet | [Build and run the exact Zcash engine pinned by the app](../../scripts/wallet-clients/cake-regtest.md). |
 | zcash-devtool | Use [run-devtool-regtest.py](../../scripts/wallet-clients/run-devtool-regtest.py) with the Regtest-enabled CLI, its source revision and binary SHA-256, the readiness receipt, and a fresh output directory. |
 
-For the native query listener, select the lifecycle adapter from the exact Zallet
-integration-tests or Zally revision under test. Zallet also requires canonical
+For the native `ChainIndex` and `WalletIndex` listener, select the lifecycle adapter from the
+exact Zallet integration-tests or Zally revision under test. Zallet also requires canonical
 full blocks. Retain them during ingest and configure the query service with the
 same retention policy before starting the wallet.
+
+The pinned zcash-devtool revision and the all-at-one fixture predate NU7, so
+this case compares releases. To certify zcash-devtool, substitute an NU7-era
+revision and a fixture on `deploy/zebra/regtest.toml`, as
+[Certify a consumer](#certify-a-consumer) describes. That needs an adapter
+update first: `run-devtool-regtest.py` runs
+[`devtool-regtest.py`](../../scripts/wallet-clients/devtool-regtest.py), whose
+`verify_chain` accepts only every upgrade through NU6.3 at height 1 and
+refuses a chain that activates NU7. It fails on that schedule before any
+wallet step runs.
 
 To run the pinned zcash-devtool case, start the all-at-one Regtest fixture and
 set `fixture_ready` to its `ready.initial.json`. From the Zinder checkout, build
@@ -2343,8 +2408,8 @@ boolean `fallback_used`, `assertions_enabled: true`, and
 `assertion_mode: "always-on"`, plus domain fields. Always-on checks use explicit
 failure paths, such as Python `if`/`raise`, that survive interpreter optimization.
 Python `assert` alone is insufficient. An adapter may reject `-O`, but adapters
-using explicit checks can run safely with it. Native adapters use checks that
-are enabled in their measured build. These declarations are part of the pinned
+using explicit checks can run safely with it. A compiled adapter keeps its
+checks enabled in the build it measures. These declarations are part of the pinned
 adapter contract; the runner cannot establish real observations from an
 unreviewed program that fabricates reports.
 
