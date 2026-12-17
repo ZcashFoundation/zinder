@@ -38,8 +38,8 @@ pub const POSTGRES_OWNER_COMMAND: &str = "zinder migrate apply";
 /// A header record that exists but whose magic or length is wrong is
 /// malformed framing: [`Self::InvalidHeader`] with
 /// [`HeaderDefect::MissingMagic`] or [`HeaderDefect::Length`]. A location
-/// with nothing in it is [`Self::Empty`], and a recognized store with no
-/// 1.x metadata at all is [`Self::PreBaseline`]. Of these headerless
+/// with nothing in it is [`Self::Empty`], and one that holds anything else,
+/// a 0.x store included, is [`Self::Unrecognized`]. Of these headerless
 /// cases, only [`Self::Empty`] can become a fresh store; the decision
 /// refuses the others with a rebuild.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -66,11 +66,7 @@ pub enum StoreContents {
     /// when not recognized.
     #[serde(rename = "invalid_header")]
     DefectiveHeader(DefectiveHeader),
-    /// A recognized store written before the 1.0 baseline, which has no
-    /// frozen header.
-    PreBaseline,
-    /// Something non-empty that is neither a Zinder header nor a recognized
-    /// earlier store.
+    /// Something non-empty without any 1.x metadata, such as a 0.x store.
     Unrecognized,
 }
 
@@ -630,7 +626,6 @@ impl AdmissionContext {
                     )
                     .into();
             }
-            StoreContents::PreBaseline => return rebuild(RebuildCause::PreBaseline).into(),
             StoreContents::Unrecognized => return rebuild(RebuildCause::Unrecognized).into(),
             StoreContents::InvalidHeader { defect } => {
                 return rebuild(RebuildCause::InvalidHeader { defect }).into();
@@ -672,7 +667,6 @@ impl AdmissionContext {
             }
             StoreContents::Empty
             | StoreContents::InvalidHeader { .. }
-            | StoreContents::PreBaseline
             | StoreContents::Unrecognized => return None,
         };
         if let Some(found) = identity.filter(|found| *found != self.support.identity()) {
@@ -710,7 +704,6 @@ impl AdmissionContext {
         let header = match staged.contents {
             StoreContents::Header(header) => header,
             StoreContents::Empty => return Err(RebuildCause::MissingHeader),
-            StoreContents::PreBaseline => return Err(RebuildCause::PreBaseline),
             StoreContents::Unrecognized => return Err(RebuildCause::Unrecognized),
             StoreContents::InvalidHeader { defect } => {
                 return Err(RebuildCause::InvalidHeader { defect });
@@ -2022,9 +2015,7 @@ pub enum Remedy {
 #[serde(rename_all = "snake_case", tag = "kind")]
 #[non_exhaustive]
 pub enum RebuildCause {
-    /// A store written before the 1.0 baseline.
-    PreBaseline,
-    /// A non-empty location that is not a Zinder store.
+    /// A non-empty location without any 1.x metadata.
     Unrecognized,
     /// A header record that cannot be read.
     InvalidHeader {

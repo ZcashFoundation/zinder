@@ -1084,15 +1084,14 @@ with the network as its Zinder-native chain name in `TEXT`, which
 `StoreHeader::from_postgres_row` reads. The schema owner writes that row
 when it provisions the schema and changes S and F only in an upgrade step;
 it is immutable to every runtime role and separate from the writer's
-control records. The 0.x schemas have no header row. They record the
-network only in writer control records, `store_metadata.network` as text in
-the canonical schema and `wallet_control.network_id` as `INT4` in the
-wallet schema, which admission never reads as a header. Stores written
-before the 1.0 baseline never start with the magic or carry a header row,
-so a 0.x store is `PreBaseline` even where it recorded schema 1.
+control records.
+
+A non-empty location without any of this 1.x metadata is `Unrecognized` and is
+refused with `REBUILD_REQUIRED`. That includes every 0.x store: admission does
+not look for earlier layouts, and no release converts one.
 A canonical store whose active header is missing, although the store
 holds metadata only a 1.x store writes, such as a migration journal, is
-missing a required record. It is neither pre-baseline nor empty. The
+missing a required record. It is neither unrecognized nor empty. The
 engine reports `InvalidHeader` with the `missing_header` defect beside
 the journal state it observed. The writer, the reader, and the schema
 owner each refuse the store with `REBUILD_REQUIRED` and
@@ -2058,7 +2057,7 @@ behavior: no 0.x engine records or reports a request.
 | `MIGRATION_IN_PROGRESS` | Refused | The journal records a step that differs from this binary's, or that it does not know. | `resolve_recorded_step` |
 | `REBUILD_REQUIRED` | Pending or blocked | An obsolete derived store, an unfinished or staged generation at exactly B, a READY RocksDB staged store at exactly B awaiting validation, catch-up, or promotion, a READY active generation that a trigger or a writer's request retires, or a PostgreSQL writer's request for a fresh generation. Readers of a retired active generation keep serving it. | None, or the unmet requirement's remedy. |
 | `REBUILD_REQUIRED` | Blocked | An unfinished derived generation, or a staged one awaiting its rebuild or, on RocksDB, its validation, catch-up, or interrupted promotion, whose S is above B, which F admits. Also the replacement of a READY active generation that a trigger retires, or of a staged one that can never become current, whose S is above B. | `run_rebuild_schema`: the writer, or the PostgreSQL owner, built for that S finishes the rebuild, promotion, or replacement. |
-| `REBUILD_REQUIRED` | Refused | A pre-baseline, unrecognized, or invalid header, an unreadable readiness record, or a journal, unfinished rebuild, or staged generation where none can exist. | `rebuild_on_fresh_path` |
+| `REBUILD_REQUIRED` | Refused | An unrecognized location, an invalid header, an unreadable readiness record, or a journal, unfinished rebuild, or staged generation where none can exist. | `rebuild_on_fresh_path` |
 | `REBUILD_REQUIRED` | Refused | A staged generation this binary depends on is damaged or contradicts the active one. | `retire_staged_generation` |
 | `REBUILD_REQUIRED` | Refused | A PostgreSQL replacement request this binary would act on does not fit the pair it is bound to. Readers of a READY active generation that admits them keep serving it. | `clear_replacement_request`: the schema owner clears the request from the active-generation pointer, which changes no generation. |
 | `STORE_IDENTITY_MISMATCH` | Refused | Either generation's header, valid or defective, names another lineage. | `check_store_path` |
