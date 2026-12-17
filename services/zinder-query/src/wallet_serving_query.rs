@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashSet,
+    future::ready,
     num::{NonZeroU16, NonZeroU32},
     sync::{Arc, atomic::AtomicBool},
 };
@@ -14,9 +15,9 @@ use zinder_core::{
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
     CanonicalHistoryBounds, ChainEpoch, ChainEpochId, ChainEpochPin, ChainValuePoolsAtTip,
     CompactBlockNullifiers, CompactPool, MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MinedTransaction,
-    MinedTransactionChainContext, RawTransactionBytes, StandardFee, TransactionId,
-    TransparentAddressBalance, TransparentAddressTxIndexArtifact, TransparentLockHash,
-    TransparentOutPoint, TransparentOutpointSpendStatus, TxStatus,
+    MinedTransactionChainContext, NetworkUpgradeActivations, RawTransactionBytes, StandardFee,
+    TransactionId, TransparentAddressBalance, TransparentAddressTxIndexArtifact,
+    TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus, TxStatus,
 };
 use zinder_proto::capabilities::{
     self, CHAIN_BROADCAST_TRANSACTION_V1, CHAIN_READ_FULL_BLOCK_AT_V1,
@@ -1626,6 +1627,15 @@ where
             .and_then(EndpointVerifications::verified_capabilities)
     }
 
+    async fn network_upgrade_activations(&self) -> Result<NetworkUpgradeActivations, QueryError> {
+        // The table alone names no epoch, so this read does not keep the pair
+        // pinnable.
+        let activations = self
+            .serving_pair_slot
+            .with_ephemeral(|pair| pair.network_upgrade_activations().clone());
+        serving_read::record("network_upgrade_activations", None, ready(Ok(activations))).await
+    }
+
     async fn network_upgrade_schedule(&self) -> Result<NetworkUpgradeSchedule, QueryError> {
         fn schedule_of(pair: &WalletServingReadPair) -> NetworkUpgradeSchedule {
             NetworkUpgradeSchedule {
@@ -1634,16 +1644,15 @@ where
             }
         }
         serving_read::record("network_upgrade_activations", None, async {
-            if let Some(schedule) = self
-                .serving_pair_slot
-                .with_ephemeral(|pair| (!pair.has_missing_table_file()).then(|| schedule_of(pair)))
-            {
-                return Ok(schedule);
+            // The schedule exposes its epoch, so the pair it reads, and any
+            // replacement it recovers onto, stays pinnable once replaced.
+            let pair = self.serving_pair_slot.capture();
+            if !pair.has_missing_table_file() {
+                return Ok(schedule_of(&pair));
             }
             // A pair reported invalidated answers only once its epoch is
             // confirmed, so the schedule never names an epoch being replaced.
-            let pair = self.serving_pair_slot.capture_ephemeral();
-            serving_read::read_ephemeral_pair(&self.serving_pair_slot, pair, |pair| async move {
+            serving_read::read_pair(&self.serving_pair_slot, pair, None, |pair| async move {
                 Self::confirm_cached_epoch(&pair, None).await?;
                 Ok(schedule_of(&pair))
             })
@@ -3995,12 +4004,26 @@ mod tree_state_replay_limit_tests {
         through: u32,
         settled: u32,
     ) -> Result<ObservedPairFixture, Box<dyn Error>> {
+        observed_serving_pair_after_appends(chain, through, settled, 0)
+    }
+
+    /// Builds the pair `observed_serving_pair` does, after `appends` live
+    /// blocks, each committed at its own later epoch.
+    fn observed_serving_pair_after_appends(
+        chain: &ChainFixture,
+        through: u32,
+        settled: u32,
+        appends: u32,
+    ) -> Result<ObservedPairFixture, Box<dyn Error>> {
         let baseline = CanonicalBaseline::new(chain)
             .through(BlockHeight::new(through))
             .with_settled_tip(BlockHeight::new(settled));
-        let mut store =
-            CanonicalWriterFixture::publish(&baseline, &sample_regtest_upgrade_activations())?
-                .into_serving_store_fixture()?;
+        let mut writer =
+            CanonicalWriterFixture::publish(&baseline, &sample_regtest_upgrade_activations())?;
+        for _ in 0..appends {
+            writer.append_live_block(chain)?;
+        }
+        let mut store = writer.into_serving_store_fixture()?;
         let (canonical, wallet) = store.take_readers()?;
         let reader = Arc::new(ObservedCanonicalReader::new(RocksDbCanonicalReader::new(
             canonical,
@@ -4109,6 +4132,78 @@ mod tree_state_replay_limit_tests {
         assert!(
             !replacement_pair.is_observed_for_epoch_pin(),
             "ephemeral recovery must not observe the replacement pair"
+        );
+        Ok(())
+    }
+
+    /// The schedule names its epoch, so a pinned read can follow it: the pair
+    /// it read stays pinnable after a publication replaces it. The table alone
+    /// names no epoch and keeps no pair.
+    #[tokio::test]
+    async fn a_schedule_read_keeps_its_epoch_pinnable_after_publication()
+    -> Result<(), Box<dyn Error>> {
+        let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(6);
+        let first = observed_serving_pair(&chain, 5, 2)?;
+        let next = observed_serving_pair_after_appends(&chain, 5, 2, 1)?;
+        let first_epoch = first.pair.canonical_fence().chain_epoch_id();
+        assert_ne!(next.pair.canonical_fence().chain_epoch_id(), first_epoch);
+        let slot = WalletServingPairSlot::new(first.pair);
+        let query = WalletServingQuery::from_serving_pair_slot(slot.clone());
+
+        let activations = query.network_upgrade_activations().await?;
+        assert!(!slot.capture_ephemeral().is_observed_for_epoch_pin());
+        let schedule = query.network_upgrade_schedule().await?;
+        assert_eq!(schedule.activations, activations);
+        assert_eq!(schedule.chain_epoch.id, first_epoch);
+        assert!(slot.capture_ephemeral().is_observed_for_epoch_pin());
+
+        slot.publish_for_test(next.pair);
+        let retained: Vec<_> = slot
+            .retained_replaced_at()
+            .into_iter()
+            .map(|(chain_epoch_id, _)| chain_epoch_id)
+            .collect();
+        assert_eq!(retained, vec![first_epoch]);
+        Ok(())
+    }
+
+    /// A schedule read whose pair was reported invalidated recovers onto the
+    /// replacement and keeps that pair pinnable too, since the schedule names
+    /// the replacement's epoch.
+    #[tokio::test]
+    async fn a_schedule_read_recovering_onto_a_replacement_keeps_it_pinnable()
+    -> Result<(), Box<dyn Error>> {
+        let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(7);
+        let stale = observed_serving_pair(&chain, 5, 2)?;
+        let replacement = observed_serving_pair_after_appends(&chain, 5, 2, 1)?;
+        let later = observed_serving_pair_after_appends(&chain, 5, 2, 2)?;
+        let stale_pair = Arc::clone(&stale.pair);
+        let replacement_pair = Arc::clone(&replacement.pair);
+        let replacement_epoch = replacement_pair.canonical_fence().chain_epoch_id();
+        let slot = WalletServingPairSlot::new(stale.pair);
+        let query = WalletServingQuery::from_serving_pair_slot(slot.clone());
+        assert!(stale_pair.mark_table_file_missing());
+        stale.reader.replace_snapshot();
+
+        let reading = tokio::spawn({
+            let query = query.clone();
+            async move { query.network_upgrade_schedule().await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        slot.publish_for_test(Arc::clone(&replacement_pair));
+        let schedule = reading.await??;
+
+        // The read captured the stale pair first, so it reached the
+        // replacement through recovery.
+        assert!(stale_pair.is_observed_for_epoch_pin());
+        assert_eq!(schedule.chain_epoch, replacement_pair.chain_epoch());
+        assert!(replacement_pair.is_observed_for_epoch_pin());
+        slot.publish_for_test(later.pair);
+        assert!(
+            slot.retained_replaced_at()
+                .iter()
+                .any(|(chain_epoch_id, _)| *chain_epoch_id == replacement_epoch),
+            "the recovered schedule's epoch is no longer pinnable"
         );
         Ok(())
     }

@@ -338,6 +338,10 @@ fn typed_chain_index_covers_every_advertised_wallet_capability() {
             "ChainIndex::network_upgrade_activations",
         ),
         (
+            CHAIN_READ_NETWORK_UPGRADE_SCHEDULE_V1,
+            "ChainIndex::network_upgrade_schedule",
+        ),
+        (
             CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
             "ChainIndex::chain_value_pools_at_tip",
         ),

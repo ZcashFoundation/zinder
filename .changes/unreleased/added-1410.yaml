@@ -1,5 +1,5 @@
 kind: added
-body: 'NetworkUpgradeActivations now returns the chain view of the epoch the upgrade table was read from (contract revision 23), so a wallet decides whether each upgrade is active from that epoch''s visible tip without a second request. In zinder-client, ChainIndex::network_upgrade_schedule returns the table and its chain epoch from one call and refuses servers below revision 23; ChainIndex implementations must provide it. network_upgrade_activations still reads the table alone from revision 20 onward.'
+body: 'NetworkUpgradeActivations now returns the chain view of the epoch the upgrade table was read from (contract revision 23, capability chain.read.network_upgrade_schedule_v1), so a wallet decides whether each upgrade is active from that epoch''s visible tip without a second request. In zinder-client, ChainIndex::network_upgrade_schedule returns the table and its chain epoch from one call and refuses servers that do not advertise chain.read.network_upgrade_schedule_v1; ChainIndex implementations must provide it. network_upgrade_activations still reads the table alone from revision 20 onward.'
 time: 2026-12-17T10:52:25Z
 custom:
     Bump: minor

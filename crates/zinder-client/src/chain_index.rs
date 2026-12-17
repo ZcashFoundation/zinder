@@ -983,9 +983,9 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// The table is the one the index's canonical writer admitted from its
     /// node. Callers discover it directly from the index instead of through
     /// a snapshot, and judge each upgrade against the returned epoch's
-    /// visible tip. A server reports the epoch from contract revision 23;
-    /// the remote client refuses an older server with
-    /// [`IndexerError::FailedPrecondition`].
+    /// visible tip. The remote client requires
+    /// [`crate::Capability::NetworkUpgradeSchedule`] and refuses a server
+    /// without it with [`IndexerError::FailedPrecondition`].
     ///
     /// # Examples
     ///

@@ -36,9 +36,9 @@ use zinder_client::{
     BlockHeight, BlockHeightRange, BlockId, Capability, CapabilityDescriptor, ChainEvent,
     ChainIndex, ConsensusBranchId, EventStreamStart, IndexerError,
     MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, Network, NetworkUpgradeActivation, OwnedChainSnapshot,
-    RemoteChainIndex, RemoteOpenOptions, RetryPolicy, TransactionId, TransparentAddressTxIdsQuery,
-    TransparentInputKind, TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus,
-    TransparentUnspentOutput,
+    RemoteChainIndex, RemoteClientOptions, RemoteOpenOptions, RetryPolicy, TransactionId,
+    TransparentAddressTxIdsQuery, TransparentInputKind, TransparentLockHash, TransparentOutPoint,
+    TransparentOutpointSpendStatus, TransparentUnspentOutput,
 };
 use zinder_core::TransparentSpendFact;
 use zinder_proto::v1::{chain, wallet};
@@ -1400,9 +1400,11 @@ async fn wallet_scan_extensions_require_exact_capabilities() -> eyre::Result<()>
 struct CountingServerInfo {
     calls: Arc<std::sync::atomic::AtomicU64>,
     contract_revision: u32,
-    serves_chain_view: bool,
+    advertise_schedule: Arc<std::sync::atomic::AtomicBool>,
+    serves_chain_view: Arc<std::sync::atomic::AtomicBool>,
     advertise_standard_fee: Arc<std::sync::atomic::AtomicBool>,
     fail_next_standard_fee_unavailable: Arc<std::sync::atomic::AtomicBool>,
+    fail_next_activations_unavailable: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl CountingServerInfo {
@@ -1410,16 +1412,28 @@ impl CountingServerInfo {
         Self::reporting(zinder_proto::CONTRACT_REVISION)
     }
 
-    /// A server that reports `contract_revision` and answers the schedule
-    /// the way that revision does.
+    /// A server that reports `contract_revision` and advertises and answers
+    /// the schedule the way that revision does.
     fn reporting(contract_revision: u32) -> Self {
+        let serves_schedule = contract_revision >= 23;
         Self {
             calls: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             contract_revision,
-            serves_chain_view: contract_revision >= 23,
+            advertise_schedule: Arc::new(std::sync::atomic::AtomicBool::new(serves_schedule)),
+            serves_chain_view: Arc::new(std::sync::atomic::AtomicBool::new(serves_schedule)),
             advertise_standard_fee: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fail_next_standard_fee_unavailable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fail_next_activations_unavailable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Switches the server between answering the schedule the way revision
+    /// 23 does and the way revision 22 does.
+    fn serve_schedule(&self, serves: bool) {
+        self.advertise_schedule
+            .store(serves, std::sync::atomic::Ordering::SeqCst);
+        self.serves_chain_view
+            .store(serves, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -1436,6 +1450,14 @@ impl UnaryService<chain::ServerInfoRequest> for CountingServerInfo {
         let contract_revision = self.contract_revision;
         let mut capabilities =
             vec![zinder_proto::capabilities::CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1.to_owned()];
+        if self
+            .advertise_schedule
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            capabilities.push(
+                zinder_proto::capabilities::CHAIN_READ_NETWORK_UPGRADE_SCHEDULE_V1.to_owned(),
+            );
+        }
         if self
             .advertise_standard_fee
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -1470,6 +1492,7 @@ impl UnaryService<chain::ServerInfoRequest> for CountingServerInfo {
 #[derive(Clone, Copy)]
 struct StubActivationsRpc {
     with_chain_view: bool,
+    fail_unavailable: bool,
 }
 
 impl UnaryService<chain::NetworkUpgradeActivationsRequest> for StubActivationsRpc {
@@ -1478,7 +1501,11 @@ impl UnaryService<chain::NetworkUpgradeActivationsRequest> for StubActivationsRp
 
     fn call(&mut self, _: tonic::Request<chain::NetworkUpgradeActivationsRequest>) -> Self::Future {
         let with_chain_view = self.with_chain_view;
+        let fail_unavailable = self.fail_unavailable;
         Box::pin(async move {
+            if fail_unavailable {
+                return Err(Status::unavailable("simulated backend restart"));
+            }
             let tip = || chain::BlockTip {
                 height: 1,
                 hash: "11".repeat(32),
@@ -1555,7 +1582,12 @@ where
             }),
             "/zinder.v1.chain.ChainIndex/NetworkUpgradeActivations" => {
                 let activations = StubActivationsRpc {
-                    with_chain_view: self.serves_chain_view,
+                    with_chain_view: self
+                        .serves_chain_view
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                    fail_unavailable: self
+                        .fail_next_activations_unavailable
+                        .swap(false, std::sync::atomic::Ordering::SeqCst),
                 };
                 Box::pin(async move {
                     Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
@@ -1589,9 +1621,10 @@ where
     }
 }
 
-/// A revision-22 server serves the table without a chain view: the client
-/// still reads the activations, and refuses the schedule as a precondition
-/// rather than a malformed answer.
+/// A revision-22 server serves the activations but not the schedule.
+///
+/// It sends no chain view and does not advertise the schedule, so the client
+/// refuses the schedule as a precondition rather than a malformed answer.
 #[tokio::test]
 async fn a_revision_22_server_serves_activations_but_not_the_schedule() -> eyre::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -1614,21 +1647,101 @@ async fn a_revision_22_server_serves_activations_but_not_the_schedule() -> eyre:
     assert!(
         matches!(
             &schedule,
-            Err(IndexerError::FailedPrecondition { reason }) if reason.contains("revision 23")
+            Err(IndexerError::FailedPrecondition { reason })
+                if reason.contains(zinder_proto::capabilities::CHAIN_READ_NETWORK_UPGRADE_SCHEDULE_V1)
         ),
         "{schedule:?}"
     );
     Ok(())
 }
 
-/// A revision-23 server that omits the chain view sends a malformed answer.
+/// A handle whose cached descriptor predates the schedule capability probes
+/// the server again when it upgrades, instead of refusing the schedule for
+/// the rest of its life.
+#[tokio::test]
+async fn a_cached_revision_22_descriptor_refreshes_when_the_server_upgrades() -> eyre::Result<()> {
+    let service = CountingServerInfo::reporting(22);
+    let calls = Arc::clone(&service.calls);
+    let upgrade = service.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        let _server = Server::builder()
+            .add_service(service)
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await;
+    });
+    let index = RemoteChainIndex::connect(RemoteOpenOptions {
+        endpoint: format!("http://{addr}"),
+        network: Network::ZcashRegtest,
+    })?;
+
+    // The activations read caches a descriptor without the schedule.
+    let _ = index.network_upgrade_activations().await?;
+    let cached_calls = calls.load(std::sync::atomic::Ordering::SeqCst);
+
+    upgrade.serve_schedule(true);
+    let schedule = index.network_upgrade_schedule().await?;
+
+    assert_eq!(schedule.activations.activations().len(), 1);
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        cached_calls + 1
+    );
+    Ok(())
+}
+
+/// A retried schedule read that reconnects to a server without the schedule
+/// fails as a precondition, not as a malformed answer.
+#[tokio::test]
+async fn a_schedule_retry_onto_a_revision_22_server_is_a_precondition_failure() -> eyre::Result<()>
+{
+    let service = CountingServerInfo::reporting(23);
+    let downgrade = service.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        let _server = Server::builder()
+            .add_service(service)
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await;
+    });
+    let index = RemoteChainIndex::connect_with_options(
+        RemoteOpenOptions {
+            endpoint: format!("http://{addr}"),
+            network: Network::ZcashRegtest,
+        },
+        RemoteClientOptions::default().with_read_retries(),
+    )?;
+    let _ = index.network_upgrade_schedule().await?;
+
+    // The admitted channel fails, and the replacement reaches revision 22.
+    downgrade
+        .fail_next_activations_unavailable
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    downgrade.serve_schedule(false);
+    let schedule = index.network_upgrade_schedule().await;
+
+    assert!(
+        matches!(
+            &schedule,
+            Err(IndexerError::FailedPrecondition { reason })
+                if reason.contains(zinder_proto::capabilities::CHAIN_READ_NETWORK_UPGRADE_SCHEDULE_V1)
+        ),
+        "{schedule:?}"
+    );
+    Ok(())
+}
+
+/// A server that advertises the schedule but omits the chain view sends a
+/// malformed answer.
 #[tokio::test]
 async fn a_schedule_without_its_chain_view_from_a_revision_23_server_is_malformed()
 -> eyre::Result<()> {
-    let service = CountingServerInfo {
-        serves_chain_view: false,
-        ..CountingServerInfo::reporting(23)
-    };
+    let service = CountingServerInfo::reporting(23);
+    service
+        .serves_chain_view
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     tokio::spawn(async move {
