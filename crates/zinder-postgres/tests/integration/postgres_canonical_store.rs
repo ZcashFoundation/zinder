@@ -5323,6 +5323,98 @@ async fn retained_mempool_reader_refuses_a_rebuilt_store_with_a_rotated_key() ->
     env.cleanup().await
 }
 
+/// A reader retained across a same-schema rebuild reads no writer
+/// attestation from the rebuilt store.
+///
+/// Revisions count from 1 in each store, so the rebuilt store reports the
+/// revision the retained reader's store held, for a different table. The
+/// attestation read is bound to the reader's store generation, and the
+/// rebuilt store's attestation carries its own table's fingerprint.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_retained_reader_reads_no_attestation_from_a_store_rebuilt_at_the_same_revision()
+-> Result<()> {
+    let env = PostgresTestEnv::setup("freshness_rebuild").await?;
+    let config = env.reader_config(Network::ZcashRegtest, false);
+    let original = sample_regtest_upgrade_activations();
+    let mut entries = original.activations().to_vec();
+    let last = entries
+        .last_mut()
+        .filter(|upgrade| upgrade.activation_height > BlockHeight::new(4))
+        .ok_or_else(|| eyre!("the last upgrade must activate above the tip"))?;
+    last.activation_height = BlockHeight::new(last.activation_height.value() + 1);
+    let rebuilt_table = NetworkUpgradeActivations::new(original.network(), entries)?;
+    let current = zinder_core::ChainFreshness::observed(
+        zinder_core::ChainFreshnessState::Current,
+        std::time::SystemTime::now(),
+        Duration::ZERO,
+        None,
+        zinder_core::UpstreamHeights::default(),
+    );
+
+    let writer = rebuild_catalog(
+        &env,
+        CatalogRebuild {
+            tip: 4,
+            salt: 21,
+            segment_blocks: 2,
+            cursor_auth_key: CURSOR_AUTH_KEY,
+            activations: &original,
+        },
+    )
+    .await?;
+    let (reader, _, _) = PostgresCanonicalReader::open(config.clone()).await?;
+    let retained = reader.mempool_reader();
+    assert!(
+        writer
+            .writer_freshness_publisher()
+            .publish(&current, Duration::ZERO)
+            .await?
+    );
+    let held = retained
+        .writer_attestation()
+        .await?
+        .ok_or_else(|| eyre!("the original writer's attestation was not read"))?;
+    drop(writer);
+
+    let rebuilt = rebuild_catalog(
+        &env,
+        CatalogRebuild {
+            tip: 4,
+            salt: 21,
+            segment_blocks: 2,
+            cursor_auth_key: CURSOR_AUTH_KEY,
+            activations: &rebuilt_table,
+        },
+    )
+    .await?;
+    assert!(
+        rebuilt
+            .writer_freshness_publisher()
+            .publish(&current, Duration::ZERO)
+            .await?
+    );
+    let (fresh, _, _) = PostgresCanonicalReader::open(config).await?;
+    let rebuilt_attestation = fresh
+        .mempool_reader()
+        .writer_attestation()
+        .await?
+        .ok_or_else(|| eyre!("the rebuilt writer's attestation was not read"))?;
+    assert_eq!(
+        rebuilt_attestation.network_upgrade_schedule_revision,
+        held.network_upgrade_schedule_revision
+    );
+    assert_ne!(
+        rebuilt_attestation.network_upgrade_schedule_fingerprint,
+        held.network_upgrade_schedule_fingerprint
+    );
+    assert!(
+        !matches!(retained.writer_attestation().await, Ok(Some(_))),
+        "the retained reader read the rebuilt store's attestation"
+    );
+    env.cleanup().await
+}
+
 async fn verify_mempool_publication_gap(
     env: &PostgresTestEnv,
     rebuilt: &PostgresCanonicalWriter,
@@ -5391,6 +5483,42 @@ async fn rebuild_catalog_fixture(
     segment_blocks: u32,
     cursor_auth_key: [u8; 32],
 ) -> Result<PostgresCanonicalWriter> {
+    rebuild_catalog(
+        env,
+        CatalogRebuild {
+            tip,
+            salt,
+            segment_blocks,
+            cursor_auth_key,
+            activations: &sample_regtest_upgrade_activations(),
+        },
+    )
+    .await
+}
+
+/// How [`rebuild_catalog`] rebuilds the store.
+struct CatalogRebuild<'a> {
+    tip: u32,
+    salt: u8,
+    segment_blocks: u32,
+    cursor_auth_key: [u8; 32],
+    /// The schedule the rebuilt store admits.
+    activations: &'a NetworkUpgradeActivations,
+}
+
+/// Rebuilds the store as [`rebuild_catalog_fixture`] does, admitting
+/// `rebuild.activations` as its schedule.
+async fn rebuild_catalog(
+    env: &PostgresTestEnv,
+    rebuild: CatalogRebuild<'_>,
+) -> Result<PostgresCanonicalWriter> {
+    let CatalogRebuild {
+        tip,
+        salt,
+        segment_blocks,
+        cursor_auth_key,
+        activations,
+    } = rebuild;
     if env.count_query(
         "SELECT COUNT(*) FROM pg_catalog.pg_class WHERE oid = to_regclass('{schema}.store_metadata')",
     ).await? != 0 {
@@ -5399,7 +5527,6 @@ async fn rebuild_catalog_fixture(
              SELECT COUNT(*) FROM demoted",
         ).await?;
     }
-    let activations = sample_regtest_upgrade_activations();
     let blocks = build_synthetic_chain(activations.network(), tip, salt, false)?;
     let last = blocks.last().ok_or_else(|| eyre!("missing fixture tip"))?;
     let tip = BlockId::new(
@@ -5407,7 +5534,7 @@ async fn rebuild_catalog_fixture(
         last.facts.block_header.block_hash,
     );
     let plan = CanonicalStoreBuildPlan::complete(
-        &activations,
+        activations,
         0,
         tip,
         RawBlobRetention::None,
@@ -5424,7 +5551,7 @@ async fn rebuild_catalog_fixture(
         .finish_baseline(
             tip,
             UnixTimestampMillis::new(1_700_000_010_000),
-            &activations,
+            activations,
         )
         .await?;
     Ok(writer)

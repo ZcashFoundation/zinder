@@ -179,6 +179,13 @@ pub const CHAIN_READ_SERVER_INFO_V2: &str = "chain.read.server_info_v2";
 /// Capability advertised for `ChainIndex.NetworkUpgradeActivations`.
 pub const CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1: &str =
     "chain.read.network_upgrade_activations_v1";
+/// Capability advertised when `ChainIndex.NetworkUpgradeActivations` honors
+/// `include_chain_view` and returns `chain_view`, the view of the epoch its
+/// activations were read from.
+///
+/// A field capability: a server without it answers with the activations
+/// alone.
+pub const CHAIN_READ_NETWORK_UPGRADE_SCHEDULE_V1: &str = "chain.read.network_upgrade_schedule_v1";
 /// Capability advertised for `ChainIndex.ChainValuePoolsAtTip`.
 ///
 /// The response binds the upstream pool snapshot to one source tip height and
@@ -1031,6 +1038,12 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
         CapabilitySurface::Chain,
         Some("zinder.v1.chain.ChainIndex.NetworkUpgradeActivations"),
+        AdvertisePolicy::AlwaysOn,
+    ),
+    CapabilitySpec::new(
+        CHAIN_READ_NETWORK_UPGRADE_SCHEDULE_V1,
+        CapabilitySurface::Chain,
+        None,
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(

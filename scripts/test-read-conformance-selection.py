@@ -24,6 +24,7 @@ PERSISTENT = {
     "store_lineage_cases": "refuses_a_replaced_store_cursor",
     "spent_output_cases": "reads_spent_outputs",
     "follow_blocks_cases": "rewinds_to_the_common_ancestor",
+    "schedule_revision_cases": "pairs_the_schedule_with_its_epoch",
 }
 SCOPED = [f"{engine}::{family}::{case}" for family, case in PERSISTENT.items()
           for engine in ("rocksdb", "postgres")] + [

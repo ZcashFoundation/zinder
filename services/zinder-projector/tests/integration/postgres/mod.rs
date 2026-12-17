@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use eyre::{Result, eyre};
@@ -1044,6 +1044,93 @@ async fn postgres_cold_build_adaptive_split_enforces_logical_byte_bound() -> Res
     env.cleanup().await
 }
 
+/// Advisory-lock class of the crash test's commit gate. The second lock key is
+/// the test process id, so concurrent test processes never share a gate.
+const CRASH_GATE_LOCK_CLASS: i32 = 0x7a63_6763;
+
+/// Installs a commit gate on the wallet's `settled_block_hash` and returns an
+/// observer that raises `cancel` exactly once the build's first BUILDING batch
+/// has committed.
+///
+/// The observer's connection holds a session advisory lock before the build
+/// starts. A statement trigger makes every `settled_block_hash` insert wait for
+/// that lock once another transaction has committed a row, so the build's
+/// second settled commit cannot finish until the observer has seen the first
+/// row, raised `cancel`, and only then released the lock. The build's next
+/// cancellation check therefore always fires mid-build, however the tasks are
+/// scheduled. If the observer dies, its connection closes and releases the
+/// lock, so the build can never hang on the gate.
+async fn cancel_after_first_settled_commit(
+    env: &PgBuildTestEnv,
+    cancel: Arc<AtomicBool>,
+) -> Result<JoinHandle<Result<()>>> {
+    let gate_key = i32::try_from(std::process::id())?;
+    let (client, connection) = tokio_postgres::connect(&env.url, NoTls).await?;
+    let driver = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    client
+        .execute(
+            "SELECT pg_advisory_lock($1, $2)",
+            &[&CRASH_GATE_LOCK_CLASS, &gate_key],
+        )
+        .await?;
+    let wallet = &env.wallet_schema;
+    env.client
+        .batch_execute(&format!(
+            "CREATE FUNCTION {wallet}.crash_gate_wait() RETURNS trigger
+             LANGUAGE plpgsql AS $gate$
+             BEGIN
+                 IF EXISTS (
+                     SELECT 1 FROM {wallet}.settled_block_hash
+                     WHERE xmin <> pg_current_xact_id()::xid
+                 ) THEN
+                     PERFORM pg_advisory_xact_lock({CRASH_GATE_LOCK_CLASS}, {gate_key});
+                 END IF;
+                 RETURN NULL;
+             END
+             $gate$;
+             CREATE TRIGGER crash_gate BEFORE INSERT ON {wallet}.settled_block_hash
+             FOR EACH STATEMENT EXECUTE FUNCTION {wallet}.crash_gate_wait();"
+        ))
+        .await?;
+    let probe = client
+        .prepare(&format!(
+            "SELECT EXISTS (SELECT 1 FROM {wallet}.settled_block_hash)"
+        ))
+        .await?;
+    Ok(tokio::spawn(async move {
+        // The build waits on the gate, so this poll interval only sets how
+        // quickly the build resumes; it cannot change where the build stops.
+        while !client.query_one(&probe, &[]).await?.get::<_, bool>(0) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        cancel.store(true, Ordering::Release);
+        client
+            .execute(
+                "SELECT pg_advisory_unlock($1, $2)",
+                &[&CRASH_GATE_LOCK_CLASS, &gate_key],
+            )
+            .await?;
+        drop(client);
+        driver.abort();
+        Ok(())
+    }))
+}
+
+/// Removes the commit gate [`cancel_after_first_settled_commit`] installed, so
+/// later builds in the same schema run without it.
+async fn remove_crash_gate(env: &PgBuildTestEnv) -> Result<()> {
+    let wallet = &env.wallet_schema;
+    env.client
+        .batch_execute(&format!(
+            "DROP TRIGGER crash_gate ON {wallet}.settled_block_hash;
+             DROP FUNCTION {wallet}.crash_gate_wait();"
+        ))
+        .await?;
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn postgres_cold_build_crash_mid_build_never_publishes_ready_and_rebuilds() -> Result<()> {
@@ -1065,22 +1152,22 @@ async fn postgres_cold_build_crash_mid_build_never_publishes_ready_and_rebuilds(
         (ChainEpochId::new(1), 1, 16),
     )?;
 
-    let polls = Arc::new(AtomicUsize::new(0));
+    // Two-block chunks split the nine settled heights into several settled
+    // commits, so the gated second commit is never the build's final one.
     let should_cancel = Arc::new(AtomicBool::new(false));
-    let polls_clone = Arc::clone(&polls);
-    let cancel_clone = Arc::clone(&should_cancel);
-    let opts = env.build_options(network, 16, 3)?;
+    let observer = cancel_after_first_settled_commit(&env, Arc::clone(&should_cancel)).await?;
+    let cancel_flag = Arc::clone(&should_cancel);
+    let opts = env.build_options(network, 16, 2)?;
 
     let crashed = build_postgres_wallet_from_canonical_with_cancellation(opts.clone(), move || {
-        let count = polls_clone.fetch_add(1, Ordering::Relaxed);
-        if count >= 6 {
-            cancel_clone.store(true, Ordering::Relaxed);
-        }
-        cancel_clone.load(Ordering::Relaxed)
+        cancel_flag.load(Ordering::Acquire)
     })
     .await;
 
     assert!(matches!(crashed, Err(PostgresWalletBuildError::Cancelled)));
+    assert!(should_cancel.load(Ordering::Acquire));
+    observer.await??;
+    remove_crash_gate(&env).await?;
     assert_wallet_fence_released(&env).await?;
 
     // Mid-build crash must NEVER publish READY, even when earlier chunks wrote settled rows.

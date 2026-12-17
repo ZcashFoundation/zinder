@@ -45,7 +45,7 @@ are optional explorer aggregates. Use `canonical`, `wallet projection`, and
 | `visible_tip` | The best block in a chain epoch. | `ChainEpoch` |
 | `settled_tip` | The highest block buried at least `reorg_window_blocks` deep. | `ChainEpoch` |
 | `artifact_schema_version` | The durable artifact schema version of the serving binary, the version of the contract for compact blocks and scan data. It equals `schema_version` in `IndexServerInfo`; it is not the store layout version. Every served epoch carries it, including the first-seen epoch of a mempool entry. | `ChainEpoch` |
-| `ChainView` | Response envelope: a `ChainEpoch` plus optional `materialized_tip`, `upstream_tip`, `materialized_views` status, `coverage`, and `freshness`. | `zinder.v1.chain` |
+| `ChainView` | Response envelope: a `ChainEpoch` plus optional `materialized_tip`, `upstream_tip`, `materialized_views` status, `coverage`, and `freshness`. Read responses carry it at field tag 1, except `ChainEventEnvelope` (tag 3) and `NetworkUpgradeActivationsResponse` (tag 2, present only when the request sets `include_chain_view`), where an earlier field already held tag 1. | `zinder.v1.chain` |
 | `sealed_tip` | The highest settled block stored in an immutable settled segment. It is never above the settled tip. | `ChainCoverage` |
 | `DataClass` | A kind of served data, such as compact blocks or tree states, that coverage is stated for. | `zinder-core` |
 | `ChainCoverage` | What one chain epoch covers: the history floor, the first height of each data class, the sealed tip, and the chain event floors. Absent on the wire means unknown. [Data coverage](wallet-data-plane.md#data-coverage) describes it. | `zinder-core`, `zinder.v1.chain` |
@@ -69,7 +69,7 @@ are optional explorer aggregates. Use `canonical`, `wallet projection`, and
 | `transaction_fee_zat` | The paid fee: what a transaction paid, from its stated fee or its transparent values, shielded balances, and burn. The only paid-fee derivation; [Fees](explorer-plane.md#fees) describes both fees. | `zinder-core` |
 | `zip317_conventional_fee_zat` | The conventional fee: the ZIP 317 fee a wallet should attach to a transaction of that shape, priced for its network and height. The only conventional-fee derivation. | `zinder-core` |
 
-Native services advertise network contract revision 22. Store admission checks
+Native services advertise network contract revision 23. Store admission checks
 the [canonical schema](storage-backend.md#schema-admission) independently.
 Every store schema starts at 1 and only increases.
 The canonical replay format (`CanonicalBlockReplayFormatVersion`, currently 5)

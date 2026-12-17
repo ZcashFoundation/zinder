@@ -51,11 +51,14 @@ pub(super) fn chain_view_message(
 }
 use zinder_store::{ChainEventEncodeError, chain_event_envelope_message};
 
-/// Encodes the configured node's advertised network-upgrade schedule.
+/// Encodes the writer-admitted network-upgrade table, with the chain view of
+/// the serving pair it was read from when the request asked for one.
 pub(super) fn build_network_upgrade_activations_response(
     activations: &NetworkUpgradeActivations,
+    chain_view: Option<chain::ChainView>,
 ) -> chain::NetworkUpgradeActivationsResponse {
     chain::NetworkUpgradeActivationsResponse {
+        chain_view,
         activations: activations
             .activations()
             .iter()
