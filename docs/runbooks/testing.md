@@ -323,7 +323,12 @@ them, so they must not depend on build-machine paths:
   them through the constants in `zinder_testkit::block_fixtures`. When a
   fixture drives a service's production code, gate it behind a testkit
   feature, such as `construction-fixture` or `nu8-serving-store`, and enable
-  that feature on the consumer's `zinder-testkit` dev-dependency.
+  that feature on the consumer's `zinder-testkit` dev-dependency. A plain data
+  fixture that `zinder-core` also reads lives outside every crate, in
+  `test-vectors/`, because a `zinder-testkit` dev-dependency would make
+  `zinder-core`'s own tests build the testkit's storage and node stack.
+  `zinder-core` includes it by path, and other crates read it through the
+  `zinder-testkit` constant, such as `PQ_UA_LOOKUP_VECTORS`.
 - Never include or read another crate's file by path, whether through
   `#[path]`, `include_str!`, or a path joined to `CARGO_MANIFEST_DIR`.
   In the `lint` job, `scripts/check-crate-file-boundary.py` repeats
@@ -1338,7 +1343,7 @@ The requests come from the chain the node serves: the blocks around every
 upgrade activation, the tip by height and by hash, a future height, ranges
 under every pool selection including unknown and invalid pool values, and
 post-quantum lookup strings with and without metadata, and malformed addresses
-from `crates/zinder-testkit/fixtures/pq_ua_lookup_vectors.json`. On the NU8
+from `test-vectors/pq_ua_lookup_vectors.json`. On the NU8
 chain fixture, the suite also selects blocks by transaction shape: mixed
 legacy and post-quantum transactions, post-quantum-only inputs, ZIP 233 NSM
 bundles, and lockbox deposits, and queries every fixture address.

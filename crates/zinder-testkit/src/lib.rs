@@ -107,7 +107,11 @@ pub use block_fixtures::{BLOCK_FIXTURES, fixture_block_bytes};
 /// Post-quantum lookup-string vectors: ZIP 316 Revision 2 `tu` addresses
 /// with one post-quantum receiver, with and without metadata items, and
 /// strings a server must refuse, for every network.
-pub const PQ_UA_LOOKUP_VECTORS: &str = include_str!("../fixtures/pq_ua_lookup_vectors.json");
+///
+/// The one copy lives at `test-vectors/pq_ua_lookup_vectors.json` in the workspace, which
+/// `zinder-core`'s tests read directly.
+pub const PQ_UA_LOOKUP_VECTORS: &str =
+    include_str!("../../../test-vectors/pq_ua_lookup_vectors.json");
 pub use block_merkle_root::{
     child_block_with_coinbase_height, recompute_block_merkle_root, regtest_genesis_block_bytes,
 };

@@ -6665,7 +6665,6 @@ dependencies = [
  "zcash_history",
  "zcash_primitives",
  "zcash_protocol",
- "zinder-testkit",
 ]
 
 [[package]]

@@ -12,7 +12,7 @@
 //! its upgrade activation boundaries, the common tip, a block hash selector,
 //! a future height, and request fixtures: unknown and invalid pool values,
 //! post-quantum lookup addresses with and without metadata, and malformed
-//! addresses from `crates/zinder-testkit/fixtures/pq_ua_lookup_vectors.json`.
+//! addresses from `test-vectors/pq_ua_lookup_vectors.json`.
 //! On the NU8 chain fixture (`scripts/load-nu8-regtest-chain.sh`), the
 //! suite also selects blocks by transaction shape from the fixture oracle:
 //! mixed legacy and post-quantum transactions, post-quantum-only inputs and
