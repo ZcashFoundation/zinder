@@ -9,6 +9,7 @@ use zinder_core::{
     BlockHash, BlockHeight, BlockId, Network, TransactionId, TransparentLockHash,
     TransparentOutPoint,
 };
+use zinder_store::schema_admission::AdmissionRole;
 use zinder_wallet_projection::{
     StoredWalletSpentOutput, StoredWalletUnspentOutput, WalletAddressBalance,
     WalletAddressTransactionKey, WalletAddressUnspentOutputKey, WalletBlockHash, WalletOutpointKey,
@@ -17,6 +18,7 @@ use zinder_wallet_projection::{
 
 use crate::PostgresStoreError;
 use crate::connection::PostgresClientPool;
+use crate::wallet_admission::admit_wallet_in_txn;
 use crate::wallet_schema::{BUILD_STATE_BUILDING, BUILD_STATE_READY};
 use crate::wallet_store::codec::{
     PhysicalUnspentRow, decode_address_balance, decode_control_row, decode_outpoint_keys,
@@ -405,13 +407,7 @@ async fn read_wallet_control_opt_in_txn(
     schema: &str,
     expected_network: Network,
 ) -> Result<Option<WalletStoreControlRecord>, PostgresStoreError> {
-    let table_name = format!("{schema}.wallet_control");
-    let exists: Option<String> = txn
-        .query_typed_one("SELECT to_regclass($1)::text", &[(&table_name, Type::TEXT)])
-        .await
-        .map_err(|err| PostgresStoreError::sql("probing wallet_control existence", &err))?
-        .get(0);
-    if exists.is_none() {
+    if !admit_wallet_in_txn(txn, schema, expected_network, AdmissionRole::Reader).await? {
         return Ok(None);
     }
 

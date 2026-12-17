@@ -23,6 +23,7 @@ mod segment_sealer;
 mod spent_outputs;
 mod tls;
 mod tree_state_verification;
+mod wallet_admission;
 mod wallet_schema;
 mod wallet_store;
 mod writer;

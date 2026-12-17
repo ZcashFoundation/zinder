@@ -79,6 +79,7 @@ rebuild it before rebuilding the wallet.
 | Operation | Error message excerpt |
 | --- | --- |
 | A projector or reader opens a wallet at another schema | `wallet store uses projection schema version 2, and this release reads only version 1` |
+| A projector or reader opens a PostgreSQL wallet that an older release built | `this release does not read the wallet in schema 'wallet'` |
 | A projector or reader opens a wallet built with facts digest version 2 | `wallet store was built against canonical facts digest version 2, and canonical stores carry version 5` |
 | `zinder backup verify` or `zinder backup restore` checks a wallet at another schema | `wallet checkpoint uses wallet schema version 6, and this release reads only version 1` |
 

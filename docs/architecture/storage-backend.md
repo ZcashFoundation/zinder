@@ -1056,12 +1056,13 @@ Every RocksDB store uses header admission: every build records a
 [header file](#rocksdb-header-file), and every open requires one before it
 applies the checks in [Schema admission](#schema-admission). The PostgreSQL
 canonical store uses header admission for every open, as
-[PostgreSQL runtime admission](#postgresql-runtime-admission) describes. The
-PostgreSQL wallet projection does not record a header yet. Canonical stores
+[PostgreSQL runtime admission](#postgresql-runtime-admission) describes, and so
+does the [PostgreSQL wallet](#wallet-schema-and-roles). Canonical stores
 on both engines run upgrade steps, as
 [Running a schema step](#running-a-schema-step) describes. No release declares
-a step yet. The staged generations of
-derived PostgreSQL stores in this section describe the planned 1.x behavior.
+a step yet. The PostgreSQL wallet holds one store per schema and has no staged
+generation. The staged generations of derived PostgreSQL stores in this section
+describe planned behavior for later derived stores.
 
 `zinder_store::schema_admission` defines one admission decision for
 writers, readers, the schema owner, restore, readiness, health probes, and
@@ -3324,12 +3325,21 @@ startup reject matching schema names). It defines three least-privilege roles in
 no DDL authority), and `Reader` (`SELECT`-only across wallet tables and
 canonical admission metadata).
 
-On startup, `ensure_wallet_schema_initialized` checks `to_regclass` for
-`wallet_control` and every required table in `WALLET_REQUIRED_TABLES`. When the
-schema is pre-provisioned by `SchemaOwner`, `WalletWriter` admits it without
-issuing DDL and checks `schema_version` and `value_encoding_version`. When
-absent or empty, the projector creates the schema (if needed) and tables
-automatically.
+The schema's `store_header` row records the `wallet` identity, the network, and
+the schema. `render_wallet_schema_ddl` writes it with the tables, and only
+`SchemaOwner` may change it; both runtime roles hold `SELECT` on it. Every open,
+every reader refresh, and every build start admits the header in the same
+transaction that then reads `wallet_control`. A missing or empty schema is a
+wallet that is yet to be built: the projector creates it, and readers wait. A
+schema that `SchemaOwner` created in advance needs no DDL from the projector,
+which also checks that every table in `WALLET_REQUIRED_TABLES` exists.
+
+Any other schema is refused and left unchanged: a wallet without a header, at a
+schema this release does not read, or on another network. A wallet has no
+upgrade steps. To rebuild it, set `wallet.postgres.schema` to a new name and
+restart the projector, which builds the wallet from the canonical store.
+The previous schema is untouched, so the previous projector and readers can keep
+running on it until the new wallet is ready. Drop it when nothing uses it.
 
 Settled projection state lives in `settled_unspent_output`,
 `settled_spent_output`, `settled_address_tx_chunk` (packing up to 128 entries of

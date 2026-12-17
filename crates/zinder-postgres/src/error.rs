@@ -171,7 +171,7 @@ pub enum PostgresStoreError {
     },
 
     /// Store metadata or schedule disagrees with caller admission requirements.
-    #[error("postgres canonical admission refused: {reason}")]
+    #[error("postgres store admission refused: {reason}")]
     AdmissionRefused {
         /// Exact mismatch reason.
         reason: String,
@@ -180,7 +180,7 @@ pub enum PostgresStoreError {
     /// Header admission found the store not yet open for this role, such as
     /// an unfinished schema step. The open changed nothing; open again after
     /// the code clears.
-    #[error("postgres canonical schema admission is waiting: {code}")]
+    #[error("postgres store schema admission is waiting: {code}")]
     SchemaAdmissionWait {
         /// The store's stable reason code.
         code: ReasonCode,
@@ -188,7 +188,7 @@ pub enum PostgresStoreError {
 
     /// Header admission refused the store for this role. The open changed
     /// nothing, and retrying in this process cannot succeed.
-    #[error("postgres canonical schema admission refused: {reason}")]
+    #[error("postgres store schema admission refused: {reason}")]
     SchemaAdmissionRefused {
         /// The refusal, with its code and remedy.
         reason: RefusalReason,

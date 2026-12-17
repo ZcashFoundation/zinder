@@ -58,6 +58,7 @@
 
 use tokio_postgres::{Transaction, types::Type};
 use zinder_core::{Network, UTXO_SET_COMMITMENT_LEN, UtxoSetCommitmentScheme};
+use zinder_store::schema_admission::{AdmissionRole, StoreIdentity};
 use zinder_wallet_projection::{
     REQUIRED_CANONICAL_CONTRACT_IDENTITY, REQUIRED_CANONICAL_FACTS_DIGEST_VERSION,
     REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION, REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION,
@@ -67,10 +68,18 @@ use zinder_wallet_projection::{
 };
 
 use crate::PostgresStoreError;
+use crate::canonical_admission::require_empty_in_txn;
 use crate::connection::PostgresClientPool;
-use crate::schema::{schema_has_non_fence_rows, validate_schema_name};
+use crate::schema::{render_store_header_ddl, schema_has_non_fence_rows, validate_schema_name};
+use crate::schema_inspection::HEADER_TABLE;
+use crate::wallet_admission::{admit_wallet_in_txn, wallet_schema_support};
 
-/// Durable PostgreSQL physical wallet schema version identifier.
+/// Version of the PostgreSQL wallet rows, recorded in `wallet_control` and
+/// checked by every pinned read.
+///
+/// It equals the schema in `store_header`. Every wallet schema change rebuilds
+/// the wallet, so the two move together, and a read pinned before its schema
+/// was dropped and rebuilt at another version fails instead of decoding it.
 pub const WALLET_SCHEMA_FORMAT_VERSION: i32 = 1;
 
 /// [`WALLET_SCHEMA_FORMAT_VERSION`] as `u16`, matching
@@ -139,7 +148,8 @@ const _: () = {
     assert!(WALLET_UTXO_COMMITMENT_SCHEME_ID == 2);
 };
 
-/// Required tables in a valid PostgreSQL wallet projection schema.
+/// Data and control tables of a PostgreSQL wallet projection schema, which its
+/// writer mutates. The owner's `store_header` is separate.
 ///
 /// Includes `wallet_writer_fence` because both projection commits and
 /// displaced-block pruning lock and validate the writer lease row before
@@ -235,7 +245,8 @@ pub struct WalletRolePrivilegeSpec {
     pub role: WalletSchemaRole,
     /// Privileges granted on the wallet schema namespace.
     pub wallet_schema_privileges: &'static str,
-    /// Privileges granted on all tables in [`WALLET_REQUIRED_TABLES`].
+    /// Privileges granted on all tables in [`WALLET_REQUIRED_TABLES`]. Every
+    /// runtime role only reads the owner's `store_header`.
     pub wallet_table_privileges: &'static str,
     /// Privileges granted on the canonical schema namespace.
     pub canonical_schema_privileges: &'static str,
@@ -358,8 +369,12 @@ pub async fn require_empty_wallet_store(
     Ok(())
 }
 
-/// Renders the idempotent PostgreSQL DDL for the wallet projection schema
-/// `wallet_schema` paired with canonical schema `canonical_schema`.
+/// Renders the PostgreSQL DDL that creates the wallet projection schema
+/// `wallet_schema` on `network`, paired with canonical schema
+/// `canonical_schema`, with its store header.
+///
+/// The tables are created only in a schema that has none of them, so running
+/// the DDL again fails and never gives an earlier wallet a new header.
 ///
 /// Validates both schema names so neither schema identifier is ever hard-coded
 /// or interpolated unvalidated. Does not emit role `GRANT` statements; use
@@ -367,6 +382,7 @@ pub async fn require_empty_wallet_store(
 pub fn render_wallet_schema_ddl(
     wallet_schema: &str,
     canonical_schema: &str,
+    network: Network,
 ) -> Result<String, PostgresStoreError> {
     let wallet = validate_postgres_identifier(wallet_schema, "wallet schema name")?;
     let canonical = validate_postgres_identifier(canonical_schema, "canonical schema name")?;
@@ -374,28 +390,37 @@ pub fn render_wallet_schema_ddl(
         "CREATE SCHEMA IF NOT EXISTS {wallet};\n\
          COMMENT ON SCHEMA {wallet} IS 'Zinder wallet projection schema v{WALLET_SCHEMA_FORMAT_VERSION} bound to canonical schema {canonical}';\n\
          {}",
-        render_wallet_tables_ddl(wallet),
+        render_wallet_tables_ddl(wallet, network),
     ))
 }
 
-fn render_wallet_tables_ddl(wallet: &str) -> String {
+fn render_wallet_tables_ddl(wallet: &str, network: Network) -> String {
     format!(
         "{}\n\
          {}\n\
+         {}\n\
          {}",
+        render_store_header_ddl(
+            wallet,
+            StoreIdentity::Wallet,
+            &wallet_schema_support(),
+            network,
+        ),
         render_control_and_fence_ddl(wallet),
         render_settled_tables_ddl(wallet),
         render_live_window_ddl(wallet),
     )
 }
 
-/// Verifies all required wallet projection tables exist or creates them when absent.
+/// Admits the wallet schema for its writer, and creates its tables and header
+/// when the schema is missing or holds nothing.
 ///
-/// Pre-provisioned least-privilege schemas owned by a separate role (where the
-/// writer lacks `CREATE` privileges) pass via `to_regclass` probes without running DDL.
+/// A schema its owner created with [`render_wallet_schema_ddl`] already has
+/// its header, so the writer role then needs no `CREATE` privilege.
 pub(crate) async fn ensure_wallet_schema_initialized(
     pool: &PostgresClientPool,
     canonical_schema: &str,
+    network: Network,
 ) -> Result<(), PostgresStoreError> {
     let wallet = validate_postgres_identifier(pool.schema_name(), "wallet schema name")?;
     let canonical = validate_postgres_identifier(canonical_schema, "canonical schema name")?;
@@ -404,45 +429,42 @@ pub(crate) async fn ensure_wallet_schema_initialized(
             "wallet schema '{wallet}' must not match canonical schema '{canonical}'"
         )));
     }
-    let probe_name = format!("{wallet}.wallet_control");
-    let exists: Option<String> = pool
-        .query_typed_opt(
-            "checking postgres wallet schema existence",
-            "SELECT to_regclass($1)::text",
-            &[(&probe_name, Type::TEXT)],
-        )
-        .await?
-        .and_then(|row| row.get(0));
-
-    if exists.is_some() {
-        verify_required_wallet_tables_present(pool, wallet).await?;
-        let versions = pool
-            .query_typed_opt(
-                "checking existing wallet schema version",
-                &format!(
-                    "SELECT schema_version, value_encoding_version \
-                     FROM {wallet}.wallet_control WHERE id = 1"
-                ),
-                &[],
-            )
-            .await?;
-        if let Some(row) = versions {
-            let schema_version: i32 = row.get(0);
-            let encoding_version: i32 = row.get(1);
-            if schema_version != WALLET_SCHEMA_FORMAT_VERSION {
-                return Err(PostgresStoreError::admission(format!(
-                    "unsupported wallet schema_version {schema_version}"
-                )));
-            }
-            if encoding_version != i32::from(WALLET_VALUE_ENCODING_VERSION) {
-                return Err(PostgresStoreError::admission(format!(
-                    "unsupported wallet value_encoding_version {encoding_version}"
-                )));
-            }
+    if !admit_wallet_writer(pool, network).await? {
+        let created = create_wallet_schema(pool, (wallet, canonical), network).await;
+        // Another projector can create the schema first; admission then
+        // decides, and the creation's own error explains a schema that is
+        // still empty.
+        if !admit_wallet_writer(pool, network).await? {
+            created?;
+            return Err(PostgresStoreError::StoreNotReady {
+                schema: wallet.to_owned(),
+            });
         }
-        return Ok(());
     }
+    verify_required_wallet_tables_present(pool, wallet).await
+}
 
+async fn admit_wallet_writer(
+    pool: &PostgresClientPool,
+    network: Network,
+) -> Result<bool, PostgresStoreError> {
+    let wallet = pool.schema_name().to_owned();
+    pool.with_read_transaction("admitting postgres wallet schema", move |txn| {
+        Box::pin(async move {
+            let admitted =
+                admit_wallet_in_txn(&txn, &wallet, network, AdmissionRole::Writer).await?;
+            Ok((txn, admitted))
+        })
+    })
+    .await
+}
+
+async fn create_wallet_schema(
+    pool: &PostgresClientPool,
+    (wallet, canonical): (&str, &str),
+    network: Network,
+) -> Result<(), PostgresStoreError> {
+    const OPERATION: &str = "initializing postgres wallet schema";
     let schema_exists: bool = pool
         .query_typed_opt(
             "checking postgres wallet schema namespace existence",
@@ -451,19 +473,20 @@ pub(crate) async fn ensure_wallet_schema_initialized(
         )
         .await?
         .is_some_and(|row| row.get(0));
-
+    // CREATE SCHEMA IF NOT EXISTS needs CREATE on the database even when the
+    // schema exists, which a role that owns only the schema lacks.
     let ddl = if schema_exists {
-        render_wallet_tables_ddl(wallet)
+        render_wallet_tables_ddl(wallet, network)
     } else {
-        render_wallet_schema_ddl(wallet, canonical)?
+        render_wallet_schema_ddl(wallet, canonical, network)?
     };
-    let wallet_owned = wallet.to_owned();
-    pool.with_write_transaction("initializing postgres wallet schema", move |txn| {
+    let wallet = wallet.to_owned();
+    pool.with_write_transaction(OPERATION, move |txn| {
         Box::pin(async move {
-            txn.batch_execute(&ddl).await.map_err(|err| {
-                PostgresStoreError::sql("initializing postgres wallet schema DDL", &err)
-            })?;
-            require_empty_wallet_store(&txn, &wallet_owned).await?;
+            require_empty_in_txn(&txn, &wallet).await?;
+            txn.batch_execute(&ddl)
+                .await
+                .map_err(|err| PostgresStoreError::sql(OPERATION, &err))?;
             Ok((txn, ()))
         })
     })
@@ -533,10 +556,12 @@ pub fn render_wallet_role_grants_ddl(
         "REVOKE ALL ON SCHEMA {wallet} FROM PUBLIC;\n\
          ALTER SCHEMA {wallet} OWNER TO {owner};\n\
          {wallet_ownership}\n\
+         ALTER TABLE {wallet}.{HEADER_TABLE} OWNER TO {owner};\n\
          GRANT ALL PRIVILEGES ON SCHEMA {wallet} TO {owner};\n\
          GRANT USAGE ON SCHEMA {wallet} TO {writer}, {reader};\n\
          GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON {wallet_tables} TO {writer};\n\
          GRANT SELECT ON {reader_wallet_tables} TO {reader};\n\
+         GRANT SELECT ON {wallet}.{HEADER_TABLE} TO {writer}, {reader};\n\
          ALTER DEFAULT PRIVILEGES FOR ROLE {owner} IN SCHEMA {wallet} \
              GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON TABLES TO {writer};\n\
          GRANT USAGE ON SCHEMA {canonical} TO {writer}, {reader};\n\
@@ -676,7 +701,7 @@ fn render_control_and_fence_ddl(wallet: &str) -> String {
     let ready_null_check = render_control_ready_null_check(&cursor_seq_expr);
 
     format!(
-        "CREATE TABLE IF NOT EXISTS {wallet}.wallet_control (
+        "CREATE TABLE {wallet}.wallet_control (
     id SMALLINT PRIMARY KEY CHECK (id = 1),
     store_identity TEXT NOT NULL CHECK (store_identity = '{WALLET_STORE_IDENTITY_STR}'),
     schema_version INT4 NOT NULL CHECK (schema_version = {WALLET_SCHEMA_FORMAT_VERSION}),
@@ -716,7 +741,7 @@ fn render_control_and_fence_ddl(wallet: &str) -> String {
     {ready_null_check}
 );
 
-CREATE TABLE IF NOT EXISTS {wallet}.wallet_writer_fence (
+CREATE TABLE {wallet}.wallet_writer_fence (
     id SMALLINT PRIMARY KEY CHECK (id = 1),
     owner_id TEXT NOT NULL CHECK (octet_length(owner_id) > 0),
     instance_id UUID NOT NULL DEFAULT pg_catalog.gen_random_uuid(),
@@ -828,7 +853,7 @@ fn render_settled_tables_ddl(wallet: &str) -> String {
     let entry_bytes = WALLET_PACKED_ENTRY_BYTES;
 
     format!(
-        "CREATE TABLE IF NOT EXISTS {wallet}.settled_unspent_output (
+        "CREATE TABLE {wallet}.settled_unspent_output (
     creating_txid BYTEA NOT NULL CHECK (octet_length(creating_txid) = 32),
     output_index INT8 NOT NULL CHECK (output_index BETWEEN 0 AND 4294967295),
     lock_hash BYTEA NOT NULL CHECK (octet_length(lock_hash) = 32),
@@ -839,10 +864,10 @@ fn render_settled_tables_ddl(wallet: &str) -> String {
     PRIMARY KEY (creating_txid, output_index)
 );
 
-CREATE INDEX IF NOT EXISTS idx_settled_unspent_output_address
+CREATE INDEX idx_settled_unspent_output_address
     ON {wallet}.settled_unspent_output (lock_hash, creating_height, creating_txid, output_index);
 
-CREATE TABLE IF NOT EXISTS {wallet}.settled_spent_output (
+CREATE TABLE {wallet}.settled_spent_output (
     creating_txid BYTEA NOT NULL CHECK (octet_length(creating_txid) = 32),
     output_index INT8 NOT NULL CHECK (output_index BETWEEN 0 AND 4294967295),
     spending_txid BYTEA NOT NULL CHECK (octet_length(spending_txid) = 32),
@@ -853,7 +878,7 @@ CREATE TABLE IF NOT EXISTS {wallet}.settled_spent_output (
     PRIMARY KEY (creating_txid, output_index)
 );
 
-CREATE TABLE IF NOT EXISTS {wallet}.settled_address_tx_chunk (
+CREATE TABLE {wallet}.settled_address_tx_chunk (
     lock_hash BYTEA NOT NULL CHECK (octet_length(lock_hash) = 32),
     first_height INT8 NOT NULL CHECK (first_height BETWEEN 0 AND 4294967295),
     first_tx_index INT8 NOT NULL CHECK (first_tx_index BETWEEN 0 AND 4294967295),
@@ -869,12 +894,12 @@ CREATE TABLE IF NOT EXISTS {wallet}.settled_address_tx_chunk (
 
 ALTER TABLE {wallet}.settled_address_tx_chunk ALTER COLUMN entries SET STORAGE EXTERNAL;
 
-CREATE TABLE IF NOT EXISTS {wallet}.settled_address_balance (
+CREATE TABLE {wallet}.settled_address_balance (
     lock_hash BYTEA PRIMARY KEY CHECK (octet_length(lock_hash) = 32),
     balance_zat INT8 NOT NULL CHECK (balance_zat > 0)
 );
 
-CREATE TABLE IF NOT EXISTS {wallet}.settled_block_hash (
+CREATE TABLE {wallet}.settled_block_hash (
     height INT8 PRIMARY KEY CHECK (height BETWEEN 0 AND 4294967295),
     block_hash BYTEA NOT NULL UNIQUE CHECK (octet_length(block_hash) = 32)
 );"
@@ -892,7 +917,7 @@ fn render_live_window_ddl(wallet: &str) -> String {
 fn render_live_block_and_output_deltas_ddl(wallet: &str) -> String {
     let lock_check = encoded_lock_check_sql("encoded_lock");
     format!(
-        "CREATE TABLE IF NOT EXISTS {wallet}.live_block (
+        "CREATE TABLE {wallet}.live_block (
     block_hash BYTEA PRIMARY KEY CHECK (octet_length(block_hash) = 32),
     height INT8 NOT NULL CHECK (height BETWEEN 0 AND 4294967295),
     parent_hash BYTEA NOT NULL CHECK (octet_length(parent_hash) = 32),
@@ -909,13 +934,13 @@ fn render_live_block_and_output_deltas_ddl(wallet: &str) -> String {
     )
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_live_block_active_height
+CREATE UNIQUE INDEX idx_live_block_active_height
     ON {wallet}.live_block (height) WHERE displaced = FALSE;
 
-CREATE INDEX IF NOT EXISTS idx_live_block_displaced_at
+CREATE INDEX idx_live_block_displaced_at
     ON {wallet}.live_block (displaced_at) WHERE displaced = TRUE;
 
-CREATE TABLE IF NOT EXISTS {wallet}.live_created_output (
+CREATE TABLE {wallet}.live_created_output (
     block_hash BYTEA NOT NULL REFERENCES {wallet}.live_block (block_hash) ON DELETE CASCADE CHECK (octet_length(block_hash) = 32),
     creating_txid BYTEA NOT NULL CHECK (octet_length(creating_txid) = 32),
     output_index INT8 NOT NULL CHECK (output_index BETWEEN 0 AND 4294967295),
@@ -927,13 +952,13 @@ CREATE TABLE IF NOT EXISTS {wallet}.live_created_output (
     PRIMARY KEY (block_hash, creating_txid, output_index)
 );
 
-CREATE INDEX IF NOT EXISTS idx_live_created_output_address
+CREATE INDEX idx_live_created_output_address
     ON {wallet}.live_created_output (block_hash, lock_hash, creating_height, creating_txid, output_index);
 
-CREATE INDEX IF NOT EXISTS idx_live_created_output_outpoint
+CREATE INDEX idx_live_created_output_outpoint
     ON {wallet}.live_created_output (creating_txid, output_index) INCLUDE (block_hash);
 
-CREATE TABLE IF NOT EXISTS {wallet}.live_spent_output (
+CREATE TABLE {wallet}.live_spent_output (
     block_hash BYTEA NOT NULL REFERENCES {wallet}.live_block (block_hash) ON DELETE CASCADE CHECK (octet_length(block_hash) = 32),
     creating_txid BYTEA NOT NULL CHECK (octet_length(creating_txid) = 32),
     output_index INT8 NOT NULL CHECK (output_index BETWEEN 0 AND 4294967295),
@@ -945,14 +970,14 @@ CREATE TABLE IF NOT EXISTS {wallet}.live_spent_output (
     PRIMARY KEY (block_hash, creating_txid, output_index)
 );
 
-CREATE INDEX IF NOT EXISTS idx_live_spent_output_outpoint
+CREATE INDEX idx_live_spent_output_outpoint
     ON {wallet}.live_spent_output (creating_txid, output_index) INCLUDE (block_hash);"
     )
 }
 
 fn render_live_address_deltas_ddl(wallet: &str) -> String {
     format!(
-        "CREATE TABLE IF NOT EXISTS {wallet}.live_address_transaction (
+        "CREATE TABLE {wallet}.live_address_transaction (
     block_hash BYTEA NOT NULL REFERENCES {wallet}.live_block (block_hash) ON DELETE CASCADE CHECK (octet_length(block_hash) = 32),
     lock_hash BYTEA NOT NULL CHECK (octet_length(lock_hash) = 32),
     block_height INT8 NOT NULL CHECK (block_height BETWEEN 0 AND 4294967295),
@@ -961,17 +986,17 @@ fn render_live_address_deltas_ddl(wallet: &str) -> String {
     PRIMARY KEY (block_hash, lock_hash, block_height, tx_index_in_block)
 );
 
-CREATE INDEX IF NOT EXISTS idx_live_address_transaction_address
+CREATE INDEX idx_live_address_transaction_address
     ON {wallet}.live_address_transaction (lock_hash, block_height, tx_index_in_block) INCLUDE (block_hash, transaction_id);
 
-CREATE TABLE IF NOT EXISTS {wallet}.live_address_balance_delta (
+CREATE TABLE {wallet}.live_address_balance_delta (
     block_hash BYTEA NOT NULL REFERENCES {wallet}.live_block (block_hash) ON DELETE CASCADE CHECK (octet_length(block_hash) = 32),
     lock_hash BYTEA NOT NULL CHECK (octet_length(lock_hash) = 32),
     balance_delta INT8 NOT NULL,
     PRIMARY KEY (block_hash, lock_hash)
 );
 
-CREATE INDEX IF NOT EXISTS idx_live_address_balance_delta_address
+CREATE INDEX idx_live_address_balance_delta_address
     ON {wallet}.live_address_balance_delta (lock_hash) INCLUDE (block_hash, balance_delta);"
     )
 }
@@ -1382,14 +1407,12 @@ mod tests {
     fn rendered_ddl_names_every_required_table_and_index() -> Result<(), PostgresStoreError> {
         let wallet_schema = "z_wallet_proj";
         let canonical_schema = "z_chain_truth";
-        let ddl = render_wallet_schema_ddl(wallet_schema, canonical_schema)?;
+        let ddl = render_wallet_schema_ddl(wallet_schema, canonical_schema, Network::ZcashRegtest)?;
 
         assert!(ddl.contains(&format!("CREATE SCHEMA IF NOT EXISTS {wallet_schema};")));
         for table in WALLET_REQUIRED_TABLES {
             assert!(
-                ddl.contains(&format!(
-                    "CREATE TABLE IF NOT EXISTS {wallet_schema}.{table}"
-                )),
+                ddl.contains(&format!("CREATE TABLE {wallet_schema}.{table}")),
                 "missing table {table} in DDL"
             );
         }
@@ -1419,7 +1442,7 @@ mod tests {
     -> Result<(), PostgresStoreError> {
         let max_wallet = "w".repeat(63);
         let max_canonical = "c".repeat(63);
-        let ddl = render_wallet_schema_ddl(&max_wallet, &max_canonical)?;
+        let ddl = render_wallet_schema_ddl(&max_wallet, &max_canonical, Network::ZcashRegtest)?;
         let index_names = wallet_required_index_names(&max_wallet)?;
         assert_eq!(index_names.len(), WALLET_REQUIRED_INDEX_SUFFIXES.len());
         for index_name in &index_names {
@@ -1428,7 +1451,7 @@ mod tests {
                 "index name {index_name} exceeds PostgreSQL 63-byte limit"
             );
             assert!(!index_name.contains(&max_wallet));
-            assert!(ddl.contains(&format!("INDEX IF NOT EXISTS {index_name}")));
+            assert!(ddl.contains(&format!("INDEX {index_name}")));
         }
         assert!(!ddl.contains(&format!("idx_{max_wallet}_")));
         Ok(())
@@ -1441,7 +1464,7 @@ mod tests {
         let canonical_schema = "beta_chain_truth";
         let roles = WalletSchemaRoles::new("role_owner", "role_writer", "role_reader")?;
 
-        let ddl = render_wallet_schema_ddl(wallet_schema, canonical_schema)?;
+        let ddl = render_wallet_schema_ddl(wallet_schema, canonical_schema, Network::ZcashRegtest)?;
         let grants = render_wallet_role_grants_ddl(wallet_schema, canonical_schema, &roles)?;
         let displace_sql = displace_live_blocks_sql(wallet_schema)?;
         let admit_sql = admit_live_block_sql(wallet_schema)?;
@@ -1479,8 +1502,12 @@ mod tests {
             "pg_catalog_copy",
             "information_schema",
         ] {
-            assert!(render_wallet_schema_ddl(invalid, canonical_schema).is_err());
-            assert!(render_wallet_schema_ddl(wallet_schema, invalid).is_err());
+            assert!(
+                render_wallet_schema_ddl(invalid, canonical_schema, Network::ZcashRegtest).is_err()
+            );
+            assert!(
+                render_wallet_schema_ddl(wallet_schema, invalid, Network::ZcashRegtest).is_err()
+            );
             assert!(WalletSchemaRoles::new(invalid, "role_writer", "role_reader").is_err());
             assert!(displace_live_blocks_sql(invalid).is_err());
             assert!(admit_live_block_sql(invalid).is_err());
@@ -1546,7 +1573,7 @@ mod tests {
 
     #[test]
     fn control_ddl_contains_head_check_constraints() -> Result<(), PostgresStoreError> {
-        let ddl = render_wallet_schema_ddl("w_s", "c_s")?;
+        let ddl = render_wallet_schema_ddl("w_s", "c_s", Network::ZcashRegtest)?;
         for required_fragment in [
             "schema_version = 1",
             "value_encoding_version = 1",
@@ -1640,7 +1667,7 @@ mod tests {
 
     #[test]
     fn encoded_lock_checks_enforce_per_kind_lengths() -> Result<(), PostgresStoreError> {
-        let ddl = render_wallet_schema_ddl("w_s", "c_s")?;
+        let ddl = render_wallet_schema_ddl("w_s", "c_s", Network::ZcashRegtest)?;
         assert!(ddl.contains("octet_length(encoded_lock) = 0 THEN FALSE"));
         assert!(ddl.contains("get_byte(encoded_lock, 0) = 0 THEN octet_length(encoded_lock) >= 2"));
         assert!(

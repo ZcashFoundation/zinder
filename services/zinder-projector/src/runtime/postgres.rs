@@ -81,7 +81,7 @@ pub(super) async fn project_postgres_wallet(
     }
 
     wallet_probe
-        .ensure_wallet_schema_initialized(&canonical_pool.schema_name)
+        .ensure_wallet_schema_initialized(&canonical_pool.schema_name, config.network)
         .await?;
     complete_pending_phase(active_phase);
     *active_phase = Some(StartupPhase::RecoverState.start());

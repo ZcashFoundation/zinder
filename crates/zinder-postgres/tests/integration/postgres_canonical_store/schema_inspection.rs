@@ -1538,17 +1538,8 @@ async fn a_header_without_the_canonical_ledger_keeps_identity_and_network_first(
     env.execute_sql(&render_wallet_schema_ddl(
         &env.schema_name,
         "zpg_canonical_elsewhere",
+        Network::ZcashRegtest,
     )?)
-    .await?;
-    assert_eq!(
-        env.inspect_unchanged().await?,
-        StoreObservation::new(StoreContents::Unrecognized)
-    );
-    env.execute_sql(HEADER_ONLY).await?;
-    env.execute_sql(&format!(
-        "INSERT INTO {{schema}}.store_header VALUES ('wallet', '{}', 1, 1)",
-        regtest_name()
-    ))
     .await?;
     let observation = env.inspect_unchanged().await?;
     let wallet = wallet_header()?;

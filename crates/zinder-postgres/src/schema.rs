@@ -3,7 +3,7 @@
 use tokio_postgres::types::Type;
 use tokio_postgres::{Row, Transaction};
 use zinder_core::Network;
-use zinder_store::schema_admission::StoreIdentity;
+use zinder_store::schema_admission::{SchemaSupport, StoreIdentity};
 
 use crate::PostgresStoreError;
 use crate::canonical_admission::require_empty_in_txn;
@@ -267,18 +267,14 @@ fn render_tables_ddl(schema: &str, network: Network) -> String {
 /// changes either table afterwards, so no runtime role writes them. The
 /// ledger of a store created at its schema is empty.
 fn render_header_ddl(schema: &str, network: Network) -> String {
-    let identity = StoreIdentity::Canonical.as_str();
-    let support = canonical_schema_support();
-    let (written, floor) = (support.schema().get(), support.compat_floor().get());
-    let network = zinder_core::wire::encode_zinder_native_chain_name(network);
+    let header = render_store_header_ddl(
+        schema,
+        StoreIdentity::Canonical,
+        &canonical_schema_support(),
+        network,
+    );
     format!(
-        "CREATE TABLE {schema}.{HEADER_TABLE} (
-            id SMALLINT PRIMARY KEY CHECK (id = 1),
-            identity TEXT NOT NULL,
-            network TEXT NOT NULL,
-            schema_version INT4 NOT NULL CHECK (schema_version >= 1),
-            compat_floor INT4 NOT NULL CHECK (compat_floor BETWEEN 1 AND schema_version)
-        );
+        "{header}
 
         CREATE TABLE {schema}.{LEDGER_TABLE} (
             from_schema INT4 NOT NULL,
@@ -291,6 +287,28 @@ fn render_header_ddl(schema: &str, network: Network) -> String {
             started_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
             finished_at TIMESTAMPTZ NULL,
             CHECK ((completed_units IS NULL) = (total_units IS NULL))
+        );"
+    )
+}
+
+/// The single-row header table of an `identity` store, recorded at the schema
+/// this binary builds.
+pub(crate) fn render_store_header_ddl(
+    schema: &str,
+    identity: StoreIdentity,
+    support: &SchemaSupport,
+    network: Network,
+) -> String {
+    let identity = identity.as_str();
+    let (written, floor) = (support.schema().get(), support.compat_floor().get());
+    let network = zinder_core::wire::encode_zinder_native_chain_name(network);
+    format!(
+        "CREATE TABLE {schema}.{HEADER_TABLE} (
+            id SMALLINT PRIMARY KEY CHECK (id = 1),
+            identity TEXT NOT NULL,
+            network TEXT NOT NULL,
+            schema_version INT4 NOT NULL CHECK (schema_version >= 1),
+            compat_floor INT4 NOT NULL CHECK (compat_floor BETWEEN 1 AND schema_version)
         );
 
         INSERT INTO {schema}.{HEADER_TABLE} (id, identity, network, schema_version, compat_floor)
