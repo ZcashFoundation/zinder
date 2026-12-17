@@ -14,8 +14,9 @@ use zinder_proto::compat::lightwalletd::{
 };
 
 use crate::common::wire_diff::{
-    CaseOutcome, CaseVerdict, Expectation, ExpectedDifference, FieldDifference, Observed,
-    StreamEnd, differences, first_difference, judge, observe_stream_within,
+    COMPARISON_BUDGET, CaseOutcome, CaseVerdict, ComparisonDeadline, Expectation,
+    ExpectedDifference, FieldDifference, Observed, StreamEnd, differences, first_difference, judge,
+    observe_stream,
 };
 
 fn transaction(index: u64, fee: u32) -> CompactTx {
@@ -337,7 +338,7 @@ fn stalling_stream(
 
 #[tokio::test]
 async fn a_stream_that_stalls_keeps_its_prefix_and_ends_timed_out() -> Result<()> {
-    let observed = observe_stream_within(
+    let observed = observe_stream(
         Duration::from_millis(50),
         stalling_stream(vec![block(1, Vec::new())]),
     )
@@ -354,11 +355,11 @@ async fn a_stream_that_stalls_keeps_its_prefix_and_ends_timed_out() -> Result<()
 #[tokio::test]
 async fn different_prefixes_followed_by_stalls_fail_even_when_covered() -> Result<()> {
     let (zinder, reference) = tokio::join!(
-        observe_stream_within(
+        observe_stream(
             Duration::from_millis(50),
             stalling_stream(vec![block(1, Vec::new())])
         ),
-        observe_stream_within(
+        observe_stream(
             Duration::from_millis(50),
             stalling_stream(vec![block(2, Vec::new())])
         ),
@@ -392,8 +393,8 @@ async fn different_prefixes_followed_by_stalls_fail_even_when_covered() -> Resul
 #[tokio::test]
 async fn identical_stalled_streams_still_fail() {
     let (zinder, reference) = tokio::join!(
-        observe_stream_within(Duration::from_millis(50), stalling_stream(Vec::new())),
-        observe_stream_within(Duration::from_millis(50), stalling_stream(Vec::new())),
+        observe_stream(Duration::from_millis(50), stalling_stream(Vec::new())),
+        observe_stream(Duration::from_millis(50), stalling_stream(Vec::new())),
     );
     let judgement = judge(
         vec![(
@@ -428,5 +429,83 @@ fn names_fields_of_a_named_projection() -> Result<()> {
         }),
     )?;
     assert_eq!(difference.path, "Reply.pq_compact_support");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_call_after_the_comparison_deadline_reports_its_prefix_at_once() -> Result<()> {
+    let deadline = ComparisonDeadline::after(Duration::ZERO);
+    assert!(deadline.expired());
+    assert_eq!(deadline.call_timeout(), Duration::ZERO);
+    let started = std::time::Instant::now();
+    let (zinder, reference) = tokio::join!(
+        observe_stream(
+            deadline.call_timeout(),
+            stalling_stream(vec![block(1, Vec::new())])
+        ),
+        observe_stream(
+            deadline.call_timeout(),
+            stalling_stream(vec![block(2, Vec::new())])
+        ),
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    let judgement = judge(
+        vec![("stalled".to_owned(), CaseOutcome::of(&zinder, &reference))],
+        &[],
+    );
+    let CaseVerdict::TimedOut(Some(first)) = &judgement.verdicts[0].1 else {
+        return Err(eyre!(
+            "expected a timed-out verdict naming the prefix difference"
+        ));
+    };
+    assert_eq!(first.path, "Stream.messages[0].height");
+    Ok(())
+}
+
+/// The `ci-live` runner must outlast a differential test's comparison
+/// budget by enough to open the servers and log the report.
+#[test]
+fn the_ci_live_runner_outlasts_the_comparison_budget() -> Result<()> {
+    let config_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.config/nextest.toml");
+    let config: toml::Table = std::fs::read_to_string(config_path)?.parse()?;
+    let overrides = config
+        .get("profile")
+        .and_then(|profile| profile.get("ci-live"))
+        .and_then(|ci_live| ci_live.get("overrides"))
+        .and_then(toml::Value::as_array)
+        .ok_or_else(|| eyre!("the ci-live profile has no overrides"))?;
+    let differential = overrides
+        .iter()
+        .find(|entry| {
+            entry.get("filter").and_then(toml::Value::as_str)
+                == Some("test(/live::lightwalletd_differential::/)")
+                && entry.get("slow-timeout").is_some()
+        })
+        .ok_or_else(|| eyre!("no ci-live slow-timeout override for the differential suite"))?;
+    let slow_timeout = differential
+        .get("slow-timeout")
+        .ok_or_else(|| eyre!("the override has no slow-timeout"))?;
+    let period_seconds: u64 = slow_timeout
+        .get("period")
+        .and_then(toml::Value::as_str)
+        .and_then(|period| period.strip_suffix('s'))
+        .ok_or_else(|| eyre!("the slow-timeout period is not in seconds"))?
+        .parse()?;
+    let terminate_after = slow_timeout
+        .get("terminate-after")
+        .and_then(toml::Value::as_integer)
+        .ok_or_else(|| eyre!("the slow-timeout has no terminate-after"))?;
+    let runner_limit = Duration::from_secs(period_seconds * u64::try_from(terminate_after)?);
+    assert!(
+        runner_limit >= COMPARISON_BUDGET + Duration::from_secs(60),
+        "nextest terminates after {runner_limit:?}, too soon after the {COMPARISON_BUDGET:?} budget"
+    );
+    assert_eq!(
+        differential
+            .get("retries")
+            .and_then(toml::Value::as_integer),
+        Some(0)
+    );
     Ok(())
 }

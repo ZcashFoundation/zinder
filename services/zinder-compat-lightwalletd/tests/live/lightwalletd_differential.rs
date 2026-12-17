@@ -68,8 +68,8 @@ use super::parity_against_lightwalletd::{
     broadcast_parity_transparent_spend, open_parity_clients, parity_transparent_address,
 };
 use crate::common::wire_diff::{
-    CaseOutcome, CaseVerdict, Expectation, ExpectedDifference, FieldDifference, Observed,
-    StreamEnd, judge, observe_stream, observe_unary,
+    COMPARISON_BUDGET, CaseOutcome, CaseVerdict, ComparisonDeadline, Expectation,
+    ExpectedDifference, FieldDifference, Observed, StreamEnd, judge, observe_stream, observe_unary,
 };
 
 /// The methods the suite compares. A closed set, so a known divergence
@@ -397,6 +397,8 @@ type Client = CompactTxStreamerClient<Channel>;
 struct Servers {
     zinder: Client,
     reference: Client,
+    /// When the test's calls must have finished; see [`COMPARISON_BUDGET`].
+    deadline: ComparisonDeadline,
 }
 
 /// Sends the same request to both servers concurrently. The request
@@ -405,17 +407,19 @@ macro_rules! observe_both {
     ($servers:expr, unary $method:ident, $request:expr) => {{
         let mut zinder = $servers.zinder.clone();
         let mut reference = $servers.reference.clone();
+        let timeout = $servers.deadline.call_timeout();
         tokio::join!(
-            observe_unary(zinder.$method($request)),
-            observe_unary(reference.$method($request)),
+            observe_unary(timeout, zinder.$method($request)),
+            observe_unary(timeout, reference.$method($request)),
         )
     }};
     ($servers:expr, stream $method:ident, $request:expr) => {{
         let mut zinder = $servers.zinder.clone();
         let mut reference = $servers.reference.clone();
+        let timeout = $servers.deadline.call_timeout();
         tokio::join!(
-            observe_stream(zinder.$method($request)),
-            observe_stream(reference.$method($request)),
+            observe_stream(timeout, zinder.$method($request)),
+            observe_stream(timeout, reference.$method($request)),
         )
     }};
 }
@@ -612,7 +616,11 @@ async fn open_fence() -> Result<Option<(Servers, Fence, LiveTestEnv)>> {
     let Some((zinder, reference)) = open_parity_clients().await? else {
         return Ok(None);
     };
-    let mut servers = Servers { zinder, reference };
+    let mut servers = Servers {
+        zinder,
+        reference,
+        deadline: ComparisonDeadline::after(COMPARISON_BUDGET),
+    };
     let schedule = node_schedule(&env).await?;
     let fence = discover_fence(&mut servers, &schedule).await?;
     Ok(Some((servers, fence, env)))
@@ -640,15 +648,16 @@ async fn discover_fence(
     servers: &mut Servers,
     schedule: &NetworkUpgradeActivations,
 ) -> Result<Fence> {
-    let zinder_tip = servers
-        .zinder
-        .get_latest_block(ChainSpec {})
-        .await?
+    let timeout = servers.deadline.call_timeout();
+    let (zinder_tip, reference_tip) = tokio::join!(
+        tokio::time::timeout(timeout, servers.zinder.get_latest_block(ChainSpec {})),
+        tokio::time::timeout(timeout, servers.reference.get_latest_block(ChainSpec {})),
+    );
+    let zinder_tip = zinder_tip
+        .map_err(|_| eyre!("Zinder GetLatestBlock timed out after {timeout:?}"))??
         .into_inner();
-    let reference_tip = servers
-        .reference
-        .get_latest_block(ChainSpec {})
-        .await?
+    let reference_tip = reference_tip
+        .map_err(|_| eyre!("the reference GetLatestBlock timed out after {timeout:?}"))??
         .into_inner();
     if zinder_tip.height != reference_tip.height {
         return Err(eyre!(
@@ -1132,7 +1141,7 @@ async fn wait_for_pending(
             );
             return Ok(());
         }
-        if started.elapsed() >= MEMPOOL_WAIT {
+        if started.elapsed() >= MEMPOOL_WAIT || servers.deadline.expired() {
             return Err(eyre!(
                 "after {MEMPOOL_WAIT:?}, Zinder lacks {zinder_missing} and the reference lacks \
                  {reference_missing} of the {} seeded pending transactions",

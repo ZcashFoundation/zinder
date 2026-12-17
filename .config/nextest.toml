@@ -209,6 +209,17 @@ rocksdb-tip-replay = { max-threads = 2 }
 node-mutating = { max-threads = 1 }
 
 [[profile.ci-live.overrides]]
+# Each differential parity test stops calling the servers when its comparison
+# budget (`COMPARISON_BUDGET` in the compat crate's tests/common/wire_diff.rs)
+# expires, then reports every case. The runner allows that budget plus a
+# minute for setup and the report. The suite compares a fixed fence, so a
+# retry repeats the same outcome; the mempool test would also broadcast a
+# second spend.
+filter = "test(/live::lightwalletd_differential::/)"
+slow-timeout = { period = "60s", terminate-after = 3 }
+retries = 0
+
+[[profile.ci-live.overrides]]
 # This test intentionally broadcasts into the shared regtest mempool. A retry
 # would replay the same spend against the same node state and fail as a
 # double-spend rather than exercising parity.

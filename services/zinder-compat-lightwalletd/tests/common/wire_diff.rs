@@ -21,7 +21,37 @@ use tonic::{Code, Response, Status};
 
 /// Longest a single call, including draining its stream, may take before the
 /// observation records a timeout instead.
-const CALL_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Longest one differential test may spend from opening the servers to its
+/// last call.
+///
+/// Calls after it expires time out at once, so the test reports every case,
+/// with the stream prefixes that arrived, well before the `ci-live`
+/// override for `live::lightwalletd_differential` terminates it.
+pub(crate) const COMPARISON_BUDGET: Duration = Duration::from_secs(120);
+
+/// When one differential test's calls must have finished.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ComparisonDeadline(Instant);
+
+impl ComparisonDeadline {
+    /// A deadline `budget` from now.
+    pub(crate) fn after(budget: Duration) -> Self {
+        Self(Instant::now() + budget)
+    }
+
+    /// The timeout for the next call: the call timeout, or less when the
+    /// deadline is nearer, and zero once it has passed.
+    pub(crate) fn call_timeout(self) -> Duration {
+        CALL_TIMEOUT.min(self.0.saturating_duration_since(Instant::now()))
+    }
+
+    /// Whether the deadline has passed.
+    pub(crate) fn expired(self) -> bool {
+        Instant::now() >= self.0
+    }
+}
 
 /// How a server-streaming call ended after its last message.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -71,26 +101,16 @@ impl<T> Observed<T> {
     }
 }
 
-/// Runs one unary call and records what the wallet sees.
+/// Runs one unary call and records what the wallet sees within `timeout`.
 pub(crate) async fn observe_unary<T>(
+    timeout: Duration,
     call: impl Future<Output = Result<Response<T>, Status>>,
 ) -> Observed<T> {
-    match tokio::time::timeout(CALL_TIMEOUT, call).await {
+    match tokio::time::timeout(timeout, call).await {
         Err(_elapsed) => Observed::TimedOut,
         Ok(Ok(response)) => Observed::Reply(response.into_inner()),
         Ok(Err(status)) => Observed::Status(status.code()),
     }
-}
-
-/// Runs one server-streaming call, drains it, and records what the wallet
-/// sees, within the call timeout.
-pub(crate) async fn observe_stream<T, S>(
-    call: impl Future<Output = Result<Response<S>, Status>>,
-) -> Observed<T>
-where
-    S: Stream<Item = Result<T, Status>> + Unpin,
-{
-    observe_stream_within(CALL_TIMEOUT, call).await
 }
 
 /// Runs one server-streaming call and drains it until `timeout` expires.
@@ -99,7 +119,7 @@ where
 /// same to a wallet, so both become a stream with no messages. A stream that
 /// is still open at the deadline keeps the messages it delivered and ends in
 /// [`StreamEnd::TimedOut`].
-pub(crate) async fn observe_stream_within<T, S>(
+pub(crate) async fn observe_stream<T, S>(
     timeout: Duration,
     call: impl Future<Output = Result<Response<S>, Status>>,
 ) -> Observed<T>

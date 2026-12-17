@@ -1329,8 +1329,10 @@ both servers and compares everything a wallet observes: every decoded field,
 message order, how a stream ends, and status codes. It logs a `PASS`, `FAIL`,
 or `KNOWN` line per case. A failing case names the first unexpected differing
 field, such as `Stream.messages[3].vtx[0].pq_vout[1]`. A call that does not
-finish within 60 seconds fails its case, keeping the stream messages that
-arrived.
+finish within 30 seconds fails its case, keeping the stream messages that
+arrived. Each test has a 120-second comparison budget, after which its
+remaining calls time out at once so it can report every case. The `ci-live`
+profile gives these tests 180 seconds and no retries.
 
 The requests come from the chain the node serves: the blocks around every
 upgrade activation, the tip by height and by hash, a future height, ranges
