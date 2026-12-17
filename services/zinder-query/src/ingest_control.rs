@@ -151,24 +151,38 @@ impl AdmittedIngestControl {
         attestation
     }
 
-    /// Records the attestation a `WriterStatus` response carried. A response
-    /// without one, from a writer that has not observed its node yet, keeps
-    /// the last attestation, which ages on its own.
+    /// Records the attestation a `WriterStatus` response carried.
+    ///
+    /// A response without a usable attestation, from a writer that has not
+    /// observed its node yet, keeps the last one, which ages on its own, only
+    /// while the writer still reports the schedule revision that attestation
+    /// was made with. A writer that reports another revision, such as one
+    /// restarted onto a revised schedule, has superseded it, so the reader
+    /// forgets it rather than let it vouch for the older table.
     fn record_writer_freshness(&self, writer_status: &WriterStatusResponse) {
-        let Some(message) = writer_status.freshness.as_ref() else {
-            return;
-        };
-        match decode_chain_freshness(message) {
-            Ok(freshness) if freshness.observed_at.is_some() => {
-                *self.writer_freshness.lock() = Some(WriterAttestation {
+        let revision = writer_status.network_upgrade_schedule_revision;
+        let observed = writer_status.freshness.as_ref().and_then(|message| {
+            match decode_chain_freshness(message) {
+                Ok(freshness) if freshness.observed_at.is_some() => Some(freshness),
+                Ok(_) => None,
+                Err(error) => {
+                    tracing::debug!(%error, "ignored a malformed writer freshness attestation");
+                    None
+                }
+            }
+        });
+        let mut cached = self.writer_freshness.lock();
+        match observed {
+            Some(freshness) => {
+                *cached = Some(WriterAttestation {
                     freshness,
-                    network_upgrade_schedule_revision: writer_status
-                        .network_upgrade_schedule_revision,
+                    network_upgrade_schedule_revision: revision,
                 });
             }
-            Ok(_) => {}
-            Err(error) => {
-                tracing::debug!(%error, "ignored a malformed writer freshness attestation");
+            None => {
+                if cached.is_some_and(|last| last.network_upgrade_schedule_revision != revision) {
+                    *cached = None;
+                }
             }
         }
     }
@@ -815,6 +829,83 @@ mod tests {
         let untyped_miss = typed_ingest_control_status(Status::not_found("no such transaction"));
         assert_eq!(untyped_miss.code(), Code::NotFound);
         assert_eq!(reason_of(&untyped_miss), None);
+    }
+
+    fn current_attestation_message() -> chain::ChainFreshness {
+        zinder_proto::wire::chain_freshness_message(&zinder_core::ChainFreshness::observed(
+            zinder_core::ChainFreshnessState::Current,
+            std::time::SystemTime::now(),
+            Duration::ZERO,
+            Some(zinder_core::BlockId::new(
+                zinder_core::BlockHeight::new(3),
+                zinder_core::BlockHash::from_bytes([3; 32]),
+            )),
+            zinder_core::UpstreamHeights::default(),
+        ))
+    }
+
+    /// A writer that reports another schedule revision without a usable
+    /// attestation, absent or malformed, has superseded the one the reader
+    /// kept, which then vouches for nothing.
+    #[tokio::test]
+    async fn a_new_schedule_revision_without_an_attestation_forgets_the_last_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut malformed = current_attestation_message();
+        if let Some(block) = malformed.confirmed_block.as_mut() {
+            block.block_hash = "not-a-hash".to_owned();
+        }
+        for unusable in [None, Some(malformed)] {
+            let fixture = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
+            let admitted =
+                AdmittedIngestControl::connect(fixture.endpoint(), None, Network::ZcashRegtest)
+                    .await?;
+            fixture.set_freshness(Some(current_attestation_message()));
+            fixture.set_network_upgrade_schedule_revision(Some(4));
+            admitted.probe_health().await?;
+            let kept = admitted.writer_attestation();
+            assert_eq!(
+                kept.freshness.state,
+                zinder_core::ChainFreshnessState::Current
+            );
+            assert_eq!(kept.network_upgrade_schedule_revision, Some(4));
+
+            fixture.set_freshness(unusable);
+            fixture.set_network_upgrade_schedule_revision(Some(5));
+            admitted.probe_health().await?;
+            let forgotten = admitted.writer_attestation();
+            assert_eq!(forgotten, crate::WriterAttestation::unknown());
+            assert_eq!(
+                forgotten
+                    .for_network_upgrade_schedule(Some(4))
+                    .confirmed_block,
+                None
+            );
+            fixture.shutdown().await?;
+        }
+        Ok(())
+    }
+
+    /// A writer still on the same schedule revision that has not observed its
+    /// node keeps the reader's last attestation, which ages on its own.
+    #[tokio::test]
+    async fn the_same_schedule_revision_without_an_attestation_keeps_the_last_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
+        let admitted =
+            AdmittedIngestControl::connect(fixture.endpoint(), None, Network::ZcashRegtest).await?;
+        fixture.set_freshness(Some(current_attestation_message()));
+        fixture.set_network_upgrade_schedule_revision(Some(4));
+        admitted.probe_health().await?;
+        fixture.set_freshness(None);
+        admitted.probe_health().await?;
+        let kept = admitted.writer_attestation();
+        assert_eq!(
+            kept.freshness.state,
+            zinder_core::ChainFreshnessState::Current
+        );
+        assert_eq!(kept.network_upgrade_schedule_revision, Some(4));
+        fixture.shutdown().await?;
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]

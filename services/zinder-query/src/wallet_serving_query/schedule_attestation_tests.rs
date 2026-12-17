@@ -59,11 +59,29 @@ fn read_pair(
     )?))
 }
 
-/// Reads the schedule through the adapter and decodes the attestation it
-/// relayed.
+/// One schedule row as the wire carries it: branch id, name, and height.
+type ActivationRow = (u32, String, u32);
+
+/// The rows `activations` answers with.
+fn activation_rows(activations: &NetworkUpgradeActivations) -> Vec<ActivationRow> {
+    activations
+        .activations()
+        .iter()
+        .map(|upgrade| {
+            (
+                upgrade.branch_id.value(),
+                upgrade.name.clone(),
+                upgrade.activation_height.value(),
+            )
+        })
+        .collect()
+}
+
+/// Reads the schedule through the adapter and decodes the rows and the
+/// attestation it relayed.
 async fn served_schedule<Q>(
     adapter: &NativeIndexGrpcAdapter<Q>,
-) -> Result<(usize, ChainFreshness), Box<dyn Error>>
+) -> Result<(Vec<ActivationRow>, ChainFreshness), Box<dyn Error>>
 where
     NativeIndexGrpcAdapter<Q>: ChainIndexService,
 {
@@ -77,10 +95,12 @@ where
         .chain_view
         .and_then(|view| view.freshness)
         .ok_or("the schedule answer carried no attestation")?;
-    Ok((
-        response.activations.len(),
-        decode_chain_freshness(&freshness)?,
-    ))
+    let rows = response
+        .activations
+        .into_iter()
+        .map(|row| (row.consensus_branch_id, row.name, row.activation_height))
+        .collect();
+    Ok((rows, decode_chain_freshness(&freshness)?))
 }
 
 /// A same-tip schedule revision is not attested with the older table.
@@ -96,6 +116,9 @@ async fn a_same_tip_schedule_revision_is_not_attested_until_the_pair_holds_it()
     let chain = ChainFixture::new(network).extend_blocks(3);
     let activations = sample_regtest_upgrade_activations();
     let revised = with_a_later_upgrade(&activations, BlockHeight::new(3))?;
+    // The revision moves one height, so only the rows themselves tell the
+    // two tables apart.
+    assert_ne!(activation_rows(&activations), activation_rows(&revised));
     let mut writer =
         CanonicalWriterFixture::publish(&CanonicalBaseline::new(&chain), &activations)?;
     let mut held = writer.serving_store_fixture()?;
@@ -130,7 +153,7 @@ async fn a_same_tip_schedule_revision_is_not_attested_until_the_pair_holds_it()
     let adapter = NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default());
 
     let (stale_rows, stale) = served_schedule(&adapter).await?;
-    assert_eq!(stale_rows, activations.activations().len());
+    assert_eq!(stale_rows, activation_rows(&activations));
     assert_eq!(stale.state, ChainFreshnessState::Unknown);
     assert_eq!(stale.confirmed_block, None);
 
@@ -138,7 +161,7 @@ async fn a_same_tip_schedule_revision_is_not_attested_until_the_pair_holds_it()
     assert_eq!(revised_pair.chain_epoch().visible_tip_hash, tip.hash);
     slot.publish_for_test(revised_pair);
     let (current_rows, current) = served_schedule(&adapter).await?;
-    assert_eq!(current_rows, revised.activations().len());
+    assert_eq!(current_rows, activation_rows(&revised));
     assert_eq!(current.state, ChainFreshnessState::Current);
     assert_eq!(current.confirmed_block, Some(tip));
     Ok(())

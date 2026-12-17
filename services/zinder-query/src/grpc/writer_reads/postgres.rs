@@ -70,7 +70,10 @@ pub struct PostgresLiveMempool {
 #[derive(Clone, Copy, Debug)]
 struct CachedFreshness {
     attestation: WriterAttestation,
-    read_at: Instant,
+    /// When the read was requested. The database aged the attestation at
+    /// some point before it answered, so counting from the request never
+    /// leaves the round trip out of a later response's age.
+    requested_at: Instant,
 }
 
 /// Which cursor a mempool read decoded, which names its refusal.
@@ -105,33 +108,23 @@ impl PostgresLiveMempool {
     /// in the same statement.
     ///
     /// Responses within [`FRESHNESS_REUSE`] of one read share it, with the
-    /// time since the read added to its age. A failed read or a store whose
+    /// time since the read was requested added to its age. A failed read or a store whose
     /// writer has published nothing returns [`WriterAttestation::unknown`].
     pub(super) async fn writer_attestation(&self) -> WriterAttestation {
-        if let Some(cached) = *self.freshness.lock()
-            && cached.read_at.elapsed() < FRESHNESS_REUSE
-        {
-            return aged(cached);
-        }
-        let attestation = match self.reader.writer_attestation().await {
-            Ok(Some(read)) => WriterAttestation {
-                freshness: read.freshness,
-                network_upgrade_schedule_revision: Some(read.network_upgrade_schedule_revision),
-            },
-            Ok(None) => WriterAttestation::unknown(),
-            Err(error) => {
-                tracing::debug!(%error, "could not read postgres writer freshness");
-                WriterAttestation::unknown()
+        reuse_or_read(&self.freshness, async {
+            match self.reader.writer_attestation().await {
+                Ok(Some(read)) => WriterAttestation {
+                    freshness: read.freshness,
+                    network_upgrade_schedule_revision: Some(read.network_upgrade_schedule_revision),
+                },
+                Ok(None) => WriterAttestation::unknown(),
+                Err(error) => {
+                    tracing::debug!(%error, "could not read postgres writer freshness");
+                    WriterAttestation::unknown()
+                }
             }
-        };
-        // The database aged the attestation when the statement ran, so only
-        // time after the read returns adds to it.
-        let cached = CachedFreshness {
-            attestation,
-            read_at: Instant::now(),
-        };
-        *self.freshness.lock() = Some(cached);
-        aged(cached)
+        })
+        .await
     }
 
     /// Looks `transaction_id` up in the mempool tables, answering at the
@@ -442,13 +435,84 @@ where
     }
 }
 
-/// Returns the cached attestation with the time since its read added to its
-/// age.
+/// Returns the attestation `cache` holds while it is within
+/// [`FRESHNESS_REUSE`], or awaits `read` and caches its answer from the time
+/// it was requested.
+async fn reuse_or_read(
+    cache: &Mutex<Option<CachedFreshness>>,
+    read: impl Future<Output = WriterAttestation>,
+) -> WriterAttestation {
+    if let Some(cached) = *cache.lock()
+        && cached.requested_at.elapsed() < FRESHNESS_REUSE
+    {
+        return aged(cached);
+    }
+    let requested_at = Instant::now();
+    let attestation = read.await;
+    let cached = CachedFreshness {
+        attestation,
+        requested_at,
+    };
+    *cache.lock() = Some(cached);
+    aged(cached)
+}
+
+/// Returns the cached attestation with the time since its read was requested
+/// added to its age.
 fn aged(cached: CachedFreshness) -> WriterAttestation {
     let mut attestation = cached.attestation;
     attestation.freshness.age = attestation
         .freshness
         .age
-        .map(|age| age.saturating_add(cached.read_at.elapsed()));
+        .map(|age| age.saturating_add(cached.requested_at.elapsed()));
     attestation
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::SystemTime;
+
+    use zinder_core::{ChainFreshness, ChainFreshnessState, UpstreamHeights};
+
+    use super::*;
+
+    const DATABASE_ROUND_TRIP: Duration = Duration::from_millis(40);
+    const DATABASE_AGE: Duration = Duration::from_secs(19);
+
+    fn read_by_the_database() -> WriterAttestation {
+        WriterAttestation {
+            freshness: ChainFreshness::observed(
+                ChainFreshnessState::Current,
+                SystemTime::now(),
+                DATABASE_AGE,
+                None,
+                UpstreamHeights::default(),
+            ),
+            network_upgrade_schedule_revision: Some(1),
+        }
+    }
+
+    /// The database ages the attestation while its statement runs, so the
+    /// response that waited for it and every response reusing it count the
+    /// round trip.
+    #[tokio::test]
+    async fn a_reused_read_counts_the_round_trip_before_the_database_answered()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cache = Mutex::new(None);
+        let first = reuse_or_read(&cache, async {
+            tokio::time::sleep(DATABASE_ROUND_TRIP).await;
+            read_by_the_database()
+        })
+        .await;
+        // A second database read would answer without an age.
+        let reused = reuse_or_read(&cache, async { WriterAttestation::unknown() }).await;
+        for attestation in [first, reused] {
+            let age = attestation.freshness.age.ok_or("the read carries an age")?;
+            assert!(
+                age >= DATABASE_AGE + DATABASE_ROUND_TRIP,
+                "age {age:?} leaves out the round trip"
+            );
+        }
+        Ok(())
+    }
 }

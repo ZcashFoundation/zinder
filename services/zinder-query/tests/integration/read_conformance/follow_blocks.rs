@@ -28,8 +28,8 @@ use tokio_util::sync::CancellationToken;
 use tonic::{Code, Status, Streaming, transport::server::Router};
 use tonic_types::StatusExt as _;
 use zinder_core::{
-    BlockHeight, BlockId, ChainFreshness, ChainFreshnessState, Network, UpstreamHeights,
-    wire::decode_rpc_block_hash_hex,
+    BlockHeight, BlockId, ChainFreshness, ChainFreshnessState, Network, NetworkUpgradeActivations,
+    UpstreamHeights, wire::decode_rpc_block_hash_hex,
 };
 use zinder_proto::{
     v1::chain::{self, follow_blocks_request::Start, follow_blocks_step::Step},
@@ -640,17 +640,23 @@ pub(crate) async fn a_same_tip_schedule_revision_is_attested_only_with_its_table
         )
     };
 
+    let original_rows = activation_rows(&activations);
+    let revised =
+        super::chain_index::schedule_with_a_later_upgrade_above(&activations, tip.height)?;
+    let revised_rows = activation_rows(&revised);
+    // The revision moves one height, so only the rows themselves tell the
+    // two tables apart.
+    assert_ne!(original_rows, revised_rows);
+
     writer.report_schedule_revision(admitted_schedule_revision(&mut harness)?);
     writer.attest(&attest_current()).await?;
     let (rows, served) = served_schedule_until(&mut endpoint, |_, freshness| {
         freshness.state == ChainFreshnessState::Current
     })
     .await?;
-    assert_eq!(rows, activations.activations().len());
+    assert_eq!(rows, original_rows);
     assert_eq!(served.confirmed_block, Some(tip));
 
-    let revised =
-        super::chain_index::schedule_with_a_later_upgrade_above(&activations, tip.height)?;
     harness.admit_upgrade_schedule(&revised)?;
     writer.report_schedule_revision(admitted_schedule_revision(&mut harness)?);
     writer.attest(&attest_current()).await?;
@@ -658,16 +664,16 @@ pub(crate) async fn a_same_tip_schedule_revision_is_attested_only_with_its_table
         freshness.state != ChainFreshnessState::Current
     })
     .await?;
-    assert_eq!(rows, activations.activations().len());
+    assert_eq!(rows, original_rows);
     assert_eq!(stale.state, ChainFreshnessState::Unknown);
     assert_eq!(stale.confirmed_block, None);
 
     endpoint.publish(&mut harness)?;
     let (rows, current) = served_schedule_until(&mut endpoint, |rows, freshness| {
-        rows == revised.activations().len() && freshness.state == ChainFreshnessState::Current
+        *rows == revised_rows && freshness.state == ChainFreshnessState::Current
     })
     .await?;
-    assert_eq!(rows, revised.activations().len());
+    assert_eq!(rows, revised_rows);
     assert_eq!(current.confirmed_block, Some(tip));
     endpoint.shut_down().await
 }
@@ -681,12 +687,30 @@ fn admitted_schedule_revision<H: ReaderHarness>(harness: &mut H) -> eyre::Result
         .map(zinder_store::CanonicalActivationSchedule::revision))
 }
 
-/// Reads the schedule with its chain view until `accept` takes the number of
+/// One schedule row as the wire carries it: branch id, name, and height.
+type ActivationRow = (u32, String, u32);
+
+/// The rows `activations` answers with.
+fn activation_rows(activations: &NetworkUpgradeActivations) -> Vec<ActivationRow> {
+    activations
+        .activations()
+        .iter()
+        .map(|upgrade| {
+            (
+                upgrade.branch_id.value(),
+                upgrade.name.clone(),
+                upgrade.activation_height.value(),
+            )
+        })
+        .collect()
+}
+
+/// Reads the schedule with its chain view until `accept` takes the served
 /// rows and the relayed attestation, and returns both.
 async fn served_schedule_until(
     endpoint: &mut FollowEndpoint,
-    accept: impl Fn(usize, &ChainFreshness) -> bool,
-) -> eyre::Result<(usize, ChainFreshness)> {
+    accept: impl Fn(&Vec<ActivationRow>, &ChainFreshness) -> bool,
+) -> eyre::Result<(Vec<ActivationRow>, ChainFreshness)> {
     let deadline = Instant::now() + STEP_WAIT;
     loop {
         let response = endpoint
@@ -702,13 +726,17 @@ async fn served_schedule_until(
             .and_then(|chain_view| chain_view.freshness)
             .ok_or_else(|| eyre!("the schedule's chain view omitted its freshness"))?;
         let freshness = decode_chain_freshness(&freshness)?;
-        let rows = response.activations.len();
-        if accept(rows, &freshness) {
+        let rows = response
+            .activations
+            .into_iter()
+            .map(|row| (row.consensus_branch_id, row.name, row.activation_height))
+            .collect::<Vec<_>>();
+        if accept(&rows, &freshness) {
             return Ok((rows, freshness));
         }
         ensure!(
             Instant::now() < deadline,
-            "the schedule was answered with {rows} rows and {freshness:?}"
+            "the schedule was answered with {rows:?} and {freshness:?}"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
