@@ -62,7 +62,7 @@ NODES = (
     "scripts/validate-cbb-interop-report.sh", "scripts/install-ci-tool.sh",
     ".github/ci-tools.lock", "scripts/check-release-qualification.py",
     "scripts/load-nu8-regtest-chain.sh", "scripts/verify-nu8-regtest.sh",
-    "scripts/start-parity-zinder.sh",
+    "scripts/start-parity-zinder.sh", "test-vectors/**",
 )
 DARKSIDE = (
     "Cargo.lock", "rust-toolchain.toml", ".cargo/**", "crates/zinder-proto/**",
