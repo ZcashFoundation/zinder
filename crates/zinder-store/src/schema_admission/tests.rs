@@ -19,6 +19,7 @@ mod actor_inputs;
 mod defective_headers;
 mod off_branch_fence;
 mod owner_handoff;
+mod published_floor;
 mod rebuild_triggers;
 mod replay_health;
 mod request_target;

@@ -501,8 +501,8 @@ impl SourceStanding {
 /// [`ReplacementReason::RebuildTrigger`] request is recorded beside no
 /// staged generation and targets exactly the READY active header, floor
 /// included; a [`ReplacementReason::StagedSource`] request targets the
-/// stage's schema, and exactly the active header when the stage has the
-/// active schema.
+/// stage's schema, never below a READY active generation's floor, and
+/// exactly the active header when the stage has the active schema.
 ///
 /// A [`ReplacementReason::RebuildTrigger`] request retires the READY active
 /// generation it was recorded beside, as the trigger does for the writer. A
@@ -613,4 +613,8 @@ pub enum RequestDefect {
     /// from the active floor. A replacement keeps the active header, so
     /// promoting it would change which binaries the store admits.
     FloorDiffers,
+    /// A replacement of a newer staged generation whose target floor is
+    /// below the READY active generation's floor. Promoting it would admit
+    /// binaries the published generation refuses.
+    FloorBelowActive,
 }

@@ -1379,6 +1379,18 @@ Otherwise:
   population, which only a writer built for exactly its S performs. An
   active generation older than B is replaced at B's header.
 
+A READY active generation has published its F: it admits exactly the
+binaries at or above it. Every fresh generation that replaces it at a newer
+S, whether it supersedes the active generation directly, a stale stage, or
+a newer stage that can never become current, takes the higher of the READY
+active F and B's own fresh-store F, on both engines. A stale or failed stage
+was never published, so its F binds nothing, and an unfinished active
+generation never served, so its F binds nothing either. A newer stage whose
+F is below the READY active F is never resumed or promoted: the writer and
+owner refuse with `REBUILD_REQUIRED` and `retire_staged_generation`
+(`staged_floor_below_active`). A binary newer than that stage replaces it as
+stale instead, at the READY active F or above.
+
 On PostgreSQL the owner's `Initialize` leaves a derived store's first
 generation active and unfinished. A newer binary's owner may stage a
 replacement beside it before the first population finishes. That pair is
@@ -1746,8 +1758,9 @@ only the owner can stage, the two hand off through a replacement request
    carries: the target
    header the owner stages, identity, network, S, and F, and the reason.
    The target is the active header, F included, when the replacement has
-   the active S, and the writer's own fresh header when it replaces a
-   newer stage at the writer's S. The reason is `staged_source`, with
+   the active S, and the writer's own fresh header, with F raised to a
+   READY active F above it, when it replaces a newer stage at the
+   writer's S. The reason is `staged_source`, with
    the standing that rules the stage out, whenever a staged generation can
    never become current, even while the writer also observes a trigger.
    It is `rebuild_trigger`, with the trigger, when a trigger retires the
@@ -1788,11 +1801,12 @@ network. A `rebuild_trigger` request must be recorded beside no staged
 generation and target exactly the READY active header, F included. A
 `staged_source` request beside a stage at the active S must target exactly
 the active header, and beside a newer stage it must target that stage's
-S, at any F. No release records a request that fails these checks, so
-nothing honors one. The writer and owner that would act on it refuse with
-`REBUILD_REQUIRED` and `clear_replacement_request`, and the refusal names
-the defect: `foreign_target`, `trigger_beside_stage`, `schema_differs`, or
-`floor_differs`. Readers of a READY active generation that admits them keep
+S, at any F that is not below a READY active F. No release records a
+request that fails these checks, so nothing honors one. The writer and
+owner that would act on it refuse with `REBUILD_REQUIRED` and
+`clear_replacement_request`, and the refusal names the defect:
+`foreign_target`, `trigger_beside_stage`, `schema_differs`,
+`floor_differs`, or `floor_below_active`. Readers of a READY active generation that admits them keep
 serving it. A request on a newer stage never concerns the binaries the
 active generation serves, so they keep opening it whether or not the
 request fits. A binary newer than both generations replaces them through

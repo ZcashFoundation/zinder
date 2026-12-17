@@ -458,6 +458,24 @@ impl SchemaSupport {
         StoreHeader::trusted(self.identity, network, self.schema, self.compat_floor)
     }
 
+    /// The header this binary gives a fresh derived generation that will
+    /// replace a published one whose floor is `published_floor`: its own
+    /// fresh header, with the floor raised to `published_floor` when that
+    /// is higher, so promoting it never lowers which binaries the store
+    /// admits. A floor above this binary's schema cannot be published
+    /// beside its work, because that generation refuses this binary first,
+    /// so the binary's own floor is kept for it.
+    pub(super) fn fresh_header_keeping(
+        &self,
+        network: Network,
+        published_floor: Option<SchemaVersion>,
+    ) -> StoreHeader {
+        let floor = published_floor
+            .filter(|floor| *floor > self.compat_floor && *floor <= self.schema)
+            .unwrap_or(self.compat_floor);
+        StoreHeader::trusted(self.identity, network, self.schema, floor)
+    }
+
     /// Returns this binary's step from `source`, whether or not a plan from
     /// a store at `source` would keep that store's floor.
     pub(super) fn step_from(&self, source: SchemaVersion) -> Option<&MigrationStep> {
