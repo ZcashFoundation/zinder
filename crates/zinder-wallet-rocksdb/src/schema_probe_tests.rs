@@ -11,7 +11,10 @@ use std::{
 use rust_rocksdb::{DB, Options};
 use tempfile::TempDir;
 use zinder_core::{BlockHash, BlockHeight, BlockId, Network};
-use zinder_store::rocksdb_schema_probe::RocksDbSchemaProbeError;
+use zinder_store::rocksdb_schema_probe::{
+    MAXIMUM_PROBED_COLUMN_FAMILIES, MAXIMUM_PROBED_COLUMN_FAMILY_NAME_BYTES,
+    RocksDbSchemaProbeError,
+};
 use zinder_store::{
     RocksDbResourceBudget,
     rocksdb_schema_probe::{
@@ -149,11 +152,12 @@ fn assert_rebuild_needs_observed_inputs(observation: &StoreObservation, work: Sc
     }
 }
 
-/// The generation the probe observed at `path`, which must be `expected`.
+/// The generation the probe observed at `path`, taken from the probe's own
+/// observation through [`StoreObservation::active`], so a pair composed
+/// from it holds exactly the facts the probe read.
 ///
-/// A `StoreObservation` exposes no generation, so the probe's whole
-/// observation must equal `expected` through the public conversion: a pair
-/// composed from the result holds exactly the facts the probe read.
+/// The probe must also have observed `expected` and nothing else: a lone
+/// store carries no staged generation, evidence, trigger, or request.
 fn observed_generation(
     path: &Path,
     expected: GenerationObservation,
@@ -166,7 +170,7 @@ fn observed_generation(
         )
         .into());
     }
-    Ok(expected)
+    Ok(*observation.active())
 }
 
 fn admitted(observation: &StoreObservation) -> TestResult<AdmittedSchema> {
@@ -1038,6 +1042,62 @@ fn assert_writer_work(
     Ok(())
 }
 
+/// A stage probed as a store of its own keeps its journal and readiness.
+///
+/// The pair composes the probed active generation with the staged
+/// generation the stage's own probe returned, never one the caller built.
+#[test]
+fn a_probed_stage_keeps_its_journal_and_readiness_in_the_pair() -> TestResult {
+    let temporary = TempDir::new()?;
+    let active_path = temporary.path().join("active");
+    put_closed(
+        &active_path,
+        &[
+            (STORE_HEADER_KEY, wallet_header(1, 1)?),
+            readiness(DerivedStoreReadiness::Ready),
+        ],
+    )?;
+    let staged_path = temporary.path().join("staged");
+    put_closed(
+        &staged_path,
+        &[
+            (STORE_HEADER_KEY, wallet_header(2, 2)?),
+            readiness(DerivedStoreReadiness::Building),
+            (MIGRATION_JOURNAL_KEY, b"not a journal".to_vec()),
+        ],
+    )?;
+    let active = observe_unchanged(&active_path)?;
+    let staged = *observe_unchanged(&staged_path)?.active();
+    assert_eq!(staged.journal(), JournalState::Unreadable);
+    assert_eq!(staged.rebuild(), RebuildState::Unfinished);
+    let staged_header = header(StoreIdentity::Wallet, NETWORK, 2, 2)?;
+    assert_eq!(
+        active.with_staged_generation(staged),
+        StoreObservation::new(StoreContents::Header(header(
+            StoreIdentity::Wallet,
+            NETWORK,
+            1,
+            1
+        )?))
+        .with_staged_generation(
+            GenerationObservation::new(StoreContents::Header(staged_header))
+                .with_journal(JournalState::Unreadable)
+                .with_rebuild(RebuildState::Unfinished)
+        )
+    );
+    let writer = AdmissionContext::new(support_at(2)?, NETWORK)
+        .with_available_inputs([RequiredInput::CanonicalStore]);
+    let without_journal = active.with_staged_generation(staged.with_journal(JournalState::Absent));
+    assert_ne!(
+        writer
+            .assess(active.with_staged_generation(staged))
+            .decision(),
+        writer.assess(without_journal).decision(),
+        "the stage's journal must reach the decision"
+    );
+    Ok(())
+}
+
 /// Observed active and staged wallet stores compose with the replacement model.
 ///
 /// The writer marks a staged wallet store READY before it switches the active-set
@@ -1884,4 +1944,85 @@ fn assert_staged_beside_ready(
         "{label} staged at schema 2"
     );
     Ok(())
+}
+
+/// Requires that the listing's `bound` refuses the 0.x wallet at `path`.
+///
+/// Without a header the wallet is not recognized. Once a READY 1.x header
+/// admits it, its inventory refuses it permanently. Neither read changes the
+/// store.
+fn assert_listing_refused(path: &Path, bound: &str) -> TestResult {
+    assert_eq!(
+        observe_unchanged(path)?,
+        StoreObservation::new(StoreContents::Unrecognized),
+        "{bound}"
+    );
+    put_closed(
+        path,
+        &[
+            (STORE_HEADER_KEY, wallet_header(1, 1)?),
+            readiness(DerivedStoreReadiness::Ready),
+        ],
+    )?;
+    let admission = admitted(&observe_unchanged(path)?)?;
+    let before = snapshot(path)?;
+    let inventory = RocksDbWalletStore::admitted_inventory(path, admission);
+    assert_eq!(snapshot(path)?, before, "the inventory changed the store");
+    match inventory {
+        Err(RocksDbWalletError::SchemaProbe {
+            source: source @ RocksDbSchemaProbeError::BoundExceeded { bound: found },
+        }) => {
+            assert_eq!(found, bound);
+            assert!(!source.is_transient_read_failure(), "{bound}");
+            Ok(())
+        }
+        other => Err(format!("expected {bound}, found {other:?}").into()),
+    }
+}
+
+/// A 0.x wallet past the listing's name or family-count bound is not
+/// recognized, and its admitted inventory refuses it permanently.
+#[test]
+fn listing_bounds_leave_a_wallet_unrecognized_and_its_inventory_refused() -> TestResult {
+    let temporary = TempDir::new()?;
+    let control = (
+        WALLET_STORE_CONTROL_KEY,
+        zero_x_control(6, 4, NETWORK.id(), b"rest"),
+    );
+    let at_limit = "n".repeat(MAXIMUM_PROBED_COLUMN_FAMILY_NAME_BYTES);
+    let named = temporary.path().join("long-name");
+    put_closed_with(
+        &named,
+        &[
+            PRE_BASELINE_WALLET_FAMILIES.as_slice(),
+            &[at_limit.as_str()],
+        ]
+        .concat(),
+        std::slice::from_ref(&control),
+    )?;
+    // The same wallet with only the 255-byte name is a 0.x wallet.
+    assert_eq!(
+        observe_unchanged(&named)?,
+        StoreObservation::new(StoreContents::PreBaseline)
+    );
+    open_raw(&named)?.create_cf(
+        "o".repeat(MAXIMUM_PROBED_COLUMN_FAMILY_NAME_BYTES + 1),
+        &Options::default(),
+    )?;
+    assert_listing_refused(&named, "column family name length")?;
+
+    // `default` and the four 0.x families make five.
+    let extra: Vec<String> = (0..MAXIMUM_PROBED_COLUMN_FAMILIES - 4)
+        .map(|index| format!("extra_{index:04}"))
+        .collect();
+    let crowded = temporary.path().join("crowded");
+    put_closed_with(
+        &crowded,
+        &PRE_BASELINE_WALLET_FAMILIES
+            .into_iter()
+            .chain(extra.iter().map(String::as_str))
+            .collect::<Vec<_>>(),
+        &[control],
+    )?;
+    assert_listing_refused(&crowded, "column family count")
 }

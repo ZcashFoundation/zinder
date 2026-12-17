@@ -274,7 +274,51 @@ pub struct StoreObservation {
 }
 
 impl StoreObservation {
-    pub(super) const fn active(&self) -> &GenerationObservation {
+    /// Returns the active generation: its contents, journal, and rebuild
+    /// state, as the engine observed them.
+    ///
+    /// It carries none of the pair's other facts: no staged generation,
+    /// source evidence, rebuild trigger, or replacement request. An engine
+    /// that probes a staged generation as a store of its own passes this to
+    /// [`Self::with_staged_generation`] of the active observation, which
+    /// keeps the journal and rebuild state; the staged generation's evidence
+    /// and request are then attached from the engine's own reads, never
+    /// inferred from this observation.
+    ///
+    /// ```
+    /// use zinder_core::Network;
+    /// use zinder_store::schema_admission::{
+    ///     GenerationObservation, JournalState, RebuildState, SchemaVersion, StoreContents,
+    ///     StoreHeader, StoreIdentity, StoreObservation,
+    /// };
+    ///
+    /// let header = |schema| {
+    ///     let schema = SchemaVersion::new(schema)?;
+    ///     StoreHeader::new(StoreIdentity::Wallet, Network::ZcashRegtest, schema, schema)
+    /// };
+    /// let (Some(active), Some(staged)) = (header(1), header(2)) else {
+    ///     return;
+    /// };
+    /// // What two probes returned: the READY active generation, and the
+    /// // staged one, still building, with a journal that cannot be read.
+    /// let active_probe = StoreObservation::new(StoreContents::Header(active));
+    /// let staged_probe = StoreObservation::new(StoreContents::Header(staged))
+    ///     .with_journal(JournalState::Unreadable)
+    ///     .with_rebuild(RebuildState::Unfinished);
+    /// let staged_generation = *staged_probe.active();
+    /// assert_eq!(staged_generation.journal(), JournalState::Unreadable);
+    /// assert_eq!(staged_generation.rebuild(), RebuildState::Unfinished);
+    /// assert_eq!(
+    ///     active_probe.with_staged_generation(staged_generation),
+    ///     StoreObservation::new(StoreContents::Header(active)).with_staged_generation(
+    ///         GenerationObservation::new(StoreContents::Header(staged))
+    ///             .with_journal(JournalState::Unreadable)
+    ///             .with_rebuild(RebuildState::Unfinished),
+    ///     )
+    /// );
+    /// ```
+    #[must_use]
+    pub const fn active(&self) -> &GenerationObservation {
         &self.active
     }
 

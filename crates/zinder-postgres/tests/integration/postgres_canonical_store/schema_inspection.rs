@@ -1230,20 +1230,20 @@ async fn a_defective_header_naming_another_lineage_or_network_is_refused_as_fore
     outcome
 }
 
-/// Undecodable header text is a read error, never an observation.
-///
-/// Even beside a foreign identity or network that reads on its own,
-/// reporting the row as unrecognized would recommend a rebuild instead of
-/// checking the store path.
+/// Header text the server refuses to send is a read error, never an
+/// observation, even beside a readable foreign field.
 ///
 /// Only a `SQL_ASCII` database stores text that is not UTF-8, so the test
-/// returns early on any other server. PostgreSQL refuses to send such text
-/// to the client's UTF-8 connection, and the client refuses any text it
-/// cannot decode: either way inspection fails with an error that is not
-/// retried, inspects nothing, and names neither column's value.
+/// returns early on any other server. PostgreSQL refuses to convert such
+/// text for the client's UTF-8 connection with SQLSTATE `22021`, before the
+/// client decodes anything: inspection fails with that error, which is not
+/// retried, inspects nothing, and names neither column's value. Text the
+/// client itself cannot decode is covered by a unit test that runs on any
+/// UTF-8 database.
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL on a SQL_ASCII database"]
-async fn undecodable_header_text_is_a_read_error_beside_a_readable_foreign_field() -> Result<()> {
+async fn header_text_the_server_refuses_to_send_is_a_read_error_beside_a_readable_foreign_field()
+-> Result<()> {
     let env = PostgresTestEnv::setup("inspect_undecodable").await?;
     if env.server_encoding().await? != "SQL_ASCII" {
         return env.cleanup().await;
@@ -1269,7 +1269,12 @@ async fn undecodable_header_text_is_a_read_error_beside_a_readable_foreign_field
             let pooled = probe.inspect_canonical_store().await;
             for (entry, inspected) in [("direct", direct), ("pooled", pooled)] {
                 let error = match inspected {
-                    Err(error @ PostgresStoreError::Sql { .. }) => error,
+                    Err(error)
+                        if matches!(&error, PostgresStoreError::Sql { code: Some(code), .. }
+                            if code == "22021") =>
+                    {
+                        error
+                    }
                     other => return Err(eyre!("({row}) {entry}: {other:?}")),
                 };
                 assert!(!error.is_connection_failure(), "({row}) {entry}");
