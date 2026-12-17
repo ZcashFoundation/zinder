@@ -1084,15 +1084,14 @@ with the network as its Zinder-native chain name in `TEXT`, which
 `StoreHeader::from_postgres_row` reads. The schema owner writes that row
 when it provisions the schema and changes S and F only in an upgrade step;
 it is immutable to every runtime role and separate from the writer's
-control records. The 0.x schemas have no header row. They record the
-network only in writer control records, `store_metadata.network` as text in
-the canonical schema and `wallet_control.network_id` as `INT4` in the
-wallet schema, which admission never reads as a header. Stores written
-before the 1.0 baseline never start with the magic or carry a header row,
-so a 0.x store is `PreBaseline` even where it recorded schema 1.
+control records.
+
+A non-empty location without any of this 1.x metadata is `Unrecognized` and is
+refused with `REBUILD_REQUIRED`. That includes every 0.x store: admission does
+not look for earlier layouts, and no release converts one.
 A canonical store whose active header is missing, although the store
 holds metadata only a 1.x store writes, such as a migration journal, is
-missing a required record. It is neither pre-baseline nor empty. The
+missing a required record. It is neither unrecognized nor empty. The
 engine reports `InvalidHeader` with the `missing_header` defect beside
 the journal state it observed. The writer, the reader, and the schema
 owner each refuse the store with `REBUILD_REQUIRED` and
@@ -1256,9 +1255,9 @@ builds the replacement store beside the active one and swaps it in at
 READY.
 
 The projector or materializer rebuilds the data in the staged generation
-from its sources and verifies it, then promotes it. That `UPDATE` on the
-pointer is the only DML the writer holds outside the generation's own
-tables; it never changes a header row and never drops or recreates a
+from its sources and verifies it, then promotes it. Outside the
+generation's own tables, the writer holds DML only for that `UPDATE` on the
+pointer and for the active generation's writer fence row; it never changes a header row and never drops or recreates a
 schema. Readers find the new generation already granted to them. The
 previous generation stays intact, and only the owner retires it. Until
 promotion the staged generation serves nothing, and readers the active
@@ -1273,8 +1272,12 @@ nothing:
 - Promotion marks the staged generation READY and makes it active in one
   transaction. It commits only while the pointer still names, as its staged
   generation, exactly the generation this writer built, at the header it
-  built, and while the writer's fence is still the current one. When either
-  guard fails, the transaction rolls back both changes.
+  built, records no replacement request, and while the writer's fence is
+  still the current one. `request_replacement` updates the same pointer row,
+  so it cannot record a request between that check and the commit. When a
+  guard fails, the transaction rolls back both changes and the writer
+  assesses again. Without the request guard, a switch would leave an orphan
+  request that refuses the writer and owner.
 - The first population of an initialized derived store marks it READY only
   while the pointer still names it as active with no staged generation
   beside it, records no replacement request, and the writer's fence holds.
@@ -1331,7 +1334,10 @@ and revalidates all of these:
   and floor;
 - that the staged cursor resumes the serving canonical history: it carries
   the serving store's lineage, and the event it numbers committed its tip
-  there ([ADR-0013](../adrs/0013-chain-event-streams.md) decision 8);
+  there ([ADR-0013](../adrs/0013-chain-event-streams.md) decision 8). In a
+  materialized-view generation this holds for the shared replay cursor and
+  for every consumer that follows its own cursor, with or without a READY
+  active generation;
 - the canonical source's fence and replay contract against the ones the
   staged generation binds;
 - that the source still retains the event after the staged generation's
@@ -1351,14 +1357,18 @@ and revalidates all of these:
   writer cannot read, or one the active generation has outdated, stops the
   switch;
 - that the pointer still names the active and staged generations it
-  assessed, and that its fence is still current.
+  assessed and, on PostgreSQL, records no replacement request, and that its
+  fence is still current.
 
 On PostgreSQL, the active generation can have another writer, such as an
 older binary that is still running. Before the switching transaction reads
 the active generation's position or rows, it takes that generation's writer
 fence, which every one of its commits takes, and holds it through the
 commit. The reads happen after the fence is granted, so a commit that
-landed first is seen. On RocksDB, one exclusive writer owns both
+landed first is seen. The switch also ends that writer's term in the same
+transaction, by advancing the fence token. A writer that was waiting for the
+fence then finds its token superseded and writes nothing, so the previous
+generation stays as the switch left it. On RocksDB, one exclusive writer owns both
 generations.
 
 The derived writer's own guards do not protect the source checks. The
@@ -1384,8 +1394,11 @@ The source fence stops canonical ingestion, so the switch holds it only for
 checks of bounded size. It compares retained consumer history, which grows
 without a limit, after it has fenced the active generation and before it
 takes the source fence. Neither generation can change after that
-comparison. The switch then takes the source fence, checks the cursor,
-retention, replay contract, fence, and tip, and commits. Optional explorer
+comparison, but the canonical store can, so the proof stands only while the
+cursor verdicts it used do. The switch then takes the source fence, verifies
+every cursor of both generations again, one per independent consumer plus
+the shared one, checks retention, replay contract, fence, and tip, and
+commits. A verdict that changed since the comparison stops the switch. Optional explorer
 work therefore never holds up canonical commits for longer than those
 checks ([ADR-0004](../adrs/0004-storage-and-deployment-topologies.md)
 decision 1).
@@ -1615,13 +1628,10 @@ A location without the file is classified by what is there:
 
 - A missing path or an empty directory is empty. So is a directory that
   holds only the regular temporary file of an interrupted first header.
-- A directory with a `canonical-construction-manifest.v<n>.json` file is
-  pre-baseline. Published canonical stores have had one since v0.5.0.
-- Anything else is unrecognized, including an older canonical store and any
-  0.x wallet or view store, which have no file that names their layout.
+- Anything else is unrecognized, including any 0.x store and a 1.x store that
+  lost its header file.
 
-A published 1.x canonical store that lost its header file looks pre-baseline.
-Pre-baseline and unrecognized stores are refused with `REBUILD_REQUIRED` and
+Unrecognized stores are refused with `REBUILD_REQUIRED` and
 never changed. A symbolic link whose target is missing is a read error, never
 an empty location, because the volume may only be unmounted. `CanonicalStoreError::is_transient_read_failure` says
 whether a bounded retry can help.
@@ -1830,9 +1840,24 @@ retains, so it can lack incidents the READY active generation serves, which
 no replay can rebuild, and its shared cursor says nothing about them. The
 engine therefore compares the rows the active generation retains for each
 such consumer with the stage's, in the same snapshot as both generations.
-When the engine verified the active cursor in the serving history, it also
-compares that consumer's cursor in the two generations. It reports one of
-these:
+
+A verified shared cursor says nothing about the history of these consumers'
+own cursors. For example, `reorg_incidents` can reach event 20 while shared
+replay is at event 10. If the canonical store is then restored at event 10,
+the shared cursor still verifies, but the incidents from events 11 to 20
+belong to the abandoned history. The engine therefore verifies each such
+consumer's cursor separately, in both generations.
+
+A staged generation's history is `verified` only when its shared cursor and
+every such consumer's cursor verify. Otherwise the engine reports the failing
+verdict as the stage's, and the stage is replaced like any other stage from
+another history, with or without a READY active generation.
+
+When such a consumer's cursor in the active generation does not verify, the
+rules below for an active cursor from another history
+apply to that consumer, whatever the shared cursor's verdict, and the engine
+never reports `covered` or `behind`. When a consumer's cursor verifies, the
+engine also compares it in the two generations. It reports one of these:
 
 - `covered`: the stage's own replay covers that history. Every row the
   active generation retains is in the stage, and each such cursor in the
@@ -2086,7 +2111,7 @@ behavior: no 0.x engine records or reports a request.
 | `MIGRATION_IN_PROGRESS` | Refused | The journal records a step that differs from this binary's, or that it does not know. | `resolve_recorded_step` |
 | `REBUILD_REQUIRED` | Pending or blocked | An obsolete derived store, an unfinished or staged generation at exactly B, a READY RocksDB staged store at exactly B awaiting validation, catch-up, or promotion, a READY active generation that a trigger or a writer's request retires, or a PostgreSQL writer's request for a fresh generation. Readers of a retired active generation keep serving it. | None, or the unmet requirement's remedy. |
 | `REBUILD_REQUIRED` | Blocked | An unfinished derived generation, or a staged one awaiting its rebuild or, on RocksDB, its validation, catch-up, or interrupted promotion, whose S is above B, which F admits. Also the replacement of a READY active generation that a trigger retires, or of a staged one that can never become current, whose S is above B. | `run_rebuild_schema`: the writer, or the PostgreSQL owner, built for that S finishes the rebuild, promotion, or replacement. |
-| `REBUILD_REQUIRED` | Refused | A pre-baseline, unrecognized, or invalid header, an unreadable readiness record, or a journal, unfinished rebuild, or staged generation where none can exist. | `rebuild_on_fresh_path` |
+| `REBUILD_REQUIRED` | Refused | An unrecognized location, an invalid header, an unreadable readiness record, or a journal, unfinished rebuild, or staged generation where none can exist. | `rebuild_on_fresh_path` |
 | `REBUILD_REQUIRED` | Refused | A staged generation this binary depends on is damaged or contradicts the active one. | `retire_staged_generation` |
 | `REBUILD_REQUIRED` | Refused | A PostgreSQL replacement request this binary would act on does not fit the pair it is bound to. Readers of a READY active generation that admits them keep serving it. | `clear_replacement_request`: the schema owner clears the request from the active-generation pointer, which changes no generation. |
 | `STORE_IDENTITY_MISMATCH` | Refused | Either generation's header, valid or defective, names another lineage. | `check_store_path` |
@@ -2368,12 +2393,9 @@ Inspection classifies the schema in this order:
    counts, and so does any other object that records a dependency on the
    schema. Default privileges and a publication of the schema's tables only
    refer to it, so they leave it empty.
-3. A relation of any kind named `store_header` or `schema_migrations`
-   rules out `PreBaseline`, even beside a 0.x `store_metadata` table. The
-   name alone does not prove a 1.x store. A schema with neither name is
-   `PreBaseline` when it has a 0.x `store_metadata` table with
-   `canonical_identity`, `schema_version`, and `network` columns. Any other
-   schema with neither name is `Unrecognized`.
+3. A schema with no relation named `store_header` or `schema_migrations` is
+   `Unrecognized`, a 0.x schema included. The names alone do not prove a 1.x
+   store.
 4. Only a table with the owner's frozen shape proves a 1.x store. That
    shape is a permanent ordinary table, with `pg_class.relpersistence`
    `p`, and no inheriting or partition child. PostgreSQL empties an

@@ -24,8 +24,7 @@ impl RocksDbCanonicalStore {
     ///
     /// Without a header file, a missing path or an empty directory, or one
     /// with only the remains of an interrupted first header, is
-    /// [`Empty`](crate::schema_admission::StoreContents::Empty), a directory with a 0.x construction manifest
-    /// is [`PreBaseline`](crate::schema_admission::StoreContents::PreBaseline), and anything else is
+    /// [`Empty`](crate::schema_admission::StoreContents::Empty), and anything else is
     /// [`Unrecognized`](crate::schema_admission::StoreContents::Unrecognized).
     ///
     /// An observation says what the header records, not that the database
@@ -37,12 +36,9 @@ impl RocksDbCanonicalStore {
     /// cannot be read. [`CanonicalStoreError::is_transient_read_failure`]
     /// tells the caller whether a bounded retry can help.
     pub fn observe_schema(path: impl AsRef<Path>) -> Result<StoreObservation, CanonicalStoreError> {
-        store_header_file::observe(path.as_ref(), is_construction_manifest).map_err(
-            |StoreLocationError { path, source }| CanonicalStoreError::PathUnavailable {
-                path,
-                source,
-            },
-        )
+        store_header_file::observe(path.as_ref()).map_err(|StoreLocationError { path, source }| {
+            CanonicalStoreError::PathUnavailable { path, source }
+        })
     }
 }
 
@@ -56,14 +52,6 @@ impl CanonicalStoreError {
             Self::PathUnavailable { source, .. } if store_header_file::is_transient(source)
         )
     }
-}
-
-/// Whether `name` is the construction manifest a published canonical store has
-/// kept since v0.5.0, in any of its formats.
-fn is_construction_manifest(name: &str) -> bool {
-    name.strip_prefix("canonical-construction-manifest.v")
-        .and_then(|rest| rest.strip_suffix(".json"))
-        .is_some_and(|format| !format.is_empty() && format.bytes().all(|b| b.is_ascii_digit()))
 }
 
 #[cfg(test)]
