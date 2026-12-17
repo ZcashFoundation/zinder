@@ -151,7 +151,7 @@ impl PostgresTestEnv {
     /// Every catalog fact and row of the schema, with each row's `xmin`, so
     /// any DDL, grant, or row write, even one that rewrites equal values,
     /// changes it.
-    async fn fingerprint(&self) -> Result<String> {
+    pub(super) async fn fingerprint(&self) -> Result<String> {
         let (client, connection) =
             tokio_postgres::connect(self.write_url.expose_secret(), NoTls).await?;
         let driver = tokio::spawn(async move {
@@ -341,6 +341,8 @@ async fn a_store_this_release_writes_is_unrecognized_without_a_header() -> Resul
     )
     .await?;
     writer.release_lease().await?;
+    env.execute_sql("DROP TABLE {schema}.store_header, {schema}.schema_migrations")
+        .await?;
 
     let observation = env.inspect_unchanged().await?;
     assert_eq!(
@@ -353,8 +355,7 @@ async fn a_store_this_release_writes_is_unrecognized_without_a_header() -> Resul
         refusal_remedy(&assessment),
         Some(Remedy::RebuildOnFreshPath)
     );
-    // The current readiness path still admits the same store.
-    assert!(probe_ready_store(&env.read_pool_config(), NETWORK).await?);
+    assert_probe_is_refused(&env).await;
 
     // A relation under a 1.x metadata name without the frozen shape proves
     // no 1.x store.
@@ -371,7 +372,7 @@ async fn a_store_this_release_writes_is_unrecognized_without_a_header() -> Resul
         ),
         (
             "ledger index",
-            "CREATE INDEX schema_migrations ON {schema}.store_metadata (schema_version)",
+            "CREATE INDEX schema_migrations ON {schema}.store_metadata (network)",
             "DROP INDEX {schema}.schema_migrations",
         ),
         (
@@ -413,6 +414,18 @@ async fn a_store_this_release_writes_is_unrecognized_without_a_header() -> Resul
         StoreObservation::new(StoreContents::Unrecognized)
     );
     env.cleanup().await
+}
+
+/// Requires the readiness probe to refuse the store by its header.
+async fn assert_probe_is_refused(env: &PostgresTestEnv) {
+    let probed = probe_ready_store(&env.read_pool_config(), NETWORK).await;
+    assert!(
+        matches!(
+            probed,
+            Err(PostgresStoreError::SchemaAdmissionRefused { .. })
+        ),
+        "{probed:?}"
+    );
 }
 
 /// Requires a frozen ledger or an empty frozen header table beside the

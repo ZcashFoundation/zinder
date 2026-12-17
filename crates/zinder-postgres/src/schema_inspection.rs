@@ -108,11 +108,11 @@ const PIN_INSPECTION_SETTINGS: &str = "SET LOCAL search_path = pg_catalog, pg_te
 
 /// The owner-provisioned single-row table holding a 1.x store's frozen
 /// header, separate from the writer's control records.
-const HEADER_TABLE: &str = "store_header";
+pub(crate) const HEADER_TABLE: &str = "store_header";
 
 /// The owner's ledger of schema steps; a row with no `finished_at` is the
 /// unfinished step that fences every normal open.
-const LEDGER_TABLE: &str = "schema_migrations";
+pub(crate) const LEDGER_TABLE: &str = "schema_migrations";
 
 /// Columns the frozen header table must have, by name and catalog type.
 /// Further columns are a newer release's compatible additions and are kept.
@@ -221,7 +221,7 @@ impl PostgresProbePool {
     }
 }
 
-async fn inspect_canonical_store_with_pool(
+pub(crate) async fn inspect_canonical_store_with_pool(
     pool: &PostgresClientPool,
 ) -> Result<StoreObservation, PostgresStoreError> {
     let deadline = ReadDeadline::start(OPERATION, pool.statement_timeout());
@@ -242,19 +242,118 @@ async fn inspect_canonical_store_within(
             txn.batch_execute(PIN_INSPECTION_SETTINGS)
                 .await
                 .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
-            let observation = observe(&txn, &schema).await?;
+            let observation = observe(&txn, &Scope::alone(&schema)).await?;
             Ok((txn, observation))
         })
     })
     .await
 }
 
-async fn observe(
+/// Inspects the canonical schema `schema` inside `txn`, a transaction the
+/// caller already holds, so the observation shares the caller's snapshot
+/// and the locks the caller holds afterwards.
+///
+/// The settings the standalone inspection pins apply to the inspection's
+/// own statements only: the caller's values are restored, still
+/// transaction-local, before this returns, so the caller's later statements
+/// resolve and filter as they did before. A failed
+/// inspection leaves the transaction aborted. Relations the transaction
+/// already locked, such as a writer fence row the caller claimed, pass the
+/// relation-binding proofs as the caller's own; any other relation a name
+/// leads to fails them as in [`inspect_canonical_store`].
+///
+/// In a repeatable-read transaction every fact comes from the caller's
+/// snapshot, which inspection must take with its first statement for the
+/// caller's later reads to share it. In a read-committed transaction each
+/// statement reads the latest committed state, so facts can come from
+/// different moments; the caller must only accept an observation that
+/// matches what it already admitted, and retry on any other.
+///
+/// # Errors
+///
+/// As [`inspect_canonical_store`], without its retry: a change after the
+/// snapshot returns [`PostgresStoreError::SerializationFailure`] and leaves
+/// any retry to the caller's transaction.
+pub(crate) async fn inspect_canonical_store_in_txn(
     txn: &Transaction<'_>,
     schema: &str,
 ) -> Result<StoreObservation, PostgresStoreError> {
+    let schema = validate_schema_name(schema)?;
+    let saved = txn
+        .query_typed_one(
+            "SELECT pg_catalog.current_setting('search_path'), \
+                    pg_catalog.current_setting('row_security'), \
+                    pg_catalog.current_setting('quote_all_identifiers')",
+            &[],
+        )
+        .await
+        .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
+    let search_path: String = catalog_field(&saved, 0)?;
+    let row_security: String = catalog_field(&saved, 1)?;
+    let quote_all_identifiers: String = catalog_field(&saved, 2)?;
+    txn.batch_execute(PIN_INSPECTION_SETTINGS)
+        .await
+        .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
+    let held = txn
+        .query_typed_one(
+            &format!(
+                "SELECT coalesce(array_agg(DISTINCT l.relation), '{{}}')::oid[] FROM pg_locks l \
+                 WHERE l.pid = pg_backend_pid() AND l.locktype = 'relation' \
+                   AND l.relation >= '{FIRST_NORMAL_OBJECT_ID}'::oid"
+            ),
+            &[],
+        )
+        .await
+        .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
+    let held_before: Vec<u32> = catalog_field(&held, 0)?;
+    let observation = observe(
+        txn,
+        &Scope {
+            schema,
+            held_before: &held_before,
+        },
+    )
+    .await?;
+    txn.query_typed_one(
+        "SELECT pg_catalog.set_config('search_path', $1, true), \
+                pg_catalog.set_config('row_security', $2, true), \
+                pg_catalog.set_config('quote_all_identifiers', $3, true)",
+        &[
+            (&search_path, Type::TEXT),
+            (&row_security, Type::TEXT),
+            (&quote_all_identifiers, Type::TEXT),
+        ],
+    )
+    .await
+    .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
+    Ok(observation)
+}
+
+/// The schema one inspection reads, and the relations its transaction
+/// already held locks on when inspection began.
+struct Scope<'a> {
+    schema: &'a str,
+    /// Relations locked before inspection's first name lookup. A
+    /// standalone inspection's own transaction holds none.
+    held_before: &'a [u32],
+}
+
+impl<'a> Scope<'a> {
+    /// A standalone inspection of `schema` in its own transaction.
+    const fn alone(schema: &'a str) -> Self {
+        Self {
+            schema,
+            held_before: &[],
+        }
+    }
+}
+
+async fn observe(
+    txn: &Transaction<'_>,
+    scope: &Scope<'_>,
+) -> Result<StoreObservation, PostgresStoreError> {
     checkpoint("attempt").await;
-    let census = Census::read(txn, schema).await?;
+    let census = Census::read(txn, scope.schema).await?;
     if !census.namespace_exists || !census.holds_objects {
         return Ok(StoreObservation::new(StoreContents::Empty));
     }
@@ -265,7 +364,7 @@ async fn observe(
         // is a record only a 1.x store writes, so the header it requires is
         // missing.
         if let Some(ledger) = census.ledger.filter(|table| table.is_readable_table())
-            && SnapshotTable::find(txn, schema, LEDGER_TABLE, ledger, LEDGER_COLUMNS)
+            && SnapshotTable::find(txn, scope, LEDGER_TABLE, ledger, LEDGER_COLUMNS)
                 .await?
                 .is_some()
         {
@@ -275,7 +374,7 @@ async fn observe(
     };
     // A header relation without the frozen shape proves no 1.x store.
     let header_table = if header_table.is_readable_table() {
-        SnapshotTable::find(txn, schema, HEADER_TABLE, header_table, HEADER_COLUMNS).await?
+        SnapshotTable::find(txn, scope, HEADER_TABLE, header_table, HEADER_COLUMNS).await?
     } else {
         None
     };
@@ -290,7 +389,7 @@ async fn observe(
         return Ok(StoreObservation::new(contents));
     };
     let journal = if header.identity() == StoreIdentity::Canonical {
-        read_canonical_ledger(txn, schema, &header_table, ledger_table, header).await?
+        read_canonical_ledger(txn, scope, &header_table, ledger_table, header).await?
     } else {
         // Only the canonical store keeps a ledger. The decision refuses the
         // identity before it looks at any journal; a ledger beside a derived
@@ -355,14 +454,14 @@ const fn ledger_journal(present: bool) -> JournalState {
 /// network checks ahead of it.
 async fn read_canonical_ledger(
     txn: &Transaction<'_>,
-    schema: &str,
+    scope: &Scope<'_>,
     header_table: &SnapshotTable,
     ledger: Option<Relation>,
     header: StoreHeader,
 ) -> Result<JournalState, PostgresStoreError> {
     let ledger = match ledger.filter(|ledger| ledger.is_readable_table()) {
         Some(ledger) => {
-            SnapshotTable::find(txn, schema, LEDGER_TABLE, ledger, LEDGER_COLUMNS).await?
+            SnapshotTable::find(txn, scope, LEDGER_TABLE, ledger, LEDGER_COLUMNS).await?
         }
         None => None,
     };
@@ -386,6 +485,8 @@ struct SnapshotTable {
     attnums: Vec<i16>,
     /// Each of those columns' type OID, in the same order.
     type_oids: Vec<u32>,
+    /// The relations the caller's transaction locked before inspection.
+    held_before: Vec<u32>,
 }
 
 impl SnapshotTable {
@@ -399,7 +500,7 @@ impl SnapshotTable {
     /// change. A read column must hold its values in the table's storage.
     async fn find(
         txn: &Transaction<'_>,
-        schema: &str,
+        scope: &Scope<'_>,
         name: &'static str,
         relation: Relation,
         columns: &'static [(&'static str, &'static str)],
@@ -424,6 +525,7 @@ impl SnapshotTable {
                 catalog_field::<bool>(row, 4)?,
             ));
         }
+        let schema = scope.schema;
         let mut table = Self {
             schema: schema.to_owned(),
             name,
@@ -432,6 +534,7 @@ impl SnapshotTable {
             columns,
             attnums: Vec::with_capacity(columns.len()),
             type_oids: Vec::with_capacity(columns.len()),
+            held_before: scope.held_before.to_vec(),
         };
         for (column, kind) in columns {
             let Some((_, _, attnum, type_oid, _)) =
@@ -485,6 +588,10 @@ impl SnapshotTable {
     /// The lock, its checks, and the read run inside a savepoint, so
     /// [`Self::failed_statement`] can still ask whether the table kept its
     /// name.
+    ///
+    /// Relations the caller's transaction locked before inspection began,
+    /// [`Scope::held_before`], also pass both proofs: their locks predate
+    /// every name lookup inspection makes.
     async fn read(
         &self,
         txn: &Transaction<'_>,
@@ -492,6 +599,8 @@ impl SnapshotTable {
         select_list: &str,
         row_limit: i64,
     ) -> Result<Vec<Row>, PostgresStoreError> {
+        let bound: Vec<u32> = bound.iter().chain(&self.held_before).copied().collect();
+        let bound = bound.as_slice();
         let statement = format!(
             "SELECT {select_list} FROM ONLY {} WHERE (SELECT {}) LIMIT $2",
             self.qualified,
@@ -1224,11 +1333,11 @@ mod tests {
     };
 
     use super::{
-        LedgerStep, decode_journal, decode_step_compatibility, inspect_canonical_store_with_pool,
-        ledger_state,
+        LedgerStep, OPERATION, catalog_field, decode_journal, decode_step_compatibility,
+        inspect_canonical_store_in_txn, inspect_canonical_store_with_pool, ledger_state,
     };
     use crate::PostgresStoreError;
-    use crate::connection::{PostgresClientPool, PostgresPoolConfig};
+    use crate::connection::{PostgresClientPool, PostgresPoolConfig, ReadDeadline};
 
     const CHECKSUM: [u8; 32] = [7; 32];
 
@@ -1489,6 +1598,49 @@ mod tests {
         assert_eq!(row.try_get::<_, &str>(0)?, "public");
         assert_eq!(row.try_get::<_, &str>(1)?, "on");
         assert_eq!(row.try_get::<_, i64>(2)?, 0);
+        Ok(())
+    }
+
+    /// An inspection inside the caller's transaction pins its settings for
+    /// its own statements and puts the caller's back before it returns.
+    #[tokio::test]
+    #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+    async fn inspecting_in_a_callers_transaction_restores_its_settings() -> eyre::Result<()> {
+        let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+        let schema = format!("zpg_inspect_caller_{}", std::process::id());
+        let mut config = PostgresPoolConfig::new(SecretString::from(url), &schema);
+        config.max_connections = NonZeroU16::MIN;
+        let pool = PostgresClientPool::new(config)?;
+        pool.batch_execute(
+            "setting the caller's session",
+            "SET search_path = public; SET row_security = on; SET quote_all_identifiers = on",
+        )
+        .await?;
+        let deadline = ReadDeadline::start(OPERATION, pool.statement_timeout());
+        let (observation, settings) = pool
+            .with_read_transaction_within(deadline, move |txn| {
+                Box::pin(async move {
+                    let observation = inspect_canonical_store_in_txn(&txn, &schema).await?;
+                    let row = txn
+                        .query_typed_one(
+                            "SELECT current_setting('search_path'), \
+                                    current_setting('row_security'), \
+                                    current_setting('quote_all_identifiers')",
+                            &[],
+                        )
+                        .await
+                        .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
+                    let settings: [String; 3] = [
+                        catalog_field(&row, 0)?,
+                        catalog_field(&row, 1)?,
+                        catalog_field(&row, 2)?,
+                    ];
+                    Ok((txn, (observation, settings)))
+                })
+            })
+            .await?;
+        assert_eq!(observation, StoreObservation::new(StoreContents::Empty));
+        assert_eq!(settings, ["public", "on", "on"]);
         Ok(())
     }
 

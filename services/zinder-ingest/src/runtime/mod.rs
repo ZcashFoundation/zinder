@@ -1396,7 +1396,7 @@ async fn admit_node_endpoints(
     let store = loop {
         match read_node_admission_store_summary(&command_config.runtime_config).await {
             Err(IngestConfigError::CanonicalWriter(error))
-                if crate::writer::postgres_writer::connection_failed(&error) =>
+                if crate::writer::postgres_writer::admission_can_retry(&error) =>
             {
                 crate::writer::postgres_writer::wait_for_postgres(&error, readiness).await;
             }

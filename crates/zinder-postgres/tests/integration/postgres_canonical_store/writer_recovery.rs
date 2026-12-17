@@ -59,7 +59,7 @@ async fn lose_first_commit_response(
     reorg: CanonicalReorgPolicy,
 ) -> Result<PostgresWriterConfig> {
     let (proxy, mut config) = proxied_writer(env).await?;
-    let committed = proxy.withhold_next_commit_response();
+    let committed = proxy.withhold_next_write_commit_response();
     let attempt = open(config.clone(), reorg);
     tokio::pin!(attempt);
     tokio::select! {

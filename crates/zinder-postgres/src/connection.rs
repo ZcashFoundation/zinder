@@ -85,6 +85,32 @@ pub(crate) type PgTxnFuture<'a, Output> = std::pin::Pin<
     >,
 >;
 
+/// Gives a transaction closure the higher-ranked signature the transaction
+/// runners expect, for a closure built away from the call that runs it.
+pub(crate) fn txn_body<Output, Body>(body: Body) -> Body
+where
+    Body: for<'a> FnOnce(Transaction<'a>) -> PgTxnFuture<'a, Output>,
+{
+    body
+}
+
+/// Boxed future of a [`ReadPrelude`].
+pub(crate) type PreludeFuture<'t> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<(), PostgresStoreError>> + Send + 't>,
+>;
+
+/// Statements a read transaction runs first, in its own snapshot, before
+/// the statement it reads with.
+pub(crate) trait ReadPrelude: Sync {
+    /// Runs the prelude in `txn`, which has run no statement yet.
+    fn run<'t>(&'t self, txn: &'t Transaction<'t>) -> PreludeFuture<'t>;
+}
+
+/// Whether this backend is a standby that has not replayed WAL through
+/// the position bound to `$1`.
+const STANDBY_BEHIND_SQL: &str = "SELECT pg_catalog.pg_is_in_recovery() AND COALESCE(\
+     pg_catalog.pg_last_wal_replay_lsn() < $1::text::pg_lsn, TRUE)";
+
 /// Pool and transport configuration for `PostgreSQL`.
 #[derive(Clone, Debug)]
 pub struct PostgresPoolConfig {
@@ -509,6 +535,7 @@ impl PostgresClientPool {
     }
 
     /// Executes a simple-protocol DDL or statement batch without prepared statements.
+    #[cfg(test)]
     pub(crate) async fn batch_execute(
         &self,
         operation: &'static str,
@@ -648,16 +675,141 @@ impl PostgresClientPool {
         Ok(Some(committed))
     }
 
+    /// Like [`Self::with_read_transaction`], and with `replayed_through`,
+    /// first proves on the backend that runs the transaction that every
+    /// commit up to that WAL position is in the transaction's snapshot.
+    ///
+    /// The backend samples its replay position in a transaction of its
+    /// own, committed before `body`'s transaction starts, so the snapshot
+    /// `body` takes later holds every commit the sample covered. A primary
+    /// always passes. A standby that has not replayed through the position
+    /// returns [`PostgresStoreError::StoreNotReady`] without running `body`.
+    pub(crate) async fn with_read_transaction_at<Output: Send>(
+        &self,
+        operation: &'static str,
+        replayed_through: Option<&str>,
+        body: impl for<'a> FnOnce(Transaction<'a>) -> PgTxnFuture<'a, Output> + Clone + Send,
+    ) -> Result<Output, PostgresStoreError> {
+        let deadline = ReadDeadline::start(operation, self.inner.statement_timeout);
+        self.retry_read_within(deadline, move |deadline| {
+            let body = body.clone();
+            Box::pin(async move {
+                let mut conn = self.acquire_for_read(deadline).await?;
+                if let Some(position) = replayed_through
+                    && self.standby_behind(&mut conn, deadline, position).await?
+                {
+                    conn.mark_discard_on_drop(false);
+                    return Err(self.standby_not_ready());
+                }
+                self.run_transaction(conn, operation, Some(deadline), body)
+                    .await
+            })
+        })
+        .await
+    }
+
+    /// Reads `statement` in a repeatable-read transaction that runs
+    /// `prelude` first, with the deadline, retry, and cancellation checks of
+    /// [`Self::read_typed_with_cancel`], and `replayed_through` as in
+    /// [`Self::with_read_transaction_at`].
+    pub(crate) async fn read_typed_after_prelude(
+        &self,
+        operation: &'static str,
+        (prelude, replayed_through): (&dyn ReadPrelude, Option<&str>),
+        (statement, params): (&str, &[(&(dyn ToSql + Sync), Type)]),
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<Row>, PostgresStoreError> {
+        self.retry_read(operation, |deadline| async move {
+            let mut conn = self.acquire_for_read(deadline).await?;
+            check_read_cancellation(cancel)?;
+            if let Some(position) = replayed_through
+                && self.standby_behind(&mut conn, deadline, position).await?
+            {
+                conn.mark_discard_on_drop(false);
+                return Err(self.standby_not_ready());
+            }
+            let txn = self
+                .start_transaction(&mut conn, operation, Some(deadline))
+                .await?;
+            let read = async {
+                prelude.run(&txn).await?;
+                check_read_cancellation(cancel)?;
+                txn.query_typed(statement, params)
+                    .await
+                    .map_err(|err| PostgresStoreError::sql(operation, &err))
+            }
+            .await;
+            let outcome = match read {
+                Ok(rows) => txn
+                    .commit()
+                    .await
+                    .map(|()| rows)
+                    .map_err(|err| PostgresStoreError::sql(operation, &err)),
+                Err(error) => {
+                    drop(txn);
+                    Err(error)
+                }
+            };
+            // As in `run_transaction`, keep the connection only once the
+            // server has finished the commit or the rollback the drop queued.
+            if outcome.is_ok() || conn.client()?.batch_execute("").await.is_ok() {
+                conn.mark_discard_on_drop(false);
+            }
+            drop(conn);
+            outcome
+        })
+        .await
+    }
+
+    /// Samples whether this connection's backend is a standby behind
+    /// `position`, in a read-only transaction it commits before returning.
+    async fn standby_behind(
+        &self,
+        conn: &mut PooledConnection,
+        deadline: ReadDeadline,
+        position: &str,
+    ) -> Result<bool, PostgresStoreError> {
+        const OPERATION: &str = "checking postgres standby replay position";
+        let txn = self
+            .start_transaction(conn, deadline.operation, Some(deadline))
+            .await?;
+        let behind: bool = txn
+            .query_typed_one(STANDBY_BEHIND_SQL, &[(&position, Type::TEXT)])
+            .await
+            .map_err(|err| PostgresStoreError::sql(OPERATION, &err))?
+            .get(0);
+        txn.commit()
+            .await
+            .map_err(|err| PostgresStoreError::sql(OPERATION, &err))?;
+        Ok(behind)
+    }
+
+    fn standby_not_ready(&self) -> PostgresStoreError {
+        PostgresStoreError::StoreNotReady {
+            schema: self.schema_name().to_owned(),
+        }
+    }
+
     async fn with_transaction<Output>(
         &self,
         operation: &'static str,
         deadline: Option<ReadDeadline>,
         body: impl for<'a> FnOnce(Transaction<'a>) -> PgTxnFuture<'a, Output>,
     ) -> Result<Output, PostgresStoreError> {
-        let mut conn = match deadline {
+        let conn = match deadline {
             Some(deadline) => self.acquire_for_read(deadline).await?,
             None => self.acquire().await?,
         };
+        self.run_transaction(conn, operation, deadline, body).await
+    }
+
+    async fn run_transaction<Output>(
+        &self,
+        mut conn: PooledConnection,
+        operation: &'static str,
+        deadline: Option<ReadDeadline>,
+        body: impl for<'a> FnOnce(Transaction<'a>) -> PgTxnFuture<'a, Output>,
+    ) -> Result<Output, PostgresStoreError> {
         let txn = self
             .start_transaction(&mut conn, operation, deadline)
             .await?;
@@ -721,9 +873,14 @@ impl PostgresClientPool {
     }
 
     pub(crate) fn latch_admission_refusal(&self, error: &PostgresStoreError) {
-        if let PostgresStoreError::AdmissionRefused { reason } = error {
-            let _ = self.inner.admission_refusal.get_or_init(|| reason.clone());
-        }
+        let refusal = if let PostgresStoreError::AdmissionRefused { reason } = error {
+            reason.clone()
+        } else if let PostgresStoreError::SchemaAdmissionRefused { reason } = error {
+            reason.to_string()
+        } else {
+            return;
+        };
+        let _ = self.inner.admission_refusal.get_or_init(|| refusal);
     }
 
     pub(crate) fn check_admission(&self) -> Result<(), PostgresStoreError> {
@@ -786,27 +943,33 @@ impl PostgresClientPool {
         statement: &str,
         params: &[(&(dyn ToSql + Sync), Type)],
     ) -> Result<Vec<Row>, PostgresStoreError> {
-        self.read_typed_with_cancel(operation, statement, params, None)
+        self.read_typed_with_cancel(operation, (statement, None), params, None)
             .await
     }
 
     /// Checks cancellation after checkout, before sending a queued statement.
+    ///
+    /// `lock` is a `LOCK TABLE` on a relation `statement` names. Every read
+    /// holds its relations' locks before it takes its snapshot: a
+    /// `READ COMMITTED` statement locks what it names first, and a
+    /// repeatable-read transaction, whose snapshot would come first, runs
+    /// `lock` before `statement`.
     pub(crate) async fn read_typed_with_cancel(
         &self,
         operation: &'static str,
-        statement: &str,
+        (statement, lock): (&str, Option<&str>),
         params: &[(&(dyn ToSql + Sync), Type)],
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<Row>, PostgresStoreError> {
         self.retry_read(operation, |deadline| {
-            self.read_typed_once(statement, params, deadline, cancel)
+            self.read_typed_once((statement, lock), params, deadline, cancel)
         })
         .await
     }
 
     async fn read_typed_once(
         &self,
-        statement: &str,
+        (statement, lock): (&str, Option<&str>),
         params: &[(&(dyn ToSql + Sync), Type)],
         deadline: ReadDeadline,
         cancel: Option<&AtomicBool>,
@@ -824,7 +987,8 @@ impl PostgresClientPool {
                 "SELECT payload.*, guard.active
                  FROM (
                     SELECT CASE
-                        WHEN backend.timeout BETWEEN INTERVAL '1ms' AND INTERVAL '{configured_ms}ms'
+                        WHEN pg_catalog.current_setting('transaction_isolation') = 'read committed'
+                             AND backend.timeout BETWEEN INTERVAL '1ms' AND INTERVAL '{configured_ms}ms'
                         THEN CASE WHEN backend.timeout <= INTERVAL '{remaining_ms}ms' THEN TRUE END
                         ELSE FALSE
                     END AS active
@@ -849,10 +1013,10 @@ impl PostgresClientPool {
                     if self.inner.use_unnamed_reads.swap(false, Ordering::Relaxed) {
                         tracing::warn!(
                             target: "zinder::postgres",
-                            "postgres backend statement_timeout is missing or exceeds the configured limit; using pipelined read transactions"
+                            "postgres backend statement_timeout is missing or exceeds the configured limit, or default_transaction_isolation is not read committed; using pipelined read transactions"
                         );
                     }
-                    "backend_timeout"
+                    "backend_settings"
                 }
                 None => {
                     if !self
@@ -869,7 +1033,7 @@ impl PostgresClientPool {
                 }
             }
         } else {
-            "backend_timeout"
+            "backend_settings"
         };
 
         check_read_cancellation(cancel)?;
@@ -878,13 +1042,13 @@ impl PostgresClientPool {
             "zinder_postgres_read_transaction_fallbacks_total", "reason" => fallback_reason
         )
         .increment(1);
-        Self::read_typed_in_pipeline(conn, operation, statement, params, timeout_ms).await
+        Self::read_typed_in_pipeline(conn, operation, (statement, lock), params, timeout_ms).await
     }
 
     async fn read_typed_in_pipeline(
         mut conn: PooledConnection,
         operation: &'static str,
-        statement: &str,
+        (statement, lock): (&str, Option<&str>),
         params: &[(&(dyn ToSql + Sync), Type)],
         timeout_ms: u64,
     ) -> Result<Vec<Row>, PostgresStoreError> {
@@ -892,7 +1056,8 @@ impl PostgresClientPool {
         let client = conn.client()?;
         let begin_sql = format!(
             "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
-             SET LOCAL statement_timeout = '{timeout_ms}ms'"
+             SET LOCAL statement_timeout = '{timeout_ms}ms'; {}",
+            lock.unwrap_or_default()
         );
         // First polls enqueue requests in server execution order. Drain COMMIT
         // even on query failure, when it rolls back the failed transaction.
@@ -1260,7 +1425,7 @@ mod tests {
         let rejected_setup = PostgresClientPool::read_typed_in_pipeline(
             pool.acquire().await?,
             "checking pipeline setup rejection",
-            "SELECT 1",
+            ("SELECT 1", None),
             &[],
             u64::from(u32::MAX),
         )
@@ -1293,7 +1458,7 @@ mod tests {
         // statement after checkout, PostgreSQL returns division by zero.
         let (outcome, ()) = tokio::join!(
             biased;
-            pool.read_typed_with_cancel("cancelled checkout", "SELECT 1 / 0", &[], Some(&cancel)),
+            pool.read_typed_with_cancel("cancelled checkout", ("SELECT 1 / 0", None), &[], Some(&cancel)),
             async {
                 cancel.store(true, Ordering::Relaxed);
                 drop(held);

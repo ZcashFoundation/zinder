@@ -951,6 +951,11 @@ where
         PostgresStoreError::AdmissionRefused { reason } => StorageReadError::AdmissionRefused {
             reason: reason.clone(),
         },
+        PostgresStoreError::SchemaAdmissionRefused { reason } => {
+            StorageReadError::AdmissionRefused {
+                reason: reason.to_string(),
+            }
+        }
         PostgresStoreError::InvalidRequest { reason } => StorageReadError::InvalidRequest {
             reason: reason.clone(),
         },

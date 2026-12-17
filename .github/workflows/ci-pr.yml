@@ -467,8 +467,8 @@ jobs:
         run: archived-nextest run --profile=ci-postgres --run-ignored=all -E 'package(=zinder-bench) | package(=zinder-postgres)'
 
       # Each server gets a streaming standby in its own container, and only
-      # the two standby tests run against it, so no other test's DDL replays
-      # under them. The script fails unless both URLs are set and both tests
+      # the three standby tests run against it, so no other test's DDL replays
+      # under them. The script fails unless both URLs are set and all three tests
       # are selected, and it stops and removes the standby before it exits,
       # including on failure, so later steps run against the primaries alone.
       - name: Test (PostgreSQL 18 standby replay)

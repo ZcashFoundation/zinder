@@ -357,7 +357,7 @@ async fn refresh_slot_once(
             publish_catch_up(composed_readiness, &fence, cause);
             Ok(())
         }
-        Err(error @ PostgresStoreError::StoreNotReady { .. }) => {
+        Err(error) if error.is_awaiting_store() => {
             composed_readiness.publish_input_unless_writer_halted(
                 ReadinessInput::CanonicalCatchup,
                 ReadinessCause::Syncing {
@@ -367,7 +367,10 @@ async fn refresh_slot_once(
             );
             Err(error)
         }
-        Err(error @ PostgresStoreError::AdmissionRefused { .. }) => {
+        Err(
+            error @ (PostgresStoreError::AdmissionRefused { .. }
+            | PostgresStoreError::SchemaAdmissionRefused { .. }),
+        ) => {
             composed_readiness.publish_input_unless_writer_halted(
                 ReadinessInput::CanonicalCatchup,
                 ReadinessCause::SchemaMismatch,

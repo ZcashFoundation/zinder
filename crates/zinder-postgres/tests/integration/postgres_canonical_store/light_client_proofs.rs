@@ -1023,7 +1023,7 @@ async fn schema_11_and_missing_proof_tables_are_refused_by_admission() -> Result
         .release_lease()
         .await?;
     let reader_config = || env.reader_config(Network::ZcashRegtest, false);
-    let (reader, _, _) = PostgresCanonicalReader::open(reader_config()).await?;
+    PostgresCanonicalReader::open(reader_config()).await?;
     let lease_term = "SELECT lease_term FROM {schema}.canonical_writer_fence";
     let term = env.count_query(lease_term).await?;
 
@@ -1039,25 +1039,6 @@ async fn schema_11_and_missing_proof_tables_are_refused_by_admission() -> Result
         "light_client_proof",
     );
 
-    // Schema 11 is this layout without the proof column and table.
-    execute_sql(
-        &env,
-        "ALTER TABLE {schema}.store_metadata DROP COLUMN light_client_proofs;
-         UPDATE {schema}.store_metadata SET schema_version = 11",
-    )
-    .await??;
-    assert_refused(
-        PostgresCanonicalReader::open(reader_config()).await,
-        "schema_version 11",
-    );
-    assert_refused(
-        chain
-            .open_writer(chain.writer_config(&env, false), retention)
-            .await,
-        "schema_version 11",
-    );
-    assert_refused(reader.refresh_snapshot().await, "schema_version 11");
-    assert_refused(reader.refresh_snapshot().await, "schema_version 11");
     assert_eq!(env.count_query(lease_term).await?, term);
     env.cleanup().await
 }

@@ -1050,11 +1050,14 @@ new state bundles and edge snapshots after the rebuild.
 
 ### Header admission
 
-Every RocksDB store uses header admission: every build records a [header file](#rocksdb-header-file), and every open requires one before it
-applies the checks in [Schema admission](#schema-admission).
-PostgreSQL schemas do not record a header yet, and
-no release has an upgrade step or ships the `zinder migrate` command. For
-those, this section describes the planned 1.x behavior.
+Every RocksDB store uses header admission: every build records a
+[header file](#rocksdb-header-file), and every open requires one before it
+applies the checks in [Schema admission](#schema-admission). The PostgreSQL
+canonical store uses header admission for every open, as
+[PostgreSQL runtime admission](#postgresql-runtime-admission) describes. The
+PostgreSQL wallet projection does not record a header yet. No release has an
+upgrade step or ships the `zinder migrate` command. For those, this section
+describes the planned 1.x behavior.
 
 `zinder_store::schema_admission` defines one admission decision for
 writers, readers, the schema owner, restore, readiness, health probes, and
@@ -1077,8 +1080,8 @@ identity length, the identity, the network identifier as a big-endian u32,
 then S and F as big-endian u16s. On PostgreSQL every 1.x store, canonical
 or derived, keeps the same four fields in its own single-row header table,
 with the network as its Zinder-native chain name in `TEXT`, which
-`StoreHeader::from_postgres_row` reads. The schema owner writes that row
-when it provisions the schema and changes S and F only in an upgrade step;
+`StoreHeader::from_postgres_row` reads. Creating the schema
+writes that row, and the schema owner changes S and F only in an upgrade step;
 it is immutable to every runtime role and separate from the writer's
 control records.
 
@@ -2485,22 +2488,27 @@ With `storage.engine = "postgres"`, the `zinder-postgres` crate stores
 canonical and mempool data in PostgreSQL, and settled segments in the
 deployment's `SegmentBlobStore`. One fenced `zinder index` writer commits, and
 stateless `light-wallet` and canonical Explorer readers serve from the
-database and the segment store. Readers and writers require `store_metadata.schema_version` to equal
-`CANONICAL_SCHEMA_FORMAT_VERSION` (13). The probe, reader, writer, and builder
-refuse other versions before any schema change or lease acquisition.
+database and the segment store. The store's
+[header](#postgresql-runtime-admission) decides whether a role opens it.
 The required `canonical_writer_reorg_halt` table keeps a deep-fork halt
-across a writer restart or lease takeover. A missing table fails the read.
+across a writer restart or lease takeover. A missing table refuses the open.
 The schema owner grants the writer `SELECT`, `INSERT`, and `UPDATE` on this
 table and grants each reader `SELECT`.
 
-To upgrade from an earlier 0.x layout, build a fresh PostgreSQL canonical
-store and any dependent projections. Keep the previous schema, segment
-blobs, and projections together for rollback. Schedule downtime to drain
-traffic, switch the writer and readers together, and check readiness before
-restoring traffic. Roll back by switching all roles to the previous binaries
-and their matching stores. When upgrading from v0.42.0, RocksDB
-deployments can keep a compatible schema 9 canonical store. The `wallet` and
-`explorer` presets [rebuild the wallet projection](../runbooks/initial-sync.md#rebuild-a-refused-wallet-store).
+Constructing a store creates its tables, header, and ledger when the schema
+is missing or empty. `render_schema_ddl` gives an operator the same
+statements to run as the schema owner, so the writer role needs no `CREATE`
+privilege. The statements fail on a schema that already has any of the
+tables, so an existing store never gains a header. Opening a constructed
+store runs no DDL.
+
+A schema without a header, which includes every one created by a 0.x
+release, is refused with `REBUILD_REQUIRED`. Build a fresh PostgreSQL
+canonical store and any dependent projections in a new schema. Keep the
+previous schema, segment blobs, and projections together for rollback.
+Schedule downtime to drain traffic, switch the writer and readers together,
+and check readiness before restoring traffic. Roll back by switching all
+roles to the previous binaries and their matching stores.
 
 [Stateless readers on PostgreSQL](../runbooks/deploying.md#stateless-readers-on-postgresql)
 describes the deployment.
@@ -2520,10 +2528,10 @@ bytes or the post-quantum format, scheme, and commitment.
 `PostgresProbePool::inspect_canonical_store()` report a canonical schema as a
 `StoreObservation` for [header admission](#header-admission).
 `canonical_schema_support()` gives this binary's support: the 1.x baseline,
-with no steps. Today no runtime, owner job, or CLI calls these functions, and
-no release provisions the header table or the ledger. The readers and writers
-above still check `store_metadata.schema_version`. The tables below are the
-shape that 1.x owner provisioning must create and that inspection reads now.
+with no steps. Every canonical open and refresh runs the same inspection, as
+[runtime admission](#postgresql-runtime-admission) describes. The tables
+below are the shape that creating a store gives them and that inspection
+reads.
 
 Inspection runs in one repeatable-read, read-only transaction. It reads the
 system catalogs, the header table, and the ledger. It never takes the writer
@@ -2804,6 +2812,8 @@ derived, malformed, missing, or duplicated header is classified without
 it. The `SELECT` grant also covers the `ACCESS SHARE` locks, which a
 read-only transaction may take. Every role can read the catalogs and
 `pg_locks`.
+A runtime role needs `SELECT` on both tables: the check on each retained
+read always reads the ledger.
 Inspection also fails when row-level security on a table it reads applies
 to the inspecting role. Inspect as a role it does not apply to: the table
 owner without `FORCE ROW LEVEL SECURITY`, a role with `BYPASSRLS`, or any
@@ -2817,6 +2827,178 @@ failure, with no SQLSTATE. It names the column, never the value. Inspection deco
 field of every row it read before judging any, so a malformed field or an
 earlier malformed row never turns it into a defective header or an
 unreadable journal.
+
+#### PostgreSQL runtime admission
+
+The canonical builder, writer, reader, and readiness probe admit a store by
+its header alone. Construction first creates the schema when inspection
+reports it empty, and the transaction that creates it checks again that it
+is. No other open runs DDL, and no runtime role changes the header or the
+ledger.
+
+Both roles use the inspection above, with its pinned `search_path`,
+`row_security` off, quoted schema, `ONLY` reads, and relation-binding
+proofs, and assess its observation with the shared decision. Only
+`Disposition::Open` continues. A refusal returns
+`PostgresStoreError::SchemaAdmissionRefused` with its `RefusalReason`; a
+wait, such as an unfinished step, returns
+`PostgresStoreError::SchemaAdmissionWait` with its reason code. Either
+leaves every catalog fact and row unchanged, the writer fence included.
+
+A writer, or a builder, inspects and assesses as `AdmissionRole::Writer` before
+it takes the writer lease or reads any control record. An admitted writer
+then claims the fence. The preflight reads its own snapshot, so the owner
+can overtake it. The claim's first observation of the fence locks the row
+`FOR UPDATE`, so it waits for an owner transaction that holds the row and
+observes the term that transaction commits. After the claim, the same
+read-committed transaction inspects and assesses again. Relations the claim
+already locked pass the inspection's binding proofs. The claim commits only
+when that assessment opens the writer on exactly the preflight's admission
+and a later statement of the claim finds every required canonical table.
+Each statement reads the latest committed state, so an owner transaction
+that commits between two of them can mix two states. A mixed or changed
+observation, a refusal or wait included, rolls the claim back with a
+retryable `SerializationFailure`. The next open assesses the store again and
+reports the typed refusal or wait itself. A required table missing in the
+claim's transaction refuses the claim with `AdmissionRefused`. A builder
+also refuses a store it must not reset there, so the refusal leaves the
+lease term as it was. The claim keeps its fence observation to itself until
+only the commit remains, and then saves it to the writer instance, because
+from that point the commit can apply without its acknowledgement. It also
+saves it when the connection is lost anywhere before that, so a retry cannot
+displace a replacement that claimed the fence in between. Any other claim that rolls back, or an open its caller
+drops before that point, leaves the saved observation as it was, so a retry
+with the same configuration observes the fence again.
+
+This binds the admission to the fence only when the owner keeps one rule. A
+transaction that records a blocking step or changes the header ends both
+writer terms in that transaction, and takes its locks in this order:
+
+1. The fence row. The owner advances `lease_term` and expires the canonical
+   lease.
+2. The mempool writer row. The owner advances the mempool `writer_term`,
+   expires its heartbeat, and withdraws its tip certification.
+3. When it records a blocking step, `store_header` `ACCESS EXCLUSIVE`, as
+   the reader below requires. Only then does it record the step.
+
+Mempool writes and heartbeats check only the mempool term, so ending the
+canonical term alone leaves the active mempool writer writing and certified.
+The order matches every writer's: a mempool lease acquisition takes the
+fence row before the mempool row, a mempool write or heartbeat takes only
+the mempool row, and a claim holds the fence row while its recheck
+locks `store_header` `ACCESS SHARE`. An owner that took the header before
+the fence row would deadlock with such a claim.
+
+The owner's transaction thereby orders every writer against its blocking
+work. Writer work that committed before the owner took a row is visible to
+the owner's step. An owner transaction that held the fence row before a
+claim is visible to the claim's observation and recheck, and one that takes
+it afterwards ends the claimed term. A claim or a mempool lease acquisition
+that reaches the fence row while the owner holds it waits for the owner's
+commit and then observes the ended term. A mempool write's final fenced
+statement, or a heartbeat, that waits for the mempool row then finds a newer
+term and fails with `WriterFenceLost`, and the write rolls back. After the
+commit, every write, renewal, or heartbeat under an ended term fails with
+`WriterFenceLost`, and a mempool lease is acquired again only under a newer
+canonical term, which a writer claims only once the store admits
+it. Ending the terms alone does not fail a waiting claim; another live
+writer holding the fence still does. An `online` step needs no fence: a
+writer admitted before it keeps writing, and new opens wait until the step
+finishes.
+
+A reader decides admission as the first statements of the repeatable-read
+transaction of an open or a refresh. The steps run in this order:
+
+1. The transaction locks `store_header` `ACCESS SHARE` with `LOCK TABLE`,
+   which takes no snapshot. The lock is held until the transaction ends.
+2. Inspection takes the snapshot and the decision assesses it. Nothing
+   reads a canonical relation before this point.
+3. The transaction checks that `store_metadata` and the rest of the
+   canonical inventory exist, in the same snapshot.
+4. Only then does the transaction read control records or payload rows.
+
+A read of a retained `PostgresCanonicalSnapshot` does not repeat the
+inspection, which takes some twenty round trips. It checks, in the database
+snapshot it reads from, that the header is exactly the one its snapshot was
+issued on, that no ledger step is unfinished or goes past that header, and
+that the header and the ledger are ordinary tables without row-level
+security, which could hide a step. The check takes the same `ACCESS SHARE` lock before that database
+snapshot. A single-statement read carries the check in its own statement,
+and a multi-statement read runs it before any other. When the check does not
+hold, or a name no longer resolves, the read returns no rows from that
+transaction and runs again behind the four steps' lock and inspection, which
+readmit the snapshot or give the typed wait or refusal. Reads during an
+`online` step take that path until the step finishes.
+
+A mempool read decodes only rows it reads itself, so it does not depend on
+the header its handle was opened on. Its statement or transaction checks,
+under the same lock, that the header admits the binary, that no blocking
+step is unfinished, and that both tables are ordinary ones. Otherwise it
+returns `MempoolUnavailable`.
+
+A schema or header table that does not exist cannot be locked. Inspection
+still runs and reports what the snapshot holds. If a header appeared after
+the lock was refused, the transaction returns the retryable `StoreNotReady`
+instead of admitting a header it does not hold.
+
+An open assesses as `AdmissionRole::Reader`. A refresh, and every read of a
+retained snapshot, assesses with `serving_reader_disposition` on the
+admission it holds. Refreshes are serialized, and the held admission is
+replaced only after the refresh's snapshot passes every check. A retained
+snapshot keeps the admission it was issued on. A serving reader keeps
+serving through an `online` step on its header and adopts the header of a
+finished step that still admits it. A snapshot that admits an older header,
+lower in schema or floor than the held one, comes from a replica that has
+not replayed the held header or from a replaced store. It returns
+`StoreNotReady` and keeps the held admission. While a blocking step is
+unfinished, a refresh and every retained snapshot read return
+`SchemaAdmissionWait`. This holds for a snapshot issued before the step was
+recorded, and after a refresh has already waited.
+
+The lock binds a reader's transaction to the owner only when the owner
+keeps the rule above. A transaction that records a blocking step takes
+`store_header` `ACCESS EXCLUSIVE` after the fence and mempool writer rows,
+in the transaction that ends both writer terms, and before it records the
+step. That lock conflicts with every reader's `ACCESS SHARE`, which gives
+two guarantees:
+
+- The owner waits for every reader transaction already admitted. Those
+  readers finish on the state they admitted before the step commits.
+- A reader that asks for the lock while the owner holds it waits until the
+  owner commits. Its snapshot is taken after that commit, so it sees the
+  step and waits instead of reading the state before it.
+
+The owner may start blocking work only after that transaction commits. An
+`online` step needs no header lock, because readers keep serving through
+it.
+
+On a hot standby, the primary's `ACCESS EXCLUSIVE` lock is replayed. A
+reader that asks for the lock during replay waits until the owner's commit
+is replayed, and then sees the step. Replay does not wait indefinitely for
+a reader that already holds the lock. After `max_standby_streaming_delay`,
+the standby cancels that reader's transaction. The reader returns a
+retryable error and has served nothing from a partly replayed state.
+
+A refusal, such as a raised floor, is latched, so every later call returns
+`AdmissionRefused`. A reader confirms a refusal before it latches it. A
+standby that has not replayed through the reader's opening position can
+show an older store that the decision refuses, such as one without its
+header. The opening position is the WAL position the reader recorded at
+admission, the same one a replacement on a standby is compared with. When a
+refresh or a retained snapshot read is refused, the reader runs the read
+again on a backend that has replayed through that position. The backend
+samples its replay position in a committed transaction of its own before
+the confirming transaction takes its snapshot:
+
+- A standby still behind returns `StoreNotReady`, and nothing is latched.
+- A primary, or a standby that has caught up, assesses again from the
+  header lock. Only a refusal this confirming read returns is latched. A
+  replacement that a standby shows is confirmed the same way, from the
+  header admission first.
+
+The sample and the confirming transaction must reach the same server. A
+pool behind a pooler that balances across several servers does not give
+that guarantee.
 
 ### PostgreSQL spent outputs
 
@@ -2958,7 +3140,7 @@ refuses non-zero windows shorter than
 when those sections are loaded together, while cross-writer pruning leases for
 independently configured writer and reader processes remain a later slice.
 
-Retained mempool handles check readiness, generation, and cursor key before reading.
+Retained mempool handles check the header, readiness, generation, and cursor key before reading.
 Mempool snapshot, point, and event reads require certification for the
 current canonical tip. Point lookups and initial snapshot pages can wait for
 [the certification window described under `GetTransaction`](../reference/lightwalletd-compatibility.md#gettransaction).

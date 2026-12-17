@@ -33,8 +33,12 @@ use zinder_store::{
     TreeStateReplayOutcome, decode_compact_block_artifact,
 };
 
+use crate::canonical_admission::{
+    self, ReaderAdmission, RetainedAdmission, needs_confirmed_snapshot,
+};
 use crate::connection::{
-    PostgresClientPool, PostgresPoolConfig, PostgresProbePool, check_read_cancellation,
+    PgTxnFuture, PostgresClientPool, PostgresPoolConfig, PostgresProbePool,
+    check_read_cancellation, txn_body,
 };
 use crate::encoding::{
     PersistedActivationJournal, decode_block_header_bytes, decode_canonical_replay_for_block,
@@ -61,14 +65,15 @@ use crate::reader_segments::{
     read_settled_encoded_compact_block, read_settled_replay_facts_section, read_settled_tx_blob,
 };
 use crate::reorg_halt::{ObservedReorgHalt, PostgresWriterReorgHalt, read_observed_reorg_halt};
-use crate::schema::{
-    CANONICAL_SCHEMA_FORMAT_VERSION, validate_schema_name, verify_required_tables_present,
-};
+use crate::schema::{CANONICAL_SCHEMA_FORMAT_VERSION_U16, validate_schema_name};
 use crate::spent_outputs::{ReadRecord, ScriptChunkRead, chunk_at, read_complete_records};
 use crate::tree_state_verification::{
     ObservedVerification, read_checkpoint_rows_in_txn, verified_final_roots_blocking,
 };
-use crate::{PostgresSnapshotInvalidation, PostgresStoreError};
+use crate::{
+    PostgresSnapshotInvalidation, PostgresStoreError, verify_required_tables_present_in_txn,
+};
+use zinder_store::schema_admission::AdmittedSchema;
 
 mod light_client_proofs;
 
@@ -224,51 +229,31 @@ async fn probe_ready_store_with_pool(
 ) -> Result<bool, PostgresStoreError> {
     let schema = validate_schema_name(pool.schema_name())?.to_owned();
     let expected_net = zinder_core::wire::encode_zinder_native_chain_name(expected_network);
-    let table_name = format!("{schema}.store_metadata");
-    let exists = pool
-        .read_typed(
-            "probing store_metadata existence",
-            "SELECT to_regclass($1)::text",
-            &[(&table_name, Type::TEXT)],
-        )
-        .await?
-        .first()
-        .and_then(|row| row.get::<_, Option<String>>(0))
-        .is_some();
-    if !exists {
-        return Ok(false);
-    }
-    let sql =
-        format!("SELECT schema_version, network, ready FROM {schema}.store_metadata WHERE id = 1");
-    let rows = pool
-        .read_typed("probing store_metadata ready flag", &sql, &[])
-        .await?;
-    // An absent row reads as no row, or as one row of NULL columns.
-    let Some((schema_ver, row)) = rows
-        .first()
-        .and_then(|row| Some((row.get::<_, Option<i32>>(0)?, row)))
-    else {
-        return Ok(false);
-    };
-    if schema_ver != CANONICAL_SCHEMA_FORMAT_VERSION {
-        return Err(PostgresStoreError::admission(format!(
-            "unsupported postgres canonical schema_version {schema_ver} != {CANONICAL_SCHEMA_FORMAT_VERSION}"
-        )));
-    }
-    let (Some(stored_net), Some(ready)) = (
-        row.get::<_, Option<String>>(1),
-        row.get::<_, Option<bool>>(2),
-    ) else {
-        return Err(PostgresStoreError::admission(
-            "postgres store_metadata has no network or ready flag",
-        ));
-    };
-    if stored_net != expected_net {
-        return Err(PostgresStoreError::admission(format!(
-            "postgres store network '{stored_net}' != expected '{expected_net}'"
-        )));
-    }
-    Ok(ready)
+    // One transaction decides admission and reads the flag, under the header
+    // lock, so no owner step can commit between them.
+    pool.with_read_transaction("probing store_metadata ready flag", move |txn| {
+        Box::pin(async move {
+            if !canonical_admission::probe_reader_in_txn(&txn, &schema, expected_network).await? {
+                return Ok((txn, false));
+            }
+            verify_required_tables_present_in_txn(&txn, &schema).await?;
+            let sql = format!("SELECT network, ready FROM {schema}.store_metadata WHERE id = 1");
+            let row = txn.query_typed_opt(&sql, &[]).await.map_err(|err| {
+                PostgresStoreError::sql("probing store_metadata ready flag", &err)
+            })?;
+            let Some(row) = row else {
+                return Ok((txn, false));
+            };
+            let stored_net: &str = row.get(0);
+            if stored_net != expected_net {
+                return Err(PostgresStoreError::admission(format!(
+                    "postgres store network '{stored_net}' != expected '{expected_net}'"
+                )));
+            }
+            Ok((txn, row.get(1)))
+        })
+    })
+    .await
 }
 
 /// Reads a READY writer admission summary without opening the segment blob store.
@@ -286,7 +271,7 @@ pub async fn probe_ready_store_summary(
         pool.schema_name(),
         expected_network,
         CatalogRead::Skip,
-        None,
+        (None, ReaderAdmission::Open),
     )
     .await?;
     if !state.ready {
@@ -369,6 +354,9 @@ struct PostgresCanonicalShared {
     verification: parking_lot::Mutex<ObservedVerification>,
     /// Newest writer reorg halt record this reader has observed.
     reorg_halt: parking_lot::Mutex<ObservedReorgHalt>,
+    /// The header admission this reader serves on, readmitted in every
+    /// refresh's snapshot and replaced only after that snapshot is served.
+    header_admission: parking_lot::Mutex<AdmittedSchema>,
 }
 
 /// Admitted PostgreSQL + object-storage canonical reader issuing pinned [`PostgresCanonicalSnapshot`]s.
@@ -403,7 +391,10 @@ impl PostgresCanonicalReader {
         Ok(())
     }
 
-    /// Opens the pool, verifies schema identity and READY admission, and captures an initial snapshot.
+    /// Opens the pool, admits the store's header and READY state, and captures an initial snapshot.
+    ///
+    /// The admission is decided in the snapshot that captures the state it
+    /// admits, before that snapshot reads any layout-specific row.
     ///
     /// The reader adopts the reorg window the store holds at open, which must
     /// be at least `config.min_reorg_window_blocks`. A refresh that finds a
@@ -463,17 +454,14 @@ impl PostgresCanonicalReader {
     {
         let pool = PostgresClientPool::new_async(config.pool).await?;
         let schema = validate_schema_name(pool.schema_name())?.to_owned();
-        require_store_relation(&pool, &schema).await?;
-
         let init = load_admitted_state_at_epoch(
             &pool,
             &schema,
             config.expected_network,
             CatalogRead::Open,
-            target_epoch,
+            (target_epoch, ReaderAdmission::Open),
         )
         .await?;
-        verify_required_tables_present(&pool, &schema).await?;
         if !init.ready {
             return Err(PostgresStoreError::StoreNotReady { schema });
         }
@@ -510,6 +498,7 @@ impl PostgresCanonicalReader {
             })?,
             verification: parking_lot::Mutex::new(init.verification),
             reorg_halt: parking_lot::Mutex::new(init.reorg_halt),
+            header_admission: parking_lot::Mutex::new(init.header_admission),
         });
         let snapshot = PostgresCanonicalSnapshot {
             catalog: init.catalog,
@@ -524,6 +513,7 @@ impl PostgresCanonicalReader {
             event_fence: init.fence_status.fence,
             oldest_retained_event_sequence: init.oldest_retained_event_sequence,
             activation_schedule: init.fence_status.activation_schedule.clone(),
+            header_admission: init.header_admission,
         };
         snapshot.prewarm_segment_indexes(init.sealed_tip);
         Ok((Self { shared }, snapshot, init.fence_status))
@@ -569,13 +559,16 @@ impl PostgresCanonicalReader {
     ) -> Result<(PostgresCanonicalSnapshot, PostgresWriterFenceStatus), PostgresStoreError> {
         self.shared.pool.check_admission()?;
         let schema = self.shared.pool.schema_name().to_owned();
+        // The catalog lock serializes refreshes, so each one readmits the
+        // header the previous one stored.
         let mut catalog = self.shared.catalog.lock().await;
+        let held = *self.shared.header_admission.lock();
         let mut state = load_admitted_state_at_epoch(
             &self.shared.pool,
             &schema,
             self.shared.network,
             CatalogRead::Refresh(Arc::clone(&catalog), Arc::clone(&self.shared.admission)),
-            target_epoch,
+            (target_epoch, ReaderAdmission::Serving(held)),
         )
         .await?;
         if !state.ready {
@@ -602,6 +595,8 @@ impl PostgresCanonicalReader {
                 "store cursor authentication key changed while the reader was open",
             ));
         }
+        // The snapshot never admits an older header than the held one.
+        *self.shared.header_admission.lock() = state.header_admission;
         if target_epoch.is_none() || state.sealed_tip > catalog.sealed_tip {
             *catalog = Arc::clone(&state.catalog);
         }
@@ -619,6 +614,7 @@ impl PostgresCanonicalReader {
             event_fence: state.fence_status.fence,
             oldest_retained_event_sequence: state.oldest_retained_event_sequence,
             activation_schedule: state.fence_status.activation_schedule.clone(),
+            header_admission: state.header_admission,
         };
         snapshot.prewarm_segment_indexes(state.sealed_tip);
         Ok((snapshot, state.fence_status))
@@ -654,6 +650,9 @@ pub struct PostgresCanonicalSnapshot {
     event_fence: CanonicalEventFence,
     oldest_retained_event_sequence: u64,
     activation_schedule: Option<CanonicalActivationSchedule>,
+    /// The header admission this snapshot was issued on, which every read of
+    /// its versioned state proves still holds.
+    header_admission: AdmittedSchema,
 }
 
 impl PostgresCanonicalSnapshot {
@@ -748,9 +747,7 @@ impl PostgresCanonicalSnapshot {
              ) fee USING (id)"
         );
         let rows = self
-            .shared
-            .pool
-            .read_typed(
+            .read_typed_admitted(
                 "reading postgres standard fee",
                 &sql,
                 &[
@@ -759,6 +756,7 @@ impl PostgresCanonicalSnapshot {
                     (&epoch.visible_tip_hash.as_bytes().as_slice(), Type::BYTEA),
                     (&self.shared.admission.generation.as_ref(), Type::TEXT),
                 ],
+                None,
             )
             .await?;
         Ok(rows.first().and_then(|row| {
@@ -1277,45 +1275,43 @@ impl PostgresCanonicalSnapshot {
     ) -> Result<BlockBlobSources, PostgresStoreError> {
         let schema = self.schema().to_owned();
         let pin = self.snapshot_pin();
-        self.shared
-            .pool
-            .with_read_transaction("planning block_blobs_in_range", move |txn| {
-                Box::pin(async move {
-                    let s_i64 = i64::from(overlap.start.value());
-                    let e_i64 = i64::from(overlap.end.value());
-                    let lt_sql = format!(
-                        "SELECT height, raw_block_bytes FROM {schema}.live_tail_block \
+        self.with_admitted_read("planning block_blobs_in_range", move |txn| {
+            Box::pin(async move {
+                let s_i64 = i64::from(overlap.start.value());
+                let e_i64 = i64::from(overlap.end.value());
+                let lt_sql = format!(
+                    "SELECT height, raw_block_bytes FROM {schema}.live_tail_block \
                          WHERE height BETWEEN $1 AND $2 AND raw_block_bytes IS NOT NULL"
-                    );
-                    let ((), descriptors, hdrs, lt_rows) = tokio::try_join!(
-                        verify_pinned_branch_in_txn(&txn, &schema, &pin),
-                        load_segment_descriptors(&txn, &schema, overlap),
-                        load_headers_map_for_range(&txn, &schema, overlap),
-                        async {
-                            txn.query_typed(&lt_sql, &[(&s_i64, Type::INT8), (&e_i64, Type::INT8)])
-                                .await
-                                .map_err(|err| {
-                                    PostgresStoreError::sql(
-                                        "loading live_tail_block raw_block_bytes",
-                                        &err,
-                                    )
-                                })
-                        },
-                    )?;
-                    let mut live = HashMap::with_capacity(lt_rows.len());
-                    for row in lt_rows {
-                        let h = BlockHeight::new(i64_to_u32(
-                            row.get(0),
-                            ArtifactFamily::BlockBlob,
-                            "height",
-                        )?);
-                        let raw: Vec<u8> = row.get(1);
-                        let _ = live.insert(h, raw);
-                    }
-                    Ok((txn, (descriptors, hdrs, live)))
-                })
+                );
+                let ((), descriptors, hdrs, lt_rows) = tokio::try_join!(
+                    verify_pinned_branch_in_txn(&txn, &schema, &pin),
+                    load_segment_descriptors(&txn, &schema, overlap),
+                    load_headers_map_for_range(&txn, &schema, overlap),
+                    async {
+                        txn.query_typed(&lt_sql, &[(&s_i64, Type::INT8), (&e_i64, Type::INT8)])
+                            .await
+                            .map_err(|err| {
+                                PostgresStoreError::sql(
+                                    "loading live_tail_block raw_block_bytes",
+                                    &err,
+                                )
+                            })
+                    },
+                )?;
+                let mut live = HashMap::with_capacity(lt_rows.len());
+                for row in lt_rows {
+                    let h = BlockHeight::new(i64_to_u32(
+                        row.get(0),
+                        ArtifactFamily::BlockBlob,
+                        "height",
+                    )?);
+                    let raw: Vec<u8> = row.get(1);
+                    let _ = live.insert(h, raw);
+                }
+                Ok((txn, (descriptors, hdrs, live)))
             })
-            .await
+        })
+        .await
     }
 
     /// Reads mined canonical locations, headers, and optional raw tx bytes for
@@ -1434,23 +1430,21 @@ impl PostgresCanonicalSnapshot {
             pin.tip.height,
         );
 
-        self.shared
-            .pool
-            .with_read_transaction("querying mined transaction locations", move |txn| {
-                Box::pin(async move {
-                    let ((), mut rows) = tokio::try_join!(
-                        verify_pinned_branch_in_txn(&txn, &schema, &pin),
-                        lookup.mined_rows(&txn, body_read),
-                    )?;
-                    if body_read == TransactionBodyRead::Include
-                        && let Some(range) = rows.settled_range()
-                    {
-                        rows.segments = load_segment_descriptors(&txn, &schema, range).await?;
-                    }
-                    Ok((txn, rows))
-                })
+        self.with_admitted_read("querying mined transaction locations", move |txn| {
+            Box::pin(async move {
+                let ((), mut rows) = tokio::try_join!(
+                    verify_pinned_branch_in_txn(&txn, &schema, &pin),
+                    lookup.mined_rows(&txn, body_read),
+                )?;
+                if body_read == TransactionBodyRead::Include
+                    && let Some(range) = rows.settled_range()
+                {
+                    rows.segments = load_segment_descriptors(&txn, &schema, range).await?;
+                }
+                Ok((txn, rows))
             })
-            .await
+        })
+        .await
     }
 
     /// Fails a batch with a miss when retained history starts after a
@@ -1747,9 +1741,8 @@ impl PostgresCanonicalSnapshot {
         let pin = self.snapshot_pin();
         let tip_i64 = i64::from(pin.tip.height.value());
 
-        self.shared
-            .pool
-            .with_read_transaction("reading postgres subtree_root range", move |txn| Box::pin(async move {
+        self.with_admitted_read("reading postgres subtree_root range", move |txn| {
+            Box::pin(async move {
                 let Some((start_idx, end_idx)) = bounds else {
                     verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
                     return Ok((txn, Vec::new()));
@@ -1762,9 +1755,8 @@ impl PostgresCanonicalSnapshot {
                        AND sr.completing_height <= $4 \
                      ORDER BY sr.subtree_index ASC"
                 );
-                let ((), rows) = tokio::try_join!(
-                    verify_pinned_branch_in_txn(&txn, &schema, &pin),
-                    async {
+                let ((), rows) =
+                    tokio::try_join!(verify_pinned_branch_in_txn(&txn, &schema, &pin), async {
                         txn.query_typed(
                             &sql,
                             &[
@@ -1776,8 +1768,7 @@ impl PostgresCanonicalSnapshot {
                         )
                         .await
                         .map_err(|err| PostgresStoreError::sql("querying subtree_root range", &err))
-                    },
-                )?;
+                    },)?;
 
                 let out = page.decode(rows.iter().map(|row| StoredSubtreeRoot {
                     subtree_index: row.get(0),
@@ -1786,8 +1777,9 @@ impl PostgresCanonicalSnapshot {
                     completing_block_hash: row.get(3),
                 }))?;
                 Ok((txn, out))
-            }))
-            .await
+            })
+        })
+        .await
     }
 
     /// Reads canonical transaction locations for `transaction_ids`, one entry
@@ -1835,9 +1827,7 @@ impl PostgresCanonicalSnapshot {
         );
 
         let located = self
-            .shared
-            .pool
-            .with_read_transaction("querying transaction_locations", move |txn| {
+            .with_admitted_read("querying transaction_locations", move |txn| {
                 Box::pin(async move {
                     let ((), located) = tokio::try_join!(
                         verify_pinned_branch_in_txn(&txn, &schema, &pin),
@@ -1864,18 +1854,16 @@ impl PostgresCanonicalSnapshot {
         self.shared.pool.check_admission()?;
         let schema = self.schema().to_owned();
         let pin = self.snapshot_pin();
-        self.shared
-            .pool
-            .with_read_transaction("reading recorded spent-output heights", move |txn| {
-                Box::pin(async move {
-                    let ((), recorded) = tokio::try_join!(
-                        verify_pinned_branch_in_txn(&txn, &schema, &pin),
-                        crate::spent_outputs::read_recorded_through(&txn, &schema, pin.tip.height),
-                    )?;
-                    Ok((txn, recorded))
-                })
+        self.with_admitted_read("reading recorded spent-output heights", move |txn| {
+            Box::pin(async move {
+                let ((), recorded) = tokio::try_join!(
+                    verify_pinned_branch_in_txn(&txn, &schema, &pin),
+                    crate::spent_outputs::read_recorded_through(&txn, &schema, pin.tip.height),
+                )?;
+                Ok((txn, recorded))
             })
-            .await
+        })
+        .await
     }
 
     /// Reads the recorded spent outputs of each block at `heights`, in
@@ -1973,9 +1961,7 @@ impl PostgresCanonicalSnapshot {
         let schema = self.schema().to_owned();
         let pin = self.snapshot_pin();
         let records = self
-            .shared
-            .pool
-            .with_read_transaction("reading spent-output records", move |txn| {
+            .with_admitted_read("reading spent-output records", move |txn| {
                 Box::pin(async move {
                     let ((), records) = tokio::try_join!(
                         verify_pinned_branch_in_txn(&txn, &schema, &pin),
@@ -2040,53 +2026,50 @@ impl PostgresCanonicalSnapshot {
             .map(|h| i64::from(h.value()))
             .collect();
 
-        self.shared
-            .pool
-            .with_read_transaction("planning batch replay facts read", move |txn| {
-                Box::pin(async move {
-                    let lt_sql = format!(
-                        "SELECT height, canonical_replay_bytes FROM {schema}.live_tail_block \
+        self.with_admitted_read("planning batch replay facts read", move |txn| {
+            Box::pin(async move {
+                let lt_sql = format!(
+                    "SELECT height, canonical_replay_bytes FROM {schema}.live_tail_block \
                          WHERE height = ANY($1)"
-                    );
-                    let ((), sealed_tip, descriptors, lt_rows) = tokio::try_join!(
-                        verify_pinned_branch_in_txn(&txn, &schema, &pin),
-                        read_sealed_tip_in_txn(&txn, &schema),
-                        load_segment_descriptors_holding(&txn, &schema, &query_h_i64),
-                        async {
-                            txn.query_typed(&lt_sql, &[(&query_h_i64, Type::INT8_ARRAY)])
-                                .await
-                                .map_err(|err| {
-                                    PostgresStoreError::sql("querying live_tail replay bytes", &err)
-                                })
-                        },
-                    )?;
-                    let mut live = HashMap::with_capacity(lt_rows.len());
-                    for row in lt_rows {
-                        let h = BlockHeight::new(i64_to_u32(
-                            row.get(0),
-                            ArtifactFamily::CompactBlock,
-                            "height",
-                        )?);
-                        let raw: Vec<u8> = row.get(1);
-                        let _ = live.insert(h, raw);
-                    }
-                    let settled = settled_replay_heights(&retained_owned, &live, sealed_tip);
-                    let header_heights =
-                        collect_replay_header_heights(&descriptors, &settled, sealed_tip);
-                    let headers =
-                        load_headers_map_for_heights(&txn, &schema, &header_heights).await?;
-                    Ok((
-                        txn,
-                        ReplayFactsSources {
-                            descriptors,
-                            live,
-                            settled,
-                            headers,
-                        },
-                    ))
-                })
+                );
+                let ((), sealed_tip, descriptors, lt_rows) = tokio::try_join!(
+                    verify_pinned_branch_in_txn(&txn, &schema, &pin),
+                    read_sealed_tip_in_txn(&txn, &schema),
+                    load_segment_descriptors_holding(&txn, &schema, &query_h_i64),
+                    async {
+                        txn.query_typed(&lt_sql, &[(&query_h_i64, Type::INT8_ARRAY)])
+                            .await
+                            .map_err(|err| {
+                                PostgresStoreError::sql("querying live_tail replay bytes", &err)
+                            })
+                    },
+                )?;
+                let mut live = HashMap::with_capacity(lt_rows.len());
+                for row in lt_rows {
+                    let h = BlockHeight::new(i64_to_u32(
+                        row.get(0),
+                        ArtifactFamily::CompactBlock,
+                        "height",
+                    )?);
+                    let raw: Vec<u8> = row.get(1);
+                    let _ = live.insert(h, raw);
+                }
+                let settled = settled_replay_heights(&retained_owned, &live, sealed_tip);
+                let header_heights =
+                    collect_replay_header_heights(&descriptors, &settled, sealed_tip);
+                let headers = load_headers_map_for_heights(&txn, &schema, &header_heights).await?;
+                Ok((
+                    txn,
+                    ReplayFactsSources {
+                        descriptors,
+                        live,
+                        settled,
+                        headers,
+                    },
+                ))
             })
-            .await
+        })
+        .await
     }
 
     /// Reads the stored final note-commitment roots for each height of
@@ -2147,9 +2130,7 @@ impl PostgresCanonicalSnapshot {
         let schema = self.schema().to_owned();
         let pin = self.snapshot_pin();
         let rows = self
-            .shared
-            .pool
-            .with_read_transaction("reading stored final note commitment roots", move |txn| {
+            .with_admitted_read("reading stored final note commitment roots", move |txn| {
                 Box::pin(async move {
                     let ((), rows) = tokio::try_join!(
                         verify_pinned_branch_in_txn(&txn, &schema, &pin),
@@ -2191,18 +2172,15 @@ impl PostgresCanonicalSnapshot {
         let schema = self.schema().to_owned();
         let pin = self.snapshot_pin();
         let max_seq = self.event_fence.chain_event_sequence();
-        self.shared
-            .pool
-            .with_read_transaction("reading displaced_block summary page", move |txn| {
-                Box::pin(async move {
-                    verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
-                    let page =
-                        read_displaced_block_summary_page(&txn, &schema, max_seq, after, limit)
-                            .await?;
-                    Ok((txn, page))
-                })
+        self.with_admitted_read("reading displaced_block summary page", move |txn| {
+            Box::pin(async move {
+                verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
+                let page =
+                    read_displaced_block_summary_page(&txn, &schema, max_seq, after, limit).await?;
+                Ok((txn, page))
             })
-            .await
+        })
+        .await
     }
 
     /// Counts archived displaced blocks visible up to this snapshot's event sequence.
@@ -2210,16 +2188,14 @@ impl PostgresCanonicalSnapshot {
         let schema = self.schema().to_owned();
         let pin = self.snapshot_pin();
         let max_seq = self.event_fence.chain_event_sequence();
-        self.shared
-            .pool
-            .with_read_transaction("counting displaced_block archive", move |txn| {
-                Box::pin(async move {
-                    verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
-                    let count = read_displaced_block_count(&txn, &schema, max_seq).await?;
-                    Ok((txn, count))
-                })
+        self.with_admitted_read("counting displaced_block archive", move |txn| {
+            Box::pin(async move {
+                verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
+                let count = read_displaced_block_count(&txn, &schema, max_seq).await?;
+                Ok((txn, count))
             })
-            .await
+        })
+        .await
     }
 
     /// Returns min/max heights covered by the displaced-block archive.
@@ -2229,16 +2205,14 @@ impl PostgresCanonicalSnapshot {
         let schema = self.schema().to_owned();
         let pin = self.snapshot_pin();
         let max_seq = self.event_fence.chain_event_sequence();
-        self.shared
-            .pool
-            .with_read_transaction("reading displaced_block coverage", move |txn| {
-                Box::pin(async move {
-                    verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
-                    let cov = read_displaced_block_archive_coverage(&txn, &schema, max_seq).await?;
-                    Ok((txn, cov))
-                })
+        self.with_admitted_read("reading displaced_block coverage", move |txn| {
+            Box::pin(async move {
+                verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
+                let cov = read_displaced_block_archive_coverage(&txn, &schema, max_seq).await?;
+                Ok((txn, cov))
             })
-            .await
+        })
+        .await
     }
 
     /// Reads one displaced block detail record by `block_hash`.
@@ -2249,17 +2223,15 @@ impl PostgresCanonicalSnapshot {
         let schema = self.schema().to_owned();
         let pin = self.snapshot_pin();
         let max_seq = self.event_fence.chain_event_sequence();
-        self.shared
-            .pool
-            .with_read_transaction("reading displaced_block detail", move |txn| {
-                Box::pin(async move {
-                    verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
-                    let block =
-                        read_displaced_block_by_hash(&txn, &schema, max_seq, block_hash).await?;
-                    Ok((txn, block))
-                })
+        self.with_admitted_read("reading displaced_block detail", move |txn| {
+            Box::pin(async move {
+                verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
+                let block =
+                    read_displaced_block_by_hash(&txn, &schema, max_seq, block_hash).await?;
+                Ok((txn, block))
             })
-            .await
+        })
+        .await
     }
 
     /// Searches displaced blocks matching `root` via reverse index `displaced_root`.
@@ -2272,26 +2244,24 @@ impl PostgresCanonicalSnapshot {
         let schema = self.schema().to_owned();
         let pin = self.snapshot_pin();
         let max_seq = self.event_fence.chain_event_sequence();
-        self.shared
-            .pool
-            .with_read_transaction("searching displaced_root index", move |txn| {
-                Box::pin(async move {
-                    verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
-                    let page = search_displaced_roots_page(
-                        &txn,
-                        &schema,
-                        DisplacedRootPageQuery {
-                            max_seq,
-                            root,
-                            after,
-                            limit,
-                        },
-                    )
-                    .await?;
-                    Ok((txn, page))
-                })
+        self.with_admitted_read("searching displaced_root index", move |txn| {
+            Box::pin(async move {
+                verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
+                let page = search_displaced_roots_page(
+                    &txn,
+                    &schema,
+                    DisplacedRootPageQuery {
+                        max_seq,
+                        root,
+                        after,
+                        limit,
+                    },
+                )
+                .await?;
+                Ok((txn, page))
             })
-            .await
+        })
+        .await
     }
 
     /// Reads up to `max_events` retained visible `chain_event` envelopes strictly
@@ -2307,23 +2277,21 @@ impl PostgresCanonicalSnapshot {
         let schema = self.schema().to_owned();
         let pin = self.snapshot_pin();
         let identity = self.archive_identity();
-        self.shared
-            .pool
-            .with_read_transaction("reading retained visible chain events", move |txn| {
-                Box::pin(async move {
-                    verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
-                    let events = read_retained_visible_events_after_txn(
-                        &txn,
-                        &schema,
-                        &identity,
-                        after_event_sequence,
-                        max_events,
-                    )
-                    .await?;
-                    Ok((txn, events))
-                })
+        self.with_admitted_read("reading retained visible chain events", move |txn| {
+            Box::pin(async move {
+                verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
+                let events = read_retained_visible_events_after_txn(
+                    &txn,
+                    &schema,
+                    &identity,
+                    after_event_sequence,
+                    max_events,
+                )
+                .await?;
+                Ok((txn, events))
             })
-            .await
+        })
+        .await
     }
 
     /// Reads retained wallet chain events strictly after `from_cursor`, synthesizing rollback events if needed.
@@ -2336,26 +2304,24 @@ impl PostgresCanonicalSnapshot {
         let schema = self.schema().to_owned();
         let pin = self.snapshot_pin();
         let identity = self.archive_identity();
-        self.shared
-            .pool
-            .with_read_transaction("reading wallet chain event history", move |txn| {
-                Box::pin(async move {
-                    verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
-                    let events = read_wallet_chain_event_history_txn(
-                        &txn,
-                        &schema,
-                        &identity,
-                        WalletChainEventHistoryQuery {
-                            from_cursor,
-                            family,
-                            max_events,
-                        },
-                    )
-                    .await?;
-                    Ok((txn, events))
-                })
+        self.with_admitted_read("reading wallet chain event history", move |txn| {
+            Box::pin(async move {
+                verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
+                let events = read_wallet_chain_event_history_txn(
+                    &txn,
+                    &schema,
+                    &identity,
+                    WalletChainEventHistoryQuery {
+                        from_cursor,
+                        family,
+                        max_events,
+                    },
+                )
+                .await?;
+                Ok((txn, events))
             })
-            .await
+        })
+        .await
     }
 
     /// Reads this snapshot's epoch together with the cursor that resumes
@@ -2367,18 +2333,16 @@ impl PostgresCanonicalSnapshot {
         let schema = self.schema().to_owned();
         let pin = self.snapshot_pin();
         let identity = self.archive_identity();
-        self.shared
-            .pool
-            .with_read_transaction("reading a chain event resume point", move |txn| {
-                Box::pin(async move {
-                    verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
-                    let point =
-                        read_wallet_chain_event_resume_point_txn(&txn, &schema, &identity, family)
-                            .await?;
-                    Ok((txn, point))
-                })
+        self.with_admitted_read("reading a chain event resume point", move |txn| {
+            Box::pin(async move {
+                verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
+                let point =
+                    read_wallet_chain_event_resume_point_txn(&txn, &schema, &identity, family)
+                        .await?;
+                Ok((txn, point))
             })
-            .await
+        })
+        .await
     }
 
     /// Resolves start cursor and effective family for a resumable wallet chain-event subscription.
@@ -2390,23 +2354,21 @@ impl PostgresCanonicalSnapshot {
         let schema = self.schema().to_owned();
         let pin = self.snapshot_pin();
         let identity = self.archive_identity();
-        self.shared
-            .pool
-            .with_read_transaction("resolving wallet chain event stream start", move |txn| {
-                Box::pin(async move {
-                    verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
-                    let res = resolve_wallet_chain_event_stream_start_txn(
-                        &txn,
-                        &schema,
-                        &identity,
-                        start,
-                        requested_family,
-                    )
-                    .await?;
-                    Ok((txn, res))
-                })
+        self.with_admitted_read("resolving wallet chain event stream start", move |txn| {
+            Box::pin(async move {
+                verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
+                let res = resolve_wallet_chain_event_stream_start_txn(
+                    &txn,
+                    &schema,
+                    &identity,
+                    start,
+                    requested_family,
+                )
+                .await?;
+                Ok((txn, res))
             })
-            .await
+        })
+        .await
     }
 
     async fn read_pinned(
@@ -2449,12 +2411,122 @@ impl PostgresCanonicalSnapshot {
              ) payload ON true"
         );
         let rows = self
-            .shared
-            .pool
-            .read_typed_with_cancel(operation, &sql, &all_params, cancel)
+            .read_typed_admitted(operation, &sql, &all_params, cancel)
             .await?;
         verify_observed_pin(rows.first(), &self.snapshot_pin(), schema)?;
         Ok(rows)
+    }
+
+    fn retained_admission(&self) -> RetainedAdmission {
+        RetainedAdmission::new(self.schema(), self.shared.network, self.header_admission)
+    }
+
+    /// Runs `body` in a repeatable-read transaction that first proves this
+    /// snapshot's header still admits it, so a step the owner recorded after
+    /// the snapshot was issued is seen before `body` reads any versioned row.
+    ///
+    /// A changed header is readmitted by inspection before `body` runs. A
+    /// refusal is reported, and latched, only after a second transaction
+    /// confirms it in a snapshot that includes the position the reader
+    /// opened on, see [`Self::confirm_schema_refusal`].
+    async fn with_admitted_read<Output: Send + 'static>(
+        &self,
+        operation: &'static str,
+        body: impl for<'a> FnOnce(Transaction<'a>) -> PgTxnFuture<'a, Output> + Clone + Send + 'static,
+    ) -> Result<Output, PostgresStoreError> {
+        let admission = self.retained_admission();
+        let pool = &self.shared.pool;
+        let unchanged = while_unchanged(admission.clone(), body.clone());
+        if let Some(output) = pool.with_read_transaction(operation, unchanged).await? {
+            return Ok(output);
+        }
+        let first = readmitted(admission.clone(), body.clone());
+        let outcome = pool.with_read_transaction_at(operation, None, first).await;
+        let position = self.shared.admission.wal_lsn.as_str();
+        self.confirm_schema_refusal(outcome, || {
+            pool.with_read_transaction_at(operation, Some(position), readmitted(admission, body))
+        })
+        .await
+    }
+
+    /// Reads one statement that always returns a row, and proves in the same
+    /// statement that this snapshot's header still admits it.
+    ///
+    /// A changed header, or a name the statement no longer resolves, reads
+    /// again after inspection readmits the header, as in
+    /// [`Self::with_admitted_read`]. Retry, deadline, and `cancel` apply as
+    /// in [`PostgresClientPool::read_typed_with_cancel`].
+    async fn read_typed_admitted(
+        &self,
+        operation: &'static str,
+        sql: &str,
+        params: &[(&(dyn ToSql + Sync), Type)],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<Row>, PostgresStoreError> {
+        let pool = &self.shared.pool;
+        let admission = self.retained_admission();
+        let unchanged_sql = admission.unchanged_sql();
+        let checked_sql = format!(
+            "SELECT payload.*, header.unchanged AS header_unchanged
+             FROM (SELECT {unchanged_sql} AS unchanged) header
+             LEFT JOIN LATERAL (
+                 SELECT read_rows.* FROM ({sql}) read_rows WHERE header.unchanged OFFSET 0
+             ) payload ON true"
+        );
+        let lock_sql = admission.lock_sql();
+        match pool
+            .read_typed_with_cancel(operation, (&checked_sql, Some(&lock_sql)), params, cancel)
+            .await
+        {
+            Ok(rows) if header_is_unchanged(&rows) => return Ok(rows),
+            Ok(_) => {}
+            Err(error) if error.is_unresolved_name() => {}
+            Err(error) => return Err(error),
+        }
+        let outcome = pool
+            .read_typed_after_prelude(operation, (&admission, None), (sql, params), cancel)
+            .await;
+        let position = self.shared.admission.wal_lsn.as_str();
+        self.confirm_schema_refusal(outcome, || {
+            pool.read_typed_after_prelude(
+                operation,
+                (&admission, Some(position)),
+                (sql, params),
+                cancel,
+            )
+        })
+        .await
+    }
+
+    /// Returns `outcome`, unless it is a refusal of the snapshot's header.
+    ///
+    /// A standby that has not replayed through the position the reader
+    /// opened on can show an older store that the decision refuses, such as
+    /// one without its header. A refusal therefore runs the read again with
+    /// `confirm`, on a backend that has replayed through that position: a
+    /// standby still behind returns [`PostgresStoreError::StoreNotReady`],
+    /// and only a refusal that read confirms is latched.
+    async fn confirm_schema_refusal<Output, Confirm>(
+        &self,
+        outcome: Result<Output, PostgresStoreError>,
+        confirm: impl FnOnce() -> Confirm,
+    ) -> Result<Output, PostgresStoreError>
+    where
+        Confirm: Future<Output = Result<Output, PostgresStoreError>>,
+    {
+        let Err(error @ PostgresStoreError::SchemaAdmissionRefused { .. }) = outcome else {
+            return outcome;
+        };
+        tracing::debug!(
+            target: "zinder::postgres",
+            %error,
+            "confirming a refused canonical header past the reader's opening position"
+        );
+        let confirmed = confirm().await;
+        if let Err(error @ PostgresStoreError::SchemaAdmissionRefused { .. }) = &confirmed {
+            self.shared.pool.latch_admission_refusal(error);
+        }
+        confirmed
     }
 
     fn tail_cache_key(&self, height: BlockHeight) -> TailCacheKey {
@@ -3172,6 +3244,8 @@ struct AdmittedStoreState {
     fence_status: PostgresWriterFenceStatus,
     verification: ObservedVerification,
     reorg_halt: ObservedReorgHalt,
+    /// The header admission decided in the same snapshot.
+    header_admission: AdmittedSchema,
 }
 
 #[derive(Clone)]
@@ -3312,34 +3386,9 @@ impl SubtreeRootPage {
     }
 }
 
-/// Refuses a store whose schema version differs from this build's.
-///
-/// It reads only `schema_version`, which every version keeps, so an older
-/// store is refused as such rather than failing on a column it lacks.
-async fn check_schema_version_in_txn(
-    txn: &Transaction<'_>,
-    schema: &str,
-) -> Result<(), PostgresStoreError> {
-    let sql = format!("SELECT schema_version FROM {schema}.store_metadata WHERE id = 1");
-    let row = txn
-        .query_typed_opt(&sql, &[])
-        .await
-        .map_err(|err| PostgresStoreError::sql("reading store_metadata schema_version", &err))?
-        .ok_or_else(|| PostgresStoreError::StoreNotReady {
-            schema: schema.to_owned(),
-        })?;
-    let version: i32 = row.get(0);
-    if version != CANONICAL_SCHEMA_FORMAT_VERSION {
-        return Err(PostgresStoreError::admission(format!(
-            "unsupported schema_version {version} != {CANONICAL_SCHEMA_FORMAT_VERSION}"
-        )));
-    }
-    Ok(())
-}
-
 fn admission_metadata_sql(schema: &str) -> String {
     format!(
-        "SELECT schema_version, network, raw_blob_retention, reorg_window_blocks, \
+        "SELECT canonical_identity, network, raw_blob_retention, reorg_window_blocks, \
             history_first_height, history_predecessor_height, history_predecessor_hash, \
             history_predecessor_digest, cursor_auth_key, activation_schedule_json, ready, \
             visible_epoch_id, visible_tip_height, visible_tip_hash, \
@@ -3350,7 +3399,7 @@ fn admission_metadata_sql(schema: &str) -> String {
             sequence_digest_version, sequence_block_count, sequence_digest, \
             history_predecessor_timestamp, history_predecessor_seed, \
             (SELECT COALESCE(MAX(end_height), -1) FROM {schema}.settled_segment_catalog) \
-                AS sealed_tip, canonical_identity, light_client_proofs, \
+                AS sealed_tip, light_client_proofs, \
             CASE WHEN pg_catalog.pg_is_in_recovery() THEN pg_catalog.pg_last_wal_replay_lsn() \
                  ELSE pg_catalog.pg_current_wal_insert_lsn() END::text AS admission_lsn, \
             pg_catalog.pg_is_in_recovery() AS on_standby, \
@@ -3402,13 +3451,7 @@ async fn read_admission_rows_in_txn(
         CatalogRead::Refresh(_, admission) => Some(admission.wal_lsn.as_str()),
         CatalogRead::Skip | CatalogRead::Open => None,
     };
-    // Responses arrive in statement order, and a failed statement fails every
-    // later one in the transaction. Polling in order reports the statement
-    // that failed first, so an older schema is refused before the metadata read
-    // names a newer column.
-    let ((), row, fence, upgrade_park, verification, reorg_halt) = tokio::try_join!(
-        biased;
-        check_schema_version_in_txn(txn, schema),
+    let (row, fence, upgrade_park, verification, reorg_halt) = tokio::try_join!(
         read_admission_metadata(txn, schema, admission_lsn),
         read_writer_fence_row(txn, schema),
         read_writer_upgrade_park_row(txn, schema),
@@ -3418,10 +3461,15 @@ async fn read_admission_rows_in_txn(
     Ok((row, fence, upgrade_park, verification, reorg_halt))
 }
 
+/// Checks a refresh's admission row against the reader's admission.
+///
+/// `confirmed` holds for a snapshot the backend proved includes the
+/// reader's opening position, so a mismatch it shows is latched even on a
+/// standby.
 fn check_refresh_admission_row(
     row: &Row,
     schema: &str,
-    catalog_read: &CatalogRead,
+    (catalog_read, confirmed): (&CatalogRead, bool),
     admission_pool: &PostgresClientPool,
 ) -> Result<RefreshAdmissionOutcome, PostgresStoreError> {
     if let CatalogRead::Refresh(_, admission) = catalog_read {
@@ -3431,12 +3479,12 @@ fn check_refresh_admission_row(
             });
         }
         if let Some(error) = admission.mismatch(row)? {
-            if row.get::<_, bool>("standby_behind_admission") {
+            if !confirmed && row.get::<_, bool>("standby_behind_admission") {
                 return Err(PostgresStoreError::StoreNotReady {
                     schema: schema.to_owned(),
                 });
             }
-            if row.get::<_, bool>("on_standby") {
+            if !confirmed && row.get::<_, bool>("on_standby") {
                 return Ok(RefreshAdmissionOutcome::ConfirmStandbyReplacement);
             }
             admission_pool.latch_admission_refusal(&error);
@@ -3451,83 +3499,118 @@ async fn load_admitted_state_at_epoch(
     schema: &str,
     expected_network: Network,
     catalog_read: CatalogRead,
-    target_epoch: Option<ChainEpochId>,
+    (target_epoch, header): (Option<ChainEpochId>, ReaderAdmission),
 ) -> Result<AdmittedStoreState, PostgresStoreError> {
-    let schema_owned = schema.to_owned();
-    let expected_net_name = zinder_core::wire::encode_zinder_native_chain_name(expected_network);
     let standby_admission = match &catalog_read {
         CatalogRead::Refresh(_, admission) => Some(Arc::clone(admission)),
         CatalogRead::Skip | CatalogRead::Open => None,
     };
+    let read = |confirmed: bool| {
+        let replayed_through = standby_admission
+            .as_deref()
+            .filter(|_| confirmed)
+            .map(|admission| admission.wal_lsn.as_str());
+        pool.with_read_transaction_at(
+            "reading postgres canonical admission state",
+            replayed_through,
+            admitted_state_body(
+                (pool, schema, expected_network),
+                catalog_read.clone(),
+                (target_epoch, header),
+                confirmed,
+            ),
+        )
+    };
+    let state = read(false).await;
+    // A refresh confirms every refusal, and any replacement a standby shows,
+    // in a snapshot that includes the opening position before it latches it.
+    let confirms = standby_admission.is_some()
+        && match &state {
+            Ok(state) => state.is_none(),
+            Err(error) => needs_confirmed_snapshot(error),
+        };
+    let state = if confirms { read(true).await } else { state };
+    state?.ok_or_else(|| PostgresStoreError::StoreNotReady {
+        schema: schema.to_owned(),
+    })
+}
+
+/// The transaction that reads a reader's admitted state, or `None` when a
+/// standby must confirm a replacement in a fresh snapshot.
+///
+/// `confirmed` marks a snapshot the backend proved includes the reader's
+/// opening position.
+fn admitted_state_body(
+    (pool, schema, expected_network): (&PostgresClientPool, &str, Network),
+    catalog_read: CatalogRead,
+    (target_epoch, header): (Option<ChainEpochId>, ReaderAdmission),
+    confirmed: bool,
+) -> impl for<'a> FnOnce(Transaction<'a>) -> PgTxnFuture<'a, Option<AdmittedStoreState>>
++ Clone
++ Send
++ 'static {
+    let schema_owned = schema.to_owned();
+    let expected_net_name = zinder_core::wire::encode_zinder_native_chain_name(expected_network);
     let admission_pool = pool.clone();
-    let state = pool
-        .with_read_transaction("reading postgres canonical admission state", move |txn| {
-            let catalog_read = catalog_read.clone();
-            Box::pin(async move {
-                let (row, fence, upgrade_park, verification, reorg_halt) =
-                    read_admission_rows_in_txn(&txn, &schema_owned, &catalog_read).await?;
-                if matches!(
-                    check_refresh_admission_row(
-                        &row,
-                        &schema_owned,
-                        &catalog_read,
-                        &admission_pool,
-                    )?,
-                    RefreshAdmissionOutcome::ConfirmStandbyReplacement
-                ) {
-                    return Ok((txn, None));
+    txn_body(move |txn| {
+        let catalog_read = catalog_read.clone();
+        Box::pin(async move {
+            let admitted = admit_header_in_txn(&txn, &schema_owned, expected_network, header);
+            let admitted = admitted.await?;
+            let (row, fence, upgrade_park, verification, reorg_halt) =
+                read_admission_rows_in_txn(&txn, &schema_owned, &catalog_read).await?;
+            if matches!(
+                check_refresh_admission_row(
+                    &row,
+                    &schema_owned,
+                    (&catalog_read, confirmed),
+                    &admission_pool,
+                )?,
+                RefreshAdmissionOutcome::ConfirmStandbyReplacement
+            ) {
+                return Ok((txn, None));
+            }
+            let mut decoded =
+                decode_admitted_metadata_row(&row, expected_network, expected_net_name)?;
+            if let Some(target_epoch_id) = target_epoch {
+                if !decoded.ready || target_epoch_id > decoded.epoch.id {
+                    return Err(PostgresStoreError::StoreNotReady {
+                        schema: schema_owned,
+                    });
                 }
-                let mut decoded =
-                    decode_admitted_metadata_row(&row, expected_network, expected_net_name)?;
-                if let Some(target_epoch_id) = target_epoch {
-                    if !decoded.ready || target_epoch_id > decoded.epoch.id {
-                        return Err(PostgresStoreError::StoreNotReady {
-                            schema: schema_owned,
-                        });
-                    }
-                    let (epoch, event_sequence, sequence_digest) = load_target_epoch_in_txn(
-                        &txn,
-                        &schema_owned,
-                        &row,
-                        expected_network,
-                        (
-                            target_epoch_id,
-                            decoded.history_bounds.first_available_height(),
-                        ),
-                    )
-                    .await?;
-                    decoded.epoch = epoch;
-                    decoded.visible_event_sequence = event_sequence;
-                    decoded.sequence_digest = sequence_digest;
-                }
-                let sealed_tip = row.get("sealed_tip");
-                let mut state = build_admitted_store_state(
-                    decoded,
-                    fence,
-                    (upgrade_park, verification, reorg_halt),
-                    sealed_tip,
-                );
-                load_ready_catalog(
+                let (epoch, event_sequence, sequence_digest) = load_target_epoch_in_txn(
                     &txn,
                     &schema_owned,
                     &row,
-                    (catalog_read, target_epoch.is_some()),
-                    &mut state,
+                    expected_network,
+                    (
+                        target_epoch_id,
+                        decoded.history_bounds.first_available_height(),
+                    ),
                 )
                 .await?;
-                Ok((txn, Some(state)))
-            })
+                decoded.epoch = epoch;
+                decoded.visible_event_sequence = event_sequence;
+                decoded.sequence_digest = sequence_digest;
+            }
+            let sealed_tip = row.get("sealed_tip");
+            let mut state = build_admitted_store_state(
+                decoded,
+                fence,
+                (upgrade_park, verification, reorg_halt),
+                (sealed_tip, admitted),
+            );
+            load_ready_catalog(
+                &txn,
+                &schema_owned,
+                &row,
+                (catalog_read, target_epoch.is_some()),
+                &mut state,
+            )
+            .await?;
+            Ok((txn, Some(state)))
         })
-        .await?;
-    if let Some(state) = state {
-        return Ok(state);
-    }
-    let Some(admission) = standby_admission else {
-        return Err(PostgresStoreError::StoreNotReady {
-            schema: schema.to_owned(),
-        });
-    };
-    confirm_standby_replacement(pool, schema, admission).await
+    })
 }
 
 async fn load_ready_catalog(
@@ -3573,52 +3656,6 @@ async fn load_ready_catalog(
         };
     }
     Ok(())
-}
-
-async fn confirm_standby_replacement(
-    pool: &PostgresClientPool,
-    schema: &str,
-    admission: Arc<StoreAdmission>,
-) -> Result<AdmittedStoreState, PostgresStoreError> {
-    let schema = schema.to_owned();
-    let admission_pool = pool.clone();
-    pool.with_read_transaction("confirming postgres standby replacement", move |txn| {
-        let schema = schema.clone();
-        let admission = Arc::clone(&admission);
-        Box::pin(async move {
-            // WAL replay can advance after a repeatable-read snapshot was taken.
-            // Sample replay before taking a fresh metadata snapshot on the same backend.
-            txn.batch_execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-                .await
-                .map_err(|err| {
-                    PostgresStoreError::sql("setting standby confirmation isolation", &err)
-                })?;
-            let behind: bool = txn
-                .query_typed_one(
-                    "SELECT pg_catalog.pg_is_in_recovery() AND COALESCE(
-                    pg_catalog.pg_last_wal_replay_lsn() < $1::text::pg_lsn, TRUE)",
-                    &[(&admission.wal_lsn, Type::TEXT)],
-                )
-                .await
-                .map_err(|err| PostgresStoreError::sql("checking standby replay position", &err))?
-                .get(0);
-            let sql = format!(
-                "SELECT canonical_identity, reorg_window_blocks FROM {schema}.store_metadata WHERE id = 1 AND ready",
-            );
-            if !behind
-                && let Some(row) = txn
-                    .query_typed_opt(&sql, &[])
-                    .await
-                    .map_err(|err| PostgresStoreError::sql("confirming standby admission", &err))?
-                && let Some(error) = admission.mismatch(&row)?
-            {
-                admission_pool.latch_admission_refusal(&error);
-                return Err(error);
-            }
-            Err(PostgresStoreError::StoreNotReady { schema })
-        })
-    })
-    .await
 }
 
 pub(crate) fn ready_store_generation(row: &Row) -> Result<&str, PostgresStoreError> {
@@ -3710,7 +3747,6 @@ async fn read_catalog_rows(
 }
 
 struct DecodedAdmittedMetadata {
-    schema_version: u16,
     ready: bool,
     raw_blob_retention: RawBlobRetention,
     light_client_proofs: bool,
@@ -3771,10 +3807,6 @@ fn decode_admitted_metadata_row(
     expected_network: Network,
     expected_net_name: &'static str,
 ) -> Result<DecodedAdmittedMetadata, PostgresStoreError> {
-    let schema_ver: i32 = row.get(0);
-    let schema_version = u16::try_from(schema_ver).map_err(|_| {
-        PostgresStoreError::admission(format!("schema_version {schema_ver} out of u16 range"))
-    })?;
     let stored_net: String = row.get(1);
     if stored_net != expected_net_name {
         return Err(PostgresStoreError::admission(format!(
@@ -3827,7 +3859,6 @@ fn decode_admitted_metadata_row(
         ready,
     )?;
     Ok(DecodedAdmittedMetadata {
-        schema_version,
         ready,
         raw_blob_retention,
         light_client_proofs,
@@ -4169,11 +4200,11 @@ fn build_admitted_store_state(
         ObservedVerification,
         ObservedReorgHalt,
     ),
-    sealed_tip: i64,
+    (sealed_tip, header_admission): (i64, AdmittedSchema),
 ) -> AdmittedStoreState {
     let (owner_id, lease_term, lease_active, lease_expires_in_ms) = fence_tuple;
     let fence = CanonicalEventFence::new(
-        meta.schema_version,
+        CANONICAL_SCHEMA_FORMAT_VERSION_U16,
         meta.epoch.id,
         meta.visible_event_sequence,
         BlockId::new(meta.epoch.visible_tip_height, meta.epoch.visible_tip_hash),
@@ -4208,6 +4239,7 @@ fn build_admitted_store_state(
         },
         verification,
         reorg_halt,
+        header_admission,
     }
 }
 
@@ -4913,27 +4945,57 @@ async fn admit_settled_compact_sections(
     Ok(())
 }
 
-/// Refuses a schema without the store's metadata relation.
-async fn require_store_relation(
-    pool: &PostgresClientPool,
+/// Whether an admitted statement's rows carry a header that still holds.
+fn header_is_unchanged(rows: &[Row]) -> bool {
+    rows.first()
+        .is_some_and(|row| row.get::<_, Option<bool>>("header_unchanged") == Some(true))
+}
+
+/// `body`, run only while `admission` holds unchanged, or `None`.
+fn while_unchanged<Output: Send + 'static>(
+    admission: RetainedAdmission,
+    body: impl for<'a> FnOnce(Transaction<'a>) -> PgTxnFuture<'a, Output> + Clone + Send + 'static,
+) -> impl for<'a> FnOnce(Transaction<'a>) -> PgTxnFuture<'a, Option<Output>> + Clone + Send + 'static
+{
+    txn_body(move |txn| {
+        Box::pin(async move {
+            if !admission.is_unchanged_in_txn(&txn).await? {
+                return Ok((txn, None));
+            }
+            let (txn, output) = body(txn).await?;
+            Ok((txn, Some(output)))
+        })
+    })
+}
+
+/// `body`, run after readmitting `admission` in the same transaction.
+fn readmitted<Output: Send + 'static>(
+    admission: RetainedAdmission,
+    body: impl for<'a> FnOnce(Transaction<'a>) -> PgTxnFuture<'a, Output> + Clone + Send + 'static,
+) -> impl for<'a> FnOnce(Transaction<'a>) -> PgTxnFuture<'a, Output> + Clone + Send + 'static {
+    txn_body(move |txn| {
+        Box::pin(async move {
+            admission.readmit_in_txn(&txn).await?;
+            body(txn).await
+        })
+    })
+}
+
+/// Decides header admission as the first statements of `txn`, and requires
+/// the canonical inventory before any versioned read.
+///
+/// Inspection's first statement takes the repeatable-read snapshot that every
+/// later read of `txn` shares.
+async fn admit_header_in_txn(
+    txn: &Transaction<'_>,
     schema: &str,
-) -> Result<(), PostgresStoreError> {
-    let probe_name = format!("{schema}.store_metadata");
-    let exists: Option<String> = pool
-        .read_typed(
-            "checking canonical store table presence",
-            "SELECT to_regclass($1)::text",
-            &[(&probe_name, Type::TEXT)],
-        )
-        .await?
-        .first()
-        .and_then(|row| row.get(0));
-    if exists.is_none() {
-        return Err(PostgresStoreError::admission(format!(
-            "canonical store relation {probe_name} is missing"
-        )));
-    }
-    Ok(())
+    network: Network,
+    admission: ReaderAdmission,
+) -> Result<AdmittedSchema, PostgresStoreError> {
+    let admitted =
+        canonical_admission::admit_reader_in_txn(txn, schema, network, admission).await?;
+    verify_required_tables_present_in_txn(txn, schema).await?;
+    Ok(admitted)
 }
 
 /// Refuses a store whose history does not start by `required_from`, or that
@@ -6022,8 +6084,32 @@ mod tests {
         Ok(())
     }
 
+    /// The admission of a store at the 1.x baseline.
+    fn baseline_admission() -> eyre::Result<AdmittedSchema> {
+        use zinder_store::schema_admission::{
+            AdmissionContext, AdmissionRole, Disposition, SchemaVersion, StoreContents,
+            StoreHeader, StoreIdentity, StoreObservation,
+        };
+
+        let baseline = SchemaVersion::BASELINE;
+        let header = StoreHeader::new(
+            StoreIdentity::Canonical,
+            Network::ZcashRegtest,
+            baseline,
+            baseline,
+        )
+        .ok_or_else(|| eyre::eyre!("invalid header"))?;
+        let assessment =
+            AdmissionContext::new(crate::canonical_schema_support(), Network::ZcashRegtest)
+                .assess(StoreObservation::new(StoreContents::Header(header)));
+        let Disposition::Open(admitted) = assessment.disposition(AdmissionRole::Reader) else {
+            eyre::bail!("the baseline header was not admitted");
+        };
+        Ok(admitted)
+    }
+
     #[test]
-    fn build_admitted_store_state_stamps_postgres_schema_and_replay_contract() {
+    fn build_admitted_store_state_stamps_postgres_schema_and_replay_contract() -> eyre::Result<()> {
         let epoch_tip = BlockId::new(BlockHeight::new(10), BlockHash::from_bytes([0xaa; 32]));
         let settled_tip = BlockId::new(BlockHeight::new(8), BlockHash::from_bytes([0xbb; 32]));
         let epoch = ChainEpoch {
@@ -6043,7 +6129,6 @@ mod tests {
             [0x11; 32],
         );
         let meta = DecodedAdmittedMetadata {
-            schema_version: crate::schema::CANONICAL_SCHEMA_FORMAT_VERSION_U16,
             ready: true,
             raw_blob_retention: RawBlobRetention::None,
             light_client_proofs: false,
@@ -6071,11 +6156,11 @@ mod tests {
                 ObservedVerification::default(),
                 ObservedReorgHalt::default(),
             ),
-            8,
+            (8, baseline_admission()?),
         );
         assert_eq!(
-            i32::from(state.fence_status.fence.schema_version()),
-            CANONICAL_SCHEMA_FORMAT_VERSION
+            state.fence_status.fence.schema_version(),
+            CANONICAL_SCHEMA_FORMAT_VERSION_U16
         );
         let contract = state.fence_status.fence.replay_contract();
         assert_eq!(
@@ -6094,11 +6179,12 @@ mod tests {
             contract.sequence_digest_version(),
             CanonicalBlockFactsSequenceDigestVersion::V1.value()
         );
+        Ok(())
     }
 
     #[test]
     fn canonical_schema_version_pins_its_replay_contract() {
-        assert_eq!(CANONICAL_SCHEMA_FORMAT_VERSION, 13);
+        assert_eq!(crate::schema::CANONICAL_SCHEMA_FORMAT_VERSION, 13);
         assert_eq!(crate::schema::CANONICAL_SCHEMA_FORMAT_VERSION_U16, 13);
         let contract = crate::schema::CANONICAL_SCHEMA_REPLAY_CONTRACT;
         assert_eq!(

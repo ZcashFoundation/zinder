@@ -16,13 +16,14 @@ use zinder_core::{
     decode_canonical_block_replay,
 };
 use zinder_segment_store::SegmentBlobStore;
+use zinder_store::schema_admission::AdmittedSchema;
 use zinder_store::{
     ArtifactFamily, CanonicalActivationSchedule, CanonicalBuildBlock, CanonicalBuildSubtreeRoot,
     CanonicalEventFence, CanonicalReorgPolicy, CanonicalStoreBuildPlan,
     DEFAULT_SETTLED_SEGMENT_BLOCKS, RawBlobRetention,
 };
 
-use crate::PostgresStoreError;
+use crate::canonical_admission;
 use crate::connection::{PostgresClientPool, PostgresPoolConfig};
 use crate::encoding::{
     EVENT_KIND_COMMITTED, EVENT_KIND_REVERTED, PersistedActivationJournal,
@@ -34,10 +35,7 @@ use crate::encoding::{
 };
 use crate::reader::PostgresWriterUpgradePark;
 use crate::reorg_halt::{PostgresWriterReorgHalt, ReorgHaltFence};
-use crate::schema::{
-    CANONICAL_SCHEMA_FORMAT_VERSION, ensure_schema_initialized, require_empty_store,
-    validate_schema_name,
-};
+use crate::schema::{require_empty_store, validate_schema_name};
 use crate::segment_sealer::{
     DEFAULT_MAX_SETTLED_SEGMENT_BYTES, SealBatchParams, SealedSegmentBundle, SettledSegmentBlock,
     seal_settled_segments, upload_sealed_bundles,
@@ -48,6 +46,7 @@ use crate::writer_sql::{
     insert_prepared_block_batches, insert_prepared_block_batches_staging_above,
     insert_settled_segment_bundles, prepare_build_block, seal_live_tail_range,
 };
+use crate::{PostgresStoreError, verify_required_tables_present_in_txn};
 
 mod construction_seal;
 mod light_client_proofs;
@@ -141,18 +140,41 @@ impl PostgresWriterConfig {
         self
     }
 
-    async fn acquire(&self) -> Result<(PostgresClientPool, u64), PostgresStoreError> {
+    /// Opens the pool, admits the store for the writer, and claims the
+    /// writer fence.
+    ///
+    /// The claim commits only while the same assessment, repeated under the
+    /// fence, still opens the writer on that admission and every required
+    /// table exists.
+    async fn acquire(
+        &self,
+        network: Network,
+        purpose: WriterPurpose,
+    ) -> Result<(PostgresClientPool, u64), PostgresStoreError> {
         let pool = PostgresClientPool::new_async(self.pool.clone()).await?;
-        ensure_schema_initialized(&pool).await?;
+        let admitted = match purpose {
+            WriterPurpose::Construct => canonical_admission::admit_builder(&pool, network).await?,
+            WriterPurpose::Follow => canonical_admission::admit_writer(&pool, network).await?,
+        };
         let term = acquire_writer_fence(
             &pool,
             &self.owner_id,
             self.lease_ttl,
             Arc::clone(&self.instance),
+            (purpose, network, admitted),
         )
         .await?;
         Ok((pool, term))
     }
+}
+
+/// What a writer opens the store for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WriterPurpose {
+    /// Builds the baseline, and creates the schema when it is empty.
+    Construct,
+    /// Follows a READY store.
+    Follow,
 }
 
 struct LeaseHeartbeatGuard {
@@ -365,7 +387,9 @@ impl PostgresCanonicalBuilder {
     ) -> Result<Self, PostgresStoreError> {
         let light_client_history =
             construction_history(config.light_client_proofs.clone(), &build_plan)?;
-        let (pool, lease_term) = config.acquire().await?;
+        let (pool, lease_term) = config
+            .acquire(build_plan.network(), WriterPurpose::Construct)
+            .await?;
         let reset = reset_for_fresh_construction(
             &pool,
             &FreshConstructionInit {
@@ -1208,7 +1232,7 @@ impl PostgresCanonicalWriter {
         expected_reorg_policy: CanonicalReorgPolicy,
         observed_activations: &NetworkUpgradeActivations,
     ) -> Result<Self, PostgresStoreError> {
-        let (pool, lease_term) = config.acquire().await?;
+        let (pool, lease_term) = config.acquire(network, WriterPurpose::Follow).await?;
         let outcome = async {
             let loaded = load_ready_writer(ReadyWriterOpenParams {
                 pool: pool.clone(),
@@ -2759,13 +2783,13 @@ async fn delete_suffix_from_height_txn(
     Ok(())
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct WriterInstance {
     id: Option<String>,
     claim: FenceClaim,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 enum FenceClaim {
     #[default]
     Initial,
@@ -2789,12 +2813,18 @@ fn new_instance_id() -> Result<String, PostgresStoreError> {
 }
 
 impl WriterInstance {
+    /// Claims the fence in `txn`.
+    ///
+    /// The first observation locks the fence row `FOR UPDATE`, so it waits
+    /// for a transaction that holds the row, such as a schema owner ending
+    /// the lease term, and observes the term that transaction committed. An
+    /// observation taken before such a commit would make the claim fail as
+    /// if another writer held the fence.
     async fn claim_fence(
         &mut self,
         txn: &Transaction<'_>,
         schema: &str,
-        owner: &str,
-        ttl_secs: f64,
+        (owner, ttl_secs): (&str, f64),
     ) -> Result<u64, PostgresStoreError> {
         let id: &String = match &mut self.id {
             Some(id) => id,
@@ -2804,7 +2834,7 @@ impl WriterInstance {
         if matches!(self.claim, FenceClaim::Initial) {
             let row = txn
                 .query_typed_opt(
-                    &format!("SELECT lease_term, instance_id::text FROM {schema}.canonical_writer_fence WHERE id = 1"),
+                    &format!("SELECT lease_term, instance_id::text FROM {schema}.canonical_writer_fence WHERE id = 1 FOR UPDATE"),
                     &[],
                 )
                 .await
@@ -2872,6 +2902,7 @@ async fn acquire_writer_fence(
     owner_id: &str,
     lease_ttl: Duration,
     instance: Arc<tokio::sync::Mutex<WriterInstance>>,
+    (purpose, network, admitted): (WriterPurpose, Network, AdmittedSchema),
 ) -> Result<u64, PostgresStoreError> {
     let schema = validate_schema_name(pool.schema_name())?.to_owned();
     let owner = owner_id.to_owned();
@@ -2881,9 +2912,43 @@ async fn acquire_writer_fence(
         .with_write_transaction("acquiring canonical_writer_fence lease", move |txn| {
             Box::pin(async move {
                 let mut instance = instance;
-                let term = instance
-                    .claim_fence(&txn, &schema, &owner, ttl_secs)
-                    .await?;
+                // Stage the claim until the transaction is ready to commit.
+                // A recheck that refuses, or a caller that drops the open
+                // while a statement runs, ends a transaction that never
+                // commits, so its observation describes no write of this
+                // instance. Saving it would bind the next open to a term the
+                // owner may end since.
+                let mut staged = (*instance).clone();
+                let claimed = async {
+                    let term = staged
+                        .claim_fence(&txn, &schema, (&owner, ttl_secs))
+                        .await?;
+                    // The claim holds the fence row, so every statement here
+                    // sees each owner step that took the fence before it.
+                    canonical_admission::recheck_writer_in_txn(&txn, &schema, network, admitted)
+                        .await?;
+                    verify_required_tables_present_in_txn(&txn, &schema).await?;
+                    if purpose == WriterPurpose::Construct {
+                        // A store that construction must refuse keeps its term.
+                        let network = zinder_core::wire::encode_zinder_native_chain_name(network);
+                        check_construction_reset(&txn, &schema, network).await?;
+                    }
+                    Ok(term)
+                }
+                .await;
+                // A lost connection is when a replacement of this writer
+                // starts, so the retry keeps the observation and cannot
+                // displace a writer that claimed the fence after it.
+                if claimed
+                    .as_ref()
+                    .is_err_and(PostgresStoreError::is_connection_failure)
+                {
+                    *instance = staged.clone();
+                }
+                let term = claimed?;
+                // Only the commit remains, and its outcome can be lost after
+                // the server applies it, so a retry keeps this observation.
+                *instance = staged;
                 Ok((txn, (term, instance)))
             })
         })
@@ -3379,16 +3444,20 @@ async fn check_construction_reset(
     schema: &str,
     expected_network: &str,
 ) -> Result<(), PostgresStoreError> {
-    let identity = txn.query_typed_opt(
-        &format!("SELECT ready, network, schema_version FROM {schema}.store_metadata WHERE id = 1 FOR UPDATE"),
-        &[],
-    ).await.map_err(|err| PostgresStoreError::sql("locking canonical store identity for construction", &err))?;
+    let identity = txn
+        .query_typed_opt(
+            &format!("SELECT ready, network FROM {schema}.store_metadata WHERE id = 1 FOR UPDATE"),
+            &[],
+        )
+        .await
+        .map_err(|err| {
+            PostgresStoreError::sql("locking canonical store identity for construction", &err)
+        })?;
     if let Some(row) = identity {
         let network: &str = row.get(1);
-        let schema_version: i32 = row.get(2);
-        if network != expected_network || schema_version != CANONICAL_SCHEMA_FORMAT_VERSION {
+        if network != expected_network {
             return Err(PostgresStoreError::admission(format!(
-                "schema '{schema}' has network '{network}' and version {schema_version}, expected '{expected_network}' and version {CANONICAL_SCHEMA_FORMAT_VERSION}"
+                "schema '{schema}' has network '{network}', expected '{expected_network}'"
             )));
         }
         if row.get(0) {
@@ -3457,7 +3526,7 @@ async fn upsert_initial_metadata_txn(
     let seq_bytes = init_seq.as_bytes();
     let meta_sql = format!(
         "INSERT INTO {schema}.store_metadata ( \
-             id, canonical_identity, schema_version, network, raw_blob_retention, reorg_window_blocks, \
+             id, canonical_identity, network, raw_blob_retention, reorg_window_blocks, \
              history_first_height, history_predecessor_height, history_predecessor_hash, \
              history_predecessor_timestamp, history_predecessor_seed, history_predecessor_digest, \
              construction_manifest_version, construction_manifest_sha256, cursor_auth_key, \
@@ -3468,10 +3537,10 @@ async fn upsert_initial_metadata_txn(
              visible_sequence_digest_version, visible_sequence_block_count, visible_sequence_digest, \
              oldest_retained_event_sequence, epoch_created_at_ms, light_client_proofs \
          ) VALUES ( \
-             1,'canonical:' || pg_catalog.gen_random_uuid()::TEXT,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,1,$11,$12,NULL,$13,FALSE,0,0,$14,0,$15,$9,0,0,$14,$16,0,$17,$16,0,$17,1,0,$18 \
+             1,'canonical:' || pg_catalog.gen_random_uuid()::TEXT,$1,$2,$3,$4,$5,$6,$7,$8,$9,1,$10,$11,NULL,$12,FALSE,0,0,$13,0,$14,$8,0,0,$13,$15,0,$16,$15,0,$16,1,0,$17 \
          ) ON CONFLICT (id) DO UPDATE SET \
              canonical_identity = EXCLUDED.canonical_identity, \
-             schema_version = EXCLUDED.schema_version, network = EXCLUDED.network, \
+             network = EXCLUDED.network, \
              raw_blob_retention = EXCLUDED.raw_blob_retention, \
              light_client_proofs = EXCLUDED.light_client_proofs, \
              reorg_window_blocks = EXCLUDED.reorg_window_blocks, \
@@ -3488,7 +3557,6 @@ async fn upsert_initial_metadata_txn(
     txn.execute_typed(
         &meta_sql,
         &[
-            (&CANONICAL_SCHEMA_FORMAT_VERSION, Type::INT4),
             (&row.net_name, Type::TEXT),
             (&row.ret_str, Type::TEXT),
             (&row.reorg_i32, Type::INT4),
@@ -3666,7 +3734,7 @@ async fn load_ready_writer(
         .query_typed_opt(
             "reading READY store_metadata for writer reopen",
             &format!(
-                "SELECT schema_version, network, raw_blob_retention, reorg_window_blocks, \
+                "SELECT canonical_identity, network, raw_blob_retention, reorg_window_blocks, \
                         history_predecessor_height, history_predecessor_hash, cursor_auth_key, \
                         activation_schedule_json, ready, visible_epoch_id, visible_tip_height, \
                         visible_tip_hash, visible_tip_commitment_sizes, visible_tip_frontiers, \
@@ -3779,12 +3847,6 @@ fn admit_ready_metadata_policy(
         return Err(PostgresStoreError::StoreNotReady {
             schema: schema.to_owned(),
         });
-    }
-    let schema_ver: i32 = row.get(0);
-    if schema_ver != CANONICAL_SCHEMA_FORMAT_VERSION {
-        return Err(PostgresStoreError::admission(format!(
-            "unsupported schema_version {schema_ver}"
-        )));
     }
     let stored_network = zinder_core::wire::decode_zinder_native_chain_name(row.get::<_, &str>(1))
         .map_err(|err| PostgresStoreError::admission(err.to_string()))?;
@@ -4291,10 +4353,16 @@ mod tests {
             let pool = PostgresClientPool::new(config)?;
             let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
             let driver = tokio::spawn(connection);
-            ensure_schema_initialized(&pool).await?;
-            let term =
-                acquire_writer_fence(&pool, "pruner", Duration::from_secs(30), Arc::default())
-                    .await?;
+            let network = Network::ZcashRegtest;
+            let admitted = canonical_admission::admit_builder(&pool, network).await?;
+            let term = acquire_writer_fence(
+                &pool,
+                "pruner",
+                Duration::from_secs(30),
+                Arc::default(),
+                (WriterPurpose::Construct, network, admitted),
+            )
+            .await?;
             client
                 .batch_execute(&format!(
                     "INSERT INTO {schema}.live_tail_block
@@ -4324,6 +4392,45 @@ mod tests {
             self.driver.abort();
             dropped.map_err(Into::into)
         }
+    }
+
+    /// A schema that gained an object after the preflight found it empty is
+    /// not provisioned, even when no name conflicts.
+    #[tokio::test]
+    #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+    async fn provisioning_refuses_a_schema_that_is_no_longer_empty() -> eyre::Result<()> {
+        let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+        let schema = format!("zpg_provision_race_{}", std::process::id());
+        let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+        let driver = tokio::spawn(connection);
+        client
+            .batch_execute(&format!(
+                "CREATE SCHEMA {schema}; CREATE TABLE {schema}.unrelated (id INT4)"
+            ))
+            .await?;
+        let pool = PostgresClientPool::new(PostgresPoolConfig::new(
+            secrecy::SecretString::from(url),
+            &schema,
+        ))?;
+        let provisioned = crate::schema::provision_schema(&pool, Network::ZcashRegtest).await;
+        let relations: i64 = client
+            .query_one(
+                "SELECT count(*) FROM pg_class WHERE relnamespace = $1::text::regnamespace",
+                &[&schema],
+            )
+            .await?
+            .get(0);
+        zinder_testkit::postgres::drop_test_schema(&client, &schema).await?;
+        driver.abort();
+        assert!(
+            matches!(
+                provisioned,
+                Err(PostgresStoreError::SerializationFailure { .. })
+            ),
+            "{provisioned:?}"
+        );
+        assert_eq!(relations, 1);
+        Ok(())
     }
 
     #[tokio::test]
