@@ -989,6 +989,7 @@ fn open_explorer_secondaries(
         &mv_primary_path,
         secondary_root.join("materialized-views"),
         MaterializedViewStoreOptions {
+            network: Network::ZcashRegtest,
             sync_writes: false,
             consumers: MaterializedViewStore::bundled_consumers(),
             rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),

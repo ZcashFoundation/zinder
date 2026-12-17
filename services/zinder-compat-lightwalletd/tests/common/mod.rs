@@ -5,6 +5,7 @@ pub(crate) mod canonical_control;
 pub(crate) use canonical_control::{MutableCanonicalControl, writer_status_for_fence};
 
 pub(crate) mod wallet_handshake;
+pub(crate) mod wire_diff;
 
 /// The production mempool surface over the Regtest ingest control at
 /// `endpoint`, admitted as the compatibility runtime admits it.
@@ -79,6 +80,12 @@ macro_rules! delegate_wallet_query_api {
 
             fn upstream_node_capabilities(&self) -> Option<zinder_query::UpstreamNodeCapabilities> {
                 self.$field.upstream_node_capabilities()
+            }
+
+            async fn network_upgrade_schedule(
+                &self,
+            ) -> Result<zinder_query::NetworkUpgradeSchedule, zinder_query::QueryError> {
+                self.$field.network_upgrade_schedule().await
             }
 
             async fn network_upgrade_activations(

@@ -1788,13 +1788,11 @@ mod tests {
     };
 
     #[test]
-    fn cold_build_reopens_ready_after_unconfirmed_publication()
+    fn an_unconfirmed_publication_leaves_a_build_that_is_discarded()
     -> Result<(), Box<dyn std::error::Error>> {
         let sandbox = TempDir::new()?;
         let PublishedCheckpointedWallet {
-            canonical_store,
-            initial_fence,
-            ..
+            canonical_store, ..
         } = publish_checkpointed_wallet(sandbox.path())?;
         let path = sandbox.path().join("built-wallet");
         super::fail_next_publication_confirmation();
@@ -1806,15 +1804,15 @@ mod tests {
             ),
             Err(RocksDbWalletError::PublicationUnconfirmed { .. })
         ));
-        let reopened = RocksDbWalletStore::open_ready_for_following(
-            &path,
-            Network::ZcashRegtest,
-            RocksDbResourceBudget::for_local_tests(),
-        )?;
-        assert_eq!(
-            reopened.ready_evidence().source_position.tip,
-            initial_fence.visible_tip()
-        );
+        // The READY record is durable, but the header still names a build.
+        let budget = RocksDbResourceBudget::for_local_tests();
+        assert!(matches!(
+            RocksDbWalletStore::open_ready_for_following(&path, Network::ZcashRegtest, budget),
+            Err(RocksDbWalletError::StoreNotReady { .. })
+        ));
+        crate::RocksDbWalletBuildStore::open(&path, Network::ZcashRegtest, budget)?
+            .discard_unpublished()?;
+        assert!(!path.exists());
         Ok(())
     }
 
@@ -2277,13 +2275,57 @@ mod tests {
         let created_outpoint = TransparentOutPoint::new(crash_transaction_id, 0);
         let options = crate::RocksDbWalletBuildOptions::for_local_tests();
 
+        // Until the header says the build finished, the next start discards
+        // it, even when its READY record is already durable.
+        for crash_point in [
+            "wallet_projection.build_publication.before_atomic_write",
+            "wallet_projection.build_publication.after_atomic_write",
+        ] {
+            assert_crashed_build_is_rebuilt(crash_point, crash_transaction_id, address)?;
+        }
+
+        let after_dir = TempDir::new()?;
+        let after_fence = seed_canonical_with_crash_append(after_dir.path(), crash_transaction_id)?;
+        process_crash::run_crash_child(
+            BUILD_PUBLICATION_CRASH_CHILD,
+            after_dir.path(),
+            "wallet_projection.build_publication.after_finished_header",
+        )?;
+        let after_wallet = after_dir.path().join("crash-wallet");
+        assert!(crate::RocksDbWalletSecondary::primary_is_ready(
+            &after_wallet,
+            Network::ZcashRegtest
+        )?);
+        let following = RocksDbWalletStore::open_ready_for_following(
+            &after_wallet,
+            Network::ZcashRegtest,
+            options.resource_budget,
+        )?;
+        let source = WalletCanonicalSourceIdentity::from_ready_evidence(following.ready_evidence());
+        let reopened = following.into_ready_store(source)?;
+        assert_eq!(
+            reopened.ready_evidence().source_position.tip,
+            after_fence.visible_tip()
+        );
+        assert_eq!(reopened.address_balance(address)?, CRASH_OUTPUT_VALUE_ZAT);
+        assert!(reopened.find_unspent_output(created_outpoint)?.is_some());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn assert_crashed_build_is_rebuilt(
+        crash_point: &str,
+        crash_transaction_id: TransactionId,
+        address: TransparentLockHash,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let options = crate::RocksDbWalletBuildOptions::for_local_tests();
         let before_dir = TempDir::new()?;
         let before_fence =
             seed_canonical_with_crash_append(before_dir.path(), crash_transaction_id)?;
         process_crash::run_crash_child(
             BUILD_PUBLICATION_CRASH_CHILD,
             before_dir.path(),
-            "wallet_projection.build_publication.before_atomic_write",
+            crash_point,
         )?;
         let before_wallet = before_dir.path().join("crash-wallet");
         assert!(before_wallet.is_dir());
@@ -2314,33 +2356,6 @@ mod tests {
             rebuilt.store.address_balance(address)?,
             CRASH_OUTPUT_VALUE_ZAT
         );
-        drop(rebuilt);
-
-        let after_dir = TempDir::new()?;
-        let after_fence = seed_canonical_with_crash_append(after_dir.path(), crash_transaction_id)?;
-        process_crash::run_crash_child(
-            BUILD_PUBLICATION_CRASH_CHILD,
-            after_dir.path(),
-            "wallet_projection.build_publication.after_atomic_write",
-        )?;
-        let after_wallet = after_dir.path().join("crash-wallet");
-        assert!(crate::RocksDbWalletSecondary::primary_is_ready(
-            &after_wallet,
-            Network::ZcashRegtest
-        )?);
-        let following = RocksDbWalletStore::open_ready_for_following(
-            &after_wallet,
-            Network::ZcashRegtest,
-            options.resource_budget,
-        )?;
-        let source = WalletCanonicalSourceIdentity::from_ready_evidence(following.ready_evidence());
-        let reopened = following.into_ready_store(source)?;
-        assert_eq!(
-            reopened.ready_evidence().source_position.tip,
-            after_fence.visible_tip()
-        );
-        assert_eq!(reopened.address_balance(address)?, CRASH_OUTPUT_VALUE_ZAT);
-        assert!(reopened.find_unspent_output(created_outpoint)?.is_some());
         Ok(())
     }
 
@@ -3872,6 +3887,11 @@ mod tests {
             verified_undo_suffix_generation: None,
             transition_sync_pending: false,
             last_transition_footprint: None,
+            admitted_schema: crate::schema_open::admit(
+                path,
+                Network::ZcashRegtest,
+                zinder_store::schema_admission::AdmissionRole::Writer,
+            )?,
         })
     }
 
@@ -5276,6 +5296,45 @@ mod tests {
             .bounded_open
             .statistics
             .get_ticker_count(Ticker::NumberKeysWritten)
+    }
+
+    /// A secondary reads the header again on every catch-up, so it stops when
+    /// the wallet it serves is being rebuilt or has lost its header.
+    #[test]
+    fn a_secondary_stops_when_its_header_no_longer_admits_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let sandbox = TempDir::new()?;
+        let _published = publish_checkpointed_wallet(sandbox.path())?;
+        let path = sandbox.path().join("wallet");
+        let mut secondary = crate::RocksDbWalletSecondary::open_ready(
+            &path,
+            sandbox.path().join("wallet-secondary"),
+            Network::ZcashRegtest,
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+        secondary.try_catch_up()?;
+
+        let header = crate::schema_open::admit(
+            &path,
+            Network::ZcashRegtest,
+            zinder_store::schema_admission::AdmissionRole::Reader,
+        )?
+        .store();
+        let rebuild = zinder_store::store_header_file::Rebuild::Unfinished;
+        crate::schema_open::record_header(&path, header, rebuild)?;
+        let caught_up = secondary.try_catch_up().map(drop);
+        assert!(
+            matches!(caught_up, Err(RocksDbWalletError::StoreNotReady { .. })),
+            "{caught_up:?}"
+        );
+
+        std::fs::remove_file(path.join(zinder_store::store_header_file::STORE_HEADER_FILE_NAME))?;
+        let caught_up = secondary.try_catch_up().map(drop);
+        assert!(
+            matches!(caught_up, Err(RocksDbWalletError::SchemaAdmission(_))),
+            "{caught_up:?}"
+        );
+        Ok(())
     }
 
     #[test]

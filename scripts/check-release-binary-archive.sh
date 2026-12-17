@@ -235,5 +235,17 @@ while IFS= read -r binary_name; do
   fi
   [[ "$("$binary_path" --version)" == "$binary_name $version" ]]
   "$binary_path" --help >/dev/null
+  # 0.x releases build without the candidate `migrate` feature, so clap must
+  # reject the subcommand. The environment is cleared so no store is named.
+  if [[ "$binary_name" == zinder && "$version" == 0.* ]]; then
+    if migrate_stderr="$(env -i "$binary_path" migrate status --json 2>&1 >/dev/null)"; then
+      echo >&2 "zinder $version ships zinder migrate, which 0.x releases must not include"
+      exit 1
+    fi
+    grep -Fq "unrecognized subcommand 'migrate'" <<< "$migrate_stderr" || {
+      echo >&2 "zinder $version did not reject zinder migrate as unrecognized: $migrate_stderr"
+      exit 1
+    }
+  fi
   strings "$binary_path" | grep -F "$commit" >/dev/null
 done < <(jq -r '.binaries[].name' "$build_info")

@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use zinder_runtime::{ComposedReadiness, Readiness, ReadinessCause, ReadinessInput};
-use zinder_store::CanonicalStoreError;
+use zinder_store::{CanonicalStoreError, header_admission::HeaderAdmissionError};
 
 use super::{ExplorerConfig, ExplorerConfigError, ensure_secondary_directory};
 use zinder_materialized_views::{
@@ -46,14 +46,14 @@ pub(super) fn try_open_materialized_view_store(
 ) -> Result<ViewStoreOpen, ExplorerConfigError> {
     let materialized_view_path =
         MaterializedViewStore::path_for_canonical(&explorer_config.storage.path);
-    match MaterializedViewStore::exists_at_path(&materialized_view_path) {
+    match MaterializedViewStore::exists_at_path(&materialized_view_path, explorer_config.network) {
         Ok(true) => {}
         Ok(false) => {
             return Ok(ViewStoreOpen::Unavailable(
                 "no materialized-view store exists yet".to_owned(),
             ));
         }
-        Err(error @ MaterializedViewStoreError::Open { .. }) => {
+        Err(error) if error.may_heal_on_retry() => {
             return Ok(ViewStoreOpen::Unavailable(error.to_string()));
         }
         Err(error) => return Ok(ViewStoreOpen::Refused(error.to_string())),
@@ -68,11 +68,11 @@ pub(super) fn try_open_materialized_view_store(
         MaterializedViewStoreOptions {
             sync_writes: false,
             rocksdb_resource_budget: explorer_config.storage.materialized_view_rocksdb_budget,
-            ..MaterializedViewStoreOptions::default()
+            ..MaterializedViewStoreOptions::new(explorer_config.network)
         },
     ) {
         Ok(store) => Ok(ViewStoreOpen::Admitted(store)),
-        Err(error @ MaterializedViewStoreError::Open { .. }) => {
+        Err(error) if error.may_heal_on_retry() => {
             Ok(ViewStoreOpen::Unavailable(error.to_string()))
         }
         Err(error) => Ok(ViewStoreOpen::Refused(error.to_string())),
@@ -520,12 +520,14 @@ fn catch_up_cause(
 const fn catch_up_failure_cause(error: &MaterializedViewStoreError) -> ReadinessCause {
     if matches!(
         error,
-        MaterializedViewStoreError::SchemaMismatch { .. }
-            | MaterializedViewStoreError::ConsumerSchemaMismatch { .. }
+        MaterializedViewStoreError::SchemaAdmission(
+            HeaderAdmissionError::NotAdmitted { .. } | HeaderAdmissionError::HeaderChanged { .. }
+        ) | MaterializedViewStoreError::ConsumerSchemaMismatch { .. }
             | MaterializedViewStoreError::ConsumerNotDeclared { .. }
             | MaterializedViewStoreError::ColumnFamilyIdentityMismatch { .. }
             | MaterializedViewStoreError::CanonicalSecondary {
                 source: CanonicalStoreError::AdmissionRefused { .. }
+                    | CanonicalStoreError::SchemaNotAdmitted { .. }
                     | CanonicalStoreError::ReorgWindowMismatch { .. },
                 ..
             }

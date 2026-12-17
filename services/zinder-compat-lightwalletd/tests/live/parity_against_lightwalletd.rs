@@ -232,8 +232,9 @@ async fn lightd_info_advertises_matching_chain_metadata() -> Result<()> {
     })
     .await
     .map_err(|_| eyre!("Zinder did not report the reference node's build and subversion"))??;
-    assert_eq!(
-        zinder_info.chain_name, reference_info.chain_name,
+    assert_network_label_matches(
+        &zinder_info.chain_name,
+        &reference_info.chain_name,
         "chainName must agree across shims",
     );
     assert_eq!(
@@ -270,24 +271,15 @@ async fn lightd_info_advertises_matching_chain_metadata() -> Result<()> {
         zinder_info.taddr_support,
         "Zinder must advertise transparent-address support",
     );
-    // Zinder serves the vendored lightwallet-protocol v0.7.0 release tag. The
-    // parity workflow pins Go lightwalletd v0.6.3 because no upstream v0.7.0
-    // server image exists yet; verify Zinder's exact tag and allow that
-    // pinned v0.6.x reference baseline until an upstream v0.7.0 server ships
-    // (see docs/reference/lightwalletd-compatibility.md#getlightdinfo-and-getlatestblock).
+    // Both servers serve the vendored lightwallet-protocol release tag that
+    // the pinned lightwalletd v0.7.0 reference also reports.
     assert_eq!(
         zinder_info.lightwallet_protocol_version,
         lightwalletd::LIGHTWALLETD_PROTOCOL_VERSION,
     );
-    assert!(
-        reference_info.lightwallet_protocol_version == zinder_info.lightwallet_protocol_version
-            || (zinder_info.lightwallet_protocol_version == "v0.7.0"
-                && reference_info
-                    .lightwallet_protocol_version
-                    .starts_with("v0.6.")),
-        "lightwalletProtocolVersion must match v0.7.0 or the pinned v0.6.x Go reference: zinder={} reference={}",
-        zinder_info.lightwallet_protocol_version,
-        reference_info.lightwallet_protocol_version,
+    assert_eq!(
+        zinder_info.lightwallet_protocol_version, reference_info.lightwallet_protocol_version,
+        "lightwalletProtocolVersion must match the pinned v0.7.0 reference",
     );
     Ok(())
 }
@@ -606,51 +598,11 @@ async fn accepted_send_transaction_surfaces_in_non_empty_mempool_methods() -> Re
         return Ok(());
     };
 
-    let test_key = transparent_broadcast_test_key(&env).await?;
-    let funded_address = parity_transparent_address()?;
-    let expected_funded_address = test_key.address_base58();
-    if funded_address != expected_funded_address {
-        return Err(eyre!(
-            "ZINDER_TEST_PARITY_TRANSPARENT_ADDRESS must be the address derived from \
-             TRANSPARENT_BROADCAST_TEST_SEED: configured={funded_address} expected={expected_funded_address}"
-        ));
-    }
-
     let target_height = common_latest_height(&mut zinder, &mut reference)
         .await?
         .saturating_add(1);
-    let pending_spends = pending_transparent_spend_outpoints(&mut zinder).await?;
-    let spendable_utxo = select_spendable_lightwalletd_utxo(
-        &mut zinder,
-        &funded_address,
-        target_height,
-        &pending_spends,
-    )
-    .await?;
-    let recipient_address = test_key.scratch_recipient_address(UnixTimestampMillis::now().value());
-    let raw_transaction = test_key
-        .build_p2pkh_spend(&P2pkhSpendArgs {
-            coinbase_txid_be: spendable_utxo.txid,
-            coinbase_vout: spendable_utxo.vout,
-            coinbase_value_zats: spendable_utxo.value_zats,
-            recipient: &recipient_address,
-            target_height: spendable_utxo.target_height,
-        })
-        .map_err(|error| eyre!("transparent signer rejected the spend: {error}"))?;
-
-    let send_response = zinder
-        .send_transaction(lightwalletd::RawTransaction {
-            data: raw_transaction.clone(),
-            height: 0,
-        })
-        .await?
-        .into_inner();
-    assert_eq!(
-        send_response.error_code, 0,
-        "accepted Zinder SendTransaction must return lightwalletd success code; response={send_response:?}",
-    );
-    let broadcast_txid = decode_rpc_transaction_id_hex(&send_response.error_message)
-        .map_err(|error| eyre!("SendTransaction success message was not a txid: {error}"))?;
+    let (broadcast_txid, raw_transaction) =
+        broadcast_parity_transparent_spend(&env, &mut zinder, target_height).await?;
 
     let expected = accepted_mempool_transaction(
         &mut reference,
@@ -1102,8 +1054,9 @@ async fn latest_tree_state_matches_reference_when_tip_matches() -> Result<()> {
         .await?
         .into_inner();
 
-    assert_eq!(
-        zinder_tree_state.network, reference_tree_state.network,
+    assert_network_label_matches(
+        &zinder_tree_state.network,
+        &reference_tree_state.network,
         "latest tree-state network labels diverge",
     );
     let height_difference = zinder_tree_state
@@ -1994,12 +1947,23 @@ fn assert_compact_block_identity_matches(
     }
 }
 
+/// Compares a network label, allowing the one known difference: the
+/// reference labels Regtest `regtest` where Zinder reports `test`. The
+/// differential suite tracks that difference on `GetLightdInfo`.
+fn assert_network_label_matches(zinder_label: &str, reference_label: &str, message: &str) {
+    if zinder_label == "test" && reference_label == "regtest" {
+        return;
+    }
+    assert_eq!(zinder_label, reference_label, "{message}");
+}
+
 fn assert_tree_state_identity_matches(
     zinder_tree_state: &lightwalletd::TreeState,
     reference_tree_state: &lightwalletd::TreeState,
 ) {
-    assert_eq!(
-        zinder_tree_state.network, reference_tree_state.network,
+    assert_network_label_matches(
+        &zinder_tree_state.network,
+        &reference_tree_state.network,
         "tree-state network labels diverge",
     );
     assert_eq!(
@@ -2134,6 +2098,54 @@ struct SpendableLightwalletdUtxo {
     vout: u32,
     value_zats: u64,
     target_height: u32,
+}
+
+/// Signs a spend of one mature, unspent UTXO of the parity transparent
+/// address for `target_height`, sends it through `client`'s
+/// `SendTransaction`, and returns its txid and bytes.
+pub(super) async fn broadcast_parity_transparent_spend(
+    env: &LiveTestEnv,
+    client: &mut CompactTxStreamerClient<tonic::transport::Channel>,
+    target_height: u64,
+) -> Result<(TransactionId, Vec<u8>)> {
+    let test_key = transparent_broadcast_test_key(env).await?;
+    let funded_address = parity_transparent_address()?;
+    let expected_funded_address = test_key.address_base58();
+    if funded_address != expected_funded_address {
+        return Err(eyre!(
+            "ZINDER_TEST_PARITY_TRANSPARENT_ADDRESS must be the address derived from \
+             TRANSPARENT_BROADCAST_TEST_SEED: configured={funded_address} expected={expected_funded_address}"
+        ));
+    }
+    let pending_spends = pending_transparent_spend_outpoints(client).await?;
+    let spendable_utxo =
+        select_spendable_lightwalletd_utxo(client, &funded_address, target_height, &pending_spends)
+            .await?;
+    let recipient_address = test_key.scratch_recipient_address(UnixTimestampMillis::now().value());
+    let raw_transaction = test_key
+        .build_p2pkh_spend(&P2pkhSpendArgs {
+            coinbase_txid_be: spendable_utxo.txid,
+            coinbase_vout: spendable_utxo.vout,
+            coinbase_value_zats: spendable_utxo.value_zats,
+            recipient: &recipient_address,
+            target_height: spendable_utxo.target_height,
+        })
+        .map_err(|error| eyre!("transparent signer rejected the spend: {error}"))?;
+    let send_response = client
+        .send_transaction(lightwalletd::RawTransaction {
+            data: raw_transaction.clone(),
+            height: 0,
+        })
+        .await?
+        .into_inner();
+    if send_response.error_code != 0 {
+        return Err(eyre!(
+            "SendTransaction must return the lightwalletd success code; response={send_response:?}"
+        ));
+    }
+    let transaction_id = decode_rpc_transaction_id_hex(&send_response.error_message)
+        .map_err(|error| eyre!("SendTransaction success message was not a txid: {error}"))?;
+    Ok((transaction_id, raw_transaction))
 }
 
 async fn transparent_broadcast_test_key(env: &LiveTestEnv) -> Result<TransparentTestKey> {

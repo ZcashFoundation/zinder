@@ -2409,6 +2409,49 @@ fn published_chain_store(
     settled_height: BlockHeight,
     chain: PublishedChain,
 ) -> Result<RocksDbCanonicalStore, Box<dyn std::error::Error>> {
+    let settled_hash = fork_block_hash(settled_height.value(), chain.fork_tag)?;
+    publish_loaded_build(
+        loaded_chain_build(path, reorg_window, build_tip_height, chain)?,
+        BlockId::new(settled_height, BlockHash::from_bytes(settled_hash)),
+    )
+}
+
+/// Publishes a loaded build whose chain is settled through `settled`.
+pub(super) fn publish_loaded_build(
+    builder: RocksDbCanonicalBuilder,
+    settled: BlockId,
+) -> Result<RocksDbCanonicalStore, Box<dyn std::error::Error>> {
+    let validated = builder.prepare_cold_certified_publication()?;
+    let publication = validated.prepare_baseline(CanonicalBaselinePublication::new(
+        settled,
+        UnixTimestampMillis::new(1_750_000_000_001),
+    ))?;
+    Ok(validated.publish_baseline(publication)?)
+}
+
+/// Loads the [`published_store`] chain into a fresh build, so
+/// only its publication remains.
+pub(super) fn loaded_build(
+    path: &Path,
+    reorg_window: u32,
+    build_tip_height: BlockHeight,
+) -> Result<RocksDbCanonicalBuilder, Box<dyn std::error::Error>> {
+    let chain = PublishedChain {
+        raw_blob_retention: RawBlobRetention::All,
+        fork_tag: 0,
+        note_commitments: false,
+        history_floor: None,
+        edit_block: None,
+    };
+    loaded_chain_build(path, reorg_window, build_tip_height, chain)
+}
+
+fn loaded_chain_build(
+    path: &Path,
+    reorg_window: u32,
+    build_tip_height: BlockHeight,
+    chain: PublishedChain,
+) -> Result<RocksDbCanonicalBuilder, Box<dyn std::error::Error>> {
     let activations = super::test_network_upgrade_activations(Network::ZcashTestnet)?;
     let tip_hash = fork_block_hash(build_tip_height.value(), chain.fork_tag)?;
     let tip_id = BlockId::new(build_tip_height, BlockHash::from_bytes(tip_hash));
@@ -2449,15 +2492,7 @@ fn published_chain_store(
         build_tip_height.value(),
         tip_frontiers,
     ))?;
-    let validated = builder.prepare_cold_certified_publication()?;
-    let publication = validated.prepare_baseline(CanonicalBaselinePublication::new(
-        BlockId::new(
-            settled_height,
-            BlockHash::from_bytes(fork_block_hash(settled_height.value(), chain.fork_tag)?),
-        ),
-        UnixTimestampMillis::new(1_750_000_000_001),
-    ))?;
-    Ok(validated.publish_baseline(publication)?)
+    Ok(builder)
 }
 
 /// The blocks a published test store loads and the trees around them.

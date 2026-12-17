@@ -11,6 +11,10 @@
 //! `RocksDB` defaults rather than the canonical store's specific layout,
 //! impossible to recur in the materialized-view plane.
 
+mod creation;
+mod schema_open;
+mod schema_probe;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
@@ -30,12 +34,14 @@ use rust_rocksdb::{
     checkpoint::Checkpoint,
 };
 use zinder_core::wire::encode_height_key_ascending;
-use zinder_core::{BlockHash, BlockHeight, BlockId, ChainEpoch, ChainEpochId};
+use zinder_core::{BlockHash, BlockHeight, BlockId, ChainEpoch, ChainEpochId, Network};
 use zinder_store::{
     CanonicalReorgPolicy, ChainEvent, ResourceGaugeThrottle, RocksDbIoMode, RocksDbOpenRole,
     RocksDbResourceBudget, RocksDbResourceGaugeInputs, StoreRole, build_block_based_table_factory,
+    header_admission::OpenedSchemaCheck,
     keep_blocks_of_dropped_table_files, open_bounded_rocksdb, open_bounded_rocksdb_read_only_probe,
     record_rocksdb_resource_gauges,
+    schema_admission::{AdmissionRole, AdmittedSchema},
 };
 
 use crate::{
@@ -65,28 +71,10 @@ const fn crash_point(_name: &str) {}
 /// one `storage.path` per service.
 pub const MATERIALIZED_VIEW_STORE_SUBDIR: &str = "materialized-views";
 
-/// Container-format version of the materialized-view store.
-///
-/// Gates the parts shared by every consumer: the per-consumer schema
-/// manifest layout, the cursor encoding, the chain-event transition record,
-/// and the metadata column family. Format 2 adds the transition record.
-/// Per-consumer column-family layouts version themselves through
-/// [`MaterializedViewConsumerSchema::schema_version`]; a consumer changing its own
-/// persisted row contract bumps its own version. The running binary admits
-/// only an exact manifest, so any consumer schema change requires a fresh
-/// materialized-view store. This constant bumps only when the shared container
-/// changes. No persisted consumer data survives any schema change, so an
-/// incompatible store is rejected until an operator supplies a fresh store and
-/// rebuilds it from a certified recovery source. The version is persisted in
-/// the `consumer_metadata` column family on first open and validated on
-/// subsequent opens.
-pub const MATERIALIZED_VIEW_STORE_FORMAT_VERSION: u16 = 2;
-
 /// Total attempts used to cross a primary-compaction race while a secondary
 /// catches up and validates its newly replayed manifest.
 const MISSING_SST_ATTEMPTS: u32 = 3;
 
-const STORE_FORMAT_VERSION_KEY: &[u8] = b"\x00\x01schema_version";
 const MATERIALIZED_VIEW_STATUS_KEY: &[u8] = b"\x00\x02materialized_view_status";
 const CONSUMER_SCHEMA_KEY_PREFIX: &[u8] = b"\x00\x03consumer_schema:";
 const MATERIALIZED_VIEW_STATE_KEY_PREFIX: &[u8] = b"\x00\x04consumer_state:";
@@ -256,15 +244,11 @@ fn existing_column_family_descriptors(
         .collect()
 }
 
-/// Lists the column families already present at `path`, or an empty list when
-/// the path holds no `RocksDB` store yet.
+/// Lists the column families of the store at `path`.
 ///
-/// A path with a `CURRENT` file whose column families cannot be listed is an
-/// error, never a fresh store, so an unreadable store is not reinitialized.
+/// A store whose column families cannot be listed is an error, never a fresh
+/// store.
 fn existing_column_family_names(path: &Path) -> Result<Vec<String>, MaterializedViewStoreError> {
-    if !path.join("CURRENT").is_file() {
-        return Ok(Vec::new());
-    }
     DB::list_cf(&Options::default(), path).map_err(|source| MaterializedViewStoreError::Open {
         path: path.to_path_buf(),
         source,
@@ -377,10 +361,13 @@ impl MaterializedViewStoreTable {
 
 /// Configurable knobs the binary applies before opening the database.
 ///
-/// `rocksdb_resource_budget` ships with
+/// Start from [`Self::new`]: `rocksdb_resource_budget` ships with
 /// [`RocksDbResourceBudget::materialized_view_writer_defaults`].
 #[derive(Clone, Copy, Debug)]
 pub struct MaterializedViewStoreOptions {
+    /// Network the store belongs to. Creation records it in the store's header,
+    /// and every open requires it to match.
+    pub network: Network,
     /// When set, every write is flushed to the OS page cache before returning.
     /// Default `false` matches the canonical store's tunable so operators can
     /// trade durability for throughput in development environments.
@@ -406,9 +393,12 @@ pub struct MaterializedViewStoreOptions {
     pub reorg_policy: Option<CanonicalReorgPolicy>,
 }
 
-impl Default for MaterializedViewStoreOptions {
-    fn default() -> Self {
+impl MaterializedViewStoreOptions {
+    /// Returns the default options for a store on `network`, with no consumers.
+    #[must_use]
+    pub const fn new(network: Network) -> Self {
         Self {
+            network,
             sync_writes: false,
             consumers: &[],
             rocksdb_resource_budget: RocksDbResourceBudget::materialized_view_writer_defaults(),
@@ -610,6 +600,8 @@ pub struct ChainEventDispatchConsumers<
 #[derive(Clone)]
 pub struct MaterializedViewStore {
     db: Arc<DB>,
+    /// What the store's header admitted when this handle opened.
+    admitted_schema: AdmittedSchema,
     sync_writes: bool,
     storage_path: PathBuf,
     consumers: &'static [MaterializedViewConsumerSchema],
@@ -1374,9 +1366,9 @@ impl MaterializedViewStore {
     ///
     /// Rejects with [`MaterializedViewStoreError::ConsumerColumnFamilyConflict`] when the
     /// declared consumers do not own disjoint column families. On a fresh path
-    /// the store-format version and complete manifest are written atomically.
-    /// On every subsequent open, the persisted container version and every
-    /// declared consumer identity must match exactly. Any divergence is
+    /// the complete manifest is written before the store's header is finished.
+    /// Every open requires the header to admit this binary and network, and
+    /// every declared consumer identity to match exactly. Any divergence is
     /// rejected without mutation; the operator must choose a fresh path and
     /// rebuild from a certified recovery source.
     pub fn open(
@@ -1400,22 +1392,21 @@ impl MaterializedViewStore {
         Self::open_primary(path.as_ref(), options, ManifestAdmission::ExactBundled)
     }
 
-    /// Reports whether `path` holds an initialized materialized-view store,
-    /// without opening it for writes.
+    /// Reports whether `path` holds a materialized-view store that a reader on
+    /// `network` may open.
     ///
-    /// Returns `false` when the path is not a materialized-view `RocksDB`
-    /// store. Rejects a store whose format version differs from this binary or
-    /// whose manifest records a consumer this release does not bundle.
-    pub fn exists_at_path(path: impl AsRef<Path>) -> Result<bool, MaterializedViewStoreError> {
-        let Some(probed) = Self::probe_existing_store_at_path(
-            path.as_ref(),
-            RocksDbResourceBudget::read_only_probe_defaults(),
-        )?
-        else {
-            return Ok(false);
-        };
-        Self::reject_unknown_consumer_identities(&probed.recorded_consumers)?;
-        Ok(true)
+    /// It reads only the store's header file. Returns `false` while the store
+    /// is missing or still being created. Rejects a store this binary or
+    /// network does not admit.
+    pub fn exists_at_path(
+        path: impl AsRef<Path>,
+        network: Network,
+    ) -> Result<bool, MaterializedViewStoreError> {
+        match schema_open::admit(path.as_ref(), network, AdmissionRole::Reader) {
+            Ok(_) => Ok(true),
+            Err(MaterializedViewStoreError::StoreNotReady { .. }) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     fn open_primary(
@@ -1428,74 +1419,32 @@ impl MaterializedViewStore {
             .validate()
             .map_err(|reason| MaterializedViewStoreError::InvalidOptions { reason })?;
         validate_consumer_declarations(options.consumers)?;
-        let probed = Self::probe_existing_store_at_path(path, options.rocksdb_resource_budget)?;
-        Self::open_primary_after_probe(path, options, manifest_admission, probed)
-    }
-
-    /// Opens a primary given an unlocked probe of `path`.
-    ///
-    /// The probe can be stale by the time the open takes the lock. The open
-    /// therefore creates nothing: an existing store opens with exactly the
-    /// column families the probe listed, and a fresh path opens with only
-    /// the default family, so either open fails if another writer created
-    /// or changed the store meanwhile. The view's families are created only
-    /// after this writer holds the lock on a path with no other family.
-    fn open_primary_after_probe(
-        path: &Path,
-        options: MaterializedViewStoreOptions,
-        manifest_admission: ManifestAdmission,
-        probed: Option<ProbedStoreMetadata>,
-    ) -> Result<Self, MaterializedViewStoreError> {
-        let (is_fresh_store, existing_column_families) = match probed {
-            None => (true, Vec::new()),
-            Some(probed) => {
-                if manifest_admission == ManifestAdmission::ExactBundled {
-                    Self::validate_exact_bundled_consumer_identities(&probed.recorded_consumers)?;
-                }
-                Self::validate_declared_consumer_schemas(
-                    options.consumers,
-                    &probed.recorded_consumers,
-                )?;
-                validate_column_family_identity(
-                    &probed.existing_column_families,
-                    options.consumers,
-                )?;
-                (false, probed.existing_column_families)
-            }
-        };
-        let open_error = |source| MaterializedViewStoreError::Open {
-            path: path.to_path_buf(),
-            source,
-        };
-        let role = if is_fresh_store {
-            RocksDbOpenRole::Primary { path }
-        } else {
-            RocksDbOpenRole::ExistingPrimary { path }
-        };
+        creation::create_if_missing(path, options)?;
+        let admitted_schema = schema_open::admit(path, options.network, AdmissionRole::Writer)?;
+        let probed = Self::probe_existing_store(path, options.rocksdb_resource_budget)?;
+        if manifest_admission == ManifestAdmission::ExactBundled {
+            Self::validate_exact_bundled_consumer_identities(&probed.recorded_consumers)?;
+        }
+        Self::validate_declared_consumer_schemas(options.consumers, &probed.recorded_consumers)?;
+        validate_column_family_identity(&probed.existing_column_families, options.consumers)?;
         let bounded_open = open_bounded_rocksdb(
-            role,
+            RocksDbOpenRole::ExistingPrimary { path },
             options.rocksdb_resource_budget,
             |cache, rocksdb_resource_budget| {
                 existing_column_family_descriptors(
                     cache,
                     rocksdb_resource_budget,
-                    &existing_column_families,
+                    &probed.existing_column_families,
                 )
             },
         )
-        .map_err(open_error)?;
-        let db = bounded_open.db;
-        if is_fresh_store {
-            // One call creates every family and persists the options once,
-            // instead of once per family.
-            db.create_cfs(
-                fresh_column_family_names(options.consumers),
-                &column_family_options(&bounded_open.block_cache, options.rocksdb_resource_budget),
-            )
-            .map_err(open_error)?;
-        }
+        .map_err(|source| MaterializedViewStoreError::Open {
+            path: path.to_path_buf(),
+            source,
+        })?;
         let store = Self {
-            db: Arc::new(db),
+            db: Arc::new(bounded_open.db),
+            admitted_schema,
             sync_writes: options.sync_writes,
             storage_path: path.to_path_buf(),
             consumers: options.consumers,
@@ -1515,7 +1464,9 @@ impl MaterializedViewStore {
             catch_up_started: Arc::new(Mutex::new(None)),
         };
         *store.view_data_revision.lock() = store.persisted_view_data_revision()?;
-        store.admit_locked_primary(is_fresh_store, manifest_admission)?;
+        // `RocksDB`'s lock now keeps every other writer out.
+        schema_open::recheck(path, admitted_schema, OpenedSchemaCheck::Writer)?;
+        store.validate_consumer_schemas()?;
         store.record_rocksdb_properties();
         Ok(store)
     }
@@ -1533,11 +1484,11 @@ impl MaterializedViewStore {
     /// [`Self::try_catch_up`] is called; reads observe the snapshot from
     /// the last successful catchup.
     ///
-    /// A secondary reader cannot initialize schemas, so it validates instead:
-    /// the persisted container version must equal
-    /// [`MATERIALIZED_VIEW_STORE_FORMAT_VERSION`], and every declared consumer's version
-    /// must match the persisted manifest. A divergence returns
-    /// [`MaterializedViewStoreError::SchemaMismatch`] or
+    /// A secondary reader cannot create a store, so it validates instead: the
+    /// store's header must admit this binary and network, and every declared
+    /// consumer's version must match the persisted manifest. A store that does
+    /// not exist yet returns [`MaterializedViewStoreError::StoreNotReady`]. A
+    /// divergence returns [`MaterializedViewStoreError::SchemaAdmission`] or
     /// [`MaterializedViewStoreError::ConsumerSchemaMismatch`]; the caller
     /// retries against a fresh store after rebuilding from a certified recovery
     /// source.
@@ -1583,6 +1534,8 @@ impl MaterializedViewStore {
             .validate()
             .map_err(|reason| MaterializedViewStoreError::InvalidOptions { reason })?;
         validate_consumer_declarations(options.consumers)?;
+        let admitted_schema =
+            schema_open::admit(primary_path, options.network, AdmissionRole::Reader)?;
         let existing_column_families = existing_column_family_names(primary_path)?;
         let bounded_open = open_bounded_rocksdb(
             RocksDbOpenRole::Secondary {
@@ -1604,6 +1557,7 @@ impl MaterializedViewStore {
         })?;
         let store = Self {
             db: Arc::new(bounded_open.db),
+            admitted_schema,
             sync_writes: options.sync_writes,
             storage_path: primary_path.to_path_buf(),
             consumers: options.consumers,
@@ -1642,7 +1596,7 @@ impl MaterializedViewStore {
         &self,
         manifest_admission: ManifestAdmission,
     ) -> Result<(), MaterializedViewStoreError> {
-        self.require_matching_store_format_version()?;
+        self.recheck_header(OpenedSchemaCheck::OpeningReader)?;
         let recorded = self.read_consumer_manifest()?;
         if manifest_admission == ManifestAdmission::ExactBundled {
             Self::validate_exact_bundled_consumer_identities(&recorded)?;
@@ -1666,7 +1620,7 @@ impl MaterializedViewStore {
             true,
             || self.catch_up_secondary(),
             || {
-                self.require_matching_store_format_version()?;
+                self.recheck_header(OpenedSchemaCheck::ServingReader)?;
                 self.validate_consumer_schemas()
             },
         );
@@ -1883,7 +1837,9 @@ impl MaterializedViewStore {
             .map_err(|source| MaterializedViewStoreError::Checkpoint {
                 path: path.as_ref().to_path_buf(),
                 source,
-            })
+            })?;
+        // The header goes last, so an interrupted copy has none.
+        schema_open::record_finished(path.as_ref(), self.admitted_schema.store())
     }
 
     /// Returns the filesystem path the store opened from.
@@ -2472,25 +2428,6 @@ impl MaterializedViewStore {
             })
     }
 
-    /// Returns the persisted store-format version recorded under
-    /// `consumer_metadata`.
-    pub fn store_format_version(&self) -> Result<u16, MaterializedViewStoreError> {
-        let Some(bytes) = self.get(
-            MaterializedViewStoreTable::ConsumerMetadata,
-            STORE_FORMAT_VERSION_KEY,
-        )?
-        else {
-            return Err(MaterializedViewStoreError::SchemaMismatch {
-                persisted: 0,
-                running: MATERIALIZED_VIEW_STORE_FORMAT_VERSION,
-            });
-        };
-        decode_store_format_version(&bytes).map_err(|reason| MaterializedViewStoreError::Decode {
-            column_family: MaterializedViewStoreColumnFamily::ConsumerMetadata,
-            reason,
-        })
-    }
-
     /// Commits a prepared `WriteBatch` to the database.
     ///
     /// Consumers use this to bundle a cursor write together with their own
@@ -2825,45 +2762,26 @@ impl MaterializedViewStore {
         Ok(())
     }
 
-    /// Fails unless the persisted container version equals the running one.
-    ///
-    /// Secondary readers cannot initialize or migrate, so they reject a
-    /// divergent container version instead of writing to the store.
-    fn require_matching_store_format_version(&self) -> Result<(), MaterializedViewStoreError> {
-        let persisted = self.store_format_version()?;
-        if persisted == MATERIALIZED_VIEW_STORE_FORMAT_VERSION {
-            Ok(())
-        } else {
-            Err(MaterializedViewStoreError::SchemaMismatch {
-                persisted,
-                running: MATERIALIZED_VIEW_STORE_FORMAT_VERSION,
-            })
-        }
+    /// Reads the header file again for this open handle.
+    fn recheck_header(&self, check: OpenedSchemaCheck) -> Result<(), MaterializedViewStoreError> {
+        schema_open::recheck(&self.storage_path, self.admitted_schema, check)
     }
 
-    /// Reads an existing store's format version and consumer manifest in one
+    /// Reads an admitted store's column families and consumer manifest in one
     /// bounded read-only probe, without opening the store for writes or
     /// creating column families.
-    ///
-    /// Returns `Ok(None)` when `path` does not yet hold a materialized-view
-    /// `RocksDB` store. Validates the persisted container format version
-    /// before decoding the consumer manifest so an incompatible store format
-    /// always fails with [`MaterializedViewStoreError::SchemaMismatch`].
-    fn probe_existing_store_at_path(
+    fn probe_existing_store(
         path: &Path,
         resource_budget: RocksDbResourceBudget,
-    ) -> Result<Option<ProbedStoreMetadata>, MaterializedViewStoreError> {
+    ) -> Result<ProbedStoreMetadata, MaterializedViewStoreError> {
         retry_missing_sst(|_| Self::probe_existing_store_once(path, resource_budget))
     }
 
     fn probe_existing_store_once(
         path: &Path,
         resource_budget: RocksDbResourceBudget,
-    ) -> Result<Option<ProbedStoreMetadata>, MaterializedViewStoreError> {
+    ) -> Result<ProbedStoreMetadata, MaterializedViewStoreError> {
         let existing_column_families = existing_column_family_names(path)?;
-        if existing_column_families.is_empty() {
-            return Ok(None);
-        }
         let bounded_open =
             open_bounded_rocksdb_read_only_probe(path, &existing_column_families, resource_budget)
                 .map_err(|source| MaterializedViewStoreError::Open {
@@ -2876,96 +2794,15 @@ impl MaterializedViewStore {
             .ok_or(MaterializedViewStoreError::ColumnFamilyMissing {
                 column_family: MaterializedViewStoreColumnFamily::ConsumerMetadata,
             })?;
-        let persisted_format_version = bounded_open
-            .db
-            .get_cf(&column_family, STORE_FORMAT_VERSION_KEY)
-            .map_err(|source| MaterializedViewStoreError::Operation {
-                operation: "get",
-                column_family: MaterializedViewStoreColumnFamily::ConsumerMetadata,
-                source,
-            })?
-            .map(|bytes| decode_store_format_version(&bytes))
-            .transpose()
-            .map_err(|reason| MaterializedViewStoreError::Decode {
-                column_family: MaterializedViewStoreColumnFamily::ConsumerMetadata,
-                reason,
-            })?;
-        if let Some(persisted) = persisted_format_version
-            && persisted != MATERIALIZED_VIEW_STORE_FORMAT_VERSION
-        {
-            return Err(MaterializedViewStoreError::SchemaMismatch {
-                persisted,
-                running: MATERIALIZED_VIEW_STORE_FORMAT_VERSION,
-            });
-        }
         let iterator = bounded_open.db.iterator_cf(
             &column_family,
             IteratorMode::From(CONSUMER_SCHEMA_KEY_PREFIX, rust_rocksdb::Direction::Forward),
         );
         let recorded_consumers = decode_consumer_manifest_entries(iterator)?;
-        Ok(Some(ProbedStoreMetadata {
+        Ok(ProbedStoreMetadata {
             existing_column_families,
             recorded_consumers,
-        }))
-    }
-
-    /// Writes the current container version and the full consumer manifest to
-    /// a fresh store. A crash before this batch commits leaves no initialized
-    /// schema to reopen; a crash after it commits leaves a complete identity.
-    /// Settles store admission while this process holds the `RocksDB` lock.
-    ///
-    /// The probe before the open ran unlocked, so another writer may have
-    /// created and filled the store since. A store that records a format
-    /// version is validated, never relabelled; only a store with no recorded
-    /// version is initialized.
-    fn admit_locked_primary(
-        &self,
-        probed_fresh: bool,
-        manifest_admission: ManifestAdmission,
-    ) -> Result<(), MaterializedViewStoreError> {
-        let recorded_version = self.get(
-            MaterializedViewStoreTable::ConsumerMetadata,
-            STORE_FORMAT_VERSION_KEY,
-        )?;
-        if probed_fresh && recorded_version.is_none() {
-            return self.initialize_schema_manifest();
-        }
-        self.require_matching_store_format_version()?;
-        if !probed_fresh {
-            return self.validate_consumer_schemas();
-        }
-        let recorded = self.read_consumer_manifest()?;
-        if manifest_admission == ManifestAdmission::ExactBundled {
-            Self::validate_exact_bundled_consumer_identities(&recorded)?;
-        }
-        Self::validate_declared_consumer_schemas(self.consumers, &recorded)?;
-        validate_column_family_identity(
-            &existing_column_family_names(&self.storage_path)?,
-            self.consumers,
-        )
-    }
-
-    fn initialize_schema_manifest(&self) -> Result<(), MaterializedViewStoreError> {
-        let metadata = self.column_family(MaterializedViewStoreTable::ConsumerMetadata)?;
-        let mut batch = WriteBatch::default();
-        batch.put_cf(
-            &metadata,
-            STORE_FORMAT_VERSION_KEY,
-            MATERIALIZED_VIEW_STORE_FORMAT_VERSION.to_be_bytes(),
-        );
-        for consumer in self.consumers {
-            let payload = encode_manifest_entry(consumer.schema_version, consumer.column_families)
-                .map_err(|reason| MaterializedViewStoreError::ConsumerManifest {
-                    operation: "encode_manifest_entry",
-                    reason,
-                })?;
-            batch.put_cf(
-                &metadata,
-                consumer_schema_manifest_key(consumer.name.as_str()),
-                payload,
-            );
-        }
-        self.write_batch(&batch)
+        })
     }
 
     fn validate_consumer_schemas(&self) -> Result<(), MaterializedViewStoreError> {
@@ -3378,13 +3215,6 @@ where
         }
         ChainEvent::CursorAdvanced | _ => Err(MaterializedViewError::UnsupportedChainEvent),
     }
-}
-
-fn decode_store_format_version(bytes: &[u8]) -> Result<u16, String> {
-    let array: [u8; 2] = bytes
-        .try_into()
-        .map_err(|_| format!("store format version requires 2 bytes; got {}", bytes.len()))?;
-    Ok(u16::from_be_bytes(array))
 }
 
 fn decode_consumer_manifest_entries(
@@ -3930,104 +3760,23 @@ mod tests {
     }
 
     #[test]
-    fn a_primary_that_probed_an_empty_path_validates_a_store_created_before_it_took_the_lock()
-    -> Result<()> {
-        let tempdir = tempdir()?;
-        let store = MaterializedViewStore::open(
-            tempdir.path(),
-            MaterializedViewStoreOptions {
-                consumers: &[TEST_CONSUMER_SCHEMA],
-                ..MaterializedViewStoreOptions::default()
-            },
-        )?;
-        store.put_consumer(TEST_CONSUMER_CF, b"row", b"value")?;
-        let other_writer_version = MATERIALIZED_VIEW_STORE_FORMAT_VERSION - 1;
-        store.put(
-            MaterializedViewStoreTable::ConsumerMetadata,
-            STORE_FORMAT_VERSION_KEY,
-            &other_writer_version.to_be_bytes(),
-        )?;
-
-        let outcome = store.admit_locked_primary(true, ManifestAdmission::DeclaredConsumers);
-
-        assert!(matches!(
-            outcome,
-            Err(MaterializedViewStoreError::SchemaMismatch { persisted, .. })
-                if persisted == other_writer_version
-        ));
-        assert_eq!(store.store_format_version()?, other_writer_version);
-        assert_eq!(
-            store.get_consumer(TEST_CONSUMER_CF, b"row")?,
-            Some(b"value".to_vec())
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn a_stale_fresh_probe_neither_adds_families_to_nor_relabels_a_store_created_meanwhile()
-    -> Result<()> {
-        let tempdir = tempdir()?;
-        {
-            let other_writer = MaterializedViewStore::open(
-                tempdir.path(),
-                MaterializedViewStoreOptions {
-                    consumers: &[TEST_CONSUMER_SCHEMA],
-                    ..MaterializedViewStoreOptions::default()
-                },
-            )?;
-            other_writer.put_consumer(TEST_CONSUMER_CF, b"row", b"value")?;
-        }
-        let families_before = existing_column_family_names(tempdir.path())?;
-
-        // This writer probed the path while it was empty, then the other
-        // writer created its store and released the lock.
-        let outcome = MaterializedViewStore::open_primary_after_probe(
-            tempdir.path(),
-            MaterializedViewStoreOptions {
-                consumers: MaterializedViewStore::bundled_consumers(),
-                ..MaterializedViewStoreOptions::default()
-            },
-            ManifestAdmission::ExactBundled,
-            None,
-        );
-
-        assert!(
-            outcome.is_err(),
-            "a stale fresh probe must not admit the store"
-        );
-        assert_eq!(
-            existing_column_family_names(tempdir.path())?,
-            families_before
-        );
-        let reopened = MaterializedViewStore::open(
-            tempdir.path(),
-            MaterializedViewStoreOptions {
-                consumers: &[TEST_CONSUMER_SCHEMA],
-                ..MaterializedViewStoreOptions::default()
-            },
-        )?;
-        assert_eq!(
-            reopened.get_consumer(TEST_CONSUMER_CF, b"row")?,
-            Some(b"value".to_vec()),
-            "the other writer's store keeps its admission"
-        );
-        Ok(())
-    }
-
-    #[test]
     fn a_store_whose_column_families_cannot_be_listed_is_not_opened_as_fresh() -> Result<()> {
         let tempdir = tempdir()?;
+        let options = MaterializedViewStoreOptions::new(Network::ZcashRegtest);
+        drop(MaterializedViewStore::open(tempdir.path(), options)?);
         std::fs::write(tempdir.path().join("CURRENT"), b"MANIFEST-missing\n")?;
+        let file_names = || -> Result<BTreeSet<_>> {
+            Ok(std::fs::read_dir(tempdir.path())?
+                .map(|entry| entry.map(|entry| entry.file_name()))
+                .collect::<std::io::Result<_>>()?)
+        };
+        let before = file_names()?;
 
         assert!(matches!(
-            existing_column_family_names(tempdir.path()),
+            MaterializedViewStore::open(tempdir.path(), options),
             Err(MaterializedViewStoreError::Open { .. })
         ));
-        assert!(matches!(
-            MaterializedViewStore::open(tempdir.path(), MaterializedViewStoreOptions::default()),
-            Err(MaterializedViewStoreError::Open { .. })
-        ));
-        assert_eq!(std::fs::read_dir(tempdir.path())?.count(), 1);
+        assert_eq!(file_names()?, before);
         Ok(())
     }
 
@@ -4037,7 +3786,7 @@ mod tests {
         let primary_path = directory.path().join("primary");
         let options = || MaterializedViewStoreOptions {
             consumers: MaterializedViewStore::bundled_consumers(),
-            ..MaterializedViewStoreOptions::default()
+            ..MaterializedViewStoreOptions::new(Network::ZcashRegtest)
         };
         let primary = MaterializedViewStore::open(&primary_path, options())?;
         let secondary = MaterializedViewStore::open_secondary(
@@ -4090,7 +3839,8 @@ mod tests {
     fn the_store_commits_view_data_only_through_the_revision_stamping_write() {
         // Every write path calls `commit`, which stamps the revision unless
         // the batch is a status refresh. A second direct write would let a
-        // path commit without it.
+        // path commit without it. Creation writes the manifest from its own
+        // module, before any handle or reader of the store exists.
         let source = include_str!("store.rs");
         let commits = source.matches(concat!(".write", "_opt(")).count();
         assert_eq!(commits, 1, "only `commit` may write to the database");
@@ -4121,12 +3871,14 @@ mod tests {
     -> Result<()> {
         let directory = tempdir()?;
         let primary_path = directory.path().join("primary");
-        let primary =
-            MaterializedViewStore::open(&primary_path, MaterializedViewStoreOptions::default())?;
+        let primary = MaterializedViewStore::open(
+            &primary_path,
+            MaterializedViewStoreOptions::new(Network::ZcashRegtest),
+        )?;
         let secondary = MaterializedViewStore::open_secondary(
             &primary_path,
             directory.path().join("secondary"),
-            MaterializedViewStoreOptions::default(),
+            MaterializedViewStoreOptions::new(Network::ZcashRegtest),
         )?;
 
         let quiet = secondary.replay_stop_watch();
@@ -4152,12 +3904,14 @@ mod tests {
     fn a_stalled_catch_up_leaves_readers_unblocked_and_the_views_unsettled() -> Result<()> {
         let directory = tempdir()?;
         let primary_path = directory.path().join("primary");
-        let primary =
-            MaterializedViewStore::open(&primary_path, MaterializedViewStoreOptions::default())?;
+        let primary = MaterializedViewStore::open(
+            &primary_path,
+            MaterializedViewStoreOptions::new(Network::ZcashRegtest),
+        )?;
         let secondary = MaterializedViewStore::open_secondary(
             &primary_path,
             directory.path().join("secondary"),
-            MaterializedViewStoreOptions::default(),
+            MaterializedViewStoreOptions::new(Network::ZcashRegtest),
         )?;
         drop(primary);
         // Reading a FIFO blocks until a writer opens it, as a stalled
@@ -4198,22 +3952,19 @@ mod tests {
     fn a_failed_secondary_catch_up_withdraws_the_views_until_one_succeeds() -> Result<()> {
         let directory = tempdir()?;
         let primary_path = directory.path().join("primary");
-        let primary =
-            MaterializedViewStore::open(&primary_path, MaterializedViewStoreOptions::default())?;
+        let _primary = MaterializedViewStore::open(
+            &primary_path,
+            MaterializedViewStoreOptions::new(Network::ZcashRegtest),
+        )?;
         let secondary = MaterializedViewStore::open_secondary(
             &primary_path,
             directory.path().join("secondary"),
-            MaterializedViewStoreOptions::default(),
+            MaterializedViewStoreOptions::new(Network::ZcashRegtest),
         )?;
         let admitted = secondary.replay_stop_watch();
         assert!(!admitted.stopped());
 
-        let other_format = MATERIALIZED_VIEW_STORE_FORMAT_VERSION.wrapping_add(1);
-        primary.put(
-            MaterializedViewStoreTable::ConsumerMetadata,
-            STORE_FORMAT_VERSION_KEY,
-            &other_format.to_be_bytes(),
-        )?;
+        replace_header(&primary_path, 2, 2)?;
         assert!(secondary.try_catch_up().is_err());
         assert!(
             secondary.replay_stop_watch().stopped(),
@@ -4221,11 +3972,7 @@ mod tests {
         );
         assert!(!secondary.replay_stop_unchanged_since(admitted));
 
-        primary.put(
-            MaterializedViewStoreTable::ConsumerMetadata,
-            STORE_FORMAT_VERSION_KEY,
-            &MATERIALIZED_VIEW_STORE_FORMAT_VERSION.to_be_bytes(),
-        )?;
+        replace_header(&primary_path, 1, 1)?;
         secondary.try_catch_up()?;
         let recovered = secondary.replay_stop_watch();
         assert!(
@@ -4242,8 +3989,10 @@ mod tests {
     #[test]
     fn a_replay_stop_marker_reads_back_and_no_page_write_clears_it() -> Result<()> {
         let directory = tempdir()?;
-        let store =
-            MaterializedViewStore::open(directory.path(), MaterializedViewStoreOptions::default())?;
+        let store = MaterializedViewStore::open(
+            directory.path(),
+            MaterializedViewStoreOptions::new(Network::ZcashRegtest),
+        )?;
         assert_eq!(store.replay_stop()?, None);
         for stop in [
             MaterializedViewReplayStop::TransitionReplaced,
@@ -4281,8 +4030,10 @@ mod tests {
     #[test]
     fn a_partial_page_records_its_transition_and_the_completing_page_clears_it() -> Result<()> {
         let directory = tempdir()?;
-        let store =
-            MaterializedViewStore::open(directory.path(), MaterializedViewStoreOptions::default())?;
+        let store = MaterializedViewStore::open(
+            directory.path(),
+            MaterializedViewStoreOptions::new(Network::ZcashRegtest),
+        )?;
         let transition = sample_transition(MaterializedViewTransitionPhase::Apply);
         let epoch = ChainEpoch {
             id: ChainEpochId::new(1),
@@ -4369,22 +4120,12 @@ mod tests {
     }
 
     #[test]
-    fn opening_a_fresh_store_writes_the_store_format_version() -> Result<()> {
-        let tempdir = tempdir()?;
-        let store =
-            MaterializedViewStore::open(tempdir.path(), MaterializedViewStoreOptions::default())?;
-        assert_eq!(
-            store.store_format_version()?,
-            MATERIALIZED_VIEW_STORE_FORMAT_VERSION
-        );
-        Ok(())
-    }
-
-    #[test]
     fn cursor_round_trip_persists_and_retrieves_bytes() -> Result<()> {
         let tempdir = tempdir()?;
-        let store =
-            MaterializedViewStore::open(tempdir.path(), MaterializedViewStoreOptions::default())?;
+        let store = MaterializedViewStore::open(
+            tempdir.path(),
+            MaterializedViewStoreOptions::new(Network::ZcashRegtest),
+        )?;
         assert!(store.get_chain_event_cursor(TEST_CONSUMER)?.is_none());
         store.put_chain_event_cursor(TEST_CONSUMER, &[1, 2, 3])?;
         assert_eq!(
@@ -4407,7 +4148,7 @@ mod tests {
             tempdir.path(),
             MaterializedViewStoreOptions {
                 consumers: &[TEST_CONSUMER_SCHEMA],
-                ..MaterializedViewStoreOptions::default()
+                ..MaterializedViewStoreOptions::new(Network::ZcashRegtest)
             },
         )?;
         let consumer_name = TEST_CONSUMER_SCHEMA.name;
@@ -4440,8 +4181,10 @@ mod tests {
     #[test]
     fn materialized_view_owned_batch_rejects_an_unselected_identity_before_write() -> Result<()> {
         let tempdir = tempdir()?;
-        let store =
-            MaterializedViewStore::open(tempdir.path(), MaterializedViewStoreOptions::default())?;
+        let store = MaterializedViewStore::open(
+            tempdir.path(),
+            MaterializedViewStoreOptions::new(Network::ZcashRegtest),
+        )?;
         let metadata = store.column_family(MaterializedViewStoreTable::ConsumerMetadata)?;
         let mut batch = WriteBatch::default();
         batch.put_cf(&metadata, b"must-not-commit", b"row");
@@ -4469,14 +4212,18 @@ mod tests {
         let source_path = tempdir.path().join("materialized-view-source");
         let checkpoint_path = tempdir.path().join("materialized-view-checkpoint");
         {
-            let store =
-                MaterializedViewStore::open(&source_path, MaterializedViewStoreOptions::default())?;
+            let store = MaterializedViewStore::open(
+                &source_path,
+                MaterializedViewStoreOptions::new(Network::ZcashRegtest),
+            )?;
             store.put_chain_event_cursor(TEST_CONSUMER, &[4, 5, 6])?;
             store.create_checkpoint(&checkpoint_path)?;
         }
 
-        let checkpoint =
-            MaterializedViewStore::open(&checkpoint_path, MaterializedViewStoreOptions::default())?;
+        let checkpoint = MaterializedViewStore::open(
+            &checkpoint_path,
+            MaterializedViewStoreOptions::new(Network::ZcashRegtest),
+        )?;
         assert_eq!(
             checkpoint.get_chain_event_cursor(TEST_CONSUMER)?,
             Some(vec![4, 5, 6])
@@ -4489,7 +4236,7 @@ mod tests {
         let tempdir = tempdir()?;
         let options = MaterializedViewStoreOptions {
             consumers: &[TEST_CONSUMER_SCHEMA],
-            ..MaterializedViewStoreOptions::default()
+            ..MaterializedViewStoreOptions::new(Network::ZcashRegtest)
         };
         let store = MaterializedViewStore::open(tempdir.path(), options)?;
         assert_eq!(store.last_consumer_key("test_cf")?, None);
@@ -4501,7 +4248,7 @@ mod tests {
         let tempdir = tempdir()?;
         let options = MaterializedViewStoreOptions {
             consumers: &[TEST_CONSUMER_SCHEMA],
-            ..MaterializedViewStoreOptions::default()
+            ..MaterializedViewStoreOptions::new(Network::ZcashRegtest)
         };
         let store = MaterializedViewStore::open(tempdir.path(), options)?;
         let handle = store.consumer_column_family("test_cf")?;
@@ -4594,7 +4341,7 @@ mod tests {
             tempdir.path(),
             MaterializedViewStoreOptions {
                 consumers: &[TEST_CONSUMER_SCHEMA],
-                ..MaterializedViewStoreOptions::default()
+                ..MaterializedViewStoreOptions::new(Network::ZcashRegtest)
             },
         )?;
         let height_5_key = zinder_core::wire::encode_height_key_descending(BlockHeight::new(5));
@@ -4661,7 +4408,7 @@ mod tests {
         let secondary_directory = tempdir()?;
         let options = MaterializedViewStoreOptions {
             consumers: &[TEST_CONSUMER_SCHEMA],
-            ..MaterializedViewStoreOptions::default()
+            ..MaterializedViewStoreOptions::new(Network::ZcashRegtest)
         };
         let primary = MaterializedViewStore::open(primary_directory.path(), options)?;
         primary.put_consumer(TEST_CONSUMER_CF, b"before", b"visible")?;
@@ -4700,7 +4447,7 @@ mod tests {
         let tempdir = tempdir()?;
         let options = MaterializedViewStoreOptions {
             consumers: &[TEST_CONSUMER_SCHEMA],
-            ..MaterializedViewStoreOptions::default()
+            ..MaterializedViewStoreOptions::new(Network::ZcashRegtest)
         };
         let store = MaterializedViewStore::open(tempdir.path(), options)?;
         store.put_consumer(TEST_CONSUMER_CF, b"a", b"one")?;
@@ -4735,7 +4482,7 @@ mod tests {
         let tempdir = tempdir()?;
         let options = MaterializedViewStoreOptions {
             consumers: &[TEST_CONSUMER_SCHEMA],
-            ..MaterializedViewStoreOptions::default()
+            ..MaterializedViewStoreOptions::new(Network::ZcashRegtest)
         };
         let store = MaterializedViewStore::open(tempdir.path(), options)?;
         for key in [b"a", b"b", b"c", b"d"] {
@@ -4766,160 +4513,96 @@ mod tests {
         Ok(())
     }
 
-    fn incompatible_store_format_rejection_preserves_rows(persisted_version: u16) -> Result<()> {
+    /// Records a finished header at `schema` and `floor`, as a later release
+    /// would.
+    fn replace_header(path: &std::path::Path, schema: u16, floor: u16) -> Result<()> {
+        use zinder_store::schema_admission::{SchemaVersion, StoreHeader, StoreIdentity};
+
+        let version =
+            |number| SchemaVersion::new(number).ok_or_else(|| eyre::eyre!("invalid schema"));
+        let header = StoreHeader::new(
+            StoreIdentity::MaterializedViews,
+            Network::ZcashRegtest,
+            version(schema)?,
+            version(floor)?,
+        )
+        .ok_or_else(|| eyre::eyre!("invalid header"))?;
+        Ok(schema_open::record_finished(path, header)?)
+    }
+
+    #[test]
+    fn every_opener_refuses_a_header_past_this_binary_before_it_reads_the_manifest() -> Result<()> {
         let tempdir = tempdir()?;
+        let secondary = tempfile::tempdir()?;
+        let declared = MaterializedViewStoreOptions {
+            consumers: &[TEST_CONSUMER_SCHEMA],
+            ..MaterializedViewStoreOptions::new(Network::ZcashRegtest)
+        };
+        let manifest_key = consumer_schema_manifest_key(TEST_CONSUMER.as_str());
+        let undecodable = [0, 1, 0, 0, 0, 1];
         {
-            let store = MaterializedViewStore::open(
-                tempdir.path(),
-                MaterializedViewStoreOptions {
-                    consumers: &[TEST_CONSUMER_SCHEMA],
-                    ..MaterializedViewStoreOptions::default()
-                },
-            )?;
-            store.put_consumer(TEST_CONSUMER_CF, b"row", b"value")?;
-            store.put_chain_event_cursor(TEST_CONSUMER, b"cursor")?;
+            let store = MaterializedViewStore::open(tempdir.path(), declared)?;
             store.put(
                 MaterializedViewStoreTable::ConsumerMetadata,
-                STORE_FORMAT_VERSION_KEY,
-                &persisted_version.to_be_bytes(),
+                &manifest_key,
+                &undecodable,
             )?;
         }
-        let column_families_before = existing_column_family_names(tempdir.path())?;
-        let outcome = MaterializedViewStore::open(
-            tempdir.path(),
-            MaterializedViewStoreOptions {
-                consumers: &[TEST_CONSUMER_SCHEMA],
-                ..MaterializedViewStoreOptions::default()
-            },
-        );
-        assert!(matches!(
-            outcome,
-            Err(MaterializedViewStoreError::SchemaMismatch {
-                persisted,
-                running,
-            }) if persisted == persisted_version && running == MATERIALIZED_VIEW_STORE_FORMAT_VERSION
-        ));
-        assert_eq!(
-            existing_column_family_names(tempdir.path())?,
-            column_families_before
-        );
+        replace_header(tempdir.path(), 2, 2)?;
+        let header_before = MaterializedViewStore::observe_schema(tempdir.path())?;
 
+        for outcome in [
+            MaterializedViewStore::exists_at_path(tempdir.path(), Network::ZcashRegtest)
+                .map(|_| ()),
+            MaterializedViewStore::open(tempdir.path(), declared).map(|_| ()),
+            MaterializedViewStore::open_explorer_views(tempdir.path(), declared).map(|_| ()),
+            MaterializedViewStore::open_secondary(tempdir.path(), secondary.path(), declared)
+                .map(|_| ()),
+            MaterializedViewStore::open_explorer_views_secondary(
+                tempdir.path(),
+                secondary.path(),
+                declared,
+            )
+            .map(|_| ()),
+        ] {
+            assert!(
+                matches!(outcome, Err(MaterializedViewStoreError::SchemaAdmission(_))),
+                "{outcome:?}"
+            );
+        }
+
+        assert_eq!(
+            MaterializedViewStore::observe_schema(tempdir.path())?,
+            header_before
+        );
         let db = DB::open_cf_for_read_only(
             &Options::default(),
             tempdir.path(),
             existing_column_family_names(tempdir.path())?,
             false,
         )?;
-        let consumer = db
-            .cf_handle(TEST_CONSUMER_CF)
-            .ok_or_else(|| eyre::eyre!("test consumer column family is missing"))?;
-        assert_eq!(
-            db.get_cf(&consumer, b"row")?.as_deref(),
-            Some(b"value".as_slice())
-        );
-        let cursor = db
-            .cf_handle(MaterializedViewStoreTable::ChainEventCursor.column_family_name())
-            .ok_or_else(|| eyre::eyre!("chain-event cursor column family is missing"))?;
-        assert_eq!(
-            db.get_cf(&cursor, TEST_CONSUMER.as_str().as_bytes())?
-                .as_deref(),
-            Some(b"cursor".as_slice())
-        );
         let metadata = db
             .cf_handle(MaterializedViewStoreTable::ConsumerMetadata.column_family_name())
             .ok_or_else(|| eyre::eyre!("consumer metadata column family is missing"))?;
         assert_eq!(
-            db.get_cf(&metadata, STORE_FORMAT_VERSION_KEY)?.as_deref(),
-            Some(persisted_version.to_be_bytes().as_slice())
+            db.get_cf(&metadata, manifest_key)?.as_deref(),
+            Some(undecodable.as_slice())
         );
         Ok(())
     }
 
     #[test]
-    fn lower_store_format_version_returns_mismatch_without_mutation() -> Result<()> {
-        incompatible_store_format_rejection_preserves_rows(
-            MATERIALIZED_VIEW_STORE_FORMAT_VERSION - 1,
-        )
-    }
-
-    #[test]
-    fn reopening_a_store_with_an_advanced_store_format_version_returns_mismatch_without_mutation()
-    -> Result<()> {
-        incompatible_store_format_rejection_preserves_rows(
-            MATERIALIZED_VIEW_STORE_FORMAT_VERSION + 1,
-        )
-    }
-
-    #[test]
-    fn incompatible_store_format_is_rejected_before_manifest_decoding() -> Result<()> {
-        let tempdir = tempdir()?;
-        {
-            let store = MaterializedViewStore::open(
-                tempdir.path(),
-                MaterializedViewStoreOptions {
-                    consumers: &[TEST_CONSUMER_SCHEMA],
-                    ..MaterializedViewStoreOptions::default()
-                },
-            )?;
-            store.put(
-                MaterializedViewStoreTable::ConsumerMetadata,
-                &consumer_schema_manifest_key(TEST_CONSUMER.as_str()),
-                &[0, 1, 0, 0, 0, 1],
-            )?;
-            store.put(
-                MaterializedViewStoreTable::ConsumerMetadata,
-                STORE_FORMAT_VERSION_KEY,
-                &0_u16.to_be_bytes(),
-            )?;
-        }
-
-        let secondary = tempfile::tempdir()?;
-        for outcome in [
-            MaterializedViewStore::exists_at_path(tempdir.path()).map(|_| ()),
-            MaterializedViewStore::open_explorer_views(
-                tempdir.path(),
-                MaterializedViewStoreOptions::default(),
-            )
-            .map(|_| ()),
-            MaterializedViewStore::open_explorer_views_secondary(
-                tempdir.path(),
-                secondary.path(),
-                MaterializedViewStoreOptions::default(),
-            )
-            .map(|_| ()),
-            MaterializedViewStore::open_secondary(
-                tempdir.path(),
-                secondary.path(),
-                MaterializedViewStoreOptions {
-                    consumers: &[TEST_CONSUMER_SCHEMA],
-                    ..MaterializedViewStoreOptions::default()
-                },
-            )
-            .map(|_| ()),
-        ] {
-            assert!(matches!(
-                outcome,
-                Err(MaterializedViewStoreError::SchemaMismatch {
-                    persisted,
-                    running,
-                }) if persisted == 0 && running == MATERIALIZED_VIEW_STORE_FORMAT_VERSION
-            ));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn secondary_open_rejects_missing_primary_and_missing_metadata_family() -> Result<()> {
+    fn secondary_open_waits_for_a_missing_primary_and_refuses_a_bare_database() -> Result<()> {
         let missing_primary = tempdir()?;
         let missing_secondary = tempdir()?;
         let missing_outcome = MaterializedViewStore::open_secondary(
             missing_primary.path(),
             missing_secondary.path(),
-            MaterializedViewStoreOptions::default(),
+            MaterializedViewStoreOptions::new(Network::ZcashRegtest),
         );
         assert!(matches!(
             missing_outcome,
-            Err(MaterializedViewStoreError::Open { .. })
+            Err(MaterializedViewStoreError::StoreNotReady { .. })
         ));
 
         let bare_primary = tempdir()?;
@@ -4929,16 +4612,14 @@ mod tests {
             db_options.create_if_missing(true);
             let _bare_db = DB::open(&db_options, bare_primary.path())?;
         }
-        let missing_metadata_outcome = MaterializedViewStore::open_secondary(
+        let bare_outcome = MaterializedViewStore::open_secondary(
             bare_primary.path(),
             bare_secondary.path(),
-            MaterializedViewStoreOptions::default(),
+            MaterializedViewStoreOptions::new(Network::ZcashRegtest),
         );
         assert!(matches!(
-            missing_metadata_outcome,
-            Err(MaterializedViewStoreError::ColumnFamilyMissing {
-                column_family: MaterializedViewStoreColumnFamily::ConsumerMetadata,
-            })
+            bare_outcome,
+            Err(MaterializedViewStoreError::SchemaAdmission(_))
         ));
         Ok(())
     }
@@ -4993,14 +4674,15 @@ mod tests {
         let mut attempts = Vec::new();
         let result = retry_missing_sst(|attempt| {
             attempts.push(attempt);
-            Err::<(), _>(MaterializedViewStoreError::SchemaMismatch {
-                persisted: 0,
-                running: MATERIALIZED_VIEW_STORE_FORMAT_VERSION,
+            Err::<(), _>(MaterializedViewStoreError::ConsumerSchemaMismatch {
+                consumer: TEST_CONSUMER.as_str(),
+                persisted: Some(0),
+                running: 1,
             })
         });
         assert!(matches!(
             result,
-            Err(MaterializedViewStoreError::SchemaMismatch { .. })
+            Err(MaterializedViewStoreError::ConsumerSchemaMismatch { .. })
         ));
         assert_eq!(attempts, [1]);
         Ok(())
@@ -5103,7 +4785,7 @@ mod tests {
     #[test]
     fn opening_store_rejects_zero_wal_budget() -> Result<()> {
         let tempdir = tempdir()?;
-        let mut options = MaterializedViewStoreOptions::default();
+        let mut options = MaterializedViewStoreOptions::new(Network::ZcashRegtest);
         options.rocksdb_resource_budget.max_wal_bytes = 0;
 
         let outcome = MaterializedViewStore::open(tempdir.path(), options);
@@ -5119,7 +4801,7 @@ mod tests {
     #[test]
     fn opening_store_rejects_negative_open_file_budget() -> Result<()> {
         let tempdir = tempdir()?;
-        let mut options = MaterializedViewStoreOptions::default();
+        let mut options = MaterializedViewStoreOptions::new(Network::ZcashRegtest);
         options.rocksdb_resource_budget.max_open_files = -1;
 
         let outcome = MaterializedViewStore::open(tempdir.path(), options);
@@ -5153,8 +4835,10 @@ mod tests {
     #[test]
     fn staging_materialized_view_coverage_with_inverted_bounds_is_rejected() -> Result<()> {
         let tempdir = tempdir()?;
-        let store =
-            MaterializedViewStore::open(tempdir.path(), MaterializedViewStoreOptions::default())?;
+        let store = MaterializedViewStore::open(
+            tempdir.path(),
+            MaterializedViewStoreOptions::new(Network::ZcashRegtest),
+        )?;
 
         let inverted = materialized_view_state_with_coverage(200, 150, 100);
         match store.put_consumer_state(TEST_CONSUMER, inverted) {
@@ -5183,8 +4867,10 @@ mod tests {
     #[test]
     fn staging_materialized_view_coverage_beyond_tip_is_rejected() -> Result<()> {
         let tempdir = tempdir()?;
-        let store =
-            MaterializedViewStore::open(tempdir.path(), MaterializedViewStoreOptions::default())?;
+        let store = MaterializedViewStore::open(
+            tempdir.path(),
+            MaterializedViewStoreOptions::new(Network::ZcashRegtest),
+        )?;
 
         let beyond_tip = materialized_view_state_with_coverage(180_256, 1, 180_512);
         match store.put_consumer_state(TEST_CONSUMER, beyond_tip) {

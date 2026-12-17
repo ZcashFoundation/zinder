@@ -14,7 +14,9 @@ use zinder_core::{
     ShieldedProtocol, UnixTimestampMillis,
 };
 
-use crate::{BoundedRocksDbOpen, RocksDbOpenRole, open_bounded_rocksdb};
+use crate::{
+    BoundedRocksDbOpen, RocksDbOpenRole, open_bounded_rocksdb, schema_admission::AdmittedSchema,
+};
 
 use super::{
     CanonicalActivationSchedule, CanonicalEventFence, CanonicalSequenceCheckpoint,
@@ -46,6 +48,7 @@ use super::{
         TREE_STATE_CHECKPOINT_COLUMN_FAMILY, admit_existing_store,
         canonical_column_family_descriptors, validate_open_store_control,
     },
+    schema_open::OpenedSchemaCheck,
     settled_segments::{
         cache::SettledSegmentReaderCache,
         layout::SettledSegmentIndexEntry,
@@ -103,6 +106,7 @@ pub struct ValidatedRocksDbCanonicalBuild {
     tip_metadata: ChainTipMetadata,
     sealed_segments: Vec<SettledSegmentIndexEntry>,
     segment_cache: Arc<SettledSegmentReaderCache>,
+    admitted_schema: AdmittedSchema,
 }
 
 /// Baseline input checked against one specific cold-validated canonical build.
@@ -134,6 +138,7 @@ struct PublicationContext {
     subtree_root_evidence: super::CanonicalSubtreeRootLoadEvidence,
     trusted_fresh_subtree_family_evidence: CanonicalConstructionFamilyEvidence,
     source_tip_checkpoint: zinder_core::CommitmentTreeCheckpoint,
+    admitted_schema: AdmittedSchema,
 }
 
 impl RocksDbCanonicalBuilder {
@@ -239,6 +244,7 @@ impl PublicationContext {
             subtree_root_evidence,
             trusted_fresh_subtree_family_evidence,
             source_tip_checkpoint,
+            admitted_schema: builder.admitted_schema,
         })
     }
 
@@ -315,6 +321,7 @@ impl PublicationContext {
             tip_metadata: self.block_evidence.tip_metadata,
             sealed_segments,
             segment_cache,
+            admitted_schema: self.admitted_schema,
         })
     }
 
@@ -396,6 +403,7 @@ impl PublicationContext {
             tip_metadata: self.block_evidence.tip_metadata,
             sealed_segments,
             segment_cache,
+            admitted_schema: self.admitted_schema,
         })
     }
 
@@ -439,6 +447,11 @@ impl PublicationContext {
             operation: "publication reopen",
             source,
         })?;
+        expectation.recheck_schema(
+            &self.store_path,
+            self.admitted_schema,
+            OpenedSchemaCheck::Writer,
+        )?;
         validate_reopened_identity_and_control(
             &bounded_open.db,
             &self.store_path,
@@ -771,6 +784,7 @@ impl ValidatedRocksDbCanonicalBuild {
             replay_tail,
             self.sealed_segments,
             self.segment_cache,
+            self.admitted_schema,
         ))
     }
 }

@@ -22,6 +22,8 @@ pub use store::{
 
 #[cfg(test)]
 mod tests {
+    mod replay_window;
+
     use std::{
         collections::{BTreeMap, BTreeSet},
         convert::Infallible,

@@ -2676,6 +2676,7 @@ impl TransparentAddressRankingConsumerError {
 mod tests {
     use crate::MaterializedViewRead;
     use std::{collections::HashMap, error::Error, sync::Arc};
+    use zinder_core::Network;
 
     use super::{
         AddressBlockDelta, TRANSPARENT_ADDRESS_RANKING_SCHEMA, TransparentAddressRankingConsumer,
@@ -2746,6 +2747,7 @@ mod tests {
         let store = MaterializedViewStore::open(
             tempdir.path(),
             MaterializedViewStoreOptions {
+                network: Network::ZcashRegtest,
                 consumers: &[TRANSPARENT_ADDRESS_RANKING_SCHEMA],
                 rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
                 sync_writes: false,

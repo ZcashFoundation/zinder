@@ -1,4 +1,5 @@
 use std::{collections::HashMap, error::Error, sync::Arc};
+use zinder_core::Network;
 
 use rust_rocksdb::WriteBatch;
 use tempfile::tempdir;
@@ -240,6 +241,7 @@ fn open_store() -> TestResult<(tempfile::TempDir, MaterializedViewStore)> {
     let store = MaterializedViewStore::open(
         tempdir.path(),
         MaterializedViewStoreOptions {
+            network: Network::ZcashRegtest,
             sync_writes: false,
             consumers: &[VALUE_POOL_FLOW_HISTORY_SCHEMA],
             rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
@@ -585,6 +587,7 @@ fn lifecycle_persists_coverage_without_advancing_cursor_and_rewinds_tail() -> Te
     let store = MaterializedViewStore::open(
         tempdir.path(),
         MaterializedViewStoreOptions {
+            network: Network::ZcashRegtest,
             sync_writes: false,
             consumers: &[VALUE_POOL_FLOW_HISTORY_SCHEMA],
             rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),

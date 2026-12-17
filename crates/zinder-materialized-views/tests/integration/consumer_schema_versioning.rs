@@ -1,6 +1,7 @@
 //! Per-consumer materialized-view schema versioning rejects every mismatch.
 
 use std::{collections::BTreeSet, path::Path};
+use zinder_core::Network;
 
 use eyre::Result;
 use tempfile::TempDir;
@@ -65,6 +66,7 @@ const ONLY_C_ON_A_CF: &[MaterializedViewConsumerSchema] = &[CONSUMER_C_ON_A_CF];
 
 fn options(consumers: &'static [MaterializedViewConsumerSchema]) -> MaterializedViewStoreOptions {
     MaterializedViewStoreOptions {
+        network: Network::ZcashRegtest,
         sync_writes: false,
         consumers,
         rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),

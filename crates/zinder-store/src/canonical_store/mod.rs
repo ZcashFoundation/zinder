@@ -37,6 +37,10 @@ mod publication;
 mod reader;
 mod replay_tail;
 mod rocksdb;
+mod schema_open;
+#[cfg(test)]
+mod schema_open_tests;
+mod schema_probe;
 mod secondary;
 #[cfg(test)]
 mod secondary_tests;
@@ -81,7 +85,9 @@ use zinder_core::{
     ShieldedProtocol,
 };
 
-use crate::RawBlobRetention;
+use crate::{
+    RawBlobRetention, header_admission::HeaderAdmissionError, store_header_file::StoreLocationError,
+};
 
 #[cfg(test)]
 use zinder_testkit::process_crash::crash_point;
@@ -897,6 +903,21 @@ pub enum CanonicalStoreError {
         source: getrandom::Error,
     },
 
+    /// The store's header file did not open it for this role.
+    ///
+    /// It is reported before the database is opened, or after a secondary's
+    /// catch-up. [`Self::awaits_schema_admission`] says whether to try again.
+    #[error(
+        "canonical store schema admission did not open {path:?}: {}",
+        crate::header_admission::describe_disposition(disposition)
+    )]
+    SchemaNotAdmitted {
+        /// The store whose header was assessed.
+        path: PathBuf,
+        /// What the shared decision told this role to do.
+        disposition: Box<crate::schema_admission::Disposition>,
+    },
+
     /// An existing path does not exactly match the clean canonical contract.
     #[error("canonical store admission refused for {path:?}: {reason}")]
     AdmissionRefused {
@@ -1380,6 +1401,18 @@ impl CanonicalStoreError {
         )
     }
 
+    /// Reports whether schema admission told this open to wait, because
+    /// another actor's pending work will admit it. The caller stays unready
+    /// and opens again.
+    #[must_use]
+    pub fn awaits_schema_admission(&self) -> bool {
+        matches!(
+            self,
+            Self::SchemaNotAdmitted { disposition, .. }
+                if matches!(**disposition, crate::schema_admission::Disposition::Wait(_))
+        )
+    }
+
     fn admission(path: &std::path::Path, reason: impl Into<String>) -> Self {
         Self::AdmissionRefused {
             path: path.to_path_buf(),
@@ -1426,6 +1459,33 @@ impl CanonicalStoreError {
     fn displaced_archive(reason: impl Into<String>) -> Self {
         Self::DisplacedArchiveInvalid {
             reason: reason.into(),
+        }
+    }
+}
+
+impl From<HeaderAdmissionError> for CanonicalStoreError {
+    fn from(error: HeaderAdmissionError) -> Self {
+        match error {
+            HeaderAdmissionError::Location(StoreLocationError { path, source }) => {
+                Self::PathUnavailable { path, source }
+            }
+            HeaderAdmissionError::NotAdmitted { path, disposition } => {
+                Self::SchemaNotAdmitted { path, disposition }
+            }
+            HeaderAdmissionError::HeaderChanged {
+                ref path,
+                admitted,
+                found,
+            } => Self::admission(
+                path,
+                format!(
+                    "store header changed from schema {} floor {} to schema {} floor {} after admission",
+                    admitted.schema(),
+                    admitted.compat_floor(),
+                    found.schema(),
+                    found.compat_floor()
+                ),
+            ),
         }
     }
 }

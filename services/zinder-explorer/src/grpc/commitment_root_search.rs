@@ -1055,6 +1055,7 @@ mod tests {
         let mv_store = MaterializedViewStore::open_explorer_views(
             work_dir.path().join("mv"),
             zinder_materialized_views::MaterializedViewStoreOptions {
+                network: Network::ZcashRegtest,
                 consumers: MaterializedViewStore::bundled_consumers(),
                 rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
                 sync_writes: false,

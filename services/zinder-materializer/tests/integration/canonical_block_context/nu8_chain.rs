@@ -278,6 +278,7 @@ async fn explorer_views_over_the_nu8_chain_match_the_node() -> Result<(), Box<dy
     let view = MaterializedViewStore::open(
         directory.path(),
         MaterializedViewStoreOptions {
+            network: Network::ZcashRegtest,
             sync_writes: false,
             consumers: NU8_VIEW_CONSUMERS,
             rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
@@ -443,6 +444,7 @@ async fn assert_adopting_nu8_schedule_after_startup(
     let view = MaterializedViewStore::open(
         view_dir.path(),
         MaterializedViewStoreOptions {
+            network: Network::ZcashRegtest,
             sync_writes: false,
             consumers: &[
                 TRANSACTION_FEES_SCHEMA,

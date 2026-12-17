@@ -15,6 +15,7 @@ use zinder_core::{
 use crate::{
     BoundedRocksDbOpen, RawBlobRetention, RocksDbInstanceMemory, RocksDbIoMode,
     RocksDbOpenResources, RocksDbOpenRole, RocksDbResourceBudget, StoreRole, open_bounded_rocksdb,
+    schema_admission::{AdmissionRole, AdmittedSchema},
 };
 
 use super::{
@@ -42,6 +43,7 @@ use super::{
         canonical_column_family_descriptors, canonical_store_path, read_admitted_schedule,
         validate_canonical_column_families, validate_open_store_control,
     },
+    schema_open::OpenedSchemaCheck,
     settled_segments::{
         SettledSegmentsError, VerifiedDir,
         cache::SettledSegmentReaderCache,
@@ -91,6 +93,8 @@ pub struct RocksDbCanonicalSecondary {
     pub(super) bounded_open: BoundedRocksDbOpen,
     open_settings: Box<SecondaryOpenSettings>,
     pub(super) expectation: CanonicalStoreAdmissionExpectation,
+    /// The header this reader was admitted with, or `None` for a 0.x store.
+    pub(super) admitted_schema: AdmittedSchema,
     pub(super) build_plan: super::CanonicalStoreBuildPlan,
     history_predecessor_digest: [u8; 32],
     pub(super) ready_evidence: CanonicalStoreReadyEvidence,
@@ -220,6 +224,7 @@ impl RocksDbCanonicalSecondary {
         resources
             .validate()
             .map_err(|reason| CanonicalStoreError::InvalidResourceBudget { reason })?;
+        let admitted_schema = expectation.admit_schema(primary_path, AdmissionRole::Reader)?;
         let primary_path = canonical_store_path(primary_path)?;
         if secondary_path == primary_path {
             return Err(CanonicalStoreError::admission(
@@ -251,6 +256,11 @@ impl RocksDbCanonicalSecondary {
                 source,
             })?;
         admission.mark(AdmissionPhase::Open);
+        expectation.recheck_schema(
+            &primary_path,
+            admitted_schema,
+            OpenedSchemaCheck::OpeningReader,
+        )?;
         let opened_control =
             validate_open_store_control(&bounded_open.db, &primary_path, expectation)?;
         validate_exact_column_families(&primary_path, &mut bounded_open.db.cf_names())?;
@@ -326,6 +336,7 @@ impl RocksDbCanonicalSecondary {
                 &opened_control.build_plan,
                 reorg_policy,
             ),
+            admitted_schema,
             history_predecessor_digest: opened_control.build_plan.history_predecessor_digest(),
             build_plan: opened_control.build_plan,
             ready_evidence,
@@ -428,7 +439,8 @@ impl RocksDbCanonicalSecondary {
         fresh: &Self,
         before: CanonicalEventFence,
     ) -> Result<(), CanonicalStoreError> {
-        if fresh.build_plan != self.build_plan
+        if fresh.admitted_schema != self.admitted_schema
+            || fresh.build_plan != self.build_plan
             || fresh.cursor_auth_key != self.cursor_auth_key
             || fresh.ready_evidence.construction_manifest_version
                 != self.ready_evidence.construction_manifest_version
@@ -647,6 +659,11 @@ impl RocksDbCanonicalSecondary {
                 operation: "canonical secondary catch-up",
                 source,
             })?;
+        self.expectation.recheck_schema(
+            self.primary_path(),
+            self.admitted_schema,
+            OpenedSchemaCheck::ServingReader,
+        )?;
         let opened_control = validate_open_store_control(
             &self.bounded_open.db,
             self.primary_path(),

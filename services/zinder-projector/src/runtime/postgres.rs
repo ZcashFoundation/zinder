@@ -114,6 +114,10 @@ impl PostgresProjectorContext<'_> {
             self.owner_id,
             self.config.reorg_window_blocks,
         );
+        // The cold build plans the same wallet transitions as following, so
+        // it uses the same logical-byte budget; a dense chunk that exceeds a
+        // smaller default aborts the whole build.
+        opts.max_transition_logical_bytes = build_transition_logical_bytes(self.config);
         opts.max_accounted_reorg_undo_bytes =
             Some(self.config.build.max_accounted_reorg_undo_bytes);
         opts
@@ -471,4 +475,34 @@ fn random_postgres_writer_id() -> Result<String, PostgresStoreError> {
         reason: format!("failed to generate postgres wallet writer owner_id: {source}"),
     })?;
     Ok(format!("zinder-projector-{}", hex::encode(random_suffix)))
+}
+
+/// Logical-byte budget one cold-build transition may plan.
+///
+/// The build uses the same configured budget as following, because it plans
+/// the same wallet transitions; a chunk that exceeds it aborts the build.
+fn build_transition_logical_bytes(config: &ProjectorConfig) -> std::num::NonZeroU64 {
+    config.follow.max_transition_logical_bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use zinder_runtime::ZinderConfig;
+
+    use super::{super::config::resolve_projector_config_from_raw, build_transition_logical_bytes};
+
+    #[test]
+    fn the_cold_build_uses_the_configured_transition_limit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let raw: ZinderConfig = toml::from_str(
+            "[network]\nname = \"zcash-regtest\"\n[projector.follow]\nmax_transition_logical_bytes = 268435456\n",
+        )?;
+        let config = resolve_projector_config_from_raw(raw)?;
+        assert_eq!(
+            build_transition_logical_bytes(&config).get(),
+            268_435_456,
+            "a raised limit must also apply to the cold build"
+        );
+        Ok(())
+    }
 }

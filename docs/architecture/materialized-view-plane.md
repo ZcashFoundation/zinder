@@ -118,19 +118,19 @@ A cursor position is progress, not proof of completeness. Views that make comple
 
 ## Schema versions
 
-`MATERIALIZED_VIEW_STORE_FORMAT_VERSION` versions the shared container: manifest layout, cursor encoding, the transition record, the replay-stop marker, and metadata families. Each consumer versions its own rows. A store in any other container format fails admission and must be rebuilt on a fresh path. The transition record also carries its own version, and replay stops on a record version it does not implement.
+The schema in the store's [header file](storage-backend.md#rocksdb-header-file) versions the shared container: manifest layout, cursor encoding, the transition record, the replay-stop marker, and metadata families. The header also names the network. Each consumer versions its own rows. A store whose header does not admit the binary and network, or that has no header, is refused unchanged and must be rebuilt on a fresh path. The transition record also carries its own version, and replay stops on a record version it does not implement.
 
-A primary decides that a path is fresh only while it holds the RocksDB lock, so a store another writer created after an unlocked probe is validated, never relabelled. A path whose column families cannot be listed fails to open; it is never treated as fresh.
+A primary creates the store only at an empty location. It holds an operating-system lock on the store directory while it records an unfinished header, creates the column families and the manifest, and then records the finished header. A second writer is refused meanwhile, and readers see no store yet. If creation is interrupted, the next writer clears the directory and starts over, because an unfinished store holds no view rows. A finished header says only that the store exists; each view records [its own coverage](#replay-and-coverage). A store whose column families cannot be listed fails to open; it is never treated as fresh.
 
 A fresh store records its complete manifest at creation. Every later open, primary or secondary, requires the exact consumer names, versions, column families, and physical column-family set. Any difference fails without changing the store:
 
 - A recorded consumer outside the bundled set fails with `ConsumerNotDeclared`.
 - A store that records only part of the bundled set fails with `ExplorerViewManifestRequiresFreshStore`.
-- A container or consumer version difference fails with a schema mismatch.
+- A consumer version difference fails with `ConsumerSchemaMismatch`.
 
-No service deletes or migrates a view store. After a release that adds, removes, or changes a view, rebuild the views on a fresh path; [Add the Explorer](../runbooks/deploying-on-a-vm.md#add-the-explorer) gives the procedure.
+No service deletes or migrates a finished view store. After a release that adds, removes, or changes a view, rebuild the views on a fresh path; [Add the Explorer](../runbooks/deploying-on-a-vm.md#add-the-explorer) gives the procedure.
 
-Any change to a consumer's keys or payloads, including an added field, raises that consumer's version, so the views rebuild on a fresh path and neither the materializer nor the Explorer reads rows it would misread. A change to shared metadata, the cursor encoding, or the transition record raises the container format.
+Any change to a consumer's keys or payloads, including an added field, raises that consumer's version, so the views rebuild on a fresh path and neither the materializer nor the Explorer reads rows it would misread. A change to shared metadata, the cursor encoding, or the transition record raises the container's schema.
 
 ## Adding a consumer
 

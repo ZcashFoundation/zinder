@@ -4655,7 +4655,9 @@ mod tests {
             Some(1)
         );
         let query = WalletServingQuery::from_serving_pair_slot(slot.clone());
-        assert_eq!(query.network_upgrade_activations().await?, activations);
+        let before = query.network_upgrade_schedule().await?;
+        assert_eq!(before.activations, activations);
+        assert_eq!(before.chain_epoch, slot.capture().chain_epoch());
 
         let mut entries = activations.activations().to_vec();
         entries.push(NetworkUpgradeActivation {
@@ -4678,7 +4680,11 @@ mod tests {
         assert_eq!(schedule.revision(), 2);
         assert_eq!(schedule.activations(), &extended);
         assert_eq!(pair.canonical_fence(), fence_before);
-        assert_eq!(query.network_upgrade_activations().await?, extended);
+        // One response pairs the revised table with the epoch of the pair
+        // that admitted it, never the earlier pair's table with a later epoch.
+        let after = query.network_upgrade_schedule().await?;
+        assert_eq!(after.activations, extended);
+        assert_eq!(after.chain_epoch, pair.chain_epoch());
 
         cancel.cancel();
         server_task.await??;
@@ -6729,7 +6735,7 @@ mod tests {
         assert!(empty_history.message().await?.is_none());
         let activation_response = wallet_client
             .chain
-            .network_upgrade_activations(chain::NetworkUpgradeActivationsRequest {})
+            .network_upgrade_activations(chain::NetworkUpgradeActivationsRequest::default())
             .await?
             .into_inner();
         assert_ne!(

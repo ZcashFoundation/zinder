@@ -646,6 +646,7 @@ mod tests {
         let mv_primary_path = mv_dir.path().join("mv-primary");
         let mv_secondary_path = mv_dir.path().join("mv-secondary");
         let mv_opts = || MaterializedViewStoreOptions {
+            network: Network::ZcashRegtest,
             sync_writes: false,
             consumers: MaterializedViewStore::bundled_consumers(),
             rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),

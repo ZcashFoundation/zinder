@@ -3,7 +3,8 @@ use std::{ffi::OsString, fs, path::PathBuf};
 use zinder_core::{Network, NetworkUpgradeActivations, NetworkUpgradeActivationsFingerprint};
 
 use crate::{
-    BoundedRocksDbOpen, RocksDbIoMode, RocksDbOpenRole, RocksDbResourceBudget, open_bounded_rocksdb,
+    BoundedRocksDbOpen, RocksDbIoMode, RocksDbOpenRole, RocksDbResourceBudget,
+    open_bounded_rocksdb, schema_admission::AdmittedSchema,
 };
 
 use super::{
@@ -21,6 +22,7 @@ use super::{
         CanonicalColumnFamilyOptions, canonical_column_family_descriptors, canonical_store_path,
         create_fresh_directory, initialize_store_identity, validate_resource_budget,
     },
+    schema_open::{admit_fresh, record_fresh_header},
     subtree_load::{
         CanonicalBuildSubtreeRoot, CanonicalSubtreeRootLoadEvidence,
         load_complete_subtree_root_prefix, load_subtree_roots,
@@ -47,6 +49,8 @@ pub struct RocksDbCanonicalBuilder {
         Option<super::construction_manifest::CanonicalConstructionFamilyEvidence>,
     pub(super) confirmed_source_tip_checkpoint: Option<zinder_core::CommitmentTreeCheckpoint>,
     pub(super) cursor_auth_key: [u8; 32],
+    /// The header this build recorded, or `None` for a 0.x build.
+    pub(super) admitted_schema: AdmittedSchema,
 }
 
 impl RocksDbCanonicalBuilder {
@@ -55,6 +59,11 @@ impl RocksDbCanonicalBuilder {
     /// Identity, schema version, network, raw-blob retention, source
     /// range, and cursor authentication material are synced before any data
     /// family is created.
+    ///
+    /// Creating the directory fails if it exists, so this build alone owns it
+    /// before `RocksDB` has a lock. The store header is recorded there before
+    /// `RocksDB` creates its first file. A crash before that leaves an empty
+    /// directory, which a later build refuses as not fresh.
     pub fn create_fresh(
         path: impl AsRef<std::path::Path>,
         build_plan: CanonicalStoreBuildPlan,
@@ -66,8 +75,11 @@ impl RocksDbCanonicalBuilder {
         let mut cursor_auth_key = [0; 32];
         getrandom::fill(&mut cursor_auth_key)
             .map_err(|source| CanonicalStoreError::EntropyUnavailable { source })?;
+        let header = admit_fresh(path, network)?;
         create_fresh_directory(path)?;
         let store_path = canonical_store_path(path)?;
+        let admitted_schema = record_fresh_header(&store_path, network, header)?;
+        super::crash_point("canonical.builder.after_header");
         initialize_store_identity(path, &build_plan, cursor_auth_key, resource_budget)?;
         let bounded_open = open_bounded_rocksdb(
             RocksDbOpenRole::Primary { path },
@@ -93,6 +105,7 @@ impl RocksDbCanonicalBuilder {
             trusted_fresh_subtree_family_evidence: None,
             confirmed_source_tip_checkpoint: None,
             cursor_auth_key,
+            admitted_schema,
         })
     }
 

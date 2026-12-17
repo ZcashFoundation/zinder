@@ -2228,7 +2228,7 @@ impl CipherscanRestAdapter {
     ) -> Result<NetworkUpgradeActivations, CipherscanRestError> {
         let response = self
             .chain_client()
-            .network_upgrade_activations(NetworkUpgradeActivationsRequest {})
+            .network_upgrade_activations(NetworkUpgradeActivationsRequest::default())
             .await?
             .into_inner();
         network_upgrade_activations_from_response(self.network, response)

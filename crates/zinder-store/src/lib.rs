@@ -11,6 +11,7 @@ mod chain_event;
 mod event_stream;
 mod event_stream_wire;
 mod format;
+pub mod header_admission;
 mod kv;
 pub mod light_client_proofs;
 mod mempool_event;
@@ -31,6 +32,7 @@ mod settled_segment_metrics;
 mod settled_shielded_segment;
 mod settled_supplement_segment;
 mod store_error;
+pub mod store_header_file;
 
 pub use block_hash_index::BlockHashLookup;
 pub use canonical_store::settled_segments::layout::{

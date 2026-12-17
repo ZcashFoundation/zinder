@@ -1203,6 +1203,7 @@ fn open_view_store(
     Ok(MaterializedViewStore::open(
         path,
         MaterializedViewStoreOptions {
+            network: Network::ZcashRegtest,
             sync_writes: false,
             consumers,
             rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),

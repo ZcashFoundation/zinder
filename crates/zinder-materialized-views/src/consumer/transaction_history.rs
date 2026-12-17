@@ -383,8 +383,10 @@ mod tests {
     #[test]
     fn re_applied_lower_committed_chunk_preserves_advanced_coverage() -> Result<()> {
         let tempdir = tempdir()?;
-        let store =
-            MaterializedViewStore::open(tempdir.path(), MaterializedViewStoreOptions::default())?;
+        let store = MaterializedViewStore::open(
+            tempdir.path(),
+            MaterializedViewStoreOptions::new(Network::ZcashRegtest),
+        )?;
         let armed = seed_materialized_view_state(&store, 180_512, 180_512)?;
 
         let epoch = chain_epoch(1, 180_512);
@@ -401,8 +403,10 @@ mod tests {
     #[test]
     fn contiguous_committed_chunk_advances_coverage_to_tip() -> Result<()> {
         let tempdir = tempdir()?;
-        let store =
-            MaterializedViewStore::open(tempdir.path(), MaterializedViewStoreOptions::default())?;
+        let store = MaterializedViewStore::open(
+            tempdir.path(),
+            MaterializedViewStoreOptions::new(Network::ZcashRegtest),
+        )?;
         seed_materialized_view_state(&store, 180_256, 180_256)?;
 
         let epoch = chain_epoch(1, 180_512);
