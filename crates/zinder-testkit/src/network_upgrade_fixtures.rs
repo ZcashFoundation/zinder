@@ -92,17 +92,28 @@ pub fn compiled_schedule_divergences(activations: &NetworkUpgradeActivations) ->
             .map(|height| CoreBlockHeight::new(u32::from(height)))
     };
     let mut divergences = Vec::new();
+    let mut required_branch_ids = Vec::with_capacity(REQUIRED_THROUGH_NU7.len());
     for upgrade in REQUIRED_THROUGH_NU7 {
         let branch_id = u32::from(upgrade.branch_id());
+        required_branch_ids.push(branch_id);
         let served = activations.activation_height_by_branch_id(ConsensusBranchId::new(branch_id));
-        if served != compiled_height(upgrade) {
-            divergences.push(format!(
-                "{upgrade} ({branch_id:08x}) is served at {served:?}, compiled at {:?}",
-                compiled_height(upgrade)
-            ));
+        match compiled_height(upgrade) {
+            None => divergences.push(format!(
+                "{upgrade} ({branch_id:08x}) has no compiled height; served at {served:?}"
+            )),
+            Some(expected) if served != Some(expected) => divergences.push(format!(
+                "{upgrade} ({branch_id:08x}) is served at {served:?}, compiled at {}",
+                expected.value()
+            )),
+            Some(_) => {}
         }
     }
-    for activation in activations.activations() {
+    // Entries the first loop checked are not reported twice.
+    for activation in activations
+        .activations()
+        .iter()
+        .filter(|activation| !required_branch_ids.contains(&activation.branch_id.value()))
+    {
         let branch_id = activation.branch_id.value();
         let compiled = BranchId::try_from(branch_id)
             .ok()

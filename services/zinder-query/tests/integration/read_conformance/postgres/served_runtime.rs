@@ -492,10 +492,28 @@ async fn serves_settings(
         .info
         .ok_or_else(|| eyre!("ServerInfo omitted its information"))?
         .reorg_window_blocks;
-    let served_schedule = client
+    let response = client
         .network_upgrade_activations(chain::NetworkUpgradeActivationsRequest {})
         .await?
-        .into_inner()
+        .into_inner();
+    let schedule_view = response
+        .chain_view
+        .ok_or_else(|| eyre!("NetworkUpgradeActivations omitted its chain view"))?;
+    ensure!(
+        schedule_view.freshness.is_some(),
+        "the schedule's chain view carries the writer's attestation"
+    );
+    // The schedule names the epoch it was served with, which holds the
+    // committed tip whether or not this answer already carries the revision.
+    let schedule_tip = schedule_view
+        .chain_epoch
+        .and_then(|chain_epoch| chain_epoch.visible_tip)
+        .map(|tip| tip.height);
+    ensure!(
+        schedule_tip == Some(TIP),
+        "the schedule must be served with the committed tip, got {schedule_tip:?}"
+    );
+    let served_schedule = response
         .activations
         .into_iter()
         .map(|activation| (activation.name, activation.activation_height));

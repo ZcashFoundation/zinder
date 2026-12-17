@@ -668,6 +668,35 @@ impl RemoteChainIndex {
         )
     }
 
+    /// Reads `NetworkUpgradeActivations` from an endpoint that advertises
+    /// it and, when `minimum_revision` is set, reports at least that
+    /// contract revision.
+    async fn read_network_upgrade_activations(
+        &self,
+        minimum_revision: Option<u32>,
+    ) -> Result<chain::NetworkUpgradeActivationsResponse, IndexerError> {
+        const REQUIRED: &[Capability] = &[Capability::NetworkUpgradeActivations];
+        let admitted = self.require_capabilities_channel(REQUIRED).await?;
+        if let Some(minimum_revision) = minimum_revision {
+            ensure_contract_revision_at_least(
+                admitted.descriptor().contract_revision,
+                minimum_revision,
+                "NetworkUpgradeActivations with its chain view",
+            )?;
+        }
+
+        let (_slot, response) = self
+            .read_rpc_on_admitted(
+                &admitted,
+                REQUIRED,
+                chain::NetworkUpgradeActivationsRequest {},
+                async |mut client, request| client.chain.network_upgrade_activations(request).await,
+            )
+            .await
+            .map_err(|failure| self.map_slot_rpc_failure(failure))?;
+        Ok(response.into_inner())
+    }
+
     pub(super) async fn require_capabilities_channel(
         &self,
         required: &[Capability],
@@ -1238,20 +1267,17 @@ impl ChainIndex for RemoteChainIndex {
     }
 
     async fn network_upgrade_schedule(&self) -> Result<NetworkUpgradeSchedule, IndexerError> {
-        const REQUIRED: &[Capability] = &[Capability::NetworkUpgradeActivations];
-        let admitted = self.require_capabilities_channel(REQUIRED).await?;
+        let response = self
+            .read_network_upgrade_activations(Some(SCHEDULE_CHAIN_VIEW_CONTRACT_REVISION))
+            .await?;
+        network_upgrade_schedule_from_message(self.network, response)
+    }
 
-        let (_slot, response) = self
-            .read_rpc_on_admitted(
-                &admitted,
-                REQUIRED,
-                chain::NetworkUpgradeActivationsRequest {},
-                async |mut client, request| client.chain.network_upgrade_activations(request).await,
-            )
-            .await
-            .map_err(|failure| self.map_slot_rpc_failure(failure))?;
-
-        network_upgrade_schedule_from_message(self.network, response.into_inner())
+    async fn network_upgrade_activations(&self) -> Result<NetworkUpgradeActivations, IndexerError> {
+        // Revisions 20 through 22 serve the table without a chain view, so
+        // this read does not require one.
+        let response = self.read_network_upgrade_activations(None).await?;
+        network_upgrade_activations_from_message(self.network, response)
     }
 
     async fn visible_tip_block(
@@ -2376,6 +2402,26 @@ fn has_zinder_error_info(status: &tonic::Status) -> bool {
         .get_error_details()
         .error_info()
         .is_some_and(|error_info| error_info.domain == ZINDER_ERROR_DOMAIN)
+}
+
+/// First contract revision whose `NetworkUpgradeActivationsResponse` carries
+/// the chain view the activations were read from.
+const SCHEDULE_CHAIN_VIEW_CONTRACT_REVISION: u32 = 23;
+
+/// Refuses a read that needs `minimum_revision` on an older server.
+fn ensure_contract_revision_at_least(
+    contract_revision: u32,
+    minimum_revision: u32,
+    read: &str,
+) -> Result<(), IndexerError> {
+    if contract_revision < minimum_revision {
+        return Err(IndexerError::FailedPrecondition {
+            reason: format!(
+                "{read} needs native contract revision {minimum_revision}; the server reports revision {contract_revision}"
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn ensure_supported_contract_revision(contract_revision: u32) -> Result<(), IndexerError> {

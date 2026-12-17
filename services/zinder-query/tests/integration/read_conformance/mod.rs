@@ -90,6 +90,30 @@ pub(crate) trait ReaderHarness: Sized {
     fn canonical_reader(&mut self) -> eyre::Result<Self::Canonical>;
 }
 
+/// A [`ReaderHarness`] whose writer admits a revised network-upgrade
+/// schedule, as a writer restart against an upgraded node does.
+pub(crate) trait ScheduleRevisionHarness: ReaderHarness {
+    /// Admits `activations` as the store's network-upgrade schedule. Readers
+    /// opened afterwards serve it, and later commits carry it.
+    fn admit_upgrade_schedule(
+        &mut self,
+        activations: &NetworkUpgradeActivations,
+    ) -> eyre::Result<()>;
+}
+
+/// Instantiates the cases that need a schedule revision as tests against
+/// `$harness`, each ignored with `$reason` when given.
+macro_rules! schedule_revision_conformance {
+    ($(#[ignore = $reason:literal])? $harness:ty) => {
+        $crate::integration::read_conformance::conformance_cases!(
+            $(#[ignore = $reason])?
+            $harness,
+            chain_index,
+            the_upgrade_schedule_is_served_with_the_epoch_that_admitted_it,
+        );
+    };
+}
+
 /// How a canonical reader answers after a reorg replaces blocks of the fence
 /// it opened at.
 ///
@@ -381,7 +405,8 @@ macro_rules! stateless_serving_conformance {
 
 pub(crate) use {
     canonical_reader_conformance, chain_event_conformance, chain_index_conformance,
-    conformance_cases, coverage_conformance, follow_blocks_conformance, sealed_segment_conformance,
-    shared_reader_conformance, spent_output_conformance, stateless_serving_conformance,
-    store_lineage_conformance, wallet_reader_conformance,
+    conformance_cases, coverage_conformance, follow_blocks_conformance,
+    schedule_revision_conformance, sealed_segment_conformance, shared_reader_conformance,
+    spent_output_conformance, stateless_serving_conformance, store_lineage_conformance,
+    wallet_reader_conformance,
 };

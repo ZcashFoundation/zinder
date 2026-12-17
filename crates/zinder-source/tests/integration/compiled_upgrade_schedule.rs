@@ -123,15 +123,18 @@ async fn any_change_through_nu7_is_a_divergence() -> eyre::Result<()> {
             }),
         )?;
 
-        for (case, changed) in [
-            ("moved NU7 height", moved_height),
-            ("missing NU6.3", missing_upgrade),
-            ("changed NU7 branch id", changed_branch_id),
-            ("unknown upgrade with a height", unknown_with_height),
+        // A changed branch id both drops NU7 and adds an unknown upgrade.
+        for (case, changed, expected_divergences) in [
+            ("moved NU7 height", moved_height, 1),
+            ("missing NU6.3", missing_upgrade, 1),
+            ("changed NU7 branch id", changed_branch_id, 2),
+            ("unknown upgrade with a height", unknown_with_height, 1),
         ] {
-            assert!(
-                !compiled_schedule_divergences(&changed).is_empty(),
-                "{network:?}: {case} must be reported as a divergence"
+            let divergences = compiled_schedule_divergences(&changed);
+            assert_eq!(
+                divergences.len(),
+                expected_divergences,
+                "{network:?}: {case} is reported once per difference: {divergences:?}"
             );
         }
     }

@@ -2,7 +2,6 @@
 
 use std::{
     collections::HashSet,
-    future::ready,
     num::{NonZeroU16, NonZeroU32},
     sync::{Arc, atomic::AtomicBool},
 };
@@ -1628,13 +1627,29 @@ where
     }
 
     async fn network_upgrade_schedule(&self) -> Result<NetworkUpgradeSchedule, QueryError> {
-        let schedule = self
-            .serving_pair_slot
-            .with_ephemeral(|pair| NetworkUpgradeSchedule {
+        fn schedule_of(pair: &WalletServingReadPair) -> NetworkUpgradeSchedule {
+            NetworkUpgradeSchedule {
                 chain_epoch: pair.chain_epoch(),
                 activations: pair.network_upgrade_activations().clone(),
-            });
-        serving_read::record("network_upgrade_activations", None, ready(Ok(schedule))).await
+            }
+        }
+        serving_read::record("network_upgrade_activations", None, async {
+            if let Some(schedule) = self
+                .serving_pair_slot
+                .with_ephemeral(|pair| (!pair.has_missing_table_file()).then(|| schedule_of(pair)))
+            {
+                return Ok(schedule);
+            }
+            // A pair reported invalidated answers only once its epoch is
+            // confirmed, so the schedule never names an epoch being replaced.
+            let pair = self.serving_pair_slot.capture_ephemeral();
+            serving_read::read_ephemeral_pair(&self.serving_pair_slot, pair, |pair| async move {
+                Self::confirm_cached_epoch(&pair, None).await?;
+                Ok(schedule_of(&pair))
+            })
+            .await
+        })
+        .await
     }
 
     fn stream_token_authenticator(&self) -> Option<zinder_store::StreamTokenAuthenticator> {

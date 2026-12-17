@@ -2697,6 +2697,10 @@ fn assert_wallet_grpc_response_epochs(responses: &WalletGrpcResponses, chain_epo
         response_chain_epoch_id(&responses.subtree_roots),
         chain_epoch_id
     );
+    assert_eq!(
+        response_chain_epoch_id(&responses.network_upgrade_activations),
+        chain_epoch_id
+    );
 }
 
 trait HasChainEpoch {
@@ -2718,6 +2722,14 @@ impl HasChainEpoch for chain::ChainView {
 }
 
 impl HasChainEpoch for chain::TreeStateResponse {
+    fn chain_epoch(&self) -> Option<&chain::ChainEpoch> {
+        self.chain_view
+            .as_ref()
+            .and_then(|chain_view| chain_view.chain_epoch.as_ref())
+    }
+}
+
+impl HasChainEpoch for chain::NetworkUpgradeActivationsResponse {
     fn chain_epoch(&self) -> Option<&chain::ChainEpoch> {
         self.chain_view
             .as_ref()
