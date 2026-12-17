@@ -1884,6 +1884,19 @@ for the header, which inspection already holds, deadlocks with inspection.
 PostgreSQL cancels one of them with SQLSTATE `40P01`
 (`deadlock_detected`); inspection returns that error and never retries it.
 
+On a physical hot standby, WAL replay applies the same DDL by taking the
+primary's `ACCESS EXCLUSIVE` lock. Replay that finishes before inspection
+locks a table changes what the checks see, so the attempt fails and retries
+as on the primary. Replay that reaches a table inspection has locked waits
+for that lock for up to `max_standby_streaming_delay`, then the standby
+cancels inspection with SQLSTATE `40001`. When the cancellation reaches
+inspection between statements or inside its savepoint, PostgreSQL ends the
+session, and inspection returns the lost connection as
+`PostgresStoreError::Connect`, a connection failure that it does not retry.
+A cancelled statement outside the savepoint is a `SerializationFailure` and
+is retried once like a change. Inspection never reads the replayed storage
+under its earlier snapshot.
+
 The only retry inside inspection is the single `SerializationFailure`
 retry, and it stays within the original read budget: when its backoff would
 not fit, or the budget has run out after it, inspection returns the first

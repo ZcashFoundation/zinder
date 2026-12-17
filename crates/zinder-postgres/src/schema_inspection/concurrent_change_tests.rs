@@ -850,3 +850,5 @@ fn deadlock_hook(admin: &str, schema: &str) -> CheckpointHook {
         })
     })
 }
+
+mod standby_replay;
