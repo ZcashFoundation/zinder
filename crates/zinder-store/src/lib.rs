@@ -31,7 +31,7 @@ mod settled_segment_metrics;
 mod settled_shielded_segment;
 mod settled_supplement_segment;
 mod store_error;
-mod store_header_file;
+pub mod store_header_file;
 
 pub use block_hash_index::BlockHashLookup;
 pub use canonical_store::settled_segments::layout::{

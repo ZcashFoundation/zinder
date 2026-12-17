@@ -11,6 +11,8 @@
 //! `RocksDB` defaults rather than the canonical store's specific layout,
 //! impossible to recur in the materialized-view plane.
 
+mod schema_probe;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt,

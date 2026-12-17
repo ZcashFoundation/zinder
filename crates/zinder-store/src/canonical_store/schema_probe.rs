@@ -49,7 +49,7 @@ impl CanonicalStoreError {
     pub fn is_transient_read_failure(&self) -> bool {
         matches!(
             self,
-            Self::PathUnavailable { source, .. } if StoreLocationError::is_transient(source)
+            Self::PathUnavailable { source, .. } if store_header_file::is_transient(source)
         )
     }
 }

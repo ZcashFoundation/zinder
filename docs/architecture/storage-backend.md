@@ -1598,7 +1598,8 @@ rebuilt in its place.
 A 1.x RocksDB store keeps its header in `store-header.bin`, a file beside
 the database files. Admission decides whether a process may open a store, so
 it reads this file and never opens the database to decide.
-`RocksDbCanonicalStore::observe_schema` reads at most 370 bytes, takes no
+`RocksDbCanonicalStore`, `RocksDbWalletStore`, and `MaterializedViewStore`
+each provide `observe_schema`, which reads at most 370 bytes, takes no
 lock, changes nothing, and runs beside a live writer. Damage to the
 database, a large write-ahead log, or a writer that is flushing cannot
 affect it.

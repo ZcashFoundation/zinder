@@ -12,6 +12,9 @@
 //! checksum of them all. [`replace`] swaps the whole file by rename, so a
 //! reader sees either the old record or the new one, and its parts never
 //! disagree.
+//!
+//! The canonical, wallet, and materialized-view stores all use this file. Their
+//! crates wrap [`observe`] for their own layout.
 
 use std::{
     fs::{File, Metadata},
@@ -27,7 +30,7 @@ use crate::schema_admission::{
 };
 
 /// Name of the header file in a store directory.
-pub(crate) const STORE_HEADER_FILE_NAME: &str = "store-header.bin";
+pub const STORE_HEADER_FILE_NAME: &str = "store-header.bin";
 const CHECKSUM_DOMAIN: &[u8] = b"zinder.store-header.file.v1\0";
 const CHECKSUM_LENGTH: usize = 32;
 const JOURNAL_MAGIC: [u8; 8] = *b"ZNDRMJNL";
@@ -54,12 +57,12 @@ const FILE_READ_LIMIT: u64 = FILE_MAXIMUM_LENGTH as u64 + 1;
 /// A filesystem failure while reading or replacing a header file.
 #[derive(Debug, thiserror::Error)]
 #[error("store location {path:?} is unavailable: {source}")]
-pub(crate) struct StoreLocationError {
+pub struct StoreLocationError {
     /// Path the failed call used.
-    pub(crate) path: PathBuf,
+    pub path: PathBuf,
     /// Underlying filesystem failure.
     #[source]
-    pub(crate) source: io::Error,
+    pub source: io::Error,
 }
 
 impl StoreLocationError {
@@ -70,16 +73,21 @@ impl StoreLocationError {
     /// an empty store, not an error, so not found means a symbolic link whose
     /// target is missing, such as an unmounted volume, or a store moved while
     /// it was read. Every other failure is permanent.
-    pub(crate) fn is_transient(source: &io::Error) -> bool {
-        matches!(
-            source.kind(),
-            io::ErrorKind::NotFound
-                | io::ErrorKind::Interrupted
-                | io::ErrorKind::TimedOut
-                | io::ErrorKind::WouldBlock
-                | io::ErrorKind::ResourceBusy
-        )
+    #[must_use]
+    pub fn is_transient(&self) -> bool {
+        is_transient(&self.source)
     }
+}
+
+pub(crate) fn is_transient(source: &io::Error) -> bool {
+    matches!(
+        source.kind(),
+        io::ErrorKind::NotFound
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::ResourceBusy
+    )
 }
 
 /// Observes the store at `path` without changing it or opening its database.
@@ -92,7 +100,7 @@ impl StoreLocationError {
 ///
 /// Returns [`StoreLocationError`] when the location cannot be read, including
 /// a symbolic link whose target is missing. That is never an empty location.
-pub(crate) fn observe(path: &Path) -> Result<StoreObservation, StoreLocationError> {
+pub fn observe(path: &Path) -> Result<StoreObservation, StoreLocationError> {
     observe_with(path, || {})
 }
 
@@ -140,15 +148,8 @@ fn observe_with(
 /// is [`Self::Unfinished`], and its writer records [`Self::Finished`] only
 /// after the built data is durable. A canonical store is never rebuilt and
 /// always records [`Self::Finished`], whether or not it has reached READY.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "0.x writers record no header; the 1.x writers will"
-    )
-)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Rebuild {
+pub enum Rebuild {
     /// No rebuild is unfinished.
     Finished,
     /// The store's data is still being built.
@@ -170,14 +171,7 @@ pub(crate) enum Rebuild {
 /// therefore never leaves changed data beside a record that does not mention
 /// the change. After an error the new record may already be in place, so the
 /// caller repeats the call or stops.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "0.x writers record no header; the 1.x writer and upgrade runner will"
-    )
-)]
-pub(crate) fn replace(
+pub fn replace(
     directory: &Path,
     header: StoreHeader,
     rebuild: Rebuild,
@@ -248,13 +242,6 @@ fn open_without_blocking(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called only by `replace`, which has no 0.x caller"
-    )
-)]
 fn encode(header: StoreHeader, rebuild: Rebuild, journal: Option<MigrationJournal>) -> Vec<u8> {
     let mut encoded = header.encode();
     encoded.push(match rebuild {
