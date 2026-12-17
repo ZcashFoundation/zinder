@@ -289,7 +289,7 @@ fn refusals_show_their_detail() -> TestResult {
         (
             AdmissionContext::new(without_steps, NETWORK),
             StoreObservation::new(canonical),
-            "this binary has no steps from schema 1 to 2",
+            "this binary has no admissible upgrade path from schema 1 to 2: it declares no step from schema 1, or that step would lower the store's compatibility floor or change it while online",
         ),
         (
             AdmissionContext::new(upgrading(step(1, 2, 1, 7)?)?, NETWORK),
@@ -2023,4 +2023,123 @@ fn newer_binary_rebuilds_fresh_instead_of_resuming_a_reorganized_stage() -> Test
         forbid_prefix(&renderings, "Work:        unwind")?;
     }
     Ok(())
+}
+
+/// A declared step the floor rules forbid leaves no admissible path, so
+/// the refusal never claims the binary declares no step.
+#[test]
+fn declared_step_that_breaks_the_floor_rules_is_no_admissible_path() -> TestResult {
+    const REFUSAL: &str = "Reason:      this binary has no admissible upgrade path from schema 2 to 3: it declares no step from schema 2, or that step would lower the store's compatibility floor or change it while online";
+    // A blocking step from schema 2 that lowers a store's floor 2 to 1.
+    let lowers = SchemaSupport::new(
+        ENGINE,
+        StoreIdentity::Canonical,
+        schema(3)?,
+        schema(1)?,
+        vec![step(2, 3, 1, 4)?],
+    )
+    .ok_or_else(|| "invalid lowering support".to_owned())?;
+    // An online step from schema 2 that raises a store's floor 1 to 2.
+    let raises_online = SchemaSupport::new(
+        ENGINE,
+        StoreIdentity::Canonical,
+        schema(3)?,
+        schema(2)?,
+        vec![online(step(2, 3, 2, 5)?, Estimate::AtMost(1))],
+    )
+    .ok_or_else(|| "invalid online support".to_owned())?;
+    for (support, floor) in [(lowers, 2), (raises_online, 1)] {
+        let renderings = render(
+            &AdmissionContext::new(support, NETWORK),
+            StoreObservation::new(header(StoreIdentity::Canonical, 2, floor)?),
+        )?;
+        require_in_both(&renderings, "Outcome:     refused (MIGRATION_REQUIRED)")?;
+        require_in_both(&renderings, REFUSAL)?;
+    }
+    Ok(())
+}
+
+const VIEWS: StoreIdentity = StoreIdentity::MaterializedViews;
+
+/// Evidence and standing of a materialized-view stage whose terminal
+/// replay-stop marker is present, its cursor otherwise current.
+const STOPPED_EVIDENCE: &str = "Evidence:    cursor verified in the serving history, replay-stop marker present, so its replay never resumes, applied source event 42, source retains events from 30, source tip committed by event unknown; active generation cursor verified in the serving history, applied event 40 of the history that numbered it, fence order not observed; standing replay_stopped: its terminal replay-stop marker is present, so it can never serve its views again, whatever its cursor, fence, and replay contract say, and a fresh generation replaces it";
+
+/// The standing a request names for a stage whose replay stopped.
+const STOPPED_STANDING: &str = "staged generation's standing replay_stopped: its terminal replay-stop marker is present, so it can never serve its views again, whatever its cursor, fence, and replay contract say, and a fresh generation replaces it";
+
+/// A materialized-view binary on `engine` at schema 2, floor 1.
+fn views_binary(engine: StoreEngine) -> TestResult<AdmissionContext> {
+    let support = SchemaSupport::new(engine, VIEWS, schema(2)?, schema(1)?, Vec::new())
+        .ok_or_else(|| "invalid views support".to_owned())?;
+    let context = AdmissionContext::new(support, NETWORK);
+    Ok(if engine == StoreEngine::Postgres {
+        context.with_owner_job()
+    } else {
+        context
+    })
+}
+
+/// A READY materialized-view generation at schema 1 beside a stage at
+/// schema 2 marked `rebuild`.
+fn views_stage(rebuild: RebuildState) -> TestResult<StoreObservation> {
+    Ok(
+        StoreObservation::new(header(VIEWS, 1, 1)?).with_staged_generation(
+            GenerationObservation::new(header(VIEWS, 2, 1)?).with_rebuild(rebuild),
+        ),
+    )
+}
+
+/// The marker replaces a READY `RocksDB` stage even though its cursor is
+/// ahead of the active generation and its fence and contract match.
+#[test]
+fn stopped_view_stage_is_replaced_even_when_its_cursor_is_current() -> TestResult {
+    let observation = views_stage(RebuildState::Absent)?.with_staged_source_evidence(evidence(
+        SourceBinding::ReplayStopped,
+        42,
+        40,
+    )?);
+    let renderings = render(&views_binary(StoreEngine::RocksDb)?, observation)?;
+    require_in_both(&renderings, STOPPED_EVIDENCE)?;
+    require_in_both(
+        &renderings,
+        "Work:        build a fresh generation at the target beside the active one, discarding any staged store",
+    )?;
+    forbid_text(&renderings, "switch to the READY staged generation")
+}
+
+/// On PostgreSQL the writer proposes, and the owner later reads, a
+/// staged-source request that names the stopped replay as its reason.
+#[test]
+fn stopped_view_stage_is_the_reason_of_its_replacement_request() -> TestResult {
+    let context = views_binary(StoreEngine::Postgres)?;
+    let observation = views_stage(RebuildState::Unfinished)?.with_staged_source_evidence(evidence(
+        SourceBinding::ReplayStopped,
+        42,
+        40,
+    )?);
+    let renderings = render(&context, observation)?;
+    require_in_both(&renderings, STOPPED_EVIDENCE)?;
+    require_in_both(
+        &renderings,
+        &format!(
+            "Proposed:    not yet recorded; the derived writer's request asks the schema owner to stage a fresh materialized-views generation on zcash-regtest at schema 2, compatibility floor 1 in place of the staged one; {STOPPED_STANDING}"
+        ),
+    )?;
+
+    let request = ReplacementRequest::for_staged_source(
+        store_header(VIEWS, 2, 1)?,
+        SourceStanding::ReplayStopped,
+    )
+    .ok_or_else(|| "invalid staged-source request".to_owned())?;
+    let renderings = render(
+        &context,
+        views_stage(RebuildState::Unfinished)?.with_replacement_request(request),
+    )?;
+    require_in_both(
+        &renderings,
+        &format!(
+            "Request:     the derived writer asked the schema owner to stage a fresh materialized-views generation on zcash-regtest at schema 2, compatibility floor 1; {STOPPED_STANDING}"
+        ),
+    )
 }

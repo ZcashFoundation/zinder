@@ -390,6 +390,9 @@ fn describe_standing(standing: &JsonDocument) -> String {
         Some("replay_contract_differs") => {
             "it binds another replay contract, so a fresh generation replaces it"
         }
+        Some("replay_stopped") => {
+            "its terminal replay-stop marker is present, so it can never serve its views again, whatever its cursor, fence, and replay contract say, and a fresh generation replaces it"
+        }
         Some("lineage_differs") => {
             "its cursor carries another canonical store's lineage, so a fresh generation replaces it"
         }
@@ -417,6 +420,7 @@ fn describe_evidence(evidence: Option<&JsonDocument>, standing: &JsonDocument) -
                     "fence on a branch the source abandoned in a reorg the writer can follow"
                 }
                 "replay_contract_differs" => "binds another replay contract",
+                "replay_stopped" => "replay-stop marker present, so its replay never resumes",
                 _ => "binding unknown",
             };
             let tip = present(evidence, "source_tip_event")
@@ -772,11 +776,15 @@ fn describe_reason(
             "the store requires binary schema {} or newer",
             number(detail, "minimum_schema")
         ),
-        "MIGRATION_REQUIRED" => format!(
-            "this binary has no steps from schema {} to {}",
-            number(detail, "from"),
-            number(detail, "to")
-        ),
+        "MIGRATION_REQUIRED" => {
+            // The model refuses both a missing step and a declared one the
+            // floor rules forbid, and reports only the two schemas.
+            let from = number(detail, "from");
+            let to = number(detail, "to");
+            format!(
+                "this binary has no admissible upgrade path from schema {from} to {to}: it declares no step from schema {from}, or that step would lower the store's compatibility floor or change it while online"
+            )
+        }
         "MIGRATION_IN_PROGRESS" => describe_journal_conflict(document.get("store"), detail),
         "INSUFFICIENT_SPACE" => {
             // A reservation above `u64::MAX` is reported as `u64::MAX`.
