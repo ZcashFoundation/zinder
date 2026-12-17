@@ -263,14 +263,18 @@ impl RocksDbOpenResources {
     ///
     /// The open also checks the write-ahead logs it can check. A store with
     /// no log file is corruption, because every writer keeps its current
-    /// log, closed or not, and so does a checkpoint. A missing log is
-    /// corruption when the writer recorded it, as the predecessor of a
-    /// later log (`track_and_verify_wals`) or as a synced, closed log in the
-    /// manifest (`track_and_verify_wals_in_manifest`). Zinder's writers
-    /// record neither, so the loss of one log while another remains is not
-    /// detected, and no writer setting records the newest log. The open
-    /// skips loading table-file properties for compaction statistics, which
-    /// a probe never uses. Other opens ignore this setting.
+    /// log, closed or not, and so does a checkpoint. A log a later log
+    /// records as its predecessor (`track_and_verify_wals`) is corruption
+    /// when it is missing, unless the manifest already marks it obsolete,
+    /// or when its size or last sequence number differs from the record. A
+    /// closed log the manifest records with a synced size
+    /// (`track_and_verify_wals_in_manifest`) is corruption when it is
+    /// missing or shorter than that size; a longer log passes. Zinder's
+    /// writers record neither, and no writer setting records the newest
+    /// log, so while another log file remains, the loss of an untracked log
+    /// is not detected. The open skips loading table-file properties for
+    /// compaction statistics, which a probe never uses. Other opens ignore
+    /// this setting.
     #[must_use]
     pub(crate) fn for_schema_inspection(budget: RocksDbResourceBudget) -> Self {
         Self {
@@ -1203,10 +1207,12 @@ fn build_read_only_probe_db_options(
         options.set_skip_stats_update_on_db_open(true);
         // A store with no write-ahead log fails as corruption instead of
         // opening with only its flushed records, and a log that a successor
-        // records as its predecessor must be present. Neither writes to the
-        // store or needs the writer to set it.
+        // records as its predecessor must, unless the manifest marks it
+        // obsolete, be present with the recorded size and last sequence
+        // number. Neither writes to the store or needs the writer to set it.
         options.set_track_and_verify_wals(true);
-        // A log the manifest records must be present at its synced size.
+        // A log the manifest records with a synced size must be present and
+        // at least that long; a log recorded without one is not checked.
         // Without it, a read-only open of a store whose writer recorded logs
         // there crashes the process instead of failing.
         options.set_track_and_verify_wals_in_manifest(true);

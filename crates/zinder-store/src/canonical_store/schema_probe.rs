@@ -145,15 +145,19 @@ impl RocksDbCanonicalStore {
     /// only the newest, still ends that file's replay, as when the writer is
     /// appending it, so a journal whose logged record was cut short there is
     /// observed as absent. A store with no log file is a permanent
-    /// corruption error, never an observation, and so is a missing log its
-    /// writer recorded as a later log's predecessor or in the manifest.
-    /// Zinder's writers record neither, so the loss of one log while another
-    /// remains, and of the newest log under any writer, reads as a store
-    /// without that log's records. An observation therefore cannot by itself
-    /// authorize destructive work. A runner that mutates data on its
-    /// strength must first durably sync the log and flush the `default`
-    /// family's journal to a table file, then observe again while it holds
-    /// writer exclusivity; no runtime does this yet.
+    /// corruption error, never an observation. So is a log a later log
+    /// records as its predecessor, unless the manifest marks it obsolete,
+    /// when it is missing or differs from the recorded size or last
+    /// sequence number, and a log the manifest records with a synced size
+    /// when it is missing or shorter than that size. Zinder's writers record
+    /// neither, and no writer records the newest log, so while another log
+    /// file remains, the loss of an untracked log, including the newest
+    /// under any writer, reads as a store without that log's records. A
+    /// store whose only log is lost is still refused. An observation
+    /// therefore cannot by itself authorize destructive work. A runner that
+    /// mutates data on its strength must first durably sync the log and
+    /// flush the `default` family's journal to a table file, then observe
+    /// again while it holds writer exclusivity; no runtime does this yet.
     ///
     /// The probe reads each record through a pinned `RocksDB` buffer, one at
     /// a time, without filling the block cache, and never copies one: a

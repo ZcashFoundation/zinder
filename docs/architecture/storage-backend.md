@@ -1490,14 +1490,18 @@ writer opened that way could never recover a store a crash left mid-append.
 The probe also checks the write-ahead logs it can. A store with no log file
 is permanent corruption, because a writer keeps its current log whether it
 is open or closed, and so does a checkpoint, so a journal whose only log was
-lost is refused rather than read as absent. A missing log is corruption too
-when its writer recorded it, as the predecessor of a later log
-(`track_and_verify_wals`) or in the manifest as a synced, closed log
-(`track_and_verify_wals_in_manifest`). The probe enables both checks, which
-also keeps a read-only open of a store whose manifest records logs from
-crashing the pinned engine. Zinder's writers record neither, so the probe
-cannot see the loss of one log while another remains, and no writer setting
-records the newest log, whose loss looks like a writer that never wrote it.
+lost is refused rather than read as absent. A log its writer recorded is
+checked too. With `track_and_verify_wals`, each new log records its
+predecessor, and that predecessor, unless the manifest already marks it
+obsolete, must be present with the recorded size and last sequence number.
+With `track_and_verify_wals_in_manifest`, the manifest records closed logs
+with a synced size, and each must be present and at least that long; a
+longer log passes. The probe enables both checks, which also keeps a
+read-only open of a store whose manifest records logs from crashing the
+pinned engine. Zinder's writers record neither, and no writer setting
+records the newest log, so while another log file remains, the probe cannot
+see the loss of an untracked log, and a lost newest log looks like a writer
+that never wrote it.
 An observation alone therefore never authorizes destructive work. A future
 upgrade runner must durably sync the log and flush the `default` family's
 journal to a table file before it mutates data, then observe again while it
