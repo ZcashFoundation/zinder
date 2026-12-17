@@ -202,10 +202,16 @@ impl RocksDbCanonicalStore {
     /// binary's, in which case the admitted floor promises it is safe to
     /// keep, and it is preserved.
     ///
+    /// `admitted` binds the engine, the header, and the binary schema, not a
+    /// location: the caller passes the path of the same store whose
+    /// observation the admission came from.
+    ///
     /// # Errors
     ///
     /// Returns [`CanonicalStoreError::AdmissionRefused`] when `admitted` is not
-    /// a canonical admission for [`Self::schema_support`], a required family
+    /// a `RocksDB` canonical admission for [`Self::schema_support`], which is
+    /// refused before the location is read, including one another engine's
+    /// assessment granted for the same identity and schema, a required family
     /// is missing, or an unknown family appears at the binary's own schema.
     /// Returns [`CanonicalStoreError::RocksDbOperation`] when the families
     /// cannot be listed.
@@ -214,13 +220,15 @@ impl RocksDbCanonicalStore {
         admitted: AdmittedSchema,
     ) -> Result<CanonicalSchemaInventory, CanonicalStoreError> {
         let path = path.as_ref();
-        if admitted.store().identity() != StoreIdentity::Canonical
+        if admitted.engine() != StoreEngine::RocksDb
+            || admitted.store().identity() != StoreIdentity::Canonical
             || admitted.binary_schema() != SchemaVersion::BASELINE
         {
             return Err(CanonicalStoreError::admission(
                 path,
                 format!(
-                    "no canonical inventory for binary schema {} of a {} store",
+                    "no canonical RocksDB inventory for a {:?} admission at binary schema {} of a {} store",
+                    admitted.engine(),
                     admitted.binary_schema(),
                     admitted.store().identity().as_str()
                 ),

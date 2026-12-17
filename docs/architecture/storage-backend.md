@@ -1606,9 +1606,13 @@ type, an uncategorized I/O failure, an unknown RocksDB status, and any other
 RocksDB I/O error. The canonical probe never reports a rebuild.
 `RocksDbCanonicalStore::schema_support` declares the baseline schema with no
 steps. Once a decision opens the store, `RocksDbCanonicalStore::admitted_inventory`
-requires every column family of the binary's schema and refuses any other
-family, unless the store's schema is newer, in which case it returns the
-extra families for the writer to open and keep. The 0.x runtime still admits
+first refuses an admission that another engine, identity, or binary schema
+produced, before it reads the location, so a PostgreSQL admission of the same
+identity and schema never lists a RocksDB store. An admission does not bind a
+location: the caller passes the path of the same store whose observation
+produced it. The inventory then requires every column family of the binary's
+schema and refuses any other family, unless the store's schema is newer, in
+which case it returns the extra families for the writer to open and keep. The 0.x runtime still admits
 stores by `store_control` alone and does not read these keys yet.
 
 ## Checkpoints

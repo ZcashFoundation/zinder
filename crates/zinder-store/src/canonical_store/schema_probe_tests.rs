@@ -1099,6 +1099,87 @@ fn inventory_refuses_admissions_it_does_not_own() -> TestResult {
     Ok(())
 }
 
+/// A PostgreSQL admission has no `RocksDB` inventory.
+///
+/// An admission of the same identity, store schema, and binary schema from
+/// another engine is refused before the location is read, so a missing path
+/// is refused the same way and nothing is created or changed. Both a
+/// matching baseline and a compatible schema-2 store whose unknown family a
+/// `RocksDB` admission would preserve are covered.
+#[test]
+fn inventory_refuses_another_engine_s_admission_before_reading_the_path() -> TestResult {
+    let temporary = TempDir::new()?;
+    let postgres_context = AdmissionContext::new(
+        SchemaSupport::baseline(StoreEngine::Postgres, StoreIdentity::Canonical),
+        NETWORK,
+    );
+    let missing = temporary.path().join("missing");
+    for (name, store_schema, extra_families) in [
+        ("baseline", 1, &[][..]),
+        ("compatible-newer", 2, &["added_by_schema_two"][..]),
+    ] {
+        let path = temporary.path().join(name);
+        let families: Vec<&str> = CANONICAL_DATA_COLUMN_FAMILIES
+            .into_iter()
+            .chain(extra_families.iter().copied())
+            .collect();
+        seed_closed(
+            &path,
+            &families,
+            &[(STORE_HEADER_KEY, canonical_header(store_schema, 1)?)],
+        )?;
+        let Disposition::Open(rocksdb) = baseline_context()
+            .assess(observe_unchanged(&path)?)
+            .disposition(AdmissionRole::Reader)
+        else {
+            return Err(format!("{name}: the RocksDB store must open").into());
+        };
+        let Disposition::Open(postgres) = postgres_context
+            .assess(StoreObservation::new(StoreContents::Header(header(
+                StoreIdentity::Canonical,
+                NETWORK,
+                store_schema,
+                1,
+            )?)))
+            .disposition(AdmissionRole::Reader)
+        else {
+            return Err(format!("{name}: the PostgreSQL header must open").into());
+        };
+        assert_eq!(postgres.engine(), StoreEngine::Postgres, "{name}");
+        assert_eq!(postgres.store(), rocksdb.store(), "{name}");
+        assert_eq!(postgres.binary_schema(), rocksdb.binary_schema(), "{name}");
+        assert_eq!(
+            postgres.has_newer_additions(),
+            rocksdb.has_newer_additions(),
+            "{name}"
+        );
+        let inventory = RocksDbCanonicalStore::admitted_inventory(&path, rocksdb)?;
+        assert_eq!(inventory.preserved(), extra_families, "{name}");
+
+        for location in [&path, &missing] {
+            let before = snapshot(temporary.path())?;
+            let Err(CanonicalStoreError::AdmissionRefused { reason, .. }) =
+                RocksDbCanonicalStore::admitted_inventory(location, postgres)
+            else {
+                return Err(format!(
+                    "{name}: {} must refuse the PostgreSQL admission",
+                    location.display()
+                )
+                .into());
+            };
+            assert!(reason.contains("Postgres"), "{name}: {reason}");
+            assert_eq!(
+                snapshot(temporary.path())?,
+                before,
+                "{name}: {}",
+                location.display()
+            );
+        }
+    }
+    assert!(!missing.exists());
+    Ok(())
+}
+
 #[test]
 fn an_older_binary_preserves_a_compatible_newer_schema() -> TestResult {
     let temporary = TempDir::new()?;
