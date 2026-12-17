@@ -229,10 +229,17 @@ async fn remote_chain_index_returns_typed_network_upgrade_activations() -> eyre:
         network: Network::ZcashRegtest,
     })?;
 
+    let schedule = chain_index.network_upgrade_schedule().await?;
     let activations = chain_index.network_upgrade_activations().await?;
     let erased: &dyn ChainIndex = &chain_index;
     let erased_activations = erased.network_upgrade_activations().await?;
 
+    assert_eq!(schedule.activations, expected);
+    assert_eq!(
+        schedule.chain_epoch,
+        chain_index.current_epoch().await?,
+        "one call returns the table with the epoch it was read from"
+    );
     assert_eq!(activations, expected);
     assert_eq!(erased_activations, expected);
     let first = activations
@@ -1456,7 +1463,26 @@ impl UnaryService<chain::NetworkUpgradeActivationsRequest> for StubActivationsRp
 
     fn call(&mut self, _: tonic::Request<chain::NetworkUpgradeActivationsRequest>) -> Self::Future {
         Box::pin(async move {
+            let tip = || chain::BlockTip {
+                height: 1,
+                hash: "11".repeat(32),
+            };
             Ok(Response::new(chain::NetworkUpgradeActivationsResponse {
+                chain_view: Some(chain::ChainView {
+                    chain_epoch: Some(chain::ChainEpoch {
+                        chain_epoch_id: 1,
+                        network_name: zinder_core::wire::encode_zinder_native_chain_name(
+                            Network::ZcashRegtest,
+                        )
+                        .to_owned(),
+                        artifact_schema_version: 1,
+                        created_at_millis: 1_774_670_400_000,
+                        visible_tip: Some(tip()),
+                        settled_tip: Some(tip()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
                 activations: vec![chain::NetworkUpgradeActivation {
                     consensus_branch_id: 0x5ba8_1b19,
                     name: "Overwinter".to_owned(),

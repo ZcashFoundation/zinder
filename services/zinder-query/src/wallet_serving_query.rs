@@ -15,9 +15,9 @@ use zinder_core::{
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
     CanonicalHistoryBounds, ChainEpoch, ChainEpochId, ChainEpochPin, ChainValuePoolsAtTip,
     CompactBlockNullifiers, CompactPool, MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MinedTransaction,
-    MinedTransactionChainContext, NetworkUpgradeActivations, RawTransactionBytes, StandardFee,
-    TransactionId, TransparentAddressBalance, TransparentAddressTxIndexArtifact,
-    TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus, TxStatus,
+    MinedTransactionChainContext, RawTransactionBytes, StandardFee, TransactionId,
+    TransparentAddressBalance, TransparentAddressTxIndexArtifact, TransparentLockHash,
+    TransparentOutPoint, TransparentOutpointSpendStatus, TxStatus,
 };
 use zinder_proto::capabilities::{
     self, CHAIN_BROADCAST_TRANSACTION_V1, CHAIN_READ_FULL_BLOCK_AT_V1,
@@ -39,12 +39,13 @@ use crate::{
     CompactBlockRange, CompactBlockRangeRead, CompactBlockStream, DEFAULT_MAX_COMPACT_BLOCK_RANGE,
     DEFAULT_MAX_FULL_BLOCK_RANGE, EncodedCompactBlockRangeRead, FULL_BLOCK_STREAM_CHANNEL_CAPACITY,
     FULL_BLOCK_STREAM_SUB_READ_BLOCKS, FullBlock, FullBlockStream, IndexedTransaction,
-    NativeWalletEndpointCapabilities, OrderedBroadcaster, PostgresLiveMempool, QueryError,
-    ServedTipSnapshot, ServedTreeStateHex, SettledTipBlock, SpendStatusReadEnd, SubtreeRoots,
-    TransactionStatus, TransparentAddressTxIds, TransparentAddressTxIdsInRangeRequest,
-    TransparentAddressUnspentOutputs, TransparentAddressUnspentOutputsRequest,
-    TransparentOutpointSpendStatuses, TreeState, TreeStateFrontiers, UpstreamNodeCapabilities,
-    VisibleTipBlock, WalletQueryApi, WalletServingPairSlot, WalletServingReadPair,
+    NativeWalletEndpointCapabilities, NetworkUpgradeSchedule, OrderedBroadcaster,
+    PostgresLiveMempool, QueryError, ServedTipSnapshot, ServedTreeStateHex, SettledTipBlock,
+    SpendStatusReadEnd, SubtreeRoots, TransactionStatus, TransparentAddressTxIds,
+    TransparentAddressTxIdsInRangeRequest, TransparentAddressUnspentOutputs,
+    TransparentAddressUnspentOutputsRequest, TransparentOutpointSpendStatuses, TreeState,
+    TreeStateFrontiers, UpstreamNodeCapabilities, VisibleTipBlock, WalletQueryApi,
+    WalletServingPairSlot, WalletServingReadPair,
     broadcast_byte_budget::BroadcastByteBudget,
     compact_range_stream::{self, CompactRangeRead, CompactRangeRequest, RangeBinding},
     node_broadcast::{EndpointVerifications, NodeChainValuePools},
@@ -1626,11 +1627,14 @@ where
             .and_then(EndpointVerifications::verified_capabilities)
     }
 
-    async fn network_upgrade_activations(&self) -> Result<NetworkUpgradeActivations, QueryError> {
-        let activations = self
+    async fn network_upgrade_schedule(&self) -> Result<NetworkUpgradeSchedule, QueryError> {
+        let schedule = self
             .serving_pair_slot
-            .with_ephemeral(|pair| pair.network_upgrade_activations().clone());
-        serving_read::record("network_upgrade_activations", None, ready(Ok(activations))).await
+            .with_ephemeral(|pair| NetworkUpgradeSchedule {
+                chain_epoch: pair.chain_epoch(),
+                activations: pair.network_upgrade_activations().clone(),
+            });
+        serving_read::record("network_upgrade_activations", None, ready(Ok(schedule))).await
     }
 
     fn stream_token_authenticator(&self) -> Option<zinder_store::StreamTokenAuthenticator> {

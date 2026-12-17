@@ -1258,11 +1258,33 @@ fn network_upgrade_activations_round_trip_through_prost() -> eyre::Result<()> {
             name: "NU6".to_owned(),
             activation_height: 2,
         }],
+        chain_view: Some(synthetic_chain_view()),
     };
     let decoded = round_trip(&response)?;
 
     assert_eq!(decoded, response);
+    assert_eq!(
+        decoded
+            .chain_view
+            .and_then(|chain_view| chain_view.chain_epoch),
+        Some(synthetic_chain_epoch()),
+        "the schedule's chain view keeps the epoch it was read from"
+    );
     Ok(())
+}
+
+/// The schedule's chain view takes tag 2 because `activations` holds tag 1,
+/// so a revision-22 reader that knows only the activations still decodes it.
+#[test]
+fn network_upgrade_activations_chain_view_uses_field_tag_two() {
+    let with_view = chain::NetworkUpgradeActivationsResponse {
+        activations: Vec::new(),
+        chain_view: Some(synthetic_chain_view()),
+    }
+    .encode_to_vec();
+
+    // Field 2, wire type 2 (length-delimited).
+    assert_eq!(with_view.first(), Some(&0x12));
 }
 
 #[test]
@@ -1406,7 +1428,7 @@ fn wide_compact_blocks_in_range_request_round_trips_through_prost() -> eyre::Res
         };
         assert_eq!(round_trip(&request)?, request);
     }
-    assert_eq!(zinder_proto::CONTRACT_REVISION, 22);
+    assert_eq!(zinder_proto::CONTRACT_REVISION, 23);
     assert_eq!(bounded, 1_000);
     Ok(())
 }
@@ -1537,7 +1559,7 @@ fn transparent_unspent_output_tx_index_in_block_keeps_presence() -> eyre::Result
         absent.len() + 2,
         "an explicit position 0 is encoded as field 8, not dropped as a default"
     );
-    assert_eq!(zinder_proto::CONTRACT_REVISION, 22);
+    assert_eq!(zinder_proto::CONTRACT_REVISION, 23);
     Ok(())
 }
 

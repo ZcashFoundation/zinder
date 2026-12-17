@@ -152,3 +152,56 @@ lists the version group and refusal rules.
    Run `scripts/test-verify-nu8-regtest.sh` and the
    [live NU8 verification](testing.md#nu8-regtest-verification) with the
    matching NU8 node.
+
+## Refresh the upgrade-schedule fixtures
+
+`crates/zinder-testkit/fixtures/zebra-7.3.0-mainnet-getblockchaininfo.json`
+and `zebra-7.3.0-testnet-getblockchaininfo.json` hold the `getblockchaininfo`
+responses of the certified Zebra image. Zinder relays the `upgrades` table in
+them to wallets, and
+`crates/zinder-source/tests/integration/compiled_upgrade_schedule.rs` checks
+it against the schedule the pinned `zcash_protocol` cohort compiles in.
+Record them again when the certified Zebra image or the cohort changes.
+
+1. Start the pinned image on each network. The node answers before it syncs a
+   block, so it needs no state.
+
+   ```bash
+   zebra_image=docker.io/zfnd/zebra:7.3.0@sha256:c1c46dc115a080ac9c760da3d279038e5f108b58929c5c97c70c4a3a3ffc4d9e
+   for network in Mainnet Testnet; do
+     docker run -d --name "zebra-schedule-${network,,}" \
+       -p "127.0.0.1:$([[ $network == Mainnet ]] && echo 48232 || echo 48233):8232" \
+       -e ZEBRA_NETWORK__NETWORK="$network" \
+       -e ZEBRA_RPC__LISTEN_ADDR=0.0.0.0:8232 \
+       -e ZEBRA_RPC__ENABLE_COOKIE_AUTH=false \
+       "$zebra_image"
+   done
+   ```
+
+2. Record each response once the RPC port answers. Name the files after the
+   Zebra version the node reports.
+
+   ```bash
+   for pair in 48232:mainnet 48233:testnet; do
+     curl -s -H 'content-type: application/json' \
+       -d '{"jsonrpc":"2.0","id":1,"method":"getblockchaininfo","params":[]}' \
+       "http://127.0.0.1:${pair%%:*}" | jq . \
+       > "crates/zinder-testkit/fixtures/zebra-7.3.0-${pair##*:}-getblockchaininfo.json"
+   done
+   docker rm -f zebra-schedule-mainnet zebra-schedule-testnet
+   ```
+
+3. If the version changed, point `ZEBRA_MAINNET_BLOCKCHAIN_INFO` and
+   `ZEBRA_TESTNET_BLOCKCHAIN_INFO` in
+   `crates/zinder-testkit/src/network_upgrade_fixtures.rs` at the new files
+   and delete the old ones.
+4. Run the schedule tests:
+
+   ```bash
+   cargo nextest run -p zinder-source -E 'test(/compiled_upgrade_schedule/)'
+   ```
+
+   A failure lists each upgrade whose branch id or height differs from the
+   cohort. Do not edit the fixture to pass. A difference means the node and
+   wallet releases disagree on the schedule, and wallets built on the cohort
+   would refuse to start against that node.

@@ -7,7 +7,14 @@
 //! consensus-aware code paths (`MinedTransactionChainContext.consensus_branch_id`,
 //! `GetLightdInfo`, transparent-signing branch-id selection).
 //!
-//! Two helpers live here:
+//! Three helpers and two recorded fixtures live here:
+//!
+//! - [`ZEBRA_MAINNET_BLOCKCHAIN_INFO`] and [`ZEBRA_TESTNET_BLOCKCHAIN_INFO`]
+//!   are `getblockchaininfo` responses recorded from the certified Zebra
+//!   release, the source of the upgrade table Zinder relays to wallets.
+//! - [`compiled_schedule_divergences`] compares a table with the schedule the
+//!   pinned `zcash_protocol` cohort compiles in, the schedule wallets built on
+//!   that cohort enforce.
 //!
 //! - [`sample_regtest_upgrade_activations`] returns a hand-built table that
 //!   matches ZFND's `z3` regtest sidecar defaults
@@ -26,12 +33,99 @@
 //!   produce an `incorrect consensus branch id` rejection from Zebra's
 //!   mempool.
 
-use zcash_protocol::consensus::{BlockHeight, NetworkUpgrade};
+use zcash_protocol::consensus::{
+    BlockHeight, BranchId, Network as ProtocolNetwork, NetworkUpgrade, Parameters,
+};
 use zcash_protocol::local_consensus::{ActivationOrderError, LocalNetwork};
 use zinder_core::{
-    BlockHeight as CoreBlockHeight, ConsensusBranchId, NetworkUpgradeActivation,
+    BlockHeight as CoreBlockHeight, ConsensusBranchId, Network, NetworkUpgradeActivation,
     NetworkUpgradeActivations,
 };
+
+/// Zebra 7.3.0's Mainnet `getblockchaininfo` JSON-RPC response, recorded
+/// from the certified image before it synced a block.
+pub const ZEBRA_MAINNET_BLOCKCHAIN_INFO: &str =
+    include_str!("../fixtures/zebra-7.3.0-mainnet-getblockchaininfo.json");
+
+/// Zebra 7.3.0's Testnet `getblockchaininfo` JSON-RPC response, recorded
+/// from the certified image before it synced a block.
+pub const ZEBRA_TESTNET_BLOCKCHAIN_INFO: &str =
+    include_str!("../fixtures/zebra-7.3.0-testnet-getblockchaininfo.json");
+
+/// Upgrades every Mainnet and Testnet table must carry with the compiled
+/// branch id and activation height.
+const REQUIRED_THROUGH_NU7: [NetworkUpgrade; 11] = [
+    NetworkUpgrade::Overwinter,
+    NetworkUpgrade::Sapling,
+    NetworkUpgrade::Blossom,
+    NetworkUpgrade::Heartwood,
+    NetworkUpgrade::Canopy,
+    NetworkUpgrade::Nu5,
+    NetworkUpgrade::Nu6,
+    NetworkUpgrade::Nu6_1,
+    NetworkUpgrade::Nu6_2,
+    NetworkUpgrade::Nu6_3,
+    NetworkUpgrade::Nu7,
+];
+
+/// Lists where `activations` departs from the schedule the pinned
+/// `zcash_protocol` cohort compiles in for its network.
+///
+/// An empty list means the table agrees. Every upgrade from Overwinter
+/// through NU7 must appear with the compiled branch id and activation height,
+/// and every entry must name a branch id the cohort knows, at the height the
+/// cohort compiles for it. A wallet built on the cohort treats each listed
+/// difference as a consensus divergence. Regtest has no compiled schedule, so
+/// its table is reported as one difference.
+#[must_use]
+pub fn compiled_schedule_divergences(activations: &NetworkUpgradeActivations) -> Vec<String> {
+    let parameters = match activations.network() {
+        Network::ZcashMainnet => ProtocolNetwork::MainNetwork,
+        Network::ZcashTestnet => ProtocolNetwork::TestNetwork,
+        network @ (Network::ZcashRegtest | _) => {
+            return vec![format!("{network:?} has no compiled upgrade schedule")];
+        }
+    };
+    let compiled_height = |upgrade: NetworkUpgrade| {
+        parameters
+            .activation_height(upgrade)
+            .map(|height| CoreBlockHeight::new(u32::from(height)))
+    };
+    let mut divergences = Vec::new();
+    for upgrade in REQUIRED_THROUGH_NU7 {
+        let branch_id = u32::from(upgrade.branch_id());
+        let served = activations.activation_height_by_branch_id(ConsensusBranchId::new(branch_id));
+        if served != compiled_height(upgrade) {
+            divergences.push(format!(
+                "{upgrade} ({branch_id:08x}) is served at {served:?}, compiled at {:?}",
+                compiled_height(upgrade)
+            ));
+        }
+    }
+    for activation in activations.activations() {
+        let branch_id = activation.branch_id.value();
+        let compiled = BranchId::try_from(branch_id)
+            .ok()
+            .and_then(|branch| branch.network_upgrade())
+            .map(compiled_height);
+        match compiled {
+            None => divergences.push(format!(
+                "unknown branch id {branch_id:08x} ({}) carries height {}",
+                activation.name,
+                activation.activation_height.value()
+            )),
+            Some(height) if height != Some(activation.activation_height) => {
+                divergences.push(format!(
+                    "{} ({branch_id:08x}) is served at {}, compiled at {height:?}",
+                    activation.name,
+                    activation.activation_height.value()
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    divergences
+}
 
 /// Sample regtest [`NetworkUpgradeActivations`] for in-process tests.
 ///

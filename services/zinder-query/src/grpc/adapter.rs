@@ -1170,12 +1170,17 @@ where
         _request: Request<chain::NetworkUpgradeActivationsRequest>,
     ) -> Result<Response<chain::NetworkUpgradeActivationsResponse>, Status> {
         self.require_endpoint_capability(capabilities::CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1)?;
-        unary_response(
-            self.query_api
-                .network_upgrade_activations()
-                .await
-                .map(|activations| build_network_upgrade_activations_response(&activations)),
-        )
+        let outcome = self
+            .query_api
+            .network_upgrade_schedule()
+            .await
+            .map(|schedule| {
+                build_network_upgrade_activations_response(
+                    &schedule.activations,
+                    self.chain_view(schedule.chain_epoch),
+                )
+            });
+        self.view_response(outcome).await
     }
 }
 

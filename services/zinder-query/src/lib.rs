@@ -258,8 +258,18 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     }
 
     /// Returns the network-upgrade activation table the canonical writer
-    /// admitted with the current serving pair.
-    async fn network_upgrade_activations(&self) -> Result<NetworkUpgradeActivations, QueryError>;
+    /// admitted with the current serving pair, and that pair's chain epoch.
+    ///
+    /// Both come from one pair, so a client decides whether each upgrade is
+    /// active at the epoch's visible tip without a second read.
+    async fn network_upgrade_schedule(&self) -> Result<NetworkUpgradeSchedule, QueryError>;
+
+    /// Returns the network-upgrade activation table the canonical writer
+    /// admitted with the current serving pair. The default reads
+    /// [`Self::network_upgrade_schedule`].
+    async fn network_upgrade_activations(&self) -> Result<NetworkUpgradeActivations, QueryError> {
+        Ok(self.network_upgrade_schedule().await?.activations)
+    }
 
     /// Reads the visible-tip block identity.
     async fn visible_tip_block(
@@ -1046,6 +1056,16 @@ pub struct VisibleTipBlock {
     pub height: BlockHeight,
     /// Visible-tip block hash.
     pub block_hash: zinder_core::BlockHash,
+}
+
+/// The writer-admitted network-upgrade activation table and the chain epoch
+/// of the serving pair it was read from.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NetworkUpgradeSchedule {
+    /// Chain epoch of the pair that answered.
+    pub chain_epoch: ChainEpoch,
+    /// Activation table the canonical writer admitted with that pair.
+    pub activations: NetworkUpgradeActivations,
 }
 
 /// The visible tip and the Unix time in its header, read from one pair for a

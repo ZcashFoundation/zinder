@@ -597,7 +597,7 @@ Both engines return `UNAVAILABLE` with `STORAGE_UNAVAILABLE` if a completed root
 
 ## Network-upgrade schedule
 
-`NetworkUpgradeActivations` returns the consensus branch id, name, and activation height of each network upgrade, in ascending height order. This is the schedule ingest admitted from its node, served with the current epoch. Wallets compare it with their own consensus parameters before they open or migrate wallet state. [ADR-0008](../adrs/0008-consensus-parameters-from-the-node.md) explains where the schedule comes from.
+`NetworkUpgradeActivations` returns the consensus branch id, name, and activation height of each network upgrade, in ascending height order. This is the schedule ingest admitted from its node, served with the current epoch. From contract revision 23 the response also carries `chain_view` at field tag 2, because `activations` holds tag 1. The server reads the schedule and the view from one serving pair, so `chain_view.chain_epoch` is the epoch the schedule was served with, even across a writer restart that admits a new schedule revision. A wallet decides whether each upgrade is active by comparing its activation height with `chain_view.chain_epoch.visible_tip.height`, without a second request that could see another epoch. `zinder-client` returns both from `ChainIndex::network_upgrade_schedule`. Wallets compare the schedule with their own consensus parameters before they open or migrate wallet state. [ADR-0008](../adrs/0008-consensus-parameters-from-the-node.md) explains where the schedule comes from.
 
 ## Transactions and status
 

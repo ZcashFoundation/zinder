@@ -67,10 +67,11 @@ use crate::{
     CompactRangeQuery, DataCoverage, DataCoveragePolicy, EventStreamStart, IndexStream,
     IndexerError, MempoolEvent, MempoolEventCursor, MempoolEventEnvelope, MempoolEventStream,
     MempoolSnapshotCursor, MempoolSnapshotRequest, MempoolSnapshotView, MethodOmission,
-    NodeServerInfo, RetryPolicy, ServerInfo, TransparentAddressTransactionChunk,
-    TransparentAddressTxIdsQuery, TransparentAddressTxIdsStream,
-    TransparentAddressUnspentOutputsQuery, TransparentAddressUnspentOutputsStream,
-    TransparentHistoryCursor, TransparentOutpointSpendStatuses, TransparentUnspentOutputChunk,
+    NetworkUpgradeSchedule, NodeServerInfo, RetryPolicy, ServerInfo,
+    TransparentAddressTransactionChunk, TransparentAddressTxIdsQuery,
+    TransparentAddressTxIdsStream, TransparentAddressUnspentOutputsQuery,
+    TransparentAddressUnspentOutputsStream, TransparentHistoryCursor,
+    TransparentOutpointSpendStatuses, TransparentUnspentOutputChunk,
 };
 pub use explorer_index::{
     ExplorerIndex, ExplorerPages, ExplorerResponse, ExplorerServerInfo, ExplorerSnapshot,
@@ -1236,7 +1237,7 @@ impl ChainIndex for RemoteChainIndex {
         Ok((chain_epoch, coverage))
     }
 
-    async fn network_upgrade_activations(&self) -> Result<NetworkUpgradeActivations, IndexerError> {
+    async fn network_upgrade_schedule(&self) -> Result<NetworkUpgradeSchedule, IndexerError> {
         const REQUIRED: &[Capability] = &[Capability::NetworkUpgradeActivations];
         let admitted = self.require_capabilities_channel(REQUIRED).await?;
 
@@ -1250,7 +1251,7 @@ impl ChainIndex for RemoteChainIndex {
             .await
             .map_err(|failure| self.map_slot_rpc_failure(failure))?;
 
-        network_upgrade_activations_from_message(self.network, response.into_inner())
+        network_upgrade_schedule_from_message(self.network, response.into_inner())
     }
 
     async fn visible_tip_block(
@@ -2517,6 +2518,20 @@ fn data_classes_from_message(classes: &[i32]) -> Vec<DataClass> {
         .collect()
 }
 
+/// Decodes a schedule response, which must state the chain epoch its
+/// activations were read from.
+fn network_upgrade_schedule_from_message(
+    network: Network,
+    mut response: chain::NetworkUpgradeActivationsResponse,
+) -> Result<NetworkUpgradeSchedule, IndexerError> {
+    let chain_epoch =
+        chain_epoch_from_chain_view_with_network(network, response.chain_view.take())?;
+    Ok(NetworkUpgradeSchedule {
+        chain_epoch,
+        activations: network_upgrade_activations_from_message(network, response)?,
+    })
+}
+
 fn network_upgrade_activations_from_message(
     network: Network,
     response: chain::NetworkUpgradeActivationsResponse,
@@ -2580,6 +2595,7 @@ mod network_upgrade_activation_tests {
     #[test]
     fn duplicate_branch_ids_are_rejected_as_malformed_responses() -> Result<(), &'static str> {
         let response = chain::NetworkUpgradeActivationsResponse {
+            chain_view: None,
             activations: vec![
                 chain::NetworkUpgradeActivation {
                     consensus_branch_id: 0x5ba8_1b19,
@@ -2609,8 +2625,34 @@ mod network_upgrade_activation_tests {
     }
 
     #[test]
+    fn a_schedule_without_its_chain_view_is_rejected_as_malformed() -> Result<(), &'static str> {
+        let response = chain::NetworkUpgradeActivationsResponse {
+            chain_view: None,
+            activations: vec![chain::NetworkUpgradeActivation {
+                consensus_branch_id: 0x5ba8_1b19,
+                name: "Overwinter".to_owned(),
+                activation_height: 1,
+            }],
+        };
+
+        let error = network_upgrade_schedule_from_message(Network::ZcashRegtest, response)
+            .err()
+            .ok_or("a schedule without a chain view must be rejected")?;
+
+        assert!(matches!(
+            error,
+            IndexerError::MalformedResponse {
+                field: "chain_view",
+                ..
+            }
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn whitespace_only_names_are_rejected_as_malformed_responses() -> Result<(), &'static str> {
         let response = chain::NetworkUpgradeActivationsResponse {
+            chain_view: None,
             activations: vec![chain::NetworkUpgradeActivation {
                 consensus_branch_id: 0x5ba8_1b19,
                 name: " \t".to_owned(),

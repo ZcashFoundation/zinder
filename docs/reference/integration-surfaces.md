@@ -74,6 +74,8 @@ On `zinder-query`, a method whose capability is absent fails with `FAILED_PRECON
 
 **Consistent reads.** Native responses carry the chain epoch they read. Pin related reads to one epoch with its visible tip (`at_visible_tip`), and restart the workflow when a pin fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`. [Wallet data plane](../architecture/wallet-data-plane.md) explains the rules.
 
+**Network-upgrade schedule.** Zinder relays every network upgrade its node announces in `getblockchaininfo`, with the node's branch ids and activation heights, and adds none of its own. A wallet that compares the served schedule with its compiled one therefore agrees with Zinder only when the node release and the wallet release schedule the same upgrades at the same heights. Upgrade the node and the wallet together for a new network upgrade. `NetworkUpgradeActivations` returns the schedule with the chain epoch it was read from, so decide whether each upgrade is active from that epoch's visible tip rather than from a second request. [Network-upgrade schedule](../architecture/wallet-data-plane.md#network-upgrade-schedule) describes the response.
+
 ## Lightwalletd clients
 
 On a local Zinder with default gRPC reflection, ask the server which network it serves. The public servers have reflection turned off. To call one, [pass the local protocol files to `grpcurl`](public-endpoints.md#read-the-latest-block-on-testnet).

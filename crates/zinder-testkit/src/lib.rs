@@ -137,6 +137,7 @@ pub use mock_node_source::{MockNodeFault, MockNodeSource};
 pub use mock_transaction_broadcaster::MockTransactionBroadcaster;
 pub use native_index_clients::NativeIndexClients;
 pub use network_upgrade_fixtures::{
+    ZEBRA_MAINNET_BLOCKCHAIN_INFO, ZEBRA_TESTNET_BLOCKCHAIN_INFO, compiled_schedule_divergences,
     local_network_from_activations, sample_regtest_upgrade_activations,
 };
 pub use note_commitment_chain::{commitment_tree_checkpoints, with_note_commitments};

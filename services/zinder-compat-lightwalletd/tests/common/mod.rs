@@ -81,10 +81,10 @@ macro_rules! delegate_wallet_query_api {
                 self.$field.upstream_node_capabilities()
             }
 
-            async fn network_upgrade_activations(
+            async fn network_upgrade_schedule(
                 &self,
-            ) -> Result<zinder_core::NetworkUpgradeActivations, zinder_query::QueryError> {
-                self.$field.network_upgrade_activations().await
+            ) -> Result<zinder_query::NetworkUpgradeSchedule, zinder_query::QueryError> {
+                self.$field.network_upgrade_schedule().await
             }
 
             async fn visible_tip_block(

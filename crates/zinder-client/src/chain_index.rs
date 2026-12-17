@@ -375,6 +375,21 @@ pub struct TransparentOutpointSpendStatuses {
     pub statuses: Vec<TransparentOutpointSpendStatus>,
 }
 
+/// The network-upgrade activation table an index serves, with the chain
+/// epoch it was read from.
+///
+/// Both come from one server answer, so a caller decides whether each
+/// upgrade is active by comparing its activation height with
+/// `chain_epoch.visible_tip_height`, without a second request that could see
+/// another epoch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NetworkUpgradeSchedule {
+    /// Chain epoch of the serving data the table was read from.
+    pub chain_epoch: ChainEpoch,
+    /// Activation table the index's canonical writer admitted from its node.
+    pub activations: NetworkUpgradeActivations,
+}
+
 /// Chain view pinned to one [`ChainEpoch`].
 ///
 /// Capture resolves [`ChainIndex::current_epoch`] exactly once. On the remote
@@ -962,12 +977,34 @@ pub trait ChainIndex: Send + Sync + 'static {
         Ok((chain_epoch, DataCoverage::unknown(&chain_epoch)))
     }
 
-    /// Returns the immutable network-upgrade activation table advertised by
-    /// this index.
+    /// Returns the network-upgrade activation table this index serves and
+    /// the chain epoch it was read from, in one request.
     ///
-    /// This metadata describes the configured network rather than a specific
-    /// chain epoch, so callers discover it directly from the index instead of
-    /// through a snapshot.
+    /// The table is the one the index's canonical writer admitted from its
+    /// node. Callers discover it directly from the index instead of through
+    /// a snapshot, and judge each upgrade against the returned epoch's
+    /// visible tip.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use zinder_client::{ChainIndex, IndexerError};
+    /// # async fn demo<T: ChainIndex>(client: &T) -> Result<(), IndexerError> {
+    /// let schedule = client.network_upgrade_schedule().await?;
+    /// let tip = schedule.chain_epoch.visible_tip_height;
+    /// let active = schedule
+    ///     .activations
+    ///     .activations()
+    ///     .iter()
+    ///     .filter(|activation| activation.activation_height <= tip)
+    ///     .count();
+    /// # let _ = active; Ok(()) }
+    /// ```
+    async fn network_upgrade_schedule(&self) -> Result<NetworkUpgradeSchedule, IndexerError>;
+
+    /// Returns the network-upgrade activation table this index serves,
+    /// without its chain epoch. The default reads
+    /// [`Self::network_upgrade_schedule`].
     ///
     /// # Examples
     ///
@@ -977,7 +1014,9 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// let activations = client.network_upgrade_activations().await?;
     /// # let _ = activations; Ok(()) }
     /// ```
-    async fn network_upgrade_activations(&self) -> Result<NetworkUpgradeActivations, IndexerError>;
+    async fn network_upgrade_activations(&self) -> Result<NetworkUpgradeActivations, IndexerError> {
+        Ok(self.network_upgrade_schedule().await?.activations)
+    }
 
     /// Captures a borrowed canonical-chain view pinned to the current epoch.
     ///
@@ -2019,9 +2058,9 @@ mod tests {
             Err(IndexerError::ChainEpochPinUnavailable)
         }
 
-        async fn network_upgrade_activations(
+        async fn network_upgrade_schedule(
             &self,
-        ) -> Result<NetworkUpgradeActivations, IndexerError> {
+        ) -> Result<super::NetworkUpgradeSchedule, IndexerError> {
             Self::unsupported()
         }
 

@@ -843,10 +843,29 @@ pub(crate) async fn every_stored_chain_read_answers_from_the_served_chain<H: Rea
 
     assert_block_reads(clients, &chain).await?;
     assert_tree_state_reads(clients, &chain).await?;
-    let served_activations = clients
+    let schedule = clients
         .network_upgrade_activations(chain::NetworkUpgradeActivationsRequest {})
         .await?
-        .into_inner()
+        .into_inner();
+    let visible_tip = clients
+        .visible_tip_block(chain::VisibleTipBlockRequest::default())
+        .await?
+        .into_inner();
+    let schedule_view = schedule
+        .chain_view
+        .ok_or_else(|| eyre::eyre!("the upgrade schedule must carry its chain view"))?;
+    assert_eq!(
+        schedule_view.chain_epoch,
+        visible_tip
+            .chain_view
+            .and_then(|chain_view| chain_view.chain_epoch),
+        "the schedule states the epoch of the pair it was read from"
+    );
+    assert!(
+        schedule_view.freshness.is_some(),
+        "the schedule's chain view carries the writer's attestation"
+    );
+    let served_activations = schedule
         .activations
         .into_iter()
         .map(|activation| (activation.name, activation.activation_height))
