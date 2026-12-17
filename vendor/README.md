@@ -51,9 +51,14 @@ contract and its limits.
 scripts/check-vendored-rust-rocksdb.sh
 ```
 
-The script downloads the archive (or reads one given with `--crate`), checks
-its SHA-256, extracts the vendored files, applies `rust-rocksdb.patch`, and
-requires the result to match `rust-rocksdb/` exactly.
+The script first checks that the build uses this copy: the root
+`Cargo.toml` excludes it from the workspace and patches crates.io
+`rust-rocksdb` with `{ path = "vendor/rust-rocksdb" }` alone, no Cargo
+configuration file patches or overrides the crate, and `Cargo.lock` holds one
+`rust-rocksdb` package, at the recorded version, without a source or checksum.
+It then downloads the archive (or reads one given with `--crate`), checks its
+SHA-256, extracts the vendored files, applies `rust-rocksdb.patch` without
+fuzz, and requires the result to match `rust-rocksdb/` exactly.
 
 When an upstream release skips the directory for read-only opens, remove the
 copy in one change:
