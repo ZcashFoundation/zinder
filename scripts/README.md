@@ -207,7 +207,7 @@ See [Restoring the Mainnet benchmark fixture](../docs/runbooks/mainnet-benchmark
 
 - [README.md](wallet-clients/README.md): overview, preconditions, and usage for wallet client qualification harnesses
 - [OHTTP Regtest checks](wallet-clients/ohttp/README.md#run-the-isolated-route) verify blocks, deadlines, and broadcasts through the relay simulator and gateway. Add `--load` to compare pooled and unpooled requests.
-- [mobile-qualification.md](wallet-clients/mobile-qualification.md): qualification steps for mobile wallet builds (YWallet, Zashi/Zally, Cake, etc.)
+- [mobile-qualification.md](wallet-clients/mobile-qualification.md): qualification steps for signed Android and iOS wallet builds, such as ZODL
 - [cake-regtest.md](wallet-clients/cake-regtest.md): Cake Wallet Regtest payment harness usage
 - [payment-recovery.md](wallet-clients/payment-recovery.md): payment recovery matrix contract and scenarios
 - [payment-roles.md](wallet-clients/payment-roles.md): sender/receiver role assignment matrix specification

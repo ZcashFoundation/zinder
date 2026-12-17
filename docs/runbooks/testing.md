@@ -1638,9 +1638,12 @@ To certify a named consumer:
    1. A new wallet syncs to the advertised tip.
    2. A restored wallet syncs. Tree-state and subtree-root requests at or
       above the store floor succeed.
-   3. `GetAddressUtxosStream` returns the wallet's transparent outputs.
-   4. A sent transaction appears in `GetMempoolStream`, then in
-      `GetTransaction` after it is mined.
+   3. The wallet's transparent outputs are returned: `GetAddressUtxosStream`
+      for a lightwalletd consumer, `TransparentAddressUnspentOutputs` for a
+      native `ChainIndex` and `WalletIndex` consumer such as Zallet.
+   4. A sent transaction is visible in the mempool, then as a mined
+      transaction: `GetMempoolStream` then `GetTransaction` over lightwalletd,
+      `MempoolEvents` then `Transaction` over the native services.
 5. [Attribute the consumer's traffic and exclude fallback](exposing-over-tls.md#attribute-wallet-traffic-and-exclude-fallback)
    before you record `fallback_used: false`.
 
@@ -1652,10 +1655,10 @@ To certify a named consumer:
 | ZODL OHTTP gateway route | lightwalletd behind a gateway | [Qualify a route](oblivious-http-gateway.md#qualify-a-route) |
 | Zingo and Edge | lightwalletd | [Zingolib engine lifecycle](../../scripts/wallet-clients/README.md), built from the zingolib revision the NU7-era Zingo or Edge release pins |
 | Zkool | lightwalletd | [Zkool engine lifecycle](../../scripts/wallet-clients/README.md), one case per internal-address setting |
-| Vizor | lightwalletd | [Vizor engine build and replay](../../scripts/wallet-clients/vizor.md) |
-| Zallet | Native `WalletIndex` | [Native lifecycle adapter](#gate-a-real-wallet-lifecycle) and the [stale-view recovery case](#compare-wallet-correctness-across-releases) |
-| zcash-devtool | lightwalletd | [Pinned zcash-devtool case](#gate-a-real-wallet-lifecycle) |
-| librustzcash | lightwalletd | [Darkside in wallet SDK CI](#run-darkside-in-wallet-sdk-ci) and the wallet handshake gate |
+| Vizor | lightwalletd | [Vizor engine build and replay](../../scripts/wallet-clients/vizor.md), with an NU7-era Vizor build in place of the pinned pre-NU7 comparison build |
+| Zallet | Native `ChainIndex` and `WalletIndex` | [Native lifecycle adapter](#gate-a-real-wallet-lifecycle) and the [stale-view recovery case](#compare-wallet-correctness-across-releases) |
+| zcash-devtool | lightwalletd | [zcash-devtool case](#gate-a-real-wallet-lifecycle), with an NU7-era revision on `deploy/zebra/regtest.toml` in place of the pinned pre-NU7 comparison revision |
+| librustzcash | lightwalletd | Schema-v2 lifecycle that drives an NU7-era `zcash_client_backend` `sync::run` over `zcash_client_sqlite`. [Darkside in wallet SDK CI](#run-darkside-in-wallet-sdk-ci) and the wallet handshake gate support it but do not by themselves certify a client |
 
 Keep these claims apart, each with its own receipt:
 
@@ -2206,10 +2209,15 @@ a new wallet and output directory on each run.
 | Cake Wallet | [Build and run the exact Zcash engine pinned by the app](../../scripts/wallet-clients/cake-regtest.md). |
 | zcash-devtool | Use [run-devtool-regtest.py](../../scripts/wallet-clients/run-devtool-regtest.py) with the Regtest-enabled CLI, its source revision and binary SHA-256, the readiness receipt, and a fresh output directory. |
 
-For the native `WalletIndex` listener, select the lifecycle adapter from the
+For the native `ChainIndex` and `WalletIndex` listener, select the lifecycle adapter from the
 exact Zallet integration-tests or Zally revision under test. Zallet also requires canonical
 full blocks. Retain them during ingest and configure the query service with the
 same retention policy before starting the wallet.
+
+The pinned zcash-devtool revision and the all-at-one fixture predate NU7, so
+this case compares releases. To certify zcash-devtool, substitute an NU7-era
+revision and a fixture on `deploy/zebra/regtest.toml`, as
+[Certify a consumer](#certify-a-consumer) describes.
 
 To run the pinned zcash-devtool case, start the all-at-one Regtest fixture and
 set `fixture_ready` to its `ready.initial.json`. From the Zinder checkout, build
