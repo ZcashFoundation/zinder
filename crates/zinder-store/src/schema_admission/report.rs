@@ -108,8 +108,10 @@ pub(super) struct Report<'a> {
     proposed_replacement_request: Option<ReplacementRequest>,
     outcome: Outcome,
     code: Option<ReasonCode>,
-    /// The READY active generation readers keep serving while the work
-    /// below replaces it.
+    /// The READY active generation readers keep serving while a trigger or
+    /// request retires it: the work below replaces it, or the refusal below
+    /// says why nothing does yet, such as a request that does not fit the
+    /// pair.
     serving: Option<Target>,
     actor: Option<Actor>,
     command: Option<&'static str>,

@@ -1042,7 +1042,8 @@ impl AdmissionContext {
                 // the active generation and keeps its header, which the stage
                 // was validated to equal. Above this binary, only the stage's
                 // own writer could build it, at its own fresh header, so the
-                // blocked work reports the observed stage header instead.
+                // blocked work reports the observed stage header instead,
+                // unless a recorded request already names the exact target.
                 let fresh = if at_binary && target.schema() != active.schema() {
                     self.support.fresh_header(self.network)
                 } else {
@@ -1108,8 +1109,9 @@ impl AdmissionContext {
     /// the active header for a replacement at the active schema, and a
     /// binary built for a newer stage's schema's own fresh header, whose
     /// floor can differ from the stage's. Work an older binary is blocked on
-    /// reports the observed stage header instead, which need not equal the
-    /// header the stage's own writer will build.
+    /// passes the observed stage header instead, which need not equal the
+    /// header the stage's own writer will build. A recorded request
+    /// overrides `target`: its exact target is reported, blocked or not.
     ///
     /// The reason is a [`RebuildTrigger`] or [`SourceEvidence`], which the
     /// source-blind PostgreSQL owner learns of only from the writer's
@@ -1295,7 +1297,9 @@ const fn promotion_work(target: StoreHeader, standing: SourceStanding) -> Schema
 }
 
 /// A decision, and the READY active generation that readers keep serving
-/// beside it while a trigger's replacement is pending, blocked, or refused.
+/// beside it while a trigger or a fitting request retires it, whether the
+/// replacement is pending, blocked, or refused, or while a request that
+/// does not fit the pair is refused.
 struct Decided {
     decision: AdmissionDecision,
     serving: Option<AdmittedSchema>,
@@ -2086,7 +2090,8 @@ pub struct SchemaAssessment {
     observation: StoreObservation,
     decision: AdmissionDecision,
     /// The READY active generation readers keep serving while a trigger's
-    /// replacement is decided; `None` otherwise.
+    /// or a PostgreSQL request's replacement is decided, or while a request
+    /// that does not fit the pair is refused; `None` otherwise.
     serving: Option<AdmittedSchema>,
     /// The inputs the actor's pending work reads, when this process never
     /// observed its inputs; empty otherwise.

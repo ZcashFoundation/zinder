@@ -1641,9 +1641,11 @@ target the writer requested. The active generation stays in place until the
 replacement's switch, READY or unfinished, such as a first generation the
 failed stage superseded. Only a READY active generation keeps serving the
 readers it admits meanwhile; beside an unfinished one they wait. An older
-binary that the stage's F admits is blocked on this replacement and reports
-the observed stage header as its target, which need not equal the header
-B's writer will build.
+binary that the stage's F admits is blocked on this replacement. Until a
+request is recorded it reports the observed stage header as its target,
+which only describes the stage and need not equal the header B's writer
+will build. On PostgreSQL, once a request that fits the pair is recorded,
+the blocked binary reports that request's target, like every role.
 
 On PostgreSQL the owner cannot read that evidence, so the writer requests
 the fresh generation as described under
@@ -1795,7 +1797,8 @@ readers keep serving while a trigger's or request's replacement is
 decided, or while a request that does not fit is refused. In that case
 `outcome`, `code`, `actor`, and `work` describe the replacement or the
 refusal. For `request_replacement` and for `prepare_rebuild` on a recorded
-request, `target` is the request's target.
+request, `target` is the request's target, also when the work is blocked
+for an older binary.
 `rebuild_requirements` lists the sources and measured space of derived
 work, with `null` space for `catch_up_derived`, and is `null` for an
 upgrade, `check_staged_source`,

@@ -42,7 +42,7 @@ pub enum StoreEngine {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum Estimate {
-    /// Not measured.
+    /// Not measured, or a sum of measured bounds that exceeds `u64::MAX`.
     Unknown,
     /// A measured upper bound, never a minimum.
     AtMost(u64),
