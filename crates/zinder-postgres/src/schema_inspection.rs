@@ -791,6 +791,9 @@ struct Relation {
     filenode: u32,
     /// Whether another table inherits from it or is a partition of it.
     has_children: bool,
+    /// Whether `pg_class.relpersistence` is `p`: a permanent, WAL-logged
+    /// relation. PostgreSQL empties an `UNLOGGED` table after a crash.
+    permanent: bool,
 }
 
 impl Relation {
@@ -800,12 +803,19 @@ impl Relation {
         self.kind == b'r'.cast_signed() || self.kind == b'p'.cast_signed()
     }
 
-    /// Whether inspection can read the relation's rows as one snapshot: an
-    /// ordinary table with no children, so its own storage holds every row
-    /// and shows any rewrite. The owner provisions the header and ledger
-    /// this way; any other shape is an unrecognized layout.
+    /// Whether inspection can read the relation's rows as one snapshot that
+    /// survives a crash: a permanent ordinary table with no children, so its
+    /// own storage holds every row and shows any rewrite. The owner
+    /// provisions the header and ledger this way; any other shape is an
+    /// unrecognized layout.
+    ///
+    /// An `UNLOGGED` table is emptied after a crash while a logged one keeps
+    /// its rows, so an unlogged ledger could lose an unfinished step beside
+    /// a header that remains, and an unlogged header could lose the store's
+    /// identity. Switching a table between logged and unlogged rewrites it,
+    /// so the lock check sees that change after the snapshot.
     fn is_readable_table(self) -> bool {
-        self.kind == b'r'.cast_signed() && !self.has_children
+        self.kind == b'r'.cast_signed() && !self.has_children && self.permanent
     }
 }
 
@@ -840,7 +850,8 @@ impl Census {
         let relations = txn
             .query_typed(
                 "SELECT c.relname::text, c.relkind, c.oid, c.relfilenode, \
-                        EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhparent = c.oid) \
+                        EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhparent = c.oid), \
+                        c.relpersistence = 'p' \
                  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
                  WHERE n.nspname = $1 AND c.relname = ANY ($2)",
                 &[(&schema, Type::TEXT), (&names.as_slice(), Type::TEXT_ARRAY)],
@@ -885,6 +896,7 @@ impl Census {
                 oid: catalog_field(found, 2)?,
                 filenode: catalog_field(found, 3)?,
                 has_children: catalog_field(found, 4)?,
+                permanent: catalog_field(found, 5)?,
             };
             let slot = match catalog_field::<&str>(found, 0)? {
                 HEADER_TABLE => &mut census.header,

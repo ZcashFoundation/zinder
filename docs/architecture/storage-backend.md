@@ -1835,6 +1835,7 @@ table's storage and read columns cannot change until inspection ends.
 Operations that take a weaker lock or none, such as `CREATE INDEX` or a
 grant, still proceed. It then checks the current catalog: the qualified name still resolves to
 the snapshot's OID, that relation still has the snapshot's `relfilenode`,
+which `ALTER TABLE ... SET LOGGED` and `SET UNLOGGED` also replace,
 each column the snapshot found still has its name at its `attnum`, and each
 name still resolves to the snapshot's type.
 
@@ -1967,10 +1968,13 @@ Inspection classifies the schema in this order:
    `canonical_identity`, `schema_version`, and `network` columns. Any other
    schema with neither name is `Unrecognized`.
 4. Only a table with the owner's frozen shape proves a 1.x store. That
-   shape is an ordinary table with no inheriting or partition child. It has
-   every required column from the table above at its catalog type, and
-   each of those columns is stored, not virtual. Inspection ignores
-   additional columns. A schema is `Unrecognized` when any of these holds:
+   shape is a permanent ordinary table, with `pg_class.relpersistence`
+   `p`, and no inheriting or partition child. PostgreSQL empties an
+   `UNLOGGED` table after a crash while a logged table keeps its rows, so
+   an unlogged ledger could lose an unfinished step beside a header that
+   remains. The table has every required column from the table above at
+   its catalog type, and each of those columns is stored, not virtual.
+   Inspection ignores additional columns. A schema is `Unrecognized` when any of these holds:
    - Its `store_header` relation lacks the header shape, whatever else the
      schema holds.
    - It has no `store_header` relation, and its `schema_migrations`
@@ -2006,9 +2010,10 @@ Inspection classifies the schema in this order:
    `check_store_path` before it reads any journal. A derived header reports
    no journal. If a ledger relation exists beside it, the journal is
    unreadable. Inspection never locks or reads that ledger.
-8. A canonical header without a `schema_migrations` ordinary table that has
-   the ledger columns, none of them virtual, and no inheriting or partition
-   child has an unreadable journal. The store refuses with `MIGRATION_IN_PROGRESS` and
+8. A canonical header without a permanent `schema_migrations` ordinary
+   table that has the ledger columns, none of them virtual, and no
+   inheriting or partition child has an unreadable journal, even when an
+   unlogged ledger is empty. The store refuses with `MIGRATION_IN_PROGRESS` and
    `recover_journal`.
 
 For a canonical header, inspection reads the whole ledger and checks it.

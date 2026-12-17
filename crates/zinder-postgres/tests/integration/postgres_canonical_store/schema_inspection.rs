@@ -2734,6 +2734,108 @@ async fn partitioned_or_inherited_metadata_tables_are_refused() -> Result<()> {
     Ok(())
 }
 
+/// Neither metadata table proves a 1.x store or a finished history when it
+/// is `UNLOGGED`.
+///
+/// PostgreSQL empties an unlogged table after a crash, while a logged one
+/// keeps its rows. An unlogged header could vanish beside its store, and an
+/// unlogged ledger could lose an unfinished step while the header stays.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn unlogged_metadata_tables_never_open() -> Result<()> {
+    let unlogged_header = "ALTER TABLE {schema}.store_header SET UNLOGGED";
+    let unlogged_ledger = "ALTER TABLE {schema}.schema_migrations SET UNLOGGED";
+    let header = canonical_header(1, 1)?;
+
+    // An unlogged header table lacks the frozen shape, ahead of any ledger.
+    for (case, ledger) in [
+        ("unlogged header", None),
+        ("unlogged header and ledger", Some(unlogged_ledger)),
+    ] {
+        let env = PostgresTestEnv::setup("inspect_unlogged_header").await?;
+        let observation = async {
+            env.provision_header("canonical", regtest_name(), 1, 1)
+                .await?;
+            env.execute_sql(unlogged_header).await?;
+            if let Some(ledger) = ledger {
+                env.execute_sql(ledger).await?;
+            }
+            env.inspect_unchanged().await
+        }
+        .await;
+        env.cleanup().await?;
+        let observation = observation?;
+        assert_eq!(
+            observation,
+            StoreObservation::new(StoreContents::Unrecognized),
+            "{case}"
+        );
+        for role in [AdmissionRole::Reader, AdmissionRole::Writer] {
+            assert!(
+                matches!(
+                    assess(canonical_schema_support(), observation).disposition(role),
+                    Disposition::Refuse(_)
+                ),
+                "{case} {role:?}"
+            );
+        }
+    }
+
+    // An empty unlogged ledger beside a canonical header cannot show that
+    // no step is unfinished, so no role opens the store.
+    let env = PostgresTestEnv::setup("inspect_unlogged_ledger").await?;
+    let observation = async {
+        env.provision_header("canonical", regtest_name(), 1, 1)
+            .await?;
+        env.execute_sql(unlogged_ledger).await?;
+        env.inspect_unchanged().await
+    }
+    .await;
+    env.cleanup().await?;
+    let observation = observation?;
+    assert_unreadable_ledger(observation, header, "empty unlogged ledger")?;
+    for role in [AdmissionRole::Reader, AdmissionRole::Writer] {
+        assert!(
+            matches!(
+                assess(canonical_schema_support(), observation).disposition(role),
+                Disposition::Refuse(_)
+            ),
+            "empty unlogged ledger {role:?}"
+        );
+    }
+
+    // Without a header, an unlogged ledger proves no 1.x store; beside a
+    // missing header it is still reported, never read.
+    let env = PostgresTestEnv::setup("inspect_unlogged_ledger_only").await?;
+    let outcome = async {
+        env.execute_sql(LEDGER_ONLY).await?;
+        env.execute_sql(unlogged_ledger).await?;
+        assert_eq!(
+            env.inspect_unchanged().await?,
+            StoreObservation::new(StoreContents::Unrecognized),
+            "unlogged ledger only"
+        );
+        env.execute_sql(HEADER_ONLY).await?;
+        assert_missing_header(
+            env.inspect_unchanged().await?,
+            JournalState::Unreadable,
+            "empty header beside an unlogged ledger",
+        )
+    }
+    .await;
+    env.cleanup().await?;
+    outcome?;
+
+    // A ledger made unlogged after the snapshot is rewritten, so the attempt
+    // is read again and sees the unlogged ledger.
+    let env = PostgresTestEnv::setup("inspect_unlogged_after_snapshot").await?;
+    env.provision_header("canonical", regtest_name(), 1, 1)
+        .await?;
+    let observation = inspect_during(&env, unlogged_ledger, "schema_migrations").await;
+    env.cleanup().await?;
+    assert_unreadable_ledger(observation?, header, "ledger made unlogged")
+}
+
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_read_column_must_be_stored_and_other_columns_may_be_computed() -> Result<()> {
