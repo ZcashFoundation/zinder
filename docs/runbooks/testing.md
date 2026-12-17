@@ -254,6 +254,11 @@ ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL='postgresql://zinder_bench:zinder_benc
     -E 'test(/schema_inspection::concurrent_change_tests::standby_replay::/)'
 ```
 
+The `ci-postgres` profile runs each standby test with no other test in
+progress. Other tests drop their schemas on the same primary, and the standby
+cancels sessions that block replay of that cleanup for longer than
+`max_standby_streaming_delay`.
+
 ### Heavy probes
 
 Coverage and mutation testing are slow. Scheduled CI runs them weekly. Edit the

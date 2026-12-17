@@ -209,13 +209,14 @@ rocksdb-tip-replay = { max-threads = 2 }
 # unit because accepted-send parity mutates the shared regtest mempool.
 node-mutating = { max-threads = 1 }
 
-# Tests that use ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL share one standby.
-# One pauses its WAL replay, and another waits for that replay to finish.
-postgres-standby = { max-threads = 1 }
-
 [[profile.ci-postgres.overrides]]
+# These tests use ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL. One pauses the
+# shared standby's WAL replay, and both wait for replay to reach the primary.
+# Other tests drop their schemas on the same primary, and replaying that
+# cleanup cancels standby sessions after max_standby_streaming_delay, so each
+# of these tests runs with no other test in progress.
 filter = "package(=zinder-postgres) & (test(=integration::postgres_canonical_store::reader_refresh_requires_readmission_after_store_rebuilds) | test(/^schema_inspection::concurrent_change_tests::standby_replay::/))"
-test-group = "postgres-standby"
+threads-required = "num-test-threads"
 
 [[profile.ci-live.overrides]]
 # This test intentionally broadcasts into the shared regtest mempool. A retry
