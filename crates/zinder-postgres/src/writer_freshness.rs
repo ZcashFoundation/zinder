@@ -4,7 +4,12 @@
 //! and readers measure its age with the same clock in the query that reads
 //! it, so writer and reader clocks never meet.
 
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant, UNIX_EPOCH},
+};
+
+use parking_lot::Mutex;
 
 use tokio_postgres::types::Type;
 use zinder_core::{
@@ -139,6 +144,7 @@ pub(crate) async fn read_writer_attestation(
     pool: &PostgresClientPool,
     store_generation: &str,
     network: Network,
+    admitted_schedules: &AdmittedScheduleCache,
 ) -> Result<Option<PostgresWriterAttestation>, PostgresStoreError> {
     let schema = pool.schema_name();
     let sql = format!(
@@ -160,39 +166,91 @@ pub(crate) async fn read_writer_attestation(
             &[(&store_generation, Type::TEXT)],
         )
         .await?;
-    rows.first()
-        .map(|row| {
-            let (network_upgrade_schedule_revision, network_upgrade_schedule_fingerprint) =
-                admitted_schedule(row, network)?;
-            Ok(PostgresWriterAttestation {
-                freshness: decode_writer_freshness_row(row)?,
-                network_upgrade_schedule_revision,
-                network_upgrade_schedule_fingerprint,
-            })
-        })
-        .transpose()
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let freshness = decode_writer_freshness_row(row)?;
+    let journal_json = row
+        .get::<_, Option<String>>(7)
+        .ok_or_else(|| PostgresStoreError::admission("missing activation_schedule_json"))?;
+    let schedule = admitted_schedules.identify(journal_json, network).await?;
+    Ok(Some(PostgresWriterAttestation {
+        freshness,
+        network_upgrade_schedule_revision: schedule.revision,
+        network_upgrade_schedule_fingerprint: schedule.fingerprint,
+    }))
 }
 
-/// The admitted schedule's revision and current-version table fingerprint.
-fn admitted_schedule(
-    row: &tokio_postgres::Row,
+/// The revision and current-version table fingerprint of an admitted
+/// schedule journal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct AdmittedScheduleIdentity {
+    revision: u64,
+    fingerprint: [u8; 32],
+}
+
+/// A persisted schedule journal and the identity it resolved to.
+type ResolvedJournal = (Arc<str>, AdmittedScheduleIdentity);
+
+/// The identity of the last admitted schedule journal a reader resolved,
+/// keyed by the journal exactly as the store persisted it.
+///
+/// Resolving a journal replays and validates every revision and hashes the
+/// whole table, so freshness reads resolve it again only when the persisted
+/// journal changed, and then off the async workers.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AdmittedScheduleCache {
+    last: Arc<Mutex<Option<ResolvedJournal>>>,
+    #[cfg(test)]
+    resolutions: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl AdmittedScheduleCache {
+    /// Returns the identity of the schedule `journal_json` persists.
+    async fn identify(
+        &self,
+        journal_json: String,
+        network: Network,
+    ) -> Result<AdmittedScheduleIdentity, PostgresStoreError> {
+        if let Some((cached_json, identity)) = &*self.last.lock()
+            && **cached_json == *journal_json
+        {
+            return Ok(*identity);
+        }
+        #[cfg(test)]
+        self.resolutions
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let journal_json: Arc<str> = Arc::from(journal_json);
+        let resolving = Arc::clone(&journal_json);
+        let identity =
+            tokio::task::spawn_blocking(move || resolve_admitted_schedule(&resolving, network))
+                .await
+                .map_err(|error| {
+                    PostgresStoreError::admission(format!(
+                        "resolving the admitted schedule failed: {error}"
+                    ))
+                })??;
+        *self.last.lock() = Some((journal_json, identity));
+        Ok(identity)
+    }
+}
+
+/// Replays and validates the persisted schedule journal and returns its
+/// admitted revision and current-version table fingerprint.
+fn resolve_admitted_schedule(
+    journal_json: &str,
     network: Network,
-) -> Result<(u64, [u8; 32]), PostgresStoreError> {
-    let journal: PersistedActivationJournal = serde_json::from_str(
-        row.get::<_, Option<&str>>(7)
-            .ok_or_else(|| PostgresStoreError::admission("missing activation_schedule_json"))?,
-    )
-    .map_err(|error| PostgresStoreError::admission(error.to_string()))?;
+) -> Result<AdmittedScheduleIdentity, PostgresStoreError> {
+    let journal: PersistedActivationJournal = serde_json::from_str(journal_json)
+        .map_err(|error| PostgresStoreError::admission(error.to_string()))?;
     journal
         .to_schedule(network)?
-        .map(|schedule| {
-            (
-                schedule.revision(),
-                schedule
-                    .activations()
-                    .fingerprint(NetworkUpgradeActivationsFingerprintVersion::CURRENT)
-                    .as_bytes(),
-            )
+        .map(|schedule| AdmittedScheduleIdentity {
+            revision: schedule.revision(),
+            fingerprint: schedule
+                .activations()
+                .fingerprint(NetworkUpgradeActivationsFingerprintVersion::CURRENT)
+                .as_bytes(),
         })
         .ok_or_else(|| PostgresStoreError::admission("empty schedule journal"))
 }
@@ -239,4 +297,62 @@ fn decode_writer_freshness_row(
         confirmed_block,
         upstream,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use zinder_core::{BlockHash, BlockHeight, BlockId, NetworkUpgradeActivations};
+    use zinder_testkit::sample_regtest_upgrade_activations;
+
+    use super::*;
+
+    /// The journal a store built with `activations` persists.
+    fn journal_json(
+        activations: &NetworkUpgradeActivations,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let journal = PersistedActivationJournal::from_activations(
+            activations.fingerprint(NetworkUpgradeActivationsFingerprintVersion::V1),
+            BlockId::new(BlockHeight::new(3), BlockHash::from_bytes([3; 32])),
+            activations,
+        );
+        Ok(serde_json::to_string(&journal)?)
+    }
+
+    /// A freshness read resolves an unchanged journal once, and a changed
+    /// journal again into the identity of its own table.
+    #[tokio::test]
+    async fn an_unchanged_journal_is_resolved_once_and_a_changed_one_again()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let original = sample_regtest_upgrade_activations();
+        let mut entries = original.activations().to_vec();
+        let last = entries.last_mut().ok_or("the sample schedule is empty")?;
+        last.activation_height = BlockHeight::new(last.activation_height.value() + 1);
+        let changed = NetworkUpgradeActivations::new(original.network(), entries)?;
+        let network = original.network();
+        let cache = AdmittedScheduleCache::default();
+
+        let first = cache.identify(journal_json(&original)?, network).await?;
+        let again = cache.identify(journal_json(&original)?, network).await?;
+        assert_eq!(first, again);
+        assert_eq!(cache.resolutions.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            first.fingerprint,
+            original
+                .fingerprint(NetworkUpgradeActivationsFingerprintVersion::CURRENT)
+                .as_bytes()
+        );
+
+        let revised = cache.identify(journal_json(&changed)?, network).await?;
+        assert_eq!(cache.resolutions.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            revised.fingerprint,
+            changed
+                .fingerprint(NetworkUpgradeActivationsFingerprintVersion::CURRENT)
+                .as_bytes()
+        );
+        assert_ne!(revised, first);
+        Ok(())
+    }
 }

@@ -90,6 +90,9 @@ pub struct PostgresMempoolReader {
     cursor_auth_key: [u8; 32],
     store_generation: Arc<str>,
     tip_certification: Arc<TipCertificationWait>,
+    /// The identity of the admitted schedule journal last read with a
+    /// writer attestation, shared by this reader's clones.
+    admitted_schedules: crate::writer_freshness::AdmittedScheduleCache,
 }
 
 impl PostgresMempoolReader {
@@ -163,6 +166,7 @@ impl PostgresMempoolReader {
             cursor_auth_key,
             store_generation,
             tip_certification: Arc::default(),
+            admitted_schedules: crate::writer_freshness::AdmittedScheduleCache::default(),
         }
     }
 
@@ -410,6 +414,7 @@ impl PostgresMempoolReader {
             &self.pool,
             &self.store_generation,
             self.network,
+            &self.admitted_schedules,
         )
         .await
     }

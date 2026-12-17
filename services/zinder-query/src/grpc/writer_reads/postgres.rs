@@ -77,6 +77,10 @@ struct CachedFreshness {
     /// some point before it answered, so counting from the request never
     /// leaves the round trip out of a later response's age.
     requested_at: Instant,
+    /// When the read answered, from which the reuse window runs, so a read
+    /// slower than [`FRESHNESS_REUSE`] still serves the callers that waited
+    /// for it.
+    completed_at: Instant,
 }
 
 /// Which cursor a mempool read decoded, which names its refusal.
@@ -442,8 +446,8 @@ where
 }
 
 /// Returns the attestation `cache` holds while it is within
-/// [`FRESHNESS_REUSE`], or awaits `read` and caches its answer from the time
-/// it was requested.
+/// [`FRESHNESS_REUSE`] of its answer, or awaits `read` and caches its answer,
+/// aged from the time it was requested.
 ///
 /// The lock is held across `read`, so concurrent misses wait for one read
 /// and reuse its answer rather than race their own reads into the cache.
@@ -453,7 +457,7 @@ async fn reuse_or_read(
 ) -> WriterAttestation {
     let mut cache = cache.lock().await;
     if let Some(cached) = *cache
-        && cached.requested_at.elapsed() < FRESHNESS_REUSE
+        && cached.completed_at.elapsed() < FRESHNESS_REUSE
     {
         return aged(cached);
     }
@@ -462,6 +466,7 @@ async fn reuse_or_read(
     let cached = CachedFreshness {
         attestation,
         requested_at,
+        completed_at: Instant::now(),
     };
     *cache = Some(cached);
     drop(cache);
@@ -589,6 +594,48 @@ mod tests {
         for attestation in served {
             assert_eq!(attestation.network_upgrade_schedule, cached);
         }
+        Ok(())
+    }
+
+    /// A miss queued behind a read slower than the reuse window reuses it.
+    ///
+    /// The window runs from the answer, not the request, so the waiting
+    /// caller does not start another serial read.
+    #[tokio::test]
+    async fn a_miss_queued_behind_a_slow_read_reuses_its_answer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cache = Arc::new(tokio::sync::Mutex::new(None));
+        let (slow_started, slow_started_rx) = tokio::sync::oneshot::channel();
+        let slow = tokio::spawn({
+            let cache = Arc::clone(&cache);
+            async move {
+                reuse_or_read(&cache, async move {
+                    let _ = slow_started.send(());
+                    tokio::time::sleep(FRESHNESS_REUSE + Duration::from_millis(100)).await;
+                    read_with_revision(1)
+                })
+                .await
+            }
+        });
+        slow_started_rx.await?;
+
+        let queued_read_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let queued = reuse_or_read(&cache, {
+            let queued_read_ran = Arc::clone(&queued_read_ran);
+            async move {
+                queued_read_ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                read_with_revision(2)
+            }
+        })
+        .await;
+        let slow = slow.await?;
+        assert!(!queued_read_ran.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            queued.network_upgrade_schedule,
+            slow.network_upgrade_schedule
+        );
+        let age = queued.freshness.age.ok_or("the read carries an age")?;
+        assert!(age >= DATABASE_AGE + FRESHNESS_REUSE);
         Ok(())
     }
 }
