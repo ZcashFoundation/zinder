@@ -305,9 +305,9 @@ fn event_numbers_compare_only_on_a_shared_history() -> TestResult {
             assert_eq!(found.standing(true), standing, "{label}");
             let work = match standing {
                 SourceStanding::Current => SchemaWork::PromoteDerived(staged),
-                SourceStanding::BehindActive | SourceStanding::BehindSource => {
-                    SchemaWork::CatchUpDerived(staged)
-                }
+                SourceStanding::BehindActive
+                | SourceStanding::BehindSource
+                | SourceStanding::FenceReorganized => SchemaWork::CatchUpDerived(staged),
                 SourceStanding::Unknown
                 | SourceStanding::CursorExpired
                 | SourceStanding::CursorExhausted

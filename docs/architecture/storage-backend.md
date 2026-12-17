@@ -1565,7 +1565,12 @@ as that generation. It records these facts:
   event it numbers committed the cursor's tip there, and otherwise
   `lineage_differs`, `event_differs`, or `unrecorded`;
 - the binding of the generation's recorded fence and replay contract:
-  `matches`, `fence_diverged`, or `replay_contract_differs`;
+  `matches`; `fence_reorganized`, when the fence left the source's branch
+  in a reorg the writer can follow because the source retains every
+  transition from the fence to the current branch and the generation keeps
+  the undo data to unwind to the fork point; `fence_diverged`, when the
+  fence left the branch and the generation cannot follow the source back,
+  or is ahead of the source; or `replay_contract_differs`;
 - the last source event the generation applied;
 - the oldest event the source retains, which is never zero;
 - optionally, the event that committed the source's tip
@@ -1612,9 +1617,10 @@ The decision classifies the evidence in this order:
 | Standing | Condition |
 | --- | --- |
 | `lineage_differs`, `cursor_event_differs`, or `cursor_unrecorded` | The stage cursor's history is not `verified`. |
-| `fence_diverged` or `replay_contract_differs` | The binding does not match. |
+| `fence_diverged` or `replay_contract_differs` | The binding is `fence_diverged` or `replay_contract_differs`. |
 | `cursor_exhausted` | The applied event is the largest event sequence, so the cursor cannot advance. |
 | `cursor_expired` | The oldest retained event is above the applied event plus one. |
+| `fence_reorganized` | The binding is `fence_reorganized`. |
 | `unknown` | No evidence, or evidence beside a READY active generation that omits its cursor, or whose cursor is from another history and has no fence order, or whose fence order is `active_off_branch` without a source tip at or above the applied event. |
 | `behind_active` | The applied event is below the verified active cursor's, or the fence order is `behind`. |
 | `behind_source` | The fence order is `active_off_branch` and the applied event is below the source tip's. |
@@ -1635,14 +1641,21 @@ the fresh generation as described under
 [Writer requests to the schema owner](#writer-requests-to-the-schema-owner).
 
 Otherwise an unfinished stage resumes, because its writer validates the
-source as it builds and again at the switch. A READY RocksDB stage at B
+source as it builds and again at the switch. That includes a
+`fence_reorganized` stage, whose writer follows the reorg as the active
+generation's writer does. A READY RocksDB stage at B
 switches only on evidence:
 
 - `unknown`: the writer performs `check_staged_source`, which records
   evidence and switches nothing.
-- `behind_active` or `behind_source`: the writer performs
-  `catch_up_derived`, because switching would move readers backwards or
-  serve a position the source has already passed.
+- `behind_active`, `behind_source`, or `fence_reorganized`: the writer
+  performs `catch_up_derived`, because switching would move readers
+  backwards, serve a position the source has already passed, or serve a
+  branch the source abandoned. A reorganized stage is unwound to the fork
+  point first, and it catches up even when its applied event is level with
+  or past the active generation's, or no active generation is READY,
+  because until it follows the reorg it has no position on the current
+  branch.
 - `current`: the writer performs `promote_derived`, and revalidates under
   exclusivity before it switches.
 

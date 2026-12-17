@@ -34,6 +34,9 @@ fn evidence_for(standing: SourceStanding) -> TestResult<SourceEvidence> {
         SourceStanding::Current => evidence(SourceBinding::Matches, 9, 1, Some(9)),
         SourceStanding::BehindActive => evidence(SourceBinding::Matches, 8, 1, Some(9)),
         SourceStanding::BehindSource => off_branch_evidence(8, Some(9)),
+        SourceStanding::FenceReorganized => {
+            evidence(SourceBinding::FenceReorganized, 9, 1, Some(9))
+        }
         SourceStanding::Unknown => evidence(SourceBinding::Matches, 9, 1, None),
         SourceStanding::LineageDiffers => evidence_with_history(CursorHistory::LineageDiffers),
         SourceStanding::CursorEventDiffers => evidence_with_history(CursorHistory::EventDiffers),
@@ -301,6 +304,7 @@ fn a_request_only_ever_stages_a_fresh_generation() -> TestResult {
         SourceStanding::Current,
         SourceStanding::BehindActive,
         SourceStanding::BehindSource,
+        SourceStanding::FenceReorganized,
     ] {
         assert_eq!(
             ReplacementRequest::for_staged_source(standing),

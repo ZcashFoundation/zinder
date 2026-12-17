@@ -1188,17 +1188,17 @@ enum StagedGeneration {
 /// rebuilds it, but its READY record and header alone never switch readers
 /// to it: the switch needs current source evidence. With none, the writer
 /// validates the source first ([`SchemaWork::CheckStagedSource`]); behind
-/// the READY active generation, or behind the source's tip when the active
-/// fence left the source's branch, it catches up first
-/// ([`SchemaWork::CatchUpDerived`]); a stage that can never become current
+/// the READY active generation, behind the source's tip when the active
+/// fence left the source's branch, or on a branch a recoverable reorg
+/// abandoned, it catches up first ([`SchemaWork::CatchUpDerived`]); a stage that can never become current
 /// is replaced ([`SchemaWork::ReplaceDerived`]); and only current evidence
 /// promotes it.
 const fn promotion_work(target: StoreHeader, standing: SourceStanding) -> SchemaWork {
     match standing {
         SourceStanding::Current => SchemaWork::PromoteDerived(target),
-        SourceStanding::BehindActive | SourceStanding::BehindSource => {
-            SchemaWork::CatchUpDerived(target)
-        }
+        SourceStanding::BehindActive
+        | SourceStanding::BehindSource
+        | SourceStanding::FenceReorganized => SchemaWork::CatchUpDerived(target),
         SourceStanding::Unknown => SchemaWork::CheckStagedSource(target),
         SourceStanding::CursorExpired
         | SourceStanding::CursorExhausted
@@ -1478,8 +1478,11 @@ pub enum SchemaWork {
     /// canonical source until it is no longer behind the READY active
     /// generation, or, when the active fence left the source's branch,
     /// until it applied the event that committed the source's tip, then
-    /// assess again. It reads the rebuild's sources but
-    /// reserves no rebuild space, and it never switches the pointer.
+    /// assess again. A stage whose own fence a recoverable reorg left
+    /// behind ([`SourceStanding::FenceReorganized`]) is first unwound to the
+    /// fork point with its undo data and then follows the current branch.
+    /// It reads the rebuild's sources but reserves no rebuild space, and it
+    /// never switches the pointer.
     CatchUpDerived(StoreHeader),
     /// `RocksDB` only: finish the promotion of a staged store that is already
     /// READY at this header, which a crash interrupted after the writer
