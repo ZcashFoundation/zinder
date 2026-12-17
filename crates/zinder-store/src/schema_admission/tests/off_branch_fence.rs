@@ -201,6 +201,58 @@ fn a_replacement_lagging_the_source_tip_catches_up() -> TestResult {
     Ok(())
 }
 
+/// An ordinary append after the source checks makes a promotable stage
+/// stale, so the source fence covers appends as well as reorgs.
+///
+/// The checks read the source's tip at block 104B, event 104, and the
+/// stage applied it: the writer may promote. With no reorg, no pruning, and
+/// no contract or history change, the canonical writer then appends block
+/// 105B at event 105. Revalidated, the same stage is `behind_source` and
+/// catches up instead, so a switch that let the append commit between its
+/// checks and its commit would serve a position the source had already
+/// passed. Once the stage applies event 105 it is current again.
+#[test]
+fn an_ordinary_append_after_the_checks_holds_the_switch() -> TestResult {
+    for identity in DERIVED {
+        let active = header(identity, 1, 1)?;
+        let context = derived_context(StoreEngine::RocksDb, identity, 1, 1)?;
+        for history in REPLACED_HISTORIES {
+            let label = format!("{identity:?} {history:?}");
+            let switch_on = |applied: u64, tip: u64| -> TestResult<Disposition> {
+                let found = reported_by(identity, abandoned_fence(history, applied, Some(tip))?);
+                Ok(context
+                    .assess(restarted_replacement(active, history, found)?)
+                    .disposition(AdmissionRole::Writer))
+            };
+            assert_eq!(
+                switch_on(SOURCE_TIP, SOURCE_TIP)?,
+                Disposition::Perform(SchemaWork::PromoteDerived(active)),
+                "{label}: at the checked tip"
+            );
+            assert_eq!(
+                reported_by(
+                    identity,
+                    abandoned_fence(history, SOURCE_TIP, Some(SOURCE_TIP + 1))?
+                )
+                .standing(identity, true),
+                SourceStanding::BehindSource,
+                "{label}: after the append"
+            );
+            assert_eq!(
+                switch_on(SOURCE_TIP, SOURCE_TIP + 1)?,
+                Disposition::Perform(SchemaWork::CatchUpDerived(active)),
+                "{label}: after the append"
+            );
+            assert_eq!(
+                switch_on(SOURCE_TIP + 1, SOURCE_TIP + 1)?,
+                Disposition::Perform(SchemaWork::PromoteDerived(active)),
+                "{label}: caught up to the appended tip"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Divergence never promotes a stage that is not itself current.
 ///
 /// A stage cursor from another history, one whose fence also left the

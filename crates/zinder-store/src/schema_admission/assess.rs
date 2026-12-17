@@ -1674,14 +1674,18 @@ pub enum SchemaWork {
     /// whose standing is not current switches nothing.
     ///
     /// The derived writer's own guards do not protect the source checks:
-    /// the canonical writer can reorganize its branch, prune retained
-    /// events, change its replay contract, or replace its history between
-    /// those checks and the switch's commit. The switch therefore holds a
-    /// canonical source fence from its source checks through its commit.
-    /// It is a guard that every canonical commit of those kinds must also
-    /// take, so none of them commits in between. An equivalent is a
-    /// validation that commits atomically with the switch and fails when
-    /// such a canonical commit landed after the source checks. On
+    /// the canonical writer can commit between those checks and the
+    /// switch's commit. An ordinary append moves the source's tip, which
+    /// leaves a stage placed at the previous tip behind it
+    /// ([`SourceStanding::BehindSource`]); a reorganization moves the
+    /// branch; pruning raises the oldest retained event; and the replay
+    /// contract or the history itself can change. The switch therefore
+    /// holds a canonical source fence from its source checks through its
+    /// commit. It is a guard that every canonical commit, an ordinary
+    /// append included, must also take, so none of them commits in between.
+    /// An equivalent is a validation that commits atomically with the
+    /// switch and fails when any canonical commit landed after the source
+    /// checks. On
     /// PostgreSQL the switching transaction takes the fence. On `RocksDB`,
     /// whose canonical store another process writes, the canonical writer
     /// grants it. A writer that cannot hold the fence, or finds that it

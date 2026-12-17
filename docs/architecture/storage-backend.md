@@ -1342,15 +1342,18 @@ and revalidates all of these:
   assessed, and that its fence is still current.
 
 The derived writer's own guards do not protect the source checks. The
-canonical writer can reorganize its branch, prune retained events, change
-its replay contract, or replace its history after the checks and before
-the switch commits. The switch therefore holds a canonical source fence
-from its source checks through its commit:
+canonical writer can commit after the checks and before the switch
+commits. An ordinary append moves the source's tip, so a stage the checks
+placed at the tip of an abandoned active fence is `behind_source` once the
+next block commits. A reorganization moves the branch, pruning raises the
+oldest retained event, and the replay contract or the history itself can
+change. The switch therefore holds a canonical source fence from its
+source checks through its commit:
 
-- The fence is a guard that every canonical commit of those kinds also
-  takes, so none of them can commit while the switch holds it. An
-  equivalent is a validation that commits atomically with the switch and
-  fails when such a canonical commit landed after the source checks.
+- The fence is a guard that every canonical commit also takes, ordinary
+  appends included, so none of them can commit while the switch holds it.
+  An equivalent is a validation that commits atomically with the switch
+  and fails when any canonical commit landed after the source checks.
 - On PostgreSQL, the switching transaction takes the fence.
 - On RocksDB, another process writes the canonical store, so the
   canonical writer grants the fence.
