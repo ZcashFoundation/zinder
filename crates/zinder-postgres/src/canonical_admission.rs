@@ -41,9 +41,9 @@ use crate::PostgresStoreError;
 use crate::connection::{PostgresClientPool, PreludeFuture, ReadPrelude};
 use crate::schema::provision_schema;
 use crate::schema_inspection::{
-    HEADER_TABLE, LEDGER_TABLE, canonical_schema_support, inspect_canonical_store_in_txn,
-    inspect_canonical_store_with_pool,
+    HEADER_TABLE, LEDGER_TABLE, inspect_canonical_store_in_txn, inspect_canonical_store_with_pool,
 };
+use crate::schema_upgrade::canonical_schema_support;
 
 const RECHECK_OPERATION: &str = "rechecking postgres canonical admission under the writer fence";
 const READER_OPERATION: &str = "admitting a postgres canonical reader snapshot";
@@ -463,7 +463,7 @@ fn is_older(admitted: AdmittedSchema, held: AdmittedSchema) -> bool {
 
 /// A runtime role performs no schema work on PostgreSQL, so any disposition
 /// other than open or refuse leaves it waiting on the store's code.
-fn require_open(
+pub(crate) fn require_open(
     assessment: &SchemaAssessment,
     disposition: Disposition,
 ) -> Result<AdmittedSchema, PostgresStoreError> {

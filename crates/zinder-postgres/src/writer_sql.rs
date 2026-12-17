@@ -435,6 +435,21 @@ async fn insert_block_headers(
     )
     .await
     .map_err(|err| PostgresStoreError::sql("inserting block_header rows", &err))?;
+    #[cfg(zinder_migration_rehearsal)]
+    txn.execute_typed(
+        &format!(
+            "INSERT INTO {schema}.{} (height, block_hash, parent_hash) \
+             SELECT * FROM unnest($1::int8[], $2::bytea[], $3::bytea[])",
+            crate::schema::REHEARSAL_TABLE
+        ),
+        &[
+            (&heights, Type::INT8_ARRAY),
+            (&hash_slices, Type::BYTEA_ARRAY),
+            (&parent_slices, Type::BYTEA_ARRAY),
+        ],
+    )
+    .await
+    .map_err(|err| PostgresStoreError::sql("inserting rehearsal rows", &err))?;
     Ok(())
 }
 

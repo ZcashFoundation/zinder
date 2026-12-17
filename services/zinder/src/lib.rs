@@ -5,7 +5,6 @@ pub mod config;
 mod darkside;
 pub mod healthcheck;
 mod http_origin;
-#[cfg(feature = "migrate")]
 mod migrate;
 pub mod ops;
 mod pir;
@@ -28,7 +27,6 @@ pub async fn main_from_env() -> ExitCode {
 async fn dispatch_cli(cli: Cli) -> ExitCode {
     match cli.command {
         Command::Healthcheck(args) => healthcheck::run_healthcheck(&args),
-        #[cfg(feature = "migrate")]
         Command::Migrate(command) => migrate::run(command).await,
         Command::Pir(cli::PirCommand::Check(args)) => pir::check(&args).await,
         Command::Config(args) => run_config_command(args),

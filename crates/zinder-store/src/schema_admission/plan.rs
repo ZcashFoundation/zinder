@@ -455,6 +455,12 @@ impl SchemaSupport {
         self.schema
     }
 
+    /// Returns the compatibility floor a fresh store records.
+    #[must_use]
+    pub const fn compat_floor(&self) -> SchemaVersion {
+        self.compat_floor
+    }
+
     /// The header a fresh store of this binary records.
     pub(super) const fn fresh_header(&self, network: Network) -> StoreHeader {
         StoreHeader::trusted(self.identity, network, self.schema, self.compat_floor)

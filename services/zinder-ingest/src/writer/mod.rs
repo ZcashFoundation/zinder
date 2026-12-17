@@ -155,6 +155,12 @@ pub enum CanonicalWriterError {
         /// Tokio blocking-task failure.
         reason: String,
     },
+    /// The blocking task that upgrades the store's schema failed.
+    #[error("canonical schema upgrade task failed: {reason}")]
+    SchemaUpgradeTaskFailed {
+        /// Tokio blocking-task failure.
+        reason: String,
+    },
     /// Shutdown was requested before the writer admitted a READY store.
     ///
     /// This is a clean stop. An unpublished construction restarts on the next
@@ -316,6 +322,35 @@ pub fn read_ready_store_summary(
         return Ok(None);
     }
     Ok(RocksDbCanonicalStore::read_ready_summary(&staging_path)?)
+}
+
+/// Upgrades the store [`read_ready_store_summary`] will read to this binary's
+/// schema, in place.
+///
+/// A staged construction that never finished is removed instead, and
+/// admission constructs it again.
+///
+/// # Errors
+///
+/// Returns [`CanonicalWriterError::Cancelled`] when `stop` ends the upgrade
+/// early. The next start continues it.
+pub fn upgrade_store_schema(
+    storage_path: &std::path::Path,
+    network: zinder_core::Network,
+    resource_budget: zinder_store::RocksDbResourceBudget,
+    stop: impl Fn() -> bool,
+) -> Result<(), CanonicalWriterError> {
+    let staging_path = construction_staging_path(storage_path);
+    let staged = !path_exists(storage_path)?;
+    let path = if staged { &staging_path } else { storage_path };
+    match RocksDbCanonicalStore::upgrade_schema(path, network, resource_budget, stop) {
+        Ok(zinder_store::SchemaUpgrade::Stopped) => Err(CanonicalWriterError::Cancelled),
+        Err(CanonicalStoreError::StoreNotReady { .. }) if staged => {
+            remove_unpublished_staging(path)
+        }
+        Ok(_) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Reports whether construction stopped before it created a database.

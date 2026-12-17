@@ -2310,6 +2310,26 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
                       `ZINDER_STORAGE__POSTGRES__WRITE_URL` and rejected in `--readers-only` mode.",
     },
     EnvVarDoc {
+        name: "ZINDER_STORAGE__POSTGRES__MIGRATE_URL",
+        toml_path: "storage.postgres.migrate_url",
+        used_by: &["zinder migrate"],
+        requirement: Requirement::ConditionalOn("zinder migrate apply"),
+        sensitive: true,
+        description: "PostgreSQL connection URL (`postgres://...`) of the schema owner. Only \
+                      `zinder migrate apply` reads it, and `zinder index` and `zinder serve` pass \
+                      it to no role. Mutually exclusive with \
+                      `ZINDER_STORAGE__POSTGRES__MIGRATE_URL_PATH`. Redacted in structured logs.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_STORAGE__POSTGRES__MIGRATE_URL_PATH",
+        toml_path: "storage.postgres.migrate_url_path",
+        used_by: &["zinder migrate"],
+        requirement: Requirement::ConditionalOn("zinder migrate apply"),
+        sensitive: false,
+        description: "Path to a file containing the schema owner's PostgreSQL connection URL. \
+                      Mutually exclusive with `ZINDER_STORAGE__POSTGRES__MIGRATE_URL`.",
+    },
+    EnvVarDoc {
         name: "ZINDER_STORAGE__POSTGRES__WRITER_ID",
         toml_path: "storage.postgres.writer_id",
         used_by: &["zinder-ingest"],

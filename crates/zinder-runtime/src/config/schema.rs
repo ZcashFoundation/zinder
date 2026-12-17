@@ -107,6 +107,12 @@ impl ZinderConfig {
         if self.storage.postgres.write_url_path.is_some() {
             forbidden.push("storage.postgres.write_url_path".to_owned());
         }
+        if self.storage.postgres.migrate_url.is_some() {
+            forbidden.push("storage.postgres.migrate_url".to_owned());
+        }
+        if self.storage.postgres.migrate_url_path.is_some() {
+            forbidden.push("storage.postgres.migrate_url_path".to_owned());
+        }
         if self.wallet.postgres.write_url.is_some() {
             forbidden.push("wallet.postgres.write_url".to_owned());
         }
@@ -382,6 +388,32 @@ fn extract_role_secrets(
     );
 }
 
+fn extract_wallet_postgres_secrets(
+    non_secret: &mut ZinderConfig,
+    secret_env: &mut BTreeMap<String, SecretString>,
+) {
+    extract_secret_input(
+        &mut non_secret.wallet.postgres.read_url,
+        "ZINDER_WALLET__POSTGRES__READ_URL",
+        secret_env,
+    );
+    extract_utf8_path(
+        &mut non_secret.wallet.postgres.read_url_path,
+        "ZINDER_WALLET__POSTGRES__READ_URL_PATH".to_owned(),
+        secret_env,
+    );
+    extract_secret_input(
+        &mut non_secret.wallet.postgres.write_url,
+        "ZINDER_WALLET__POSTGRES__WRITE_URL",
+        secret_env,
+    );
+    extract_utf8_path(
+        &mut non_secret.wallet.postgres.write_url_path,
+        "ZINDER_WALLET__POSTGRES__WRITE_URL_PATH".to_owned(),
+        secret_env,
+    );
+}
+
 fn extract_storage_secrets(
     non_secret: &mut ZinderConfig,
     secret_env: &mut BTreeMap<String, SecretString>,
@@ -407,6 +439,16 @@ fn extract_storage_secrets(
         secret_env,
     );
     extract_secret_input(
+        &mut non_secret.storage.postgres.migrate_url,
+        "ZINDER_STORAGE__POSTGRES__MIGRATE_URL",
+        secret_env,
+    );
+    extract_utf8_path(
+        &mut non_secret.storage.postgres.migrate_url_path,
+        "ZINDER_STORAGE__POSTGRES__MIGRATE_URL_PATH".to_owned(),
+        secret_env,
+    );
+    extract_secret_input(
         &mut non_secret.storage.postgres.ssl_root_cert_pem,
         "ZINDER_STORAGE__POSTGRES__SSL_ROOT_CERT_PEM",
         secret_env,
@@ -416,26 +458,7 @@ fn extract_storage_secrets(
         "ZINDER_STORAGE__POSTGRES__SSL_ROOT_CERT_PATH".to_owned(),
         secret_env,
     );
-    extract_secret_input(
-        &mut non_secret.wallet.postgres.read_url,
-        "ZINDER_WALLET__POSTGRES__READ_URL",
-        secret_env,
-    );
-    extract_utf8_path(
-        &mut non_secret.wallet.postgres.read_url_path,
-        "ZINDER_WALLET__POSTGRES__READ_URL_PATH".to_owned(),
-        secret_env,
-    );
-    extract_secret_input(
-        &mut non_secret.wallet.postgres.write_url,
-        "ZINDER_WALLET__POSTGRES__WRITE_URL",
-        secret_env,
-    );
-    extract_utf8_path(
-        &mut non_secret.wallet.postgres.write_url_path,
-        "ZINDER_WALLET__POSTGRES__WRITE_URL_PATH".to_owned(),
-        secret_env,
-    );
+    extract_wallet_postgres_secrets(non_secret, secret_env);
     extract_redacted_url(
         &mut non_secret.storage.segment_store.public_base_url,
         "ZINDER_STORAGE__SEGMENT_STORE__PUBLIC_BASE_URL",

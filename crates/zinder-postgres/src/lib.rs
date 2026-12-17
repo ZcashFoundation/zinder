@@ -18,6 +18,7 @@ mod reader_segments;
 mod reorg_halt;
 mod schema;
 mod schema_inspection;
+mod schema_upgrade;
 mod segment_sealer;
 mod spent_outputs;
 mod tls;
@@ -48,7 +49,10 @@ pub use schema::{
     CANONICAL_SCHEMA_FORMAT_VERSION, CANONICAL_SCHEMA_FORMAT_VERSION_U16,
     CANONICAL_SCHEMA_REPLAY_CONTRACT, render_schema_ddl, validate_schema_name,
 };
-pub use schema_inspection::{canonical_schema_support, inspect_canonical_store};
+pub use schema_inspection::inspect_canonical_store;
+pub use schema_upgrade::{
+    CanonicalSchemaUpgrade, canonical_schema_support, upgrade_canonical_schema,
+};
 
 /// Checks the canonical inventory inside a transaction the caller holds,
 /// after its admission and before its first versioned read.

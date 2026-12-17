@@ -100,6 +100,6 @@ pub use writer::upgrade_park::DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL;
 pub use writer::{
     CanonicalWriterConfig, CanonicalWriterError, admit_canonical_store,
     configured_first_available_height, follow_admitted_canonical_store, read_ready_store_summary,
-    run_canonical_writer, run_canonical_writer_with_control,
+    run_canonical_writer, run_canonical_writer_with_control, upgrade_store_schema,
 };
 pub use zinder_runtime::container_memory_budget_bytes;

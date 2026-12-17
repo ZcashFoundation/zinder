@@ -4,18 +4,11 @@ use std::path::Path;
 
 use super::{CanonicalStoreError, RocksDbCanonicalStore};
 use crate::{
-    schema_admission::{SchemaSupport, StoreEngine, StoreIdentity, StoreObservation},
+    schema_admission::StoreObservation,
     store_header_file::{self, StoreLocationError},
 };
 
 impl RocksDbCanonicalStore {
-    /// Returns the canonical `RocksDB` schema this binary supports: the 1.x
-    /// baseline, with no upgrade steps.
-    #[must_use]
-    pub const fn schema_support() -> SchemaSupport {
-        SchemaSupport::baseline(StoreEngine::RocksDb, StoreIdentity::Canonical)
-    }
-
     /// Observes the store at `path` for schema admission.
     ///
     /// It reads the store's header file and never opens the database, so it

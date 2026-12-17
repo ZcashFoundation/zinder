@@ -32,18 +32,18 @@ use crate::{
     store_header_file::{Rebuild, STORE_HEADER_FILE_NAME, replace},
 };
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-const NETWORK: Network = Network::ZcashTestnet;
+pub(super) const NETWORK: Network = Network::ZcashTestnet;
 const REORG_WINDOW: u32 = 2;
 #[cfg(unix)]
 const CRASH_CHILD: &str = "canonical_store::schema_open_tests::build_crash_child_process";
 
-fn schema(number: u16) -> TestResult<SchemaVersion> {
+pub(super) fn schema(number: u16) -> TestResult<SchemaVersion> {
     SchemaVersion::new(number).ok_or_else(|| "schema zero".into())
 }
 
-fn header(network: Network, written: u16, floor: u16) -> TestResult<StoreHeader> {
+pub(super) fn header(network: Network, written: u16, floor: u16) -> TestResult<StoreHeader> {
     StoreHeader::new(
         StoreIdentity::Canonical,
         network,
@@ -62,7 +62,7 @@ fn activations() -> TestResult<NetworkUpgradeActivations> {
     Ok(super::test_network_upgrade_activations(NETWORK)?)
 }
 
-fn load(path: &Path) -> TestResult<RocksDbCanonicalBuilder> {
+pub(super) fn load(path: &Path) -> TestResult<RocksDbCanonicalBuilder> {
     loaded_build(path, REORG_WINDOW, BlockHeight::new(4))
 }
 
@@ -74,7 +74,7 @@ fn publish(builder: RocksDbCanonicalBuilder) -> TestResult<RocksDbCanonicalStore
 }
 
 /// Publishes a READY store at `path` and closes it.
-fn closed_store(path: &Path) -> TestResult {
+pub(super) fn closed_store(path: &Path) -> TestResult {
     drop(publish(load(path)?)?);
     Ok(())
 }
@@ -93,11 +93,13 @@ fn open_writer_with(
     ))
 }
 
-fn open_writer(path: &Path) -> TestResult<Result<RocksDbCanonicalStore, CanonicalStoreError>> {
+pub(super) fn open_writer(
+    path: &Path,
+) -> TestResult<Result<RocksDbCanonicalStore, CanonicalStoreError>> {
     open_writer_with(path, &activations()?)
 }
 
-fn open_reader(
+pub(super) fn open_reader(
     path: &Path,
     secondary: &Path,
 ) -> TestResult<Result<RocksDbCanonicalSecondary, CanonicalStoreError>> {
@@ -116,7 +118,7 @@ fn open_reader(
     .map(|(secondary, _)| secondary))
 }
 
-fn disposition<T>(outcome: Result<T, CanonicalStoreError>) -> TestResult<Disposition> {
+pub(super) fn disposition<T>(outcome: Result<T, CanonicalStoreError>) -> TestResult<Disposition> {
     match outcome {
         Err(CanonicalStoreError::SchemaNotAdmitted { disposition, .. }) => Ok(*disposition),
         Err(other) => Err(format!("expected a schema disposition, got {other}").into()),

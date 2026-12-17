@@ -22,7 +22,13 @@ use super::{
 };
 use crate::RawBlobRetention;
 
-pub(super) const CANONICAL_DATA_COLUMN_FAMILIES: [&str; 15] = [
+const DATA_FAMILY_COUNT: usize = if cfg!(zinder_migration_rehearsal) {
+    16
+} else {
+    15
+};
+
+pub(super) const CANONICAL_DATA_COLUMN_FAMILIES: [&str; DATA_FAMILY_COUNT] = [
     BLOCK_HEADER_COLUMN_FAMILY,
     BLOCK_HASH_INDEX_COLUMN_FAMILY,
     TRANSACTION_LOCATION_COLUMN_FAMILY,
@@ -38,6 +44,8 @@ pub(super) const CANONICAL_DATA_COLUMN_FAMILIES: [&str; 15] = [
     BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY,
     BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY,
     LIGHT_CLIENT_PROOF_COLUMN_FAMILY,
+    #[cfg(zinder_migration_rehearsal)]
+    super::rehearsal_step::BLOCK_SUMMARY_COLUMN_FAMILY,
 ];
 
 pub(super) const CANONICAL_STAGED_SST_FAMILIES: [&str; 8] = [

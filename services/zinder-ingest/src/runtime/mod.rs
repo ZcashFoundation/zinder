@@ -1345,6 +1345,30 @@ fn connect_node_set(
 /// Endpoint failover handles, present only with `[node_fallbacks.N]`.
 type AdmittedNodeFailover = Option<(NodeFailover, NodeEndpointMonitor<IngestNodeEndpoint>)>;
 
+/// Upgrades the canonical `RocksDB` store before anything else opens it.
+///
+/// The upgrade runs on a blocking thread, so the operational endpoint keeps
+/// answering. Dropping this future stops the upgrade at its next batch.
+async fn upgrade_rocksdb_store(
+    config: &crate::IngestRuntimeConfig,
+) -> Result<(), crate::CanonicalWriterError> {
+    let stop = CancellationToken::new();
+    let _stop_on_drop = stop.clone().drop_guard();
+    let storage_path = config.storage_path.clone();
+    let (network, resource_budget) = (config.node.network, config.canonical_rocksdb_budget);
+    tokio::task::spawn_blocking(move || {
+        crate::upgrade_store_schema(&storage_path, network, resource_budget, || {
+            stop.is_cancelled()
+        })
+    })
+    .await
+    .map_err(
+        |error| crate::CanonicalWriterError::SchemaUpgradeTaskFailed {
+            reason: error.to_string(),
+        },
+    )?
+}
+
 async fn read_node_admission_store_summary(
     config: &crate::IngestRuntimeConfig,
 ) -> Result<Option<zinder_store::CanonicalReadyStoreSummary>, IngestConfigError> {
@@ -1368,6 +1392,7 @@ async fn read_node_admission_store_summary(
             .await
             .map_err(crate::CanonicalWriterError::from)?
         } else {
+            upgrade_rocksdb_store(config).await?;
             crate::read_ready_store_summary(storage_path)?
                 .map(|store| store.opened_with_reorg_policy(storage_path, configured_reorg_policy))
                 .transpose()

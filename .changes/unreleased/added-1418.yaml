@@ -1,0 +1,7 @@
+kind: added
+body: 'A canonical store can now upgrade to a newer schema without a rebuild. On RocksDB, `zinder index` and `zinder serve` upgrade the store when they start. On PostgreSQL, the schema owner runs `zinder migrate apply` with the new `storage.postgres.migrate_url` or `storage.postgres.migrate_url_path` setting. An interrupted upgrade resumes where it stopped. This release does not change the canonical schema through an upgrade step, so it needs no action. `zinder migrate status` and `zinder migrate plan` report what a store needs.'
+time: 2026-12-17T21:00:00Z
+custom:
+    Bump: minor
+    PR: "1418"
+    Upgrade: compatible

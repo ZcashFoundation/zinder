@@ -2758,6 +2758,8 @@ async fn delete_suffix_from_height_txn(
         "tree_state_checkpoint",
         "block_spent_output",
         "block_spent_output_script",
+        #[cfg(zinder_migration_rehearsal)]
+        crate::schema::REHEARSAL_TABLE,
     ]
     .into_iter()
     .chain(proof_table)

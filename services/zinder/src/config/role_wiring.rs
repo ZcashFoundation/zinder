@@ -308,6 +308,9 @@ fn apply_storage_wiring(storage: &mut StorageSection, wiring: &RoleWiring) -> bo
     if wiring.full_blocks {
         storage.full_blocks = Some(true);
     }
+    // No runtime role receives the schema owner's credentials.
+    storage.postgres.migrate_url = None;
+    storage.postgres.migrate_url_path = None;
     if wiring.storage_engine == StorageEngine::Postgres {
         return false;
     }

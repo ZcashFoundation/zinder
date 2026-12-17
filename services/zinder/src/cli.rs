@@ -50,10 +50,7 @@ pub enum Command {
     Config(ConfigArgs),
     /// Probe the operational `/healthz` or `/readyz` HTTP endpoint.
     Healthcheck(HealthcheckArgs),
-    /// Inspect canonical store schema admission without changing the store.
-    ///
-    /// Built only with the `migrate` feature: 0.x releases do not ship it.
-    #[cfg(feature = "migrate")]
+    /// Inspect or upgrade the canonical store's schema.
     #[command(subcommand)]
     Migrate(MigrateCommand),
     /// Inspect a private information retrieval (PIR) service alongside Zinder.
@@ -64,27 +61,32 @@ pub enum Command {
     Dev(DevCommand),
 }
 
-/// Read-only canonical schema inspection under `zinder migrate`.
+/// Canonical schema inspection and upgrades under `zinder migrate`.
 ///
-/// Neither command creates, repairs, or migrates a store, takes its exclusive
-/// lock or writer lease, or contacts the node. On PostgreSQL, inspection holds
-/// a transaction-scoped `ACCESS SHARE` lock on each metadata table it reads.
-/// A 1.x build adds the commands that change a store.
-#[cfg(feature = "migrate")]
+/// No command contacts the node. `status` and `plan` change nothing and take
+/// neither the store's exclusive lock nor a writer lease. On PostgreSQL they
+/// hold a transaction-scoped `ACCESS SHARE` lock on each metadata table they
+/// read.
 #[derive(Debug, Subcommand)]
 pub enum MigrateCommand {
     /// Report the canonical store's schema admission for this binary.
     Status(MigrateStatusArgs),
     /// Explain who acts next, what they do, and what is still unknown.
     Plan(MigrateScopeArgs),
+    /// Upgrade the PostgreSQL canonical store to this binary's schema.
+    ///
+    /// Connects as the schema owner through `storage.postgres.migrate_url*`.
+    /// It stops the store's writers and readers until it finishes, and
+    /// continues a step that an earlier run left unfinished. A `RocksDB`
+    /// store needs no command: `zinder index` upgrades it when it starts.
+    Apply(MigrateScopeArgs),
 }
 
-/// Store selection shared by `zinder migrate status` and `zinder migrate plan`.
+/// Store selection shared by every `zinder migrate` command.
 ///
 /// The store, engine, and network come from the same configuration
-/// `zinder index` and the readers load. PostgreSQL is inspected through
-/// `storage.postgres.read_url*` only.
-#[cfg(feature = "migrate")]
+/// `zinder index` and the readers load. `status` and `plan` read PostgreSQL
+/// through `storage.postgres.read_url*` only.
 #[derive(Clone, Debug, Args)]
 pub struct MigrateScopeArgs {
     /// Base data directory from which the canonical store path derives.
@@ -96,7 +98,6 @@ pub struct MigrateScopeArgs {
 }
 
 /// Options for `zinder migrate status`.
-#[cfg(feature = "migrate")]
 #[derive(Clone, Debug, Args)]
 pub struct MigrateStatusArgs {
     /// Store selection.
