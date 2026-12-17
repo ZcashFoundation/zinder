@@ -1255,9 +1255,9 @@ builds the replacement store beside the active one and swaps it in at
 READY.
 
 The projector or materializer rebuilds the data in the staged generation
-from its sources and verifies it, then promotes it. That `UPDATE` on the
-pointer is the only DML the writer holds outside the generation's own
-tables; it never changes a header row and never drops or recreates a
+from its sources and verifies it, then promotes it. Outside the
+generation's own tables, the writer holds DML only for that `UPDATE` on the
+pointer and for the active generation's writer fence row; it never changes a header row and never drops or recreates a
 schema. Readers find the new generation already granted to them. The
 previous generation stays intact, and only the owner retires it. Until
 promotion the staged generation serves nothing, and readers the active
@@ -1365,7 +1365,10 @@ older binary that is still running. Before the switching transaction reads
 the active generation's position or rows, it takes that generation's writer
 fence, which every one of its commits takes, and holds it through the
 commit. The reads happen after the fence is granted, so a commit that
-landed first is seen. On RocksDB, one exclusive writer owns both
+landed first is seen. The switch also ends that writer's term in the same
+transaction, by advancing the fence token. A writer that was waiting for the
+fence then finds its token superseded and writes nothing, so the previous
+generation stays as the switch left it. On RocksDB, one exclusive writer owns both
 generations.
 
 The derived writer's own guards do not protect the source checks. The

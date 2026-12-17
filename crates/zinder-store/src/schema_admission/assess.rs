@@ -1672,8 +1672,9 @@ pub enum SchemaWork {
     /// readiness guard, and its next assessment keeps the published floor.
     ///
     /// On PostgreSQL the writer holds no schema privileges and runs no DDL;
-    /// that pointer `UPDATE` is the only DML it is granted outside the
-    /// generation's tables. On `RocksDB` the writer first marks the verified
+    /// that pointer `UPDATE`, and one on the active generation's writer
+    /// fence row, are the only DML it is granted outside the generation's
+    /// tables. On `RocksDB` the writer first marks the verified
     /// store READY durably and then swaps it in through the same guarded
     /// compare-and-switch on its separate active-set pointer; a crash between
     /// the two leaves [`Self::PromoteDerived`] to finish. The previous
@@ -1715,7 +1716,9 @@ pub enum SchemaWork {
     /// On PostgreSQL another writer can still commit to the READY active
     /// generation, so the switching transaction takes that generation's
     /// writer fence before it reads its position or rows, and holds it
-    /// through its commit. It compares retained consumer history under that
+    /// through its commit. It advances that fence's token in the same
+    /// transaction, so a writer that was waiting for it finds its term
+    /// ended and never changes the previous generation. It compares retained consumer history under that
     /// fence, before it takes the source fence below, so the source fence
     /// covers only checks of bounded size. Under the source fence it then
     /// verifies every cursor of both generations again, each independent
