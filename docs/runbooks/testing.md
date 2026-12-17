@@ -856,8 +856,10 @@ stops the proxy, and checks that a broadcast moves to the fallback with cause
 `node_unreachable`.
 
 On this chain the [wallet handshake gate](#wallet-handshake-gate-at-nu7)
-replays wallet client checks across Ironwood and NU7 activation. Real clients
-cross NU7 in the lanes under [Certify a consumer](#certify-a-consumer).
+replays wallet client checks at heights 139, 140, and 141, across NU7
+activation. Every sampled height is past Ironwood activation, so the gate does
+not check the Ironwood transition. Real clients cross NU7 in the lanes under
+[Certify a consumer](#certify-a-consumer).
 
 #### NU7 broadcast burst
 
@@ -1657,7 +1659,7 @@ To certify a named consumer:
 | Zkool | lightwalletd | [Zkool engine lifecycle](../../scripts/wallet-clients/README.md), one case per internal-address setting |
 | Vizor | lightwalletd | [Vizor engine build and replay](../../scripts/wallet-clients/vizor.md), with an NU7-era Vizor build in place of the pinned pre-NU7 comparison build |
 | Zallet | Native `ChainIndex` and `WalletIndex` | [Native lifecycle adapter](#gate-a-real-wallet-lifecycle) and the [stale-view recovery case](#compare-wallet-correctness-across-releases) |
-| zcash-devtool | lightwalletd | [zcash-devtool case](#gate-a-real-wallet-lifecycle), with an NU7-era revision on `deploy/zebra/regtest.toml` in place of the pinned pre-NU7 comparison revision |
+| zcash-devtool | lightwalletd | [zcash-devtool case](#gate-a-real-wallet-lifecycle), with an NU7-era revision on `deploy/zebra/regtest.toml` in place of the pinned pre-NU7 comparison revision. First update the adapter's schedule check, as that case describes |
 | librustzcash | lightwalletd | Schema-v2 lifecycle that drives an NU7-era `zcash_client_backend` `sync::run` over `zcash_client_sqlite`. [Darkside in wallet SDK CI](#run-darkside-in-wallet-sdk-ci) and the wallet handshake gate support it but do not by themselves certify a client |
 
 Keep these claims apart, each with its own receipt:
@@ -2217,7 +2219,12 @@ same retention policy before starting the wallet.
 The pinned zcash-devtool revision and the all-at-one fixture predate NU7, so
 this case compares releases. To certify zcash-devtool, substitute an NU7-era
 revision and a fixture on `deploy/zebra/regtest.toml`, as
-[Certify a consumer](#certify-a-consumer) describes.
+[Certify a consumer](#certify-a-consumer) describes. That needs an adapter
+update first: `run-devtool-regtest.py` runs
+[`devtool-regtest.py`](../../scripts/wallet-clients/devtool-regtest.py), whose
+`verify_chain` accepts only every upgrade through NU6.3 at height 1 and
+refuses a chain that activates NU7. It fails on that schedule before any
+wallet step runs.
 
 To run the pinned zcash-devtool case, start the all-at-one Regtest fixture and
 set `fixture_ready` to its `ready.initial.json`. From the Zinder checkout, build
