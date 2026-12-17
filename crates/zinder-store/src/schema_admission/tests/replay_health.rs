@@ -13,9 +13,10 @@ use super::*;
 const VIEWS: StoreIdentity = StoreIdentity::MaterializedViews;
 
 /// Verified evidence for a stage at the READY active generation's event 9,
-/// so only the binding tells a stopped stage from a current one.
+/// both with finished transitions, so only the binding tells a stopped
+/// stage from a current one.
 fn level_with_active(binding: SourceBinding) -> TestResult<SourceEvidence> {
-    evidence(binding, 9, 1, Some(9))
+    finished_evidence(binding, 9, 1)
 }
 
 /// A stopped replay outranks every verdict on the source, and every other
@@ -25,7 +26,7 @@ fn a_stopped_replay_requires_a_fresh_generation_whatever_its_source_says() -> Te
     let stopped = level_with_active(SourceBinding::ReplayStopped)?;
     for active_ready in [true, false] {
         assert_eq!(
-            stopped.standing(active_ready),
+            stopped.standing(VIEWS, active_ready),
             SourceStanding::ReplayStopped
         );
     }
@@ -36,12 +37,12 @@ fn a_stopped_replay_requires_a_fresh_generation_whatever_its_source_says() -> Te
         CursorHistory::Unrecorded,
     ] {
         let foreign = SourceEvidence::new(history, SourceBinding::ReplayStopped, 9, floor);
-        assert_eq!(foreign.standing(true), SourceStanding::ReplayStopped);
+        assert_eq!(foreign.standing(VIEWS, true), SourceStanding::ReplayStopped);
     }
     // An exhausted or expired cursor changes nothing about a stopped stage.
     for (applied, oldest) in [(u64::MAX, 1), (8, 10)] {
         assert_eq!(
-            evidence(SourceBinding::ReplayStopped, applied, oldest, Some(9))?.standing(true),
+            evidence(SourceBinding::ReplayStopped, applied, oldest, Some(9))?.standing(VIEWS, true),
             SourceStanding::ReplayStopped
         );
     }
@@ -54,7 +55,7 @@ fn a_stopped_replay_requires_a_fresh_generation_whatever_its_source_says() -> Te
         ),
     ] {
         let found = level_with_active(binding)?;
-        assert_eq!(found.standing(true), healthy, "{binding:?}");
+        assert_eq!(found.standing(VIEWS, true), healthy, "{binding:?}");
         assert!(!healthy.requires_fresh_generation(), "{binding:?}");
     }
     Ok(())
