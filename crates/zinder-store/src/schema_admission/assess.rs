@@ -926,7 +926,7 @@ pub enum AdmissionDecision {
     },
     /// Work is pending, but this process lacks the space or inputs for an
     /// upgrade or a derived rebuild, or the binary schema needed to finish a
-    /// rebuild or an interrupted RocksDB promotion.
+    /// rebuild or an interrupted `RocksDB` promotion.
     /// If this process is the actor, it refuses with the first unmet
     /// requirement; other roles wait, because what they lack does not
     /// matter. A PostgreSQL schema owner opens a blocked derived rebuild,
