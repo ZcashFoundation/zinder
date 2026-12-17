@@ -27,6 +27,9 @@ const UNFINISHED: TransitionProgress = TransitionProgress::Unfinished;
 /// Verified evidence for a stage that applied through `applied`, beside a
 /// READY active generation at verified event 9 with `active_progress` and
 /// `fence_order`, the stage reporting `staged_progress`.
+///
+/// The stage covers the active generation's independently replayed
+/// consumer history, so only transition progress and position decide here.
 fn level(
     applied: u64,
     staged_progress: Option<TransitionProgress>,
@@ -47,7 +50,8 @@ fn level(
         applied,
         floor,
     )
-    .with_active_cursor(active);
+    .with_active_cursor(active)
+    .with_consumer_history(ConsumerHistory::Covered);
     Ok(staged_progress.map_or(evidence, |progress| {
         evidence.with_transition_progress(progress)
     }))
@@ -493,15 +497,17 @@ fn transition_progress_is_reported_only_where_read() -> TestResult {
         None,
     )?)))?;
     assert!(
-        reported
-            .contains(r#""fence_order":null,"transition":"finished"},"transition":"unfinished"}"#),
+        reported.contains(concat!(
+            r#""fence_order":null,"transition":"finished"},"transition":"unfinished","#,
+            r#""consumer_history":"covered"}"#
+        )),
         "{reported}"
     );
     let unproven =
         json(&context.assess(pair.with_staged_source_evidence(level(9, None, None, None)?)))?;
     assert!(
         unproven.contains(
-            r#""active_cursor":{"history":"verified","applied_event":9,"fence_order":null}},"#
+            r#""active_cursor":{"history":"verified","applied_event":9,"fence_order":null},"consumer_history":"covered"},"#
         ) && !unproven.contains(r#""transition""#),
         "{unproven}"
     );
