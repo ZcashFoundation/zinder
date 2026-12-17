@@ -103,6 +103,15 @@ pub mod upgrade_park_fixture;
 pub mod wallet_serving_store_fixture;
 
 pub use block_fixtures::{BLOCK_FIXTURES, fixture_block_bytes};
+
+/// Post-quantum lookup-string vectors: ZIP 316 Revision 2 `tu` addresses
+/// with one post-quantum receiver, with and without metadata items, and
+/// strings a server must refuse, for every network.
+///
+/// The one copy lives at `test-vectors/pq_ua_lookup_vectors.json` in the workspace, which
+/// `zinder-core`'s tests read directly.
+pub const PQ_UA_LOOKUP_VECTORS: &str =
+    include_str!("../../../test-vectors/pq_ua_lookup_vectors.json");
 pub use block_merkle_root::{
     child_block_with_coinbase_height, recompute_block_merkle_root, regtest_genesis_block_bytes,
 };
@@ -137,6 +146,7 @@ pub use mock_node_source::{MockNodeFault, MockNodeSource};
 pub use mock_transaction_broadcaster::MockTransactionBroadcaster;
 pub use native_index_clients::NativeIndexClients;
 pub use network_upgrade_fixtures::{
+    ZEBRA_MAINNET_BLOCKCHAIN_INFO, ZEBRA_TESTNET_BLOCKCHAIN_INFO, compiled_schedule_divergences,
     local_network_from_activations, sample_regtest_upgrade_activations,
 };
 pub use note_commitment_chain::{commitment_tree_checkpoints, with_note_commitments};

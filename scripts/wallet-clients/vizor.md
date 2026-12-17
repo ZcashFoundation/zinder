@@ -12,6 +12,8 @@ NU6.3 at height 250, and leave NU7 inactive. Start past height 250. Keep the
 fixture's readiness receipt. Each case mines more than 100 blocks for mature
 coinbase outputs. The Linux tracer requires `strace`.
 
+Vizor v0.0.65 and this schedule predate NU7, so this campaign compares releases and cannot certify Vizor against a current release. A certification run builds an NU7-era Vizor release on `deploy/zebra/regtest.toml`, as [Certify a consumer](../../docs/runbooks/testing.md#certify-a-consumer) describes.
+
 Set `vizor_archive` to the downloaded source archive and `fixture` to the directory
 containing the ready receipt. The builder checks the archive SHA-256 before it
 extracts the source. Its Rust build requires native development headers, including

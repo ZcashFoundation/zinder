@@ -2,7 +2,7 @@
 //! and settlement fold.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     num::NonZeroU64,
 };
 
@@ -34,6 +34,8 @@ use crate::{
         validate_transition_logical_byte_limit,
     },
 };
+
+mod replay_window;
 
 /// Failure while planning or applying a wallet projection transition across a
 /// [`WalletTransitionRead`] or [`WalletTransitionStore`] seam.
@@ -591,7 +593,15 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
             });
         }
         let mut expected_heights = range.into_iter();
-        for replay_entry in replay_rows {
+        let mut replay_rows = replay_rows.into_iter().peekable();
+        let mut window = VecDeque::new();
+        loop {
+            if window.is_empty() {
+                self.fill_replay_window(&mut replay_rows, &mut window)?;
+            }
+            let Some(replay_entry) = window.pop_front() else {
+                break;
+            };
             let replay = replay_entry.map_err(WalletTransitionError::Store)?;
             let expected_height =
                 expected_heights
@@ -1900,11 +1910,32 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
         facts: &CanonicalBlockFacts,
         block: BlockId,
     ) -> Result<(), WalletTransitionError<S::Error>> {
-        let mut created_in_block: BTreeMap<WalletOutpointKey, (TransparentLockHash, u64)> =
-            BTreeMap::new();
-        let mut addr_unspent_keys = BTreeSet::new();
-        let mut balance_addresses = BTreeSet::new();
-        let mut addr_tx_keys = BTreeSet::new();
+        let mut keys = AddressPrefetchKeys::default();
+        self.collect_block_address_keys(facts, block.height, &mut BTreeMap::new(), &mut keys);
+        self.prefetch_collected_address_sets(
+            keys.unspent_by_address,
+            keys.balance_addresses,
+            keys.address_transactions,
+        )
+    }
+
+    /// Adds the address-family keys that applying `facts` at `height` reads.
+    ///
+    /// `created_earlier` holds the outputs created by blocks applied before
+    /// `facts` in the same prefetch, and gains this block's outputs.
+    fn collect_block_address_keys(
+        &self,
+        facts: &CanonicalBlockFacts,
+        height: BlockHeight,
+        created_earlier: &mut BTreeMap<WalletOutpointKey, (TransparentLockHash, u64)>,
+        keys: &mut AddressPrefetchKeys,
+    ) {
+        let AddressPrefetchKeys {
+            unspent_by_address: addr_unspent_keys,
+            balance_addresses,
+            address_transactions: addr_tx_keys,
+        } = keys;
+        let created_in_block = created_earlier;
 
         for (tx_idx, transaction) in facts.transactions.iter().enumerate() {
             let Ok(tx_index_in_block) = u32::try_from(tx_idx) else {
@@ -1946,9 +1977,7 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
                 let lock_hash = output.lock.lock_hash();
                 created_in_block.insert(key, (lock_hash, output.value_zat));
                 addr_unspent_keys.insert(WalletAddressUnspentOutputKey::from_parts(
-                    lock_hash,
-                    block.height,
-                    outpoint,
+                    lock_hash, height, outpoint,
                 ));
                 if output.value_zat > 0 {
                     balance_addresses.insert(lock_hash);
@@ -1958,13 +1987,11 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
             for lock_hash in tx_touched {
                 addr_tx_keys.insert(WalletAddressTransactionKey::new(
                     lock_hash,
-                    block.height,
+                    height,
                     tx_index_in_block,
                 ));
             }
         }
-
-        self.prefetch_collected_address_sets(addr_unspent_keys, balance_addresses, addr_tx_keys)
     }
 
     fn prefetch_collected_address_sets(
@@ -2481,6 +2508,14 @@ fn collect_block_outpoints(
         }
     }
     (spent_set, created_set)
+}
+
+/// Address-family keys that one prefetch reads in a batch per family.
+#[derive(Default)]
+struct AddressPrefetchKeys {
+    unspent_by_address: BTreeSet<WalletAddressUnspentOutputKey>,
+    balance_addresses: BTreeSet<TransparentLockHash>,
+    address_transactions: BTreeSet<WalletAddressTransactionKey>,
 }
 
 enum CachedRowState<'a> {

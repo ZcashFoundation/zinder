@@ -1,6 +1,7 @@
 mod canonical_construction;
 mod canonical_follow;
 mod fixture_block;
+mod interrupted_construction;
 mod mempool_control_deadline;
 mod mempool_cursor_recovery;
 mod mempool_lag_recovery;
