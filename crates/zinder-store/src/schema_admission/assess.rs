@@ -1738,8 +1738,10 @@ pub enum SchemaWork {
     /// runs at `READ COMMITTED` and reads everything a fence protects in
     /// statements that start after it holds that fence. At a higher
     /// isolation level a commit that landed while it waited stays invisible
-    /// and the checks pass on stale rows. On `RocksDB`, whose canonical store another process writes, the canonical writer
-    /// grants it. A writer that cannot hold the fence, or finds that it
+    /// and the checks pass on stale rows.
+    ///
+    /// On `RocksDB`, whose canonical store another process writes, the
+    /// canonical writer grants the fence. A writer that cannot hold the fence, or finds that it
     /// moved, switches nothing and assesses again, and the active
     /// generation keeps serving. A canonical change after the commit
     /// reaches the promoted generation as it reaches any active one: its
