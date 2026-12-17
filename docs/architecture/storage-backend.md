@@ -2340,12 +2340,9 @@ Inspection classifies the schema in this order:
    counts, and so does any other object that records a dependency on the
    schema. Default privileges and a publication of the schema's tables only
    refer to it, so they leave it empty.
-3. A relation of any kind named `store_header` or `schema_migrations`
-   rules out `PreBaseline`, even beside a 0.x `store_metadata` table. The
-   name alone does not prove a 1.x store. A schema with neither name is
-   `PreBaseline` when it has a 0.x `store_metadata` table with
-   `canonical_identity`, `schema_version`, and `network` columns. Any other
-   schema with neither name is `Unrecognized`.
+3. A schema with no relation named `store_header` or `schema_migrations` is
+   `Unrecognized`, a 0.x schema included. The names alone do not prove a 1.x
+   store.
 4. Only a table with the owner's frozen shape proves a 1.x store. That
    shape is a permanent ordinary table, with `pg_class.relpersistence`
    `p`, and no inheriting or partition child. PostgreSQL empties an
