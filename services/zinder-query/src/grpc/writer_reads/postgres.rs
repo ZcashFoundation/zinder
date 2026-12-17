@@ -9,7 +9,6 @@ use std::{
 };
 
 use futures_util::{StreamExt as _, TryStreamExt as _, stream};
-use parking_lot::Mutex;
 use prost::Message as _;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -62,7 +61,10 @@ const SNAPSHOT_ENTRY_BUDGET_BYTES: usize =
 pub struct PostgresLiveMempool {
     reader: PostgresMempoolReader,
     events: PostgresMempoolEventFeed,
-    freshness: Arc<Mutex<Option<CachedFreshness>>>,
+    /// The last attestation read, behind an async lock that a refresh holds
+    /// across its database read, so refreshes run one at a time and a slower
+    /// earlier read can never replace a later one.
+    freshness: Arc<tokio::sync::Mutex<Option<CachedFreshness>>>,
 }
 
 /// One database read of the writer's attestation, reused for
@@ -438,11 +440,15 @@ where
 /// Returns the attestation `cache` holds while it is within
 /// [`FRESHNESS_REUSE`], or awaits `read` and caches its answer from the time
 /// it was requested.
+///
+/// The lock is held across `read`, so concurrent misses wait for one read
+/// and reuse its answer rather than race their own reads into the cache.
 async fn reuse_or_read(
-    cache: &Mutex<Option<CachedFreshness>>,
+    cache: &tokio::sync::Mutex<Option<CachedFreshness>>,
     read: impl Future<Output = WriterAttestation>,
 ) -> WriterAttestation {
-    if let Some(cached) = *cache.lock()
+    let mut cache = cache.lock().await;
+    if let Some(cached) = *cache
         && cached.requested_at.elapsed() < FRESHNESS_REUSE
     {
         return aged(cached);
@@ -453,7 +459,8 @@ async fn reuse_or_read(
         attestation,
         requested_at,
     };
-    *cache.lock() = Some(cached);
+    *cache = Some(cached);
+    drop(cache);
     aged(cached)
 }
 
@@ -480,6 +487,10 @@ mod tests {
     const DATABASE_AGE: Duration = Duration::from_secs(19);
 
     fn read_by_the_database() -> WriterAttestation {
+        read_with_revision(1)
+    }
+
+    fn read_with_revision(revision: u64) -> WriterAttestation {
         WriterAttestation {
             freshness: ChainFreshness::observed(
                 ChainFreshnessState::Current,
@@ -488,7 +499,7 @@ mod tests {
                 None,
                 UpstreamHeights::default(),
             ),
-            network_upgrade_schedule_revision: Some(1),
+            network_upgrade_schedule_revision: Some(revision),
         }
     }
 
@@ -498,7 +509,7 @@ mod tests {
     #[tokio::test]
     async fn a_reused_read_counts_the_round_trip_before_the_database_answered()
     -> Result<(), Box<dyn std::error::Error>> {
-        let cache = Mutex::new(None);
+        let cache = tokio::sync::Mutex::new(None);
         let first = reuse_or_read(&cache, async {
             tokio::time::sleep(DATABASE_ROUND_TRIP).await;
             read_by_the_database()
@@ -512,6 +523,64 @@ mod tests {
                 age >= DATABASE_AGE + DATABASE_ROUND_TRIP,
                 "age {age:?} leaves out the round trip"
             );
+        }
+        Ok(())
+    }
+
+    /// A miss during a read in flight reuses that read's answer.
+    ///
+    /// It waits instead of reading again, so a newer revision it would have
+    /// cached cannot be replaced by the older read finishing late.
+    #[tokio::test]
+    async fn a_miss_during_a_read_in_flight_reuses_it_instead_of_racing_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cache = Arc::new(tokio::sync::Mutex::new(None));
+        let (older_started, older_started_rx) = tokio::sync::oneshot::channel();
+        let (release_older, older_released) = tokio::sync::oneshot::channel::<()>();
+        let older = tokio::spawn({
+            let cache = Arc::clone(&cache);
+            async move {
+                reuse_or_read(&cache, async move {
+                    let _ = older_started.send(());
+                    let _ = older_released.await;
+                    read_with_revision(1)
+                })
+                .await
+            }
+        });
+        older_started_rx.await?;
+
+        let newer_read_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let newer = tokio::spawn({
+            let cache = Arc::clone(&cache);
+            let newer_read_ran = Arc::clone(&newer_read_ran);
+            async move {
+                reuse_or_read(&cache, async move {
+                    newer_read_ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                    read_with_revision(2)
+                })
+                .await
+            }
+        });
+        // Give the newer miss every chance to read and cache revision 2
+        // before the older read completes.
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        release_older
+            .send(())
+            .map_err(|()| "the older read stopped waiting")?;
+
+        let served = [older.await?, newer.await?];
+        assert!(!newer_read_ran.load(std::sync::atomic::Ordering::SeqCst));
+        let cached = cache
+            .lock()
+            .await
+            .ok_or("the read was cached")?
+            .attestation
+            .network_upgrade_schedule_revision;
+        for attestation in served {
+            assert_eq!(attestation.network_upgrade_schedule_revision, cached);
         }
         Ok(())
     }
