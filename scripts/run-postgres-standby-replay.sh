@@ -10,7 +10,7 @@
 # ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL the same database on PORT inside
 # the container, published to the host. Without the standby URL the tests
 # return without checking anything, so the script refuses to start unless both
-# URLs are set and the `ci-postgres` profile selects exactly the two standby
+# URLs are set and the `ci-postgres` profile selects exactly the three standby
 # tests.
 #
 # The script copies the primary with `pg_basebackup` into /tmp/zinder-standby
@@ -58,9 +58,10 @@ done
 
 tests=(
   'zinder-postgres::acceptance integration::postgres_canonical_store::reader_refresh_requires_readmission_after_store_rebuilds'
+  'zinder-postgres::acceptance integration::postgres_canonical_store::reader_snapshot_admission::a_standby_behind_the_opening_position_never_latches_a_refusal'
   'zinder-postgres schema_inspection::concurrent_change_tests::standby_replay::a_ledger_rewrite_replayed_on_a_standby_is_never_read_as_empty'
 )
-filter='package(=zinder-postgres) & (test(=integration::postgres_canonical_store::reader_refresh_requires_readmission_after_store_rebuilds) | test(=schema_inspection::concurrent_change_tests::standby_replay::a_ledger_rewrite_replayed_on_a_standby_is_never_read_as_empty))'
+filter='package(=zinder-postgres) & (test(=integration::postgres_canonical_store::reader_refresh_requires_readmission_after_store_rebuilds) | test(=integration::postgres_canonical_store::reader_snapshot_admission::a_standby_behind_the_opening_position_never_latches_a_refusal) | test(=schema_inspection::concurrent_change_tests::standby_replay::a_ledger_rewrite_replayed_on_a_standby_is_never_read_as_empty))'
 
 if [[ -n "${NEXTEST_EXTRACTED:-}" ]]; then
   nextest=("$(dirname "$0")/../.github/actions/extract-nextest/archived-nextest")

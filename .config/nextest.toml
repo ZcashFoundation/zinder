@@ -212,12 +212,12 @@ rocksdb-tip-replay = { max-threads = 2 }
 node-mutating = { max-threads = 1 }
 
 [[profile.ci-postgres.overrides]]
-# These tests use ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL. One pauses the
-# shared standby's WAL replay, and both wait for replay to reach the primary.
+# These tests use ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL. Two pause the
+# shared standby's WAL replay, and all wait for replay to reach the primary.
 # Other tests drop their schemas on the same primary, and replaying that
 # cleanup cancels standby sessions after max_standby_streaming_delay, so each
 # of these tests runs with no other test in progress.
-filter = "package(=zinder-postgres) & (test(=integration::postgres_canonical_store::reader_refresh_requires_readmission_after_store_rebuilds) | test(/^schema_inspection::concurrent_change_tests::standby_replay::/))"
+filter = "package(=zinder-postgres) & (test(=integration::postgres_canonical_store::reader_refresh_requires_readmission_after_store_rebuilds) | test(=integration::postgres_canonical_store::reader_snapshot_admission::a_standby_behind_the_opening_position_never_latches_a_refusal) | test(/^schema_inspection::concurrent_change_tests::standby_replay::/))"
 threads-required = "num-test-threads"
 
 [[profile.ci-live.overrides]]

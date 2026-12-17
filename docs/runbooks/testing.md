@@ -237,6 +237,14 @@ deep-fork halt. Check that the halt survives a lease takeover at the same
 chain epoch, that the previous owner cannot clear it, and that the reader
 resumes on the standby only after it replays the successor's clear.
 
+The same variable runs the candidate reader standby test. It opens a
+candidate reader on the primary after the owner provisions the header, and
+then routes it to the standby, whose replay is paused before that header.
+Refreshes and every read of the opening snapshot must return
+`StoreNotReady`, never a latched refusal. After the standby catches up, they
+must serve. A blocking step the standby replays must make the retained
+snapshot wait, and a refusal the caught-up standby confirms must be latched.
+
 The same variable runs the schema inspection test on the standby. Its
 primary must be the server in `ZINDER_TEST_POSTGRES_DATABASE_URL`, the
 standby must be streaming, and its `max_standby_streaming_delay` must be
@@ -255,14 +263,14 @@ or a serialization failure, or read the unfinished step on its one retry.
 It never returns an empty ledger. The test records the replay positions and
 the outcome in the standby's server log.
 
-`scripts/run-postgres-standby-replay.sh CONTAINER PORT` runs both tests
+`scripts/run-postgres-standby-replay.sh CONTAINER PORT` runs the three tests
 against such a standby that exists only for the run. `CONTAINER` runs the
 official `postgres` image as the primary in
 `ZINDER_TEST_POSTGRES_DATABASE_URL`, and `PORT` is the standby's port inside
 it. Publish that port when you start the container, and point
 `ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL` at it. Before it touches the
 container, the script fails unless both URLs are set without whitespace and
-the `ci-postgres` profile selects exactly the two standby tests. It then
+the `ci-postgres` profile selects exactly the three standby tests. It then
 copies the primary with `pg_basebackup` into `/tmp/zinder-standby`, refusing
 when that path already exists, serves the copy with
 `max_standby_streaming_delay = 1s`, and waits up to a minute for it to
