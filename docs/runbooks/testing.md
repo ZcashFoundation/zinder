@@ -1373,17 +1373,49 @@ ZINDER_TEST_LIVE=1 \
     --success-output final -E 'test(/^live::lightwalletd_differential::/)'
 ```
 
-For the NU8 leg, start Zebra 8.0.0 with `deploy/zebra/regtest-nu8.toml` and
-the parity transparent address as miner, as in
-[NU8 Regtest verification](#nu8-regtest-verification). Load the fixture with
-`NU8_FIXTURE_PENDING_LAST_BLOCK=1 scripts/load-nu8-regtest-chain.sh` instead
-of mining, which stops at height 132 with the last block's transactions
-pending. Start the reference and Zinder at that tip, with
-`scripts/start-parity-zinder.sh` for Zinder, and run
-`get_mempool_tx_matches_reference`. Then stop the processes in
-`.tmp/parity.pids`, delete the `.tmp/parity-*` stores, mine one block, and
-start Zinder again at height 133. When the reference reaches the same tip,
-run the other tests of the suite.
+For the NU8 leg, start Zebra 8.0.0 with empty state as in step 1 of
+[NU8 Regtest verification](#nu8-regtest-verification), but serve JSON-RPC on
+port 39232 so the reference command above reaches it. Load the fixture with
+the last block pending instead of mining, which stops at height 132 with that
+block's transactions in the mempool. Start the reference as above, then start
+Zinder at that tip with the release binaries and the `ZINDER_NODE__*`
+settings exported above, and run the mempool test:
+
+```bash
+docker run -d --name zebra-nu8-regtest \
+  -p 127.0.0.1:39232:39232 \
+  -v "$PWD/deploy/zebra/regtest-nu8.toml:/etc/zebrad/zebrad.toml:ro" \
+  -e CONFIG_FILE_PATH=/etc/zebrad/zebrad.toml \
+  -e ZEBRA_RPC__LISTEN_ADDR=0.0.0.0:39232 \
+  -e ZEBRA_RPC__ENABLE_COOKIE_AUTH=false \
+  -e ZEBRA_MINING__MINER_ADDRESS=tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx \
+  docker.io/zfnd/zebra:8.0.0@sha256:f067b780eb416e7cfd0b0e36f9c84a690e396e6c6a9959431a2f479ef4564571
+NU8_FIXTURE_PENDING_LAST_BLOCK=1 scripts/load-nu8-regtest-chain.sh http://127.0.0.1:39232
+REGTEST_NODE_RPC_URL=http://127.0.0.1:39232 scripts/start-parity-zinder.sh
+ZINDER_TEST_LIVE=1 \
+  ZINDER_NETWORK=zcash-regtest \
+  ZINDER_TEST_PARITY_ZINDER_ADDR=http://127.0.0.1:9087 \
+  ZINDER_TEST_PARITY_LIGHTWALLETD_ADDR=http://127.0.0.1:9088 \
+  ZINDER_TEST_PARITY_TRANSPARENT_ADDRESS=tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx \
+  cargo nextest run -p zinder-compat-lightwalletd --profile=ci-live --run-ignored=all \
+    --success-output final -E 'test(get_mempool_tx_matches_reference)'
+```
+
+Then stop Zinder, delete its stores, mine the pending block, and start Zinder
+again at height 133:
+
+```bash
+kill $(grep -oE '[0-9]+' .tmp/parity.pids)
+rm -rf .tmp/parity-store .tmp/parity-wallet-store \
+  .tmp/parity-secondary-compat-canonical .tmp/parity-secondary-compat-wallet
+curl -fsS -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"generate","params":[1]}' http://127.0.0.1:39232
+REGTEST_NODE_RPC_URL=http://127.0.0.1:39232 scripts/start-parity-zinder.sh
+```
+
+When the reference logs `Waiting for block: 134`, run the other tests with
+the command above and the filter
+`'test(/^live::lightwalletd_differential::/) and not test(get_mempool_tx_matches_reference)'`.
 
 ## Specialized procedures
 
