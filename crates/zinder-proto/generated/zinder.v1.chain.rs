@@ -117,6 +117,10 @@ pub struct ChainFreshness {
 /// `ChainIndex`, `WalletIndex`, `ExplorerQuery`, and `IngestControl` read
 /// response.
 ///
+/// Two messages carry it at another tag because an earlier field already held
+/// tag 1: `ChainEventEnvelope` (tag 3) and `NetworkUpgradeActivationsResponse`
+/// (tag 2).
+///
 /// Folds the epoch identity, the reorg-vs-replay tips, the upstream view, and
 /// the materialized-view status into one shape so a consumer reads chain state the
 /// same way on every surface. See ADR-0019.
@@ -1221,7 +1225,18 @@ pub struct NetworkUpgradeActivation {
 /// Writer-admitted network-upgrade activation-table request.
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct NetworkUpgradeActivationsRequest {}
+pub struct NetworkUpgradeActivationsRequest {
+    /// Asks for the table with the chain view of the serving pair it was read
+    /// from. The server then keeps that pair readable for pins once it is
+    /// replaced, because the response names its epoch.
+    ///
+    /// Unset, the server answers with the table alone and keeps no pair, so a
+    /// client that polls the table never holds a generation. A server that
+    /// advertises `chain.read.network_upgrade_schedule_v1` honors this field
+    /// from contract revision 23; an older server ignores it.
+    #[prost(bool, tag = "1")]
+    pub include_chain_view: bool,
+}
 /// Writer-admitted network-upgrade schedule served with the current serving
 /// pair.
 #[allow(clippy::all)]
@@ -1230,6 +1245,15 @@ pub struct NetworkUpgradeActivationsResponse {
     /// Entries ordered by ascending activation height.
     #[prost(message, repeated, tag = "1")]
     pub activations: ::prost::alloc::vec::Vec<NetworkUpgradeActivation>,
+    /// Cross-plane chain-state envelope for this response (ADR-0019). Field
+    /// tag 2, because `activations` already held tag 1 before the schedule
+    /// carried a view. `chain_view.chain_epoch` is the epoch of the serving pair
+    /// the activations were read from, so a client decides whether each upgrade
+    /// is active from `chain_view.chain_epoch.visible_tip.height` without a
+    /// second request. Set from contract revision 23 when the request sets
+    /// `include_chain_view`, and absent otherwise.
+    #[prost(message, optional, tag = "2")]
+    pub chain_view: ::core::option::Option<ChainView>,
 }
 /// Inclusive-start bounded subtree-root request. One request may return at
 /// most 1024 subtree roots.

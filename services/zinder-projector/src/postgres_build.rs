@@ -20,11 +20,15 @@
 //! 3. **Bounded replay**: Walks retained canonical heights from
 //!    `first_available_height()` through `settled_tip` (advancing `settled_tip`
 //!    with each batch) and then through `visible_tip` (retaining `reorg_undo` rows
-//!    for the live suffix), fetching at most `chunk_blocks` canonical blocks at a
-//!    time through [`zinder_postgres::PostgresCanonicalSnapshot::block_replay_facts_batch`] and
+//!    for the live suffix), loading `chunk_blocks` canonical blocks at a time
+//!    in one read through
+//!    [`zinder_postgres::PostgresCanonicalSnapshot::block_replay_facts_batch`] and
 //!    planning each batch inside a `REPEATABLE READ READ ONLY` wallet
 //!    transaction through `WalletTransitionPlanner`. Dense chunks that hit
 //!    `LogicalByteLimitExceeded` split adaptively without mutating the store.
+//!    The next chunk loads on its own task while the current chunk is planned
+//!    and committed (one chunk ahead, never more); its parent-hash linkage is
+//!    checked only when it becomes the current chunk.
 //! 4. **Atomic READY publication and fence release**: Only on the final batch
 //!    reaching `visible_tip` does `finish_ready` transition `wallet_control` from
 //!    `BUILD_STATE_BUILDING` to `BUILD_STATE_READY` atomically with the final
@@ -35,6 +39,7 @@
 
 use std::{
     collections::VecDeque,
+    future::Future,
     num::{NonZeroU32, NonZeroU64},
     sync::Arc,
     time::{Duration, Instant},
@@ -63,6 +68,13 @@ use zinder_wallet_projection::{
     WalletTransitionError, WalletTransitionPlanLimits, WalletTransitionPlanner,
     WalletUndoSuffixCheck, WalletUtxoSetSummary, validate_transition_logical_byte_limit,
 };
+
+use self::chunk_prefetch::{
+    CanonicalChunkSink, CanonicalChunkSource, ChunkRanges, LoadCancellation, load_and_digest,
+    replay_chunks_one_ahead,
+};
+
+mod chunk_prefetch;
 
 /// Default maximum canonical blocks fetched and planned per cold-build batch.
 pub const DEFAULT_POSTGRES_BUILD_CHUNK_BLOCKS: NonZeroU32 = match NonZeroU32::new(256) {
@@ -284,6 +296,7 @@ pub async fn build_postgres_wallet_from_canonical_with_cancellation(
         &canonical_snapshot,
         &plan,
         fence.clone(),
+        &heartbeat,
         &cancelled,
     )
     .await;
@@ -601,11 +614,16 @@ fn validate_canonical_admission(
     })
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "cold build threads the canonical plan, lease, and cancellation through explicitly"
+)]
 async fn execute_fenced_cold_build(
     options: &PostgresWalletBuildOptions,
     canonical: &PostgresCanonicalSnapshot,
     plan: &AdmittedCanonicalBuildPlan,
     fence: PostgresWalletWriterFence,
+    heartbeat: &LeaseHeartbeatGuard,
     cancelled: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<(PostgresWalletStore, BuildProgressState), PostgresWalletBuildError> {
     let session = PostgresWalletStore::begin_cold_build(
@@ -632,6 +650,7 @@ async fn execute_fenced_cold_build(
             &ctx,
             BlockHeightRange::inclusive(plan.first_height, plan.settled_tip.height),
             &mut progress,
+            heartbeat,
             cancelled,
         )
         .await?
@@ -656,6 +675,7 @@ async fn execute_fenced_cold_build(
             &ctx,
             BlockHeightRange::inclusive(live_start, plan.epoch.visible_tip_height),
             &mut progress,
+            heartbeat,
             cancelled,
         )
         .await?
@@ -676,88 +696,185 @@ struct PhaseExecutionContext<'a> {
     is_settled_phase: bool,
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the phase loop tracks explicit session, context, bounds, progress, lease, and cancellation"
+)]
 async fn replay_phase_in_chunks(
     session_slot: &mut Option<PostgresWalletBuildSession>,
     ctx: &PhaseExecutionContext<'_>,
     phase_range: BlockHeightRange,
     progress: &mut BuildProgressState,
+    heartbeat: &LeaseHeartbeatGuard,
     cancelled: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<Option<PostgresWalletStore>, PostgresWalletBuildError> {
-    let mut finished_store: Option<PostgresWalletStore> = None;
-    let mut cursor = phase_range.start.value();
-    let end_height = phase_range.end.value();
-    let step = ctx.options.chunk_blocks.get();
-
-    while cursor <= end_height {
-        check_cancelled(cancelled)?;
-        let chunk_end = cursor.saturating_add(step - 1).min(end_height);
-        let chunk_range =
-            BlockHeightRange::inclusive(BlockHeight::new(cursor), BlockHeight::new(chunk_end));
-        let chunk = load_validated_chunk(ctx.canonical, chunk_range, progress).await?;
-        let is_final_chunk_of_build = chunk_end == ctx.plan.epoch.visible_tip_height.value();
-
-        finished_store = apply_chunk_with_adaptive_split(
-            session_slot,
-            ctx,
-            chunk,
-            is_final_chunk_of_build,
-            progress,
-            cancelled,
-        )
-        .await?;
-
-        let Some(next_cursor) = chunk_end.checked_add(1) else {
-            break;
-        };
-        cursor = next_cursor;
-    }
-
-    Ok(finished_store)
+    let source = SnapshotChunkSource {
+        canonical: Arc::new(ctx.canonical.clone()),
+    };
+    let mut sink = ChunkApplier {
+        session_slot,
+        ctx,
+        progress,
+        heartbeat,
+        cancelled,
+        finished_store: None,
+    };
+    replay_chunks_one_ahead(
+        &source,
+        ChunkRanges::new(phase_range, ctx.options.chunk_blocks),
+        &mut sink,
+        cancelled,
+    )
+    .await?;
+    Ok(sink.finished_store)
 }
 
-async fn load_validated_chunk(
+/// Canonical blocks loaded for one chunk, in requested height order, before
+/// any order-dependent validation.
+type LoadedCanonicalChunk = Vec<Option<ValidatedCanonicalBlockReplay>>;
+
+/// Loads chunks from the admitted canonical snapshot on prefetch tasks.
+struct SnapshotChunkSource {
+    canonical: Arc<PostgresCanonicalSnapshot>,
+}
+
+impl CanonicalChunkSource for SnapshotChunkSource {
+    type Chunk = LoadedCanonicalChunk;
+
+    fn load(
+        &self,
+        range: BlockHeightRange,
+        cancel: LoadCancellation,
+    ) -> impl Future<Output = Result<LoadedCanonicalChunk, PostgresWalletBuildError>> + Send + 'static
+    {
+        let canonical = Arc::clone(&self.canonical);
+        async move { load_canonical_chunk(&canonical, range, &cancel).await }
+    }
+}
+
+/// Validates each loaded chunk against the build's parent-hash chain and
+/// commits it, in ascending height order.
+struct ChunkApplier<'a, 'ctx> {
+    session_slot: &'a mut Option<PostgresWalletBuildSession>,
+    ctx: &'a PhaseExecutionContext<'ctx>,
+    progress: &'a mut BuildProgressState,
+    heartbeat: &'a LeaseHeartbeatGuard,
+    cancelled: &'a (dyn Fn() -> bool + Send + Sync),
+    finished_store: Option<PostgresWalletStore>,
+}
+
+impl CanonicalChunkSink for ChunkApplier<'_, '_> {
+    type Chunk = LoadedCanonicalChunk;
+
+    fn ensure_writable(&self) -> Result<(), PostgresWalletBuildError> {
+        ensure_fence_alive(self.heartbeat)
+    }
+
+    async fn apply(
+        &mut self,
+        range: BlockHeightRange,
+        loaded: LoadedCanonicalChunk,
+    ) -> Result<(), PostgresWalletBuildError> {
+        let chunk = validate_loaded_chunk(range, loaded, self.progress)?;
+        let is_final_chunk_of_build = range.end == self.ctx.plan.epoch.visible_tip_height;
+        self.finished_store = apply_chunk_with_adaptive_split(
+            self.session_slot,
+            self.ctx,
+            chunk,
+            is_final_chunk_of_build,
+            self.progress,
+            self.cancelled,
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+/// Refuses the next chunk once the lease heartbeat has recorded a lost writer
+/// fence, so a builder that lost its lease never validates or plans against
+/// tables a new owner may have truncated.
+fn ensure_fence_alive(heartbeat: &LeaseHeartbeatGuard) -> Result<(), PostgresWalletBuildError> {
+    heartbeat.lost_fence().map_or(Ok(()), |lost| {
+        Err(PostgresWalletBuildError::WalletStore { source: lost })
+    })
+}
+
+/// Fetches `range` in one canonical read and computes each block's replay
+/// digest.
+///
+/// The whole chunk is planned in one PostgreSQL read transaction. Digests run
+/// on a blocking worker, and the load stops before its read or its next digest
+/// section once `cancel` is requested. It runs ahead of the wallet writer, so it reads
+/// no build progress and checks no linkage.
+async fn load_canonical_chunk(
     canonical: &PostgresCanonicalSnapshot,
     range: BlockHeightRange,
+    cancel: &LoadCancellation,
+) -> Result<LoadedCanonicalChunk, PostgresWalletBuildError> {
+    let heights: Vec<BlockHeight> = range.into_iter().collect();
+    load_and_digest(
+        cancel,
+        async {
+            canonical
+                .block_replay_facts_batch(&heights)
+                .await
+                .map_err(|source| PostgresWalletBuildError::CanonicalStore { source })
+        },
+        replay_from_authenticated_facts,
+    )
+    .await
+}
+
+/// Encodes and hashes one block's authenticated facts into its replay.
+fn replay_from_authenticated_facts(facts: CanonicalBlockFacts) -> ValidatedCanonicalBlockReplay {
+    ValidatedCanonicalBlockReplay::from_authenticated_facts(
+        facts,
+        CanonicalBlockReplayFormatVersion::CURRENT,
+        CanonicalBlockFactsDigestVersion::CURRENT,
+    )
+}
+
+/// Checks that `loaded` holds exactly the blocks of `range`, each linked to its
+/// predecessor, and advances the build's parent-hash chain past them.
+fn validate_loaded_chunk(
+    range: BlockHeightRange,
+    loaded: LoadedCanonicalChunk,
     progress: &mut BuildProgressState,
 ) -> Result<Arc<[ValidatedCanonicalBlockReplay]>, PostgresWalletBuildError> {
     let heights: Vec<BlockHeight> = range.into_iter().collect();
     let chunk_len = u32::try_from(heights.len()).unwrap_or(u32::MAX);
     progress.max_chunk_blocks_loaded = progress.max_chunk_blocks_loaded.max(chunk_len);
 
-    let batch = canonical
-        .block_replay_facts_batch(&heights)
-        .await
-        .map_err(|source| PostgresWalletBuildError::CanonicalStore { source })?;
-
-    if batch.len() != heights.len() {
+    if loaded.len() != heights.len() {
         return Err(PostgresWalletBuildError::CanonicalFenceMismatch {
             reason: format!(
                 "canonical batch returned {} blocks for {} requested heights",
-                batch.len(),
+                loaded.len(),
                 heights.len()
             ),
         });
     }
 
     let mut replays = Vec::with_capacity(heights.len());
-    for (expected_height, maybe_facts) in heights.into_iter().zip(batch) {
-        let facts: CanonicalBlockFacts =
-            maybe_facts.ok_or_else(|| PostgresWalletBuildError::CanonicalFenceMismatch {
+    for (expected_height, maybe_replay) in heights.into_iter().zip(loaded) {
+        let replay =
+            maybe_replay.ok_or_else(|| PostgresWalletBuildError::CanonicalFenceMismatch {
                 reason: format!(
                     "canonical snapshot is missing block facts at height {}",
                     expected_height.value()
                 ),
             })?;
-        if facts.block_header.height != expected_height {
+        let header = &replay.facts().block_header;
+        if header.height != expected_height {
             return Err(PostgresWalletBuildError::CanonicalFenceMismatch {
                 reason: format!(
                     "canonical block height {} != expected {}",
-                    facts.block_header.height.value(),
+                    header.height.value(),
                     expected_height.value()
                 ),
             });
         }
-        if facts.block_header.parent_hash != progress.expected_parent_hash {
+        if header.parent_hash != progress.expected_parent_hash {
             return Err(PostgresWalletBuildError::CanonicalFenceMismatch {
                 reason: format!(
                     "canonical parent hash mismatch at height {}",
@@ -765,15 +882,10 @@ async fn load_validated_chunk(
                 ),
             });
         }
-        progress.expected_parent_hash = facts.block_header.block_hash;
+        progress.expected_parent_hash = header.block_hash;
         progress.scanned_transaction_count = progress
             .scanned_transaction_count
-            .saturating_add(u64::try_from(facts.transactions.len()).unwrap_or(u64::MAX));
-        let replay = ValidatedCanonicalBlockReplay::from_authenticated_facts(
-            facts,
-            CanonicalBlockReplayFormatVersion::CURRENT,
-            CanonicalBlockFactsDigestVersion::CURRENT,
-        );
+            .saturating_add(u64::try_from(replay.facts().transactions.len()).unwrap_or(u64::MAX));
         progress.record_replayed_block();
         replays.push(replay);
     }
@@ -1098,6 +1210,34 @@ mod tests {
         ))
     }
 
+    /// Builds a heartbeat guard whose loss channel already holds `lost`.
+    fn heartbeat_reporting(lost: Option<(u64, String)>) -> LeaseHeartbeatGuard {
+        let (stop_tx, _stop_rx) = watch::channel(false);
+        let (_lost_tx, lost_rx) = watch::channel(lost);
+        LeaseHeartbeatGuard {
+            stop_tx,
+            lost_rx,
+            handle: tokio::spawn(async {}),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_writer_fence_refuses_the_next_chunk() {
+        let lost = heartbeat_reporting(Some((7, "lease taken by projector-2".to_owned())));
+        assert!(matches!(
+            ensure_fence_alive(&lost),
+            Err(PostgresWalletBuildError::WalletStore {
+                source: PostgresStoreError::WriterFenceLost {
+                    expected_term: 7,
+                    ref reason,
+                },
+            }) if reason == "lease taken by projector-2"
+        ));
+
+        let held = heartbeat_reporting(None);
+        assert!(matches!(ensure_fence_alive(&held), Ok(())));
+    }
+
     #[test]
     fn build_options_validation_rejects_invalid_inputs_and_state_is_constant_size()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1141,9 +1281,9 @@ mod tests {
     }
 
     use zinder_core::{
-        ArtifactSchemaVersion, BlockHash, BlockHeight, BlockId, CanonicalBlockFactsDigest,
-        CanonicalBlockFactsSequenceDigest, ChainEpoch, ChainEpochId, ChainTipMetadata,
-        UnixTimestampMillis,
+        ArtifactSchemaVersion, BlockHash, BlockHeaderArtifact, BlockHeight, BlockId,
+        CanonicalBlockFacts, CanonicalBlockFactsDigest, CanonicalBlockFactsSequenceDigest,
+        ChainEpoch, ChainEpochId, ChainTipMetadata, SerializedBytesDigest, UnixTimestampMillis,
     };
     use zinder_store::CanonicalEventFence;
     use zinder_wallet_projection::WalletProjectionSourcePosition;
@@ -1192,6 +1332,116 @@ mod tests {
             predecessor_tip: BlockId::new(BlockHeight::new(0), BlockHash::from_bytes([0; 32])),
             settled_tip,
         }
+    }
+
+    fn linked_replay(height: u32, parent: u8) -> ValidatedCanonicalBlockReplay {
+        let hash_byte = u8::try_from(height).unwrap_or(u8::MAX);
+        let block_hash = BlockHash::from_bytes([hash_byte; 32]);
+        let facts = CanonicalBlockFacts {
+            block_header: BlockHeaderArtifact::new(
+                BlockHeight::new(height),
+                block_hash,
+                BlockHash::from_bytes([parent; 32]),
+                [0; 32],
+                [0; 32],
+                i64::from(height),
+                0,
+                [0; 32],
+                0,
+                0,
+            ),
+            serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(
+                &block_hash.as_bytes(),
+            ),
+            transactions: Vec::new(),
+        };
+        ValidatedCanonicalBlockReplay::from_authenticated_facts(
+            facts,
+            CanonicalBlockReplayFormatVersion::CURRENT,
+            CanonicalBlockFactsDigestVersion::CURRENT,
+        )
+    }
+
+    fn heights(start: u32, end: u32) -> BlockHeightRange {
+        BlockHeightRange::inclusive(BlockHeight::new(start), BlockHeight::new(end))
+    }
+
+    fn fence_mismatch_reason<T>(
+        outcome: Result<T, PostgresWalletBuildError>,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        match outcome {
+            Err(PostgresWalletBuildError::CanonicalFenceMismatch { reason }) => Ok(reason),
+            Err(other) => Err(format!("unexpected error {other}").into()),
+            Ok(_) => Err("expected a canonical fence mismatch".into()),
+        }
+    }
+
+    #[test]
+    fn loaded_chunks_must_link_to_the_previously_validated_chunk()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let plan = plan_at_fence(sequence_digest(16)?);
+        let mut progress = BuildProgressState::new(&plan);
+
+        // Heights 1..=2 link to the zero-hash predecessor and to each other.
+        let first = vec![Some(linked_replay(1, 0)), Some(linked_replay(2, 1))];
+        let chunk = validate_loaded_chunk(heights(1, 2), first, &mut progress)?;
+        assert_eq!(chunk.len(), 2);
+        assert_eq!(
+            progress.expected_parent_hash,
+            BlockHash::from_bytes([2; 32])
+        );
+        assert_eq!(progress.scanned_block_count, 2);
+
+        // A prefetched chunk is checked against the chain as it stands when it
+        // is consumed, so a chunk that skips block 3 fails closed.
+        let skipped = vec![Some(linked_replay(3, 9)), Some(linked_replay(4, 3))];
+        let reason =
+            fence_mismatch_reason(validate_loaded_chunk(heights(3, 4), skipped, &mut progress))?;
+        assert_eq!(reason, "canonical parent hash mismatch at height 3");
+
+        // A break inside the chunk also fails closed.
+        let mut broken_inside = BuildProgressState::new(&plan);
+        let reason = fence_mismatch_reason(validate_loaded_chunk(
+            heights(1, 2),
+            vec![Some(linked_replay(1, 0)), Some(linked_replay(2, 7))],
+            &mut broken_inside,
+        ))?;
+        assert_eq!(reason, "canonical parent hash mismatch at height 2");
+        Ok(())
+    }
+
+    #[test]
+    fn loaded_chunks_must_hold_exactly_the_requested_heights_in_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let plan = plan_at_fence(sequence_digest(16)?);
+
+        let reason = fence_mismatch_reason(validate_loaded_chunk(
+            heights(1, 2),
+            vec![Some(linked_replay(2, 1)), Some(linked_replay(1, 0))],
+            &mut BuildProgressState::new(&plan),
+        ))?;
+        assert_eq!(reason, "canonical block height 2 != expected 1");
+
+        let reason = fence_mismatch_reason(validate_loaded_chunk(
+            heights(1, 2),
+            vec![Some(linked_replay(1, 0)), None],
+            &mut BuildProgressState::new(&plan),
+        ))?;
+        assert_eq!(
+            reason,
+            "canonical snapshot is missing block facts at height 2"
+        );
+
+        let reason = fence_mismatch_reason(validate_loaded_chunk(
+            heights(1, 3),
+            vec![Some(linked_replay(1, 0)), Some(linked_replay(2, 1))],
+            &mut BuildProgressState::new(&plan),
+        ))?;
+        assert_eq!(
+            reason,
+            "canonical batch returned 2 blocks for 3 requested heights"
+        );
+        Ok(())
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 Run Zingo and standalone Zkool against disposable local Regtest funds. These adapters create wallet databases, restore known activity into an independent database, discover transparent and shielded funds, sign a new transfer, observe it before mining, confirm the same transaction, reopen the persisted wallet in a new process, and scan a block mined after restart.
 
-These are native engine checks. They do not qualify mobile applications, operating-system trust stores, physical devices, Cake's separate integration, or production capacity.
+These are engine checks. They do not qualify mobile applications, operating-system trust stores, physical devices, Cake's separate integration, or production capacity.
 
 For Android and iOS app builds, follow the [signed wallet qualification procedure](mobile-qualification.md).
 
@@ -35,6 +35,8 @@ The unmodified engine schedules differ:
 | --- | --- |
 | Zingo 8.0.0 | Overwinter through NU6.3 at 1; NU7 disabled |
 | Zkool v6.37.0 | Overwinter through NU6.2 at 1; NU6.3 at 250; NU7 disabled |
+
+Both pinned engines disable NU7, so they serve release comparison and cannot certify a consumer against a current release. A certification run builds the consumer's NU7-era release, as [Certify a consumer](../../docs/runbooks/testing.md#certify-a-consumer) describes.
 
 Use separate chains for Zkool's `internal-enabled` and `external-only` variants. Run candidate and release cases sequentially on each owned chain. Give every invocation a fresh harness output directory and evidence directory.
 
