@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use eyre::{Result, eyre};
@@ -1043,7 +1043,37 @@ async fn postgres_cold_build_adaptive_split_enforces_logical_byte_bound() -> Res
     env.cleanup().await
 }
 
-#[tokio::test]
+/// Raises `cancel` once a separate connection can see a committed
+/// `settled_block_hash` row, so a build polling `cancel` stops after its first
+/// BUILDING batch has committed, however often it polls.
+async fn cancel_after_first_settled_commit(
+    env: &PgBuildTestEnv,
+    cancel: Arc<AtomicBool>,
+) -> Result<JoinHandle<()>> {
+    let (client, connection) = tokio_postgres::connect(&env.url, NoTls).await?;
+    let driver = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let probe = client
+        .prepare(&format!(
+            "SELECT EXISTS (SELECT 1 FROM {}.settled_block_hash)",
+            env.wallet_schema
+        ))
+        .await?;
+    Ok(tokio::spawn(async move {
+        while let Ok(row) = client.query_one(&probe, &[]).await {
+            if row.get::<_, bool>(0) {
+                cancel.store(true, Ordering::Release);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        drop(client);
+        driver.abort();
+    }))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn postgres_cold_build_crash_mid_build_never_publishes_ready_and_rebuilds() -> Result<()> {
     let env = PgBuildTestEnv::setup("crash").await?;
@@ -1064,22 +1094,21 @@ async fn postgres_cold_build_crash_mid_build_never_publishes_ready_and_rebuilds(
         (ChainEpochId::new(1), 1, 16),
     )?;
 
-    let polls = Arc::new(AtomicUsize::new(0));
+    // One-block chunks give the build one BUILDING commit per settled height,
+    // so the observer has many commits' worth of time to cancel mid-build.
     let should_cancel = Arc::new(AtomicBool::new(false));
-    let polls_clone = Arc::clone(&polls);
-    let cancel_clone = Arc::clone(&should_cancel);
-    let opts = env.build_options(network, 16, 3)?;
+    let observer = cancel_after_first_settled_commit(&env, Arc::clone(&should_cancel)).await?;
+    let cancel_flag = Arc::clone(&should_cancel);
+    let opts = env.build_options(network, 16, 1)?;
 
     let crashed = build_postgres_wallet_from_canonical_with_cancellation(opts.clone(), move || {
-        let count = polls_clone.fetch_add(1, Ordering::Relaxed);
-        if count >= 6 {
-            cancel_clone.store(true, Ordering::Relaxed);
-        }
-        cancel_clone.load(Ordering::Relaxed)
+        cancel_flag.load(Ordering::Acquire)
     })
     .await;
+    observer.abort();
 
     assert!(matches!(crashed, Err(PostgresWalletBuildError::Cancelled)));
+    assert!(should_cancel.load(Ordering::Acquire));
     assert_wallet_fence_released(&env).await?;
 
     // Mid-build crash must NEVER publish READY, even when earlier chunks wrote settled rows.

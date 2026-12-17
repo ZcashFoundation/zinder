@@ -19,8 +19,9 @@
 //!
 //! A load reads its whole chunk in one canonical read, so the chunk is planned
 //! once, then digests it through [`load_and_digest`]. The digests run on a
-//! blocking worker, so a prefetch never occupies a runtime worker while the
-//! sink's planning transaction is open.
+//! blocking worker in sections that each check for a stop, so a prefetch never
+//! occupies a runtime worker while the sink's planning transaction is open and
+//! a stopped load digests at most one more section.
 
 use std::{
     future::Future,
@@ -42,9 +43,9 @@ use super::{PostgresWalletBuildError, check_cancelled};
 /// stop before aborting the load's task.
 ///
 /// The build first asks the load to stop. The load checks that request before
-/// its canonical read and before its digests, so a load asked to stop during
-/// its read ends once the read returns, and one asked during its digests ends
-/// when they finish. Waiting for that work keeps it from reading the store
+/// its canonical read and between digest sections, so a load asked to stop
+/// during its read ends once the read returns, and one asked during its digests
+/// ends after the current section. Waiting for that work keeps it from reading the store
 /// after the build releases its writer fence. A read still waiting on
 /// PostgreSQL or the blob store can take much longer: one HTTP range request
 /// may make four 30-second attempts. Five seconds lets a decode in progress
@@ -101,15 +102,21 @@ pub(super) trait CanonicalChunkSource {
     ) -> impl Future<Output = Result<Self::Chunk, PostgresWalletBuildError>> + Send + 'static;
 }
 
+/// How many blocks a load digests between two checks of its
+/// [`LoadCancellation`].
+const DIGEST_SECTION_BLOCKS: usize = 64;
+
 /// Runs `read`, then digests every block it returned, checking `cancel` before
-/// each step.
+/// the read and before every [`DIGEST_SECTION_BLOCKS`] digests.
 ///
 /// `read` fetches a whole chunk's facts in height order, so the chunk is
 /// planned in one canonical read. `digest` turns one block's facts into its
 /// loaded form; it runs on a blocking worker, so the hashing never holds a
-/// runtime worker. A stop requested during the read or the digests takes
-/// effect when that step ends: neither a blocking decode inside `read` nor a
-/// running digest can be interrupted.
+/// runtime worker. A stop requested during the read takes effect when the read
+/// ends, since a blocking decode inside `read` cannot be interrupted. A stop
+/// requested during the digests, including before a queued blocking worker
+/// starts them, ends them within one section, which bounds the work a stopped
+/// load still does after its build returns.
 pub(super) async fn load_and_digest<Facts, Loaded, Read, Digest>(
     cancel: &LoadCancellation,
     read: Read,
@@ -124,15 +131,24 @@ where
     cancel.check()?;
     let facts = read.await?;
     cancel.check()?;
+    let cancel = cancel.clone();
     joined(
         tokio::task::spawn_blocking(move || {
-            facts
-                .into_iter()
-                .map(|maybe_facts| maybe_facts.map(&digest))
-                .collect()
+            let mut loaded = Vec::with_capacity(facts.len());
+            let mut remaining = facts.into_iter().peekable();
+            while remaining.peek().is_some() {
+                cancel.check()?;
+                loaded.extend(
+                    remaining
+                        .by_ref()
+                        .take(DIGEST_SECTION_BLOCKS)
+                        .map(|maybe_facts| maybe_facts.map(&digest)),
+                );
+            }
+            Ok(loaded)
         })
         .await,
-    )
+    )?
 }
 
 /// Unwraps a joined task's outcome. A panic resumes on the caller, as it would
@@ -214,10 +230,11 @@ impl Iterator for ChunkRanges {
 /// within that grace has ended before the build returns and releases its
 /// writer fence. Past the grace the build aborts the load's task, which stops
 /// its PostgreSQL reads and blob-store retries at their next await. A
-/// settled-segment decode or the chunk's digests already running on a
-/// blocking worker cannot be cancelled: that one chunk's decode runs to
-/// completion after the build has returned, reading only the canonical store
-/// and writing nothing, unless the process is terminated first at shutdown.
+/// settled-segment decode already running on a blocking worker cannot be
+/// cancelled: that one chunk's decode runs to completion after the build has
+/// returned, reading only the canonical store and writing nothing, unless the
+/// process is terminated first at shutdown. Digests already running on a
+/// blocking worker see the stop request and end after their current section.
 /// Dropping the returned future instead aborts the load's task without waiting.
 pub(super) async fn replay_chunks_one_ahead<Source, Sink>(
     source: &Source,
@@ -1012,6 +1029,33 @@ mod tests {
         .await;
         assert!(matches!(outcome, Err(PostgresWalletBuildError::Cancelled)));
         assert!(!read.load(Ordering::SeqCst));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stop_requested_during_the_digests_ends_them_within_one_section()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cancel = LoadCancellation::default();
+        let digest_cancel = cancel.clone();
+        let digested = Arc::new(AtomicUsize::new(0));
+        let digest_count = Arc::clone(&digested);
+        let block_count = u32::try_from(DIGEST_SECTION_BLOCKS * 3)?;
+
+        let outcome = load_and_digest(
+            &cancel,
+            std::future::ready(Ok((1..=block_count).map(Some).collect())),
+            move |height: u32| {
+                // Stops the load while its first section is being digested.
+                if digest_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    digest_cancel.request();
+                }
+                height
+            },
+        )
+        .await;
+
+        assert!(matches!(outcome, Err(PostgresWalletBuildError::Cancelled)));
+        assert_eq!(digested.load(Ordering::SeqCst), DIGEST_SECTION_BLOCKS);
         Ok(())
     }
 

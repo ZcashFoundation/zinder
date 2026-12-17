@@ -803,8 +803,8 @@ fn ensure_fence_alive(heartbeat: &LeaseHeartbeatGuard) -> Result<(), PostgresWal
 /// digest.
 ///
 /// The whole chunk is planned in one PostgreSQL read transaction. Digests run
-/// on a blocking worker, and the load stops before its read or its digests
-/// once `cancel` is requested. It runs ahead of the wallet writer, so it reads
+/// on a blocking worker, and the load stops before its read or its next digest
+/// section once `cancel` is requested. It runs ahead of the wallet writer, so it reads
 /// no build progress and checks no linkage.
 async fn load_canonical_chunk(
     canonical: &PostgresCanonicalSnapshot,
