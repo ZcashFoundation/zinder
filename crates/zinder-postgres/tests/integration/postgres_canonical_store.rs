@@ -50,6 +50,7 @@ mod mempool_membership;
 mod reorg_window_admission;
 mod replay_facts_batch;
 mod replica_admission;
+mod schema_inspection;
 mod spent_output_record;
 mod stalled_tree_state_verification;
 mod tree_state_replay;
@@ -5258,12 +5259,26 @@ async fn reader_refresh_requires_readmission_after_store_rebuilds() -> Result<()
         assert_historical_range_hash(&opening, salt).await?;
     }
     driver.abort();
-    if let Ok(standby_url) = std::env::var("ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL") {
+    if let Some(standby_url) = standby_database_url()? {
         replica_admission::verify_lagging_replica(&env, &standby_url).await?;
         replica_admission::verify_standby_reorg_window_raise(&env, &standby_url).await?;
         replica_admission::verify_standby_reorg_halt(&standby_url).await?;
     }
     env.cleanup().await
+}
+
+/// The standby in `ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL`, or `None`
+/// when the variable is unset. A set but empty value is an error, so a run
+/// that meant to name a standby cannot skip its checks.
+fn standby_database_url() -> Result<Option<String>> {
+    match std::env::var("ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL") {
+        Ok(url) if url.trim().is_empty() => Err(eyre!(
+            "ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL is set but empty"
+        )),
+        Ok(url) => Ok(Some(url)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error @ std::env::VarError::NotUnicode(_)) => Err(error.into()),
+    }
 }
 
 #[tokio::test]

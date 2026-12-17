@@ -16,6 +16,7 @@ mod reader_archive;
 mod reader_segments;
 mod reorg_halt;
 mod schema;
+mod schema_inspection;
 mod segment_sealer;
 mod spent_outputs;
 mod tls;
@@ -46,6 +47,7 @@ pub use schema::{
     CANONICAL_SCHEMA_FORMAT_VERSION, CANONICAL_SCHEMA_FORMAT_VERSION_U16,
     CANONICAL_SCHEMA_REPLAY_CONTRACT, render_schema_ddl, validate_schema_name,
 };
+pub use schema_inspection::{canonical_schema_support, inspect_canonical_store};
 
 // ADR-0028 decision 6 requires reviewing both versions when shared records
 // change. An engine-specific table can advance just one version.

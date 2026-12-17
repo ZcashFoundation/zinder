@@ -218,11 +218,14 @@ six-package selection against PostgreSQL 18 directly. It also runs the
 `zinder-bench` and `zinder-postgres` selection through `PgBouncer` on
 PostgreSQL 18 and directly on PostgreSQL 17. A separate PostgreSQL 18
 invocation runs the `zinder-query` regression for tree-state cache reads
-after a reorg.
+after a reorg. Separate PostgreSQL 18 and 17 steps run the standby tests
+below.
 
 To exercise reader admission against a lagging replica, include
 `-p zinder-postgres` and set `ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL` to
-the same database on a disposable physical standby. The test pauses and
+the same database on a disposable physical standby. Without the variable
+the standby tests return without checking anything, and an empty value
+fails them. The test pauses and
 resumes WAL replay, so the standby connection must permit both operations.
 The reader refresh test holds a metadata read open while the standby
 replays a reorg window raise. The stale snapshot must return `StoreNotReady`.
@@ -233,6 +236,74 @@ The same test switches between the primary and a paused standby during a
 deep-fork halt. Check that the halt survives a lease takeover at the same
 chain epoch, that the previous owner cannot clear it, and that the reader
 resumes on the standby only after it replays the successor's clear.
+
+The same variable runs the schema inspection test on the standby. Its
+primary must be the server in `ZINDER_TEST_POSTGRES_DATABASE_URL`, the
+standby must be streaming, and its `max_standby_streaming_delay` must be
+between 200 milliseconds and ten seconds; one second is recommended. The
+test watches replay wait for inspection's lock, which a shorter delay
+cancels before the test can see it, so the test rejects a shorter delay,
+including zero, before it inspects. The test commits a ledger rewrite on
+the primary while inspection holds a snapshot on the standby. When replay
+finishes before inspection locks the ledger, inspection must retry and read
+the unfinished step. The standby can cancel inspection first for another
+recovery conflict, such as replaying the primary's pruning of rows its
+snapshot can still see. The test then repeats the case, up to five times.
+When replay needs that lock, the standby must cancel inspection before
+replay passes the rewrite. Inspection must then return a connection failure,
+or a serialization failure, or read the unfinished step on its one retry.
+It never returns an empty ledger. The test records the replay positions and
+the outcome in the standby's server log.
+
+`scripts/run-postgres-standby-replay.sh CONTAINER PORT` runs both tests
+against such a standby that exists only for the run. `CONTAINER` runs the
+official `postgres` image as the primary in
+`ZINDER_TEST_POSTGRES_DATABASE_URL`, and `PORT` is the standby's port inside
+it. Publish that port when you start the container, and point
+`ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL` at it. Before it touches the
+container, the script fails unless both URLs are set without whitespace and
+the `ci-postgres` profile selects exactly the two standby tests. It then
+copies the primary with `pg_basebackup` into `/tmp/zinder-standby`, refusing
+when that path already exists, serves the copy with
+`max_standby_streaming_delay = 1s`, and waits up to a minute for it to
+stream. Whatever the outcome, it stops the standby, waits until the primary
+has no replication connection from it, and removes only the directory it
+created. CI runs it against its PostgreSQL 18 and 17 services after every
+other PostgreSQL test and before the parity and performance profiles:
+
+```bash
+docker run --detach --name zinder-standby-pg18 \
+  --env POSTGRES_DB=zinder_bench --env POSTGRES_USER=zinder_bench \
+  --env POSTGRES_PASSWORD=zinder_bench_local_only \
+  --publish 127.0.0.1:55432:5432 --publish 127.0.0.1:55433:5433 \
+  postgres:18.7-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35
+ZINDER_TEST_POSTGRES_DATABASE_URL='postgresql://zinder_bench:zinder_bench_local_only@127.0.0.1:55432/zinder_bench' \
+ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL='postgresql://zinder_bench:zinder_bench_local_only@127.0.0.1:55433/zinder_bench' \
+  scripts/run-postgres-standby-replay.sh zinder-standby-pg18 5433 --package zinder-postgres
+docker rm --force zinder-standby-pg18
+```
+
+The script prints the case records from the standby's server log before it
+removes the standby, and the log's last 50 lines when the run fails.
+
+The `ci-postgres` profile runs each standby test with no other test in
+progress. Other tests drop their schemas on the same primary, and the standby
+cancels sessions that block replay of that cleanup for longer than
+`max_standby_streaming_delay`.
+
+The default PostgreSQL tier checks that header text the client cannot
+decode fails schema inspection. To check that header text the server refuses
+to send (SQLSTATE `22021`) fails it too, point
+`ZINDER_TEST_POSTGRES_DATABASE_URL` at a database created with
+`TEMPLATE template0 ENCODING 'SQL_ASCII' LOCALE 'C'`, the only encoding that
+stores text that is not UTF-8, as CI does. On any other database the test
+returns without checking anything:
+
+```bash
+ZINDER_TEST_POSTGRES_DATABASE_URL='postgresql://zinder_bench:zinder_bench_local_only@127.0.0.1:55434/zinder_bench' \
+  cargo nextest run -p zinder-postgres --profile=ci-postgres --run-ignored=all \
+    -E 'test(header_text_the_server_refuses_to_send_is_a_read_error_beside_a_readable_foreign_field)'
+```
 
 ### Heavy probes
 
@@ -439,7 +510,7 @@ The `ci-pr` jobs run in parallel where their inputs allow:
 | `lint` | `cargo check`, the crate file boundary check, the hermetic `zinder-proto` build, `cargo clippy`, and `cargo doc` |
 | `test build` | Builds the workspace tests once, uploads them as a `cargo nextest archive` with the wallet reader fixture, and checks the canonical storage defaults of the built runtimes |
 | `test (shard N/4)` | The `ci` profile from the archive, split into four `hash` partitions |
-| `test tiers` | From the same archive: the nextest selector and read conformance lane checks, the paired wallet reader measurement, the ext4 protected-history tests, and the `ci-postgres`, `ci-parity`, and `ci-perf` profiles |
+| `test tiers` | From the same archive: the nextest selector and read conformance lane checks, the paired wallet reader measurement, the ext4 protected-history tests, the `ci-postgres` profile with the standby replay tests on PostgreSQL 18 and 17 standbys, and the `ci-parity` and `ci-perf` profiles |
 | Pasta and LtHash16 parity | Assembly and portable backends on x86-64 and AArch64, including the Pasta runtime guard. Ready PRs run them for changes to their inputs. |
 | `public SDK packages` | The registry packages and an extracted consumer build |
 

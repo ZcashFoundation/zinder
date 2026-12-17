@@ -1138,7 +1138,8 @@ chain, exists only when the observed store's floor equals the step's. A
 blocking step may still raise the floor. An older reader cannot know a newer release's step. It learns the
 class only from the recorded journal, which the step's runner copies from
 its declaration. An engine whose journal record carries no class reports
-`blocking`. A binary resumes a journal only when its recorded class equals
+`blocking`. The PostgreSQL canonical ledger records every step's class, so
+it never reports a step as unclassified. A binary resumes a journal only when its recorded class equals
 the step's declared class. A step declared online therefore needs an engine
 that records the class, or the binary that declares it refuses its own
 journal as a mismatch. A recorded journal whose class is online but whose
@@ -1153,8 +1154,8 @@ unfinished. On the PostgreSQL canonical store the `schema_migrations`
 ledger is the journal, so `absent` also means that the ledger exists and
 its finished history is consistent with the header. That history is empty
 for a store the owner provisioned directly at its header, and otherwise
-leads exactly to the header. A missing ledger, an
-undecodable row, a history that contradicts the header, or more than one
+leads exactly to the header. A missing ledger, a
+malformed row, a history that contradicts the header, or more than one
 unfinished step is `unreadable`. The decision refuses an unreadable journal
 with `MIGRATION_IN_PROGRESS` and `recover_journal` before it compares
 schemas or plans work, so no role opens or upgrades an incomplete or
@@ -2150,6 +2151,310 @@ and `deploy/bench/docker-compose.storage-benchmark.yml` run it.
 The displaced-block summary stores coinbase outputs in a single ordered list
 of output indices, amounts, and tagged locks. Each lock carries the script
 bytes or the post-quantum format, scheme, and commitment.
+
+### PostgreSQL schema admission inspection
+
+`inspect_canonical_store(&PostgresPoolConfig)` and
+`PostgresProbePool::inspect_canonical_store()` report a canonical schema as a
+`StoreObservation` for [header admission](#header-admission).
+`canonical_schema_support()` gives this binary's support: the 1.x baseline,
+with no steps. Today no runtime, owner job, or CLI calls these functions, and
+no release provisions the header table or the ledger. The readers and writers
+above still check `store_metadata.schema_version`. The tables below are the
+shape that 1.x owner provisioning must create and that inspection reads now.
+
+Inspection runs in one repeatable-read, read-only transaction. It reads the
+system catalogs, the header table, and the ledger. It never takes the writer
+lease, runs DDL, writes a row, or reads writer control records. Before its
+first query, the transaction sets `search_path` to `pg_catalog, pg_temp`, and
+`row_security` and `quote_all_identifiers` off, for itself only. No table,
+function, or operator in the role's path or the session's temporary schema can
+stand in for a catalog, a row-level security policy cannot hide a header or
+ledger row, and column types compare by their unquoted names. The settings end
+with the transaction, so they hold behind a transaction-pooling PgBouncer and
+never reach the next user of the connection.
+
+DDL is not MVCC-safe. A statement resolves schema, table, and column names
+against the current catalog and reads the storage there now. A snapshot
+taken before a `TRUNCATE`, a rewriting `ALTER TABLE`, a table renamed away
+and replaced, a column renamed or retyped without a rewrite, or a renamed
+schema commits could read an empty table, a replacement table, or another
+column under the snapshot's name. Inspection learns the table names from its
+own snapshot, so it cannot lock them first. It records each table's OID,
+`relfilenode`, and each read column's `attnum` and type in the snapshot.
+Immediately before it reads a table, it takes an `ACCESS SHARE` lock on that
+table alone. That lock conflicts only with `ACCESS EXCLUSIVE`, which
+`TRUNCATE`, a table rewrite, a rename or retype of the table or a column, a
+dropped column or table, and a changed generation expression all take. The
+lock waits for such an operation in progress and blocks new ones, so the
+table's storage and read columns cannot change until inspection ends.
+Operations that take a weaker lock or none, such as `CREATE INDEX` or a
+grant, still proceed. It then checks the current catalog: the qualified name still resolves to
+the snapshot's OID, that relation still has the snapshot's `relfilenode`,
+which `ALTER TABLE ... SET LOGGED` and `SET UNLOGGED` also replace,
+each column the snapshot found still has its name at its `attnum`, and each
+name still resolves to the snapshot's type.
+
+`ALTER SCHEMA ... RENAME` takes no lock on the tables, so a schema can be
+renamed, replaced, and renamed back between those checks and the read.
+PostgreSQL keeps every relation lock a statement takes until the transaction
+ends, and a statement locks each relation its names resolve to while it is
+parsed, planned, or replanned, before it runs. After the check, and again
+after every read that completes, inspection requires its transaction to
+hold relation locks only on catalogs and on the metadata tables it has
+checked, with their indexes and TOAST tables. The check after the read is
+the guarantee: it is a statement of its own, so it runs whatever plan the
+read got, and a read whose name led to any other relation fails the
+attempt, even when it returned no row or the name leads back by then. An
+index created on a metadata table after the snapshot fails the check the
+same way. The row description of a read does not serve as this proof: a
+computed column names no table, and the client does not expose it when the
+read returns no row.
+
+The read also carries the requirement inside itself, as a subquery in its
+`WHERE` clause that refers to nothing the read scans, so that another
+relation's rows are not read in the first place. PostgreSQL does not
+promise where it runs such a subquery. On PostgreSQL 17 and 18, the planner
+places it in these single-table reads as an `InitPlan` that a `One-Time
+Filter` above the scan evaluates before the scan begins, so the scan of
+another relation never starts and none of the read's casts or functions
+runs over its rows. A test checks that no replacement table is scanned on
+each supported version. Inspection does not depend on that placement for
+its result, only for not reading the rows.
+
+Neither proof can run before PostgreSQL parses and plans the read against
+the relation its name leads to at that moment, and SQL has no way to read a
+table by its OID. Parsing resolves the read's casts and functions against
+that relation's column types without running them. Planning expands a
+view's definition and simplifies any of its expressions, or a partial
+index's predicate, whose arguments are all constants, which can call a
+function its owner declared immutable and can fail a built-in conversion of
+a view's constant. Only the owner of the store's schema, or a superuser,
+can rename the schema and lead the name elsewhere, so inspection trusts
+them: the proofs reject what such a swap leads the read to, but cannot undo
+what parsing and planning ran.
+
+A read whose name led to another relation can fail while it is parsed or
+planned, before either proof runs, with that relation's error: a type with
+no cast, a table the role may not read, or a value planning computes from
+the relation's definition. Once the lock is held, the snapshot's own table
+cannot fail a conversion. Each
+table's lock, checks, and read therefore run inside a savepoint. When one of
+them fails with a data exception (SQLSTATE class `22`) or an access rule
+violation (class `42`), inspection rolls back to the savepoint and asks the
+current catalog for the snapshot's table by OID, which needs no grant and
+takes no lock. A table that no longer has its schema and name, or no longer
+exists, makes the failure a change; otherwise the error is returned, such
+as a grant revoked after the lock. A deadlock, a statement timeout, a
+cancellation, or a lost connection is returned as it is, without another
+statement.
+
+The header is locked, checked, and read first; the ledger only when the
+header is canonical, just before the ledger read. Each lock is held until
+inspection ends. A table that was dropped, renamed away, replaced, or
+rewritten, a read column renamed or retyped, or a schema dropped or renamed
+after the snapshot fails the attempt with a retryable
+`PostgresStoreError::SerializationFailure`, and so does a schema, table,
+column, or function over a column's type that a statement no longer finds.
+The read retries once with a fresh snapshot when its statement-timeout
+budget still allows the retry delay; a second failure, or one with no budget
+left, returns the `SerializationFailure` to the caller, which may inspect
+again. Each attempt reads every fact from its own snapshot, so a retry never
+combines the header of one schema with the ledger of another, and a ledger
+is never reported empty because of a concurrent change.
+
+A transaction that holds `ACCESS EXCLUSIVE` on the ledger while it waits
+for the header, which inspection already holds, deadlocks with inspection.
+PostgreSQL cancels one of them with SQLSTATE `40P01`
+(`deadlock_detected`); inspection returns that error and never retries it.
+
+On a physical hot standby, WAL replay applies the same DDL by taking the
+primary's `ACCESS EXCLUSIVE` lock. Replay that finishes before inspection
+locks a table changes what the checks see, so the attempt fails and retries
+as on the primary. Replay that reaches a table inspection has locked waits
+for that lock for up to `max_standby_streaming_delay`, then the standby
+cancels inspection's statement or, when it cannot cancel only that, such as
+between statements or inside a savepoint, ends the session. Either way the
+server sends an error with SQLSTATE `40001`. What inspection returns
+depends on what its connection sees first, not on where the session was.
+When the closed connection is seen first, such as an error sent while no
+statement was waiting for a response, inspection returns
+`PostgresStoreError::Connect`, a connection failure that it does not retry.
+When a statement receives the `40001` error itself, inspection returns a
+`SerializationFailure` and retries it once, like a change, when the read
+budget allows. Inspection never reads the replayed storage under its
+earlier snapshot.
+
+The only retry inside inspection is the single `SerializationFailure`
+retry, and it stays within the original read budget: when its backoff would
+not fit, or the budget has run out after it, inspection returns the first
+failure. Inspection retries none of these three outcomes:
+
+- `PostgresStoreError::ReadDeadlineElapsed` is the client deadline. The
+  whole inspection, retry included, has one budget equal to the statement
+  timeout, measured from the call. The standalone `inspect_canonical_store`
+  also spends that budget initializing its pool, and cancels an
+  initialization still queued behind a busy blocking pool. The error is
+  returned when the budget runs out while initializing the pool, acquiring
+  a connection, or setting up the transaction, or when the whole operation
+  exceeds the budget plus a short grace for the transaction's response. The
+  statements inside the snapshot are not checked against the deadline one
+  by one.
+- `PostgresStoreError::Sql` with SQLSTATE `57014` (`query_canceled`) is a
+  query cancellation, such as the server's statement timeout or an explicit
+  cancel request.
+- `PostgresStoreError::Sql` with SQLSTATE `40P01` (`deadlock_detected`) is
+  the deadlock above.
+
+Only `ReadDeadlineElapsed` counts as a connection failure
+(`is_connection_failure`); the caller decides whether to retry any of them
+with a fresh inspection.
+
+The header table `store_header` holds one row. The ledger
+`schema_migrations` holds one row per schema step. Inspection matches each
+column by name and catalog type and ignores added columns. Each column it
+reads must be stored: a PostgreSQL 18 virtual generated column is computed
+on every read, and `ALTER COLUMN ... SET EXPRESSION` changes its values
+without changing the table's storage or the column's name, number, or type.
+A stored generated column is read like any other, because changing its
+expression rewrites the table. An added column may be virtual.
+
+| Table | Column | Type | Meaning |
+| --- | --- | --- | --- |
+| `store_header` | `identity` | `text` | Store lineage, such as `canonical`. |
+| `store_header` | `network` | `text` | Zinder-native chain name. |
+| `store_header` | `schema_version` | `integer` | The store's schema, S. |
+| `store_header` | `compat_floor` | `integer` | The compatibility floor, F. |
+| `schema_migrations` | `from_schema`, `to_schema` | `integer` | The step's source and target schema. |
+| `schema_migrations` | `compat_floor` | `integer` | The floor the store records when the step finishes. |
+| `schema_migrations` | `step_checksum` | `bytea` | The step definition's 32-byte checksum. |
+| `schema_migrations` | `step_compatibility` | `text` | The step's declared class, `blocking` or `online`, which the step's runner copies from its declaration. |
+| `schema_migrations` | `completed_units`, `total_units` | `bigint` | Progress in work units. Both are null when the step does not track progress, including a step with no work units. Otherwise `total_units` is above 0 and `completed_units` is from 0 to `total_units` inclusive, equal to it once the step finishes. |
+| `schema_migrations` | `finished_at` | `timestamp with time zone` | Null while the step is unfinished. |
+
+Inspection classifies the schema in this order:
+
+1. A missing schema is `Empty`. An existing schema is classified only when
+   the inspecting role has `USAGE` on it, even when it is empty. The grant
+   is checked in the current catalog, where a schema the snapshot lists but
+   that was dropped since has no grant at all. That is a retryable change,
+   and the retry sees the schema missing, never a denied grant.
+2. An existing schema that holds no object is `Empty`. Any relation,
+   function, type, collation, operator, operator class or family,
+   conversion, extension, statistics object, or text search object in it
+   counts, and so does any other object that records a dependency on the
+   schema. Default privileges and a publication of the schema's tables only
+   refer to it, so they leave it empty.
+3. A schema with no relation named `store_header` or `schema_migrations` is
+   `Unrecognized`, a 0.x schema included. The names alone do not prove a 1.x
+   store.
+4. Only a table with the owner's frozen shape proves a 1.x store. That
+   shape is a permanent ordinary table, with `pg_class.relpersistence`
+   `p`, and no inheriting or partition child. PostgreSQL empties an
+   `UNLOGGED` table after a crash while a logged table keeps its rows, so
+   an unlogged ledger could lose an unfinished step beside a header that
+   remains. The table has every required column from the table above at
+   its catalog type, and each of those columns is stored, not virtual.
+   Inspection ignores additional columns. A schema is `Unrecognized` when any of these holds:
+   - Its `store_header` relation lacks the header shape, whatever else the
+     schema holds.
+   - It has no `store_header` relation, and its `schema_migrations`
+     relation lacks the ledger shape.
+   - Its header table holds more than one row.
+5. A store whose 1.x metadata proves it requires a header it lacks is
+   `InvalidHeader` with the `missing_header` defect. Either of these proves
+   it:
+   - A `store_header` table with the header shape holds zero rows.
+   - The schema has no relation named `store_header`, and its
+     `schema_migrations` relation has the ledger shape.
+
+   A missing header names no lineage, so inspection never locks or reads
+   the ledger behind it. The journal is unreadable when a relation named
+   `schema_migrations` exists, whatever its shape, and absent otherwise.
+   The writer, the reader, and the schema owner each refuse the store with
+   `REBUILD_REQUIRED` and `rebuild_on_fresh_path`. Inspection reports that
+   refusal.
+6. A header row that fails `StoreHeader::from_postgres_row` is
+   `DefectiveHeader`, built by `StoreContents::from_postgres_header_row`,
+   with its first defect and the identity and network it names on their
+   own. A null text column reads as an empty name and a null number as
+   schema 0, so a null is a defect, never a known value. A defective
+   header, like a missing one, names no lineage the decision can trust, so
+   inspection never locks or reads the ledger behind it and needs no grant
+   on it. The journal is unreadable when a relation named
+   `schema_migrations` exists, whatever its shape, and absent otherwise.
+   The decision refuses a defective header that names another lineage or
+   network with `check_store_path` before it looks at the journal or the
+   defect.
+7. A valid header is reported as `Header`, whatever its identity. The
+   decision then refuses a derived or foreign-network header with
+   `check_store_path` before it reads any journal. A derived header reports
+   no journal. If a ledger relation exists beside it, the journal is
+   unreadable. Inspection never locks or reads that ledger.
+8. A canonical header without a permanent `schema_migrations` ordinary
+   table that has the ledger columns, none of them virtual, and no
+   inheriting or partition child has an unreadable journal, even when an
+   unlogged ledger is empty. The store refuses with `MIGRATION_IN_PROGRESS` and
+   `recover_journal`.
+
+For a canonical header, inspection reads the whole ledger and checks it.
+The journal is unreadable when any of these holds:
+
+- A row has a null or out-of-range schema, `from_schema` not below
+  `to_schema`, a floor above `to_schema`, a checksum that is not exactly 32
+  bytes, a `step_compatibility` other than exactly `blocking` or `online`,
+  including a null, or progress that is one-sided, negative, past its
+  total, or has a total of 0. A `0/0` row is unreadable, finished or not; a step with no
+  work units leaves both progress columns null.
+- A finished row's progress is not complete.
+- The finished rows do not form one contiguous chain of adjacent steps,
+  each raising the schema by exactly one. A duplicate, gap, overlap, or
+  skipped schema breaks the chain, and so does a floor that decreases. A
+  finished online step kept the floor it ran on, so one whose floor
+  differs from the previous finished row's breaks the chain too, and so
+  does a first finished online row whose floor is above its source
+  schema.
+- The last finished row does not end at the header's S and F.
+- More than one row is unfinished.
+
+A store the owner provisioned directly at its schema has no finished rows,
+and that is valid at any schema. One well-formed unfinished row is reported
+as the recorded journal, with its class, and the
+[header admission](#header-admission) decision judges whether it continues
+the header, keeps the header's floor when it is online, and is a step this
+binary can resume. An already serving older reader keeps serving through
+it only when the class is `online`.
+
+Every read is bounded. Header text is read up to 64 characters, which is
+longer than every known name, and a step class up to 16 characters, longer
+than every known class. The ledger read returns at most S + 1 rows,
+because a consistent ledger holds at most S − 1 finished rows and one
+unfinished row. The read is unordered, so it stops after those rows;
+inspection orders the history itself. A checksum is fetched only when it is
+exactly 32 bytes. Every value is read as a built-in type, so a name that
+leads to another table cannot make the client look up a custom type, which
+would prepare a named statement that outlives the transaction.
+
+The inspecting role needs `USAGE` on the schema and `SELECT` on
+`store_header`. It needs `SELECT` on `schema_migrations` only when the
+header is canonical, because only then is the ledger locked and read; a
+derived, malformed, missing, or duplicated header is classified without
+it. The `SELECT` grant also covers the `ACCESS SHARE` locks, which a
+read-only transaction may take. Every role can read the catalogs and
+`pg_locks`.
+Inspection also fails when row-level security on a table it reads applies
+to the inspecting role. Inspect as a role it does not apply to: the table
+owner without `FORCE ROW LEVEL SECURITY`, a role with `BYPASSRLS`, or any
+granted role when the tables do not enable row-level security. A missing grant, an applicable
+policy, or any other read failure is a `PostgresStoreError`, never an
+observation. A denied grant or policy reports SQLSTATE `42501`
+(`insufficient_privilege`).
+A header or ledger value the client cannot decode, such as text the server
+sends in a session `client_encoding` other than UTF-8, is such a read
+failure, with no SQLSTATE. It names the column, never the value. Inspection decodes every
+field of every row it read before judging any, so a malformed field or an
+earlier malformed row never turns it into a defective header or an
+unreadable journal.
 
 ### PostgreSQL spent outputs
 
