@@ -1126,19 +1126,39 @@ that it name a `MANIFEST-<n>` that is a regular file, following links. A
 `CURRENT` that names anything else, or a manifest that is not a regular file,
 is a permanent error, so the probe never opens a FIFO or device in their
 place. A missing manifest, or a link to one, is transient. The probe then
-requires every write-ahead log the open would replay to be a regular file,
-following links. Those are the entries directly in the store directory that
-the pinned RocksDB parses as live logs: `<n>.log`, where `<n>` is a decimal
-u64 with any number of leading zeros. A log that is a FIFO, device, socket, or
-directory, directly or through a link, is a permanent error naming the entry,
-because RocksDB opens each log with a blocking read. Other names, such as
-`archive/<n>.log` or a number past u64, are not checked, since the open
-never replays them. The scan streams entries and judges each by name first,
-so table files cost no metadata call, and a regular log needs none beyond its
-directory entry. A log that disappears during the scan, or a link to a
-missing one, is left to the open, which reports it as transient because a
-live writer deletes a log once a flush covers it. A log swapped for a special
-file after the scan is not detected. A directory whose
+requires every file the engine opens by a name in the store directory to be a
+regular file, following links. Those are the entries directly in the store
+directory that the pinned RocksDB parses as a write-ahead log `<n>.log`, a
+table `<n>.sst`, the `<n>.ldb` name it tries when a table's `.sst` is
+missing, or a blob file `<n>.blob`, where `<n>` is a decimal u64 with any
+number of leading zeros, and `IDENTITY`, which the read-only open reads when
+it exists. Such an entry that is a FIFO, device, socket, or directory,
+directly or through a link, is a permanent error naming the entry, because
+RocksDB opens each of these files with a blocking open. Other names, such as
+`archive/<n>.log` or a number past u64, are not checked, since the engine
+never opens them. The scan streams entries and judges each by name first, so
+other entries cost no metadata call, and a regular file needs none beyond its
+directory entry. An entry that disappears during the scan, or a link to a
+missing file, is left to the open: a live writer deletes a log once a flush
+covers it and a table once a compaction replaces it. A file swapped for a
+special file after the scan is not detected.
+
+The pinned engine reads the manifest before it lists the logs to replay. A
+writer that flushes between the two appends the flush to the manifest and
+then deletes the log that the manifest the open read still needs, so the
+open would replay none of that log's records and report no error. The engine
+deletes a log only after a manifest edit covers it, either an append or a new
+manifest that `CURRENT` names, so the probe records `CURRENT`'s bytes and the
+manifest's device, inode, and length before the open and reads them again
+after it. Any difference, including a manifest or `CURRENT` that is gone,
+is `CanonicalStoreError::ChangedDuringOpen`, a transient error and never an
+observation, even when the open happened to read a consistent state. A failed
+open whose manifest changed, such as one that found a compacted table gone,
+which the engine reports as corruption, takes the same error. The check spans
+the direct-I/O attempt and its buffered retry, and it costs one bounded read
+of `CURRENT` and one metadata call. Any manifest edit during the open makes
+the probe retry, so a writer that flushes or compacts continuously can exhaust
+a caller's bounded retries. A directory whose
 `CURRENT` file is gone but that still holds a numbered RocksDB file, a
 `MANIFEST-<n>`, `OPTIONS-<n>`, or a `<n>.sst`, `<n>.log`, or `<n>.blob`
 regular file, directly or through a link, is an incomplete store. The
@@ -1159,8 +1179,9 @@ incomplete, or unsupported one, is an error and never an observation;
 `CanonicalStoreError::is_transient_read_failure` tells the caller whether a
 bounded retry can help. Only a short list is transient: an interrupted,
 timed-out, would-block, or busy filesystem call, a symbolic link whose target
-is missing, a busy, timed-out, or try-again RocksDB status, and a
-`MANIFEST-*`, table, or numbered `<n>.log` file RocksDB reports missing. A
+is missing, a busy, timed-out, or try-again RocksDB status, a
+`MANIFEST-*`, table, or numbered `<n>.log` file RocksDB reports missing, and a
+manifest that changed during the open. A
 live writer deletes its previous manifest once `CURRENT` names the next one,
 deletes the table files its compaction replaced, and deletes a log once a
 flush covers it, so a probe beside it can lose that race. A manifest, table,

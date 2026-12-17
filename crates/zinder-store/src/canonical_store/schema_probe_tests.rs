@@ -17,8 +17,8 @@ use super::{
     light_client_proof_tests::published_proof_store,
     rocksdb::STORE_CONTROL_KEY,
     schema_probe::{
-        MIGRATION_JOURNAL_KEY, STORE_HEADER_KEY, decode_header, decode_journal, encode_journal,
-        read_current,
+        MIGRATION_JOURNAL_KEY, ManifestIdentity, STORE_HEADER_KEY, decode_header, decode_journal,
+        encode_journal, observe_rocksdb_store, read_current,
     },
     stored_set::CANONICAL_DATA_COLUMN_FAMILIES,
 };
@@ -628,6 +628,12 @@ fn only_known_transient_path_failures_are_retried() {
     }
     assert!(
         !CanonicalStoreError::StoreNotReady {
+            path: PathBuf::from("store")
+        }
+        .is_transient_read_failure()
+    );
+    assert!(
+        CanonicalStoreError::ChangedDuringOpen {
             path: PathBuf::from("store")
         }
         .is_transient_read_failure()
@@ -2101,5 +2107,504 @@ fn a_write_ahead_log_missing_mid_open_is_retried() -> TestResult {
     let error = observe_failure(&path)?;
     assert!(format!("{error:?}").contains("999999.log"), "{error:?}");
     assert!(error.is_transient_read_failure(), "{error:?}");
+    Ok(())
+}
+
+/// The only table file directly under `path`.
+#[cfg(unix)]
+fn only_table(path: &Path) -> TestResult<PathBuf> {
+    let tables: Vec<PathBuf> = std::fs::read_dir(path)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<_, _>>()?;
+    let tables: Vec<PathBuf> = tables
+        .into_iter()
+        .filter(|file| file.extension().is_some_and(|extension| extension == "sst"))
+        .collect();
+    match <[_; 1]>::try_from(tables) {
+        Ok([only]) => Ok(only),
+        Err(found) => Err(format!("{} table files", found.len()).into()),
+    }
+}
+
+/// Requires that `outcome` is a permanent path error naming `failed`.
+#[cfg(unix)]
+fn assert_refused_unopened(
+    case: &str,
+    outcome: Result<StoreObservation, CanonicalStoreError>,
+    failed: &Path,
+) -> TestResult {
+    let error = outcome
+        .err()
+        .ok_or_else(|| format!("{case}: a special file must not be observed"))?;
+    assert!(
+        matches!(&error, CanonicalStoreError::PathUnavailable { path, source }
+            if path == failed && source.kind() == std::io::ErrorKind::InvalidData),
+        "{case}: {error:?}"
+    );
+    assert!(!error.is_transient_read_failure(), "{case}: {error:?}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn special_table_blob_and_identity_files_are_refused_before_the_open() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let temporary = TempDir::new()?;
+    let elsewhere = temporary.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere)?;
+
+    // The table that holds the flushed header, replaced by a FIFO directly
+    // or through a link, and the `.ldb` name the engine tries when that
+    // table's `.sst` is missing.
+    for (case, linked, leveldb_name) in [
+        ("table", false, false),
+        ("linked-table", true, false),
+        ("leveldb-table", false, true),
+    ] {
+        let path = seeded_store(&temporary.path().join(case))?;
+        let table = only_table(&path)?;
+        std::fs::remove_file(&table)?;
+        let special = if leveldb_name {
+            table.with_extension("ldb")
+        } else {
+            table
+        };
+        if linked {
+            let fifo = elsewhere.join(format!("{case}-fifo"));
+            make_fifo(&fifo)?;
+            symlink(&fifo, &special)?;
+        } else {
+            make_fifo(&special)?;
+        }
+        assert_refused_unopened(case, observe_bounded(&path)?, &special)?;
+    }
+
+    // A blob file, a directory named as a table, and `IDENTITY`, directly
+    // or through a link, beside a valid store.
+    for (case, name, kind) in [
+        ("blob", "000999.blob", "fifo"),
+        ("table-directory", "000999.sst", "directory"),
+        ("identity", "IDENTITY", "fifo"),
+        ("linked-identity", "IDENTITY", "linked-fifo"),
+    ] {
+        let path = seeded_store(&temporary.path().join(case))?;
+        let special = path.join(name);
+        if special.exists() {
+            std::fs::remove_file(&special)?;
+        }
+        match kind {
+            "directory" => std::fs::create_dir(&special)?,
+            "linked-fifo" => {
+                let fifo = elsewhere.join(format!("{case}-fifo"));
+                make_fifo(&fifo)?;
+                symlink(&fifo, &special)?;
+            }
+            _ => make_fifo(&special)?,
+        }
+        assert_refused_unopened(case, observe_bounded(&path)?, &special)?;
+    }
+
+    // Names the engine never opens are not checked.
+    let path = seeded_store(&temporary.path().join("unrelated"))?;
+    for unrelated in [
+        "000999.sst.tmp",
+        "99999999999999999999999.sst",
+        "IDENTITY.bak",
+        "x.blob",
+    ] {
+        make_fifo(&path.join(unrelated))?;
+    }
+    assert_eq!(observe_bounded(&path)??, baseline_header_observation()?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_and_missing_tables_and_identity_keep_their_meaning() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let temporary = TempDir::new()?;
+    let elsewhere = temporary.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere)?;
+
+    // A table and `IDENTITY` moved elsewhere and linked back are read
+    // through the links.
+    let path = seeded_store(&temporary.path().join("linked"))?;
+    for file in [only_table(&path)?, path.join("IDENTITY")] {
+        let moved = elsewhere.join(file.file_name().ok_or("no file name")?);
+        std::fs::rename(&file, &moved)?;
+        symlink(&moved, &file)?;
+    }
+    assert_eq!(observe_bounded(&path)??, baseline_header_observation()?);
+
+    // The engine does without a missing `IDENTITY` in a read-only open.
+    let path = seeded_store(&temporary.path().join("no-identity"))?;
+    std::fs::remove_file(path.join("IDENTITY"))?;
+    assert_eq!(observe_bounded(&path)??, baseline_header_observation()?);
+
+    // A link to a missing table the manifest names is left to the open.
+    // The engine reports a table it cannot find while recovering as a
+    // corrupt manifest, and with no manifest change around the open the
+    // probe keeps that permanent error.
+    let path = seeded_store(&temporary.path().join("dangling-table"))?;
+    let table = only_table(&path)?;
+    std::fs::remove_file(&table)?;
+    symlink(temporary.path().join("missing"), &table)?;
+    let error = observe_bounded(&path)?
+        .err()
+        .ok_or("a dangling table must not be observed")?;
+    assert!(
+        matches!(&error, CanonicalStoreError::RocksDbOperation { source, .. }
+            if source.as_ref().contains(&*table.to_string_lossy())),
+        "{error:?}"
+    );
+    assert!(!error.is_transient_read_failure(), "{error:?}");
+    Ok(())
+}
+
+/// What a writer does while a read-only open is held between reading the
+/// manifest and listing the write-ahead logs.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+enum WriterChange {
+    /// Nothing.
+    Idle,
+    /// Flushes the `default` family, which deletes the log that held the
+    /// journal, and closes.
+    Flush,
+    /// Closes and reopens, which recovers the log into a table, writes a new
+    /// manifest, and deletes the log.
+    Reopen,
+    /// Flushes another family. The manifest grows, but the log that holds
+    /// the journal stays.
+    FlushOtherFamily,
+}
+
+/// Serves `IDENTITY` through a FIFO so a read-only open of the store can be
+/// held at the point where the pinned engine reads it.
+///
+/// The engine reads `IDENTITY` after it has read the manifest and before it
+/// lists the write-ahead logs to replay, so a reader held here has fixed its
+/// manifest state and not yet chosen its logs. Once the reader holds the
+/// FIFO open, a regular `IDENTITY` with the same contents replaces it, so a
+/// writer that reopens the store, or a buffered retry of a direct-I/O open,
+/// reads that file instead.
+#[cfg(unix)]
+struct HeldIdentity {
+    path: PathBuf,
+    identity: Vec<u8>,
+    held: std::sync::mpsc::Receiver<()>,
+    release: Option<std::sync::mpsc::Sender<()>>,
+    server: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+}
+
+#[cfg(unix)]
+impl HeldIdentity {
+    /// Replaces the store's `IDENTITY` with a FIFO that serves its contents
+    /// to the first reader once released.
+    fn install(path: &Path) -> TestResult<Self> {
+        use std::io::Write;
+
+        let fifo = path.join("IDENTITY");
+        let identity = std::fs::read(&fifo)?;
+        std::fs::remove_file(&fifo)?;
+        make_fifo(&fifo)?;
+        let (held_sender, held) = std::sync::mpsc::channel();
+        let (release, release_receiver) = std::sync::mpsc::channel::<()>();
+        let contents = identity.clone();
+        let server = std::thread::spawn(move || -> std::io::Result<()> {
+            // Opening a FIFO to write blocks until a reader opens it.
+            let mut writer = std::fs::OpenOptions::new().write(true).open(&fifo)?;
+            if held_sender.send(()).is_err() || release_receiver.recv().is_err() {
+                return Ok(());
+            }
+            writer.write_all(&contents)
+        });
+        Ok(Self {
+            path: path.to_path_buf(),
+            identity,
+            held,
+            release: Some(release),
+            server: Some(server),
+        })
+    }
+
+    /// Waits up to ten seconds for a reader to open `IDENTITY`, then puts the
+    /// regular file back.
+    fn wait_held(&self) -> TestResult {
+        self.held
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .map_err(|_| "the read-only open never reached IDENTITY")?;
+        let identity = self.path.join("IDENTITY");
+        std::fs::remove_file(&identity)?;
+        std::fs::write(&identity, &self.identity)?;
+        Ok(())
+    }
+
+    /// Lets the held reader read `IDENTITY` and finish its open.
+    fn release(&self) -> TestResult {
+        self.release
+            .as_ref()
+            .ok_or("already released")?
+            .send(())
+            .map_err(|_| "the IDENTITY server stopped".into())
+    }
+
+    /// Stops the server, waking it first if no reader ever came.
+    fn stop(mut self) -> TestResult {
+        use rustix::fs::{FileType, Mode, OFlags, open};
+
+        drop(self.release.take());
+        let fifo = self.path.join("IDENTITY");
+        // A nonblocking reader opens at once and wakes a server still
+        // waiting for one.
+        let wake = match std::fs::symlink_metadata(&fifo) {
+            Ok(metadata)
+                if FileType::from_raw_mode(std::os::unix::fs::MetadataExt::mode(&metadata))
+                    == FileType::Fifo =>
+            {
+                Some(open(
+                    &fifo,
+                    OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )?)
+            }
+            _ => None,
+        };
+        let outcome = self
+            .server
+            .take()
+            .ok_or("server already stopped")?
+            .join()
+            .map_err(|_| "the IDENTITY server panicked")?;
+        drop(wake);
+        if !std::fs::symlink_metadata(&fifo)?.is_file() {
+            std::fs::remove_file(&fifo)?;
+            std::fs::write(&fifo, &self.identity)?;
+        }
+        Ok(outcome?)
+    }
+}
+
+/// Applies `change` while a read-only open is held between its manifest
+/// read and its log listing.
+///
+/// The store's header is flushed and its journal is only in a live writer's
+/// log when the open starts.
+///
+/// `open` runs on its own thread with the store path and the manifest
+/// identity read before it starts, and its result is awaited for at most ten
+/// seconds. Returns that result and whether the log that held the journal
+/// still exists when the open resumes.
+#[cfg(unix)]
+fn change_during_open<T: Send + 'static>(
+    path: &Path,
+    change: WriterChange,
+    open: impl FnOnce(PathBuf, ManifestIdentity) -> T + Send + 'static,
+) -> TestResult<(T, bool)> {
+    let writer = seed(
+        path,
+        &CANONICAL_DATA_COLUMN_FAMILIES,
+        &[(STORE_HEADER_KEY, canonical_header(1, 1)?)],
+    )?;
+    writer.put(MIGRATION_JOURNAL_KEY, encode_journal(journal(1, 2, 1)?))?;
+    let (journal_log, _, _) = log_holding(path, b"ZNDRMJNL")?;
+    let held = HeldIdentity::install(path)?;
+    let before = ManifestIdentity::read(path)?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let probe_path = path.to_path_buf();
+    std::thread::spawn(move || {
+        // The receiver is gone only when the test already failed.
+        let _ignored = sender.send(open(probe_path, before));
+    });
+    let applied = held.wait_held().and_then(|()| {
+        match change {
+            WriterChange::Idle => drop(writer),
+            WriterChange::Flush => {
+                writer.flush()?;
+                // Closing waits for the flush job to delete obsolete logs.
+                drop(writer);
+            }
+            WriterChange::Reopen => {
+                drop(writer);
+                drop(seed_unflushed(path, &CANONICAL_DATA_COLUMN_FAMILIES, &[])?);
+            }
+            WriterChange::FlushOtherFamily => {
+                let family = CANONICAL_DATA_COLUMN_FAMILIES
+                    .first()
+                    .ok_or("no data family")?;
+                {
+                    let handle = writer.cf_handle(family).ok_or("data family missing")?;
+                    writer.put_cf(&handle, b"other-family", [1])?;
+                    writer.flush_cf(&handle)?;
+                }
+                drop(writer);
+            }
+        }
+        held.release()
+    });
+    let outcome = applied.and_then(|()| {
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .map_err(|_| "the held read-only open never finished".into())
+    });
+    held.stop()?;
+    Ok((outcome?, journal_log.exists()))
+}
+
+/// Whether the store's header and journal keys are present, read through
+/// the probe's bounded read-only open with no manifest check around it.
+#[cfg(unix)]
+fn unchecked_header_and_journal(path: &Path) -> Result<(bool, bool), rust_rocksdb::Error> {
+    let probe = crate::open_bounded_rocksdb_read_only_probe(
+        path,
+        &[rust_rocksdb::DEFAULT_COLUMN_FAMILY_NAME],
+        crate::RocksDbOpenResources::for_schema_inspection(
+            crate::RocksDbResourceBudget::read_only_probe_defaults(),
+        ),
+    )?;
+    Ok((
+        probe.db.get_pinned(STORE_HEADER_KEY)?.is_some(),
+        probe.db.get_pinned(MIGRATION_JOURNAL_KEY)?.is_some(),
+    ))
+}
+
+/// The open itself loses the journal when a writer deletes its log between
+/// the manifest read and the log listing, so this is the boundary the
+/// manifest check has to cover.
+#[cfg(unix)]
+#[test]
+fn an_unchecked_open_loses_a_journal_whose_log_is_deleted_mid_open() -> TestResult {
+    let temporary = TempDir::new()?;
+    for (change, journal_kept) in [
+        (WriterChange::Idle, true),
+        (WriterChange::Flush, false),
+        (WriterChange::Reopen, false),
+        (WriterChange::FlushOtherFamily, true),
+    ] {
+        let path = temporary.path().join(format!("{change:?}"));
+        let (seen, log_kept) =
+            change_during_open(&path, change, |path, _| unchecked_header_and_journal(&path))?;
+        assert_eq!(log_kept, journal_kept, "{change:?}: log");
+        assert_eq!(
+            seen?,
+            (true, journal_kept),
+            "{change:?}: header and journal"
+        );
+    }
+    Ok(())
+}
+
+/// The probe turns every manifest change during its open into a retryable
+/// error, never an observation, and observes the journal when nothing
+/// changed.
+#[cfg(unix)]
+#[test]
+fn a_manifest_change_during_the_open_is_retried_never_observed() -> TestResult {
+    let temporary = TempDir::new()?;
+    let with_journal =
+        baseline_header_observation()?.with_journal(JournalState::Recorded(journal(1, 2, 1)?));
+    for change in [
+        WriterChange::Idle,
+        WriterChange::Flush,
+        WriterChange::Reopen,
+        WriterChange::FlushOtherFamily,
+    ] {
+        let path = temporary.path().join(format!("{change:?}"));
+        let (outcome, _) = change_during_open(&path, change, |path, before| {
+            observe_rocksdb_store(&path, Some(&before))
+        })?;
+        if matches!(change, WriterChange::Idle) {
+            assert_eq!(outcome?, with_journal, "{change:?}");
+            continue;
+        }
+        let error = outcome
+            .err()
+            .ok_or_else(|| format!("{change:?}: a changed manifest must not be observed"))?;
+        assert!(
+            matches!(&error, CanonicalStoreError::ChangedDuringOpen { path: changed }
+                if changed == &path),
+            "{change:?}: {error:?}"
+        );
+        assert!(error.is_transient_read_failure(), "{change:?}: {error:?}");
+        // A retry once the writer is quiet observes the journal from its
+        // table or its log.
+        assert_eq!(observe_unchanged(&path)?, with_journal, "{change:?}: retry");
+    }
+    Ok(())
+}
+
+/// A directory that had no `CURRENT` before the open is never observed,
+/// even if a writer completes it while the open runs.
+#[test]
+fn an_open_without_a_manifest_before_it_is_retried() -> TestResult {
+    let temporary = TempDir::new()?;
+    let path = seeded_store(&temporary.path().join("canonical"))?;
+    let error = observe_rocksdb_store(&path, None)
+        .err()
+        .ok_or("an open with no prior manifest must not be observed")?;
+    assert!(
+        matches!(error, CanonicalStoreError::ChangedDuringOpen { .. }),
+        "{error:?}"
+    );
+    assert!(error.is_transient_read_failure(), "{error:?}");
+    Ok(())
+}
+
+/// A churning writer never makes the probe report its journal absent.
+///
+/// The writer keeps rewriting the journal into its log and flushing, and so
+/// keeps deleting logs and compacting tables. Each probe observes the
+/// journal or fails with a retryable error.
+#[test]
+fn a_churning_writer_never_hides_a_journal() -> TestResult {
+    const PROBES: usize = 64;
+
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    let writer = seed(
+        &path,
+        &CANONICAL_DATA_COLUMN_FAMILIES,
+        &[(STORE_HEADER_KEY, canonical_header(1, 1)?)],
+    )?;
+    let encoded = encode_journal(journal(1, 2, 1)?);
+    writer.put(MIGRATION_JOURNAL_KEY, &encoded)?;
+    let with_journal =
+        baseline_header_observation()?.with_journal(JournalState::Recorded(journal(1, 2, 1)?));
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer_stop = std::sync::Arc::clone(&stop);
+    let churn = std::thread::spawn(move || -> Result<u64, rust_rocksdb::Error> {
+        let mut rounds = 0_u64;
+        while !writer_stop.load(std::sync::atomic::Ordering::SeqCst) {
+            writer.put(MIGRATION_JOURNAL_KEY, &encoded)?;
+            writer.put(rounds.to_be_bytes(), [9_u8; 256])?;
+            writer.flush()?;
+            rounds += 1;
+        }
+        Ok(rounds)
+    });
+    let mut observed = 0_usize;
+    let mut retried = 0_usize;
+    for probe in 0..PROBES {
+        match RocksDbCanonicalStore::observe_schema(&path) {
+            Ok(observation) => {
+                assert_eq!(observation, with_journal, "probe {probe}");
+                observed += 1;
+            }
+            Err(error) => {
+                assert!(
+                    error.is_transient_read_failure(),
+                    "probe {probe}: {error:?}"
+                );
+                retried += 1;
+            }
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let rounds = churn.join().map_err(|_| "the writer panicked")??;
+    assert_eq!(observed + retried, PROBES);
+    assert!(rounds > 0, "the writer never flushed");
+    assert_eq!(observe_unchanged(&path)?, with_journal);
     Ok(())
 }

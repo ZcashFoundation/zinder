@@ -901,6 +901,15 @@ pub enum CanonicalStoreError {
         source: getrandom::Error,
     },
 
+    /// The live manifest of a `RocksDB` store changed while a read-only open
+    /// read it, so the open may have joined one manifest state with logs
+    /// listed after another and is not an observation.
+    #[error("canonical store {path:?} changed its manifest during a read-only open")]
+    ChangedDuringOpen {
+        /// Store directory whose `CURRENT` or live manifest changed.
+        path: PathBuf,
+    },
+
     /// An existing path does not exactly match the clean canonical contract.
     #[error("canonical store admission refused for {path:?}: {reason}")]
     AdmissionRefused {
@@ -1397,7 +1406,9 @@ impl CanonicalStoreError {
     /// busy filesystem call; a symbolic link whose target is missing, as when
     /// its volume is not mounted yet; a busy, timed-out, or try-again
     /// `RocksDB` status; and a `MANIFEST-*`, table, or numbered write-ahead
-    /// log file that `RocksDB` reports missing. A live writer deletes its
+    /// log file that `RocksDB` reports missing; and
+    /// [`Self::ChangedDuringOpen`], a manifest that a live writer appended to
+    /// or replaced while a read-only open read the store. A live writer deletes its
     /// previous manifest once `CURRENT` names the next one, deletes the table
     /// files its compaction replaced, and deletes a log once a flush covers
     /// it, so a read-only open beside it can lose that race and succeed on
@@ -1417,11 +1428,12 @@ impl CanonicalStoreError {
         if let Self::PathUnavailable { source, .. } = self {
             return is_transient_path_failure(source.kind());
         }
-        matches!(
-            self,
-            Self::RocksDbOperation { source, .. }
-                if is_transient_rocksdb_status(&source.kind(), source.as_ref())
-        )
+        matches!(self, Self::ChangedDuringOpen { .. })
+            || matches!(
+                self,
+                Self::RocksDbOperation { source, .. }
+                    if is_transient_rocksdb_status(&source.kind(), source.as_ref())
+            )
     }
 
     /// Reports whether this failure is a reader that requires a larger

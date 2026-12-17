@@ -12,6 +12,7 @@
 use std::{
     fs::{File, Metadata},
     io::{self, Read},
+    os::unix::fs::MetadataExt,
     path::Path,
 };
 
@@ -91,11 +92,20 @@ impl RocksDbCanonicalStore {
     /// is missing is an error. Before the open, the probe reads `CURRENT`
     /// without blocking and requires that it and the manifest it names are
     /// regular files, so it never opens a FIFO or device the directory holds
-    /// in their place. It also requires that every write-ahead log the open
-    /// would replay, each `<n>.log` directly in the directory, is a regular
-    /// file or a link to one. Any other log is a permanent error. A log that
-    /// disappears during the check, or a link to a missing log, is left to
-    /// the open, which reports it as a transient read error.
+    /// in their place. It also requires that every file the engine would
+    /// open by a name in the directory, each `<n>.log`, `<n>.sst`, `<n>.ldb`,
+    /// and `<n>.blob`, and `IDENTITY`, is a regular file or a link to one.
+    /// Any other such entry is a permanent error. One that disappears during
+    /// the check, or a link to a missing file, is left to the open, which
+    /// reports a log or table it needs and cannot find as a transient read
+    /// error.
+    ///
+    /// The engine reads the manifest before it lists the logs to replay, so a
+    /// live writer that flushes in between could delete a log the open still
+    /// needs and hide its records. The probe therefore reads `CURRENT` and
+    /// the manifest's device, inode, and length before the open and again
+    /// after it, and any difference is
+    /// [`CanonicalStoreError::ChangedDuringOpen`], never an observation.
     ///
     /// In a `RocksDB` store, a header decides the contents. Without one, a
     /// migration journal, readable or not, is 1.x metadata, so the store is
@@ -132,65 +142,18 @@ impl RocksDbCanonicalStore {
     /// Returns [`CanonicalStoreError::PathUnavailable`] when the filesystem
     /// cannot be read, and [`CanonicalStoreError::RocksDbOperation`] when
     /// `RocksDB` cannot open or read a store directory, including a corrupt,
-    /// incomplete, or unsupported one. Neither is an observation.
+    /// incomplete, or unsupported one, and
+    /// [`CanonicalStoreError::ChangedDuringOpen`] when the manifest changed
+    /// while the store was opened. None is an observation.
     /// [`CanonicalStoreError::is_transient_read_failure`] tells the caller
     /// whether a bounded retry can help or it must stop.
     pub fn observe_schema(path: impl AsRef<Path>) -> Result<StoreObservation, CanonicalStoreError> {
         let path = path.as_ref();
         match location_contents(path)? {
-            Location::Empty => return Ok(StoreObservation::new(StoreContents::Empty)),
-            Location::Unrecognized => {
-                return Ok(StoreObservation::new(StoreContents::Unrecognized));
-            }
-            Location::RocksDb => {}
+            Location::Empty => Ok(StoreObservation::new(StoreContents::Empty)),
+            Location::Unrecognized => Ok(StoreObservation::new(StoreContents::Unrecognized)),
+            Location::RocksDb(manifest) => observe_rocksdb_store(path, manifest.as_ref()),
         }
-        let probe = open_bounded_rocksdb_read_only_probe(
-            path,
-            &[DEFAULT_COLUMN_FAMILY_NAME],
-            RocksDbOpenResources::for_schema_inspection(
-                RocksDbResourceBudget::read_only_probe_defaults(),
-            ),
-        )
-        .map_err(|source| rocksdb_error("schema probe read-only open", source))?;
-        let db = &probe.db;
-        // Each record is inspected in place and released before the next
-        // read, so the probe never holds more than one pinned value.
-        let header = read_pinned(
-            db,
-            STORE_HEADER_KEY,
-            "schema probe header read",
-            decode_header,
-        )?;
-        let journal = read_pinned(
-            db,
-            MIGRATION_JOURNAL_KEY,
-            "schema probe journal read",
-            decode_bounded_journal,
-        )?;
-        let contents = match (header, journal) {
-            (Some(decoded), _) => decoded.map_or_else(
-                |defect| StoreContents::InvalidHeader { defect },
-                StoreContents::Header,
-            ),
-            (None, Some(_)) => StoreContents::InvalidHeader {
-                defect: HeaderDefect::MissingHeader,
-            },
-            (None, None) => {
-                if read_pinned(
-                    db,
-                    STORE_CONTROL_KEY,
-                    "schema probe control read",
-                    is_pre_baseline_control,
-                )?
-                .unwrap_or(false)
-                {
-                    StoreContents::PreBaseline
-                } else {
-                    StoreContents::Unrecognized
-                }
-            }
-        };
-        Ok(StoreObservation::new(contents).with_journal(journal.unwrap_or(JournalState::Absent)))
     }
 
     /// Checks the column-family inventory of a store whose schema
@@ -263,20 +226,124 @@ impl RocksDbCanonicalStore {
     }
 }
 
+/// Opens the `RocksDB` store at `path` read-only and observes its schema
+/// records, provided `CURRENT` and the live manifest still match `before`
+/// once the open returns.
+///
+/// The pinned engine reads the manifest before it lists the write-ahead logs
+/// to replay. A writer that flushes between the two appends the flush to the
+/// manifest and may then delete a log that the manifest the open read still
+/// needs, so the open would miss that log's records without reporting it.
+/// The engine deletes a log only after a manifest append or a new manifest
+/// covers it, so a `CURRENT` and manifest that read the same before and after
+/// the open, by contents, device, inode, and length, prove that no log the
+/// open needed was deleted while it ran. Any change, or a `before` of `None`
+/// for a directory that had no `CURRENT`, is
+/// [`CanonicalStoreError::ChangedDuringOpen`], which a caller retries, even
+/// when the open happened to read a consistent state. A failed open of a
+/// store whose manifest changed meanwhile, such as one that found a table a
+/// compaction deleted, is that error too, instead of the engine's
+/// corruption report. The check spans both attempts of a direct-I/O open
+/// that falls back to buffered reads.
+pub(super) fn observe_rocksdb_store(
+    path: &Path,
+    before: Option<&ManifestIdentity>,
+) -> Result<StoreObservation, CanonicalStoreError> {
+    let changed = || CanonicalStoreError::ChangedDuringOpen {
+        path: path.to_path_buf(),
+    };
+    let probe = match open_bounded_rocksdb_read_only_probe(
+        path,
+        &[DEFAULT_COLUMN_FAMILY_NAME],
+        RocksDbOpenResources::for_schema_inspection(
+            RocksDbResourceBudget::read_only_probe_defaults(),
+        ),
+    ) {
+        Ok(_) if manifest_changed(path, before)? => return Err(changed()),
+        Ok(probe) => probe,
+        // A failed open of a store whose manifest changed meanwhile, such
+        // as one that found a compacted table gone, is the same race.
+        Err(_) if before.is_some() && manifest_changed(path, before).unwrap_or(false) => {
+            return Err(changed());
+        }
+        Err(source) => return Err(rocksdb_error("schema probe read-only open", source)),
+    };
+    let db = &probe.db;
+    // Each record is inspected in place and released before the next
+    // read, so the probe never holds more than one pinned value.
+    let header = read_pinned(
+        db,
+        STORE_HEADER_KEY,
+        "schema probe header read",
+        decode_header,
+    )?;
+    let journal = read_pinned(
+        db,
+        MIGRATION_JOURNAL_KEY,
+        "schema probe journal read",
+        decode_bounded_journal,
+    )?;
+    let contents = match (header, journal) {
+        (Some(decoded), _) => decoded.map_or_else(
+            |defect| StoreContents::InvalidHeader { defect },
+            StoreContents::Header,
+        ),
+        (None, Some(_)) => StoreContents::InvalidHeader {
+            defect: HeaderDefect::MissingHeader,
+        },
+        (None, None) => {
+            if read_pinned(
+                db,
+                STORE_CONTROL_KEY,
+                "schema probe control read",
+                is_pre_baseline_control,
+            )?
+            .unwrap_or(false)
+            {
+                StoreContents::PreBaseline
+            } else {
+                StoreContents::Unrecognized
+            }
+        }
+    };
+    Ok(StoreObservation::new(contents).with_journal(journal.unwrap_or(JournalState::Absent)))
+}
+
+/// Reports whether `CURRENT` and its manifest no longer match `before`.
+///
+/// A `before` of `None`, and a `CURRENT` or manifest that is gone now, a
+/// failure a caller retries anyway, count as a change.
+fn manifest_changed(
+    path: &Path,
+    before: Option<&ManifestIdentity>,
+) -> Result<bool, CanonicalStoreError> {
+    let Some(before) = before else {
+        return Ok(true);
+    };
+    match ManifestIdentity::read(path) {
+        Ok(after) => Ok(after != *before),
+        Err(error) if error.is_transient_read_failure() => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
 enum Location {
     Empty,
     Unrecognized,
-    RocksDb,
+    /// A `RocksDB` directory, with the manifest identity read before the
+    /// open, or `None` when the directory had no `CURRENT`.
+    RocksDb(Option<ManifestIdentity>),
 }
 
 /// Classifies the filesystem location without opening `RocksDB`.
 ///
 /// A directory with a regular `CURRENT` file is a `RocksDB` store, once
-/// `CURRENT` names a manifest that is a regular file and every write-ahead
-/// log the open would replay is a regular file. One whose `CURRENT` is
-/// missing but that still holds numbered `RocksDB` files is an incomplete
-/// store, never an unrecognized one, so it goes to the read-only open, which
-/// reports the missing `CURRENT` as a read error.
+/// `CURRENT` names a manifest that is a regular file and every file the open
+/// would read by name is a regular file; it carries the manifest identity
+/// the open is later checked against. One whose `CURRENT` is missing but
+/// that still holds numbered `RocksDB` files is an incomplete store, never
+/// an unrecognized one, so it goes to the read-only open, which reports the
+/// missing `CURRENT` as a read error.
 fn location_contents(path: &Path) -> Result<Location, CanonicalStoreError> {
     let Some(metadata) = existing_metadata(path).map_err(unavailable(path))? else {
         return Ok(Location::Empty);
@@ -297,15 +364,15 @@ fn location_contents(path: &Path) -> Result<Location, CanonicalStoreError> {
     let current_path = path.join("CURRENT");
     let current = existing_metadata(&current_path).map_err(unavailable(&current_path))?;
     if current.as_ref().is_some_and(Metadata::is_file) {
-        check_current_manifest(path)?;
-        check_write_ahead_logs(path)?;
-        return Ok(Location::RocksDb);
+        let manifest = ManifestIdentity::read(path)?;
+        check_engine_read_files(path)?;
+        return Ok(Location::RocksDb(Some(manifest)));
     }
     if !holds_numbered_rocksdb_file(path)? {
         return Ok(Location::Unrecognized);
     }
     match current {
-        None => Ok(Location::RocksDb),
+        None => Ok(Location::RocksDb(None)),
         // `RocksDB` would open a FIFO or device named `CURRENT` and could
         // block on it, so the probe stops before the open.
         Some(_) => Err(invalid_data(
@@ -329,62 +396,87 @@ fn invalid_data(path: &Path, reason: &'static str) -> CanonicalStoreError {
 const CURRENT_MAXIMUM_LENGTH: usize = "MANIFEST-".len() + 20 + 1;
 const CURRENT_READ_LIMIT: u64 = CURRENT_MAXIMUM_LENGTH as u64 + 1;
 
-/// Checks, before `RocksDB` opens anything, that `CURRENT` names a manifest
-/// and that both are regular files, following symbolic links.
+/// `CURRENT` and the live manifest it names, as one read-only open sees them.
 ///
-/// `CURRENT` is opened without blocking and checked through the open handle,
-/// so a FIFO or device swapped in after the directory scan is refused
-/// instead of blocking the probe, and at most [`CURRENT_MAXIMUM_LENGTH`]
-/// bytes of it are read. The manifest is only checked by type, never
-/// opened. A manifest that is missing, or a link to one, fails with
-/// [`io::ErrorKind::NotFound`], which a caller retries: a live writer deletes
-/// its previous manifest once `CURRENT` names the next one. Every other
-/// defect is permanent.
-fn check_current_manifest(path: &Path) -> Result<(), CanonicalStoreError> {
-    let current_path = path.join("CURRENT");
-    let current = read_current(&current_path)?;
-    let manifest = current
-        .strip_suffix(b"\n")
-        .and_then(|name| std::str::from_utf8(name).ok())
-        .filter(|name| {
-            name.strip_prefix("MANIFEST-")
-                .is_some_and(|number| is_decimal(number) && number.parse::<u64>().is_ok())
-        })
-        .ok_or_else(|| invalid_data(&current_path, "CURRENT does not name a RocksDB manifest"))?;
-    let manifest_path = path.join(manifest);
-    let metadata = std::fs::metadata(&manifest_path).map_err(unavailable(&manifest_path))?;
-    if !metadata.is_file() {
-        return Err(invalid_data(
-            &manifest_path,
-            "the manifest CURRENT names is not a regular file",
-        ));
-    }
-    Ok(())
+/// The bytes of `CURRENT` name the manifest; the device, inode, and length
+/// identify the manifest file and how much of it was written. A writer only
+/// appends to a manifest or replaces it with a higher-numbered one that
+/// `CURRENT` then names, so two equal identities read at different times
+/// prove no manifest edit was written between them.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct ManifestIdentity {
+    current: Vec<u8>,
+    device: u64,
+    inode: u64,
+    length: u64,
 }
 
-/// Checks, before `RocksDB` opens anything, that every write-ahead log the
-/// open would replay is a regular file, following symbolic links.
+impl ManifestIdentity {
+    /// Reads the identity of the store at `path`, checking, before `RocksDB`
+    /// opens anything, that `CURRENT` names a manifest and that both are
+    /// regular files, following symbolic links.
+    ///
+    /// `CURRENT` is opened without blocking and checked through the open
+    /// handle, so a FIFO or device swapped in after the directory scan is
+    /// refused instead of blocking the probe, and at most
+    /// [`CURRENT_MAXIMUM_LENGTH`] bytes of it are read. The manifest is only
+    /// checked by type, never opened. A manifest that is missing, or a link
+    /// to one, fails with [`io::ErrorKind::NotFound`], which a caller
+    /// retries: a live writer deletes its previous manifest once `CURRENT`
+    /// names the next one. Every other defect is permanent.
+    pub(super) fn read(path: &Path) -> Result<Self, CanonicalStoreError> {
+        let current_path = path.join("CURRENT");
+        let current = read_current(&current_path)?;
+        let manifest = current
+            .strip_suffix(b"\n")
+            .and_then(|name| std::str::from_utf8(name).ok())
+            .filter(|name| {
+                name.strip_prefix("MANIFEST-")
+                    .is_some_and(|number| is_decimal(number) && number.parse::<u64>().is_ok())
+            })
+            .ok_or_else(|| {
+                invalid_data(&current_path, "CURRENT does not name a RocksDB manifest")
+            })?;
+        let manifest_path = path.join(manifest);
+        let metadata = std::fs::metadata(&manifest_path).map_err(unavailable(&manifest_path))?;
+        if !metadata.is_file() {
+            return Err(invalid_data(
+                &manifest_path,
+                "the manifest CURRENT names is not a regular file",
+            ));
+        }
+        Ok(Self {
+            current,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            length: metadata.len(),
+        })
+    }
+}
+
+/// Checks, before `RocksDB` opens anything, that every file the open or the
+/// probe's reads would open by a name in the store directory is a regular
+/// file, following symbolic links.
 ///
-/// The open replays each entry directly in the store directory whose name the
-/// pinned engine parses as a live log: `<n>.log`, where `<n>` is a decimal
-/// u64, leading zeros allowed. It reads each one with a blocking open, so a
-/// FIFO there would block the probe; a log that resolves to anything but a
-/// regular file is a permanent error naming the entry. Entries stream one at
-/// a time and are judged by name first, so table files and every other entry
-/// cost no metadata call, and a log that is a regular file needs none beyond
-/// its directory entry. A log that vanishes during the scan, or a link whose
-/// target is missing, is skipped: a live writer deletes a log once a flush
-/// covers it, and the open reports a log still listed but missing as a
-/// transient read error. A log replaced by a special file after this scan is
-/// not detected.
-fn check_write_ahead_logs(path: &Path) -> Result<(), CanonicalStoreError> {
+/// Those are the entries directly in the store directory whose names the
+/// pinned engine parses as a file it reads: a write-ahead log `<n>.log`, a
+/// table `<n>.sst`, the `<n>.ldb` table name it tries when `<n>.sst` is
+/// missing, a blob file `<n>.blob`, where `<n>` is a decimal u64 with any
+/// number of leading zeros, and `IDENTITY`. The engine opens each one with a
+/// blocking open, so a FIFO there would block the probe; one that resolves to
+/// anything but a regular file is a permanent error naming the entry, even
+/// a table no manifest references. Entries stream one at a time and are
+/// judged by name first, so every other entry costs no metadata call, and
+/// a regular file needs none beyond its directory entry. An entry that
+/// vanishes during the scan, or a link whose target is missing, is skipped:
+/// a live writer deletes a log once a flush covers it and a table once a
+/// compaction replaces it, and the open reports a log or table it still
+/// needs but cannot find as a transient read error. A file replaced by a
+/// special file after this scan is not detected.
+fn check_engine_read_files(path: &Path) -> Result<(), CanonicalStoreError> {
     for entry in std::fs::read_dir(path).map_err(unavailable(path))? {
         let entry = entry.map_err(unavailable(path))?;
-        if !entry
-            .file_name()
-            .to_str()
-            .is_some_and(is_write_ahead_log_name)
-        {
+        if !entry.file_name().to_str().is_some_and(is_engine_read_name) {
             continue;
         }
         let entry_path = entry.path();
@@ -407,18 +499,22 @@ fn check_write_ahead_logs(path: &Path) -> Result<(), CanonicalStoreError> {
         if !regular {
             return Err(invalid_data(
                 &entry_path,
-                "a write-ahead log of a RocksDB directory is not a regular file",
+                "a file the RocksDB open reads is not a regular file",
             ));
         }
     }
     Ok(())
 }
 
-/// Reports whether `name` is one the pinned `RocksDB` parses as a live
-/// write-ahead log: decimal digits that fit a u64, then `.log`.
-fn is_write_ahead_log_name(name: &str) -> bool {
-    name.strip_suffix(".log")
-        .is_some_and(|number| is_decimal(number) && number.parse::<u64>().is_ok())
+/// Reports whether `name` is one the pinned `RocksDB` parses as a file the
+/// read-only open or a read opens: `IDENTITY`, or decimal digits that fit a
+/// u64 followed by `.log`, `.sst`, `.ldb`, or `.blob`.
+fn is_engine_read_name(name: &str) -> bool {
+    name == "IDENTITY"
+        || [".log", ".sst", ".ldb", ".blob"].into_iter().any(|suffix| {
+            name.strip_suffix(suffix)
+                .is_some_and(|number| is_decimal(number) && number.parse::<u64>().is_ok())
+        })
 }
 
 /// Reads the `CURRENT` file at `path`, refusing anything but a regular file
