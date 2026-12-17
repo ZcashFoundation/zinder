@@ -2403,7 +2403,7 @@ such a `storage.path` before RocksDB is read. Connection URLs and passwords
 never appear in either output.
 
 This build's support is the 1.x baseline: schema 1 with no steps. A current
-0.x store therefore reports `pre_baseline` with `REBUILD_REQUIRED` and names
+0.x store therefore reports `unrecognized` with `REBUILD_REQUIRED` and names
 no command.
 
 For `rebuild_on_fresh_path`, the `Remedy` line of both text forms names the
@@ -2416,10 +2416,7 @@ empty location that this candidate binary needs:
   empty. A wallet store uses `wallet.path` or the `wallet` subdirectory
   instead.
 
-The line also says that the existing store stays untouched. For a
-`pre_baseline` store, it adds that the refusal is this candidate binary's
-alone: a 0.x binary does not read this assessment and applies its own
-checks when it opens the store. An empty PostgreSQL schema reports the 1.x initialization by the
+The line also says that the existing store stays untouched. An empty PostgreSQL schema reports the 1.x initialization by the
 schema owner. The text names `zinder migrate apply` there as a 1.x command
 that this build does not include. The 0.x runtime does not read this decision
 yet, and its writer still provisions an empty schema itself.

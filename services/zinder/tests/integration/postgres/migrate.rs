@@ -300,7 +300,7 @@ async fn missing_schema_routes_initialization_to_the_schema_owner() -> Result<()
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
-async fn current_store_is_pre_baseline_and_names_no_command() -> Result<()> {
+async fn store_without_a_header_is_refused_and_names_no_command() -> Result<()> {
     let inspection = Inspection::setup().await?;
     seed_canonical_store(&inspection.harness, &WalletFixture::build()?).await?;
     inspection.grant_reader().await?;
@@ -308,7 +308,7 @@ async fn current_store_is_pre_baseline_and_names_no_command() -> Result<()> {
     let (status, plan) = (&inspected.json, &inspected.plan);
     assert_eq!(
         field(status, "/store")?,
-        &json!({ "state": "pre_baseline" })
+        &json!({ "state": "unrecognized" })
     );
     assert_eq!(field(status, "/outcome")?, "refused");
     assert_eq!(field(status, "/code")?, "REBUILD_REQUIRED");
@@ -316,14 +316,14 @@ async fn current_store_is_pre_baseline_and_names_no_command() -> Result<()> {
     assert_eq!(field(status, "/command")?, &JsonDocument::Null);
     assert_eq!(field(status, "/actor")?, &JsonDocument::Null);
     ensure!(
-        plan.contains("Installed:   pre-baseline 0.x store"),
+        plan.contains("Installed:   unrecognized: no 1.x store header"),
         "{plan}"
     );
     inspected.texts_contain_line(
-        "Reason:      the store was written by 0.x, before the 1.x frozen header",
+        "Reason:      the location holds data without a 1.x store header: it is not a Zinder store, or a release before 1.0 wrote it",
     )?;
     inspected.texts_contain_line(
-        "Remedy:      to run this candidate binary, build the store again in an empty PostgreSQL schema: set `storage.postgres.schema` to a schema that is absent or empty; the existing store stays untouched; this refusal is this candidate binary's alone, and a 0.x binary, which does not read this assessment, applies its own checks when it opens the store",
+        "Remedy:      to run this candidate binary, build the store again in an empty PostgreSQL schema: set `storage.postgres.schema` to a schema that is absent or empty; the existing store stays untouched",
     )?;
     ensure!(!plan.contains("zinder migrate"), "{plan}");
     inspection.cleanup().await
@@ -454,7 +454,7 @@ async fn unrecognized_schema_is_refused() -> Result<()> {
     let status = &inspected.json;
     assert_eq!(field(status, "/store/state")?, "unrecognized");
     inspected
-        .texts_contain_line("Reason:      the location holds data that is not a Zinder store")?;
+        .texts_contain_line("Reason:      the location holds data without a 1.x store header: it is not a Zinder store, or a release before 1.0 wrote it")?;
     assert_eq!(field(status, "/code")?, "REBUILD_REQUIRED");
     inspection.cleanup().await
 }

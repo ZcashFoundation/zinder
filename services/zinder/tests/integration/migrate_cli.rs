@@ -293,7 +293,7 @@ mod candidate {
     }
 
     #[test]
-    fn current_store_is_pre_baseline_and_names_no_command() -> Result<()> {
+    fn store_without_a_header_is_refused_and_names_no_command() -> Result<()> {
         let chain = ChainFixture::new(Network::ZcashRegtest)
             .with_raw_blob_retention(RawBlobRetention::None)
             .extend_blocks(2);
@@ -304,25 +304,25 @@ mod candidate {
         let store = writer.canonical_primary_path().to_path_buf();
         // Inspection runs beside the live writer without taking its lock.
         let live = status_json(REGTEST, &store)?;
-        assert_eq!(field(&live, "/store/state")?, "pre_baseline");
+        assert_eq!(field(&live, "/store/state")?, "unrecognized");
         drop(writer.take_canonical_primary()?);
         let inspected = inspect_unchanged(REGTEST, &store)?;
         let (status, plan) = (&inspected.json, &inspected.plan);
         assert_eq!(
             field(status, "/store")?,
-            &json!({ "state": "pre_baseline" })
+            &json!({ "state": "unrecognized" })
         );
         assert_eq!(field(status, "/outcome")?, "refused");
         assert_eq!(field(status, "/code")?, "REBUILD_REQUIRED");
         assert_eq!(field(status, "/remedy")?, "rebuild_on_fresh_path");
         assert_eq!(
             field(status, "/refusal")?,
-            &json!({ "cause": { "kind": "pre_baseline" } })
+            &json!({ "cause": { "kind": "unrecognized" } })
         );
         assert_eq!(field(status, "/command")?, &JsonDocument::Null);
         assert_eq!(field(status, "/actor")?, &JsonDocument::Null);
         ensure!(
-            plan.contains("Installed:   pre-baseline 0.x store"),
+            plan.contains("Installed:   unrecognized: no 1.x store header"),
             "{plan}"
         );
         ensure!(
@@ -331,10 +331,10 @@ mod candidate {
         );
         ensure!(plan.contains("Readiness:   not admitted:"), "{plan}");
         inspected.texts_contain_line(
-            "Remedy:      to run this candidate binary, build the store again at an empty RocksDB path: set `storage.path`, or `storage.data_dir` whose `canonical` subdirectory the store uses, to a location that is absent or empty; the existing store stays untouched; this refusal is this candidate binary's alone, and a 0.x binary, which does not read this assessment, applies its own checks when it opens the store",
+            "Remedy:      to run this candidate binary, build the store again at an empty RocksDB path: set `storage.path`, or `storage.data_dir` whose `canonical` subdirectory the store uses, to a location that is absent or empty; the existing store stays untouched",
         )?;
         inspected.texts_contain_line(
-            "Reason:      the store was written by 0.x, before the 1.x frozen header",
+            "Reason:      the location holds data without a 1.x store header: it is not a Zinder store, or a release before 1.0 wrote it",
         )?;
         ensure!(!plan.contains("zinder migrate"), "{plan}");
         Ok(())
@@ -349,7 +349,7 @@ mod candidate {
         let status = &inspected.json;
         assert_eq!(field(status, "/store/state")?, "unrecognized");
         inspected.texts_contain_line(
-            "Reason:      the location holds data that is not a Zinder store",
+            "Reason:      the location holds data without a 1.x store header: it is not a Zinder store, or a release before 1.0 wrote it",
         )?;
         assert_eq!(field(status, "/code")?, "REBUILD_REQUIRED");
         assert_eq!(field(status, "/remedy")?, "rebuild_on_fresh_path");
