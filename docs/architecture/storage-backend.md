@@ -1427,12 +1427,14 @@ Estimates are measured per store and stay unknown until measured. A
 measured estimate (`AtMost`) is an upper bound, so every sum of estimates
 is a conservative reservation. It is the most the measured work can need,
 not the least it will consume. Admission may therefore refuse work that
-would in fact have fit. A plan's total space is unknown when any step's is.
-The actor's free space is still checked against the reservation of the
-measured steps, when starting or resuming, so an unmeasured step never
-hides a measured shortfall. A rebuild reserves its measured bound in the
-same way, and an unmeasured rebuild never blocks on space. The check is
-exact for any sum, and a sum above `u64::MAX` reports `u64::MAX`.
+would in fact have fit. A plan's total space is unknown when any step's is
+or when the sum exceeds `u64::MAX`, because a saturated sum would understate
+the bound. The actor's free space is still checked against the reservation
+of the measured steps, when starting or resuming, so neither an unmeasured
+step nor an overflowing sum hides a measured shortfall. A rebuild reserves
+its measured bound in the same way, and an unmeasured rebuild never blocks
+on space. The check is exact for any sum, and an `INSUFFICIENT_SPACE`
+refusal whose reservation is above `u64::MAX` reports `u64::MAX`.
 A duration never changes the actor. Each step reports its own
 `duration_seconds`, its elapsed time, and new opens wait through every
 step. A plan's `downtime_seconds` is a conservative bound on how long the
@@ -1753,7 +1755,7 @@ upgrade, `check_staged_source`,
 `journal`, carries its `compatibility`: `blocking` or `online`. `outcome` is `open`, `pending`, `blocked`, or `refused`. For blocked work, `code` stays the store's code, `unmet` lists
 each requirement with its code and remedy, and `remedy` and `refusal` give
 the acting role's refusal. A key that does not apply is `null`, and an
-unmeasured estimate is `null`.
+unmeasured estimate, or a sum of estimates above `u64::MAX`, is `null`.
 
 ## Checkpoints
 

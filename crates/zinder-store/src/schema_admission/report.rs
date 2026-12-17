@@ -1,6 +1,6 @@
 //! The `zinder migrate status --json` document. Every key is always present
 //! and appears once; `null` means not applicable or, for an estimate,
-//! unmeasured.
+//! unmeasured or a sum beyond `u64::MAX`.
 
 use std::borrow::Cow;
 

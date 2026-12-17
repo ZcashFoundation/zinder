@@ -1729,6 +1729,65 @@ fn measured_space_beyond_u64_still_blocks_the_actor() -> TestResult {
     Ok(())
 }
 
+/// A plan's reported space past `u64::MAX` is unknown, never saturated.
+///
+/// A sum of upper bounds that exceeds `u64::MAX` cannot be reported as a
+/// bound, so the plan and the status document report it as unknown, while
+/// a sum of exactly `u64::MAX` stays measured. The actor's reservation is
+/// exact either way.
+#[test]
+fn plan_space_past_u64_is_unknown_and_still_reserved_exactly() -> TestResult {
+    for (last_step_bytes, reported, document_space) in [
+        (
+            0,
+            Estimate::AtMost(u64::MAX),
+            r#""space_bytes":18446744073709551615,"#,
+        ),
+        (1, Estimate::Unknown, r#""space_bytes":null,"#),
+    ] {
+        let steps = vec![
+            step(1, 2, 1)?.with_space_bytes(Estimate::AtMost(u64::MAX)),
+            step(2, 3, 3)?.with_space_bytes(Estimate::AtMost(last_step_bytes)),
+        ];
+        for engine in ENGINES {
+            let label = format!("{engine:?} +{last_step_bytes}");
+            let binary = support(engine, StoreIdentity::Canonical, 3, 3, steps.clone())?;
+            let context = with_every_input(AdmissionContext::new(binary, NETWORK));
+            let assessment = context.assess(StoreObservation::new(canonical(1, 1)?));
+            let AdmissionDecision::Pending {
+                work: SchemaWork::Upgrade(plan),
+                ..
+            } = assessment.decision()
+            else {
+                return Err(format!("{label}: expected a pending upgrade"));
+            };
+            assert_eq!(plan.space_bytes(), reported, "{label}");
+            let document = json(&assessment)?;
+            assert!(
+                document.contains(&format!(
+                    r#"{document_space}"downtime_seconds":null,"required_inputs":[]"#
+                )),
+                "{label}: {document}"
+            );
+            // The reservation is exact: one byte short of it blocks.
+            let short = u128::from(u64::MAX) + u128::from(last_step_bytes) - 1;
+            let free = u64::try_from(short).unwrap_or(u64::MAX);
+            let blocked = context
+                .with_free_bytes(free)
+                .assess(StoreObservation::new(canonical(1, 1)?));
+            assert_eq!(
+                blocked_unmet(&blocked)?,
+                vec![RefusalReason::InsufficientSpace {
+                    required_bytes: u64::MAX,
+                    available_bytes: free,
+                }],
+                "{label}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A recorded step that differs from this binary's own is a mismatch.
 ///
 /// That holds even where a plan from the header would lower its
