@@ -1867,9 +1867,13 @@ Inspection classifies the schema in this order:
    `DefectiveHeader`, built by `StoreContents::from_postgres_header_row`,
    with its first defect and the identity and network it names on their
    own. A null text column reads as an empty name and a null number as
-   schema 0, so a null is a defect, never a known value. Inspection reads
-   no journal behind it, and the decision refuses one that names another
-   lineage or network with `check_store_path` before it looks at the
+   schema 0, so a null is a defect, never a known value. A defective
+   header, like a missing one, names no lineage the decision can trust, so
+   inspection never locks or reads the ledger behind it and needs no grant
+   on it. The journal is unreadable when a relation named
+   `schema_migrations` exists, whatever its shape, and absent otherwise.
+   The decision refuses a defective header that names another lineage or
+   network with `check_store_path` before it looks at the journal or the
    defect.
 7. A valid header is reported as `Header`, whatever its identity. The
    decision then refuses a derived or foreign-network header with

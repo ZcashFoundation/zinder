@@ -1090,10 +1090,10 @@ impl DefectiveRow {
         .await
     }
 
-    /// The observation inspection must return: a null column reads as an
-    /// empty name or schema 0, and the defective header keeps exactly the
-    /// expected identity, network, and defect.
-    fn observation(&self) -> Result<StoreObservation> {
+    /// The observation inspection must return beside `journal`: a null
+    /// column reads as an empty name or schema 0, and the defective header
+    /// keeps exactly the expected identity, network, and defect.
+    fn observation(&self, journal: JournalState) -> Result<StoreObservation> {
         let contents = StoreContents::from_postgres_header_row(
             self.identity.unwrap_or_default(),
             self.network.unwrap_or_default(),
@@ -1113,13 +1113,15 @@ impl DefectiveRow {
             "({})",
             self.sql_values()
         );
-        Ok(StoreObservation::new(contents))
+        Ok(StoreObservation::new(contents).with_journal(journal))
     }
 }
 
-/// Writes each row as the header of `env`, beside a ledger that is never
-/// read, and checks the observation and that the canonical regtest
-/// inspector refuses it with `code` and `remedy`.
+/// Writes each row as the header of `env` and checks its observation.
+///
+/// The ledger beside it is never read, so it is reported as unreadable, and
+/// the canonical regtest inspector refuses the store with `code` and
+/// `remedy`.
 async fn assert_defective_rows(
     env: &PostgresTestEnv,
     rows: &[DefectiveRow],
@@ -1130,7 +1132,11 @@ async fn assert_defective_rows(
         let case = row.sql_values();
         row.write(env).await?;
         let observation = env.inspect_unchanged().await?;
-        assert_eq!(observation, row.observation()?, "({case})");
+        assert_eq!(
+            observation,
+            row.observation(JournalState::Unreadable)?,
+            "({case})"
+        );
         let assessment = assess(canonical_schema_support(), observation);
         assert_eq!(assessment.code(), Some(code), "({case})");
         assert_eq!(
@@ -1201,6 +1207,164 @@ async fn a_defective_header_naming_another_lineage_or_network_is_refused_as_fore
     }
     .await;
     env.cleanup().await?;
+    outcome
+}
+
+/// The canonical regtest inspector's exact status for a canonical regtest
+/// header row with schema 0 beside a journal in `journal_state`.
+fn defective_header_status(journal_state: &str) -> String {
+    let defect = r#"{"kind":"invalid_schema","schema":0}"#;
+    [
+        r#"{"engine":"postgres","identity":"canonical","network":"zcash-regtest","#,
+        r#""binary_schema":1,"store":{"state":"invalid_header","defect":"#,
+        defect,
+        r#","identity":"canonical","network":"zcash-regtest"},"journal":{"state":""#,
+        journal_state,
+        r#""},"rebuild":{"state":"absent"},"staged":null,"outcome":"refused","#,
+        r#""code":"REBUILD_REQUIRED","actor":null,"command":null,"work":null,"target":null,"#,
+        r#""plan":null,"rebuild_requirements":null,"unmet":null,"#,
+        r#""remedy":"rebuild_on_fresh_path","#,
+        r#""refusal":{"cause":{"kind":"invalid_header","defect":"#,
+        defect,
+        r"}}}",
+    ]
+    .concat()
+}
+
+/// A defective header reports the ledger relation beside it, unread.
+///
+/// It names no lineage the decision can trust, so, as behind a missing
+/// header, the ledger is never locked or read. A ledger relation of any
+/// kind is reported as an unreadable journal, never hidden as absent, and
+/// a schema without one reports no journal.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_defective_header_reports_the_ledger_beside_it_without_reading_it() -> Result<()> {
+    let row = format!("'canonical', '{}', 0, 1", regtest_name());
+    let header_row = format!("INSERT INTO {{schema}}.store_header VALUES ({row})");
+    let owner_row = format!("INSERT INTO {{schema}}.store_header VALUES (1, {row})");
+    let ledger_view = "CREATE VIEW {schema}.schema_migrations AS SELECT 1::INT4 AS from_schema";
+    let cases: [(&str, Vec<&str>, JournalState, &str); 4] = [
+        (
+            "no ledger",
+            vec!["CREATE SCHEMA {schema}", HEADER_ONLY, &header_row],
+            JournalState::Absent,
+            "absent",
+        ),
+        (
+            "empty ledger",
+            vec![OWNER_TABLES, &owner_row],
+            JournalState::Unreadable,
+            "unreadable",
+        ),
+        (
+            "unexplained ledger",
+            vec![OWNER_TABLES, UNREAD_LEDGER, &owner_row],
+            JournalState::Unreadable,
+            "unreadable",
+        ),
+        (
+            "ledger view",
+            vec![
+                "CREATE SCHEMA {schema}",
+                HEADER_ONLY,
+                &header_row,
+                ledger_view,
+            ],
+            JournalState::Unreadable,
+            "unreadable",
+        ),
+    ];
+    for (index, (case, fixture, journal, journal_state)) in cases.into_iter().enumerate() {
+        let env = PostgresTestEnv::setup(&format!("inspect_defect_journal_{index}")).await?;
+        let outcome = async {
+            for sql in fixture {
+                env.execute_sql(sql).await?;
+            }
+            let observation = env.inspect_unchanged().await?;
+            assert_eq!(
+                observation,
+                StoreObservation::new(StoreContents::from_postgres_header_row(
+                    "canonical",
+                    regtest_name(),
+                    0,
+                    1,
+                ))
+                .with_journal(journal),
+                "{case}"
+            );
+            let assessment = assess(canonical_schema_support(), observation);
+            assert_eq!(
+                serde_json::to_string(&assessment)?,
+                defective_header_status(journal_state),
+                "{case}"
+            );
+            Ok::<_, eyre::Report>(())
+        }
+        .await;
+        env.cleanup().await?;
+        outcome?;
+    }
+    Ok(())
+}
+
+/// A defective header is classified without the ledger grant, beside a
+/// ledger or without one, and a foreign one is still refused as foreign.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_defective_header_needs_no_ledger_grant() -> Result<()> {
+    let env = PostgresTestEnv::setup("inspect_defect_grant").await?;
+    let (role, config) = create_login_role(&env, "defect_grant").await?;
+    let outcome = async {
+        env.execute_sql(OWNER_TABLES).await?;
+        env.execute_sql(UNREAD_LEDGER).await?;
+        env.execute_sql(&format!(
+            "GRANT USAGE ON SCHEMA {{schema}} TO {role};
+             GRANT SELECT ON {{schema}}.store_header TO {role};"
+        ))
+        .await?;
+        assert!(
+            count_as(&config, "SELECT count(*) FROM {schema}.schema_migrations")
+                .await
+                .is_err()
+        );
+        for (rows, code) in [
+            (MATCHING_DEFECTIVE_ROWS, ReasonCode::RebuildRequired),
+            (FOREIGN_LINEAGE_ROWS, ReasonCode::StoreIdentityMismatch),
+            (FOREIGN_NETWORK_ROWS, ReasonCode::ChainEpochNetworkMismatch),
+        ] {
+            for row in rows {
+                let case = row.sql_values();
+                row.write(&env).await?;
+                let before = env.fingerprint().await?;
+                let observation = inspect_through_both(&config).await?;
+                assert_eq!(env.fingerprint().await?, before, "({case})");
+                assert_eq!(env.inspect().await?, observation, "({case}): owner");
+                assert_eq!(
+                    observation,
+                    row.observation(JournalState::Unreadable)?,
+                    "({case})"
+                );
+                let assessment = assess(canonical_schema_support(), observation);
+                assert_eq!(assessment.code(), Some(code), "({case})");
+            }
+        }
+
+        // Without a ledger relation, the same role reports no journal.
+        env.execute_sql("DROP TABLE {schema}.schema_migrations")
+            .await?;
+        let row = MATCHING_DEFECTIVE_ROWS
+            .first()
+            .ok_or_else(|| eyre!("no defective row"))?;
+        row.write(&env).await?;
+        let observation = inspect_through_both(&config).await?;
+        assert_eq!(observation, row.observation(JournalState::Absent)?);
+        Ok::<_, eyre::Report>(())
+    }
+    .await;
+    env.execute_sql("DROP SCHEMA IF EXISTS {schema} CASCADE")
+        .await?;
+    drop_role(&env, &role).await?;
     outcome
 }
 
@@ -2310,6 +2474,8 @@ async fn indexed_tables_and_out_of_line_values_are_read_as_the_snapshot_found_th
             .with_journal(JournalState::Recorded(recorded_step(1, 2, 1)?))
             .with_rebuild(RebuildState::Absent)
     );
+    // The truncated identity is defective, so the ledger beside it is
+    // reported as unreadable and never read.
     assert_eq!(
         toasted,
         StoreObservation::new(StoreContents::from_postgres_header_row(
@@ -2318,6 +2484,7 @@ async fn indexed_tables_and_out_of_line_values_are_read_as_the_snapshot_found_th
             1,
             1
         ))
+        .with_journal(JournalState::Unreadable)
     );
     Ok(())
 }
@@ -2401,10 +2568,13 @@ async fn ledger_grant_cases(
     let replace = "DELETE FROM {schema}.store_header;";
     let header =
         |rows: &str| format!("{replace} INSERT INTO {{schema}}.store_header VALUES {rows}");
+    // A defective header is reported beside the ledger relation, which is
+    // never locked or read behind it.
     let defective = |identity, network, schema, floor| {
         StoreObservation::new(StoreContents::from_postgres_header_row(
             identity, network, schema, floor,
         ))
+        .with_journal(JournalState::Unreadable)
     };
     // A header that is not canonical, or not one valid row, is classified
     // without ever locking or reading the ledger, so the same observation

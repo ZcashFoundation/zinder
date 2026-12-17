@@ -266,20 +266,18 @@ async fn observe(
     };
     let contents = read_header(txn, &header_table).await?;
     let StoreContents::Header(header) = contents else {
-        if contents == MISSING_HEADER {
-            return Ok(missing_header(ledger_table));
+        if names_no_trusted_lineage(&contents) {
+            return Ok(unread_ledger_behind(contents, ledger_table));
         }
         return Ok(StoreObservation::new(contents));
     };
     let journal = if header.identity() == StoreIdentity::Canonical {
         read_canonical_ledger(txn, schema, &header_table, ledger_table, header).await?
-    } else if ledger_table.is_some() {
+    } else {
         // Only the canonical store keeps a ledger. The decision refuses the
         // identity before it looks at any journal; a ledger beside a derived
         // header is still reported, never hidden, and is never read.
-        JournalState::Unreadable
-    } else {
-        JournalState::Absent
+        ledger_journal(ledger_table.is_some())
     };
     Ok(StoreObservation::new(StoreContents::Header(header))
         .with_journal(journal)
@@ -292,19 +290,42 @@ const MISSING_HEADER: StoreContents = StoreContents::InvalidHeader {
 };
 
 /// Reports a missing header beside the ledger relation the snapshot found.
-///
-/// A missing header names no lineage, so the ledger is never locked or read
-/// behind it. A ledger relation that exists is reported as unreadable, never
-/// hidden, and a schema without one has no journal.
 fn missing_header(ledger: Option<Relation>) -> StoreObservation {
-    let journal = if ledger.is_some() {
+    unread_ledger_behind(MISSING_HEADER, ledger)
+}
+
+/// Whether `contents` is a header that names no lineage the decision can
+/// trust: a missing header, a broken frame, or a defective row.
+const fn names_no_trusted_lineage(contents: &StoreContents) -> bool {
+    matches!(
+        contents,
+        StoreContents::InvalidHeader { .. } | StoreContents::DefectiveHeader(_)
+    )
+}
+
+/// Reports a missing or defective header beside the ledger relation the
+/// snapshot found.
+///
+/// Such a header names no lineage the decision can trust, so the ledger is
+/// never locked or read behind it and needs no grant. A ledger relation of
+/// any kind that exists is still evidence, so it is reported as unreadable,
+/// never hidden as absent, and a schema without one has no journal. The
+/// decision refuses a defective header's foreign identity or network
+/// before it looks at the journal.
+fn unread_ledger_behind(contents: StoreContents, ledger: Option<Relation>) -> StoreObservation {
+    StoreObservation::new(contents)
+        .with_journal(ledger_journal(ledger.is_some()))
+        .with_rebuild(RebuildState::Absent)
+}
+
+/// The journal of a ledger relation that is reported but never read:
+/// unreadable when the relation exists, and absent otherwise.
+const fn ledger_journal(present: bool) -> JournalState {
+    if present {
         JournalState::Unreadable
     } else {
         JournalState::Absent
-    };
-    StoreObservation::new(MISSING_HEADER)
-        .with_journal(journal)
-        .with_rebuild(RebuildState::Absent)
+    }
 }
 
 /// Reads the ledger of a store whose header is canonical, locking it only
