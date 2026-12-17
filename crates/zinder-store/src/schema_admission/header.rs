@@ -261,6 +261,19 @@ impl StoreHeader {
         self.compat_floor
     }
 
+    /// This header with its floor raised to `floor` when that is above its
+    /// own floor and at most its schema, and unchanged otherwise: identity,
+    /// network, and schema always stay.
+    pub(super) fn with_floor_at_least(self, floor: Option<SchemaVersion>) -> Self {
+        match floor {
+            Some(floor) if floor > self.compat_floor && floor <= self.schema => Self {
+                compat_floor: floor,
+                ..self
+            },
+            Some(_) | None => self,
+        }
+    }
+
     /// Whether a binary built for `binary_schema` can use the store:
     /// `F <= B <= S`.
     pub(super) fn admits(self, binary_schema: SchemaVersion) -> bool {

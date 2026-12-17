@@ -1218,7 +1218,7 @@ pick the actor:
 | Initialize, upgrade, or resume | The store's writer on its normal start, or `zinder migrate apply` holding the writer's exclusive ownership. | The schema owner: the configured owner job, or else an operator running `zinder migrate apply`. |
 | Prepare an obsolete derived store | Not separate: the writer rebuilds. | The schema owner (`prepare_rebuild`), as a new staged generation schema. |
 | Rebuild derived data | The store's writer, beside the active store, switching at READY. | The projector or materializer (`derived_writer`), under its own role, in the staged generation, switching the active-generation pointer at READY. |
-| Replace a generation with a fresh one (`replace_derived`) | The store's writer built for exactly the target schema, building a fresh store beside the active one, READY or unfinished, and discarding any staged store. An older binary blocked on a newer stage's replacement reports the observed stage header, whose F need not match the header that writer will build. | Not separate: the writer requests a fresh generation at an exact target (`request_replacement`), and the schema owner stages that target (`prepare_rebuild`). |
+| Replace a generation with a fresh one (`replace_derived`) | The store's writer built for exactly the target schema, building a fresh store beside the active one, READY or unfinished, and discarding any staged store. An older binary blocked on a newer stage's replacement reports the observed stage header with its F raised to a READY active generation's F above it. That target is provisional: only the published F bounds the header that writer builds, whose F can be below the stage's. | Not separate: the writer requests a fresh generation at an exact target (`request_replacement`), and the schema owner stages that target (`prepare_rebuild`). |
 | Request a fresh generation (`request_replacement`) | Never: the writer stages its own replacement. | The projector or materializer (`derived_writer`), with DML on the active-generation pointer, when only it observed why. |
 | Validate a READY staged store's source (`check_staged_source`) | The store's writer built for exactly the staged schema. It records source evidence and switches nothing. | Never: a READY staged generation is refused. |
 | Catch up a READY staged store (`catch_up_derived`) | The store's writer built for exactly the staged schema. | Never. |
@@ -1379,6 +1379,18 @@ Otherwise:
 - Without one, an unfinished active generation that admits B is its first
   population, which only a writer built for exactly its S performs. An
   active generation older than B is replaced at B's header.
+
+A READY active generation has published its F: it admits exactly the
+binaries at or above it. Every fresh generation that replaces it at a newer
+S, whether it supersedes the active generation directly, a stale stage, or
+a newer stage that can never become current, takes the higher of the READY
+active F and B's own fresh-store F, on both engines. A stale or failed stage
+was never published, so its F binds nothing, and an unfinished active
+generation never served, so its F binds nothing either. A newer stage whose
+F is below the READY active F is never resumed or promoted: the writer and
+owner refuse with `REBUILD_REQUIRED` and `retire_staged_generation`
+(`staged_floor_below_active`). A binary newer than that stage replaces it as
+stale instead, at the READY active F or above.
 
 On PostgreSQL the owner's `Initialize` leaves a derived store's first
 generation active and unfinished. A newer binary's owner may stage a
@@ -1619,16 +1631,50 @@ as that generation. It records these facts:
   optionally, a `fence_order`. `at_or_ahead` and `behind` compare the
   staged fence with the active fence on the source's current branch.
   `active_off_branch` states that the active fence is not on the source's
-  current branch, so no height on that branch orders it.
+  current branch, so no height on that branch orders it. The engine
+  compares published positions: the block a generation's rows end at,
+  which for a materialized-view generation partway through a multi-batch
+  transition is the last block that transition applied, not the fence its
+  cursor records;
+- for a materialized-view generation, optionally, each generation's
+  transition progress (`transition`, on the stage and on `active_cursor`):
+  `finished` when the engine read no transition record in the same snapshot
+  as the cursor, and `unfinished` when a record shows that the generation
+  published rows of the event after its cursor. A wallet generation applies
+  each event in one commit, so its engine reports no progress. The status
+  document omits the field when the engine reported none.
 
 Event numbers compare only inside one history. The decision compares the
 stage's applied event with the retained floor only when the stage's
 history is `verified`. It compares the stage's applied event with the
 active generation's only when the active cursor is `verified` too, and
-then a fence order changes nothing. When the active cursor belongs to
-another history, only a fence order places the stage. For example, a
-replacement at event 50 of a new history can be current beside an active
-generation at event 1000 of the replaced one.
+then a strictly lower or higher event decides. When the active cursor
+belongs to another history, only a fence order places the stage. A
+`behind` fence order keeps any stage from switching, whatever the event
+numbers say.
+
+A level or later verified event places a wallet stage, because a wallet
+cursor is its position. A materialized-view transition wider than one
+replay batch publishes rows batch by batch and advances the cursor only
+with its last batch, and one synthetic transition can span several events
+([Materialized-view plane](materialized-view-plane.md#replay-and-coverage)),
+so two view generations can publish positions their events do not order.
+A materialized-view stage is therefore current only when it reports
+`finished` itself, with or without a READY active generation; wherever it
+would otherwise be current, a stage that reports no progress is `unknown`.
+Beside a level verified view cursor, the stage is placed only by an
+`at_or_ahead` fence order, or by the active generation's `finished`
+progress. An `active_off_branch` fence order places it against the
+source's tip, as below. An `unfinished` active generation leads the
+stage, which is `behind_active`. Past a verified view cursor, the later
+event places the stage only when the active generation reports
+`finished`. Beside an `unfinished` or unreported active transition, whose
+rows can lead its cursor past the stage's event, only an `at_or_ahead`
+fence order, or `active_off_branch` with the source's tip, places it.
+Without any of these the stage's position is `unknown`. A lower verified
+event is always `behind_active`. For example, a replacement at event 50 of
+a new history can be current beside an active generation at event 1000 of
+the replaced one.
 
 When that fence order is `active_off_branch`, the stage is placed against
 the source's tip instead, whose event the serving history numbered like the
@@ -1640,7 +1686,9 @@ it catches up while it applied less. Without the source's tip, or with one
 below the stage's own event, its position stays unknown, so divergence
 alone never promotes a stage. A source tip changes nothing anywhere else:
 an irrecoverable fork inside one history leaves the active cursor
-`verified`, and the stage's later events already place it. The engine compares recorded
+`verified`, and the stage's later events already place it, except a view
+stage past an active transition that is not `finished`, which the tip
+places as above. The engine compares recorded
 identifiers to reach these verdicts. It does no cryptographic work, and the
 status document shows only the verdicts, never a lineage or a tip.
 
@@ -1678,10 +1726,11 @@ The decision classifies the evidence in this order:
 | `cursor_exhausted` | The applied event is the largest event sequence, so the cursor cannot advance. |
 | `cursor_expired` | The oldest retained event is above the applied event plus one. |
 | `fence_reorganized` | The binding is `fence_reorganized`. |
-| `unknown` | No evidence, or evidence beside a READY active generation that omits its cursor, or whose cursor is from another history and has no fence order, or whose fence order is `active_off_branch` without a source tip at or above the applied event. |
-| `behind_active` | The applied event is below the verified active cursor's, or the fence order is `behind`. |
-| `behind_source` | The fence order is `active_off_branch` and the applied event is below the source tip's. |
-| `current` | Every other case. |
+| `transition_unfinished` | The stage reports `unfinished` transition progress: it is partway through a multi-batch view transition, whatever its position. |
+| `behind_active` | The fence order is `behind`, the applied event is below the verified active cursor's, or a materialized-view active generation at the stage's verified event reports `unfinished` without an `at_or_ahead` or `active_off_branch` fence order. |
+| `unknown` | No evidence, or evidence beside a READY active generation that omits its cursor, or whose cursor is from another history and has no fence order, or whose fence order is `active_off_branch` without a source tip at or above the applied event. For a materialized-view stage, also a stage at the active generation's verified event without an `at_or_ahead` or `active_off_branch` fence order and without the active generation's `finished` progress; a stage past it without that progress and without either fence order; and any stage that would otherwise be `current` but does not report `finished` itself. |
+| `behind_source` | The fence order is `active_off_branch`, it decides the stage's position, and the applied event is below the source tip's. |
+| `current` | Every other case. A materialized-view stage is `current` only when it reports `finished`. |
 
 At exactly B, a stage whose standing is `replay_stopped`, `lineage_differs`,
 `cursor_event_differs`, `cursor_unrecorded`, `fence_diverged`,
@@ -1699,9 +1748,17 @@ failed stage superseded. Only a READY active generation keeps serving the
 readers it admits meanwhile; beside an unfinished one they wait. An older
 binary that the stage's F admits is blocked on this replacement. Until a
 request is recorded it reports the observed stage header as its target,
-which only describes the stage and need not equal the header B's writer
-will build. On PostgreSQL, once a request that fits the pair is recorded,
-the blocked binary reports that request's target, like every role.
+its identity, network, and S unchanged and its F raised to a READY active
+generation's F when that is higher, because B's writer never builds below
+the published F. That target is provisional: it describes the stage, not
+the header B's writer will build. Only the published F is a minimum for
+that writer's F, which can be below the stage's. For example, a schema-3
+binary beside a READY S2/F2 active generation and a failed S4/F1 stage
+reports S4/F2, and beside a READY S2/F1 active generation and a failed
+S4/F3 stage it reports S4/F3, while a schema-4 writer whose fresh F is 1
+builds S4/F1. On PostgreSQL, once a request that fits the pair is
+recorded, the blocked binary reports that request's exact target, like
+every role.
 
 On PostgreSQL the owner cannot read that evidence, so the writer requests
 the fresh generation as described under
@@ -1715,14 +1772,16 @@ switches only on evidence:
 
 - `unknown`: the writer performs `check_staged_source`, which records
   evidence and switches nothing.
-- `behind_active`, `behind_source`, or `fence_reorganized`: the writer
-  performs `catch_up_derived`, because switching would move readers
-  backwards, serve a position the source has already passed, or serve a
-  branch the source abandoned. A reorganized stage is unwound to the fork
+- `behind_active`, `behind_source`, `fence_reorganized`, or
+  `transition_unfinished`: the writer performs `catch_up_derived`, because
+  switching would move readers backwards, serve a position the source has
+  already passed, serve a branch the source abandoned, or serve a view
+  transition partway through. A reorganized stage is unwound to the fork
   point first, and it catches up even when its applied event is level with
   or past the active generation's, or no active generation is READY,
   because until it follows the reorg it has no position on the current
-  branch.
+  branch. A stage partway through a transition finishes it first, under
+  the same rule.
 - `current`: the writer performs `promote_derived`, and revalidates under
   exclusivity before it switches.
 
@@ -1747,8 +1806,9 @@ only the owner can stage, the two hand off through a replacement request
    carries: the target
    header the owner stages, identity, network, S, and F, and the reason.
    The target is the active header, F included, when the replacement has
-   the active S, and the writer's own fresh header when it replaces a
-   newer stage at the writer's S. The reason is `staged_source`, with
+   the active S, and the writer's own fresh header, with F raised to a
+   READY active F above it, when it replaces a newer stage at the
+   writer's S. The reason is `staged_source`, with
    the standing that rules the stage out, whenever a staged generation can
    never become current, even while the writer also observes a trigger.
    It is `rebuild_trigger`, with the trigger, when a trigger retires the
@@ -1791,11 +1851,12 @@ network. A `rebuild_trigger` request must be recorded beside no staged
 generation and target exactly the READY active header, F included. A
 `staged_source` request beside a stage at the active S must target exactly
 the active header, and beside a newer stage it must target that stage's
-S, at any F. No release records a request that fails these checks, so
-nothing honors one. The writer and owner that would act on it refuse with
-`REBUILD_REQUIRED` and `clear_replacement_request`, and the refusal names
-the defect: `foreign_target`, `trigger_beside_stage`, `schema_differs`, or
-`floor_differs`. Readers of a READY active generation that admits them keep
+S, at any F that is not below a READY active F. No release records a
+request that fails these checks, so nothing honors one. The writer and
+owner that would act on it refuse with `REBUILD_REQUIRED` and
+`clear_replacement_request`, and the refusal names the defect:
+`foreign_target`, `trigger_beside_stage`, `schema_differs`,
+`floor_differs`, or `floor_below_active`. Readers of a READY active generation that admits them keep
 serving it. A request on a newer stage never concerns the binaries the
 active generation serves, so they keep opening it whether or not the
 request fits. A binary newer than both generations replaces them through
