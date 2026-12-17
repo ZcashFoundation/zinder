@@ -32,7 +32,7 @@ fn evidence_for(standing: SourceStanding) -> TestResult<SourceEvidence> {
         SourceStanding::ReplayContractDiffers => {
             evidence(SourceBinding::ReplayContractDiffers, 9, 1, Some(9))
         }
-        SourceStanding::Current => evidence(SourceBinding::Matches, 9, 1, Some(9)),
+        SourceStanding::Current => finished_evidence(SourceBinding::Matches, 9, 1),
         SourceStanding::BehindActive => evidence(SourceBinding::Matches, 8, 1, Some(9)),
         SourceStanding::BehindSource => off_branch_evidence(8, Some(9)),
         SourceStanding::FenceReorganized => {
@@ -43,6 +43,10 @@ fn evidence_for(standing: SourceStanding) -> TestResult<SourceEvidence> {
         SourceStanding::CursorEventDiffers => evidence_with_history(CursorHistory::EventDiffers),
         SourceStanding::CursorUnrecorded => evidence_with_history(CursorHistory::Unrecorded),
         SourceStanding::ReplayStopped => evidence(SourceBinding::ReplayStopped, 9, 1, Some(9)),
+        SourceStanding::TransitionUnfinished => {
+            Ok(evidence(SourceBinding::Matches, 9, 1, Some(9))?
+                .with_transition_progress(TransitionProgress::Unfinished))
+        }
     }
 }
 
