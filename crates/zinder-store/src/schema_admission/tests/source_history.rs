@@ -253,6 +253,28 @@ fn a_stage_from_another_history_is_replaced_never_promoted() -> TestResult {
     Ok(())
 }
 
+/// The work a READY stage at `staged` gets for a standing that only its
+/// position decides; any other standing is validated again here.
+const fn placed_work(standing: SourceStanding, staged: StoreHeader) -> SchemaWork {
+    match standing {
+        SourceStanding::Current => SchemaWork::PromoteDerived(staged),
+        SourceStanding::BehindActive
+        | SourceStanding::BehindSource
+        | SourceStanding::FenceReorganized
+        | SourceStanding::TransitionUnfinished => SchemaWork::CatchUpDerived(staged),
+        SourceStanding::Unknown
+        | SourceStanding::ConsumerHistoryUnproven
+        | SourceStanding::CursorExpired
+        | SourceStanding::CursorExhausted
+        | SourceStanding::FenceDiverged
+        | SourceStanding::ReplayContractDiffers
+        | SourceStanding::LineageDiffers
+        | SourceStanding::CursorEventDiffers
+        | SourceStanding::CursorUnrecorded
+        | SourceStanding::ReplayStopped => SchemaWork::CheckStagedSource(staged),
+    }
+}
+
 /// Event numbers compare only inside one history.
 ///
 /// Beside an active generation verified in the serving history, the stage's
@@ -310,22 +332,7 @@ fn event_numbers_compare_only_on_a_shared_history() -> TestResult {
                 standing,
                 "{label}"
             );
-            let work = match standing {
-                SourceStanding::Current => SchemaWork::PromoteDerived(staged),
-                SourceStanding::BehindActive
-                | SourceStanding::BehindSource
-                | SourceStanding::FenceReorganized
-                | SourceStanding::TransitionUnfinished => SchemaWork::CatchUpDerived(staged),
-                SourceStanding::Unknown
-                | SourceStanding::CursorExpired
-                | SourceStanding::CursorExhausted
-                | SourceStanding::FenceDiverged
-                | SourceStanding::ReplayContractDiffers
-                | SourceStanding::LineageDiffers
-                | SourceStanding::CursorEventDiffers
-                | SourceStanding::CursorUnrecorded
-                | SourceStanding::ReplayStopped => SchemaWork::CheckStagedSource(staged),
-            };
+            let work = placed_work(standing, staged);
             let observation = StoreObservation::new(StoreContents::Header(active))
                 .with_staged_generation(ready(staged))
                 .with_staged_source_evidence(found);

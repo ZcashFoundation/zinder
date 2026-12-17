@@ -241,6 +241,7 @@ pub use plan::{
     StepCompatibility, StepProgress, StoreEngine, UpgradePlan,
 };
 pub use source::{
-    ActiveCursor, CursorHistory, FenceOrder, RebuildTrigger, ReplacementReason, ReplacementRequest,
-    RequestDefect, SourceBinding, SourceEvidence, SourceStanding, TransitionProgress,
+    ActiveCursor, ConsumerHistory, CursorHistory, FenceOrder, RebuildTrigger, ReplacementReason,
+    ReplacementRequest, RequestDefect, SourceBinding, SourceEvidence, SourceStanding,
+    TransitionProgress,
 };

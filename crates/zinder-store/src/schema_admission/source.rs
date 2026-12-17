@@ -167,6 +167,47 @@ pub enum TransitionProgress {
     Unfinished,
 }
 
+/// Whether a materialized-view stage holds the history the READY active
+/// generation's independently replayed consumers retain, as the engine
+/// verified it in the same snapshot as both generations.
+///
+/// Some view consumers follow their own event cursor instead of the shared
+/// replay cursor and keep their rows after the canonical store prunes the
+/// events they came from. The reorg-incident log is one: it keeps every
+/// incident it recorded, past chain-event retention. A replacement
+/// generation replays only the events the source still retains, so its
+/// rows and cursor for such a consumer can lack history the active
+/// generation serves, which no replay can rebuild. The stage's own
+/// [`SourceEvidence`] cursor says nothing about it.
+///
+/// The engine compares the rows the active generation retains for each
+/// such consumer, and that consumer's cursor, with the stage's. It reports
+/// [`Self::Covered`] or [`Self::Transferred`] only on that comparison, and
+/// omits the proof when it could not make it. Only a materialized-view
+/// stage beside a READY active generation needs the proof: a wallet engine
+/// reports none, and the decision ignores one there.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ConsumerHistory {
+    /// The stage's own replay covers it: each such consumer's cursor in the
+    /// stage is at the stage's applied event, and every row the active
+    /// generation retains for that consumer came from an event the stage
+    /// applied.
+    Covered,
+    /// The stage holds a verified copy of every row the active generation
+    /// retains for each such consumer that its own replay could not
+    /// rebuild, and each such cursor is at the stage's applied event.
+    Transferred,
+    /// The proof describes an earlier state of the active generation, which
+    /// has since recorded rows for such a consumer or advanced its cursor.
+    Stale,
+    /// The stage lacks rows the active generation retains for such a
+    /// consumer, or that consumer's cursor in the stage is not at the
+    /// stage's applied event.
+    Incomplete,
+}
+
 /// The READY active generation's source cursor, read in the same snapshot
 /// as the staged generation it is compared with.
 ///
@@ -401,7 +442,8 @@ pub enum SourceBinding {
 /// oldest event the source still retains, optionally the event that
 /// committed the source's tip, the READY active generation's
 /// [`ActiveCursor`], and for a materialized-view generation its
-/// [`TransitionProgress`]. The cursor history is required, so no
+/// [`TransitionProgress`] and its [`ConsumerHistory`] against the READY
+/// active generation. The cursor history is required, so no
 /// evidence exists without an explicit verdict on it. Evidence the engine
 /// could not validate is omitted, never guessed, and an omitted fact is
 /// unknown. A role that cannot read the source, such as a PostgreSQL schema
@@ -416,6 +458,8 @@ pub struct SourceEvidence {
     active_cursor: Option<ActiveCursor>,
     #[serde(skip_serializing_if = "Option::is_none")]
     transition: Option<TransitionProgress>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    consumer_history: Option<ConsumerHistory>,
 }
 
 impl SourceEvidence {
@@ -438,6 +482,7 @@ impl SourceEvidence {
             source_tip_event: None,
             active_cursor: None,
             transition: None,
+            consumer_history: None,
         }
     }
 
@@ -484,6 +529,24 @@ impl SourceEvidence {
         self
     }
 
+    /// Adds whether this materialized-view stage holds the history the READY
+    /// active generation's independently replayed consumers retain, read in
+    /// the same snapshot as both generations.
+    ///
+    /// Beside a READY active generation, a materialized-view stage that
+    /// would otherwise be current is current only on
+    /// [`ConsumerHistory::Covered`] or [`ConsumerHistory::Transferred`].
+    /// Without the proof, or on [`ConsumerHistory::Stale`] or
+    /// [`ConsumerHistory::Incomplete`], it is
+    /// [`SourceStanding::ConsumerHistoryUnproven`]. It changes nothing for a
+    /// wallet stage, for a stage beside no READY active generation, or for
+    /// any other standing.
+    #[must_use]
+    pub const fn with_consumer_history(mut self, consumer_history: ConsumerHistory) -> Self {
+        self.consumer_history = Some(consumer_history);
+        self
+    }
+
     /// Classifies the evidence for a generation of `identity`.
     /// `active_ready` says whether the active generation beside it is READY
     /// and therefore serving a position the staged generation must not fall
@@ -501,7 +564,10 @@ impl SourceEvidence {
     /// wallet stage, and a materialized-view stage needs more
     /// ([`ActiveCursor`]). Last, a materialized-view stage placed current
     /// is current only when it reports [`TransitionProgress::Finished`],
-    /// and is otherwise unknown.
+    /// and is otherwise unknown; beside a READY active generation it is
+    /// then current only on a proven [`ConsumerHistory`], and is otherwise
+    /// [`SourceStanding::ConsumerHistoryUnproven`]. No earlier verdict
+    /// depends on that proof.
     #[must_use]
     pub const fn standing(self, identity: StoreIdentity, active_ready: bool) -> SourceStanding {
         if matches!(self.binding, SourceBinding::ReplayStopped) {
@@ -543,14 +609,25 @@ impl SourceEvidence {
                 active.standing_of(identity, self.applied_event, self.source_tip_event)
             }
         };
+        if !matches!(position, SourceStanding::Current) {
+            return position;
+        }
+        let views = matches!(identity, StoreIdentity::MaterializedViews);
         // A materialized-view stage's rows match its cursor only when its
         // engine read no transition record, so it switches only on that.
-        let unproven_view = matches!(identity, StoreIdentity::MaterializedViews)
-            && !matches!(self.transition, Some(TransitionProgress::Finished));
-        if unproven_view && matches!(position, SourceStanding::Current) {
-            SourceStanding::Unknown
+        if views && !matches!(self.transition, Some(TransitionProgress::Finished)) {
+            return SourceStanding::Unknown;
+        }
+        // Replacing a serving view generation must not drop the history its
+        // independently replayed consumers retain past source retention.
+        let history_proven = matches!(
+            self.consumer_history,
+            Some(ConsumerHistory::Covered | ConsumerHistory::Transferred)
+        );
+        if views && active_ready && !history_proven {
+            SourceStanding::ConsumerHistoryUnproven
         } else {
-            position
+            SourceStanding::Current
         }
     }
 }
@@ -581,7 +658,8 @@ pub enum SourceStanding {
     /// serving source's tip when the active fence left the source's branch:
     /// the writer may switch, after revalidating under exclusivity. A
     /// materialized-view stage is current only when it also reports
-    /// [`TransitionProgress::Finished`].
+    /// [`TransitionProgress::Finished`], and beside a READY active
+    /// generation a proven [`ConsumerHistory`].
     Current,
     /// Verified in the serving history, bound to the source, and its next
     /// event retained, but behind the READY active generation: switching
@@ -625,6 +703,15 @@ pub enum SourceStanding {
     /// mid-transition, so the writer finishes the transition first. It is
     /// never replaced for that alone.
     TransitionUnfinished,
+    /// A materialized-view stage that would otherwise be current beside a
+    /// READY active generation, but whose [`ConsumerHistory`] is omitted,
+    /// [`ConsumerHistory::Stale`], or [`ConsumerHistory::Incomplete`].
+    /// Promoting it could drop history the active generation's
+    /// independently replayed consumers serve, such as reorg incidents whose
+    /// events the source pruned, so it never switches. The writer validates
+    /// it again. It is never replaced for that alone, because a fresh
+    /// generation replays the same retained events.
+    ConsumerHistoryUnproven,
     /// The materialized-view generation's terminal replay-stop marker is
     /// present ([`SourceBinding::ReplayStopped`]). Its views can never be
     /// served again, whatever its cursor and binding say, so a fresh
@@ -663,7 +750,8 @@ impl SourceStanding {
             | Self::BehindActive
             | Self::BehindSource
             | Self::FenceReorganized
-            | Self::TransitionUnfinished => false,
+            | Self::TransitionUnfinished
+            | Self::ConsumerHistoryUnproven => false,
         }
     }
 }

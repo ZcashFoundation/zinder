@@ -1363,7 +1363,10 @@ enum StagedGeneration {
 /// the READY active generation, behind the source's tip when the active
 /// fence left the source's branch, on a branch a recoverable reorg
 /// abandoned, or partway through a materialized-view transition, it
-/// catches up first ([`SchemaWork::CatchUpDerived`]); a stage
+/// catches up first ([`SchemaWork::CatchUpDerived`]); a materialized-view
+/// stage without proof that it holds the READY active generation's
+/// independently replayed consumer history is validated again and never
+/// promoted ([`SourceStanding::ConsumerHistoryUnproven`]); a stage
 /// that can never become current, such as a materialized-view stage whose
 /// replay stopped, is replaced ([`SchemaWork::ReplaceDerived`]); and only
 /// current evidence promotes it.
@@ -1374,7 +1377,9 @@ const fn promotion_work(target: StoreHeader, standing: SourceStanding) -> Schema
         | SourceStanding::BehindSource
         | SourceStanding::FenceReorganized
         | SourceStanding::TransitionUnfinished => SchemaWork::CatchUpDerived(target),
-        SourceStanding::Unknown => SchemaWork::CheckStagedSource(target),
+        SourceStanding::Unknown | SourceStanding::ConsumerHistoryUnproven => {
+            SchemaWork::CheckStagedSource(target)
+        }
         SourceStanding::CursorExpired
         | SourceStanding::CursorExhausted
         | SourceStanding::FenceDiverged
@@ -1669,6 +1674,12 @@ pub enum SchemaWork {
     ///   is absent, read in the same snapshot or transaction as the
     ///   generation it switches to; a marker it cannot read stops the
     ///   switch;
+    /// - for a materialized-view generation replacing a READY active one,
+    ///   that it still covers or holds the rows and cursor the active
+    ///   generation's independently replayed consumers retain
+    ///   ([`super::ConsumerHistory`]), read in the same snapshot or
+    ///   transaction as both generations; a proof it cannot read, or one
+    ///   the active generation has outdated, stops the switch;
     /// - the pointer and fence guards above.
     ///
     /// The same [`SourceEvidence`] rules decide each check, so any check
@@ -1751,7 +1762,8 @@ pub enum SchemaWork {
     /// at the source's tip when the active fence left the source's branch.
     /// A materialized-view stage whose replay-stop marker is present is
     /// never promoted: its standing is [`SourceStanding::ReplayStopped`],
-    /// and a fresh store replaces it.
+    /// and a fresh store replaces it. Nor is one beside a READY active
+    /// generation without a proven [`super::ConsumerHistory`].
     ///
     /// The decision is not the switch. The writer built for exactly this
     /// header's schema takes the store's exclusive writer ownership, then
@@ -1759,7 +1771,8 @@ pub enum SchemaWork {
     /// network, schema, and floor, and every check listed under
     /// [`Self::RebuildDerived`]: the cursor's lineage and the event that
     /// committed its tip, its position, and for materialized views the
-    /// absence of a replay-stop marker. It holds the canonical source fence
+    /// absence of a replay-stop marker and the consumer-history proof. It
+    /// holds the canonical source fence
     /// described there from those checks through the switch, and switches
     /// the pointer only while it still names the same active and staged
     /// generations this assessment observed and the writer's fence is still

@@ -1338,6 +1338,11 @@ and revalidates all of these:
 - for a materialized-view generation, that its replay-stop marker is
   absent, read in the same snapshot or transaction as the staged
   generation. A marker the writer cannot read stops the switch;
+- for a materialized-view generation that replaces a READY active one,
+  that its `consumer_history` is still `covered` or `transferred`, read
+  in the same snapshot or transaction as both generations. A proof the
+  writer cannot read, or one the active generation has outdated, stops the
+  switch;
 - that the pointer still names the active and staged generations it
   assessed, and that its fence is still current.
 
@@ -1660,7 +1665,11 @@ as that generation. It records these facts:
   as the cursor, and `unfinished` when a record shows that the generation
   published rows of the event after its cursor. A wallet generation applies
   each event in one commit, so its engine reports no progress. The status
-  document omits the field when the engine reported none.
+  document omits the field when the engine reported none;
+- for a materialized-view stage beside a READY active generation,
+  optionally, its consumer-history proof (`consumer_history`), described
+  below. The status document omits the field when the engine reported
+  none.
 
 Event numbers compare only inside one history. The decision compares the
 stage's applied event with the retained floor only when the stage's
@@ -1727,6 +1736,32 @@ as the stage's cursor:
 A wallet generation has no replay-stop marker, so its engine never reports
 `replay_stopped`.
 
+Some view consumers follow their own event cursor instead of the shared
+replay cursor, and keep rows after the canonical store prunes the events
+they came from. The reorg-incident log keeps every incident it recorded
+past chain-event retention
+([Materialized-view plane](materialized-view-plane.md#bundled-consumers)).
+A replacement view generation replays only the events the source still
+retains, so it can lack incidents the READY active generation serves, which
+no replay can rebuild, and its shared cursor says nothing about them. The
+engine therefore compares the rows the active generation retains for each
+such consumer, and that consumer's cursor, with the stage's, in the same
+snapshot as both generations, and reports one of these:
+
+- `covered`: the stage's own replay covers that history. Each such cursor
+  in the stage is at the stage's applied event, and every row the active
+  generation retains came from an event the stage applied.
+- `transferred`: the stage holds a verified copy of every retained row its
+  replay could not rebuild, and each such cursor is at its applied event.
+- `stale`: the proof describes an earlier state of the active generation,
+  which has since recorded rows or advanced such a cursor.
+- `incomplete`: the stage lacks retained rows, or such a cursor in the
+  stage is not at its applied event.
+
+The engine omits the proof when it could not make the comparison. Only a
+view stage beside a READY active generation needs it. A wallet engine
+reports none, and the decision ignores one there.
+
 The engine omits evidence it could not validate. A role that cannot read
 the canonical store, such as a PostgreSQL schema owner, omits all of it.
 Evidence describes only the pair it was validated against. The engine
@@ -1750,7 +1785,8 @@ The decision classifies the evidence in this order:
 | `behind_active` | The fence order is `behind`, the applied event is below the verified active cursor's, or a materialized-view active generation at the stage's verified event reports `unfinished` without an `at_or_ahead` or `active_off_branch` fence order. |
 | `unknown` | No evidence, or evidence beside a READY active generation that omits its cursor, or whose cursor is from another history and has no fence order, or whose fence order is `active_off_branch` without a source tip at or above the applied event. For a materialized-view stage, also a stage at the active generation's verified event without an `at_or_ahead` or `active_off_branch` fence order and without the active generation's `finished` progress; a stage past it without that progress and without either fence order; and any stage that would otherwise be `current` but does not report `finished` itself. |
 | `behind_source` | The fence order is `active_off_branch`, it decides the stage's position, and the applied event is below the source tip's. |
-| `current` | Every other case. A materialized-view stage is `current` only when it reports `finished`. |
+| `consumer_history_unproven` | A materialized-view stage beside a READY active generation that reports `finished` and would otherwise be `current`, whose `consumer_history` is missing, `stale`, or `incomplete`. |
+| `current` | Every other case. A materialized-view stage is `current` only when it reports `finished`, and beside a READY active generation only with `consumer_history` `covered` or `transferred`. |
 
 At exactly B, a stage whose standing is `replay_stopped`, `lineage_differs`,
 `cursor_event_differs`, `cursor_unrecorded`, `fence_diverged`,
@@ -1790,8 +1826,11 @@ source as it builds and again at the switch. That includes a
 generation's writer does. A READY RocksDB stage at B
 switches only on evidence:
 
-- `unknown`: the writer performs `check_staged_source`, which records
-  evidence and switches nothing.
+- `unknown` or `consumer_history_unproven`: the writer performs
+  `check_staged_source`, which records evidence and switches nothing. A
+  view stage whose history is `incomplete` therefore stays unpromoted, and
+  is never replaced for that alone, because a fresh generation would
+  replay the same retained events. No work transfers that history yet.
 - `behind_active`, `behind_source`, `fence_reorganized`, or
   `transition_unfinished`: the writer performs `catch_up_derived`, because
   switching would move readers backwards, serve a position the source has

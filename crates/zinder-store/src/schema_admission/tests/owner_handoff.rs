@@ -47,6 +47,11 @@ fn evidence_for(standing: SourceStanding) -> TestResult<SourceEvidence> {
             Ok(evidence(SourceBinding::Matches, 9, 1, Some(9))?
                 .with_transition_progress(TransitionProgress::Unfinished))
         }
+        // Unproven for a materialized-view stage; a wallet stage is current.
+        SourceStanding::ConsumerHistoryUnproven => {
+            Ok(finished_evidence(SourceBinding::Matches, 9, 1)?
+                .with_consumer_history(ConsumerHistory::Incomplete))
+        }
     }
 }
 

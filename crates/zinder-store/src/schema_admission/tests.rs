@@ -6,16 +6,17 @@ use zinder_core::Network;
 
 use crate::schema_admission::{
     ActiveCursor, Actor, AdmissionContext, AdmissionDecision, AdmissionRole, AdmittedSchema,
-    CursorHistory, Disposition, Estimate, FenceOrder, GenerationObservation, HeaderDefect,
-    JournalConflict, JournalState, MigrationJournal, MigrationStep, POSTGRES_OWNER_COMMAND,
-    ReasonCode, RebuildCause, RebuildRequirements, RebuildState, RebuildTrigger, RefusalReason,
-    Remedy, ReplacementReason, ReplacementRequest, RequestDefect, RequiredInput,
-    STORE_HEADER_MAGIC, SchemaAssessment, SchemaSupport, SchemaVersion, SchemaWork, SourceBinding,
-    SourceEvidence, SourceStanding, StepCompatibility, StepProgress, StoreContents, StoreEngine,
-    StoreHeader, StoreIdentity, StoreObservation, TransitionProgress, UpgradePlan,
+    ConsumerHistory, CursorHistory, Disposition, Estimate, FenceOrder, GenerationObservation,
+    HeaderDefect, JournalConflict, JournalState, MigrationJournal, MigrationStep,
+    POSTGRES_OWNER_COMMAND, ReasonCode, RebuildCause, RebuildRequirements, RebuildState,
+    RebuildTrigger, RefusalReason, Remedy, ReplacementReason, ReplacementRequest, RequestDefect,
+    RequiredInput, STORE_HEADER_MAGIC, SchemaAssessment, SchemaSupport, SchemaVersion, SchemaWork,
+    SourceBinding, SourceEvidence, SourceStanding, StepCompatibility, StepProgress, StoreContents,
+    StoreEngine, StoreHeader, StoreIdentity, StoreObservation, TransitionProgress, UpgradePlan,
 };
 
 mod actor_inputs;
+mod consumer_history;
 mod defective_headers;
 mod first_population_race;
 mod off_branch_fence;
@@ -2848,8 +2849,9 @@ fn evidence(
 /// finished transitions.
 ///
 /// A level verified cursor places a wallet stage alone, but a
-/// materialized-view stage only with this proof, so it is the current
-/// evidence every identity shares.
+/// materialized-view stage only with this proof and the proof that it
+/// covers the active generation's independently replayed consumer history,
+/// so it is the current evidence every identity shares.
 fn finished_evidence(
     binding: SourceBinding,
     applied: u64,
@@ -2859,6 +2861,7 @@ fn finished_evidence(
     Ok(
         SourceEvidence::new(CursorHistory::Verified, binding, applied, floor)
             .with_transition_progress(TransitionProgress::Finished)
+            .with_consumer_history(ConsumerHistory::Covered)
             .with_active_cursor(
                 ActiveCursor::new(CursorHistory::Verified, 9)
                     .with_transition_progress(TransitionProgress::Finished),
@@ -2868,11 +2871,14 @@ fn finished_evidence(
 
 /// `evidence` as an engine of `identity` reports it for a finished stage.
 ///
-/// A materialized-view engine read no transition record and says so, while
-/// a wallet engine reports no progress at all.
+/// A materialized-view engine read no transition record and proved that the
+/// stage covers the active generation's independently replayed consumer
+/// history, and says so, while a wallet engine reports neither.
 fn reported_by(identity: StoreIdentity, evidence: SourceEvidence) -> SourceEvidence {
     if matches!(identity, StoreIdentity::MaterializedViews) {
-        evidence.with_transition_progress(TransitionProgress::Finished)
+        evidence
+            .with_transition_progress(TransitionProgress::Finished)
+            .with_consumer_history(ConsumerHistory::Covered)
     } else {
         evidence
     }

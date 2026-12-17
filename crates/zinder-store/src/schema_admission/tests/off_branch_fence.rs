@@ -420,9 +420,12 @@ fn the_status_document_reports_the_tip_proof_inside_the_evidence() -> TestResult
             identity,
             abandoned_fence(CursorHistory::EventDiffers, SOURCE_TIP, Some(SOURCE_TIP))?,
         );
-        // A view engine also reports the stage's finished transition.
+        // A view engine also reports the stage's finished transition and
+        // its consumer-history proof.
         let progress = match identity {
-            StoreIdentity::MaterializedViews => r#","transition":"finished""#,
+            StoreIdentity::MaterializedViews => {
+                r#","transition":"finished","consumer_history":"covered""#
+            }
             StoreIdentity::Wallet | StoreIdentity::Canonical => "",
         };
         let assessment = context.assess(restarted_replacement(
