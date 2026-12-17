@@ -466,7 +466,7 @@ fn ready_stage_without_evidence_is_validated_before_any_switch() -> TestResult {
 /// The `current` standing, which a materialized-view stage reaches only on
 /// its own finished transition and, at or past the active cursor, proof of
 /// the active generation's published position.
-const CURRENT: &str = "standing current: verified in the serving history, bound to the source, its next event retained, and not behind the active generation, or at the source's tip when the active fence left the source's branch; a materialized-view stage, whose rows can lead its cursor, also finished its own transition, and level with or past a verified active cursor needs the active generation's finished transition, a published position compared at or ahead, or the source's tip when the active fence left the source's branch; the writer revalidates it under exclusivity before any switch";
+const CURRENT: &str = "standing current: verified in the serving history, bound to the source, its next event retained, and not behind the active generation, or at the source's tip when the active fence left the source's branch; a materialized-view stage, whose rows can lead its cursor, also finished its own transition, and level with or past a verified active cursor needs the active generation's finished transition, a published position compared at or ahead, or the source's tip when the active fence left the source's branch, and beside a READY active generation also proof that it holds the history that generation's independently replayed consumers retain; the writer revalidates it under exclusivity before any switch";
 
 /// The `behind_active` standing, which an explicit `behind` fence order and
 /// a materialized-view active generation partway through a transition also
@@ -1713,11 +1713,38 @@ fn invalid_request_is_refused_with_its_defect_until_cleared() -> TestResult {
             "it replaces the active generation at another compatibility floor, which would change which binaries the store admits",
             "schema 2, compatibility floor 1",
         ),
+        (
+            postgres_wallet(),
+            ready_wallet()?.with_replacement_request(stage_request(
+                1,
+                1,
+                SourceStanding::FenceDiverged,
+            )?),
+            "staged_source_without_stage",
+            "it asks to replace a staged generation, and the store holds none",
+            "schema 1, compatibility floor 1",
+        ),
     ];
     for (context, observation, defect, reason, serving) in cases {
         require_invalid_request(&context, observation, defect, reason, serving)?;
     }
     Ok(())
+}
+
+/// A trigger retires only a READY generation, so a trigger's request beside
+/// an unfinished one is refused with its defect.
+#[test]
+fn trigger_request_beside_an_unfinished_generation_is_refused() -> TestResult {
+    let renderings = render(
+        &postgres_wallet(),
+        StoreObservation::new(header(StoreIdentity::Wallet, 1, 1)?)
+            .with_rebuild(RebuildState::Unfinished)
+            .with_replacement_request(trigger_request(1, 1, RebuildTrigger::SourceCursorExpired)?),
+    )?;
+    require_in_both(
+        &renderings,
+        "Reason:      the recorded replacement request does not fit the generations it is bound to, so nothing honors it: it asks for a trigger's replacement of an active generation that is not READY, where no writer records one",
+    )
 }
 
 /// The refusal of a request with `defect`, which no actor honors, beside a
