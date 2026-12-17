@@ -98,12 +98,10 @@ If transfer stops, resume or repeat it with your transfer client and verify agai
 The shipped commands can report a wallet projection digest at a newly captured fence. They provide no digest lookup at an operator-selected height. The sampled wallet-store check covers the returned address history page.
 
 `zinder backup verify` and `zinder backup restore` check both store schemas.
-This release requires wallet schema 6. Both commands reject v0.42.0 backups
-with wallet schema 5 before reading the payload, even though the RocksDB
-canonical schema remains at 9. Keep the old backup for rollback with v0.42.0.
-[Rebuild the wallet](initial-sync.md#rebuild-a-refused-wallet-store) from
-your compatible canonical store and capture a new backup once the wallet is
-READY. See [ADR-0004](../adrs/0004-storage-and-deployment-topologies.md).
+Both commands reject a backup of any 0.x store before reading the payload.
+Keep that backup for rollback with the release that made it.
+[Rebuild the stores](initial-sync.md#when-the-canonical-schema-changes) and
+capture a new backup once the wallet is READY. See [ADR-0004](../adrs/0004-storage-and-deployment-topologies.md).
 
 ## Verified edge snapshot bootstrap (`ADR-0024`)
 
