@@ -134,14 +134,18 @@ struct ManifestFormatProbe {
 /// that sidecar, and never walks, copies, or opens the payload.
 ///
 /// On Unix, inspection opens the archive directory once and holds it open
-/// until it returns. The archive's parent is resolved and opened first,
-/// following any symlinked ancestor, and the archive's own name is then
-/// opened relative to that parent without following it, so an archive that
-/// is a symlink or not a directory is refused whatever separators follow its
-/// name. Both manifests are read relative to that handle, the checkpoint
-/// directories and top-level entries are checked through it, and the
-/// checkpoint directory that holds the sidecar is opened relative to it. Renaming or replacing the archive path during inspection
-/// therefore cannot redirect a read or mix two directories into one report.
+/// until it returns. The archive's parent is resolved first, following any
+/// symlinked ancestor, and the archive's own name is then opened beneath it
+/// without following it, so an archive that is a symlink or not a directory
+/// is refused whatever separators follow its name. The parent needs only
+/// search permission, so an archive beneath another user's `0711` directory
+/// can be inspected; the archive itself must be readable. Both manifests are
+/// read relative to the archive handle, the checkpoint directories and
+/// top-level entries are checked through it, and the checkpoint directory
+/// that holds the sidecar is opened relative to it. Renaming or replacing the
+/// archive path during inspection therefore cannot redirect a read or mix two
+/// directories into one report. [`super::verify_private_backup`] and
+/// [`super::restore_private_backup`] admit the archive path by the same open.
 ///
 /// # Errors
 ///
@@ -162,12 +166,15 @@ pub fn inspect_private_backup(
 }
 
 /// Checks the archive path once and, on Unix, opens the archive directory
-/// relative to its parent without following it.
+/// beneath its parent without following it.
 ///
 /// A relative path is made absolute first. Symlinks in the path's ancestors,
 /// such as a symlinked temporary directory, are followed; the archive
 /// directory itself must not be one, whatever separators follow its name.
-fn open_archive_root(archive: &Path) -> Result<BundleRoot, RecoveryArchiveError> {
+/// The returned root's path is the resolved parent joined with the archive's
+/// own name, which is the archive's canonical path. Inspection, verification,
+/// and restore all admit the archive path here.
+pub(super) fn open_archive_root(archive: &Path) -> Result<BundleRoot, RecoveryArchiveError> {
     #[cfg(unix)]
     {
         open_archive_root_observed(archive, || ())
@@ -182,8 +189,9 @@ fn open_archive_root(archive: &Path) -> Result<BundleRoot, RecoveryArchiveError>
     }
 }
 
-/// [`open_archive_root`], calling `after_parent_open` once the parent is open
-/// and before the archive directory is, so tests can replace it there.
+/// [`open_archive_root`], calling `after_parent_open` once the parent is
+/// resolved and before the archive directory is opened, so tests can replace
+/// it there.
 #[cfg(unix)]
 fn open_archive_root_observed(
     archive: &Path,
@@ -445,7 +453,7 @@ mod tests {
 
     use super::*;
     use crate::state_bundle::inspect::tests::{
-        NonDirectoryRoot, ROOT_SUFFIXES, tree_contents, with_suffix,
+        NonDirectoryRoot, ROOT_SUFFIXES, SearchOnlyDirectory, tree_contents, with_suffix,
     };
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -868,6 +876,43 @@ mod tests {
         replace_archive(&archive, &real, Replacement::Symlink)?;
         let inspected = inspect_opened_archive(&root, Network::ZcashRegtest, &expected)?;
         assert_eq!(format!("{inspected:?}"), format!("{baseline:?}"));
+        Ok(())
+    }
+
+    #[test]
+    fn inspection_needs_only_search_permission_on_the_archive_parent() -> TestResult {
+        let scratch = TempDir::new()?;
+        let parent = scratch.path().join("search-only");
+        fs::create_dir(&parent)?;
+        let (archive, expected) = committed_backup(&parent)?;
+        let baseline = inspect_private_backup(&archive, Network::ZcashRegtest, &expected)?;
+        let alias = scratch.path().join("alias");
+        std::os::unix::fs::symlink(&parent, &alias)?;
+        let link = parent.join("link");
+        std::os::unix::fs::symlink(&archive, &link)?;
+        let Some(_restricted) = SearchOnlyDirectory::restrict(&parent)? else {
+            return Ok(());
+        };
+        for named in [archive, alias.join("backup")] {
+            for suffix in ROOT_SUFFIXES {
+                let named = with_suffix(&named, suffix);
+                let inspected = inspect_private_backup(&named, Network::ZcashRegtest, &expected)
+                    .map_err(|error| format!("{}: {error}", named.display()))?;
+                assert_eq!(
+                    format!("{inspected:?}"),
+                    format!("{baseline:?}"),
+                    "{}",
+                    named.display()
+                );
+            }
+        }
+        for suffix in ROOT_SUFFIXES {
+            let named = with_suffix(&link, suffix);
+            let error = inspect_private_backup(&named, Network::ZcashRegtest, &expected)
+                .err()
+                .ok_or_else(|| format!("{}: a symlinked archive was inspected", named.display()))?;
+            assert_unsafe_path(&error, "real directory");
+        }
         Ok(())
     }
 

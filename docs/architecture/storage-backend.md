@@ -1083,19 +1083,27 @@ inner facts. When no earlier check refuses the backup, inspection reads the
 canonical construction-manifest sidecar once, under the same file rules and
 the sidecar's 64 MiB limit. On Unix, a backup inspection and a bare
 bundle read or inspection each open their root once and hold it open until
-they return. The root's parent is resolved and opened first, following any
-symlink among the ancestors, such as a symlinked temporary directory, so
-the ancestors are trusted. Only the path's spelling is checked before that
-open, and the root's own name is then opened relative to that parent without
-following it. A root that is a symlink, dangling or not, or any other
-non-directory is therefore refused as an unsafe path whatever separators end
-its name, as is a symlink that replaced the root after its parent was opened.
-A missing root is an I/O error. Both backup manifests are checked and opened
+they return. The root's parent is resolved first, following any symlink
+among the ancestors, such as a symlinked temporary directory, so the
+ancestors are trusted. Only the path's spelling is checked before that, and
+the root's own name is then opened beneath the resolved parent without
+following it: relative to a path-only (`O_PATH`) handle on Linux, Android,
+and FreeBSD, and through the resolved parent's path on other Unix systems.
+The parent therefore needs only search permission, so a root beneath another
+user's `0711` directory can be read, while the root itself must be readable.
+A root that is a symlink, dangling or not, or any other non-directory is
+refused as an unsafe path whatever separators end its name, as is a symlink
+that replaced the root after its parent was resolved. A missing root is an
+I/O error. Backup verification and restore admit the archive path through
+the same open before they read or write anything, then read the archive by
+its canonical path, which is why the archive must stay immutable while they
+run. Both backup manifests are checked and opened
 relative to the archive handle, the checkpoint directories and top-level
 entries are checked through it, and the checkpoint directory holding the
 sidecar is opened relative to it, so renaming or replacing the archive path
 during inspection cannot redirect a read or mix two directories into one
-report. Inspection checks the sidecar's domain-separated SHA-256 against the digest the inner manifest commits before decoding those
+report. Inspection checks the sidecar's domain-separated SHA-256 against the
+digest the inner manifest commits before decoding those
 bytes, so a sidecar other than the committed one is refused on its digest
 whatever it holds. Verification decodes the sidecar before comparing digests,
 so it can refuse the same sidecar as undecodable. Decoding refuses sidecar

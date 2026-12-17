@@ -21,8 +21,11 @@ const FILE_REFUSAL: &str = "path must be a regular file, not a symlink or anothe
 /// again.
 ///
 /// The root's ancestors are trusted and may be symlinks, such as a symlinked
-/// temporary directory; the root itself must be a real directory. On Unix,
-/// `open_directory_leaf_nofollow` in this module sets where that boundary lies.
+/// temporary directory; the root itself must be a real directory. Opening a
+/// root needs only search permission on its parent, so a bundle beneath
+/// another user's `0711` directory can be read; the root itself must be
+/// readable. On Unix, `open_directory_leaf_nofollow` in this module sets
+/// where that boundary lies.
 #[derive(Debug)]
 pub(crate) struct BundleRoot {
     path: PathBuf,
@@ -45,7 +48,8 @@ impl BundleRoot {
     }
 
     /// [`BundleRoot::open`], calling `after_parent_open` once the parent is
-    /// open and before the final component is, so tests can replace it there.
+    /// resolved and before the final component is opened, so tests can
+    /// replace it there.
     #[cfg(unix)]
     pub(crate) fn open_observed(
         path: &Path,
@@ -235,19 +239,26 @@ impl DirectoryLeafError {
 ///
 /// The final component is the last normal component of `path`, so trailing
 /// separators and trailing `.` components never ask for it to be followed.
-/// Its parent is resolved with [`std::fs::canonicalize`] and opened as a
-/// directory, following any symlink among the ancestors; `after_parent_open`
-/// runs next. The final component is then opened relative to that parent
-/// handle with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, so a symlink or
-/// non-directory there is refused as [`DirectoryLeafError::NotRealDirectory`]
-/// whenever it was swapped in. A refused open is classified by the entry's own
-/// metadata, read relative to the parent without following it, so the
-/// refusal does not depend on which `errno` a platform reports; a missing
-/// final component stays [`DirectoryLeafError::Io`]. The ancestors are trusted: replacing one
-/// between its resolution and the parent open can move which parent is
-/// opened. A path with no final component, the filesystem root, is resolved
-/// and opened directly. A trailing `..` names no final component and is
-/// refused.
+/// Its parent is resolved with [`std::fs::canonicalize`], following any
+/// symlink among the ancestors. Only search permission on the parent is
+/// needed: the parent is never listed or read, and only the opened directory
+/// itself must be readable.
+///
+/// On Linux, Android, and FreeBSD the resolved parent is held by an
+/// `O_PATH` handle and the final component is opened relative to it. Other
+/// Unix platforms have no path-only open that every release supports, so
+/// the final component is opened through the resolved parent's path. Either
+/// way, `after_parent_open` runs once the parent is resolved (and, where it
+/// is held, opened) and before the final component is opened. That open uses
+/// `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, so a symlink or non-directory
+/// there is refused as [`DirectoryLeafError::NotRealDirectory`] whenever it
+/// was swapped in. A refused open is classified by the entry's own metadata,
+/// read relative to the same parent without following it, so the refusal
+/// does not depend on which `errno` a platform reports; a missing final
+/// component stays [`DirectoryLeafError::Io`]. The ancestors are trusted:
+/// replacing one after its resolution can move which parent is used. A path
+/// with no final component, the filesystem root, is resolved and opened
+/// directly. A trailing `..` names no final component and is refused.
 #[cfg(unix)]
 pub(crate) fn open_directory_leaf_nofollow(
     path: &Path,
@@ -281,19 +292,30 @@ pub(crate) fn open_directory_leaf_nofollow(
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let parent = canonicalize(parent)?;
-    let parent_directory = open_resolved(&parent)?;
-    after_parent_open();
     let opened = parent.join(leaf);
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    let parent_directory = openat(
+        CWD,
+        &parent,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|errno| io(&parent, errno.into()))?;
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    let (base, name) = (rustix::fd::AsFd::as_fd(&parent_directory), Path::new(leaf));
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
+    let (base, name) = (CWD, opened.as_path());
+    after_parent_open();
     let directory = openat(
-        &parent_directory,
-        leaf,
+        base,
+        name,
         directory_flags | OFlags::NOFOLLOW,
         Mode::empty(),
     )
     .map_err(|errno| {
         let not_a_directory = errno == rustix::io::Errno::LOOP
             || errno == rustix::io::Errno::NOTDIR
-            || statat(&parent_directory, leaf, AtFlags::SYMLINK_NOFOLLOW)
+            || statat(base, name, AtFlags::SYMLINK_NOFOLLOW)
                 .is_ok_and(|entry| FileType::from_raw_mode(entry.st_mode) != FileType::Directory);
         if not_a_directory {
             DirectoryLeafError::NotRealDirectory {

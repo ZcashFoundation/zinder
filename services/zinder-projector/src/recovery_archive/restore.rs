@@ -28,7 +28,7 @@ pub fn verify_private_backup(
     expected_sha256: &[u8; 32],
     validation_budget: RecoveryValidationBudget,
 ) -> Result<(), RecoveryArchiveError> {
-    let archive = resolve_existing_directory(&absolute_path(archive)?, "private backup")?;
+    let archive = admitted_archive_path(archive)?;
     tracing::info!("verifying the private backup inventory");
     let (_, state_bundle) = admit_archive_contents(&archive, network, None, Some(expected_sha256))?;
     tracing::info!("opening the canonical and wallet checkpoints read-only");
@@ -74,7 +74,7 @@ pub fn restore_private_backup(
     expected_sha256: &[u8; 32],
     copy: RecoveryCopyOptions,
 ) -> Result<(), RecoveryArchiveError> {
-    let archive = resolve_existing_directory(&absolute_path(archive)?, "private backup")?;
+    let archive = admitted_archive_path(archive)?;
     let destination = absolute_path(destination)?;
     validate_absolute_lexical_path(&destination, "private restore destination")?;
     let (Some(parent), Some(name)) = (destination.parent(), destination.file_name()) else {
@@ -131,6 +131,20 @@ pub fn restore_private_backup(
 
 fn sync_store_tree(directory: &Path) -> Result<(), RecoveryArchiveError> {
     super::sync_canonical_directory(directory, Path::new(CANONICAL_CHECKPOINT_DIRECTORY_NAME))
+}
+
+/// Admits the archive path as [`super::inspect_private_backup`] does and
+/// returns its canonical path.
+///
+/// The archive must be a real directory, whatever separators follow its name,
+/// and its parent needs only search permission. The handle is not retained:
+/// verification and restore read the archive by this path and rely on the
+/// caller holding the archive immutable, and every payload byte is still
+/// checked against the outer manifest.
+fn admitted_archive_path(archive: &Path) -> Result<PathBuf, RecoveryArchiveError> {
+    Ok(super::inspect::open_archive_root(archive)?
+        .path()
+        .to_path_buf())
 }
 
 fn absolute_path(path: &Path) -> Result<PathBuf, RecoveryArchiveError> {
@@ -750,6 +764,109 @@ mod tests {
         assert_eq!(fs::read_dir(&archive)?.count(), 0);
         assert_eq!(fs::read_dir(&destination)?.count(), 0);
         assert_eq!(fs::read(active.join("keep"))?, b"active lane");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn assert_refused_archive(
+        error: Option<&RecoveryArchiveError>,
+        expect_unsafe: bool,
+        case: &str,
+    ) {
+        if expect_unsafe {
+            assert!(
+                matches!(
+                    error,
+                    Some(RecoveryArchiveError::UnsafePath { reason, .. })
+                        if reason.contains("real directory")
+                ),
+                "{case}: {error:?}"
+            );
+        } else {
+            assert!(
+                matches!(error, Some(RecoveryArchiveError::Io { .. })),
+                "{case}: {error:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_and_restore_admit_the_archive_path_as_inspection_does() -> Result<(), Box<dyn Error>>
+    {
+        use crate::state_bundle::inspect::tests::{
+            NonDirectoryRoot, ROOT_SUFFIXES, SearchOnlyDirectory, with_suffix,
+        };
+
+        let budget = RecoveryValidationBudget::default();
+        let temporary = TempDir::new()?;
+        let root = temporary.path();
+        let network = Network::ZcashRegtest;
+        let (staging, capture_digest) = capture_fixture(root)?;
+        let parent = root.join("sealed");
+        fs::create_dir(&parent)?;
+        let archive = parent.join("backup");
+        let digest =
+            export_private_backup(&staging, &archive, network, &capture_digest, budget.into())?;
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&archive, &link)?;
+        let odd = root.join("odd");
+        fs::create_dir(&odd)?;
+        let mut refused = vec![(link, true), (root.join("missing"), false)];
+        for kind in NonDirectoryRoot::ALL {
+            let named = odd.join(format!("{kind:?}"));
+            kind.place(&named)?;
+            refused.push((named, true));
+        }
+        let destination = root.join("restored");
+
+        // A symlinked, missing, or non-directory archive is refused before
+        // anything is written, whatever separators follow its name.
+        let before = tree_contents(root)?;
+        for (refused, expect_unsafe) in &refused {
+            for suffix in ROOT_SUFFIXES {
+                let named = with_suffix(refused, suffix);
+                let case = named.display().to_string();
+                assert_refused_archive(
+                    verify_private_backup(&named, network, &digest, budget)
+                        .err()
+                        .as_ref(),
+                    *expect_unsafe,
+                    &format!("verify {case}"),
+                );
+                assert_refused_archive(
+                    restore_private_backup(&named, &destination, network, &digest, budget.into())
+                        .err()
+                        .as_ref(),
+                    *expect_unsafe,
+                    &format!("restore {case}"),
+                );
+            }
+        }
+        assert_eq!(tree_contents(root)?, before);
+
+        // A real archive beneath a search-only parent, named directly or
+        // through a symlinked ancestor, is verified and restored.
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&parent, &alias)?;
+        let restricted = SearchOnlyDirectory::restrict(&parent)?;
+        verify_private_backup(&with_suffix(&archive, "/."), network, &digest, budget)?;
+        verify_private_backup(
+            &with_suffix(&alias.join("backup"), "//"),
+            network,
+            &digest,
+            budget,
+        )?;
+        restore_private_backup(
+            &with_suffix(&alias.join("backup"), "/"),
+            &destination,
+            network,
+            &digest,
+            budget.into(),
+        )?;
+        drop(restricted);
+        assert!(destination.join("canonical").is_dir());
+        assert!(destination.join("wallet").is_dir());
         Ok(())
     }
 

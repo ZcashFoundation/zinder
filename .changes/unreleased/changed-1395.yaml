@@ -1,0 +1,7 @@
+kind: changed
+body: '`zinder backup verify` and `zinder backup restore` now refuse a backup path that is itself a symlink as an unsafe path before reading or writing anything, even when the path ends in `/` or `/.`, and state-bundle reads refuse a symlinked bundle path the same way. Name the real directory instead; symlinked parent directories, such as a symlinked `TMPDIR`, are still followed, and a missing path is still reported as an I/O error. Backup and state-bundle reads still need only search permission on the parent directory, so a backup beneath another user''s `0711` directory can be verified or restored as long as the backup itself is readable.'
+time: 2026-12-17T01:43:12Z
+custom:
+    Bump: patch
+    PR: "1395"
+    Upgrade: compatible

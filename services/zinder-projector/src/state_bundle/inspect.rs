@@ -889,6 +889,100 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// Leaves `directory` with search permission only, as another user's
+    /// `0711` directory is to this process, and restores owner access on drop.
+    #[cfg(unix)]
+    pub(crate) struct SearchOnlyDirectory<'a>(&'a Path);
+
+    #[cfg(unix)]
+    impl<'a> SearchOnlyDirectory<'a> {
+        /// Returns `None` when this process can still list `directory`, such
+        /// as when it runs as root, so the caller's check would prove nothing.
+        pub(crate) fn restrict(directory: &'a Path) -> TestResult<Option<Self>> {
+            use std::os::unix::fs::PermissionsExt;
+
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o111))?;
+            let restricted = Self(directory);
+            if fs::read_dir(directory).is_ok() {
+                return Ok(None);
+            }
+            Ok(Some(restricted))
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for SearchOnlyDirectory<'_> {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+
+            let restored = fs::set_permissions(self.0, fs::Permissions::from_mode(0o700));
+            debug_assert!(restored.is_ok(), "{restored:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bare_reads_need_only_search_permission_on_the_parent() -> TestResult {
+        let manifest = serde_json::to_value(sample_manifest()?)?;
+        let temporary = TempDir::new()?;
+        let parent = temporary.path().join("search-only");
+        fs::create_dir(&parent)?;
+        let root = bundle_at(&parent.join("bundle-a"), &manifest)?;
+        let alias = temporary.path().join("alias");
+        std::os::unix::fs::symlink(&parent, &alias)?;
+        let Some(_restricted) = SearchOnlyDirectory::restrict(&parent)? else {
+            return Ok(());
+        };
+        for named in [root, alias.join("bundle-a")] {
+            for suffix in ROOT_SUFFIXES {
+                let named = with_suffix(&named, suffix);
+                StateBundleManifest::read(&named, Network::ZcashRegtest)
+                    .map_err(|error| format!("read {}: {error}", named.display()))?;
+                let StateBundleInspection::Decoded(facts) =
+                    StateBundleManifest::inspect(&named, Network::ZcashRegtest)
+                        .map_err(|error| format!("inspect {}: {error}", named.display()))?
+                else {
+                    return Err(format!("{}: manifest was not decoded", named.display()).into());
+                };
+                assert!(facts.refusal().is_none(), "{}: {facts:?}", named.display());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bare_reads_refuse_a_symlinked_root_beneath_a_search_only_parent() -> TestResult {
+        let manifest = serde_json::to_value(sample_manifest()?)?;
+        let temporary = TempDir::new()?;
+        let target = bundle_with(&temporary, &manifest)?;
+        let parent = temporary.path().join("search-only");
+        fs::create_dir(&parent)?;
+        let link = parent.join("link");
+        std::os::unix::fs::symlink(&target, &link)?;
+        let missing = parent.join("missing");
+        let Some(_restricted) = SearchOnlyDirectory::restrict(&parent)? else {
+            return Ok(());
+        };
+        for suffix in ROOT_SUFFIXES {
+            let named = with_suffix(&link, suffix);
+            assert_refused_as_symlink(
+                StateBundleManifest::read(&named, Network::ZcashRegtest)
+                    .err()
+                    .as_ref(),
+                &format!("read {}", named.display()),
+            );
+            let named = with_suffix(&missing, suffix);
+            let error = StateBundleManifest::inspect(&named, Network::ZcashRegtest).err();
+            assert!(
+                matches!(error, Some(StateBundleError::Io { .. })),
+                "{}: {error:?}",
+                named.display()
+            );
+        }
+        Ok(())
+    }
+
     /// `path` with `suffix` appended to its bytes, such as a trailing `/`.
     #[cfg(unix)]
     pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
