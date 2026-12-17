@@ -208,7 +208,21 @@ impl ActiveCursor {
 }
 
 /// How a generation's recorded source fence and replay binding compare with
-/// the canonical source the writer observed.
+/// the canonical source the writer observed, and, for a materialized-view
+/// generation, whether its own replay stopped.
+///
+/// A materialized-view generation records a terminal replay-stop marker
+/// when its replay meets a transition it can never finish. Its cursor,
+/// fence, and replay contract can still match the source afterwards, so
+/// the marker is a binding outcome of its own. For such a generation the
+/// engine reads the marker in the same snapshot as the cursor, and reports
+/// [`Self::Matches`], [`Self::FenceReorganized`], [`Self::FenceDiverged`],
+/// or [`Self::ReplayContractDiffers`] only after it found the marker
+/// absent. When the marker is present it reports [`Self::ReplayStopped`],
+/// whatever the fence and contract say. When it cannot read the marker it
+/// omits the evidence, so the stage's standing is unknown and nothing
+/// switches. A wallet generation has no such marker and never reports
+/// [`Self::ReplayStopped`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -230,6 +244,12 @@ pub enum SourceBinding {
     /// undo data to unwind to the fork point. Like an ordinary reorg of the
     /// active generation, it is no reason to replace the generation.
     FenceReorganized,
+    /// A materialized-view generation's replay-stop marker is present. The
+    /// marker is terminal: no later write clears it and replay never
+    /// resumes, so the generation can never serve its views again. A fresh
+    /// generation replaces it, even when its cursor, fence, and replay
+    /// contract all match the source.
+    ReplayStopped,
 }
 
 /// The derived writer's validation of a staged generation against its
@@ -242,7 +262,8 @@ pub enum SourceBinding {
 /// that observed generation and is never carried to another one. The engine
 /// builds it only from a validated read of the source: the stage cursor's
 /// [`CursorHistory`], the binding of the generation's recorded fence and
-/// replay contract, the last source event the generation applied, the
+/// replay contract, or for a materialized-view generation its replay-stop
+/// marker ([`SourceBinding::ReplayStopped`]), the last source event the generation applied, the
 /// oldest event the source still retains, optionally the event that
 /// committed the source's tip, and the READY active generation's
 /// [`ActiveCursor`]. The cursor history is required, so no
@@ -310,14 +331,19 @@ impl SourceEvidence {
     /// generation beside it is READY and therefore serving a position the
     /// staged generation must not fall behind.
     ///
-    /// The cursor history decides first, because no event number means
-    /// anything outside the history that numbered it. The binding decides
-    /// next, then whether the cursor can advance and the source still
+    /// A stopped replay decides first: it describes the generation itself,
+    /// so no verdict on its source can make it current again. The cursor
+    /// history decides next, because no event number means anything
+    /// outside the history that numbered it. The binding decides next, then
+    /// whether the cursor can advance and the source still
     /// retains its next event, then a recoverable reorg of the generation's
     /// own fence, and only then the position against the READY active
     /// generation.
     #[must_use]
     pub const fn standing(self, active_ready: bool) -> SourceStanding {
+        if matches!(self.binding, SourceBinding::ReplayStopped) {
+            return SourceStanding::ReplayStopped;
+        }
         match self.history {
             CursorHistory::LineageDiffers => return SourceStanding::LineageDiffers,
             CursorHistory::EventDiffers => return SourceStanding::CursorEventDiffers,
@@ -327,7 +353,9 @@ impl SourceEvidence {
         match self.binding {
             SourceBinding::FenceDiverged => return SourceStanding::FenceDiverged,
             SourceBinding::ReplayContractDiffers => return SourceStanding::ReplayContractDiffers,
-            SourceBinding::Matches | SourceBinding::FenceReorganized => {}
+            SourceBinding::Matches
+            | SourceBinding::FenceReorganized
+            | SourceBinding::ReplayStopped => {}
         }
         let Some(next_event) = self.applied_event.checked_add(1) else {
             return SourceStanding::CursorExhausted;
@@ -353,7 +381,9 @@ impl SourceEvidence {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum SourceStanding {
-    /// No validated evidence, or evidence that omits the READY active
+    /// No validated evidence, which includes a materialized-view stage
+    /// whose replay-stop marker the engine could not read, or evidence
+    /// that omits the READY active
     /// generation's position or cannot compare with it: an active cursor
     /// from another history without a [`FenceOrder`], or with
     /// [`FenceOrder::ActiveOffBranch`] but no source tip at or above the
@@ -396,6 +426,11 @@ pub enum SourceStanding {
     /// generation is READY. It is never replaced for the reorg alone, and
     /// never switches before its writer revalidates it.
     FenceReorganized,
+    /// The materialized-view generation's terminal replay-stop marker is
+    /// present ([`SourceBinding::ReplayStopped`]). Its views can never be
+    /// served again, whatever its cursor and binding say, so a fresh
+    /// generation replaces it, finished or not.
+    ReplayStopped,
     /// The generation binds another replay contract. A fresh generation
     /// replaces it.
     ReplayContractDiffers,
@@ -422,7 +457,8 @@ impl SourceStanding {
             | Self::ReplayContractDiffers
             | Self::LineageDiffers
             | Self::CursorEventDiffers
-            | Self::CursorUnrecorded => true,
+            | Self::CursorUnrecorded
+            | Self::ReplayStopped => true,
             Self::Unknown
             | Self::Current
             | Self::BehindActive
@@ -439,14 +475,23 @@ impl SourceStanding {
 /// The owner cannot read the canonical source, so it never observes a
 /// [`RebuildTrigger`] or [`SourceEvidence`]. When the writer's own
 /// observation requires a fresh generation that only the owner can stage,
-/// the writer performs [`super::SchemaWork::RequestReplacement`]: with DML
-/// on the owner-provisioned active-generation pointer, and only while the
-/// pointer still names the active and staged generations it assessed, it
-/// records this request bound to that pair. The owner reads it in its own
-/// snapshot and stages a fresh generation at exactly [`Self::target`]
-/// ([`super::SchemaWork::PrepareRebuild`]), whose pointer update clears the
-/// request in the same transaction. The engine reports a request only while
-/// the pointer still names the pair it was recorded against.
+/// the writer performs [`super::SchemaWork::RequestReplacement`]: one
+/// atomic `UPDATE` of the owner-provisioned active-generation pointer
+/// records this request bound to the observed pair. It commits only while
+/// the writer's fence is still the current one, the pointer still names the
+/// active and staged generations the writer assessed, and the pointer
+/// records no request, exactly as the writer observed. The owner reads the
+/// request in its own snapshot and stages a fresh generation at exactly
+/// [`Self::target`] ([`super::SchemaWork::PrepareRebuild`]). Its pointer
+/// update clears that exact request in the same transaction, and commits
+/// only while the pointer still names the pair and records the request the
+/// owner observed. Generation names are never reused, so a pointer that
+/// names the same pair has not been staged since. A guard that fails
+/// changes nothing, and the role assesses again. A stale writer therefore
+/// never overwrites another writer's request, no writer records a second
+/// one, and the owner never clears a request it did not stage. The engine
+/// reports a request only while the pointer still names the pair it was
+/// recorded against.
 ///
 /// The target is the writer's, never recomputed by the owner: a writer and
 /// an owner built for the same schema may declare different floors, and the

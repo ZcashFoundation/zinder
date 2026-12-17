@@ -11,7 +11,7 @@
 
 use super::*;
 
-const FRESH_STANDINGS: [SourceStanding; 7] = [
+const FRESH_STANDINGS: [SourceStanding; 8] = [
     SourceStanding::CursorExpired,
     SourceStanding::CursorExhausted,
     SourceStanding::FenceDiverged,
@@ -19,6 +19,7 @@ const FRESH_STANDINGS: [SourceStanding; 7] = [
     SourceStanding::LineageDiffers,
     SourceStanding::CursorEventDiffers,
     SourceStanding::CursorUnrecorded,
+    SourceStanding::ReplayStopped,
 ];
 
 /// Evidence with `standing` for a stage beside a READY active generation
@@ -41,6 +42,7 @@ fn evidence_for(standing: SourceStanding) -> TestResult<SourceEvidence> {
         SourceStanding::LineageDiffers => evidence_with_history(CursorHistory::LineageDiffers),
         SourceStanding::CursorEventDiffers => evidence_with_history(CursorHistory::EventDiffers),
         SourceStanding::CursorUnrecorded => evidence_with_history(CursorHistory::Unrecorded),
+        SourceStanding::ReplayStopped => evidence(SourceBinding::ReplayStopped, 9, 1, Some(9)),
     }
 }
 
