@@ -181,9 +181,14 @@ pub enum TransitionProgress {
 /// [`SourceEvidence`] cursor says nothing about it.
 ///
 /// The engine compares the rows the active generation retains for each
-/// such consumer with the stage's. When the engine verified the active
-/// cursor in the serving history, it also compares that consumer's cursor
-/// in the two generations. It reports [`Self::Covered`],
+/// such consumer with the stage's. It verifies each such consumer's own
+/// active cursor in the serving history, because that cursor can lead the
+/// shared one into a history the source abandoned while the shared cursor
+/// still verifies. A consumer whose cursor does not verify follows the
+/// rules for another history below, whatever the shared cursor's verdict,
+/// and the engine then never reports [`Self::Covered`] or
+/// [`Self::Behind`]. When a consumer's cursor verifies, the engine also
+/// compares it in the two generations. It reports [`Self::Covered`],
 /// [`Self::Transferred`], or [`Self::Behind`] only on that comparison, and
 /// omits the proof when it could not make it. Only a
 /// materialized-view stage beside a READY active generation needs the

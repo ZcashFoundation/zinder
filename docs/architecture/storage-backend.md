@@ -1272,8 +1272,12 @@ nothing:
 - Promotion marks the staged generation READY and makes it active in one
   transaction. It commits only while the pointer still names, as its staged
   generation, exactly the generation this writer built, at the header it
-  built, and while the writer's fence is still the current one. When either
-  guard fails, the transaction rolls back both changes.
+  built, records no replacement request, and while the writer's fence is
+  still the current one. `request_replacement` updates the same pointer row,
+  so it cannot record a request between that check and the commit. When a
+  guard fails, the transaction rolls back both changes and the writer
+  assesses again. Without the request guard, a switch would leave an orphan
+  request that refuses the writer and owner.
 - The first population of an initialized derived store marks it READY only
   while the pointer still names it as active with no staged generation
   beside it, records no replacement request, and the writer's fence holds.
@@ -1350,7 +1354,8 @@ and revalidates all of these:
   writer cannot read, or one the active generation has outdated, stops the
   switch;
 - that the pointer still names the active and staged generations it
-  assessed, and that its fence is still current.
+  assessed and, on PostgreSQL, records no replacement request, and that its
+  fence is still current.
 
 On PostgreSQL, the active generation can have another writer, such as an
 older binary that is still running. Before the switching transaction reads
@@ -1773,9 +1778,17 @@ retains, so it can lack incidents the READY active generation serves, which
 no replay can rebuild, and its shared cursor says nothing about them. The
 engine therefore compares the rows the active generation retains for each
 such consumer with the stage's, in the same snapshot as both generations.
-When the engine verified the active cursor in the serving history, it also
-compares that consumer's cursor in the two generations. It reports one of
-these:
+
+A verified shared cursor says nothing about the history of these consumers'
+own cursors. For example, `reorg_incidents` can reach event 20 while shared
+replay is at event 10. If the canonical store is then restored at event 10,
+the shared cursor still verifies, but the incidents from events 11 to 20
+belong to the abandoned history. The engine therefore verifies each such
+consumer's active cursor in the serving history separately. When any of them
+does not verify, the rules below for an active cursor from another history
+apply to that consumer, whatever the shared cursor's verdict, and the engine
+never reports `covered` or `behind`. When a consumer's cursor verifies, the
+engine also compares it in the two generations. It reports one of these:
 
 - `covered`: the stage's own replay covers that history. Every row the
   active generation retains is in the stage, and each such cursor in the

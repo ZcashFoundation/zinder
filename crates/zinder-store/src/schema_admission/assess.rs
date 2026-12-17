@@ -1652,14 +1652,16 @@ pub enum SchemaWork {
     /// exactly this header's schema performs it, and only after its
     /// [`RebuildRequirements`] pass.
     ///
-    /// On PostgreSQL promotion is one transaction, guarded twice: the
+    /// On PostgreSQL promotion is one transaction with three guards: the
     /// active-generation pointer must still name, as its staged generation,
     /// exactly the generation this writer built, with the identity,
-    /// network, schema, and floor of this header, and the writer's fence
-    /// must still be the current one. The transaction marks the generation READY and updates
-    /// the pointer to make it active together; if either guard fails it
-    /// rolls both back, so a superseded writer neither marks its generation
-    /// READY nor switches readers to it. The first population of a first
+    /// network, schema, and floor of this header; the pointer must record
+    /// no [`ReplacementRequest`], which the switch would orphan; and the
+    /// writer's fence must still be the current one. The transaction marks
+    /// the generation READY and updates the pointer to make it active
+    /// together; if any guard fails it rolls both back, so a superseded
+    /// writer neither marks its generation READY nor switches readers to
+    /// it. The first population of a first
     /// generation is fenced the same way: it marks the generation READY only
     /// while the pointer still names it as active with no staged generation
     /// beside it, records no [`ReplacementRequest`], and the writer's fence
