@@ -107,7 +107,7 @@ Several optional fields, such as a fee that needs resolved inputs or a raw trans
 - Consumers branch on field presence and on `ServerInfo` capabilities, never on sentinel values.
 - A wallet that opts into segment downloads verifies the bytes before using them. Ordinary compact-block RPCs remain available to clients without the download path.
 - Header and proof coverage requires the optional stored set, and shifted-key hints require a separate consumer opt-in.
-- A wallet that wants spendable balance before a full scan restores newest-first and decides spends locally. Zinder never learns which nullifiers a wallet holds, and a position-keyed artifact remains outside the canonical store.
+- A wallet that wants its balance before a full scan restores newest-first and decides spends locally. Zinder never learns which nullifiers a wallet holds, and a position-keyed artifact remains outside the canonical store.
 - A proof for an old block against the current tip grows with the number of network upgrades between them, by one path, one activation header, and, from NU5 on, one `hashAuthDataRoot` per upgrade.
 - Reorg handling for the history tree is a release gate for the stored set. After a reorg, every stored node above the fork point is replaced before the store serves a proof against the new tip.
 

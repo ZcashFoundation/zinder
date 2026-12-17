@@ -185,10 +185,12 @@ struct WalletScan {
 /// What the wallet can claim from its scan so far.
 #[derive(Debug, PartialEq, Eq)]
 struct Balance {
-    /// Notes whose nullifier every later block was checked for.
-    spendable_zat: u64,
+    /// Notes whose nullifier every later block was checked for. Spending one
+    /// also needs a witness at an acceptable anchor, which this test does not
+    /// build.
+    known_unspent_zat: u64,
     /// Found unspent notes with a later block not yet checked: the
-    /// skipped-range rule keeps them out of the spendable balance.
+    /// skipped-range rule keeps them out of the known-unspent balance.
     pending_zat: u64,
     /// Whether every block was scanned for outputs, so no note can be missing.
     complete: bool,
@@ -290,7 +292,7 @@ impl WalletScan {
 
     fn balance(&self) -> eyre::Result<Balance> {
         let mut balance = Balance {
-            spendable_zat: 0,
+            known_unspent_zat: 0,
             pending_zat: 0,
             complete: (1..=TIP).all(|height| self.outputs_scanned.contains(&height)),
         };
@@ -302,7 +304,7 @@ impl WalletScan {
             let later_blocks_checked =
                 (height + 1..=TIP).all(|later| self.nullifiers_scanned.contains(&later));
             if later_blocks_checked {
-                balance.spendable_zat += note.value_zat;
+                balance.known_unspent_zat += note.value_zat;
             } else {
                 balance.pending_zat += note.value_zat;
             }
@@ -350,7 +352,7 @@ async fn restore_adapter()
 /// scan's balance.
 ///
 /// Until the wallet checks the deferred range, a note found below it stays
-/// out of the spendable balance even though no scanned block spends it.
+/// out of the known-unspent balance even though no scanned block spends it.
 #[tokio::test]
 async fn newest_first_restore_across_a_deferred_range_matches_an_ascending_scan() -> eyre::Result<()>
 {
@@ -360,7 +362,7 @@ async fn newest_first_restore_across_a_deferred_range_matches_an_ascending_scan(
     let mut ascending = WalletScan::default();
     ascending.scan_blocks(&adapter, 1, TIP).await?;
     let expected = Balance {
-        spendable_zat: 15,
+        known_unspent_zat: 15,
         pending_zat: 0,
         complete: true,
     };
@@ -373,7 +375,7 @@ async fn newest_first_restore_across_a_deferred_range_matches_an_ascending_scan(
     assert_eq!(
         newest_first.balance()?,
         Balance {
-            spendable_zat: 12,
+            known_unspent_zat: 12,
             pending_zat: 0,
             complete: false,
         }
@@ -383,11 +385,11 @@ async fn newest_first_restore_across_a_deferred_range_matches_an_ascending_scan(
         .scan_blocks(&adapter, deferred_low - 1, 1)
         .await?;
     // B is spent above the deferred range. A looks unspent, but its spend
-    // could be inside the deferred range, so it is pending, not spendable.
+    // could be inside the deferred range, so it is pending, not known unspent.
     assert_eq!(
         newest_first.balance()?,
         Balance {
-            spendable_zat: 12,
+            known_unspent_zat: 12,
             pending_zat: 10,
             complete: false,
         }
@@ -401,7 +403,7 @@ async fn newest_first_restore_across_a_deferred_range_matches_an_ascending_scan(
     assert_eq!(
         newest_first.balance()?,
         Balance {
-            spendable_zat: 12,
+            known_unspent_zat: 12,
             pending_zat: 0,
             complete: false,
         }
