@@ -523,12 +523,16 @@ async fn confirming_an_empty_read_never_forms_the_row_it_finds() -> eyre::Result
     .await
 }
 
-/// A generation replaced by one whose read fails is read again.
+/// A generation replaced by one whose values the read cannot convert is read
+/// again.
 ///
-/// The replacement takes the stage's name between its checks and its read,
-/// so the read fails with the replacement's error before any binding check
-/// runs. The current catalog shows that the stage's table no longer has its
-/// name, so the failure is a change, never the observation's error.
+/// The replacement takes the stage's name between its checks and its read.
+/// A replacement column with no cast to the read's type fails the read while
+/// it is parsed (`42846`), before any binding check runs; the current catalog
+/// then shows that the stage's table no longer has its name, so the failure
+/// is a change, never the observation's error. A replacement whose text
+/// would not convert fails no plan: the read's guard stops its scan before
+/// any cast runs, and the checks after the read report the change.
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_replacement_generation_that_fails_its_read_is_read_again() -> eyre::Result<()> {
@@ -562,7 +566,8 @@ async fn a_replacement_generation_that_fails_its_read_is_read_again() -> eyre::R
         "casts",
         &[
             (
-                // `22P02` converting the decoy's text to `int4`.
+                // Text that would fail to convert to `int4`, which the
+                // guard keeps from being scanned.
                 "nonnumeric staged header",
                 &decoy(
                     "CREATE TABLE @root@_decoy.store_header (
@@ -576,7 +581,8 @@ async fn a_replacement_generation_that_fails_its_read_is_read_again() -> eyre::R
                 Expected::Before,
             ),
             (
-                // `22P02` converting the decoy's text to `int2`.
+                // Text that would fail to convert to `int2`, which the
+                // guard keeps from being scanned.
                 "nonnumeric staged readiness",
                 &decoy(
                     "CREATE TABLE @root@_decoy.wallet_control (id SMALLINT, build_state TEXT);
@@ -586,7 +592,8 @@ async fn a_replacement_generation_that_fails_its_read_is_read_again() -> eyre::R
                 Expected::Before,
             ),
             (
-                // `42846`: no cast from the decoy's type to `int2`.
+                // `42846` while parsing: no cast from the decoy's type to
+                // `int2`.
                 "incompatible staged readiness",
                 &decoy("CREATE TABLE @root@_decoy.wallet_control (id SMALLINT, build_state UUID);"),
                 &STAGED_READINESS,

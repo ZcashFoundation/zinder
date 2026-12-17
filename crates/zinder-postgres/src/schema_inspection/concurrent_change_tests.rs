@@ -622,7 +622,8 @@ struct FailingRead {
     /// Creates the decoy in `@schema@_decoy`.
     decoy: &'static str,
     changes: &'static [Change],
-    /// A read of the decoy's converted column, as inspection names it.
+    /// A read of the decoy's converted column and its `tableoid`, as
+    /// inspection names them.
     probe: &'static str,
     /// The SQLSTATE that parsing or planning `probe` fails with, if any.
     planning: Option<&'static str>,
@@ -658,9 +659,11 @@ static LEDGER_DECOY_RESTORED: [Change; 2] = [
     },
 ];
 
-const HEADER_PROBE: &str = "SELECT schema_version::int4 FROM ONLY @schema@_decoy.store_header";
+const HEADER_PROBE: &str =
+    "SELECT schema_version::int4, b.tableoid FROM ONLY @schema@_decoy.store_header AS b";
 
-const LEDGER_PROBE: &str = "SELECT from_schema::int4 FROM ONLY @schema@_decoy.schema_migrations";
+const LEDGER_PROBE: &str =
+    "SELECT from_schema::int4, b.tableoid FROM ONLY @schema@_decoy.schema_migrations AS b";
 
 fn failing_reads() -> [FailingRead; 5] {
     [
@@ -690,13 +693,15 @@ fn failing_reads() -> [FailingRead; 5] {
             planning: Some("42846"),
         },
         // `22P02` while planning: the planner folds the read's built-in
-        // `int4` conversion of the view's text constant.
+        // `int4` conversion of the view's text constant. A view has no
+        // system columns, so its own `tableoid` column lets the read's
+        // `b.tableoid` resolve and the read reach planning.
         FailingRead {
             case: "planned header view",
             decoy: "CREATE VIEW @schema@_decoy.store_header AS
                  SELECT 1::int2 AS id, 'canonical'::text AS identity,
                         '@regtest@'::text AS network, 'two'::text AS schema_version,
-                        1::int4 AS compat_floor;",
+                        1::int4 AS compat_floor, 0::oid AS tableoid;",
             changes: &HEADER_DECOY_RESTORED,
             probe: HEADER_PROBE,
             planning: Some("22P02"),
@@ -721,7 +726,7 @@ fn failing_reads() -> [FailingRead; 5] {
                  SELECT 'one'::text AS from_schema, 2::int4 AS to_schema,
                         1::int4 AS compat_floor, decode('@checksum@', 'hex') AS step_checksum,
                         'blocking'::text AS step_compatibility, NULL::int8 AS completed_units,
-                        NULL::int8 AS total_units, now() AS finished_at;",
+                        NULL::int8 AS total_units, now() AS finished_at, 0::oid AS tableoid;",
             changes: &LEDGER_DECOY_RESTORED,
             probe: LEDGER_PROBE,
             planning: Some("22P02"),
@@ -736,14 +741,17 @@ fn failing_reads() -> [FailingRead; 5] {
 /// finds it once the decoy takes the store's name. A decoy column with no
 /// cast to the read's type fails the read while it is parsed (`42846`), and
 /// a decoy view whose text constant does not convert fails it while it is
-/// planned (`22P02`), both before the read's lock proof can run. Inspection
+/// planned (`22P02`), both before the read's lock proof can run. Each view
+/// carries a `tableoid` column, as a table carries the system column, so the
+/// read resolves every name it selects and reaches planning. Inspection
 /// reports a change for those only because the catalog then confirms that
 /// the snapshot's table no longer has the store's schema and name; a swap
 /// back, or a check that fails itself, would leave the decoy's error. A
 /// decoy table whose text would not convert fails no plan: the proof stops
 /// its scan, or the proof after the read reports the change. Each case
 /// first plans a read of its decoy, without running it, to show which of
-/// those paths it takes.
+/// those paths it takes; the planned read selects the decoy's converted
+/// column and `tableoid` as inspection does.
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_replacement_that_fails_its_read_is_read_again() -> eyre::Result<()> {
