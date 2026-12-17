@@ -1465,6 +1465,7 @@ mod tests {
         LedgerStep, decode_journal, decode_step_compatibility, inspect_canonical_store_with_pool,
         ledger_state,
     };
+    use crate::PostgresStoreError;
     use crate::connection::{PostgresClientPool, PostgresPoolConfig};
 
     const CHECKSUM: [u8; 32] = [7; 32];
@@ -1727,5 +1728,106 @@ mod tests {
         assert_eq!(row.try_get::<_, &str>(1)?, "on");
         assert_eq!(row.try_get::<_, i64>(2)?, 0);
         Ok(())
+    }
+
+    /// Header text the client cannot decode is a read error, never an
+    /// observation.
+    ///
+    /// Even beside a foreign identity or network that reads on its own,
+    /// reporting the row as unrecognized would recommend a rebuild instead
+    /// of checking the store path.
+    ///
+    /// A UTF-8 session writes a valid `é`. The pool's only connection then
+    /// switches to `LATIN1`, so the server sends `é` as one byte the client
+    /// cannot decode as UTF-8. A `client_encoding` in the URL's `options`
+    /// does not reach the session, because the client sends its own UTF-8
+    /// setting at startup and that one wins.
+    #[tokio::test]
+    #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+    async fn header_text_the_client_cannot_decode_is_a_read_error_beside_a_readable_foreign_field()
+    -> eyre::Result<()> {
+        let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+        let schema = format!("zpg_inspect_decode_{}", std::process::id());
+        let mut config = PostgresPoolConfig::new(SecretString::from(url), &schema);
+        config.max_connections = NonZeroU16::MIN;
+        let pool = PostgresClientPool::new(config)?;
+        // A foreign network beside an undecodable identity, then a foreign
+        // identity beside an undecodable network.
+        let cases = [
+            (0, "'cafémarker', 'zcash-mainnet'"),
+            (1, "'wallet', 'cafémarker'"),
+        ];
+        let mut outcomes = Vec::new();
+        for (column, fields) in cases {
+            outcomes.push((column, inspect_in_latin1(&pool, &schema, fields).await));
+        }
+        pool.batch_execute(
+            "dropping the header schema",
+            &format!("DROP SCHEMA {schema} CASCADE"),
+        )
+        .await?;
+        for (column, outcome) in outcomes {
+            let error = match outcome? {
+                Err(error @ PostgresStoreError::Sql { code: None, .. }) => error,
+                other => return Err(eyre::eyre!("column {column}: {other:?}")),
+            };
+            assert!(!error.is_connection_failure(), "column {column}");
+            for shown in [error.to_string(), format!("{error:?}")] {
+                assert!(shown.contains(&format!("column {column}")), "{shown}");
+                assert!(
+                    !shown.contains("marker") && !shown.contains("caf"),
+                    "{shown}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes one header row from a UTF-8 session, then inspects it from
+    /// the same connection with `client_encoding` set to `LATIN1`.
+    ///
+    /// The server converts a whole simple query from the encoding in effect
+    /// when it arrives, so the switch back to UTF-8 is its own statement.
+    async fn inspect_in_latin1(
+        pool: &PostgresClientPool,
+        schema: &str,
+        fields: &str,
+    ) -> eyre::Result<Result<StoreObservation, PostgresStoreError>> {
+        pool.batch_execute("writing in UTF-8", "SET client_encoding TO UTF8")
+            .await?;
+        pool.batch_execute(
+            "writing a UTF-8 header row",
+            &format!(
+                "DROP SCHEMA IF EXISTS {schema} CASCADE;
+                 CREATE SCHEMA {schema};
+                 CREATE TABLE {schema}.store_header (
+                     id SMALLINT, identity TEXT, network TEXT,
+                     schema_version INT4, compat_floor INT4
+                 );
+                 INSERT INTO {schema}.store_header VALUES (1, {fields}, 1, 1);"
+            ),
+        )
+        .await?;
+        pool.batch_execute("reading in LATIN1", "SET client_encoding TO LATIN1")
+            .await?;
+        // The row holds exactly one two-byte character, the valid `é`.
+        let rows = pool
+            .query_typed(
+                "checking the header row",
+                &format!(
+                    "SELECT current_setting('client_encoding'), \
+                            (octet_length(identity) - length(identity) \
+                             + octet_length(network) - length(network))::int4 \
+                     FROM {schema}.store_header"
+                ),
+                &[],
+            )
+            .await?;
+        let [row] = rows.as_slice() else {
+            return Err(eyre::eyre!("expected one session row"));
+        };
+        assert_eq!(row.try_get::<_, &str>(0)?, "LATIN1");
+        assert_eq!(row.try_get::<_, i32>(1)?, 1);
+        Ok(inspect_canonical_store_with_pool(pool).await)
     }
 }
