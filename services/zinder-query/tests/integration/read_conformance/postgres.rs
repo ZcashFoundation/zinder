@@ -614,8 +614,8 @@ impl WriterAttestation for PostgresWriterFreshnessPublisher {
         Ok(())
     }
 
-    /// The store reports the revision it holds with each attestation read.
-    fn report_schedule_revision(&self, _revision: Option<u64>) {}
+    /// The store reports the schedule it holds with each attestation read.
+    fn report_schedule(&self, _schedule: Option<zinder_query::NetworkUpgradeScheduleIdentity>) {}
 }
 
 impl FollowHarness for PostgresReaderHarness {

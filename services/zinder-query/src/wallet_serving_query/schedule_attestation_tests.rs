@@ -23,8 +23,9 @@ use zinder_testkit::{
 };
 
 use crate::{
-    AdmittedIngestControl, NativeIndexGrpcAdapter, RocksDbCanonicalReader, RocksDbWalletReader,
-    WalletEndpointMetadata, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
+    AdmittedIngestControl, NativeIndexGrpcAdapter, NetworkUpgradeScheduleIdentity,
+    RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata, WalletServingPairSlot,
+    WalletServingQuery, WalletServingReadPair,
 };
 
 /// The schedule `activations` admits with its last upgrade, which activates
@@ -47,6 +48,33 @@ fn with_a_later_upgrade(
         activations.network(),
         entries,
     )?)
+}
+
+/// An ingest control whose writer attests `Current` at `tip` with
+/// `schedule`, admitted and probed once so the reader holds the attestation.
+async fn writer_attesting_current(
+    network: Network,
+    tip: BlockId,
+    schedule: Option<NetworkUpgradeScheduleIdentity>,
+) -> Result<(IngestControlFixture, AdmittedIngestControl), Box<dyn Error>> {
+    let ingest = IngestControlFixture::spawn(network).await?;
+    ingest.set_freshness(Some(chain_freshness_message(&ChainFreshness::observed(
+        ChainFreshnessState::Current,
+        SystemTime::now(),
+        Duration::ZERO,
+        Some(tip),
+        UpstreamHeights::default(),
+    ))));
+    ingest.set_network_upgrade_schedule(
+        schedule.map(|schedule| (schedule.revision, schedule.activations_fingerprint)),
+    );
+    let admitted = AdmittedIngestControl::connect(ingest.endpoint(), None, network).await?;
+    admitted.probe_health().await?;
+    assert_eq!(
+        admitted.writer_attestation().network_upgrade_schedule,
+        schedule
+    );
+    Ok((ingest, admitted))
 }
 
 fn read_pair(
@@ -124,31 +152,15 @@ async fn a_same_tip_schedule_revision_is_not_attested_until_the_pair_holds_it()
     let mut held = writer.serving_store_fixture()?;
     writer.admit_network_upgrade_schedule(&revised)?;
     let mut revised_store = writer.serving_store_fixture()?;
-    let writer_revision = writer
+    let writer_schedule = writer
         .canonical_primary()?
         .network_upgrade_schedule()
-        .map(zinder_store::CanonicalActivationSchedule::revision);
+        .map(NetworkUpgradeScheduleIdentity::of);
 
     let slot = WalletServingPairSlot::new(read_pair(&mut held)?);
     let held_epoch = slot.capture_ephemeral().chain_epoch();
     let tip = BlockId::new(held_epoch.visible_tip_height, held_epoch.visible_tip_hash);
-    let ingest = IngestControlFixture::spawn(network).await?;
-    ingest.set_freshness(Some(chain_freshness_message(&ChainFreshness::observed(
-        ChainFreshnessState::Current,
-        SystemTime::now(),
-        Duration::ZERO,
-        Some(tip),
-        UpstreamHeights::default(),
-    ))));
-    ingest.set_network_upgrade_schedule_revision(writer_revision);
-    let admitted = AdmittedIngestControl::connect(ingest.endpoint(), None, network).await?;
-    admitted.probe_health().await?;
-    assert_eq!(
-        admitted
-            .writer_attestation()
-            .network_upgrade_schedule_revision,
-        writer_revision
-    );
+    let (_ingest, admitted) = writer_attesting_current(network, tip, writer_schedule).await?;
     let query = WalletServingQuery::from_admitted_native_serving_pair(slot.clone(), admitted);
     let adapter = NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default());
 
@@ -164,5 +176,60 @@ async fn a_same_tip_schedule_revision_is_not_attested_until_the_pair_holds_it()
     assert_eq!(current_rows, activation_rows(&revised));
     assert_eq!(current.state, ChainFreshnessState::Current);
     assert_eq!(current.confirmed_block, Some(tip));
+    Ok(())
+}
+
+/// A writer restarted against a rebuilt store is not attested with the
+/// older store's table at the same revision.
+///
+/// Revisions count from 1 in each store, so the rebuilt store reports the
+/// revision the held pair holds; only the table fingerprint tells them
+/// apart. The answer relays the attestation as `Unknown` until a pair from
+/// the rebuilt store is published.
+#[tokio::test]
+async fn a_rebuilt_store_at_the_same_revision_is_not_attested_with_the_old_table()
+-> Result<(), Box<dyn Error>> {
+    let network = Network::ZcashRegtest;
+    let chain = ChainFixture::new(network).extend_blocks(3);
+    let original = sample_regtest_upgrade_activations();
+    let rebuilt_table = with_a_later_upgrade(&original, BlockHeight::new(3))?;
+    let baseline = CanonicalBaseline::new(&chain);
+    let mut original_writer = CanonicalWriterFixture::publish(&baseline, &original)?;
+    let mut held = original_writer.serving_store_fixture()?;
+    let mut rebuilt_writer = CanonicalWriterFixture::publish(&baseline, &rebuilt_table)?;
+    let mut rebuilt_store = rebuilt_writer.serving_store_fixture()?;
+    let held_schedule = original_writer
+        .canonical_primary()?
+        .network_upgrade_schedule()
+        .map(NetworkUpgradeScheduleIdentity::of)
+        .ok_or("the original store admitted a schedule")?;
+    let rebuilt_schedule = rebuilt_writer
+        .canonical_primary()?
+        .network_upgrade_schedule()
+        .map(NetworkUpgradeScheduleIdentity::of)
+        .ok_or("the rebuilt store admitted a schedule")?;
+    assert_eq!(held_schedule.revision, rebuilt_schedule.revision);
+    assert_ne!(held_schedule, rebuilt_schedule);
+
+    let slot = WalletServingPairSlot::new(read_pair(&mut held)?);
+    let held_epoch = slot.capture_ephemeral().chain_epoch();
+    let tip = BlockId::new(held_epoch.visible_tip_height, held_epoch.visible_tip_hash);
+    let (_ingest, admitted) =
+        writer_attesting_current(network, tip, Some(rebuilt_schedule)).await?;
+    let query = WalletServingQuery::from_admitted_native_serving_pair(slot.clone(), admitted);
+    let adapter = NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default());
+
+    let (held_rows, held_freshness) = served_schedule(&adapter).await?;
+    assert_eq!(held_rows, activation_rows(&original));
+    assert_eq!(held_freshness.state, ChainFreshnessState::Unknown);
+    assert_eq!(held_freshness.confirmed_block, None);
+
+    let rebuilt_pair = read_pair(&mut rebuilt_store)?;
+    assert_eq!(rebuilt_pair.chain_epoch().visible_tip_hash, tip.hash);
+    slot.publish_for_test(rebuilt_pair);
+    let (rebuilt_rows, rebuilt_freshness) = served_schedule(&adapter).await?;
+    assert_eq!(rebuilt_rows, activation_rows(&rebuilt_table));
+    assert_eq!(rebuilt_freshness.state, ChainFreshnessState::Current);
+    assert_eq!(rebuilt_freshness.confirmed_block, Some(tip));
     Ok(())
 }

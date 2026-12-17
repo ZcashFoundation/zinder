@@ -1753,11 +1753,16 @@ fn writer_status_response_round_trips_through_prost() -> eyre::Result<()> {
         reorg_window_exceeded: None,
         freshness: None,
         network_upgrade_schedule_revision: Some(7),
+        network_upgrade_schedule_fingerprint: vec![7; 32],
     };
     let decoded_response = round_trip(&response)?;
 
     assert_eq!(decoded_response.network_name, "zcash-regtest");
     assert_eq!(decoded_response.network_upgrade_schedule_revision, Some(7));
+    assert_eq!(
+        decoded_response.network_upgrade_schedule_fingerprint,
+        vec![7; 32]
+    );
     let decoded_chain_epoch = decoded_response
         .chain_view
         .clone()
@@ -1864,6 +1869,7 @@ fn writer_phase_enum_round_trips_each_variant() -> eyre::Result<()> {
             reorg_window_exceeded: None,
             freshness: None,
             network_upgrade_schedule_revision: None,
+            network_upgrade_schedule_fingerprint: Vec::new(),
         };
         let decoded = round_trip(&response)?;
         assert_eq!(decoded.phase(), phase, "phase round-trip failed: {phase:?}");
@@ -1887,6 +1893,7 @@ fn parked_writer_status_round_trips_its_reorg_halt_without_a_chain_view() -> eyr
         }),
         freshness: None,
         network_upgrade_schedule_revision: None,
+        network_upgrade_schedule_fingerprint: Vec::new(),
     };
     let decoded = round_trip(&response)?;
     assert_eq!(decoded.chain_view, None);

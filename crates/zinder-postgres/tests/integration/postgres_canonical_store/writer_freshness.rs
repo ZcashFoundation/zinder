@@ -64,9 +64,11 @@ async fn absent_rows_read_as_absent_under_a_backend_statement_timeout() -> Resul
     env.cleanup().await
 }
 
-/// The attestation is read with the store's admitted schedule revision, so a
-/// reader can tell that a writer admitted a schedule revision at an unchanged
-/// tip after a serving snapshot was taken.
+/// The attestation is read with the store's admitted schedule.
+///
+/// Its revision and table fingerprint let a reader tell that a writer
+/// admitted a schedule revision at an unchanged tip after a serving snapshot
+/// was taken.
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn the_attestation_is_read_with_the_admitted_schedule_revision() -> Result<()> {
@@ -99,11 +101,9 @@ async fn the_attestation_is_read_with_the_admitted_schedule_revision() -> Result
         .filter(|upgrade| upgrade.activation_height > BlockHeight::new(2))
         .ok_or_else(|| eyre!("the last upgrade must activate above the tip"))?;
     last.activation_height = BlockHeight::new(last.activation_height.value() + 1);
+    let revised_table = NetworkUpgradeActivations::new(activations.network(), entries)?;
     writer
-        .admit_network_upgrade_schedule(&NetworkUpgradeActivations::new(
-            activations.network(),
-            entries,
-        )?)
+        .admit_network_upgrade_schedule(&revised_table)
         .await?;
     let revised = mempool
         .writer_attestation()
@@ -113,6 +113,19 @@ async fn the_attestation_is_read_with_the_admitted_schedule_revision() -> Result
     assert_eq!(
         revised.network_upgrade_schedule_revision,
         admitted.network_upgrade_schedule_revision + 1
+    );
+    let fingerprint = |table: &NetworkUpgradeActivations| {
+        table
+            .fingerprint(zinder_core::NetworkUpgradeActivationsFingerprintVersion::CURRENT)
+            .as_bytes()
+    };
+    assert_eq!(
+        admitted.network_upgrade_schedule_fingerprint,
+        fingerprint(&activations)
+    );
+    assert_eq!(
+        revised.network_upgrade_schedule_fingerprint,
+        fingerprint(&revised_table)
     );
     assert_eq!(revised.freshness.state, admitted.freshness.state);
     writer.release_lease().await?;

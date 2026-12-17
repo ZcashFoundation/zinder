@@ -7,7 +7,10 @@
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use tokio_postgres::types::Type;
-use zinder_core::{BlockHash, BlockHeight, BlockId, ChainFreshness, Network, UpstreamHeights};
+use zinder_core::{
+    BlockHash, BlockHeight, BlockId, ChainFreshness, Network,
+    NetworkUpgradeActivationsFingerprintVersion, UpstreamHeights,
+};
 use zinder_proto::wire::{decode_chain_freshness_state, encode_chain_freshness_state};
 
 use crate::PostgresStoreError;
@@ -109,7 +112,7 @@ impl PostgresWriterFreshnessPublisher {
 }
 
 /// The canonical writer's freshness attestation, with the network-upgrade
-/// schedule revision the store held when it was read.
+/// schedule the store held when it was read.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PostgresWriterAttestation {
     /// The writer's attestation, aged by the database clock.
@@ -118,10 +121,12 @@ pub struct PostgresWriterAttestation {
     /// statement. Admission only advances it, so it is the revision the
     /// attestation was made with or a later one.
     pub network_upgrade_schedule_revision: u64,
+    /// Current-version fingerprint of that schedule's activation table.
+    pub network_upgrade_schedule_fingerprint: [u8; 32],
 }
 
 /// Reads the attestation of the current lease term's writer, with the
-/// store's admitted schedule revision.
+/// store's admitted schedule revision and table fingerprint.
 ///
 /// The store is the ready one whose generation is `store_generation`, and
 /// the age is measured on the database clock.
@@ -157,18 +162,22 @@ pub(crate) async fn read_writer_attestation(
         .await?;
     rows.first()
         .map(|row| {
+            let (network_upgrade_schedule_revision, network_upgrade_schedule_fingerprint) =
+                admitted_schedule(row, network)?;
             Ok(PostgresWriterAttestation {
                 freshness: decode_writer_freshness_row(row)?,
-                network_upgrade_schedule_revision: admitted_schedule_revision(row, network)?,
+                network_upgrade_schedule_revision,
+                network_upgrade_schedule_fingerprint,
             })
         })
         .transpose()
 }
 
-fn admitted_schedule_revision(
+/// The admitted schedule's revision and current-version table fingerprint.
+fn admitted_schedule(
     row: &tokio_postgres::Row,
     network: Network,
-) -> Result<u64, PostgresStoreError> {
+) -> Result<(u64, [u8; 32]), PostgresStoreError> {
     let journal: PersistedActivationJournal = serde_json::from_str(
         row.get::<_, Option<&str>>(7)
             .ok_or_else(|| PostgresStoreError::admission("missing activation_schedule_json"))?,
@@ -176,7 +185,15 @@ fn admitted_schedule_revision(
     .map_err(|error| PostgresStoreError::admission(error.to_string()))?;
     journal
         .to_schedule(network)?
-        .map(|schedule| schedule.revision())
+        .map(|schedule| {
+            (
+                schedule.revision(),
+                schedule
+                    .activations()
+                    .fingerprint(NetworkUpgradeActivationsFingerprintVersion::CURRENT)
+                    .as_bytes(),
+            )
+        })
         .ok_or_else(|| PostgresStoreError::admission("empty schedule journal"))
 }
 

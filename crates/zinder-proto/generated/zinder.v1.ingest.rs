@@ -80,11 +80,19 @@ pub struct WriterStatusResponse {
     /// Revision of the network-upgrade schedule the writer had admitted when it
     /// made `freshness`, read from the same owner status. A reader stamps the
     /// attestation on a `NetworkUpgradeActivations` answer only when its serving
-    /// pair holds this revision, so a `CURRENT` attestation never vouches for
-    /// an older schedule at an unchanged tip. Unset by a writer that predates
-    /// the field, which a reader treats as a mismatch.
+    /// pair holds this revision with the table `network_upgrade_schedule_fingerprint`
+    /// names, so a `CURRENT` attestation never vouches for an older schedule at
+    /// an unchanged tip. Unset by a writer that predates the field, which a
+    /// reader treats as a mismatch.
     #[prost(uint64, optional, tag = "11")]
     pub network_upgrade_schedule_revision: ::core::option::Option<u64>,
+    /// Current-version fingerprint of that schedule's activation table, read
+    /// from the same owner status. Revisions count from 1 in each store, so a
+    /// writer restarted against a rebuilt store can report the revision a
+    /// reader's older pair holds for a different table; the fingerprint tells
+    /// them apart. A reader treats anything but 32 bytes as a mismatch.
+    #[prost(bytes = "vec", tag = "12")]
+    pub network_upgrade_schedule_fingerprint: ::prost::alloc::vec::Vec<u8>,
 }
 /// Private point lookup for one transaction in the writer's live mempool
 /// index. Transaction ids use canonical RPC byte order.

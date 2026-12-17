@@ -251,8 +251,10 @@ impl WriterAttestation for IngestControlAttestation {
         std::future::ready(Ok(()))
     }
 
-    fn report_schedule_revision(&self, revision: Option<u64>) {
-        self.ingest.set_network_upgrade_schedule_revision(revision);
+    fn report_schedule(&self, schedule: Option<zinder_query::NetworkUpgradeScheduleIdentity>) {
+        self.ingest.set_network_upgrade_schedule(
+            schedule.map(|schedule| (schedule.revision, schedule.activations_fingerprint)),
+        );
     }
 }
 

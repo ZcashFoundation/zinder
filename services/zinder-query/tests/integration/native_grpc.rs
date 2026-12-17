@@ -2947,6 +2947,7 @@ impl IngestControl for StaticIngestControl {
             reorg_window_exceeded: None,
             freshness: None,
             network_upgrade_schedule_revision: None,
+            network_upgrade_schedule_fingerprint: Vec::new(),
         }))
     }
 

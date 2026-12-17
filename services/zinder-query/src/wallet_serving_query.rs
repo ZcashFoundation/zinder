@@ -1641,10 +1641,10 @@ where
     async fn network_upgrade_schedule(&self) -> Result<NetworkUpgradeSchedule, QueryError> {
         fn schedule_of(pair: &WalletServingReadPair) -> NetworkUpgradeSchedule {
             NetworkUpgradeSchedule {
-                schedule_revision: pair
+                schedule_identity: pair
                     .canonical()
                     .network_upgrade_schedule()
-                    .map(zinder_store::CanonicalActivationSchedule::revision),
+                    .map(crate::NetworkUpgradeScheduleIdentity::of),
                 chain_epoch: pair.chain_epoch(),
                 activations: pair.network_upgrade_activations().clone(),
             }

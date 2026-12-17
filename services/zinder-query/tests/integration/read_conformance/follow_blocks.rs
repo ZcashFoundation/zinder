@@ -36,7 +36,8 @@ use zinder_proto::{
     wire::decode_chain_freshness,
 };
 use zinder_query::{
-    CanonicalReader, EpochPinRetention, WalletServingPairUpdater, WalletServingReadPair,
+    CanonicalReader, EpochPinRetention, NetworkUpgradeScheduleIdentity, WalletServingPairUpdater,
+    WalletServingReadPair,
 };
 use zinder_testkit::{
     CanonicalBaseline, ChainFixture, NativeIndexClients, sample_regtest_upgrade_activations,
@@ -75,10 +76,10 @@ pub(crate) trait WriterAttestation {
     /// attestation.
     fn attest(&self, freshness: &ChainFreshness) -> impl Future<Output = eyre::Result<()>>;
 
-    /// Reports `revision` as the network-upgrade schedule revision the
-    /// writer's later attestations are made with. An engine whose store
-    /// reports the revision it holds ignores it.
-    fn report_schedule_revision(&self, revision: Option<u64>);
+    /// Reports `schedule` as the network-upgrade schedule the writer's later
+    /// attestations are made with. An engine whose store reports the
+    /// schedule it holds ignores it.
+    fn report_schedule(&self, schedule: Option<NetworkUpgradeScheduleIdentity>);
 }
 
 /// A gRPC listener that serves `ChainIndex` from one canonical reader at a
@@ -648,7 +649,7 @@ pub(crate) async fn a_same_tip_schedule_revision_is_attested_only_with_its_table
     // two tables apart.
     assert_ne!(original_rows, revised_rows);
 
-    writer.report_schedule_revision(admitted_schedule_revision(&mut harness)?);
+    writer.report_schedule(admitted_schedule(&mut harness)?);
     writer.attest(&attest_current()).await?;
     let (rows, served) = served_schedule_until(&mut endpoint, |_, freshness| {
         freshness.state == ChainFreshnessState::Current
@@ -658,7 +659,7 @@ pub(crate) async fn a_same_tip_schedule_revision_is_attested_only_with_its_table
     assert_eq!(served.confirmed_block, Some(tip));
 
     harness.admit_upgrade_schedule(&revised)?;
-    writer.report_schedule_revision(admitted_schedule_revision(&mut harness)?);
+    writer.report_schedule(admitted_schedule(&mut harness)?);
     writer.attest(&attest_current()).await?;
     let (rows, stale) = served_schedule_until(&mut endpoint, |_, freshness| {
         freshness.state != ChainFreshnessState::Current
@@ -678,13 +679,15 @@ pub(crate) async fn a_same_tip_schedule_revision_is_attested_only_with_its_table
     endpoint.shut_down().await
 }
 
-/// The schedule revision a reader opened at the harness's current fence
-/// holds, which is the revision its writer admitted.
-fn admitted_schedule_revision<H: ReaderHarness>(harness: &mut H) -> eyre::Result<Option<u64>> {
+/// The schedule a reader opened at the harness's current fence holds, which
+/// is the one its writer admitted.
+fn admitted_schedule<H: ReaderHarness>(
+    harness: &mut H,
+) -> eyre::Result<Option<NetworkUpgradeScheduleIdentity>> {
     Ok(canonical_only_pair(harness)?
         .canonical()
         .network_upgrade_schedule()
-        .map(zinder_store::CanonicalActivationSchedule::revision))
+        .map(NetworkUpgradeScheduleIdentity::of))
 }
 
 /// One schedule row as the wire carries it: branch id, name, and height.

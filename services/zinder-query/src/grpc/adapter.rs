@@ -1200,7 +1200,7 @@ where
             .query_api
             .writer_attestation()
             .await
-            .for_network_upgrade_schedule(schedule.schedule_revision)
+            .for_network_upgrade_schedule(schedule.schedule_identity)
             .expire_after(freshness_max_age(self.follow_idle_interval));
         response.stamp_freshness(&zinder_proto::wire::chain_freshness_message(&freshness));
         Ok(Response::new(response))

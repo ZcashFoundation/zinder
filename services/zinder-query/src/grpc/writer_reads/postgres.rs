@@ -31,8 +31,9 @@ use zinder_store::{
 
 use super::MempoolEventMessages;
 use crate::{
-    PostgresMempoolEventFeed, PostgresMempoolFeedError, QueryError, WriterAttestation,
-    grpc::status_from_query_error, postgres_serving_readers::map_shared_postgres_store_error,
+    NetworkUpgradeScheduleIdentity, PostgresMempoolEventFeed, PostgresMempoolFeedError, QueryError,
+    WriterAttestation, grpc::status_from_query_error,
+    postgres_serving_readers::map_shared_postgres_store_error,
 };
 
 /// The `MempoolSnapshot` page size for a request that names none, as
@@ -117,7 +118,10 @@ impl PostgresLiveMempool {
             match self.reader.writer_attestation().await {
                 Ok(Some(read)) => WriterAttestation {
                     freshness: read.freshness,
-                    network_upgrade_schedule_revision: Some(read.network_upgrade_schedule_revision),
+                    network_upgrade_schedule: Some(NetworkUpgradeScheduleIdentity {
+                        revision: read.network_upgrade_schedule_revision,
+                        activations_fingerprint: read.network_upgrade_schedule_fingerprint,
+                    }),
                 },
                 Ok(None) => WriterAttestation::unknown(),
                 Err(error) => {
@@ -499,7 +503,10 @@ mod tests {
                 None,
                 UpstreamHeights::default(),
             ),
-            network_upgrade_schedule_revision: Some(revision),
+            network_upgrade_schedule: Some(NetworkUpgradeScheduleIdentity {
+                revision,
+                activations_fingerprint: [0; 32],
+            }),
         }
     }
 
@@ -578,9 +585,9 @@ mod tests {
             .await
             .ok_or("the read was cached")?
             .attestation
-            .network_upgrade_schedule_revision;
+            .network_upgrade_schedule;
         for attestation in served {
-            assert_eq!(attestation.network_upgrade_schedule_revision, cached);
+            assert_eq!(attestation.network_upgrade_schedule, cached);
         }
         Ok(())
     }

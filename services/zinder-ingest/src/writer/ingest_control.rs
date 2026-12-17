@@ -152,24 +152,24 @@ impl CanonicalIngestControlGrpcAdapter {
         Ok(AttestedStatus {
             chain_epoch: Some(snapshot.chain_epoch),
             tip_confirmed,
-            network_upgrade_schedule_revision: status
+            network_upgrade_schedule: status
                 .network_upgrade_schedule
-                .as_ref()
-                .map(|schedule| schedule.revision),
+                .map(|schedule| (schedule.revision, schedule.fingerprint)),
         })
     }
 }
 
 /// What one owner status read lets the writer attest.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct AttestedStatus {
     /// The writer's current epoch, absent before it publishes one or once
     /// it is parked.
     chain_epoch: Option<ChainEpoch>,
     /// Whether the follower confirmed `chain_epoch`'s visible tip.
     tip_confirmed: bool,
-    /// The schedule revision the owner had admitted.
-    network_upgrade_schedule_revision: Option<u64>,
+    /// The revision the owner had admitted and the current-version
+    /// fingerprint of its activation table.
+    network_upgrade_schedule: Option<(u64, Vec<u8>)>,
 }
 
 impl Default for AttestedStatus {
@@ -177,7 +177,7 @@ impl Default for AttestedStatus {
         Self {
             chain_epoch: None,
             tip_confirmed: true,
-            network_upgrade_schedule_revision: None,
+            network_upgrade_schedule: None,
         }
     }
 }
@@ -622,8 +622,12 @@ fn writer_status_response(
     let AttestedStatus {
         chain_epoch,
         tip_confirmed,
-        network_upgrade_schedule_revision,
+        network_upgrade_schedule,
     } = attested;
+    let (network_upgrade_schedule_revision, network_upgrade_schedule_fingerprint) =
+        network_upgrade_schedule.map_or((None, Vec::new()), |(revision, fingerprint)| {
+            (Some(revision), fingerprint)
+        });
     let node_source_observation = readiness.input_cause(ReadinessInput::NodeSource);
     let upstream_not_ready =
         upstream_not_ready_detail(node_source_observation.as_ref(), readiness_report);
@@ -661,6 +665,7 @@ fn writer_status_response(
         reorg_window_exceeded: readiness_report.cause.reorg_window_exceeded_detail(),
         freshness,
         network_upgrade_schedule_revision,
+        network_upgrade_schedule_fingerprint,
     }
 }
 

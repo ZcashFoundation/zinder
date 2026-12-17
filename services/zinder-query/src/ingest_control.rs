@@ -7,7 +7,7 @@ use std::{
 
 use thiserror::Error;
 
-use crate::WriterAttestation;
+use crate::{NetworkUpgradeScheduleIdentity, WriterAttestation};
 use tonic::{Code, Request};
 use tonic_types::StatusExt as _;
 use zinder_core::{
@@ -136,8 +136,8 @@ impl AdmittedIngestControl {
     }
 
     /// Returns the writer's latest attestation, aged as
-    /// [`Self::writer_freshness`] ages it, with the schedule revision the
-    /// same `WriterStatus` response reported.
+    /// [`Self::writer_freshness`] ages it, with the schedule the same
+    /// `WriterStatus` response reported.
     #[must_use]
     pub fn writer_attestation(&self) -> WriterAttestation {
         let Some(mut attestation) = *self.writer_freshness.lock() else {
@@ -155,12 +155,16 @@ impl AdmittedIngestControl {
     ///
     /// A response without a usable attestation, from a writer that has not
     /// observed its node yet, keeps the last one, which ages on its own, only
-    /// while the writer still reports the schedule revision that attestation
-    /// was made with. A writer that reports another revision, such as one
-    /// restarted onto a revised schedule, has superseded it, so the reader
-    /// forgets it rather than let it vouch for the older table.
+    /// while the writer still reports the schedule that attestation was made
+    /// with. A writer that reports another revision or table, such as one
+    /// restarted onto a revised schedule or a rebuilt store, has superseded
+    /// it, so the reader forgets it rather than let it vouch for the older
+    /// table.
     fn record_writer_freshness(&self, writer_status: &WriterStatusResponse) {
-        let revision = writer_status.network_upgrade_schedule_revision;
+        let schedule = NetworkUpgradeScheduleIdentity::from_writer_status(
+            writer_status.network_upgrade_schedule_revision,
+            &writer_status.network_upgrade_schedule_fingerprint,
+        );
         let observed = writer_status.freshness.as_ref().and_then(|message| {
             match decode_chain_freshness(message) {
                 Ok(freshness) if freshness.observed_at.is_some() => Some(freshness),
@@ -176,11 +180,11 @@ impl AdmittedIngestControl {
             Some(freshness) => {
                 *cached = Some(WriterAttestation {
                     freshness,
-                    network_upgrade_schedule_revision: revision,
+                    network_upgrade_schedule: schedule,
                 });
             }
             None => {
-                if cached.is_some_and(|last| last.network_upgrade_schedule_revision != revision) {
+                if cached.is_some_and(|last| last.network_upgrade_schedule != schedule) {
                     *cached = None;
                 }
             }
@@ -844,9 +848,12 @@ mod tests {
         ))
     }
 
-    /// A writer that reports another schedule revision without a usable
-    /// attestation, absent or malformed, has superseded the one the reader
-    /// kept, which then vouches for nothing.
+    /// A writer that reports another schedule without a usable attestation,
+    /// absent or malformed, has superseded the one the reader kept.
+    ///
+    /// The schedule may differ by revision or, after a rebuilt store, only by
+    /// table at the same revision. The kept attestation then vouches for
+    /// nothing.
     #[tokio::test]
     async fn a_new_schedule_revision_without_an_attestation_forgets_the_last_one()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -854,29 +861,35 @@ mod tests {
         if let Some(block) = malformed.confirmed_block.as_mut() {
             block.block_hash = "not-a-hash".to_owned();
         }
-        for unusable in [None, Some(malformed)] {
+        let cases = [(5, [5; 32]), (4, [9; 32])]
+            .into_iter()
+            .flat_map(|next| [(next, None), (next, Some(malformed.clone()))]);
+        for (next, unusable) in cases {
             let fixture = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
             let admitted =
                 AdmittedIngestControl::connect(fixture.endpoint(), None, Network::ZcashRegtest)
                     .await?;
             fixture.set_freshness(Some(current_attestation_message()));
-            fixture.set_network_upgrade_schedule_revision(Some(4));
+            fixture.set_network_upgrade_schedule(Some((4, [4; 32])));
             admitted.probe_health().await?;
             let kept = admitted.writer_attestation();
             assert_eq!(
                 kept.freshness.state,
                 zinder_core::ChainFreshnessState::Current
             );
-            assert_eq!(kept.network_upgrade_schedule_revision, Some(4));
+            assert_eq!(
+                kept.network_upgrade_schedule,
+                crate::NetworkUpgradeScheduleIdentity::from_writer_status(Some(4), &[4; 32])
+            );
 
             fixture.set_freshness(unusable);
-            fixture.set_network_upgrade_schedule_revision(Some(5));
+            fixture.set_network_upgrade_schedule(Some(next));
             admitted.probe_health().await?;
             let forgotten = admitted.writer_attestation();
             assert_eq!(forgotten, crate::WriterAttestation::unknown());
             assert_eq!(
                 forgotten
-                    .for_network_upgrade_schedule(Some(4))
+                    .for_network_upgrade_schedule(kept.network_upgrade_schedule)
                     .confirmed_block,
                 None
             );
@@ -894,7 +907,7 @@ mod tests {
         let admitted =
             AdmittedIngestControl::connect(fixture.endpoint(), None, Network::ZcashRegtest).await?;
         fixture.set_freshness(Some(current_attestation_message()));
-        fixture.set_network_upgrade_schedule_revision(Some(4));
+        fixture.set_network_upgrade_schedule(Some((4, [4; 32])));
         admitted.probe_health().await?;
         fixture.set_freshness(None);
         admitted.probe_health().await?;
@@ -903,7 +916,10 @@ mod tests {
             kept.freshness.state,
             zinder_core::ChainFreshnessState::Current
         );
-        assert_eq!(kept.network_upgrade_schedule_revision, Some(4));
+        assert_eq!(
+            kept.network_upgrade_schedule,
+            crate::NetworkUpgradeScheduleIdentity::from_writer_status(Some(4), &[4; 32])
+        );
         fixture.shutdown().await?;
         Ok(())
     }
@@ -986,6 +1002,7 @@ mod tests {
             reorg_window_exceeded: None,
             freshness: None,
             network_upgrade_schedule_revision: None,
+            network_upgrade_schedule_fingerprint: Vec::new(),
         }
     }
 
