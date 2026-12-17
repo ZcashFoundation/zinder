@@ -1353,6 +1353,14 @@ and revalidates all of these:
 - that the pointer still names the active and staged generations it
   assessed, and that its fence is still current.
 
+On PostgreSQL, the active generation can have another writer, such as an
+older binary that is still running. Before the switching transaction reads
+the active generation's position or rows, it takes that generation's writer
+fence, which every one of its commits takes, and holds it through the
+commit. The reads happen after the fence is granted, so a commit that
+landed first is seen. On RocksDB, one exclusive writer owns both
+generations.
+
 The derived writer's own guards do not protect the source checks. The
 canonical writer can commit after the checks and before the switch
 commits. An ordinary append moves the source's tip, so a stage the checks
@@ -1371,6 +1379,16 @@ source checks through its commit:
   canonical writer grants the fence.
 - A writer that cannot hold the fence, or finds that it moved, does not
   switch.
+
+The source fence stops canonical ingestion, so the switch holds it only for
+checks of bounded size. It compares retained consumer history, which grows
+without a limit, after it has fenced the active generation and before it
+takes the source fence. Neither generation can change after that
+comparison. The switch then takes the source fence, checks the cursor,
+retention, replay contract, fence, and tip, and commits. Optional explorer
+work therefore never holds up canonical commits for longer than those
+checks ([ADR-0004](../adrs/0004-storage-and-deployment-topologies.md)
+decision 1).
 
 The fence covers `rebuild_derived`, `replace_derived`, and
 `promote_derived`. A canonical change that commits after the switch
@@ -1851,7 +1869,11 @@ these:
   another history, the engine verifies only that the stage preserves every
   retained row. Each consumer keeps its own cursor in the serving history,
   and the engine neither copies nor compares event numbers from the old
-  history.
+  history. Across histories, the proof also requires row keys that name the
+  history. A key that is only an event number can be overwritten when the
+  serving history reaches that number. `reorg_incidents` has such a key, so
+  its rows cannot be transferred across histories, and the engine reports
+  `incomplete`.
 - `behind`: such a cursor in the stage is behind the active generation's,
   and every row the stage lacks comes from an event the source still
   retains, so the stage's replay can still reach it.
@@ -2457,12 +2479,13 @@ shape that 1.x owner provisioning must create and that inspection reads now.
 Inspection runs in one repeatable-read, read-only transaction. It reads the
 system catalogs, the header table, and the ledger. It never takes the writer
 lease, runs DDL, writes a row, or reads writer control records. Before its
-first query, the transaction sets `search_path` to `pg_catalog, pg_temp` and
-`row_security` off, for itself only. No table, function, or operator in the
-role's path or the session's temporary schema can stand in for a catalog,
-and a row-level security policy cannot hide a header or ledger row. Both
-settings end with the transaction, so they hold behind a transaction-pooling
-PgBouncer and never reach the next user of the connection.
+first query, the transaction sets `search_path` to `pg_catalog, pg_temp`, and
+`row_security` and `quote_all_identifiers` off, for itself only. No table,
+function, or operator in the role's path or the session's temporary schema can
+stand in for a catalog, a row-level security policy cannot hide a header or
+ledger row, and column types compare by their unquoted names. The settings end
+with the transaction, so they hold behind a transaction-pooling PgBouncer and
+never reach the next user of the connection.
 
 DDL is not MVCC-safe. A statement resolves schema, table, and column names
 against the current catalog and reads the storage there now. A snapshot
