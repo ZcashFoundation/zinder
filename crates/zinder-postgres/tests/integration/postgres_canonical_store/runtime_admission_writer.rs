@@ -1,16 +1,21 @@
-//! A candidate writer's fence claim against a schema owner that ends the
-//! writer's lease term for blocking work.
+//! A candidate writer's fence claim, and the mempool writer beside it,
+//! against a schema owner that ends the writer terms for blocking work.
 //!
 //! Each fixture provisions a candidate store as
 //! [`super::runtime_admission`] does. The owner is the test's own SQL under
 //! the owner contract: one transaction takes the writer fence row, ends the
-//! lease term, and then records its step or work.
+//! canonical and mempool terms, and then records its step or work.
 
 use std::time::Duration;
 
 use eyre::{Result, eyre};
 use tokio::task::JoinHandle;
-use zinder_postgres::{PostgresCanonicalWriter, PostgresStoreError, PostgresWriterConfig};
+use tokio_postgres::Transaction;
+use zinder_core::{BlockId, UnixTimestampMillis};
+use zinder_postgres::{
+    PostgresCanonicalWriter, PostgresMempoolDelta, PostgresMempoolWriter, PostgresStoreError,
+    PostgresWriterConfig,
+};
 use zinder_store::CanonicalReorgPolicy;
 use zinder_store::schema_admission::ReasonCode;
 
@@ -18,12 +23,19 @@ use super::runtime_admission::{
     END_LEASE_TERM, Expected, OwnerSession, assert_claim_rolled_back, assert_opens_fail_unchanged,
     open_candidate_writer_with, schema_sql,
 };
-use super::{PostgresTestEnv, wait_for_lock_waiter};
+use super::{PostgresTestEnv, make_mempool_entry, wait_for_lock_waiter};
 
 /// An unfinished blocking step from the fixture's schema 1 to 2.
 const RECORD_BLOCKING_STEP: &str = "INSERT INTO {schema}.schema_migrations \
      (from_schema, to_schema, compat_floor, step_checksum) \
      VALUES (1, 2, 1, decode(repeat('5a', 32), 'hex'))";
+
+/// Ends only the canonical lease term, which the owner contract forbids
+/// on its own.
+const END_CANONICAL_TERM_ONLY: &str = "UPDATE {schema}.canonical_writer_fence \
+     SET lease_term = lease_term + 1, \
+         lease_expires_at = clock_timestamp() - interval '1 millisecond' \
+     WHERE id = 1";
 
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -42,6 +54,42 @@ fn spawn_open(config: PostgresWriterConfig) -> JoinHandle<Result<PostgresCanonic
             .await
             .map_err(eyre::Report::from)
     })
+}
+
+fn is_fence_lost<T>(outcome: &Result<T, PostgresStoreError>) -> bool {
+    matches!(outcome, Err(PostgresStoreError::WriterFenceLost { .. }))
+}
+
+/// Waits until `count` backends wait for `pid`, directly or behind another
+/// waiter, as a second update of one row waits behind the first.
+///
+/// It reads `pg_locks`, which, unlike `pg_stat_activity`, gives no
+/// snapshot that the caller's open transaction would keep.
+async fn wait_for_lock_waiters(lock: &Transaction<'_>, pid: i32, count: i64) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: i64 = lock
+                .query_one(
+                    "WITH RECURSIVE waiting AS ( \
+                         SELECT DISTINCT pid FROM pg_locks WHERE NOT granted), \
+                     waiter(pid) AS ( \
+                         SELECT pid FROM waiting WHERE $1 = ANY(pg_blocking_pids(pid)) \
+                         UNION \
+                         SELECT waiting.pid FROM waiting, waiter \
+                         WHERE waiter.pid = ANY(pg_blocking_pids(waiting.pid))) \
+                     SELECT count(*) FROM waiter",
+                    &[&pid],
+                )
+                .await?
+                .get(0);
+            if waiting >= count {
+                return Ok::<(), tokio_postgres::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    Ok(())
 }
 
 /// Where a dropped claim waits.
@@ -230,6 +278,155 @@ async fn a_required_table_moved_after_preflight_rolls_back_the_claim() -> Result
     txn.commit().await?;
     let writer = open_candidate_writer_with(config, CanonicalReorgPolicy::new(10)?).await?;
     writer.release_lease().await?;
+    owner.close();
+    env.cleanup().await
+}
+
+/// One delta that adds the transaction `seed`.
+fn adding(writer: &PostgresCanonicalWriter, seed: u8) -> Result<PostgresMempoolDelta> {
+    Ok(PostgresMempoolDelta {
+        added: vec![(
+            make_mempool_entry(seed, 64, writer.visible_epoch())?,
+            UnixTimestampMillis::new(1_700_000_000_000),
+        )],
+        invalidated: Vec::new(),
+        mined: Vec::new(),
+    })
+}
+
+async fn live_mempool_rows(env: &PostgresTestEnv) -> Result<i64> {
+    env.count_query("SELECT count(*) FROM {schema}.mempool_tx")
+        .await
+}
+
+async fn mempool_writer_term(env: &PostgresTestEnv) -> Result<i64> {
+    env.count_query("SELECT writer_term FROM {schema}.mempool_writer_state WHERE id = 1")
+        .await
+}
+
+/// Opens a candidate writer and its mempool writer, which certifies a
+/// snapshot of the transaction `seed` at the writer's tip.
+async fn open_active_mempool(
+    env: &PostgresTestEnv,
+    seed: u8,
+) -> Result<(PostgresCanonicalWriter, PostgresMempoolWriter)> {
+    let writer = open_candidate_writer_with(
+        env.candidate_writer_config("candidate"),
+        CanonicalReorgPolicy::new(10)?,
+    )
+    .await?;
+    let mut mempool = writer.open_mempool_writer().await?;
+    let epoch = writer.visible_epoch();
+    mempool
+        .replace_snapshot(
+            &[make_mempool_entry(seed, 64, epoch)?],
+            &[],
+            UnixTimestampMillis::new(1_700_000_000_000),
+            BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),
+        )
+        .await?;
+    Ok((writer, mempool))
+}
+
+async fn certified_mempool_tips(env: &PostgresTestEnv) -> Result<i64> {
+    env.count_query(
+        "SELECT count(*) FROM {schema}.mempool_writer_state \
+         WHERE id = 1 AND certified_tip_height IS NOT NULL",
+    )
+    .await
+}
+
+/// The owner's transaction stops the active mempool writer.
+///
+/// Mempool writes fence only on their own term, so ending the canonical
+/// term alone leaves the active mempool writer writing and certified. The
+/// owner contract therefore ends the mempool term in the same transaction,
+/// after which no write, heartbeat, or reacquisition of the earlier writer
+/// succeeds, and readers see no certified snapshot.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn an_owner_ending_the_writer_terms_stops_the_active_mempool_writer() -> Result<()> {
+    let env = candidate_store("rt_writer_mempool").await?;
+    let mut owner = OwnerSession::connect(&env).await?;
+    let (writer, mut mempool) = open_active_mempool(&env, 1).await?;
+    let heartbeat = mempool.heartbeat();
+
+    let (txn, _) = owner.begin(END_CANONICAL_TERM_ONLY).await?;
+    txn.commit().await?;
+    mempool.apply_delta(&adding(&writer, 2)?, 100).await?;
+    heartbeat.refresh().await?;
+    assert!(
+        is_fence_lost(&writer.open_mempool_writer().await.map(drop)),
+        "the ended canonical term acquired the mempool lease"
+    );
+    assert_eq!(live_mempool_rows(&env).await?, 2);
+    assert_eq!(certified_mempool_tips(&env).await?, 1);
+
+    let term_before = mempool_writer_term(&env).await?;
+    let (txn, _) = owner.begin(END_LEASE_TERM).await?;
+    txn.batch_execute(&schema_sql(&env, RECORD_BLOCKING_STEP))
+        .await?;
+    txn.commit().await?;
+    assert!(is_fence_lost(
+        &mempool.apply_delta(&adding(&writer, 3)?, 100).await
+    ));
+    assert!(is_fence_lost(&heartbeat.refresh().await));
+    assert!(is_fence_lost(&mempool.refresh_heartbeat().await));
+    assert!(is_fence_lost(&writer.open_mempool_writer().await.map(drop)));
+    assert_eq!(
+        live_mempool_rows(&env).await?,
+        2,
+        "a fenced write committed"
+    );
+    assert_eq!(mempool_writer_term(&env).await?, term_before + 1);
+    assert_eq!(certified_mempool_tips(&env).await?, 0);
+    owner.close();
+    env.cleanup().await
+}
+
+/// Mempool work that races the owner's transaction fails once it commits.
+///
+/// A reacquisition waits on the fence row the owner holds, and a write's
+/// final fence and a heartbeat wait on the mempool row. None of them
+/// changes a row.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn mempool_work_racing_the_owner_fails_after_it_commits() -> Result<()> {
+    let env = candidate_store("rt_writer_mempool_race").await?;
+    let mut owner = OwnerSession::connect(&env).await?;
+    let (writer, mempool) = open_active_mempool(&env, 1).await?;
+    let term_before = mempool_writer_term(&env).await?;
+    let heartbeat = mempool.heartbeat();
+    let delta = adding(&writer, 2)?;
+
+    let (txn, pid) = owner.begin(END_LEASE_TERM).await?;
+    let reacquiring = tokio::spawn(async move {
+        let outcome = writer.open_mempool_writer().await.map(drop);
+        (writer, outcome)
+    });
+    let writing = tokio::spawn(async move {
+        let mut mempool = mempool;
+        mempool.apply_delta(&delta, 100).await
+    });
+    let renewing = tokio::spawn(async move { heartbeat.refresh().await });
+    wait_for_lock_waiters(&txn, pid, 3).await?;
+    txn.batch_execute(&schema_sql(&env, RECORD_BLOCKING_STEP))
+        .await?;
+    txn.commit().await?;
+
+    let (writer, reacquired) = tokio::time::timeout(WAIT, reacquiring).await??;
+    assert!(is_fence_lost(&reacquired), "{reacquired:?}");
+    let written = tokio::time::timeout(WAIT, writing).await??;
+    assert!(is_fence_lost(&written), "{written:?}");
+    let renewed = tokio::time::timeout(WAIT, renewing).await??;
+    assert!(is_fence_lost(&renewed), "{renewed:?}");
+    assert_eq!(
+        live_mempool_rows(&env).await?,
+        1,
+        "a fenced write committed"
+    );
+    assert_eq!(mempool_writer_term(&env).await?, term_before + 1);
+    drop(writer);
     owner.close();
     env.cleanup().await
 }

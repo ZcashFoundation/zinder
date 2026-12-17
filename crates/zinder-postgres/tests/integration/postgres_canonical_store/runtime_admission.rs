@@ -473,10 +473,18 @@ async fn a_step_recorded_under_the_fence_after_preflight_rolls_back_the_claim() 
 }
 
 /// What a schema owner's transaction runs first, under the contract: it
-/// takes the writer fence row and ends the writer's lease term.
+/// takes the writer fence row and ends the writer's lease term, then ends
+/// the mempool writer's term and withdraws its certification.
 pub(super) const END_LEASE_TERM: &str = "UPDATE {schema}.canonical_writer_fence \
      SET lease_term = lease_term + 1, \
          lease_expires_at = clock_timestamp() - interval '1 millisecond' \
+     WHERE id = 1; \
+     UPDATE {schema}.mempool_writer_state \
+     SET writer_term = writer_term + 1, \
+         heartbeat_expires_at = clock_timestamp() - interval '1 millisecond', \
+         certification_lost_at = CASE WHEN certified_tip_height IS NOT NULL \
+             THEN clock_timestamp() ELSE certification_lost_at END, \
+         certified_tip_height = NULL, certified_tip_hash = NULL \
      WHERE id = 1";
 
 /// A schema owner's session.
