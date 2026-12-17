@@ -14,9 +14,11 @@
 //! recorded against that pair, in six typed columns that are all null when
 //! there is none. Inspection reports the request beside the pair the same
 //! row names, even a valid target the decision refuses as foreign or as not
-//! fitting the pair. Columns that are partly null or name no request a
-//! writer records damage the pointer, so the root is unrecognized and no
-//! role takes them for no request. A `replay_stopped` staged-source request
+//! fitting the pair, and a staged-source request beside no staged
+//! generation, which it refuses as `staged_source_without_stage`. Columns
+//! that are partly null or name no request a writer records damage the
+//! pointer, so the root is unrecognized and no role takes them for no
+//! request. A `replay_stopped` staged-source request
 //! for a wallet target is such a request: only a materialized-view
 //! generation holds a replay-stop marker. A value the client cannot decode
 //! is a read error, as for the header, never a damaged pointer.
@@ -48,8 +50,8 @@
 use tokio_postgres::{Row, Transaction};
 use zinder_store::schema_admission::{
     GenerationObservation, HeaderDefect, JournalState, RebuildState, RebuildTrigger,
-    ReplacementReason, ReplacementRequest, SchemaSupport, SourceStanding, StoreContents,
-    StoreEngine, StoreHeader, StoreIdentity, StoreObservation,
+    ReplacementRequest, SchemaSupport, SourceStanding, StoreContents, StoreEngine, StoreHeader,
+    StoreIdentity, StoreObservation,
 };
 
 use super::{
@@ -557,8 +559,13 @@ impl GenerationPointer {
     /// Decodes a pointer row. Each name must be a valid, non-reserved schema
     /// identifier other than the root, and the staged generation must differ
     /// from the active one. The request columns must be all null or name a
-    /// request this binary can represent, and a staged-source request needs
-    /// a staged generation to describe. Otherwise the pointer is damaged.
+    /// request this binary can represent. Otherwise the pointer is damaged.
+    ///
+    /// A representable request is kept whatever the pair, including a
+    /// staged-source request beside no staged generation: the decision, not
+    /// inspection, refuses that orphan as `staged_source_without_stage`, so
+    /// its writer and owner name the request to clear while the readers of
+    /// a READY active generation keep serving.
     fn decode(root: &str, fields: PointerFields) -> Option<Self> {
         let valid = |name: &str| {
             validate_postgres_identifier(name, "generation schema name").is_ok() && name != root
@@ -570,13 +577,6 @@ impl GenerationPointer {
             Some(_) => return None,
         };
         let request = fields.request.decode().ok()?;
-        if staged.is_none()
-            && request.is_some_and(|request| {
-                matches!(request.reason(), ReplacementReason::StagedSource { .. })
-            })
-        {
-            return None;
-        }
         Some(Self {
             active,
             staged,
@@ -1154,14 +1154,22 @@ mod tests {
             .collect()
     }
 
+    /// Malformed request columns damage the pointer with or without a
+    /// stage: keeping a stageless staged-source request never admits one
+    /// that is partial, unknown, unrequestable, or unreported.
     #[test]
     fn a_partial_unknown_or_unrequestable_request_damages_the_pointer() {
-        let mut cases = partial_requests();
-        cases.extend(unrepresentable_requests());
-        cases.extend(unreported_standings());
-        assert_eq!(cases.len(), 8 + 14 + 8 + 2);
-        for (case, fields) in cases {
-            assert_eq!(decoded_request(fields).map(|_| ()), Err(()), "{case}");
+        for staged in [Some("wallet_g2"), None] {
+            let mut cases = partial_requests();
+            cases.extend(unrepresentable_requests());
+            cases.extend(unreported_standings());
+            assert_eq!(cases.len(), 8 + 14 + 8 + 2);
+            for (case, fields) in cases {
+                assert!(
+                    pointer(Some("wallet_g1"), staged, fields).is_none(),
+                    "{case} {staged:?}"
+                );
+            }
         }
     }
 
@@ -1229,32 +1237,44 @@ mod tests {
         Ok(())
     }
 
+    /// Every representable request is kept, with or without a stage.
+    ///
+    /// A staged-source request beside no stage is an orphan the decision
+    /// refuses as
+    /// `staged_source_without_stage`, so inspection reports it instead of
+    /// damaging the pointer, for a wallet or a foreign target.
     #[test]
-    fn a_staged_source_request_needs_a_stage_and_a_trigger_request_is_reported_beside_one()
-    -> Result<(), String> {
-        let staged_source = || request_fields("staged_source", "cursor_expired");
-        let trigger = || request_fields("rebuild_trigger", "fence_diverged");
-        assert!(pointer(Some("wallet_g1"), None, staged_source()).is_none());
-        assert!(
-            pointer(Some("wallet_g1"), Some("wallet_g2"), staged_source())
-                .is_some_and(|pointer| pointer.request.is_some())
-        );
-        for staged in [None, Some("wallet_g2")] {
-            assert!(
-                pointer(Some("wallet_g1"), staged, trigger())
-                    .is_some_and(|pointer| pointer.request.is_some()),
-                "{staged:?}"
-            );
-        }
-        let target =
+    fn a_staged_source_or_trigger_request_is_kept_with_or_without_a_stage() -> Result<(), String> {
+        let wallet =
             target(StoreIdentity::Wallet, Network::ZcashRegtest).ok_or("a valid target")?;
-        assert_eq!(
-            decoded_request(staged_source()),
-            Ok(ReplacementRequest::for_staged_source(
-                target,
-                SourceStanding::CursorExpired
-            ))
-        );
+        let views = target(StoreIdentity::MaterializedViews, Network::ZcashRegtest)
+            .ok_or("a valid target")?;
+        let expired = ReplacementRequest::for_staged_source(wallet, SourceStanding::CursorExpired)
+            .ok_or("an expired cursor requires a fresh generation")?;
+        let stopped = ReplacementRequest::for_staged_source(views, SourceStanding::ReplayStopped)
+            .ok_or("a stopped replay requires a fresh generation")?;
+        let fenced = ReplacementRequest::for_trigger(wallet, RebuildTrigger::FenceDiverged);
+        for staged in [None, Some("wallet_g2")] {
+            let cases = [
+                (request_fields("staged_source", "cursor_expired"), expired),
+                (
+                    target_fields(
+                        StoreIdentity::MaterializedViews,
+                        Network::ZcashRegtest,
+                        "staged_source",
+                        "replay_stopped",
+                    ),
+                    stopped,
+                ),
+                (request_fields("rebuild_trigger", "fence_diverged"), fenced),
+            ];
+            for (fields, request) in cases {
+                let decoded = pointer(Some("wallet_g1"), staged, fields)
+                    .ok_or_else(|| format!("{request:?} {staged:?} damaged the pointer"))?;
+                assert_eq!(decoded.staged.as_deref(), staged);
+                assert_eq!(decoded.request, Some(request), "{staged:?}");
+            }
+        }
         Ok(())
     }
     #[test]

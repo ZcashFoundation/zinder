@@ -3,12 +3,13 @@
 //! The fixtures record each request with their own SQL in the pointer's
 //! `request_*` columns. Inspection reports it beside exactly the pair the
 //! same pointer row names, and every role's disposition and the status
-//! document come from the shared decision. Columns that are neither all
+//! document come from the shared decision, which also refuses a
+//! staged-source request beside no stage. Columns that are neither all
 //! null nor a request a writer records damage the pointer, so no role
 //! treats them as no request and no owner initializes the store.
 
 use zinder_store::schema_admission::{
-    RebuildTrigger, ReplacementRequest, RequestDefect, SourceStanding,
+    RebuildTrigger, Remedy, ReplacementRequest, RequestDefect, SourceStanding,
 };
 
 use super::*;
@@ -359,6 +360,144 @@ async fn a_request_that_does_not_fit_its_pair_is_refused_while_readers_keep_serv
     fixture.cleanup().await
 }
 
+/// An orphan staged-source request reaches the decision, which refuses it.
+///
+/// The READY schema-2 active generation at floor 1 has no stage, and the
+/// pointer records a staged-source request at the active header or at a
+/// newer one. Inspection reports exactly that request beside the active
+/// generation alone. The schema-2 and the older schema-1 writer and owner
+/// refuse with `staged_source_without_stage` and
+/// `clear_replacement_request` in either owner mode, with or without an
+/// observed trigger, so no owner stages on the orphan. Readers keep
+/// serving, and the status document reports the request and the refusal,
+/// never a rebuild.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn an_orphan_staged_source_request_is_reported_and_refused_while_readers_serve() -> Result<()>
+{
+    let fixture = WalletFixture::setup("winspect_req_orphan").await?;
+    let active = wallet_header(2, 1)?;
+    let orphan = RefusalReason::ReplacementRequestInvalid {
+        request_defect: RequestDefect::StagedSourceWithoutStage,
+    };
+    assert_eq!(orphan.remedy(), Remedy::ClearReplacementRequest);
+    for (schema, floor) in [(2, 1), (3, 2)] {
+        fixture.serve((2, 1), None).await?;
+        fixture
+            .record(&wallet_values(
+                schema,
+                floor,
+                "staged_source",
+                "cursor_expired",
+            ))
+            .await?;
+        let request = expired(wallet_header(
+            u16::try_from(schema)?,
+            u16::try_from(floor)?,
+        )?)?;
+        let inspection = fixture.inspect().await?;
+        let observation = inspection.observation();
+        assert_eq!(
+            observation,
+            pair(ready(active), None).with_replacement_request(request),
+            "S{schema}F{floor}"
+        );
+        assert_eq!(
+            inspection.active_generation().map(report),
+            Some((
+                fixture.first.as_str(),
+                GenerationSlot::Active,
+                ready(active)
+            )),
+            "S{schema}F{floor}"
+        );
+        assert_eq!(inspection.staged_generation(), None, "S{schema}F{floor}");
+        for (binary, binary_floor) in [(2, 1), (1, 1)] {
+            for (owner, context) in owner_modes(&support(binary, binary_floor)?) {
+                let label = format!("S{schema}F{floor} B{binary} {owner:?}");
+                for observed in [
+                    observation,
+                    observation.with_rebuild_trigger(RebuildTrigger::ReplayContractChanged),
+                ] {
+                    let assessment = context.assess(observed);
+                    assert_eq!(
+                        assessment.decision(),
+                        &AdmissionDecision::Refused(orphan.clone()),
+                        "{label}"
+                    );
+                    for role in [AdmissionRole::Writer, AdmissionRole::SchemaOwner] {
+                        assert_eq!(
+                            assessment.disposition(role),
+                            Disposition::Refuse(orphan.clone()),
+                            "{label} {role:?}"
+                        );
+                    }
+                    assert_serving(&assessment, AdmissionRole::Reader, active, &label);
+                    let document = json(&assessment)?;
+                    assert!(
+                        document.contains(&recorded_json(request)?)
+                            && document.contains(
+                                r#""remedy":"clear_replacement_request","refusal":{"request_defect":"staged_source_without_stage"}}"#
+                            )
+                            && !document.contains("prepare_rebuild"),
+                        "{label}: {document}"
+                    );
+                }
+            }
+        }
+    }
+    fixture.cleanup().await
+}
+
+/// An orphan staged-source request beside an unfinished first generation
+/// is refused before its population.
+///
+/// The schema-2 first generation at floor 1 is not READY and has no stage,
+/// and the pointer records a staged-source request at its header.
+/// Inspection reports the request beside the unfinished generation, and
+/// the schema-2 writer that would populate it, the older schema-1 binary
+/// its floor admits, and their owners and readers all refuse with
+/// `staged_source_without_stage`, so no population marks the generation
+/// READY beside the request. Without the request the writer populates it.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn an_orphan_staged_source_request_refuses_an_unfinished_first_generation() -> Result<()> {
+    let fixture = WalletFixture::setup("winspect_req_orphan_first").await?;
+    let first = fixture.first.clone();
+    fixture.reset().await?;
+    fixture.provision_wallet(&first, 2, 1).await?;
+    fixture.point(&first, None).await?;
+    let active = wallet_header(2, 1)?;
+    let building = pair(unfinished(active), None);
+    assert_eq!(fixture.observe().await?, building);
+    // Without a request the writer populates the generation.
+    assert_writer_rebuilds_with_canonical_input(
+        &support(2, 1)?,
+        &building,
+        active,
+        "first population",
+    );
+    fixture
+        .record(&wallet_values(2, 1, "staged_source", "cursor_expired"))
+        .await?;
+    let request = expired(active)?;
+    let observation = fixture.observe().await?;
+    assert_eq!(observation, building.with_replacement_request(request));
+    let orphan = RefusalReason::ReplacementRequestInvalid {
+        request_defect: RequestDefect::StagedSourceWithoutStage,
+    };
+    for (binary, floor) in [(2, 1), (1, 1)] {
+        for (owner, context) in owner_modes(&support(binary, floor)?) {
+            assert_refused_for_every_role(
+                &context.assess(observation),
+                &orphan,
+                &format!("B{binary} {owner:?}"),
+            );
+        }
+    }
+    fixture.cleanup().await
+}
+
 /// A stage, if any, as `(schema, floor)`, and the request columns as a SQL
 /// row expression.
 type RecordedColumns = (&'static str, Option<(i32, i32)>, String);
@@ -410,7 +549,8 @@ fn partial_or_unknown_requests() -> Vec<RecordedColumns> {
 }
 
 /// Request columns that are oversized, name a standing that never requires
-/// a fresh generation, or name a staged-source request without a stage.
+/// a fresh generation, or name a standing a wallet stage never reports,
+/// beside a stage or beside none.
 fn oversized_or_unrequestable_requests() -> Vec<RecordedColumns> {
     let stage = Some((2, 1));
     let regtest = regtest_name();
@@ -437,9 +577,14 @@ fn oversized_or_unrequestable_requests() -> Vec<RecordedColumns> {
             wallet_values(2, 1, "staged_source", "behind_source"),
         ),
         (
-            "staged-source request without a stage",
+            "unrequestable standing without a stage",
             None,
-            wallet_values(1, 1, "staged_source", "cursor_expired"),
+            wallet_values(1, 1, "staged_source", "behind_source"),
+        ),
+        (
+            "wallet replay-stopped request without a stage",
+            None,
+            wallet_values(1, 1, "staged_source", "replay_stopped"),
         ),
         (
             "wallet replay-stopped request",

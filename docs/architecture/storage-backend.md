@@ -2475,12 +2475,11 @@ this binary's writer can record. The target must decode as a valid
 header, as the `store_header` row does. The reason and detail must be the
 status document's form of the request's reason: `rebuild_trigger` with a
 trigger, or `staged_source` with a standing that rules the stage out and
-that the target's store can report. A `staged_source` request also needs
-a staged name beside it. Any other values damage the pointer: a partly
-null row, an unknown identity, network, reason, or detail, an invalid S
-or F, a standing that does not rule the stage out, a `staged_source`
-request with no stage, or a `replay_stopped` request for a wallet target,
-on any network. Only a materialized-view generation holds a replay-stop
+that the target's store can report. Any other values damage the pointer:
+a partly null row, an unknown identity, network, reason, or detail, an
+invalid S or F, a standing that does not rule the stage out, or a
+`replay_stopped` request for a wallet target, on any network, with or
+without a stage. Only a materialized-view generation holds a replay-stop
 marker, so no wallet writer records that request, and decoding it would
 let an owner stage a rebuild for evidence no wallet generation has. A
 text longer than 64 characters is read cut to 64 and matches nothing. A
@@ -2491,9 +2490,11 @@ cannot carry as UTF-8, is a non-retryable read error that names the
 column and never the value, as for `store_header`, and never a damaged
 pointer. A request whose target is a valid header is reported even when
 it names another identity or network or does not fit the pair, such as a
-`replay_stopped` request for a materialized-views target. The
+`replay_stopped` request for a materialized-views target, or a
+`staged_source` request beside no staged name. The
 [header admission](#header-admission) decision then refuses the writer
-and owner that would act on it, and readers of a READY active generation
+and owner that would act on it, the orphan as
+`staged_source_without_stage`, and readers of a READY active generation
 that admits them keep serving it.
 
 Inspection reads nothing else from `wallet_control`. The wallet's
