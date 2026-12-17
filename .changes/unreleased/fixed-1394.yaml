@@ -1,0 +1,7 @@
+kind: fixed
+body: A bounded read-only RocksDB probe no longer recreates a store directory, or a missing parent directory, when the store is moved or removed before the probe opens it, so the open fails and the path stays missing instead of gaining an empty directory. These probes run when a canonical writer reads a ready store's summary before opening it, when canonical and materialized-view stores are checked before admission, when a wallet reader checks that the wallet primary is READY, and when an unpublished wallet build store is reopened or discarded.
+time: 2026-12-17T05:15:34Z
+custom:
+    Bump: patch
+    PR: "1394"
+    Upgrade: compatible
