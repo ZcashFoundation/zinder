@@ -552,10 +552,18 @@ In wallet serving, a request reads the first output of up to 16 of its
 addresses at once before it sends a row, so it waits for about one storage
 read per 16 addresses it lists rather than one per address.
 
+Height-complete paging and its `FAILED_PRECONDITION` error are provisional.
+They follow the open
+[lightwallet-protocol PR #36](https://github.com/zcash/lightwallet-protocol/pull/36),
+which no `lightwallet-protocol` release includes yet. The reported
+`lightwalletProtocolVersion` (`v0.7.0`) does not signal this behavior, so a
+client cannot detect it from `GetLightdInfo`. When PR #36 is released, Zinder
+moves its vendored schema, reported version, status code, and `ErrorInfo`
+metadata to the released text together.
+
 A positive `maxEntries` caps the output count. If the next height would exceed
 the limit, the page ends before that height. An exact fit includes the whole
 height. A page can contain fewer outputs than requested while more remain.
-See the [upstream paging proposal](https://github.com/zcash/lightwallet-protocol/pull/36).
 
 If the first matching height alone exceeds `maxEntries` and fits the hard
 response limits, both methods fail with `FAILED_PRECONDITION` before sending
