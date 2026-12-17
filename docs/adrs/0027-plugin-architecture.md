@@ -583,3 +583,9 @@ async fn publish_pir_dataset(options: Options, out: &mut Dataset) -> Result<(), 
   from 1, so the cursor would name no event.
 - **Resume silently from the earliest retained event after a replacement.**
   The plugin's state would then mix two stores' histories without any sign.
+
+## Revision history
+
+- 2026-12-17. Decision 1 makes an external plugin the starting point for a
+  future position-keyed shielded sync artifact
+  ([ADR-0014](0014-consumer-neutral-wallet-data-plane.md) decision 13).
