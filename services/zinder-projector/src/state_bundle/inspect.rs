@@ -20,6 +20,7 @@ use super::{
     BundleRoot, STATE_BUNDLE_FORMAT_VERSION, STATE_BUNDLE_IDENTITY, StateBundleError,
     StateBundleManifest, parse_network, read_manifest_bytes,
 };
+use crate::recovery_archive::{InnerAdmissionRefusal, RecoveryArchiveError};
 
 /// What a state-bundle manifest records, before admission.
 #[derive(Debug)]
@@ -76,7 +77,9 @@ pub enum StateBundleAttestation {
 pub struct StateBundleFacts {
     manifest: StateBundleManifest,
     attestation: StateBundleAttestation,
-    refusal: Option<StateBundleError>,
+    /// The admission refusal, wrapped once when inspected so a private
+    /// backup holding this bundle reports the same value as its own.
+    refusal: Option<InnerAdmissionRefusal>,
 }
 
 impl StateBundleFacts {
@@ -249,7 +252,25 @@ impl StateBundleFacts {
     /// outer record authenticated the manifest bytes.
     #[must_use]
     pub const fn refusal(&self) -> Option<&StateBundleError> {
-        self.refusal.as_ref()
+        match &self.refusal {
+            Some(refusal) => refusal.state_bundle(),
+            None => None,
+        }
+    }
+
+    /// Decoded manifest these facts report.
+    pub(crate) const fn manifest(&self) -> &StateBundleManifest {
+        &self.manifest
+    }
+
+    /// [`Self::refusal`] as the refusal of a private backup that holds this
+    /// bundle, so the backup never decides the bundle's admission a second
+    /// time.
+    pub(crate) const fn backup_refusal(&self) -> Option<&RecoveryArchiveError> {
+        match &self.refusal {
+            Some(refusal) => Some(refusal.backup()),
+            None => None,
+        }
     }
 }
 
@@ -368,7 +389,8 @@ pub(crate) fn inspect_manifest_bytes(
     let manifest: StateBundleManifest = serde_json::from_slice(encoded).map_err(decode_error)?;
     let refusal = manifest
         .validate_admission(root, expected_network, additional_root_entries)
-        .err();
+        .err()
+        .map(InnerAdmissionRefusal::new);
     Ok(StateBundleInspection::Decoded(Box::new(StateBundleFacts {
         manifest,
         attestation,
@@ -793,6 +815,15 @@ pub(crate) mod tests {
             .err()
             .ok_or("admission accepted an incomplete bundle")?;
         assert_eq!(refusal.to_string(), admitted.to_string());
+        // A bare bundle prints its refusal as admission gives it.
+        assert!(
+            format!("{facts:?}").contains(&format!("refusal: Some({admitted:?})")),
+            "{facts:?}"
+        );
+        assert!(facts.backup_refusal().is_some_and(|backup| matches!(
+            backup,
+            RecoveryArchiveError::StateBundle { source } if std::ptr::eq(source, refusal)
+        )));
         Ok(())
     }
 

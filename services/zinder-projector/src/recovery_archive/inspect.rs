@@ -9,7 +9,7 @@ use zinder_store::CanonicalConstructionManifestBinding;
 
 use crate::state_bundle::{
     BundleRoot, JsonObject, ManifestBytes, STATE_BUNDLE_MANIFEST_MAX_BYTES, StateBundleAttestation,
-    StateBundleInspection, StateBundleManifest, inspect_manifest_bytes,
+    StateBundleError, StateBundleInspection, StateBundleManifest, inspect_manifest_bytes,
 };
 
 use super::{
@@ -52,12 +52,69 @@ pub enum RecoveryArchiveInspection {
 /// captured, and the binding between them are separate facts. The inner
 /// facts are reported only after the trusted outer manifest authenticates
 /// the inner manifest bytes.
-#[derive(Debug)]
 pub struct RecoveryArchiveFacts {
     payload_file_count: u64,
     payload_byte_length: u64,
     state_bundle: Option<StateBundleInspection>,
-    refusal: Option<RecoveryArchiveError>,
+    /// A refusal of the backup itself, or of a binding between its
+    /// manifests. An inner admission refusal is held by the decoded inner
+    /// report instead.
+    archive_refusal: Option<RecoveryArchiveError>,
+}
+
+/// Prints the refusal [`RecoveryArchiveFacts::refusal`] reports.
+#[allow(
+    clippy::missing_fields_in_debug,
+    reason = "`refusal` prints `archive_refusal`, or the inner refusal it falls back to"
+)]
+impl std::fmt::Debug for RecoveryArchiveFacts {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RecoveryArchiveFacts")
+            .field("payload_file_count", &self.payload_file_count)
+            .field("payload_byte_length", &self.payload_byte_length)
+            .field("state_bundle", &self.state_bundle)
+            .field("refusal", &self.refusal())
+            .finish()
+    }
+}
+
+/// An inner state-bundle refusal wrapped once as the backup's own refusal.
+///
+/// The decoded inner report owns it, so [`RecoveryArchiveFacts::refusal`] and
+/// the inner [`crate::state_bundle::StateBundleFacts::refusal`] report the
+/// same value instead of two admissions of the same bytes.
+pub(crate) struct InnerAdmissionRefusal(RecoveryArchiveError);
+
+impl InnerAdmissionRefusal {
+    /// Wraps an inner admission refusal; this is the only constructor.
+    pub(crate) const fn new(source: StateBundleError) -> Self {
+        Self(RecoveryArchiveError::StateBundle { source })
+    }
+
+    /// The refusal as the backup reports it.
+    pub(crate) const fn backup(&self) -> &RecoveryArchiveError {
+        &self.0
+    }
+
+    /// The refusal as the inner report gives it; [`Self::new`] makes it
+    /// always present.
+    pub(crate) const fn state_bundle(&self) -> Option<&StateBundleError> {
+        let RecoveryArchiveError::StateBundle { source } = &self.0 else {
+            return None;
+        };
+        Some(source)
+    }
+}
+
+/// Prints the inner refusal, as the inner report gives it.
+impl std::fmt::Debug for InnerAdmissionRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.state_bundle() {
+            Some(source) => source.fmt(formatter),
+            None => self.0.fmt(formatter),
+        }
+    }
 }
 
 impl RecoveryArchiveFacts {
@@ -98,9 +155,18 @@ impl RecoveryArchiveFacts {
     /// backup: it does not check payload bytes or the receiving deployment's
     /// configuration, and [`super::verify_private_backup`] still checks every
     /// payload byte and cold-admits both databases.
+    ///
+    /// An inner admission refusal is reported as
+    /// [`RecoveryArchiveError::StateBundle`] holding the same value the
+    /// inner report's [`crate::state_bundle::StateBundleFacts::refusal`]
+    /// gives, so the two never disagree.
     #[must_use]
     pub const fn refusal(&self) -> Option<&RecoveryArchiveError> {
-        self.refusal.as_ref()
+        match (&self.archive_refusal, &self.state_bundle) {
+            (Some(refusal), _) => Some(refusal),
+            (None, Some(StateBundleInspection::Decoded(inner))) => inner.backup_refusal(),
+            (None, Some(StateBundleInspection::UnsupportedFormat { .. }) | None) => None,
+        }
     }
 }
 
@@ -123,14 +189,16 @@ struct ManifestFormatProbe {
 /// Inspection then reads the inner state-bundle manifest once, as a regular
 /// unlinked file within its byte limit, and checks those bytes against the
 /// SHA-256 the outer manifest commits before decoding them. The inner facts
-/// and the refusal both come from those exact bytes. When the outer manifest
-/// is refused, a missing, unreadable, unauthenticated, or malformed inner
-/// manifest leaves [`RecoveryArchiveFacts::state_bundle`] empty and the outer
-/// refusal is reported. When no earlier check refuses the backup,
-/// inspection reads the canonical construction-manifest sidecar once, under
-/// the same file rules and the sidecar's byte limit, and checks its
-/// domain-separated SHA-256 against the digest the inner manifest commits
-/// before decoding those bytes. Inspection reads only the two manifests and
+/// and the refusal both come from those exact bytes. The inner fields and the
+/// archive's top-level entries are validated once, and the backup reports
+/// that one result, so a later change to those entries is not seen. When the
+/// outer manifest is refused, a missing, unreadable, unauthenticated, or
+/// malformed inner manifest leaves [`RecoveryArchiveFacts::state_bundle`]
+/// empty and the outer refusal is reported. When no earlier check refuses
+/// the backup, inspection reads the canonical construction-manifest sidecar
+/// once, under the same file rules and the sidecar's byte limit, and checks
+/// its domain-separated SHA-256 against the digest the inner manifest
+/// commits before decoding those bytes. Inspection reads only the two manifests and
 /// that sidecar, and never walks, copies, or opens the payload.
 ///
 /// On Unix, inspection opens the archive directory once and holds it open
@@ -227,6 +295,18 @@ fn inspect_opened_archive(
     network: Network,
     expected_sha256: &[u8; 32],
 ) -> Result<RecoveryArchiveInspection, RecoveryArchiveError> {
+    inspect_opened_archive_observed(archive, network, expected_sha256, || ())
+}
+
+/// [`inspect_opened_archive`], calling `after_inner_inspection` once the
+/// inner manifest is decoded and validated, so tests can change the archive
+/// there.
+fn inspect_opened_archive_observed(
+    archive: &BundleRoot,
+    network: Network,
+    expected_sha256: &[u8; 32],
+    after_inner_inspection: impl FnOnce(),
+) -> Result<RecoveryArchiveInspection, RecoveryArchiveError> {
     let (manifest_path, encoded) = read_archive_entry(
         archive,
         RECOVERY_ARCHIVE_MANIFEST_FILE_NAME,
@@ -253,13 +333,13 @@ fn inspect_opened_archive(
     let manifest: RecoveryArchiveManifest =
         serde_json::from_slice(&encoded).map_err(decode_error)?;
     let outer_refusal = validate_decoded_manifest(&manifest, None, network).err();
-    let facts = |state_bundle, refusal| {
+    let facts = |state_bundle, archive_refusal| {
         Ok(RecoveryArchiveInspection::Decoded(Box::new(
             RecoveryArchiveFacts {
                 payload_file_count: manifest.payload_file_count,
                 payload_byte_length: manifest.payload_byte_length,
                 state_bundle,
-                refusal,
+                archive_refusal,
             },
         )))
     };
@@ -270,23 +350,59 @@ fn inspect_opened_archive(
             return outer_refusal.map_or(Err(error), |outer| facts(None, Some(outer)));
         }
     };
-    let refusal = outer_refusal.or_else(|| {
-        StateBundleManifest::admit_manifest_bytes(
-            archive,
-            &inner.path,
-            &inner.encoded,
-            network,
-            &ROOT_ENTRIES,
-        )
-        .map_err(RecoveryArchiveError::from)
-        .and_then(|admitted| {
-            bind_inner_manifest(&manifest, &admitted)?;
-            bind_committed_construction_manifest(archive, &admitted)?;
-            bind_checkpoint_database_identities(&manifest, &admitted)
-        })
-        .err()
-    });
-    facts(Some(inner.inspection), refusal)
+    after_inner_inspection();
+    let archive_refusal =
+        outer_refusal.or_else(|| bind_inspected_inner(archive, &manifest, &inner, network).err());
+    facts(Some(inner.inspection), archive_refusal)
+}
+
+/// Binds the inspected inner manifest to the outer manifest, returning the
+/// first refusal the backup itself owns.
+///
+/// A decoded inner manifest was already validated, with the archive's
+/// top-level entries, when it was inspected, and that one decision is
+/// reused. A refused one is not bound: the inner report holds its refusal
+/// already wrapped as the backup's own, and [`RecoveryArchiveFacts::refusal`]
+/// reports it from there. An admitted one is bound as decoded, so the backup
+/// and inner reports cannot disagree however the archive changes in between.
+/// Only an inner manifest in a format inspection does not decode is admitted
+/// here, from the same bytes.
+fn bind_inspected_inner(
+    archive: &BundleRoot,
+    manifest: &RecoveryArchiveManifest,
+    inner: &InnerManifest,
+    network: Network,
+) -> Result<(), RecoveryArchiveError> {
+    match &inner.inspection {
+        StateBundleInspection::Decoded(facts) if facts.refusal().is_some() => Ok(()),
+        StateBundleInspection::Decoded(facts) => {
+            bind_admitted_inner(archive, manifest, facts.manifest())
+        }
+        StateBundleInspection::UnsupportedFormat { .. } => {
+            StateBundleManifest::admit_manifest_bytes(
+                archive,
+                &inner.path,
+                &inner.encoded,
+                network,
+                &ROOT_ENTRIES,
+            )
+            .map_err(RecoveryArchiveError::from)
+            .and_then(|admitted| bind_admitted_inner(archive, manifest, &admitted))
+        }
+    }
+}
+
+/// Binds an admitted inner manifest to the outer manifest, the committed
+/// construction-manifest sidecar, and the checkpoint database identities,
+/// in verification order.
+fn bind_admitted_inner(
+    archive: &BundleRoot,
+    manifest: &RecoveryArchiveManifest,
+    admitted: &StateBundleManifest,
+) -> Result<(), RecoveryArchiveError> {
+    bind_inner_manifest(manifest, admitted)?;
+    bind_committed_construction_manifest(archive, admitted)?;
+    bind_checkpoint_database_identities(manifest, admitted)
 }
 
 /// Inner manifest bytes the outer manifest authenticated, with their report.
@@ -769,6 +885,112 @@ mod tests {
                     if entry == DECOY_ENTRY
             ),
             "{error:?}"
+        );
+        Ok(())
+    }
+
+    /// Inspects `archive`, letting `change` alter it once the inner manifest
+    /// is decoded and validated, and returns the backup's refusal with the
+    /// inner manifest's own.
+    fn inspect_changing_entries(
+        archive: &Path,
+        expected: &[u8; 32],
+        change: impl FnOnce() -> std::io::Result<()>,
+    ) -> TestResult<Box<RecoveryArchiveFacts>> {
+        let root = open_archive_root(archive)?;
+        let mut changed = None;
+        let inspected =
+            inspect_opened_archive_observed(&root, Network::ZcashRegtest, expected, || {
+                changed = Some(change());
+            })?;
+        changed.ok_or("the inner manifest was not inspected")??;
+        match inspected {
+            RecoveryArchiveInspection::Decoded(facts) => Ok(facts),
+            RecoveryArchiveInspection::UnsupportedFormat { .. } => {
+                Err("the authentic backup was not decoded".into())
+            }
+        }
+    }
+
+    /// The inner manifest's own refusal in `facts`.
+    fn inner_refusal(
+        facts: &RecoveryArchiveFacts,
+    ) -> TestResult<Option<&crate::state_bundle::StateBundleError>> {
+        match facts.state_bundle() {
+            Some(StateBundleInspection::Decoded(inner)) => Ok(inner.refusal()),
+            other => Err(format!("the inner manifest was not decoded: {other:?}").into()),
+        }
+    }
+
+    #[test]
+    fn inspection_decides_the_inner_layout_once_when_entries_change_afterwards() -> TestResult {
+        // An entry added after the inner layout was admitted is not seen: the
+        // backup is refused on its committed sidecar, as the inner report says.
+        let scratch = TempDir::new()?;
+        let (archive, expected) = committed_backup(scratch.path())?;
+        let facts = inspect_changing_entries(&archive, &expected, || {
+            fs::write(archive.join(DECOY_ENTRY), b"")
+        })?;
+        assert!(inner_refusal(&facts)?.is_none(), "{facts:?}");
+        assert!(
+            matches!(
+                facts.refusal(),
+                Some(RecoveryArchiveError::ConstructionManifest(_))
+            ),
+            "{facts:?}"
+        );
+
+        // An entry removed after the inner layout was refused is still
+        // refused: the backup reports the inner refusal itself.
+        let scratch = TempDir::new()?;
+        let (archive, expected) = committed_backup(scratch.path())?;
+        fs::write(archive.join(DECOY_ENTRY), b"")?;
+        let facts = inspect_changing_entries(&archive, &expected, || {
+            fs::remove_file(archive.join(DECOY_ENTRY))
+        })?;
+        let inner = inner_refusal(&facts)?.ok_or("the extra entry was admitted")?;
+        assert!(
+            matches!(
+                inner,
+                crate::state_bundle::StateBundleError::UnexpectedEntry { entry, .. }
+                    if entry == DECOY_ENTRY
+            ),
+            "{facts:?}"
+        );
+        let Some(RecoveryArchiveError::StateBundle { source }) = facts.refusal() else {
+            return Err(format!("the backup did not report the inner refusal: {facts:?}").into());
+        };
+        assert!(
+            std::ptr::eq(source, inner),
+            "the backup and inner reports hold two refusals: {facts:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inspection_reports_the_outer_refusal_before_a_refused_inner_manifest() -> TestResult {
+        let scratch = TempDir::new()?;
+        let (archive, expected) = committed_backup(scratch.path())?;
+        fs::write(archive.join(DECOY_ENTRY), b"")?;
+        let RecoveryArchiveInspection::Decoded(facts) =
+            inspect_private_backup(&archive, Network::ZcashTestnet, &expected)?
+        else {
+            return Err("the authentic backup was not decoded".into());
+        };
+        // The inner manifest is refused and still reported, but the backup
+        // reports the outer refusal, which comes first.
+        assert!(inner_refusal(&facts)?.is_some(), "{facts:?}");
+        assert!(
+            matches!(
+                facts.refusal(),
+                Some(RecoveryArchiveError::Contract { reason })
+                    if reason == "recovery archive network does not match"
+            ),
+            "{facts:?}"
+        );
+        assert!(
+            format!("{facts:?}").contains("refusal: Some(Contract"),
+            "{facts:?}"
         );
         Ok(())
     }

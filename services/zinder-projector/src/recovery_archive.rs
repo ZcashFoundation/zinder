@@ -47,6 +47,7 @@ use workspace::{
     create_private_directory, create_private_file, publish_directory, with_private_workspace,
 };
 
+pub(crate) use inspect::InnerAdmissionRefusal;
 pub use inspect::{RecoveryArchiveFacts, RecoveryArchiveInspection, inspect_private_backup};
 pub use restore::{restore_private_backup, verify_private_backup};
 

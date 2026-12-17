@@ -1077,9 +1077,14 @@ verification checks them. The backup inspection then reads the inner
 state-bundle manifest once, as a regular file that is neither a symlink nor a
 hard link, and checks those bytes against the SHA-256 the outer manifest
 commits before decoding them. Every inner fact and refusal comes from those
-same bytes. When the outer manifest is refused and the inner one cannot be
-read, authenticated, or decoded, inspection reports the outer refusal and no
-inner facts. When no earlier check refuses the backup, inspection reads the
+same bytes. The inner fields and the archive's top-level entries are checked
+once, and the backup reports that one result: unless the outer manifest is
+refused first, an inner refusal is the backup's refusal, and an admitted inner
+manifest is the one bound to the outer manifest and the sidecar. An entry that
+changes after that check is not seen, so the two reports never disagree,
+though they need not match a later read. When the outer manifest is refused
+and the inner one cannot be read, authenticated, or decoded, inspection
+reports the outer refusal and no inner facts. When no earlier check refuses the backup, inspection reads the
 canonical construction-manifest sidecar once, under the same file rules and
 the sidecar's 64 MiB limit. On Unix, a backup inspection and a bare
 bundle read or inspection each open their root once and hold it open until
