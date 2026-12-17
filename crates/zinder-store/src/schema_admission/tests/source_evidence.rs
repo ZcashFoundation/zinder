@@ -138,12 +138,15 @@ fn a_finished_stage_switches_only_on_current_evidence() -> TestResult {
             let observation = staged_with(&beside, ready(staged), found);
             let assessment = context.assess(observation);
             let work = match standing {
-                SourceStanding::Unknown => SchemaWork::CheckStagedSource(staged),
+                SourceStanding::Unknown | SourceStanding::ConsumerHistoryUnproven => {
+                    SchemaWork::CheckStagedSource(staged)
+                }
                 SourceStanding::Current => SchemaWork::PromoteDerived(staged),
                 SourceStanding::BehindActive
                 | SourceStanding::BehindSource
                 | SourceStanding::FenceReorganized
-                | SourceStanding::TransitionUnfinished => SchemaWork::CatchUpDerived(staged),
+                | SourceStanding::TransitionUnfinished
+                | SourceStanding::ConsumerHistoryBehind => SchemaWork::CatchUpDerived(staged),
                 SourceStanding::CursorExpired
                 | SourceStanding::CursorExhausted
                 | SourceStanding::FenceDiverged
@@ -281,12 +284,15 @@ fn evidence_never_lets_another_schema_switch_or_replace() -> TestResult {
             // The blocked work is what the stage's own writer would do with
             // this evidence, never a promotion the evidence does not allow.
             let work = match standing {
-                SourceStanding::Unknown => SchemaWork::CheckStagedSource(newer),
+                SourceStanding::Unknown | SourceStanding::ConsumerHistoryUnproven => {
+                    SchemaWork::CheckStagedSource(newer)
+                }
                 SourceStanding::Current => SchemaWork::PromoteDerived(newer),
                 SourceStanding::BehindActive
                 | SourceStanding::BehindSource
                 | SourceStanding::FenceReorganized
-                | SourceStanding::TransitionUnfinished => SchemaWork::CatchUpDerived(newer),
+                | SourceStanding::TransitionUnfinished
+                | SourceStanding::ConsumerHistoryBehind => SchemaWork::CatchUpDerived(newer),
                 SourceStanding::CursorExpired
                 | SourceStanding::CursorExhausted
                 | SourceStanding::FenceDiverged
