@@ -782,7 +782,7 @@ fn standing_needs_a_valid_active_header() -> TestResult {
     let lagging = evidence_for(SourceStanding::BehindActive)?;
     for contents in [
         StoreContents::Empty,
-        StoreContents::PreBaseline,
+        StoreContents::Unrecognized,
         StoreContents::InvalidHeader {
             defect: HeaderDefect::MissingHeader,
         },

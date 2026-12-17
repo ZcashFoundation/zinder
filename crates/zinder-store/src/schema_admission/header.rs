@@ -84,8 +84,7 @@ impl StoreIdentity {
 pub enum HeaderDefect {
     /// No header exists, but the store holds metadata that only a 1.x store
     /// writes, such as a migration journal. The store is incomplete or
-    /// damaged rather than pre-baseline, whatever earlier layout it also
-    /// resembles.
+    /// damaged.
     #[error("store header is missing beside 1.x store metadata")]
     MissingHeader,
     /// The record does not start with [`STORE_HEADER_MAGIC`].
@@ -182,12 +181,7 @@ impl StoreHeader {
     /// its own single-row header table. The schema owner writes it when it
     /// provisions the schema and changes S and F only in an upgrade step;
     /// it is immutable to every runtime role. It is separate from the
-    /// writer's control records. The 0.x schemas have
-    /// no such row: they record the network only in writer control records
-    /// (`store_metadata.network` as text in the canonical schema,
-    /// `wallet_control.network_id` as `INT4` in the wallet schema), which
-    /// this function never reads, so a 0.x store is
-    /// [`PreBaseline`](super::StoreContents::PreBaseline).
+    /// writer's control records.
     ///
     /// # Errors
     ///
