@@ -19,11 +19,19 @@
 //! transactions, several post-quantum inputs or outputs, ZIP 233 NSM
 //! bundles, and lockbox deposits, and queries every fixture address.
 //!
+//! `GetMempoolTx` compares a mempool both servers list transactions from:
+//! through NU7 a spend of the parity transparent address that the test sends
+//! through Zinder, and on the NU8 fixture the version 7 transactions of its
+//! last block, which the loader leaves pending with
+//! `NU8_FIXTURE_PENDING_LAST_BLOCK=1`. Exclusion suffixes come from their
+//! txids.
+//!
 //! [`KNOWN_DIVERGENCES`] lists every current difference: deliberate ones,
 //! which the compatibility reference documents and #1379 approves, and gaps
-//! that an issue fixes. A listed case that still differs logs KNOWN. An
-//! entry whose cases all match fails as stale, and an entry that covers no
-//! case fails as unmatched.
+//! that an issue fixes. Each entry names the fields its cases may differ in.
+//! A covered case that differs only there logs KNOWN; any other difference,
+//! or a call that times out, fails. An entry whose cases all match fails as
+//! stale, and an entry that covers no case fails as unmatched.
 //!
 //! The suite reads the same endpoints as `parity_against_lightwalletd`:
 //! `ZINDER_TEST_PARITY_ZINDER_ADDR` and `ZINDER_TEST_PARITY_LIGHTWALLETD_ADDR`.
@@ -33,15 +41,19 @@
     reason = "Live parity test names describe the compared method."
 )]
 
-use std::{collections::BTreeSet, fmt::Debug};
+use std::{
+    collections::BTreeSet,
+    fmt::Debug,
+    time::{Duration, Instant},
+};
 
-use eyre::{Result, eyre};
+use eyre::{Result, ensure, eyre};
 use serde_json::Value as JsonValue;
 use tonic::transport::Channel;
 use zebra_chain::{
     parameters::NetworkKind as ZebraNetworkKind, transparent::Address as ZebraTransparentAddress,
 };
-use zinder_core::{Network, NetworkUpgradeActivations};
+use zinder_core::{BlockHeight, Network, NetworkUpgradeActivations};
 use zinder_proto::compat::lightwalletd::{
     self, BlockId, BlockRange, ChainSpec, Empty, PoolType,
     compact_tx_streamer_client::CompactTxStreamerClient,
@@ -52,9 +64,12 @@ use zinder_testkit::{
     live::{LiveTestEnv, init, require_live_for},
 };
 
-use super::parity_against_lightwalletd::{open_parity_clients, parity_transparent_address};
+use super::parity_against_lightwalletd::{
+    broadcast_parity_transparent_spend, open_parity_clients, parity_transparent_address,
+};
 use crate::common::wire_diff::{
-    CaseVerdict, FieldDifference, Observed, first_difference, judge, observe_stream, observe_unary,
+    CaseOutcome, CaseVerdict, Expectation, ExpectedDifference, FieldDifference, Observed,
+    StreamEnd, judge, observe_stream, observe_unary,
 };
 
 /// The methods the suite compares. A closed set, so a known divergence
@@ -111,17 +126,19 @@ impl std::fmt::Display for DivergenceKind {
 }
 
 /// Cases whose difference is known: every case of `method` whose name
-/// contains `case_contains`, on `chain`.
+/// contains `case_contains`, on `chain`. A covered case may differ only in
+/// `differences`; any other difference fails it.
 struct KnownDivergence {
     method: Method,
     case_contains: &'static str,
     chain: DivergenceChain,
     kind: DivergenceKind,
+    differences: &'static [ExpectedDifference],
 }
 
 const fn gap(
     method: Method,
-    case_contains: &'static str,
+    (case_contains, differences): (&'static str, &'static [ExpectedDifference]),
     chain: DivergenceChain,
     issue: u32,
 ) -> KnownDivergence {
@@ -130,12 +147,13 @@ const fn gap(
         case_contains,
         chain,
         kind: DivergenceKind::Gap { issue },
+        differences,
     }
 }
 
 const fn deliberate(
     method: Method,
-    case_contains: &'static str,
+    (case_contains, differences): (&'static str, &'static [ExpectedDifference]),
     contract: &'static str,
 ) -> KnownDivergence {
     KnownDivergence {
@@ -143,74 +161,130 @@ const fn deliberate(
         case_contains,
         chain: DivergenceChain::Any,
         kind: DivergenceKind::Deliberate { contract },
+        differences,
     }
 }
+
+const fn expect(
+    path: &'static str,
+    zinder: &'static str,
+    reference: &'static str,
+) -> ExpectedDifference {
+    ExpectedDifference {
+        path,
+        zinder,
+        reference,
+    }
+}
+
+// The cases each known divergence covers, and the only differences they may
+// show. A rendering is matched by its start; an empty start matches any.
+
+/// Zinder refuses a Mainnet t-address on Regtest; the reference serves it as
+/// an address without history.
+const MAINNET_ADDRESS_STREAM: (&str, &[ExpectedDifference]) = (
+    "malformed mainnet t-address",
+    &[expect("Stream.end", "Failed(InvalidArgument)", "Completed")],
+);
+const MAINNET_ADDRESS_BALANCE: (&str, &[ExpectedDifference]) = (
+    "malformed mainnet t-address",
+    &[expect(
+        "",
+        "Status(InvalidArgument)",
+        "Reply(Balance { value_zat: 0 })",
+    )],
+);
+const MAINNET_ADDRESS_UTXOS: (&str, &[ExpectedDifference]) = (
+    "malformed mainnet t-address",
+    &[expect(
+        "",
+        "Status(InvalidArgument)",
+        "Reply(GetAddressUtxosReplyList { address_utxos: [] })",
+    )],
+);
+/// Zinder answers a bad checksum with `INVALID_ARGUMENT`; the reference
+/// with `UNKNOWN`.
+const BAD_CHECKSUM_STATUS: (&str, &[ExpectedDifference]) = (
+    "malformed bad checksum",
+    &[expect("Status", "InvalidArgument", "Unknown")],
+);
+const BAD_CHECKSUM_STREAM: (&str, &[ExpectedDifference]) = (
+    "malformed bad checksum",
+    &[expect("Stream.end", "InvalidArgument", "Unknown")],
+);
+/// Before NU8 Zinder refuses `PQ_TRANSPARENT` with UNIMPLEMENTED before any
+/// message; the reference serves the selection.
+const PQ_POOL_REFUSED: [ExpectedDifference; 2] = [
+    expect("Stream.messages", "[]", "["),
+    expect("Stream.end", "Failed(Unimplemented)", "Completed"),
+];
 
 /// Differences between Zinder and the pinned reference.
 ///
 /// A gap is removed in the change that fixes it; a deliberate difference
-/// stays while the documented contract holds. The suite fails when an
-/// entry's cases all match the reference, or when an entry covers no case.
+/// stays while the documented contract holds. The suite fails when a covered
+/// case differs in a way its entry does not list, when an entry's cases all
+/// match the reference, or when an entry covers no case.
 const KNOWN_DIVERGENCES: &[KnownDivergence] = &[
     // Invalid transparent addresses: the reference answers a bad checksum
     // with UNKNOWN and serves a Mainnet address on Regtest as empty.
     gap(
         Method::GetTaddressTxids,
-        "malformed mainnet t-address",
+        MAINNET_ADDRESS_STREAM,
         DivergenceChain::Any,
         1376,
     ),
     gap(
         Method::GetTaddressTransactions,
-        "malformed mainnet t-address",
+        MAINNET_ADDRESS_STREAM,
         DivergenceChain::Any,
         1376,
     ),
     gap(
         Method::GetTaddressBalance,
-        "malformed bad checksum",
+        BAD_CHECKSUM_STATUS,
         DivergenceChain::Any,
         1376,
     ),
     gap(
         Method::GetTaddressBalance,
-        "malformed mainnet t-address",
+        MAINNET_ADDRESS_BALANCE,
         DivergenceChain::Any,
         1376,
     ),
     gap(
         Method::GetTaddressBalanceStream,
-        "malformed bad checksum",
+        BAD_CHECKSUM_STATUS,
         DivergenceChain::Any,
         1376,
     ),
     gap(
         Method::GetTaddressBalanceStream,
-        "malformed mainnet t-address",
+        MAINNET_ADDRESS_BALANCE,
         DivergenceChain::Any,
         1376,
     ),
     gap(
         Method::GetAddressUtxos,
-        "malformed bad checksum",
+        BAD_CHECKSUM_STATUS,
         DivergenceChain::Any,
         1376,
     ),
     gap(
         Method::GetAddressUtxos,
-        "malformed mainnet t-address",
+        MAINNET_ADDRESS_UTXOS,
         DivergenceChain::Any,
         1376,
     ),
     gap(
         Method::GetAddressUtxosStream,
-        "malformed bad checksum",
+        BAD_CHECKSUM_STREAM,
         DivergenceChain::Any,
         1376,
     ),
     gap(
         Method::GetAddressUtxosStream,
-        "malformed mainnet t-address",
+        MAINNET_ADDRESS_STREAM,
         DivergenceChain::Any,
         1376,
     ),
@@ -218,31 +292,34 @@ const KNOWN_DIVERGENCES: &[KnownDivergence] = &[
     // PQ_TRANSPARENT with UNIMPLEMENTED; the reference advertises true.
     gap(
         Method::GetLightdInfo,
-        "capability flags",
+        (
+            "capability flags",
+            &[expect("Reply.pq_compact_support", "false", "true")],
+        ),
         DivergenceChain::BeforeNu8,
         1377,
     ),
     gap(
         Method::GetBlockRange,
-        "pq transparent",
+        ("pq transparent", &PQ_POOL_REFUSED),
         DivergenceChain::BeforeNu8,
         1377,
     ),
     gap(
         Method::GetBlockRange,
-        "every pool",
+        ("every pool", &PQ_POOL_REFUSED),
         DivergenceChain::BeforeNu8,
         1377,
     ),
     gap(
         Method::GetMempoolTx,
-        "pq transparent",
+        ("pq transparent", &PQ_POOL_REFUSED),
         DivergenceChain::BeforeNu8,
         1377,
     ),
     gap(
         Method::GetMempoolTx,
-        "every pool",
+        ("every pool", &PQ_POOL_REFUSED),
         DivergenceChain::BeforeNu8,
         1377,
     ),
@@ -250,21 +327,34 @@ const KNOWN_DIVERGENCES: &[KnownDivergence] = &[
     // reference reports `regtest`.
     deliberate(
         Method::GetLightdInfo,
-        "chain name",
+        (
+            "chain name",
+            &[expect("Reply.chain_name", "\"test\"", "\"regtest\"")],
+        ),
         "getlightdinfo-and-getlatestblock",
     ),
     // Zinder serves a block hash selector, which the reference refuses with
     // INVALID_ARGUMENT.
     deliberate(
         Method::GetBlock,
-        "hash of the common tip",
+        (
+            "hash of the common tip",
+            &[expect(
+                "",
+                "Reply(CompactBlock {",
+                "Status(InvalidArgument)",
+            )],
+        ),
         "getblock-and-getblocknullifiers",
     ),
     // Zinder refuses a range past the tip before sending any block; the
     // reference streams the blocks up to its tip before OUT_OF_RANGE.
     deliberate(
         Method::GetBlockRange,
-        "range ending past the tip",
+        (
+            "range ending past the tip",
+            &[expect("Stream.messages", "[]", "[CompactBlock {")],
+        ),
         "getblockrange-and-getblockrangenullifiers",
     ),
 ];
@@ -354,9 +444,20 @@ struct FenceAddress {
     address: String,
 }
 
+/// A fixture transaction the node holds in its mempool.
+struct PendingFixtureTransaction {
+    /// Transaction id in the byte order `CompactTx.txid` carries.
+    txid: Vec<u8>,
+    /// Whether it spends or creates post-quantum outputs.
+    post_quantum: bool,
+}
+
 /// The chain both servers serve, and the requests derived from it.
 struct Fence {
     nu8_fixture: bool,
+    /// The NU8 fixture's transactions above the tip, which the node holds in
+    /// its mempool when the fixture was loaded with its last block pending.
+    pending_fixture: Vec<PendingFixtureTransaction>,
     tip: u64,
     tip_hash: Vec<u8>,
     heights: Vec<FenceHeight>,
@@ -394,7 +495,7 @@ impl Fence {
 struct MethodReport {
     method: Method,
     nu8_fixture: bool,
-    outcomes: Vec<(String, Option<FieldDifference>)>,
+    outcomes: Vec<(String, CaseOutcome)>,
 }
 
 impl MethodReport {
@@ -411,8 +512,8 @@ impl MethodReport {
         case: impl Into<String>,
         (zinder, reference): (Observed<T>, Observed<T>),
     ) {
-        let difference = first_difference(&zinder, &reference);
-        self.outcomes.push((case.into(), difference));
+        let outcome = CaseOutcome::of(&zinder, &reference);
+        self.outcomes.push((case.into(), outcome));
     }
 
     fn known_divergences(&self) -> Vec<&'static KnownDivergence> {
@@ -426,29 +527,40 @@ impl MethodReport {
             .collect()
     }
 
-    /// Logs one line per case, and fails when a case differs without a known
-    /// divergence, when every case of a known divergence matches, or when a
-    /// known divergence covers no case.
+    /// Logs one line per case, and fails when a case differs in a way no
+    /// known divergence lists, when a call times out, when every case of a
+    /// known divergence matches, or when a known divergence covers no case.
     fn finish(self) -> Result<()> {
         let method = self.method;
         let known_divergences = self.known_divergences();
-        let patterns: Vec<&str> = known_divergences
+        let expectations: Vec<Expectation<'_>> = known_divergences
             .iter()
-            .map(|known| known.case_contains)
+            .map(|known| Expectation {
+                case_contains: known.case_contains,
+                differences: known.differences,
+            })
             .collect();
         let case_count = self.outcomes.len();
-        let judgement = judge(self.outcomes, &patterns);
+        let judgement = judge(self.outcomes, &expectations);
         let mut failures = Vec::new();
         for (case, verdict) in &judgement.verdicts {
             match verdict {
                 CaseVerdict::Matches => tracing::info!("PASS {method:?} {case}"),
-                CaseVerdict::Expected(position, difference) => tracing::info!(
-                    "KNOWN ({}) {method:?} {case}: {difference}",
-                    known_divergences[*position].kind
+                CaseVerdict::Expected(position, differences) => tracing::info!(
+                    "KNOWN ({}) {method:?} {case}: {}",
+                    known_divergences[*position].kind,
+                    joined(differences)
                 ),
                 CaseVerdict::Differs(difference) => {
                     tracing::error!("FAIL {method:?} {case}: {difference}");
                     failures.push(format!("  FAIL {case}: {difference}"));
+                }
+                CaseVerdict::TimedOut(difference) => {
+                    let shown = difference.as_ref().map_or_else(String::new, |difference| {
+                        format!("; first difference {difference}")
+                    });
+                    tracing::error!("FAIL {method:?} {case}: a server timed out{shown}");
+                    failures.push(format!("  FAIL {case}: a server timed out{shown}"));
                 }
             }
         }
@@ -483,9 +595,17 @@ impl MethodReport {
     }
 }
 
+fn joined(differences: &[FieldDifference]) -> String {
+    differences
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// Opens both servers and derives the requests, or returns `None` when the
 /// live environment or either endpoint is absent.
-async fn open_fence() -> Result<Option<(Servers, Fence)>> {
+async fn open_fence() -> Result<Option<(Servers, Fence, LiveTestEnv)>> {
     let Some(env) = require_live_for(&[Network::ZcashRegtest])? else {
         return Ok(None);
     };
@@ -495,7 +615,7 @@ async fn open_fence() -> Result<Option<(Servers, Fence)>> {
     let mut servers = Servers { zinder, reference };
     let schedule = node_schedule(&env).await?;
     let fence = discover_fence(&mut servers, &schedule).await?;
-    Ok(Some((servers, fence)))
+    Ok(Some((servers, fence, env)))
 }
 
 async fn node_schedule(env: &LiveTestEnv) -> Result<NetworkUpgradeActivations> {
@@ -540,11 +660,13 @@ async fn discover_fence(
     let tip = reference_tip.height;
     let mut heights = boundary_heights(schedule, tip);
     let mut addresses = Vec::new();
+    let mut pending_fixture = Vec::new();
     let nu8_fixture = schedule
         .activation_height_by_name("NU8")
         .is_some_and(|nu8_height| u64::from(nu8_height.value()) <= tip);
     if nu8_fixture {
         let chain = Nu8RegtestChain::load()?;
+        pending_fixture = pending_fixture_transactions(&chain, tip)?;
         heights.extend(fixture_shape_heights(&chain, tip)?);
         addresses.extend(fixture_addresses(&chain)?);
     }
@@ -567,6 +689,7 @@ async fn discover_fence(
     addresses.extend(malformed_addresses());
     Ok(Fence {
         nu8_fixture,
+        pending_fixture,
         tip,
         tip_hash: reference_tip.hash,
         heights: deduplicated(heights),
@@ -598,7 +721,33 @@ fn boundary_heights(schedule: &NetworkUpgradeActivations, tip: u64) -> Vec<Fence
 /// Whether a fixture transaction has one shape the suite selects blocks by.
 type ShapePredicate = fn(&Nu8TransactionOracle) -> bool;
 
+/// The fixture block above `tip`, whose transactions the node holds pending
+/// when the fixture was loaded with `NU8_FIXTURE_PENDING_LAST_BLOCK=1`.
+fn pending_fixture_height(tip: u64) -> Result<BlockHeight> {
+    let height = u32::try_from(tip + 1).map_err(|_| eyre!("tip {tip} exceeds u32"))?;
+    Ok(BlockHeight::new(height))
+}
+
+fn pending_fixture_transactions(
+    chain: &Nu8RegtestChain,
+    tip: u64,
+) -> Result<Vec<PendingFixtureTransaction>> {
+    Ok(chain
+        .oracles(pending_fixture_height(tip)?)
+        .iter()
+        .filter(|oracle| !oracle.is_coinbase)
+        .map(|oracle| PendingFixtureTransaction {
+            txid: oracle.transaction_id.as_bytes().to_vec(),
+            post_quantum: !oracle.post_quantum_inputs.is_empty()
+                || !oracle.post_quantum_outputs.is_empty(),
+        })
+        .collect())
+}
+
 /// The first block holding each transaction shape the NU8 fixture covers.
+///
+/// A shape found only among the pending transactions of the block above the
+/// tip is covered by `GetMempoolTx` instead, and logged as such.
 fn fixture_shape_heights(chain: &Nu8RegtestChain, tip: u64) -> Result<Vec<FenceHeight>> {
     let shapes: [(&str, ShapePredicate); 8] = [
         ("legacy input with a pq output", |oracle| {
@@ -635,14 +784,23 @@ fn fixture_shape_heights(chain: &Nu8RegtestChain, tip: u64) -> Result<Vec<FenceH
             oracle.is_coinbase && !oracle.lockbox_deposits.is_empty()
         }),
     ];
+    let pending_height = pending_fixture_height(tip)?;
     let mut heights = Vec::new();
     for (label, matches) in shapes {
         let first = chain.source_blocks().keys().copied().find(|height| {
             u64::from(height.value()) <= tip && chain.oracles(*height).iter().any(matches)
         });
         let Some(height) = first else {
+            let pending = chain
+                .oracles(pending_height)
+                .iter()
+                .any(|oracle| !oracle.is_coinbase && matches(oracle));
+            if pending {
+                tracing::info!("fixture {label}: pending above the tip, covered by GetMempoolTx");
+                continue;
+            }
             return Err(eyre!(
-                "the NU8 fixture has no block with {label} at or below height {tip}"
+                "the NU8 fixture has no block with {label} at or below height {tip}, and no pending transaction with it"
             ));
         };
         heights.push(FenceHeight {
@@ -755,7 +913,7 @@ fn block_range(start: u64, end: u64, pool_types: &[i32]) -> BlockRange {
 #[ignore = "live parity test; see CLAUDE.md §Live Node Tests"]
 async fn get_block_matches_reference() -> Result<()> {
     let _guard = init();
-    let Some((servers, fence)) = open_fence().await? else {
+    let Some((servers, fence, _)) = open_fence().await? else {
         return Ok(());
     };
     let mut report = MethodReport::new(Method::GetBlock, &fence);
@@ -787,7 +945,7 @@ async fn get_block_matches_reference() -> Result<()> {
 #[ignore = "live parity test; see CLAUDE.md §Live Node Tests"]
 async fn get_block_range_matches_reference() -> Result<()> {
     let _guard = init();
-    let Some((servers, fence)) = open_fence().await? else {
+    let Some((servers, fence, _)) = open_fence().await? else {
         return Ok(());
     };
     let mut report = MethodReport::new(Method::GetBlockRange, &fence);
@@ -834,46 +992,163 @@ async fn get_block_range_matches_reference() -> Result<()> {
     report.finish()
 }
 
+/// How long both servers may take to list the seeded pending transactions.
+const MEMPOOL_WAIT: Duration = Duration::from_secs(60);
+
+fn mempool_request(
+    pool_types: &[i32],
+    exclude_txid_suffixes: Vec<Vec<u8>>,
+) -> lightwalletd::GetMempoolTxRequest {
+    lightwalletd::GetMempoolTxRequest {
+        exclude_txid_suffixes,
+        pool_types: pool_types.to_vec(),
+    }
+}
+
 #[tokio::test]
 #[ignore = "live parity test; see CLAUDE.md §Live Node Tests"]
 async fn get_mempool_tx_matches_reference() -> Result<()> {
     let _guard = init();
-    let Some((servers, fence)) = open_fence().await? else {
+    let Some((servers, fence, env)) = open_fence().await? else {
         return Ok(());
     };
-    let mut report = MethodReport::new(Method::GetMempoolTx, &fence);
-    let request = |pool_types: &[i32], exclude_txid_suffixes: Vec<Vec<u8>>| {
-        lightwalletd::GetMempoolTxRequest {
-            exclude_txid_suffixes,
-            pool_types: pool_types.to_vec(),
-        }
+    let pending = seed_mempool(&env, &servers, &fence).await?;
+    // The selection every seeded transaction appears under: a legacy spend
+    // has only transparent data, and the fixture's pending transactions
+    // carry post-quantum data too.
+    let (_, watched_pool_types) = if fence.nu8_fixture {
+        POOL_SELECTIONS[5]
+    } else {
+        POOL_SELECTIONS[1]
     };
+    wait_for_pending(&servers, &pending, watched_pool_types).await?;
+
+    let mut report = MethodReport::new(Method::GetMempoolTx, &fence);
     for (pools, pool_types) in POOL_SELECTIONS {
         report.record(
             pools,
             observe_both!(
                 servers,
                 stream get_mempool_tx,
-                request(pool_types, Vec::new())
+                mempool_request(pool_types, Vec::new())
             ),
         );
     }
-    for (label, suffix) in [
-        ("empty exclude suffix", Vec::new()),
-        ("one-byte exclude suffix", vec![0xab]),
-        ("full txid exclude suffix", vec![0xab; 32]),
-        ("oversized exclude suffix", vec![0xab; 33]),
+    let first = pending
+        .first()
+        .ok_or_else(|| eyre!("the mempool has no seeded transaction"))?;
+    let four_byte_suffix = first[first.len().saturating_sub(4)..].to_vec();
+    let oversized = [&[0_u8][..], first].concat();
+    for (label, suffixes) in [
+        ("an empty exclude suffix", vec![Vec::new()]),
+        ("every pending txid excluded", pending.clone()),
+        (
+            "a four-byte suffix of one pending txid excluded",
+            vec![four_byte_suffix],
+        ),
+        (
+            "a suffix no pending txid ends with excluded",
+            vec![suffix_of_no_txid(&pending)],
+        ),
+        ("an oversized exclude suffix", vec![oversized]),
     ] {
         report.record(
             label,
             observe_both!(
                 servers,
                 stream get_mempool_tx,
-                request(&[], vec![suffix.clone()])
+                mempool_request(watched_pool_types, suffixes.clone())
             ),
         );
     }
     report.finish()
+}
+
+/// Puts transactions in the node's mempool and returns their txids in the
+/// byte order `CompactTx.txid` carries.
+///
+/// On the NU8 fixture they are the version 7 transactions of the fixture's
+/// last block, which the loader leaves pending. On other chains the suite
+/// signs a spend of a mature output of the parity transparent address and
+/// sends it through Zinder.
+async fn seed_mempool(env: &LiveTestEnv, servers: &Servers, fence: &Fence) -> Result<Vec<Vec<u8>>> {
+    if fence.nu8_fixture {
+        ensure!(
+            !fence.pending_fixture.is_empty(),
+            "the NU8 fixture has no pending transactions above height {}; load it with \
+             NU8_FIXTURE_PENDING_LAST_BLOCK=1 so GetMempoolTx compares a non-empty mempool",
+            fence.tip
+        );
+        ensure!(
+            fence
+                .pending_fixture
+                .iter()
+                .any(|transaction| transaction.post_quantum),
+            "the pending NU8 fixture transactions carry no post-quantum data"
+        );
+        return Ok(fence
+            .pending_fixture
+            .iter()
+            .map(|transaction| transaction.txid.clone())
+            .collect());
+    }
+    let mut zinder = servers.zinder.clone();
+    let (transaction_id, _) =
+        broadcast_parity_transparent_spend(env, &mut zinder, fence.tip + 1).await?;
+    Ok(vec![transaction_id.as_bytes().to_vec()])
+}
+
+/// Waits until both servers list every pending transaction under
+/// `pool_types`.
+async fn wait_for_pending(
+    servers: &Servers,
+    pending: &[Vec<u8>],
+    pool_types: &[i32],
+) -> Result<()> {
+    let missing = |observed: &Observed<lightwalletd::CompactTx>| match observed {
+        Observed::Stream {
+            messages,
+            end: StreamEnd::Completed,
+        } => pending
+            .iter()
+            .filter(|txid| !messages.iter().any(|message| &message.txid == *txid))
+            .count(),
+        Observed::Reply(_) | Observed::Status(_) | Observed::Stream { .. } | Observed::TimedOut => {
+            pending.len()
+        }
+    };
+    let started = Instant::now();
+    loop {
+        let (zinder, reference) = observe_both!(
+            servers,
+            stream get_mempool_tx,
+            mempool_request(pool_types, Vec::new())
+        );
+        let (zinder_missing, reference_missing) = (missing(&zinder), missing(&reference));
+        if zinder_missing == 0 && reference_missing == 0 {
+            tracing::info!(
+                "both servers list the {} seeded pending transactions",
+                pending.len()
+            );
+            return Ok(());
+        }
+        if started.elapsed() >= MEMPOOL_WAIT {
+            return Err(eyre!(
+                "after {MEMPOOL_WAIT:?}, Zinder lacks {zinder_missing} and the reference lacks \
+                 {reference_missing} of the {} seeded pending transactions",
+                pending.len()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// A two-byte suffix that no pending txid ends with.
+fn suffix_of_no_txid(pending: &[Vec<u8>]) -> Vec<u8> {
+    (0..=u16::MAX)
+        .map(|candidate| candidate.to_le_bytes().to_vec())
+        .find(|suffix| !pending.iter().any(|txid| txid.ends_with(suffix)))
+        .unwrap_or_default()
 }
 
 fn address_filter(address: &str, tip: u64) -> lightwalletd::TransparentAddressBlockFilter {
@@ -887,7 +1162,7 @@ fn address_filter(address: &str, tip: u64) -> lightwalletd::TransparentAddressBl
 #[ignore = "live parity test; see CLAUDE.md §Live Node Tests"]
 async fn get_taddress_txids_matches_reference() -> Result<()> {
     let _guard = init();
-    let Some((servers, fence)) = open_fence().await? else {
+    let Some((servers, fence, _)) = open_fence().await? else {
         return Ok(());
     };
     let mut report = MethodReport::new(Method::GetTaddressTxids, &fence);
@@ -908,7 +1183,7 @@ async fn get_taddress_txids_matches_reference() -> Result<()> {
 #[ignore = "live parity test; see CLAUDE.md §Live Node Tests"]
 async fn get_taddress_transactions_matches_reference() -> Result<()> {
     let _guard = init();
-    let Some((servers, fence)) = open_fence().await? else {
+    let Some((servers, fence, _)) = open_fence().await? else {
         return Ok(());
     };
     let mut report = MethodReport::new(Method::GetTaddressTransactions, &fence);
@@ -929,7 +1204,7 @@ async fn get_taddress_transactions_matches_reference() -> Result<()> {
 #[ignore = "live parity test; see CLAUDE.md §Live Node Tests"]
 async fn get_taddress_balance_matches_reference() -> Result<()> {
     let _guard = init();
-    let Some((servers, fence)) = open_fence().await? else {
+    let Some((servers, fence, _)) = open_fence().await? else {
         return Ok(());
     };
     let mut report = MethodReport::new(Method::GetTaddressBalance, &fence);
@@ -967,7 +1242,7 @@ fn address_stream(
 #[ignore = "live parity test; see CLAUDE.md §Live Node Tests"]
 async fn get_taddress_balance_stream_matches_reference() -> Result<()> {
     let _guard = init();
-    let Some((servers, fence)) = open_fence().await? else {
+    let Some((servers, fence, _)) = open_fence().await? else {
         return Ok(());
     };
     let mut report = MethodReport::new(Method::GetTaddressBalanceStream, &fence);
@@ -1006,7 +1281,7 @@ fn utxos_request(addresses: Vec<String>, max_entries: u32) -> lightwalletd::GetA
 #[ignore = "live parity test; see CLAUDE.md §Live Node Tests"]
 async fn get_address_utxos_matches_reference() -> Result<()> {
     let _guard = init();
-    let Some((servers, fence)) = open_fence().await? else {
+    let Some((servers, fence, _)) = open_fence().await? else {
         return Ok(());
     };
     let mut report = MethodReport::new(Method::GetAddressUtxos, &fence);
@@ -1039,7 +1314,7 @@ async fn get_address_utxos_matches_reference() -> Result<()> {
 #[ignore = "live parity test; see CLAUDE.md §Live Node Tests"]
 async fn get_address_utxos_stream_matches_reference() -> Result<()> {
     let _guard = init();
-    let Some((servers, fence)) = open_fence().await? else {
+    let Some((servers, fence, _)) = open_fence().await? else {
         return Ok(());
     };
     let mut report = MethodReport::new(Method::GetAddressUtxosStream, &fence);
@@ -1072,7 +1347,7 @@ async fn get_address_utxos_stream_matches_reference() -> Result<()> {
 #[ignore = "live parity test; see CLAUDE.md §Live Node Tests"]
 async fn get_lightd_info_matches_reference() -> Result<()> {
     let _guard = init();
-    let Some((servers, fence)) = open_fence().await? else {
+    let Some((servers, fence, _)) = open_fence().await? else {
         return Ok(());
     };
     // The parity suite compares the chain identity fields; here only the

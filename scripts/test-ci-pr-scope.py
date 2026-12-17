@@ -258,6 +258,7 @@ class Selection(unittest.TestCase):
             ("scripts/test-personal-compose.sh", {"policy", "packaging"}),
             ("scripts/verify-nu8-regtest.sh", code | {"nodes"}),
             ("scripts/load-nu8-regtest-chain.sh", code | {"nodes"}),
+            ("scripts/start-parity-zinder.sh", code | {"nodes"}),
             (".config/nextest.toml", code | {"nodes"}),
             ("services/zinder/tests/integration/darkside.rs", code | {"nodes", "darkside"}),
             ("crates/zinder-testkit/src/grpc_web.rs", code | {"nodes", "darkside"}),

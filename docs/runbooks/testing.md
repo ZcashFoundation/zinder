@@ -1327,8 +1327,10 @@ the JSON reports on failure. Timing is recorded without a latency threshold.
 label and post-quantum capability flags. Each test sends the same requests to
 both servers and compares everything a wallet observes: every decoded field,
 message order, how a stream ends, and status codes. It logs a `PASS`, `FAIL`,
-or `KNOWN` line per case. A failing case names the first differing field,
-such as `Stream.messages[3].vtx[0].pq_vout[1]`.
+or `KNOWN` line per case. A failing case names the first unexpected differing
+field, such as `Stream.messages[3].vtx[0].pq_vout[1]`. A call that does not
+finish within 60 seconds fails its case, keeping the stream messages that
+arrived.
 
 The requests come from the chain the node serves: the blocks around every
 upgrade activation, the tip by height and by hash, a future height, ranges
@@ -1339,12 +1341,23 @@ chain fixture, the suite also selects blocks by transaction shape: mixed
 legacy and post-quantum transactions, post-quantum-only inputs, ZIP 233 NSM
 bundles, and lockbox deposits, and queries every fixture address.
 
+`GetMempoolTx` compares a mempool that holds transactions both servers list.
+Through NU7 the test signs a spend of a mature output of the parity
+transparent address and sends it through Zinder. On the NU8 chain fixture the
+mempool holds the version 7 transactions of the fixture's last block, which
+the loader leaves pending: a post-quantum-only transaction, a legacy spend
+with a post-quantum output, and a ZIP 233 NSM bundle. Exclusion requests are
+made from the pending txids.
+
 `KNOWN_DIVERGENCES` in the test source lists each current difference, either
 as deliberate, with the section of the
 [compatibility reference](../reference/lightwalletd-compatibility.md) that
-states it, or as a gap, with the issue that fixes it. A listed difference logs
-`KNOWN`. The suite fails when every case of an entry matches the reference, so
-a fix removes its entry in the same change, and when an entry covers no case.
+states it, or as a gap, with the issue that fixes it. Each entry also lists
+the fields its cases may differ in, with how each side's value starts. A case
+the entry covers logs `KNOWN` when it differs only in those fields, and
+`FAIL` on any other difference. The suite fails when every case of an entry
+matches the reference, so a fix removes its entry in the same change, and when
+an entry covers no case.
 
 With the servers from the steps above, run:
 
@@ -1361,8 +1374,14 @@ ZINDER_TEST_LIVE=1 \
 For the NU8 leg, start Zebra 8.0.0 with `deploy/zebra/regtest-nu8.toml` and
 the parity transparent address as miner, as in
 [NU8 Regtest verification](#nu8-regtest-verification). Load the fixture with
-`scripts/load-nu8-regtest-chain.sh` instead of mining, then start the
-reference and Zinder at the loaded tip, height 133.
+`NU8_FIXTURE_PENDING_LAST_BLOCK=1 scripts/load-nu8-regtest-chain.sh` instead
+of mining, which stops at height 132 with the last block's transactions
+pending. Start the reference and Zinder at that tip, with
+`scripts/start-parity-zinder.sh` for Zinder, and run
+`get_mempool_tx_matches_reference`. Then stop the processes in
+`.tmp/parity.pids`, delete the `.tmp/parity-*` stores, mine one block, and
+start Zinder again at height 133. When the reference reaches the same tip,
+run the other tests of the suite.
 
 ## Specialized procedures
 

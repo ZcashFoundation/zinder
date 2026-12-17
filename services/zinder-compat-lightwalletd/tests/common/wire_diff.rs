@@ -1,18 +1,23 @@
-//! What a wallet observes from one lightwalletd call, and the first field at
-//! which two such observations differ.
+//! What a wallet observes from one lightwalletd call, and the fields at which
+//! two such observations differ.
 //!
 //! The differential parity suite records every call on both servers as an
 //! [`Observed`] value: the decoded reply, the gRPC status code, or the stream
-//! messages in order followed by how the stream ended. [`first_difference`]
-//! walks the pretty `Debug` rendering of two observations line by line and
-//! names the first differing field as a path such as
-//! `Stream.messages[3].vtx[0].pq_vout[1].value_zat`, so one comparison covers
+//! messages in order followed by how the stream ended. [`differences`] parses
+//! the pretty `Debug` rendering of two observations into trees and names each
+//! differing field as a path such as
+//! `Stream.messages[3].vtx[0].pq_vout[1].value_zat`. One comparison covers
 //! decoded fields, message order, stream length and termination, and status
 //! codes without a hand-written comparison per message type.
+//!
+//! [`judge`] then holds each case to the known divergences: a covered case
+//! passes only when every difference it shows is one its divergence expects.
 
 use std::{fmt::Debug, future::Future, time::Duration};
 
-use tonic::{Code, Response, Status, Streaming};
+use futures_util::{Stream, StreamExt as _};
+use tokio::time::Instant;
+use tonic::{Code, Response, Status};
 
 /// Longest a single call, including draining its stream, may take before the
 /// observation records a timeout instead.
@@ -25,13 +30,15 @@ pub(crate) enum StreamEnd {
     Completed,
     /// The server closed the stream, or refused to open it, with this code.
     Failed(Code),
+    /// The call timeout expired before the server closed the stream.
+    TimedOut,
 }
 
 /// Everything a wallet can observe from one call.
 #[derive(Debug)]
 #[allow(
     dead_code,
-    reason = "first_difference reads the fields through their Debug rendering"
+    reason = "differences reads the fields through their Debug rendering"
 )]
 pub(crate) enum Observed<T> {
     /// A unary call succeeded with this reply.
@@ -45,8 +52,23 @@ pub(crate) enum Observed<T> {
         /// How the stream ended.
         end: StreamEnd,
     },
-    /// The call did not finish within the call timeout.
+    /// A unary call did not finish within the call timeout.
     TimedOut,
+}
+
+impl<T> Observed<T> {
+    /// Whether the call timeout expired before the server finished
+    /// answering. Such an observation is incomplete, so it never matches.
+    pub(crate) const fn timed_out(&self) -> bool {
+        matches!(
+            self,
+            Self::TimedOut
+                | Self::Stream {
+                    end: StreamEnd::TimedOut,
+                    ..
+                }
+        )
+    }
 }
 
 /// Runs one unary call and records what the wallet sees.
@@ -61,51 +83,65 @@ pub(crate) async fn observe_unary<T>(
 }
 
 /// Runs one server-streaming call, drains it, and records what the wallet
-/// sees.
-///
-/// A refusal to open the stream and a status after zero messages look the
-/// same to a wallet, so both become a stream with no messages.
-pub(crate) async fn observe_stream<T>(
-    call: impl Future<Output = Result<Response<Streaming<T>>, Status>>,
-) -> Observed<T> {
-    let drain = async {
-        let mut stream = match call.await {
-            Ok(response) => response.into_inner(),
-            Err(status) => {
-                return Observed::Stream {
-                    messages: Vec::new(),
-                    end: StreamEnd::Failed(status.code()),
-                };
-            }
-        };
-        let mut messages = Vec::new();
-        loop {
-            match stream.message().await {
-                Ok(Some(message)) => messages.push(message),
-                Ok(None) => {
-                    return Observed::Stream {
-                        messages,
-                        end: StreamEnd::Completed,
-                    };
-                }
-                Err(status) => {
-                    return Observed::Stream {
-                        messages,
-                        end: StreamEnd::Failed(status.code()),
-                    };
-                }
-            }
-        }
-    };
-    tokio::time::timeout(CALL_TIMEOUT, drain)
-        .await
-        .unwrap_or(Observed::TimedOut)
+/// sees, within the call timeout.
+pub(crate) async fn observe_stream<T, S>(
+    call: impl Future<Output = Result<Response<S>, Status>>,
+) -> Observed<T>
+where
+    S: Stream<Item = Result<T, Status>> + Unpin,
+{
+    observe_stream_within(CALL_TIMEOUT, call).await
 }
 
-/// The first field at which two observations differ.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Runs one server-streaming call and drains it until `timeout` expires.
+///
+/// A refusal to open the stream and a status after zero messages look the
+/// same to a wallet, so both become a stream with no messages. A stream that
+/// is still open at the deadline keeps the messages it delivered and ends in
+/// [`StreamEnd::TimedOut`].
+pub(crate) async fn observe_stream_within<T, S>(
+    timeout: Duration,
+    call: impl Future<Output = Result<Response<S>, Status>>,
+) -> Observed<T>
+where
+    S: Stream<Item = Result<T, Status>> + Unpin,
+{
+    let deadline = Instant::now() + timeout;
+    let mut stream = match tokio::time::timeout_at(deadline, call).await {
+        Err(_elapsed) => {
+            return Observed::Stream {
+                messages: Vec::new(),
+                end: StreamEnd::TimedOut,
+            };
+        }
+        Ok(Err(status)) => {
+            return Observed::Stream {
+                messages: Vec::new(),
+                end: StreamEnd::Failed(status.code()),
+            };
+        }
+        Ok(Ok(response)) => response.into_inner(),
+    };
+    let mut messages = Vec::new();
+    loop {
+        let end = match tokio::time::timeout_at(deadline, stream.next()).await {
+            Err(_elapsed) => StreamEnd::TimedOut,
+            Ok(None) => StreamEnd::Completed,
+            Ok(Some(Err(status))) => StreamEnd::Failed(status.code()),
+            Ok(Some(Ok(message))) => {
+                messages.push(message);
+                continue;
+            }
+        };
+        return Observed::Stream { messages, end };
+    }
+}
+
+/// One field at which two observations differ.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct FieldDifference {
-    /// Path to the field, such as `Stream.messages[2].vtx[0].hash[5]`.
+    /// Path to the field, such as `Stream.messages[2].vtx[0].hash[5]`, or
+    /// empty when the observations differ in kind.
     pub(crate) path: String,
     /// Zinder's rendering of the field, or `<absent>`.
     pub(crate) zinder: String,
@@ -129,55 +165,148 @@ impl std::fmt::Display for FieldDifference {
     }
 }
 
-/// One container that the pretty `Debug` rendering has opened and not yet
-/// closed.
-struct OpenContainer {
-    label: String,
-    is_list: bool,
-    next_index: usize,
+/// The first field at which the two observations differ, or `None` when
+/// they are identical.
+pub(crate) fn first_difference<T: Debug>(zinder: &T, reference: &T) -> Option<FieldDifference> {
+    differences(zinder, reference).into_iter().next()
 }
 
-/// Returns the first field at which the two renderings differ, or `None`
-/// when they are identical.
-pub(crate) fn first_difference<T: Debug>(zinder: &T, reference: &T) -> Option<FieldDifference> {
+/// Every field at which the two observations differ, in rendering order.
+///
+/// A field that differs as a whole, such as a list on one side and an empty
+/// list on the other, is one difference; the walk does not descend into it.
+/// Observations of different kinds, such as a reply against a status, are
+/// one difference with an empty path that shows both whole.
+pub(crate) fn differences<T: Debug>(zinder: &T, reference: &T) -> Vec<FieldDifference> {
     let zinder_rendering = format!("{zinder:#?}");
     let reference_rendering = format!("{reference:#?}");
-    let zinder_lines: Vec<&str> = zinder_rendering.lines().collect();
-    let reference_lines: Vec<&str> = reference_rendering.lines().collect();
-    let mut open: Vec<OpenContainer> = Vec::new();
-    for index in 0..zinder_lines.len().max(reference_lines.len()) {
-        let zinder_rest = zinder_lines.get(index..).unwrap_or_default();
-        let reference_rest = reference_lines.get(index..).unwrap_or_default();
-        let (zinder_line, reference_line) = (zinder_rest.first(), reference_rest.first());
-        // Where one side closes a container the other still holds an
-        // element of, the deeper line keeps that container open.
-        let depth = zinder_line
-            .map_or(0, |line| indentation_depth(line))
-            .max(reference_line.map_or(0, |line| indentation_depth(line)));
-        open.truncate(depth);
-        if zinder_line != reference_line {
-            if open.is_empty() {
-                // The observations differ in kind, such as a reply against a
-                // status: show both whole.
-                return Some(FieldDifference {
-                    path: String::new(),
-                    zinder: summary(zinder),
-                    reference: summary(reference),
-                });
-            }
-            return Some(difference_at(&mut open, zinder_rest, reference_rest));
-        }
-        let line = zinder_line?;
-        let label = line_label(&mut open, line.trim_start());
-        if let Some(is_list) = opens_container(line) {
-            open.push(OpenContainer {
-                label: label.unwrap_or_default(),
-                is_list,
-                next_index: 0,
-            });
-        }
+    let zinder_root = parse_rendering(&zinder_rendering);
+    let reference_root = parse_rendering(&reference_rendering);
+    let mut found = Vec::new();
+    if zinder_root.text != reference_root.text {
+        found.push(FieldDifference {
+            path: String::new(),
+            zinder: truncated(format!("{zinder:?}")),
+            reference: truncated(format!("{reference:?}")),
+        });
+        return found;
     }
-    None
+    let variant_end = zinder_root
+        .text
+        .find(|character: char| !(character.is_alphanumeric() || character == '_'))
+        .unwrap_or(zinder_root.text.len());
+    let path = &zinder_root.text[..variant_end];
+    compare_nodes(&zinder_root, &reference_root, path, &mut found);
+    found
+}
+
+/// One value of a pretty `Debug` rendering.
+struct Node<'a> {
+    /// The field name, when the value is a struct field.
+    field: Option<&'a str>,
+    /// The value without its field name and trailing comma: a scalar, or a
+    /// container opener such as `CompactBlock {`, `Some(`, or `[`.
+    text: &'a str,
+    /// The values inside, when `text` opens a container.
+    body: Option<Body<'a>>,
+}
+
+/// The inside of a container value.
+struct Body<'a> {
+    /// Whether the container is a list, whose elements are named by index.
+    is_list: bool,
+    children: Vec<Node<'a>>,
+    /// The closing text, such as `}` or `)`.
+    closer: &'a str,
+}
+
+fn parse_rendering(rendering: &str) -> Node<'_> {
+    let lines: Vec<&str> = rendering.lines().collect();
+    let mut next = 0;
+    parse_node(&lines, &mut next)
+}
+
+fn parse_node<'a>(lines: &[&'a str], next: &mut usize) -> Node<'a> {
+    let line = lines.get(*next).copied().unwrap_or_default();
+    *next += 1;
+    let depth = indentation_depth(line);
+    let trimmed = line.trim_start();
+    let (field, rest) = field_name(trimmed).map_or((None, trimmed), |name| {
+        (Some(name), &trimmed[name.len() + 2..])
+    });
+    let text = rest.strip_suffix(',').unwrap_or(rest);
+    let body = opens_container(text).map(|is_list| {
+        let mut children = Vec::new();
+        let mut closer = "";
+        while let Some(child_line) = lines.get(*next) {
+            let child_trimmed = child_line.trim_start();
+            if indentation_depth(child_line) <= depth && is_closing(child_trimmed) {
+                closer = child_trimmed.strip_suffix(',').unwrap_or(child_trimmed);
+                *next += 1;
+                break;
+            }
+            children.push(parse_node(lines, next));
+        }
+        Body {
+            is_list,
+            children,
+            closer,
+        }
+    });
+    Node { field, text, body }
+}
+
+fn compare_nodes(
+    zinder: &Node<'_>,
+    reference: &Node<'_>,
+    path: &str,
+    found: &mut Vec<FieldDifference>,
+) {
+    match (&zinder.body, &reference.body) {
+        (Some(zinder_body), Some(reference_body))
+            if zinder.text == reference.text && zinder_body.is_list == reference_body.is_list =>
+        {
+            let count = zinder_body
+                .children
+                .len()
+                .max(reference_body.children.len());
+            for index in 0..count {
+                let zinder_child = zinder_body.children.get(index);
+                let reference_child = reference_body.children.get(index);
+                let child_path = if zinder_body.is_list {
+                    format!("{path}[{index}]")
+                } else {
+                    child_path(path, zinder_child.or(reference_child))
+                };
+                match (zinder_child, reference_child) {
+                    (Some(zinder_child), Some(reference_child))
+                        if zinder_child.field == reference_child.field =>
+                    {
+                        compare_nodes(zinder_child, reference_child, &child_path, found);
+                    }
+                    _ => found.push(FieldDifference {
+                        path: child_path,
+                        zinder: rendered(zinder_child),
+                        reference: rendered(reference_child),
+                    }),
+                }
+            }
+        }
+        (None, None) if zinder.text == reference.text => {}
+        _ => found.push(FieldDifference {
+            path: path.to_owned(),
+            zinder: rendered(Some(zinder)),
+            reference: rendered(Some(reference)),
+        }),
+    }
+}
+
+fn child_path(parent: &str, child: Option<&Node<'_>>) -> String {
+    match child.and_then(|child| child.field) {
+        Some(field) if parent.is_empty() => field.to_owned(),
+        Some(field) => format!("{parent}.{field}"),
+        None => parent.to_owned(),
+    }
 }
 
 const SUMMARY_CHARS: usize = 160;
@@ -189,80 +318,41 @@ fn truncated(rendering: String) -> String {
     }
 }
 
-fn summary<T: Debug>(observed: &T) -> String {
-    truncated(format!("{observed:?}"))
-}
-
-fn difference_at(
-    open: &mut [OpenContainer],
-    zinder_rest: &[&str],
-    reference_rest: &[&str],
-) -> FieldDifference {
-    let zinder_trimmed = zinder_rest.first().map(|line| line.trim_start());
-    let reference_trimmed = reference_rest.first().map(|line| line.trim_start());
-    // A closing line on one side means that side has no further element or
-    // field here; name the element the other side still has.
-    let labelled = zinder_trimmed
-        .filter(|line| !is_closing(line))
-        .or_else(|| reference_trimmed.filter(|line| !is_closing(line)));
-    let label = labelled.and_then(|line| line_label(open, line));
-    let mut path = String::new();
-    for segment in open
-        .iter()
-        .map(|container| container.label.as_str())
-        .chain(label.as_deref())
-    {
-        append_segment(&mut path, segment);
-    }
-    FieldDifference {
-        path,
-        zinder: rendered_field(zinder_rest),
-        reference: rendered_field(reference_rest),
-    }
-}
-
-fn append_segment(path: &mut String, segment: &str) {
-    if segment.is_empty() {
-        return;
-    }
-    if !path.is_empty() && !segment.starts_with('[') {
-        path.push('.');
-    }
-    path.push_str(segment);
-}
-
-/// Renders the field starting at `rest[0]` on one line, including the whole
-/// container when the line opens one.
-fn rendered_field(rest: &[&str]) -> String {
-    let Some(first) = rest.first() else {
+/// Renders a value on one line, or `<absent>`.
+fn rendered(node: Option<&Node<'_>>) -> String {
+    let Some(node) = node else {
         return "<absent>".to_owned();
     };
-    let line = first.trim_start();
-    if is_closing(line) {
-        return "<absent>".to_owned();
-    }
-    let mut rendered = field_name(line)
-        .map_or(line, |name| &line[name.len() + 2..])
-        .to_owned();
-    if opens_container(first).is_some() {
-        let depth = indentation_depth(first);
-        for next in &rest[1..] {
-            let next_trimmed = next.trim_start();
-            if indentation_depth(next) == depth && is_closing(next_trimmed) {
-                rendered.truncate(rendered.trim_end_matches(',').len());
-                rendered.push_str(next_trimmed);
-                break;
-            }
-            if !rendered.ends_with(['(', '[', '{']) {
-                rendered.push(' ');
-            }
-            rendered.push_str(next_trimmed);
-            if rendered.len() > SUMMARY_CHARS * 4 {
-                break;
-            }
+    let mut line = String::new();
+    render_into(node, &mut line);
+    truncated(line)
+}
+
+fn render_into(node: &Node<'_>, line: &mut String) {
+    line.push_str(node.text);
+    let Some(body) = &node.body else {
+        return;
+    };
+    let braced = node.text.ends_with('{');
+    for (index, child) in body.children.iter().enumerate() {
+        if line.len() > SUMMARY_CHARS * 2 {
+            return;
         }
+        if index > 0 {
+            line.push_str(", ");
+        } else if braced {
+            line.push(' ');
+        }
+        if let Some(field) = child.field {
+            line.push_str(field);
+            line.push_str(": ");
+        }
+        render_into(child, line);
     }
-    truncated(rendered.trim_end_matches(',').to_owned())
+    if braced {
+        line.push(' ');
+    }
+    line.push_str(body.closer);
 }
 
 fn indentation_depth(line: &str) -> usize {
@@ -273,56 +363,90 @@ fn is_closing(trimmed: &str) -> bool {
     trimmed.starts_with('}') || trimmed.starts_with(']') || trimmed.starts_with(')')
 }
 
-/// Whether the line opens a container, and whether that container is a list.
-fn opens_container(line: &str) -> Option<bool> {
-    let line = line.trim_end();
-    if line.ends_with('[') {
+/// Whether the value opens a container, and whether that container is a
+/// list.
+fn opens_container(text: &str) -> Option<bool> {
+    if text.ends_with('[') {
         Some(true)
-    } else if line.ends_with('{') || line.ends_with('(') {
+    } else if text.ends_with('{') || text.ends_with('(') {
         Some(false)
     } else {
         None
     }
 }
 
-/// The path segment a line contributes: a list index, a field name, or the
-/// top-level variant name.
-fn line_label(open: &mut [OpenContainer], trimmed: &str) -> Option<String> {
-    if is_closing(trimmed) {
-        return None;
-    }
-    if let Some(parent) = open.last_mut() {
-        if parent.is_list {
-            let index = parent.next_index;
-            parent.next_index += 1;
-            return Some(format!("[{index}]"));
-        }
-        return field_name(trimmed).map(str::to_owned);
-    }
-    // At the top level, name the variant (`Stream`, `Reply`, `Status`).
-    let name_end = trimmed
-        .find(|character: char| !(character.is_alphanumeric() || character == '_'))
-        .unwrap_or(trimmed.len());
-    Some(trimmed[..name_end].to_owned())
-}
-
 fn field_name(trimmed: &str) -> Option<&str> {
     let (name, _) = trimmed.split_once(": ")?;
-    name.chars()
-        .all(|character| character.is_alphanumeric() || character == '_')
-        .then_some(name)
+    (!name.is_empty()
+        && name
+            .chars()
+            .all(|character| character.is_alphanumeric() || character == '_'))
+    .then_some(name)
 }
 
-/// What one compared case concluded against the expected differences.
+/// A difference a known divergence expects: the field's path, and how each
+/// side's rendering of it starts. An empty start accepts any rendering.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ExpectedDifference {
+    /// The exact path, or empty for observations of different kinds.
+    pub(crate) path: &'static str,
+    /// How Zinder's rendering starts.
+    pub(crate) zinder: &'static str,
+    /// How the reference's rendering starts.
+    pub(crate) reference: &'static str,
+}
+
+impl ExpectedDifference {
+    fn covers(&self, difference: &FieldDifference) -> bool {
+        difference.path == self.path
+            && difference.zinder.starts_with(self.zinder)
+            && difference.reference.starts_with(self.reference)
+    }
+}
+
+/// A known divergence as [`judge`] sees it: the cases it covers, and the
+/// only differences those cases may show.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Expectation<'a> {
+    /// Covers every case whose name contains this.
+    pub(crate) case_contains: &'a str,
+    /// The differences a covered case may show.
+    pub(crate) differences: &'a [ExpectedDifference],
+}
+
+/// What comparing one case's two observations found.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct CaseOutcome {
+    /// Every differing field, in rendering order.
+    pub(crate) differences: Vec<FieldDifference>,
+    /// Whether either side hit the call timeout.
+    pub(crate) timed_out: bool,
+}
+
+impl CaseOutcome {
+    /// Compares two observations of one case.
+    pub(crate) fn of<T: Debug>(zinder: &Observed<T>, reference: &Observed<T>) -> Self {
+        Self {
+            differences: differences(zinder, reference),
+            timed_out: zinder.timed_out() || reference.timed_out(),
+        }
+    }
+}
+
+/// What one compared case concluded against the known divergences.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum CaseVerdict {
     /// Both servers' observations are identical.
     Matches,
-    /// The observations differ, as the expected difference at this index
-    /// says they do.
-    Expected(usize, FieldDifference),
-    /// The observations differ and no expected difference covers the case.
+    /// The observations differ only in ways the known divergence at this
+    /// index expects.
+    Expected(usize, Vec<FieldDifference>),
+    /// The observations differ in a way no known divergence expects; this is
+    /// the first such difference.
     Differs(FieldDifference),
+    /// A server did not finish answering within the call timeout, so the
+    /// observations are incomplete.
+    TimedOut(Option<FieldDifference>),
 }
 
 /// The verdict on one method's cases.
@@ -330,52 +454,68 @@ pub(crate) enum CaseVerdict {
 pub(crate) struct Judgement {
     /// Each case name and its verdict, in the order recorded.
     pub(crate) verdicts: Vec<(String, CaseVerdict)>,
-    /// Expected differences whose cases all match: the difference is gone.
+    /// Known divergences whose cases all match: the difference is gone.
     pub(crate) stale: Vec<usize>,
-    /// Expected differences that cover no case at all, such as a misspelled
+    /// Known divergences that cover no case at all, such as a misspelled
     /// case name.
     pub(crate) unmatched: Vec<usize>,
 }
 
 impl Judgement {
-    /// Whether every case matches or differs as expected, and every expected
-    /// difference still differs.
+    /// Whether every case matches or differs only as expected, and every
+    /// known divergence still differs.
     pub(crate) fn passes(&self) -> bool {
         self.stale.is_empty()
             && self.unmatched.is_empty()
-            && !self
-                .verdicts
-                .iter()
-                .any(|(_, verdict)| matches!(verdict, CaseVerdict::Differs(_)))
+            && self.verdicts.iter().all(|(_, verdict)| {
+                matches!(verdict, CaseVerdict::Matches | CaseVerdict::Expected(..))
+            })
     }
 }
 
-/// Judges recorded cases against expected differences. An expected
-/// difference covers every case whose name contains its pattern; the first
-/// covering pattern wins.
+/// Judges recorded cases against known divergences.
+///
+/// A divergence covers every case whose name contains its pattern, and the first covering
+/// divergence wins. A covered case passes only when each of its differences
+/// is one the divergence expects; a case that timed out always fails.
 pub(crate) fn judge(
-    outcomes: Vec<(String, Option<FieldDifference>)>,
-    expected_case_patterns: &[&str],
+    outcomes: Vec<(String, CaseOutcome)>,
+    expected: &[Expectation<'_>],
 ) -> Judgement {
-    let mut covers_a_case = vec![false; expected_case_patterns.len()];
-    let mut still_differs = vec![false; expected_case_patterns.len()];
+    let mut covers_a_case = vec![false; expected.len()];
+    let mut still_differs = vec![false; expected.len()];
     let mut verdicts = Vec::with_capacity(outcomes.len());
-    for (case, difference) in outcomes {
-        let expected = expected_case_patterns
+    for (case, outcome) in outcomes {
+        let position = expected
             .iter()
-            .position(|pattern| case.contains(pattern));
-        if let Some(position) = expected {
+            .position(|expectation| case.contains(expectation.case_contains));
+        if let Some(position) = position {
             covers_a_case[position] = true;
-            still_differs[position] |= difference.is_some();
+            still_differs[position] |= !outcome.differences.is_empty();
         }
-        let verdict = match (difference, expected) {
-            (None, _) => CaseVerdict::Matches,
-            (Some(difference), Some(position)) => CaseVerdict::Expected(position, difference),
-            (Some(difference), None) => CaseVerdict::Differs(difference),
+        let verdict = if outcome.timed_out {
+            CaseVerdict::TimedOut(outcome.differences.into_iter().next())
+        } else if outcome.differences.is_empty() {
+            CaseVerdict::Matches
+        } else {
+            let allowed = position.map_or(&[][..], |position| expected[position].differences);
+            let unexpected = outcome
+                .differences
+                .iter()
+                .find(|difference| {
+                    !allowed
+                        .iter()
+                        .any(|expected_difference| expected_difference.covers(difference))
+                })
+                .cloned();
+            match (position, unexpected) {
+                (Some(position), None) => CaseVerdict::Expected(position, outcome.differences),
+                (_, unexpected) => CaseVerdict::Differs(unexpected.unwrap_or_default()),
+            }
         };
         verdicts.push((case, verdict));
     }
-    let positions = 0..expected_case_patterns.len();
+    let positions = 0..expected.len();
     Judgement {
         verdicts,
         stale: positions

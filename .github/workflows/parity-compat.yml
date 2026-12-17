@@ -308,7 +308,10 @@ jobs:
             rpc "$mine" | jq -e '.result | length == 3'
             tip=4
           elif [[ "$NU8_FIXTURE" == true ]]; then
-            NU8_FIXTURE_TRANSACTIONS_BIN=target/release/examples/print_nu8_fixture_transactions \
+            # The fixture's last block stays pending, so the differential
+            # suite compares GetMempoolTx over its version 7 transactions.
+            NU8_FIXTURE_PENDING_LAST_BLOCK=1 \
+              NU8_FIXTURE_TRANSACTIONS_BIN=target/release/examples/print_nu8_fixture_transactions \
               scripts/load-nu8-regtest-chain.sh "${REGTEST_NODE_RPC_URL}"
             tip=$(curl -fsS -H 'content-type: application/json' \
               -d '{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}' \
@@ -344,90 +347,7 @@ jobs:
           ZINDER_NODE__AUTH__METHOD: basic
           ZINDER_NODE__AUTH__USERNAME: zebra
           ZINDER_NODE__AUTH__PASSWORD: zebra
-        run: |
-          set -euo pipefail
-          mkdir -p .tmp
-          # Every canonical-store opener must state the same persisted
-          # raw-blob retention identity. Scope it to each process so unrelated
-          # commands in this step keep their own defaults.
-          ZINDER_STORAGE__RAW_BLOB_POLICY=all ./target/release/zinder run ingest --network zcash-regtest \
-            --storage-path .tmp/parity-store > .tmp/ingest.log 2>&1 &
-          echo "ingest=$!" > .tmp/parity.pids
-          tip=$(curl -sf -X POST -H 'content-type: application/json' \
-            -d '{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}' \
-            "${REGTEST_NODE_RPC_URL}" | sed -E 's/.*"result":[[:space:]]*([0-9]+).*/\1/')
-          # Bring ingest to the mined tip. The one-shot benchmark wallet builder
-          # still opens its input as a primary, so stop only long enough to make
-          # that fixture, then restore the writer before compat starts. Compat
-          # itself authenticates against the live writer and owns secondaries
-          # only; it must never take a primary handle.
-          caught_up=""
-          for _ in $(seq 1 90); do
-            if grep -qE " visible_tip_height=${tip}( |$)" .tmp/ingest.log; then
-              caught_up=yes
-              break
-            fi
-            sleep 2
-          done
-          if [ -z "${caught_up}" ]; then
-            echo "ingest did not commit tip ${tip} in time; last ingest log lines:" >&2
-            tail -n 30 .tmp/ingest.log >&2 || true
-            exit 1
-          fi
-          echo "ingest caught up to tip ${tip}"
-          ingest_pid=$(sed -n 's/^ingest=//p' .tmp/parity.pids)
-          kill "${ingest_pid}"
-          wait "${ingest_pid}" || true
-          ./target/release/zinder-bench rocksdb-wallet-rebuild \
-            --network zcash-regtest \
-            --json-rpc-addr "${REGTEST_NODE_RPC_URL}" \
-            --raw-blob-retention all \
-            --canonical-store .tmp/parity-store \
-            --wallet-store .tmp/parity-wallet-store > .tmp/wallet-rebuild.json
-
-          ZINDER_STORAGE__RAW_BLOB_POLICY=all ./target/release/zinder run ingest --network zcash-regtest \
-            --storage-path .tmp/parity-store > .tmp/ingest.log 2>&1 &
-          echo "ingest=$!" > .tmp/parity.pids
-          writer_restored=""
-          for _ in $(seq 1 90); do
-            if grep -qE " visible_tip_height=${tip}( |$)" .tmp/ingest.log; then
-              writer_restored=yes
-              break
-            fi
-            sleep 2
-          done
-          if [ -z "${writer_restored}" ]; then
-            echo "ingest did not restore tip ${tip} after wallet build; last ingest log lines:" >&2
-            tail -n 30 .tmp/ingest.log >&2 || true
-            exit 1
-          fi
-
-          # The mined Regtest timestamps predate the outage by years.
-          ZINDER_COMPAT__STALE_TIP_LIMIT_MS=0 ZINDER_STORAGE__RAW_BLOB_POLICY=all \
-            ./target/release/zinder run compat-lightwalletd --network zcash-regtest \
-            --canonical-primary-path .tmp/parity-store \
-            --canonical-secondary-root .tmp/parity-secondary-compat-canonical \
-            --wallet-primary-path .tmp/parity-wallet-store \
-            --wallet-secondary-root .tmp/parity-secondary-compat-wallet \
-            --listen-addr 127.0.0.1:9087 \
-            --node-json-rpc-addr http://127.0.0.1:39232 > .tmp/compat.log 2>&1 &
-          echo "compat=$!" >> .tmp/parity.pids
-          compat_ready=""
-          for _ in $(seq 1 30); do
-            if curl -sf http://127.0.0.1:9107/readyz >/dev/null; then
-              compat_ready=yes
-              break
-            fi
-            sleep 1
-          done
-          if [ -z "${compat_ready}" ]; then
-            echo "compat did not admit traffic in time; readiness response:" >&2
-            curl -s http://127.0.0.1:9107/readyz >&2 || true
-            echo >&2
-            echo "last compat log lines:" >&2
-            tail -n 50 .tmp/compat.log >&2 || true
-            exit 1
-          fi
+        run: scripts/start-parity-zinder.sh
 
       - name: Run CBB interoperability smoke
         if: '!matrix.sapling_boundary && !matrix.nu8_fixture'
@@ -474,7 +394,11 @@ jobs:
           archived-nextest run --profile=ci-live --run-ignored=all "${output[@]}" -E "$filter"
 
       # One test per method; each logs a PASS, FAIL, or KNOWN line per case
-      # and names the first differing field of a failing case.
+      # and names the differing fields of a failing case. GetMempoolTx
+      # compares a seeded mempool: a spend of the parity address through NU7,
+      # and on the NU8 leg the pending transactions of the fixture's last
+      # block. The NU8 leg then mines that block, rebuilds the fence at the
+      # fixture tip, and compares the other methods there.
       - name: Run differential parity suite
         if: '!matrix.sapling_boundary'
         env:
@@ -488,8 +412,44 @@ jobs:
           ZINDER_TEST_PARITY_LIGHTWALLETD_ADDR: http://127.0.0.1:9088
           ZINDER_TEST_PARITY_TRANSPARENT_ADDRESS: ${{ env.PARITY_TRANSPARENT_ADDRESS }}
         run: |
-          archived-nextest run --profile=ci-live --run-ignored=all --success-output final \
-            -E 'test(/^live::lightwalletd_differential::/)'
+          set -euo pipefail
+          suite='test(/^live::lightwalletd_differential::/)'
+          mempool='test(get_mempool_tx_matches_reference)'
+          run_suite() {
+            archived-nextest run --profile=ci-live --run-ignored=all --success-output final -E "$1"
+          }
+          if [[ "$NU8_FIXTURE" != true ]]; then
+            run_suite "$suite"
+            exit 0
+          fi
+          run_suite "$suite and $mempool"
+          mapfile -t pids < <(grep -oE '[0-9]+' .tmp/parity.pids)
+          kill "${pids[@]}"
+          for pid in "${pids[@]}"; do
+            while kill -0 "$pid" 2>/dev/null; do sleep 1; done
+          done
+          rm -rf .tmp/parity-store .tmp/parity-wallet-store \
+            .tmp/parity-secondary-compat-canonical .tmp/parity-secondary-compat-wallet
+          rpc() {
+            curl -fsS -H 'content-type: application/json' \
+              -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\",\"params\":$2}" "${REGTEST_NODE_RPC_URL}"
+          }
+          rpc generate '[1]' | jq -e '.result | length == 1'
+          tip=$(rpc getblockcount '[]' | jq -r '.result')
+          reference_ready=""
+          for _ in $(seq 1 60); do
+            if docker logs lightwalletd-reference 2>&1 | grep -F "Waiting for block: $((tip + 1))" >/dev/null; then
+              reference_ready=yes
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "${reference_ready}" ]; then
+            echo "::error::Reference lightwalletd did not reach the NU8 fixture tip ${tip}"
+            exit 1
+          fi
+          scripts/start-parity-zinder.sh
+          run_suite "$suite and not $mempool"
 
       - name: Compare light-wallet qualification with wallet serving
         if: '!matrix.sapling_boundary && !matrix.nu8_fixture'
