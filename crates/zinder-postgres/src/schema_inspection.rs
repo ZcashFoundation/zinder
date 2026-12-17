@@ -99,7 +99,7 @@ const OPERATION: &str = "inspecting postgres canonical schema admission";
 
 /// The owner-provisioned single-row table holding a 1.x store's frozen
 /// header, separate from the writer's control records.
-const HEADER_TABLE: &str = "store_header";
+pub(crate) const HEADER_TABLE: &str = "store_header";
 
 /// The owner's ledger of schema steps; a row with no `finished_at` is the
 /// unfinished step that fences every normal open.

@@ -50,6 +50,10 @@ pub use schema::{
 };
 pub use schema_inspection::{canonical_schema_support, inspect_canonical_store};
 
+/// Checks the canonical inventory inside a transaction the caller holds,
+/// after its admission and before its first versioned read.
+pub(crate) use schema::verify_required_tables_present_in_txn;
+
 // ADR-0028 decision 6 requires reviewing both versions when shared records
 // change. An engine-specific table can advance just one version.
 const _: () = {

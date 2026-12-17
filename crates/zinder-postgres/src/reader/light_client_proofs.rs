@@ -141,41 +141,39 @@ impl PostgresCanonicalSnapshot {
         }
         let schema = self.schema().to_owned();
         let pin = self.snapshot_pin();
-        self.shared
-            .pool
-            .with_read_transaction("reading history leaves", move |txn| {
-                Box::pin(async move {
-                    let sql = format!(
-                        "SELECT height, proof_row FROM {schema}.light_client_proof \
+        self.with_admitted_read("reading history leaves", move |txn| {
+            Box::pin(async move {
+                let sql = format!(
+                    "SELECT height, proof_row FROM {schema}.light_client_proof \
                     WHERE height BETWEEN $1 AND $2 ORDER BY height"
-                    );
-                    let params: [(&(dyn tokio_postgres::types::ToSql + Sync), Type); 2] = [
-                        (&i64::from(range.start.value()), Type::INT8),
-                        (&i64::from(range.end.value()), Type::INT8),
-                    ];
-                    let ((), rows) = tokio::try_join!(
-                        biased;
-                        verify_pinned_branch_in_txn(&txn, &schema, &pin),
-                        async {txn.query_typed(&sql, &params).await
-                            .map_err(|err| PostgresStoreError::sql("reading history leaves", &err))}
-                    )?;
-                    let mut leaves = Vec::with_capacity(rows.len());
-                    let mut rows = rows.iter();
-                    for height in range {
-                        let row = rows
-                            .next()
-                            .filter(|row| row.get::<_, i64>(0) == i64::from(height.value()))
-                            .ok_or_else(|| {
-                                missing(ArtifactFamily::BlockHeader, height, "history leaf")
-                            })?;
-                        let leaf = zinder_store::light_client_proofs::history_leaf(row.get(1))
-                            .map_err(|source| history_corrupt(height, source))?;
-                        leaves.push(leaf.to_vec());
-                    }
-                    Ok((txn, Some(leaves)))
-                })
+                );
+                let params: [(&(dyn tokio_postgres::types::ToSql + Sync), Type); 2] = [
+                    (&i64::from(range.start.value()), Type::INT8),
+                    (&i64::from(range.end.value()), Type::INT8),
+                ];
+                let ((), rows) = tokio::try_join!(
+                    biased;
+                    verify_pinned_branch_in_txn(&txn, &schema, &pin),
+                    async {txn.query_typed(&sql, &params).await
+                        .map_err(|err| PostgresStoreError::sql("reading history leaves", &err))}
+                )?;
+                let mut leaves = Vec::with_capacity(rows.len());
+                let mut rows = rows.iter();
+                for height in range {
+                    let row = rows
+                        .next()
+                        .filter(|row| row.get::<_, i64>(0) == i64::from(height.value()))
+                        .ok_or_else(|| {
+                            missing(ArtifactFamily::BlockHeader, height, "history leaf")
+                        })?;
+                    let leaf = zinder_store::light_client_proofs::history_leaf(row.get(1))
+                        .map_err(|source| history_corrupt(height, source))?;
+                    leaves.push(leaf.to_vec());
+                }
+                Ok((txn, Some(leaves)))
             })
-            .await
+        })
+        .await
     }
 
     /// Reads the history proof that `plan` describes under its anchor.
@@ -243,9 +241,7 @@ impl PostgresCanonicalSnapshot {
             omitted_solution_bytes,
         };
         let anchor = AnchorGate::new(plan.anchor());
-        self.shared
-            .pool
-            .with_read_transaction("reading light-client proof sources", move |txn| {
+        self.with_admitted_read("reading light-client proof sources", move |txn| {
                 Box::pin(async move {
                     // A failed statement fails every later one, so poll in
                     // statement order to report the first failure.

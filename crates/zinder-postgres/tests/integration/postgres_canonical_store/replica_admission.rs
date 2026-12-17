@@ -49,7 +49,7 @@ pub(super) async fn verify_lagging_replica(env: &PostgresTestEnv, standby_url: &
     outcome
 }
 
-async fn wait_for_replay(
+pub(super) async fn wait_for_replay(
     primary: &tokio_postgres::Client,
     standby: &tokio_postgres::Client,
 ) -> Result<()> {
@@ -74,7 +74,9 @@ async fn wait_for_replay(
     Ok(())
 }
 
-async fn connect(url: &str) -> Result<(tokio_postgres::Client, tokio::task::JoinHandle<()>)> {
+pub(super) async fn connect(
+    url: &str,
+) -> Result<(tokio_postgres::Client, tokio::task::JoinHandle<()>)> {
     let (client, conn) = tokio_postgres::connect(url, NoTls).await?;
     Ok((
         client,
@@ -153,16 +155,16 @@ async fn check_replica_admission(
 
 /// Reader configuration whose connections a local proxy routes to the
 /// primary or to the standby.
-struct ProxiedReader {
-    config: PostgresReaderConfig,
-    backend: watch::Sender<SocketAddr>,
-    primary_addr: SocketAddr,
-    standby_addr: SocketAddr,
-    task: tokio::task::JoinHandle<()>,
+pub(super) struct ProxiedReader {
+    pub(super) config: PostgresReaderConfig,
+    pub(super) backend: watch::Sender<SocketAddr>,
+    pub(super) primary_addr: SocketAddr,
+    pub(super) standby_addr: SocketAddr,
+    pub(super) task: tokio::task::JoinHandle<()>,
 }
 
 impl ProxiedReader {
-    async fn start(env: &PostgresTestEnv, standby_url: &str) -> Result<Self> {
+    pub(super) async fn start(env: &PostgresTestEnv, standby_url: &str) -> Result<Self> {
         let mut primary_url = url::Url::parse(env.write_url.expose_secret())?;
         let primary_addr = address(&primary_url).await?;
         let standby_addr = address(&url::Url::parse(standby_url)?).await?;
@@ -548,7 +550,7 @@ async fn open_halt_writer(
     Ok(writer)
 }
 
-async fn wait_for_pause(standby: &tokio_postgres::Client) -> Result<()> {
+pub(super) async fn wait_for_pause(standby: &tokio_postgres::Client) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(10), async {
         while standby
             .query_one("SELECT pg_get_wal_replay_pause_state()", &[])
@@ -647,7 +649,7 @@ async fn relay(proxy: TcpListener, route: watch::Receiver<SocketAddr>) {
     }
 }
 
-async fn refresh_after_switch(
+pub(super) async fn refresh_after_switch(
     reader: &PostgresCanonicalReader,
 ) -> Result<
     (

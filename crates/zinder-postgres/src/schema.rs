@@ -1,7 +1,7 @@
 //! PostgreSQL canonical schema definition and least-privilege setup.
 
-use tokio_postgres::Transaction;
 use tokio_postgres::types::Type;
+use tokio_postgres::{Row, Transaction};
 
 use crate::PostgresStoreError;
 use crate::connection::PostgresClientPool;
@@ -215,21 +215,52 @@ pub(crate) async fn require_empty_store(
     Ok(())
 }
 
+const REQUIRED_TABLES_OPERATION: &str = "verifying pre-created postgres canonical tables";
+const REQUIRED_TABLES_SQL: &str =
+    "SELECT req, to_regclass(req)::text FROM unnest($1::text[]) AS req";
+
 pub(crate) async fn verify_required_tables_present(
     pool: &PostgresClientPool,
     schema: &str,
 ) -> Result<(), PostgresStoreError> {
-    let qualified: Vec<String> = REQUIRED_TABLES
-        .iter()
-        .map(|table| format!("{schema}.{table}"))
-        .collect();
+    let qualified = required_table_names(schema);
     let rows = pool
         .query_typed(
-            "verifying pre-created postgres canonical tables",
-            "SELECT req, to_regclass(req)::text FROM unnest($1::text[]) AS req",
+            REQUIRED_TABLES_OPERATION,
+            REQUIRED_TABLES_SQL,
             &[(&qualified, Type::TEXT_ARRAY)],
         )
         .await?;
+    require_listed_tables(rows, schema)
+}
+
+/// [`verify_required_tables_present`] inside a transaction the caller
+/// holds, such as the snapshot that just admitted the store, so the
+/// inventory is checked after the admission and before any versioned read.
+///
+/// `to_regclass` resolves each name against the current catalog, not the
+/// transaction's snapshot, so the inventory reports the tables as they
+/// exist when it runs.
+pub(crate) async fn verify_required_tables_present_in_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+) -> Result<(), PostgresStoreError> {
+    let qualified = required_table_names(schema);
+    let rows = txn
+        .query_typed(REQUIRED_TABLES_SQL, &[(&qualified, Type::TEXT_ARRAY)])
+        .await
+        .map_err(|err| PostgresStoreError::sql(REQUIRED_TABLES_OPERATION, &err))?;
+    require_listed_tables(rows, schema)
+}
+
+fn required_table_names(schema: &str) -> Vec<String> {
+    REQUIRED_TABLES
+        .iter()
+        .map(|table| format!("{schema}.{table}"))
+        .collect()
+}
+
+fn require_listed_tables(rows: Vec<Row>, schema: &str) -> Result<(), PostgresStoreError> {
     for row in rows {
         let name: String = row.get(0);
         let regclass: Option<String> = row.get(1);
