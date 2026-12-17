@@ -63,9 +63,10 @@ pub(super) enum WorkerError {
     #[error("the inspection worker returned a malformed status document")]
     MalformedDocument,
     #[error(
-        "the inspection worker ended by signal {signal} before reporting. A store that needs more \
-         address space than the worker's ceiling ends it this way, and so can a damaged store or \
-         an external kill{detail}"
+        "the inspection worker ended by signal {signal} before reporting. The signal does not \
+         say why: an allocation refused under the worker's address-space ceiling, the \
+         out-of-memory killer, a damaged store, and an external kill are among the possible \
+         causes{detail}"
     )]
     Signaled { signal: i32, detail: String },
     #[error("{0}")]

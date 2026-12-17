@@ -2172,7 +2172,7 @@ fn admitted_header_claims_no_runtime_readiness() -> TestResult {
 #[test]
 fn fresh_build_names_the_empty_location_of_each_engine() -> TestResult {
     let untouched = "the existing store stays untouched";
-    let kept = "the existing store stays untouched, and 0.x binaries, which do not read this assessment, keep using it";
+    let kept = "the existing store stays untouched; this refusal is this candidate binary's alone, and a 0.x binary, which does not read this assessment, applies its own checks when it opens the store";
     let postgres = "to run this candidate binary, build the store again in an empty PostgreSQL schema: set `storage.postgres.schema` to a schema that is absent or empty";
     let rocksdb = "to run this candidate binary, build the store again at an empty RocksDB path: set `storage.path`, or `storage.data_dir` whose `canonical` subdirectory the store uses, to a location that is absent or empty";
     let cases = [

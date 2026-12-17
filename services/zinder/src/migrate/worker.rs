@@ -7,9 +7,10 @@
 //! binary with [`WORKER_ARGUMENT`], a cleared environment, and no shell.
 //! Before it opens anything, the worker:
 //!
-//! - refuses when a cgroup v2 out-of-memory kill of the worker would also
-//!   kill its parent, because its cgroup or a visible ancestor sets
-//!   `memory.oom.group`, or when it cannot tell; see `oom_group`;
+//! - refuses when its cgroup or a visible ancestor sets the cgroup v2
+//!   out-of-memory group policy `memory.oom.group`, which could kill its
+//!   parent with it, or when it cannot tell; the refusal is conservative and
+//!   does not depend on which limit would run out; see `oom_group`;
 //! - requires its parent to be the process named on its command line, and
 //!   asks to be killed when the thread that started it exits;
 //! - sets its `oom_score_adj` to 1000;
@@ -19,15 +20,18 @@
 //! - writes no core dump, through both soft and hard core limits of 0 and
 //!   the non-dumpable flag, which a piped `core_pattern` also honours.
 //!
-//! The cap stops an oversized record or log when an allocation would cross
-//! it, which aborts only the worker. It does not isolate the parent. The
+//! The cap makes an allocation fail when it would cross the cap, so an
+//! oversized record or log ends the worker rather than growing it. It does
+//! not isolate the parent. The
 //! worker shares the parent's cgroup, so the memory it does commit is
 //! charged there and can push the parent and every other process in the
 //! cgroup into reclaim, `memory.high` throttling, or an out-of-memory kill.
 //! The `oom_score_adj` only biases the killer's choice: it can still choose
 //! the parent, for example when another process carries the same score, when
 //! the kernel kills the allocating task (`vm.oom_kill_allocating_task`), or
-//! when an ancestor the worker cannot see kills as a group.
+//! when an ancestor the worker cannot see sets a group policy. Passing the
+//! group-policy check therefore promises nothing about which processes an
+//! out-of-memory kill ends.
 //!
 //! The pinned `RocksDB` drops a compressed log record it cannot decompress
 //! without reporting corruption, so near the ceiling a compressed log could

@@ -1,30 +1,39 @@
-//! Refuses to read a store when an out-of-memory kill of the worker would
-//! also kill the command that started it.
+//! Refuses to read a store when the worker's cgroups show an out-of-memory
+//! group policy that could take the command with the worker.
 //!
 //! The worker's `oom_score_adj` of 1000 only biases which process the
-//! kernel's out-of-memory killer chooses. Linux cgroup v2 can widen that
-//! choice: when the cgroup of the chosen process, or an ancestor up to the
-//! cgroup whose limit ran out, sets `memory.oom.group` to 1, the kernel kills
-//! every process in the highest such cgroup together. The worker shares its
-//! cgroup with the command, so a group kill ends both, whichever cgroup
-//! carries the setting and whichever carries the `memory.max` that ran out.
+//! kernel's out-of-memory killer chooses. Linux cgroup v2 can widen a kill.
+//! The killer works within the cgroup whose limit ran out, its out-of-memory
+//! domain, or the whole system. After it chooses a victim, it looks for
+//! `memory.oom.group` set to 1 on the victim's cgroup and its ancestors up to
+//! that domain, and kills the tasks of the highest such cgroup together,
+//! except tasks whose `oom_score_adj` is -1000. A setting on an ancestor
+//! above the domain does not apply. The worker shares its cgroup with the
+//! command, so a group kill that covers that cgroup can end the command too.
 //!
-//! Before it opens the store, the worker therefore reads `memory.oom.group`
-//! in its own cgroup and in every ancestor visible through the cgroup v2
-//! mount, and refuses when any of them is 1. It refuses too when it cannot
-//! tell: its cgroup is not visible with the worker in it, the path leaves
-//! the visible hierarchy, a cgroup with the memory controller lacks the
-//! file, or a file cannot be read or holds anything but 0 or 1. It creates
-//! no cgroup and changes none.
+//! Which limit runs out first, and so which settings apply, is not known in
+//! advance. The check is therefore conservative: before it opens the store,
+//! the worker reads `memory.oom.group` in its own cgroup and in every
+//! ancestor visible through the cgroup v2 mount, and refuses when any of them
+//! is 1, even when the shortage that occurs would not reach that cgroup. It
+//! refuses too when it cannot tell: its cgroup is not visible with the worker
+//! in it, the path leaves the visible hierarchy, a cgroup with the memory
+//! controller lacks the file, or a file cannot be read or holds anything but
+//! 0 or 1. It creates no cgroup and changes none. It reads `cgroup.procs` a
+//! line at a time and every other file up to a small fixed size, because it
+//! runs before the address-space cap exists.
 //!
-//! The check sees only what the mount shows. Ancestors above a cgroup
-//! namespace's root are hidden, so a group kill configured there is not
-//! refused, and a setting written after the check takes effect without one.
-//! Without the memory controller on cgroup v2, no group kill exists, so
-//! cgroup v1 memory accounting and a system without cgroup v2 pass.
+//! Passing the check is not a promise that the command survives. Ancestors
+//! above a cgroup namespace's root are hidden, so a group policy configured
+//! there is not refused, a setting written after the check takes effect
+//! without one, and the killer can still choose the command for other
+//! reasons. Without the memory controller on cgroup v2, no group policy
+//! exists, so cgroup v1 memory accounting and a system without cgroup v2
+//! pass.
 
 use std::{
-    fs, io,
+    fs::File,
+    io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
 };
 
@@ -35,6 +44,12 @@ const LIVE_MEMBERSHIP: &str = "/proc/self/cgroup";
 /// Where a cgroup v2 hierarchy is mounted, unified first, then the hybrid
 /// layout's `unified` mount.
 const LIVE_MOUNTS: [&str; 2] = ["/sys/fs/cgroup", "/sys/fs/cgroup/unified"];
+/// The most the check reads of the membership list, `cgroup.controllers`,
+/// or `memory.oom.group`. Each is far smaller on any real system.
+const CONTROL_FILE_BYTES: u64 = 64 * 1024;
+/// The longest `cgroup.procs` line the check accepts. A process ID has at
+/// most 10 digits.
+const PROCS_LINE_BYTES: u64 = 32;
 
 /// The cgroup files the check reads, and the process it checks.
 #[derive(Debug)]
@@ -61,24 +76,27 @@ impl CgroupView {
     }
 }
 
-/// An out-of-memory kill of the worker could also kill its parent.
+/// The worker's visible cgroups set, or may set, an out-of-memory group
+/// policy.
 #[derive(Debug, Error)]
 pub(super) enum GroupKillRefusal {
     #[error(
         "cgroup {0} sets memory.oom.group to 1, so an out-of-memory kill of the inspection worker \
-         would also kill this command and every other process in that cgroup; run the command \
-         where neither its cgroup nor any ancestor sets memory.oom.group"
+         could also kill this command; the command refuses any group policy it can see, \
+         whichever limit would trigger it, so run it where neither its cgroup nor a visible \
+         ancestor sets memory.oom.group"
     )]
     GroupKill(String),
     #[error(
-        "cannot tell whether an out-of-memory kill of the inspection worker would also kill \
-         this command: {0}"
+        "cannot tell whether the inspection worker's cgroups set an out-of-memory group policy, \
+         so the command refuses to read the store: {0}"
     )]
     Indeterminate(String),
 }
 
-/// Refuses when the process in `view` sits in, or below, a cgroup that
-/// kills as a group, or when that cannot be determined.
+/// Refuses when the process in `view` sits in, or below, a visible cgroup
+/// that sets an out-of-memory group policy, or when that cannot be
+/// determined.
 pub(super) fn refuse_group_kill(view: &CgroupView) -> Result<(), GroupKillRefusal> {
     let membership = read(&view.membership)?;
     let Some(components) = unified_path(&membership)? else {
@@ -174,12 +192,37 @@ fn outside(path: &str) -> GroupKillRefusal {
 
 /// Whether `directory`'s `cgroup.procs` lists `process`, which shows that
 /// the mount presents the worker's own cgroup.
+///
+/// The file can list every process in a large cgroup, so it is read a line
+/// at a time into one bounded buffer. An unreadable file or an overlong
+/// line counts as not listing the process.
 fn lists_process(directory: &Path, process: u32) -> bool {
-    fs::read_to_string(directory.join("cgroup.procs")).is_ok_and(|procs| {
-        procs
-            .lines()
-            .any(|line| line.trim().parse::<u32>().ok() == Some(process))
-    })
+    let Ok(file) = File::open(directory.join("cgroup.procs")) else {
+        return false;
+    };
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let Ok(length) = (&mut reader)
+            .take(PROCS_LINE_BYTES)
+            .read_until(b'\n', &mut line)
+        else {
+            return false;
+        };
+        if length == 0 {
+            return false;
+        }
+        if !line.ends_with(b"\n") && u64::try_from(length).is_ok_and(|n| n >= PROCS_LINE_BYTES) {
+            return false;
+        }
+        let listed = std::str::from_utf8(&line)
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok());
+        if listed == Some(process) {
+            return true;
+        }
+    }
 }
 
 /// Refuses when the cgroup at `directory` kills as a group or its setting
@@ -190,16 +233,15 @@ fn lists_process(directory: &Path, process: u32) -> bool {
 /// which has no `memory.oom.group`. A cgroup namespace's root is not the
 /// hierarchy's root and has the file.
 fn check_level(directory: &Path, cgroup: &str, mount_root: bool) -> Result<(), GroupKillRefusal> {
-    let controllers =
-        fs::read_to_string(directory.join("cgroup.controllers")).map_err(|error| {
-            GroupKillRefusal::Indeterminate(format!(
-                "cannot read cgroup.controllers of cgroup {cgroup}: {error}"
-            ))
-        })?;
+    let controllers = read_capped(&directory.join("cgroup.controllers")).map_err(|error| {
+        GroupKillRefusal::Indeterminate(format!(
+            "cannot read cgroup.controllers of cgroup {cgroup}: {error}"
+        ))
+    })?;
     let memory = controllers
         .split_ascii_whitespace()
         .any(|controller| controller == "memory");
-    match fs::read_to_string(directory.join("memory.oom.group")) {
+    match read_capped(&directory.join("memory.oom.group")) {
         Ok(setting) => match setting.trim() {
             "0" => Ok(()),
             "1" => Err(GroupKillRefusal::GroupKill(cgroup.to_owned())),
@@ -215,9 +257,24 @@ fn check_level(directory: &Path, cgroup: &str, mount_root: bool) -> Result<(), G
 }
 
 fn read(path: &Path) -> Result<String, GroupKillRefusal> {
-    fs::read_to_string(path).map_err(|error| {
+    read_capped(path).map_err(|error| {
         GroupKillRefusal::Indeterminate(format!("cannot read {}: {error}", path.display()))
     })
+}
+
+/// Reads a control file of at most [`CONTROL_FILE_BYTES`].
+fn read_capped(path: &Path) -> io::Result<String> {
+    let mut contents = String::new();
+    File::open(path)?
+        .take(CONTROL_FILE_BYTES + 1)
+        .read_to_string(&mut contents)?;
+    if !u64::try_from(contents.len()).is_ok_and(|length| length <= CONTROL_FILE_BYTES) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("longer than {CONTROL_FILE_BYTES} bytes"),
+        ));
+    }
+    Ok(contents)
 }
 
 /// A cgroup path as the kernel prints it.

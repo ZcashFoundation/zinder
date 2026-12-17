@@ -950,7 +950,7 @@ fn describe_document_remedy(document: &JsonDocument, remedy: &str) -> String {
         .get("store")
         .is_some_and(|store| text(store, "state") == "pre_baseline")
     {
-        "the existing store stays untouched, and 0.x binaries, which do not read this assessment, keep using it"
+        "the existing store stays untouched; this refusal is this candidate binary's alone, and a 0.x binary, which does not read this assessment, applies its own checks when it opens the store"
     } else {
         "the existing store stays untouched"
     };

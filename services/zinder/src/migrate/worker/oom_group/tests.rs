@@ -120,8 +120,7 @@ fn indeterminate(outcome: Result<(), GroupKillRefusal>) -> Option<String> {
 #[test]
 fn ordinary_hierarchy_without_group_kill_is_accepted() -> TestResult {
     let hierarchy = ordinary()?;
-    // A finite limit alone changes nothing: the worker is still the
-    // preferred victim and is killed alone.
+    // A finite limit alone shows no group policy, so nothing is refused.
     set(
         &hierarchy.mount().join("system.slice"),
         "memory.max",
@@ -138,8 +137,10 @@ fn ancestor_group_kill_is_refused_even_under_a_lower_leaf_limit() -> TestResult 
     let service = slice.join("zinder.service");
     set(&slice, "memory.oom.group", "1")?;
     set(&slice, "memory.max", &(1024 * MIB).to_string())?;
-    // A leaf limit below the slice's makes the leaf the usual domain, but a
-    // global or slice-level out-of-memory kill still takes the whole slice.
+    // When the leaf's lower limit runs out, the leaf is the out-of-memory
+    // domain and the slice's setting does not apply; a slice-level or
+    // system-wide shortage would apply it. The check cannot know which limit
+    // runs out first, so it refuses any visible setting.
     set(&service, "memory.max", &(256 * MIB).to_string())?;
     assert_eq!(
         group_kill(hierarchy.check()).as_deref(),
@@ -323,5 +324,45 @@ fn unreadable_membership_is_indeterminate() -> TestResult {
     let hierarchy = ordinary()?;
     fs::remove_file(hierarchy.membership())?;
     assert!(indeterminate(hierarchy.check()).is_some());
+    Ok(())
+}
+
+#[test]
+fn cgroup_procs_is_read_a_line_at_a_time() -> TestResult {
+    let hierarchy = ordinary()?;
+    let procs = hierarchy
+        .mount()
+        .join("system.slice/zinder.service/cgroup.procs");
+    // A cgroup with many processes lists the worker anywhere among them.
+    let many = (10_000..60_000)
+        .chain([PROCESS])
+        .map(|pid| pid.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(&procs, &many)?;
+    hierarchy.check()?;
+    // A final line without a newline still counts.
+    fs::write(&procs, format!("1\n{PROCESS}"))?;
+    hierarchy.check()?;
+    // An overlong line stops the read before the worker's line.
+    fs::write(&procs, format!("{}\n{PROCESS}\n", "9".repeat(4096)))?;
+    let reason = indeterminate(hierarchy.check()).ok_or("overlong line accepted")?;
+    assert!(
+        reason.contains("not visible with the worker in it"),
+        "{reason}"
+    );
+    Ok(())
+}
+
+#[test]
+fn oversized_control_files_are_indeterminate() -> TestResult {
+    let hierarchy = ordinary()?;
+    let slice = hierarchy.mount().join("system.slice");
+    fs::write(slice.join("memory.oom.group"), "0".repeat(128 * 1024))?;
+    let reason = indeterminate(hierarchy.check()).ok_or("oversized setting accepted")?;
+    assert!(reason.contains("bytes"), "{reason}");
+    set(&slice, "memory.oom.group", "0")?;
+    hierarchy.check()?;
     Ok(())
 }

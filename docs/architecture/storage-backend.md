@@ -2510,8 +2510,9 @@ empty location that this candidate binary needs:
   instead.
 
 The line also says that the existing store stays untouched. For a
-`pre_baseline` store, it adds that 0.x binaries keep using that store,
-because they do not read this assessment. An empty PostgreSQL schema reports the 1.x initialization by the
+`pre_baseline` store, it adds that the refusal is this candidate binary's
+alone: a 0.x binary does not read this assessment and applies its own
+checks when it opens the store. An empty PostgreSQL schema reports the 1.x initialization by the
 schema owner. The text names `zinder migrate apply` there as a 1.x command
 that this build does not include. The 0.x runtime does not read this decision
 yet, and its writer still provisions an empty schema itself.
@@ -2527,8 +2528,8 @@ store path and network as arguments. It does so after it validates the
 configuration and path. Before the worker opens anything, and before any
 Tokio thread exists, the worker:
 
-- refuses when an out-of-memory kill of the worker would also kill the
-  command, as described below;
+- refuses when its cgroup or a visible ancestor sets an out-of-memory
+  group policy, or when it cannot tell, as described below;
 - requires its parent to be the process that started it, and asks to be
   killed when the thread that started it exits;
 - sets its `oom_score_adj` to 1000;
@@ -2548,38 +2549,52 @@ worker for each retry.
 
 The cap counts address space, not resident memory or a cgroup's charge. A
 store that needs more address space than the cap, such as an oversized
-record or a long log, makes an allocation fail, which aborts the worker
-alone; the command reports a read error and the store is unchanged. Memory
+record or a long log, makes an allocation fail, which ends the worker; the
+command reports a read error and the store is unchanged. Memory
 below the cap is not isolated from the command. The worker shares the
 command's cgroup, so what it allocates is charged there, and the command
 and every other process in that cgroup share the resulting reclaim,
 `memory.high` throttling, and out-of-memory risk. When a limit runs out
-before the cap, the out-of-memory killer ends a process, and the command
-reports a killed worker's signal without assuming its cause.
+before the cap, the out-of-memory killer ends one or more processes. The
+command reports the signal that ended the worker but not its cause: a
+signal does not show that memory or address space ran out.
 
 An `oom_score_adj` of 1000 makes the worker the killer's preferred victim
 but does not guarantee it. The killer can still choose the command when
 another process in the same domain also scores 1000, such as a
 materializer in the same container, and a kernel that kills the allocating
 task (`vm.oom_kill_allocating_task`) ignores the score in a system-wide
-shortage. Linux cgroup v2 can also kill a whole cgroup at once: when the
-victim's cgroup, or an ancestor up to the cgroup whose limit ran out, sets
-`memory.oom.group` to 1, every process in it dies together, whichever
-level sets the limit. The worker therefore reads `memory.oom.group` in its
-own cgroup and every ancestor visible through the cgroup v2 mount, before
-it opens the store, and refuses when any of them is 1. It refuses too when
-it cannot tell: its cgroup is not visible with the worker in it, the path
-leaves the visible hierarchy, or a cgroup with the memory controller lacks
-a readable 0 or 1. It creates and changes no cgroup. A memory controller
-on cgroup v1, or no cgroup v2 hierarchy, has no group kill and passes.
-systemd sets `memory.oom.group` for a unit with `OOMPolicy=kill`, and
-Kubernetes sets it on each container under cgroup v2 unless the kubelet's
+shortage.
+
+Linux cgroup v2 can also widen a kill to a group. The killer works within
+the cgroup whose limit ran out, its out-of-memory domain, or the whole
+system. After it chooses a victim, it looks for `memory.oom.group` set to 1
+on the victim's cgroup and its ancestors up to that domain, and kills the
+tasks of the highest such cgroup together, except tasks whose
+`oom_score_adj` is -1000. A setting on an ancestor above the domain does
+not apply. Since the worker shares the command's cgroup, a group kill that
+covers it can end the command too.
+
+Which limit runs out first, and so which setting applies, is not known in
+advance, so the check is conservative. Before it opens the store, the
+worker reads `memory.oom.group` in its own cgroup and every ancestor
+visible through the cgroup v2 mount, and refuses when any of them is 1,
+even if the shortage that occurs would not reach that cgroup. It refuses
+too when it cannot tell: its cgroup is not visible with the worker in it,
+the path leaves the visible hierarchy, or a cgroup with the memory
+controller lacks a readable 0 or 1. It reads `cgroup.procs` a line at a
+time and other control files up to 64 KiB, before any limit is set, and
+creates and changes no cgroup. A memory controller on cgroup v1, or no
+cgroup v2 hierarchy, has no group policy and passes. systemd sets
+`memory.oom.group` for a unit with `OOMPolicy=kill`, and Kubernetes sets
+it on each container under cgroup v2 unless the kubelet's
 `singleProcessOOMKill` is enabled, so the command refuses there.
 
-The check sees only what the mount shows. Ancestors above a cgroup
+Passing the check does not mean that an out-of-memory kill ends the worker
+alone. The check sees only what the mount shows: ancestors above a cgroup
 namespace's root, such as a container's parent slice, are hidden, so a
-group kill configured there is not refused. A setting written after the
-check takes effect without one.
+group policy configured there is not refused, and a setting written after
+the check takes effect without one.
 
 The worker refuses a store whose write-ahead log is compressed. The pinned
 `RocksDB` drops a compressed log record that it cannot decompress, and it
