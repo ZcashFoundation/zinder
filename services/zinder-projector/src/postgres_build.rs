@@ -767,11 +767,7 @@ impl CanonicalChunkSink for ChunkApplier<'_, '_> {
         range: BlockHeightRange,
         loaded: LoadedCanonicalChunk,
     ) -> Result<(), PostgresWalletBuildError> {
-        // A builder that lost its lease must not plan against the tables a new
-        // owner may have truncated.
-        if let Some(lost) = self.heartbeat.lost_fence() {
-            return Err(PostgresWalletBuildError::WalletStore { source: lost });
-        }
+        ensure_fence_alive(self.heartbeat)?;
         let chunk = validate_loaded_chunk(range, loaded, self.progress)?;
         let is_final_chunk_of_build = range.end == self.ctx.plan.epoch.visible_tip_height;
         self.finished_store = apply_chunk_with_adaptive_split(
@@ -785,6 +781,15 @@ impl CanonicalChunkSink for ChunkApplier<'_, '_> {
         .await?;
         Ok(())
     }
+}
+
+/// Refuses the next chunk once the lease heartbeat has recorded a lost writer
+/// fence, so a builder that lost its lease never validates or plans against
+/// tables a new owner may have truncated.
+fn ensure_fence_alive(heartbeat: &LeaseHeartbeatGuard) -> Result<(), PostgresWalletBuildError> {
+    heartbeat.lost_fence().map_or(Ok(()), |lost| {
+        Err(PostgresWalletBuildError::WalletStore { source: lost })
+    })
 }
 
 /// Fetches `range` and computes each block's replay digest. Runs ahead of the
@@ -1186,6 +1191,34 @@ mod tests {
             owner_id,
             16,
         ))
+    }
+
+    /// Builds a heartbeat guard whose loss channel already holds `lost`.
+    fn heartbeat_reporting(lost: Option<(u64, String)>) -> LeaseHeartbeatGuard {
+        let (stop_tx, _stop_rx) = watch::channel(false);
+        let (_lost_tx, lost_rx) = watch::channel(lost);
+        LeaseHeartbeatGuard {
+            stop_tx,
+            lost_rx,
+            handle: tokio::spawn(async {}),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_writer_fence_refuses_the_next_chunk() {
+        let lost = heartbeat_reporting(Some((7, "lease taken by projector-2".to_owned())));
+        assert!(matches!(
+            ensure_fence_alive(&lost),
+            Err(PostgresWalletBuildError::WalletStore {
+                source: PostgresStoreError::WriterFenceLost {
+                    expected_term: 7,
+                    ref reason,
+                },
+            }) if reason == "lease taken by projector-2"
+        ));
+
+        let held = heartbeat_reporting(None);
+        assert!(matches!(ensure_fence_alive(&held), Ok(())));
     }
 
     #[test]

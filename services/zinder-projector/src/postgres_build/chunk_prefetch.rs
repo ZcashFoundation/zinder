@@ -10,8 +10,9 @@
 //! The sink still receives chunks in ascending, contiguous order and runs every
 //! order-dependent check (heights, parent-hash continuity) itself. A failed load
 //! surfaces only when the sink would have consumed that chunk, after every
-//! earlier chunk has committed. Returning early for any reason, including
-//! cancellation, drops the in-flight load, which aborts its task.
+//! earlier chunk has committed. Returning early for any reason (cancellation,
+//! a failed apply, a failed load) first drains the in-flight load, so no
+//! canonical read or blocking decode outlives the build that started it.
 
 use std::{future::Future, num::NonZeroU32};
 
@@ -80,6 +81,16 @@ impl Iterator for ChunkRanges {
 
 /// Feeds every chunk in `ranges` to `sink`, loading the next chunk while the
 /// current one is applied.
+///
+/// Every return path, including cancellation and a failed apply or load,
+/// waits for the in-flight prefetch to finish and discards its result before
+/// returning. A load's settled-segment decode runs on a blocking worker that
+/// aborting cannot stop, so waiting is what keeps that worker from reading the
+/// store after the build releases its writer fence. The wait is bounded by the
+/// canonical reader's own limits: its PostgreSQL reads run under the pool's
+/// statement timeout, its segment fetches under the blob store's request
+/// timeouts, and the decode is finite work over one chunk. Dropping the
+/// returned future instead aborts the load's task without waiting.
 pub(super) async fn replay_chunks_one_ahead<Source, Sink>(
     source: &Source,
     ranges: ChunkRanges,
@@ -90,25 +101,44 @@ where
     Source: CanonicalChunkSource + Sync,
     Sink: CanonicalChunkSink<Chunk = Source::Chunk> + Send,
 {
-    let mut ranges = ranges.peekable();
     let mut prefetched: Option<InFlightChunk<Source::Chunk>> = None;
+    let outcome = replay_into_sink(source, ranges, sink, cancelled, &mut prefetched).await;
+    if let Some(in_flight) = prefetched.take() {
+        in_flight.drain().await;
+    }
+    outcome
+}
 
+/// Runs the one-ahead loop, leaving any load still in flight in `prefetched`
+/// for the caller to drain.
+async fn replay_into_sink<Source, Sink>(
+    source: &Source,
+    ranges: ChunkRanges,
+    sink: &mut Sink,
+    cancelled: &(dyn Fn() -> bool + Send + Sync),
+    prefetched: &mut Option<InFlightChunk<Source::Chunk>>,
+) -> Result<(), PostgresWalletBuildError>
+where
+    Source: CanonicalChunkSource + Sync,
+    Sink: CanonicalChunkSink<Chunk = Source::Chunk> + Send,
+{
+    let mut ranges = ranges.peekable();
     while let Some(range) = ranges.next() {
         check_cancelled(cancelled)?;
         let in_flight = prefetched
             .take()
             .unwrap_or_else(|| InFlightChunk::start(source, range));
         let chunk = in_flight.finish(range).await?;
-        prefetched = ranges
+        *prefetched = ranges
             .peek()
             .map(|&next_range| InFlightChunk::start(source, next_range));
         sink.apply(range, chunk).await?;
     }
-
     Ok(())
 }
 
-/// One chunk load running on its own task; dropping it aborts the load.
+/// One chunk load running on its own task. The build drains it with
+/// [`InFlightChunk::drain`]; dropping it aborts the task as a last resort.
 struct InFlightChunk<Chunk> {
     range: BlockHeightRange,
     task: AbortOnDropHandle<Result<Chunk, PostgresWalletBuildError>>,
@@ -147,6 +177,13 @@ impl<Chunk: Send + 'static> InFlightChunk<Chunk> {
             Err(_) => Err(PostgresWalletBuildError::Cancelled),
         }
     }
+
+    /// Waits for the load to finish, including any blocking decode it is
+    /// awaiting, and discards its outcome. The build is already returning
+    /// another outcome, so a load error or panic here adds nothing to it.
+    async fn drain(self) {
+        let _ = self.task.await;
+    }
 }
 
 #[cfg(test)]
@@ -160,15 +197,19 @@ mod tests {
     };
 
     use parking_lot::Mutex;
-    use tokio::sync::{Notify, oneshot};
+    use tokio::sync::Notify;
 
     use super::*;
 
     const WAIT: Duration = Duration::from_secs(5);
+    /// Long enough that a build which returned without draining would finish
+    /// before the decode worker does.
+    const DECODE_TIME: Duration = Duration::from_millis(200);
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum Event {
         LoadStarted(u32),
+        DecodeStarted(u32),
         LoadFinished(u32),
         ApplyStarted(u32),
         ApplyFinished(u32),
@@ -213,23 +254,14 @@ mod tests {
     enum LoadBehavior {
         Succeed,
         FailAt(u32),
-        HangAt(u32),
-    }
-
-    struct DropSignal(Option<oneshot::Sender<()>>);
-
-    impl Drop for DropSignal {
-        fn drop(&mut self) {
-            if let Some(sender) = self.0.take() {
-                let _ = sender.send(());
-            }
-        }
+        /// Decodes on a blocking worker for [`DECODE_TIME`], as a settled
+        /// segment read does, which aborting the load's task cannot stop.
+        SlowDecodeAt(u32),
     }
 
     struct FakeSource {
         recorder: Arc<Recorder>,
         behavior: LoadBehavior,
-        hang_dropped: Mutex<Option<oneshot::Sender<()>>>,
     }
 
     impl FakeSource {
@@ -237,7 +269,6 @@ mod tests {
             Self {
                 recorder: Arc::clone(recorder),
                 behavior,
-                hang_dropped: Mutex::new(None),
             }
         }
     }
@@ -253,12 +284,8 @@ mod tests {
             let recorder = Arc::clone(&self.recorder);
             let behavior = self.behavior;
             let start = range.start.value();
-            let drop_signal = match behavior {
-                LoadBehavior::HangAt(height) if height == start => {
-                    Some(DropSignal(self.hang_dropped.lock().take()))
-                }
-                LoadBehavior::Succeed | LoadBehavior::FailAt(_) | LoadBehavior::HangAt(_) => None,
-            };
+            let slow_decode =
+                matches!(behavior, LoadBehavior::SlowDecodeAt(height) if height == start);
             async move {
                 let in_flight = recorder.loads_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
                 let _ = recorder
@@ -266,8 +293,19 @@ mod tests {
                     .fetch_max(in_flight, Ordering::SeqCst);
                 recorder.push(Event::LoadStarted(start));
                 recorder.changed.notify_waiters();
-                if let Some(_guard) = drop_signal {
-                    std::future::pending::<()>().await;
+                if slow_decode {
+                    let worker = Arc::clone(&recorder);
+                    tokio::task::spawn_blocking(move || {
+                        worker.push(Event::DecodeStarted(start));
+                        worker.changed.notify_waiters();
+                        std::thread::sleep(DECODE_TIME);
+                    })
+                    .await
+                    .map_err(|_| {
+                        PostgresWalletBuildError::CanonicalFenceMismatch {
+                            reason: "decode worker failed".to_owned(),
+                        }
+                    })?;
                 }
                 tokio::task::yield_now().await;
                 let _ = recorder.loads_in_flight.fetch_sub(1, Ordering::SeqCst);
@@ -279,21 +317,23 @@ mod tests {
                             reason: format!("injected load failure at {start}"),
                         })
                     }
-                    LoadBehavior::Succeed | LoadBehavior::FailAt(_) | LoadBehavior::HangAt(_) => {
-                        Ok(range)
-                    }
+                    LoadBehavior::Succeed
+                    | LoadBehavior::FailAt(_)
+                    | LoadBehavior::SlowDecodeAt(_) => Ok(range),
                 }
             }
         }
     }
 
     /// Records applied chunks. Before finishing the first chunk it waits for
-    /// `wait_before_first_finish` and then sets `cancel_after_first`.
+    /// `wait_before_first_finish`, then sets `cancel_after_first`, then fails
+    /// the apply if `fail_first` is set.
     struct FakeSink {
         recorder: Arc<Recorder>,
         applied: Vec<BlockHeightRange>,
         wait_before_first_finish: Option<Event>,
         cancel_after_first: Option<Arc<AtomicBool>>,
+        fail_first: bool,
     }
 
     impl FakeSink {
@@ -303,6 +343,7 @@ mod tests {
                 applied: Vec::new(),
                 wait_before_first_finish,
                 cancel_after_first: None,
+                fail_first: false,
             }
         }
     }
@@ -328,6 +369,11 @@ mod tests {
                 }
                 if let Some(cancel) = &self.cancel_after_first {
                     cancel.store(true, Ordering::SeqCst);
+                }
+                if self.fail_first {
+                    return Err(PostgresWalletBuildError::CanonicalFenceMismatch {
+                        reason: "injected apply failure".to_owned(),
+                    });
                 }
             }
             self.applied.push(range);
@@ -421,14 +467,23 @@ mod tests {
         Ok(())
     }
 
+    /// Asserts that the build returned only after chunk 5's blocking decode
+    /// finished, and that no later chunk started loading.
+    fn assert_drained_single_prefetch(recorder: &Recorder) {
+        assert!(recorder.position(Event::DecodeStarted(5)).is_some());
+        assert!(recorder.position(Event::LoadFinished(5)).is_some());
+        assert_eq!(recorder.position(Event::LoadStarted(9)), None);
+        assert_eq!(recorder.loads_in_flight.load(Ordering::SeqCst), 0);
+        assert_eq!(recorder.max_loads_in_flight.load(Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
-    async fn cancellation_drops_the_in_flight_prefetch() -> Result<(), Box<dyn std::error::Error>> {
+    async fn cancellation_drains_the_in_flight_decode() -> Result<(), Box<dyn std::error::Error>> {
         let recorder = Arc::new(Recorder::default());
-        let (dropped_tx, dropped_rx) = oneshot::channel();
-        let source = FakeSource::new(&recorder, LoadBehavior::HangAt(5));
-        *source.hang_dropped.lock() = Some(dropped_tx);
+        let source = FakeSource::new(&recorder, LoadBehavior::SlowDecodeAt(5));
         let cancel = Arc::new(AtomicBool::new(false));
-        let mut sink = FakeSink::new(&recorder, Some(Event::LoadStarted(5)));
+        // Cancellation arrives while chunk 5 is decoding on a blocking worker.
+        let mut sink = FakeSink::new(&recorder, Some(Event::DecodeStarted(5)));
         sink.cancel_after_first = Some(Arc::clone(&cancel));
         let cancelled = {
             let cancel = Arc::clone(&cancel);
@@ -445,24 +500,19 @@ mod tests {
 
         assert!(matches!(outcome, Err(PostgresWalletBuildError::Cancelled)));
         assert_eq!(sink.applied, vec![phase(1, 4)]);
-        // The hung load's future is dropped once its task is aborted.
-        tokio::time::timeout(WAIT, dropped_rx).await??;
-        assert_eq!(recorder.position(Event::LoadFinished(5)), None);
+        assert_drained_single_prefetch(&recorder);
         Ok(())
     }
 
     #[tokio::test]
-    async fn a_failed_apply_drops_the_in_flight_prefetch() -> Result<(), Box<dyn std::error::Error>>
+    async fn a_failed_apply_drains_the_in_flight_decode() -> Result<(), Box<dyn std::error::Error>>
     {
         let recorder = Arc::new(Recorder::default());
-        let (dropped_tx, dropped_rx) = oneshot::channel();
-        let source = FakeSource::new(&recorder, LoadBehavior::HangAt(5));
-        *source.hang_dropped.lock() = Some(dropped_tx);
-        // The sink times out waiting for an event that never happens, so the
-        // first apply fails while chunk 5 is still loading.
-        let mut sink = FakeSink::new(&recorder, Some(Event::LoadFinished(5)));
+        let source = FakeSource::new(&recorder, LoadBehavior::SlowDecodeAt(5));
+        // The first apply fails while chunk 5 is decoding on a blocking worker.
+        let mut sink = FakeSink::new(&recorder, Some(Event::DecodeStarted(5)));
+        sink.fail_first = true;
 
-        tokio::time::pause();
         let outcome = replay_chunks_one_ahead(
             &source,
             ChunkRanges::new(phase(1, 12), step(4)?),
@@ -473,10 +523,11 @@ mod tests {
 
         assert!(matches!(
             outcome,
-            Err(PostgresWalletBuildError::CanonicalFenceMismatch { .. })
+            Err(PostgresWalletBuildError::CanonicalFenceMismatch { ref reason })
+                if reason == "injected apply failure"
         ));
         assert_eq!(sink.applied, Vec::<BlockHeightRange>::new());
-        tokio::time::timeout(WAIT, dropped_rx).await??;
+        assert_drained_single_prefetch(&recorder);
         Ok(())
     }
 
