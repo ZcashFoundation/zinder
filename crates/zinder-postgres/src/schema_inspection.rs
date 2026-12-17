@@ -38,35 +38,43 @@
 //! confirms against the current catalog that the name leads to that OID
 //! with that storage and those columns. Renaming a schema takes no lock on
 //! the tables in it, so a schema renamed after that check can still lead the
-//! name to another table. The read therefore proves which table its own name
-//! lookup found before it reads a row: a subquery in its `WHERE` clause that
-//! refers to nothing the read scans runs once, before the scan begins, and
-//! lets the scan start only when the transaction holds relation locks only on
-//! the tables it has confirmed and on catalogs. No row of another table is
-//! read, and none of the read's casts or functions runs over one. The same
-//! proof runs again after the read, which tells a read the proof stopped
-//! from an empty table. A read that fails with an error the relation it
-//! read could cause, such as a missing cast or a denied grant, is a change
-//! only when the current catalog confirms that the snapshot's table no
-//! longer has its schema and name. A name swapped back first, or a check
-//! that fails itself, leaves the read's own error. A change fails the
-//! attempt with a retryable serialization failure, never an empty ledger or
-//! a mixed observation, and so does a schema the snapshot lists that was
-//! dropped or renamed since, never a denied grant.
+//! name to another table. After every read that completes, inspection
+//! therefore proves which table the read's own name lookup found: the
+//! transaction must hold relation locks only on the tables it has confirmed
+//! and on catalogs. That proof is its own statement, so it holds whatever
+//! plan the read got, and it fails the attempt even when the read returned
+//! no row. The read also carries the proof inside itself, as a subquery in
+//! its `WHERE` clause that refers to nothing the read scans, so that no row
+//! of another table is read. PostgreSQL does not promise where it runs such
+//! a subquery; on PostgreSQL 17 and 18 the planner runs it in these
+//! single-table reads as a one-time filter above the scan, before the scan
+//! begins, so another table's scan never starts and none of the read's
+//! casts or functions runs over its rows. Inspection's result does not
+//! depend on that placement. A read that fails with an error the relation
+//! it read could cause, such as a missing cast, a value planning cannot
+//! convert, or a denied grant, is a change only when the current catalog
+//! confirms that the snapshot's table no longer has its schema and name. A
+//! name swapped back first, or a check that fails itself, leaves the read's
+//! own error. A change fails the attempt with a retryable serialization
+//! failure, never an empty ledger or a mixed observation, and so does a
+//! schema the snapshot lists that was dropped or renamed since, never a
+//! denied grant.
 //! A read column must be stored: a PostgreSQL 18 virtual generated column is
 //! computed on every read from an expression that can change without
 //! changing anything a lock check sees, so a metadata table that reads one
 //! is not recognized.
 //!
-//! The proof cannot run before PostgreSQL parses and plans the read, which
+//! Neither proof can run before PostgreSQL parses and plans the read, which
 //! both work on whatever relation the name leads to at that moment, and SQL
 //! has no way to read a table by its OID. Parsing resolves the casts and
 //! functions the read names against that relation's column types without
 //! running them. Planning expands a view's definition and simplifies any of
 //! its expressions, or a partial index's predicate, whose arguments are all
-//! constants, which can call a function its owner declared immutable. Only
-//! the owner of the store's schema, or a superuser, can rename it and lead
-//! the name elsewhere.
+//! constants, which can call a function its owner declared immutable and
+//! can fail a built-in conversion of a view's constant. Only the owner of
+//! the store's schema, or a superuser, can rename it and lead the name
+//! elsewhere, so inspection trusts them: the proofs reject what such a swap
+//! leads the read to, but cannot undo what parsing and planning ran.
 //!
 //! Each lock is taken on its own, header first, and held until the
 //! transaction ends. A transaction that holds `ACCESS EXCLUSIVE` on a table
@@ -473,24 +481,32 @@ impl SnapshotTable {
     /// one included. The read names the table as [`Self::qualified`], and a
     /// schema renamed after [`Self::lock_unchanged`] can lead that name to
     /// another table, and no lock inspection holds prevents that. The read
-    /// therefore proves which table its name led to before it reads a row.
-    /// A statement locks every relation its names resolve to while it is
-    /// parsed, planned, or replanned, and before it runs; the read's `WHERE`
-    /// clause is a subquery that refers to nothing it scans, so PostgreSQL
-    /// evaluates it once, as a filter above the scan, before the scan
-    /// begins. The subquery holds when the transaction has locks only on
-    /// `bound` and on catalogs. When it does not, the scan never starts: no
-    /// row of the other table is read, and none of the read's casts or
-    /// functions runs over one.
+    /// therefore proves which table its name led to. A statement locks every
+    /// relation its names resolve to while it is parsed, planned, or
+    /// replanned, and before it runs, and keeps those locks until the
+    /// transaction ends. The proof holds when the transaction has locks
+    /// only on `bound` and on catalogs.
     ///
-    /// A read that filtered every row looks like an empty table, so after
-    /// the read the same proof runs again on its own, over the same locks,
-    /// and tells the two apart: a name that led to any other relation,
-    /// even one with no rows, left that relation locked.
+    /// After the read, the proof runs on its own, over the same locks, and
+    /// that is the check inspection relies on: it runs whatever plan the
+    /// read got, and a name that led to any other relation, even one with
+    /// no rows, left that relation locked.
     ///
-    /// A statement that fails never reaches that proof, and a name that led
-    /// elsewhere can fail it with that relation's error, such as a missing
-    /// cast or a denied grant, while the statement is parsed or planned.
+    /// The read's `WHERE` clause also carries the proof, as a subquery that
+    /// refers to nothing the read scans, so that the other relation's rows
+    /// are not read at all. PostgreSQL does not promise where it evaluates
+    /// such a subquery. On PostgreSQL 17 and 18 the planner places it in
+    /// this single-table read as an `InitPlan` that a one-time filter above
+    /// the scan evaluates before the scan begins, so when the proof fails
+    /// the scan never starts and none of the read's casts or functions runs
+    /// over the other relation's rows. A read the filter stopped returns no
+    /// row, which the proof after the read tells from an empty table.
+    ///
+    /// A statement that fails never reaches the proof after it, and a name
+    /// that led elsewhere can fail it with that relation's error while the
+    /// statement is parsed or planned, before the filter runs: a missing
+    /// cast, a denied grant, or a built-in conversion of a view's constant
+    /// that planning folds.
     /// The lock, its checks, and the read run inside a savepoint, so
     /// [`Self::failed_statement`] can still ask whether the table kept its
     /// name.

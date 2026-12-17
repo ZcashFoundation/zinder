@@ -587,70 +587,95 @@ async fn a_virtual_column_whose_expression_changes_is_never_read() -> eyre::Resu
     Ok(())
 }
 
-/// A replacement whose values the read cannot convert fails the attempt as a
-/// change, never as the replacement's error.
-///
-/// Each decoy schema exists, with its rows, before the snapshot, so the read
-/// finds it once the decoy takes the store's name. A decoy column with no
-/// cast to the read's type fails the read while it is parsed, before its
-/// lock proof can run. Inspection reports a change only because the catalog
-/// then confirms that the snapshot's table no longer has the store's schema
-/// and name; a swap back, or a check that fails itself, would leave the
-/// decoy's error. A decoy whose text would not convert fails the read's
-/// proof before its scan begins, so its values are never converted, and the
-/// proof after the read reports the change.
-#[tokio::test]
-#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
-async fn a_replacement_that_fails_its_read_is_read_again() -> eyre::Result<()> {
-    static HEADER_DECOY: [Change; 2] = [
-        Change {
-            checkpoint: "store_header",
-            occurrence: 1,
-            sql: SWAP_IN_DECOY,
-        },
-        Change {
-            checkpoint: "attempt",
-            occurrence: 2,
-            sql: RESTORE_SCHEMA,
-        },
-    ];
-    static LEDGER_DECOY: [Change; 2] = [
-        Change {
-            checkpoint: "schema_migrations",
-            occurrence: 1,
-            sql: SWAP_IN_DECOY,
-        },
-        Change {
-            checkpoint: "attempt",
-            occurrence: 2,
-            sql: RESTORE_SCHEMA,
-        },
-    ];
-    let cases: [(&str, &str, &'static [Change]); 3] = [
+/// A decoy that takes the store's name before one of its reads, and how
+/// PostgreSQL treats a read of it.
+struct FailingRead {
+    case: &'static str,
+    /// Creates the decoy in `@schema@_decoy`.
+    decoy: &'static str,
+    changes: &'static [Change],
+    /// A read of the decoy's converted column, as inspection names it.
+    probe: &'static str,
+    /// The SQLSTATE that parsing or planning `probe` fails with, if any.
+    planning: Option<&'static str>,
+}
+
+/// Swaps the header decoy in before the header read, then restores the
+/// store for the retry.
+static HEADER_DECOY_RESTORED: [Change; 2] = [
+    Change {
+        checkpoint: "store_header",
+        occurrence: 1,
+        sql: SWAP_IN_DECOY,
+    },
+    Change {
+        checkpoint: "attempt",
+        occurrence: 2,
+        sql: RESTORE_SCHEMA,
+    },
+];
+
+/// Swaps the ledger decoy in before the ledger read, then restores the
+/// store for the retry.
+static LEDGER_DECOY_RESTORED: [Change; 2] = [
+    Change {
+        checkpoint: "schema_migrations",
+        occurrence: 1,
+        sql: SWAP_IN_DECOY,
+    },
+    Change {
+        checkpoint: "attempt",
+        occurrence: 2,
+        sql: RESTORE_SCHEMA,
+    },
+];
+
+const HEADER_PROBE: &str = "SELECT schema_version::int4 FROM ONLY @schema@_decoy.store_header";
+
+const LEDGER_PROBE: &str = "SELECT from_schema::int4 FROM ONLY @schema@_decoy.schema_migrations";
+
+fn failing_reads() -> [FailingRead; 5] {
+    [
         // Text that would fail to convert to `int4` (`22P02`), which is
         // never scanned.
-        (
-            "nonnumeric header",
-            "CREATE TABLE @schema@_decoy.store_header (
+        FailingRead {
+            case: "nonnumeric header",
+            decoy: "CREATE TABLE @schema@_decoy.store_header (
                  id SMALLINT, identity TEXT, network TEXT,
                  schema_version TEXT, compat_floor INT4
              );
              INSERT INTO @schema@_decoy.store_header
                  VALUES (1, 'canonical', '@regtest@', 'two', 1);",
-            &HEADER_DECOY,
-        ),
+            changes: &HEADER_DECOY_RESTORED,
+            probe: HEADER_PROBE,
+            planning: None,
+        },
         // `42846` while parsing: no cast from the decoy's type to `int4`.
-        (
-            "incompatible header",
-            "CREATE TABLE @schema@_decoy.store_header (
+        FailingRead {
+            case: "incompatible header",
+            decoy: "CREATE TABLE @schema@_decoy.store_header (
                  id SMALLINT, identity TEXT, network TEXT,
                  schema_version UUID, compat_floor INT4
              );",
-            &HEADER_DECOY,
-        ),
-        (
-            "nonnumeric ledger",
-            "CREATE TABLE @schema@_decoy.schema_migrations (
+            changes: &HEADER_DECOY_RESTORED,
+            probe: HEADER_PROBE,
+            planning: Some("42846"),
+        },
+        // `22P02` while planning: the planner folds the read's built-in
+        // `int4` conversion of the view's text constant.
+        FailingRead {
+            case: "planned header view",
+            decoy: "CREATE VIEW @schema@_decoy.store_header AS
+                 SELECT 1::int2 AS id, 'canonical'::text AS identity,
+                        '@regtest@'::text AS network, 'two'::text AS schema_version,
+                        1::int4 AS compat_floor;",
+            changes: &HEADER_DECOY_RESTORED,
+            probe: HEADER_PROBE,
+            planning: Some("22P02"),
+        },
+        FailingRead {
+            case: "nonnumeric ledger",
+            decoy: "CREATE TABLE @schema@_decoy.schema_migrations (
                  from_schema TEXT, to_schema INT4, compat_floor INT4, step_checksum BYTEA,
                  step_compatibility TEXT DEFAULT 'blocking',
                  completed_units INT8, total_units INT8, finished_at TIMESTAMPTZ
@@ -658,28 +683,88 @@ async fn a_replacement_that_fails_its_read_is_read_again() -> eyre::Result<()> {
              INSERT INTO @schema@_decoy.schema_migrations
                  (from_schema, to_schema, compat_floor, step_checksum, finished_at)
                  VALUES ('one', 2, 1, decode('@checksum@', 'hex'), now());",
-            &LEDGER_DECOY,
-        ),
-    ];
+            changes: &LEDGER_DECOY_RESTORED,
+            probe: LEDGER_PROBE,
+            planning: None,
+        },
+        FailingRead {
+            case: "planned ledger view",
+            decoy: "CREATE VIEW @schema@_decoy.schema_migrations AS
+                 SELECT 'one'::text AS from_schema, 2::int4 AS to_schema,
+                        1::int4 AS compat_floor, decode('@checksum@', 'hex') AS step_checksum,
+                        'blocking'::text AS step_compatibility, NULL::int8 AS completed_units,
+                        NULL::int8 AS total_units, now() AS finished_at;",
+            changes: &LEDGER_DECOY_RESTORED,
+            probe: LEDGER_PROBE,
+            planning: Some("22P02"),
+        },
+    ]
+}
+
+/// A replacement whose values the read cannot convert fails the attempt as a
+/// change, never as the replacement's error.
+///
+/// Each decoy schema exists, with its rows, before the snapshot, so the read
+/// finds it once the decoy takes the store's name. A decoy column with no
+/// cast to the read's type fails the read while it is parsed (`42846`), and
+/// a decoy view whose text constant does not convert fails it while it is
+/// planned (`22P02`), both before the read's lock proof can run. Inspection
+/// reports a change for those only because the catalog then confirms that
+/// the snapshot's table no longer has the store's schema and name; a swap
+/// back, or a check that fails itself, would leave the decoy's error. A
+/// decoy table whose text would not convert fails no plan: the proof stops
+/// its scan, or the proof after the read reports the change. Each case
+/// first plans a read of its decoy, without running it, to show which of
+/// those paths it takes.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_replacement_that_fails_its_read_is_read_again() -> eyre::Result<()> {
     let admin = database_url()?;
     let schema = format!("zpg_inspect_failing_{}", std::process::id());
-    for (case, decoy, changes) in cases {
+    for read in failing_reads() {
+        let case = read.case;
         reset(&admin, &schema).await?;
         execute(
             &admin,
             &render(
-                &format!("{OWNER_TABLES} {FENCED_STORE} CREATE SCHEMA @schema@_decoy; {decoy}"),
+                &format!(
+                    "{OWNER_TABLES} {FENCED_STORE} CREATE SCHEMA @schema@_decoy; {}",
+                    read.decoy
+                ),
                 &schema,
             ),
         )
         .await?;
-        let outcome = inspect_with(&admin, &schema, changes).await;
+        let outcome = async {
+            let planned = planning_error(&admin, &render(read.probe, &schema)).await?;
+            Ok::<_, eyre::Report>((planned, inspect_with(&admin, &schema, read.changes).await?))
+        }
+        .await;
         reset(&admin, &schema).await?;
-        let (observation, ran) = outcome?;
-        assert_eq!(observation?, fenced()?, "{case}");
-        assert_eq!(ran, labels(changes), "{case}");
+        let (planned, (observation, ran)) = outcome?;
+        assert_eq!(planned.as_deref(), read.planning, "{case}");
+        let observation = observation.map_err(|error| eyre::eyre!("{case}: {error:?}"))?;
+        assert_eq!(observation, fenced()?, "{case}");
+        assert_eq!(ran, labels(read.changes), "{case}");
     }
     Ok(())
+}
+
+/// The SQLSTATE that parsing or planning `statement` fails with, without
+/// running it, or `None` when it plans.
+async fn planning_error(admin: &str, statement: &str) -> eyre::Result<Option<String>> {
+    let (client, connection) = tokio_postgres::connect(admin, NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let planned = client.batch_execute(&format!("EXPLAIN {statement}")).await;
+    drop(client);
+    driver.await??;
+    match planned {
+        Ok(()) => Ok(None),
+        Err(error) => error
+            .code()
+            .map(|code| Some(code.code().to_owned()))
+            .ok_or_else(|| eyre::eyre!("planning failed without a SQLSTATE: {error}")),
+    }
 }
 
 /// A replacement that takes the store's name between a table's checks and
@@ -687,9 +772,10 @@ async fn a_replacement_that_fails_its_read_is_read_again() -> eyre::Result<()> {
 /// expressions.
 ///
 /// Each decoy table holds a row the read cannot convert, and both exist
-/// before the snapshot. The read proves which tables its own statement
-/// locked before its scan begins, so the decoy's scan never starts and the
-/// attempt reports a change. The retry reads the store, which is back under
+/// before the snapshot. The planners of the supported PostgreSQL versions
+/// run the read's lock proof as a one-time filter before its scan begins,
+/// which this test checks, so the decoy's scan never starts and the attempt
+/// reports a change. The retry reads the store, which is back under
 /// its name, and the decoy keeps its own name so that its statistics
 /// survive. The inspecting connection then publishes its statistics, and
 /// neither decoy table may show a scan.

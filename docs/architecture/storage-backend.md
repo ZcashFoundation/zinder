@@ -1844,34 +1844,45 @@ name still resolves to the snapshot's type.
 renamed, replaced, and renamed back between those checks and the read.
 PostgreSQL keeps every relation lock a statement takes until the transaction
 ends, and a statement locks each relation its names resolve to while it is
-parsed, planned, or replanned, before it runs. After the check, inspection
-requires its transaction to hold relation locks only on catalogs and on the
-metadata tables it has checked, with their indexes and TOAST tables. The
-read carries the same requirement inside itself, as a subquery in its
-`WHERE` clause that refers to nothing the read scans. PostgreSQL runs such a
-subquery once, as a filter above the scan, before the scan begins. A read
-whose name led to any other relation therefore returns no row without
-reading one, and none of its casts or functions runs over that relation's
-values. The requirement, checked again after the read, tells that outcome
-from an empty table and fails the attempt, even when the name leads back by
-then. An index created on a metadata table after the snapshot fails the
-check the same way. The row description of a read does not serve as this
-proof: a computed column names no table, and the client does not expose it
-when the read returns no row.
+parsed, planned, or replanned, before it runs. After the check, and again
+after every read that completes, inspection requires its transaction to
+hold relation locks only on catalogs and on the metadata tables it has
+checked, with their indexes and TOAST tables. The check after the read is
+the guarantee: it is a statement of its own, so it runs whatever plan the
+read got, and a read whose name led to any other relation fails the
+attempt, even when it returned no row or the name leads back by then. An
+index created on a metadata table after the snapshot fails the check the
+same way. The row description of a read does not serve as this proof: a
+computed column names no table, and the client does not expose it when the
+read returns no row.
 
-The proof cannot run before PostgreSQL parses and plans the read against
+The read also carries the requirement inside itself, as a subquery in its
+`WHERE` clause that refers to nothing the read scans, so that another
+relation's rows are not read in the first place. PostgreSQL does not
+promise where it runs such a subquery. On PostgreSQL 17 and 18, the planner
+places it in these single-table reads as an `InitPlan` that a `One-Time
+Filter` above the scan evaluates before the scan begins, so the scan of
+another relation never starts and none of the read's casts or functions
+runs over its rows. A test checks that no replacement table is scanned on
+each supported version. Inspection does not depend on that placement for
+its result, only for not reading the rows.
+
+Neither proof can run before PostgreSQL parses and plans the read against
 the relation its name leads to at that moment, and SQL has no way to read a
 table by its OID. Parsing resolves the read's casts and functions against
 that relation's column types without running them. Planning expands a
 view's definition and simplifies any of its expressions, or a partial
 index's predicate, whose arguments are all constants, which can call a
-function its owner declared immutable. Only the owner of the store's
-schema, or a superuser, can rename the schema and lead the name elsewhere.
+function its owner declared immutable and can fail a built-in conversion of
+a view's constant. Only the owner of the store's schema, or a superuser,
+can rename the schema and lead the name elsewhere, so inspection trusts
+them: the proofs reject what such a swap leads the read to, but cannot undo
+what parsing and planning ran.
 
 A read whose name led to another relation can fail while it is parsed or
-planned, before that proof runs, with that relation's error: a type with no
-cast, a table the role may not read, or a value planning computes from the
-relation's definition. Once the lock is held, the snapshot's own table
+planned, before either proof runs, with that relation's error: a type with
+no cast, a table the role may not read, or a value planning computes from
+the relation's definition. Once the lock is held, the snapshot's own table
 cannot fail a conversion. Each
 table's lock, checks, and read therefore run inside a savepoint. When one of
 them fails with a data exception (SQLSTATE class `22`) or an access rule
