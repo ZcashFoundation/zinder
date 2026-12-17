@@ -14,7 +14,9 @@
 //! `max_standby_streaming_delay` between [`SHORTEST_CONFLICT_DELAY_MS`] and
 //! [`LONGEST_CONFLICT_DELAY_MS`]; one second is recommended. Without the
 //! variable the test does nothing, like the other standby tests in this
-//! crate.
+//! crate, and an empty value fails it. CI starts the standby and runs these
+//! tests with `scripts/run-postgres-standby-replay.sh`, which fails without
+//! the variable.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -73,9 +75,15 @@ const REPLAY_WAIT: Duration = Duration::from_secs(10);
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL and ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL"]
 async fn a_ledger_rewrite_replayed_on_a_standby_is_never_read_as_empty() -> eyre::Result<()> {
-    let Ok(standby_url) = std::env::var(STANDBY_URL) else {
-        return Ok(());
+    let standby_url = match std::env::var(STANDBY_URL) {
+        Ok(url) => url,
+        Err(std::env::VarError::NotPresent) => return Ok(()),
+        Err(error @ std::env::VarError::NotUnicode(_)) => return Err(error.into()),
     };
+    eyre::ensure!(
+        !standby_url.trim().is_empty(),
+        "{STANDBY_URL} is set but empty"
+    );
     let admin = database_url()?;
     let schema = format!("zpg_inspect_standby_{}", std::process::id());
     let outcome = async {

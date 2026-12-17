@@ -218,11 +218,14 @@ six-package selection against PostgreSQL 18 directly. It also runs the
 `zinder-bench` and `zinder-postgres` selection through `PgBouncer` on
 PostgreSQL 18 and directly on PostgreSQL 17. A separate PostgreSQL 18
 invocation runs the `zinder-query` regression for tree-state cache reads
-after a reorg.
+after a reorg. Separate PostgreSQL 18 and 17 steps run the standby tests
+below.
 
 To exercise reader admission against a lagging replica, include
 `-p zinder-postgres` and set `ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL` to
-the same database on a disposable physical standby. The test pauses and
+the same database on a disposable physical standby. Without the variable
+the standby tests return without checking anything, and an empty value
+fails them. The test pauses and
 resumes WAL replay, so the standby connection must permit both operations.
 The reader refresh test holds a metadata read open while the standby
 replays a reorg window raise. The stale snapshot must return `StoreNotReady`.
@@ -250,13 +253,29 @@ When replay needs that lock, the standby must cancel inspection before
 replay passes the rewrite. Inspection must then return a connection failure,
 or a serialization failure, or read the unfinished step on its one retry.
 It never returns an empty ledger. The test records the replay positions and
-the outcome in the standby's server log:
+the outcome in the standby's server log.
+
+`scripts/start-postgres-standby.sh` starts such a standby inside a running
+container of the official `postgres` image. It copies the primary with
+`pg_basebackup`, serves the copy on a second port inside the container with
+`max_standby_streaming_delay = 1s`, and waits up to a minute for it to
+stream. Publish that port when you start the container, because the
+standby is removed with it. `scripts/run-postgres-standby-replay.sh` then
+fails unless both URLs are set and the `ci-postgres` profile selects
+exactly the two standby tests, and runs them. CI runs both scripts against
+its PostgreSQL 18 and 17 services, apart from every other test:
 
 ```bash
+docker run --detach --name zinder-standby-pg18 \
+  --env POSTGRES_DB=zinder_bench --env POSTGRES_USER=zinder_bench \
+  --env POSTGRES_PASSWORD=zinder_bench_local_only \
+  --publish 127.0.0.1:55432:5432 --publish 127.0.0.1:55433:5433 \
+  postgres:18.7-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35
+scripts/start-postgres-standby.sh zinder-standby-pg18 5433
 ZINDER_TEST_POSTGRES_DATABASE_URL='postgresql://zinder_bench:zinder_bench_local_only@127.0.0.1:55432/zinder_bench' \
 ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL='postgresql://zinder_bench:zinder_bench_local_only@127.0.0.1:55433/zinder_bench' \
-  cargo nextest run -p zinder-postgres --profile=ci-postgres --run-ignored=all \
-    -E 'test(/schema_inspection::concurrent_change_tests::standby_replay::/)'
+  scripts/run-postgres-standby-replay.sh --package zinder-postgres
+docker rm --force zinder-standby-pg18
 ```
 
 The `ci-postgres` profile runs each standby test with no other test in
@@ -477,7 +496,7 @@ The `ci-pr` jobs run in parallel where their inputs allow:
 | `lint` | `cargo check`, the crate file boundary check, the hermetic `zinder-proto` build, `cargo clippy`, and `cargo doc` |
 | `test build` | Builds the workspace tests once, uploads them as a `cargo nextest archive` with the wallet reader fixture, and checks the canonical storage defaults of the built runtimes |
 | `test (shard N/4)` | The `ci` profile from the archive, split into four `hash` partitions |
-| `test tiers` | From the same archive: the nextest selector and read conformance lane checks, the paired wallet reader measurement, the ext4 protected-history tests, and the `ci-postgres`, `ci-parity`, and `ci-perf` profiles |
+| `test tiers` | From the same archive: the nextest selector and read conformance lane checks, the paired wallet reader measurement, the ext4 protected-history tests, the `ci-postgres` profile with the standby replay tests on PostgreSQL 18 and 17 standbys, and the `ci-parity` and `ci-perf` profiles |
 | Pasta and LtHash16 parity | Assembly and portable backends on x86-64 and AArch64, including the Pasta runtime guard. Ready PRs run them for changes to their inputs. |
 | `public SDK packages` | The registry packages and an extracted consumer build |
 
