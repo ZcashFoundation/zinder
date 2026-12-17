@@ -1552,6 +1552,24 @@ pub enum SchemaWork {
     ///
     /// The same [`SourceEvidence`] rules decide each check, so any check
     /// whose standing is not current switches nothing.
+    ///
+    /// The derived writer's own guards do not protect the source checks:
+    /// the canonical writer can reorganize its branch, prune retained
+    /// events, change its replay contract, or replace its history between
+    /// those checks and the switch's commit. The switch therefore holds a
+    /// canonical source fence from its source checks through its commit.
+    /// It is a guard that every canonical commit of those kinds must also
+    /// take, so none of them commits in between. An equivalent is a
+    /// validation that commits atomically with the switch and fails when
+    /// such a canonical commit landed after the source checks. On
+    /// PostgreSQL the switching transaction takes the fence. On `RocksDB`,
+    /// whose canonical store another process writes, the canonical writer
+    /// grants it. A writer that cannot hold the fence, or finds that it
+    /// moved, switches nothing and assesses again, and the active
+    /// generation keeps serving. A canonical change after the commit
+    /// reaches the promoted generation as it reaches any active one: its
+    /// writer follows an ordinary reorg, and a [`RebuildTrigger`] retires
+    /// it otherwise.
     RebuildDerived(StoreHeader),
     /// `RocksDB` only: discard any staged store and build a fresh generation
     /// at this header beside the active store. It replaces the READY active
@@ -1611,11 +1629,13 @@ pub enum SchemaWork {
     /// network, schema, and floor, and every check listed under
     /// [`Self::RebuildDerived`]: the cursor's lineage and the event that
     /// committed its tip, its position, and for materialized views the
-    /// absence of a replay-stop marker, and switches the pointer only while
-    /// it still names the same active and staged generations this
-    /// assessment observed and the writer's fence is still the current one;
-    /// otherwise it changes nothing and assesses again. It never rebuilds
-    /// the finished data and reserves no space, but it reads the canonical store to revalidate. Readers keep serving the
+    /// absence of a replay-stop marker. It holds the canonical source fence
+    /// described there from those checks through the switch, and switches
+    /// the pointer only while it still names the same active and staged
+    /// generations this assessment observed and the writer's fence is still
+    /// the current one; otherwise it changes nothing and assesses again. It
+    /// never rebuilds the finished data and reserves no space, but it reads
+    /// the canonical store to revalidate. Readers keep serving the
     /// active generation it admits until the switch, and wait otherwise. A
     /// PostgreSQL staged generation is never READY, so this work never
     /// appears there.

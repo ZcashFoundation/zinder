@@ -1320,9 +1320,31 @@ and revalidates all of these:
 - that the pointer still names the active and staged generations it
   assessed, and that its fence is still current.
 
-When any check fails, the writer switches nothing and assesses again.
-These are the engine's guards; the decision itself only names the work.
-No 0.x engine implements them.
+The derived writer's own guards do not protect the source checks. The
+canonical writer can reorganize its branch, prune retained events, change
+its replay contract, or replace its history after the checks and before
+the switch commits. The switch therefore holds a canonical source fence
+from its source checks through its commit:
+
+- The fence is a guard that every canonical commit of those kinds also
+  takes, so none of them can commit while the switch holds it. An
+  equivalent is a validation that commits atomically with the switch and
+  fails when such a canonical commit landed after the source checks.
+- On PostgreSQL, the switching transaction takes the fence.
+- On RocksDB, another process writes the canonical store, so the
+  canonical writer grants the fence.
+- A writer that cannot hold the fence, or finds that it moved, does not
+  switch.
+
+The fence covers `rebuild_derived`, `replace_derived`, and
+`promote_derived`. A canonical change that commits after the switch
+reaches the promoted generation as it reaches any active generation: its
+writer follows an ordinary reorg, and a rebuild trigger retires it
+otherwise.
+
+When any check fails, the writer switches nothing and assesses again, and
+the active generation keeps serving. These are the engine's guards; the
+decision itself only names the work. No 0.x engine implements them.
 
 The pair decides the work. After both generations' identity and network
 and the active generation's journal and readiness record are checked, a
