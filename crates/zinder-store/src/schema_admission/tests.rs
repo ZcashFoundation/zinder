@@ -17,6 +17,7 @@ use crate::schema_admission::{
 
 mod actor_inputs;
 mod defective_headers;
+mod first_population_race;
 mod off_branch_fence;
 mod owner_handoff;
 mod published_floor;

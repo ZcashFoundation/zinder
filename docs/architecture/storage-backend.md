@@ -1278,12 +1278,24 @@ nothing:
   while the pointer still names it as active with no staged generation
   beside it and the writer's fence holds.
 - The owner's `PrepareRebuild` updates the pointer only while it still
-  names the active and staged generations the owner assessed, and records
+  names the active and staged generations the owner assessed, records
   exactly the replacement request the owner observed, or none when it
-  observed none. Naming a new staged generation invalidates every writer
-  fence taken on the one it replaces, so a writer still building a stale
-  staged generation, or still populating a superseded first generation,
-  can never promote it. The same update clears the observed request.
+  observed none, and the active generation's readiness is still the one
+  the owner observed. Naming a new staged generation invalidates every
+  writer fence taken on the one it replaces, so a writer still building a
+  stale staged generation, or still populating a superseded first
+  generation, can never promote it. The same update clears the observed
+  request.
+- The first population's READY mark and the owner's staging are
+  serialized: each commits only under a guard the other also takes, such
+  as a lock on the pointer row, so exactly one of them commits on a given
+  pair. The readiness guard matters because the owner's target depends on
+  it. For example, a schema-3 owner whose own F is 1 finds an unfinished
+  S2/F2 first generation and plans S3/F1. If it stages first, the schema-2
+  population never marks READY, and the schema-3 writer builds S3/F1. If
+  the population marks S2/F2 READY first, the staging fails its readiness
+  guard, and the owner's next assessment stages S3/F2, because F2 is now
+  published.
 - The writer's `RequestReplacement` is one atomic `UPDATE` of the pointer.
   It commits only while the writer's fence is the current one, the pointer
   still names the active and staged generations the writer assessed, and

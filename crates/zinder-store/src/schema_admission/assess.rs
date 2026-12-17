@@ -1586,11 +1586,21 @@ pub enum SchemaWork {
     /// owner-provisioned active-generation pointer.
     ///
     /// The pointer update is conditional on the pointer still naming the
-    /// active and staged generations this assessment observed, and on it
+    /// active and staged generations this assessment observed, on it
     /// recording exactly the [`ReplacementRequest`] this assessment
-    /// observed, or none when it observed none, so two owners never both
-    /// stage and no owner stages on a request it did not read. When a guard
-    /// fails, it changes nothing and the owner assesses again. Naming a new staged generation also
+    /// observed, or none when it observed none, and on the active
+    /// generation's readiness still being the one this assessment observed.
+    /// So two owners never both stage, no owner stages on a request it did
+    /// not read, and no owner stages a header it chose beside an unfinished
+    /// active generation once that generation is READY. That last guard
+    /// matters because the target depends on readiness: beside an
+    /// unfinished first generation the fresh header takes this binary's own
+    /// floor, and once the first population marks it READY the fresh header
+    /// keeps its published floor ([`Self::RebuildDerived`]). The staging
+    /// and the first population's READY mark are serialized: each commits
+    /// only under a guard the other also takes, such as a lock on the
+    /// pointer row, so exactly one of them commits on a given pair. When a
+    /// guard fails, it changes nothing and the owner assesses again. Naming a new staged generation also
     /// invalidates every writer fence taken on the one it replaces, so a
     /// writer still building a stale staged generation, or populating an
     /// unfinished first generation, can never promote it afterwards. The
@@ -1623,7 +1633,11 @@ pub enum SchemaWork {
     /// READY nor switches readers to it. The first population of a first
     /// generation is fenced the same way: it marks the generation READY only
     /// while the pointer still names it as active with no staged generation
-    /// beside it and the writer's fence holds.
+    /// beside it and the writer's fence holds, serialized with the owner's
+    /// [`Self::PrepareRebuild`] under a guard both take. If the owner staged
+    /// first, the superseded population never marks READY; if the
+    /// population marked READY first, the owner's staging fails its
+    /// readiness guard, and its next assessment keeps the published floor.
     ///
     /// On PostgreSQL the writer holds no schema privileges and runs no DDL;
     /// that pointer `UPDATE` is the only DML it is granted outside the
