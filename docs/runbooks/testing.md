@@ -1425,6 +1425,28 @@ After changing `zinder migrate`, run its tests:
 cargo nextest run --profile=ci -p zinder --features migrate -E 'test(/migrate/)'
 ```
 
+### Schema upgrade rehearsal
+
+Run the rehearsal after changing a canonical schema step, the code that runs
+it, or canonical store admission. It upgrades a 1,500-block Regtest store from
+schema 1 to a sample schema 2 on RocksDB and on PostgreSQL, using two builds
+of the `zinder` binary:
+
+```bash
+scripts/rehearse-schema-migration.sh
+```
+
+On each engine it kills the upgrade partway, checks that the earlier binary
+refuses the store and that nothing serves it, and finishes the upgrade. It
+then compares every new row with the node, compares wallet reads byte for
+byte with those from before the upgrade, and follows new blocks and a reorg.
+
+The sample step, `rehearsal_block_summary`, compiles only with
+`--cfg zinder_migration_rehearsal`, which the script sets. Never build a
+deployment with it. The script needs Docker, `grpcurl`, `jq`, and `psql`,
+starts its own Zebra and PostgreSQL containers, and removes them at the end.
+Logs stay in `.tmp/rehearsal`. Pass `rocksdb` or `postgres` to run one engine.
+
 ### Reorg sweep
 
 `live::reorg_sweep` starts the production canonical writer, invalidates the

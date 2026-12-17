@@ -281,7 +281,7 @@ async fn missing_schema_routes_initialization_to_the_schema_owner() -> Result<()
     ensure!(!plan.contains("Handoff:"), "{plan}");
     ensure!(
         plan.contains(
-            "Owner runs:  `zinder migrate apply`, a 1.x command this build does not include"
+            "Owner runs:  nothing yet, because `zinder index` still initializes an empty schema"
         ),
         "{plan}"
     );

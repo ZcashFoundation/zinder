@@ -102,6 +102,7 @@ See [Publish the documentation](publishing-the-docs-site.md) for a local preview
 | [capture-zakura-shielded-fixtures.sh](capture-zakura-shielded-fixtures.sh) | Captures deterministic shielded Regtest fixtures from a live Zakura node |
 | [generate-live-indexer-tls.sh](generate-live-indexer-tls.sh) | Generates ephemeral local TLS certificates for live node/indexer testing |
 | [load-nu8-regtest-chain.sh](load-nu8-regtest-chain.sh) | Loads the NU8 Regtest chain fixture into a fresh node on its schedule, replaying the transactions from NU8 onward at their original heights |
+| [rehearse-schema-migration.sh](rehearse-schema-migration.sh) | Upgrades a real Regtest store through a sample canonical schema step on RocksDB and PostgreSQL, killing it partway, and checks the result against the node |
 | [mine-live-regtest.sh](mine-live-regtest.sh) | Advances blocks on a live Regtest Zebra or Zakura stack |
 | [observability-smoke.sh](observability-smoke.sh) | Smoke-tests Prometheus scrape targets, Grafana dashboards, and alert rules |
 | [prepare-wallet-tls-smoke.py](prepare-wallet-tls-smoke.py) | Prepares local NGINX TLS config and smoke checks for wallet endpoints |

@@ -1055,9 +1055,11 @@ Every RocksDB store uses header admission: every build records a
 applies the checks in [Schema admission](#schema-admission). The PostgreSQL
 canonical store uses header admission for every open, as
 [PostgreSQL runtime admission](#postgresql-runtime-admission) describes. The
-PostgreSQL wallet projection does not record a header yet. No release has an
-upgrade step or ships the `zinder migrate` command. For those, this section
-describes the planned 1.x behavior.
+PostgreSQL wallet projection does not record a header yet. Canonical stores
+on both engines run upgrade steps, as
+[Running a schema step](#running-a-schema-step) describes. No release declares
+a step yet or ships the `zinder migrate` command. The staged generations of
+derived PostgreSQL stores in this section describe the planned 1.x behavior.
 
 `zinder_store::schema_admission` defines one admission decision for
 writers, readers, the schema owner, restore, readiness, health probes, and
@@ -1213,7 +1215,7 @@ pick the actor:
 
 | Work | RocksDB | PostgreSQL |
 | --- | --- | --- |
-| Initialize, upgrade, or resume | The store's writer on its normal start, or `zinder migrate apply` holding the writer's exclusive ownership. | The schema owner: the configured owner job, or else an operator running `zinder migrate apply`. |
+| Initialize, upgrade, or resume | The store's writer on its normal start. | The schema owner: the configured owner job, or else an operator running `zinder migrate apply`. |
 | Prepare an obsolete derived store | Not separate: the writer rebuilds. | The schema owner (`prepare_rebuild`), as a new staged generation schema. |
 | Rebuild derived data | The store's writer, beside the active store, switching at READY. | The projector or materializer (`derived_writer`), under its own role, in the staged generation, switching the active-generation pointer at READY. |
 | Replace a generation with a fresh one (`replace_derived`) | The store's writer built for exactly the target schema, building a fresh store beside the active one, READY or unfinished, and discarding any staged store. An older binary blocked on a newer stage's replacement reports the observed stage header with its F raised to a READY active generation's F above it. That target is provisional: only the published F bounds the header that writer builds, whose F can be below the stage's. That writer reports its own exact header, even when it is blocked on space or inputs. | Not separate: the writer requests a fresh generation at an exact target (`request_replacement`), and the schema owner stages that target (`prepare_rebuild`). |
@@ -2212,6 +2214,52 @@ each requirement with its code and remedy, and `remedy` and `refusal` give
 the acting role's refusal. A key that does not apply is `null`, and an
 unmeasured estimate, or a sum of estimates above `u64::MAX`, is `null`.
 
+### Running a schema step
+
+A canonical schema step creates one new column family or table and fills it
+from an existing one, a row per source row. It never changes or deletes an
+existing row. Each step declares its source and target schema, the
+compatibility floor the store records when it finishes, and a checksum of its
+definition. Both engines record the step first and the new schema last, so a
+store that stops partway reports `MIGRATION_IN_PROGRESS` and the next run
+resumes after the last row it committed.
+
+**RocksDB.** `zinder index` and `zinder serve` run pending steps before ingest
+becomes ready, holding the database's exclusive lock:
+
+1. Write the journal to the [header file](#rocksdb-header-file).
+2. Create the column family.
+3. Write the new rows in synced batches, and record the progress after each.
+4. Check that the new family holds one row for each source row.
+5. Replace the header with one that records the new schema and no journal.
+
+The construction manifest keeps the column families the store was built with.
+Admission accepts the family set of any schema in this binary's chain of
+steps there, and requires the current set in the database itself.
+
+**PostgreSQL.** The schema owner runs `zinder migrate apply` with
+`storage.postgres.migrate_url` or `migrate_url_path`. Every transaction
+assumes the role that owns `store_header`:
+
+1. In one transaction, end the canonical and mempool writer leases, lock
+   `store_header`, insert the step's `schema_migrations` row, create the
+   table, and give it the source table's grants. From that commit, writers of
+   the earlier release cannot commit, and its readers stop serving.
+2. Copy the rows in batches. Each batch commits with its progress in the
+   ledger.
+3. In one transaction, check the row count, finish the ledger row, and record
+   the new schema in `store_header`.
+
+Runtimes of the new release that start during the step wait and continue when
+it finishes. `zinder index` and `zinder serve` pass `migrate_url*` to no role, and
+`zinder serve --readers-only` rejects it, so configure it only where
+`zinder migrate apply` runs. On RocksDB, `apply`
+changes nothing and names `zinder index` as the process that upgrades the
+store.
+
+[The schema upgrade rehearsal](../runbooks/testing.md#schema-upgrade-rehearsal)
+runs a sample step on both engines with the `zinder` binary.
+
 ### Inspecting with `zinder migrate`
 
 `zinder migrate status` and `zinder migrate plan` print this decision for the
@@ -2237,7 +2285,7 @@ store location, and nothing else:
   [header file](#rocksdb-header-file) and never opens the database.
 - On PostgreSQL they connect only through `storage.postgres.read_url*`, with the
   configured schema and TLS settings, and call `inspect_canonical_store`. They
-  never use `storage.postgres.write_url*` or an owner credential. A missing
+  never use `storage.postgres.write_url*` or `storage.postgres.migrate_url*`. A missing
   schema needs no grant. An existing schema, even an empty one, needs
   `USAGE` for the reader role. Beyond that, the role needs `SELECT` only on
   the metadata tables inspection reads: `store_header` when it is an ordinary
@@ -2471,9 +2519,8 @@ empty location that this candidate binary needs:
   instead.
 
 The line also says that the existing store stays untouched. An empty PostgreSQL schema reports the 1.x initialization by the
-schema owner. The text names `zinder migrate apply` there as a 1.x command
-that this build does not include. The 0.x runtime does not read this decision
-yet, and its writer still provisions an empty schema itself.
+schema owner, and the text says that the owner runs nothing yet, because the
+PostgreSQL writer still provisions an empty schema itself.
 
 ## Checkpoints
 

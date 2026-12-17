@@ -1620,9 +1620,12 @@ fn next_lines(document: &JsonDocument, lines: &mut Vec<String>) {
         lines.push(format!("Handoff:     {handoff}"));
     }
     if let Some(command) = document.get("command").and_then(JsonDocument::as_str) {
-        lines.push(format!(
-            "Owner runs:  `{command}`, a 1.x command this build does not include"
-        ));
+        lines.push(if text(document, "code") == "STORE_UNINITIALIZED" {
+            "Owner runs:  nothing yet, because `zinder index` still initializes an empty schema"
+                .to_owned()
+        } else {
+            format!("Owner runs:  `{command}`")
+        });
     }
     let remedy = text(document, "remedy");
     if !remedy.is_empty() {
