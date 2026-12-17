@@ -295,8 +295,9 @@ The default PostgreSQL tier checks that header text the client cannot
 decode fails schema inspection. To check that header text the server refuses
 to send (SQLSTATE `22021`) fails it too, point
 `ZINDER_TEST_POSTGRES_DATABASE_URL` at a database created with
-`ENCODING 'SQL_ASCII'`, the only encoding that stores text that is not
-UTF-8. On any other database the test returns without checking anything:
+`TEMPLATE template0 ENCODING 'SQL_ASCII' LOCALE 'C'`, the only encoding that
+stores text that is not UTF-8, as CI does. On any other database the test
+returns without checking anything:
 
 ```bash
 ZINDER_TEST_POSTGRES_DATABASE_URL='postgresql://zinder_bench:zinder_bench_local_only@127.0.0.1:55434/zinder_bench' \
