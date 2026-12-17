@@ -24,6 +24,9 @@ use zinder_postgres::{
     render_wallet_schema_ddl,
 };
 use zinder_store::CanonicalReorgPolicy;
+use zinder_store::schema_admission::HeaderDefect::{
+    InvalidCompatFloor, InvalidSchema, MissingIdentity, UnknownIdentity, UnknownNetwork,
+};
 use zinder_store::schema_admission::StoreHeader;
 
 use super::{PostgresTestEnv, build_test_writer, replace_postgres_credentials};
@@ -208,6 +211,17 @@ fn schema_four_support() -> Result<SchemaSupport> {
     .ok_or_else(|| eyre!("invalid support"))
 }
 
+/// A wallet header at schema 1 on this store's network.
+fn wallet_header() -> Result<StoreHeader> {
+    StoreHeader::new(
+        StoreIdentity::Wallet,
+        NETWORK,
+        schema_version(1)?,
+        schema_version(1)?,
+    )
+    .ok_or_else(|| eyre!("invalid header"))
+}
+
 fn canonical_header(schema: u16, floor: u16) -> Result<StoreHeader> {
     StoreHeader::new(
         StoreIdentity::Canonical,
@@ -385,11 +399,37 @@ async fn a_zero_x_store_is_pre_baseline_even_where_it_recorded_schema_one() -> R
         );
         env.execute_sql(drop).await?;
     }
+    assert_missing_beside_zero_x(&env).await?;
     assert_eq!(
         env.inspect_unchanged().await?,
         StoreObservation::new(StoreContents::PreBaseline)
     );
     env.cleanup().await
+}
+
+/// Requires a frozen ledger or an empty frozen header table beside the real
+/// 0.x control table to be a 1.x store missing its header, and removes each.
+async fn assert_missing_beside_zero_x(env: &PostgresTestEnv) -> Result<()> {
+    let missing = [
+        (
+            "frozen ledger",
+            LEDGER_ONLY.replace("CREATE SCHEMA {schema};", ""),
+            "DROP TABLE {schema}.schema_migrations",
+            JournalState::Unreadable,
+        ),
+        (
+            "empty frozen header",
+            HEADER_ONLY.to_owned(),
+            "DROP TABLE {schema}.store_header",
+            JournalState::Absent,
+        ),
+    ];
+    for (case, create, drop, journal) in missing {
+        env.execute_sql(&create).await?;
+        assert_missing_header(env.inspect_unchanged().await?, journal, case)?;
+        env.execute_sql(drop).await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -417,7 +457,6 @@ async fn unknown_and_incomplete_schemas_are_refused_without_mutation() -> Result
             "zero_x_shape",
             "CREATE SCHEMA {schema}; CREATE TABLE {schema}.store_metadata (id INT2)",
         ),
-        ("no_header_row", OWNER_TABLES),
         (
             "ledger_without_header",
             "CREATE SCHEMA {schema}; CREATE TABLE {schema}.schema_migrations (from_schema INT4)",
@@ -478,76 +517,691 @@ async fn unknown_and_incomplete_schemas_are_refused_without_mutation() -> Result
     env.cleanup().await
 }
 
+/// The contents of a 1.x store that lacks its required header.
+const MISSING_HEADER: StoreContents = StoreContents::InvalidHeader {
+    defect: HeaderDefect::MissingHeader,
+};
+
+/// The frozen header table with no rows, inside an existing schema.
+const HEADER_ONLY: &str = "CREATE TABLE {schema}.store_header \
+    (identity TEXT, network TEXT, schema_version INT4, compat_floor INT4)";
+
+/// A ledger with the owner's frozen columns, which only a 1.x store writes.
+const LEDGER_ONLY: &str = "CREATE SCHEMA {schema};
+    CREATE TABLE {schema}.schema_migrations (
+        from_schema INT4,
+        to_schema INT4,
+        compat_floor INT4,
+        step_checksum BYTEA,
+        completed_units INT8,
+        total_units INT8,
+        started_at TIMESTAMPTZ DEFAULT now(),
+        finished_at TIMESTAMPTZ
+    );";
+
+/// The canonical regtest inspector's exact status for a missing header
+/// beside a journal in `journal_state`.
+fn missing_header_status(journal_state: &str) -> String {
+    [
+        r#"{"engine":"postgres","identity":"canonical","network":"zcash-regtest","#,
+        r#""binary_schema":1,"store":{"state":"invalid_header","#,
+        r#""defect":{"kind":"missing_header"}},"journal":{"state":""#,
+        journal_state,
+        r#""},"rebuild":{"state":"absent"},"staged":null,"outcome":"refused","#,
+        r#""code":"REBUILD_REQUIRED","actor":null,"command":null,"work":null,"target":null,"#,
+        r#""plan":null,"rebuild_requirements":null,"unmet":null,"#,
+        r#""remedy":"rebuild_on_fresh_path","#,
+        r#""refusal":{"cause":{"kind":"invalid_header","defect":{"kind":"missing_header"}}}}"#,
+    ]
+    .concat()
+}
+
+/// Requires `observation` to be a missing header beside `journal`, reported
+/// with the exact status, and refused by every role but the inspector with
+/// a rebuild on a fresh path.
+fn assert_missing_header(
+    observation: StoreObservation,
+    journal: JournalState,
+    case: &str,
+) -> Result<()> {
+    assert_eq!(
+        observation,
+        StoreObservation::new(MISSING_HEADER).with_journal(journal),
+        "{case}"
+    );
+    let journal_state = match journal {
+        JournalState::Absent => "absent",
+        JournalState::Unreadable => "unreadable",
+        JournalState::Recorded(_) => {
+            return Err(eyre!("{case}: a missing header never reports {journal:?}"));
+        }
+    };
+    let assessment = assess(canonical_schema_support(), observation);
+    assert_eq!(
+        serde_json::to_string(&assessment)?,
+        missing_header_status(journal_state),
+        "{case}"
+    );
+    assert_eq!(
+        assessment.disposition(AdmissionRole::Inspector),
+        Disposition::Report,
+        "{case}"
+    );
+    for role in [
+        AdmissionRole::Writer,
+        AdmissionRole::Reader,
+        AdmissionRole::SchemaOwner,
+    ] {
+        let Disposition::Refuse(reason) = assessment.disposition(role) else {
+            return Err(eyre!("{case}: did not refuse {role:?}"));
+        };
+        assert_eq!(
+            reason.code(),
+            ReasonCode::RebuildRequired,
+            "{case} {role:?}"
+        );
+        assert_eq!(
+            reason.remedy(),
+            Remedy::RebuildOnFreshPath,
+            "{case} {role:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A store with 1.x metadata but no header row is missing its header.
+///
+/// It is never empty, pre-baseline, or unrecognized. The ledger behind a
+/// missing header is never read, so a ledger no header could explain does
+/// not change the observation.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_one_x_store_without_its_header_row_is_missing_its_header() -> Result<()> {
+    let ledger_view = "CREATE VIEW {schema}.schema_migrations AS SELECT 1::INT4 AS from_schema";
+    let cases: [(&str, Vec<&str>, JournalState); 4] = [
+        (
+            "empty header",
+            vec!["CREATE SCHEMA {schema}", HEADER_ONLY],
+            JournalState::Absent,
+        ),
+        (
+            "empty header beside a ledger",
+            vec![OWNER_TABLES, UNREAD_LEDGER],
+            JournalState::Unreadable,
+        ),
+        (
+            "empty header beside a ledger view",
+            vec!["CREATE SCHEMA {schema}", HEADER_ONLY, ledger_view],
+            JournalState::Unreadable,
+        ),
+        (
+            "ledger only",
+            vec![LEDGER_ONLY, UNREAD_LEDGER],
+            JournalState::Unreadable,
+        ),
+    ];
+    for (index, (case, fixture, journal)) in cases.into_iter().enumerate() {
+        let env = PostgresTestEnv::setup(&format!("inspect_missing_header_{index}")).await?;
+        let outcome = async {
+            for sql in fixture {
+                env.execute_sql(sql).await?;
+            }
+            assert_missing_header(env.inspect_unchanged().await?, journal, case)
+        }
+        .await;
+        env.cleanup().await?;
+        outcome?;
+    }
+    Ok(())
+}
+
+/// A ledger relation without the frozen columns or shape proves nothing
+/// about a missing header.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_ledger_name_without_the_frozen_ledger_is_unrecognized() -> Result<()> {
+    let unproven = [
+        (
+            "ledger view",
+            "CREATE SCHEMA {schema}; \
+             CREATE VIEW {schema}.schema_migrations AS SELECT 1::INT4 AS from_schema"
+                .to_owned(),
+        ),
+        (
+            "ledger with a retyped column",
+            LEDGER_ONLY.replace("finished_at TIMESTAMPTZ", "finished_at TEXT"),
+        ),
+        (
+            "partitioned ledger",
+            LEDGER_ONLY.replace(");", ") PARTITION BY RANGE (from_schema);"),
+        ),
+    ];
+    for (index, (case, sql)) in unproven.into_iter().enumerate() {
+        let env = PostgresTestEnv::setup(&format!("inspect_missing_unproven_{index}")).await?;
+        let outcome = async {
+            env.execute_sql(&sql).await?;
+            let observation = env.inspect_unchanged().await?;
+            assert_eq!(
+                observation,
+                StoreObservation::new(StoreContents::Unrecognized),
+                "{case}"
+            );
+            Ok::<_, eyre::Report>(())
+        }
+        .await;
+        env.cleanup().await?;
+        outcome?;
+    }
+    Ok(())
+}
+
+/// A missing header is classified without the ledger grant.
+///
+/// A role with only `USAGE` and `SELECT` on the header table, or with only
+/// `USAGE` where no header table exists, needs nothing more, because the
+/// ledger behind a missing header is never read.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_missing_header_needs_no_ledger_grant() -> Result<()> {
+    let env = PostgresTestEnv::setup("inspect_missing_grant").await?;
+    let (role, config) = create_login_role(&env, "missing_grant").await?;
+    let outcome = async {
+        env.execute_sql(OWNER_TABLES).await?;
+        env.execute_sql(UNREAD_LEDGER).await?;
+        env.execute_sql(&format!(
+            "GRANT USAGE ON SCHEMA {{schema}} TO {role};
+             GRANT SELECT ON {{schema}}.store_header TO {role};"
+        ))
+        .await?;
+        assert!(
+            count_as(&config, "SELECT count(*) FROM {schema}.schema_migrations")
+                .await
+                .is_err()
+        );
+        let before = env.fingerprint().await?;
+        let observation = inspect_through_both(&config).await?;
+        assert_eq!(env.fingerprint().await?, before, "empty header");
+        assert_eq!(env.inspect().await?, observation, "empty header: owner");
+        assert_missing_header(observation, JournalState::Unreadable, "empty header")?;
+
+        // The header table's grant is still required to see it is empty.
+        env.execute_sql(&format!(
+            "REVOKE SELECT ON {{schema}}.store_header FROM {role}"
+        ))
+        .await?;
+        assert_denied_through_both(&env, &config, "empty header without its grant").await?;
+
+        env.execute_sql("DROP TABLE {schema}.store_header").await?;
+        let before = env.fingerprint().await?;
+        let observation = inspect_through_both(&config).await?;
+        assert_eq!(env.fingerprint().await?, before, "ledger only");
+        assert_eq!(env.inspect().await?, observation, "ledger only: owner");
+        assert_missing_header(observation, JournalState::Unreadable, "ledger only")
+    }
+    .await;
+    env.execute_sql("DROP SCHEMA IF EXISTS {schema} CASCADE")
+        .await?;
+    drop_role(&env, &role).await?;
+    outcome
+}
+
+/// One header row, each column `None` for SQL `NULL`, and the identity,
+/// network, and defect inspection must keep from it.
+struct DefectiveRow {
+    identity: Option<&'static str>,
+    network: Option<&'static str>,
+    schema: Option<i32>,
+    floor: Option<i32>,
+    expected: (Option<StoreIdentity>, Option<Network>, HeaderDefect),
+}
+
+const CANONICAL: Option<StoreIdentity> = Some(StoreIdentity::Canonical);
+const WALLET: Option<StoreIdentity> = Some(StoreIdentity::Wallet);
+const REGTEST: Option<Network> = Some(NETWORK);
+const MAINNET: Option<Network> = Some(Network::ZcashMainnet);
+
+/// Defective rows that name this store's lineage and network wherever they
+/// name one, so the defect itself refuses them. A null reads as an empty
+/// name or schema 0, never as a known value.
+const MATCHING_DEFECTIVE_ROWS: &[DefectiveRow] = &[
+    DefectiveRow {
+        identity: Some(""),
+        network: Some("zcash-regtest"),
+        schema: Some(1),
+        floor: Some(1),
+        expected: (None, REGTEST, MissingIdentity),
+    },
+    DefectiveRow {
+        identity: Some("ledger"),
+        network: Some("zcash-regtest"),
+        schema: Some(1),
+        floor: Some(1),
+        expected: (None, REGTEST, UnknownIdentity),
+    },
+    DefectiveRow {
+        identity: Some("canonical"),
+        network: Some("zcash-moon"),
+        schema: Some(1),
+        floor: Some(1),
+        expected: (CANONICAL, None, UnknownNetwork),
+    },
+    DefectiveRow {
+        identity: Some("canonical"),
+        network: Some(""),
+        schema: Some(1),
+        floor: Some(1),
+        expected: (CANONICAL, None, UnknownNetwork),
+    },
+    DefectiveRow {
+        identity: Some("canonical"),
+        network: Some("zcash-regtest"),
+        schema: Some(0),
+        floor: Some(1),
+        expected: (CANONICAL, REGTEST, InvalidSchema { schema: 0 }),
+    },
+    DefectiveRow {
+        identity: Some("canonical"),
+        network: Some("zcash-regtest"),
+        schema: Some(-1),
+        floor: Some(1),
+        expected: (CANONICAL, REGTEST, InvalidSchema { schema: -1 }),
+    },
+    DefectiveRow {
+        identity: Some("canonical"),
+        network: Some("zcash-regtest"),
+        schema: Some(70_000),
+        floor: Some(1),
+        expected: (CANONICAL, REGTEST, InvalidSchema { schema: 70_000 }),
+    },
+    DefectiveRow {
+        identity: Some("canonical"),
+        network: Some("zcash-regtest"),
+        schema: Some(2_147_483_647),
+        floor: Some(1),
+        expected: (
+            CANONICAL,
+            REGTEST,
+            InvalidSchema {
+                schema: 2_147_483_647,
+            },
+        ),
+    },
+    DefectiveRow {
+        identity: Some("canonical"),
+        network: Some("zcash-regtest"),
+        schema: Some(-2_147_483_648),
+        floor: Some(1),
+        expected: (
+            CANONICAL,
+            REGTEST,
+            InvalidSchema {
+                schema: -2_147_483_648,
+            },
+        ),
+    },
+    DefectiveRow {
+        identity: Some("canonical"),
+        network: Some("zcash-regtest"),
+        schema: Some(1),
+        floor: Some(2),
+        expected: (CANONICAL, REGTEST, InvalidCompatFloor { compat_floor: 2 }),
+    },
+    DefectiveRow {
+        identity: Some("canonical"),
+        network: Some("zcash-regtest"),
+        schema: Some(1),
+        floor: Some(0),
+        expected: (CANONICAL, REGTEST, InvalidCompatFloor { compat_floor: 0 }),
+    },
+    DefectiveRow {
+        identity: Some("canonical"),
+        network: Some("zcash-regtest"),
+        schema: Some(1),
+        floor: Some(-2_147_483_648),
+        expected: (
+            CANONICAL,
+            REGTEST,
+            InvalidCompatFloor {
+                compat_floor: -2_147_483_648,
+            },
+        ),
+    },
+    DefectiveRow {
+        identity: Some("canonical"),
+        network: Some("zcash-regtest"),
+        schema: Some(70_000),
+        floor: Some(70_000),
+        expected: (CANONICAL, REGTEST, InvalidSchema { schema: 70_000 }),
+    },
+    DefectiveRow {
+        identity: None,
+        network: None,
+        schema: None,
+        floor: None,
+        expected: (None, None, MissingIdentity),
+    },
+    DefectiveRow {
+        identity: None,
+        network: Some("zcash-regtest"),
+        schema: Some(1),
+        floor: Some(1),
+        expected: (None, REGTEST, MissingIdentity),
+    },
+    DefectiveRow {
+        identity: Some("canonical"),
+        network: None,
+        schema: Some(1),
+        floor: Some(1),
+        expected: (CANONICAL, None, UnknownNetwork),
+    },
+    DefectiveRow {
+        identity: Some("canonical"),
+        network: Some("zcash-regtest"),
+        schema: None,
+        floor: Some(1),
+        expected: (CANONICAL, REGTEST, InvalidSchema { schema: 0 }),
+    },
+    DefectiveRow {
+        identity: Some("canonical"),
+        network: Some("zcash-regtest"),
+        schema: Some(1),
+        floor: None,
+        expected: (CANONICAL, REGTEST, InvalidCompatFloor { compat_floor: 0 }),
+    },
+];
+
+/// Defective rows naming another lineage, refused for it before any other
+/// fact.
+const FOREIGN_LINEAGE_ROWS: &[DefectiveRow] = &[
+    DefectiveRow {
+        identity: Some("wallet"),
+        network: Some("zcash-regtest"),
+        schema: Some(0),
+        floor: Some(1),
+        expected: (WALLET, REGTEST, InvalidSchema { schema: 0 }),
+    },
+    DefectiveRow {
+        identity: Some("wallet"),
+        network: Some("zcash-regtest"),
+        schema: Some(70_000),
+        floor: Some(1),
+        expected: (WALLET, REGTEST, InvalidSchema { schema: 70_000 }),
+    },
+    DefectiveRow {
+        identity: Some("wallet"),
+        network: Some("zcash-regtest"),
+        schema: Some(2_147_483_647),
+        floor: Some(1),
+        expected: (
+            WALLET,
+            REGTEST,
+            InvalidSchema {
+                schema: 2_147_483_647,
+            },
+        ),
+    },
+    DefectiveRow {
+        identity: Some("wallet"),
+        network: Some("zcash-regtest"),
+        schema: Some(1),
+        floor: Some(2),
+        expected: (WALLET, REGTEST, InvalidCompatFloor { compat_floor: 2 }),
+    },
+    DefectiveRow {
+        identity: Some("wallet"),
+        network: Some("zcash-regtest"),
+        schema: Some(1),
+        floor: Some(-2_147_483_648),
+        expected: (
+            WALLET,
+            REGTEST,
+            InvalidCompatFloor {
+                compat_floor: -2_147_483_648,
+            },
+        ),
+    },
+    DefectiveRow {
+        identity: Some("wallet"),
+        network: Some("zcash-mainnet"),
+        schema: Some(0),
+        floor: Some(0),
+        expected: (WALLET, MAINNET, InvalidSchema { schema: 0 }),
+    },
+    DefectiveRow {
+        identity: Some("wallet"),
+        network: Some("zcash-moon"),
+        schema: Some(1),
+        floor: Some(1),
+        expected: (WALLET, None, UnknownNetwork),
+    },
+    DefectiveRow {
+        identity: Some("wallet"),
+        network: None,
+        schema: None,
+        floor: None,
+        expected: (WALLET, None, UnknownNetwork),
+    },
+];
+
+/// Defective rows naming this lineage, or none, and another network,
+/// refused for the network before the defect.
+const FOREIGN_NETWORK_ROWS: &[DefectiveRow] = &[
+    DefectiveRow {
+        identity: Some("canonical"),
+        network: Some("zcash-mainnet"),
+        schema: Some(0),
+        floor: Some(1),
+        expected: (CANONICAL, MAINNET, InvalidSchema { schema: 0 }),
+    },
+    DefectiveRow {
+        identity: Some("canonical"),
+        network: Some("zcash-mainnet"),
+        schema: Some(-1),
+        floor: Some(1),
+        expected: (CANONICAL, MAINNET, InvalidSchema { schema: -1 }),
+    },
+    DefectiveRow {
+        identity: Some("canonical"),
+        network: Some("zcash-mainnet"),
+        schema: Some(-2_147_483_648),
+        floor: Some(1),
+        expected: (
+            CANONICAL,
+            MAINNET,
+            InvalidSchema {
+                schema: -2_147_483_648,
+            },
+        ),
+    },
+    DefectiveRow {
+        identity: Some("canonical"),
+        network: Some("zcash-mainnet"),
+        schema: Some(1),
+        floor: Some(2),
+        expected: (CANONICAL, MAINNET, InvalidCompatFloor { compat_floor: 2 }),
+    },
+    DefectiveRow {
+        identity: Some("canonical"),
+        network: Some("zcash-mainnet"),
+        schema: Some(1),
+        floor: Some(70_000),
+        expected: (
+            CANONICAL,
+            MAINNET,
+            InvalidCompatFloor {
+                compat_floor: 70_000,
+            },
+        ),
+    },
+    DefectiveRow {
+        identity: Some("canonical"),
+        network: Some("zcash-mainnet"),
+        schema: Some(1),
+        floor: None,
+        expected: (CANONICAL, MAINNET, InvalidCompatFloor { compat_floor: 0 }),
+    },
+    DefectiveRow {
+        identity: Some(""),
+        network: Some("zcash-mainnet"),
+        schema: Some(1),
+        floor: Some(1),
+        expected: (None, MAINNET, MissingIdentity),
+    },
+    DefectiveRow {
+        identity: None,
+        network: Some("zcash-mainnet"),
+        schema: None,
+        floor: None,
+        expected: (None, MAINNET, MissingIdentity),
+    },
+    DefectiveRow {
+        identity: Some("ledger"),
+        network: Some("zcash-mainnet"),
+        schema: Some(1),
+        floor: Some(1),
+        expected: (None, MAINNET, UnknownIdentity),
+    },
+];
+
+impl DefectiveRow {
+    fn sql_values(&self) -> String {
+        let text = |column: Option<&str>| {
+            column.map_or_else(|| "NULL".to_owned(), |text| format!("'{text}'"))
+        };
+        let number = |column: Option<i32>| {
+            column.map_or_else(|| "NULL".to_owned(), |number| number.to_string())
+        };
+        format!(
+            "{}, {}, {}, {}",
+            text(self.identity),
+            text(self.network),
+            number(self.schema),
+            number(self.floor)
+        )
+    }
+
+    /// Replaces the header with this row.
+    async fn write(&self, env: &PostgresTestEnv) -> Result<()> {
+        env.execute_sql(&format!(
+            "DELETE FROM {{schema}}.store_header; \
+             INSERT INTO {{schema}}.store_header VALUES (1, {})",
+            self.sql_values()
+        ))
+        .await
+    }
+
+    /// The observation inspection must return: a null column reads as an
+    /// empty name or schema 0, and the defective header keeps exactly the
+    /// expected identity, network, and defect.
+    fn observation(&self) -> Result<StoreObservation> {
+        let contents = StoreContents::from_postgres_header_row(
+            self.identity.unwrap_or_default(),
+            self.network.unwrap_or_default(),
+            self.schema.unwrap_or_default(),
+            self.floor.unwrap_or_default(),
+        );
+        let StoreContents::DefectiveHeader(defective) = contents else {
+            return Err(eyre!("({}) is not defective", self.sql_values()));
+        };
+        assert_eq!(
+            (
+                defective.identity(),
+                defective.network(),
+                defective.defect()
+            ),
+            self.expected,
+            "({})",
+            self.sql_values()
+        );
+        Ok(StoreObservation::new(contents))
+    }
+}
+
+/// Writes each row as the header of `env`, beside a ledger that is never
+/// read, and checks the observation and that the canonical regtest
+/// inspector refuses it with `code` and `remedy`.
+async fn assert_defective_rows(
+    env: &PostgresTestEnv,
+    rows: &[DefectiveRow],
+    code: ReasonCode,
+    remedy: Remedy,
+) -> Result<()> {
+    for row in rows {
+        let case = row.sql_values();
+        row.write(env).await?;
+        let observation = env.inspect_unchanged().await?;
+        assert_eq!(observation, row.observation()?, "({case})");
+        let assessment = assess(canonical_schema_support(), observation);
+        assert_eq!(assessment.code(), Some(code), "({case})");
+        assert_eq!(
+            assessment.disposition(AdmissionRole::Inspector),
+            Disposition::Report,
+            "({case})"
+        );
+        for role in [
+            AdmissionRole::Writer,
+            AdmissionRole::Reader,
+            AdmissionRole::SchemaOwner,
+        ] {
+            let Disposition::Refuse(reason) = assessment.disposition(role) else {
+                return Err(eyre!("({case}) did not refuse {role:?}"));
+            };
+            assert_eq!(reason.remedy(), remedy, "({case}) {role:?}");
+        }
+    }
+    Ok(())
+}
+
+/// Ledger rows that no header can explain, so a test fails if the ledger is
+/// read: a null step, an unfinished step, and a second unfinished step.
+const UNREAD_LEDGER: &str = "INSERT INTO {schema}.schema_migrations (from_schema) VALUES (NULL);
+    INSERT INTO {schema}.schema_migrations (from_schema, to_schema, compat_floor) VALUES (9, 10, 9);
+    INSERT INTO {schema}.schema_migrations (from_schema, to_schema, compat_floor) VALUES (9, 11, 9);";
+
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_malformed_header_reports_its_first_defect() -> Result<()> {
-    let cases = [
-        ("", "zcash-regtest", 1, 1, HeaderDefect::MissingIdentity),
-        (
-            "ledger",
-            "zcash-regtest",
-            1,
-            1,
-            HeaderDefect::UnknownIdentity,
-        ),
-        (
-            "canonical",
-            "zcash-moon",
-            1,
-            1,
-            HeaderDefect::UnknownNetwork,
-        ),
-        (
-            "canonical",
-            "zcash-regtest",
-            0,
-            1,
-            HeaderDefect::InvalidSchema { schema: 0 },
-        ),
-        (
-            "canonical",
-            "zcash-regtest",
-            70_000,
-            1,
-            HeaderDefect::InvalidSchema { schema: 70_000 },
-        ),
-        (
-            "canonical",
-            "zcash-regtest",
-            1,
-            2,
-            HeaderDefect::InvalidCompatFloor { compat_floor: 2 },
-        ),
-    ];
-    for (index, (identity, network, schema_number, floor, defect)) in cases.into_iter().enumerate()
-    {
-        let env = PostgresTestEnv::setup(&format!("inspect_defect_{index}")).await?;
-        env.provision_header(identity, network, schema_number, floor)
-            .await?;
-        // A journal behind an unreadable header is never read.
-        env.execute_sql("INSERT INTO {schema}.schema_migrations (from_schema) VALUES (NULL)")
-            .await?;
-        let observation = env.inspect_unchanged().await?;
-        assert_eq!(
-            observation,
-            StoreObservation::new(StoreContents::InvalidHeader { defect })
-        );
-        let assessment = assess(canonical_schema_support(), observation);
-        assert_eq!(assessment.code(), Some(ReasonCode::RebuildRequired));
-        env.cleanup().await?;
-    }
-
-    let env = PostgresTestEnv::setup("inspect_null_header").await?;
+    let env = PostgresTestEnv::setup("inspect_defect").await?;
     env.execute_sql(OWNER_TABLES).await?;
-    env.execute_sql("INSERT INTO {schema}.store_header VALUES (1, NULL, NULL, NULL, NULL)")
+    // A journal behind a defective header is never read.
+    env.execute_sql(UNREAD_LEDGER).await?;
+    let outcome = assert_defective_rows(
+        &env,
+        MATCHING_DEFECTIVE_ROWS,
+        ReasonCode::RebuildRequired,
+        Remedy::RebuildOnFreshPath,
+    )
+    .await;
+    env.cleanup().await?;
+    outcome
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_defective_header_naming_another_lineage_or_network_is_refused_as_foreign() -> Result<()>
+{
+    let env = PostgresTestEnv::setup("inspect_defect_foreign").await?;
+    env.execute_sql(OWNER_TABLES).await?;
+    env.execute_sql(UNREAD_LEDGER).await?;
+    let outcome = async {
+        assert_defective_rows(
+            &env,
+            FOREIGN_LINEAGE_ROWS,
+            ReasonCode::StoreIdentityMismatch,
+            Remedy::CheckStorePath,
+        )
         .await?;
-    assert_eq!(
-        env.inspect_unchanged().await?,
-        StoreObservation::new(StoreContents::InvalidHeader {
-            defect: HeaderDefect::MissingIdentity
-        })
-    );
-    env.cleanup().await
+        assert_defective_rows(
+            &env,
+            FOREIGN_NETWORK_ROWS,
+            ReasonCode::ChainEpochNetworkMismatch,
+            Remedy::CheckStorePath,
+        )
+        .await
+    }
+    .await;
+    env.cleanup().await?;
+    outcome
 }
 
 #[tokio::test]
@@ -579,9 +1233,6 @@ async fn identity_and_network_are_checked_before_the_journal_and_the_floor() -> 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_header_without_the_canonical_ledger_keeps_identity_and_network_first() -> Result<()> {
-    const HEADER_ONLY: &str = "CREATE TABLE {schema}.store_header \
-        (identity TEXT, network TEXT, schema_version INT4, compat_floor INT4)";
-
     // A real wallet projection schema with its owner header has no ledger,
     // because derived stores rebuild. The canonical inspector sends the
     // operator to the store path, never to a rebuild.
@@ -602,13 +1253,7 @@ async fn a_header_without_the_canonical_ledger_keeps_identity_and_network_first(
     ))
     .await?;
     let observation = env.inspect_unchanged().await?;
-    let wallet = StoreHeader::new(
-        StoreIdentity::Wallet,
-        NETWORK,
-        schema_version(1)?,
-        schema_version(1)?,
-    )
-    .ok_or_else(|| eyre!("invalid header"))?;
+    let wallet = wallet_header()?;
     assert_eq!(
         observation,
         StoreObservation::new(StoreContents::Header(wallet))
@@ -929,6 +1574,56 @@ async fn a_broken_finished_chain_is_unreadable_and_a_repeated_step_is_inconsiste
         })
     ));
     assert_eq!(refusal_remedy(&refused), Some(Remedy::RecoverJournal));
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_lone_unfinished_step_that_skips_a_schema_is_refused() -> Result<()> {
+    // A binary declares only adjacent steps, so no binary can run one that
+    // skips a schema.
+    assert!(
+        MigrationStep::new(
+            schema_version(1)?,
+            schema_version(3)?,
+            schema_version(1)?,
+            STEP_CHECKSUM
+        )
+        .is_none()
+    );
+    let env = PostgresTestEnv::setup("inspect_pending_skips").await?;
+    env.provision_header("canonical", regtest_name(), 1, 1)
+        .await?;
+    env.record_step(1, 3, 1, false).await?;
+    let observation = env.inspect_unchanged().await?;
+    let skipping = MigrationJournal::new(
+        schema_version(1)?,
+        schema_version(3)?,
+        schema_version(1)?,
+        STEP_CHECKSUM,
+    )
+    .ok_or_else(|| eyre!("invalid journal"))?;
+    assert_eq!(
+        observation,
+        StoreObservation::new(StoreContents::Header(canonical_header(1, 1)?))
+            .with_journal(JournalState::Recorded(skipping))
+            .with_rebuild(RebuildState::Absent)
+    );
+    for support in [
+        canonical_schema_support(),
+        schema_two_support()?,
+        schema_four_support()?,
+    ] {
+        let refused = assess(support, observation);
+        assert!(matches!(
+            refused.decision(),
+            AdmissionDecision::Refused(RefusalReason::MigrationInProgress {
+                cause: JournalConflict::NotAdjacent,
+                ..
+            })
+        ));
+        assert_eq!(refusal_remedy(&refused), Some(Remedy::RecoverJournal));
+    }
     env.cleanup().await
 }
 
@@ -1535,6 +2230,42 @@ async fn a_ledger_rewritten_after_the_snapshot_is_read_again_not_taken_as_empty(
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_header_rewritten_after_the_snapshot_is_read_again_not_taken_as_missing() -> Result<()> {
+    // Each rewrite keeps the header, but a snapshot taken before it commits
+    // sees the rewritten table as empty.
+    let rewrites = [
+        (
+            "truncate",
+            "TRUNCATE {schema}.store_header;
+             INSERT INTO {schema}.store_header VALUES (1, 'canonical', 'zcash-regtest', 1, 1)",
+        ),
+        (
+            "rename_and_replace",
+            "ALTER TABLE {schema}.store_header RENAME TO store_header_old;
+             CREATE TABLE {schema}.store_header (LIKE {schema}.store_header_old INCLUDING ALL);
+             INSERT INTO {schema}.store_header SELECT * FROM {schema}.store_header_old",
+        ),
+    ];
+    for (slug, rewrite) in rewrites {
+        let env = PostgresTestEnv::setup(&format!("inspect_header_rewrite_{slug}")).await?;
+        env.provision_header("canonical", regtest_name(), 1, 1)
+            .await?;
+        env.record_step(1, 2, 1, false).await?;
+        let observation = inspect_during(&env, rewrite, "store_header").await;
+        env.cleanup().await?;
+        assert_eq!(
+            observation?,
+            StoreObservation::new(StoreContents::Header(canonical_header(1, 1)?))
+                .with_journal(JournalState::Recorded(recorded_step(1, 2, 1)?))
+                .with_rebuild(RebuildState::Absent),
+            "{slug}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_schema_dropped_after_the_snapshot_is_read_again_not_an_error() -> Result<()> {
     let env = PostgresTestEnv::setup("inspect_dropped_schema").await?;
     env.provision_header("canonical", regtest_name(), 1, 1)
@@ -1581,9 +2312,12 @@ async fn indexed_tables_and_out_of_line_values_are_read_as_the_snapshot_found_th
     );
     assert_eq!(
         toasted,
-        StoreObservation::new(StoreContents::InvalidHeader {
-            defect: HeaderDefect::UnknownIdentity
-        })
+        StoreObservation::new(StoreContents::from_postgres_header_row(
+            &"canonical".repeat(1000),
+            regtest_name(),
+            1,
+            1
+        ))
     );
     Ok(())
 }
@@ -1663,47 +2397,52 @@ async fn ledger_grant_cases(
             .is_err()
     );
     let regtest = regtest_name();
-    let wallet = StoreHeader::new(
-        StoreIdentity::Wallet,
-        NETWORK,
-        schema_version(1)?,
-        schema_version(1)?,
-    )
-    .ok_or_else(|| eyre!("invalid header"))?;
+    let wallet = wallet_header()?;
     let replace = "DELETE FROM {schema}.store_header;";
+    let header =
+        |rows: &str| format!("{replace} INSERT INTO {{schema}}.store_header VALUES {rows}");
+    let defective = |identity, network, schema, floor| {
+        StoreObservation::new(StoreContents::from_postgres_header_row(
+            identity, network, schema, floor,
+        ))
+    };
     // A header that is not canonical, or not one valid row, is classified
     // without ever locking or reading the ledger, so the same observation
-    // comes back as for the owner.
+    // comes back as for the owner. That holds for a defective header that
+    // names this store, and for one that names another network.
     let cases = [
         (
             "derived",
-            format!(
-                "{replace} INSERT INTO {{schema}}.store_header VALUES (1, 'wallet', '{regtest}', 1, 1)"
-            ),
+            header(&format!("(1, 'wallet', '{regtest}', 1, 1)")),
             StoreObservation::new(StoreContents::Header(wallet))
                 .with_journal(JournalState::Unreadable)
                 .with_rebuild(RebuildState::Absent),
         ),
         (
             "malformed",
-            format!(
-                "{replace} INSERT INTO {{schema}}.store_header VALUES (1, 'canonical', 'zcash-moon', 1, 1)"
-            ),
-            StoreObservation::new(StoreContents::InvalidHeader {
-                defect: HeaderDefect::UnknownNetwork,
-            }),
+            header("(1, 'canonical', 'zcash-moon', 1, 1)"),
+            defective("canonical", "zcash-moon", 1, 1),
+        ),
+        (
+            "defective canonical",
+            header(&format!("(1, 'canonical', '{regtest}', 0, 1)")),
+            defective("canonical", regtest, 0, 1),
+        ),
+        (
+            "defective foreign",
+            header("(1, 'canonical', 'zcash-mainnet', 1, NULL)"),
+            defective("canonical", "zcash-mainnet", 1, 0),
         ),
         (
             "zero",
             replace.to_owned(),
-            StoreObservation::new(StoreContents::Unrecognized),
+            StoreObservation::new(MISSING_HEADER).with_journal(JournalState::Unreadable),
         ),
         (
             "multiple",
-            format!(
-                "{replace} INSERT INTO {{schema}}.store_header VALUES \
-                 (1, 'canonical', '{regtest}', 1, 1), (2, 'canonical', '{regtest}', 1, 1)"
-            ),
+            header(&format!(
+                "(1, 'canonical', '{regtest}', 1, 1), (2, 'canonical', '{regtest}', 1, 1)"
+            )),
             StoreObservation::new(StoreContents::Unrecognized),
         ),
     ];
@@ -1717,10 +2456,8 @@ async fn ledger_grant_cases(
 
     // A canonical header's ledger must be read, so the missing grant is an
     // error, never an observation.
-    env.execute_sql(&format!(
-        "{replace} INSERT INTO {{schema}}.store_header VALUES (1, 'canonical', '{regtest}', 1, 1)"
-    ))
-    .await?;
+    env.execute_sql(&header(&format!("(1, 'canonical', '{regtest}', 1, 1)")))
+        .await?;
     assert_denied_through_both(env, config, "canonical").await?;
     env.execute_sql(&format!(
         "GRANT SELECT ON {{schema}}.schema_migrations TO {role}"

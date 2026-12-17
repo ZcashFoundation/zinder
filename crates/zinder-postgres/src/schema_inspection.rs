@@ -62,8 +62,8 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql, Type};
 use tokio_postgres::{Row, Transaction};
 use zinder_store::schema_admission::{
-    JournalState, MigrationJournal, RebuildState, SchemaSupport, SchemaVersion, StepProgress,
-    StoreContents, StoreEngine, StoreHeader, StoreIdentity, StoreObservation,
+    HeaderDefect, JournalState, MigrationJournal, RebuildState, SchemaSupport, SchemaVersion,
+    StepProgress, StoreContents, StoreEngine, StoreHeader, StoreIdentity, StoreObservation,
 };
 
 use crate::PostgresStoreError;
@@ -221,11 +221,22 @@ async fn observe(
     if !census.namespace_exists || !census.holds_objects {
         return Ok(StoreObservation::new(StoreContents::Empty));
     }
-    // A relation of any kind under a 1.x metadata name marks a v1 store, so
-    // the store is never also taken for an earlier layout.
+    // A relation of any kind under a 1.x metadata name rules out the 0.x
+    // layout. The name alone proves no 1.x store: only a table with the
+    // owner's frozen shape does, and any other relation is unrecognized.
     let (Some(header_table), ledger_table) = (census.header, census.ledger) else {
-        let contents = if census.ledger.is_some() {
-            // A v1 store without its header table is incomplete.
+        let contents = if let Some(ledger) = census.ledger {
+            // Without a header relation, a ledger with the owner's frozen
+            // shape is a record only a 1.x store writes, so the header it
+            // requires is missing. Any other relation under the ledger's
+            // name proves no 1.x store.
+            if ledger.is_readable_table()
+                && SnapshotTable::find(txn, schema, LEDGER_TABLE, ledger, LEDGER_COLUMNS)
+                    .await?
+                    .is_some()
+            {
+                return Ok(missing_header(census.ledger));
+            }
             StoreContents::Unrecognized
         } else if let Some(pre_baseline) = census.pre_baseline.filter(|table| table.is_table())
             && SnapshotTable::find(
@@ -244,7 +255,7 @@ async fn observe(
         };
         return Ok(StoreObservation::new(contents));
     };
-    // A v1 store without a readable header table is incomplete.
+    // A header relation without the frozen shape proves no 1.x store.
     let header_table = if header_table.is_readable_table() {
         SnapshotTable::find(txn, schema, HEADER_TABLE, header_table, HEADER_COLUMNS).await?
     } else {
@@ -255,6 +266,9 @@ async fn observe(
     };
     let contents = read_header(txn, &header_table).await?;
     let StoreContents::Header(header) = contents else {
+        if contents == MISSING_HEADER {
+            return Ok(missing_header(ledger_table));
+        }
         return Ok(StoreObservation::new(contents));
     };
     let journal = if header.identity() == StoreIdentity::Canonical {
@@ -270,6 +284,27 @@ async fn observe(
     Ok(StoreObservation::new(StoreContents::Header(header))
         .with_journal(journal)
         .with_rebuild(RebuildState::Absent))
+}
+
+/// A store whose 1.x metadata proves it requires a header it lacks.
+const MISSING_HEADER: StoreContents = StoreContents::InvalidHeader {
+    defect: HeaderDefect::MissingHeader,
+};
+
+/// Reports a missing header beside the ledger relation the snapshot found.
+///
+/// A missing header names no lineage, so the ledger is never locked or read
+/// behind it. A ledger relation that exists is reported as unreadable, never
+/// hidden, and a schema without one has no journal.
+fn missing_header(ledger: Option<Relation>) -> StoreObservation {
+    let journal = if ledger.is_some() {
+        JournalState::Unreadable
+    } else {
+        JournalState::Absent
+    };
+    StoreObservation::new(MISSING_HEADER)
+        .with_journal(journal)
+        .with_rebuild(RebuildState::Absent)
 }
 
 /// Reads the ledger of a store whose header is canonical, locking it only
@@ -862,25 +897,26 @@ async fn read_header(
             &[(&HEADER_TEXT_LIMIT, Type::INT4)],
         )
         .await?;
-    // The header is one row. None means provisioning never finished, and
-    // more than one cannot name a single store.
-    let [row] = rows.as_slice() else {
-        return Ok(StoreContents::Unrecognized);
+    // The header is one row. The owner creates the frozen table only to
+    // hold it, so an empty one is a 1.x store missing its required header.
+    // More than one row cannot name a single store, and is not missing one.
+    let row = match rows.as_slice() {
+        [] => return Ok(MISSING_HEADER),
+        [row] => row,
+        _ => return Ok(StoreContents::Unrecognized),
     };
     let Some((identity, network, schema_version, compat_floor)) = header_fields(row) else {
         return Ok(StoreContents::Unrecognized);
     };
-    Ok(
-        match StoreHeader::from_postgres_row(
-            identity.as_deref().unwrap_or_default(),
-            network.as_deref().unwrap_or_default(),
-            schema_version.unwrap_or_default(),
-            compat_floor.unwrap_or_default(),
-        ) {
-            Ok(header) => StoreContents::Header(header),
-            Err(defect) => StoreContents::InvalidHeader { defect },
-        },
-    )
+    // A null reads as an empty name or as schema 0, so it is a defect, and
+    // a defective row keeps the identity and network it names on their own:
+    // the decision refuses a foreign one as foreign before the defect.
+    Ok(StoreContents::from_postgres_header_row(
+        identity.as_deref().unwrap_or_default(),
+        network.as_deref().unwrap_or_default(),
+        schema_version.unwrap_or_default(),
+        compat_floor.unwrap_or_default(),
+    ))
 }
 
 type HeaderFields = (Option<String>, Option<String>, Option<i32>, Option<i32>);
