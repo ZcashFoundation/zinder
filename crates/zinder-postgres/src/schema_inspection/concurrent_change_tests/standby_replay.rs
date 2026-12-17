@@ -11,8 +11,10 @@
 //! The run needs `ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL`, the same
 //! database on a disposable physical standby of the primary in
 //! `ZINDER_TEST_POSTGRES_DATABASE_URL`, streaming from it with
-//! `max_standby_streaming_delay` of at most ten seconds. Without the variable
-//! the test does nothing, like the other standby tests in this crate.
+//! `max_standby_streaming_delay` between [`SHORTEST_CONFLICT_DELAY_MS`] and
+//! [`LONGEST_CONFLICT_DELAY_MS`]; one second is recommended. Without the
+//! variable the test does nothing, like the other standby tests in this
+//! crate.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -43,6 +45,15 @@ const LEDGER_REWRITE: &str = "BEGIN;
 /// it, and the round proves nothing about the rewrite.
 const ROUNDS: usize = 5;
 
+/// The shortest replay conflict delay the standby may wait before it
+/// cancels inspection, in milliseconds.
+///
+/// The case under the lock polls for replay waiting on inspection's lock.
+/// A shorter delay, zero included, can cancel inspection before a poll sees
+/// the wait, so the case could not tell the lock's fence from another
+/// cancellation.
+const SHORTEST_CONFLICT_DELAY_MS: i64 = 200;
+
 /// The longest replay conflict delay the standby may wait before it cancels
 /// inspection, in milliseconds.
 const LONGEST_CONFLICT_DELAY_MS: i64 = 10_000;
@@ -56,9 +67,9 @@ const REPLAY_WAIT: Duration = Duration::from_secs(10);
 /// Replayed before inspection locks the ledger, the rewrite changes the
 /// ledger's storage, so the attempt fails and the retry reads the unfinished
 /// step again. Replayed while inspection holds the ledger's lock, the
-/// rewrite's lock waits for inspection until the standby cancels it, so
-/// inspection either reads its own snapshot or fails with an error a caller
-/// retries.
+/// rewrite's lock waits for inspection until the standby cancels it. The
+/// first attempt never reads the ledger, so inspection either fails with an
+/// error a caller retries or reads the rewritten ledger on its retry.
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL and ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL"]
 async fn a_ledger_rewrite_replayed_on_a_standby_is_never_read_as_empty() -> eyre::Result<()> {
@@ -89,7 +100,8 @@ struct Pair {
 impl Pair {
     /// Connects to both servers and checks that the standby is in recovery,
     /// streams from a primary, serves the same database, and cancels a
-    /// conflicting query within [`LONGEST_CONFLICT_DELAY_MS`].
+    /// conflicting query after a delay between
+    /// [`SHORTEST_CONFLICT_DELAY_MS`] and [`LONGEST_CONFLICT_DELAY_MS`].
     async fn connect(primary_url: &str, standby_url: &str) -> eyre::Result<Self> {
         let primary = connect(primary_url).await?;
         let standby = connect(standby_url).await?;
@@ -123,9 +135,10 @@ impl Pair {
         );
         let delay_ms: i64 = standby_row.try_get(3)?;
         eyre::ensure!(
-            (0..=LONGEST_CONFLICT_DELAY_MS).contains(&delay_ms),
-            "the standby's max_standby_streaming_delay is {delay_ms} ms; set it to at most \
-             {LONGEST_CONFLICT_DELAY_MS} ms so replay cancels a conflicting inspection"
+            (SHORTEST_CONFLICT_DELAY_MS..=LONGEST_CONFLICT_DELAY_MS).contains(&delay_ms),
+            "the standby's max_standby_streaming_delay is {delay_ms} ms; set it between \
+             {SHORTEST_CONFLICT_DELAY_MS} and {LONGEST_CONFLICT_DELAY_MS} ms, 1s recommended, \
+             so replay waits for inspection's lock long enough to observe and then cancels it"
         );
         Ok(Self {
             primary,
@@ -198,10 +211,17 @@ impl Pair {
                 Ok(false)
             }
             // Replay waited for inspection's lock until the standby cancelled
-            // inspection, which read its own snapshot or failed.
+            // inspection. The hook waits for replay to pass the rewrite
+            // before the first attempt reads the ledger, so that attempt
+            // never reads it: inspection failed, or a statement received the
+            // cancellation's SQLSTATE 40001 and the retry read the rewritten
+            // ledger.
             (Moment::UnderTheLock, observation) if fence.waited_for_lock => {
                 match observation {
-                    Ok(observation) => assert_eq!(observation, fenced()?, "{case}: {fence:?}"),
+                    Ok(observation) => {
+                        assert_eq!(observation, fenced()?, "{case}: {fence:?}");
+                        assert_eq!(hooked.attempts, 2, "{case}: {fence:?}");
+                    }
                     Err(error) => assert!(is_retryable(&error), "{case}: {error:?} {fence:?}"),
                 }
                 wait_for_cancellation(&self.standby, |now| now.lock > conflicts_before.lock)

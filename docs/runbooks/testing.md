@@ -236,16 +236,21 @@ resumes on the standby only after it replays the successor's clear.
 
 The same variable runs the schema inspection test on the standby. Its
 primary must be the server in `ZINDER_TEST_POSTGRES_DATABASE_URL`, the
-standby must be streaming, and its `max_standby_streaming_delay` must be at
-most ten seconds. The test commits a ledger rewrite on the primary while
-inspection holds a snapshot on the standby. When replay finishes before
-inspection locks the ledger, inspection must retry and read the unfinished
-step. The standby can cancel inspection first for another recovery conflict,
-such as replaying the primary's pruning of rows its snapshot can still see.
-The test then repeats the case, up to five times. When replay needs that lock, the standby must cancel inspection, and
-inspection must return the unfinished step, a connection failure, or a
-serialization failure. It never returns an empty ledger. The test records the replay positions and the
-outcome in the standby's server log:
+standby must be streaming, and its `max_standby_streaming_delay` must be
+between 200 milliseconds and ten seconds; one second is recommended. The
+test watches replay wait for inspection's lock, which a shorter delay
+cancels before the test can see it, so the test rejects a shorter delay,
+including zero, before it inspects. The test commits a ledger rewrite on
+the primary while inspection holds a snapshot on the standby. When replay
+finishes before inspection locks the ledger, inspection must retry and read
+the unfinished step. The standby can cancel inspection first for another
+recovery conflict, such as replaying the primary's pruning of rows its
+snapshot can still see. The test then repeats the case, up to five times.
+When replay needs that lock, the standby must cancel inspection before
+replay passes the rewrite. Inspection must then return a connection failure,
+or a serialization failure, or read the unfinished step on its one retry.
+It never returns an empty ledger. The test records the replay positions and
+the outcome in the standby's server log:
 
 ```bash
 ZINDER_TEST_POSTGRES_DATABASE_URL='postgresql://zinder_bench:zinder_bench_local_only@127.0.0.1:55432/zinder_bench' \
