@@ -41,15 +41,15 @@ fn pending_work(assessment: &SchemaAssessment) -> TestResult<(Actor, SchemaWork)
 fn assert_needs_inputs(
     label: &str,
     base: &AdmissionContext,
-    observation: StoreObservation,
+    observation: &StoreObservation,
     expected: &SchemaWork,
     inputs: &[RequiredInput],
 ) -> TestResult {
-    let unobserved = base.assess(observation);
+    let unobserved = base.assess(*observation);
     let confirmed = base
         .clone()
         .with_available_inputs(inputs.iter().copied())
-        .assess(observation);
+        .assess(*observation);
     let (actor, work) = pending_work(&unobserved)?;
     assert_eq!(&work, expected, "{label}");
     assert_eq!(unobserved.decision(), confirmed.decision(), "{label}");
@@ -96,7 +96,7 @@ fn assert_needs_inputs(
         let short = base
             .clone()
             .with_available_inputs(available)
-            .assess(observation);
+            .assess(*observation);
         let reason = RefusalReason::UpgradeInputMissing { missing };
         assert_eq!(
             short.decision(),
@@ -125,11 +125,11 @@ fn assert_needs_inputs(
 fn assert_needs_no_inputs(
     label: &str,
     base: &AdmissionContext,
-    observation: StoreObservation,
+    observation: &StoreObservation,
     expected: &SchemaWork,
 ) -> TestResult {
     for context in [base.clone(), base.clone().with_available_inputs([])] {
-        let assessment = context.assess(observation);
+        let assessment = context.assess(*observation);
         let (actor, work) = pending_work(&assessment)?;
         assert_eq!(&work, expected, "{label}");
         for role in SERVING_ROLES {
@@ -170,7 +170,7 @@ fn canonical_work_checks_only_the_inputs_its_plan_reads() -> TestResult {
             assert_needs_no_inputs(
                 "canonical initialization",
                 &context,
-                StoreObservation::new(StoreContents::Empty),
+                &StoreObservation::new(StoreContents::Empty),
                 &initialize,
             )?;
             let upgrade = context.assess(StoreObservation::new(canonical(1, 1)?));
@@ -178,7 +178,7 @@ fn canonical_work_checks_only_the_inputs_its_plan_reads() -> TestResult {
             assert_needs_no_inputs(
                 "an upgrade that reads nothing",
                 &context,
-                StoreObservation::new(canonical(1, 1)?),
+                &StoreObservation::new(canonical(1, 1)?),
                 &upgrade,
             )?;
         }
@@ -193,7 +193,7 @@ fn canonical_work_checks_only_the_inputs_its_plan_reads() -> TestResult {
                 let (_, work) =
                     pending_work(&with_every_input(context.clone()).assess(observation))?;
                 let label = format!("{engine:?} {label}");
-                assert_needs_inputs(&label, &context, observation, &work, &both)?;
+                assert_needs_inputs(&label, &context, &observation, &work, &both)?;
             }
         }
     }
@@ -218,14 +218,14 @@ fn derived_data_work_needs_observed_inputs_on_both_engines() -> TestResult {
                     StoreEngine::RocksDb => assert_needs_inputs(
                         &label("initialization"),
                         &context,
-                        empty,
+                        &empty,
                         &initialize,
                         &canonical,
                     )?,
                     StoreEngine::Postgres => assert_needs_no_inputs(
                         &label("owner initialization"),
                         &context,
-                        empty,
+                        &empty,
                         &initialize,
                     )?,
                 }
@@ -234,7 +234,7 @@ fn derived_data_work_needs_observed_inputs_on_both_engines() -> TestResult {
                 assert_needs_inputs(
                     &label("first population"),
                     &context,
-                    first,
+                    &first,
                     &rebuild,
                     &canonical,
                 )?;
@@ -244,14 +244,14 @@ fn derived_data_work_needs_observed_inputs_on_both_engines() -> TestResult {
                     StoreEngine::RocksDb => assert_needs_inputs(
                         &label("replacement"),
                         &context,
-                        obsolete,
+                        &obsolete,
                         &rebuild,
                         &canonical,
                     )?,
                     StoreEngine::Postgres => assert_needs_no_inputs(
                         &label("owner preparing a replacement"),
                         &context,
-                        obsolete,
+                        &obsolete,
                         &SchemaWork::PrepareRebuild(target),
                     )?,
                 }
@@ -259,7 +259,7 @@ fn derived_data_work_needs_observed_inputs_on_both_engines() -> TestResult {
                 assert_needs_inputs(
                     &label("staged rebuild"),
                     &context,
-                    staged_beside(older(identity)?, target),
+                    &staged_beside(older(identity)?, target),
                     &rebuild,
                     &canonical,
                 )?;
@@ -270,7 +270,7 @@ fn derived_data_work_needs_observed_inputs_on_both_engines() -> TestResult {
 }
 
 #[test]
-fn every_rebuild_input_is_checked_and_promotion_needs_none() -> TestResult {
+fn every_rebuild_input_is_checked_and_a_finished_stage_reads_the_canonical_store() -> TestResult {
     for engine in ENGINES {
         for identity in DERIVED {
             let requirements = RebuildRequirements::new().requiring(RequiredInput::Node);
@@ -282,27 +282,68 @@ fn every_rebuild_input_is_checked_and_promotion_needs_none() -> TestResult {
                 assert_needs_inputs(
                     &format!("{engine:?} {identity:?} staged rebuild"),
                     &context,
-                    staged_beside(header(identity, 1, 1)?, target),
+                    &staged_beside(header(identity, 1, 1)?, target),
                     &SchemaWork::RebuildDerived(target),
                     &[RequiredInput::CanonicalStore, RequiredInput::Node],
                 )?;
             }
         }
     }
+    // A finished staged store is validated, caught up, and switched only by
+    // reading its canonical source; catching up also reads the rebuild's
+    // other sources. None of them reserves rebuild space.
     for identity in DERIVED {
-        let binary = support(StoreEngine::RocksDb, identity, 2, 2, Vec::new())?;
+        let requirements = RebuildRequirements::new().requiring(RequiredInput::Node);
+        let binary = support(StoreEngine::RocksDb, identity, 2, 2, Vec::new())?
+            .with_rebuild_requirements(requirements)
+            .ok_or("derived requirements")?;
         let target = header(identity, 2, 2)?;
-        let interrupted = StoreObservation::new(StoreContents::Header(header(identity, 1, 1)?))
-            .with_staged_generation(ready(target));
-        assert_needs_no_inputs(
-            &format!("{identity:?} interrupted promotion"),
-            &AdmissionContext::new(binary, NETWORK),
-            interrupted,
-            &SchemaWork::PromoteDerived(target),
-        )?;
+        let active = header(identity, 1, 1)?;
+        let interrupted = |(stage, found)| {
+            staged_with(
+                StoreObservation::new(StoreContents::Header(active)),
+                stage,
+                found,
+            )
+        };
+        let cases = [
+            (
+                (ready(target), None),
+                SchemaWork::CheckStagedSource(target),
+                CANONICAL.as_slice(),
+            ),
+            (
+                (
+                    ready(target),
+                    Some(evidence(SourceBinding::Matches, 9, 1, Some(9))?),
+                ),
+                SchemaWork::PromoteDerived(target),
+                CANONICAL.as_slice(),
+            ),
+            (
+                (
+                    ready(target),
+                    Some(evidence(SourceBinding::Matches, 8, 1, Some(9))?),
+                ),
+                SchemaWork::CatchUpDerived(target),
+                [RequiredInput::CanonicalStore, RequiredInput::Node].as_slice(),
+            ),
+        ];
+        for (stage, work, inputs) in cases {
+            let context = AdmissionContext::new(binary.clone(), NETWORK).with_free_bytes(0);
+            assert_needs_inputs(
+                &format!("{identity:?} {work:?}"),
+                &context,
+                &interrupted(stage),
+                &work,
+                inputs,
+            )?;
+        }
     }
     Ok(())
 }
+
+const CANONICAL: [RequiredInput; 1] = [RequiredInput::CanonicalStore];
 
 /// A measured shortfall still refuses the actor before any input check,
 /// because refusing needs no evidence that the inputs exist.
