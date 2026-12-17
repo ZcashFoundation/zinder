@@ -178,6 +178,7 @@ test(/^integration::(history_proof::)?postgres::/)
     | test(=writer::tests::prune_preserves_the_configured_statement_timeout)
     | test(=writer::tests::a_pause_after_locking_the_fence_ends_the_session)
     | test(=schema_inspection::tests::a_session_shadow_cannot_forge_and_no_setting_outlives_inspection)
+    | test(=schema_inspection::tests::inspecting_in_a_callers_transaction_restores_its_settings)
     | test(=schema_inspection::tests::quoted_identifiers_do_not_hide_a_valid_store)
     | test(=schema_inspection::tests::header_text_the_client_cannot_decode_is_a_read_error_beside_a_readable_foreign_field)
     | test(=schema_inspection::tests::ledger_text_the_client_cannot_decode_is_a_read_error_beside_malformed_fields)
@@ -214,12 +215,12 @@ rocksdb-tip-replay = { max-threads = 2 }
 node-mutating = { max-threads = 1 }
 
 [[profile.ci-postgres.overrides]]
-# These tests use ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL. One pauses the
-# shared standby's WAL replay, and both wait for replay to reach the primary.
+# These tests use ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL. Two pause the
+# shared standby's WAL replay, and all wait for replay to reach the primary.
 # Other tests drop their schemas on the same primary, and replaying that
 # cleanup cancels standby sessions after max_standby_streaming_delay, so each
 # of these tests runs with no other test in progress.
-filter = "package(=zinder-postgres) & (test(=integration::postgres_canonical_store::reader_refresh_requires_readmission_after_store_rebuilds) | test(/^schema_inspection::concurrent_change_tests::standby_replay::/))"
+filter = "package(=zinder-postgres) & (test(=integration::postgres_canonical_store::reader_refresh_requires_readmission_after_store_rebuilds) | test(=integration::postgres_canonical_store::reader_snapshot_admission::a_standby_behind_the_opening_position_never_latches_a_refusal) | test(/^schema_inspection::concurrent_change_tests::standby_replay::/))"
 threads-required = "num-test-threads"
 
 [[profile.ci-live.overrides]]

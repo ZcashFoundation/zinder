@@ -2522,7 +2522,9 @@ bytes or the post-quantum format, scheme, and commitment.
 `canonical_schema_support()` gives this binary's support: the 1.x baseline,
 with no steps. Today no runtime, owner job, or CLI calls these functions, and
 no release provisions the header table or the ledger. The readers and writers
-above still check `store_metadata.schema_version`. The tables below are the
+above still check `store_metadata.schema_version`; only the internal
+[candidate runtime admission](#candidate-runtime-admission) opens call
+inspection. The tables below are the
 shape that 1.x owner provisioning must create and that inspection reads now.
 
 Inspection runs in one repeatable-read, read-only transaction. It reads the
@@ -2817,6 +2819,166 @@ failure, with no SQLSTATE. It names the column, never the value. Inspection deco
 field of every row it read before judging any, so a malformed field or an
 earlier malformed row never turns it into a defective header or an
 unreadable journal.
+
+#### Candidate runtime admission
+
+The canonical writer and reader carry the 1.x admission path behind
+internal entry points that no runtime role, configuration field, or
+environment variable selects:
+`PostgresCanonicalWriter::open_ready_with_candidate_header_admission` and
+`PostgresCanonicalReader::open_with_candidate_header_admission`. The opt-in
+belongs to those opens alone, not to `PostgresWriterConfig`, so
+`PostgresCanonicalBuilder::begin_construction` and `open_ready` keep the
+0.x path with any configuration. Every other open keeps the 0.x checks
+above. The path never runs DDL, writes the header or the ledger, or
+initializes a schema.
+
+Both roles use the inspection above, with its pinned `search_path`,
+`row_security` off, quoted schema, `ONLY` reads, and relation-binding
+proofs, and assess its observation with the shared decision. Only
+`Disposition::Open` continues. A refusal returns
+`PostgresStoreError::SchemaAdmissionRefused` with its `RefusalReason`; a
+wait, such as an unfinished step, returns
+`PostgresStoreError::SchemaAdmissionWait` with its reason code. Either
+leaves every catalog fact and row unchanged, the writer fence included.
+
+A candidate writer inspects and assesses as `AdmissionRole::Writer` before
+it takes the writer lease or reads any control record. An admitted writer
+then claims the fence. The preflight reads its own snapshot, so the owner
+can overtake it. The claim's first observation of the fence locks the row
+`FOR UPDATE`, so it waits for an owner transaction that holds the row and
+observes the term that transaction commits. After the claim, the same
+read-committed transaction inspects and assesses again. Relations the claim
+already locked pass the inspection's binding proofs. The claim commits only
+when that assessment opens the writer on exactly the preflight's admission
+and a later statement of the claim finds every required canonical table.
+Each statement reads the latest committed state, so an owner transaction
+that commits between two of them can mix two states. A mixed or changed
+observation, a refusal or wait included, rolls the claim back with a
+retryable `SerializationFailure`. The next open assesses the store again and
+reports the typed refusal or wait itself. A required table missing in the
+claim's transaction refuses the claim with `AdmissionRefused`. The claim
+keeps its fence observation to itself until only the commit remains, and
+then saves it to the writer instance, because from that point the commit can
+apply without its acknowledgement. A claim that rolls back, or an open its
+caller drops before that point, leaves the saved observation as it was, so a
+retry with the same configuration observes the fence again. Then
+`open_ready` validates the 0.x inventory as the admitted format.
+
+This binds the admission to the fence only when the owner keeps one rule. A
+transaction that records a blocking step or changes the header ends both
+writer terms in that transaction, and takes its locks in this order:
+
+1. The fence row. The owner advances `lease_term` and expires the canonical
+   lease.
+2. The mempool writer row. The owner advances the mempool `writer_term`,
+   expires its heartbeat, and withdraws its tip certification.
+3. When it records a blocking step, `store_header` `ACCESS EXCLUSIVE`, as
+   the candidate reader below requires. Only then does it record the step.
+
+Mempool writes and heartbeats check only the mempool term, so ending the
+canonical term alone leaves the active mempool writer writing and certified.
+The order matches every writer's: a mempool lease acquisition takes the
+fence row before the mempool row, a mempool write or heartbeat takes only
+the mempool row, and a candidate claim holds the fence row while its recheck
+locks `store_header` `ACCESS SHARE`. An owner that took the header before
+the fence row would deadlock with such a claim.
+
+The owner's transaction thereby orders every writer against its blocking
+work. Writer work that committed before the owner took a row is visible to
+the owner's step. An owner transaction that held the fence row before a
+claim is visible to the claim's observation and recheck, and one that takes
+it afterwards ends the claimed term. A claim or a mempool lease acquisition
+that reaches the fence row while the owner holds it waits for the owner's
+commit and then observes the ended term. A mempool write's final fenced
+statement, or a heartbeat, that waits for the mempool row then finds a newer
+term and fails with `WriterFenceLost`, and the write rolls back. After the
+commit, every write, renewal, or heartbeat under an ended term fails with
+`WriterFenceLost`, and a mempool lease is acquired again only under a newer
+canonical term, which a candidate writer claims only once the store admits
+it. Ending the terms alone does not fail a waiting claim; another live
+writer holding the fence still does. An `online` step needs no fence: a
+writer admitted before it keeps writing, and new opens wait until the step
+finishes.
+
+A candidate reader decides admission as the first statements of every
+repeatable-read transaction that reads versioned state. This covers the
+open, every refresh, and every read of a retained
+`PostgresCanonicalSnapshot`, whether it is a pinned single statement, a
+multi-statement read, or the standard fee read. The steps run in this
+order:
+
+1. The transaction locks `store_header` `ACCESS SHARE` with `LOCK TABLE`,
+   which takes no snapshot. The lock is held until the transaction ends.
+2. Inspection takes the snapshot and the decision assesses it. Nothing
+   reads a canonical relation before this point.
+3. An open or a refresh then checks that `store_metadata` and the rest of
+   the canonical inventory exist, in the same snapshot.
+4. Only then does the transaction read control records or payload rows.
+
+A schema or header table that does not exist cannot be locked. Inspection
+still runs and reports what the snapshot holds. If a header appeared after
+the lock was refused, the transaction returns the retryable `StoreNotReady`
+instead of admitting a header it does not hold.
+
+An open assesses as `AdmissionRole::Reader`. A refresh, and every read of a
+retained snapshot, assesses with `serving_reader_disposition` on the
+admission it holds. Refreshes are serialized, and the held admission is
+replaced only after the refresh's snapshot passes every check. A retained
+snapshot keeps the admission it was issued on. A serving reader keeps
+serving through an `online` step on its header and adopts the header of a
+finished step that still admits it. A snapshot that admits an older header,
+lower in schema or floor than the held one, comes from a replica that has
+not replayed the held header or from a replaced store. It returns
+`StoreNotReady` and keeps the held admission. While a blocking step is
+unfinished, a refresh and every retained snapshot read return
+`SchemaAdmissionWait`. This holds for a snapshot issued before the step was
+recorded, and after a refresh has already waited.
+
+The lock binds a reader's transaction to the owner only when the owner
+keeps the rule above. A transaction that records a blocking step takes
+`store_header` `ACCESS EXCLUSIVE` after the fence and mempool writer rows,
+in the transaction that ends both writer terms, and before it records the
+step. That lock conflicts with every reader's `ACCESS SHARE`, which gives
+two guarantees:
+
+- The owner waits for every reader transaction already admitted. Those
+  readers finish on the state they admitted before the step commits.
+- A reader that asks for the lock while the owner holds it waits until the
+  owner commits. Its snapshot is taken after that commit, so it sees the
+  step and waits instead of reading the state before it.
+
+The owner may start blocking work only after that transaction commits. An
+`online` step needs no header lock, because readers keep serving through
+it.
+
+On a hot standby, the primary's `ACCESS EXCLUSIVE` lock is replayed. A
+reader that asks for the lock during replay waits until the owner's commit
+is replayed, and then sees the step. Replay does not wait indefinitely for
+a reader that already holds the lock. After `max_standby_streaming_delay`,
+the standby cancels that reader's transaction. The reader returns a
+retryable error and has served nothing from a partly replayed state.
+
+A refusal, such as a raised floor, is latched, so every later call returns
+`AdmissionRefused`. A reader confirms a refusal before it latches it. A
+standby that has not replayed through the reader's opening position can
+show an older store that the decision refuses, such as one without its
+header. The opening position is the WAL position the reader recorded at
+admission, the same one a replacement on a standby is compared with. When a
+refresh or a retained snapshot read is refused, the reader runs the read
+again on a backend that has replayed through that position. The backend
+samples its replay position in a committed transaction of its own before
+the confirming transaction takes its snapshot:
+
+- A standby still behind returns `StoreNotReady`, and nothing is latched.
+- A primary, or a standby that has caught up, assesses again from the
+  header lock. Only a refusal this confirming read returns is latched. A
+  replacement that a standby shows is confirmed the same way, from the
+  header admission first.
+
+The sample and the confirming transaction must reach the same server. A
+pool behind a pooler that balances across several servers does not give
+that guarantee.
 
 ### PostgreSQL spent outputs
 

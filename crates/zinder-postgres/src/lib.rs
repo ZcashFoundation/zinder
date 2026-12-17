@@ -6,6 +6,7 @@
 //! immutable `.zseg` settled segments stored in [`zinder_segment_store::SegmentBlobStore`]
 //! (`S3`/`R2`, `HttpRange`, or `Fs`).
 
+mod canonical_admission;
 mod connection;
 mod encoding;
 mod error;
@@ -48,6 +49,10 @@ pub use schema::{
     CANONICAL_SCHEMA_REPLAY_CONTRACT, render_schema_ddl, validate_schema_name,
 };
 pub use schema_inspection::{canonical_schema_support, inspect_canonical_store};
+
+/// Checks the canonical inventory inside a transaction the caller holds,
+/// after its admission and before its first versioned read.
+pub(crate) use schema::verify_required_tables_present_in_txn;
 
 // ADR-0028 decision 6 requires reviewing both versions when shared records
 // change. An engine-specific table can advance just one version.

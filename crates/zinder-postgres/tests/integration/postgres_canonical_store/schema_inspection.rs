@@ -151,7 +151,7 @@ impl PostgresTestEnv {
     /// Every catalog fact and row of the schema, with each row's `xmin`, so
     /// any DDL, grant, or row write, even one that rewrites equal values,
     /// changes it.
-    async fn fingerprint(&self) -> Result<String> {
+    pub(super) async fn fingerprint(&self) -> Result<String> {
         let (client, connection) =
             tokio_postgres::connect(self.write_url.expose_secret(), NoTls).await?;
         let driver = tokio::spawn(async move {

@@ -16,13 +16,14 @@ use zinder_core::{
     decode_canonical_block_replay,
 };
 use zinder_segment_store::SegmentBlobStore;
+use zinder_store::schema_admission::AdmittedSchema;
 use zinder_store::{
     ArtifactFamily, CanonicalActivationSchedule, CanonicalBuildBlock, CanonicalBuildSubtreeRoot,
     CanonicalEventFence, CanonicalReorgPolicy, CanonicalStoreBuildPlan,
     DEFAULT_SETTLED_SEGMENT_BLOCKS, RawBlobRetention,
 };
 
-use crate::PostgresStoreError;
+use crate::canonical_admission;
 use crate::connection::{PostgresClientPool, PostgresPoolConfig};
 use crate::encoding::{
     EVENT_KIND_COMMITTED, EVENT_KIND_REVERTED, PersistedActivationJournal,
@@ -48,6 +49,7 @@ use crate::writer_sql::{
     insert_prepared_block_batches, insert_prepared_block_batches_staging_above,
     insert_settled_segment_bundles, prepare_build_block, seal_live_tail_range,
 };
+use crate::{PostgresStoreError, verify_required_tables_present_in_txn};
 
 mod construction_seal;
 mod light_client_proofs;
@@ -141,14 +143,30 @@ impl PostgresWriterConfig {
         self
     }
 
-    async fn acquire(&self) -> Result<(PostgresClientPool, u64), PostgresStoreError> {
+    /// Opens the pool and claims the writer fence.
+    ///
+    /// With `header_admission_network`, candidate header admission must open
+    /// the store for the writer first. The schema is then never initialized,
+    /// and the claim commits only while the same assessment, repeated under
+    /// the fence, still opens the writer on that admission and every required
+    /// table exists.
+    async fn acquire(
+        &self,
+        header_admission_network: Option<Network>,
+    ) -> Result<(PostgresClientPool, u64), PostgresStoreError> {
         let pool = PostgresClientPool::new_async(self.pool.clone()).await?;
-        ensure_schema_initialized(&pool).await?;
+        let admitted = if let Some(network) = header_admission_network {
+            let admitted = canonical_admission::admit_writer(&pool, network).await?;
+            Some((network, admitted))
+        } else {
+            ensure_schema_initialized(&pool).await?;
+            None
+        };
         let term = acquire_writer_fence(
             &pool,
             &self.owner_id,
             self.lease_ttl,
-            Arc::clone(&self.instance),
+            (Arc::clone(&self.instance), admitted),
         )
         .await?;
         Ok((pool, term))
@@ -365,7 +383,7 @@ impl PostgresCanonicalBuilder {
     ) -> Result<Self, PostgresStoreError> {
         let light_client_history =
             construction_history(config.light_client_proofs.clone(), &build_plan)?;
-        let (pool, lease_term) = config.acquire().await?;
+        let (pool, lease_term) = config.acquire(None).await?;
         let reset = reset_for_fresh_construction(
             &pool,
             &FreshConstructionInit {
@@ -1208,7 +1226,51 @@ impl PostgresCanonicalWriter {
         expected_reorg_policy: CanonicalReorgPolicy,
         observed_activations: &NetworkUpgradeActivations,
     ) -> Result<Self, PostgresStoreError> {
-        let (pool, lease_term) = config.acquire().await?;
+        Self::open_ready_admitting(
+            config,
+            network,
+            (expected_raw_retention, expected_reorg_policy),
+            observed_activations,
+            false,
+        )
+        .await
+    }
+
+    /// Opens like [`Self::open_ready`], but only when candidate 1.x header
+    /// admission opens the store for the writer, and never initializes or
+    /// alters the schema.
+    ///
+    /// The opt-in belongs to this open alone, never to the
+    /// [`PostgresWriterConfig`], so construction with the same configuration
+    /// keeps its 0.x path. Not a supported deployment setting: no 0.x release
+    /// provisions the header table or ledger it reads. See the storage
+    /// architecture's candidate runtime admission.
+    #[doc(hidden)]
+    pub async fn open_ready_with_candidate_header_admission(
+        config: PostgresWriterConfig,
+        network: Network,
+        expected_raw_retention: RawBlobRetention,
+        expected_reorg_policy: CanonicalReorgPolicy,
+        observed_activations: &NetworkUpgradeActivations,
+    ) -> Result<Self, PostgresStoreError> {
+        Self::open_ready_admitting(
+            config,
+            network,
+            (expected_raw_retention, expected_reorg_policy),
+            observed_activations,
+            true,
+        )
+        .await
+    }
+
+    async fn open_ready_admitting(
+        config: PostgresWriterConfig,
+        network: Network,
+        (expected_raw_retention, expected_reorg_policy): (RawBlobRetention, CanonicalReorgPolicy),
+        observed_activations: &NetworkUpgradeActivations,
+        header_admission: bool,
+    ) -> Result<Self, PostgresStoreError> {
+        let (pool, lease_term) = config.acquire(header_admission.then_some(network)).await?;
         let outcome = async {
             let loaded = load_ready_writer(ReadyWriterOpenParams {
                 pool: pool.clone(),
@@ -2759,13 +2821,13 @@ async fn delete_suffix_from_height_txn(
     Ok(())
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct WriterInstance {
     id: Option<String>,
     claim: FenceClaim,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 enum FenceClaim {
     #[default]
     Initial,
@@ -2789,12 +2851,19 @@ fn new_instance_id() -> Result<String, PostgresStoreError> {
 }
 
 impl WriterInstance {
+    /// Claims the fence in `txn`.
+    ///
+    /// With `lock_observation`, the first observation locks the fence row
+    /// `FOR UPDATE`, so it waits for a transaction that holds the row, such
+    /// as a schema owner ending the lease term, and observes the term that
+    /// transaction committed. Without it, an observation taken before such
+    /// a commit makes the claim fail as if another writer held the fence.
     async fn claim_fence(
         &mut self,
         txn: &Transaction<'_>,
         schema: &str,
-        owner: &str,
-        ttl_secs: f64,
+        (owner, ttl_secs): (&str, f64),
+        lock_observation: bool,
     ) -> Result<u64, PostgresStoreError> {
         let id: &String = match &mut self.id {
             Some(id) => id,
@@ -2802,9 +2871,10 @@ impl WriterInstance {
         };
         // Save the comparison before sending any write. Even RETURNING can be lost.
         if matches!(self.claim, FenceClaim::Initial) {
+            let lock = if lock_observation { " FOR UPDATE" } else { "" };
             let row = txn
                 .query_typed_opt(
-                    &format!("SELECT lease_term, instance_id::text FROM {schema}.canonical_writer_fence WHERE id = 1"),
+                    &format!("SELECT lease_term, instance_id::text FROM {schema}.canonical_writer_fence WHERE id = 1{lock}"),
                     &[],
                 )
                 .await
@@ -2871,7 +2941,10 @@ async fn acquire_writer_fence(
     pool: &PostgresClientPool,
     owner_id: &str,
     lease_ttl: Duration,
-    instance: Arc<tokio::sync::Mutex<WriterInstance>>,
+    (instance, admitted): (
+        Arc<tokio::sync::Mutex<WriterInstance>>,
+        Option<(Network, AdmittedSchema)>,
+    ),
 ) -> Result<u64, PostgresStoreError> {
     let schema = validate_schema_name(pool.schema_name())?.to_owned();
     let owner = owner_id.to_owned();
@@ -2881,9 +2954,30 @@ async fn acquire_writer_fence(
         .with_write_transaction("acquiring canonical_writer_fence lease", move |txn| {
             Box::pin(async move {
                 let mut instance = instance;
-                let term = instance
-                    .claim_fence(&txn, &schema, &owner, ttl_secs)
+                let Some((network, admitted)) = admitted else {
+                    let term = instance
+                        .claim_fence(&txn, &schema, (&owner, ttl_secs), false)
+                        .await?;
+                    return Ok((txn, (term, instance)));
+                };
+                // Stage the claim until the transaction is ready to commit.
+                // A recheck that refuses, or a caller that drops the open
+                // while a statement runs, ends a transaction that never
+                // commits, so its observation describes no write of this
+                // instance. Saving it would bind the next open to a term the
+                // owner may end since.
+                let mut staged = (*instance).clone();
+                let term = staged
+                    .claim_fence(&txn, &schema, (&owner, ttl_secs), true)
                     .await?;
+                // The claim holds the fence row, so every statement here
+                // sees each owner step that took the fence before it.
+                canonical_admission::recheck_writer_in_txn(&txn, &schema, network, admitted)
+                    .await?;
+                verify_required_tables_present_in_txn(&txn, &schema).await?;
+                // Only the commit remains, and its outcome can be lost after
+                // the server applies it, so a retry keeps this observation.
+                *instance = staged;
                 Ok((txn, (term, instance)))
             })
         })
@@ -4292,9 +4386,13 @@ mod tests {
             let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
             let driver = tokio::spawn(connection);
             ensure_schema_initialized(&pool).await?;
-            let term =
-                acquire_writer_fence(&pool, "pruner", Duration::from_secs(30), Arc::default())
-                    .await?;
+            let term = acquire_writer_fence(
+                &pool,
+                "pruner",
+                Duration::from_secs(30),
+                (Arc::default(), None),
+            )
+            .await?;
             client
                 .batch_execute(&format!(
                     "INSERT INTO {schema}.live_tail_block
