@@ -22,7 +22,7 @@ use super::{
         CanonicalColumnFamilyOptions, canonical_column_family_descriptors, canonical_store_path,
         create_fresh_directory, initialize_store_identity, validate_resource_budget,
     },
-    schema_open::{CanonicalSchemaAdmission, record_fresh_header},
+    schema_open::{admit_fresh, record_fresh_header},
     subtree_load::{
         CanonicalBuildSubtreeRoot, CanonicalSubtreeRootLoadEvidence,
         load_complete_subtree_root_prefix, load_subtree_roots,
@@ -50,7 +50,7 @@ pub struct RocksDbCanonicalBuilder {
     pub(super) confirmed_source_tip_checkpoint: Option<zinder_core::CommitmentTreeCheckpoint>,
     pub(super) cursor_auth_key: [u8; 32],
     /// The header this build recorded, or `None` for a 0.x build.
-    pub(super) admitted_schema: Option<AdmittedSchema>,
+    pub(super) admitted_schema: AdmittedSchema,
 }
 
 impl RocksDbCanonicalBuilder {
@@ -59,42 +59,26 @@ impl RocksDbCanonicalBuilder {
     /// Identity, schema version, network, raw-blob retention, source
     /// range, and cursor authentication material are synced before any data
     /// family is created.
+    ///
+    /// Creating the directory fails if it exists, so this build alone owns it
+    /// before `RocksDB` has a lock. The store header is recorded there before
+    /// `RocksDB` creates its first file. A crash before that leaves an empty
+    /// directory, which a later build refuses as not fresh.
     pub fn create_fresh(
         path: impl AsRef<std::path::Path>,
         build_plan: CanonicalStoreBuildPlan,
         resource_budget: RocksDbResourceBudget,
     ) -> Result<Self, CanonicalStoreError> {
-        Self::create_fresh_admitting(
-            path.as_ref(),
-            build_plan,
-            resource_budget,
-            CanonicalSchemaAdmission::ZeroX,
-        )
-    }
-
-    /// Creates a fresh build under an explicit schema rule.
-    ///
-    /// Creating the directory fails if it exists, so this build alone owns it
-    /// before `RocksDB` has a lock. The 1.x rule records the header there
-    /// before `RocksDB` creates its first file. A crash before that leaves an
-    /// empty directory, which a later build refuses as not fresh.
-    pub(super) fn create_fresh_admitting(
-        path: &std::path::Path,
-        build_plan: CanonicalStoreBuildPlan,
-        resource_budget: RocksDbResourceBudget,
-        schema: CanonicalSchemaAdmission,
-    ) -> Result<Self, CanonicalStoreError> {
+        let path = path.as_ref();
         let network = build_plan.network();
         validate_resource_budget(resource_budget)?;
         let mut cursor_auth_key = [0; 32];
         getrandom::fill(&mut cursor_auth_key)
             .map_err(|source| CanonicalStoreError::EntropyUnavailable { source })?;
-        let header = schema.admit_fresh(path, network)?;
+        let header = admit_fresh(path, network)?;
         create_fresh_directory(path)?;
         let store_path = canonical_store_path(path)?;
-        let admitted_schema = header
-            .map(|header| record_fresh_header(&store_path, network, header))
-            .transpose()?;
+        let admitted_schema = record_fresh_header(&store_path, network, header)?;
         super::crash_point("canonical.builder.after_header");
         initialize_store_identity(path, &build_plan, cursor_auth_key, resource_budget)?;
         let bounded_open = open_bounded_rocksdb(

@@ -63,6 +63,7 @@ fn a_store_is_unrecognized_until_it_has_a_header() -> Result<(), Box<dyn Error>>
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("canonical");
     let writer = published_store(&path, 2, BlockHeight::new(4), BlockHeight::new(2))?;
+    fs::remove_file(path.join(STORE_HEADER_FILE_NAME))?;
     let before = directory_bytes(&path)?;
 
     // The writer stays open: an observation neither waits for it nor

@@ -905,7 +905,6 @@ pub enum CanonicalStoreError {
     ///
     /// It is reported before the database is opened, or after a secondary's
     /// catch-up. [`Self::awaits_schema_admission`] says whether to try again.
-    /// Only the internal 1.x candidate rule returns it.
     #[error(
         "canonical store schema admission did not open {path:?}: {}",
         describe_disposition(disposition)

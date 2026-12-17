@@ -24,7 +24,6 @@ use super::{
     },
     publication::encode_live_event,
     rocksdb::{BLOCK_HASH_INDEX_COLUMN_FAMILY, DISPLACED_BLOCK_FACTS_COLUMN_FAMILY},
-    schema_open::CanonicalSchemaAdmission,
     stored_set_tests::STORED_SET_COMPOSITIONS,
 };
 use crate::{
@@ -2411,9 +2410,8 @@ fn published_chain_store(
     chain: PublishedChain,
 ) -> Result<RocksDbCanonicalStore, Box<dyn std::error::Error>> {
     let settled_hash = fork_block_hash(settled_height.value(), chain.fork_tag)?;
-    let schema = CanonicalSchemaAdmission::ZeroX;
     publish_loaded_build(
-        loaded_chain_build(path, reorg_window, build_tip_height, chain, schema)?,
+        loaded_chain_build(path, reorg_window, build_tip_height, chain)?,
         BlockId::new(settled_height, BlockHash::from_bytes(settled_hash)),
     )
 }
@@ -2431,13 +2429,12 @@ pub(super) fn publish_loaded_build(
     Ok(validated.publish_baseline(publication)?)
 }
 
-/// Loads the [`published_store`] chain into a fresh build under `schema`,
-/// so only its publication remains.
+/// Loads the [`published_store`] chain into a fresh build, so
+/// only its publication remains.
 pub(super) fn loaded_build(
     path: &Path,
     reorg_window: u32,
     build_tip_height: BlockHeight,
-    schema: CanonicalSchemaAdmission,
 ) -> Result<RocksDbCanonicalBuilder, Box<dyn std::error::Error>> {
     let chain = PublishedChain {
         raw_blob_retention: RawBlobRetention::All,
@@ -2446,7 +2443,7 @@ pub(super) fn loaded_build(
         history_floor: None,
         edit_block: None,
     };
-    loaded_chain_build(path, reorg_window, build_tip_height, chain, schema)
+    loaded_chain_build(path, reorg_window, build_tip_height, chain)
 }
 
 fn loaded_chain_build(
@@ -2454,7 +2451,6 @@ fn loaded_chain_build(
     reorg_window: u32,
     build_tip_height: BlockHeight,
     chain: PublishedChain,
-    schema: CanonicalSchemaAdmission,
 ) -> Result<RocksDbCanonicalBuilder, Box<dyn std::error::Error>> {
     let activations = super::test_network_upgrade_activations(Network::ZcashTestnet)?;
     let tip_hash = fork_block_hash(build_tip_height.value(), chain.fork_tag)?;
@@ -2481,11 +2477,10 @@ fn loaded_chain_build(
             reorg_policy,
         )?,
     };
-    let mut builder = RocksDbCanonicalBuilder::create_fresh_admitting(
+    let mut builder = RocksDbCanonicalBuilder::create_fresh(
         path,
         build_plan,
         RocksDbResourceBudget::for_local_tests(),
-        schema,
     )?;
     builder.bulk_load_blocks(
         &activations,

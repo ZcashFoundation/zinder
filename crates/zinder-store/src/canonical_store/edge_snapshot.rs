@@ -39,6 +39,7 @@ use super::{
         SEGMENTS_DIR_NAME, SEGMENTS_MANIFEST_FILE_NAME, validate_settled_segment_filename,
     },
 };
+use crate::store_header_file::STORE_HEADER_FILE_NAME;
 
 /// Signed manifest filename.
 pub const MANIFEST_FILE: &str = "manifest.v1.json";
@@ -250,6 +251,7 @@ impl EdgeSnapshotManifest {
                 format!("{CANONICAL}/{CANONICAL_CONSTRUCTION_MANIFEST_FILE_NAME}").as_str(),
             )
             || !paths.contains(format!("{CANONICAL}/{SEGMENTS_MANIFEST_FILE_NAME}").as_str())
+            || !paths.contains(format!("{CANONICAL}/{STORE_HEADER_FILE_NAME}").as_str())
             || !paths
                 .iter()
                 .any(|path| path.starts_with("canonical-rocksdb/MANIFEST-"))
@@ -279,6 +281,7 @@ fn checkpoint_file(name: &str) -> bool {
             | "IDENTITY"
             | CANONICAL_CONSTRUCTION_MANIFEST_FILE_NAME
             | SEGMENTS_MANIFEST_FILE_NAME
+            | STORE_HEADER_FILE_NAME
     ) || ["MANIFEST-", "OPTIONS-"]
         .iter()
         .any(|prefix| name.strip_prefix(prefix).is_some_and(numbered))

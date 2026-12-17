@@ -302,10 +302,13 @@ mod candidate {
             &sample_regtest_upgrade_activations(),
         )?;
         let store = writer.canonical_primary_path().to_path_buf();
-        // Inspection runs beside the live writer without taking its lock.
+        // Inspection runs beside the live writer without taking its lock, and
+        // admits the store that writer built.
         let live = status_json(REGTEST, &store)?;
-        assert_eq!(field(&live, "/store/state")?, "unrecognized");
+        assert_eq!(field(&live, "/store/state")?, "header");
+        assert_eq!(field(&live, "/outcome")?, "open");
         drop(writer.take_canonical_primary()?);
+        fs::remove_file(store.join("store-header.bin"))?;
         let inspected = inspect_unchanged(REGTEST, &store)?;
         let (status, plan) = (&inspected.json, &inspected.plan);
         assert_eq!(

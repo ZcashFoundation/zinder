@@ -106,7 +106,7 @@ pub struct ValidatedRocksDbCanonicalBuild {
     tip_metadata: ChainTipMetadata,
     sealed_segments: Vec<SettledSegmentIndexEntry>,
     segment_cache: Arc<SettledSegmentReaderCache>,
-    admitted_schema: Option<AdmittedSchema>,
+    admitted_schema: AdmittedSchema,
 }
 
 /// Baseline input checked against one specific cold-validated canonical build.
@@ -138,7 +138,7 @@ struct PublicationContext {
     subtree_root_evidence: super::CanonicalSubtreeRootLoadEvidence,
     trusted_fresh_subtree_family_evidence: CanonicalConstructionFamilyEvidence,
     source_tip_checkpoint: zinder_core::CommitmentTreeCheckpoint,
-    admitted_schema: Option<AdmittedSchema>,
+    admitted_schema: AdmittedSchema,
 }
 
 impl RocksDbCanonicalBuilder {

@@ -43,7 +43,7 @@ use super::{
         canonical_column_family_descriptors, canonical_store_path, read_admitted_schedule,
         validate_canonical_column_families, validate_open_store_control,
     },
-    schema_open::{CanonicalSchemaAdmission, OpenedSchemaCheck},
+    schema_open::OpenedSchemaCheck,
     settled_segments::{
         SettledSegmentsError, VerifiedDir,
         cache::SettledSegmentReaderCache,
@@ -94,7 +94,7 @@ pub struct RocksDbCanonicalSecondary {
     open_settings: Box<SecondaryOpenSettings>,
     pub(super) expectation: CanonicalStoreAdmissionExpectation,
     /// The header this reader was admitted with, or `None` for a 0.x store.
-    pub(super) admitted_schema: Option<AdmittedSchema>,
+    pub(super) admitted_schema: AdmittedSchema,
     pub(super) build_plan: super::CanonicalStoreBuildPlan,
     history_predecessor_digest: [u8; 32],
     pub(super) ready_evidence: CanonicalStoreReadyEvidence,
@@ -335,8 +335,7 @@ impl RocksDbCanonicalSecondary {
             expectation: CanonicalStoreAdmissionExpectation::from_build_plan(
                 &opened_control.build_plan,
                 reorg_policy,
-            )
-            .admitting_schema(CanonicalSchemaAdmission::of(admitted_schema)),
+            ),
             admitted_schema,
             history_predecessor_digest: opened_control.build_plan.history_predecessor_digest(),
             build_plan: opened_control.build_plan,

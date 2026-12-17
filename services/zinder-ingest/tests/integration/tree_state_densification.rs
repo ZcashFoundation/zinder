@@ -35,6 +35,10 @@ use zinder_store::{
     DensifiedTreeStateStride, RawBlobRetention, RocksDbCanonicalSecondary, RocksDbCanonicalStore,
     RocksDbResourceBudget, TreeStateCheckpointSelection, TreeStateStrideCommit,
 };
+use zinder_store::{
+    schema_admission::{SchemaVersion, StoreHeader, StoreIdentity},
+    store_header_file::{self, Rebuild},
+};
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, MockNodeSource,
     commitment_tree_checkpoints, log_capture::LogCapture, sample_regtest_upgrade_activations,
@@ -876,6 +880,16 @@ async fn opening_the_secondary_leaves_the_async_runtime_free() -> eyre::Result<(
     let root = tempfile::tempdir()?;
     let primary_path = root.path().join("canonical");
     std::fs::create_dir(&primary_path)?;
+    // The header admits the store, so the open goes on to its database.
+    let baseline = SchemaVersion::BASELINE;
+    let header = StoreHeader::new(
+        StoreIdentity::Canonical,
+        Network::ZcashRegtest,
+        baseline,
+        baseline,
+    )
+    .ok_or_else(|| eyre::eyre!("the baseline header is valid"))?;
+    store_header_file::replace(&primary_path, header, Rebuild::Finished, None)?;
     let current = primary_path.join("CURRENT");
     eyre::ensure!(
         std::process::Command::new("mkfifo")

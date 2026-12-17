@@ -45,9 +45,7 @@ use super::{
     },
     publication::{read_chain_epoch_tips, validate_ready_publication},
     replay_tail::AuthenticatedReplayTail,
-    schema_open::{
-        CanonicalSchemaAdmission, OpenedSchemaCheck, recheck_opened_schema, record_header,
-    },
+    schema_open::{OpenedSchemaCheck, admit, admit_summary, recheck_opened_schema, record_header},
     settled_segments::{
         cache::SettledSegmentReaderCache,
         deferred_payload_scan::{DeferredPayloadScan, DeferredPayloadScanHandle},
@@ -206,7 +204,7 @@ pub struct CanonicalOwnerCheckpointAdmission {
     database_identity: Vec<u8>,
     activation_schedule: Option<CanonicalActivationSchedule>,
     reorg_policy: super::CanonicalReorgPolicy,
-    admitted_schema: Option<AdmittedSchema>,
+    admitted_schema: AdmittedSchema,
 }
 
 pub(super) const STORE_CONTROL_KEY: &[u8] = b"store_control";
@@ -235,7 +233,6 @@ pub(super) struct CanonicalStoreAdmissionExpectation {
     /// Exact light-client proof retention, or `None` to admit either.
     light_client_proofs: Option<bool>,
     reorg_policy: ReorgPolicyAdmission,
-    schema: CanonicalSchemaAdmission,
 }
 
 #[derive(Clone)]
@@ -279,7 +276,6 @@ impl CanonicalStoreAdmissionExpectation {
             stored_data,
             light_client_proofs: None,
             reorg_policy: ReorgPolicyAdmission::Exact(reorg_policy),
-            schema: CanonicalSchemaAdmission::ZeroX,
         }
     }
 
@@ -297,7 +293,6 @@ impl CanonicalStoreAdmissionExpectation {
             stored_data,
             light_client_proofs: None,
             reorg_policy: ReorgPolicyAdmission::Exact(reorg_policy),
-            schema: CanonicalSchemaAdmission::ZeroX,
         }
     }
 
@@ -316,7 +311,6 @@ impl CanonicalStoreAdmissionExpectation {
             stored_data: StoredDataAdmission::Exact(build_plan.raw_blob_retention()),
             light_client_proofs: Some(build_plan.light_client_proofs()),
             reorg_policy: ReorgPolicyAdmission::Exact(effective_reorg_policy),
-            schema: CanonicalSchemaAdmission::ZeroX,
         }
     }
 
@@ -337,27 +331,21 @@ impl CanonicalStoreAdmissionExpectation {
         self
     }
 
-    /// Selects the schema rule, which is the 0.x rule by default.
-    pub(super) const fn admitting_schema(mut self, schema: CanonicalSchemaAdmission) -> Self {
-        self.schema = schema;
-        self
-    }
-
     /// Admits the store at `path` by its header file, before anything opens
     /// its database.
     pub(super) fn admit_schema(
         &self,
         path: &Path,
         role: AdmissionRole,
-    ) -> Result<Option<AdmittedSchema>, CanonicalStoreError> {
-        self.schema.admit(path, self.network, role)
+    ) -> Result<AdmittedSchema, CanonicalStoreError> {
+        admit(path, self.network, role)
     }
 
     /// Checks `admitted` again through a handle that is now open.
     pub(super) fn recheck_schema(
         &self,
         path: &Path,
-        admitted: Option<AdmittedSchema>,
+        admitted: AdmittedSchema,
         check: OpenedSchemaCheck,
     ) -> Result<(), CanonicalStoreError> {
         recheck_opened_schema(path, self.network, admitted, check)
@@ -422,8 +410,8 @@ pub struct RocksDbCanonicalStore {
     /// live commit so the next append does not reread its peaks. Valid only
     /// while its block is still the visible tip.
     pub(super) light_client_history: Option<(BlockId, HistoryTree)>,
-    /// The header this handle was admitted with, or `None` for a 0.x store.
-    pub(super) admitted_schema: Option<AdmittedSchema>,
+    /// The header this handle was admitted with.
+    pub(super) admitted_schema: AdmittedSchema,
     pending_admission: Option<Box<PendingAdmission>>,
     payload_scan: Option<DeferredPayloadScanHandle>,
 }
@@ -452,7 +440,7 @@ impl RocksDbCanonicalStore {
         replay_tail: AuthenticatedReplayTail,
         sealed_segments: Vec<SettledSegmentIndexEntry>,
         segment_cache: Arc<SettledSegmentReaderCache>,
-        admitted_schema: Option<AdmittedSchema>,
+        admitted_schema: AdmittedSchema,
     ) -> Self {
         let stored_set = build_plan.admitted_stored_set(manifest_details.subtree_root_coverage);
         segment_cache.record_corpus_admission(StoreRole::CanonicalPrimary);
@@ -1053,9 +1041,7 @@ impl RocksDbCanonicalStore {
         snapshot_pinned_segments(self.bounded_open.db.path(), target, &self.sealed_segments)?;
         // Without its header the copy is refused, so an interrupted copy is
         // never opened.
-        if let Some(admitted) = self.admitted_schema {
-            record_header(target, admitted.store())?;
-        }
+        record_header(target, self.admitted_schema.store())?;
         Ok(admission)
     }
 
@@ -1102,8 +1088,7 @@ impl RocksDbCanonicalStore {
         let expectation = CanonicalStoreAdmissionExpectation::from_build_plan(
             &admission.build_plan,
             admission.reorg_policy,
-        )
-        .admitting_schema(CanonicalSchemaAdmission::of(admission.admitted_schema));
+        );
         let cold_checkpoint = Self::open_ready_with_mode(
             target,
             &expectation,
@@ -1297,10 +1282,7 @@ impl RocksDbCanonicalStore {
         path: impl AsRef<Path>,
     ) -> Result<Option<CanonicalReadyStoreSummary>, CanonicalStoreError> {
         let path = path.as_ref();
-        let exists = path.try_exists().map_err(|error| {
-            CanonicalStoreError::admission(path, format!("store path check failed: {error}"))
-        })?;
-        if !exists {
+        if admit_summary(path)?.is_none() {
             return Ok(None);
         }
         let mut column_families = DB::list_cf(&Options::default(), path)
@@ -2293,7 +2275,7 @@ mod tests {
         .ok_or("network mismatch should be rejected")?;
         assert!(matches!(
             error,
-            CanonicalStoreError::AdmissionRefused { .. }
+            CanonicalStoreError::SchemaNotAdmitted { .. }
         ));
         assert_eq!(read_control(&path)?, control_before);
 
@@ -2379,173 +2361,6 @@ mod tests {
         .ok_or("activation mismatch should be rejected")?;
         assert!(error.to_string().contains("network upgrade activations"));
         Ok(())
-    }
-
-    #[test]
-    fn unadmitted_schema_marker_is_refused_without_adoption()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let temporary = TempDir::new()?;
-        let path = temporary.path().join("unadmitted-schema-marker");
-        let mut options = Options::default();
-        options.create_if_missing(true);
-        options.create_missing_column_families(true);
-        let descriptors = CANONICAL_DATA_COLUMN_FAMILIES
-            .into_iter()
-            .map(|name| ColumnFamilyDescriptor::new(name, Options::default()));
-        let db = DB::open_cf_descriptors(&options, &path, descriptors)?;
-        db.put(b"schema_version", 1_u16.to_le_bytes())?;
-        drop(db);
-
-        let error = RocksDbCanonicalStore::open_ready(
-            &path,
-            &crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?,
-            RawBlobRetention::All,
-            CanonicalReorgPolicy::new(100)?,
-            RocksDbResourceBudget::for_local_tests(),
-        )
-        .err()
-        .ok_or("unadmitted schema marker should be rejected")?;
-        assert!(matches!(
-            error,
-            CanonicalStoreError::AdmissionRefused { .. }
-        ));
-
-        let column_families = DB::list_cf(&Options::default(), &path)?;
-        let db = DB::open_cf_for_read_only(&Options::default(), &path, &column_families, false)?;
-        assert_eq!(
-            db.get(b"schema_version")?,
-            Some(1_u16.to_le_bytes().to_vec())
-        );
-        assert_eq!(db.get(STORE_CONTROL_KEY)?, None);
-        Ok(())
-    }
-
-    /// The 15 column families of the retired Schema v1 canonical store.
-    const SCHEMA_V1_COLUMN_FAMILIES: [&str; 15] = [
-        "block_header",
-        "block_hash_index",
-        "block_replay",
-        "daily_value_pool_balance",
-        "transaction_location",
-        "compact_block",
-        "tree_state_checkpoint",
-        "block_final_note_commitment_roots",
-        "subtree_root",
-        "chain_epoch",
-        "chain_event",
-        "mempool_event",
-        "displaced_block_facts",
-        "block_blob",
-        "transaction_blob",
-    ];
-    const SCHEMA_V1_ROW_KEY: &[u8] = b"v1-compact-block";
-    const SCHEMA_V1_ROW: &[u8] = b"v1-compact-block-bytes";
-
-    #[test]
-    fn schema_v1_store_is_refused_by_every_v2_open_path_without_mutation()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let temporary = TempDir::new()?;
-        let path = temporary.path().join("schema-v1");
-        let mut v1_control = CANONICAL_STORE_IDENTITY.as_bytes().to_vec();
-        v1_control.extend_from_slice(&1_u16.to_le_bytes());
-        v1_control.extend_from_slice(&[0x5a; 8]);
-        let mut options = Options::default();
-        options.create_if_missing(true);
-        options.create_missing_column_families(true);
-        let descriptors = SCHEMA_V1_COLUMN_FAMILIES
-            .into_iter()
-            .map(|name| ColumnFamilyDescriptor::new(name, Options::default()));
-        let db = DB::open_cf_descriptors(&options, &path, descriptors)?;
-        db.put(STORE_CONTROL_KEY, &v1_control)?;
-        let compact_blocks = db
-            .cf_handle("compact_block")
-            .ok_or("the v1 compact_block family must exist")?;
-        db.put_cf(&compact_blocks, SCHEMA_V1_ROW_KEY, SCHEMA_V1_ROW)?;
-        drop(compact_blocks);
-        drop(db);
-        let before = schema_v1_state(&path)?;
-        assert_eq!(
-            before.column_families.len(),
-            SCHEMA_V1_COLUMN_FAMILIES.len() + 1
-        );
-        assert_eq!(before.compact_block_row.as_deref(), Some(SCHEMA_V1_ROW));
-
-        let activations =
-            crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?;
-        let reorg_policy = CanonicalReorgPolicy::new(100)?;
-        for retention in STORED_SET_COMPOSITIONS {
-            let refusals = [
-                (
-                    "writer",
-                    RocksDbCanonicalStore::open_ready(
-                        &path,
-                        &activations,
-                        retention,
-                        reorg_policy,
-                        RocksDbResourceBudget::for_local_tests(),
-                    )
-                    .err(),
-                ),
-                (
-                    "secondary",
-                    RocksDbCanonicalSecondary::open_ready(
-                        &path,
-                        temporary.path().join(format!("secondary-{retention}")),
-                        &activations,
-                        CanonicalStoreRequirements::for_blob_retention(retention),
-                        reorg_policy,
-                        RocksDbResourceBudget::for_local_tests(),
-                    )
-                    .err(),
-                ),
-                (
-                    "ready summary",
-                    RocksDbCanonicalStore::read_ready_summary(&path).err(),
-                ),
-            ];
-            for (open_path, refusal) in refusals {
-                let refusal =
-                    refusal.ok_or_else(|| format!("{open_path} must refuse a Schema v1 store"))?;
-                assert!(
-                    matches!(
-                        &refusal,
-                        CanonicalStoreError::AdmissionRefused { reason, .. }
-                            if reason.contains(
-                                "store schema version 1 does not equal required version 9"
-                            )
-                    ),
-                    "{open_path} / {retention}: {refusal:?}"
-                );
-                assert_eq!(
-                    schema_v1_state(&path)?,
-                    before,
-                    "{open_path} / {retention} mutated the Schema v1 store"
-                );
-            }
-        }
-        Ok(())
-    }
-
-    /// Column families, the control row, and the v1 compact-block row of a
-    /// Schema v1 store, read without opening it for writes.
-    #[derive(Debug, Eq, PartialEq)]
-    struct SchemaV1State {
-        column_families: Vec<String>,
-        control: Option<Vec<u8>>,
-        compact_block_row: Option<Vec<u8>>,
-    }
-
-    fn schema_v1_state(path: &Path) -> Result<SchemaV1State, Box<dyn std::error::Error>> {
-        let column_families = DB::list_cf(&Options::default(), path)?;
-        let db = DB::open_cf_for_read_only(&Options::default(), path, &column_families, false)?;
-        let compact_blocks = db
-            .cf_handle("compact_block")
-            .ok_or("the v1 compact_block family must exist")?;
-        Ok(SchemaV1State {
-            control: db.get(STORE_CONTROL_KEY)?,
-            compact_block_row: db.get_cf(&compact_blocks, SCHEMA_V1_ROW_KEY)?,
-            column_families,
-        })
     }
 
     #[test]

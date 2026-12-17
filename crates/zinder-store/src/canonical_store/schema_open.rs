@@ -1,9 +1,7 @@
 //! Schema admission on the canonical `RocksDB` opens and fresh builds.
 //!
-//! The shipping 0.x opens admit a store by its `store_control` record and
-//! refuse one that has a header file. [`CanonicalSchemaAdmission::CandidateV1`]
-//! is the internal 1.x rule: an open reads the header file first, and the 0.x
-//! checks run only when the shared decision opens the store for its role.
+//! An open reads the store's header file first, and checks the database only
+//! when the shared decision opens the store for its role.
 //!
 //! That first read is only a preflight. A writer reads the file again once
 //! `RocksDB`'s lock keeps other writers out, and a secondary reads it again
@@ -19,21 +17,10 @@ use super::{CanonicalStoreError, RocksDbCanonicalStore};
 use crate::{
     schema_admission::{
         AdmissionContext, AdmissionRole, AdmittedSchema, Disposition, SchemaAssessment, SchemaWork,
-        StoreHeader,
+        StoreContents, StoreHeader,
     },
-    store_header_file::{self, Rebuild, STORE_HEADER_FILE_NAME, StoreLocationError},
+    store_header_file::{self, Rebuild, StoreLocationError},
 };
-
-/// Which schema rule an open or a fresh build applies before the 0.x checks.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) enum CanonicalSchemaAdmission {
-    /// The shipping 0.x rule: a store has no header file.
-    #[default]
-    ZeroX,
-    /// The internal 1.x candidate: the header file admits the store. Only
-    /// tests select it until the version reset.
-    CandidateV1,
-}
 
 /// Which assessment an opened handle repeats.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,59 +33,56 @@ pub(super) enum OpenedSchemaCheck {
     ServingReader,
 }
 
-impl CanonicalSchemaAdmission {
-    /// Returns the rule that a handle opened with `admitted` follows.
-    pub(super) const fn of(admitted: Option<AdmittedSchema>) -> Self {
-        match admitted {
-            Some(_) => Self::CandidateV1,
-            None => Self::ZeroX,
-        }
-    }
+/// Admits the store at `path` for `role` without opening its database.
+pub(super) fn admit(
+    path: &Path,
+    network: Network,
+    role: AdmissionRole,
+) -> Result<AdmittedSchema, CanonicalStoreError> {
+    let admitted = opened(path, assess(path, network)?.disposition(role))?;
+    #[cfg(test)]
+    after_preflight::run(path);
+    Ok(admitted)
+}
 
-    /// Admits the store at `path` for `role` without opening its database.
-    ///
-    /// Returns the admitted header, or `None` under [`Self::ZeroX`].
-    pub(super) fn admit(
-        self,
-        path: &Path,
-        network: Network,
-        role: AdmissionRole,
-    ) -> Result<Option<AdmittedSchema>, CanonicalStoreError> {
-        match self {
-            Self::ZeroX => refuse_header_file(path).map(|()| None),
-            Self::CandidateV1 => {
-                let admitted = opened(path, assess(path, network)?.disposition(role))?;
-                #[cfg(test)]
-                after_preflight::run(path);
-                Ok(Some(admitted))
-            }
-        }
-    }
+/// Admits the store at `path` for a read-only summary, before the caller
+/// knows which network it expects.
+///
+/// Returns `None` when nothing is stored there. The header's own network is
+/// assessed, and the open that follows compares it with the caller's.
+pub(super) fn admit_summary(path: &Path) -> Result<Option<AdmittedSchema>, CanonicalStoreError> {
+    let observation = RocksDbCanonicalStore::observe_schema(path)?;
+    let network = match observation.active().contents() {
+        StoreContents::Empty => return Ok(None),
+        StoreContents::Header(header) => header.network(),
+        // These are refused for every network.
+        StoreContents::InvalidHeader { .. }
+        | StoreContents::DefectiveHeader(_)
+        | StoreContents::Unrecognized => Network::ZcashMainnet,
+    };
+    let assessment =
+        AdmissionContext::new(RocksDbCanonicalStore::schema_support(), network).assess(observation);
+    opened(path, assessment.disposition(AdmissionRole::Reader)).map(Some)
+}
 
-    /// Returns the header a fresh build at `path` must record, or `None`
-    /// under [`Self::ZeroX`].
-    ///
-    /// Only an empty location may be initialized.
-    pub(super) fn admit_fresh(
-        self,
-        path: &Path,
-        network: Network,
-    ) -> Result<Option<StoreHeader>, CanonicalStoreError> {
-        if self == Self::ZeroX {
-            return Ok(None);
-        }
-        match assess(path, network)?.disposition(AdmissionRole::Writer) {
-            Disposition::Perform(SchemaWork::Initialize(header)) => Ok(Some(header)),
-            Disposition::Open(_) => Err(CanonicalStoreError::PathNotFresh {
-                path: path.to_path_buf(),
-            }),
-            other @ (Disposition::Perform(_)
-            | Disposition::CheckInputs(_)
-            | Disposition::NoOwnerWork
-            | Disposition::Wait(_)
-            | Disposition::Refuse(_)
-            | Disposition::Report) => Err(not_admitted(path, other)),
-        }
+/// Returns the header a fresh build at `path` must record.
+///
+/// Only an empty location may be initialized.
+pub(super) fn admit_fresh(
+    path: &Path,
+    network: Network,
+) -> Result<StoreHeader, CanonicalStoreError> {
+    match assess(path, network)?.disposition(AdmissionRole::Writer) {
+        Disposition::Perform(SchemaWork::Initialize(header)) => Ok(header),
+        Disposition::Open(_) => Err(CanonicalStoreError::PathNotFresh {
+            path: path.to_path_buf(),
+        }),
+        other @ (Disposition::Perform(_)
+        | Disposition::CheckInputs(_)
+        | Disposition::NoOwnerWork
+        | Disposition::Wait(_)
+        | Disposition::Refuse(_)
+        | Disposition::Report) => Err(not_admitted(path, other)),
     }
 }
 
@@ -140,17 +124,13 @@ pub(super) fn record_header(
 
 /// Reads the header file again for a handle that was admitted with `admitted`.
 ///
-/// It must still open the store with the same header. A 0.x handle has no
-/// header to compare.
+/// It must still open the store with the same header.
 pub(super) fn recheck_opened_schema(
     path: &Path,
     network: Network,
-    admitted: Option<AdmittedSchema>,
+    admitted: AdmittedSchema,
     check: OpenedSchemaCheck,
 ) -> Result<(), CanonicalStoreError> {
-    let Some(admitted) = admitted else {
-        return Ok(());
-    };
     let assessment = assess(path, network)?;
     let disposition = match check {
         OpenedSchemaCheck::Writer => assessment.disposition(AdmissionRole::Writer),
@@ -162,28 +142,6 @@ pub(super) fn recheck_opened_schema(
         return Err(changed(path, admitted.store(), reopened.store()));
     }
     Ok(())
-}
-
-/// The 0.x format check does not cover the header file, so a 0.x open would
-/// otherwise write to a 1.x store without reading its journal.
-fn refuse_header_file(path: &Path) -> Result<(), CanonicalStoreError> {
-    let file = path.join(STORE_HEADER_FILE_NAME);
-    match fs::symlink_metadata(&file) {
-        Ok(_) => Err(CanonicalStoreError::admission(
-            path,
-            format!("{STORE_HEADER_FILE_NAME} marks a 1.x store, which this release cannot open"),
-        )),
-        // A missing or unusable store path keeps the open's own error.
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            Ok(())
-        }
-        Err(source) => Err(CanonicalStoreError::PathUnavailable { path: file, source }),
-    }
 }
 
 fn assess(path: &Path, network: Network) -> Result<SchemaAssessment, CanonicalStoreError> {
@@ -234,7 +192,7 @@ pub(super) mod after_preflight {
         static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
     }
 
-    /// Runs `hook` once, after the next candidate preflight on this thread.
+    /// Runs `hook` once, after the next preflight on this thread.
     pub(in crate::canonical_store) fn set(hook: impl FnOnce(&Path) + 'static) {
         HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
     }
