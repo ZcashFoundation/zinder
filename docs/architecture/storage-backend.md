@@ -2300,7 +2300,11 @@ marker, so no wallet writer records that request, and decoding it would
 let an owner stage a rebuild for evidence no wallet generation has. A
 text longer than 64 characters is read cut to 64 and matches nothing. A
 damaged pointer makes the root `Unrecognized`, so no role reads such
-columns as no request, and no owner initializes the location. A request whose target is a valid header is reported even when
+columns as no request, and no owner initializes the location. A value
+the client cannot decode, such as a text the session's `client_encoding`
+cannot carry as UTF-8, is a non-retryable read error that names the
+column and never the value, as for `store_header`, and never a damaged
+pointer. A request whose target is a valid header is reported even when
 it names another identity or network or does not fit the pair, such as a
 `replay_stopped` request for a materialized-views target. The
 [header admission](#header-admission) decision then refuses the writer

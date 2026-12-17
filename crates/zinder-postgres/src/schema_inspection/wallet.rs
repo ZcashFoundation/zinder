@@ -18,7 +18,8 @@
 //! writer records damage the pointer, so the root is unrecognized and no
 //! role takes them for no request. A `replay_stopped` staged-source request
 //! for a wallet target is such a request: only a materialized-view
-//! generation holds a replay-stop marker.
+//! generation holds a replay-stop marker. A value the client cannot decode
+//! is a read error, as for the header, never a damaged pointer.
 //!
 //! Everything comes from one repeatable-read, read-only transaction, so the
 //! pointer and both generations it names come from one snapshot even while a
@@ -53,8 +54,9 @@ use zinder_store::schema_admission::{
 
 use super::{
     Census, GENERATION_POINTER_TABLE, HEADER_COLUMNS, HEADER_TABLE, HEADER_TEXT_LIMIT,
-    LEDGER_COLUMNS, LEDGER_TABLE, OPERATION, Relation, SnapshotTable, begin_inspection, checkpoint,
-    ledger_journal, missing_header, names_no_trusted_lineage, read_header, unread_ledger_behind,
+    LEDGER_COLUMNS, LEDGER_TABLE, OPERATION, Relation, SnapshotTable, begin_inspection,
+    catalog_field, checkpoint, ledger_journal, missing_header, names_no_trusted_lineage,
+    read_header, unread_ledger_behind,
 };
 use crate::PostgresStoreError;
 use crate::connection::{PostgresClientPool, PostgresPoolConfig, PostgresProbePool, ReadDeadline};
@@ -706,20 +708,26 @@ async fn read_pointer(
     let [row] = rows.as_slice() else {
         return Ok(None);
     };
-    Ok(pointer_fields(row).and_then(|fields| GenerationPointer::decode(root, fields)))
+    // A value the client cannot decode is a read error, not a damaged
+    // pointer: reporting it as unrecognized would recommend a rebuild of a
+    // store that may read on its own, as for the header.
+    Ok(GenerationPointer::decode(root, pointer_fields(row)?))
 }
 
-fn pointer_fields(row: &Row) -> Option<PointerFields> {
-    Some(PointerFields {
-        active: row.try_get(0).ok()?,
-        staged: row.try_get(1).ok()?,
+/// Decodes the pointer row. A null is `None`, which [`GenerationPointer`]
+/// judges; only a value the client cannot decode is an error, which names
+/// the column and the decoding failure, never the value.
+fn pointer_fields(row: &Row) -> Result<PointerFields, PostgresStoreError> {
+    Ok(PointerFields {
+        active: catalog_field(row, 0)?,
+        staged: catalog_field(row, 1)?,
         request: RequestFields {
-            identity: row.try_get(2).ok()?,
-            network: row.try_get(3).ok()?,
-            schema_version: row.try_get(4).ok()?,
-            compat_floor: row.try_get(5).ok()?,
-            reason: row.try_get(6).ok()?,
-            reason_detail: row.try_get(7).ok()?,
+            identity: catalog_field(row, 2)?,
+            network: catalog_field(row, 3)?,
+            schema_version: catalog_field(row, 4)?,
+            compat_floor: catalog_field(row, 5)?,
+            reason: catalog_field(row, 6)?,
+            reason_detail: catalog_field(row, 7)?,
         },
     })
 }
@@ -782,6 +790,9 @@ fn readiness_state(records: &[ReadinessFields]) -> RebuildState {
 
 #[cfg(test)]
 mod concurrent_change_tests;
+
+#[cfg(test)]
+mod decoding_tests;
 
 #[cfg(test)]
 mod tests {
