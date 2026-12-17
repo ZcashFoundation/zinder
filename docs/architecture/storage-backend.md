@@ -1155,8 +1155,8 @@ unfinished. On the PostgreSQL canonical store the `schema_migrations`
 ledger is the journal, so `absent` also means that the ledger exists and
 its finished history is consistent with the header. That history is empty
 for a store the owner provisioned directly at its header, and otherwise
-leads exactly to the header. A missing ledger, an
-undecodable row, a history that contradicts the header, or more than one
+leads exactly to the header. A missing ledger, a
+malformed row, a history that contradicts the header, or more than one
 unfinished step is `unreadable`. The decision refuses an unreadable journal
 with `MIGRATION_IN_PROGRESS` and `recover_journal` before it compares
 schemas or plans work, so no role opens or upgrades an incomplete or
@@ -2271,6 +2271,12 @@ granted role when the tables do not enable row-level security. A missing grant, 
 policy, or any other read failure is a `PostgresStoreError`, never an
 observation. A denied grant or policy reports SQLSTATE `42501`
 (`insufficient_privilege`).
+A header or ledger value the client cannot decode, such as text the server
+sends in a session `client_encoding` other than UTF-8, is such a read
+failure, with no SQLSTATE. It names the column, never the value. Inspection decodes every
+field of every row it read before judging any, so a malformed field or an
+earlier malformed row never turns it into a defective header or an
+unreadable journal.
 
 #### Candidate runtime admission
 
