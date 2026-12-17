@@ -153,16 +153,20 @@ struct ManifestSubtree {
 impl EdgeSnapshotManifest {
     /// Verifies a detached signature over the exact manifest bytes and validates the inventory.
     ///
+    /// The signature is checked first; the manifest then decodes only from a
+    /// top-level JSON object, as [`Self::inspect`] reads it.
+    ///
     /// # Errors
     ///
-    /// Refuses unsupported formats, malformed manifests, and signatures that no trusted key verifies.
+    /// Refuses unsupported formats, malformed manifests, including one that
+    /// is not a JSON object, and signatures that no trusted key verifies.
     pub fn verify(
         manifest: &[u8],
         signature: &[u8],
         trusted_keys: &[[u8; 32]],
     ) -> Result<Self, EdgeSnapshotError> {
         authenticate(SIGNATURE_DOMAIN, manifest, signature, trusted_keys)?;
-        let decoded: Self = serde_json::from_slice(manifest)?;
+        let JsonObject(decoded): JsonObject<Self> = serde_json::from_slice(manifest)?;
         decoded.validate_inventory()?;
         Ok(decoded)
     }
@@ -347,7 +351,8 @@ struct ManifestFormatProbe {
 /// Decodes `T` only from a JSON object.
 ///
 /// A derived struct also decodes from a positional array, which no manifest
-/// format writes, so a format probe refuses an array before it reads a field.
+/// format writes, so a format probe and admission both refuse an array before
+/// they read a field.
 struct JsonObject<T>(T);
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for JsonObject<T> {

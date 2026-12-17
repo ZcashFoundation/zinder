@@ -210,7 +210,8 @@ mod tests {
             inspect_private_backup,
         },
         state_bundle::{
-            StateBundleInspection, StateBundleManifest, inspect::tests::tree_contents,
+            StateBundleInspection, StateBundleManifest,
+            inspect::tests::{positional_array, tree_contents},
             prepare_state_bundle_capture,
         },
     };
@@ -386,6 +387,111 @@ mod tests {
         );
 
         verify_private_backup(&archive, network, &digest, budget)?;
+        Ok(())
+    }
+
+    #[test]
+    fn positional_array_manifests_are_refused_before_restore() -> Result<(), Box<dyn Error>> {
+        let temporary = TempDir::new()?;
+        let root = temporary.path();
+        let network = Network::ZcashRegtest;
+        let budget = RecoveryValidationBudget::default();
+        let (staging, capture_digest) = capture_fixture(root)?;
+        let archive = root.join("backup");
+        let digest =
+            export_private_backup(&staging, &archive, network, &capture_digest, budget.into())?;
+        let outer_path = archive.join(RECOVERY_ARCHIVE_MANIFEST_FILE_NAME);
+        let inner_path = archive.join(STATE_BUNDLE_MANIFEST_FILE_NAME);
+        let outer_object = fs::read(&outer_path)?;
+        let inner_object = fs::read(&inner_path)?;
+        let outer: RecoveryArchiveManifest = serde_json::from_slice(&outer_object)?;
+        let inner: StateBundleManifest = serde_json::from_slice(&inner_object)?;
+        let untrusted = |error: &RecoveryArchiveError| {
+            matches!(error, RecoveryArchiveError::Contract { reason }
+                if reason.contains("differs from the trusted digest"))
+        };
+
+        // The outer manifest as a complete positional array, which a derived
+        // struct decodes to the same value, under its own trusted digest.
+        let outer_array = positional_array(&outer)?;
+        assert!(outer_array.starts_with(b"[\""));
+        assert_eq!(
+            serde_json::from_slice::<RecoveryArchiveManifest>(&outer_array)?,
+            outer
+        );
+        fs::write(&outer_path, &outer_array)?;
+        let outer_array_digest: [u8; 32] = Sha256::digest(&outer_array).into();
+        refused_everywhere(root, &archive, &outer_array_digest, |error| {
+            matches!(error, RecoveryArchiveError::ManifestDecode { .. })
+        })?;
+        // The exported digest no longer matches, which is refused first.
+        refused_everywhere(root, &archive, &digest, untrusted)?;
+        fs::write(&outer_path, &outer_object)?;
+
+        // The inner manifest as a complete positional array, committed by a
+        // trusted outer object manifest.
+        let inner_array = positional_array(&inner)?;
+        assert!(inner_array.starts_with(b"[\""));
+        assert_eq!(
+            serde_json::from_slice::<StateBundleManifest>(&inner_array)?,
+            inner
+        );
+        fs::write(&inner_path, &inner_array)?;
+        let committing = serde_json::to_vec_pretty(&RecoveryArchiveManifest::from_state_bundle(
+            &inner,
+            hex::encode(Sha256::digest(&inner_array)),
+            collect_payload_files(&archive, PayloadLayout::SealedArchive)?,
+        )?)?;
+        fs::write(&outer_path, &committing)?;
+        let committing_digest: [u8; 32] = Sha256::digest(&committing).into();
+        refused_everywhere(root, &archive, &committing_digest, |error| {
+            matches!(
+                error,
+                RecoveryArchiveError::StateBundle {
+                    source: StateBundleError::ManifestDecode { .. }
+                }
+            )
+        })?;
+        refused_everywhere(root, &archive, &digest, untrusted)?;
+
+        // The exported object manifests still verify and restore.
+        fs::write(&inner_path, &inner_object)?;
+        fs::write(&outer_path, &outer_object)?;
+        verify_private_backup(&archive, network, &digest, budget)?;
+        restore_private_backup(
+            &archive,
+            &root.join("restored"),
+            network,
+            &digest,
+            budget.into(),
+        )?;
+        Ok(())
+    }
+
+    /// Checks that verification, restore, and inspection of `archive` under
+    /// `digest` each return an error `refused` accepts and change nothing.
+    fn refused_everywhere(
+        root: &Path,
+        archive: &Path,
+        digest: &[u8; 32],
+        refused: impl Fn(&RecoveryArchiveError) -> bool,
+    ) -> Result<(), Box<dyn Error>> {
+        let network = Network::ZcashRegtest;
+        let budget = RecoveryValidationBudget::default();
+        let before = tree_contents(root)?;
+        let destination = root.join("refused-restore");
+        for outcome in [
+            verify_private_backup(archive, network, digest, budget).err(),
+            restore_private_backup(archive, &destination, network, digest, budget.into()).err(),
+            inspect_private_backup(archive, network, digest).err(),
+        ] {
+            let error = outcome.ok_or("a positional array manifest was admitted")?;
+            if !refused(&error) {
+                return Err(format!("unexpected refusal: {error:?}").into());
+            }
+        }
+        assert!(!destination.exists());
+        assert_eq!(tree_contents(root)?, before);
         Ok(())
     }
 

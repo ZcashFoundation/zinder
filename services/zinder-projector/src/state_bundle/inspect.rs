@@ -284,7 +284,8 @@ struct ManifestFormatProbe {
 /// Decodes `T` only from a JSON object.
 ///
 /// A derived struct also decodes from a positional array, which no manifest
-/// format writes, so a format probe refuses an array before it reads a field.
+/// format writes, so a format probe and admission both refuse an array before
+/// they read a field.
 pub(crate) struct JsonObject<T>(pub(crate) T);
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for JsonObject<T> {
@@ -469,6 +470,45 @@ pub(crate) mod tests {
     #[cfg(not(unix))]
     fn link_count(_metadata: &fs::Metadata) -> u64 {
         1
+    }
+
+    /// Encodes `manifest` as the positional array of its top-level fields in
+    /// declared order: the complete shape a derived struct also decodes.
+    pub(crate) fn positional_array(manifest: &impl serde::Serialize) -> TestResult<Vec<u8>> {
+        struct FieldValues(Vec<Value>);
+
+        impl<'de> Deserialize<'de> for FieldValues {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct InOrder;
+
+                impl<'de> serde::de::Visitor<'de> for InOrder {
+                    type Value = FieldValues;
+
+                    fn expecting(
+                        &self,
+                        formatter: &mut std::fmt::Formatter<'_>,
+                    ) -> std::fmt::Result {
+                        formatter.write_str("a manifest object")
+                    }
+
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        mut fields: A,
+                    ) -> Result<FieldValues, A::Error> {
+                        let mut values = Vec::new();
+                        while let Some((_, field)) = fields.next_entry::<String, Value>()? {
+                            values.push(field);
+                        }
+                        Ok(FieldValues(values))
+                    }
+                }
+
+                deserializer.deserialize_map(InOrder)
+            }
+        }
+
+        let FieldValues(values) = serde_json::from_slice(&serde_json::to_vec(manifest)?)?;
+        Ok(serde_json::to_vec(&values)?)
     }
 
     fn bundle_with(temporary: &TempDir, manifest: &Value) -> TestResult<PathBuf> {
@@ -791,6 +831,38 @@ pub(crate) mod tests {
         fs::create_dir(&root)?;
         let before = tree_contents(temporary.path())?;
         assert!(StateBundleManifest::inspect(&root, Network::ZcashRegtest).is_err());
+        assert_eq!(tree_contents(temporary.path())?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn positional_array_manifest_is_refused_by_admission_and_inspection() -> TestResult {
+        let manifest = sample_manifest()?;
+        let temporary = TempDir::new()?;
+        let root = bundle_with(&temporary, &serde_json::to_value(&manifest)?)?;
+        assert_eq!(
+            StateBundleManifest::read(&root, Network::ZcashRegtest)?,
+            manifest
+        );
+
+        // The same manifest as a complete positional array, which a derived
+        // struct decodes to the same value.
+        let array = positional_array(&manifest)?;
+        assert!(array.starts_with(b"[\""));
+        assert_eq!(
+            serde_json::from_slice::<StateBundleManifest>(&array)?,
+            manifest
+        );
+        fs::write(root.join(STATE_BUNDLE_MANIFEST_FILE_NAME), &array)?;
+        let before = tree_contents(temporary.path())?;
+        assert!(matches!(
+            StateBundleManifest::read(&root, Network::ZcashRegtest),
+            Err(StateBundleError::ManifestDecode { .. })
+        ));
+        assert!(matches!(
+            StateBundleManifest::inspect(&root, Network::ZcashRegtest),
+            Err(StateBundleError::ManifestDecode { .. })
+        ));
         assert_eq!(tree_contents(temporary.path())?, before);
         Ok(())
     }

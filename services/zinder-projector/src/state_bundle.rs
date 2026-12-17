@@ -326,7 +326,7 @@ impl StateBundleManifest {
         expected_network: Network,
         additional_root_entries: &[&str],
     ) -> Result<Self, StateBundleError> {
-        let manifest: Self =
+        let JsonObject(manifest): JsonObject<Self> =
             serde_json::from_slice(encoded).map_err(|source| StateBundleError::ManifestDecode {
                 path: manifest_path.to_path_buf(),
                 source,

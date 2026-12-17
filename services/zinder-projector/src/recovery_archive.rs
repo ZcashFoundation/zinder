@@ -29,8 +29,8 @@ use zinder_store::{
 use zinder_wallet_rocksdb::WalletRecoveryAdmissionConfig;
 
 use crate::state_bundle::{
-    CANONICAL_CHECKPOINT_DIRECTORY_NAME, STATE_BUNDLE_MANIFEST_FILE_NAME, StateBundleError,
-    StateBundleManifest, WALLET_CHECKPOINT_DIRECTORY_NAME, is_symlink_refusal,
+    CANONICAL_CHECKPOINT_DIRECTORY_NAME, JsonObject, STATE_BUNDLE_MANIFEST_FILE_NAME,
+    StateBundleError, StateBundleManifest, WALLET_CHECKPOINT_DIRECTORY_NAME, is_symlink_refusal,
     open_read_nofollow_nonblocking,
 };
 
@@ -387,12 +387,13 @@ fn read_archive_manifest(
     expected_sha256: Option<&[u8; 32]>,
 ) -> Result<(RecoveryArchiveManifest, Vec<u8>), RecoveryArchiveError> {
     let (manifest_path, encoded) = read_archive_manifest_bytes(root, expected_sha256)?;
-    let manifest: RecoveryArchiveManifest = serde_json::from_slice(&encoded).map_err(|source| {
-        RecoveryArchiveError::ManifestDecode {
-            path: manifest_path.clone(),
-            source,
-        }
-    })?;
+    let JsonObject(manifest): JsonObject<RecoveryArchiveManifest> =
+        serde_json::from_slice(&encoded).map_err(|source| {
+            RecoveryArchiveError::ManifestDecode {
+                path: manifest_path.clone(),
+                source,
+            }
+        })?;
     validate_decoded_manifest(&manifest, candidate_id, expected_network)?;
     Ok((manifest, encoded))
 }

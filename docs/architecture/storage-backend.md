@@ -1137,7 +1137,13 @@ exclusive control throughout the read.
 Inspection then reads the artifact's format before the rest of the manifest,
 from the manifest's top-level JSON object. A manifest that is not an object,
 such as a positional array, is refused as undecodable whatever version it
-holds.
+holds. Admission decodes only that object too: edge snapshot verification and
+bootstrap, backup verification and restore, and a state-bundle read refuse a
+manifest that is not an object as undecodable, even a complete array of every
+field in order, so admission and inspection agree. The signature or trusted
+SHA-256 is checked first, so bytes that fail it are refused on it, and a
+refused backup restore writes nothing. Zinder writes every manifest as an
+object, so the artifacts it emitted stay readable.
 A state bundle or backup in a format this release cannot decode is reported by
 its identifier and version number. An edge snapshot names its format with one
 string and is reported by that string. Neither report orders the format

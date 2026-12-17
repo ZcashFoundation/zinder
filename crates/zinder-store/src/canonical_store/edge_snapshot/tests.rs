@@ -649,6 +649,127 @@ fn incompatible_local_manifest_refuses_before_any_payload_is_copied() -> TestRes
     Ok(())
 }
 
+/// Encodes `manifest` as the positional array of its top-level fields in
+/// declared order: the complete shape a derived struct also decodes.
+fn positional_array(manifest: &impl Serialize) -> TestResult<Vec<u8>> {
+    struct FieldValues(Vec<serde_json::Value>);
+
+    impl<'de> Deserialize<'de> for FieldValues {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct InOrder;
+
+            impl<'de> serde::de::Visitor<'de> for InOrder {
+                type Value = FieldValues;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a manifest object")
+                }
+
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut fields: A,
+                ) -> Result<FieldValues, A::Error> {
+                    let mut values = Vec::new();
+                    while let Some((_, field)) = fields.next_entry::<String, serde_json::Value>()? {
+                        values.push(field);
+                    }
+                    Ok(FieldValues(values))
+                }
+            }
+
+            deserializer.deserialize_map(InOrder)
+        }
+    }
+
+    let FieldValues(values) = serde_json::from_slice(&serde_json::to_vec(manifest)?)?;
+    Ok(serde_json::to_vec(&values)?)
+}
+
+#[test]
+fn signed_positional_array_manifest_is_refused_before_staging() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (_source_directory, mut source) = admitted_source()?;
+    let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+        .map_err(|_| "key generation failed")?;
+    let publisher = Ed25519KeyPair::from_pkcs8(key.as_ref()).map_err(|_| "key parsing failed")?;
+    let keys = [publisher.public_key().as_ref().try_into()?];
+    let key_path = root.path().join("signer.der");
+    fs::write(&key_path, key.as_ref())?;
+    let bundle = root.path().join("bundle");
+    export_edge_snapshot(&mut source, &bundle, &key_path)?;
+
+    // The exported object manifest verifies.
+    let object = fs::read(bundle.join(MANIFEST_FILE))?;
+    let exported =
+        EdgeSnapshotManifest::verify(&object, &fs::read(bundle.join(SIGNATURE_FILE))?, &keys)?;
+
+    // The same manifest as a complete positional array, which a derived
+    // struct decodes to the same value, signed by the trusted publisher.
+    let array = positional_array(&exported)?;
+    assert!(array.starts_with(b"[\""));
+    let decoded: EdgeSnapshotManifest = serde_json::from_slice(&array)?;
+    assert_eq!(serde_json::to_vec(&decoded)?, object);
+    let signature = publisher.sign(&signature_message(&array));
+    let signature = signature.as_ref();
+
+    // Verification and inspection both refuse it as a malformed manifest,
+    // and an untrusted signature still fails on the signature first.
+    assert!(matches!(
+        EdgeSnapshotManifest::verify(&array, signature, &keys),
+        Err(EdgeSnapshotError::Manifest(_))
+    ));
+    assert!(matches!(
+        EdgeSnapshotManifest::inspect(&array, signature, &keys),
+        Err(EdgeSnapshotError::Manifest(_))
+    ));
+    for untrusted in [
+        EdgeSnapshotManifest::verify(&array, signature, &[[0; 32]]).err(),
+        EdgeSnapshotManifest::inspect(&array, signature, &[[0; 32]]).err(),
+    ] {
+        assert!(matches!(
+            untrusted,
+            Some(EdgeSnapshotError::Refused(reason))
+                if reason == "manifest signature verification failed"
+        ));
+    }
+
+    // Bootstrap refuses it before copying any payload.
+    fs::write(bundle.join(MANIFEST_FILE), &array)?;
+    fs::write(bundle.join(SIGNATURE_FILE), signature)?;
+    let target = root.path().join("restored");
+    let destination = EdgeSnapshotDestination::reserve(&target, false)?;
+    let activations = source
+        .network_upgrade_activations()
+        .ok_or("missing upgrade schedule")?
+        .clone();
+    let config = EdgeSnapshotStoreConfig {
+        activations: &activations,
+        raw_blob_retention: source.raw_blob_retention(),
+        light_client_proofs: source.light_client_proofs(),
+        reorg_policy: source.reorg_policy(),
+        required_first_available_height: BlockHeight::new(u32::MAX),
+        resource_budget: RocksDbResourceBudget::for_local_tests(),
+    };
+    let input = EdgeSnapshotBootstrap {
+        source: &bundle,
+        trusted_keys: &keys,
+        spot_check_blocks: DEFAULT_SPOT_CHECK_BLOCKS,
+    };
+    let stage = &destination.stage.path;
+    let failure = stage_files(&input, stage, &config);
+    assert!(
+        matches!(failure, Err(EdgeSnapshotError::Manifest(_))),
+        "{:?}",
+        failure.err()
+    );
+    let entries = fs::read_dir(stage)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<io::Result<Vec<_>>>()?;
+    assert_eq!(entries, [WORKSPACE_MARKER]);
+    assert!(!target.exists());
+    Ok(())
+}
+
 #[test]
 fn aliased_directory_identities_detect_destination_and_workspace_overlap() {
     let shared = (7, 11);
