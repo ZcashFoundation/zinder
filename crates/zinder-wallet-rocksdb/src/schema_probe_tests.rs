@@ -149,11 +149,12 @@ fn assert_rebuild_needs_observed_inputs(observation: &StoreObservation, work: Sc
     }
 }
 
-/// The generation the probe observed at `path`, which must be `expected`.
+/// The generation the probe observed at `path`, taken from the probe's own
+/// observation through [`StoreObservation::active`], so a pair composed
+/// from it holds exactly the facts the probe read.
 ///
-/// A `StoreObservation` exposes no generation, so the probe's whole
-/// observation must equal `expected` through the public conversion: a pair
-/// composed from the result holds exactly the facts the probe read.
+/// The probe must also have observed `expected` and nothing else: a lone
+/// store carries no staged generation, evidence, trigger, or request.
 fn observed_generation(
     path: &Path,
     expected: GenerationObservation,
@@ -166,7 +167,7 @@ fn observed_generation(
         )
         .into());
     }
-    Ok(expected)
+    Ok(*observation.active())
 }
 
 fn admitted(observation: &StoreObservation) -> TestResult<AdmittedSchema> {
@@ -1034,6 +1035,62 @@ fn assert_writer_work(
                 },
             ],
         }
+    );
+    Ok(())
+}
+
+/// A stage probed as a store of its own keeps its journal and readiness.
+///
+/// The pair composes the probed active generation with the staged
+/// generation the stage's own probe returned, never one the caller built.
+#[test]
+fn a_probed_stage_keeps_its_journal_and_readiness_in_the_pair() -> TestResult {
+    let temporary = TempDir::new()?;
+    let active_path = temporary.path().join("active");
+    put_closed(
+        &active_path,
+        &[
+            (STORE_HEADER_KEY, wallet_header(1, 1)?),
+            readiness(DerivedStoreReadiness::Ready),
+        ],
+    )?;
+    let staged_path = temporary.path().join("staged");
+    put_closed(
+        &staged_path,
+        &[
+            (STORE_HEADER_KEY, wallet_header(2, 2)?),
+            readiness(DerivedStoreReadiness::Building),
+            (MIGRATION_JOURNAL_KEY, b"not a journal".to_vec()),
+        ],
+    )?;
+    let active = observe_unchanged(&active_path)?;
+    let staged = *observe_unchanged(&staged_path)?.active();
+    assert_eq!(staged.journal(), JournalState::Unreadable);
+    assert_eq!(staged.rebuild(), RebuildState::Unfinished);
+    let staged_header = header(StoreIdentity::Wallet, NETWORK, 2, 2)?;
+    assert_eq!(
+        active.with_staged_generation(staged),
+        StoreObservation::new(StoreContents::Header(header(
+            StoreIdentity::Wallet,
+            NETWORK,
+            1,
+            1
+        )?))
+        .with_staged_generation(
+            GenerationObservation::new(StoreContents::Header(staged_header))
+                .with_journal(JournalState::Unreadable)
+                .with_rebuild(RebuildState::Unfinished)
+        )
+    );
+    let writer = AdmissionContext::new(support_at(2)?, NETWORK)
+        .with_available_inputs([RequiredInput::CanonicalStore]);
+    let without_journal = active.with_staged_generation(staged.with_journal(JournalState::Absent));
+    assert_ne!(
+        writer
+            .assess(active.with_staged_generation(staged))
+            .decision(),
+        writer.assess(without_journal).decision(),
+        "the stage's journal must reach the decision"
     );
     Ok(())
 }
