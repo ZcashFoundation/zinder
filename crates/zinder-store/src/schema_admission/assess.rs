@@ -1296,10 +1296,14 @@ const fn promotion_work(target: StoreHeader, standing: SourceStanding) -> Schema
     }
 }
 
-/// A decision, and the READY active generation that readers keep serving
-/// beside it while a trigger or a fitting request retires it, whether the
-/// replacement is pending, blocked, or refused, or while a request that
-/// does not fit the pair is refused.
+/// A decision, and optionally the READY active generation that readers
+/// keep serving beside it.
+///
+/// `serving` names that generation in either of these cases:
+///
+/// - A trigger or a fitting request retires it, and the replacement is
+///   pending, blocked, or refused.
+/// - A request that does not fit the pair is refused.
 struct Decided {
     decision: AdmissionDecision,
     serving: Option<AdmittedSchema>,
