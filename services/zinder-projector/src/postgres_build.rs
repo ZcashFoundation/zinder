@@ -762,12 +762,15 @@ struct ChunkApplier<'a, 'ctx> {
 impl CanonicalChunkSink for ChunkApplier<'_, '_> {
     type Chunk = LoadedCanonicalChunk;
 
+    fn ensure_writable(&self) -> Result<(), PostgresWalletBuildError> {
+        ensure_fence_alive(self.heartbeat)
+    }
+
     async fn apply(
         &mut self,
         range: BlockHeightRange,
         loaded: LoadedCanonicalChunk,
     ) -> Result<(), PostgresWalletBuildError> {
-        ensure_fence_alive(self.heartbeat)?;
         let chunk = validate_loaded_chunk(range, loaded, self.progress)?;
         let is_final_chunk_of_build = range.end == self.ctx.plan.epoch.visible_tip_height;
         self.finished_store = apply_chunk_with_adaptive_split(
