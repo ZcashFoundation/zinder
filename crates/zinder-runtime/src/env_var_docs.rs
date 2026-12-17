@@ -2717,7 +2717,8 @@ const WALLET_POSTGRES_DOCS: &[EnvVarDoc] = &[
         requirement: Requirement::Optional,
         sensitive: false,
         description: "PostgreSQL schema name owning the wallet projection tables. Defaults to \
-                      `wallet`. Must be distinct from `storage.postgres.schema`.",
+                      `wallet`. Must be distinct from `storage.postgres.schema`. A new name starts \
+                      a [wallet rebuild](../architecture/storage-backend.md#wallet-schema-and-roles).",
     },
 ];
 

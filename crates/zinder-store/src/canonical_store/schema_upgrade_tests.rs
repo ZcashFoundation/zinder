@@ -247,36 +247,48 @@ fn a_store_that_cannot_be_upgraded_records_no_journal() -> TestResult {
 
 #[cfg(unix)]
 #[test]
-fn a_killed_upgrade_continues_from_every_crash_point() -> TestResult {
-    for crash_point in [
-        "canonical.schema_upgrade.after_journal",
-        "canonical.schema_upgrade.after_family",
-        "canonical.schema_upgrade.after_batch",
-        "canonical.schema_upgrade.before_header",
-    ] {
-        let temporary = TempDir::new()?;
-        let path = temporary.path().join("canonical");
-        closed_store(&path)?;
-        let before = families(&path)?;
-        zinder_testkit::process_crash::run_crash_child(
-            "canonical_store::schema_upgrade::tests::upgrade_crash_child_process",
-            &path,
-            crash_point,
-        )?;
-        assert!(
-            matches!(disposition(open_writer(&path)?)?, Disposition::Refuse(_)),
-            "{crash_point}"
-        );
-        assert!(
-            matches!(
-                upgrade(&path, &sample_steps()?)?,
-                SchemaUpgrade::Finished(_)
-            ),
-            "{crash_point}"
-        );
-        assert_upgraded(&path, &before)?;
-    }
-    Ok(())
+fn an_upgrade_killed_after_journal_continues() -> TestResult {
+    kill_and_continue("canonical.schema_upgrade.after_journal")
+}
+
+#[cfg(unix)]
+#[test]
+fn an_upgrade_killed_after_family_continues() -> TestResult {
+    kill_and_continue("canonical.schema_upgrade.after_family")
+}
+
+#[cfg(unix)]
+#[test]
+fn an_upgrade_killed_after_batch_continues() -> TestResult {
+    kill_and_continue("canonical.schema_upgrade.after_batch")
+}
+
+#[cfg(unix)]
+#[test]
+fn an_upgrade_killed_before_header_continues() -> TestResult {
+    kill_and_continue("canonical.schema_upgrade.before_header")
+}
+
+#[cfg(unix)]
+fn kill_and_continue(crash_point: &str) -> TestResult {
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    closed_store(&path)?;
+    let before = families(&path)?;
+    zinder_testkit::process_crash::run_crash_child(
+        "canonical_store::schema_upgrade::tests::upgrade_crash_child_process",
+        &path,
+        crash_point,
+    )?;
+    assert!(matches!(
+        disposition(open_writer(&path)?)?,
+        Disposition::Refuse(_)
+    ));
+    assert!(matches!(
+        upgrade(&path, &sample_steps()?)?,
+        SchemaUpgrade::Finished(_)
+    ));
+    assert_upgraded(&path, &before)
 }
 
 #[cfg(unix)]
