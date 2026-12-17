@@ -1278,14 +1278,23 @@ nothing:
   while the pointer still names it as active with no staged generation
   beside it and the writer's fence holds.
 - The owner's `PrepareRebuild` updates the pointer only while it still
-  names the active and staged generations the owner assessed. Naming a new
-  staged generation invalidates every writer fence taken on the one it
-  replaces, so a writer still building a stale staged generation, or still
-  populating a superseded first generation, can never promote it. The same
-  update clears any replacement request recorded against the replaced pair.
-- The writer's `RequestReplacement` records its request on the pointer only
-  while the pointer still names the active and staged generations the writer
-  assessed, so the request is bound to that pair.
+  names the active and staged generations the owner assessed, and records
+  exactly the replacement request the owner observed, or none when it
+  observed none. Naming a new staged generation invalidates every writer
+  fence taken on the one it replaces, so a writer still building a stale
+  staged generation, or still populating a superseded first generation,
+  can never promote it. The same update clears the observed request.
+- The writer's `RequestReplacement` is one atomic `UPDATE` of the pointer.
+  It commits only while the writer's fence is the current one, the pointer
+  still names the active and staged generations the writer assessed, and
+  the pointer records no request, as the writer observed. The request is
+  therefore bound to that pair, a writer that another writer superseded
+  records nothing, and no writer overwrites a request or records a second
+  one.
+- Generation names are never reused, so a pointer that still names the
+  assessed pair was not staged again in between.
+- When any of these guards fails, the update changes nothing and the role
+  assesses again.
 
 - RocksDB marks a staged store READY durably and then switches the
   separate active-set pointer. A crash between the two leaves a READY
@@ -1731,9 +1740,10 @@ owner never reads either. When one of them requires a fresh generation that
 only the owner can stage, the two hand off through a replacement request
 (`ReplacementRequest`) on the active-generation pointer:
 
-1. The writer performs `request_replacement`. With DML on the pointer, and
-   only while the pointer still names the active and staged generations it
-   assessed, it records exactly the request its work carries: the target
+1. The writer performs `request_replacement`. In one atomic `UPDATE` of
+   the pointer, guarded by its current fence, the assessed pair, and the
+   absence of a recorded request, it records exactly the request its work
+   carries: the target
    header the owner stages, identity, network, S, and F, and the reason.
    The target is the active header, F included, when the replacement has
    the active S, and the writer's own fresh header when it replaces a
@@ -1754,7 +1764,9 @@ only the owner can stage, the two hand off through a replacement request
    owner built for the same S may declare different F, and the store gets
    the F the writer asked for.
 3. The owner's pointer update stages the fresh generation and clears the
-   request in the same transaction. The writer then fills the fresh stage
+   request in the same transaction. It commits only while the pointer
+   still names the pair and records exactly the request the owner
+   observed; otherwise it changes nothing and the owner assesses again. The writer then fills the fresh stage
    with `rebuild_derived`. A later trigger or failed source check on that
    stage starts a new request, bound to the new pair.
 

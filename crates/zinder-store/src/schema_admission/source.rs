@@ -475,14 +475,23 @@ impl SourceStanding {
 /// The owner cannot read the canonical source, so it never observes a
 /// [`RebuildTrigger`] or [`SourceEvidence`]. When the writer's own
 /// observation requires a fresh generation that only the owner can stage,
-/// the writer performs [`super::SchemaWork::RequestReplacement`]: with DML
-/// on the owner-provisioned active-generation pointer, and only while the
-/// pointer still names the active and staged generations it assessed, it
-/// records this request bound to that pair. The owner reads it in its own
-/// snapshot and stages a fresh generation at exactly [`Self::target`]
-/// ([`super::SchemaWork::PrepareRebuild`]), whose pointer update clears the
-/// request in the same transaction. The engine reports a request only while
-/// the pointer still names the pair it was recorded against.
+/// the writer performs [`super::SchemaWork::RequestReplacement`]: one
+/// atomic `UPDATE` of the owner-provisioned active-generation pointer
+/// records this request bound to the observed pair. It commits only while
+/// the writer's fence is still the current one, the pointer still names the
+/// active and staged generations the writer assessed, and the pointer
+/// records no request, exactly as the writer observed. The owner reads the
+/// request in its own snapshot and stages a fresh generation at exactly
+/// [`Self::target`] ([`super::SchemaWork::PrepareRebuild`]). Its pointer
+/// update clears that exact request in the same transaction, and commits
+/// only while the pointer still names the pair and records the request the
+/// owner observed. Generation names are never reused, so a pointer that
+/// names the same pair has not been staged since. A guard that fails
+/// changes nothing, and the role assesses again. A stale writer therefore
+/// never overwrites another writer's request, no writer records a second
+/// one, and the owner never clears a request it did not stage. The engine
+/// reports a request only while the pointer still names the pair it was
+/// recorded against.
 ///
 /// The target is the writer's, never recomputed by the owner: a writer and
 /// an owner built for the same schema may declare different floors, and the

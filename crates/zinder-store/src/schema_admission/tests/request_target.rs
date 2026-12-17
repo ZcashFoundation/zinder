@@ -43,7 +43,9 @@ fn assert_serving(disposition: &Disposition, active: StoreHeader, label: &str) {
 /// its own header, and a schema-2 owner whose binary declares the other
 /// floor stages exactly that header in either owner mode. The status
 /// document keeps the writer's proposed request apart from the recorded
-/// one, and the schema-1 fleet keeps serving the active generation.
+/// one, and the schema-1 fleet keeps serving the active generation. A
+/// writer beside any recorded request, its own or another writer's, waits
+/// and proposes nothing, so no writer overwrites a request.
 #[test]
 fn the_owner_stages_the_writers_exact_target() -> TestResult {
     let expired = evidence(SourceBinding::Matches, 8, 10, Some(9))?;
@@ -88,6 +90,20 @@ fn the_owner_stages_the_writers_exact_target() -> TestResult {
                         .disposition(AdmissionRole::Writer),
                     Disposition::Wait(ReasonCode::RebuildRequired),
                     "{label}: the writer never requests twice"
+                );
+                // Another writer, built with the other floor, recorded its
+                // request first. This writer waits instead of overwriting
+                // it.
+                let other = expired_request(header(identity, 2, 3 - writer_floor)?)?;
+                let theirs = writer.assess(writer_view.with_replacement_request(other));
+                assert_eq!(
+                    theirs.disposition(AdmissionRole::Writer),
+                    Disposition::Wait(ReasonCode::RebuildRequired),
+                    "{label}: a writer never replaces a recorded request"
+                );
+                assert!(
+                    json(&theirs)?.contains(r#""proposed_replacement_request":null,"#),
+                    "{label}"
                 );
             }
             let recorded = owner_view.with_replacement_request(request);

@@ -357,7 +357,9 @@ impl StoreObservation {
     /// Adds the replacement request a PostgreSQL derived writer recorded
     /// against the pair this snapshot observed. The engine reports one only
     /// while the active-generation pointer still names that pair; the
-    /// owner's [`SchemaWork::PrepareRebuild`] clears it.
+    /// owner's [`SchemaWork::PrepareRebuild`] clears exactly that request.
+    /// The writer records one only where the pointer records none, so an
+    /// observed request is never overwritten.
     ///
     /// Call it after [`Self::with_staged_generation`]: a later stage
     /// discards it, and a [`ReplacementReason::StagedSource`] request
@@ -1463,11 +1465,20 @@ pub enum SchemaWork {
     /// The writer performs it when its own observation, a
     /// [`RebuildTrigger`] or a staged generation's [`SourceEvidence`],
     /// requires a fresh generation that only the source-blind owner can
-    /// stage. It is DML only: the `UPDATE` records why, and commits only
-    /// while the pointer still names the active and staged generations this
-    /// assessment observed, so the request is bound to that pair. It
-    /// changes no generation, header, or readiness record, admits nothing,
-    /// and promotes nothing. The owner then performs [`Self::PrepareRebuild`]
+    /// stage. It is DML only: one atomic `UPDATE` records why, and commits
+    /// only while all of these still hold:
+    ///
+    /// - the writer's fence is the current one, so a writer another writer
+    ///   superseded records nothing;
+    /// - the pointer names the active and staged generations this
+    ///   assessment observed, so the request is bound to that pair;
+    /// - the pointer records no request, as this assessment observed, so no
+    ///   writer overwrites a request or records a second one.
+    ///
+    /// Generation names are never reused, so a pair that matches was not
+    /// staged again in between. If any guard fails, the `UPDATE` changes
+    /// nothing and the writer assesses again. It changes no generation,
+    /// header, or readiness record, admits nothing, and promotes nothing. The owner then performs [`Self::PrepareRebuild`]
     /// on it, which clears it, and the writer waits.
     ///
     /// The writer records exactly this request, target included: a
@@ -1486,14 +1497,17 @@ pub enum SchemaWork {
     /// owner-provisioned active-generation pointer.
     ///
     /// The pointer update is conditional on the pointer still naming the
-    /// active and staged generations this assessment observed, so two
-    /// owners never both stage. Naming a new staged generation also
+    /// active and staged generations this assessment observed, and on it
+    /// recording exactly the [`ReplacementRequest`] this assessment
+    /// observed, or none when it observed none, so two owners never both
+    /// stage and no owner stages on a request it did not read. When a guard
+    /// fails, it changes nothing and the owner assesses again. Naming a new staged generation also
     /// invalidates every writer fence taken on the one it replaces, so a
     /// writer still building a stale staged generation, or populating an
     /// unfinished first generation, can never promote it afterwards. The
     /// active generation is never touched and keeps serving the readers it
-    /// admits. The same pointer update clears any [`ReplacementRequest`]
-    /// recorded against the replaced pair. The writer then rebuilds the
+    /// admits. The same pointer update clears the observed
+    /// [`ReplacementRequest`], the only one its guard allows. The writer then rebuilds the
     /// data.
     ///
     /// On a recorded request the header is exactly the request's validated
