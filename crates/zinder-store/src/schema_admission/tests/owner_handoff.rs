@@ -47,6 +47,16 @@ fn evidence_for(standing: SourceStanding) -> TestResult<SourceEvidence> {
             Ok(evidence(SourceBinding::Matches, 9, 1, Some(9))?
                 .with_transition_progress(TransitionProgress::Unfinished))
         }
+        // Behind for a materialized-view stage; a wallet stage is current.
+        SourceStanding::ConsumerHistoryBehind => {
+            Ok(finished_evidence(SourceBinding::Matches, 9, 1)?
+                .with_consumer_history(ConsumerHistory::Behind))
+        }
+        // Unproven for a materialized-view stage; a wallet stage is current.
+        SourceStanding::ConsumerHistoryUnproven => {
+            Ok(finished_evidence(SourceBinding::Matches, 9, 1)?
+                .with_consumer_history(ConsumerHistory::Incomplete))
+        }
     }
 }
 
@@ -308,7 +318,9 @@ fn a_stage_that_can_never_become_current_hands_off_to_the_owner() -> TestResult 
 ///
 /// It is built only for standings that rule a stage out, never survives a
 /// new stage, changes nothing on `RocksDB`, and is refused where no derived
-/// data can exist.
+/// data can exist. An orphan staged-source request is kept as recorded,
+/// and a binary newer than the active generation replaces it through the
+/// ordinary path, whose staging clears it.
 #[test]
 fn a_request_only_ever_stages_a_fresh_generation() -> TestResult {
     for standing in [
@@ -328,11 +340,18 @@ fn a_request_only_ever_stages_a_fresh_generation() -> TestResult {
         let request = staged_request(header(identity, 2, 2)?, SourceStanding::FenceDiverged)?;
         let active = header(identity, 1, 1)?;
         let alone = StoreObservation::new(StoreContents::Header(active));
-        assert_eq!(
-            alone.with_replacement_request(request),
-            alone,
-            "{identity:?}: a staged-source request needs a stage"
-        );
+        let orphan = alone.with_replacement_request(request);
+        assert_ne!(orphan, alone, "{identity:?}: a recorded request is kept");
+        for context in engine_contexts(
+            &support(StoreEngine::Postgres, identity, 2, 2, Vec::new())?,
+            StoreEngine::Postgres,
+        ) {
+            assert_eq!(
+                context.assess(orphan).decision(),
+                context.assess(alone).decision(),
+                "{identity:?}: a newer binary supersedes an orphan through the ordinary path"
+            );
+        }
         let beside = alone.with_staged_generation(ready(header(identity, 2, 2)?));
         let rocksdb = derived_context(StoreEngine::RocksDb, identity, 2, 2)?;
         let evidenced = beside.with_staged_source_evidence(evidence_for(SourceStanding::Current)?);
@@ -524,9 +543,13 @@ fn assert_newer_stage_handed_back(
 /// at floor 1 or 2, and its writer found the stage's source expired and
 /// requested a fresh one. The schema-2 owner, in either mode, stages it.
 /// The schema-1 writer, owner, and readers keep opening the READY schema-1
-/// generation, beside that request and beside a damaged stage, and the
-/// schema-1 owner never restages at its own lower schema. A request against
-/// a stage at the active schema still retires the active generation, so the
+/// generation beside that request, and beside a schema-2 stage damaged in
+/// its readiness or journal, which only schema-2 binaries act on; the
+/// schema-1 owner never restages at its own lower schema. Beside a stage
+/// with no valid header, which no newer binary can claim, the request is
+/// the schema-1 binary's to settle: its writer and owner refuse on the
+/// unusable stage while its readers keep serving. A request against a
+/// stage at the active schema still retires the active generation, so the
 /// same-schema handoff keeps working.
 #[test]
 fn a_request_against_a_newer_stage_never_retires_the_active_generation() -> TestResult {
@@ -576,8 +599,23 @@ fn a_request_against_a_newer_stage_never_retires_the_active_generation() -> Test
                 let damaged = StoreObservation::new(StoreContents::Header(active))
                     .with_staged_generation(stage)
                     .with_replacement_request(request);
-                for role in SERVING_ROLES {
-                    assert_serving(&on(&context, &damaged, role), active, &label);
+                assert_serving(
+                    &on(&context, &damaged, AdmissionRole::Reader),
+                    active,
+                    &label,
+                );
+                let newer_header = matches!(stage.contents(), StoreContents::Header(_));
+                for role in [AdmissionRole::Writer, AdmissionRole::SchemaOwner] {
+                    let disposition = on(&context, &damaged, role);
+                    if newer_header {
+                        assert_serving(&disposition, active, &label);
+                    } else {
+                        assert_eq!(
+                            disposition,
+                            Disposition::Refuse(RefusalReason::StagedGenerationUnusable { cause }),
+                            "{label} {role:?}"
+                        );
+                    }
                 }
             }
             let same_schema = StoreObservation::new(StoreContents::Header(active))
@@ -603,6 +641,8 @@ fn a_request_against_a_newer_stage_never_retires_the_active_generation() -> Test
 /// Observing the active generation's readiness again discards a request
 /// attached earlier, as it discards evidence, and a request never weakens
 /// the active floor or makes an unfinished active generation serve.
+/// Beside an unfinished active generation and no stage, a trigger's request
+/// is refused instead of being left for the first population's READY mark.
 #[test]
 fn a_request_is_bound_to_the_observed_active_readiness() -> TestResult {
     for identity in DERIVED {
@@ -638,10 +678,11 @@ fn a_request_is_bound_to_the_observed_active_readiness() -> TestResult {
         let context = derived_context(StoreEngine::Postgres, identity, 2, 2)?;
         assert_eq!(
             context.assess(building).decision(),
-            context
-                .assess(StoreObservation::from(unfinished(active)))
-                .decision(),
-            "{identity:?}: a request never retires an unfinished active generation"
+            &AdmissionDecision::Refused(RefusalReason::ReplacementRequestInvalid {
+                request_defect: RequestDefect::TriggerBesideUnfinished,
+            }),
+            "{identity:?}: a request never retires an unfinished active generation, \
+             and is refused before its first population"
         );
     }
     Ok(())
