@@ -1764,3 +1764,97 @@ async fn partitioned_or_inherited_metadata_tables_are_refused() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_read_column_must_be_stored_and_other_columns_may_be_computed() -> Result<()> {
+    let env = PostgresTestEnv::setup("inspect_generated").await?;
+    let virtual_columns = count_as(
+        &env.write_pool_config(),
+        "SELECT current_setting('server_version_num')::int8",
+    )
+    .await?
+        >= 180_000;
+    env.cleanup().await?;
+    // A stored generated column keeps its values in the table's storage,
+    // and changing its expression rewrites the table.
+    let mut opens = vec![(
+        "stored",
+        "ALTER TABLE {schema}.store_header DROP COLUMN identity,
+             ADD COLUMN identity TEXT GENERATED ALWAYS AS (lower(source)) STORED;
+         ALTER TABLE {schema}.schema_migrations DROP COLUMN finished_at,
+             ADD COLUMN finished_at TIMESTAMPTZ GENERATED ALWAYS AS (to_timestamp(0)) STORED;",
+    )];
+    // PostgreSQL 18 computes a virtual column on every read, so only a
+    // column inspection never reads may be one.
+    let mut refused = Vec::new();
+    if virtual_columns {
+        opens.push((
+            "virtual addition",
+            "ALTER TABLE {schema}.store_header DROP COLUMN identity,
+                 ADD COLUMN identity TEXT GENERATED ALWAYS AS (lower(source)) STORED,
+                 ADD COLUMN label TEXT GENERATED ALWAYS AS (upper(source)) VIRTUAL;
+             ALTER TABLE {schema}.schema_migrations DROP COLUMN finished_at,
+                 ADD COLUMN finished_at TIMESTAMPTZ GENERATED ALWAYS AS (to_timestamp(0)) STORED,
+                 ADD COLUMN done BOOLEAN GENERATED ALWAYS AS (to_schema > from_schema) VIRTUAL;",
+        ));
+        refused.extend([
+            (
+                "virtual header column",
+                "ALTER TABLE {schema}.store_header DROP COLUMN identity,
+                     ADD COLUMN identity TEXT GENERATED ALWAYS AS (lower(source)) VIRTUAL;",
+            ),
+            (
+                "virtual ledger column",
+                "ALTER TABLE {schema}.store_header DROP COLUMN identity,
+                     ADD COLUMN identity TEXT GENERATED ALWAYS AS (lower(source)) STORED;
+                 ALTER TABLE {schema}.schema_migrations DROP COLUMN finished_at,
+                     ADD COLUMN finished_at TIMESTAMPTZ
+                         GENERATED ALWAYS AS (to_timestamp(0)) VIRTUAL;",
+            ),
+        ]);
+    }
+    for (case, columns) in opens.into_iter().chain(refused.iter().copied()) {
+        let env = PostgresTestEnv::setup("inspect_generated").await?;
+        let observation = async {
+            env.execute_sql(&generated_fixture(columns)).await?;
+            env.inspect_unchanged().await
+        }
+        .await;
+        env.cleanup().await?;
+        let observation = observation?;
+        let header = canonical_header(2, 1)?;
+        match case {
+            "virtual header column" => assert_eq!(
+                observation,
+                StoreObservation::new(StoreContents::Unrecognized),
+                "{case}"
+            ),
+            "virtual ledger column" => assert_unreadable_ledger(observation, header, case)?,
+            // The step ended at the header's schema, so the store opens.
+            _ => assert_eq!(
+                observation,
+                StoreObservation::new(StoreContents::Header(header))
+                    .with_journal(JournalState::Absent)
+                    .with_rebuild(RebuildState::Absent),
+                "{case}"
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// A Regtest canonical header at schema 2 whose identity comes from `source`,
+/// beside one step to schema 2, with `columns` applied in between.
+fn generated_fixture(columns: &str) -> String {
+    format!(
+        "{OWNER_TABLES}
+         ALTER TABLE {{schema}}.store_header ADD COLUMN source TEXT;
+         {columns}
+         INSERT INTO {{schema}}.store_header (id, source, network, schema_version, compat_floor)
+             VALUES (1, 'CANONICAL', '{}', 2, 1);
+         INSERT INTO {{schema}}.schema_migrations (from_schema, to_schema, compat_floor, step_checksum)
+             VALUES (1, 2, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'));",
+        regtest_name()
+    )
+}

@@ -31,14 +31,26 @@
 //! names are only known from the snapshot's catalogs, so inspection records
 //! each metadata table's OID, storage, and column numbers and types in the
 //! snapshot. Immediately before reading a table it takes an `ACCESS SHARE`
-//! lock on it, which freezes its storage and columns, and confirms against
-//! the current catalog that the name leads to that OID with that storage and
-//! those columns. After the read, the transaction must hold relation locks
-//! only on the tables it has confirmed and on catalogs, which proves that the
-//! read's own name lookup found the same table, even when it returned no row.
-//! A change fails the attempt with a retryable serialization failure, never
-//! an empty ledger or a mixed observation, and so does a schema the snapshot
-//! lists that was dropped or renamed since, never a denied grant.
+//! lock on it. That lock conflicts only with `ACCESS EXCLUSIVE`, which every
+//! operation that changes the table's storage or columns takes: `TRUNCATE`,
+//! a table rewrite, a rename or retype of the table or a column, a dropped
+//! column or table, and a changed generation expression. Inspection then
+//! confirms against the current catalog that the name leads to that OID
+//! with that storage and those columns. After the read, the transaction must
+//! hold relation locks only on the tables it has confirmed and on catalogs,
+//! which proves that the read's own name lookup found the same table, even
+//! when it returned no row. A read that fails with an error the relation it
+//! read could cause, such as a value that does not convert or a denied
+//! grant, is a change only when the current catalog confirms that the
+//! snapshot's table no longer has its schema and name. A name swapped back
+//! first, or a check that fails itself, leaves the read's own error. A
+//! change fails the attempt with a retryable serialization failure,
+//! never an empty ledger or a mixed observation, and so does a schema the
+//! snapshot lists that was dropped or renamed since, never a denied grant.
+//! A read column must be stored: a PostgreSQL 18 virtual generated column is
+//! computed on every read from an expression that can change without
+//! changing anything a lock check sees, so a metadata table that reads one
+//! is not recognized.
 //!
 //! Each lock is taken on its own, header first, and held until the
 //! transaction ends. A transaction that holds `ACCESS EXCLUSIVE` on a table
@@ -101,6 +113,9 @@ const PRE_BASELINE_COLUMNS: &[(&str, &str)] = &[
     ("network", "text"),
 ];
 
+/// The savepoint around one table's lock, checks, and read.
+const READ_SAVEPOINT: &str = "zinder_inspection_read";
+
 /// PostgreSQL's `FirstNormalObjectId`: every catalog, catalog index and
 /// TOAST table, and system view has a lower OID, and every user relation a
 /// higher one, even after OID wraparound.
@@ -130,11 +145,15 @@ pub fn canonical_schema_support() -> SchemaSupport {
 /// table beside a canonical header, or that row-level security on a table it
 /// reads applies to. A metadata table dropped, replaced, rewritten, or with
 /// a column renamed or retyped after the snapshot, or whose schema was
-/// dropped or renamed, is retried once with a fresh snapshot when the read
-/// budget allows; a second change returns
-/// [`PostgresStoreError::SerializationFailure`]. A deadlock with another
-/// transaction's locks returns SQLSTATE `40P01` and is not retried. These
-/// are never reported as an observation; the caller retries or stops.
+/// dropped or renamed, is a change. A read that fails with a data or access
+/// error is a change only when the current catalog then confirms that the
+/// snapshot's table no longer has its schema and name; a name swapped back
+/// first, or a check that fails itself, returns the read's error. A change is
+/// retried once with a fresh snapshot when the read budget allows; a second
+/// change returns [`PostgresStoreError::SerializationFailure`]. A deadlock
+/// with another transaction's locks returns SQLSTATE `40P01`, and a
+/// statement timeout `57014`; neither is retried. These are never reported
+/// as an observation; the caller retries or stops.
 pub async fn inspect_canonical_store(
     pool_config: &PostgresPoolConfig,
 ) -> Result<StoreObservation, PostgresStoreError> {
@@ -264,6 +283,8 @@ async fn read_canonical_ledger(
 
 /// A metadata table inspection reads, as the snapshot's catalogs record it.
 struct SnapshotTable {
+    /// The schema the snapshot found the table in.
+    schema: String,
     name: &'static str,
     /// The schema-qualified name every statement uses for the table.
     qualified: String,
@@ -278,7 +299,13 @@ struct SnapshotTable {
 
 impl SnapshotTable {
     /// The snapshot's record of `relation`, or `None` when it lacks one of
-    /// `columns`. Added columns are ignored.
+    /// `columns` or computes one on read. Added columns are ignored.
+    ///
+    /// PostgreSQL 18 computes a virtual generated column from its expression
+    /// whenever a statement reads it, and `ALTER COLUMN ... SET EXPRESSION`
+    /// changes that expression without changing the table's storage or the
+    /// column's name, number, or type, so no lock check could see the
+    /// change. A read column must hold its values in the table's storage.
     async fn find(
         txn: &Transaction<'_>,
         schema: &str,
@@ -288,7 +315,8 @@ impl SnapshotTable {
     ) -> Result<Option<Self>, PostgresStoreError> {
         let rows = txn
             .query_typed(
-                "SELECT a.attname::text, format_type(a.atttypid, NULL), a.attnum, a.atttypid \
+                "SELECT a.attname::text, format_type(a.atttypid, NULL), a.attnum, a.atttypid, \
+                        a.attgenerated = 'v' \
                  FROM pg_attribute a \
                  WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped",
                 &[(&relation.oid, Type::OID)],
@@ -302,9 +330,11 @@ impl SnapshotTable {
                 catalog_field::<String>(row, 1)?,
                 catalog_field::<i16>(row, 2)?,
                 catalog_field::<u32>(row, 3)?,
+                catalog_field::<bool>(row, 4)?,
             ));
         }
         let mut table = Self {
+            schema: schema.to_owned(),
             name,
             qualified: format!("\"{schema}\".{name}"),
             relation,
@@ -313,9 +343,12 @@ impl SnapshotTable {
             type_oids: Vec::with_capacity(columns.len()),
         };
         for (column, kind) in columns {
-            let Some((_, _, attnum, type_oid)) = found
-                .iter()
-                .find(|(found_name, found_kind, ..)| found_name == column && found_kind == kind)
+            let Some((_, _, attnum, type_oid, _)) =
+                found
+                    .iter()
+                    .find(|(found_name, found_kind, _, _, computed)| {
+                        found_name == column && found_kind == kind && !computed
+                    })
             else {
                 return Ok(None);
             };
@@ -333,6 +366,12 @@ impl SnapshotTable {
     /// it runs the transaction must still hold locks only on those tables and
     /// on catalogs: a name that led to any other relation, even one that
     /// returned no rows or that the name has since led back from, locked it.
+    ///
+    /// A statement that fails never reaches that proof, and a name that led
+    /// elsewhere can fail it with that relation's error. The lock, its
+    /// checks, and the read run inside a savepoint, so
+    /// [`Self::failed_statement`] can still ask whether the table kept its
+    /// name.
     async fn read(
         &self,
         txn: &Transaction<'_>,
@@ -340,12 +379,18 @@ impl SnapshotTable {
         statement: &str,
         params: &[(&(dyn ToSql + Sync), Type)],
     ) -> Result<Vec<Row>, PostgresStoreError> {
-        self.lock_unchanged(txn, bound).await?;
-        checkpoint(self.name).await;
-        let rows = txn
-            .query_typed(statement, params)
+        txn.batch_execute(&format!("SAVEPOINT {READ_SAVEPOINT}"))
             .await
-            .map_err(|error| self.lookup_error(&error))?;
+            .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
+        let rows = match self.lock_and_read(txn, bound, statement, params).await {
+            Ok(rows) => rows,
+            Err(failure) => return Err(self.failed_statement(txn, failure).await),
+        };
+        // Releasing a savepoint keeps every lock taken since in the
+        // transaction, so the proof below sees them.
+        txn.batch_execute(&format!("RELEASE SAVEPOINT {READ_SAVEPOINT}"))
+            .await
+            .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
         let confirmed = txn
             .query_typed_one(
                 &format!("SELECT {}", locks_only_on("$1")),
@@ -360,16 +405,93 @@ impl SnapshotTable {
         }
     }
 
+    async fn lock_and_read(
+        &self,
+        txn: &Transaction<'_>,
+        bound: &[u32],
+        statement: &str,
+        params: &[(&(dyn ToSql + Sync), Type)],
+    ) -> Result<Vec<Row>, PostgresStoreError> {
+        self.lock_unchanged(txn, bound).await?;
+        checkpoint(self.name).await;
+        txn.query_typed(statement, params)
+            .await
+            .map_err(|error| self.lookup_error(&error))
+    }
+
+    /// Classifies a statement of [`Self::read`] that failed.
+    ///
+    /// Only a data exception (SQLSTATE class `22`) or an access rule
+    /// violation (class `42`), such as a value that does not convert, a
+    /// missing cast, or a denied grant, can come from the relation a name
+    /// led to. For those, the savepoint is rolled back and the current
+    /// catalog is asked whether the snapshot's table still has its schema
+    /// and name. When it does, the name led to this table and the error is
+    /// its own; when it does not, or the table is gone, the attempt read a
+    /// change. Every other failure, such as a deadlock, a statement timeout,
+    /// a cancellation, or a lost connection, is returned as it is without
+    /// another statement.
+    ///
+    /// The question asks the catalog about the snapshot's OID, so it needs
+    /// no grant, resolves no name, and takes no lock. Rolling back releases
+    /// any lock the failed statement took, which is why the answer cannot
+    /// come from the lock proof. A name changed and changed back between the
+    /// failure and the question, or a question that fails itself, leaves the
+    /// error as it is.
+    async fn failed_statement(
+        &self,
+        txn: &Transaction<'_>,
+        failure: PostgresStoreError,
+    ) -> PostgresStoreError {
+        let PostgresStoreError::Sql {
+            code: Some(code), ..
+        } = &failure
+        else {
+            return failure;
+        };
+        if !(code.starts_with("22") || code.starts_with("42")) {
+            return failure;
+        }
+        match self.keeps_its_name(txn).await {
+            Ok(true) | Err(_) => failure,
+            Ok(false) => changed_after_snapshot(&self.qualified),
+        }
+    }
+
+    /// Whether the snapshot's table still has its schema and name in the
+    /// current catalog, after rolling back the failed statement.
+    async fn keeps_its_name(&self, txn: &Transaction<'_>) -> Result<bool, PostgresStoreError> {
+        txn.batch_execute(&format!("ROLLBACK TO SAVEPOINT {READ_SAVEPOINT}"))
+            .await
+            .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
+        let current = txn
+            .query_typed_one(
+                "SELECT (pg_identify_object_as_address('pg_class'::regclass, $1, 0)).object_names \
+                        = ARRAY[$2, $3]::text[]",
+                &[
+                    (&self.relation.oid, Type::OID),
+                    (&self.schema, Type::TEXT),
+                    (&self.name, Type::TEXT),
+                ],
+            )
+            .await
+            .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
+        Ok(catalog_field::<Option<bool>>(&current, 0)? == Some(true))
+    }
+
     /// Locks the table and proves that its name still leads to the
     /// snapshot's table, with the snapshot's storage and columns.
     ///
     /// The snapshot's catalogs give the table's identity, storage, and
     /// columns as the snapshot sees them, but a statement resolves names
-    /// against the current catalog. `ACCESS SHARE` waits for any
-    /// `TRUNCATE`, `ALTER TABLE`, rename, or drop holding the table to finish
-    /// and then blocks new ones until the transaction ends, so once it is
-    /// held the table's storage and columns cannot change. The check then
-    /// compares the current catalog with the snapshot:
+    /// against the current catalog. `ACCESS SHARE` conflicts only with
+    /// `ACCESS EXCLUSIVE`. It waits for a transaction that holds that lock,
+    /// such as a `TRUNCATE`, a table rewrite, a table or column rename or
+    /// retype, or a drop, and blocks new ones until the transaction ends, so
+    /// once it is held the table's storage and the read columns cannot
+    /// change. Operations that take a weaker lock or none, such as
+    /// `CREATE INDEX` or a grant, still proceed. The check then compares the
+    /// current catalog with the snapshot:
     ///
     /// - The name resolves to the snapshot's OID, and that relation keeps
     ///   the snapshot's storage. A table renamed away and replaced keeps its

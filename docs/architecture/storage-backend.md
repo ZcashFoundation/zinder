@@ -1311,9 +1311,13 @@ column under the snapshot's name. Inspection learns the table names from its
 own snapshot, so it cannot lock them first. It records each table's OID,
 `relfilenode`, and each read column's `attnum` and type in the snapshot.
 Immediately before it reads a table, it takes an `ACCESS SHARE` lock on that
-table alone, which waits for any DDL in progress on it and then blocks new
-DDL, so the table's storage and columns cannot change until inspection ends.
-It then checks the current catalog: the qualified name still resolves to
+table alone. That lock conflicts only with `ACCESS EXCLUSIVE`, which
+`TRUNCATE`, a table rewrite, a rename or retype of the table or a column, a
+dropped column or table, and a changed generation expression all take. The
+lock waits for such an operation in progress and blocks new ones, so the
+table's storage and read columns cannot change until inspection ends.
+Operations that take a weaker lock or none, such as `CREATE INDEX` or a
+grant, still proceed. It then checks the current catalog: the qualified name still resolves to
 the snapshot's OID, that relation still has the snapshot's `relfilenode`,
 each column the snapshot found still has its name at its `attnum`, and each
 name still resolves to the snapshot's type.
@@ -1330,6 +1334,20 @@ or the name leads back by then. An index created on a metadata table after
 the snapshot fails the check the same way. The row description of a read
 does not serve as this proof: a computed column names no table, and the
 client does not expose it when the read returns no row.
+
+A read whose name led to another relation can fail before that proof runs,
+with that relation's error: a text value that does not convert to
+`integer`, a type with no cast, or a table the role may not read. Once the
+lock is held, the snapshot's own table cannot fail a conversion. Each
+table's lock, checks, and read therefore run inside a savepoint. When one of
+them fails with a data exception (SQLSTATE class `22`) or an access rule
+violation (class `42`), inspection rolls back to the savepoint and asks the
+current catalog for the snapshot's table by OID, which needs no grant and
+takes no lock. A table that no longer has its schema and name, or no longer
+exists, makes the failure a change; otherwise the error is returned, such
+as a grant revoked after the lock. A deadlock, a statement timeout, a
+cancellation, or a lost connection is returned as it is, without another
+statement.
 
 The header is locked, checked, and read first; the ledger only when the
 header is canonical, just before the ledger read. Each lock is held until
@@ -1352,7 +1370,12 @@ PostgreSQL cancels one of them with SQLSTATE `40P01`
 
 The header table `store_header` holds one row. The ledger
 `schema_migrations` holds one row per schema step. Inspection matches each
-column by name and catalog type and ignores added columns:
+column by name and catalog type and ignores added columns. Each column it
+reads must be stored: a PostgreSQL 18 virtual generated column is computed
+on every read, and `ALTER COLUMN ... SET EXPRESSION` changes its values
+without changing the table's storage or the column's name, number, or type.
+A stored generated column is read like any other, because changing its
+expression rewrites the table. An added column may be virtual.
 
 | Table | Column | Type | Meaning |
 | --- | --- | --- | --- |
@@ -1386,8 +1409,8 @@ Inspection classifies the schema in this order:
 4. A relation of any kind named `store_header` or `schema_migrations` marks a
    1.x store, even beside a 0.x `store_metadata` table. Such a store is
    `Unrecognized` when `store_header` is not an ordinary table, has an
-   inheriting or partition child, lacks a header column, or holds zero or two
-   rows.
+   inheriting or partition child, lacks a header column or has a virtual
+   one, or holds zero or two rows.
 5. A header row that fails `StoreHeader::from_postgres_row` is
    `InvalidHeader` with its first defect.
 6. A valid header is reported as `Header`, whatever its identity. The
@@ -1396,8 +1419,8 @@ Inspection classifies the schema in this order:
    no journal. If a ledger relation exists beside it, the journal is
    unreadable. Inspection never locks or reads that ledger.
 7. A canonical header without a `schema_migrations` ordinary table that has
-   the ledger columns and no inheriting or partition child has an
-   unreadable journal. The store refuses with `MIGRATION_IN_PROGRESS` and
+   the ledger columns, none of them virtual, and no inheriting or partition
+   child has an unreadable journal. The store refuses with `MIGRATION_IN_PROGRESS` and
    `recover_journal`.
 
 For a canonical header, inspection reads the whole ledger and checks it.
