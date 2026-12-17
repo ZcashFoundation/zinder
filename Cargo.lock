@@ -3902,6 +3902,8 @@ dependencies = [
 [[package]]
 name = "rust-rocksdb"
 version = "0.54.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "041b42ce3c02418e884427769f5ca4be74a33e9118d9f171c0016ab796bd075a"
 dependencies = [
  "libc",
  "parking_lot 0.12.5",

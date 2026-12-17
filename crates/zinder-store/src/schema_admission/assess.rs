@@ -35,9 +35,10 @@ pub const POSTGRES_OWNER_COMMAND: &str = "zinder migrate apply";
 /// as a migration journal, but no header is missing a record it requires:
 /// the engine reports [`Self::InvalidHeader`] with
 /// [`HeaderDefect::MissingHeader`], beside the journal state it observed.
-/// A header record that exists but whose magic or length is wrong is
-/// malformed framing: [`Self::InvalidHeader`] with
-/// [`HeaderDefect::MissingMagic`] or [`HeaderDefect::Length`]. A location
+/// A header record that exists but whose magic, length, or checksum is wrong
+/// is malformed framing: [`Self::InvalidHeader`] with
+/// [`HeaderDefect::MissingMagic`], [`HeaderDefect::Length`], or
+/// [`HeaderDefect::ChecksumMismatch`]. A location
 /// with nothing in it is [`Self::Empty`], and a recognized store with no
 /// 1.x metadata at all is [`Self::PreBaseline`]. Of these headerless
 /// cases, only [`Self::Empty`] can become a fresh store; the decision

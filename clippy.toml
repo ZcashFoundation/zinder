@@ -32,11 +32,6 @@ disallowed-types = [
   { path = "std::sync::RwLock", reason = "Zinder uses parking_lot for synchronous shared state; use tokio::sync only when the guard must cross an await point." },
 ]
 
-disallowed-methods = [
-  { path = "zinder_store::canonical_store::rocksdb::RocksDbCanonicalStore::observe_schema", reason = "The raw schema probe can allocate memory that follows the store's unflushed writes and record sizes. Call it only on a trusted configured store while opening that store, or inside a resource-confined process that covers the open and every read." },
-  { path = "zinder_store::canonical_store::rocksdb::RocksDbCanonicalStore::admitted_inventory", reason = "The canonical inventory lists column families through RocksDB, which allocates every manifest record and family name before any bound. Pass only the location the admission's observation came from: a trusted configured store while opening it, or inside a resource-confined process that covers the listing." },
-]
-
 disallowed-names = [
   "data",
   "info",
