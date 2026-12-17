@@ -97,7 +97,7 @@ const REQUEST_TRIGGERS: [RebuildTrigger; 4] = [
 /// Only those that require a fresh generation yield a request
 /// ([`ReplacementRequest::for_staged_source`]), and only for a target whose
 /// store can report the standing ([`records_standing`]).
-const REQUEST_STANDINGS: [SourceStanding; 14] = [
+const REQUEST_STANDINGS: [SourceStanding; 16] = [
     SourceStanding::Unknown,
     SourceStanding::Current,
     SourceStanding::BehindActive,
@@ -107,6 +107,8 @@ const REQUEST_STANDINGS: [SourceStanding; 14] = [
     SourceStanding::FenceDiverged,
     SourceStanding::FenceReorganized,
     SourceStanding::TransitionUnfinished,
+    SourceStanding::ConsumerHistoryBehind,
+    SourceStanding::ConsumerHistoryUnproven,
     SourceStanding::ReplayStopped,
     SourceStanding::ReplayContractDiffers,
     SourceStanding::LineageDiffers,
@@ -1157,10 +1159,74 @@ mod tests {
         let mut cases = partial_requests();
         cases.extend(unrepresentable_requests());
         cases.extend(unreported_standings());
-        assert_eq!(cases.len(), 8 + 15 + 5 + 2);
+        assert_eq!(cases.len(), 8 + 14 + 8 + 2);
         for (case, fields) in cases {
             assert_eq!(decoded_request(fields).map(|_| ()), Err(()), "{case}");
         }
+    }
+
+    /// A consumer-history standing holds the stage back for its writer to
+    /// catch up or validate again, so no writer records it as a request,
+    /// for any identity, and its serialized reason never decodes as one.
+    #[test]
+    fn a_consumer_history_standing_never_yields_or_decodes_as_a_request() -> Result<(), String> {
+        let consumer_history = [
+            SourceStanding::ConsumerHistoryBehind,
+            SourceStanding::ConsumerHistoryUnproven,
+        ];
+        // The shared model declares them between the unfinished transition
+        // and the stopped replay.
+        assert!(REQUEST_STANDINGS.windows(4).any(|window| {
+            window
+                == [
+                    SourceStanding::TransitionUnfinished,
+                    consumer_history[0],
+                    consumer_history[1],
+                    SourceStanding::ReplayStopped,
+                ]
+        }));
+        for identity in [
+            StoreIdentity::Wallet,
+            StoreIdentity::MaterializedViews,
+            StoreIdentity::Canonical,
+        ] {
+            let target = target(identity, Network::ZcashRegtest).ok_or("a valid target")?;
+            for standing in consumer_history {
+                assert!(!standing.requires_fresh_generation(), "{standing:?}");
+                assert_eq!(
+                    ReplacementRequest::for_staged_source(target, standing),
+                    None,
+                    "{identity:?} {standing:?}"
+                );
+                let serde_json::Value::String(detail) =
+                    serde_json::to_value(standing).map_err(|error| error.to_string())?
+                else {
+                    return Err(format!("{standing:?} serializes as a string"));
+                };
+                assert!(
+                    requests_for(target).all(|request| {
+                        serde_json::to_value(request.reason()).is_ok_and(|reason| {
+                            reason
+                                .get("staged_source")
+                                .and_then(serde_json::Value::as_str)
+                                != Some(detail.as_str())
+                        })
+                    }),
+                    "{identity:?} {standing:?}"
+                );
+                assert_eq!(
+                    decoded_request(target_fields(
+                        identity,
+                        Network::ZcashRegtest,
+                        "staged_source",
+                        &detail
+                    )),
+                    Err(()),
+                    "{identity:?} {detail}"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
