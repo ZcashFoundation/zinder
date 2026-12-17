@@ -90,6 +90,9 @@ pub struct PostgresMempoolReader {
     cursor_auth_key: [u8; 32],
     store_generation: Arc<str>,
     tip_certification: Arc<TipCertificationWait>,
+    /// The identity of the admitted schedule journal last read with a
+    /// writer attestation, shared by this reader's clones.
+    admitted_schedules: crate::writer_freshness::AdmittedScheduleCache,
 }
 
 impl PostgresMempoolReader {
@@ -163,6 +166,7 @@ impl PostgresMempoolReader {
             cursor_auth_key,
             store_generation,
             tip_certification: Arc::default(),
+            admitted_schedules: crate::writer_freshness::AdmittedScheduleCache::default(),
         }
     }
 
@@ -393,8 +397,26 @@ impl PostgresMempoolReader {
     pub async fn writer_freshness(
         &self,
     ) -> Result<Option<zinder_core::ChainFreshness>, PostgresStoreError> {
+        Ok(self
+            .writer_attestation()
+            .await?
+            .map(|attestation| attestation.freshness))
+    }
+
+    /// Reads the canonical writer's latest freshness attestation as
+    /// [`Self::writer_freshness`] does, with the schedule revision the store
+    /// held in the same statement.
+    pub async fn writer_attestation(
+        &self,
+    ) -> Result<Option<crate::PostgresWriterAttestation>, PostgresStoreError> {
         self.pool.check_admission()?;
-        crate::writer_freshness::read_writer_freshness(&self.pool, &self.store_generation).await
+        crate::writer_freshness::read_writer_attestation(
+            &self.pool,
+            &self.store_generation,
+            self.network,
+            &self.admitted_schedules,
+        )
+        .await
     }
 
     /// Looks up a transaction in a live snapshot certified for the visible tip,

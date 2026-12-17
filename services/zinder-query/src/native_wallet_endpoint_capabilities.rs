@@ -312,6 +312,7 @@ impl NativeWalletEndpointCapabilities {
                 | capabilities::CHAIN_READ_SUBTREE_ROOTS_IRONWOOD_V1
                 | capabilities::CHAIN_READ_SERVER_INFO_V2
                 | capabilities::CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1
+                | capabilities::CHAIN_READ_NETWORK_UPGRADE_SCHEDULE_V1
                 | capabilities::CHAIN_EVENTS_CHAIN_V1
                 | capabilities::CHAIN_EVENTS_RESUME_POINT_V1
                 | capabilities::CHAIN_FOLLOW_BLOCKS_V1

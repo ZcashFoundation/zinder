@@ -1159,6 +1159,8 @@ fn interrupted_cold_build_can_be_restarted_across_process_abort()
     let temporary = TempDir::new()?;
     let fixture = wallet_baseline_fixture();
     drop(build_ready_canonical_store(&temporary, &fixture)?);
+    let canonical_path = temporary.path().join("canonical");
+    let canonical_before = directory_bytes(&canonical_path)?;
     process_crash::run_crash_child(
         "integration::fixed_tip_build::cold_build_crash_child",
         temporary.path(),
@@ -1175,6 +1177,9 @@ fn interrupted_cold_build_can_be_restarted_across_process_abort()
     RocksDbWalletBuildStore::open(&wallet, Network::ZcashRegtest, options.resource_budget)?
         .discard_unpublished()?;
     assert!(!wallet.exists());
+    // The aborted wallet build and its discard leave every canonical file
+    // byte-identical, so a projection-only failure costs no canonical work.
+    assert_eq!(directory_bytes(&canonical_path)?, canonical_before);
     let mut canonical = open_incremental_secondary(
         &temporary,
         "canonical-crash-secondary",
@@ -2758,4 +2763,28 @@ fn publish_refuses_when_settled_prefix_or_target_fence_diverges()
             if reason.contains("cold-build tail differs")
     ));
     Ok(())
+}
+
+/// Returns every regular file under `root`, keyed by its relative path.
+#[cfg(unix)]
+fn directory_bytes(
+    root: &Path,
+) -> Result<std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>, Box<dyn std::error::Error>> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() {
+                files.insert(
+                    entry.path().strip_prefix(root)?.to_path_buf(),
+                    fs::read(entry.path())?,
+                );
+            }
+        }
+    }
+    Ok(files)
 }
