@@ -304,10 +304,10 @@ derived_headers() {
 if [[ -z "${REHEARSAL_SKIP_BUILD:-}" ]]; then
   say "building the released and the rehearsal binaries"
   mkdir -p "$work"
-  cargo build -q -p zinder --features migrate
+  cargo build -q -p zinder
   cp target/debug/zinder "$old"
   RUSTFLAGS="--cfg zinder_migration_rehearsal" CARGO_TARGET_DIR=$PWD/target/rehearsal \
-    cargo build -q -p zinder --features migrate
+    cargo build -q -p zinder
   cp target/rehearsal/debug/zinder "$new"
 fi
 

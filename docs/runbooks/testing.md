@@ -1422,7 +1422,7 @@ cargo nextest run --profile=ci -p zinder-store -p zinder-wallet-rocksdb
 After changing `zinder migrate`, run its tests:
 
 ```bash
-cargo nextest run --profile=ci -p zinder --features migrate -E 'test(/migrate/)'
+cargo nextest run --profile=ci -p zinder -E 'test(/migrate/)'
 ```
 
 ### Schema upgrade rehearsal

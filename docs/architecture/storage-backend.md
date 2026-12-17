@@ -1060,7 +1060,7 @@ canonical store uses header admission for every open, as
 PostgreSQL wallet projection does not record a header yet. Canonical stores
 on both engines run upgrade steps, as
 [Running a schema step](#running-a-schema-step) describes. No release declares
-a step yet or ships the `zinder migrate` command. The staged generations of
+a step yet. The staged generations of
 derived PostgreSQL stores in this section describe the planned 1.x behavior.
 
 `zinder_store::schema_admission` defines one admission decision for
@@ -2265,15 +2265,10 @@ runs a sample step on both engines with the `zinder` binary.
 ### Inspecting with `zinder migrate`
 
 `zinder migrate status` and `zinder migrate plan` print this decision for the
-canonical store in the inspector role. They are built only with the `zinder`
-crate's `migrate` cargo feature, which candidate and test builds enable. The
-release archive and image build without it, so 0.x releases ship no
-`zinder migrate` command, as [ADR-0004 decision 9](../adrs/0004-storage-and-deployment-topologies.md#decision)
-requires. The release archive check fails a 0.x `zinder` binary that does not
-reject `migrate` as an unrecognized subcommand.
+canonical store in the inspector role. Every `zinder` binary includes them,
+and the release archive check fails one that does not.
 
 ```bash
-cargo build -p zinder --features migrate
 zinder migrate status --json --config zinder.toml
 zinder migrate plan --data-dir /var/lib/zinder
 ```
