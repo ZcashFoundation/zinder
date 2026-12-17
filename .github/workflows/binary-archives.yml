@@ -67,6 +67,13 @@ jobs:
       - name: Set up Docker Buildx
         if: steps.cache-lookup.outputs.cache-hit != 'true'
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        # Hosted runners hit Docker Hub's anonymous pull limit. Pull BuildKit
+        # and the Dockerfile's digest-pinned base images through Google's mirror.
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
 
       - name: Restore the BuildKit Cargo cache
         if: steps.cache-lookup.outputs.cache-hit != 'true'
@@ -181,6 +188,13 @@ jobs:
       - name: Set up Docker Buildx
         if: runner.os == 'Linux'
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        # Hosted runners hit Docker Hub's anonymous pull limit. Pull BuildKit
+        # and the Dockerfile's digest-pinned base images through Google's mirror.
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
 
       - name: Restore the BuildKit Cargo cache
         if: runner.os == 'Linux'
@@ -261,7 +275,7 @@ jobs:
               --platform "$TARGET_PLATFORM" \
               --env JEMALLOC_PAGE_SIZE \
               --volume "${RUNNER_TEMP}/binary-export/bin:/opt/zinder/bin:ro" \
-              debian:bookworm-slim@sha256:7b140f374b289a7c2befc338f42ebe6441b7ea838a042bbd5acbfca6ec875818 \
+              mirror.gcr.io/library/debian:bookworm-slim@sha256:7b140f374b289a7c2befc338f42ebe6441b7ea838a042bbd5acbfca6ec875818 \
               sh -ec '
                 apt-get update >/dev/null
                 apt-get install -y --no-install-recommends ca-certificates libstdc++6 >/dev/null
@@ -280,6 +294,7 @@ jobs:
         env:
           PLATFORM_REF: ${{ matrix.platform.docker }}
           IMAGE_TAG: ci-${{ github.run_id }}-${{ matrix.platform.arch }}
+          ZINDER_TEST_ZEBRA_IMAGE: mirror.gcr.io/zfnd/zebra:7.3.0@sha256:c1c46dc115a080ac9c760da3d279038e5f108b58929c5c97c70c4a3a3ffc4d9e
         run: scripts/test-runtime-images.sh "$PLATFORM_REF" "$IMAGE_TAG" "$RUNNER_TEMP/binary-export"
 
       - name: Check baseline x86-64 without AVX2 or ADX
@@ -295,7 +310,7 @@ jobs:
             --env ZINDER_NODE__JSON_RPC_ADDR \
             --env ZINDER_NODE__AUTH__METHOD \
             --volume "${RUNNER_TEMP}/binary-export/bin:/opt/zinder/bin:ro" \
-            debian:bookworm-slim@sha256:7b140f374b289a7c2befc338f42ebe6441b7ea838a042bbd5acbfca6ec875818 \
+            mirror.gcr.io/library/debian:bookworm-slim@sha256:7b140f374b289a7c2befc338f42ebe6441b7ea838a042bbd5acbfca6ec875818 \
             sh -ec '
               apt-get update >/dev/null
               apt-get install -y --no-install-recommends libstdc++6 qemu-user >/dev/null

@@ -256,6 +256,8 @@ class Selection(unittest.TestCase):
             ("deploy/profiles/ohttp-gateway.env", code),
             ("deploy/personal/compose.yaml", {"policy", "packaging"}),
             ("scripts/test-personal-compose.sh", {"policy", "packaging"}),
+            ("scripts/pull-mirrored-image.sh", {"policy", "packaging", "nodes"}),
+            ("scripts/test-pull-mirrored-image.sh", {"policy"}),
             ("scripts/verify-nu8-regtest.sh", code | {"nodes"}),
             ("scripts/load-nu8-regtest-chain.sh", code | {"nodes"}),
             (".config/nextest.toml", code | {"nodes"}),

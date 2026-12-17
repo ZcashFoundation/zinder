@@ -9,7 +9,11 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const image = "nginx:stable-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce";
+const pinnedImage = "nginx:stable-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce";
+// CI may pull the same pinned image through a Docker Hub mirror, never another digest.
+const image = process.env.ZINDER_TEST_NGINX_IMAGE || pinnedImage;
+assert(image === pinnedImage || image.endsWith("/library/" + pinnedImage),
+  "ZINDER_TEST_NGINX_IMAGE must name " + pinnedImage + " or a registry mirror of it");
 const service = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/";
 const rpc = service + "GetLightdInfo";
 const proto = readFileSync(root + "crates/zinder-proto/proto/compat/lightwalletd/service.proto", "utf8");

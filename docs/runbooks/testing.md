@@ -454,6 +454,32 @@ All workflows follow these rules:
   `~/.cargo/bin`. To bump a tool, change its version, URL, and checksum
   together. The lock has x86_64 assets only, because no tool-installing job
   runs on arm64.
+- **Pull request CI pulls Docker Hub images through `mirror.gcr.io`.**
+  Anonymous pulls from hosted runners hit Docker Hub's token rate limit, and
+  service containers start before any step runs. The PostgreSQL 18 and 17,
+  PgBouncer, NGINX, and Prometheus references in `ci-pr` name Google's mirror
+  with a pinned digest. The live and parity Regtest steps keep each node's and
+  the reference lightwalletd's Docker Hub pin. The NU8 verifier's PostgreSQL
+  runs from the mirror at the verifier's default tag and the digest that
+  deployment admission pins for it. The image and archive builds start
+  BuildKit from the mirror, resolve `docker.io` base images through it, and
+  smoke the archive and personal Compose Zebra from it. The mirror fetches an
+  image it has not cached from Docker Hub under its own per-minute quota, so
+  every Regtest node, the reference lightwalletd, and the personal Compose
+  Zebra are pulled with `scripts/pull-mirrored-image.sh`. It pulls the mirror
+  reference, falls back to Docker Hub at the same digest when the mirror
+  fails, and prints the reference that the step runs. It accepts only the
+  Zebra, Zakura, and lightwalletd repositories. A local personal Compose run
+  can set `ZINDER_TEST_ZEBRA_IMAGE` to the Docker Hub pin or to a local
+  registry such as `localhost:5000` at that digest, and Compose starts the
+  pulled image without pulling it again. `release.yml` and local
+  defaults keep the Docker Hub references. Deployment admission rejects a
+  direct pull, a missing digest, or a node, lightwalletd, or personal Compose
+  pull that bypasses the fallback. It also rejects a PostgreSQL or NGINX
+  reference that differs from that image's default, an NU8 verifier
+  PostgreSQL reference that differs from the admission pin, and a Prometheus
+  reference that differs from `PROMETHEUS_DIGEST` in
+  `scripts/test-observability-rules.py`.
 - **External actions are pinned to commit SHAs.**
   `scripts/test-workflow-action-pins.sh` checks every `uses:` in the
   workflows, the composite actions under `.github/actions/`, and

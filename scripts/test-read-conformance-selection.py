@@ -372,6 +372,16 @@ class LaneArguments(unittest.TestCase):
         self.assertEqual(outcome.returncode, 0, outcome.stderr)
         self.assertNotIn("zinder-query", outcome.stdout)
 
+    def test_the_postgres_version_reads_through_a_registry_mirror(self):
+        mirrored = "image: mirror.gcr.io/library/postgres:18."
+        for edit, replacement, code in (("Docker Hub", "image: postgres:18.", 0),
+                                        ("other registry", "image: registry.example:5000/library/postgres:18.", 0),
+                                        ("other image", "image: mirror.gcr.io/library/mysql:18.", 2),
+                                        ("other major", "image: mirror.gcr.io/library/postgres:17.", 2)):
+            with self.subTest(edit=edit):
+                outcome = self.lane_args("ci-postgres", self.edited(mirrored, replacement))
+                self.assertEqual(outcome.returncode, code, outcome.stderr)
+
     def test_a_lane_it_cannot_list_fails(self):
         step = self.postgres_step()
         for edit, change in (

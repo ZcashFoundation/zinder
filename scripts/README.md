@@ -23,6 +23,7 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | [ci-pr-scope.py](ci-pr-scope.py) | Selects workspace, policy, CPU, packaging, live, parity, and macOS Darkside jobs from the PR or main diff |
 | [check-release-qualification.py](check-release-qualification.py) | Confirms successful CI, SDK, and node jobs for the exact release commit before approval |
 | [install-ci-tool.sh](install-ci-tool.sh) | Installs SHA-256 verified prebuilt CI tools pinned in `.github/ci-tools.lock` |
+| [pull-mirrored-image.sh](pull-mirrored-image.sh) | Pulls a digest-pinned Zebra, Zakura, or lightwalletd image through a registry mirror, or from Docker Hub at the same digest when the mirror fails, and prints the reference it pulled |
 | [regenerate-zinder-proto.sh](regenerate-zinder-proto.sh) | Regenerates (`--write`) or drift-checks (`--check`) `crates/zinder-proto/generated/` |
 | [runbook-lint.sh](runbook-lint.sh) | Lints documented test commands and `bash -n` syntax of fenced `bash` blocks in runbooks |
 | [test-buildkit-cargo-cache-key.sh](test-buildkit-cargo-cache-key.sh) | Checks that CPU baselines have separate restore prefixes and that dependency, feature, release profile, and build changes invalidate exact cache hits |
@@ -39,6 +40,7 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | [test-crate-file-boundary.py](test-crate-file-boundary.py) | Builds a scratch workspace under `.tmp/` that includes another crate's files and checks that `check-crate-file-boundary.py` rejects each read |
 | [test-dependency-boundary.py](test-dependency-boundary.py) | Plants an edge that breaks each boundary rule and checks that `check-dependency-boundary.py` rejects it |
 | [test-install-ci-tool.sh](test-install-ci-tool.sh) | Self-tests `install-ci-tool.sh` checksum verification and download failures |
+| [test-pull-mirrored-image.sh](test-pull-mirrored-image.sh) | Self-tests the `pull-mirrored-image.sh` mirror pull, Docker Hub fallback, output, and reference checks, and the personal Compose smoke's override, pre-pull, and cleanup, against a stub `docker` |
 | [test-lthash16-backends.sh](test-lthash16-backends.sh) | Verifies `lthash16` backend equivalence across feature flags |
 | [test-personal-compose.sh](test-personal-compose.sh) | Starts the personal-node Compose bundle on a disposable Regtest chain and checks readiness |
 | [test-mutations.sh](test-mutations.sh) | Selects the critical storage and parser contracts for weekly mutation testing. Pass `--list` to inspect the mutants locally. |

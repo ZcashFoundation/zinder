@@ -238,6 +238,81 @@ expect_rejected_because \
   "the PostgreSQL cache pin test behind the profile filter" \
   "PostgreSQL query cache pin regression must run with a database and bypass the profile filter" \
   --ci-pr-workflow "$temporary_directory/filtered-ci-pr.yml"
+for mirror_case in \
+  'PostgreSQL 18 service from Docker Hub:s|image: mirror.gcr.io/library/postgres:18|image: postgres:18|' \
+  'PostgreSQL 17 service from Docker Hub:s|image: mirror.gcr.io/library/postgres:17|image: postgres:17|' \
+  'PgBouncer service from Docker Hub:s|image: mirror.gcr.io/edoburu/|image: edoburu/|' \
+  'PostgreSQL 17 service without a digest:/image: mirror.gcr.io\/library\/postgres:17/s|@sha256:[0-9a-f]*||' \
+  'PostgreSQL 18 service at another digest:/image: mirror.gcr.io\/library\/postgres:18/s|sha256:e|sha256:f|' \
+  'Compose smoke from Docker Hub:s|ZINDER_BENCH_POSTGRES_IMAGE: mirror.gcr.io/library/|ZINDER_BENCH_POSTGRES_IMAGE: |' \
+  'Compose smoke at another digest:/ZINDER_BENCH_POSTGRES_IMAGE:/s|sha256:e|sha256:f|' \
+  'NGINX edge from Docker Hub:/ZINDER_TEST_NGINX_IMAGE:/d' \
+  'NGINX edge at another digest:/ZINDER_TEST_NGINX_IMAGE:/s|sha256:8|sha256:9|'; do
+  sed "${mirror_case#*:}" "$ci_pr_workflow" > "$temporary_directory/unmirrored-ci.yml"
+  cmp -s "$ci_pr_workflow" "$temporary_directory/unmirrored-ci.yml" \
+    && fail "the CI mutation for ${mirror_case%%:*} did not change the workflow"
+  expect_rejected_because "${mirror_case%%:*}" "pull digest-pinned Docker Hub images through mirror.gcr.io" \
+    --ci-pr-workflow "$temporary_directory/unmirrored-ci.yml"
+done
+zero_digest="sha256:$(printf '0%.0s' {1..64})"
+for mirror_case in \
+  'Prometheus contract from Docker Hub:s|ZINDER_TEST_PROMETHEUS_IMAGE: mirror.gcr.io/|ZINDER_TEST_PROMETHEUS_IMAGE: |' \
+  'Prometheus contract without a digest:/ZINDER_TEST_PROMETHEUS_IMAGE:/s|@sha256:[0-9a-f]*||' \
+  'Prometheus contract at another tag:/ZINDER_TEST_PROMETHEUS_IMAGE:/s|:v3\.|:v2.|' \
+  'Prometheus contract at another digest:/ZINDER_TEST_PROMETHEUS_IMAGE:/s|sha256:e|sha256:f|' \
+  "Prometheus contract at a zero digest:/ZINDER_TEST_PROMETHEUS_IMAGE:/s|sha256:[0-9a-f]*|$zero_digest|" \
+  'Prometheus contract without the mirror:/ZINDER_TEST_PROMETHEUS_IMAGE:/d'; do
+  sed "${mirror_case#*:}" "$ci_pr_workflow" > "$temporary_directory/unmirrored-ci.yml"
+  cmp -s "$ci_pr_workflow" "$temporary_directory/unmirrored-ci.yml" \
+    && fail "the CI mutation for ${mirror_case%%:*} did not change the workflow"
+  expect_rejected_because "${mirror_case%%:*}" "pull the Prometheus, Regtest node, and NU8 verifier PostgreSQL images through mirror.gcr.io" \
+    --ci-pr-workflow "$temporary_directory/unmirrored-ci.yml"
+done
+live_tests_workflow="$repository_root/.github/workflows/live-tests.yml"
+# shellcheck disable=SC2016
+for mirror_case in \
+  'Zebra Regtest from Docker Hub:s|"$zebra_pulled_image"|"$zebra_image"|' \
+  'Zakura Regtest from Docker Hub:s|"$zakura_pulled_image" \\|"$zakura_image" \\|' \
+  'Zebra Regtest pulled from Docker Hub:s|pull-mirrored-image.sh "mirror.gcr.io/${zebra_image#docker.io/}"|pull-mirrored-image.sh "$zebra_image"|' \
+  'Zakura Regtest without the Docker Hub fallback:s|^\( *\)"$zakura_pulled_image" \\|\1"mirror.gcr.io/${zakura_image#docker.io/}" \\|' \
+  'NU8 Zebra from Docker Hub:s|"$nu8_zebra_pulled_image"|"$nu8_zebra_image"|' \
+  'NU8 Zebra pulled from Docker Hub:s|pull-mirrored-image.sh "mirror.gcr.io/${nu8_zebra_image#docker.io/}"|pull-mirrored-image.sh "$nu8_zebra_image"|' \
+  'NU8 Zebra without the Docker Hub fallback:s|^\( *\)"$nu8_zebra_pulled_image"|\1"mirror.gcr.io/${nu8_zebra_image#docker.io/}"|' \
+  'NU8 Zebra without its pull:/nu8_zebra_pulled_image=/d' \
+  'Zebra Regtest pin without a digest:/^ *zebra_image=/s|@sha256:[0-9a-f]*||' \
+  'Zakura Regtest pin from another registry:s|zakura_image=docker.io/|zakura_image=ghcr.io/|' \
+  'a literal Docker Hub node reference:s|^\( *\)"$zebra_pulled_image"|\1docker.io/zfnd/zebra:7.3.0|' \
+  'NU8 verifier PostgreSQL from Docker Hub:s|VERIFY_NU8_POSTGRES_IMAGE: mirror.gcr.io/library/|VERIFY_NU8_POSTGRES_IMAGE: |' \
+  'NU8 verifier PostgreSQL without a digest:/VERIFY_NU8_POSTGRES_IMAGE:/s|@sha256:[0-9a-f]*||' \
+  'NU8 verifier PostgreSQL at another digest:/VERIFY_NU8_POSTGRES_IMAGE:/s|sha256:e|sha256:f|' \
+  "NU8 verifier PostgreSQL at a zero digest:/VERIFY_NU8_POSTGRES_IMAGE:/s|sha256:[0-9a-f]*|$zero_digest|" \
+  'NU8 verifier PostgreSQL at another tag:s|VERIFY_NU8_POSTGRES_IMAGE: mirror.gcr.io/library/postgres:17.6-alpine|VERIFY_NU8_POSTGRES_IMAGE: mirror.gcr.io/library/postgres:18.7-alpine|' \
+  'NU8 verifier PostgreSQL without the image:/VERIFY_NU8_POSTGRES_IMAGE:/d'; do
+  sed "${mirror_case#*:}" "$live_tests_workflow" > "$temporary_directory/unmirrored-live.yml"
+  cmp -s "$live_tests_workflow" "$temporary_directory/unmirrored-live.yml" \
+    && fail "the live-tests mutation for ${mirror_case%%:*} did not change the workflow"
+  expect_rejected_because "${mirror_case%%:*}" "pull the Prometheus, Regtest node, and NU8 verifier PostgreSQL images through mirror.gcr.io" \
+    --ci-pr-workflow "$ci_pr_workflow" --live-tests-workflow "$temporary_directory/unmirrored-live.yml"
+done
+parity_workflow="$repository_root/.github/workflows/parity-compat.yml"
+# shellcheck disable=SC2016
+for mirror_case in \
+  'parity Zebra from Docker Hub:s|"$zebra_pulled_image"|"$zebra_image"|' \
+  'parity Zakura from Docker Hub:s|"$zakura_pulled_image" \\|"$zakura_image" \\|' \
+  'parity Zakura pulled from Docker Hub:s|pull-mirrored-image.sh "mirror.gcr.io/${zakura_image#docker.io/}"|pull-mirrored-image.sh "$zakura_image"|' \
+  'parity Zebra without the Docker Hub fallback:s|^\( *\)"$zebra_pulled_image"|\1"mirror.gcr.io/${zebra_image#docker.io/}"|' \
+  'reference lightwalletd from Docker Hub:s|"$reference_lightwalletd_pulled_image" \\|"${REFERENCE_LIGHTWALLETD_IMAGE}" \\|' \
+  'reference lightwalletd pulled from Docker Hub:s|pull-mirrored-image.sh "mirror.gcr.io/${REFERENCE_LIGHTWALLETD_IMAGE#docker.io/}"|pull-mirrored-image.sh "${REFERENCE_LIGHTWALLETD_IMAGE}"|' \
+  'reference lightwalletd without the Docker Hub fallback:s|^\( *\)"$reference_lightwalletd_pulled_image" \\|\1"mirror.gcr.io/${REFERENCE_LIGHTWALLETD_IMAGE#docker.io/}" \\|' \
+  'reference lightwalletd without its pull:/reference_lightwalletd_pulled_image=/d' \
+  'reference lightwalletd without a digest:/^  REFERENCE_LIGHTWALLETD_IMAGE:/s|@sha256:[0-9a-f]*||' \
+  'parity Zakura pin without a digest:/^ *zakura_image=/s|@sha256:[0-9a-f]*||'; do
+  sed "${mirror_case#*:}" "$parity_workflow" > "$temporary_directory/unmirrored-parity.yml"
+  cmp -s "$parity_workflow" "$temporary_directory/unmirrored-parity.yml" \
+    && fail "the parity mutation for ${mirror_case%%:*} did not change the workflow"
+  expect_rejected_because "${mirror_case%%:*}" "pull the Prometheus, Regtest node, and NU8 verifier PostgreSQL images through mirror.gcr.io" \
+    --ci-pr-workflow "$ci_pr_workflow" --parity-workflow "$temporary_directory/unmirrored-parity.yml"
+done
 bash "$validator" \
   --prometheus-config "$repository_root/deploy/observability/prometheus.yml"
 bash "$validator" \
@@ -1802,6 +1877,46 @@ for pattern in 'deploy/release-images.json' 'ZINDER_BUILD_GIT_COMMIT=' '--platfo
   grep -Fv -- "$pattern" "$smoke_script" > "$temporary_directory/incomplete-smoke.sh"
   expect_rejected "a runtime smoke test without $pattern" \
     --build-images-workflow "$build_workflow" --runtime-smoke "$temporary_directory/incomplete-smoke.sh"
+done
+
+for mirror_case in \
+  'build:BuildKit image from Docker Hub:/driver-opts:/s|mirror.gcr.io/||' \
+  'build:base images without the registry mirror:/mirrors = \["mirror.gcr.io"\]/d' \
+  'build:personal Zebra from Docker Hub:/ZINDER_TEST_ZEBRA_IMAGE:/s|mirror.gcr.io/|docker.io/|' \
+  'archive:one builder from Docker Hub:0,/driver-opts:/s|mirror.gcr.io/||' \
+  'archive:one builder without the registry mirror:0,/mirrors = \["mirror.gcr.io"\]/{/mirrors = /d;}' \
+  'archive:the archive smoke from Docker Hub:s|mirror.gcr.io/library/debian:|debian:|' \
+  'archive:personal Zebra at another digest:/ZINDER_TEST_ZEBRA_IMAGE:/s|sha256:c|sha256:d|' \
+  'archive:personal Zebra without the mirror:/ZINDER_TEST_ZEBRA_IMAGE:/d'; do
+  mirror_target="${mirror_case%%:*}"
+  mirror_case="${mirror_case#*:}"
+  mutated_build="$build_workflow"
+  mutated_archive="$archive_workflow"
+  if [[ "$mirror_target" == build ]]; then
+    mutated_build="$temporary_directory/unmirrored-build.yml"
+    sed "${mirror_case#*:}" "$build_workflow" > "$mutated_build"
+    cmp -s "$build_workflow" "$mutated_build" && fail "the mutation for ${mirror_case%%:*} did not change the workflow"
+  else
+    mutated_archive="$temporary_directory/unmirrored-archives.yml"
+    sed "${mirror_case#*:}" "$archive_workflow" > "$mutated_archive"
+    cmp -s "$archive_workflow" "$mutated_archive" && fail "the mutation for ${mirror_case%%:*} did not change the workflow"
+  fi
+  expect_rejected_because "${mirror_case%%:*}" \
+    "CI admission rejected: CI image builds and smokes must pull Docker Hub images through mirror.gcr.io" \
+    --build-images-workflow "$mutated_build" --archive-workflow "$mutated_archive"
+done
+personal_compose_smoke="$repository_root/scripts/test-personal-compose.sh"
+# shellcheck disable=SC2016
+for fallback_case in \
+  'personal Compose without the Docker Hub fallback:s|^  zebra_image="$("$repository_root/scripts/pull-mirrored-image.sh" "$ZINDER_TEST_ZEBRA_IMAGE")"$|  zebra_image="$ZINDER_TEST_ZEBRA_IMAGE"|' \
+  'personal Compose pulling the override again:/^  zebra_pull=(--pull never)$/d' \
+  'personal Compose starting Zebra with its own pull policy:s| "${zebra_pull\[@\]}" zebra$| zebra|'; do
+  sed "${fallback_case#*:}" "$personal_compose_smoke" > "$temporary_directory/personal-compose.sh"
+  cmp -s "$personal_compose_smoke" "$temporary_directory/personal-compose.sh" \
+    && fail "the mutation for ${fallback_case%%:*} did not change the smoke"
+  expect_rejected_because "${fallback_case%%:*}" \
+    "CI admission rejected: CI image builds and smokes must pull Docker Hub images through mirror.gcr.io" \
+    --build-images-workflow "$build_workflow" --personal-compose-smoke "$temporary_directory/personal-compose.sh"
 done
 
 serveless_prometheus="$temporary_directory/serveless-prometheus.yml"
