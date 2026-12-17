@@ -229,23 +229,31 @@ async fn probe_ready_store_with_pool(
 ) -> Result<bool, PostgresStoreError> {
     let schema = validate_schema_name(pool.schema_name())?.to_owned();
     let expected_net = zinder_core::wire::encode_zinder_native_chain_name(expected_network);
-    if !canonical_admission::probe_reader(pool, expected_network).await? {
-        return Ok(false);
-    }
-    let sql = format!("SELECT network, ready FROM {schema}.store_metadata WHERE id = 1");
-    let rows = pool
-        .read_typed("probing store_metadata ready flag", &sql, &[])
-        .await?;
-    let Some(row) = rows.first() else {
-        return Ok(false);
-    };
-    let stored_net: &str = row.get(0);
-    if stored_net != expected_net {
-        return Err(PostgresStoreError::admission(format!(
-            "postgres store network '{stored_net}' != expected '{expected_net}'"
-        )));
-    }
-    Ok(row.get(1))
+    // One transaction decides admission and reads the flag, under the header
+    // lock, so no owner step can commit between them.
+    pool.with_read_transaction("probing store_metadata ready flag", move |txn| {
+        Box::pin(async move {
+            if !canonical_admission::probe_reader_in_txn(&txn, &schema, expected_network).await? {
+                return Ok((txn, false));
+            }
+            verify_required_tables_present_in_txn(&txn, &schema).await?;
+            let sql = format!("SELECT network, ready FROM {schema}.store_metadata WHERE id = 1");
+            let row = txn.query_typed_opt(&sql, &[]).await.map_err(|err| {
+                PostgresStoreError::sql("probing store_metadata ready flag", &err)
+            })?;
+            let Some(row) = row else {
+                return Ok((txn, false));
+            };
+            let stored_net: &str = row.get(0);
+            if stored_net != expected_net {
+                return Err(PostgresStoreError::admission(format!(
+                    "postgres store network '{stored_net}' != expected '{expected_net}'"
+                )));
+            }
+            Ok((txn, row.get(1)))
+        })
+    })
+    .await
 }
 
 /// Reads a READY writer admission summary without opening the segment blob store.
@@ -4951,7 +4959,7 @@ fn while_unchanged<Output: Send + 'static>(
 {
     txn_body(move |txn| {
         Box::pin(async move {
-            if !admission.is_unchanged_in_txn(&txn).await {
+            if !admission.is_unchanged_in_txn(&txn).await? {
                 return Ok((txn, None));
             }
             let (txn, output) = body(txn).await?;

@@ -2466,8 +2466,9 @@ unreadable journal.
 
 The canonical builder, writer, reader, and readiness probe admit a store by
 its header alone. Construction first creates the schema when inspection
-reports it empty. No other open runs DDL, and no runtime role changes the
-header or the ledger.
+reports it empty, and the transaction that creates it checks again that it
+is. No other open runs DDL, and no runtime role changes the header or the
+ledger.
 
 Both roles use the inspection above, with its pinned `search_path`,
 `row_security` off, quoted schema, `ONLY` reads, and relation-binding
@@ -2493,12 +2494,13 @@ that commits between two of them can mix two states. A mixed or changed
 observation, a refusal or wait included, rolls the claim back with a
 retryable `SerializationFailure`. The next open assesses the store again and
 reports the typed refusal or wait itself. A required table missing in the
-claim's transaction refuses the claim with `AdmissionRefused`. The claim
-keeps its fence observation to itself until only the commit remains, and
-then saves it to the writer instance, because from that point the commit can
-apply without its acknowledgement. It also saves it when the claim itself
-loses its connection, so a retry cannot displace a replacement that claimed
-the fence in between. Any other claim that rolls back, or an open its caller
+claim's transaction refuses the claim with `AdmissionRefused`. A builder
+also refuses a store it must not reset there, so the refusal leaves the
+lease term as it was. The claim keeps its fence observation to itself until
+only the commit remains, and then saves it to the writer instance, because
+from that point the commit can apply without its acknowledgement. It also
+saves it when the connection is lost anywhere before that, so a retry cannot
+displace a replacement that claimed the fence in between. Any other claim that rolls back, or an open its caller
 drops before that point, leaves the saved observation as it was, so a retry
 with the same configuration observes the fence again.
 
@@ -2552,13 +2554,21 @@ transaction of an open or a refresh. The steps run in this order:
 A read of a retained `PostgresCanonicalSnapshot` does not repeat the
 inspection, which takes some twenty round trips. It checks, in the database
 snapshot it reads from, that the header is exactly the one its snapshot was
-issued on and that every unfinished ledger step is an online one on the same
-floor. The check takes the same `ACCESS SHARE` lock before that database
+issued on, that no ledger step is unfinished or goes past that header, and
+that the header and the ledger are ordinary tables without row-level
+security, which could hide a step. The check takes the same `ACCESS SHARE` lock before that database
 snapshot. A single-statement read carries the check in its own statement,
 and a multi-statement read runs it before any other. When the check does not
 hold, or a name no longer resolves, the read returns no rows from that
 transaction and runs again behind the four steps' lock and inspection, which
-readmit the snapshot or give the typed wait or refusal.
+readmit the snapshot or give the typed wait or refusal. Reads during an
+`online` step take that path until the step finishes.
+
+A mempool read decodes only rows it reads itself, so it does not depend on
+the header its handle was opened on. Its statement or transaction checks,
+under the same lock, that the header admits the binary, that no blocking
+step is unfinished, and that both tables are ordinary ones. Otherwise it
+returns `MempoolUnavailable`.
 
 A schema or header table that does not exist cannot be locked. Inspection
 still runs and reports what the snapshot holds. If a header appeared after
@@ -2764,7 +2774,7 @@ refuses non-zero windows shorter than
 when those sections are loaded together, while cross-writer pruning leases for
 independently configured writer and reader processes remain a later slice.
 
-Retained mempool handles check readiness, generation, and cursor key before reading.
+Retained mempool handles check the header, readiness, generation, and cursor key before reading.
 Mempool snapshot, point, and event reads require certification for the
 current canonical tip. Point lookups and initial snapshot pages can wait for
 [the certification window described under `GetTransaction`](../reference/lightwalletd-compatibility.md#gettransaction).

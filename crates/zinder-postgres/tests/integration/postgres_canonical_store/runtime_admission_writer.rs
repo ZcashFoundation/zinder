@@ -215,6 +215,58 @@ async fn a_dropped_claim_leaves_the_same_configuration_retryable() -> Result<()>
     Ok(())
 }
 
+/// A claim whose connection is lost during its recheck keeps the fence
+/// observation, so its retry cannot displace a replacement that claimed the
+/// fence in between.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_connection_lost_during_the_recheck_cannot_displace_a_replacement() -> Result<()> {
+    let env = admitted_store("rt_writer_lost_recheck").await?;
+    let original = env.admitted_writer_config("admitted");
+    let mut gate = OwnerSession::connect(&env).await?;
+    let mut blocker = OwnerSession::connect(&env).await?;
+    let (gate_txn, gate_pid) = gate
+        .begin("SELECT 1 FROM {schema}.canonical_writer_fence WHERE id = 1 FOR UPDATE")
+        .await?;
+    let opening = spawn_open(original.clone());
+    wait_for_lock_waiter(&gate_txn, gate_pid).await?;
+    let (txn, pid) = blocker
+        .begin("LOCK TABLE {schema}.store_header IN ACCESS EXCLUSIVE MODE")
+        .await?;
+    gate_txn.rollback().await?;
+    wait_for_lock_waiter(&txn, pid).await?;
+    let terminated: i64 = txn
+        .query_one(
+            "SELECT count(pg_terminate_backend(waiter.pid)) FROM (
+                 SELECT DISTINCT pid FROM pg_locks
+                 WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid))) waiter",
+            &[&pid],
+        )
+        .await?
+        .get(0);
+    assert_eq!(terminated, 1);
+    match tokio::time::timeout(WAIT, opening).await?? {
+        Err(error) => assert!(
+            error
+                .downcast_ref::<PostgresStoreError>()
+                .is_some_and(PostgresStoreError::is_connection_failure),
+            "{error:?}"
+        ),
+        Ok(_) => return Err(eyre!("a claim without its connection opened the writer")),
+    }
+    txn.rollback().await?;
+
+    let policy = CanonicalReorgPolicy::new(10)?;
+    let replacement = open_writer_with(env.admitted_writer_config("admitted"), policy).await?;
+    let retried = open_writer_with(original, policy).await.map(drop);
+    assert!(is_fence_lost(&retried), "{retried:?}");
+    replacement.renew_lease().await?;
+    replacement.release_lease().await?;
+    gate.close();
+    blocker.close();
+    env.cleanup().await
+}
+
 /// A required table the owner moves after the preflight refuses the claim.
 ///
 /// The owner moves it while it holds the fence. The claim checks the tables

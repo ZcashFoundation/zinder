@@ -95,25 +95,43 @@ pub(crate) async fn admit_builder(
     admitted
 }
 
-/// Inspects the pool's canonical schema in its own snapshot for a reader,
-/// and returns whether it holds a store that admits one.
-///
-/// A schema that is missing or holds nothing is `false`: its store is yet
-/// to be built.
-///
-/// # Errors
-///
-/// As [`admit_writer`], under the reader disposition.
-pub(crate) async fn probe_reader(
-    pool: &PostgresClientPool,
+/// Like [`admit_reader_in_txn`] for a new open, but returns `false` for a
+/// schema that is missing or holds nothing: its store is yet to be built.
+pub(crate) async fn probe_reader_in_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
     network: Network,
 ) -> Result<bool, PostgresStoreError> {
-    let observation = inspect_canonical_store_with_pool(pool).await?;
+    let locked = lock_header_in_txn(txn, schema).await?;
+    let observation = inspect_canonical_store_in_txn(txn, schema).await?;
     if observation == EMPTY {
         return Ok(false);
     }
-    let assessment = AdmissionContext::new(canonical_schema_support(), network).assess(observation);
-    require_open(&assessment, assessment.disposition(AdmissionRole::Reader)).map(|_| true)
+    admit_observation(
+        schema,
+        network,
+        ReaderAdmission::Open,
+        (locked, observation),
+    )
+    .map(|_| true)
+}
+
+/// Requires the schema to hold nothing, as the last statements of `txn`
+/// before it creates the store.
+///
+/// The preflight's observation can be out of date by then. A conflicting
+/// relation still fails the creation, but any other object would not.
+pub(crate) async fn require_empty_in_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+) -> Result<(), PostgresStoreError> {
+    if inspect_canonical_store_in_txn(txn, schema).await? == EMPTY {
+        return Ok(());
+    }
+    Err(PostgresStoreError::SerializationFailure {
+        operation: "creating postgres canonical schema",
+        detail: "the schema is no longer empty".to_owned(),
+    })
 }
 
 /// The admission a reader asks of one snapshot.
@@ -158,6 +176,16 @@ pub(crate) async fn admit_reader_in_txn(
 ) -> Result<AdmittedSchema, PostgresStoreError> {
     let locked = lock_header_in_txn(txn, schema).await?;
     let observation = inspect_canonical_store_in_txn(txn, schema).await?;
+    admit_observation(schema, network, admission, (locked, observation))
+}
+
+/// Decides a reader's `observation`, whose header it `locked` first.
+fn admit_observation(
+    schema: &str,
+    network: Network,
+    admission: ReaderAdmission,
+    (locked, observation): (bool, StoreObservation),
+) -> Result<AdmittedSchema, PostgresStoreError> {
     let assessment = AdmissionContext::new(canonical_schema_support(), network).assess(observation);
     let disposition = match admission {
         ReaderAdmission::Open => assessment.disposition(AdmissionRole::Reader),
@@ -265,8 +293,11 @@ impl RetainedAdmission {
     }
 
     /// A boolean subquery that holds while the admitted header is the
-    /// store's and every unfinished step is an online one on its floor,
-    /// which keeps the snapshot's data as it was admitted.
+    /// store's, no step is unfinished, and no finished step goes past the
+    /// header, which keeps the snapshot's data as it was admitted.
+    ///
+    /// An unfinished online step may still admit the snapshot, and only
+    /// inspection checks such a step against the header and this binary.
     ///
     /// A statement that names the header table locks it before a
     /// `READ COMMITTED` transaction takes the statement's snapshot. A
@@ -279,30 +310,38 @@ impl RetainedAdmission {
             held,
         } = self;
         let header = held.store();
-        let floor = header.compat_floor().get();
+        let version = header.schema().get();
         format!(
             "(SELECT pg_catalog.count(*) = 1 AND pg_catalog.bool_and(
                          identity = '{}' AND network = '{}'
-                         AND schema_version = {} AND compat_floor = {floor})
+                         AND schema_version = {version} AND compat_floor = {})
               FROM ONLY \"{schema}\".{HEADER_TABLE})
              AND NOT EXISTS (
                  SELECT 1 FROM ONLY \"{schema}\".{LEDGER_TABLE}
-                 WHERE finished_at IS NULL
-                   AND (step_compatibility IS DISTINCT FROM 'online'
-                        OR compat_floor IS DISTINCT FROM {floor}))",
+                 WHERE finished_at IS NULL OR to_schema > {version})
+             AND {}",
             header.identity().as_str(),
             zinder_core::wire::encode_zinder_native_chain_name(*network),
-            header.schema().get(),
+            header.compat_floor().get(),
+            admission_tables_are_plain_sql(schema),
         )
     }
 
     /// Locks the header table as the first statement of `txn` and returns
     /// whether [`Self::unchanged_sql`] holds.
     ///
-    /// Any failure is `false`: the caller then ends `txn`, which a failed
-    /// statement has aborted, and reads again after [`Self::readmit_in_txn`],
-    /// which reports why.
-    pub(crate) async fn is_unchanged_in_txn(&self, txn: &Transaction<'_>) -> bool {
+    /// A table that no longer resolves is `false`: the caller then ends
+    /// `txn`, which a failed statement has aborted, and reads again after
+    /// [`Self::readmit_in_txn`], which reports why.
+    ///
+    /// # Errors
+    ///
+    /// Returns any other failure, such as a lock the owner held past the
+    /// read's deadline, because it says nothing about the header.
+    pub(crate) async fn is_unchanged_in_txn(
+        &self,
+        txn: &Transaction<'_>,
+    ) -> Result<bool, PostgresStoreError> {
         let lock = self.lock_sql();
         let check = format!("SELECT {}", self.unchanged_sql());
         // The lock is sent first, so the check's snapshot follows it.
@@ -311,11 +350,14 @@ impl RetainedAdmission {
             txn.batch_execute(&lock),
             txn.query_typed_one(&check, &[]),
         );
-        locked.is_ok()
-            && unchanged.is_ok_and(|row| {
-                row.try_get::<_, Option<bool>>(0)
-                    .is_ok_and(|held| held == Some(true))
-            })
+        let checked = locked
+            .and(unchanged)
+            .and_then(|row| row.try_get::<_, Option<bool>>(0));
+        match checked.map_err(|error| PostgresStoreError::sql(READER_OPERATION, &error)) {
+            Ok(unchanged) => Ok(unchanged == Some(true)),
+            Err(error) if error.is_unresolved_name() => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Readmits the snapshot's header as the first statements of `txn`,
@@ -337,6 +379,47 @@ impl RetainedAdmission {
         .await
         .map(drop)
     }
+}
+
+/// A boolean that holds while the header and the ledger are tables that no
+/// row-level security policy can filter. A view or a policy could hide an
+/// unfinished step, and only inspection reports one.
+fn admission_tables_are_plain_sql(schema: &str) -> String {
+    format!(
+        "(SELECT pg_catalog.count(*) = 2 FROM pg_catalog.pg_class relation
+          WHERE relation.relnamespace = '\"{schema}\"'::pg_catalog.regnamespace
+            AND relation.relname IN ('{HEADER_TABLE}', '{LEDGER_TABLE}')
+            AND relation.relkind = 'r' AND NOT relation.relrowsecurity)"
+    )
+}
+
+/// The lock of [`store_admits_sql`], for a transaction that takes its
+/// snapshot with its first query.
+pub(crate) fn store_admission_lock_sql(schema: &str) -> String {
+    header_lock_sql(schema)
+}
+
+/// A boolean that holds while the store's header admits this binary and no
+/// blocking step is unfinished.
+///
+/// A read that holds no [`AdmittedSchema`] and decodes only rows it reads in
+/// the same statement or transaction carries it, such as a mempool read. The
+/// locking rule is that of [`RetainedAdmission::unchanged_sql`].
+pub(crate) fn store_admits_sql(schema: &str, network: Network) -> String {
+    let binary = canonical_schema_support().schema().get();
+    format!(
+        "(SELECT pg_catalog.count(*) = 1 AND pg_catalog.bool_and(
+                     identity = '{}' AND network = '{}'
+                     AND compat_floor <= {binary} AND schema_version >= {binary})
+          FROM ONLY \"{schema}\".{HEADER_TABLE})
+         AND NOT EXISTS (
+             SELECT 1 FROM ONLY \"{schema}\".{LEDGER_TABLE}
+             WHERE finished_at IS NULL AND step_compatibility IS DISTINCT FROM 'online')
+         AND {}",
+        zinder_store::schema_admission::StoreIdentity::Canonical.as_str(),
+        zinder_core::wire::encode_zinder_native_chain_name(network),
+        admission_tables_are_plain_sql(schema),
+    )
 }
 
 impl ReadPrelude for RetainedAdmission {

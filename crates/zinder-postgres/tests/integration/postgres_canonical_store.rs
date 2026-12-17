@@ -2442,11 +2442,18 @@ async fn missing_metadata_cannot_reset_a_populated_store() -> Result<()> {
     let env = PostgresTestEnv::setup("missing_metadata").await?;
     let writer = rebuild_catalog_fixture(&env, 4, 21, 2, CURSOR_AUTH_KEY).await?;
     writer.record_reorg_halt(REORG_HALT).await?;
+    let term = i64::try_from(writer.lease_term())?;
     writer.release_lease().await?;
     env.execute_sql("DELETE FROM {schema}.store_metadata WHERE id = 1")
         .await?;
 
     let rebuild = rebuild_catalog_fixture(&env, 2, 22, 2, CURSOR_AUTH_KEY).await;
+    assert_eq!(
+        env.count_query("SELECT lease_term FROM {schema}.canonical_writer_fence WHERE id = 1")
+            .await?,
+        term,
+        "a refused construction must not claim the fence"
+    );
     assert_eq!(
         env.count_query(
             "SELECT COUNT(*) FROM {schema}.canonical_writer_reorg_halt WHERE required_depth = 3"
@@ -2587,9 +2594,13 @@ async fn construction_rechecks_for_rows_after_acquiring_the_fence() -> Result<()
     .await?;
     let rebuild = rebuild_catalog_fixture(&env, 2, 22, 2, CURSOR_AUTH_KEY).await;
     assert_eq!(
-        env.count_query("SELECT COUNT(*) FROM {schema}.block_spent_output WHERE height = 42")
-            .await?,
-        1
+        env.count_query(
+            "SELECT (SELECT COUNT(*) FROM {schema}.block_spent_output) \
+                  + (SELECT COUNT(*) FROM {schema}.canonical_writer_fence)"
+        )
+        .await?,
+        0,
+        "the refused construction must roll back its claim and what it caused"
     );
     assert!(matches!(
         rebuild

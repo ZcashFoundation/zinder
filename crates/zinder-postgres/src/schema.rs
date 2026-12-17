@@ -6,6 +6,7 @@ use zinder_core::Network;
 use zinder_store::schema_admission::{SchemaVersion, StoreIdentity};
 
 use crate::PostgresStoreError;
+use crate::canonical_admission::require_empty_in_txn;
 use crate::connection::PostgresClientPool;
 use crate::schema_inspection::{HEADER_TABLE, LEDGER_TABLE};
 
@@ -118,8 +119,10 @@ pub(crate) async fn provision_schema(
     } else {
         render_schema_ddl(schema, network)
     };
+    let schema_owned = schema.to_owned();
     pool.with_write_transaction(OPERATION, move |txn| {
         Box::pin(async move {
+            require_empty_in_txn(&txn, &schema_owned).await?;
             txn.batch_execute(&ddl)
                 .await
                 .map_err(|err| PostgresStoreError::sql(OPERATION, &err))?;

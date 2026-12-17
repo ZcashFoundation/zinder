@@ -160,7 +160,8 @@ impl PostgresWriterConfig {
             &pool,
             &self.owner_id,
             self.lease_ttl,
-            (Arc::clone(&self.instance), network, admitted),
+            Arc::clone(&self.instance),
+            (purpose, network, admitted),
         )
         .await?;
         Ok((pool, term))
@@ -168,7 +169,7 @@ impl PostgresWriterConfig {
 }
 
 /// What a writer opens the store for.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WriterPurpose {
     /// Builds the baseline, and creates the schema when it is empty.
     Construct,
@@ -2900,11 +2901,8 @@ async fn acquire_writer_fence(
     pool: &PostgresClientPool,
     owner_id: &str,
     lease_ttl: Duration,
-    (instance, network, admitted): (
-        Arc<tokio::sync::Mutex<WriterInstance>>,
-        Network,
-        AdmittedSchema,
-    ),
+    instance: Arc<tokio::sync::Mutex<WriterInstance>>,
+    (purpose, network, admitted): (WriterPurpose, Network, AdmittedSchema),
 ) -> Result<u64, PostgresStoreError> {
     let schema = validate_schema_name(pool.schema_name())?.to_owned();
     let owner = owner_id.to_owned();
@@ -2921,7 +2919,23 @@ async fn acquire_writer_fence(
                 // instance. Saving it would bind the next open to a term the
                 // owner may end since.
                 let mut staged = (*instance).clone();
-                let claimed = staged.claim_fence(&txn, &schema, (&owner, ttl_secs)).await;
+                let claimed = async {
+                    let term = staged
+                        .claim_fence(&txn, &schema, (&owner, ttl_secs))
+                        .await?;
+                    // The claim holds the fence row, so every statement here
+                    // sees each owner step that took the fence before it.
+                    canonical_admission::recheck_writer_in_txn(&txn, &schema, network, admitted)
+                        .await?;
+                    verify_required_tables_present_in_txn(&txn, &schema).await?;
+                    if purpose == WriterPurpose::Construct {
+                        // A store that construction must refuse keeps its term.
+                        let network = zinder_core::wire::encode_zinder_native_chain_name(network);
+                        check_construction_reset(&txn, &schema, network).await?;
+                    }
+                    Ok(term)
+                }
+                .await;
                 // A lost connection is when a replacement of this writer
                 // starts, so the retry keeps the observation and cannot
                 // displace a writer that claimed the fence after it.
@@ -2932,11 +2946,6 @@ async fn acquire_writer_fence(
                     *instance = staged.clone();
                 }
                 let term = claimed?;
-                // The claim holds the fence row, so every statement here
-                // sees each owner step that took the fence before it.
-                canonical_admission::recheck_writer_in_txn(&txn, &schema, network, admitted)
-                    .await?;
-                verify_required_tables_present_in_txn(&txn, &schema).await?;
                 // Only the commit remains, and its outcome can be lost after
                 // the server applies it, so a retry keeps this observation.
                 *instance = staged;
@@ -4350,7 +4359,8 @@ mod tests {
                 &pool,
                 "pruner",
                 Duration::from_secs(30),
-                (Arc::default(), network, admitted),
+                Arc::default(),
+                (WriterPurpose::Construct, network, admitted),
             )
             .await?;
             client
@@ -4382,6 +4392,45 @@ mod tests {
             self.driver.abort();
             dropped.map_err(Into::into)
         }
+    }
+
+    /// A schema that gained an object after the preflight found it empty is
+    /// not provisioned, even when no name conflicts.
+    #[tokio::test]
+    #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+    async fn provisioning_refuses_a_schema_that_is_no_longer_empty() -> eyre::Result<()> {
+        let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+        let schema = format!("zpg_provision_race_{}", std::process::id());
+        let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+        let driver = tokio::spawn(connection);
+        client
+            .batch_execute(&format!(
+                "CREATE SCHEMA {schema}; CREATE TABLE {schema}.unrelated (id INT4)"
+            ))
+            .await?;
+        let pool = PostgresClientPool::new(PostgresPoolConfig::new(
+            secrecy::SecretString::from(url),
+            &schema,
+        ))?;
+        let provisioned = crate::schema::provision_schema(&pool, Network::ZcashRegtest).await;
+        let relations: i64 = client
+            .query_one(
+                "SELECT count(*) FROM pg_class WHERE relnamespace = $1::text::regnamespace",
+                &[&schema],
+            )
+            .await?
+            .get(0);
+        zinder_testkit::postgres::drop_test_schema(&client, &schema).await?;
+        driver.abort();
+        assert!(
+            matches!(
+                provisioned,
+                Err(PostgresStoreError::SerializationFailure { .. })
+            ),
+            "{provisioned:?}"
+        );
+        assert_eq!(relations, 1);
+        Ok(())
     }
 
     #[tokio::test]
