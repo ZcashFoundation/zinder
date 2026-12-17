@@ -1059,12 +1059,19 @@ A private recovery archive binds every payload file to that bundle.
 
 Each of these artifacts and the signed edge snapshot has a read-only
 inspection: `StateBundleManifest::inspect`, `inspect_private_backup`, and
-`EdgeSnapshotManifest::inspect`. Inspection first authenticates what it reads.
+`EdgeSnapshotManifest::inspect`. A bare state bundle is unattested: no outer
+record authenticates its manifest bytes, so its inspection reports what those
+bytes record without proving where they came from. A backup and an edge
+snapshot are authenticated before anything is reported.
 An edge snapshot needs a trusted signature over its exact bytes. A publisher
 signs the format identifier, a NUL byte, and those bytes, so inspection checks
 the lengths, reads only the `format` field of the manifest's JSON object, and
-checks the signature under that format. The format must be `zinder-edge-snapshot.v` and a decimal version with
-no leading zero; any other identifier is refused. A backup's outer manifest
+checks the signature under that format. The format must be
+`zinder-edge-snapshot.v` and a decimal version of one to ten ASCII digits,
+either `0` alone or with no leading zero, so every version has one spelling;
+any other identifier is refused. This release decodes only `v1`; a correctly
+signed manifest in any other format, `v0` included, is reported by its format
+string and never decoded or admitted. A backup's outer manifest
 needs its retained SHA-256, and its outer fields are checked first, as
 verification checks them. The backup inspection then reads the inner
 state-bundle manifest once, as a regular file that is neither a symlink nor a

@@ -490,6 +490,64 @@ fn inspection_authenticates_each_format_under_its_own_signature_domain() -> Test
 }
 
 #[test]
+fn inspection_reports_a_signed_version_zero_manifest_as_unsupported() -> TestResult {
+    let (publisher, key) = test_publisher()?;
+    let v0_format = "zinder-edge-snapshot.v0";
+    // A single zero is the canonical spelling of version zero, so a manifest
+    // signed under the v0 domain is authenticated and reported, never decoded.
+    let v0 = serde_json::to_vec(&serde_json::json!({ "format": v0_format }))?;
+    let v0_signature = sign_under(&publisher, v0_format, &v0);
+    assert!(matches!(
+        EdgeSnapshotManifest::inspect(&v0, &v0_signature, &[key])?,
+        EdgeSnapshotInspection::UnsupportedFormat { format } if format == v0_format
+    ));
+    // Strict verification stays v1-only.
+    assert!(matches!(
+        EdgeSnapshotManifest::verify(&v0, &v0_signature, &[key]),
+        Err(EdgeSnapshotError::Refused(reason))
+            if reason == "manifest signature verification failed"
+    ));
+
+    // The v0 domain authenticates only v0 bytes signed under it.
+    let mut tampered_v0 = v0.clone();
+    let version_digit = tampered_v0
+        .iter()
+        .rposition(|byte| *byte == b'0')
+        .ok_or("the v0 format has a version digit")?;
+    tampered_v0[version_digit] = b'3';
+    for (bytes, signature) in [
+        (&v0, sign_under(&publisher, FORMAT, &v0)),
+        (&v0, sign_under(&publisher, "zinder-edge-snapshot.v00", &v0)),
+        (&tampered_v0, v0_signature),
+    ] {
+        assert!(matches!(
+            EdgeSnapshotManifest::inspect(bytes, &signature, &[key]),
+            Err(EdgeSnapshotError::Refused(reason))
+                if reason == "manifest signature verification failed"
+        ));
+    }
+
+    // Any other spelling of a zero version, or a zero-padded version, names
+    // no domain.
+    for format in [
+        "zinder-edge-snapshot.v00",
+        "zinder-edge-snapshot.v01",
+        "zinder-edge-snapshot.v0000000000",
+    ] {
+        let bytes = serde_json::to_vec(&serde_json::json!({ "format": format }))?;
+        assert!(
+            matches!(
+                EdgeSnapshotManifest::inspect(&bytes, &sign_under(&publisher, format, &bytes), &[key]),
+                Err(EdgeSnapshotError::Refused(reason))
+                    if reason == "manifest format is not an edge snapshot format"
+            ),
+            "{format:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn inspection_reads_the_format_only_from_a_manifest_object() -> TestResult {
     let (publisher, key) = test_publisher()?;
     let v2_format = "zinder-edge-snapshot.v2";

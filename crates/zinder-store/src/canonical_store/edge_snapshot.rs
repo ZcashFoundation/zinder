@@ -175,13 +175,14 @@ impl EdgeSnapshotManifest {
     /// signature lengths, then reads only the `format` field of the manifest's
     /// top-level JSON object; a manifest that is not an object, such as a
     /// positional array, names no format. The format must
-    /// be `zinder-edge-snapshot.v` followed by a decimal version number with
-    /// no leading zero; any other identifier, including one with a NUL byte,
-    /// is refused. The signature is then checked under that format's domain
+    /// be `zinder-edge-snapshot.v` followed by a canonical decimal version
+    /// number of one to ten ASCII digits, either `0` alone or with no leading
+    /// zero; any other identifier, including one with a NUL byte, is refused. The signature is then checked under that format's domain
     /// before anything is reported, so a signature made for one format never
     /// authenticates another. A signed format this release cannot decode is
     /// reported as [`EdgeSnapshotInspection::UnsupportedFormat`] with nothing
-    /// else. A decoded manifest reports the canonical store schema and
+    /// else; this includes `zinder-edge-snapshot.v0`, whose domain exists only
+    /// so a signed manifest naming it is reported rather than refused. A decoded manifest reports the canonical store schema and
     /// identity it was captured from separately, together with the refusal
     /// [`Self::verify`] would return. Bytes that name no format are checked
     /// under this release's domain, as [`Self::verify`] checks them, before
@@ -372,8 +373,11 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for JsonObject<T> {
 }
 
 /// Signature domain of an edge snapshot format: its ASCII identifier and a
-/// NUL byte, or `None` when `format` is not exactly `zinder-edge-snapshot.v`
-/// followed by a decimal version number with no leading zero.
+/// NUL byte.
+///
+/// Returns `None` unless `format` is exactly `zinder-edge-snapshot.v`
+/// followed by a canonical decimal version number: one to ten ASCII digits,
+/// either `0` alone or starting with a nonzero digit.
 ///
 /// The restriction keeps every domain unambiguous: no identifier contains a
 /// NUL byte or is a prefix of another, and none names an unrelated artifact.
@@ -381,7 +385,7 @@ fn format_signature_domain(format: &str) -> Option<Vec<u8>> {
     let version = format.strip_prefix(FORMAT_PREFIX)?;
     let canonical_version = (1..=MAX_FORMAT_VERSION_DIGITS).contains(&version.len())
         && version.bytes().all(|byte| byte.is_ascii_digit())
-        && !version.starts_with('0');
+        && (version == "0" || !version.starts_with('0'));
     canonical_version.then(|| [format.as_bytes(), b"\0"].concat())
 }
 
