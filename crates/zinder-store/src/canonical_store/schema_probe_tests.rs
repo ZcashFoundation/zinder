@@ -2375,9 +2375,10 @@ fn inventory_refuses_special_current_and_manifest_before_listing() -> TestResult
 /// A location with nothing at `CURRENT`, not even a link, goes to the
 /// listing, which fails on it before opening anything with the engine's
 /// permanent error, and is never created. A `CURRENT` link whose target is
-/// missing and a missing manifest are not-found path errors, which a caller
-/// retries a bounded number of times, because a volume may not be mounted
-/// yet and a live writer replaces its manifest.
+/// missing, a store or parent link whose target is missing, and a missing
+/// manifest are not-found path errors, which a caller retries a bounded
+/// number of times, because a volume may not be mounted yet and a live
+/// writer replaces its manifest.
 #[test]
 fn inventory_keeps_the_meaning_of_a_missing_current_or_manifest() -> TestResult {
     use std::os::unix::fs::symlink;
@@ -2410,9 +2411,25 @@ fn inventory_keeps_the_meaning_of_a_missing_current_or_manifest() -> TestResult 
     let without_manifest = seeded_store(&temporary.path().join("without-manifest"))?;
     let manifest = current_manifest(&without_manifest)?;
     std::fs::remove_file(&manifest)?;
+    // A store reached through a link whose target is missing, as the store
+    // itself or as a parent such as `volume` of `volume/canonical`, is a
+    // volume that may come back, not a location without `CURRENT`.
+    let unmounted = temporary.path().join("unmounted");
+    let volume = temporary.path().join("volume");
+    symlink(&unmounted, &volume)?;
+    let store_link = temporary.path().join("store-link");
+    symlink(temporary.path().join("unmounted-store"), &store_link)?;
+    let through_volume = volume.join("canonical");
+    let through_nested_volume = volume.join("nested").join("canonical");
     for (path, failed) in [
         (&dangling_current, dangling_current.join("CURRENT")),
         (&without_manifest, manifest),
+        (&through_volume, through_volume.join("CURRENT")),
+        (
+            &through_nested_volume,
+            through_nested_volume.join("CURRENT"),
+        ),
+        (&store_link, store_link.join("CURRENT")),
     ] {
         let error = inventory_bounded(temporary.path(), path, &[])?
             .err()
@@ -2424,6 +2441,7 @@ fn inventory_keeps_the_meaning_of_a_missing_current_or_manifest() -> TestResult 
         );
         assert!(error.is_transient_read_failure(), "{error:?}");
     }
+    assert!(!unmounted.exists(), "the inventory created the link target");
     Ok(())
 }
 

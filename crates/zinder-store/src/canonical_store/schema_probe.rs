@@ -224,12 +224,16 @@ impl RocksDbCanonicalStore {
     /// is missing, or an unknown family appears at the binary's own schema.
     /// Returns [`CanonicalStoreError::PathUnavailable`] when `CURRENT` or the
     /// manifest it names is not a regular file, `CURRENT` names no manifest,
-    /// a `CURRENT` link's target or the manifest is missing, which
-    /// [`CanonicalStoreError::is_transient_read_failure`] reports as
-    /// retryable, or, outside Unix, a `CURRENT` exists at all.
+    /// the manifest is missing, or a symbolic link's target is missing,
+    /// whether the link is `CURRENT`, the store path, or one of its parents,
+    /// all of which [`CanonicalStoreError::is_transient_read_failure`]
+    /// reports as retryable, as [`Self::observe_schema`] does, or, outside
+    /// Unix, a `CURRENT` that resolves to a file exists at all.
     /// Returns [`CanonicalStoreError::RocksDbOperation`] when the families
     /// cannot be listed, including a location with no `CURRENT`, not even a
-    /// link, which is permanent.
+    /// link, which is permanent: a missing path, whose parents are present or
+    /// missing the same way, an empty directory, and a store that lost
+    /// `CURRENT`. The listing creates no directory at a missing path.
     ///
     /// # Callers
     ///
@@ -243,6 +247,10 @@ impl RocksDbCanonicalStore {
     /// in a directory that holds no other `RocksDB` file. Outside Unix the
     /// non-blocking open is unavailable, so any `CURRENT`, regular or not,
     /// fails closed with [`io::ErrorKind::Unsupported`] before the listing.
+    /// The check classifies `CURRENT` the way the observation classifies the
+    /// store path, so a link with a missing target anywhere on the way to
+    /// `CURRENT` stops before the listing, which would report it as a
+    /// permanent missing `CURRENT`.
     /// The listing opens no write-ahead log, table, or `IDENTITY`, so none is
     /// checked. A `CURRENT` or manifest replaced by a special file after the
     /// check is not detected.
@@ -279,15 +287,18 @@ impl RocksDbCanonicalStore {
             ));
         }
         let current_path = path.join("CURRENT");
-        // With nothing at `CURRENT`, not even a link, the listing fails on it
-        // before opening anything, with the engine's permanent error. Any
-        // entry there, of any type, passes the guard first.
-        match std::fs::symlink_metadata(&current_path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(unavailable(&current_path)(error)),
-            Ok(_) => {
-                ManifestIdentity::read(path)?;
-            }
+        // With nothing at `CURRENT`, not even a link, in a location that is
+        // itself present or missing, the listing fails on it before opening
+        // anything, with the engine's permanent error. Any entry there, of any
+        // type, passes the guard first. A link whose target is missing, at
+        // `CURRENT`, at the store, or at a parent such as `volume` of
+        // `volume/canonical`, is a not-found path error a caller retries, as
+        // it is for an observation.
+        if existing_metadata(&current_path)
+            .map_err(unavailable(&current_path))?
+            .is_some()
+        {
+            ManifestIdentity::read(path)?;
         }
         let mut column_families = DB::list_cf(&Options::default(), path)
             .map_err(|source| rocksdb_error("schema inventory family discovery", source))?;
