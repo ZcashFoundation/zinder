@@ -11,7 +11,10 @@ use std::{
 use rust_rocksdb::{DB, Options};
 use tempfile::TempDir;
 use zinder_core::Network;
-use zinder_store::rocksdb_schema_probe::RocksDbSchemaProbeError;
+use zinder_store::rocksdb_schema_probe::{
+    MAXIMUM_PROBED_COLUMN_FAMILIES, MAXIMUM_PROBED_COLUMN_FAMILY_NAME_BYTES,
+    RocksDbSchemaProbeError,
+};
 use zinder_store::{
     rocksdb_schema_probe::{
         DerivedStoreReadiness, MIGRATION_JOURNAL_KEY, STORE_HEADER_KEY, STORE_READINESS_KEY,
@@ -1994,4 +1997,273 @@ fn assert_staged_beside_ready(
         "{label} staged at schema 2"
     );
     Ok(())
+}
+
+/// What a headerless 0.x container recognition and, once a READY 1.x header
+/// admits the same container, its inventory found.
+type BoundOutcome = (
+    StoreObservation,
+    Result<super::MaterializedViewSchemaInventory, MaterializedViewStoreError>,
+);
+
+/// Observes a headerless 0.x container, then takes its admitted inventory.
+///
+/// The container at `path` holds its own families, `families`, a version,
+/// and `manifest`. Once observed, it is marked READY 1.x and inventoried
+/// under that admission. Neither read changes the store.
+fn headerless_then_admitted(
+    path: &Path,
+    families: &[String],
+    manifest: Metadata,
+) -> TestResult<BoundOutcome> {
+    let families: Vec<&str> = CONTAINER_FAMILIES
+        .into_iter()
+        .chain(families.iter().map(String::as_str))
+        .collect();
+    let metadata: Metadata = std::iter::once((STORE_FORMAT_VERSION_KEY.to_vec(), vec![0, 2]))
+        .chain(manifest)
+        .collect();
+    write_closed(path, &families, &[], &metadata, &[])?;
+    let observation = observe_unchanged(path)?;
+    mark_one_x(path, 1, 1)?;
+    let admission = admitted(path)?;
+    let before = snapshot(path)?;
+    let inventory = MaterializedViewStore::admitted_view_schemas(path, admission);
+    assert_eq!(snapshot(path)?, before, "the inventory changed the store");
+    Ok((observation, inventory))
+}
+
+/// `count` distinct family names, each `tag` and its index padded with `x`
+/// to `length` bytes.
+fn sized_families(tag: char, count: usize, length: usize) -> Vec<String> {
+    (0..count)
+        .map(|index| {
+            let mut name = format!("{tag}{index:02}");
+            name.extend(std::iter::repeat_n('x', length.saturating_sub(name.len())));
+            name
+        })
+        .collect()
+}
+
+fn manifest_entry(schema: u16, families: &[String]) -> TestResult<Vec<u8>> {
+    let families: Vec<&str> = families.iter().map(String::as_str).collect();
+    Ok(encode_manifest_entry(schema, &families)?)
+}
+
+/// Requires a recognized container whose inventory admits it.
+fn assert_admitted(case: &str, (observation, inventory): &BoundOutcome) {
+    assert_eq!(
+        *observation,
+        StoreObservation::new(StoreContents::PreBaseline),
+        "{case}"
+    );
+    assert!(inventory.is_ok(), "{case}: {inventory:?}");
+}
+
+/// Requires an unrecognized container whose inventory refuses its manifest
+/// with a reason that contains `expected`.
+fn assert_manifest_refused(case: &str, (observation, inventory): &BoundOutcome, expected: &str) {
+    assert_eq!(
+        *observation,
+        StoreObservation::new(StoreContents::Unrecognized),
+        "{case}"
+    );
+    assert!(
+        matches!(
+            inventory,
+            Err(MaterializedViewStoreError::ConsumerManifest { reason, .. }) if reason.contains(expected)
+        ),
+        "{case}: {inventory:?}"
+    );
+}
+
+/// The manifest scan's name and entry bounds admit their limits only.
+///
+/// It admits a 128-byte view name and a 16,452-byte entry, the most a
+/// well-formed entry of 64 families of 255-byte names holds, and refuses one
+/// byte more of either. An entry of 65 well-formed families fits the byte
+/// bounds and is refused for its count.
+#[test]
+fn the_manifest_bounds_admit_their_limits_and_refuse_one_more() -> TestResult {
+    let temporary = TempDir::new()?;
+    let widest = sized_families('f', 64, 255);
+    let widest_entry = manifest_entry(1, &widest)?;
+    assert_eq!(widest_entry.len(), 4 + 64 * (2 + 255));
+
+    let at_limits = headerless_then_admitted(
+        &temporary.path().join("at-limits"),
+        &widest,
+        vec![(
+            consumer_schema_manifest_key(&"k".repeat(128)),
+            widest_entry.clone(),
+        )],
+    )?;
+    assert_admitted("a 128-byte name with the widest entry", &at_limits);
+    let recorded = at_limits.1.as_ref().map_err(ToString::to_string)?.views();
+    assert!(
+        recorded.iter().any(|view| view.name().len() == 128
+            && view.state() == MaterializedViewSchemaState::NotBundled
+            && view.recorded_column_families() == widest.as_slice()),
+        "{recorded:?}"
+    );
+
+    let small = vec!["key_rows".to_owned()];
+    let crowded_entry = sized_families('r', 65, 3);
+    let cases: [(&str, Vec<String>, Metadata, &str); 3] = [
+        (
+            "a 129-byte name",
+            small.clone(),
+            vec![(
+                consumer_schema_manifest_key(&"k".repeat(129)),
+                manifest_entry(1, &small)?,
+            )],
+            "exceeds",
+        ),
+        (
+            "a 16,453-byte entry",
+            widest,
+            vec![(
+                consumer_schema_manifest_key("view"),
+                [widest_entry, vec![0]].concat(),
+            )],
+            "exceeds",
+        ),
+        (
+            "65 well-formed families",
+            crowded_entry.clone(),
+            vec![(
+                consumer_schema_manifest_key("view"),
+                manifest_entry(1, &crowded_entry)?,
+            )],
+            "records more families",
+        ),
+    ];
+    for (case, families, manifest, expected) in cases {
+        let path = temporary.path().join(case.replace(' ', "-"));
+        let outcome = headerless_then_admitted(&path, &families, manifest)?;
+        assert_manifest_refused(case, &outcome, expected);
+    }
+    Ok(())
+}
+
+/// The whole manifest may hold exactly 1 MiB of keys and entries.
+///
+/// No manifest the inventory admits can reach that total: each family it
+/// names must exist and belong to one view, and a store lists at most 1,024
+/// families, four of them the container's own, so the entries hold at most
+/// 1,020 names of 2 + 255 bytes. With 256 views of 4-byte headers and
+/// 146-byte keys, that is 300,540 bytes. Recognition lets views share
+/// families, so 64 views naming the same 255-byte families reach it exactly,
+/// and the inventory then refuses the shared families, not the total.
+#[test]
+fn the_manifest_total_admits_one_mebibyte_and_refuses_one_byte_more() -> TestResult {
+    let temporary = TempDir::new()?;
+    let widest = sized_families('f', 64, 255);
+    let padding = sized_families('p', 1, 215);
+    let families = [widest.as_slice(), padding.as_slice()].concat();
+    let full = manifest_entry(1, &widest)?;
+    let last = manifest_entry(1, &[&widest[..41], padding.as_slice()].concat())?;
+    let manifest = |last_name: &str| -> Metadata {
+        (0..63)
+            .map(|index| {
+                (
+                    consumer_schema_manifest_key(&format!("v{index:02}")),
+                    full.clone(),
+                )
+            })
+            .chain([(consumer_schema_manifest_key(last_name), last.clone())])
+            .collect()
+    };
+    let total = |manifest: &Metadata| -> usize {
+        manifest
+            .iter()
+            .map(|(key, entry)| key.len() + entry.len())
+            .sum()
+    };
+
+    let at_limit = manifest("z");
+    assert_eq!(total(&at_limit), 1 << 20);
+    let (observation, inventory) =
+        headerless_then_admitted(&temporary.path().join("at-limit"), &families, at_limit)?;
+    assert_eq!(
+        observation,
+        StoreObservation::new(StoreContents::PreBaseline)
+    );
+    assert!(
+        matches!(
+            &inventory,
+            Err(MaterializedViewStoreError::SchemaAdmission { reason }) if reason.contains("both claim")
+        ),
+        "{inventory:?}"
+    );
+
+    let one_over = manifest("zz");
+    assert_eq!(total(&one_over), (1 << 20) + 1);
+    let outcome =
+        headerless_then_admitted(&temporary.path().join("one-over"), &families, one_over)?;
+    assert_manifest_refused("one byte past 1 MiB", &outcome, "exceeds");
+    Ok(())
+}
+
+/// Requires that the headerless container's recognition and its admitted
+/// inventory both stop at the listing's `bound`, the inventory permanently.
+fn assert_listing_refused(
+    case: &str,
+    (observation, inventory): &BoundOutcome,
+    bound: &str,
+) -> TestResult {
+    assert_eq!(
+        *observation,
+        StoreObservation::new(StoreContents::Unrecognized),
+        "{case}"
+    );
+    match inventory {
+        Err(
+            error @ MaterializedViewStoreError::SchemaProbe {
+                source: RocksDbSchemaProbeError::BoundExceeded { bound: found },
+                ..
+            },
+        ) => {
+            assert_eq!(*found, bound, "{case}");
+            assert!(!error.may_heal_on_retry(), "{case}");
+            Ok(())
+        }
+        other => Err(format!("{case}: expected {bound}, found {other:?}").into()),
+    }
+}
+
+/// A 0.x container past the listing's name or family-count bound is not
+/// recognized, and its admitted inventory refuses it permanently.
+#[test]
+fn listing_bounds_leave_a_container_unrecognized_and_its_inventory_refused() -> TestResult {
+    let temporary = TempDir::new()?;
+    let at_limit = sized_families('n', 1, MAXIMUM_PROBED_COLUMN_FAMILY_NAME_BYTES);
+    let view = vec![(
+        consumer_schema_manifest_key("view"),
+        manifest_entry(1, &at_limit)?,
+    )];
+    // The same container with only the 255-byte name is a 0.x container.
+    let named = temporary.path().join("named");
+    assert_admitted(
+        "a 255-byte name",
+        &headerless_then_admitted(&named, &at_limit, view.clone())?,
+    );
+
+    let one_over = [
+        at_limit.clone(),
+        sized_families('o', 1, MAXIMUM_PROBED_COLUMN_FAMILY_NAME_BYTES + 1),
+    ]
+    .concat();
+    let outcome =
+        headerless_then_admitted(&temporary.path().join("long-name"), &one_over, view.clone())?;
+    assert_listing_refused("a 256-byte name", &outcome, "column family name length")?;
+
+    // `default`, the container's three families, and the view's make five.
+    let crowded = [
+        at_limit,
+        sized_families('c', MAXIMUM_PROBED_COLUMN_FAMILIES - 4, 5),
+    ]
+    .concat();
+    let outcome = headerless_then_admitted(&temporary.path().join("crowded"), &crowded, view)?;
+    assert_listing_refused("1,025 families", &outcome, "column family count")
 }
