@@ -36,15 +36,12 @@ fn journal(progress: Option<(u64, u64)>) -> Result<MigrationJournal, Box<dyn Err
     })
 }
 
-fn observed(path: &Path) -> Result<StoreLocation, StoreLocationError> {
+fn observed(path: &Path) -> Result<StoreObservation, StoreLocationError> {
     observe(path, |name| name == "earlier")
 }
 
-fn recorded(header: StoreHeader, journal: JournalState) -> StoreLocation {
-    StoreLocation::Recorded {
-        contents: StoreContents::Header(header),
-        journal,
-    }
+fn recorded(header: StoreHeader, journal: JournalState) -> StoreObservation {
+    StoreObservation::new(StoreContents::Header(header)).with_journal(journal)
 }
 
 #[test]
@@ -58,7 +55,7 @@ fn a_replaced_record_reads_back_with_and_without_a_journal() -> Result<(), Box<d
         Some(online),
         None,
     ] {
-        replace(store.path(), header(1)?, journal)?;
+        replace(store.path(), header(1)?, Rebuild::Finished, journal)?;
         assert_eq!(
             observed(store.path())?,
             recorded(
@@ -73,10 +70,11 @@ fn a_replaced_record_reads_back_with_and_without_a_journal() -> Result<(), Box<d
 /// The byte layout is persisted, so a change to it must fail here.
 #[test]
 fn the_file_layout_is_frozen() -> Result<(), Box<dyn Error>> {
-    let encoded = encode(header(2)?, Some(journal(Some((3, 9)))?));
+    let encoded = encode(header(2)?, Rebuild::Finished, Some(journal(Some((3, 9)))?));
     let mut expected = b"ZNDRSTHD\x09canonical".to_vec();
     expected.extend_from_slice(&Network::ZcashRegtest.id().to_be_bytes());
     expected.extend_from_slice(&[0, 2, 0, 1]);
+    expected.push(0);
     expected.extend_from_slice(b"ZNDRMJNL\x00\x01\x00\x02\x00\x02");
     expected.extend_from_slice(&[7; 32]);
     expected.extend_from_slice(&[0, 1]);
@@ -93,8 +91,13 @@ fn the_file_layout_is_frozen() -> Result<(), Box<dyn Error>> {
 #[test]
 fn no_damaged_byte_or_length_yields_a_header() -> Result<(), Box<dyn Error>> {
     for journal in [None, Some(journal(Some((3, 9)))?)] {
-        let encoded = encode(header(2)?, journal);
-        let refused = |bytes: &[u8]| matches!(decode(bytes).0, StoreContents::InvalidHeader { .. });
+        let encoded = encode(header(2)?, Rebuild::Finished, journal);
+        let refused = |bytes: &[u8]| {
+            matches!(
+                decode(bytes).active().contents(),
+                StoreContents::InvalidHeader { .. }
+            )
+        };
         for index in 0..encoded.len() {
             for bit in 0..8 {
                 let mut damaged = encoded.clone();
@@ -115,76 +118,84 @@ fn no_damaged_byte_or_length_yields_a_header() -> Result<(), Box<dyn Error>> {
 /// The size limit must admit every record the frozen shapes can encode: a
 /// later release may name a longer identity and still record a journal.
 #[test]
-fn the_longest_possible_record_is_read_and_one_byte_more_is_not() -> Result<(), Box<dyn Error>> {
-    let mut longest = b"ZNDRSTHD\xff".to_vec();
-    longest.extend_from_slice(&[b'x'; 255]);
-    longest.extend_from_slice(&Network::ZcashRegtest.id().to_be_bytes());
-    longest.extend_from_slice(&[0, 1, 0, 1]);
-    let step = encode(header(1)?, Some(journal(Some((3, 9)))?));
-    longest.extend_from_slice(&step[header(1)?.encode().len()..step.len() - CHECKSUM_LENGTH]);
-    let observe_sealed = |recorded: &[u8]| -> Result<StoreLocation, Box<dyn Error>> {
-        let store = tempfile::tempdir()?;
-        let sealed = [recorded, &checksum(recorded)].concat();
-        fs::write(store.path().join(STORE_HEADER_FILE_NAME), sealed)?;
-        Ok(observed(store.path())?)
+fn the_longest_possible_record_is_read_and_one_byte_more_is_not() {
+    let contents = |length: usize| {
+        let mut recorded = b"ZNDRSTHD\xff".to_vec();
+        recorded.resize(length - CHECKSUM_LENGTH, b'x');
+        decode(&[&recorded[..], &checksum(&recorded)].concat())
+            .active()
+            .contents()
     };
-    let StoreLocation::Recorded {
-        contents: StoreContents::DefectiveHeader(defective),
-        journal: JournalState::Recorded(_),
-    } = observe_sealed(&longest)?
-    else {
-        return Err("the longest record was not read".into());
-    };
-    assert_eq!(defective.defect(), HeaderDefect::UnknownIdentity);
-
-    longest.push(0);
+    assert!(matches!(
+        contents(369),
+        StoreContents::DefectiveHeader(defective)
+            if defective.defect() == HeaderDefect::UnknownIdentity
+    ));
     assert_eq!(
-        observe_sealed(&longest)?,
-        StoreLocation::Recorded {
-            contents: StoreContents::InvalidHeader {
-                defect: HeaderDefect::Length { found: 369 }
-            },
-            journal: JournalState::Absent,
+        contents(370),
+        StoreContents::InvalidHeader {
+            defect: HeaderDefect::Length { found: 370 }
         }
+    );
+}
+
+#[test]
+fn a_state_that_does_not_decode_is_unreadable_beside_its_header() -> Result<(), Box<dyn Error>> {
+    let sealed = |rest: &[u8]| -> Result<Vec<u8>, Box<dyn Error>> {
+        let recorded = [&header(1)?.encode(), rest].concat();
+        Ok([&recorded[..], &checksum(&recorded)].concat())
+    };
+    let valid = StoreObservation::new(StoreContents::Header(header(1)?));
+    assert_eq!(decode(&sealed(&[0])?), valid);
+    assert_eq!(
+        decode(&sealed(&[2])?),
+        valid.with_rebuild(RebuildState::Unreadable)
+    );
+    assert_eq!(
+        decode(&sealed(b"\0ZNDRMJNL from a later release")?),
+        valid.with_journal(JournalState::Unreadable)
     );
     Ok(())
 }
 
 #[test]
-fn a_journal_that_does_not_decode_is_unreadable_beside_its_header() -> Result<(), Box<dyn Error>> {
-    let mut encoded = header(1)?.encode();
-    encoded.extend_from_slice(b"ZNDRMJNL from a later release");
-    let checksum = checksum(&encoded);
-    encoded.extend_from_slice(&checksum);
+fn an_unfinished_rebuild_reads_back_until_it_is_finished() -> Result<(), Box<dyn Error>> {
+    let store = tempfile::tempdir()?;
+    replace(store.path(), header(1)?, Rebuild::Unfinished, None)?;
+    let finished = recorded(header(1)?, JournalState::Absent);
     assert_eq!(
-        decode(&encoded),
-        (StoreContents::Header(header(1)?), JournalState::Unreadable)
+        observed(store.path())?,
+        finished.with_rebuild(RebuildState::Unfinished)
     );
+    replace(store.path(), header(1)?, Rebuild::Finished, None)?;
+    assert_eq!(observed(store.path())?, finished);
     Ok(())
 }
 
 #[test]
 fn a_location_without_a_header_is_empty_only_when_nothing_is_there() -> Result<(), Box<dyn Error>> {
     let root = tempfile::tempdir()?;
-    assert_eq!(observed(root.path())?, StoreLocation::Empty);
+    assert_eq!(
+        observed(root.path())?,
+        StoreObservation::new(StoreContents::Empty)
+    );
     for missing in ["missing", "missing/", "missing/parent"] {
-        assert_eq!(observed(&root.path().join(missing))?, StoreLocation::Empty);
+        assert_eq!(
+            observed(&root.path().join(missing))?,
+            StoreObservation::new(StoreContents::Empty)
+        );
     }
     assert!(!root.path().join("missing").exists());
 
     let file = root.path().join("file");
     fs::write(&file, b"not a store")?;
-    let unrecognized = StoreLocation::Headerless {
-        earlier_layout: false,
-    };
+    let unrecognized = StoreObservation::new(StoreContents::Unrecognized);
     assert_eq!(observed(&file)?, unrecognized);
     assert_eq!(observed(root.path())?, unrecognized);
     fs::write(root.path().join("earlier"), b"")?;
     assert_eq!(
         observed(root.path())?,
-        StoreLocation::Headerless {
-            earlier_layout: true
-        }
+        StoreObservation::new(StoreContents::PreBaseline)
     );
     Ok(())
 }
@@ -197,7 +208,7 @@ fn a_store_installed_during_the_scan_is_read_as_that_store() -> Result<(), Box<d
     fs::write(store.path().join("CURRENT"), b"MANIFEST-000001\n")?;
     let installed = header(1)?;
     let found = observe(store.path(), |_| {
-        replace(store.path(), installed, None).is_err()
+        replace(store.path(), installed, Rebuild::Finished, None).is_err()
     })?;
     assert_eq!(found, recorded(installed, JournalState::Absent));
     Ok(())
@@ -207,13 +218,14 @@ fn a_store_installed_during_the_scan_is_read_as_that_store() -> Result<(), Box<d
 fn an_interrupted_first_record_leaves_the_location_empty() -> Result<(), Box<dyn Error>> {
     let store = tempfile::tempdir()?;
     fs::write(store.path().join(TEMPORARY_FILE_NAME), b"ZNDR")?;
-    assert_eq!(observed(store.path())?, StoreLocation::Empty);
+    assert_eq!(
+        observed(store.path())?,
+        StoreObservation::new(StoreContents::Empty)
+    );
     fs::write(store.path().join("CURRENT"), b"MANIFEST-000001\n")?;
     assert_eq!(
         observed(store.path())?,
-        StoreLocation::Headerless {
-            earlier_layout: false
-        }
+        StoreObservation::new(StoreContents::Unrecognized)
     );
     Ok(())
 }
@@ -221,13 +233,13 @@ fn an_interrupted_first_record_leaves_the_location_empty() -> Result<(), Box<dyn
 #[test]
 fn an_interrupted_replacement_keeps_the_previous_record() -> Result<(), Box<dyn Error>> {
     let store = tempfile::tempdir()?;
-    replace(store.path(), header(1)?, None)?;
+    replace(store.path(), header(1)?, Rebuild::Finished, None)?;
     fs::write(store.path().join(TEMPORARY_FILE_NAME), b"ZNDR")?;
     assert_eq!(
         observed(store.path())?,
         recorded(header(1)?, JournalState::Absent)
     );
-    replace(store.path(), header(2)?, None)?;
+    replace(store.path(), header(2)?, Rebuild::Finished, None)?;
     assert_eq!(
         observed(store.path())?,
         recorded(header(2)?, JournalState::Absent)
@@ -248,14 +260,16 @@ fn a_reader_beside_a_writer_sees_only_whole_records() -> Result<(), Box<dyn Erro
             journal.map_or(JournalState::Absent, JournalState::Recorded),
         )
     });
-    replace(store.path(), before.0, before.1)?;
+    replace(store.path(), before.0, Rebuild::Finished, before.1)?;
     let writing = AtomicBool::new(true);
     std::thread::scope(|scope| -> Result<(), Box<dyn Error>> {
         let writer = scope.spawn(|| {
             let written = (0..200).try_for_each(|_| {
                 [before, during, after]
                     .into_iter()
-                    .try_for_each(|(header, journal)| replace(store.path(), header, journal))
+                    .try_for_each(|(header, journal)| {
+                        replace(store.path(), header, Rebuild::Finished, journal)
+                    })
             });
             writing.store(false, Ordering::Release);
             written
@@ -290,7 +304,10 @@ fn a_dangling_link_is_an_error_and_never_an_empty_location() -> Result<(), Box<d
 
     // The same links resolve once their targets exist.
     fs::create_dir(root.path().join("unmounted"))?;
-    assert_eq!(observed(&volume)?, StoreLocation::Empty);
+    assert_eq!(
+        observed(&volume)?,
+        StoreObservation::new(StoreContents::Empty)
+    );
     Ok(())
 }
 

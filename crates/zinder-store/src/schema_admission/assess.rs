@@ -275,7 +275,7 @@ pub struct StoreObservation {
 }
 
 impl StoreObservation {
-    pub(super) const fn active(&self) -> &GenerationObservation {
+    pub(crate) const fn active(&self) -> &GenerationObservation {
         &self.active
     }
 

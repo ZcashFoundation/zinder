@@ -7,9 +7,9 @@ use crate::{
     canonical_store::live_replacement_tests::published_store,
     schema_admission::{
         AdmissionContext, AdmissionRole, Disposition, JournalState, MigrationJournal, ReasonCode,
-        SchemaVersion, StoreHeader,
+        SchemaVersion, StoreContents, StoreHeader,
     },
-    store_header_file::{STORE_HEADER_FILE_NAME, replace},
+    store_header_file::{Rebuild, STORE_HEADER_FILE_NAME, replace},
 };
 
 const ROLES: [AdmissionRole; 2] = [AdmissionRole::Writer, AdmissionRole::Reader];
@@ -75,7 +75,7 @@ fn a_store_this_release_writes_is_pre_baseline_until_it_has_a_header() -> Result
     assert_refused(&path, ReasonCode::RebuildRequired)?;
     assert_eq!(directory_bytes(&path)?, before);
 
-    replace(&path, baseline_header()?, None)?;
+    replace(&path, baseline_header()?, Rebuild::Finished, None)?;
     for role in ROLES {
         assert!(matches!(disposition(&path, role)?, Disposition::Open(_)));
     }
@@ -89,7 +89,12 @@ fn an_unfinished_step_keeps_every_role_out_of_the_store() -> Result<(), Box<dyn 
     let two = SchemaVersion::new(2).ok_or("schema zero")?;
     let journal =
         MigrationJournal::new(SchemaVersion::BASELINE, two, two, [7; 32]).ok_or("bad journal")?;
-    replace(directory.path(), baseline_header()?, Some(journal))?;
+    replace(
+        directory.path(),
+        baseline_header()?,
+        Rebuild::Finished,
+        Some(journal),
+    )?;
     assert_eq!(
         RocksDbCanonicalStore::observe_schema(directory.path())?,
         StoreObservation::new(StoreContents::Header(baseline_header()?))
@@ -110,7 +115,7 @@ fn an_unfinished_step_keeps_every_role_out_of_the_store() -> Result<(), Box<dyn 
 fn the_database_files_never_affect_an_observation() -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
     let path = directory.path();
-    replace(path, baseline_header()?, None)?;
+    replace(path, baseline_header()?, Rebuild::Finished, None)?;
     let expected = StoreObservation::new(StoreContents::Header(baseline_header()?));
     for (name, contents) in [
         ("CURRENT", b"MANIFEST-000009\n".as_slice()),
@@ -143,11 +148,14 @@ fn a_damaged_or_foreign_header_is_refused() -> Result<(), Box<dyn Error>> {
         SchemaVersion::BASELINE,
     )
     .ok_or("invalid wallet header")?;
-    replace(path, wallet, None)?;
+    replace(path, wallet, Rebuild::Finished, None)?;
     for role in ROLES {
         assert!(matches!(disposition(path, role)?, Disposition::Refuse(_)));
     }
-    Ok(())
+
+    // Only derived stores are rebuilt, so this record contradicts itself.
+    replace(path, baseline_header()?, Rebuild::Unfinished, None)?;
+    assert_refused(path, ReasonCode::RebuildRequired)
 }
 
 #[test]

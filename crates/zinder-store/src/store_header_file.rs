@@ -2,19 +2,16 @@
 //!
 //! Admission decides whether a process may open a store, so it must not open
 //! the database to find out. A 1.x `RocksDB` store therefore keeps its
-//! [`StoreHeader`], and the journal of
+//! [`StoreHeader`], its rebuild state, and the journal of
 //! an unfinished upgrade step, in [`STORE_HEADER_FILE_NAME`] beside the
 //! database files. Reading it costs one bounded read of a regular file,
 //! whatever the database holds and whether or not a writer is running.
 //!
-//! The file is the encoded header, then the encoded journal when a step is
-//! unfinished, then a SHA-256 checksum of both. [`replace`] swaps the whole
-//! file by rename, so a reader sees either the old record or the new one, and
-//! the header and journal never disagree.
-//!
-//! The file does not say whether a derived store has finished its rebuild.
-//! That readiness stays in the derived store's own database, so only code
-//! that has read it may assess a derived store.
+//! The file is the encoded header, one byte that says whether a rebuild is
+//! unfinished, the encoded journal when a step is unfinished, then a SHA-256
+//! checksum of them all. [`replace`] swaps the whole file by rename, so a
+//! reader sees either the old record or the new one, and its parts never
+//! disagree.
 
 use std::{
     fs::{File, Metadata},
@@ -25,8 +22,8 @@ use std::{
 use sha2::{Digest as _, Sha256};
 
 use crate::schema_admission::{
-    HeaderDefect, JournalState, MigrationJournal, STORE_HEADER_MAGIC, SchemaVersion,
-    StepCompatibility, StepProgress, StoreContents, StoreHeader,
+    HeaderDefect, JournalState, MigrationJournal, RebuildState, STORE_HEADER_MAGIC, SchemaVersion,
+    StepCompatibility, StepProgress, StoreContents, StoreHeader, StoreObservation,
 };
 
 /// Name of the header file in a store directory.
@@ -36,6 +33,8 @@ const CHECKSUM_LENGTH: usize = 32;
 const JOURNAL_MAGIC: [u8; 8] = *b"ZNDRMJNL";
 /// Name of the file a replacement writes before its rename.
 const TEMPORARY_FILE_NAME: &str = "store-header.bin.tmp";
+const REBUILD_FINISHED: u8 = 0;
+const REBUILD_UNFINISHED: u8 = 1;
 const STEP_BLOCKING: u8 = 0;
 const STEP_ONLINE: u8 = 1;
 const PROGRESS_ABSENT: u8 = 0;
@@ -47,7 +46,8 @@ const HEADER_MAXIMUM_LENGTH: usize =
 /// Magic, three schemas, step checksum, compatibility class, progress tag, and
 /// both unit counts.
 const JOURNAL_MAXIMUM_LENGTH: usize = JOURNAL_MAGIC.len() + 6 + 32 + 1 + 1 + 16;
-const FILE_MAXIMUM_LENGTH: usize = HEADER_MAXIMUM_LENGTH + JOURNAL_MAXIMUM_LENGTH + CHECKSUM_LENGTH;
+const FILE_MAXIMUM_LENGTH: usize =
+    HEADER_MAXIMUM_LENGTH + 1 + JOURNAL_MAXIMUM_LENGTH + CHECKSUM_LENGTH;
 /// One byte past the limit tells a longer file from one that fits exactly.
 const FILE_READ_LIMIT: u64 = FILE_MAXIMUM_LENGTH as u64 + 1;
 
@@ -62,30 +62,34 @@ pub(crate) struct StoreLocationError {
     pub(crate) source: io::Error,
 }
 
-/// What a store location holds, judged by its header file alone.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum StoreLocation {
-    /// Nothing exists there, or a directory does that is empty or holds only
-    /// what an interrupted first [`replace`] left.
-    Empty,
-    /// Something exists there without a header file.
-    Headerless {
-        /// Whether an entry name matched the caller's earlier layout.
-        earlier_layout: bool,
-    },
-    /// A header file exists, valid or not.
-    Recorded {
-        /// What the header record decodes to.
-        contents: StoreContents,
-        /// The journal recorded beside it.
-        journal: JournalState,
-    },
+impl StoreLocationError {
+    /// Reports whether a bounded retry can clear this failure.
+    ///
+    /// These are an interrupted, timed-out, would-block, or busy filesystem
+    /// call, and a path that is not found. A location that does not exist is
+    /// an empty store, not an error, so not found means a symbolic link whose
+    /// target is missing, such as an unmounted volume, or a store moved while
+    /// it was read. Every other failure is permanent.
+    pub(crate) fn is_transient(source: &io::Error) -> bool {
+        matches!(
+            source.kind(),
+            io::ErrorKind::NotFound
+                | io::ErrorKind::Interrupted
+                | io::ErrorKind::TimedOut
+                | io::ErrorKind::WouldBlock
+                | io::ErrorKind::ResourceBusy
+        )
+    }
 }
 
-/// Reads what the location at `path` holds without changing it.
+/// Observes the store at `path` without changing it or opening its database.
 ///
-/// `is_earlier_layout` recognizes the name of a file that only a 0.x store of
-/// the caller's lineage has. It runs only when there is no header file.
+/// Without a header file, a missing path is [`StoreContents::Empty`], and so
+/// is a directory that is empty or holds only what an interrupted first
+/// [`replace`] left. `is_earlier_layout` recognizes the name of a file that only a 0.x store of
+/// the caller's lineage has, which makes the location
+/// [`StoreContents::PreBaseline`]. Anything else is
+/// [`StoreContents::Unrecognized`].
 ///
 /// # Errors
 ///
@@ -94,20 +98,18 @@ pub(crate) enum StoreLocation {
 pub(crate) fn observe(
     path: &Path,
     is_earlier_layout: impl Fn(&str) -> bool,
-) -> Result<StoreLocation, StoreLocationError> {
+) -> Result<StoreObservation, StoreLocationError> {
     let Some(metadata) = existing_metadata(path).map_err(unavailable(path))? else {
-        return Ok(StoreLocation::Empty);
+        return Ok(StoreObservation::new(StoreContents::Empty));
     };
     if !metadata.is_dir() {
-        return Ok(StoreLocation::Headerless {
-            earlier_layout: false,
-        });
+        return Ok(StoreObservation::new(StoreContents::Unrecognized));
     }
     if let Some(recorded) = read_header_file(path)? {
         return Ok(recorded);
     }
     let mut is_empty = true;
-    let mut earlier_layout = false;
+    let mut headerless = StoreContents::Unrecognized;
     for entry in std::fs::read_dir(path).map_err(unavailable(path))? {
         let entry = entry.map_err(unavailable(path))?;
         // The header precedes every other file, so a lone temporary file means
@@ -117,16 +119,37 @@ pub(crate) fn observe(
         }
         is_empty = false;
         if entry.file_name().to_str().is_some_and(&is_earlier_layout) {
-            earlier_layout = true;
+            headerless = StoreContents::PreBaseline;
             break;
         }
     }
     if is_empty {
-        return Ok(StoreLocation::Empty);
+        return Ok(StoreObservation::new(StoreContents::Empty));
     }
     // A finished store can be renamed into place after the first read. A
     // store that the scan saw has had its header since before it appeared.
-    Ok(read_header_file(path)?.unwrap_or(StoreLocation::Headerless { earlier_layout }))
+    Ok(read_header_file(path)?.unwrap_or_else(|| StoreObservation::new(headerless)))
+}
+
+/// Whether the store's data is complete, as its writer records it.
+///
+/// A wallet or view store is built under its final header, so its first record
+/// is [`Self::Unfinished`], and its writer records [`Self::Finished`] only
+/// after the built data is durable. A canonical store is never rebuilt and
+/// always records [`Self::Finished`], whether or not it has reached READY.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "0.x writers record no header; the 1.x writers will"
+    )
+)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Rebuild {
+    /// No rebuild is unfinished.
+    Finished,
+    /// The store's data is still being built.
+    Unfinished,
 }
 
 /// Durably replaces the header file in the store directory `directory`.
@@ -154,12 +177,13 @@ pub(crate) fn observe(
 pub(crate) fn replace(
     directory: &Path,
     header: StoreHeader,
+    rebuild: Rebuild,
     journal: Option<MigrationJournal>,
 ) -> Result<(), StoreLocationError> {
     let target = directory.join(STORE_HEADER_FILE_NAME);
     let temporary = directory.join(TEMPORARY_FILE_NAME);
     let mut file = File::create(&temporary).map_err(unavailable(&temporary))?;
-    file.write_all(&encode(header, journal))
+    file.write_all(&encode(header, rebuild, journal))
         .and_then(|()| file.sync_all())
         .map_err(unavailable(&temporary))?;
     std::fs::rename(&temporary, &target).map_err(unavailable(&target))?;
@@ -168,7 +192,7 @@ pub(crate) fn replace(
         .map_err(unavailable(directory))
 }
 
-fn read_header_file(directory: &Path) -> Result<Option<StoreLocation>, StoreLocationError> {
+fn read_header_file(directory: &Path) -> Result<Option<StoreObservation>, StoreLocationError> {
     let path = directory.join(STORE_HEADER_FILE_NAME);
     let Some(metadata) = existing_metadata(&path).map_err(unavailable(&path))? else {
         return Ok(None);
@@ -191,8 +215,7 @@ fn read_header_file(directory: &Path) -> Result<Option<StoreLocation>, StoreLoca
     file.take(FILE_READ_LIMIT)
         .read_to_end(&mut encoded)
         .map_err(unavailable(&path))?;
-    let (contents, journal) = decode(&encoded);
-    Ok(Some(StoreLocation::Recorded { contents, journal }))
+    Ok(Some(decode(&encoded)))
 }
 
 /// Opens `path` so that a FIFO swapped in at that name cannot block.
@@ -221,8 +244,12 @@ fn open_without_blocking(path: &Path) -> io::Result<File> {
         reason = "called only by `replace`, which has no 0.x caller"
     )
 )]
-fn encode(header: StoreHeader, journal: Option<MigrationJournal>) -> Vec<u8> {
+fn encode(header: StoreHeader, rebuild: Rebuild, journal: Option<MigrationJournal>) -> Vec<u8> {
     let mut encoded = header.encode();
+    encoded.push(match rebuild {
+        Rebuild::Finished => REBUILD_FINISHED,
+        Rebuild::Unfinished => REBUILD_UNFINISHED,
+    });
     if let Some(journal) = journal {
         encoded.extend_from_slice(&JOURNAL_MAGIC);
         for schema in [journal.from(), journal.to(), journal.compat_floor()] {
@@ -249,15 +276,11 @@ fn encode(header: StoreHeader, journal: Option<MigrationJournal>) -> Vec<u8> {
 
 /// Decodes a header file.
 ///
-/// A record that fails its magic, length, or checksum names nothing. Behind a valid checksum, a journal that does not decode is
-/// [`JournalState::Unreadable`], so the store is never opened as finished.
-fn decode(encoded: &[u8]) -> (StoreContents, JournalState) {
-    let broken = |defect| {
-        (
-            StoreContents::InvalidHeader { defect },
-            JournalState::Absent,
-        )
-    };
+/// A record that fails its magic, length, or checksum names nothing. Behind a
+/// valid checksum, a rebuild byte or journal that does not decode is reported
+/// as unreadable, so the store is never opened as finished.
+fn decode(encoded: &[u8]) -> StoreObservation {
+    let broken = |defect| StoreObservation::new(StoreContents::InvalidHeader { defect });
     let Some(rest) = encoded.strip_prefix(&STORE_HEADER_MAGIC) else {
         return broken(HeaderDefect::MissingMagic);
     };
@@ -272,19 +295,27 @@ fn decode(encoded: &[u8]) -> (StoreContents, JournalState) {
     let Some((recorded, found_checksum)) = encoded.split_last_chunk::<CHECKSUM_LENGTH>() else {
         return broken(length);
     };
-    if encoded.len() > FILE_MAXIMUM_LENGTH || recorded.len() < header_length {
+    if encoded.len() > FILE_MAXIMUM_LENGTH {
         return broken(length);
     }
+    let Some((header, [rebuild, journal @ ..])) = recorded.split_at_checked(header_length) else {
+        return broken(length);
+    };
     if checksum(recorded) != *found_checksum {
         return broken(HeaderDefect::ChecksumMismatch);
     }
-    let (header, journal) = recorded.split_at(header_length);
     let journal = if journal.is_empty() {
         JournalState::Absent
     } else {
         decode_journal(journal).map_or(JournalState::Unreadable, JournalState::Recorded)
     };
-    (StoreContents::from_encoded_header(header), journal)
+    StoreObservation::new(StoreContents::from_encoded_header(header))
+        .with_journal(journal)
+        .with_rebuild(match *rebuild {
+            REBUILD_FINISHED => RebuildState::Absent,
+            REBUILD_UNFINISHED => RebuildState::Unfinished,
+            _ => RebuildState::Unreadable,
+        })
 }
 
 fn decode_journal(encoded: &[u8]) -> Option<MigrationJournal> {
