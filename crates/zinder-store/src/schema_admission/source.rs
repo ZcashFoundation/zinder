@@ -13,7 +13,7 @@ use std::num::NonZeroU64;
 
 use serde::Serialize;
 
-use super::header::StoreHeader;
+use super::header::{StoreHeader, StoreIdentity};
 
 /// An observed reason that a READY derived generation can no longer be
 /// continued, although its header still admits the binary.
@@ -112,7 +112,15 @@ pub enum CursorHistory {
 /// event numbers do not compare, such as a replacement of an active
 /// generation whose source history was replaced: a stage at event 50 of the
 /// new history may already be past an active generation at event 1000 of
-/// the old one.
+/// the old one. For a materialized-view generation it also orders
+/// generations whose verified cursors are level, because rows can lead the
+/// cursor ([`TransitionProgress`]).
+///
+/// The engine compares published positions: the block a generation's rows
+/// end at, which for a materialized-view generation in a multi-batch
+/// transition is the last block that transition applied, not the fence its
+/// event cursor records. An explicit [`Self::Behind`] never lets the stage
+/// switch, whatever the event numbers say.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -136,6 +144,29 @@ pub enum FenceOrder {
     ActiveOffBranch,
 }
 
+/// Whether a materialized-view generation's published rows stop at its
+/// event cursor, as the engine read its transition record in the same
+/// snapshot as the cursor.
+///
+/// A materialized-view transition wider than one replay batch publishes
+/// rows batch by batch and advances the event cursor only with its last
+/// batch, so while its transition record is present the rows lead the
+/// cursor. Two generations at the same verified event can therefore
+/// publish different positions. A wallet generation applies each event in
+/// one commit, so its cursor is its position, and its engine reports no
+/// progress. A record the engine could not read is omitted, never guessed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TransitionProgress {
+    /// No transition record is present: every published row belongs to an
+    /// event at or below the cursor.
+    Finished,
+    /// A transition record is present: the generation has published rows
+    /// of the event after its cursor, and has not finished it.
+    Unfinished,
+}
+
 /// The READY active generation's source cursor, read in the same snapshot
 /// as the staged generation it is compared with.
 ///
@@ -146,11 +177,22 @@ pub enum FenceOrder {
 /// ([`FenceOrder::ActiveOffBranch`]), the serving source's tip places the
 /// stage instead, so a replacement shorter than an abandoned fork can
 /// still become current.
+///
+/// For a materialized-view generation a verified event number at or past
+/// this one is not enough, because rows can lead the cursor, through
+/// several events when one synthetic transition spans them. The stage is
+/// then current only on a comparison of published positions
+/// ([`FenceOrder::AtOrAhead`], or [`FenceOrder::ActiveOffBranch`] with the
+/// source's tip), or when this generation reports
+/// [`TransitionProgress::Finished`]; and in every case only when the stage
+/// itself reports [`TransitionProgress::Finished`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct ActiveCursor {
     history: CursorHistory,
     applied_event: u64,
     fence_order: Option<FenceOrder>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transition: Option<TransitionProgress>,
 }
 
 impl ActiveCursor {
@@ -163,47 +205,139 @@ impl ActiveCursor {
             history,
             applied_event,
             fence_order: None,
+            transition: None,
         }
     }
 
     /// Adds how the staged fence compares with this generation's fence on
-    /// the source's current branch. It decides only when the active cursor
-    /// belongs to another history; event numbers decide otherwise.
+    /// the source's current branch. It decides when the active cursor
+    /// belongs to another history, and for a materialized-view generation
+    /// when the stage's verified cursor is level with this one or past one
+    /// whose transition is not [`TransitionProgress::Finished`].
+    /// [`FenceOrder::Behind`] keeps the stage from switching everywhere;
+    /// otherwise a lower verified stage event is behind, and a later one
+    /// places a wallet stage.
     #[must_use]
     pub const fn with_fence_order(mut self, fence_order: FenceOrder) -> Self {
         self.fence_order = Some(fence_order);
         self
     }
 
-    /// The staged generation's standing against this one, for a stage that
-    /// applied `staged_applied_event` of the serving history, beside a
-    /// source whose tip was committed by `source_tip_event` of that same
-    /// history, when the engine read it.
+    /// Adds whether this materialized-view generation's rows stop at its
+    /// cursor. Beside a stage whose verified cursor is level with this one,
+    /// and without a fence order, [`TransitionProgress::Unfinished`] leaves
+    /// the stage behind and [`TransitionProgress::Finished`] places it.
+    /// Beside a stage whose verified cursor is past this one,
+    /// [`TransitionProgress::Finished`] places it, and anything else needs
+    /// a fence order.
+    #[must_use]
+    pub const fn with_transition_progress(mut self, transition: TransitionProgress) -> Self {
+        self.transition = Some(transition);
+        self
+    }
+
+    /// The staged generation's position against this one, for a stage of
+    /// `identity` that applied `staged_applied_event` of the serving
+    /// history, beside a source whose tip was committed by
+    /// `source_tip_event` of that same history, when the engine read it.
     ///
     /// Only numbers of one history are compared: the stage's with a
-    /// verified active cursor's, or with the serving source's tip.
+    /// verified active cursor's, or with the serving source's tip. An
+    /// explicit [`FenceOrder::Behind`] decides first, and a lower verified
+    /// event always leaves the stage behind. A materialized-view stage
+    /// that this places [`SourceStanding::Current`] still needs its own
+    /// finished transition ([`SourceEvidence::standing`]).
     const fn standing_of(
+        self,
+        identity: StoreIdentity,
+        staged_applied_event: u64,
+        source_tip_event: Option<u64>,
+    ) -> SourceStanding {
+        let views = matches!(identity, StoreIdentity::MaterializedViews);
+        match (self.history, self.fence_order) {
+            (_, Some(FenceOrder::Behind)) => SourceStanding::BehindActive,
+            (CursorHistory::Verified, _) if staged_applied_event < self.applied_event => {
+                SourceStanding::BehindActive
+            }
+            // A wallet cursor is its position.
+            (CursorHistory::Verified, _) if !views => SourceStanding::Current,
+            (CursorHistory::Verified, _) if staged_applied_event == self.applied_event => {
+                self.level_view_standing(staged_applied_event, source_tip_event)
+            }
+            (CursorHistory::Verified, _) => {
+                self.later_view_standing(staged_applied_event, source_tip_event)
+            }
+            (_, Some(FenceOrder::AtOrAhead)) => SourceStanding::Current,
+            (_, Some(FenceOrder::ActiveOffBranch)) => {
+                off_branch_standing(staged_applied_event, source_tip_event)
+            }
+            (_, None) => SourceStanding::Unknown,
+        }
+    }
+
+    /// The position of a materialized-view stage whose verified cursor is
+    /// level with this verified one. Rows can lead a view cursor, so the
+    /// level cursor proves nothing alone: a comparison of published
+    /// positions decides, or else this generation's transition progress,
+    /// and without either the position is unknown.
+    const fn level_view_standing(
         self,
         staged_applied_event: u64,
         source_tip_event: Option<u64>,
     ) -> SourceStanding {
-        match (self.history, self.fence_order) {
-            (CursorHistory::Verified, _) if staged_applied_event < self.applied_event => {
-                SourceStanding::BehindActive
-            }
-            (CursorHistory::Verified, _) | (_, Some(FenceOrder::AtOrAhead)) => {
+        match (self.fence_order, self.transition) {
+            (Some(FenceOrder::AtOrAhead), _) | (None, Some(TransitionProgress::Finished)) => {
                 SourceStanding::Current
             }
-            (_, Some(FenceOrder::Behind)) => SourceStanding::BehindActive,
-            (_, Some(FenceOrder::ActiveOffBranch)) => match source_tip_event {
-                Some(tip) if staged_applied_event == tip => SourceStanding::Current,
-                Some(tip) if staged_applied_event < tip => SourceStanding::BehindSource,
-                // A tip below the stage's own applied event was read
-                // before the stage advanced: it proves nothing.
-                Some(_) | None => SourceStanding::Unknown,
-            },
-            (_, None) => SourceStanding::Unknown,
+            (Some(FenceOrder::ActiveOffBranch), _) => {
+                off_branch_standing(staged_applied_event, source_tip_event)
+            }
+            // The active generation published part of the next event.
+            (_, Some(TransitionProgress::Unfinished)) => SourceStanding::BehindActive,
+            _ => SourceStanding::Unknown,
         }
+    }
+
+    /// The position of a materialized-view stage whose verified cursor is
+    /// past this verified one.
+    ///
+    /// One synthetic view transition can span several events, and the
+    /// active generation's rows can lead its cursor through all of them, so
+    /// a later event places the stage only beside an active generation that
+    /// reports [`TransitionProgress::Finished`]. Beside an unfinished or
+    /// unreported transition only an explicit published position decides:
+    /// [`FenceOrder::AtOrAhead`], or [`FenceOrder::ActiveOffBranch`] with
+    /// the source's tip. Otherwise the position is unknown.
+    const fn later_view_standing(
+        self,
+        staged_applied_event: u64,
+        source_tip_event: Option<u64>,
+    ) -> SourceStanding {
+        match (self.fence_order, self.transition) {
+            (Some(FenceOrder::AtOrAhead), _) | (_, Some(TransitionProgress::Finished)) => {
+                SourceStanding::Current
+            }
+            (Some(FenceOrder::ActiveOffBranch), _) => {
+                off_branch_standing(staged_applied_event, source_tip_event)
+            }
+            _ => SourceStanding::Unknown,
+        }
+    }
+}
+
+/// A stage's standing against the serving source's tip when the READY
+/// active generation's fence left the source's branch
+/// ([`FenceOrder::ActiveOffBranch`]).
+const fn off_branch_standing(
+    staged_applied_event: u64,
+    source_tip_event: Option<u64>,
+) -> SourceStanding {
+    match source_tip_event {
+        Some(tip) if staged_applied_event == tip => SourceStanding::Current,
+        Some(tip) if staged_applied_event < tip => SourceStanding::BehindSource,
+        // A tip below the stage's own applied event was read before the
+        // stage advanced: it proves nothing.
+        Some(_) | None => SourceStanding::Unknown,
     }
 }
 
@@ -265,8 +399,9 @@ pub enum SourceBinding {
 /// replay contract, or for a materialized-view generation its replay-stop
 /// marker ([`SourceBinding::ReplayStopped`]), the last source event the generation applied, the
 /// oldest event the source still retains, optionally the event that
-/// committed the source's tip, and the READY active generation's
-/// [`ActiveCursor`]. The cursor history is required, so no
+/// committed the source's tip, the READY active generation's
+/// [`ActiveCursor`], and for a materialized-view generation its
+/// [`TransitionProgress`]. The cursor history is required, so no
 /// evidence exists without an explicit verdict on it. Evidence the engine
 /// could not validate is omitted, never guessed, and an omitted fact is
 /// unknown. A role that cannot read the source, such as a PostgreSQL schema
@@ -279,6 +414,8 @@ pub struct SourceEvidence {
     oldest_retained_event: NonZeroU64,
     source_tip_event: Option<u64>,
     active_cursor: Option<ActiveCursor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transition: Option<TransitionProgress>,
 }
 
 impl SourceEvidence {
@@ -300,6 +437,7 @@ impl SourceEvidence {
             oldest_retained_event,
             source_tip_event: None,
             active_cursor: None,
+            transition: None,
         }
     }
 
@@ -317,19 +455,39 @@ impl SourceEvidence {
     /// same snapshot and numbered by the serving history, like the stage's
     /// applied event when its history is [`CursorHistory::Verified`].
     ///
-    /// It decides only beside an active cursor whose history differs and
-    /// whose fence is [`FenceOrder::ActiveOffBranch`]: the stage is then
-    /// current exactly when it applied this event, and behind the source
-    /// while it applied less. Everywhere else it changes nothing.
+    /// It decides only beside an active fence that is
+    /// [`FenceOrder::ActiveOffBranch`] whose position the event numbers do
+    /// not settle: an active cursor from another history, or a verified
+    /// materialized-view cursor level with the stage's, or below it without
+    /// a finished transition. The stage is then current exactly when it
+    /// applied this event, and behind the source while it applied less.
+    /// Everywhere else it changes nothing.
     #[must_use]
     pub const fn with_source_tip_event(mut self, source_tip_event: u64) -> Self {
         self.source_tip_event = Some(source_tip_event);
         self
     }
 
-    /// Classifies the evidence. `active_ready` says whether the active
-    /// generation beside it is READY and therefore serving a position the
-    /// staged generation must not fall behind.
+    /// Adds whether this materialized-view stage's rows stop at its
+    /// cursor, read in the same snapshot.
+    ///
+    /// A stage that reports [`TransitionProgress::Unfinished`] is partway
+    /// through a transition and never switches until its writer finishes
+    /// it ([`SourceStanding::TransitionUnfinished`]). A materialized-view
+    /// stage is current only when it reports
+    /// [`TransitionProgress::Finished`], whatever placed it, with or
+    /// without a READY active generation. Without this progress it is
+    /// [`SourceStanding::Unknown`] wherever it would otherwise be current.
+    #[must_use]
+    pub const fn with_transition_progress(mut self, transition: TransitionProgress) -> Self {
+        self.transition = Some(transition);
+        self
+    }
+
+    /// Classifies the evidence for a generation of `identity`.
+    /// `active_ready` says whether the active generation beside it is READY
+    /// and therefore serving a position the staged generation must not fall
+    /// behind.
     ///
     /// A stopped replay decides first: it describes the generation itself,
     /// so no verdict on its source can make it current again. The cursor
@@ -337,10 +495,15 @@ impl SourceEvidence {
     /// outside the history that numbered it. The binding decides next, then
     /// whether the cursor can advance and the source still
     /// retains its next event, then a recoverable reorg of the generation's
-    /// own fence, and only then the position against the READY active
-    /// generation.
+    /// own fence, then an unfinished transition of the stage, and only then
+    /// the position against the READY active generation. `identity` matters
+    /// only there: a verified cursor at or past the active one places a
+    /// wallet stage, and a materialized-view stage needs more
+    /// ([`ActiveCursor`]). Last, a materialized-view stage placed current
+    /// is current only when it reports [`TransitionProgress::Finished`],
+    /// and is otherwise unknown.
     #[must_use]
-    pub const fn standing(self, active_ready: bool) -> SourceStanding {
+    pub const fn standing(self, identity: StoreIdentity, active_ready: bool) -> SourceStanding {
         if matches!(self.binding, SourceBinding::ReplayStopped) {
             return SourceStanding::ReplayStopped;
         }
@@ -368,10 +531,26 @@ impl SourceEvidence {
         if matches!(self.binding, SourceBinding::FenceReorganized) {
             return SourceStanding::FenceReorganized;
         }
-        match (active_ready, self.active_cursor) {
+        // A stage partway through a transition serves rows of an event it
+        // has not finished, so it switches only once its writer finishes it.
+        if matches!(self.transition, Some(TransitionProgress::Unfinished)) {
+            return SourceStanding::TransitionUnfinished;
+        }
+        let position = match (active_ready, self.active_cursor) {
             (false, _) => SourceStanding::Current,
             (true, None) => SourceStanding::Unknown,
-            (true, Some(active)) => active.standing_of(self.applied_event, self.source_tip_event),
+            (true, Some(active)) => {
+                active.standing_of(identity, self.applied_event, self.source_tip_event)
+            }
+        };
+        // A materialized-view stage's rows match its cursor only when its
+        // engine read no transition record, so it switches only on that.
+        let unproven_view = matches!(identity, StoreIdentity::MaterializedViews)
+            && !matches!(self.transition, Some(TransitionProgress::Finished));
+        if unproven_view && matches!(position, SourceStanding::Current) {
+            SourceStanding::Unknown
+        } else {
+            position
         }
     }
 }
@@ -387,17 +566,30 @@ pub enum SourceStanding {
     /// generation's position or cannot compare with it: an active cursor
     /// from another history without a [`FenceOrder`], or with
     /// [`FenceOrder::ActiveOffBranch`] but no source tip at or above the
-    /// stage's applied event. Nothing switches on it; the writer validates
-    /// first.
+    /// stage's applied event. Beside a materialized-view active generation
+    /// whose verified cursor is level with the stage's, it is also neither
+    /// a comparison of published positions nor the active generation's
+    /// [`TransitionProgress::Finished`], and beside one whose verified
+    /// cursor is below the stage's, neither that comparison nor that
+    /// progress. A materialized-view stage that does not report
+    /// [`TransitionProgress::Finished`] is unknown wherever it would
+    /// otherwise be current, with or without a READY active generation.
+    /// Nothing switches on it; the writer validates first.
     Unknown,
     /// Verified in the serving history, bound to the source, its next event
     /// retained, and at or past the READY active generation, or at the
     /// serving source's tip when the active fence left the source's branch:
-    /// the writer may switch, after revalidating under exclusivity.
+    /// the writer may switch, after revalidating under exclusivity. A
+    /// materialized-view stage is current only when it also reports
+    /// [`TransitionProgress::Finished`].
     Current,
     /// Verified in the serving history, bound to the source, and its next
     /// event retained, but behind the READY active generation: switching
     /// would move readers backwards, so the writer catches it up first.
+    /// The engine's explicit [`FenceOrder::Behind`] says so whatever the
+    /// event numbers say, and so does a materialized-view active generation
+    /// at the stage's verified event whose transition is
+    /// [`TransitionProgress::Unfinished`], because its rows lead its cursor.
     BehindActive,
     /// Verified in the serving history, bound to the source, and its next
     /// event retained, but the READY active generation's fence left the
@@ -426,6 +618,13 @@ pub enum SourceStanding {
     /// generation is READY. It is never replaced for the reorg alone, and
     /// never switches before its writer revalidates it.
     FenceReorganized,
+    /// Verified in the serving history, bound to the source, and its next
+    /// event retained, but the materialized-view stage is partway through a
+    /// multi-batch transition ([`TransitionProgress::Unfinished`]): its rows
+    /// lead its cursor into an event it has not finished. It never switches
+    /// mid-transition, so the writer finishes the transition first. It is
+    /// never replaced for that alone.
+    TransitionUnfinished,
     /// The materialized-view generation's terminal replay-stop marker is
     /// present ([`SourceBinding::ReplayStopped`]). Its views can never be
     /// served again, whatever its cursor and binding say, so a fresh
@@ -463,7 +662,8 @@ impl SourceStanding {
             | Self::Current
             | Self::BehindActive
             | Self::BehindSource
-            | Self::FenceReorganized => false,
+            | Self::FenceReorganized
+            | Self::TransitionUnfinished => false,
         }
     }
 }
@@ -501,8 +701,8 @@ impl SourceStanding {
 /// [`ReplacementReason::RebuildTrigger`] request is recorded beside no
 /// staged generation and targets exactly the READY active header, floor
 /// included; a [`ReplacementReason::StagedSource`] request targets the
-/// stage's schema, and exactly the active header when the stage has the
-/// active schema.
+/// stage's schema, never below a READY active generation's floor, and
+/// exactly the active header when the stage has the active schema.
 ///
 /// A [`ReplacementReason::RebuildTrigger`] request retires the READY active
 /// generation it was recorded beside, as the trigger does for the writer. A
@@ -613,4 +813,8 @@ pub enum RequestDefect {
     /// from the active floor. A replacement keeps the active header, so
     /// promoting it would change which binaries the store admits.
     FloorDiffers,
+    /// A replacement of a newer staged generation whose target floor is
+    /// below the READY active generation's floor. Promoting it would admit
+    /// binaries the published generation refuses.
+    FloorBelowActive,
 }
