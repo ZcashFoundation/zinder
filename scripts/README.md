@@ -24,9 +24,8 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | [check-release-qualification.py](check-release-qualification.py) | Confirms successful CI, SDK, and node jobs for the exact release commit before approval |
 | [install-ci-tool.sh](install-ci-tool.sh) | Installs SHA-256 verified prebuilt CI tools pinned in `.github/ci-tools.lock` |
 | [regenerate-zinder-proto.sh](regenerate-zinder-proto.sh) | Regenerates (`--write`) or drift-checks (`--check`) `crates/zinder-proto/generated/` |
-| [run-postgres-standby-replay.sh](run-postgres-standby-replay.sh) | Runs the two PostgreSQL standby replay tests, failing when either database URL is unset or empty or the `ci-postgres` profile does not select exactly those tests |
+| [run-postgres-standby-replay.sh](run-postgres-standby-replay.sh) | Starts a streaming hot standby inside a disposable PostgreSQL container, runs the two standby replay tests against it, and always stops and removes it; fails when either database URL is unset, empty, or contains whitespace, or the `ci-postgres` profile does not select exactly those tests |
 | [runbook-lint.sh](runbook-lint.sh) | Lints documented test commands and `bash -n` syntax of fenced `bash` blocks in runbooks |
-| [start-postgres-standby.sh](start-postgres-standby.sh) | Starts a streaming hot standby with `max_standby_streaming_delay = 1s` inside a disposable PostgreSQL container, for the standby replay tests |
 | [test-buildkit-cargo-cache-key.sh](test-buildkit-cargo-cache-key.sh) | Checks that CPU baselines have separate restore prefixes and that dependency, feature, release profile, and build changes invalidate exact cache hits |
 | [test-canonical-storage-defaults.py](test-canonical-storage-defaults.py) | Tests canonical storage configuration defaults and `data_dir` path derivation |
 | [test-ci-pr-scope.py](test-ci-pr-scope.py) | Checks selection against merge commits, shallow checkouts, release preparation, and main pushes |

@@ -469,24 +469,21 @@ jobs:
       # Each server gets a streaming standby in its own container, and only
       # the two standby tests run against it, so no other test's DDL replays
       # under them. The script fails unless both URLs are set and both tests
-      # are selected.
+      # are selected, and it stops and removes the standby before it exits,
+      # including on failure, so later steps run against the primaries alone.
       - name: Test (PostgreSQL 18 standby replay)
         env:
           PRIMARY_CONTAINER: ${{ job.services.postgres.id }}
           ZINDER_TEST_POSTGRES_DATABASE_URL: postgresql://zinder_bench:zinder_bench_ci_only@127.0.0.1:5432/zinder_bench
           ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL: postgresql://zinder_bench:zinder_bench_ci_only@127.0.0.1:5434/zinder_bench
-        run: |
-          scripts/start-postgres-standby.sh "${PRIMARY_CONTAINER}" 5433
-          scripts/run-postgres-standby-replay.sh
+        run: scripts/run-postgres-standby-replay.sh "${PRIMARY_CONTAINER}" 5433
 
       - name: Test (PostgreSQL 17 standby replay)
         env:
           PRIMARY_CONTAINER: ${{ job.services.postgres17.id }}
           ZINDER_TEST_POSTGRES_DATABASE_URL: postgresql://zinder_bench:zinder_bench_ci_only@127.0.0.1:5433/zinder_bench
           ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL: postgresql://zinder_bench:zinder_bench_ci_only@127.0.0.1:5435/zinder_bench
-        run: |
-          scripts/start-postgres-standby.sh "${PRIMARY_CONTAINER}" 5433
-          scripts/run-postgres-standby-replay.sh
+        run: scripts/run-postgres-standby-replay.sh "${PRIMARY_CONTAINER}" 5433
 
       - name: Test (consumer parity)
         run: archived-nextest run --profile=ci-parity

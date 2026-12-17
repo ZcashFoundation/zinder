@@ -255,15 +255,21 @@ or a serialization failure, or read the unfinished step on its one retry.
 It never returns an empty ledger. The test records the replay positions and
 the outcome in the standby's server log.
 
-`scripts/start-postgres-standby.sh` starts such a standby inside a running
-container of the official `postgres` image. It copies the primary with
-`pg_basebackup`, serves the copy on a second port inside the container with
+`scripts/run-postgres-standby-replay.sh CONTAINER PORT` runs both tests
+against such a standby that exists only for the run. `CONTAINER` runs the
+official `postgres` image as the primary in
+`ZINDER_TEST_POSTGRES_DATABASE_URL`, and `PORT` is the standby's port inside
+it. Publish that port when you start the container, and point
+`ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL` at it. Before it touches the
+container, the script fails unless both URLs are set without whitespace and
+the `ci-postgres` profile selects exactly the two standby tests. It then
+copies the primary with `pg_basebackup` into `/tmp/zinder-standby`, refusing
+when that path already exists, serves the copy with
 `max_standby_streaming_delay = 1s`, and waits up to a minute for it to
-stream. Publish that port when you start the container, because the
-standby is removed with it. `scripts/run-postgres-standby-replay.sh` then
-fails unless both URLs are set and the `ci-postgres` profile selects
-exactly the two standby tests, and runs them. CI runs both scripts against
-its PostgreSQL 18 and 17 services, apart from every other test:
+stream. Whatever the outcome, it stops the standby, waits until the primary
+has no replication connection from it, and removes only the directory it
+created. CI runs it against its PostgreSQL 18 and 17 services after every
+other PostgreSQL test and before the parity and performance profiles:
 
 ```bash
 docker run --detach --name zinder-standby-pg18 \
@@ -271,12 +277,14 @@ docker run --detach --name zinder-standby-pg18 \
   --env POSTGRES_PASSWORD=zinder_bench_local_only \
   --publish 127.0.0.1:55432:5432 --publish 127.0.0.1:55433:5433 \
   postgres:18.7-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35
-scripts/start-postgres-standby.sh zinder-standby-pg18 5433
 ZINDER_TEST_POSTGRES_DATABASE_URL='postgresql://zinder_bench:zinder_bench_local_only@127.0.0.1:55432/zinder_bench' \
 ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL='postgresql://zinder_bench:zinder_bench_local_only@127.0.0.1:55433/zinder_bench' \
-  scripts/run-postgres-standby-replay.sh --package zinder-postgres
+  scripts/run-postgres-standby-replay.sh zinder-standby-pg18 5433 --package zinder-postgres
 docker rm --force zinder-standby-pg18
 ```
+
+The script prints the case records from the standby's server log before it
+removes the standby, and the log's last 50 lines when the run fails.
 
 The `ci-postgres` profile runs each standby test with no other test in
 progress. Other tests drop their schemas on the same primary, and the standby
