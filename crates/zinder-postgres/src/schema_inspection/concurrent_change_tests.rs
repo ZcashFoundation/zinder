@@ -139,6 +139,17 @@ async fn inspect_counting(
     schema: &str,
     changes: &'static [Change],
 ) -> eyre::Result<Hooked> {
+    let pool = PostgresClientPool::new(config)?;
+    inspect_counting_on(&pool, schema, changes).await
+}
+
+/// Inspects through `pool`, as [`inspect_counting`] does, and leaves the
+/// pool's connection open for the caller.
+async fn inspect_counting_on(
+    pool: &PostgresClientPool,
+    schema: &str,
+    changes: &'static [Change],
+) -> eyre::Result<Hooked> {
     let admin = database_url()?;
     let reached: Arc<Mutex<HashMap<&'static str, usize>>> = Arc::default();
     let ran: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -168,7 +179,9 @@ async fn inspect_counting(
             })
         })
     };
-    let observation = inspect_hooked(config, hook).await?;
+    let observation = CHECKPOINT
+        .scope(hook, inspect_canonical_store_with_pool(pool))
+        .await;
     let ran = ran.lock().clone();
     let attempts = reached.lock().get("attempt").copied().unwrap_or_default();
     Ok(Hooked {
@@ -578,13 +591,14 @@ async fn a_virtual_column_whose_expression_changes_is_never_read() -> eyre::Resu
 /// change, never as the replacement's error.
 ///
 /// Each decoy schema exists, with its rows, before the snapshot, so the read
-/// sees them once the decoy takes the store's name. After the lock, the
-/// snapshot's table and columns are fixed, so its own read cannot fail to
-/// convert a value, but the decoy's read fails before the lock proof that
-/// follows it can run. Inspection reports a change only because the catalog
+/// finds it once the decoy takes the store's name. A decoy column with no
+/// cast to the read's type fails the read while it is parsed, before its
+/// lock proof can run. Inspection reports a change only because the catalog
 /// then confirms that the snapshot's table no longer has the store's schema
 /// and name; a swap back, or a check that fails itself, would leave the
-/// decoy's error.
+/// decoy's error. A decoy whose text would not convert fails the read's
+/// proof before its scan begins, so its values are never converted, and the
+/// proof after the read reports the change.
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_replacement_that_fails_its_read_is_read_again() -> eyre::Result<()> {
@@ -613,7 +627,8 @@ async fn a_replacement_that_fails_its_read_is_read_again() -> eyre::Result<()> {
         },
     ];
     let cases: [(&str, &str, &'static [Change]); 3] = [
-        // `22P02` converting the decoy's text to `int4`.
+        // Text that would fail to convert to `int4` (`22P02`), which is
+        // never scanned.
         (
             "nonnumeric header",
             "CREATE TABLE @schema@_decoy.store_header (
@@ -624,7 +639,7 @@ async fn a_replacement_that_fails_its_read_is_read_again() -> eyre::Result<()> {
                  VALUES (1, 'canonical', '@regtest@', 'two', 1);",
             &HEADER_DECOY,
         ),
-        // `42846`: no cast from the decoy's type to `int4`.
+        // `42846` while parsing: no cast from the decoy's type to `int4`.
         (
             "incompatible header",
             "CREATE TABLE @schema@_decoy.store_header (
@@ -665,6 +680,111 @@ async fn a_replacement_that_fails_its_read_is_read_again() -> eyre::Result<()> {
         assert_eq!(ran, labels(changes), "{case}");
     }
     Ok(())
+}
+
+/// A replacement that takes the store's name between a table's checks and
+/// its read is never scanned, so none of its rows reaches the read's
+/// expressions.
+///
+/// Each decoy table holds a row the read cannot convert, and both exist
+/// before the snapshot. The read proves which tables its own statement
+/// locked before its scan begins, so the decoy's scan never starts and the
+/// attempt reports a change. The retry reads the store, which is back under
+/// its name, and the decoy keeps its own name so that its statistics
+/// survive. The inspecting connection then publishes its statistics, and
+/// neither decoy table may show a scan.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_replacement_named_before_a_read_is_never_scanned() -> eyre::Result<()> {
+    const SWAP_BACK: &str = "ALTER SCHEMA @schema@ RENAME TO @schema@_decoy;
+        ALTER SCHEMA @schema@_held RENAME TO @schema@;";
+    static HEADER_DECOY: [Change; 2] = [
+        Change {
+            checkpoint: "store_header",
+            occurrence: 1,
+            sql: SWAP_IN_DECOY,
+        },
+        Change {
+            checkpoint: "attempt",
+            occurrence: 2,
+            sql: SWAP_BACK,
+        },
+    ];
+    static LEDGER_DECOY: [Change; 2] = [
+        Change {
+            checkpoint: "schema_migrations",
+            occurrence: 1,
+            sql: SWAP_IN_DECOY,
+        },
+        Change {
+            checkpoint: "attempt",
+            occurrence: 2,
+            sql: SWAP_BACK,
+        },
+    ];
+    const DECOY: &str = "CREATE SCHEMA @schema@_decoy;
+        CREATE TABLE @schema@_decoy.store_header (
+            id SMALLINT, identity TEXT, network TEXT, schema_version TEXT, compat_floor INT4
+        );
+        INSERT INTO @schema@_decoy.store_header VALUES (1, 'canonical', '@regtest@', 'two', 1);
+        CREATE TABLE @schema@_decoy.schema_migrations (
+            from_schema TEXT, to_schema INT4, compat_floor INT4, step_checksum BYTEA,
+            step_compatibility TEXT DEFAULT 'blocking',
+            completed_units INT8, total_units INT8, finished_at TIMESTAMPTZ
+        );
+        INSERT INTO @schema@_decoy.schema_migrations
+            (from_schema, to_schema, compat_floor, step_checksum, finished_at)
+            VALUES ('one', 2, 1, decode('@checksum@', 'hex'), now());";
+    let cases: [(&str, &'static [Change]); 2] =
+        [("header", &HEADER_DECOY), ("ledger", &LEDGER_DECOY)];
+    let admin = database_url()?;
+    let schema = format!("zpg_inspect_unscanned_{}", std::process::id());
+    for (case, changes) in cases {
+        reset(&admin, &schema).await?;
+        execute(
+            &admin,
+            &render(&format!("{OWNER_TABLES} {FENCED_STORE} {DECOY}"), &schema),
+        )
+        .await?;
+        let outcome = async {
+            let pool = PostgresClientPool::new(pool_config(&admin, &schema))?;
+            let hooked = inspect_counting_on(&pool, &schema, changes).await?;
+            // The next report flushes this backend's statistics whatever
+            // its interval, and the pool's one connection is the one that
+            // inspected.
+            pool.batch_execute("publishing statistics", "SELECT pg_stat_force_next_flush()")
+                .await?;
+            Ok::<_, eyre::Report>((hooked, decoy_scans(&admin, &schema).await?))
+        }
+        .await;
+        reset(&admin, &schema).await?;
+        let (hooked, scans) = outcome?;
+        assert_eq!(hooked.ran, labels(changes), "{case}");
+        assert_eq!(hooked.attempts, 2, "{case}");
+        assert_eq!(hooked.observation?, fenced()?, "{case}");
+        assert_eq!(scans, vec![0, 0], "{case}");
+    }
+    Ok(())
+}
+
+/// The sequential and index scans each table in `@schema@_decoy` has had,
+/// in name order.
+async fn decoy_scans(admin: &str, schema: &str) -> eyre::Result<Vec<i64>> {
+    let (client, connection) = tokio_postgres::connect(admin, NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let rows = client
+        .query(
+            "SELECT seq_scan + coalesce(idx_scan, 0) FROM pg_stat_user_tables \
+             WHERE schemaname = $1 ORDER BY relname",
+            &[&format!("{schema}_decoy")],
+        )
+        .await;
+    drop(client);
+    driver.await??;
+    rows?
+        .iter()
+        .map(|row| Ok(row.try_get(0)?))
+        .collect::<eyre::Result<_>>()
 }
 
 /// A read the snapshot's own table fails keeps its error.

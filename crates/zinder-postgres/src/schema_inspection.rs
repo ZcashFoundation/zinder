@@ -36,21 +36,37 @@
 //! a table rewrite, a rename or retype of the table or a column, a dropped
 //! column or table, and a changed generation expression. Inspection then
 //! confirms against the current catalog that the name leads to that OID
-//! with that storage and those columns. After the read, the transaction must
-//! hold relation locks only on the tables it has confirmed and on catalogs,
-//! which proves that the read's own name lookup found the same table, even
-//! when it returned no row. A read that fails with an error the relation it
-//! read could cause, such as a value that does not convert or a denied
-//! grant, is a change only when the current catalog confirms that the
-//! snapshot's table no longer has its schema and name. A name swapped back
-//! first, or a check that fails itself, leaves the read's own error. A
-//! change fails the attempt with a retryable serialization failure,
-//! never an empty ledger or a mixed observation, and so does a schema the
-//! snapshot lists that was dropped or renamed since, never a denied grant.
+//! with that storage and those columns. Renaming a schema takes no lock on
+//! the tables in it, so a schema renamed after that check can still lead the
+//! name to another table. The read therefore proves which table its own name
+//! lookup found before it reads a row: a subquery in its `WHERE` clause that
+//! refers to nothing the read scans runs once, before the scan begins, and
+//! lets the scan start only when the transaction holds relation locks only on
+//! the tables it has confirmed and on catalogs. No row of another table is
+//! read, and none of the read's casts or functions runs over one. The same
+//! proof runs again after the read, which tells a read the proof stopped
+//! from an empty table. A read that fails with an error the relation it
+//! read could cause, such as a missing cast or a denied grant, is a change
+//! only when the current catalog confirms that the snapshot's table no
+//! longer has its schema and name. A name swapped back first, or a check
+//! that fails itself, leaves the read's own error. A change fails the
+//! attempt with a retryable serialization failure, never an empty ledger or
+//! a mixed observation, and so does a schema the snapshot lists that was
+//! dropped or renamed since, never a denied grant.
 //! A read column must be stored: a PostgreSQL 18 virtual generated column is
 //! computed on every read from an expression that can change without
 //! changing anything a lock check sees, so a metadata table that reads one
 //! is not recognized.
+//!
+//! The proof cannot run before PostgreSQL parses and plans the read, which
+//! both work on whatever relation the name leads to at that moment, and SQL
+//! has no way to read a table by its OID. Parsing resolves the casts and
+//! functions the read names against that relation's column types without
+//! running them. Planning expands a view's definition and simplifies any of
+//! its expressions, or a partial index's predicate, whose arguments are all
+//! constants, which can call a function its owner declared immutable. Only
+//! the owner of the store's schema, or a superuser, can rename it and lead
+//! the name elsewhere.
 //!
 //! Each lock is taken on its own, header first, and held until the
 //! transaction ends. A transaction that holds `ACCESS EXCLUSIVE` on a table
@@ -450,31 +466,52 @@ impl SnapshotTable {
         Ok(Some(table))
     }
 
-    /// Locks the table and reads it with `statement`, which names the table
-    /// as [`Self::qualified`] and reads only [`Self::columns`].
+    /// Locks the table and reads at most `row_limit` rows of `select_list`,
+    /// which reads only [`Self::columns`] and takes no parameters.
     ///
     /// `bound` holds every metadata table this transaction has read, this
-    /// one included. The statement resolves the table's name again, so after
-    /// it runs the transaction must still hold locks only on those tables and
-    /// on catalogs: a name that led to any other relation, even one that
-    /// returned no rows or that the name has since led back from, locked it.
+    /// one included. The read names the table as [`Self::qualified`], and a
+    /// schema renamed after [`Self::lock_unchanged`] can lead that name to
+    /// another table, and no lock inspection holds prevents that. The read
+    /// therefore proves which table its name led to before it reads a row.
+    /// A statement locks every relation its names resolve to while it is
+    /// parsed, planned, or replanned, and before it runs; the read's `WHERE`
+    /// clause is a subquery that refers to nothing it scans, so PostgreSQL
+    /// evaluates it once, as a filter above the scan, before the scan
+    /// begins. The subquery holds when the transaction has locks only on
+    /// `bound` and on catalogs. When it does not, the scan never starts: no
+    /// row of the other table is read, and none of the read's casts or
+    /// functions runs over one.
+    ///
+    /// A read that filtered every row looks like an empty table, so after
+    /// the read the same proof runs again on its own, over the same locks,
+    /// and tells the two apart: a name that led to any other relation,
+    /// even one with no rows, left that relation locked.
     ///
     /// A statement that fails never reaches that proof, and a name that led
-    /// elsewhere can fail it with that relation's error. The lock, its
-    /// checks, and the read run inside a savepoint, so
+    /// elsewhere can fail it with that relation's error, such as a missing
+    /// cast or a denied grant, while the statement is parsed or planned.
+    /// The lock, its checks, and the read run inside a savepoint, so
     /// [`Self::failed_statement`] can still ask whether the table kept its
     /// name.
     async fn read(
         &self,
         txn: &Transaction<'_>,
         bound: &[u32],
-        statement: &str,
-        params: &[(&(dyn ToSql + Sync), Type)],
+        select_list: &str,
+        row_limit: i64,
     ) -> Result<Vec<Row>, PostgresStoreError> {
+        let statement = format!(
+            "SELECT {select_list} FROM ONLY {} WHERE (SELECT {}) LIMIT $2",
+            self.qualified,
+            locks_only_on("$1"),
+        );
         txn.batch_execute(&format!("SAVEPOINT {READ_SAVEPOINT}"))
             .await
             .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
-        let rows = match self.lock_and_read(txn, bound, statement, params).await {
+        let params: [(&(dyn ToSql + Sync), Type); 2] =
+            [(&bound, Type::OID_ARRAY), (&row_limit, Type::INT8)];
+        let rows = match self.lock_and_read(txn, bound, &statement, &params).await {
             Ok(rows) => rows,
             Err(failure) => return Err(self.failed_statement(txn, failure).await),
         };
@@ -514,9 +551,11 @@ impl SnapshotTable {
     /// Classifies a statement of [`Self::read`] that failed.
     ///
     /// Only a data exception (SQLSTATE class `22`) or an access rule
-    /// violation (class `42`), such as a value that does not convert, a
-    /// missing cast, or a denied grant, can come from the relation a name
-    /// led to. For those, the savepoint is rolled back and the current
+    /// violation (class `42`) can come from the relation a name led to,
+    /// while the read is parsed or planned and before its proof runs: a
+    /// missing cast, a denied grant, or a value PostgreSQL computes from
+    /// that relation's definition while planning. For those, the savepoint
+    /// is rolled back and the current
     /// catalog is asked whether the snapshot's table still has its schema
     /// and name. When it does, the name led to this table and the error is
     /// its own; when it does not, or the table is gone, the attempt read a
@@ -941,12 +980,10 @@ async fn read_header(
             txn,
             &[table.relation.oid],
             &format!(
-                "SELECT left(identity, $1), left(network, $1), \
-                        schema_version::int4, compat_floor::int4 \
-                 FROM ONLY {} LIMIT 2",
-                table.qualified
+                "left(identity, {HEADER_TEXT_LIMIT}), left(network, {HEADER_TEXT_LIMIT}), \
+                 schema_version::int4, compat_floor::int4"
             ),
-            &[(&HEADER_TEXT_LIMIT, Type::INT4)],
+            2,
         )
         .await?;
     // The header is one row. The owner creates the frozen table only to
@@ -1010,18 +1047,12 @@ async fn read_ledger(
             txn,
             &[header_table.relation.oid, table.relation.oid],
             &format!(
-                "SELECT from_schema::int4, to_schema::int4, compat_floor::int4, \
-                        CASE WHEN octet_length(step_checksum) = 32 \
-                             THEN step_checksum::bytea END, \
-                        completed_units::int8, total_units::int8, \
-                        left(step_compatibility, $2), finished_at IS NOT NULL \
-                 FROM ONLY {} LIMIT $1",
-                table.qualified
+                "from_schema::int4, to_schema::int4, compat_floor::int4, \
+                 CASE WHEN octet_length(step_checksum) = 32 THEN step_checksum::bytea END, \
+                 completed_units::int8, total_units::int8, \
+                 left(step_compatibility, {STEP_CLASS_TEXT_LIMIT}), finished_at IS NOT NULL"
             ),
-            &[
-                (&row_limit, Type::INT8),
-                (&STEP_CLASS_TEXT_LIMIT, Type::INT4),
-            ],
+            row_limit,
         )
         .await?;
     if !i64::try_from(rows.len()).is_ok_and(|count| count < row_limit) {
