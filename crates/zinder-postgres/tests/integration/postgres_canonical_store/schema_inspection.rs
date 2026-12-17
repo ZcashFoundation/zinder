@@ -20,7 +20,8 @@ use secrecy::{ExposeSecret as _, SecretString};
 use tokio_postgres::NoTls;
 use zinder_core::Network;
 use zinder_postgres::{
-    PostgresProbePool, PostgresStoreError, probe_ready_store, render_wallet_schema_ddl,
+    PostgresPoolConfig, PostgresProbePool, PostgresStoreError, probe_ready_store,
+    render_wallet_schema_ddl,
 };
 use zinder_store::CanonicalReorgPolicy;
 use zinder_store::schema_admission::StoreHeader;
@@ -816,17 +817,76 @@ async fn a_malformed_finished_or_unfinished_ledger_is_unreadable() -> Result<()>
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn progress_is_a_null_pair_or_a_positive_total_never_zero_of_zero() -> Result<()> {
+    // A step with no work units leaves both columns null; a `0/0` pair is
+    // unreadable, finished or not.
+    let zero_of_zero = [
+        ("finished", "1, 2, 1", "now()"),
+        ("unfinished", "2, 3, 1", "NULL"),
+    ];
+    for (case, step, finished_at) in zero_of_zero {
+        let env = PostgresTestEnv::setup(&format!("inspect_zero_of_zero_{case}")).await?;
+        env.provision_header("canonical", regtest_name(), 2, 1)
+            .await?;
+        env.record_raw(&format!(
+            "{step}, decode('{STEP_CHECKSUM_HEX}', 'hex'), 0, 0, {finished_at}"
+        ))
+        .await?;
+        assert_unreadable_ledger(
+            env.inspect_unchanged().await?,
+            canonical_header(2, 1)?,
+            case,
+        )?;
+        env.cleanup().await?;
+    }
+
+    // Tracked progress starts at 0 of a positive total.
+    let cases = [
+        ("null", "NULL, NULL", None),
+        ("start", "0, 1", Some((0, 1))),
+    ];
+    for (case, progress, expected) in cases {
+        let env = PostgresTestEnv::setup(&format!("inspect_unfinished_{case}")).await?;
+        env.provision_header("canonical", regtest_name(), 2, 1)
+            .await?;
+        env.record_raw(&format!(
+            "2, 3, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'), {progress}, NULL"
+        ))
+        .await?;
+        let journal = match expected {
+            Some((completed, total)) => recorded_step(2, 3, 1)?.with_progress(
+                StepProgress::new(completed, total).ok_or_else(|| eyre!("invalid progress"))?,
+            ),
+            None => recorded_step(2, 3, 1)?,
+        };
+        assert_eq!(
+            env.inspect_unchanged().await?,
+            StoreObservation::new(StoreContents::Header(canonical_header(2, 1)?))
+                .with_journal(JournalState::Recorded(journal))
+                .with_rebuild(RebuildState::Absent),
+            "{case}"
+        );
+        env.cleanup().await?;
+    }
+    Ok(())
+}
+
 type LedgerChain = &'static [(i32, i32, i32)];
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_broken_finished_chain_is_unreadable_and_a_repeated_step_is_inconsistent() -> Result<()> {
-    // Gapped, overlapping, and floor-lowering chains at schema 4, and more
-    // rows than a consistent ledger for the header can hold.
-    let chains: [(&str, LedgerChain); 4] = [
+    // Gapped, overlapping, version-skipping, and floor-lowering chains at
+    // schema 4, and more rows than a consistent ledger for the header can
+    // hold.
+    let chains: [(&str, LedgerChain); 6] = [
         ("gapped", &[(1, 2, 1), (3, 4, 1)]),
         ("overlapping", &[(1, 3, 1), (2, 4, 1)]),
-        ("floor_lowered", &[(1, 2, 2), (2, 4, 1)]),
+        ("skipping", &[(1, 2, 1), (2, 4, 1)]),
+        ("skipping_alone", &[(2, 4, 1)]),
+        ("floor_lowered", &[(1, 2, 2), (2, 3, 1), (3, 4, 1)]),
         (
             "too_many_rows",
             &[(1, 2, 1), (2, 3, 1), (3, 4, 1), (3, 4, 1), (3, 4, 1)],
@@ -1115,4 +1175,742 @@ async fn inspect_as(env: &PostgresTestEnv, role: &str, pass: &str) -> Result<()>
     }
     assert_eq!(probe.inspect_canonical_store().await?, observation);
     Ok(())
+}
+
+/// Creates a login role with no privileges and returns a pool configuration
+/// that connects as it. [`drop_role`] removes it.
+async fn create_login_role(
+    env: &PostgresTestEnv,
+    slug: &str,
+) -> Result<(String, PostgresPoolConfig)> {
+    let role = format!("zpg_{slug}_{}", std::process::id());
+    let pass = "local_inspect_pass_only";
+    drop_role(env, &role).await?;
+    env.execute_sql(&format!(
+        "CREATE ROLE {role} LOGIN PASSWORD '{pass}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT"
+    ))
+    .await?;
+    let mut config = env.read_pool_config();
+    config.database_url = replace_postgres_credentials(env.write_url.expose_secret(), &role, pass)?;
+    Ok((role, config))
+}
+
+async fn drop_role(env: &PostgresTestEnv, role: &str) -> Result<()> {
+    env.execute_sql(&format!(
+        "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN \
+           EXECUTE 'DROP OWNED BY {role}'; EXECUTE 'DROP ROLE {role}'; END IF; END $$"
+    ))
+    .await
+}
+
+/// Inspects through both entry points and requires the same observation.
+async fn inspect_through_both(config: &PostgresPoolConfig) -> Result<StoreObservation> {
+    let observation = inspect_canonical_store(config).await?;
+    let probe = PostgresProbePool::new_async(config.clone()).await?;
+    assert_eq!(probe.inspect_canonical_store().await?, observation);
+    Ok(observation)
+}
+
+/// Requires both entry points to fail with `insufficient_privilege`, without
+/// changing the schema.
+async fn assert_denied_through_both(
+    env: &PostgresTestEnv,
+    config: &PostgresPoolConfig,
+    case: &str,
+) -> Result<()> {
+    let before = env.fingerprint().await?;
+    let denied = inspect_canonical_store(config).await;
+    assert!(
+        denied
+            .as_ref()
+            .is_err_and(PostgresStoreError::is_insufficient_privilege),
+        "{case}: {denied:?}"
+    );
+    let probe = PostgresProbePool::new_async(config.clone()).await?;
+    let pooled = probe.inspect_canonical_store().await;
+    assert!(
+        pooled
+            .as_ref()
+            .is_err_and(PostgresStoreError::is_insufficient_privilege),
+        "{case}: {pooled:?}"
+    );
+    assert_eq!(env.fingerprint().await?, before, "{case}");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn any_object_in_the_schema_is_unrecognized_but_a_reference_to_it_is_not() -> Result<()> {
+    // Objects with no relation, function, or type of their own.
+    let fixtures = [
+        ("collation", "CREATE COLLATION {schema}.c_copy FROM \"C\""),
+        (
+            "text_search",
+            "CREATE TEXT SEARCH CONFIGURATION {schema}.ts (COPY = pg_catalog.simple)",
+        ),
+        (
+            "operator",
+            "CREATE OPERATOR {schema}.=== \
+             (FUNCTION = pg_catalog.int4eq, LEFTARG = INT4, RIGHTARG = INT4)",
+        ),
+        (
+            "operator_family",
+            "CREATE OPERATOR FAMILY {schema}.fam USING btree",
+        ),
+        (
+            "statistics",
+            "CREATE SCHEMA {schema}_rel; CREATE TABLE {schema}_rel.t (a INT4, b INT4); \
+             CREATE STATISTICS {schema}.st ON a, b FROM {schema}_rel.t",
+        ),
+    ];
+    for (slug, sql) in fixtures {
+        let env = PostgresTestEnv::setup(&format!("inspect_object_{slug}")).await?;
+        env.execute_sql(&format!("CREATE SCHEMA {{schema}}; {sql}"))
+            .await?;
+        let observation = env.inspect_unchanged().await?;
+        env.execute_sql("DROP SCHEMA IF EXISTS {schema}_rel CASCADE")
+            .await?;
+        env.cleanup().await?;
+        assert_eq!(
+            observation,
+            StoreObservation::new(StoreContents::Unrecognized),
+            "{slug}"
+        );
+    }
+
+    // Default privileges and a schema publication name the schema without
+    // putting anything in it.
+    let env = PostgresTestEnv::setup("inspect_references").await?;
+    env.execute_sql(
+        "CREATE SCHEMA {schema};
+         ALTER DEFAULT PRIVILEGES IN SCHEMA {schema} GRANT SELECT ON TABLES TO PUBLIC;
+         CREATE PUBLICATION {schema}_pub FOR TABLES IN SCHEMA {schema};",
+    )
+    .await?;
+    let observation = env.inspect_unchanged().await;
+    env.execute_sql("DROP PUBLICATION IF EXISTS {schema}_pub")
+        .await?;
+    env.cleanup().await?;
+    assert_eq!(observation?, StoreObservation::new(StoreContents::Empty));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_role_without_usage_cannot_classify_an_existing_schema() -> Result<()> {
+    let fixtures = [
+        ("empty", "CREATE SCHEMA {schema}", StoreContents::Empty),
+        (
+            "foreign",
+            "CREATE SCHEMA {schema}; CREATE TABLE {schema}.accounts (id INT8)",
+            StoreContents::Unrecognized,
+        ),
+        (
+            "pre_baseline",
+            "CREATE SCHEMA {schema}; CREATE TABLE {schema}.store_metadata \
+             (canonical_identity TEXT, schema_version INT4, network TEXT)",
+            StoreContents::PreBaseline,
+        ),
+    ];
+    for (slug, sql, granted) in fixtures {
+        let env = PostgresTestEnv::setup(&format!("inspect_usage_{slug}")).await?;
+        let (role, config) = create_login_role(&env, &format!("usage_{slug}")).await?;
+        let outcome = async {
+            // A missing schema stays a fresh destination for any role.
+            assert_eq!(
+                inspect_through_both(&config).await?,
+                StoreObservation::new(StoreContents::Empty),
+                "{slug}"
+            );
+            env.execute_sql(sql).await?;
+            assert_denied_through_both(&env, &config, slug).await?;
+            env.execute_sql(&format!("GRANT USAGE ON SCHEMA {{schema}} TO {role}"))
+                .await?;
+            let before = env.fingerprint().await?;
+            assert_eq!(
+                inspect_through_both(&config).await?,
+                StoreObservation::new(granted),
+                "{slug}"
+            );
+            assert_eq!(env.fingerprint().await?, before, "{slug}");
+            Ok::<_, eyre::Report>(())
+        }
+        .await;
+        env.execute_sql("DROP SCHEMA IF EXISTS {schema} CASCADE")
+            .await?;
+        drop_role(&env, &role).await?;
+        outcome?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn row_security_that_would_hide_a_row_fails_inspection() -> Result<()> {
+    let env = PostgresTestEnv::setup("inspect_row_security").await?;
+    env.provision_header("canonical", regtest_name(), 1, 1)
+        .await?;
+    env.record_step(1, 2, 1, false).await?;
+    let (role, config) = create_login_role(&env, "row_security").await?;
+    let outcome = row_security_cases(&env, &role, &config).await;
+    env.execute_sql("DROP SCHEMA IF EXISTS {schema} CASCADE")
+        .await?;
+    drop_role(&env, &role).await?;
+    outcome
+}
+
+async fn row_security_cases(
+    env: &PostgresTestEnv,
+    role: &str,
+    config: &PostgresPoolConfig,
+) -> Result<()> {
+    env.execute_sql(&format!(
+        "GRANT USAGE ON SCHEMA {{schema}} TO {role};
+         GRANT SELECT ON {{schema}}.store_header, {{schema}}.schema_migrations TO {role};
+         ALTER TABLE {{schema}}.schema_migrations ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY finished_only ON {{schema}}.schema_migrations FOR SELECT
+           USING (finished_at IS NOT NULL);"
+    ))
+    .await?;
+    // The policy hides the unfinished step from an ordinary read by the role.
+    assert_eq!(
+        count_as(config, "SELECT count(*) FROM {schema}.schema_migrations").await?,
+        0
+    );
+    assert_denied_through_both(env, config, "hidden unfinished step").await?;
+    // The owner is not subject to the policy and sees the fence.
+    assert_eq!(
+        env.inspect_unchanged().await?,
+        StoreObservation::new(StoreContents::Header(canonical_header(1, 1)?))
+            .with_journal(JournalState::Recorded(recorded_step(1, 2, 1)?))
+            .with_rebuild(RebuildState::Absent)
+    );
+
+    env.execute_sql(
+        "ALTER TABLE {schema}.schema_migrations DISABLE ROW LEVEL SECURITY;
+         DELETE FROM {schema}.schema_migrations;
+         INSERT INTO {schema}.store_header VALUES (2, 'canonical', 'zcash-regtest', 1, 1);
+         ALTER TABLE {schema}.store_header ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY first_only ON {schema}.store_header FOR SELECT USING (id = 1);",
+    )
+    .await?;
+    assert_eq!(
+        count_as(config, "SELECT count(*) FROM {schema}.store_header").await?,
+        1
+    );
+    assert_denied_through_both(env, config, "hidden duplicate header").await?;
+
+    // Without the policy the role sees both header rows.
+    env.execute_sql("ALTER TABLE {schema}.store_header DISABLE ROW LEVEL SECURITY")
+        .await?;
+    assert_eq!(
+        inspect_through_both(config).await?,
+        StoreObservation::new(StoreContents::Unrecognized)
+    );
+    Ok(())
+}
+
+/// Runs a counting query as the role behind `config`, with its default
+/// `row_security`.
+async fn count_as(config: &PostgresPoolConfig, sql_template: &str) -> Result<i64> {
+    let (client, connection) =
+        tokio_postgres::connect(config.database_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let sql = sql_template.replace("{schema}", &config.schema_name);
+    let count = client.query_one(&sql, &[]).await?.try_get(0)?;
+    drop(client);
+    driver.abort();
+    Ok(count)
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn catalog_lookups_ignore_the_role_search_path() -> Result<()> {
+    let env = PostgresTestEnv::setup("inspect_search_path").await?;
+    env.provision_header("canonical", regtest_name(), 1, 1)
+        .await?;
+    let (role, config) = create_login_role(&env, "search_path").await?;
+    let outcome = search_path_cases(&env, &role, &config).await;
+    env.execute_sql(
+        "DROP SCHEMA IF EXISTS {schema}_shadow CASCADE; DROP SCHEMA IF EXISTS {schema} CASCADE",
+    )
+    .await?;
+    drop_role(&env, &role).await?;
+    outcome
+}
+
+async fn search_path_cases(
+    env: &PostgresTestEnv,
+    role: &str,
+    config: &PostgresPoolConfig,
+) -> Result<()> {
+    let honest = StoreObservation::new(StoreContents::Header(canonical_header(1, 1)?))
+        .with_journal(JournalState::Absent)
+        .with_rebuild(RebuildState::Absent);
+    env.execute_sql(&format!(
+        "CREATE SCHEMA {{schema}}_shadow;
+         GRANT USAGE ON SCHEMA {{schema}}, {{schema}}_shadow TO {role};
+         GRANT SELECT ON {{schema}}.store_header, {{schema}}.schema_migrations TO {role};
+         ALTER ROLE {role} SET search_path = {{schema}}_shadow, pg_catalog;
+         CREATE FUNCTION {{schema}}_shadow.format_type(OID, TEXT) RETURNS TEXT
+           LANGUAGE sql AS $$ SELECT 'text' $$;"
+    ))
+    .await?;
+    // The role's own unqualified call resolves to the shadow, which would
+    // report every header column as text.
+    assert_eq!(
+        count_as(
+            config,
+            "SELECT count(*) FROM pg_attribute \
+             WHERE attrelid = '{schema}.store_header'::regclass AND attnum > 0 \
+               AND format_type(atttypid, NULL) = 'text'"
+        )
+        .await?,
+        5
+    );
+    assert_eq!(inspect_through_both(config).await?, honest, "function");
+
+    // A table named after a catalog hides the schema from the role.
+    env.execute_sql(&format!(
+        "CREATE TABLE {{schema}}_shadow.pg_namespace (oid OID, nspname NAME);
+         GRANT SELECT ON {{schema}}_shadow.pg_namespace TO {role};"
+    ))
+    .await?;
+    assert_eq!(
+        count_as(config, "SELECT count(*) FROM pg_namespace").await?,
+        0
+    );
+    assert_eq!(inspect_through_both(config).await?, honest, "table");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_ledger_rewritten_after_the_snapshot_is_read_again_not_taken_as_empty() -> Result<()> {
+    // Each rewrite keeps the unfinished step, but a snapshot taken before it
+    // commits sees the rewritten table as empty.
+    let rewrites = [
+        (
+            "truncate",
+            "TRUNCATE {schema}.schema_migrations;
+             INSERT INTO {schema}.schema_migrations
+               (from_schema, to_schema, compat_floor, step_checksum)
+               VALUES (1, 2, 1, decode('5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a', 'hex'))",
+        ),
+        (
+            "alter",
+            // A type that needs a conversion function rewrites every row.
+            "ALTER TABLE {schema}.schema_migrations ALTER COLUMN started_at TYPE TEXT",
+        ),
+        (
+            // The snapshot's table keeps its OID and storage under another
+            // name, and the name now resolves to a table it cannot see.
+            "rename_and_replace",
+            "ALTER TABLE {schema}.schema_migrations RENAME TO schema_migrations_old;
+             CREATE TABLE {schema}.schema_migrations
+               (LIKE {schema}.schema_migrations_old INCLUDING ALL);
+             INSERT INTO {schema}.schema_migrations
+               SELECT * FROM {schema}.schema_migrations_old",
+        ),
+    ];
+    for (slug, rewrite) in rewrites {
+        let env = PostgresTestEnv::setup(&format!("inspect_rewrite_{slug}")).await?;
+        env.provision_header("canonical", regtest_name(), 1, 1)
+            .await?;
+        env.record_step(1, 2, 1, false).await?;
+        let observation = inspect_during(&env, rewrite, "schema_migrations").await;
+        env.cleanup().await?;
+        assert_eq!(
+            observation?,
+            StoreObservation::new(StoreContents::Header(canonical_header(1, 1)?))
+                .with_journal(JournalState::Recorded(recorded_step(1, 2, 1)?))
+                .with_rebuild(RebuildState::Absent),
+            "{slug}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_schema_dropped_after_the_snapshot_is_read_again_not_an_error() -> Result<()> {
+    let env = PostgresTestEnv::setup("inspect_dropped_schema").await?;
+    env.provision_header("canonical", regtest_name(), 1, 1)
+        .await?;
+    env.record_step(1, 2, 1, false).await?;
+    // The snapshot lists the schema; once the drop commits, locking the
+    // header finds no schema under its name.
+    let observation = inspect_during(&env, "DROP SCHEMA {schema} CASCADE", "store_header").await;
+    env.cleanup().await?;
+    assert_eq!(observation?, StoreObservation::new(StoreContents::Empty));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn indexed_tables_and_out_of_line_values_are_read_as_the_snapshot_found_them() -> Result<()> {
+    // Planning a read locks the table's indexes until the transaction ends,
+    // and fetching an out-of-line value locks its TOAST table and index;
+    // none of them is another relation the name led to.
+    let indexes = "ALTER TABLE {schema}.store_header ADD PRIMARY KEY (id);
+         CREATE INDEX ON {schema}.schema_migrations (from_schema, to_schema);
+         ALTER TABLE {schema}.store_header ALTER COLUMN identity SET STORAGE EXTERNAL;";
+    let env = PostgresTestEnv::setup("inspect_indexed").await?;
+    let outcome = async {
+        env.provision_header("canonical", regtest_name(), 1, 1)
+            .await?;
+        env.execute_sql(indexes).await?;
+        env.record_step(1, 2, 1, false).await?;
+        let fenced = env.inspect_unchanged().await?;
+        // An identity stored out of line in the TOAST table.
+        env.execute_sql("UPDATE {schema}.store_header SET identity = repeat('canonical', 1000)")
+            .await?;
+        let toasted = env.inspect_unchanged().await?;
+        Ok::<_, eyre::Report>((fenced, toasted))
+    }
+    .await;
+    env.cleanup().await?;
+    let (fenced, toasted) = outcome?;
+    assert_eq!(
+        fenced,
+        StoreObservation::new(StoreContents::Header(canonical_header(1, 1)?))
+            .with_journal(JournalState::Recorded(recorded_step(1, 2, 1)?))
+            .with_rebuild(RebuildState::Absent)
+    );
+    assert_eq!(
+        toasted,
+        StoreObservation::new(StoreContents::InvalidHeader {
+            defect: HeaderDefect::UnknownIdentity
+        })
+    );
+    Ok(())
+}
+
+/// Runs `rewrite` in a second connection's open transaction, starts an
+/// inspection, and commits the rewrite only once the inspection, past its
+/// snapshot, waits for `table`.
+async fn inspect_during(
+    env: &PostgresTestEnv,
+    rewrite: &str,
+    table: &str,
+) -> Result<StoreObservation> {
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let outcome = async {
+        client
+            .batch_execute(&format!(
+                "BEGIN; {}",
+                rewrite.replace("{schema}", &env.schema_name)
+            ))
+            .await?;
+        let config = env.read_pool_config();
+        let inspection = tokio::spawn(async move { inspect_canonical_store(&config).await });
+        let waiting = format!(
+            "SELECT count(*) FROM pg_locks \
+             WHERE relation = '{{schema}}.{table}'::regclass AND NOT granted"
+        );
+        let mut polls = 0;
+        while count_as(&env.write_pool_config(), &waiting).await? == 0 {
+            polls += 1;
+            if polls > 500 || inspection.is_finished() {
+                client.batch_execute("ROLLBACK").await?;
+                return Err(eyre!("inspection never waited for {table}"));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        client.batch_execute("COMMIT").await?;
+        Ok(inspection.await??)
+    }
+    .await;
+    drop(client);
+    driver.abort();
+    outcome
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn only_a_canonical_header_needs_its_ledger_readable() -> Result<()> {
+    let env = PostgresTestEnv::setup("inspect_ledger_grant").await?;
+    env.provision_header("wallet", regtest_name(), 1, 1).await?;
+    env.record_step(1, 2, 1, false).await?;
+    let (role, config) = create_login_role(&env, "ledger_grant").await?;
+    let outcome = ledger_grant_cases(&env, &role, &config).await;
+    env.execute_sql("DROP SCHEMA IF EXISTS {schema} CASCADE")
+        .await?;
+    drop_role(&env, &role).await?;
+    outcome
+}
+
+async fn ledger_grant_cases(
+    env: &PostgresTestEnv,
+    role: &str,
+    config: &PostgresPoolConfig,
+) -> Result<()> {
+    env.execute_sql(&format!(
+        "GRANT USAGE ON SCHEMA {{schema}} TO {role};
+         GRANT SELECT ON {{schema}}.store_header TO {role};"
+    ))
+    .await?;
+    // The role can neither read nor lock the ledger.
+    assert!(
+        count_as(config, "SELECT count(*) FROM {schema}.schema_migrations")
+            .await
+            .is_err()
+    );
+    let regtest = regtest_name();
+    let wallet = StoreHeader::new(
+        StoreIdentity::Wallet,
+        NETWORK,
+        schema_version(1)?,
+        schema_version(1)?,
+    )
+    .ok_or_else(|| eyre!("invalid header"))?;
+    let replace = "DELETE FROM {schema}.store_header;";
+    // A header that is not canonical, or not one valid row, is classified
+    // without ever locking or reading the ledger, so the same observation
+    // comes back as for the owner.
+    let cases = [
+        (
+            "derived",
+            format!(
+                "{replace} INSERT INTO {{schema}}.store_header VALUES (1, 'wallet', '{regtest}', 1, 1)"
+            ),
+            StoreObservation::new(StoreContents::Header(wallet))
+                .with_journal(JournalState::Unreadable)
+                .with_rebuild(RebuildState::Absent),
+        ),
+        (
+            "malformed",
+            format!(
+                "{replace} INSERT INTO {{schema}}.store_header VALUES (1, 'canonical', 'zcash-moon', 1, 1)"
+            ),
+            StoreObservation::new(StoreContents::InvalidHeader {
+                defect: HeaderDefect::UnknownNetwork,
+            }),
+        ),
+        (
+            "zero",
+            replace.to_owned(),
+            StoreObservation::new(StoreContents::Unrecognized),
+        ),
+        (
+            "multiple",
+            format!(
+                "{replace} INSERT INTO {{schema}}.store_header VALUES \
+                 (1, 'canonical', '{regtest}', 1, 1), (2, 'canonical', '{regtest}', 1, 1)"
+            ),
+            StoreObservation::new(StoreContents::Unrecognized),
+        ),
+    ];
+    for (case, sql, expected) in cases {
+        env.execute_sql(&sql).await?;
+        let before = env.fingerprint().await?;
+        assert_eq!(inspect_through_both(config).await?, expected, "{case}");
+        assert_eq!(env.inspect().await?, expected, "{case}: owner");
+        assert_eq!(env.fingerprint().await?, before, "{case}");
+    }
+
+    // A canonical header's ledger must be read, so the missing grant is an
+    // error, never an observation.
+    env.execute_sql(&format!(
+        "{replace} INSERT INTO {{schema}}.store_header VALUES (1, 'canonical', '{regtest}', 1, 1)"
+    ))
+    .await?;
+    assert_denied_through_both(env, config, "canonical").await?;
+    env.execute_sql(&format!(
+        "GRANT SELECT ON {{schema}}.schema_migrations TO {role}"
+    ))
+    .await?;
+    assert_eq!(
+        inspect_through_both(config).await?,
+        StoreObservation::new(StoreContents::Header(canonical_header(1, 1)?))
+            .with_journal(JournalState::Recorded(recorded_step(1, 2, 1)?))
+            .with_rebuild(RebuildState::Absent)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn partitioned_or_inherited_metadata_tables_are_refused() -> Result<()> {
+    const HEADER_COLUMNS: &str =
+        "(id SMALLINT, identity TEXT, network TEXT, schema_version INT4, compat_floor INT4)";
+    const LEDGER_COLUMNS: &str = "(from_schema INT4, to_schema INT4, compat_floor INT4, \
+         step_checksum BYTEA, completed_units INT8, total_units INT8, \
+         started_at TIMESTAMPTZ DEFAULT now(), finished_at TIMESTAMPTZ)";
+    let regtest = regtest_name();
+    let header_row = format!("(1, 'canonical', '{regtest}', 1, 1)");
+    let unfinished = format!("(1, 2, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'))");
+    let step_columns = "(from_schema, to_schema, compat_floor, step_checksum)";
+
+    // Rows in a child are outside the parent's own storage, so a header
+    // table with children cannot name one store.
+    let headers = [
+        (
+            "header_partitioned",
+            format!(
+                "CREATE SCHEMA {{schema}};
+                 CREATE TABLE {{schema}}.store_header {HEADER_COLUMNS} PARTITION BY LIST (id);
+                 CREATE TABLE {{schema}}.store_header_one PARTITION OF {{schema}}.store_header
+                   FOR VALUES IN (1);
+                 CREATE TABLE {{schema}}.schema_migrations {LEDGER_COLUMNS};
+                 INSERT INTO {{schema}}.store_header VALUES {header_row};"
+            ),
+        ),
+        (
+            "header_inherited",
+            format!(
+                "{OWNER_TABLES}
+                 INSERT INTO {{schema}}.store_header VALUES {header_row};
+                 CREATE TABLE {{schema}}.store_header_child () INHERITS ({{schema}}.store_header);
+                 INSERT INTO {{schema}}.store_header_child VALUES (2, 'canonical', '{regtest}', 1, 1);"
+            ),
+        ),
+    ];
+    for (case, sql) in headers {
+        let env = PostgresTestEnv::setup(&format!("inspect_{case}")).await?;
+        env.execute_sql(&sql).await?;
+        let observation = env.inspect_unchanged().await;
+        env.cleanup().await?;
+        assert_eq!(
+            observation?,
+            StoreObservation::new(StoreContents::Unrecognized),
+            "{case}"
+        );
+    }
+
+    // A ledger with children could hide an unfinished step in a child.
+    let ledgers = [
+        (
+            "ledger_partitioned",
+            format!(
+                "CREATE SCHEMA {{schema}};
+                 CREATE TABLE {{schema}}.store_header {HEADER_COLUMNS};
+                 CREATE TABLE {{schema}}.schema_migrations {LEDGER_COLUMNS}
+                   PARTITION BY LIST (to_schema);
+                 CREATE TABLE {{schema}}.schema_migrations_two
+                   PARTITION OF {{schema}}.schema_migrations FOR VALUES IN (2);
+                 INSERT INTO {{schema}}.store_header VALUES {header_row};
+                 INSERT INTO {{schema}}.schema_migrations {step_columns} VALUES {unfinished};"
+            ),
+        ),
+        (
+            "ledger_inherited",
+            format!(
+                "{OWNER_TABLES}
+                 INSERT INTO {{schema}}.store_header VALUES {header_row};
+                 CREATE TABLE {{schema}}.schema_migrations_child ()
+                   INHERITS ({{schema}}.schema_migrations);
+                 INSERT INTO {{schema}}.schema_migrations_child {step_columns}
+                   VALUES {unfinished};"
+            ),
+        ),
+    ];
+    for (case, sql) in ledgers {
+        let env = PostgresTestEnv::setup(&format!("inspect_{case}")).await?;
+        env.execute_sql(&sql).await?;
+        let observation = env.inspect_unchanged().await;
+        env.cleanup().await?;
+        assert_unreadable_ledger(observation?, canonical_header(1, 1)?, case)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_read_column_must_be_stored_and_other_columns_may_be_computed() -> Result<()> {
+    let env = PostgresTestEnv::setup("inspect_generated").await?;
+    let virtual_columns = count_as(
+        &env.write_pool_config(),
+        "SELECT current_setting('server_version_num')::int8",
+    )
+    .await?
+        >= 180_000;
+    env.cleanup().await?;
+    // A stored generated column keeps its values in the table's storage,
+    // and changing its expression rewrites the table.
+    let mut opens = vec![(
+        "stored",
+        "ALTER TABLE {schema}.store_header DROP COLUMN identity,
+             ADD COLUMN identity TEXT GENERATED ALWAYS AS (lower(source)) STORED;
+         ALTER TABLE {schema}.schema_migrations DROP COLUMN finished_at,
+             ADD COLUMN finished_at TIMESTAMPTZ GENERATED ALWAYS AS (to_timestamp(0)) STORED;",
+    )];
+    // PostgreSQL 18 computes a virtual column on every read, so only a
+    // column inspection never reads may be one.
+    let mut refused = Vec::new();
+    if virtual_columns {
+        opens.push((
+            "virtual addition",
+            "ALTER TABLE {schema}.store_header DROP COLUMN identity,
+                 ADD COLUMN identity TEXT GENERATED ALWAYS AS (lower(source)) STORED,
+                 ADD COLUMN label TEXT GENERATED ALWAYS AS (upper(source)) VIRTUAL;
+             ALTER TABLE {schema}.schema_migrations DROP COLUMN finished_at,
+                 ADD COLUMN finished_at TIMESTAMPTZ GENERATED ALWAYS AS (to_timestamp(0)) STORED,
+                 ADD COLUMN done BOOLEAN GENERATED ALWAYS AS (to_schema > from_schema) VIRTUAL;",
+        ));
+        refused.extend([
+            (
+                "virtual header column",
+                "ALTER TABLE {schema}.store_header DROP COLUMN identity,
+                     ADD COLUMN identity TEXT GENERATED ALWAYS AS (lower(source)) VIRTUAL;",
+            ),
+            (
+                "virtual ledger column",
+                "ALTER TABLE {schema}.store_header DROP COLUMN identity,
+                     ADD COLUMN identity TEXT GENERATED ALWAYS AS (lower(source)) STORED;
+                 ALTER TABLE {schema}.schema_migrations DROP COLUMN finished_at,
+                     ADD COLUMN finished_at TIMESTAMPTZ
+                         GENERATED ALWAYS AS (to_timestamp(0)) VIRTUAL;",
+            ),
+        ]);
+    }
+    for (case, columns) in opens.into_iter().chain(refused.iter().copied()) {
+        let env = PostgresTestEnv::setup("inspect_generated").await?;
+        let observation = async {
+            env.execute_sql(&generated_fixture(columns)).await?;
+            env.inspect_unchanged().await
+        }
+        .await;
+        env.cleanup().await?;
+        let observation = observation?;
+        let header = canonical_header(2, 1)?;
+        match case {
+            "virtual header column" => assert_eq!(
+                observation,
+                StoreObservation::new(StoreContents::Unrecognized),
+                "{case}"
+            ),
+            "virtual ledger column" => assert_unreadable_ledger(observation, header, case)?,
+            // The step ended at the header's schema, so the store opens.
+            _ => assert_eq!(
+                observation,
+                StoreObservation::new(StoreContents::Header(header))
+                    .with_journal(JournalState::Absent)
+                    .with_rebuild(RebuildState::Absent),
+                "{case}"
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// A Regtest canonical header at schema 2 whose identity comes from `source`,
+/// beside one step to schema 2, with `columns` applied in between.
+fn generated_fixture(columns: &str) -> String {
+    format!(
+        "{OWNER_TABLES}
+         ALTER TABLE {{schema}}.store_header ADD COLUMN source TEXT;
+         {columns}
+         INSERT INTO {{schema}}.store_header (id, source, network, schema_version, compat_floor)
+             VALUES (1, 'CANONICAL', '{}', 2, 1);
+         INSERT INTO {{schema}}.schema_migrations (from_schema, to_schema, compat_floor, step_checksum)
+             VALUES (1, 2, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'));",
+        regtest_name()
+    )
 }
