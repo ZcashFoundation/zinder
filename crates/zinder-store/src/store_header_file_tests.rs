@@ -93,10 +93,12 @@ fn no_damaged_byte_or_length_yields_a_header() -> Result<(), Box<dyn Error>> {
     for journal in [None, Some(journal(Some((3, 9)))?)] {
         let encoded = encode(header(2)?, Rebuild::Finished, journal);
         let refused = |bytes: &[u8]| {
-            matches!(
-                decode(bytes).active().contents(),
-                StoreContents::InvalidHeader { .. }
-            )
+            let found = decode(bytes);
+            let found = found.active();
+            // Nothing verified that no step or rebuild is unfinished.
+            matches!(found.contents(), StoreContents::InvalidHeader { .. })
+                && found.journal() == JournalState::Unreadable
+                && found.rebuild() == RebuildState::Unreadable
         };
         for index in 0..encoded.len() {
             for bit in 0..8 {
@@ -245,6 +247,58 @@ fn an_interrupted_replacement_keeps_the_previous_record() -> Result<(), Box<dyn 
         recorded(header(2)?, JournalState::Absent)
     );
     assert_eq!(fs::read_dir(store.path())?.count(), 1);
+    Ok(())
+}
+
+/// Writing through a link would damage the published record or another file
+/// before the rename.
+#[cfg(unix)]
+#[test]
+fn a_replacement_never_writes_through_a_leftover_link() -> Result<(), Box<dyn Error>> {
+    let outside = tempfile::tempdir()?;
+    let other = outside.path().join("other");
+    fs::write(&other, b"other")?;
+    let store = tempfile::tempdir()?;
+    let published = store.path().join(STORE_HEADER_FILE_NAME);
+    let temporary = store.path().join(TEMPORARY_FILE_NAME);
+    replace(store.path(), header(1)?, Rebuild::Finished, None)?;
+
+    fs::hard_link(&published, &temporary)?;
+    let held = fs::File::open(&published)?;
+    let length = held.metadata()?.len();
+    replace(
+        store.path(),
+        header(1)?,
+        Rebuild::Finished,
+        Some(journal(None)?),
+    )?;
+    assert_eq!(held.metadata()?.len(), length);
+
+    std::os::unix::fs::symlink(&other, &temporary)?;
+    replace(store.path(), header(2)?, Rebuild::Finished, None)?;
+    assert_eq!(fs::read(&other)?, b"other");
+    assert!(fs::symlink_metadata(&published)?.is_file());
+    assert_eq!(
+        observed(store.path())?,
+        recorded(header(2)?, JournalState::Absent)
+    );
+    Ok(())
+}
+
+/// An interrupted first record leaves a regular file. Anything else under that
+/// name was put there by something else, so the location is not empty.
+#[test]
+fn only_a_regular_temporary_file_is_an_interrupted_record() -> Result<(), Box<dyn Error>> {
+    let unrecognized = StoreObservation::new(StoreContents::Unrecognized);
+    let store = tempfile::tempdir()?;
+    fs::create_dir(store.path().join(TEMPORARY_FILE_NAME))?;
+    assert_eq!(observed(store.path())?, unrecognized);
+    #[cfg(unix)]
+    {
+        let store = tempfile::tempdir()?;
+        std::os::unix::fs::symlink("missing", store.path().join(TEMPORARY_FILE_NAME))?;
+        assert_eq!(observed(store.path())?, unrecognized);
+    }
     Ok(())
 }
 
