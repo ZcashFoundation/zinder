@@ -2864,6 +2864,18 @@ fn finished_evidence(
     )
 }
 
+/// `evidence` as an engine of `identity` reports it for a finished stage.
+///
+/// A materialized-view engine read no transition record and says so, while
+/// a wallet engine reports no progress at all.
+fn reported_by(identity: StoreIdentity, evidence: SourceEvidence) -> SourceEvidence {
+    if matches!(identity, StoreIdentity::MaterializedViews) {
+        evidence.with_transition_progress(TransitionProgress::Finished)
+    } else {
+        evidence
+    }
+}
+
 /// Source evidence whose stage cursor has `history`, and is otherwise
 /// current beside a READY active generation that applied through event 9.
 fn evidence_with_history(history: CursorHistory) -> TestResult<SourceEvidence> {

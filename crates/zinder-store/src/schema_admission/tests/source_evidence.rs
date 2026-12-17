@@ -22,7 +22,7 @@ fn standings() -> TestResult<Vec<(Option<SourceEvidence>, SourceStanding)>> {
             SourceStanding::Current,
         ),
         (
-            Some(evidence(SourceBinding::Matches, 12, 1, Some(9))?),
+            Some(finished_evidence(SourceBinding::Matches, 12, 1)?),
             SourceStanding::Current,
         ),
         (
@@ -448,8 +448,18 @@ fn an_active_readiness_edit_discards_lag_evidence() -> TestResult {
         let active = header(identity, 1, 1)?;
         let staged = header(identity, 2, 2)?;
         let context = derived_context(StoreEngine::RocksDb, identity, 2, 2)?;
-        let behind = evidence(SourceBinding::Matches, 8, 1, Some(9))?;
-        let unserved = evidence(SourceBinding::Matches, 8, 1, Some(7))?;
+        let behind = reported_by(identity, evidence(SourceBinding::Matches, 8, 1, Some(9))?);
+        // Past an active generation whose last transition finished, so a
+        // materialized-view stage is placed as a wallet stage is.
+        let floor = NonZeroU64::new(1).ok_or("a source retains a nonzero floor")?;
+        let unserved = reported_by(
+            identity,
+            SourceEvidence::new(CursorHistory::Verified, SourceBinding::Matches, 8, floor)
+                .with_active_cursor(
+                    ActiveCursor::new(CursorHistory::Verified, 7)
+                        .with_transition_progress(TransitionProgress::Finished),
+                ),
+        );
         let cases = [
             (RebuildState::Absent, behind, RebuildState::Unfinished),
             (RebuildState::Unfinished, unserved, RebuildState::Absent),

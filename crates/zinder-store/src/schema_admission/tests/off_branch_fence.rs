@@ -69,9 +69,12 @@ fn a_short_replacement_at_the_source_tip_is_promoted_after_restart() -> TestResu
         let context = derived_context(StoreEngine::RocksDb, identity, 1, 1)?;
         for history in REPLACED_HISTORIES {
             let label = format!("{identity:?} {history:?}");
-            let found = abandoned_fence(history, SOURCE_TIP, Some(SOURCE_TIP))?;
+            let found = reported_by(
+                identity,
+                abandoned_fence(history, SOURCE_TIP, Some(SOURCE_TIP))?,
+            );
             assert_eq!(
-                found.standing(StoreIdentity::Wallet, true),
+                found.standing(identity, true),
                 SourceStanding::Current,
                 "{label}"
             );
@@ -301,10 +304,22 @@ fn a_verified_active_cursor_keeps_comparing_event_numbers() -> TestResult {
     for identity in DERIVED {
         let active = header(identity, 1, 1)?;
         let context = derived_context(StoreEngine::RocksDb, identity, 1, 1)?;
+        // A view engine reports both generations' finished transitions, so
+        // the later event places the view stage as it does a wallet stage.
+        let found = match identity {
+            StoreIdentity::MaterializedViews => reported_by(
+                identity,
+                stage(
+                    110,
+                    shared.with_transition_progress(TransitionProgress::Finished),
+                ),
+            ),
+            StoreIdentity::Wallet | StoreIdentity::Canonical => past_fork,
+        };
         let observation = StoreObservation::new(StoreContents::Header(active))
             .with_rebuild_trigger(RebuildTrigger::FenceDiverged)
             .with_staged_generation(ready(active))
-            .with_staged_source_evidence(past_fork);
+            .with_staged_source_evidence(found);
         assert_eq!(
             context
                 .assess(observation)
@@ -349,7 +364,15 @@ fn the_status_document_reports_the_tip_proof_inside_the_evidence() -> TestResult
     for identity in DERIVED {
         let active = header(identity, 1, 1)?;
         let context = derived_context(StoreEngine::RocksDb, identity, 1, 1)?;
-        let found = abandoned_fence(CursorHistory::EventDiffers, SOURCE_TIP, Some(SOURCE_TIP))?;
+        let found = reported_by(
+            identity,
+            abandoned_fence(CursorHistory::EventDiffers, SOURCE_TIP, Some(SOURCE_TIP))?,
+        );
+        // A view engine also reports the stage's finished transition.
+        let progress = match identity {
+            StoreIdentity::MaterializedViews => r#","transition":"finished""#,
+            StoreIdentity::Wallet | StoreIdentity::Canonical => "",
+        };
         let assessment = context.assess(restarted_replacement(
             active,
             CursorHistory::EventDiffers,
@@ -357,11 +380,14 @@ fn the_status_document_reports_the_tip_proof_inside_the_evidence() -> TestResult
         )?);
         let document = json(&assessment)?;
         assert!(
-            document.contains(concat!(
-                r#""staged_source":{"history":"verified","binding":"matches","#,
-                r#""applied_event":104,"oldest_retained_event":1,"source_tip_event":104,"#,
-                r#""active_cursor":{"history":"event_differs","applied_event":105,"#,
-                r#""fence_order":"active_off_branch"}},"staged_standing":"current","#
+            document.contains(&format!(
+                concat!(
+                    r#""staged_source":{{"history":"verified","binding":"matches","#,
+                    r#""applied_event":104,"oldest_retained_event":1,"source_tip_event":104,"#,
+                    r#""active_cursor":{{"history":"event_differs","applied_event":105,"#,
+                    r#""fence_order":"active_off_branch"}}{}}},"staged_standing":"current","#
+                ),
+                progress
             )),
             "{identity:?}: {document}"
         );

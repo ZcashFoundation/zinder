@@ -1,16 +1,21 @@
-//! A level materialized-view cursor promotes nothing without proof of the
+//! A materialized-view cursor promotes nothing without proof of the
 //! published position.
 //!
 //! A view transition wider than one replay batch publishes rows batch by
-//! batch and advances the event cursor only with its last batch, so two
-//! generations at the same verified event can publish different
-//! positions. Beside a READY active generation whose verified cursor is
-//! level with the stage's, a materialized-view stage switches only on a
-//! comparison of published positions or when both generations report a
-//! finished transition. A stage partway through a transition never
-//! switches, and an explicit `FenceOrder::Behind` never lets any stage
-//! switch. A wallet applies each event in one commit, so its level cursor
-//! is its position, as before.
+//! batch and advances the event cursor only with its last batch, and one
+//! synthetic transition can span several events, so two generations can
+//! publish positions their verified events do not order. A
+//! materialized-view stage switches only when it reports a finished
+//! transition itself, with or without a READY active generation. Beside a
+//! READY active generation whose verified cursor is level with the
+//! stage's, it then switches only on a comparison of published positions
+//! or when the active generation reports a finished transition too. Past
+//! an active cursor, a later event places it only beside a finished active
+//! transition, and otherwise only an explicit published position does. A
+//! stage partway through a transition never switches, an explicit
+//! `FenceOrder::Behind` never lets any stage switch, and a lower verified
+//! event always leaves it behind. A wallet applies each event in one
+//! commit, so its cursor is its position, as before.
 
 use super::*;
 
@@ -56,6 +61,12 @@ fn level_cases() -> TestResult<Vec<(&'static str, SourceEvidence, SourceStanding
     Ok(vec![
         ("no proof", level(9, None, None, None)?, Unknown, Current),
         (
+            "no stage progress beside a finished active generation",
+            level(9, None, Some(FINISHED), None)?,
+            Unknown,
+            Current,
+        ),
+        (
             "only the stage finished",
             level(9, Some(FINISHED), None, None)?,
             Unknown,
@@ -75,8 +86,14 @@ fn level_cases() -> TestResult<Vec<(&'static str, SourceEvidence, SourceStanding
         ),
         (
             "published at or ahead",
-            level(9, None, None, Some(FenceOrder::AtOrAhead))?,
+            level(9, Some(FINISHED), None, Some(FenceOrder::AtOrAhead))?,
             Current,
+            Current,
+        ),
+        (
+            "published at or ahead, without stage progress",
+            level(9, None, None, Some(FenceOrder::AtOrAhead))?,
+            Unknown,
             Current,
         ),
         (
@@ -99,7 +116,7 @@ fn level_cases() -> TestResult<Vec<(&'static str, SourceEvidence, SourceStanding
 /// stage get.
 fn ordered_cases() -> TestResult<Vec<(&'static str, SourceEvidence, SourceStanding, SourceStanding)>>
 {
-    use SourceStanding::{BehindActive, Current, TransitionUnfinished};
+    use SourceStanding::{BehindActive, TransitionUnfinished};
     Ok(vec![
         (
             "explicitly behind",
@@ -131,25 +148,90 @@ fn ordered_cases() -> TestResult<Vec<(&'static str, SourceEvidence, SourceStandi
             TransitionUnfinished,
             TransitionUnfinished,
         ),
-        // Strictly ordered verified events still decide without proof.
-        (
-            "a later event",
-            level(12, None, None, None)?,
-            Current,
-            Current,
-        ),
+        // A lower verified event is behind whatever else is known.
         (
             "an earlier event",
             level(8, Some(FINISHED), Some(FINISHED), None)?,
             BehindActive,
             BehindActive,
         ),
+        (
+            "an earlier event without proof",
+            level(8, None, Some(UNFINISHED), Some(FenceOrder::AtOrAhead))?,
+            BehindActive,
+            BehindActive,
+        ),
+    ])
+}
+
+/// Every case of a stage whose verified event is past the active one, with
+/// the standing a materialized-view stage and a wallet stage get.
+///
+/// One synthetic view transition can span several events, so the active
+/// generation's rows can lead its cursor past the stage's later event. A
+/// later event places a view stage only beside a finished active
+/// transition, and otherwise only an explicit published position does.
+fn later_cases() -> TestResult<Vec<(&'static str, SourceEvidence, SourceStanding, SourceStanding)>>
+{
+    use SourceStanding::{Current, Unknown};
+    Ok(vec![
+        (
+            "a later event without proof",
+            level(12, None, None, None)?,
+            Unknown,
+            Current,
+        ),
+        (
+            "a later finished stage beside unreported active progress",
+            level(12, Some(FINISHED), None, None)?,
+            Unknown,
+            Current,
+        ),
+        (
+            "a later finished stage beside an unfinished active transition",
+            level(12, Some(FINISHED), Some(UNFINISHED), None)?,
+            Unknown,
+            Current,
+        ),
+        (
+            "a later stage without progress beside a finished active generation",
+            level(12, None, Some(FINISHED), None)?,
+            Unknown,
+            Current,
+        ),
+        (
+            "a later finished pair",
+            level(12, Some(FINISHED), Some(FINISHED), None)?,
+            Current,
+            Current,
+        ),
+        (
+            "a later finished stage published ahead of an unfinished one",
+            level(
+                12,
+                Some(FINISHED),
+                Some(UNFINISHED),
+                Some(FenceOrder::AtOrAhead),
+            )?,
+            Current,
+            Current,
+        ),
+        (
+            "a later stage published ahead, without stage progress",
+            level(12, None, Some(UNFINISHED), Some(FenceOrder::AtOrAhead))?,
+            Unknown,
+            Current,
+        ),
     ])
 }
 
 #[test]
 fn a_level_view_cursor_needs_a_published_position_or_finished_transitions() -> TestResult {
-    for (label, found, views, wallet) in level_cases()?.into_iter().chain(ordered_cases()?) {
+    for (label, found, views, wallet) in level_cases()?
+        .into_iter()
+        .chain(ordered_cases()?)
+        .chain(later_cases()?)
+    {
         assert_eq!(found.standing(VIEWS, true), views, "views: {label}");
         assert_eq!(found.standing(WALLET, true), wallet, "wallet: {label}");
     }
@@ -160,7 +242,7 @@ fn a_level_view_cursor_needs_a_published_position_or_finished_transitions() -> T
 /// only against the source's tip, as it does a stage from another history.
 #[test]
 fn a_level_view_cursor_beside_an_abandoned_fence_follows_the_tip() -> TestResult {
-    let off_branch = level(9, None, None, Some(FenceOrder::ActiveOffBranch))?;
+    let off_branch = level(9, Some(FINISHED), None, Some(FenceOrder::ActiveOffBranch))?;
     for (tip, standing) in [
         (Some(9), SourceStanding::Current),
         (Some(10), SourceStanding::BehindSource),
@@ -169,6 +251,101 @@ fn a_level_view_cursor_beside_an_abandoned_fence_follows_the_tip() -> TestResult
     ] {
         let found = tip.map_or(off_branch, |tip| off_branch.with_source_tip_event(tip));
         assert_eq!(found.standing(VIEWS, true), standing, "tip {tip:?}");
+    }
+    // The tip places only a stage that reports its own finished transition.
+    let unreported = level(9, None, None, Some(FenceOrder::ActiveOffBranch))?;
+    assert_eq!(
+        unreported.with_source_tip_event(9).standing(VIEWS, true),
+        SourceStanding::Unknown
+    );
+    Ok(())
+}
+
+/// Past an active generation whose transition may still be running, an
+/// abandoned active fence places the view stage only against the source's
+/// tip, never by its later event alone.
+#[test]
+fn a_later_view_cursor_beside_an_abandoned_running_transition_follows_the_tip() -> TestResult {
+    for active_progress in [None, Some(UNFINISHED)] {
+        let off_branch = level(
+            12,
+            Some(FINISHED),
+            active_progress,
+            Some(FenceOrder::ActiveOffBranch),
+        )?;
+        for (tip, standing) in [
+            (Some(12), SourceStanding::Current),
+            (Some(13), SourceStanding::BehindSource),
+            (Some(11), SourceStanding::Unknown),
+            (None, SourceStanding::Unknown),
+        ] {
+            let found = tip.map_or(off_branch, |tip| off_branch.with_source_tip_event(tip));
+            assert_eq!(
+                found.standing(VIEWS, true),
+                standing,
+                "active {active_progress:?} tip {tip:?}"
+            );
+            assert_eq!(
+                found.standing(WALLET, true),
+                SourceStanding::Current,
+                "wallet: active {active_progress:?} tip {tip:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A view stage needs its finished transition even beside no READY active
+/// generation.
+///
+/// There is no served position to fall behind, but a materialized-view
+/// stage still switches only once it reports its own finished transition.
+/// A wallet stage switches as before.
+#[test]
+fn a_view_stage_beside_no_ready_active_generation_needs_its_finished_transition() -> TestResult {
+    let floor = NonZeroU64::new(1).ok_or("a source retains a nonzero floor")?;
+    let unserved = SourceEvidence::new(CursorHistory::Verified, SourceBinding::Matches, 9, floor);
+    for (found, views) in [
+        (unserved, SourceStanding::Unknown),
+        (
+            unserved.with_transition_progress(UNFINISHED),
+            SourceStanding::TransitionUnfinished,
+        ),
+        (
+            unserved.with_transition_progress(FINISHED),
+            SourceStanding::Current,
+        ),
+    ] {
+        assert_eq!(found.standing(VIEWS, false), views, "{found:?}");
+    }
+    assert_eq!(unserved.standing(WALLET, false), SourceStanding::Current);
+
+    // A READY view stage beside an unfinished active generation is
+    // validated, not promoted, until it reports its finished transition.
+    let active = header(VIEWS, 1, 1)?;
+    let staged = header(VIEWS, 2, 2)?;
+    let context = derived_context(StoreEngine::RocksDb, VIEWS, 2, 2)?;
+    let pair = StoreObservation::new(StoreContents::Header(active))
+        .with_rebuild(RebuildState::Unfinished)
+        .with_staged_generation(GenerationObservation::new(StoreContents::Header(staged)));
+    for (found, work) in [
+        (unserved, SchemaWork::CheckStagedSource(staged)),
+        (
+            unserved.with_transition_progress(UNFINISHED),
+            SchemaWork::CatchUpDerived(staged),
+        ),
+        (
+            unserved.with_transition_progress(FINISHED),
+            SchemaWork::PromoteDerived(staged),
+        ),
+    ] {
+        assert_eq!(
+            context
+                .assess(pair.with_staged_source_evidence(found))
+                .disposition(AdmissionRole::Writer),
+            Disposition::Perform(work),
+            "{found:?}"
+        );
     }
     Ok(())
 }
@@ -265,6 +442,16 @@ fn a_ready_view_stage_at_a_level_cursor_switches_only_on_proof() -> TestResult {
             level(9, Some(UNFINISHED), Some(FINISHED), None)?,
             SchemaWork::CatchUpDerived(staged),
             "transition_unfinished",
+        ),
+        (
+            level(12, Some(FINISHED), Some(UNFINISHED), None)?,
+            SchemaWork::CheckStagedSource(staged),
+            "unknown",
+        ),
+        (
+            level(12, Some(FINISHED), Some(FINISHED), None)?,
+            SchemaWork::PromoteDerived(staged),
+            "current",
         ),
     ] {
         let assessment = context.assess(pair.with_staged_source_evidence(found));
