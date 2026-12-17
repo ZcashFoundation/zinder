@@ -235,8 +235,7 @@ fn describe_store(store: &JsonDocument) -> String {
                 .get("defect")
                 .map_or("unknown", |defect| text(defect, "kind"))
         ),
-        "pre_baseline" => "pre-baseline 0.x store, written before the 1.x frozen header".to_owned(),
-        "unrecognized" => "not a recognized Zinder store".to_owned(),
+        "unrecognized" => "unrecognized: no 1.x store header".to_owned(),
         other => other.to_owned(),
     }
 }
@@ -752,8 +751,7 @@ fn describe_rebuild_cause(cause: Option<&JsonDocument>) -> String {
         return "cause unknown".to_owned();
     };
     match text(cause, "kind") {
-        "pre_baseline" => "the store was written by 0.x, before the 1.x frozen header".to_owned(),
-        "unrecognized" => "the location holds data that is not a Zinder store".to_owned(),
+        "unrecognized" => "the location holds data without a 1.x store header: it is not a Zinder store, or a release before 1.0 wrote it".to_owned(),
         "invalid_header" => format!(
             "the header cannot be read ({})",
             cause
@@ -1059,17 +1057,9 @@ fn describe_document_remedy(document: &JsonDocument, remedy: &str) -> String {
         ("rocksdb", _) => "at an empty RocksDB path",
         _ => return describe_remedy(remedy).to_owned(),
     };
-    // A 0.x runtime never reads this assessment, so the refusal is this
-    // candidate binary's alone.
-    let existing = if document
-        .get("store")
-        .is_some_and(|store| text(store, "state") == "pre_baseline")
-    {
-        "the existing store stays untouched; this refusal is this candidate binary's alone, and a 0.x binary, which does not read this assessment, applies its own checks when it opens the store"
-    } else {
-        "the existing store stays untouched"
-    };
-    format!("to run this candidate binary, build the store again {location}; {existing}")
+    format!(
+        "to run this candidate binary, build the store again {location}; the existing store stays untouched"
+    )
 }
 
 /// The readiness effect, and for a retired READY active generation the
