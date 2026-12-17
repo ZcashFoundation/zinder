@@ -117,6 +117,96 @@ fn the_owner_stages_the_writers_exact_target() -> TestResult {
     Ok(())
 }
 
+/// Work an older binary is blocked on reports the recorded request's exact
+/// target once a request exists.
+///
+/// The READY schema-1 active generation sits beside an unfinished schema-3
+/// stage at floor 2 whose cursor expired. A schema-2 binary the stage's
+/// floor admits is blocked on replacing it. Before any request, the blocked
+/// work is the writer's request at the observed stage header. Once a
+/// schema-3 writer records its request at its own header with floor 3, the
+/// blocked work is the owner staging exactly that header, in either owner
+/// mode, and the status document reports it as the target.
+#[test]
+fn blocked_work_reports_the_recorded_requests_exact_target() -> TestResult {
+    let expired = evidence(SourceBinding::Matches, 8, 10, Some(9))?;
+    let unmet = vec![RefusalReason::RebuildUnfinished {
+        rebuild_schema: schema(3),
+    }];
+    for identity in DERIVED {
+        let active = header(identity, 1, 1)?;
+        let stage = header(identity, 3, 2)?;
+        let target = header(identity, 3, 3)?;
+        let failed = StoreObservation::new(StoreContents::Header(active))
+            .with_staged_generation(unfinished(stage))
+            .with_staged_source_evidence(expired);
+        let request = expired_request(target)?;
+        let recorded = failed.with_replacement_request(request);
+        let owners = [Actor::OwnerCommand, Actor::OwnerJob];
+        let contexts = postgres_contexts(2, 2, identity)?;
+        assert_eq!(
+            contexts.len(),
+            owners.len(),
+            "{identity:?}: both owner modes"
+        );
+        for (older, owner) in contexts.into_iter().zip(owners) {
+            let label = format!("{identity:?} {owner:?}");
+            let before = older.assess(failed);
+            assert_eq!(
+                before.decision(),
+                &AdmissionDecision::Blocked {
+                    actor: Actor::DerivedWriter,
+                    work: SchemaWork::RequestReplacement(expired_request(stage)?),
+                    unmet: unmet.clone(),
+                },
+                "{label}: without a request, the observed stage header"
+            );
+            let document = json(&before)?;
+            assert!(
+                document.contains(&format!(
+                    concat!(
+                        r#""replacement_request":null,"proposed_replacement_request":"#,
+                        r#"{{"target":{{"identity":"{}","network":"zcash-regtest","schema":3,"compat_floor":2}},"#,
+                        r#""reason":{{"staged_source":"cursor_expired"}}}},"#,
+                        r#""outcome":"blocked","code":"REBUILD_REQUIRED","serving":null,"#,
+                        r#""actor":"derived_writer","command":null,"work":"request_replacement","#,
+                        r#""target":{{"schema":3,"compat_floor":2}},"#
+                    ),
+                    identity.as_str()
+                )),
+                "{label}: {document}"
+            );
+            let after = older.assess(recorded);
+            assert_eq!(
+                after.decision(),
+                &AdmissionDecision::Blocked {
+                    actor: owner,
+                    work: SchemaWork::PrepareRebuild(target),
+                    unmet: unmet.clone(),
+                },
+                "{label}: a recorded request names the exact target"
+            );
+            let document = json(&after)?;
+            assert!(
+                document.contains(&format!(
+                    concat!(
+                        r#""replacement_request":{{"target":{{"identity":"{}","network":"zcash-regtest","#,
+                        r#""schema":3,"compat_floor":3}},"reason":{{"staged_source":"cursor_expired"}}}},"#,
+                        r#""proposed_replacement_request":null,"#,
+                        r#""outcome":"blocked","code":"REBUILD_REQUIRED","serving":null,"#
+                    ),
+                    identity.as_str()
+                )) && document.contains(concat!(
+                    r#""work":"prepare_rebuild","target":{"schema":3,"compat_floor":3},"#,
+                    r#""plan":null,"#
+                )),
+                "{label}: {document}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Requests whose target does not fit the pair they are bound to.
 ///
 /// Each case is a pair, a request recorded against it, and the defect.
