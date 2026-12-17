@@ -16,7 +16,9 @@
 //! row names, even a valid target the decision refuses as foreign or as not
 //! fitting the pair. Columns that are partly null or name no request a
 //! writer records damage the pointer, so the root is unrecognized and no
-//! role takes them for no request.
+//! role takes them for no request. A `replay_stopped` staged-source request
+//! for a wallet target is such a request: only a materialized-view
+//! generation holds a replay-stop marker.
 //!
 //! Everything comes from one repeatable-read, read-only transaction, so the
 //! pointer and both generations it names come from one snapshot even while a
@@ -91,9 +93,8 @@ const REQUEST_TRIGGERS: [RebuildTrigger; 4] = [
 /// Every staged standing of the shared model, in its order.
 ///
 /// Only those that require a fresh generation yield a request
-/// ([`ReplacementRequest::for_staged_source`]), so a recorded
-/// `replay_stopped` request decodes like every other, although a wallet
-/// generation's own evidence never reports [`SourceStanding::ReplayStopped`].
+/// ([`ReplacementRequest::for_staged_source`]), and only for a target whose
+/// store can report the standing ([`records_standing`]).
 const REQUEST_STANDINGS: [SourceStanding; 13] = [
     SourceStanding::Unknown,
     SourceStanding::Current,
@@ -610,8 +611,9 @@ impl RequestFields {
     /// fit the observed pair, is still a request: the decision refuses it
     /// with the matching defect. The reason must equal the serialized form
     /// of a request this binary can build for the target, so a standing
-    /// that never requires a fresh generation, an unknown name, or a value
-    /// cut at [`HEADER_TEXT_LIMIT`] matches nothing.
+    /// that never requires a fresh generation, one the target's store never
+    /// reports ([`records_standing`]), an unknown name, or a value cut at
+    /// [`HEADER_TEXT_LIMIT`] matches nothing.
     fn decode(self) -> Result<Option<ReplacementRequest>, MalformedRequest> {
         let fields = (
             self.identity,
@@ -653,10 +655,28 @@ fn requests_for(target: StoreHeader) -> impl Iterator<Item = ReplacementRequest>
         .into_iter()
         .map(move |trigger| ReplacementRequest::for_trigger(target, trigger))
         .chain(
-            REQUEST_STANDINGS.into_iter().filter_map(move |standing| {
-                ReplacementRequest::for_staged_source(target, standing)
-            }),
+            REQUEST_STANDINGS
+                .into_iter()
+                .filter(move |standing| records_standing(target.identity(), *standing))
+                .filter_map(move |standing| {
+                    ReplacementRequest::for_staged_source(target, standing)
+                }),
         )
+}
+
+/// Whether a stage of a store with `identity` can report `standing`, so a
+/// writer can record a staged-source request for it.
+///
+/// Only a materialized-view generation holds a replay-stop marker, so a
+/// wallet stage never reports [`SourceStanding::ReplayStopped`]. A wallet
+/// target with that reason is malformed rather than a request the decision
+/// would act on. Another identity's target with it is a valid foreign
+/// request, which the decision refuses by name.
+const fn records_standing(identity: StoreIdentity, standing: SourceStanding) -> bool {
+    !matches!(
+        (identity, standing),
+        (StoreIdentity::Wallet, SourceStanding::ReplayStopped)
+    )
 }
 
 /// Reads the single pointer row, or `None` when the pointer is damaged.
@@ -774,7 +794,7 @@ mod tests {
     use super::{
         BUILD_STATE_BUILDING, BUILD_STATE_READY, GenerationPointer, HEADER_TEXT_LIMIT,
         PointerFields, REQUEST_STANDINGS, REQUEST_TRIGGERS, RequestFields, readiness_state,
-        requests_for,
+        records_standing, requests_for,
     };
 
     const NO_REQUEST: RequestFields = RequestFields {
@@ -838,57 +858,114 @@ mod tests {
             .ok_or(())
     }
 
+    /// Request columns naming `identity` on `network` at schema 2, floor 1.
+    fn target_fields(
+        identity: StoreIdentity,
+        network: Network,
+        reason: &str,
+        detail: &str,
+    ) -> RequestFields {
+        RequestFields {
+            identity: Some(identity.as_str().to_owned()),
+            network: Some(zinder_core::wire::encode_zinder_native_chain_name(network).to_owned()),
+            ..request_fields(reason, detail)
+        }
+    }
+
     #[test]
     fn every_request_a_writer_records_round_trips_through_its_serialized_reason()
     -> Result<(), String> {
-        let target =
-            target(StoreIdentity::Wallet, Network::ZcashRegtest).ok_or("a valid target")?;
-        let requests: Vec<ReplacementRequest> = requests_for(target).collect();
         let requestable = REQUEST_STANDINGS
             .into_iter()
             .filter(|standing| standing.requires_fresh_generation())
             .count();
-        assert_eq!(requests.len(), REQUEST_TRIGGERS.len() + requestable);
-        for request in requests {
-            let Ok(serde_json::Value::Object(encoded)) = serde_json::to_value(request.reason())
-            else {
-                return Err(format!("{request:?} serializes as an object"));
-            };
-            let entries: Vec<_> = encoded.iter().collect();
-            let [(reason, serde_json::Value::String(detail))] = entries.as_slice() else {
-                return Err(format!("{request:?} serializes as one tag and detail"));
-            };
+        // A wallet stage never reports `replay_stopped`; a view stage does.
+        for (identity, unrecordable) in [
+            (StoreIdentity::Wallet, 1),
+            (StoreIdentity::MaterializedViews, 0),
+        ] {
+            let target = target(identity, Network::ZcashRegtest).ok_or("a valid target")?;
+            let requests: Vec<ReplacementRequest> = requests_for(target).collect();
             assert_eq!(
-                decoded_request(request_fields(reason, detail)),
-                Ok(Some(request)),
-                "{reason} {detail}"
+                requests.len(),
+                REQUEST_TRIGGERS.len() + requestable - unrecordable,
+                "{identity:?}"
             );
+            for request in requests {
+                let Ok(serde_json::Value::Object(encoded)) = serde_json::to_value(request.reason())
+                else {
+                    return Err(format!("{request:?} serializes as an object"));
+                };
+                let entries: Vec<_> = encoded.iter().collect();
+                let [(reason, serde_json::Value::String(detail))] = entries.as_slice() else {
+                    return Err(format!("{request:?} serializes as one tag and detail"));
+                };
+                assert_eq!(
+                    decoded_request(target_fields(
+                        identity,
+                        Network::ZcashRegtest,
+                        reason,
+                        detail
+                    )),
+                    Ok(Some(request)),
+                    "{identity:?} {reason} {detail}"
+                );
+            }
         }
         Ok(())
     }
 
     #[test]
-    fn a_replay_stopped_staged_source_request_decodes_for_any_valid_target() -> Result<(), String> {
+    fn only_a_wallet_target_never_records_a_replay_stopped_standing() {
+        for standing in REQUEST_STANDINGS {
+            assert_eq!(
+                records_standing(StoreIdentity::Wallet, standing),
+                standing != SourceStanding::ReplayStopped,
+                "{standing:?}"
+            );
+            for identity in [StoreIdentity::Canonical, StoreIdentity::MaterializedViews] {
+                assert!(
+                    records_standing(identity, standing),
+                    "{identity:?} {standing:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_replay_stopped_staged_source_request_decodes_only_for_a_foreign_identity()
+    -> Result<(), String> {
         for (identity, network) in [
-            (StoreIdentity::Wallet, Network::ZcashRegtest),
             (StoreIdentity::MaterializedViews, Network::ZcashRegtest),
-            (StoreIdentity::Wallet, Network::ZcashTestnet),
+            (StoreIdentity::MaterializedViews, Network::ZcashTestnet),
+            (StoreIdentity::Canonical, Network::ZcashRegtest),
         ] {
-            let fields = RequestFields {
-                identity: Some(identity.as_str().to_owned()),
-                network: Some(
-                    zinder_core::wire::encode_zinder_native_chain_name(network).to_owned(),
-                ),
-                ..request_fields("staged_source", "replay_stopped")
-            };
             let target = target(identity, network).ok_or("a valid target")?;
             let request =
                 ReplacementRequest::for_staged_source(target, SourceStanding::ReplayStopped)
                     .ok_or("a replay_stopped stage requires a fresh generation")?;
             assert_eq!(
-                decoded_request(fields),
+                decoded_request(target_fields(
+                    identity,
+                    network,
+                    "staged_source",
+                    "replay_stopped"
+                )),
                 Ok(Some(request)),
                 "{identity:?} {network:?}"
+            );
+        }
+        // A wallet stage never holds a replay-stop marker, on any network.
+        for network in [Network::ZcashRegtest, Network::ZcashTestnet] {
+            assert_eq!(
+                decoded_request(target_fields(
+                    StoreIdentity::Wallet,
+                    network,
+                    "staged_source",
+                    "replay_stopped"
+                )),
+                Err(()),
+                "{network:?}"
             );
         }
         Ok(())
@@ -1044,11 +1121,31 @@ mod tests {
         cases
     }
 
+    /// Complete request columns naming a standing the target's store never
+    /// reports: a wallet stage holds no replay-stop marker, on any network.
+    fn unreported_standings() -> Vec<(&'static str, RequestFields)> {
+        [Network::ZcashRegtest, Network::ZcashTestnet]
+            .into_iter()
+            .map(|network| {
+                (
+                    "wallet replay stopped",
+                    target_fields(
+                        StoreIdentity::Wallet,
+                        network,
+                        "staged_source",
+                        "replay_stopped",
+                    ),
+                )
+            })
+            .collect()
+    }
+
     #[test]
     fn a_partial_unknown_or_unrequestable_request_damages_the_pointer() {
         let mut cases = partial_requests();
         cases.extend(unrepresentable_requests());
-        assert_eq!(cases.len(), 8 + 14 + 5);
+        cases.extend(unreported_standings());
+        assert_eq!(cases.len(), 8 + 14 + 5 + 2);
         for (case, fields) in cases {
             assert_eq!(decoded_request(fields).map(|_| ()), Err(()), "{case}");
         }

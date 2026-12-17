@@ -302,6 +302,16 @@ fn misfits() -> Vec<Misfit> {
             wallet_values(1, 1, "staged_source", "cursor_expired"),
             RequestDefect::SchemaDiffers,
         ),
+        (
+            "materialized-views replay-stopped target beside a stage",
+            Some((2, 1)),
+            request_values(
+                ("materialized-views", regtest, 2, 1),
+                "staged_source",
+                "replay_stopped",
+            ),
+            RequestDefect::ForeignTarget,
+        ),
     ]
 }
 
@@ -431,6 +441,20 @@ fn oversized_or_unrequestable_requests() -> Vec<RecordedColumns> {
             None,
             wallet_values(1, 1, "staged_source", "cursor_expired"),
         ),
+        (
+            "wallet replay-stopped request",
+            stage,
+            wallet_values(2, 1, "staged_source", "replay_stopped"),
+        ),
+        (
+            "testnet wallet replay-stopped request",
+            stage,
+            request_values(
+                ("wallet", testnet_name(), 2, 1),
+                "staged_source",
+                "replay_stopped",
+            ),
+        ),
     ]
 }
 
@@ -481,5 +505,137 @@ async fn a_malformed_request_damages_the_pointer_and_never_reads_as_no_request()
             Some(unfinished(wallet_header(2, 1)?))
         )
     );
+    fixture.cleanup().await
+}
+
+/// A READY active generation at `active` beside an unfinished schema-2
+/// stage at floor 1, with a `replay_stopped` staged-source request for
+/// `target` at schema 2, floor 1 recorded.
+async fn serve_replay_stopped(
+    fixture: &WalletFixture,
+    active: (i32, i32),
+    target: (&str, &str),
+) -> Result<()> {
+    fixture.serve(active, Some((2, 1))).await?;
+    fixture
+        .record(&request_values(
+            (target.0, target.1, 2, 1),
+            "staged_source",
+            "replay_stopped",
+        ))
+        .await
+}
+
+/// A `replay_stopped` request for a materialized-view target is a valid
+/// foreign request.
+///
+/// A view stage can hold a replay-stop marker, so inspection reports the
+/// request beside the pair the pointer names. The decision refuses the
+/// writer and owner that would act on it as a foreign target in either
+/// owner mode, readers keep serving the READY active generation, and the
+/// status document names the request and the refusal, never a rebuild.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_replay_stopped_request_for_views_is_refused_as_foreign_while_readers_serve() -> Result<()>
+{
+    let fixture = WalletFixture::setup("winspect_req_views_stop").await?;
+    serve_replay_stopped(&fixture, (2, 1), ("materialized-views", regtest_name())).await?;
+    let active = wallet_header(2, 1)?;
+    let stage = wallet_header(2, 1)?;
+    let views = header(StoreIdentity::MaterializedViews, NETWORK, 2)?;
+    let request = ReplacementRequest::for_staged_source(views, SourceStanding::ReplayStopped)
+        .ok_or_else(|| eyre!("a stopped replay requires a fresh generation"))?;
+    let inspection = fixture.inspect().await?;
+    assert_eq!(
+        inspection.observation(),
+        pair(ready(active), Some(unfinished(stage))).with_replacement_request(request)
+    );
+    assert_eq!(
+        inspection.staged_generation().map(report),
+        Some((
+            fixture.second.as_str(),
+            GenerationSlot::Staged,
+            unfinished(stage)
+        ))
+    );
+    let refused = RefusalReason::ReplacementRequestInvalid {
+        request_defect: RequestDefect::ForeignTarget,
+    };
+    for (owner, context) in owner_modes(&support(2, 1)?) {
+        let assessment = context.assess(inspection.observation());
+        for role in [AdmissionRole::Writer, AdmissionRole::SchemaOwner] {
+            assert_eq!(
+                assessment.disposition(role),
+                Disposition::Refuse(refused.clone()),
+                "{owner:?} {role:?}"
+            );
+        }
+        assert_serving(
+            &assessment,
+            AdmissionRole::Reader,
+            active,
+            &format!("{owner:?}"),
+        );
+        let document = json(&assessment)?;
+        assert!(
+            document.contains(&recorded_json(request)?)
+                && document.contains(r#""reason":{"staged_source":"replay_stopped"}"#)
+                && document.contains(
+                    r#""remedy":"clear_replacement_request","refusal":{"request_defect":"foreign_target"}}"#
+                )
+                && !document.contains("prepare_rebuild"),
+            "{owner:?}: {document}"
+        );
+    }
+    fixture.cleanup().await
+}
+
+/// A `replay_stopped` request for a wallet target damages the pointer.
+///
+/// A wallet stage never holds a replay-stop marker, so no wallet writer
+/// records the request. Were it decoded, the owner would stage it; instead
+/// inspection reports the root as unrecognized and names no generation,
+/// every role refuses in either owner mode, and the status document names
+/// neither the request nor a rebuild.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_replay_stopped_request_for_a_wallet_damages_the_pointer() -> Result<()> {
+    let fixture = WalletFixture::setup("winspect_req_wallet_stop").await?;
+    let active = wallet_header(1, 1)?;
+    let stage = wallet_header(2, 1)?;
+    let wallet = wallet_header(2, 1)?;
+    let impossible = ReplacementRequest::for_staged_source(wallet, SourceStanding::ReplayStopped)
+        .ok_or_else(|| eyre!("a stopped replay requires a fresh generation"))?;
+    // The pair with the request decoded would authorize a rebuild.
+    let decoded = pair(ready(active), Some(unfinished(stage))).with_replacement_request(impossible);
+    assert_eq!(
+        assess(support(2, 1)?, &decoded).disposition(AdmissionRole::SchemaOwner),
+        Disposition::Perform(SchemaWork::PrepareRebuild(wallet))
+    );
+    let unrecognized = StoreObservation::new(StoreContents::Unrecognized);
+    let refused = RefusalReason::RebuildRequired {
+        cause: RebuildCause::Unrecognized,
+    };
+    for network in [regtest_name(), testnet_name()] {
+        serve_replay_stopped(&fixture, (1, 1), ("wallet", network)).await?;
+        let inspection = fixture.inspect().await?;
+        assert_eq!(inspection.observation(), unrecognized, "{network}");
+        assert_eq!(inspection.active_generation(), None, "{network}");
+        assert_eq!(inspection.staged_generation(), None, "{network}");
+        for binary in [wallet_schema_support(), support(2, 1)?] {
+            for (owner, context) in owner_modes(&binary) {
+                let label = format!("{network} {owner:?}");
+                let assessment = context.assess(inspection.observation());
+                assert_refused_for_every_role(&assessment, &refused, &label);
+                let document = json(&assessment)?;
+                assert!(
+                    document.contains(r#""replacement_request":null,"#)
+                        && !document.contains("replay_stopped")
+                        && !document.contains("prepare_rebuild"),
+                    "{label}: {document}"
+                );
+            }
+        }
+    }
     fixture.cleanup().await
 }
