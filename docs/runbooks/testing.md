@@ -1334,7 +1334,7 @@ The requests come from the chain the node serves: the blocks around every
 upgrade activation, the tip by height and by hash, a future height, ranges
 under every pool selection including unknown and invalid pool values, and
 post-quantum lookup strings with and without metadata, and malformed addresses
-from `crates/zinder-core/tests/fixtures/pq_ua_lookup_vectors.json`. On the NU8
+from `crates/zinder-testkit/fixtures/pq_ua_lookup_vectors.json`. On the NU8
 chain fixture, the suite also selects blocks by transaction shape: mixed
 legacy and post-quantum transactions, post-quantum-only inputs, ZIP 233 NSM
 bundles, and lockbox deposits, and queries every fixture address.

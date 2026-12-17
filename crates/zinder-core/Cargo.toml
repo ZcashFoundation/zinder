@@ -55,6 +55,7 @@ eyre.workspace = true
 pasta_curves.workspace = true
 serde_json.workspace = true
 zcash_history.workspace = true
+zinder-testkit.workspace = true
 
 [lints]
 workspace = true

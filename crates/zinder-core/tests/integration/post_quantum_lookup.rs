@@ -1,10 +1,10 @@
 //! Post-quantum lookup strings against the shared lookup vectors.
 //!
 //! Upstream `zcash_address` 0.15.0 (`zcash/librustzcash`) no longer ships a
-//! standalone `pq_ua_lookup_vectors.json` file. In
-//! `tests/fixtures/pq_ua_lookup_vectors.json`, the original 74 address strings
-//! were written by an independent encoder from the specifications (not by this
-//! crate), and the 2 added strings (`pq_and_unknown_receiver_revision_0`,
+//! standalone `pq_ua_lookup_vectors.json` file. In the shared copy,
+//! `crates/zinder-testkit/fixtures/pq_ua_lookup_vectors.json`, the original
+//! 74 address strings were written by an independent encoder from the
+//! specifications (not by this crate), and the 2 added strings (`pq_and_unknown_receiver_revision_0`,
 //! `excess_padding_bits`) were generated directly from ZIP 316 / Bech32m rules
 //! using `f4jumble` and `bech32`. Each case's `ua_valid` verdict is derived per
 //! `zcash_address::unified::Address::decode` (0.15.0) on the exact string, with
@@ -32,7 +32,7 @@ use zinder_core::wire::{
 };
 use zinder_core::{Network, TransparentLockHash};
 
-const VECTORS_JSON: &str = include_str!("../fixtures/pq_ua_lookup_vectors.json");
+const VECTORS_JSON: &str = zinder_testkit::PQ_UA_LOOKUP_VECTORS;
 
 fn vectors() -> Result<Value> {
     Ok(serde_json::from_str(VECTORS_JSON)?)

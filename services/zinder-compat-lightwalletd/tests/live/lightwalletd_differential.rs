@@ -12,7 +12,7 @@
 //! its upgrade activation boundaries, the common tip, a block hash selector,
 //! a future height, and request fixtures: unknown and invalid pool values,
 //! post-quantum lookup addresses with and without metadata, and malformed
-//! addresses from `crates/zinder-core/tests/fixtures/pq_ua_lookup_vectors.json`.
+//! addresses from `crates/zinder-testkit/fixtures/pq_ua_lookup_vectors.json`.
 //! On the NU8 chain fixture (`scripts/load-nu8-regtest-chain.sh`), the
 //! suite also selects blocks by transaction shape from the fixture oracle:
 //! mixed legacy and post-quantum transactions, post-quantum-only inputs and
@@ -56,11 +56,6 @@ use super::parity_against_lightwalletd::{open_parity_clients, parity_transparent
 use crate::common::wire_diff::{
     CaseVerdict, FieldDifference, Observed, first_difference, judge, observe_stream, observe_unary,
 };
-
-const PQ_LOOKUP_VECTORS: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../crates/zinder-core/tests/fixtures/pq_ua_lookup_vectors.json"
-));
 
 /// The methods the suite compares. A closed set, so a known divergence
 /// cannot name a method that no test records.
@@ -683,7 +678,7 @@ fn fixture_addresses(chain: &Nu8RegtestChain) -> Result<Vec<FenceAddress>> {
 /// Regtest post-quantum lookup vectors: eligible lookup strings, with and
 /// without metadata items, and strings a server must refuse.
 fn lookup_vector_addresses() -> Result<Vec<FenceAddress>> {
-    let vectors: JsonValue = serde_json::from_str(PQ_LOOKUP_VECTORS)?;
+    let vectors: JsonValue = serde_json::from_str(zinder_testkit::PQ_UA_LOOKUP_VECTORS)?;
     let cases = vectors["cases"]
         .as_array()
         .ok_or_else(|| eyre!("the lookup vectors have no cases"))?;
