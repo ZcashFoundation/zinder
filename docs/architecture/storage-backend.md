@@ -1368,6 +1368,27 @@ for the header, which inspection already holds, deadlocks with inspection.
 PostgreSQL cancels one of them with SQLSTATE `40P01`
 (`deadlock_detected`); inspection returns that error and never retries it.
 
+The only retry inside inspection is the single `SerializationFailure`
+retry, and it stays within the original read budget: when its backoff would
+not fit, or the budget has run out after it, inspection returns the first
+failure. Inspection retries none of these three outcomes:
+
+- `PostgresStoreError::ReadDeadlineElapsed` is the client deadline. The
+  whole inspection, retry included, has one budget equal to the statement
+  timeout. The error is returned when the budget runs out while acquiring a
+  connection or setting up the transaction, or when the whole operation
+  exceeds the budget plus a short response grace. The statements inside the
+  snapshot are not checked against the deadline one by one.
+- `PostgresStoreError::Sql` with SQLSTATE `57014` (`query_canceled`) is a
+  query cancellation, such as the server's statement timeout or an explicit
+  cancel request.
+- `PostgresStoreError::Sql` with SQLSTATE `40P01` (`deadlock_detected`) is
+  the deadlock above.
+
+Only `ReadDeadlineElapsed` counts as a connection failure
+(`is_connection_failure`); the caller decides whether to retry any of them
+with a fresh inspection.
+
 The header table `store_header` holds one row. The ledger
 `schema_migrations` holds one row per schema step. Inspection matches each
 column by name and catalog type and ignores added columns. Each column it
@@ -1386,7 +1407,7 @@ expression rewrites the table. An added column may be virtual.
 | `schema_migrations` | `from_schema`, `to_schema` | `integer` | The step's source and target schema. |
 | `schema_migrations` | `compat_floor` | `integer` | The floor the store records when the step finishes. |
 | `schema_migrations` | `step_checksum` | `bytea` | The step definition's 32-byte checksum. |
-| `schema_migrations` | `completed_units`, `total_units` | `bigint` | Progress. Both are null, or both are set. |
+| `schema_migrations` | `completed_units`, `total_units` | `bigint` | Progress in work units. Both are null when the step does not track progress, including a step with no work units. Otherwise `total_units` is above 0 and `completed_units` is from 0 to `total_units` inclusive, equal to it once the step finishes. |
 | `schema_migrations` | `finished_at` | `timestamp with time zone` | Null while the step is unfinished. |
 
 Inspection classifies the schema in this order:
@@ -1428,7 +1449,9 @@ The journal is unreadable when any of these holds:
 
 - A row has a null or out-of-range schema, `from_schema` not below
   `to_schema`, a floor above `to_schema`, a checksum that is not exactly 32
-  bytes, or progress that is one-sided, negative, or past its total.
+  bytes, or progress that is one-sided, negative, past its total, or has a
+  total of 0. A `0/0` row is unreadable, finished or not; a step with no
+  work units leaves both progress columns null.
 - A finished row's progress is not complete.
 - The finished rows do not form one contiguous chain of adjacent steps,
   each raising the schema by exactly one. A duplicate, gap, overlap, or

@@ -817,6 +817,62 @@ async fn a_malformed_finished_or_unfinished_ledger_is_unreadable() -> Result<()>
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn progress_is_a_null_pair_or_a_positive_total_never_zero_of_zero() -> Result<()> {
+    // A step with no work units leaves both columns null; a `0/0` pair is
+    // unreadable, finished or not.
+    let zero_of_zero = [
+        ("finished", "1, 2, 1", "now()"),
+        ("unfinished", "2, 3, 1", "NULL"),
+    ];
+    for (case, step, finished_at) in zero_of_zero {
+        let env = PostgresTestEnv::setup(&format!("inspect_zero_of_zero_{case}")).await?;
+        env.provision_header("canonical", regtest_name(), 2, 1)
+            .await?;
+        env.record_raw(&format!(
+            "{step}, decode('{STEP_CHECKSUM_HEX}', 'hex'), 0, 0, {finished_at}"
+        ))
+        .await?;
+        assert_unreadable_ledger(
+            env.inspect_unchanged().await?,
+            canonical_header(2, 1)?,
+            case,
+        )?;
+        env.cleanup().await?;
+    }
+
+    // Tracked progress starts at 0 of a positive total.
+    let cases = [
+        ("null", "NULL, NULL", None),
+        ("start", "0, 1", Some((0, 1))),
+    ];
+    for (case, progress, expected) in cases {
+        let env = PostgresTestEnv::setup(&format!("inspect_unfinished_{case}")).await?;
+        env.provision_header("canonical", regtest_name(), 2, 1)
+            .await?;
+        env.record_raw(&format!(
+            "2, 3, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'), {progress}, NULL"
+        ))
+        .await?;
+        let journal = match expected {
+            Some((completed, total)) => recorded_step(2, 3, 1)?.with_progress(
+                StepProgress::new(completed, total).ok_or_else(|| eyre!("invalid progress"))?,
+            ),
+            None => recorded_step(2, 3, 1)?,
+        };
+        assert_eq!(
+            env.inspect_unchanged().await?,
+            StoreObservation::new(StoreContents::Header(canonical_header(2, 1)?))
+                .with_journal(JournalState::Recorded(journal))
+                .with_rebuild(RebuildState::Absent),
+            "{case}"
+        );
+        env.cleanup().await?;
+    }
+    Ok(())
+}
+
 type LedgerChain = &'static [(i32, i32, i32)];
 
 #[tokio::test]

@@ -150,10 +150,27 @@ pub fn canonical_schema_support() -> SchemaSupport {
 /// snapshot's table no longer has its schema and name; a name swapped back
 /// first, or a check that fails itself, returns the read's error. A change is
 /// retried once with a fresh snapshot when the read budget allows; a second
-/// change returns [`PostgresStoreError::SerializationFailure`]. A deadlock
-/// with another transaction's locks returns SQLSTATE `40P01`, and a
-/// statement timeout `57014`; neither is retried. These are never reported
-/// as an observation; the caller retries or stops.
+/// change returns [`PostgresStoreError::SerializationFailure`]. That retry
+/// stays within the original read budget: when its backoff would not fit, or
+/// the budget has run out after it, the first failure is returned instead.
+///
+/// Inspection retries none of these three outcomes:
+///
+/// - [`PostgresStoreError::ReadDeadlineElapsed`] is the client deadline. The
+///   whole inspection, retry included, has one budget equal to the statement
+///   timeout. The error is returned when the budget runs out while acquiring
+///   a connection or setting up the transaction, or when the whole operation
+///   exceeds the budget plus a short response grace. The statements inside
+///   the snapshot are not checked against the deadline one by one.
+/// - [`PostgresStoreError::Sql`] with SQLSTATE `57014` (`query_canceled`) is
+///   a query cancellation, such as the server's statement timeout or an
+///   explicit cancel request.
+/// - [`PostgresStoreError::Sql`] with SQLSTATE `40P01` (`deadlock_detected`)
+///   is a deadlock with another transaction's locks.
+///
+/// None is reported as an observation. Only `ReadDeadlineElapsed` is a
+/// [connection failure](PostgresStoreError::is_connection_failure); the
+/// caller decides whether to retry any of them with a fresh call.
 pub async fn inspect_canonical_store(
     pool_config: &PostgresPoolConfig,
 ) -> Result<StoreObservation, PostgresStoreError> {
@@ -1098,6 +1115,13 @@ mod tests {
         assert!(with_progress(Some(5), Some(4)).is_none());
         assert!(with_progress(Some(-1), Some(4)).is_none());
         assert!(with_progress(Some(1), None).is_none());
+        assert!(with_progress(None, Some(4)).is_none());
+        // Untracked progress, including a step with no work units, is null.
+        assert!(with_progress(None, None).is_some());
+        // A known total is above zero; both ends of the range are valid.
+        assert!(with_progress(Some(0), Some(0)).is_none());
+        assert!(with_progress(Some(0), Some(1)).is_some());
+        assert!(with_progress(Some(1), Some(1)).is_some());
     }
 
     #[test]
