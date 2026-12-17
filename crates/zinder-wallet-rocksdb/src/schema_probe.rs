@@ -40,17 +40,18 @@ mod tests {
     use zinder_core::{BlockHeight, BlockId, Network};
     use zinder_store::{
         RocksDbResourceBudget,
+        header_admission::HeaderAdmissionError,
         schema_admission::{
-            AdmissionContext, AdmissionRole, Disposition, ReasonCode, SchemaVersion, StoreHeader,
-            StoreIdentity,
+            AdmissionContext, AdmissionRole, Disposition, ReasonCode, RebuildState, SchemaVersion,
+            StoreContents, StoreHeader, StoreIdentity, StoreObservation,
         },
-        store_header_file::{Rebuild, replace},
+        store_header_file::{Rebuild, STORE_HEADER_FILE_NAME, replace},
     };
 
     use zinder_wallet_projection::WalletProjectionBuildPlan;
 
     use super::RocksDbWalletStore;
-    use crate::RocksDbWalletBuildStore;
+    use crate::{RocksDbWalletBuildStore, RocksDbWalletError, RocksDbWalletSecondary};
 
     const ROLES: [AdmissionRole; 2] = [AdmissionRole::Writer, AdmissionRole::Reader];
 
@@ -107,26 +108,122 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn a_store_this_release_writes_needs_a_rebuild() -> Result<(), Box<dyn Error>> {
-        let directory = tempfile::tempdir()?;
-        let path = &directory.path().join("wallet");
+    fn create_build(path: &Path) -> Result<RocksDbWalletBuildStore, RocksDbWalletError> {
         let genesis = BlockId::new(BlockHeight::new(0), Network::ZcashRegtest.genesis_hash());
-        let _builder = RocksDbWalletBuildStore::create_fresh(
+        RocksDbWalletBuildStore::create_fresh(
             path,
             Network::ZcashRegtest,
             WalletProjectionBuildPlan::new(genesis),
             1,
             RocksDbResourceBudget::for_local_tests(),
-        )?;
-        for role in ROLES {
-            let found = disposition(path, role)?;
+        )
+    }
+
+    fn open_build(path: &Path) -> Result<RocksDbWalletBuildStore, RocksDbWalletError> {
+        RocksDbWalletBuildStore::open(
+            path,
+            Network::ZcashRegtest,
+            RocksDbResourceBudget::for_local_tests(),
+        )
+    }
+
+    #[test]
+    fn a_fresh_build_records_an_unfinished_header() -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = &directory.path().join("wallet");
+        drop(create_build(path)?);
+        assert_eq!(
+            RocksDbWalletStore::observe_schema(path)?,
+            StoreObservation::new(StoreContents::Header(header(StoreIdentity::Wallet)?))
+                .with_rebuild(RebuildState::Unfinished)
+        );
+        assert!(!RocksDbWalletSecondary::primary_is_ready(
+            path,
+            Network::ZcashRegtest
+        )?);
+        Ok(())
+    }
+
+    /// Without its header, a wallet is refused by every entry point, and
+    /// nothing removes it.
+    #[test]
+    fn a_wallet_without_its_header_is_refused_and_kept() -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = &directory.path().join("wallet");
+        let build = create_build(path)?;
+        std::fs::remove_file(path.join(STORE_HEADER_FILE_NAME))?;
+        let entries = || std::fs::read_dir(path).map(Iterator::count);
+        let before = entries()?;
+
+        let network = Network::ZcashRegtest;
+        let refusals = [
+            RocksDbWalletSecondary::primary_is_ready(path, network).map(drop),
+            RocksDbWalletStore::open_ready_for_following(
+                path,
+                network,
+                RocksDbResourceBudget::for_local_tests(),
+            )
+            .map(drop),
+            RocksDbWalletSecondary::open_ready(
+                path,
+                directory.path().join("secondary"),
+                network,
+                RocksDbResourceBudget::for_local_tests(),
+            )
+            .map(drop),
+            open_build(path).map(drop),
+            build.discard_unpublished(),
+        ];
+        for refusal in refusals {
             assert!(
-                matches!(&found, Disposition::Refuse(refusal)
-                    if refusal.code() == ReasonCode::RebuildRequired),
-                "{role:?}: {found:?}"
+                matches!(
+                    &refusal,
+                    Err(RocksDbWalletError::SchemaAdmission(
+                        HeaderAdmissionError::NotAdmitted { disposition, .. }
+                    )) if matches!(&**disposition, Disposition::Refuse(reason)
+                        if reason.code() == ReasonCode::RebuildRequired)
+                ),
+                "{refusal:?}"
             );
         }
+        assert_eq!(entries()?, before);
+        Ok(())
+    }
+
+    /// A finished wallet is never discarded as an unfinished build, whatever
+    /// its control record says.
+    #[test]
+    fn a_finished_wallet_is_not_discarded() -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = &directory.path().join("wallet");
+        let build = create_build(path)?;
+        replace(
+            path,
+            header(StoreIdentity::Wallet)?,
+            Rebuild::Finished,
+            None,
+        )?;
+        assert!(open_build(path).is_err());
+        assert!(build.discard_unpublished().is_err());
+        assert!(path.join("CURRENT").is_file());
+        Ok(())
+    }
+
+    /// A discard that stopped after it removed the database still names an
+    /// unfinished build, so the next start can finish it.
+    #[test]
+    fn an_interrupted_discard_can_be_repeated() -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = &directory.path().join("wallet");
+        drop(create_build(path)?);
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            if entry.file_name() != STORE_HEADER_FILE_NAME {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        open_build(path)?.discard_unpublished()?;
+        assert!(!path.exists());
         Ok(())
     }
 }

@@ -971,7 +971,7 @@ the [metrics reference](../reference/metrics.md) lists them.
 
 ## Schema admission
 
-A canonical RocksDB open first reads the store's
+A canonical or wallet RocksDB open first reads the store's
 [header file](#rocksdb-header-file). Every open then validates the store before it returns a handle. Existing canonical and materialized-view stores use a bounded
 read-only probe before a primary opens for writes. Their secondaries validate
 through the bounded secondary handle. The open fails without changing anything when any of these
@@ -1053,10 +1053,10 @@ A materialized-view store with the wrong format returns
 
 ### Header admission
 
-Canonical RocksDB stores use header admission: every build records a
-[header file](#rocksdb-header-file), and every open requires one before it
-applies the checks in [Schema admission](#schema-admission). Wallet stores,
-materialized views, and PostgreSQL schemas do not record a header yet, and
+Canonical and wallet RocksDB stores use header admission: every build records
+a [header file](#rocksdb-header-file), and every open requires one before it
+applies the checks in [Schema admission](#schema-admission).
+Materialized views and PostgreSQL schemas do not record a header yet, and
 no release has an upgrade step or ships the `zinder migrate` command. For
 those, this section describes the planned 1.x behavior.
 
@@ -1644,11 +1644,15 @@ an empty location, because the volume may only be unmounted. `CanonicalStoreErro
 whether a bounded retry can help.
 
 An observation describes the header, not the database beside it. The
-canonical opens apply it as follows:
+canonical and wallet opens apply it as follows, through
+`zinder_store::header_admission`:
 
 1. Read the file and apply the shared decision for the role. Anything but
-   open stops here with `CanonicalStoreError::SchemaNotAdmitted`, before
-   RocksDB opens. `awaits_schema_admission` is true only for a wait.
+   open stops here, before RocksDB opens. The canonical store returns
+   `CanonicalStoreError::SchemaNotAdmitted`, whose `awaits_schema_admission`
+   is true only for a wait. The wallet store returns
+   `RocksDbWalletError::StoreNotReady` while its build is unfinished, and
+   `SchemaAdmission` for a refusal.
 2. Read the file again: a writer once it holds RocksDB's lock, and a
    secondary after its first catch-up and every later one. A different
    header refuses the open or the catch-up. A journal makes a secondary wait.
@@ -1674,6 +1678,16 @@ directory and builds again.
 `RocksDbCanonicalStore::read_ready_summary`, which roles call before they open
 a store, applies the same decision to the network the header names. An edge
 snapshot without the header file is refused.
+
+A wallet build holds the wallet's build lock. It records the header, with the
+rebuild byte set, in an initialization directory before RocksDB creates a
+file, and renames that directory into place. After the `READY` control record
+is synced, it clears the rebuild byte. The header file alone decides whether
+the build finished: `RocksDbWalletSecondary::primary_is_ready` reads only that
+file, and the projector discards a wallet whose rebuild byte is set, even when
+a crash in between left a durable `READY` record. A discard removes the header
+file last, so an interrupted one can be repeated. It never removes a finished
+wallet, or a directory without a header.
 
 #### Rebuild triggers and source evidence
 

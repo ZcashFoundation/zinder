@@ -11,6 +11,7 @@ mod chain_event;
 mod event_stream;
 mod event_stream_wire;
 mod format;
+pub mod header_admission;
 mod kv;
 pub mod light_client_proofs;
 mod mempool_event;
