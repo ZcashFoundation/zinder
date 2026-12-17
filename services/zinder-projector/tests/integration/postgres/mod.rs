@@ -78,7 +78,8 @@ impl PgBuildTestEnv {
         let wallet_schema = format!("zpg_pbw_{slug}_{pid}");
         zinder_testkit::postgres::drop_test_schema(&client, &canonical_schema).await?;
         zinder_testkit::postgres::drop_test_schema(&client, &wallet_schema).await?;
-        let wallet_ddl = render_wallet_schema_ddl(&wallet_schema, &canonical_schema)?;
+        let wallet_ddl =
+            render_wallet_schema_ddl(&wallet_schema, &canonical_schema, Network::ZcashRegtest)?;
         client.batch_execute(&wallet_ddl).await?;
 
         let segment_dir = TempDir::new()?;

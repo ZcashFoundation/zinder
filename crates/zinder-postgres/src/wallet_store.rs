@@ -1516,10 +1516,11 @@ impl PostgresWalletStore {
     pub async fn ensure_schema_initialized(
         pool_config: &PostgresPoolConfig,
         canonical_schema: &str,
+        network: Network,
     ) -> Result<(), PostgresStoreError> {
         let probe = PostgresProbePool::new_async(pool_config.clone()).await?;
         probe
-            .ensure_wallet_schema_initialized(canonical_schema)
+            .ensure_wallet_schema_initialized(canonical_schema, network)
             .await
     }
 
@@ -2034,9 +2035,15 @@ impl PostgresProbePool {
     pub async fn ensure_wallet_schema_initialized(
         &self,
         canonical_schema: &str,
+        network: Network,
     ) -> Result<(), PostgresStoreError> {
         let _ = validate_postgres_identifier(self.schema_name(), "wallet schema name")?;
-        crate::wallet_schema::ensure_wallet_schema_initialized(self.inner(), canonical_schema).await
+        crate::wallet_schema::ensure_wallet_schema_initialized(
+            self.inner(),
+            canonical_schema,
+            network,
+        )
+        .await
     }
 
     /// Inspects `wallet_control` row 1 without requiring `BUILD_STATE_READY`,

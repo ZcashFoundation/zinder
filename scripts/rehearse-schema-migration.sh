@@ -126,7 +126,7 @@ start_zinder() {
   fi
   ZINDER_OPS__LISTEN_ADDR=127.0.0.1:26105 ZINDER_STORAGE__POSTGRES__WRITER_ID=rehearsal \
     ZINDER_STORAGE__POSTGRES__WRITE_URL=$write_url \
-    setsid "$1" index --preset light-wallet >"$log" 2>&1 &
+    setsid "$1" index --preset wallet >"$log" 2>&1 &
   pids=("$!")
   setsid "$1" serve --readers-only --preset light-wallet >"$work/$engine-$2-readers.log" 2>&1 &
   pids+=("$!")
@@ -208,13 +208,22 @@ restrict_postgres_roles() {
   sql "GRANT USAGE ON SCHEMA zinder_canonical TO zinder_writer, zinder_reader;
        GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA zinder_canonical TO zinder_writer;
        REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON zinder_canonical.store_header, zinder_canonical.schema_migrations FROM zinder_writer;
-       GRANT SELECT ON ALL TABLES IN SCHEMA zinder_canonical TO zinder_reader;"
+       GRANT SELECT ON ALL TABLES IN SCHEMA zinder_canonical TO zinder_reader;
+       GRANT USAGE ON SCHEMA wallet TO zinder_writer;
+       GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA wallet TO zinder_writer;
+       REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON wallet.store_header FROM zinder_writer;"
   write_url=postgres://zinder_writer@127.0.0.1:26432/postgres
   export ZINDER_STORAGE__POSTGRES__READ_URL=postgres://zinder_reader@127.0.0.1:26432/postgres
   start_zinder "$old" 1-old-restricted
   await_running 90 ready || fail "the released binary did not serve with restricted roles"
   await_running 60 serves_node_tip || fail "the released binary did not reach the node's tip"
 }
+
+# The PostgreSQL wallet's projected tip and the number of its commits. A
+# rebuild starts the count again.
+wallet_tip() { sql "SELECT coalesce(max(source_tip_height), 0) FROM wallet.wallet_control"; }
+wallet_commits() { sql "SELECT coalesce(max(writer_generation), 0) FROM wallet.wallet_control"; }
+wallet_at_node_tip() { [[ $(wallet_tip) == "$(node_tip)" ]]; }
 
 apply_postgres() { ZINDER_STORAGE__POSTGRES__MIGRATE_URL=$owner_url "$new" migrate apply; }
 stored_tip() { sql "SELECT max(height) FROM zinder_canonical.block_header"; }
@@ -254,7 +263,14 @@ rehearse() {
   start_zinder "$old" 1-old
   await_running 120 ready || fail "the released binary did not become ready"
   await_running 60 serves_node_tip || fail "the released binary did not reach the node's tip"
-  if [[ "$engine" == postgres ]]; then restrict_postgres_roles; else canonical=$(dirname "$(find "$data" -name store-header.bin -path '*canonical*' | head -1)"); fi
+  local commits=0
+  if [[ "$engine" == postgres ]]; then
+    restrict_postgres_roles
+    rpc generate '[2]' >/dev/null
+    await_running 60 wallet_at_node_tip || fail "the released projector did not follow the node"
+    await_running 60 serves_node_tip || fail "the released reader did not follow the node"
+    commits=$(wallet_commits)
+  else canonical=$(dirname "$(find "$data" -name store-header.bin -path '*canonical*' | head -1)"); fi
   local tip derived_before rows total
   tip=$(served_tip)
   capture_reads "$tip" >"$work/$engine-reads-before.json"
@@ -290,6 +306,12 @@ rehearse() {
   rpc invalidateblock "[$(rpc getblockhash "[$(($(node_tip) - 2))]")]" >/dev/null
   rpc generate '[6]' >/dev/null
   await_running 60 serves_node_tip || fail "the new binary did not follow the reorg"
+  if [[ "$engine" == postgres ]]; then
+    await_running 60 wallet_at_node_tip || fail "the new projector did not follow the reorg"
+    (($(wallet_commits) > commits && commits > 0)) || fail "the wallet was rebuilt"
+    [[ $(sql "SELECT identity, schema_version FROM wallet.store_header") == "wallet|1" ]] || fail "the wallet header changed"
+    say "the wallet followed the upgraded store without a rebuild"
+  fi
   stop_zinder TERM
   check_rows final
 

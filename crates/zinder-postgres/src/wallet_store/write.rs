@@ -6,6 +6,7 @@ use std::time::Duration;
 use tokio_postgres::Transaction;
 use tokio_postgres::types::Type;
 use zinder_core::{BlockHeight, BlockId, Network, TransactionId, TransparentLockHash};
+use zinder_store::schema_admission::AdmissionRole;
 use zinder_wallet_projection::{
     StoredWalletUnspentOutput, WalletOutpointKey, WalletProjectionBuildPlan,
     WalletProjectionBuildState, WalletReorgUndo, WalletStoreControlRecord, WalletTransitionBatch,
@@ -14,6 +15,7 @@ use zinder_wallet_projection::{
 
 use crate::PostgresStoreError;
 use crate::connection::PostgresClientPool;
+use crate::wallet_admission::admit_wallet_in_txn;
 use crate::wallet_schema::{
     BUILD_STATE_BUILDING, BUILD_STATE_READY, WALLET_ADDRESS_TX_CHUNK_ENTRIES,
     WALLET_PACKED_ENTRY_BYTES, WALLET_REQUIRED_TABLES, WALLET_SCHEMA_FORMAT_VERSION,
@@ -241,20 +243,7 @@ pub(crate) async fn begin_cold_build_wallet_store(
     pool.with_write_transaction("initializing postgres wallet cold build", move |txn| {
         Box::pin(async move {
             verify_wallet_writer_fence_txn(&txn, &schema, &fence).await?;
-            let control_table = format!("{schema}.wallet_control");
-            let exists: Option<String> = txn
-                .query_typed_one(
-                    "SELECT to_regclass($1)::text",
-                    &[(&control_table, Type::TEXT)],
-                )
-                .await
-                .map_err(|err| PostgresStoreError::sql("probing wallet_control existence", &err))?
-                .get(0);
-            if exists.is_none() {
-                return Err(PostgresStoreError::admission(format!(
-                    "wallet schema '{schema}' is missing required wallet_control table"
-                )));
-            }
+            admit_wallet_build_in_txn(&txn, &schema, network).await?;
             let existing = txn
                 .query_typed_opt(
                     &format!("SELECT * FROM {schema}.wallet_control WHERE id = 1 FOR UPDATE"),
@@ -289,6 +278,20 @@ pub(crate) async fn begin_cold_build_wallet_store(
     Ok(control_ret)
 }
 
+/// Admits the wallet header for the writer that starts a build in `txn`.
+async fn admit_wallet_build_in_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+    network: Network,
+) -> Result<(), PostgresStoreError> {
+    if admit_wallet_in_txn(txn, schema, network, AdmissionRole::Writer).await? {
+        return Ok(());
+    }
+    Err(PostgresStoreError::admission(format!(
+        "wallet schema '{schema}' holds no wallet store"
+    )))
+}
+
 async fn truncate_non_fence_wallet_tables(
     txn: &Transaction<'_>,
     schema: &str,
@@ -316,6 +319,7 @@ pub(crate) async fn initialize_checkpointed_wallet_store(
     pool.with_write_transaction("initializing checkpointed wallet store", move |txn| {
         Box::pin(async move {
             verify_wallet_writer_fence_txn(&txn, &schema, &fence).await?;
+            admit_wallet_build_in_txn(&txn, &schema, control.network).await?;
             require_empty_wallet_store(&txn, &schema).await?;
             insert_control_row(&txn, &schema, &control).await?;
             if let WalletProjectionBuildState::Ready(ready) = &control.build_state {

@@ -2155,6 +2155,18 @@ impl PostgresCanonicalWriter {
                 ),
             });
         }
+        let window = self.reorg_policy.reorg_window_blocks();
+        let visible_lag = u32::try_from(replacement.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(first_replaced_height.value() - 1 - settled_h.value());
+        if visible_lag > window {
+            return Err(PostgresStoreError::InvalidRequest {
+                reason: format!(
+                    "replacement tip is {visible_lag} blocks above the settled tip, beyond its \
+                     {window}-block reorg window"
+                ),
+            });
+        }
         Ok(())
     }
 

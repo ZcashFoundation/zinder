@@ -1548,7 +1548,8 @@ refuses the store and that nothing serves it, and finishes the upgrade. It
 then compares every new row with the node, compares wallet reads byte for
 byte with those from before the upgrade, and follows new blocks and a reorg.
 On RocksDB it also upgrades a store while a separate reader of the earlier
-release serves it.
+release serves it. The wallet must follow the upgraded store on both engines
+without a rebuild.
 
 The sample step, `rehearsal_block_summary`, compiles only with
 `--cfg zinder_migration_rehearsal`, which the script sets. Never build a

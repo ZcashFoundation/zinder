@@ -142,7 +142,7 @@ pub(crate) async fn require_empty_in_txn(
         return Ok(());
     }
     Err(PostgresStoreError::SerializationFailure {
-        operation: "creating postgres canonical schema",
+        operation: "creating postgres store schema",
         detail: "the schema is no longer empty".to_owned(),
     })
 }

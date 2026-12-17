@@ -226,7 +226,7 @@ async fn assert_matches_fresh_cold_build(
 ) -> Result<()> {
     let ref_schema = format!("{}_ref_{slug}", env.wallet_schema);
     zinder_testkit::postgres::drop_test_schema(&env.client, &ref_schema).await?;
-    let ddl = render_wallet_schema_ddl(&ref_schema, &env.canonical_schema)?;
+    let ddl = render_wallet_schema_ddl(&ref_schema, &env.canonical_schema, Network::ZcashRegtest)?;
     env.client.batch_execute(&ddl).await?;
 
     let mut ref_opts = env.build_options(network, supported_reorg_depth, 4)?;

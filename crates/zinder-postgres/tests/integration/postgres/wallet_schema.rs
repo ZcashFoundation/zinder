@@ -445,11 +445,19 @@ async fn verify_max_length_schemas(harness: &mut PgHarness) -> Result<()> {
         .await?;
     harness
         .client
-        .batch_execute(&render_wallet_schema_ddl(&max_w1, &max_canon)?)
+        .batch_execute(&render_wallet_schema_ddl(
+            &max_w1,
+            &max_canon,
+            Network::ZcashRegtest,
+        )?)
         .await?;
     harness
         .client
-        .batch_execute(&render_wallet_schema_ddl(&max_w2, &max_canon)?)
+        .batch_execute(&render_wallet_schema_ddl(
+            &max_w2,
+            &max_canon,
+            Network::ZcashRegtest,
+        )?)
         .await?;
 
     for max_wallet in [&max_w1, &max_w2] {
@@ -496,9 +504,13 @@ async fn verify_max_length_schemas(harness: &mut PgHarness) -> Result<()> {
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn wallet_ddl_is_idempotent_and_max_length_schemas_avoid_index_collisions() -> Result<()> {
     let (mut harness, wallet_schema, canonical_schema) = PgHarness::connect("ddl_idem").await?;
-    let ddl = render_wallet_schema_ddl(&wallet_schema, &canonical_schema)?;
+    let ddl = render_wallet_schema_ddl(&wallet_schema, &canonical_schema, Network::ZcashRegtest)?;
     harness.client.batch_execute(&ddl).await?;
-    harness.client.batch_execute(&ddl).await?;
+    let repeated = harness.client.batch_execute(&ddl).await;
+    assert!(
+        repeated.is_err(),
+        "running the DDL over a store must fail instead of recording a header"
+    );
 
     let table_rows = harness
         .client
@@ -537,7 +549,7 @@ async fn wallet_ddl_is_idempotent_and_max_length_schemas_avoid_index_collisions(
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn require_empty_wallet_store_exempts_fence_and_rejects_other_rows() -> Result<()> {
     let (mut harness, wallet_schema, canonical_schema) = PgHarness::connect("empty_chk").await?;
-    let ddl = render_wallet_schema_ddl(&wallet_schema, &canonical_schema)?;
+    let ddl = render_wallet_schema_ddl(&wallet_schema, &canonical_schema, Network::ZcashRegtest)?;
     harness.client.batch_execute(&ddl).await?;
 
     let txn = harness.client.transaction().await?;
@@ -586,7 +598,7 @@ async fn require_empty_wallet_store_exempts_fence_and_rejects_other_rows() -> Re
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn control_row_building_ready_and_eleven_mutations_enforce_check_constraints() -> Result<()> {
     let (harness, wallet_schema, canonical_schema) = PgHarness::connect("ctrl_chk").await?;
-    let ddl = render_wallet_schema_ddl(&wallet_schema, &canonical_schema)?;
+    let ddl = render_wallet_schema_ddl(&wallet_schema, &canonical_schema, Network::ZcashRegtest)?;
     harness.client.batch_execute(&ddl).await?;
 
     let mut building = sample_ready_row()?;
@@ -664,7 +676,7 @@ async fn control_row_building_ready_and_eleven_mutations_enforce_check_constrain
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn encoded_lock_check_constraints_enforce_per_kind_lengths_in_postgres() -> Result<()> {
     let (harness, wallet_schema, canonical_schema) = PgHarness::connect("lock_chk").await?;
-    let ddl = render_wallet_schema_ddl(&wallet_schema, &canonical_schema)?;
+    let ddl = render_wallet_schema_ddl(&wallet_schema, &canonical_schema, Network::ZcashRegtest)?;
     harness.client.batch_execute(&ddl).await?;
 
     let insert_sql = format!(
@@ -805,7 +817,7 @@ async fn admit_with_deltas(
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn live_window_displace_admit_reorg_cycle_preserves_deltas_and_active_height() -> Result<()> {
     let (harness, wallet_schema, canonical_schema) = PgHarness::connect("aba_reorg").await?;
-    let ddl = render_wallet_schema_ddl(&wallet_schema, &canonical_schema)?;
+    let ddl = render_wallet_schema_ddl(&wallet_schema, &canonical_schema, Network::ZcashRegtest)?;
     harness.client.batch_execute(&ddl).await?;
 
     let displace_sql = displace_live_blocks_sql(&wallet_schema)?;
@@ -990,7 +1002,7 @@ async fn run_prune_query(
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn prune_displaced_live_blocks_enforces_writer_fence_lease() -> Result<()> {
     let (harness, wallet_schema, canonical_schema) = PgHarness::connect("prune_lease").await?;
-    let ddl = render_wallet_schema_ddl(&wallet_schema, &canonical_schema)?;
+    let ddl = render_wallet_schema_ddl(&wallet_schema, &canonical_schema, Network::ZcashRegtest)?;
     harness.client.batch_execute(&ddl).await?;
 
     let hash_a = [0xaa_u8; 32];
@@ -1064,6 +1076,8 @@ async fn verify_reader_role(
 ) -> Result<()> {
     verify_canonical_admission_reads(txn, canonical_schema, reader).await?;
     txn.batch_execute(&format!("SET LOCAL ROLE {reader}"))
+        .await?;
+    txn.query_typed_one(&format!("SELECT 1 FROM {wallet_schema}.store_header"), &[])
         .await?;
     let _: i64 = txn
         .query_typed_one(
@@ -1154,6 +1168,22 @@ async fn verify_writer_role(
     verify_canonical_admission_reads(txn, canonical_schema, writer).await?;
     txn.batch_execute(&format!("SET LOCAL ROLE {writer}"))
         .await?;
+    txn.query_typed_one(&format!("SELECT 1 FROM {wallet_schema}.store_header"), &[])
+        .await?;
+    txn.batch_execute("SAVEPOINT writer_header").await?;
+    let header_write = txn
+        .execute_typed(
+            &format!("UPDATE {wallet_schema}.store_header SET schema_version = 2"),
+            &[],
+        )
+        .await;
+    assert_pg_sqlstate(
+        header_write,
+        &SqlState::INSUFFICIENT_PRIVILEGE,
+        "writer header update",
+    )?;
+    txn.batch_execute("ROLLBACK TO SAVEPOINT writer_header")
+        .await?;
     txn.execute_typed(
         &format!(
             "INSERT INTO {wallet_schema}.live_block
@@ -1202,6 +1232,7 @@ async fn wallet_role_grants_enforce_least_privilege_and_reader_denies_insert() -
         .batch_execute(&render_wallet_schema_ddl(
             &wallet_schema,
             &canonical_schema,
+            Network::ZcashRegtest,
         )?)
         .await?;
     let grants = render_wallet_role_grants_ddl(&wallet_schema, &canonical_schema, &roles)?;
@@ -1274,7 +1305,7 @@ async fn wallet_role_grants_enforce_least_privilege_and_reader_denies_insert() -
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn settled_reader_queries_left_join_missing_block_hash_as_null() -> Result<()> {
     let (harness, wallet_schema, canonical_schema) = PgHarness::connect("left_join").await?;
-    let ddl = render_wallet_schema_ddl(&wallet_schema, &canonical_schema)?;
+    let ddl = render_wallet_schema_ddl(&wallet_schema, &canonical_schema, Network::ZcashRegtest)?;
     harness.client.batch_execute(&ddl).await?;
 
     let lock_hash = [0x55_u8; 32];

@@ -225,12 +225,17 @@ impl PostgresReaderHarness {
     fn build_wallet_store(&mut self) -> eyre::Result<()> {
         let canonical_snapshot = self.snapshot()?;
         let wallet_schema = self.schema.wallet_schema_name();
-        let ddl = render_wallet_schema_ddl(&wallet_schema, &self.schema.name)?;
+        let ddl = render_wallet_schema_ddl(
+            &wallet_schema,
+            &self.schema.name,
+            self.activations.network(),
+        )?;
         let role = self.schema.reader_role();
         let readable_tables = WALLET_REQUIRED_TABLES
             .iter()
             .copied()
             .filter(|table| *table != "wallet_writer_fence")
+            .chain(["store_header"])
             .map(|table| format!("{wallet_schema}.{table}"))
             .collect::<Vec<_>>()
             .join(", ");

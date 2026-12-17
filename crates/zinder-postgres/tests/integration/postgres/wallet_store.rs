@@ -57,7 +57,8 @@ impl PgStoreHarness {
         let canonical_schema = format!("zpg_cs_{slug}_{pid}");
         zinder_testkit::postgres::drop_test_schema(&client, &wallet_schema).await?;
         zinder_testkit::postgres::drop_test_schema(&client, &canonical_schema).await?;
-        let ddl = render_wallet_schema_ddl(&wallet_schema, &canonical_schema)?;
+        let ddl =
+            render_wallet_schema_ddl(&wallet_schema, &canonical_schema, Network::ZcashRegtest)?;
         client.batch_execute(&ddl).await?;
         Ok(Self {
             url,
