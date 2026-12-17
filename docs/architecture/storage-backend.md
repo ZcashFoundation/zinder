@@ -1314,6 +1314,9 @@ and revalidates all of these:
   serving history, at or ahead of its fence when the active history
   differs, or, when the active fence is off the source's branch, at the
   event that committed the source's tip;
+- for a materialized-view generation, that its replay-stop marker is
+  absent, read in the same snapshot or transaction as the staged
+  generation. A marker the writer cannot read stops the switch;
 - that the pointer still names the active and staged generations it
   assessed, and that its fence is still current.
 
@@ -1573,7 +1576,8 @@ as that generation. It records these facts:
   transition from the fence to the current branch and the generation keeps
   the undo data to unwind to the fork point; `fence_diverged`, when the
   fence left the branch and the generation cannot follow the source back,
-  or is ahead of the source; or `replay_contract_differs`;
+  or is ahead of the source; `replay_contract_differs`; or
+  `replay_stopped`, described below;
 - the last source event the generation applied;
 - the oldest event the source retains, which is never zero;
 - optionally, the event that committed the source's tip
@@ -1608,6 +1612,23 @@ an irrecoverable fork inside one history leaves the active cursor
 identifiers to reach these verdicts. It does no cryptographic work, and the
 status document shows only the verdicts, never a lineage or a tip.
 
+A materialized-view generation writes a terminal replay-stop marker when
+its replay meets a transition it can never finish
+([Materialized-view plane](materialized-view-plane.md#replay-and-coverage)).
+Its cursor, fence, and replay contract can still match the source
+afterwards, so the marker is a binding outcome of its own. For a
+materialized-view stage, the engine reads the marker in the same snapshot
+as the stage's cursor:
+
+- When the marker is present, the binding is `replay_stopped`, whatever
+  the fence and replay contract say.
+- Every other binding means that the engine read the marker and found it
+  absent.
+- When the engine cannot read the marker, it omits the evidence.
+
+A wallet generation has no replay-stop marker, so its engine never reports
+`replay_stopped`.
+
 The engine omits evidence it could not validate. A role that cannot read
 the canonical store, such as a PostgreSQL schema owner, omits all of it.
 Evidence describes only the pair it was validated against. The engine
@@ -1619,6 +1640,7 @@ The decision classifies the evidence in this order:
 
 | Standing | Condition |
 | --- | --- |
+| `replay_stopped` | The binding is `replay_stopped`. A stopped replay describes the stage itself, so it decides before any verdict on the source. |
 | `lineage_differs`, `cursor_event_differs`, or `cursor_unrecorded` | The stage cursor's history is not `verified`. |
 | `fence_diverged` or `replay_contract_differs` | The binding is `fence_diverged` or `replay_contract_differs`. |
 | `cursor_exhausted` | The applied event is the largest event sequence, so the cursor cannot advance. |
@@ -1629,10 +1651,12 @@ The decision classifies the evidence in this order:
 | `behind_source` | The fence order is `active_off_branch` and the applied event is below the source tip's. |
 | `current` | Every other case. |
 
-At exactly B, a stage whose standing is `lineage_differs`,
+At exactly B, a stage whose standing is `replay_stopped`, `lineage_differs`,
 `cursor_event_differs`, `cursor_unrecorded`, `fence_diverged`,
 `replay_contract_differs`, `cursor_exhausted`, or `cursor_expired` can
-never become current. It is replaced by a fresh generation at B's header,
+never become current. A `replay_stopped` stage is replaced even when its
+cursor, binding, and position all match. It is replaced by a fresh
+generation at B's header,
 or at the active header when the stage has the active S,
 whether it is finished or not: on RocksDB by `replace_derived`, with its
 rebuild requirements checked, and on PostgreSQL by the owner's

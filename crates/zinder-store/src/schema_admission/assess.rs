@@ -1276,9 +1276,10 @@ enum StagedGeneration {
 /// validates the source first ([`SchemaWork::CheckStagedSource`]); behind
 /// the READY active generation, behind the source's tip when the active
 /// fence left the source's branch, or on a branch a recoverable reorg
-/// abandoned, it catches up first ([`SchemaWork::CatchUpDerived`]); a stage that can never become current
-/// is replaced ([`SchemaWork::ReplaceDerived`]); and only current evidence
-/// promotes it.
+/// abandoned, it catches up first ([`SchemaWork::CatchUpDerived`]); a stage
+/// that can never become current, such as a materialized-view stage whose
+/// replay stopped, is replaced ([`SchemaWork::ReplaceDerived`]); and only
+/// current evidence promotes it.
 const fn promotion_work(target: StoreHeader, standing: SourceStanding) -> SchemaWork {
     match standing {
         SourceStanding::Current => SchemaWork::PromoteDerived(target),
@@ -1292,7 +1293,8 @@ const fn promotion_work(target: StoreHeader, standing: SourceStanding) -> Schema
         | SourceStanding::ReplayContractDiffers
         | SourceStanding::LineageDiffers
         | SourceStanding::CursorEventDiffers
-        | SourceStanding::CursorUnrecorded => SchemaWork::ReplaceDerived(target),
+        | SourceStanding::CursorUnrecorded
+        | SourceStanding::ReplayStopped => SchemaWork::ReplaceDerived(target),
     }
 }
 
@@ -1542,6 +1544,10 @@ pub enum SchemaWork {
     ///   current branch when that history differs, or, when the active
     ///   fence left the source's branch, at the event that committed the
     ///   source's tip;
+    /// - for a materialized-view generation, that its replay-stop marker
+    ///   is absent, read in the same snapshot or transaction as the
+    ///   generation it switches to; a marker it cannot read stops the
+    ///   switch;
     /// - the pointer and fence guards above.
     ///
     /// The same [`SourceEvidence`] rules decide each check, so any check
@@ -1595,18 +1601,21 @@ pub enum SchemaWork {
     /// source's fence and replay contract, the source still retains its
     /// next event, and it is not behind the READY active generation, or is
     /// at the source's tip when the active fence left the source's branch.
+    /// A materialized-view stage whose replay-stop marker is present is
+    /// never promoted: its standing is [`SourceStanding::ReplayStopped`],
+    /// and a fresh store replaces it.
     ///
     /// The decision is not the switch. The writer built for exactly this
     /// header's schema takes the store's exclusive writer ownership, then
     /// revalidates the staged store's header, READY record, identity,
-    /// network, schema, and floor, and every source check listed under
-    /// [`Self::RebuildDerived`], including the cursor's lineage and the
-    /// event that committed its tip and its position, and
-    /// switches the pointer only while it still names the same active and
-    /// staged generations this assessment observed and the writer's fence is
-    /// still the current one; otherwise it changes nothing and assesses
-    /// again. It never rebuilds the finished data and reserves no space, but
-    /// it reads the canonical store to revalidate. Readers keep serving the
+    /// network, schema, and floor, and every check listed under
+    /// [`Self::RebuildDerived`]: the cursor's lineage and the event that
+    /// committed its tip, its position, and for materialized views the
+    /// absence of a replay-stop marker, and switches the pointer only while
+    /// it still names the same active and staged generations this
+    /// assessment observed and the writer's fence is still the current one;
+    /// otherwise it changes nothing and assesses again. It never rebuilds
+    /// the finished data and reserves no space, but it reads the canonical store to revalidate. Readers keep serving the
     /// active generation it admits until the switch, and wait otherwise. A
     /// PostgreSQL staged generation is never READY, so this work never
     /// appears there.

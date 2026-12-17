@@ -20,6 +20,7 @@ mod defective_headers;
 mod off_branch_fence;
 mod owner_handoff;
 mod rebuild_triggers;
+mod replay_health;
 mod request_target;
 mod source_evidence;
 mod source_history;
