@@ -1258,10 +1258,49 @@ fn network_upgrade_activations_round_trip_through_prost() -> eyre::Result<()> {
             name: "NU6".to_owned(),
             activation_height: 2,
         }],
+        chain_view: Some(synthetic_chain_view()),
     };
     let decoded = round_trip(&response)?;
 
     assert_eq!(decoded, response);
+    assert_eq!(
+        decoded
+            .chain_view
+            .and_then(|chain_view| chain_view.chain_epoch),
+        Some(synthetic_chain_epoch()),
+        "the schedule's chain view keeps the epoch it was read from"
+    );
+    Ok(())
+}
+
+/// The schedule's chain view takes tag 2 because `activations` holds tag 1,
+/// so a revision-22 reader that knows only the activations still decodes it.
+#[test]
+fn network_upgrade_activations_chain_view_uses_field_tag_two() {
+    let with_view = chain::NetworkUpgradeActivationsResponse {
+        activations: Vec::new(),
+        chain_view: Some(synthetic_chain_view()),
+    }
+    .encode_to_vec();
+
+    // Field 2, wire type 2 (length-delimited).
+    assert_eq!(with_view.first(), Some(&0x12));
+}
+
+/// A table-only request encodes as an empty message, as before the field
+/// existed, so older servers read it unchanged; a view request round-trips.
+#[test]
+fn network_upgrade_activations_request_round_trips_through_prost() -> eyre::Result<()> {
+    assert_eq!(
+        chain::NetworkUpgradeActivationsRequest::default().encode_to_vec(),
+        Vec::<u8>::new()
+    );
+    let request = chain::NetworkUpgradeActivationsRequest {
+        include_chain_view: true,
+    };
+    let decoded =
+        chain::NetworkUpgradeActivationsRequest::decode(request.encode_to_vec().as_slice())?;
+    assert_eq!(decoded, request);
     Ok(())
 }
 
@@ -1406,7 +1445,7 @@ fn wide_compact_blocks_in_range_request_round_trips_through_prost() -> eyre::Res
         };
         assert_eq!(round_trip(&request)?, request);
     }
-    assert_eq!(zinder_proto::CONTRACT_REVISION, 22);
+    assert_eq!(zinder_proto::CONTRACT_REVISION, 23);
     assert_eq!(bounded, 1_000);
     Ok(())
 }
@@ -1537,7 +1576,7 @@ fn transparent_unspent_output_tx_index_in_block_keeps_presence() -> eyre::Result
         absent.len() + 2,
         "an explicit position 0 is encoded as field 8, not dropped as a default"
     );
-    assert_eq!(zinder_proto::CONTRACT_REVISION, 22);
+    assert_eq!(zinder_proto::CONTRACT_REVISION, 23);
     Ok(())
 }
 
@@ -1713,10 +1752,17 @@ fn writer_status_response_round_trips_through_prost() -> eyre::Result<()> {
         }),
         reorg_window_exceeded: None,
         freshness: None,
+        network_upgrade_schedule_revision: Some(7),
+        network_upgrade_schedule_fingerprint: vec![7; 32],
     };
     let decoded_response = round_trip(&response)?;
 
     assert_eq!(decoded_response.network_name, "zcash-regtest");
+    assert_eq!(decoded_response.network_upgrade_schedule_revision, Some(7));
+    assert_eq!(
+        decoded_response.network_upgrade_schedule_fingerprint,
+        vec![7; 32]
+    );
     let decoded_chain_epoch = decoded_response
         .chain_view
         .clone()
@@ -1822,6 +1868,8 @@ fn writer_phase_enum_round_trips_each_variant() -> eyre::Result<()> {
             upstream_not_ready: None,
             reorg_window_exceeded: None,
             freshness: None,
+            network_upgrade_schedule_revision: None,
+            network_upgrade_schedule_fingerprint: Vec::new(),
         };
         let decoded = round_trip(&response)?;
         assert_eq!(decoded.phase(), phase, "phase round-trip failed: {phase:?}");
@@ -1844,6 +1892,8 @@ fn parked_writer_status_round_trips_its_reorg_halt_without_a_chain_view() -> eyr
             covered: Some(1_000),
         }),
         freshness: None,
+        network_upgrade_schedule_revision: None,
+        network_upgrade_schedule_fingerprint: Vec::new(),
     };
     let decoded = round_trip(&response)?;
     assert_eq!(decoded.chain_view, None);

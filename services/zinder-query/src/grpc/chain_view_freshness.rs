@@ -54,6 +54,7 @@ chain_view_field!(
     chain::ChainEventsResumePointResponse,
     chain::MempoolSnapshotResponse,
     chain::ChainValuePoolsAtTipResponse,
+    chain::NetworkUpgradeActivationsResponse,
     wallet::TransparentAddressBalancesResponse,
     wallet::TransparentOutpointSpendStatusResponse,
 );

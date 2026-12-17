@@ -142,13 +142,43 @@ impl CanonicalIngestControlGrpcAdapter {
         self.canonical.chain_epoch().await
     }
 
-    /// Reads the exact current epoch and whether the follower has confirmed
-    /// that its node still holds the epoch's visible tip.
-    async fn attested_chain_epoch(&self) -> Result<(ChainEpoch, bool), Status> {
+    /// Reads the exact current epoch, whether the follower has confirmed
+    /// that its node still holds the epoch's visible tip, and the schedule
+    /// revision the owner had admitted at that status read.
+    async fn attested_chain_epoch(&self) -> Result<AttestedStatus, Status> {
         let status = self.canonical.writer_status().await?;
         let snapshot = self.current_chain_epoch().await?;
         let tip_confirmed = confirms_epoch(&status, &snapshot.chain_epoch);
-        Ok((snapshot.chain_epoch, tip_confirmed))
+        Ok(AttestedStatus {
+            chain_epoch: Some(snapshot.chain_epoch),
+            tip_confirmed,
+            network_upgrade_schedule: status
+                .network_upgrade_schedule
+                .map(|schedule| (schedule.revision, schedule.fingerprint)),
+        })
+    }
+}
+
+/// What one owner status read lets the writer attest.
+#[derive(Clone)]
+struct AttestedStatus {
+    /// The writer's current epoch, absent before it publishes one or once
+    /// it is parked.
+    chain_epoch: Option<ChainEpoch>,
+    /// Whether the follower confirmed `chain_epoch`'s visible tip.
+    tip_confirmed: bool,
+    /// The revision the owner had admitted and the current-version
+    /// fingerprint of its activation table.
+    network_upgrade_schedule: Option<(u64, Vec<u8>)>,
+}
+
+impl Default for AttestedStatus {
+    fn default() -> Self {
+        Self {
+            chain_epoch: None,
+            tip_confirmed: true,
+            network_upgrade_schedule: None,
+        }
     }
 }
 
@@ -199,8 +229,7 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
         if readiness_report.phase == Some(IngestPhase::BulkCatchup) {
             return Ok(Response::new(writer_status_response(
                 self.network,
-                None,
-                true,
+                AttestedStatus::default(),
                 &readiness_report,
                 &self.readiness,
             )));
@@ -208,25 +237,24 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
         // A parked writer reports its frozen fence while it still answers;
         // once its owner loop has stopped, readers still need the typed halt
         // rather than an unavailable control channel.
-        let (chain_epoch, tip_confirmed) = match CanonicalReadDeadline::from_request(&request)
+        let attested = match CanonicalReadDeadline::from_request(&request)
             .wait(self.attested_chain_epoch())
             .await
         {
-            Ok((chain_epoch, tip_confirmed)) => (Some(chain_epoch), tip_confirmed),
+            Ok(attested) => attested,
             Err(_)
                 if matches!(
                     readiness_report.cause,
                     ReadinessCause::ReorgWindowExceeded { .. }
                 ) =>
             {
-                (None, true)
+                AttestedStatus::default()
             }
             Err(status) => return Err(status),
         };
         Ok(Response::new(writer_status_response(
             self.network,
-            chain_epoch,
-            tip_confirmed,
+            attested,
             &readiness_report,
             &self.readiness,
         )))
@@ -587,11 +615,19 @@ impl FollowedNode {
 
 fn writer_status_response(
     network: Network,
-    chain_epoch: Option<ChainEpoch>,
-    tip_confirmed: bool,
+    attested: AttestedStatus,
     readiness_report: &ReadinessReport,
     readiness: &ComposedReadiness,
 ) -> WriterStatusResponse {
+    let AttestedStatus {
+        chain_epoch,
+        tip_confirmed,
+        network_upgrade_schedule,
+    } = attested;
+    let (network_upgrade_schedule_revision, network_upgrade_schedule_fingerprint) =
+        network_upgrade_schedule.map_or((None, Vec::new()), |(revision, fingerprint)| {
+            (Some(revision), fingerprint)
+        });
     let node_source_observation = readiness.input_cause(ReadinessInput::NodeSource);
     let upstream_not_ready =
         upstream_not_ready_detail(node_source_observation.as_ref(), readiness_report);
@@ -628,6 +664,8 @@ fn writer_status_response(
         upstream_not_ready: upstream_not_ready.map(ops::UpstreamNotReadyDetail::from),
         reorg_window_exceeded: readiness_report.cause.reorg_window_exceeded_detail(),
         freshness,
+        network_upgrade_schedule_revision,
+        network_upgrade_schedule_fingerprint,
     }
 }
 
