@@ -1572,8 +1572,8 @@ as that generation. It records these facts:
   verdict, the last event it applied in the history that numbered it, and,
   optionally, a `fence_order`. `at_or_ahead` and `behind` compare the
   staged fence with the active fence on the source's current branch.
-  `active_off_branch` states that the active fence is on no branch of the
-  source, so no height orders it.
+  `active_off_branch` states that the active fence is not on the source's
+  current branch, so no height on that branch orders it.
 
 Event numbers compare only inside one history. The decision compares the
 stage's applied event with the retained floor only when the stage's

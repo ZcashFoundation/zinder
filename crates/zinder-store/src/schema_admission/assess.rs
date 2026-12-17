@@ -1449,15 +1449,23 @@ pub enum SchemaWork {
     /// The same [`SourceEvidence`] rules decide each check, so any check
     /// whose standing is not current switches nothing.
     RebuildDerived(StoreHeader),
-    /// `RocksDB` only: build a fresh generation at this header beside the
-    /// READY active store, discarding any staged store, where a generation
-    /// at the same header already exists: the READY active one, which an
-    /// observed [`RebuildTrigger`] retires, or a staged one whose source
-    /// evidence shows it can never become current. Only a binary built for
-    /// exactly this header's schema performs it, after its
-    /// [`RebuildRequirements`] pass. It never touches the active store,
-    /// which keeps serving the readers it admits, and it switches exactly
-    /// as [`Self::RebuildDerived`] does.
+    /// `RocksDB` only: discard any staged store and build a fresh generation
+    /// at this header beside the READY active store. It replaces the READY
+    /// active generation, which an observed [`RebuildTrigger`] retires, or
+    /// a staged one whose source evidence shows it can never become
+    /// current.
+    ///
+    /// The header is the one the fresh generation gets, and no generation
+    /// need exist at exactly that header. A replacement at the active
+    /// schema keeps the active header, floor included. A newer stage at
+    /// the performing binary's schema is replaced at that binary's own
+    /// fresh header, whose floor can differ from the stage's.
+    ///
+    /// Only a binary built for exactly this header's schema performs it,
+    /// after its [`RebuildRequirements`] pass; an older binary that this
+    /// header's floor admits is blocked on it. It never touches the active
+    /// store, which keeps serving the readers it admits, and it switches
+    /// exactly as [`Self::RebuildDerived`] does.
     ReplaceDerived(StoreHeader),
     /// `RocksDB` only: validate a READY staged store at this header against
     /// its canonical source and the READY active generation, and record the
