@@ -32,6 +32,7 @@ const OWNER_TABLES: &str = "CREATE SCHEMA @schema@;
     );
     CREATE TABLE @schema@.schema_migrations (
         from_schema INT4, to_schema INT4, compat_floor INT4, step_checksum BYTEA,
+        step_compatibility TEXT DEFAULT 'blocking',
         completed_units INT8, total_units INT8, finished_at TIMESTAMPTZ
     );";
 
@@ -636,6 +637,7 @@ async fn a_replacement_that_fails_its_read_is_read_again() -> eyre::Result<()> {
             "nonnumeric ledger",
             "CREATE TABLE @schema@_decoy.schema_migrations (
                  from_schema TEXT, to_schema INT4, compat_floor INT4, step_checksum BYTEA,
+                 step_compatibility TEXT DEFAULT 'blocking',
                  completed_units INT8, total_units INT8, finished_at TIMESTAMPTZ
              );
              INSERT INTO @schema@_decoy.schema_migrations

@@ -63,7 +63,8 @@ use tokio_postgres::types::{FromSql, ToSql, Type};
 use tokio_postgres::{Row, Transaction};
 use zinder_store::schema_admission::{
     HeaderDefect, JournalState, MigrationJournal, RebuildState, SchemaSupport, SchemaVersion,
-    StepProgress, StoreContents, StoreEngine, StoreHeader, StoreIdentity, StoreObservation,
+    StepCompatibility, StepProgress, StoreContents, StoreEngine, StoreHeader, StoreIdentity,
+    StoreObservation,
 };
 
 use crate::PostgresStoreError;
@@ -100,6 +101,7 @@ const LEDGER_COLUMNS: &[(&str, &str)] = &[
     ("to_schema", "integer"),
     ("compat_floor", "integer"),
     ("step_checksum", "bytea"),
+    ("step_compatibility", "text"),
     ("completed_units", "bigint"),
     ("total_units", "bigint"),
     ("finished_at", "timestamp with time zone"),
@@ -124,6 +126,10 @@ const FIRST_NORMAL_OBJECT_ID: u32 = 16_384;
 /// The longest header text inspection reads. Every known identity and network
 /// name is shorter, so a longer value still decodes as unknown.
 const HEADER_TEXT_LIMIT: i32 = 64;
+
+/// The longest step class inspection reads. Every known class is shorter,
+/// so a longer value still decodes as unknown.
+const STEP_CLASS_TEXT_LIMIT: i32 = 16;
 
 /// The schema support of this binary's PostgreSQL canonical store: the 1.x
 /// baseline, with no upgrade steps.
@@ -990,7 +996,8 @@ struct LedgerStep {
 /// more row than that is enough to prove a ledger inconsistent. The read is
 /// unordered, so `LIMIT` stops the scan early: the count check needs no
 /// particular rows, and [`ledger_state`] sorts the history itself. Every
-/// value is a built-in type, as in [`read_header`].
+/// value is a built-in type, as in [`read_header`], and the step class is
+/// read up to [`STEP_CLASS_TEXT_LIMIT`] characters.
 async fn read_ledger(
     txn: &Transaction<'_>,
     table: &SnapshotTable,
@@ -1006,11 +1013,15 @@ async fn read_ledger(
                 "SELECT from_schema::int4, to_schema::int4, compat_floor::int4, \
                         CASE WHEN octet_length(step_checksum) = 32 \
                              THEN step_checksum::bytea END, \
-                        completed_units::int8, total_units::int8, finished_at IS NOT NULL \
+                        completed_units::int8, total_units::int8, \
+                        left(step_compatibility, $2), finished_at IS NOT NULL \
                  FROM ONLY {} LIMIT $1",
                 table.qualified
             ),
-            &[(&row_limit, Type::INT8)],
+            &[
+                (&row_limit, Type::INT8),
+                (&STEP_CLASS_TEXT_LIMIT, Type::INT4),
+            ],
         )
         .await?;
     if !i64::try_from(rows.len()).is_ok_and(|count| count < row_limit) {
@@ -1034,17 +1045,37 @@ fn ledger_step(row: &Row) -> Option<LedgerStep> {
         row.try_get(3).ok()?,
         (row.try_get(4).ok()?, row.try_get(5).ok()?),
     )?;
+    let compatibility = decode_step_compatibility(row.try_get(6).ok()?)?;
     Some(LedgerStep {
-        step,
-        finished: row.try_get(6).ok()?,
+        step: step.with_compatibility(compatibility),
+        finished: row.try_get(7).ok()?,
     })
+}
+
+/// Decodes a ledger row's `step_compatibility`, which the step's runner
+/// copies from its declaration.
+///
+/// The baseline ledger records the class of every step, so the column
+/// never stands for an engine that records none: a null, an empty value,
+/// or any value but `blocking` or `online` is undecodable, never read as
+/// blocking, and makes the journal unreadable. Reading an online step as
+/// blocking would hide a mismatch from the release that declared it.
+fn decode_step_compatibility(recorded: Option<&str>) -> Option<StepCompatibility> {
+    match recorded? {
+        "blocking" => Some(StepCompatibility::Blocking),
+        "online" => Some(StepCompatibility::Online),
+        _ => None,
+    }
 }
 
 /// The journal a decoded ledger yields for `header`.
 ///
 /// The finished steps must form one contiguous chain of adjacent steps, each
 /// raising the schema by exactly one, with non-decreasing floors and
-/// complete progress, ending at the header's schema and floor. A store the
+/// complete progress, ending at the header's schema and floor. A finished
+/// online step kept the floor it ran on: its predecessor's floor, or for the
+/// first finished step a floor no higher than its source schema, the
+/// highest floor a store at that schema can have. A store the
 /// owner provisioned directly at its schema has no finished steps, at any
 /// schema. Any contradiction, or more than one unfinished step, makes the
 /// journal unreadable. A single well-formed unfinished step is reported as
@@ -1079,10 +1110,17 @@ fn finished_history_matches(header: StoreHeader, finished: &[MigrationJournal]) 
     let chained = finished.windows(2).all(|pair| match pair {
         [earlier, later] => {
             let adjacent = earlier.to() == later.from();
-            let floor_holds = earlier.compat_floor() <= later.compat_floor();
+            let floor_holds = if later.compatibility() == StepCompatibility::Online {
+                earlier.compat_floor() == later.compat_floor()
+            } else {
+                earlier.compat_floor() <= later.compat_floor()
+            };
             adjacent && floor_holds
         }
         _ => false,
+    });
+    let first_floor_holds = finished.first().is_none_or(|first| {
+        first.compatibility() != StepCompatibility::Online || first.compat_floor() <= first.from()
     });
     let complete = finished.iter().all(|step| {
         let adjacent = step.from().get().checked_add(1) == Some(step.to().get());
@@ -1093,7 +1131,7 @@ fn finished_history_matches(header: StoreHeader, finished: &[MigrationJournal]) 
     });
     let reaches_header =
         (last.to(), last.compat_floor()) == (header.schema(), header.compat_floor());
-    chained && complete && reaches_header
+    chained && first_floor_holds && complete && reaches_header
 }
 
 fn decode_journal(
@@ -1139,11 +1177,14 @@ mod tests {
     use secrecy::SecretString;
     use zinder_core::Network;
     use zinder_store::schema_admission::{
-        JournalState, MigrationJournal, SchemaVersion, StepProgress, StoreContents, StoreHeader,
-        StoreIdentity, StoreObservation,
+        JournalState, MigrationJournal, SchemaVersion, StepCompatibility, StepProgress,
+        StoreContents, StoreHeader, StoreIdentity, StoreObservation,
     };
 
-    use super::{LedgerStep, decode_journal, inspect_canonical_store_with_pool, ledger_state};
+    use super::{
+        LedgerStep, decode_journal, decode_step_compatibility, inspect_canonical_store_with_pool,
+        ledger_state,
+    };
     use crate::connection::{PostgresClientPool, PostgresPoolConfig};
 
     const CHECKSUM: [u8; 32] = [7; 32];
@@ -1165,6 +1206,13 @@ mod tests {
         Some(LedgerStep {
             step: MigrationJournal::new(version(from)?, version(to)?, version(floor)?, CHECKSUM)?,
             finished,
+        })
+    }
+
+    fn online(from: u16, to: u16, floor: u16, finished: bool) -> Option<LedgerStep> {
+        step(from, to, floor, finished).map(|mut entry| {
+            entry.step = entry.step.with_compatibility(StepCompatibility::Online);
+            entry
         })
     }
 
@@ -1207,6 +1255,64 @@ mod tests {
         assert!(with_progress(Some(0), Some(0)).is_none());
         assert!(with_progress(Some(0), Some(1)).is_some());
         assert!(with_progress(Some(1), Some(1)).is_some());
+    }
+
+    #[test]
+    fn only_a_known_step_class_decodes() {
+        assert_eq!(
+            decode_step_compatibility(Some("blocking")),
+            Some(StepCompatibility::Blocking)
+        );
+        assert_eq!(
+            decode_step_compatibility(Some("online")),
+            Some(StepCompatibility::Online)
+        );
+        // A null is not an engine that records no class: the baseline
+        // ledger records every step's class.
+        for invalid in [
+            None,
+            Some(""),
+            Some("Online"),
+            Some("online "),
+            Some("contract"),
+        ] {
+            assert_eq!(decode_step_compatibility(invalid), None, "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn a_finished_online_step_kept_the_floor_it_ran_on() {
+        // Online after blocking at the same floor, and a first online step
+        // whose floor is at most its source schema.
+        assert_eq!(
+            state(header(3, 1), &[step(1, 2, 1, true), online(2, 3, 1, true)]),
+            Some(JournalState::Absent)
+        );
+        assert_eq!(
+            state(header(3, 2), &[online(2, 3, 2, true)]),
+            Some(JournalState::Absent)
+        );
+        // An online step that raised its predecessor's floor, or a first
+        // online step whose floor is above its source schema.
+        assert_eq!(
+            state(header(3, 2), &[step(1, 2, 1, true), online(2, 3, 2, true)]),
+            Some(JournalState::Unreadable)
+        );
+        assert_eq!(
+            state(header(3, 3), &[online(2, 3, 3, true)]),
+            Some(JournalState::Unreadable)
+        );
+        // A blocking step may raise the floor, and an unfinished online step
+        // is reported as recorded with its class for the decision to judge.
+        assert_eq!(
+            state(header(3, 2), &[step(1, 2, 1, true), step(2, 3, 2, true)]),
+            Some(JournalState::Absent)
+        );
+        let pending = online(1, 2, 2, false);
+        assert_eq!(
+            state(header(1, 1), &[pending]),
+            pending.map(|entry| JournalState::Recorded(entry.step))
+        );
     }
 
     #[test]

@@ -1139,7 +1139,8 @@ chain, exists only when the observed store's floor equals the step's. A
 blocking step may still raise the floor. An older reader cannot know a newer release's step. It learns the
 class only from the recorded journal, which the step's runner copies from
 its declaration. An engine whose journal record carries no class reports
-`blocking`. A binary resumes a journal only when its recorded class equals
+`blocking`. The PostgreSQL canonical ledger records every step's class, so
+it never reports a step as unclassified. A binary resumes a journal only when its recorded class equals
 the step's declared class. A step declared online therefore needs an engine
 that records the class, or the binary that declares it refuses its own
 journal as a mismatch. A recorded journal whose class is online but whose
@@ -1945,6 +1946,7 @@ expression rewrites the table. An added column may be virtual.
 | `schema_migrations` | `from_schema`, `to_schema` | `integer` | The step's source and target schema. |
 | `schema_migrations` | `compat_floor` | `integer` | The floor the store records when the step finishes. |
 | `schema_migrations` | `step_checksum` | `bytea` | The step definition's 32-byte checksum. |
+| `schema_migrations` | `step_compatibility` | `text` | The step's declared class, `blocking` or `online`, which the step's runner copies from its declaration. |
 | `schema_migrations` | `completed_units`, `total_units` | `bigint` | Progress in work units. Both are null when the step does not track progress, including a step with no work units. Otherwise `total_units` is above 0 and `completed_units` is from 0 to `total_units` inclusive, equal to it once the step finishes. |
 | `schema_migrations` | `finished_at` | `timestamp with time zone` | Null while the step is unfinished. |
 
@@ -2021,24 +2023,32 @@ The journal is unreadable when any of these holds:
 
 - A row has a null or out-of-range schema, `from_schema` not below
   `to_schema`, a floor above `to_schema`, a checksum that is not exactly 32
-  bytes, or progress that is one-sided, negative, past its total, or has a
-  total of 0. A `0/0` row is unreadable, finished or not; a step with no
+  bytes, a `step_compatibility` other than exactly `blocking` or `online`,
+  including a null, or progress that is one-sided, negative, past its
+  total, or has a total of 0. A `0/0` row is unreadable, finished or not; a step with no
   work units leaves both progress columns null.
 - A finished row's progress is not complete.
 - The finished rows do not form one contiguous chain of adjacent steps,
   each raising the schema by exactly one. A duplicate, gap, overlap, or
-  skipped schema breaks the chain, and so does a floor that decreases.
+  skipped schema breaks the chain, and so does a floor that decreases. A
+  finished online step kept the floor it ran on, so one whose floor
+  differs from the previous finished row's breaks the chain too, and so
+  does a first finished online row whose floor is above its source
+  schema.
 - The last finished row does not end at the header's S and F.
 - More than one row is unfinished.
 
 A store the owner provisioned directly at its schema has no finished rows,
 and that is valid at any schema. One well-formed unfinished row is reported
-as the recorded journal, and the [header admission](#header-admission)
-decision judges whether it continues the header and is a step this binary
-can resume.
+as the recorded journal, with its class, and the
+[header admission](#header-admission) decision judges whether it continues
+the header, keeps the header's floor when it is online, and is a step this
+binary can resume. An already serving older reader keeps serving through
+it only when the class is `online`.
 
 Every read is bounded. Header text is read up to 64 characters, which is
-longer than every known name. The ledger read returns at most S + 1 rows,
+longer than every known name, and a step class up to 16 characters, longer
+than every known class. The ledger read returns at most S + 1 rows,
 because a consistent ledger holds at most S − 1 finished rows and one
 unfinished row. The read is unordered, so it stops after those rows;
 inspection orders the history itself. A checksum is fetched only when it is

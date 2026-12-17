@@ -6,10 +6,11 @@
 
 use zinder_postgres::{canonical_schema_support, inspect_canonical_store};
 use zinder_store::schema_admission::{
-    Actor, AdmissionContext, AdmissionDecision, AdmissionRole, Disposition, HeaderDefect,
-    JournalConflict, JournalState, MigrationJournal, MigrationStep, ReasonCode, RebuildState,
-    RefusalReason, Remedy, SchemaAssessment, SchemaSupport, SchemaVersion, SchemaWork,
-    StepProgress, StoreContents, StoreEngine, StoreIdentity, StoreObservation,
+    Actor, AdmissionContext, AdmissionDecision, AdmissionRole, AdmittedSchema, Disposition,
+    HeaderDefect, JournalConflict, JournalState, MigrationJournal, MigrationStep, ReasonCode,
+    RebuildState, RefusalReason, Remedy, SchemaAssessment, SchemaSupport, SchemaVersion,
+    SchemaWork, StepCompatibility, StepProgress, StoreContents, StoreEngine, StoreIdentity,
+    StoreObservation,
 };
 
 use std::fmt::Write as _;
@@ -50,6 +51,7 @@ const OWNER_TABLES: &str = "CREATE SCHEMA {schema};
         to_schema INT4,
         compat_floor INT4,
         step_checksum BYTEA,
+        step_compatibility TEXT DEFAULT 'blocking',
         completed_units INT8,
         total_units INT8,
         started_at TIMESTAMPTZ DEFAULT now(),
@@ -100,6 +102,20 @@ impl PostgresTestEnv {
             "INSERT INTO {{schema}}.schema_migrations \
              (from_schema, to_schema, compat_floor, step_checksum, finished_at) \
              VALUES ({from}, {to}, {floor}, decode('{STEP_CHECKSUM_HEX}', 'hex'), {finished_at})"
+        ))
+        .await
+    }
+
+    /// Records one step from 1 to 2 whose compatibility class is the raw SQL
+    /// value `class`.
+    async fn record_classed(&self, floor: i32, class: &str, finished: bool) -> Result<()> {
+        let finished_at = if finished { "now()" } else { "NULL" };
+        self.execute_sql(&format!(
+            "INSERT INTO {{schema}}.schema_migrations \
+             (from_schema, to_schema, compat_floor, step_checksum, step_compatibility, \
+              finished_at) \
+             VALUES (1, 2, {floor}, decode('{STEP_CHECKSUM_HEX}', 'hex'), {class}, \
+                     {finished_at})"
         ))
         .await
     }
@@ -533,6 +549,7 @@ const LEDGER_ONLY: &str = "CREATE SCHEMA {schema};
         to_schema INT4,
         compat_floor INT4,
         step_checksum BYTEA,
+        step_compatibility TEXT DEFAULT 'blocking',
         completed_units INT8,
         total_units INT8,
         started_at TIMESTAMPTZ DEFAULT now(),
@@ -1747,6 +1764,280 @@ async fn a_broken_finished_chain_is_unreadable_and_a_repeated_step_is_inconsiste
     env.cleanup().await
 }
 
+/// A binary at schema 2 whose one step from the baseline is declared
+/// online, keeping the floor at 1.
+fn online_schema_two_support() -> Result<SchemaSupport> {
+    let (one, two) = (schema_version(1)?, schema_version(2)?);
+    let step = MigrationStep::new(one, two, one, STEP_CHECKSUM)
+        .ok_or_else(|| eyre!("invalid step"))?
+        .with_compatibility(StepCompatibility::Online);
+    SchemaSupport::new(
+        StoreEngine::Postgres,
+        StoreIdentity::Canonical,
+        two,
+        one,
+        vec![step],
+    )
+    .ok_or_else(|| eyre!("invalid support"))
+}
+
+/// Requires `assessment` to refuse the recorded step as a mismatch with
+/// this binary's own step from the same source.
+fn assert_step_mismatch(assessment: &SchemaAssessment, case: &str) {
+    assert!(
+        matches!(
+            assessment.decision(),
+            AdmissionDecision::Refused(RefusalReason::MigrationInProgress {
+                cause: JournalConflict::StepMismatch,
+                ..
+            })
+        ),
+        "{case}"
+    );
+}
+
+/// The baseline reader's admission to a canonical store at schema 1, which
+/// the ledger holds no step for yet.
+async fn admitted_at_schema_one(env: &PostgresTestEnv) -> Result<AdmittedSchema> {
+    env.provision_header("canonical", regtest_name(), 1, 1)
+        .await?;
+    let assessment = assess(canonical_schema_support(), env.inspect().await?);
+    if let Disposition::Open(admitted) = assessment.disposition(AdmissionRole::Reader) {
+        Ok(admitted)
+    } else {
+        Err(eyre!("the baseline reader did not open schema 1"))
+    }
+}
+
+/// The ledger records each step's compatibility class, so an older reader
+/// already serving the step's source keeps serving through an online step
+/// while new opens wait, and a blocking step stops it.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn an_older_serving_reader_continues_only_through_a_recorded_online_step() -> Result<()> {
+    let env = PostgresTestEnv::setup("inspect_online_step").await?;
+    let outcome = async {
+        let admitted = admitted_at_schema_one(&env).await?;
+        env.record_classed(1, "'online'", false).await?;
+        let observation = env.inspect_unchanged().await?;
+        let online = recorded_step(1, 2, 1)?.with_compatibility(StepCompatibility::Online);
+        assert_eq!(
+            observation,
+            StoreObservation::new(StoreContents::Header(canonical_header(1, 1)?))
+                .with_journal(JournalState::Recorded(online))
+                .with_rebuild(RebuildState::Absent)
+        );
+        let older = assess(canonical_schema_support(), observation);
+        assert!(matches!(
+            older.decision(),
+            AdmissionDecision::AwaitingRecordedStep { .. }
+        ));
+        assert_eq!(
+            older.serving_reader_disposition(admitted),
+            Disposition::Open(admitted)
+        );
+        assert_eq!(
+            older.disposition(AdmissionRole::Reader),
+            Disposition::Wait(ReasonCode::MigrationInProgress)
+        );
+        // The release that declares the step online resumes it; one that
+        // declares it blocking refuses the recorded class as a mismatch.
+        assert!(matches!(
+            assess(online_schema_two_support()?, observation).decision(),
+            AdmissionDecision::Pending { work: SchemaWork::Upgrade(plan), .. }
+                if plan.resumes() == Some(online)
+        ));
+        assert_step_mismatch(
+            &assess(schema_two_support()?, observation),
+            "declared blocking",
+        );
+
+        // A blocking step stops the serving reader too.
+        env.execute_sql("UPDATE {schema}.schema_migrations SET step_compatibility = 'blocking'")
+            .await?;
+        let blocking = env.inspect_unchanged().await?;
+        assert_eq!(
+            assess(canonical_schema_support(), blocking).serving_reader_disposition(admitted),
+            Disposition::Wait(ReasonCode::MigrationInProgress)
+        );
+        assert_step_mismatch(
+            &assess(online_schema_two_support()?, blocking),
+            "recorded blocking",
+        );
+        Ok(())
+    }
+    .await;
+    env.cleanup().await?;
+    outcome
+}
+
+/// A checksum binds the declaring release; a raised floor binds every role.
+///
+/// An older reader cannot check a recorded online step's checksum, so it
+/// keeps serving, but the release that declares the step refuses another
+/// checksum. An online step that raises the floor contradicts its own
+/// class, so no role continues through it.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn an_online_checksum_binds_its_release_and_a_raised_floor_binds_every_role() -> Result<()> {
+    let env = PostgresTestEnv::setup("inspect_online_conflict").await?;
+    let outcome = async {
+        let admitted = admitted_at_schema_one(&env).await?;
+        env.execute_sql(
+            "INSERT INTO {schema}.schema_migrations \
+             (from_schema, to_schema, compat_floor, step_checksum, step_compatibility) \
+             VALUES (1, 2, 1, decode(repeat('a5', 32), 'hex'), 'online')",
+        )
+        .await?;
+        let foreign = env.inspect_unchanged().await?;
+        assert_eq!(
+            assess(canonical_schema_support(), foreign).serving_reader_disposition(admitted),
+            Disposition::Open(admitted)
+        );
+        assert_step_mismatch(
+            &assess(online_schema_two_support()?, foreign),
+            "another checksum",
+        );
+
+        env.execute_sql("UPDATE {schema}.schema_migrations SET compat_floor = 2")
+            .await?;
+        let raising = assess(canonical_schema_support(), env.inspect_unchanged().await?);
+        assert!(matches!(
+            raising.decision(),
+            AdmissionDecision::Refused(RefusalReason::MigrationInProgress {
+                cause: JournalConflict::InconsistentWithHeader,
+                ..
+            })
+        ));
+        assert_eq!(refusal_remedy(&raising), Some(Remedy::RecoverJournal));
+        assert!(matches!(
+            raising.serving_reader_disposition(admitted),
+            Disposition::Refuse(_)
+        ));
+        Ok(())
+    }
+    .await;
+    env.cleanup().await?;
+    outcome
+}
+
+/// The class is part of the frozen ledger: a missing column, a null, or a
+/// value other than `blocking` or `online` is never read as blocking.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_missing_or_unknown_step_class_is_unreadable() -> Result<()> {
+    let invalid = [
+        "NULL",
+        "''",
+        "'Online'",
+        "'online '",
+        "'contract'",
+        "'online' || repeat('x', 1048576)",
+    ];
+    for (index, class) in invalid.iter().enumerate() {
+        for (finished, header) in [(false, (1, 1)), (true, (2, 1))] {
+            let env = PostgresTestEnv::setup(&format!("inspect_class_{index}_{finished}")).await?;
+            let outcome = async {
+                env.provision_header("canonical", regtest_name(), header.0, header.1)
+                    .await?;
+                env.record_classed(1, class, finished).await?;
+                let case = format!("class {class}, finished {finished}");
+                let header = canonical_header(header.0.try_into()?, header.1.try_into()?)?;
+                assert_unreadable_ledger(env.inspect_unchanged().await?, header, &case)
+            }
+            .await;
+            env.cleanup().await?;
+            outcome?;
+        }
+    }
+
+    // A ledger without the column lacks the frozen shape.
+    let env = PostgresTestEnv::setup("inspect_class_column").await?;
+    let outcome = async {
+        env.provision_header("canonical", regtest_name(), 1, 1)
+            .await?;
+        env.execute_sql("ALTER TABLE {schema}.schema_migrations DROP COLUMN step_compatibility")
+            .await?;
+        assert_unreadable_ledger(
+            env.inspect_unchanged().await?,
+            canonical_header(1, 1)?,
+            "no class column",
+        )
+    }
+    .await;
+    env.cleanup().await?;
+    outcome
+}
+
+/// A finished online step kept the floor it ran on, so finished history
+/// holds online steps to the same rule as declarations.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn finished_online_steps_keep_the_floor_they_ran_on() -> Result<()> {
+    type ClassedChain = &'static [(i32, i32, i32, &'static str)];
+    let consistent: [(&str, (u16, u16), ClassedChain); 2] = [
+        (
+            "online after blocking",
+            (3, 1),
+            &[(1, 2, 1, "blocking"), (2, 3, 1, "online")],
+        ),
+        ("first online", (3, 2), &[(2, 3, 2, "online")]),
+    ];
+    let contradictory: [(&str, (u16, u16), ClassedChain); 2] = [
+        (
+            "online raises its predecessor's floor",
+            (3, 2),
+            &[(1, 2, 1, "blocking"), (2, 3, 2, "online")],
+        ),
+        (
+            "first online floor above its source",
+            (3, 3),
+            &[(2, 3, 3, "online")],
+        ),
+    ];
+    for (index, (case, (schema, floor), chain)) in
+        consistent.iter().chain(contradictory.iter()).enumerate()
+    {
+        let env = PostgresTestEnv::setup(&format!("inspect_online_history_{index}")).await?;
+        let outcome = async {
+            env.provision_header(
+                "canonical",
+                regtest_name(),
+                i32::from(*schema),
+                i32::from(*floor),
+            )
+            .await?;
+            for (from, to, step_floor, class) in *chain {
+                env.execute_sql(&format!(
+                    "INSERT INTO {{schema}}.schema_migrations \
+                     (from_schema, to_schema, compat_floor, step_checksum, \
+                      step_compatibility, finished_at) \
+                     VALUES ({from}, {to}, {step_floor}, \
+                             decode('{STEP_CHECKSUM_HEX}', 'hex'), '{class}', now())"
+                ))
+                .await?;
+            }
+            env.inspect_unchanged().await
+        }
+        .await;
+        env.cleanup().await?;
+        let observation = outcome?;
+        let header = canonical_header(*schema, *floor)?;
+        if index < consistent.len() {
+            assert_eq!(
+                observation,
+                StoreObservation::new(StoreContents::Header(header))
+                    .with_journal(JournalState::Absent)
+                    .with_rebuild(RebuildState::Absent),
+                "{case}"
+            );
+        } else {
+            assert_unreadable_ledger(observation, header, case)?;
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_lone_unfinished_step_that_skips_a_schema_is_refused() -> Result<()> {
@@ -2654,8 +2945,8 @@ async fn partitioned_or_inherited_metadata_tables_are_refused() -> Result<()> {
     const HEADER_COLUMNS: &str =
         "(id SMALLINT, identity TEXT, network TEXT, schema_version INT4, compat_floor INT4)";
     const LEDGER_COLUMNS: &str = "(from_schema INT4, to_schema INT4, compat_floor INT4, \
-         step_checksum BYTEA, completed_units INT8, total_units INT8, \
-         started_at TIMESTAMPTZ DEFAULT now(), finished_at TIMESTAMPTZ)";
+         step_checksum BYTEA, step_compatibility TEXT DEFAULT 'blocking', \
+         completed_units INT8, total_units INT8, started_at TIMESTAMPTZ DEFAULT now(), finished_at TIMESTAMPTZ)";
     let regtest = regtest_name();
     let header_row = format!("(1, 'canonical', '{regtest}', 1, 1)");
     let unfinished = format!("(1, 2, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'))");
