@@ -116,7 +116,7 @@ fn a_finished_stage_switches_only_on_current_evidence() -> TestResult {
         let context = derived_context(StoreEngine::RocksDb, identity, 2, 2)?;
         for (found, standing) in standings()? {
             let beside = StoreObservation::new(StoreContents::Header(active));
-            let observation = staged_with(beside, ready(staged), found);
+            let observation = staged_with(&beside, ready(staged), found);
             let assessment = context.assess(observation);
             let work = match standing {
                 SourceStanding::Unknown => SchemaWork::CheckStagedSource(staged),
@@ -176,7 +176,7 @@ fn a_finished_stage_never_switches_without_reading_its_source() -> TestResult {
         let current = evidence(SourceBinding::Matches, 9, 1, Some(9))?;
         for found in [None, Some(current)] {
             let beside = StoreObservation::new(StoreContents::Header(active));
-            let observation = staged_with(beside, ready(staged), found);
+            let observation = staged_with(&beside, ready(staged), found);
             let unobserved = AdmissionContext::new(binary.clone(), NETWORK).assess(observation);
             assert_eq!(
                 unobserved.disposition(AdmissionRole::Writer),
@@ -216,7 +216,7 @@ fn an_unfinished_stage_resumes_unless_evidence_rules_it_out() -> TestResult {
             for context in engine_contexts(&binary, engine) {
                 for (found, standing) in standings()? {
                     let beside = StoreObservation::new(StoreContents::Header(active));
-                    let observation = staged_with(beside, unfinished(staged), found);
+                    let observation = staged_with(&beside, unfinished(staged), found);
                     let assessment = context.assess(observation);
                     let label = format!("{engine:?} {identity:?} {standing:?}");
                     let AdmissionDecision::Pending { actor, work } = assessment.decision() else {
@@ -225,11 +225,10 @@ fn an_unfinished_stage_resumes_unless_evidence_rules_it_out() -> TestResult {
                     if standing.requires_fresh_generation() {
                         let expected = match engine {
                             StoreEngine::RocksDb => SchemaWork::ReplaceDerived(staged),
-                            StoreEngine::Postgres => SchemaWork::RequestReplacement {
-                                target: staged,
-                                request: ReplacementRequest::for_staged_source(standing)
+                            StoreEngine::Postgres => SchemaWork::RequestReplacement(
+                                ReplacementRequest::for_staged_source(staged, standing)
                                     .ok_or("a fresh standing yields a request")?,
-                            },
+                            ),
                         };
                         assert_eq!(work, &expected, "{label}");
                     } else {
@@ -257,7 +256,7 @@ fn evidence_never_lets_another_schema_switch_or_replace() -> TestResult {
         let context = derived_context(StoreEngine::RocksDb, identity, 2, 2)?;
         for (found, standing) in standings()? {
             let beside = StoreObservation::new(StoreContents::Header(active));
-            let assessment = context.assess(staged_with(beside, ready(newer), found));
+            let assessment = context.assess(staged_with(&beside, ready(newer), found));
             // The blocked work is what the stage's own writer would do with
             // this evidence, never a promotion the evidence does not allow.
             let work = match standing {
@@ -560,7 +559,7 @@ fn assert_reorganized_stage_catches_up(identity: StoreIdentity) -> TestResult {
         ),
     ];
     for (label, active_view, found) in cases {
-        let assessment = context.assess(staged_with(active_view, ready(staged), Some(found)));
+        let assessment = context.assess(staged_with(&active_view, ready(staged), Some(found)));
         assert_eq!(
             assessment.disposition(AdmissionRole::Writer),
             Disposition::Perform(SchemaWork::CatchUpDerived(staged)),
@@ -591,7 +590,7 @@ fn assert_reorganized_stage_catches_up(identity: StoreIdentity) -> TestResult {
                 StoreEngine::RocksDb => (ready(active), SchemaWork::CatchUpDerived(active)),
                 StoreEngine::Postgres => (unfinished(active), SchemaWork::RebuildDerived(active)),
             };
-            let assessment = context.assess(staged_with(retired, stage, Some(same_schema)));
+            let assessment = context.assess(staged_with(&retired, stage, Some(same_schema)));
             assert_eq!(
                 assessment.disposition(AdmissionRole::Writer),
                 Disposition::Perform(work),

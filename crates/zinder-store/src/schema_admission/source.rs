@@ -13,6 +13,8 @@ use std::num::NonZeroU64;
 
 use serde::Serialize;
 
+use super::header::StoreHeader;
+
 /// An observed reason that a READY derived generation can no longer be
 /// continued, although its header still admits the binary.
 ///
@@ -431,7 +433,8 @@ impl SourceStanding {
 }
 
 /// A PostgreSQL derived writer's request that the schema owner stage a fresh
-/// generation in place of the observed pair's staged slot.
+/// generation at an exact target header in place of the observed pair's
+/// staged slot.
 ///
 /// The owner cannot read the canonical source, so it never observes a
 /// [`RebuildTrigger`] or [`SourceEvidence`]. When the writer's own
@@ -440,16 +443,27 @@ impl SourceStanding {
 /// on the owner-provisioned active-generation pointer, and only while the
 /// pointer still names the active and staged generations it assessed, it
 /// records this request bound to that pair. The owner reads it in its own
-/// snapshot and stages the fresh generation
+/// snapshot and stages a fresh generation at exactly [`Self::target`]
 /// ([`super::SchemaWork::PrepareRebuild`]), whose pointer update clears the
 /// request in the same transaction. The engine reports a request only while
 /// the pointer still names the pair it was recorded against.
 ///
-/// A [`Self::RebuildTrigger`] request retires the READY active generation
-/// it was recorded beside, as the trigger does for the writer. A
-/// [`Self::StagedSource`] request names only the stage, so it retires the
-/// active generation only when the stage has the active schema, which
-/// exists only to replace it. Beside a newer stage, such as a newer
+/// The target is the writer's, never recomputed by the owner: a writer and
+/// an owner built for the same schema may declare different floors, and the
+/// owner stages the header the writer asked for. The decision validates the
+/// target against the observed pair before anything honors it
+/// ([`RequestDefect`]): it names the store's identity and network; a
+/// [`ReplacementReason::RebuildTrigger`] request is recorded beside no
+/// staged generation and targets exactly the READY active header, floor
+/// included; a [`ReplacementReason::StagedSource`] request targets the
+/// stage's schema, and exactly the active header when the stage has the
+/// active schema.
+///
+/// A [`ReplacementReason::RebuildTrigger`] request retires the READY active
+/// generation it was recorded beside, as the trigger does for the writer. A
+/// [`ReplacementReason::StagedSource`] request names only the stage, so it
+/// retires the active generation only when the stage has the active schema,
+/// which exists only to replace it. Beside a newer stage, such as a newer
 /// binary's upgrade, the active generation keeps opening for every binary
 /// it admits, and only an owner built for the stage's schema acts on the
 /// request. The engine also stops reporting a request once it observes the
@@ -461,40 +475,97 @@ impl SourceStanding {
 /// the writer asked for and why. A `RocksDB` writer stages its own
 /// replacement, so no `RocksDB` engine records one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum ReplacementRequest {
-    /// The writer observed this trigger retire the READY active generation.
-    RebuildTrigger(RebuildTrigger),
-    /// The writer validated that the staged generation can never become
-    /// current, with this standing. Build it with
-    /// [`Self::for_staged_source`].
-    #[non_exhaustive]
-    StagedSource(SourceStanding),
+pub struct ReplacementRequest {
+    target: StoreHeader,
+    reason: ReplacementReason,
 }
 
 impl ReplacementRequest {
-    /// A request for the fresh generation an observed trigger requires.
+    /// A request for a fresh generation at `target`, which an observed
+    /// trigger requires.
     #[must_use]
-    pub const fn for_trigger(trigger: RebuildTrigger) -> Self {
-        Self::RebuildTrigger(trigger)
+    pub const fn for_trigger(target: StoreHeader, trigger: RebuildTrigger) -> Self {
+        Self {
+            target,
+            reason: ReplacementReason::RebuildTrigger(trigger),
+        }
     }
 
-    /// A request to replace a staged generation whose validated standing
-    /// shows it can never become current, or `None` for a standing that
-    /// does not require a fresh generation.
+    /// A request for a fresh generation at `target`, in place of a staged
+    /// generation whose validated standing shows it can never become
+    /// current, or `None` for a standing that does not require a fresh
+    /// generation.
     #[must_use]
-    pub const fn for_staged_source(standing: SourceStanding) -> Option<Self> {
+    pub const fn for_staged_source(target: StoreHeader, standing: SourceStanding) -> Option<Self> {
         if standing.requires_fresh_generation() {
-            Some(Self::StagedSource(standing))
+            Some(Self {
+                target,
+                reason: ReplacementReason::StagedSource(standing),
+            })
         } else {
             None
         }
     }
 
+    /// The request a writer that observed `reason` records for `target`.
+    pub(super) const fn new(target: StoreHeader, reason: ReplacementReason) -> Self {
+        Self { target, reason }
+    }
+
+    /// The header of the fresh generation the owner stages.
+    #[must_use]
+    pub const fn target(self) -> StoreHeader {
+        self.target
+    }
+
+    /// Why the writer asked for it.
+    #[must_use]
+    pub const fn reason(self) -> ReplacementReason {
+        self.reason
+    }
+
     /// Whether the request describes the staged generation, which it can
     /// only do beside one.
     pub(super) const fn names_staged_generation(self) -> bool {
-        matches!(self, Self::StagedSource(_))
+        matches!(self.reason, ReplacementReason::StagedSource(_))
     }
+}
+
+/// Why a PostgreSQL derived writer asked for a fresh generation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ReplacementReason {
+    /// The writer observed this trigger retire the READY active generation.
+    RebuildTrigger(RebuildTrigger),
+    /// The writer validated that the staged generation can never become
+    /// current, with this standing. Build a request for it with
+    /// [`ReplacementRequest::for_staged_source`].
+    #[non_exhaustive]
+    StagedSource(SourceStanding),
+}
+
+/// Why a recorded [`ReplacementRequest`] does not fit the pair it is bound
+/// to.
+///
+/// No release's writer records such a request, so nothing honors it: the
+/// roles that would act on it refuse until it is cleared, while readers of
+/// a READY active generation that admits them keep serving it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RequestDefect {
+    /// The target names another store identity or network.
+    ForeignTarget,
+    /// A [`ReplacementReason::RebuildTrigger`] request beside a staged
+    /// generation. A writer requests the trigger's replacement only when no
+    /// stage exists, and staging clears it.
+    TriggerBesideStage,
+    /// The target's schema is not the one the replacement has: the active
+    /// schema for a trigger, or the stage's schema for a staged generation.
+    SchemaDiffers,
+    /// A replacement of the active generation whose target floor differs
+    /// from the active floor. A replacement keeps the active header, so
+    /// promoting it would change which binaries the store admits.
+    FloorDiffers,
 }

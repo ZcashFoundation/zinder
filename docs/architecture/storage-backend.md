@@ -1205,8 +1205,11 @@ and inspection only reports.
 
 Pending work is initializing an empty location, upgrading or resuming a
 plan, building a fresh or obsolete derived store, replacing a derived
-generation at its unchanged header, or validating, catching up, or
-promoting a finished RocksDB staged store. The engine and the kind of work
+generation with a fresh one, or validating, catching up, or promoting a
+finished RocksDB staged store. A replacement at the active schema keeps the
+active header, F included; a replacement of a newer stage gets the header
+of the binary built for that stage's schema, whose F can differ from the
+stage's. The engine and the kind of work
 pick the actor:
 
 | Work | RocksDB | PostgreSQL |
@@ -1214,7 +1217,7 @@ pick the actor:
 | Initialize, upgrade, or resume | The store's writer on its normal start, or `zinder migrate apply` holding the writer's exclusive ownership. | The schema owner: the configured owner job, or else an operator running `zinder migrate apply`. |
 | Prepare an obsolete derived store | Not separate: the writer rebuilds. | The schema owner (`prepare_rebuild`), as a new staged generation schema. |
 | Rebuild derived data | The store's writer, beside the active store, switching at READY. | The projector or materializer (`derived_writer`), under its own role, in the staged generation, switching the active-generation pointer at READY. |
-| Replace a generation at its own header (`replace_derived`) | The store's writer built for exactly that schema, building a fresh store beside the active one and discarding any staged store. | Not separate: the writer requests a fresh generation (`request_replacement`), and the schema owner stages it (`prepare_rebuild`). |
+| Replace a generation with a fresh one (`replace_derived`) | The store's writer built for exactly the target schema, building a fresh store beside the active one, READY or unfinished, and discarding any staged store. An older binary blocked on a newer stage's replacement reports the observed stage header, whose F need not match the header that writer will build. | Not separate: the writer requests a fresh generation at an exact target (`request_replacement`), and the schema owner stages that target (`prepare_rebuild`). |
 | Request a fresh generation (`request_replacement`) | Never: the writer stages its own replacement. | The projector or materializer (`derived_writer`), with DML on the active-generation pointer, when only it observed why. |
 | Validate a READY staged store's source (`check_staged_source`) | The store's writer built for exactly the staged schema. It records source evidence and switches nothing. | Never: a READY staged generation is refused. |
 | Catch up a READY staged store (`catch_up_derived`) | The store's writer built for exactly the staged schema. | Never. |
@@ -1633,8 +1636,14 @@ never become current. It is replaced by a fresh generation at B's header,
 or at the active header when the stage has the active S,
 whether it is finished or not: on RocksDB by `replace_derived`, with its
 rebuild requirements checked, and on PostgreSQL by the owner's
-`prepare_rebuild`, which fences off the stale stage's writer. The active
-generation stays in place until the replacement's switch.
+`prepare_rebuild`, which fences off the stale stage's writer, at the
+target the writer requested. The active generation stays in place until the
+replacement's switch, READY or unfinished, such as a first generation the
+failed stage superseded. Only a READY active generation keeps serving the
+readers it admits meanwhile; beside an unfinished one they wait. An older
+binary that the stage's F admits is blocked on this replacement and reports
+the observed stage header as its target, which need not equal the header
+B's writer will build.
 
 On PostgreSQL the owner cannot read that evidence, so the writer requests
 the fresh generation as described under
@@ -1676,8 +1685,11 @@ only the owner can stage, the two hand off through a replacement request
 
 1. The writer performs `request_replacement`. With DML on the pointer, and
    only while the pointer still names the active and staged generations it
-   assessed, it records exactly the request its work carries, beside the
-   target header the owner stages. The request is `staged_source`, with
+   assessed, it records exactly the request its work carries: the target
+   header the owner stages, identity, network, S, and F, and the reason.
+   The target is the active header, F included, when the replacement has
+   the active S, and the writer's own fresh header when it replaces a
+   newer stage at the writer's S. The reason is `staged_source`, with
    the standing that rules the stage out, whenever a staged generation can
    never become current, even while the writer also observes a trigger.
    It is `rebuild_trigger`, with the trigger, when a trigger retires the
@@ -1688,8 +1700,11 @@ only the owner can stage, the two hand off through a replacement request
    serving a READY active generation the request retires, and otherwise
    wait.
 2. The engine reports the request to every role beside the pair it was
-   recorded against. The owner performs `prepare_rebuild` on it, and the
-   writer waits instead of requesting again.
+   recorded against. The owner performs `prepare_rebuild` at exactly the
+   recorded target, and the writer waits instead of requesting again. The
+   owner never recomputes the header from its own binary: a writer and an
+   owner built for the same S may declare different F, and the store gets
+   the F the writer asked for.
 3. The owner's pointer update stages the fresh generation and clears the
    request in the same transaction. The writer then fills the fresh stage
    with `rebuild_derived`. A later trigger or failed source check on that
@@ -1706,6 +1721,22 @@ newer than a same-schema stage replaces it through the ordinary path
 without a request, so no writer requests across versions. Observing the
 active generation's readiness discards a request reported before it, as it
 discards evidence.
+
+Before anything honors a request, the decision checks its target against
+the pair it is bound to. The target must name the store's identity and
+network. A `rebuild_trigger` request must be recorded beside no staged
+generation and target exactly the READY active header, F included. A
+`staged_source` request beside a stage at the active S must target exactly
+the active header, and beside a newer stage it must target that stage's
+S, at any F. No release records a request that fails these checks, so
+nothing honors one. The writer and owner that would act on it refuse with
+`REBUILD_REQUIRED` and `clear_replacement_request`, and the refusal names
+the defect: `foreign_target`, `trigger_beside_stage`, `schema_differs`, or
+`floor_differs`. Readers of a READY active generation that admits them keep
+serving it. A request on a newer stage never concerns the binaries the
+active generation serves, so they keep opening it whether or not the
+request fits. A binary newer than both generations replaces them through
+the ordinary path, which clears the request.
 
 A request is not evidence. It never changes `staged_standing`, never admits
 or promotes a generation, and grants the owner no access to the source. A
@@ -1730,6 +1761,7 @@ behavior: no 0.x engine records or reports a request.
 | `REBUILD_REQUIRED` | Blocked | An unfinished derived generation, or a staged one awaiting its rebuild or, on RocksDB, its validation, catch-up, or interrupted promotion, whose S is above B, which F admits. Also the replacement of a READY active generation that a trigger retires, or of a staged one that can never become current, whose S is above B. | `run_rebuild_schema`: the writer, or the PostgreSQL owner, built for that S finishes the rebuild, promotion, or replacement. |
 | `REBUILD_REQUIRED` | Refused | A pre-baseline, unrecognized, or invalid header, an unreadable readiness record, or a journal, unfinished rebuild, or staged generation where none can exist. | `rebuild_on_fresh_path` |
 | `REBUILD_REQUIRED` | Refused | A staged generation this binary depends on is damaged or contradicts the active one. | `retire_staged_generation` |
+| `REBUILD_REQUIRED` | Refused | A PostgreSQL replacement request this binary would act on does not fit the pair it is bound to. Readers of a READY active generation that admits them keep serving it. | `clear_replacement_request`: the schema owner clears the request from the active-generation pointer, which changes no generation. |
 | `STORE_IDENTITY_MISMATCH` | Refused | Either generation's header, valid or defective, names another lineage. | `check_store_path` |
 | `CHAIN_EPOCH_NETWORK_MISMATCH` | Refused | Either generation's header, valid or defective, names another network. | `check_store_path` |
 | `STORE_NEWER_THAN_BINARY` | Refused | F, or a recorded step's floor, is above B. A READY active derived generation's F decides whatever is staged. | `use_compatible_binary` |
@@ -1752,15 +1784,18 @@ as observed, and `staged_standing` is its standing. Without a staged
 generation both are `null`. Inspection reports the standing it can
 observe, so a process that cannot read the canonical store reports
 `unknown`. `replacement_request` is the PostgreSQL writer's request recorded
-against the observed pair, `{"rebuild_trigger": ...}` or
-`{"staged_source": ...}`, and `null` when there is none.
+against the observed pair, and `null` when there is none. It holds the
+`target` header, with `identity`, `network`, `schema`, and `compat_floor`,
+and the `reason`, `{"rebuild_trigger": ...}` or `{"staged_source": ...}`.
 `proposed_replacement_request` is the request that pending or blocked
 `request_replacement` work would record, in the same form. It is `null`
 for any other work. The status document never reports a proposed request
 as a recorded one. `serving` is the schema and floor of the READY active generation
 readers keep serving while a trigger's or request's replacement is
-decided. In that
-case `outcome`, `code`, `actor`, and `work` describe the replacement.
+decided, or while a request that does not fit is refused. In that case
+`outcome`, `code`, `actor`, and `work` describe the replacement or the
+refusal. For `request_replacement` and for `prepare_rebuild` on a recorded
+request, `target` is the request's target.
 `rebuild_requirements` lists the sources and measured space of derived
 work, with `null` space for `catch_up_derived`, and is `null` for an
 upgrade, `check_staged_source`,

@@ -8,10 +8,11 @@ use crate::schema_admission::{
     ActiveCursor, Actor, AdmissionContext, AdmissionDecision, AdmissionRole, AdmittedSchema,
     CursorHistory, Disposition, Estimate, FenceOrder, GenerationObservation, HeaderDefect,
     JournalConflict, JournalState, MigrationJournal, MigrationStep, ReasonCode, RebuildCause,
-    RebuildRequirements, RebuildState, RebuildTrigger, RefusalReason, Remedy, ReplacementRequest,
-    RequiredInput, STORE_HEADER_MAGIC, SchemaAssessment, SchemaSupport, SchemaVersion, SchemaWork,
-    SourceBinding, SourceEvidence, SourceStanding, StepCompatibility, StepProgress, StoreContents,
-    StoreEngine, StoreHeader, StoreIdentity, StoreObservation, UpgradePlan,
+    RebuildRequirements, RebuildState, RebuildTrigger, RefusalReason, Remedy, ReplacementReason,
+    ReplacementRequest, RequestDefect, RequiredInput, STORE_HEADER_MAGIC, SchemaAssessment,
+    SchemaSupport, SchemaVersion, SchemaWork, SourceBinding, SourceEvidence, SourceStanding,
+    StepCompatibility, StepProgress, StoreContents, StoreEngine, StoreHeader, StoreIdentity,
+    StoreObservation, UpgradePlan,
 };
 
 mod actor_inputs;
@@ -19,6 +20,7 @@ mod defective_headers;
 mod off_branch_fence;
 mod owner_handoff;
 mod rebuild_triggers;
+mod request_target;
 mod source_evidence;
 mod source_history;
 
@@ -1108,13 +1110,13 @@ fn local_shortfalls_block_only_the_actor_and_keep_the_plan() -> TestResult {
             assert_shortfalls_block_only_the_actor(
                 engine,
                 base,
-                fresh,
+                &fresh,
                 (ReasonCode::MigrationRequired, "upgrade"),
             )?;
             assert_shortfalls_block_only_the_actor(
                 engine,
                 base,
-                resume,
+                &resume,
                 (ReasonCode::MigrationInProgress, "resume"),
             )?;
         }
@@ -1125,9 +1127,10 @@ fn local_shortfalls_block_only_the_actor_and_keep_the_plan() -> TestResult {
 fn assert_shortfalls_block_only_the_actor(
     engine: StoreEngine,
     base: &AdmissionContext,
-    observation: StoreObservation,
+    observation: &StoreObservation,
     (code, work): (ReasonCode, &str),
 ) -> TestResult {
+    let observation = *observation;
     let missing_node = RefusalReason::UpgradeInputMissing {
         missing: vec![RequiredInput::Node],
     };
@@ -1203,7 +1206,7 @@ fn assert_shortfalls_block_only_the_actor(
         assert_eq!(plan.required_inputs(), vec![RequiredInput::Node]);
     }
 
-    assert_unobserved_inputs_are_checked(engine, base, observation, code)
+    assert_unobserved_inputs_are_checked(engine, base, &observation, code)
 }
 
 /// Unobserved inputs and unmeasured space: the plan stays pending and
@@ -1211,9 +1214,10 @@ fn assert_shortfalls_block_only_the_actor(
 fn assert_unobserved_inputs_are_checked(
     engine: StoreEngine,
     base: &AdmissionContext,
-    observation: StoreObservation,
+    observation: &StoreObservation,
     code: ReasonCode,
 ) -> TestResult {
+    let observation = *observation;
     let unobserved = base.assess(observation);
     for role in acting_roles(engine) {
         assert_eq!(
@@ -2127,7 +2131,7 @@ fn a_superseded_first_generation_waits_on_the_staged_writer() -> TestResult {
                     rebuilding.disposition(AdmissionRole::Reader),
                     Disposition::Wait(ReasonCode::RebuildRequired)
                 );
-                assert_superseded_writer_never_finishes(engine, identity, writer, pair, staged)?;
+                assert_superseded_writer_never_finishes(engine, identity, writer, &pair, staged)?;
             }
         }
     }
@@ -2138,9 +2142,10 @@ fn assert_superseded_writer_never_finishes(
     engine: StoreEngine,
     identity: StoreIdentity,
     writer: Actor,
-    pair: StoreObservation,
+    pair: &StoreObservation,
     staged: StoreHeader,
 ) -> TestResult {
+    let pair = *pair;
     let mut contexts = vec![derived_context(engine, identity, 1, 1)?];
     if engine == StoreEngine::Postgres {
         contexts.push(derived_context(engine, identity, 1, 1)?.with_owner_job());
@@ -2763,10 +2768,11 @@ fn ready(header: StoreHeader) -> GenerationObservation {
 /// `observation` with `stage` beside it and, when given, the stage's source
 /// evidence.
 fn staged_with(
-    observation: StoreObservation,
+    observation: &StoreObservation,
     stage: GenerationObservation,
     found: Option<SourceEvidence>,
 ) -> StoreObservation {
+    let observation = *observation;
     let staged = observation.with_staged_generation(stage);
     found.map_or(staged, |evidence| {
         staged.with_staged_source_evidence(evidence)
@@ -3249,8 +3255,9 @@ fn actor_plan(
     binary: u16,
     floor: u16,
     steps: Vec<MigrationStep>,
-    observation: StoreObservation,
+    observation: &StoreObservation,
 ) -> TestResult<UpgradePlan> {
+    let observation = *observation;
     let context = AdmissionContext::new(
         support(engine, StoreIdentity::Canonical, binary, floor, steps)?,
         NETWORK,
@@ -3390,7 +3397,7 @@ fn downtime_bounds_every_step_after_an_online_first_step() -> TestResult {
                 *binary,
                 1,
                 steps.clone(),
-                StoreObservation::new(canonical(1, 1)?),
+                &StoreObservation::new(canonical(1, 1)?),
             )?;
             assert_eq!(found.downtime_seconds(), *downtime, "{engine:?} {steps:?}");
             assert_eq!(found.steps(), steps.as_slice(), "{engine:?}");
@@ -3414,7 +3421,13 @@ fn a_reader_that_misses_the_gap_waits_through_a_later_online_step() -> TestResul
             online_step(1, 2, 1)?.with_duration_seconds(seconds(10)),
             online_step(2, 3, 1)?.with_duration_seconds(seconds(20)),
         ];
-        let plan = actor_plan(engine, 3, 1, steps, StoreObservation::new(canonical(1, 1)?))?;
+        let plan = actor_plan(
+            engine,
+            3,
+            1,
+            steps,
+            &StoreObservation::new(canonical(1, 1)?),
+        )?;
         assert_eq!(plan.downtime_seconds(), seconds(20), "{engine:?}");
         let reader = SchemaSupport::baseline(engine, StoreIdentity::Canonical);
         for context in engine_contexts(&reader, engine) {
@@ -3532,7 +3545,7 @@ fn downtime_excludes_readers_a_raised_floor_refuses() -> TestResult {
                 online_step(2, 3, 1)?.with_duration_seconds(seconds(10)),
                 step(3, 4, 2)?.with_duration_seconds(seconds(20)),
             ],
-            StoreObservation::new(canonical(2, 1)?),
+            &StoreObservation::new(canonical(2, 1)?),
         )?;
         assert_eq!(plan.target_compat_floor(), schema(2));
         assert_eq!(plan.downtime_seconds(), seconds(20), "{engine:?}");
@@ -3599,7 +3612,7 @@ fn a_resumed_plan_bounds_downtime_from_its_source() -> TestResult {
             4,
             1,
             steps.clone(),
-            StoreObservation::new(canonical(1, 1)?),
+            &StoreObservation::new(canonical(1, 1)?),
         )?;
         assert_eq!(from_start.downtime_seconds(), seconds(35), "{engine:?}");
         let resumed = actor_plan(
@@ -3607,12 +3620,18 @@ fn a_resumed_plan_bounds_downtime_from_its_source() -> TestResult {
             4,
             1,
             steps.clone(),
-            journaled(canonical(2, 1)?, online_journal(2, 3, 1)?),
+            &journaled(canonical(2, 1)?, online_journal(2, 3, 1)?),
         )?;
         assert_eq!(resumed.resumes(), Some(online_journal(2, 3, 1)?));
         assert_eq!(resumed.source(), header(StoreIdentity::Canonical, 2, 1)?);
         assert_eq!(resumed.downtime_seconds(), seconds(20), "{engine:?}");
-        let fresh = actor_plan(engine, 4, 1, steps, StoreObservation::new(canonical(2, 1)?))?;
+        let fresh = actor_plan(
+            engine,
+            4,
+            1,
+            steps,
+            &StoreObservation::new(canonical(2, 1)?),
+        )?;
         assert_eq!(fresh.downtime_seconds(), resumed.downtime_seconds());
     }
     Ok(())

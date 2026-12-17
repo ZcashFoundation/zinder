@@ -301,7 +301,7 @@ fn every_rebuild_input_is_checked_and_a_finished_stage_reads_the_canonical_store
         let active = header(identity, 1, 1)?;
         let interrupted = |(stage, found)| {
             staged_with(
-                StoreObservation::new(StoreContents::Header(active)),
+                &StoreObservation::new(StoreContents::Header(active)),
                 stage,
                 found,
             )

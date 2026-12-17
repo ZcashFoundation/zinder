@@ -212,16 +212,16 @@ impl<'a> Report<'a> {
             }),
             SchemaWork::Initialize(_)
             | SchemaWork::PrepareRebuild(_)
-            | SchemaWork::RequestReplacement { .. }
+            | SchemaWork::RequestReplacement(_)
             | SchemaWork::RebuildDerived(_)
             | SchemaWork::ReplaceDerived(_) => requirements.map(Cow::Borrowed),
         };
         let (kind, target) = match work {
             SchemaWork::Initialize(header) => (Work::Initialize, Target::from(*header)),
             SchemaWork::PrepareRebuild(header) => (Work::PrepareRebuild, Target::from(*header)),
-            SchemaWork::RequestReplacement { target, request } => {
+            SchemaWork::RequestReplacement(request) => {
                 self.proposed_replacement_request = Some(*request);
-                (Work::RequestReplacement, Target::from(*target))
+                (Work::RequestReplacement, Target::from(request.target()))
             }
             SchemaWork::RebuildDerived(header) => (Work::RebuildDerived, Target::from(*header)),
             SchemaWork::ReplaceDerived(header) => (Work::ReplaceDerived, Target::from(*header)),

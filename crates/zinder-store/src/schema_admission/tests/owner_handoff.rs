@@ -44,17 +44,18 @@ fn evidence_for(standing: SourceStanding) -> TestResult<SourceEvidence> {
     }
 }
 
-fn staged_request(standing: SourceStanding) -> TestResult<ReplacementRequest> {
-    ReplacementRequest::for_staged_source(standing)
+fn staged_request(target: StoreHeader, standing: SourceStanding) -> TestResult<ReplacementRequest> {
+    ReplacementRequest::for_staged_source(target, standing)
         .ok_or_else(|| format!("{standing:?} requires a fresh generation"))
 }
 
 /// The role's disposition on its own observation.
 fn on(
     context: &AdmissionContext,
-    observation: StoreObservation,
+    observation: &StoreObservation,
     role: AdmissionRole,
 ) -> Disposition {
+    let observation = *observation;
     context.assess(observation).disposition(role)
 }
 
@@ -82,62 +83,67 @@ fn a_triggered_replacement_hands_off_from_writer_to_owner() -> TestResult {
             let owner_view = StoreObservation::new(StoreContents::Header(active));
             let writer_view = owner_view.with_rebuild_trigger(trigger);
             assert_eq!(
-                on(&context, writer_view, AdmissionRole::Writer),
-                Disposition::Perform(SchemaWork::RequestReplacement {
-                    target: active,
-                    request: ReplacementRequest::for_trigger(trigger),
-                }),
+                on(&context, &writer_view, AdmissionRole::Writer),
+                Disposition::Perform(SchemaWork::RequestReplacement(
+                    ReplacementRequest::for_trigger(active, trigger)
+                )),
                 "{label}"
             );
             assert_eq!(
-                on(&context, writer_view, AdmissionRole::SchemaOwner),
+                on(&context, &writer_view, AdmissionRole::SchemaOwner),
                 Disposition::NoOwnerWork,
                 "{label}: the writer's request is not owner work"
             );
             assert_serving(
-                &on(&context, writer_view, AdmissionRole::Reader),
+                &on(&context, &writer_view, AdmissionRole::Reader),
                 active,
                 &label,
             );
             assert_serving(
-                &on(&context, owner_view, AdmissionRole::SchemaOwner),
+                &on(&context, &owner_view, AdmissionRole::SchemaOwner),
                 active,
                 &label,
             );
             // 2. The recorded request is what the owner acts on.
-            let request = ReplacementRequest::for_trigger(trigger);
+            let request = ReplacementRequest::for_trigger(active, trigger);
             let requested_owner = owner_view.with_replacement_request(request);
             let requested_writer = writer_view.with_replacement_request(request);
             assert_eq!(
-                on(&context, requested_owner, AdmissionRole::SchemaOwner),
+                on(&context, &requested_owner, AdmissionRole::SchemaOwner),
                 Disposition::Perform(SchemaWork::PrepareRebuild(active)),
                 "{label}"
             );
             assert_eq!(
-                on(&context, requested_writer, AdmissionRole::Writer),
+                on(&context, &requested_writer, AdmissionRole::Writer),
                 Disposition::Wait(ReasonCode::RebuildRequired),
                 "{label}: the writer never requests twice"
             );
             for observation in [requested_owner, requested_writer] {
                 assert_serving(
-                    &on(&context, observation, AdmissionRole::Reader),
+                    &on(&context, &observation, AdmissionRole::Reader),
                     active,
                     &label,
                 );
             }
             let document = json(&context.assess(requested_owner))?;
+            let recorded = serde_json::to_string(&request).map_err(|error| error.to_string())?;
             assert!(
-                document.contains(concat!(
-                    r#""rebuild_trigger":null,"staged":null,"staged_source":null,"#,
-                    r#""staged_standing":null,"#,
-                    r#""replacement_request":{"rebuild_trigger":"source_cursor_expired"},"proposed_replacement_request":null,"#,
-                    r#""outcome":"pending","code":"REBUILD_REQUIRED","#,
-                    r#""serving":{"schema":2,"compat_floor":2},"#
-                )) && document.contains(r#""work":"prepare_rebuild","#),
+                document.contains(&format!(
+                    concat!(
+                        r#""rebuild_trigger":null,"staged":null,"staged_source":null,"#,
+                        r#""staged_standing":null,"#,
+                        r#""replacement_request":{},"proposed_replacement_request":null,"#,
+                        r#""outcome":"pending","code":"REBUILD_REQUIRED","#,
+                        r#""serving":{{"schema":2,"compat_floor":2}},"#
+                    ),
+                    recorded
+                )) && document.contains(
+                    r#""work":"prepare_rebuild","target":{"schema":2,"compat_floor":2},"#
+                ),
                 "{label}: {document}"
             );
             // 3. Staging replaces the pair, which clears the request.
-            assert_fresh_stage_resumes(&context, writer_view, requested_owner, active, &label)?;
+            assert_fresh_stage_resumes(&context, &writer_view, &requested_owner, active, &label)?;
         }
     }
     Ok(())
@@ -148,11 +154,13 @@ fn a_triggered_replacement_hands_off_from_writer_to_owner() -> TestResult {
 /// new exchange bound to the new pair.
 fn assert_fresh_stage_resumes(
     context: &AdmissionContext,
-    writer_view: StoreObservation,
-    requested_owner: StoreObservation,
+    writer_view: &StoreObservation,
+    requested_owner: &StoreObservation,
     active: StoreHeader,
     label: &str,
 ) -> TestResult {
+    let writer_view = *writer_view;
+    let requested_owner = *requested_owner;
     let staged_owner = requested_owner.with_staged_generation(unfinished(active));
     let staged_writer = writer_view.with_staged_generation(unfinished(active));
     assert_eq!(
@@ -163,33 +171,32 @@ fn assert_fresh_stage_resumes(
     );
     for standing in [None, Some(SourceStanding::Current)] {
         let found = standing.map(evidence_for).transpose()?;
-        let resumed = staged_with(writer_view, unfinished(active), found);
+        let resumed = staged_with(&writer_view, unfinished(active), found);
         assert_eq!(
-            on(context, resumed, AdmissionRole::Writer),
+            on(context, &resumed, AdmissionRole::Writer),
             Disposition::Perform(SchemaWork::RebuildDerived(active)),
             "{label} {standing:?}: the fresh stage resumes"
         );
     }
     assert_serving(
-        &on(context, staged_owner, AdmissionRole::SchemaOwner),
+        &on(context, &staged_owner, AdmissionRole::SchemaOwner),
         active,
         label,
     );
     for standing in FRESH_STANDINGS {
         let failed = staged_writer.with_staged_source_evidence(evidence_for(standing)?);
         assert_eq!(
-            on(context, failed, AdmissionRole::Writer),
-            Disposition::Perform(SchemaWork::RequestReplacement {
-                target: active,
-                request: staged_request(standing)?,
-            }),
+            on(context, &failed, AdmissionRole::Writer),
+            Disposition::Perform(SchemaWork::RequestReplacement(staged_request(
+                active, standing
+            )?)),
             "{label} {standing:?}"
         );
-        let request = staged_request(standing)?;
+        let request = staged_request(active, standing)?;
         assert_eq!(
             on(
                 context,
-                staged_owner.with_replacement_request(request),
+                &staged_owner.with_replacement_request(request),
                 AdmissionRole::SchemaOwner
             ),
             Disposition::Perform(SchemaWork::PrepareRebuild(active)),
@@ -198,7 +205,7 @@ fn assert_fresh_stage_resumes(
         assert_eq!(
             on(
                 context,
-                failed.with_replacement_request(request),
+                &failed.with_replacement_request(request),
                 AdmissionRole::Writer
             ),
             Disposition::Wait(ReasonCode::RebuildRequired),
@@ -208,7 +215,7 @@ fn assert_fresh_stage_resumes(
             .with_replacement_request(request)
             .with_staged_generation(unfinished(active));
         assert_eq!(
-            on(context, restaged, AdmissionRole::Writer),
+            on(context, &restaged, AdmissionRole::Writer),
             Disposition::Perform(SchemaWork::RebuildDerived(active)),
             "{label} {standing:?}: the replacement stage resumes"
         );
@@ -234,19 +241,18 @@ fn a_stage_that_can_never_become_current_hands_off_to_the_owner() -> TestResult 
                 let label = format!("{identity:?} {standing:?} {context:?}");
                 let writer_view = owner_view.with_staged_source_evidence(evidence_for(standing)?);
                 assert_eq!(
-                    on(&context, writer_view, AdmissionRole::Writer),
-                    Disposition::Perform(SchemaWork::RequestReplacement {
-                        target: staged,
-                        request: staged_request(standing)?,
-                    }),
+                    on(&context, &writer_view, AdmissionRole::Writer),
+                    Disposition::Perform(SchemaWork::RequestReplacement(staged_request(
+                        staged, standing
+                    )?)),
                     "{label}"
                 );
                 assert_eq!(
-                    on(&context, owner_view, AdmissionRole::SchemaOwner),
+                    on(&context, &owner_view, AdmissionRole::SchemaOwner),
                     Disposition::NoOwnerWork,
                     "{label}: the owner sees only the unfinished stage"
                 );
-                let request = staged_request(standing)?;
+                let request = staged_request(staged, standing)?;
                 let requested = owner_view.with_replacement_request(request);
                 let assessment = context.assess(requested);
                 assert_eq!(
@@ -257,7 +263,7 @@ fn a_stage_that_can_never_become_current_hands_off_to_the_owner() -> TestResult 
                 assert_eq!(
                     on(
                         &context,
-                        writer_view.with_replacement_request(request),
+                        &writer_view.with_replacement_request(request),
                         AdmissionRole::Writer
                     ),
                     Disposition::Wait(ReasonCode::RebuildRequired),
@@ -265,24 +271,24 @@ fn a_stage_that_can_never_become_current_hands_off_to_the_owner() -> TestResult 
                 );
                 for observation in [writer_view, requested] {
                     assert_eq!(
-                        on(&context, observation, AdmissionRole::Reader),
+                        on(&context, &observation, AdmissionRole::Reader),
                         Disposition::Wait(ReasonCode::RebuildRequired),
                         "{label}"
                     );
                 }
                 let document = json(&assessment)?;
                 assert!(
-                    document.contains(r#""staged_source":null,"staged_standing":"unknown","replacement_request":{"staged_source":"#),
+                    document.contains(r#""staged_source":null,"staged_standing":"unknown","replacement_request":{"target":{"#),
                     "{label}: a request is reported beside, never as, evidence: {document}"
                 );
                 let restaged = requested.with_staged_generation(unfinished(staged));
                 assert_eq!(
-                    on(&context, restaged, AdmissionRole::Writer),
+                    on(&context, &restaged, AdmissionRole::Writer),
                     Disposition::Perform(SchemaWork::RebuildDerived(staged)),
                     "{label}: the fresh stage resumes"
                 );
                 assert_eq!(
-                    on(&context, restaged, AdmissionRole::SchemaOwner),
+                    on(&context, &restaged, AdmissionRole::SchemaOwner),
                     Disposition::NoOwnerWork,
                     "{label}"
                 );
@@ -307,13 +313,13 @@ fn a_request_only_ever_stages_a_fresh_generation() -> TestResult {
         SourceStanding::FenceReorganized,
     ] {
         assert_eq!(
-            ReplacementRequest::for_staged_source(standing),
+            ReplacementRequest::for_staged_source(header(StoreIdentity::Wallet, 2, 2)?, standing),
             None,
             "{standing:?}"
         );
     }
-    let request = staged_request(SourceStanding::FenceDiverged)?;
     for identity in DERIVED {
+        let request = staged_request(header(identity, 2, 2)?, SourceStanding::FenceDiverged)?;
         let active = header(identity, 1, 1)?;
         let alone = StoreObservation::new(StoreContents::Header(active));
         assert_eq!(
@@ -339,7 +345,10 @@ fn a_request_only_ever_stages_a_fresh_generation() -> TestResult {
         for contents in [canonical(3, 3)?, StoreContents::Empty] {
             let assessment =
                 context.assess(StoreObservation::new(contents).with_replacement_request(
-                    ReplacementRequest::for_trigger(RebuildTrigger::ReplayContractChanged),
+                    ReplacementRequest::for_trigger(
+                        header(StoreIdentity::Canonical, 3, 3)?,
+                        RebuildTrigger::ReplayContractChanged,
+                    ),
                 ));
             assert_refused_everywhere(
                 &assessment,
@@ -379,13 +388,13 @@ fn a_newer_binary_replaces_an_interrupted_same_schema_replacement() -> TestResul
                     let interrupted = StoreObservation::new(StoreContents::Header(active))
                         .with_staged_generation(*stage);
                     let triggered = interrupted.with_rebuild_trigger(trigger);
-                    for view in same_schema_views(engine, interrupted, trigger)? {
-                        assert_replaced_at_own_header(&context, engine, view, fresh, &label);
+                    for view in same_schema_views(engine, active, &interrupted, trigger)? {
+                        assert_replaced_at_own_header(&context, engine, &view, fresh, &label);
                     }
                     if engine == StoreEngine::Postgres {
-                        assert_newer_stage_handed_back(identity, triggered, fresh, &label)?;
+                        assert_newer_stage_handed_back(identity, &triggered, fresh, &label)?;
                     }
-                    assert_older_binaries_never_replace(engine, identity, triggered, &label)?;
+                    assert_older_binaries_never_replace(engine, identity, &triggered, &label)?;
                 }
             }
         }
@@ -400,15 +409,17 @@ fn a_newer_binary_replaces_an_interrupted_same_schema_replacement() -> TestResul
 /// binary started.
 fn same_schema_views(
     engine: StoreEngine,
-    interrupted: StoreObservation,
+    active: StoreHeader,
+    interrupted: &StoreObservation,
     trigger: RebuildTrigger,
 ) -> TestResult<Vec<StoreObservation>> {
+    let interrupted = *interrupted;
     let triggered = interrupted.with_rebuild_trigger(trigger);
     let mut views = vec![interrupted, triggered];
     if engine == StoreEngine::Postgres {
         for request in [
-            ReplacementRequest::for_trigger(trigger),
-            staged_request(SourceStanding::CursorExpired)?,
+            ReplacementRequest::for_trigger(active, trigger),
+            staged_request(active, SourceStanding::CursorExpired)?,
         ] {
             views.push(interrupted.with_replacement_request(request));
             views.push(triggered.with_replacement_request(request));
@@ -422,10 +433,11 @@ fn same_schema_views(
 fn assert_replaced_at_own_header(
     context: &AdmissionContext,
     engine: StoreEngine,
-    view: StoreObservation,
+    view: &StoreObservation,
     fresh: StoreHeader,
     label: &str,
 ) {
+    let view = *view;
     let assessment = context.assess(view);
     match engine {
         StoreEngine::RocksDb => assert_eq!(
@@ -460,10 +472,11 @@ fn assert_replaced_at_own_header(
 /// their writer is excluded from it.
 fn assert_newer_stage_handed_back(
     identity: StoreIdentity,
-    triggered: StoreObservation,
+    triggered: &StoreObservation,
     fresh: StoreHeader,
     label: &str,
 ) -> TestResult {
+    let triggered = *triggered;
     let active = header(identity, 2, 2)?;
     let newer = support(StoreEngine::Postgres, identity, 3, 3, Vec::new())?;
     let same = support(StoreEngine::Postgres, identity, 2, 2, Vec::new())?;
@@ -471,19 +484,19 @@ fn assert_newer_stage_handed_back(
         .with_staged_generation(unfinished(fresh));
     for context in engine_contexts(&newer, StoreEngine::Postgres) {
         assert_eq!(
-            on(&context, restaged, AdmissionRole::Writer),
+            on(&context, &restaged, AdmissionRole::Writer),
             Disposition::Perform(SchemaWork::RebuildDerived(fresh)),
             "{label}: the newer writer fills its own stage"
         );
         assert_eq!(
-            on(&context, restaged, AdmissionRole::SchemaOwner),
+            on(&context, &restaged, AdmissionRole::SchemaOwner),
             Disposition::NoOwnerWork,
             "{label}"
         );
     }
     for context in engine_contexts(&same, StoreEngine::Postgres) {
         for role in SERVING_ROLES {
-            assert_serving(&on(&context, restaged, role), active, label);
+            assert_serving(&on(&context, &restaged, role), active, label);
         }
         let writer = context.assess(triggered.with_staged_generation(unfinished(fresh)));
         assert_eq!(
@@ -512,10 +525,10 @@ fn assert_newer_stage_handed_back(
 #[test]
 fn a_request_against_a_newer_stage_never_retires_the_active_generation() -> TestResult {
     let standing = SourceStanding::CursorExpired;
-    let request = staged_request(standing)?;
     for identity in DERIVED {
         let active = header(identity, 1, 1)?;
         let fresh = header(identity, 2, 2)?;
+        let request = staged_request(fresh, standing)?;
         let upgrade = support(StoreEngine::Postgres, identity, 2, 2, Vec::new())?;
         let older = support(StoreEngine::Postgres, identity, 1, 1, Vec::new())?;
         for floor in [1, 2] {
@@ -527,15 +540,12 @@ fn a_request_against_a_newer_stage_never_retires_the_active_generation() -> Test
             for context in engine_contexts(&upgrade, StoreEngine::Postgres) {
                 let label = format!("{identity:?} F{floor} {context:?}");
                 assert_eq!(
-                    on(&context, writer_view, AdmissionRole::Writer),
-                    Disposition::Perform(SchemaWork::RequestReplacement {
-                        target: fresh,
-                        request,
-                    }),
+                    on(&context, &writer_view, AdmissionRole::Writer),
+                    Disposition::Perform(SchemaWork::RequestReplacement(request)),
                     "{label}"
                 );
                 assert_eq!(
-                    on(&context, requested, AdmissionRole::SchemaOwner),
+                    on(&context, &requested, AdmissionRole::SchemaOwner),
                     Disposition::Perform(SchemaWork::PrepareRebuild(fresh)),
                     "{label}: the upgrade's owner replaces its stage"
                 );
@@ -544,7 +554,7 @@ fn a_request_against_a_newer_stage_never_retires_the_active_generation() -> Test
                 let label = format!("{identity:?} F{floor} {context:?}");
                 for view in [requested, writer_view.with_replacement_request(request)] {
                     for role in SERVING_ROLES {
-                        assert_serving(&on(&context, view, role), active, &label);
+                        assert_serving(&on(&context, &view, role), active, &label);
                     }
                 }
             }
@@ -561,19 +571,19 @@ fn a_request_against_a_newer_stage_never_retires_the_active_generation() -> Test
                     .with_staged_generation(stage)
                     .with_replacement_request(request);
                 for role in SERVING_ROLES {
-                    assert_serving(&on(&context, damaged, role), active, &label);
+                    assert_serving(&on(&context, &damaged, role), active, &label);
                 }
             }
             let same_schema = StoreObservation::new(StoreContents::Header(active))
                 .with_staged_generation(unfinished(active))
-                .with_replacement_request(request);
+                .with_replacement_request(staged_request(active, standing)?);
             assert_eq!(
-                on(&context, same_schema, AdmissionRole::SchemaOwner),
+                on(&context, &same_schema, AdmissionRole::SchemaOwner),
                 Disposition::Perform(SchemaWork::PrepareRebuild(active)),
                 "{identity:?} {context:?}: the same-schema handoff still works"
             );
             assert_serving(
-                &on(&context, same_schema, AdmissionRole::Reader),
+                &on(&context, &same_schema, AdmissionRole::Reader),
                 active,
                 &format!("{identity:?} {context:?}"),
             );
@@ -589,10 +599,11 @@ fn a_request_against_a_newer_stage_never_retires_the_active_generation() -> Test
 /// the active floor or makes an unfinished active generation serve.
 #[test]
 fn a_request_is_bound_to_the_observed_active_readiness() -> TestResult {
-    let trigger = ReplacementRequest::for_trigger(RebuildTrigger::ReplayContractChanged);
-    let staged_source = staged_request(SourceStanding::FenceDiverged)?;
     for identity in DERIVED {
         let active = header(identity, 2, 2)?;
+        let trigger =
+            ReplacementRequest::for_trigger(active, RebuildTrigger::ReplayContractChanged);
+        let staged_source = staged_request(active, SourceStanding::FenceDiverged)?;
         let alone = StoreObservation::new(StoreContents::Header(active));
         let beside = alone.with_staged_generation(unfinished(active));
         for (observation, request) in [(alone, trigger), (beside, staged_source)] {
@@ -638,9 +649,10 @@ fn a_request_is_bound_to_the_observed_active_readiness() -> TestResult {
 fn assert_older_binaries_never_replace(
     engine: StoreEngine,
     identity: StoreIdentity,
-    triggered: StoreObservation,
+    triggered: &StoreObservation,
     label: &str,
 ) -> TestResult {
+    let triggered = *triggered;
     let excluded = derived_context(engine, identity, 1, 1)?.assess(triggered);
     assert_refused_everywhere(
         &excluded,

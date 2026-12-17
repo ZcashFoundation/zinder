@@ -13,7 +13,10 @@ use super::plan::{
     MigrationJournal, RebuildRequirements, RequiredInput, SchemaSupport, StepCompatibility,
     StoreEngine, UpgradePlan,
 };
-use super::source::{RebuildTrigger, ReplacementRequest, SourceEvidence, SourceStanding};
+use super::source::{
+    RebuildTrigger, ReplacementReason, ReplacementRequest, RequestDefect, SourceEvidence,
+    SourceStanding,
+};
 
 /// The command the PostgreSQL schema owner runs when no owner job is
 /// configured. It runs the same plan the owner job would.
@@ -357,7 +360,7 @@ impl StoreObservation {
     /// owner's [`SchemaWork::PrepareRebuild`] clears it.
     ///
     /// Call it after [`Self::with_staged_generation`]: a later stage
-    /// discards it, and a [`ReplacementRequest::StagedSource`] request
+    /// discards it, and a [`ReplacementReason::StagedSource`] request
     /// attached without a staged generation describes nothing and is
     /// dropped. A request is not evidence: it never changes the staged
     /// standing and never promotes anything. Beside a READY active
@@ -557,7 +560,7 @@ impl AdmissionContext {
             | SchemaWork::RebuildDerived(_)
             | SchemaWork::ReplaceDerived(_)
             | SchemaWork::PrepareRebuild(_)
-            | SchemaWork::RequestReplacement { .. } => None,
+            | SchemaWork::RequestReplacement(_) => None,
         }
     }
 
@@ -772,27 +775,30 @@ impl AdmissionContext {
             })
             .into();
         }
-        let retirement = self.retirement(header, observation);
-        let retired = retirement.is_some();
         if ready && header.admits(binary) {
             let admitted = AdmittedSchema {
                 engine: self.support.engine(),
                 store: header,
                 binary_schema: binary,
             };
-            let Some(reason) = retirement else {
-                return AdmissionDecision::Open(admitted).into();
+            let decision = match self.retirement(header, observation) {
+                None => return AdmissionDecision::Open(admitted).into(),
+                Some(Ok(reason)) => self.triggered(header, observation, reason),
+                // Nothing honors a request that does not fit the pair, and
+                // readers keep serving the generation it would retire.
+                Some(Err(defect)) => invalid_request(defect),
             };
             return Decided {
-                decision: self.triggered(header, observation, reason),
+                decision,
                 serving: Some(admitted),
             };
         }
         if let Some(staged) = observation.staged {
-            // A same-schema stage beside a READY active generation is an
-            // interrupted replacement. A binary newer than both treats it as
-            // stale whether or not it observes the trigger or request.
-            let replacing = ready && (retired || binary > header.schema());
+            // A READY active generation that does not admit this binary,
+            // whose floor does, is older than it. A same-schema stage beside
+            // it is an interrupted replacement that is stale for this
+            // binary, whether or not it observes the trigger or request.
+            let replacing = ready && binary > header.schema();
             return self
                 .staged_decision(header, observation, staged, replacing)
                 .into();
@@ -810,46 +816,103 @@ impl AdmissionContext {
         self.replacement().into()
     }
 
-    /// Whether a PostgreSQL derived writer's [`ReplacementRequest`] for the
-    /// observed pair is recorded. A `RocksDB` writer stages its own
-    /// replacements, so a request there changes nothing.
-    fn requested(&self, observation: &StoreObservation) -> bool {
-        self.support.engine() == StoreEngine::Postgres && observation.request.is_some()
+    /// The PostgreSQL derived writer's [`ReplacementRequest`] recorded for
+    /// the observed pair, or the [`RequestDefect`] that keeps anything from
+    /// honoring it. A `RocksDB` writer stages its own replacements, so a
+    /// request there changes nothing.
+    fn recorded_request(
+        &self,
+        active: StoreHeader,
+        observation: &StoreObservation,
+    ) -> Result<Option<ReplacementRequest>, RequestDefect> {
+        if self.support.engine() != StoreEngine::Postgres {
+            return Ok(None);
+        }
+        observation.request.map_or(Ok(None), |request| {
+            self.request_defect(request, active, observation.staged)
+                .map_or(Ok(Some(request)), Err)
+        })
     }
 
-    /// Why the READY `active` generation is retired, as the request a
-    /// PostgreSQL writer that had to ask would record, or `None` while it
-    /// keeps opening.
+    /// Why `request` does not fit the observed pair, or `None` when the
+    /// owner may stage exactly its target.
+    ///
+    /// The target names this store. A trigger's request is recorded beside
+    /// no stage and replaces the READY active generation at its own header,
+    /// floor included. A staged-source request beside a newer stage targets
+    /// the stage's schema at whatever floor the writer built for it
+    /// declares, and beside a stage at the active schema the active header.
+    fn request_defect(
+        &self,
+        request: ReplacementRequest,
+        active: StoreHeader,
+        staged: Option<GenerationObservation>,
+    ) -> Option<RequestDefect> {
+        let target = request.target();
+        if target.identity() != self.support.identity() || target.network() != self.network {
+            return Some(RequestDefect::ForeignTarget);
+        }
+        let replaced = match (request.reason(), staged.map(|stage| stage.contents)) {
+            (ReplacementReason::RebuildTrigger(_), Some(_)) => {
+                return Some(RequestDefect::TriggerBesideStage);
+            }
+            (ReplacementReason::StagedSource(_), Some(StoreContents::Header(stage)))
+                if stage.schema() != active.schema() =>
+            {
+                return (target.schema() != stage.schema()).then_some(RequestDefect::SchemaDiffers);
+            }
+            // A stage at the active schema replaces the active generation. A
+            // damaged stage is refused before any request is honored.
+            (ReplacementReason::RebuildTrigger(_) | ReplacementReason::StagedSource(_), _) => {
+                active
+            }
+        };
+        if target.schema() != replaced.schema() {
+            Some(RequestDefect::SchemaDiffers)
+        } else if target.compat_floor() != replaced.compat_floor() {
+            Some(RequestDefect::FloorDiffers)
+        } else {
+            None
+        }
+    }
+
+    /// Why the READY `active` generation is retired, or `None` while it
+    /// keeps opening. A request that would retire it but does not fit the
+    /// pair is its [`RequestDefect`].
     ///
     /// An observed trigger retires it. So does a recorded
-    /// [`ReplacementRequest::RebuildTrigger`] request on PostgreSQL. A
-    /// [`ReplacementRequest::StagedSource`] request names only the stage,
-    /// so it retires the active generation only when that stage has the
-    /// active schema, because such a stage exists only to replace it. A
-    /// request against a newer stage, such as a newer binary's upgrade,
-    /// leaves the active generation serving every binary it admits.
+    /// [`ReplacementReason::RebuildTrigger`] request on PostgreSQL. A
+    /// [`ReplacementReason::StagedSource`] request names only the stage, so
+    /// it retires the active generation only when that stage has the active
+    /// schema, because such a stage exists only to replace it. A request
+    /// against a newer stage, such as a newer binary's upgrade, leaves the
+    /// active generation serving every binary it admits, valid or not,
+    /// because none of them acts on it.
     fn retirement(
         &self,
         active: StoreHeader,
         observation: &StoreObservation,
-    ) -> Option<ReplacementRequest> {
+    ) -> Option<Result<ReplacementReason, RequestDefect>> {
         if let Some(trigger) = observation.trigger {
-            return Some(ReplacementRequest::for_trigger(trigger));
+            return Some(Ok(ReplacementReason::RebuildTrigger(trigger)));
         }
         if self.support.engine() != StoreEngine::Postgres {
             return None;
         }
         let request = observation.request?;
-        let retires = match request {
-            ReplacementRequest::RebuildTrigger(_) => true,
-            ReplacementRequest::StagedSource(_) => observation.staged.is_some_and(|staged| {
+        let retires = match request.reason() {
+            ReplacementReason::RebuildTrigger(_) => true,
+            ReplacementReason::StagedSource(_) => observation.staged.is_some_and(|staged| {
                 matches!(
                     staged.contents,
                     StoreContents::Header(stage) if stage.schema() == active.schema()
                 )
             }),
         };
-        retires.then_some(request)
+        retires.then(|| {
+            self.request_defect(request, active, observation.staged)
+                .map_or_else(|| Ok(request.reason()), Err)
+        })
     }
 
     /// The work a trigger, or on PostgreSQL a writer's request, requires of
@@ -872,12 +935,16 @@ impl AdmissionContext {
         &self,
         active: StoreHeader,
         observation: &StoreObservation,
-        reason: ReplacementRequest,
+        reason: ReplacementReason,
     ) -> AdmissionDecision {
         if let Some(staged) = observation.staged {
             return self.staged_decision(active, observation, staged, true);
         }
-        let (actor, work) = self.fresh_work(observation, active, reason);
+        let recorded = match self.recorded_request(active, observation) {
+            Ok(recorded) => recorded,
+            Err(defect) => return invalid_request(defect),
+        };
+        let (actor, work) = self.fresh_work(recorded, active, reason);
         if active.schema() == self.support.schema() {
             return self.pending(actor, work);
         }
@@ -953,27 +1020,35 @@ impl AdmissionContext {
                 })
             };
         }
+        let recorded = match self.recorded_request(active, observation) {
+            Ok(recorded) => recorded,
+            Err(defect) => return invalid_request(defect),
+        };
         let standing = observation
             .staged_standing()
             .unwrap_or(SourceStanding::Unknown);
         let at_binary = target.schema() == binary;
         // The stage's own standing says why it is replaced; a request
-        // another writer recorded already names its own reason.
-        let recorded = observation.request.filter(|_| self.requested(observation));
-        let fresh_reason = ReplacementRequest::for_staged_source(standing).or(recorded);
+        // another writer recorded already names its own reason and target.
+        let fresh_reason = if standing.requires_fresh_generation() {
+            Some(ReplacementReason::StagedSource(standing))
+        } else {
+            recorded.map(ReplacementRequest::reason)
+        };
         let (actor, work) = match (fresh_reason, ready) {
             (Some(reason), _) => {
                 // A newer stage at this binary's schema is replaced at this
-                // binary's own header. A stage at the active schema replaces the
-                // active generation and keeps its header, which the stage was
-                // validated to equal. Above this binary, only the stage's own
-                // writer could build it.
+                // binary's own header. A stage at the active schema replaces
+                // the active generation and keeps its header, which the stage
+                // was validated to equal. Above this binary, only the stage's
+                // own writer could build it, at its own fresh header, so the
+                // blocked work reports the observed stage header instead.
                 let fresh = if at_binary && target.schema() != active.schema() {
                     self.support.fresh_header(self.network)
                 } else {
                     target
                 };
-                self.fresh_work(observation, fresh, reason)
+                self.fresh_work(recorded, fresh, reason)
             }
             (None, true) => (Actor::StoreWriter, promotion_work(target, standing)),
             (None, false) => (self.data_actor(), SchemaWork::RebuildDerived(target)),
@@ -1022,44 +1097,53 @@ impl AdmissionContext {
         self.pending(actor, work)
     }
 
-    /// The work that replaces a generation at `target`'s header that
-    /// already exists, the READY active one under a trigger or a staged one
-    /// that can never become current: the `RocksDB` writer discards any
+    /// The work that replaces a generation that already exists with a fresh
+    /// one at `target`: the READY active one under a trigger, or a staged
+    /// one that can never become current. The `RocksDB` writer discards any
     /// staged store and builds a fresh one beside the active store, and on
     /// PostgreSQL the owner stages a fresh generation once the writer,
     /// which alone observed why, requested it.
     ///
+    /// `target` is the header the acting binary gives the fresh generation:
+    /// the active header for a replacement at the active schema, and a
+    /// binary built for a newer stage's schema's own fresh header, whose
+    /// floor can differ from the stage's. Work an older binary is blocked on
+    /// reports the observed stage header instead, which need not equal the
+    /// header the stage's own writer will build.
+    ///
     /// The reason is a [`RebuildTrigger`] or [`SourceEvidence`], which the
     /// source-blind PostgreSQL owner learns of only from the writer's
     /// [`ReplacementRequest`] for the observed pair. Until that request is
-    /// recorded the writer performs [`SchemaWork::RequestReplacement`] and
-    /// the owner has no work; once it is, the owner performs
-    /// [`SchemaWork::PrepareRebuild`] and the writer waits. The active
-    /// generation stays untouched and keeps serving the readers it admits
-    /// until the switch.
+    /// `recorded` the writer performs [`SchemaWork::RequestReplacement`]
+    /// with `target` and `reason`, and the owner has no work; once it is,
+    /// the owner performs [`SchemaWork::PrepareRebuild`] at exactly the
+    /// recorded target, never at a header it computes from its own floor,
+    /// and the writer waits. The caller validated the recorded request
+    /// against the pair. The active generation stays untouched and keeps
+    /// serving the readers it admits until the switch.
     ///
-    /// `reason` is the request the writer records: the trigger that retires
-    /// the active generation when no stage exists, and otherwise the
-    /// standing that rules the stage out. A newer stage that cannot become
-    /// current is therefore requested as a staged-source replacement even
-    /// while a trigger is observed, so its request never retires the active
+    /// `reason` is what the writer records: the trigger that retires the
+    /// active generation when no stage exists, and otherwise the standing
+    /// that rules the stage out. A newer stage that cannot become current
+    /// is therefore requested as a staged-source replacement even while a
+    /// trigger is observed, so its request never retires the active
     /// generation an older fleet still serves.
     fn fresh_work(
         &self,
-        observation: &StoreObservation,
+        recorded: Option<ReplacementRequest>,
         target: StoreHeader,
-        reason: ReplacementRequest,
+        reason: ReplacementReason,
     ) -> (Actor, SchemaWork) {
-        match self.support.engine() {
-            StoreEngine::RocksDb => (Actor::StoreWriter, SchemaWork::ReplaceDerived(target)),
-            StoreEngine::Postgres if observation.request.is_none() => (
+        match (self.support.engine(), recorded) {
+            (StoreEngine::RocksDb, _) => (Actor::StoreWriter, SchemaWork::ReplaceDerived(target)),
+            (StoreEngine::Postgres, None) => (
                 Actor::DerivedWriter,
-                SchemaWork::RequestReplacement {
-                    target,
-                    request: reason,
-                },
+                SchemaWork::RequestReplacement(ReplacementRequest::new(target, reason)),
             ),
-            StoreEngine::Postgres => (self.schema_actor(), SchemaWork::PrepareRebuild(target)),
+            (StoreEngine::Postgres, Some(request)) => (
+                self.schema_actor(),
+                SchemaWork::PrepareRebuild(request.target()),
+            ),
         }
     }
 
@@ -1226,6 +1310,12 @@ impl From<AdmissionDecision> for Decided {
     }
 }
 
+const fn invalid_request(defect: RequestDefect) -> AdmissionDecision {
+    AdmissionDecision::Refused(RefusalReason::ReplacementRequestInvalid {
+        request_defect: defect,
+    })
+}
+
 const fn rebuild(cause: RebuildCause) -> AdmissionDecision {
     AdmissionDecision::Refused(RefusalReason::RebuildRequired { cause })
 }
@@ -1355,9 +1445,10 @@ pub enum SchemaWork {
     /// Run the plan, journaling each step. [`UpgradePlan::resumes`] names a
     /// recorded first step.
     Upgrade(UpgradePlan),
-    /// PostgreSQL derived writer only: record `request` on the
+    /// PostgreSQL derived writer only: record this request on the
     /// owner-provisioned active-generation pointer, asking the schema owner
-    /// to stage a fresh generation at `target`.
+    /// to stage a fresh generation at exactly its
+    /// [`ReplacementRequest::target`].
     ///
     /// The writer performs it when its own observation, a
     /// [`RebuildTrigger`] or a staged generation's [`SourceEvidence`],
@@ -1369,19 +1460,14 @@ pub enum SchemaWork {
     /// and promotes nothing. The owner then performs [`Self::PrepareRebuild`]
     /// on it, which clears it, and the writer waits.
     ///
-    /// The writer records exactly `request`: a
-    /// [`ReplacementRequest::StagedSource`] request when a staged
-    /// generation can never become current, even while a trigger is
-    /// observed, and a [`ReplacementRequest::RebuildTrigger`] request when
-    /// a trigger retires the READY active generation and no stage exists.
-    /// The owner's assessment of the recorded request then stages exactly
-    /// `target`.
-    RequestReplacement {
-        /// The header of the fresh generation the owner stages.
-        target: StoreHeader,
-        /// The request the writer records.
-        request: ReplacementRequest,
-    },
+    /// The writer records exactly this request, target included: a
+    /// [`ReplacementReason::StagedSource`] request when a staged generation
+    /// can never become current, even while a trigger is observed, and a
+    /// [`ReplacementReason::RebuildTrigger`] request when a trigger retires
+    /// the READY active generation and no stage exists. The owner's
+    /// assessment of the recorded request then stages exactly its target,
+    /// even when the owner's own binary declares another floor.
+    RequestReplacement(ReplacementRequest),
     /// PostgreSQL schema owner only: in one transaction, provision a new
     /// generation schema beside the derived store's active one, write its
     /// immutable header row with this header and no READY control record,
@@ -1399,6 +1485,10 @@ pub enum SchemaWork {
     /// admits. The same pointer update clears any [`ReplacementRequest`]
     /// recorded against the replaced pair. The writer then rebuilds the
     /// data.
+    ///
+    /// On a recorded request the header is exactly the request's validated
+    /// target. Otherwise it is this binary's own fresh header, for an
+    /// obsolete or stale generation the schema comparison alone replaces.
     PrepareRebuild(StoreHeader),
     /// Build a derived store's data from its sources and admit it at this
     /// header: the first population of an unfinished first generation, a
@@ -1450,21 +1540,26 @@ pub enum SchemaWork {
     /// whose standing is not current switches nothing.
     RebuildDerived(StoreHeader),
     /// `RocksDB` only: discard any staged store and build a fresh generation
-    /// at this header beside the READY active store. It replaces the READY
-    /// active generation, which an observed [`RebuildTrigger`] retires, or
-    /// a staged one whose source evidence shows it can never become
-    /// current.
+    /// at this header beside the active store. It replaces the READY active
+    /// generation, which an observed [`RebuildTrigger`] retires, or a staged
+    /// one whose source evidence shows it can never become current. The
+    /// active store beside a failed newer stage may itself be unfinished,
+    /// such as a first generation the stage superseded.
     ///
     /// The header is the one the fresh generation gets, and no generation
     /// need exist at exactly that header. A replacement at the active
     /// schema keeps the active header, floor included. A newer stage at
     /// the performing binary's schema is replaced at that binary's own
-    /// fresh header, whose floor can differ from the stage's.
+    /// fresh header, whose floor can differ from the stage's. An older
+    /// binary blocked on the replacement of a newer stage reports the
+    /// observed stage header, so its floor need not equal the fresh header
+    /// the stage's own writer will build.
     ///
     /// Only a binary built for exactly this header's schema performs it,
     /// after its [`RebuildRequirements`] pass; an older binary that this
     /// header's floor admits is blocked on it. It never touches the active
-    /// store, which keeps serving the readers it admits, and it switches
+    /// store. Only a READY active generation keeps serving the readers it
+    /// admits meanwhile; readers beside an unfinished one wait. It switches
     /// exactly as [`Self::RebuildDerived`] does.
     ReplaceDerived(StoreHeader),
     /// `RocksDB` only: validate a READY staged store at this header against
@@ -1519,7 +1614,7 @@ impl SchemaWork {
             Self::Upgrade(plan) if plan.resumes().is_some() => ReasonCode::MigrationInProgress,
             Self::Upgrade(_) => ReasonCode::MigrationRequired,
             Self::PrepareRebuild(_)
-            | Self::RequestReplacement { .. }
+            | Self::RequestReplacement(_)
             | Self::RebuildDerived(_)
             | Self::ReplaceDerived(_)
             | Self::CheckStagedSource(_)
@@ -1686,6 +1781,12 @@ pub enum Remedy {
     /// the active one. The active generation is untouched, and the next
     /// assessment prepares or rebuilds a fresh staged generation.
     RetireStagedGeneration,
+    /// The PostgreSQL active-generation pointer records a replacement
+    /// request that does not fit the generations it is bound to: the schema
+    /// owner clears it from the pointer, which changes no generation. The
+    /// writer records a fresh request on its next assessment if it still
+    /// observes why a fresh generation is needed.
+    ClearReplacementRequest,
     /// Free the reported space for the actor, then restart it.
     FreeSpace,
     /// Configure the reported inputs for the actor, then restart it.
@@ -1839,6 +1940,17 @@ pub enum RefusalReason {
         /// The unfinished store's schema.
         rebuild_schema: SchemaVersion,
     },
+    /// The replacement request recorded on the PostgreSQL
+    /// active-generation pointer does not fit the pair it is bound to, so
+    /// nothing honors it. The writer and the owner that would act on it
+    /// refuse; readers of a READY active generation that admits them keep
+    /// serving it, and a binary newer than both generations replaces them
+    /// through the ordinary path, which clears the request.
+    #[error("REBUILD_REQUIRED: the recorded replacement request does not fit: {request_defect:?}")]
+    ReplacementRequestInvalid {
+        /// What is wrong with the request.
+        request_defect: RequestDefect,
+    },
     /// The conservative space reservation of the plan or rebuild exceeds
     /// the actor's free space.
     #[error("INSUFFICIENT_SPACE: {required_bytes} bytes required, {available_bytes} available")]
@@ -1865,6 +1977,7 @@ impl RefusalReason {
         match self {
             Self::RebuildRequired { .. }
             | Self::StagedGenerationUnusable { .. }
+            | Self::ReplacementRequestInvalid { .. }
             | Self::RebuildUnfinished { .. } => ReasonCode::RebuildRequired,
             Self::StoreIdentityMismatch { .. } => ReasonCode::StoreIdentityMismatch,
             Self::ChainEpochNetworkMismatch { .. } => ReasonCode::ChainEpochNetworkMismatch,
@@ -1895,6 +2008,7 @@ impl RefusalReason {
                 }
             },
             Self::StagedGenerationUnusable { .. } => Remedy::RetireStagedGeneration,
+            Self::ReplacementRequestInvalid { .. } => Remedy::ClearReplacementRequest,
             Self::RebuildUnfinished { .. } => Remedy::RunRebuildSchema,
             Self::InsufficientSpace { .. } => Remedy::FreeSpace,
             Self::UpgradeInputMissing { .. } => Remedy::ProvideInputs,

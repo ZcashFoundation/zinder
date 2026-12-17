@@ -120,10 +120,9 @@ fn a_trigger_replaces_a_ready_generation_side_by_side_at_its_schema() -> TestRes
                         StoreEngine::Postgres => {
                             assert_eq!(
                                 assessment.disposition(AdmissionRole::Writer),
-                                Disposition::Perform(SchemaWork::RequestReplacement {
-                                    target: active,
-                                    request: ReplacementRequest::for_trigger(trigger),
-                                }),
+                                Disposition::Perform(SchemaWork::RequestReplacement(
+                                    ReplacementRequest::for_trigger(active, trigger)
+                                )),
                                 "{label}: the writer asks the source-blind owner"
                             );
                             assert_eq!(
@@ -228,7 +227,7 @@ fn a_ready_same_schema_stage_switches_only_on_evidence() -> TestResult {
         let active = header(identity, 2, 2)?;
         let context = derived_context(StoreEngine::RocksDb, identity, 2, 2)?;
         let pair = |(stage, found)| {
-            staged_with(ready_active(active), stage, found)
+            staged_with(&ready_active(active), stage, found)
                 .with_rebuild_trigger(RebuildTrigger::SourceCursorExpired)
         };
         let cases = [
@@ -306,12 +305,10 @@ fn an_older_binary_never_replaces_newer_data() -> TestResult {
                         ),
                         StoreEngine::Postgres => (
                             Actor::DerivedWriter,
-                            SchemaWork::RequestReplacement {
-                                target: active,
-                                request: ReplacementRequest::for_trigger(
-                                    RebuildTrigger::ReplayContractChanged,
-                                ),
-                            },
+                            SchemaWork::RequestReplacement(ReplacementRequest::for_trigger(
+                                active,
+                                RebuildTrigger::ReplayContractChanged,
+                            )),
                             vec![AdmissionRole::Writer],
                         ),
                     },
@@ -319,6 +316,7 @@ fn an_older_binary_never_replaces_newer_data() -> TestResult {
                 if engine == StoreEngine::Postgres {
                     cases.push((
                         triggered.with_replacement_request(ReplacementRequest::for_trigger(
+                            active,
                             RebuildTrigger::ReplayContractChanged,
                         )),
                         (

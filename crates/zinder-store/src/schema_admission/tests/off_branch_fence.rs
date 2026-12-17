@@ -153,7 +153,7 @@ fn a_replacement_lagging_the_source_tip_catches_up() -> TestResult {
             let lagging = abandoned_fence(history, SOURCE_TIP - 2, Some(SOURCE_TIP))?;
             assert_eq!(lagging.standing(true), SourceStanding::BehindSource);
             assert_eq!(
-                ReplacementRequest::for_staged_source(SourceStanding::BehindSource),
+                ReplacementRequest::for_staged_source(active, SourceStanding::BehindSource),
                 None
             );
             let rocksdb = derived_context(StoreEngine::RocksDb, identity, 1, 1)?;

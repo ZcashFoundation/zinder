@@ -24,14 +24,10 @@ fn verified_evidence(applied: u64, active: ActiveCursor) -> TestResult<SourceEvi
     .with_active_cursor(active))
 }
 
-fn engine_work(
-    engine: StoreEngine,
-    target: StoreHeader,
-    request: ReplacementRequest,
-) -> SchemaWork {
+fn engine_work(engine: StoreEngine, request: ReplacementRequest) -> SchemaWork {
     match engine {
-        StoreEngine::RocksDb => SchemaWork::ReplaceDerived(target),
-        StoreEngine::Postgres => SchemaWork::RequestReplacement { target, request },
+        StoreEngine::RocksDb => SchemaWork::ReplaceDerived(request.target()),
+        StoreEngine::Postgres => SchemaWork::RequestReplacement(request),
     }
 }
 
@@ -66,8 +62,7 @@ fn a_same_schema_replacement_keeps_the_active_floor() -> TestResult {
                     context.assess(triggered).disposition(AdmissionRole::Writer),
                     Disposition::Perform(engine_work(
                         engine,
-                        active,
-                        ReplacementRequest::for_trigger(trigger)
+                        ReplacementRequest::for_trigger(active, trigger)
                     )),
                     "{label}: a trigger replaces at the active header"
                 );
@@ -79,10 +74,10 @@ fn a_same_schema_replacement_keeps_the_active_floor() -> TestResult {
                 );
                 let failed = staged.with_staged_source_evidence(expired);
                 let assessment = context.assess(failed);
-                let request = staged_source_request(standing)?;
+                let request = staged_source_request(active, standing)?;
                 assert_eq!(
                     assessment.disposition(AdmissionRole::Writer),
-                    Disposition::Perform(engine_work(engine, active, request)),
+                    Disposition::Perform(engine_work(engine, request)),
                     "{label}: a failed replacement stage is replaced at the active header"
                 );
                 assert_serves(
@@ -184,11 +179,11 @@ fn a_replacement_stage_with_another_floor_never_resumes_or_switches() -> TestRes
 #[test]
 fn an_upgrade_stage_is_still_replaced_at_the_binary_header() -> TestResult {
     let expired = evidence(SourceBinding::Matches, 8, 10, Some(9))?;
-    let request = staged_source_request(SourceStanding::CursorExpired)?;
     for engine in ENGINES {
         for identity in DERIVED {
             let active = header(identity, 1, 1)?;
             let fresh = header(identity, 2, 2)?;
+            let request = staged_source_request(fresh, SourceStanding::CursorExpired)?;
             let context = derived_context(engine, identity, 2, 2)?;
             let observation = StoreObservation::new(StoreContents::Header(active))
                 .with_staged_generation(unfinished(header(identity, 2, 1)?))
@@ -197,7 +192,7 @@ fn an_upgrade_stage_is_still_replaced_at_the_binary_header() -> TestResult {
                 context
                     .assess(observation)
                     .disposition(AdmissionRole::Writer),
-                Disposition::Perform(engine_work(engine, fresh, request)),
+                Disposition::Perform(engine_work(engine, request)),
                 "{engine:?} {identity:?}"
             );
         }
@@ -458,8 +453,7 @@ fn a_replaced_source_history_retires_the_active_generation() -> TestResult {
                     assessment.disposition(AdmissionRole::Writer),
                     Disposition::Perform(engine_work(
                         engine,
-                        active,
-                        ReplacementRequest::for_trigger(trigger)
+                        ReplacementRequest::for_trigger(active, trigger)
                     )),
                     "{label}"
                 );
@@ -486,11 +480,11 @@ fn a_replaced_source_history_retires_the_active_generation() -> TestResult {
 fn a_writer_requests_exactly_what_forces_the_fresh_generation() -> TestResult {
     let trigger = RebuildTrigger::SourceHistoryReplaced;
     let expired = evidence(SourceBinding::Matches, 8, 10, Some(9))?;
-    let staged_request = staged_source_request(SourceStanding::CursorExpired)?;
     for identity in DERIVED {
         let active = header(identity, 1, 1)?;
         let stage = header(identity, 2, 1)?;
         let fresh = header(identity, 2, 2)?;
+        let staged_request = staged_source_request(fresh, SourceStanding::CursorExpired)?;
         let upgrade = support(StoreEngine::Postgres, identity, 2, 2, Vec::new())?;
         let older = support(StoreEngine::Postgres, identity, 1, 1, Vec::new())?;
         let owner_view = StoreObservation::new(StoreContents::Header(active))
@@ -503,18 +497,21 @@ fn a_writer_requests_exactly_what_forces_the_fresh_generation() -> TestResult {
             let context = with_every_input(context);
             let label = format!("{identity:?} {context:?}");
             let proposal = context.assess(writer_view);
-            let Disposition::Perform(SchemaWork::RequestReplacement { target, request }) =
+            let Disposition::Perform(SchemaWork::RequestReplacement(request)) =
                 proposal.disposition(AdmissionRole::Writer)
             else {
                 return Err(format!("{label}: the writer requests"));
             };
-            assert_eq!((target, request), (fresh, staged_request), "{label}");
+            assert_eq!(request, staged_request, "{label}");
+            let target = request.target();
+            let proposed = serde_json::to_string(&request).map_err(|error| error.to_string())?;
             let document = json(&proposal)?;
             assert!(
-                document.contains(concat!(
-                    r#""replacement_request":null,"#,
-                    r#""proposed_replacement_request":{"staged_source":"cursor_expired"},"#
-                )),
+                document.contains(&format!(
+                    r#""replacement_request":null,"proposed_replacement_request":{proposed},"#
+                )) && document.contains(
+                    r#""work":"request_replacement","target":{"schema":2,"compat_floor":2},"#
+                ),
                 "{label}: {document}"
             );
             // The owner reads the recorded request and stages exactly it.
@@ -526,9 +523,8 @@ fn a_writer_requests_exactly_what_forces_the_fresh_generation() -> TestResult {
                 "{label}"
             );
             assert!(
-                json(&staging)?.contains(concat!(
-                    r#""replacement_request":{"staged_source":"cursor_expired"},"#,
-                    r#""proposed_replacement_request":null,"#
+                json(&staging)?.contains(&format!(
+                    r#""replacement_request":{proposed},"proposed_replacement_request":null,"#
                 )),
                 "{label}"
             );
@@ -540,8 +536,8 @@ fn a_writer_requests_exactly_what_forces_the_fresh_generation() -> TestResult {
                 }
                 // A trigger request against the same pair would have
                 // retired the active generation under the older writer.
-                let retiring =
-                    owner_view.with_replacement_request(ReplacementRequest::for_trigger(trigger));
+                let retiring = owner_view
+                    .with_replacement_request(ReplacementRequest::for_trigger(active, trigger));
                 let disposition = older_context
                     .assess(retiring)
                     .disposition(AdmissionRole::Writer);
@@ -567,20 +563,16 @@ fn a_trigger_without_a_stage_is_requested_as_a_trigger() -> TestResult {
             let label = format!("{identity:?} {context:?} no stage");
             let triggered =
                 StoreObservation::new(StoreContents::Header(same)).with_rebuild_trigger(trigger);
-            let request = ReplacementRequest::for_trigger(trigger);
+            let request = ReplacementRequest::for_trigger(same, trigger);
             let proposal = context.assess(triggered);
             assert_eq!(
                 proposal.disposition(AdmissionRole::Writer),
-                Disposition::Perform(SchemaWork::RequestReplacement {
-                    target: same,
-                    request
-                }),
+                Disposition::Perform(SchemaWork::RequestReplacement(request)),
                 "{label}"
             );
             assert!(
-                json(&proposal)?.contains(
-                    r#""proposed_replacement_request":{"rebuild_trigger":"source_history_replaced"},"#
-                ),
+                json(&proposal)?
+                    .contains(r#""reason":{"rebuild_trigger":"source_history_replaced"}},"#),
                 "{label}"
             );
             let recorded = StoreObservation::new(StoreContents::Header(same))
@@ -597,7 +589,10 @@ fn a_trigger_without_a_stage_is_requested_as_a_trigger() -> TestResult {
     Ok(())
 }
 
-fn staged_source_request(standing: SourceStanding) -> TestResult<ReplacementRequest> {
-    ReplacementRequest::for_staged_source(standing)
+fn staged_source_request(
+    target: StoreHeader,
+    standing: SourceStanding,
+) -> TestResult<ReplacementRequest> {
+    ReplacementRequest::for_staged_source(target, standing)
         .ok_or_else(|| format!("{standing:?} requires a fresh generation"))
 }
