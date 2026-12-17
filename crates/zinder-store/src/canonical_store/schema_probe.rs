@@ -12,7 +12,6 @@
 use std::{
     fs::{File, Metadata},
     io::{self, Read},
-    os::unix::fs::MetadataExt,
     path::Path,
 };
 
@@ -86,7 +85,8 @@ impl RocksDbCanonicalStore {
     /// of its parents, is an error, never a missing path.
     ///
     /// A directory that lost its `CURRENT` file but still holds a numbered
-    /// `RocksDB` file, such as a `MANIFEST-<n>`, directly or through a link,
+    /// `RocksDB` file, such as a `MANIFEST-<n>` or a `<n>.ldb` table,
+    /// directly or through a link,
     /// is an incomplete store: the read-only open reports it as an error,
     /// never as [`StoreContents::Unrecognized`]. A numbered link whose target
     /// is missing is an error. Before the open, the probe reads `CURRENT`
@@ -111,6 +111,15 @@ impl RocksDbCanonicalStore {
     /// the manifest's device, inode, and length before the open and again
     /// after it, and any difference is
     /// [`CanonicalStoreError::ChangedDuringOpen`], never an observation.
+    ///
+    /// The probe needs a non-blocking open and the device and inode of a
+    /// file, which only Unix targets provide. On any other target, a
+    /// directory with a `CURRENT` file is a permanent
+    /// [`CanonicalStoreError::PathUnavailable`] error of kind
+    /// [`io::ErrorKind::Unsupported`] before `RocksDB` opens anything, and
+    /// the probe never compares a weaker file identity instead. A missing
+    /// path, an empty directory, and a location that holds no `RocksDB` file
+    /// are observed the same way on every target.
     ///
     /// In a `RocksDB` store, a header decides the contents. Without one, a
     /// migration journal, readable or not, is 1.x metadata, so the store is
@@ -145,7 +154,7 @@ impl RocksDbCanonicalStore {
     /// # Errors
     ///
     /// Returns [`CanonicalStoreError::PathUnavailable`] when the filesystem
-    /// cannot be read, and [`CanonicalStoreError::RocksDbOperation`] when
+    /// cannot be read or, outside Unix, holds a `RocksDB` directory, and [`CanonicalStoreError::RocksDbOperation`] when
     /// `RocksDB` cannot open or read a store directory, including a corrupt,
     /// incomplete, or unsupported one, and
     /// [`CanonicalStoreError::ChangedDuringOpen`] when the manifest changed
@@ -428,7 +437,8 @@ impl ManifestIdentity {
     /// checked by type, never opened. A manifest that is missing, or a link
     /// to one, fails with [`io::ErrorKind::NotFound`], which a caller
     /// retries: a live writer deletes its previous manifest once `CURRENT`
-    /// names the next one. Every other defect is permanent.
+    /// names the next one. Every other defect is permanent, including
+    /// [`io::ErrorKind::Unsupported`] on a target without Unix file identity.
     pub(super) fn read(path: &Path) -> Result<Self, CanonicalStoreError> {
         let current_path = path.join("CURRENT");
         let current = read_current(&current_path)?;
@@ -450,13 +460,41 @@ impl ManifestIdentity {
                 "the manifest CURRENT names is not a regular file",
             ));
         }
+        let (device, inode) = file_identity(&metadata).map_err(unavailable(&manifest_path))?;
         Ok(Self {
             current,
-            device: metadata.dev(),
-            inode: metadata.ino(),
+            device,
+            inode,
             length: metadata.len(),
         })
     }
+}
+
+/// Returns the device and inode `metadata` records.
+#[cfg(unix)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the non-Unix variant of this function fails"
+)]
+fn file_identity(metadata: &Metadata) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+/// Refuses: only Unix exposes a stable device and inode, and no weaker
+/// identity proves that a manifest stayed the same file.
+#[cfg(not(unix))]
+fn file_identity(_metadata: &Metadata) -> io::Result<(u64, u64)> {
+    Err(unsupported_on_this_target())
+}
+
+#[cfg(not(unix))]
+fn unsupported_on_this_target() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "the RocksDB schema probe needs Unix file identity and non-blocking opens",
+    )
 }
 
 /// Checks, before `RocksDB` opens anything, that every file the open or the
@@ -516,28 +554,24 @@ fn check_engine_read_files(path: &Path) -> Result<(), CanonicalStoreError> {
 
 /// Reports whether `name` is one the pinned `RocksDB` parses as a file the
 /// read-only open or a read opens: `IDENTITY`, or decimal digits that fit a
-/// u64 followed by `.log`, `.sst`, `.ldb`, or `.blob`.
+/// u64 followed by one of [`NUMBERED_FILE_SUFFIXES`].
 fn is_engine_read_name(name: &str) -> bool {
     name == "IDENTITY"
-        || [".log", ".sst", ".ldb", ".blob"].into_iter().any(|suffix| {
+        || NUMBERED_FILE_SUFFIXES.into_iter().any(|suffix| {
             name.strip_suffix(suffix)
                 .is_some_and(|number| is_decimal(number) && number.parse::<u64>().is_ok())
         })
 }
 
+/// The suffixes of the numbered files a `RocksDB` directory holds by a
+/// `<n>` name: a write-ahead log, a table, the `.ldb` table name the engine
+/// tries when a `.sst` is missing, and a blob file.
+const NUMBERED_FILE_SUFFIXES: [&str; 4] = [".log", ".sst", ".ldb", ".blob"];
+
 /// Reads the `CURRENT` file at `path`, refusing anything but a regular file
 /// and any file longer than [`CURRENT_MAXIMUM_LENGTH`].
 pub(super) fn read_current(path: &Path) -> Result<Vec<u8>, CanonicalStoreError> {
-    use rustix::fs::{Mode, OFlags, open};
-
-    let file = File::from(
-        open(
-            path,
-            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|errno| unavailable(path)(io::Error::from(errno)))?,
-    );
+    let file = open_without_blocking(path).map_err(unavailable(path))?;
     if !file.metadata().map_err(unavailable(path))?.is_file() {
         return Err(invalid_data(path, "CURRENT is not a regular file"));
     }
@@ -553,14 +587,37 @@ pub(super) fn read_current(path: &Path) -> Result<Vec<u8>, CanonicalStoreError> 
     Ok(contents)
 }
 
+/// Opens `path` read-only without blocking, so a FIFO or device fails or
+/// returns at once instead of blocking the probe.
+#[cfg(unix)]
+fn open_without_blocking(path: &Path) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    open(
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(io::Error::from)
+}
+
+/// Refuses: the standard library offers no open that cannot block on a
+/// special file outside Unix.
+#[cfg(not(unix))]
+fn open_without_blocking(_path: &Path) -> io::Result<File> {
+    Err(unsupported_on_this_target())
+}
+
 fn is_decimal(digits: &str) -> bool {
     !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// Reports whether the directory at `path` holds a numbered `RocksDB` file.
 ///
-/// Those are the regular files named `MANIFEST-<n>`, `OPTIONS-<n>`, or
-/// `<n>.sst`, `<n>.log`, or `<n>.blob`, reached directly or through a
+/// Those are the regular files named `MANIFEST-<n>`, `OPTIONS-<n>`, or `<n>`
+/// followed by one of [`NUMBERED_FILE_SUFFIXES`], such as `<n>.ldb`, where
+/// `<n>` is any run of decimal digits, reached directly or through a
 /// symbolic link. Entries are judged by name and type alone; none is opened.
 /// A numbered link whose target is missing is an error naming the link,
 /// whatever else the directory holds.
@@ -576,7 +633,7 @@ fn holds_numbered_rocksdb_file(path: &Path) -> Result<bool, CanonicalStoreError>
             .strip_prefix("MANIFEST-")
             .or_else(|| name.strip_prefix("OPTIONS-"))
             .or_else(|| {
-                [".sst", ".log", ".blob"]
+                NUMBERED_FILE_SUFFIXES
                     .into_iter()
                     .find_map(|suffix| name.strip_suffix(suffix))
             })
@@ -736,10 +793,10 @@ const fn rocksdb_error(
 /// followed, when present, by the completed and total units as big-endian
 /// u64s.
 #[cfg_attr(
-    not(test),
+    not(all(test, unix)),
     expect(
         dead_code,
-        reason = "the 1.x upgrade runner writes journals; only tests write them today"
+        reason = "the 1.x upgrade runner writes journals; only the Unix probe tests write them today"
     )
 )]
 pub(super) fn encode_journal(journal: MigrationJournal) -> Vec<u8> {

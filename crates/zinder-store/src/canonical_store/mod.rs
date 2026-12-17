@@ -38,7 +38,11 @@ mod reader;
 mod replay_tail;
 mod rocksdb;
 mod schema_probe;
-#[cfg(test)]
+// The probe observes a `RocksDB` directory only where Unix file identity
+// exists, so its behavior suite runs there, and the refusal elsewhere.
+#[cfg(all(test, not(unix)))]
+mod schema_probe_non_unix_tests;
+#[cfg(all(test, unix))]
 mod schema_probe_tests;
 mod secondary;
 #[cfg(test)]

@@ -1160,12 +1160,19 @@ of `CURRENT` and one metadata call. Any manifest edit during the open makes
 the probe retry, so a writer that flushes or compacts continuously can exhaust
 a caller's bounded retries. A directory whose
 `CURRENT` file is gone but that still holds a numbered RocksDB file, a
-`MANIFEST-<n>`, `OPTIONS-<n>`, or a `<n>.sst`, `<n>.log`, or `<n>.blob`
-regular file, directly or through a link, is an incomplete store. The
+`MANIFEST-<n>`, `OPTIONS-<n>`, or a `<n>.sst`, `<n>.ldb`, `<n>.log`, or
+`<n>.blob` regular file, where `<n>` is any run of decimal digits, directly or
+through a link, is an incomplete store. The
 read-only open reports it as a permanent read error, never as unrecognized. A
 numbered link there whose target is missing is a transient read error naming
 the link. When `CURRENT` there is not a regular file, the probe stops with a
-permanent error before the open. A journal,
+permanent error before the open. The non-blocking open and the device and
+inode comparison exist only on Unix, so on any other target the probe refuses
+a directory with a `CURRENT` file before the open, as a permanent
+`PathUnavailable` error of kind `Unsupported` naming `CURRENT`, and never
+compares a weaker file identity instead. A missing path, an empty directory,
+and a location that holds no RocksDB file are observed, and an incomplete store
+refused, the same way on every target. A journal,
 readable or not, is 1.x metadata, so a journal without a header is the
 `missing_header` header defect and keeps its journal state, whatever
 `store_control` record the store also holds. With neither key, a

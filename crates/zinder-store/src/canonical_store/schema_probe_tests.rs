@@ -1,4 +1,4 @@
-//! Schema probe behavior on real ephemeral `RocksDB` stores.
+//! Schema probe behavior on real ephemeral `RocksDB` stores, on Unix targets.
 
 use std::{
     collections::BTreeMap,
@@ -325,8 +325,11 @@ fn a_rocksdb_directory_without_current_is_a_read_error_never_unrecognized() -> T
         "MANIFEST-000007",
         "OPTIONS-000009",
         "000012.sst",
+        "000005.ldb",
         "000004.log",
         "000003.blob",
+        // A number past u64 still marks a RocksDB directory.
+        "123456789012345678901234567890.ldb",
     ] {
         let directory = temporary.path().join(format!("only-{evidence}"));
         std::fs::create_dir(&directory)?;
@@ -344,6 +347,10 @@ fn directories_without_numbered_rocksdb_files_stay_unrecognized() -> TestResult 
         ("bare-prefix", "MANIFEST-"),
         ("bare-suffix", ".sst"),
         ("named-log", "server.log"),
+        ("named-table", "server.ldb"),
+        ("bare-table-suffix", ".ldb"),
+        ("hex-table", "0x10.ldb"),
+        ("mixed-table", "12a.ldb"),
         ("lock-only", "LOCK"),
         ("info-log", "LOG"),
     ] {
@@ -359,6 +366,7 @@ fn directories_without_numbered_rocksdb_files_stay_unrecognized() -> TestResult 
     // A numbered name that is not a regular file is not evidence.
     let directory = temporary.path().join("manifest-directory");
     std::fs::create_dir_all(directory.join("MANIFEST-000001"))?;
+    std::fs::create_dir_all(directory.join("000001.ldb"))?;
     assert_eq!(
         observe_unchanged(&directory)?,
         StoreObservation::new(StoreContents::Unrecognized)
@@ -366,7 +374,6 @@ fn directories_without_numbered_rocksdb_files_stay_unrecognized() -> TestResult 
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn a_special_current_beside_rocksdb_files_stops_before_the_open() -> TestResult {
     let temporary = TempDir::new()?;
@@ -425,7 +432,6 @@ fn non_rocksdb_locations_are_unrecognized() -> TestResult {
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn symbolic_links_are_followed_and_a_dangling_link_is_not_a_missing_path() -> TestResult {
     use std::os::unix::fs::symlink;
@@ -469,7 +475,6 @@ fn symbolic_links_are_followed_and_a_dangling_link_is_not_a_missing_path() -> Te
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn a_missing_path_is_empty_only_when_no_link_in_it_dangles() -> TestResult {
     use std::os::unix::fs::symlink;
@@ -715,7 +720,6 @@ fn only_known_transient_rocksdb_statuses_are_retried() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn path_loops_and_wrong_path_types_stop_the_probe() -> TestResult {
     use std::os::unix::fs::symlink;
@@ -753,13 +757,11 @@ fn path_loops_and_wrong_path_types_stop_the_probe() -> TestResult {
 
 /// Removes every permission from a file and restores its original mode when
 /// dropped, so a failed assertion never leaves an undeletable temp store.
-#[cfg(unix)]
 struct Unreadable {
     path: PathBuf,
     mode: std::fs::Permissions,
 }
 
-#[cfg(unix)]
 impl Unreadable {
     fn new(path: PathBuf) -> TestResult<Self> {
         use std::os::unix::fs::PermissionsExt;
@@ -770,7 +772,6 @@ impl Unreadable {
     }
 }
 
-#[cfg(unix)]
 impl Drop for Unreadable {
     fn drop(&mut self) {
         // Nothing reports a failure from `drop`; `TempDir` cleanup reports
@@ -779,7 +780,6 @@ impl Drop for Unreadable {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn unreadable_current_and_manifest_are_permanent() -> TestResult {
     let temporary = TempDir::new()?;
@@ -1774,7 +1774,6 @@ fn current_must_name_a_manifest_before_the_open() -> TestResult {
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn linked_current_and_manifest_are_followed_and_special_files_refused() -> TestResult {
     use std::os::unix::fs::symlink;
@@ -1844,7 +1843,6 @@ fn linked_current_and_manifest_are_followed_and_special_files_refused() -> TestR
 /// only a direct call reaches the descriptor check that guards a FIFO
 /// swapped in after the scan. The read runs on its own thread with a bounded
 /// wait, so a regression to a blocking open fails instead of hanging.
-#[cfg(unix)]
 #[test]
 fn read_current_refuses_a_fifo_without_blocking() -> TestResult {
     let temporary = TempDir::new()?;
@@ -1875,7 +1873,6 @@ fn read_current_refuses_a_fifo_without_blocking() -> TestResult {
 
 /// Makes a FIFO at `path`, failing the test when `mkfifo` cannot, so no FIFO
 /// case is skipped.
-#[cfg(unix)]
 fn make_fifo(path: &Path) -> TestResult {
     use std::os::unix::fs::FileTypeExt;
 
@@ -1892,7 +1889,6 @@ fn make_fifo(path: &Path) -> TestResult {
 /// Observes `path` on its own thread and requires an answer within ten
 /// seconds, so a probe that blocks opening a FIFO fails instead of hanging.
 /// Requires that nothing under `path` changed.
-#[cfg(unix)]
 fn observe_bounded(path: &Path) -> TestResult<Result<StoreObservation, CanonicalStoreError>> {
     let before = snapshot(path)?;
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -1910,13 +1906,11 @@ fn observe_bounded(path: &Path) -> TestResult<Result<StoreObservation, Canonical
 
 /// Seeds a canonical store whose header is flushed and whose journal is
 /// only in its write-ahead log, and returns that log.
-#[cfg(unix)]
 fn store_with_logged_journal(path: &Path) -> TestResult<PathBuf> {
     seed_flushed_header_and_logged_journal(path, true)?;
     Ok(log_holding(path, b"ZNDRMJNL")?.0)
 }
 
-#[cfg(unix)]
 #[test]
 fn special_write_ahead_logs_are_refused_before_the_open() -> TestResult {
     use std::os::unix::fs::symlink;
@@ -1988,7 +1982,6 @@ fn special_write_ahead_logs_are_refused_before_the_open() -> TestResult {
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn linked_missing_and_live_write_ahead_logs_keep_their_meaning() -> TestResult {
     use std::os::unix::fs::symlink;
@@ -2049,7 +2042,6 @@ fn linked_missing_and_live_write_ahead_logs_keep_their_meaning() -> TestResult {
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn linked_numbered_files_beside_a_missing_current_are_evidence() -> TestResult {
     use std::os::unix::fs::symlink;
@@ -2057,7 +2049,7 @@ fn linked_numbered_files_beside_a_missing_current_are_evidence() -> TestResult {
     let temporary = TempDir::new()?;
     let target = temporary.path().join("target");
     std::fs::write(&target, b"")?;
-    for evidence in ["MANIFEST-000007", "000004.log", "000012.sst"] {
+    for evidence in ["MANIFEST-000007", "000004.log", "000012.sst", "000005.ldb"] {
         let directory = temporary.path().join(format!("linked-{evidence}"));
         std::fs::create_dir(&directory)?;
         symlink(&target, directory.join(evidence))?;
@@ -2078,6 +2070,16 @@ fn linked_numbered_files_beside_a_missing_current_are_evidence() -> TestResult {
     let error = observe_path_failure(&directory, std::io::ErrorKind::NotFound, "000004.log")?;
     assert!(error.is_transient_read_failure(), "{error:?}");
 
+    // A dangling `.ldb` table link alone is that error too.
+    let directory = temporary.path().join("dangling-table");
+    std::fs::create_dir(&directory)?;
+    symlink(
+        temporary.path().join("missing"),
+        directory.join("000006.ldb"),
+    )?;
+    let error = observe_path_failure(&directory, std::io::ErrorKind::NotFound, "000006.ldb")?;
+    assert!(error.is_transient_read_failure(), "{error:?}");
+
     // Links that are not numbered, or reach no regular file, are not
     // evidence.
     let directory = temporary.path().join("not-evidence");
@@ -2086,7 +2088,12 @@ fn linked_numbered_files_beside_a_missing_current_are_evidence() -> TestResult {
         temporary.path().join("missing"),
         directory.join("server.log"),
     )?;
+    symlink(
+        temporary.path().join("missing"),
+        directory.join("server.ldb"),
+    )?;
     symlink(temporary.path(), directory.join("MANIFEST-000001"))?;
+    symlink(temporary.path(), directory.join("000001.ldb"))?;
     assert_eq!(
         observe_unchanged(&directory)?,
         StoreObservation::new(StoreContents::Unrecognized)
@@ -2094,7 +2101,6 @@ fn linked_numbered_files_beside_a_missing_current_are_evidence() -> TestResult {
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn a_write_ahead_log_missing_mid_open_is_retried() -> TestResult {
     use std::os::unix::fs::symlink;
@@ -2111,7 +2117,6 @@ fn a_write_ahead_log_missing_mid_open_is_retried() -> TestResult {
 }
 
 /// The only table file directly under `path`.
-#[cfg(unix)]
 fn only_table(path: &Path) -> TestResult<PathBuf> {
     let tables: Vec<PathBuf> = std::fs::read_dir(path)?
         .map(|entry| entry.map(|entry| entry.path()))
@@ -2127,7 +2132,6 @@ fn only_table(path: &Path) -> TestResult<PathBuf> {
 }
 
 /// Requires that `outcome` is a permanent path error naming `failed`.
-#[cfg(unix)]
 fn assert_refused_unopened(
     case: &str,
     outcome: Result<StoreObservation, CanonicalStoreError>,
@@ -2145,7 +2149,6 @@ fn assert_refused_unopened(
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn special_table_blob_and_identity_files_are_refused_before_the_open() -> TestResult {
     use std::os::unix::fs::symlink;
@@ -2219,7 +2222,6 @@ fn special_table_blob_and_identity_files_are_refused_before_the_open() -> TestRe
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn linked_and_missing_tables_and_identity_keep_their_meaning() -> TestResult {
     use std::os::unix::fs::symlink;
@@ -2265,7 +2267,6 @@ fn linked_and_missing_tables_and_identity_keep_their_meaning() -> TestResult {
 
 /// What a writer does while a read-only open is held between reading the
 /// manifest and listing the write-ahead logs.
-#[cfg(unix)]
 #[derive(Clone, Copy, Debug)]
 enum WriterChange {
     /// Nothing.
@@ -2290,7 +2291,6 @@ enum WriterChange {
 /// FIFO open, a regular `IDENTITY` with the same contents replaces it, so a
 /// writer that reopens the store, or a buffered retry of a direct-I/O open,
 /// reads that file instead.
-#[cfg(unix)]
 struct HeldIdentity {
     path: PathBuf,
     identity: Vec<u8>,
@@ -2299,7 +2299,6 @@ struct HeldIdentity {
     server: Option<std::thread::JoinHandle<std::io::Result<()>>>,
 }
 
-#[cfg(unix)]
 impl HeldIdentity {
     /// Replaces the store's `IDENTITY` with a FIFO that serves its contents
     /// to the first reader once released.
@@ -2394,7 +2393,6 @@ impl HeldIdentity {
 /// identity read before it starts, and its result is awaited for at most ten
 /// seconds. Returns that result and whether the log that held the journal
 /// still exists when the open resumes.
-#[cfg(unix)]
 fn change_during_open<T: Send + 'static>(
     path: &Path,
     change: WriterChange,
@@ -2452,7 +2450,6 @@ fn change_during_open<T: Send + 'static>(
 
 /// Whether the store's header and journal keys are present, read through
 /// the probe's bounded read-only open with no manifest check around it.
-#[cfg(unix)]
 fn unchecked_header_and_journal(path: &Path) -> Result<(bool, bool), rust_rocksdb::Error> {
     let probe = crate::open_bounded_rocksdb_read_only_probe(
         path,
@@ -2470,7 +2467,6 @@ fn unchecked_header_and_journal(path: &Path) -> Result<(bool, bool), rust_rocksd
 /// The open itself loses the journal when a writer deletes its log between
 /// the manifest read and the log listing, so this is the boundary the
 /// manifest check has to cover.
-#[cfg(unix)]
 #[test]
 fn an_unchecked_open_loses_a_journal_whose_log_is_deleted_mid_open() -> TestResult {
     let temporary = TempDir::new()?;
@@ -2496,7 +2492,6 @@ fn an_unchecked_open_loses_a_journal_whose_log_is_deleted_mid_open() -> TestResu
 /// The probe turns every manifest change during its open into a retryable
 /// error, never an observation, and observes the journal when nothing
 /// changed.
-#[cfg(unix)]
 #[test]
 fn a_manifest_change_during_the_open_is_retried_never_observed() -> TestResult {
     let temporary = TempDir::new()?;
