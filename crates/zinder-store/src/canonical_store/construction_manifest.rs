@@ -959,9 +959,8 @@ fn validate_persisted_family_coverage(
         .iter()
         .map(|family| family.family.as_str())
         .collect::<BTreeSet<_>>();
-    let expected = canonical_construction_families();
-    if families.len() != expected.len()
-        || observed != expected
+    if families.len() != observed.len()
+        || !super::schema_upgrade::is_construction_family_set(&observed)
         || families.iter().any(|family| match family.row_count {
             0 => family.first_key.is_some() || family.last_key.is_some(),
             _ => {

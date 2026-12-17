@@ -1,12 +1,14 @@
 //! In-place schema upgrades of a real canonical store.
 
-use std::{cell::Cell, path::Path};
+use std::{cell::Cell, collections::BTreeSet, path::Path};
 
 use rust_rocksdb::{DB, IteratorMode, Options};
 use tempfile::TempDir;
 use zinder_core::Network;
 
-use super::{FamilyBackfill, SchemaUpgrade, steps, support_with, upgrade_with};
+use super::{
+    FamilyBackfill, SchemaUpgrade, is_construction_set_with, steps, support_with, upgrade_with,
+};
 use crate::{
     RocksDbResourceBudget,
     canonical_store::{
@@ -104,6 +106,22 @@ fn the_steps_of_this_binary_form_one_chain() {
         support_with(&steps()),
         Some(RocksDbCanonicalStore::schema_support())
     );
+}
+
+#[test]
+fn a_manifest_keeps_the_families_of_the_schema_that_built_the_store() -> TestResult {
+    let steps = sample_steps()?;
+    let current: BTreeSet<&str> = ["base", HASHES, COPIES].into();
+    let accepts = |families: &[&'static str]| {
+        is_construction_set_with(&families.iter().copied().collect(), current.clone(), &steps)
+    };
+    assert!(accepts(&["base"]));
+    assert!(accepts(&["base", HASHES]));
+    assert!(accepts(&["base", HASHES, COPIES]));
+    // No schema had the second step's family without the first one's.
+    assert!(!accepts(&["base", COPIES]));
+    assert!(!accepts(&[HASHES]));
+    Ok(())
 }
 
 #[test]

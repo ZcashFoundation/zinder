@@ -14,7 +14,7 @@
 //! The journal fences every open in between. The next start finds the same
 //! journal and continues after the last row the new family holds.
 
-use std::path::Path;
+use std::{collections::BTreeSet, path::Path};
 
 use rust_rocksdb::{
     ColumnFamilyDescriptor, DB, DEFAULT_COLUMN_FAMILY_NAME, IteratorMode, Options, WriteBatch,
@@ -208,6 +208,29 @@ fn upgrade_with(
         }
     }
     Ok(SchemaUpgrade::Finished(upgrade.header))
+}
+
+/// Whether `families` are the data families some schema this binary opens was
+/// constructed with.
+///
+/// A construction manifest keeps the families of the schema that built the
+/// store. An upgrade adds families and does not rewrite the manifest.
+pub(super) fn is_construction_family_set(families: &BTreeSet<&str>) -> bool {
+    is_construction_set_with(families, CANONICAL_DATA_COLUMN_FAMILIES.into(), &steps())
+}
+
+fn is_construction_set_with(
+    families: &BTreeSet<&str>,
+    mut of_schema: BTreeSet<&str>,
+    steps: &[FamilyBackfill],
+) -> bool {
+    for backfill in steps.iter().rev() {
+        if *families == of_schema {
+            return true;
+        }
+        of_schema.remove(backfill.target);
+    }
+    *families == of_schema
 }
 
 /// The upgrade the header file asks the writer to run now, if any.

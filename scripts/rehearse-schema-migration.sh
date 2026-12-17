@@ -1,0 +1,328 @@
+#!/usr/bin/env bash
+# Upgrade a real canonical store from schema 1 to a sample schema 2, on
+# RocksDB and on PostgreSQL, with the real `zinder` binary.
+#
+# Usage: scripts/rehearse-schema-migration.sh [rocksdb] [postgres]
+#
+# It builds `zinder` twice: as released, and with
+# `--cfg zinder_migration_rehearsal`, which adds the sample step. It starts its
+# own Zebra Regtest node and PostgreSQL server in Docker, and removes both at
+# the end. For each engine it then:
+#
+#   1. builds and serves a store with the released binary;
+#   2. starts the upgrade, kills it partway, and checks that the store refuses
+#      every reader and writer;
+#   3. finishes the upgrade, and checks each new row against the node;
+#   4. checks that every read from step 1 returns the same bytes;
+#   5. follows new blocks and a reorg with the upgraded store;
+#   6. checks that the released binary refuses the upgraded store.
+#
+# Needs docker, cargo, curl, grpcurl, jq, and psql, and ports 26067-26432 on
+# loopback. Logs stay in .tmp/rehearsal.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+engines=("$@")
+[[ ${#engines[@]} -gt 0 ]] || engines=(rocksdb postgres)
+for engine in "${engines[@]}"; do
+  [[ "$engine" == rocksdb || "$engine" == postgres ]] || { echo "unknown engine: $engine" >&2; exit 2; }
+done
+
+work=$PWD/.tmp/rehearsal
+node=http://127.0.0.1:26232
+ops=http://127.0.0.1:26100
+index_ops=http://127.0.0.1:26105
+compat=127.0.0.1:26067
+proto=crates/zinder-proto/proto/compat/lightwalletd
+miner=tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx
+zebra=zinder-rehearsal-zebra
+postgres=zinder-rehearsal-postgres
+old=$work/zinder-schema1
+new=$work/zinder-schema2
+pids=()
+
+say() { printf '%s  %s\n' "$(date +%T)" "$*"; }
+fail() { say "FAILED: $*" >&2; exit 1; }
+
+stop_zinder() {
+  local pid
+  for pid in "${pids[@]}"; do kill "-$1" -- "-$pid" 2>/dev/null || true; done
+  for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+  pids=()
+}
+
+all_running() {
+  local pid
+  for pid in "${pids[@]}"; do kill -0 "$pid" 2>/dev/null || return 1; done
+}
+
+cleanup() {
+  stop_zinder KILL
+  docker rm -f "$zebra" "$postgres" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+# Waits up to $1 seconds for the remaining arguments to succeed.
+await() {
+  local deadline=$((SECONDS + $1))
+  shift
+  until "$@" >/dev/null 2>&1; do
+    ((SECONDS < deadline)) || return 1
+    sleep 0.2
+  done
+}
+
+# Waits as `await` does, and gives up as soon as a zinder process exits.
+await_running() {
+  local seconds=$1
+  shift
+  await "$seconds" succeeds_or_stopped "$@" && all_running
+}
+succeeds_or_stopped() { "$@" || ! all_running; }
+
+rpc() {
+  curl -sf -H 'content-type: application/json' \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\",\"params\":$2}" "$node" |
+    jq -c 'if .error then error(.error | tostring) else .result end'
+}
+node_tip() { rpc getblockcount '[]'; }
+
+lwd() { grpcurl -plaintext -import-path "$proto" -proto service.proto -d "$2" "$compat" "cash.z.wallet.sdk.rpc.CompactTxStreamer/$1"; }
+served_tip() { lwd GetLatestBlock '{}' | jq -r '.height // 0'; }
+serves_node_tip() { [[ $(served_tip) == "$(node_tip)" ]]; }
+ready() {
+  curl -sf "$ops/readyz" && { [[ "$engine" == rocksdb ]] || curl -sf "$index_ops/readyz"; }
+}
+
+# Prints every row the sample step must hold, from the node itself.
+node_rows() {
+  local tip
+  tip=$(node_tip)
+  jq -nc --argjson tip "$tip" '[range(1; $tip + 1) | {jsonrpc: "2.0", id: ., method: "getblockheader", params: [tostring]}] | .[]' |
+    while read -r call; do
+      curl -sf -H 'content-type: application/json' -d "$call" "$node"
+      echo
+    done | jq -r '.result | "\(.height) \(.hash) \(.previousblockhash)"'
+}
+
+# Captures reads of the first $1 blocks through the public API.
+capture_reads() {
+  lwd GetBlockRange "{\"start\":{\"height\":1},\"end\":{\"height\":$1}}"
+  for height in 1 10 139 140 "$1"; do lwd GetTreeState "{\"height\":$height}"; done
+  lwd GetTaddressTransactions "{\"address\":\"$miner\",\"range\":{\"start\":{\"height\":1},\"end\":{\"height\":$1}}}"
+}
+
+# Runs the deployment with the binary $1, logging to $2: one process on
+# RocksDB, and a writer process beside a reader process on PostgreSQL.
+start_zinder() {
+  local log=$work/$engine-$2.log
+  if [[ "$engine" == rocksdb ]]; then
+    setsid "$1" serve --preset explorer >"$log" 2>&1 &
+    pids=("$!")
+    return
+  fi
+  ZINDER_OPS__LISTEN_ADDR=127.0.0.1:26105 ZINDER_STORAGE__POSTGRES__WRITER_ID=rehearsal \
+    ZINDER_STORAGE__POSTGRES__WRITE_URL=$write_url \
+    setsid "$1" index --preset light-wallet >"$log" 2>&1 &
+  pids=("$!")
+  setsid "$1" serve --readers-only --preset light-wallet >"$work/$engine-$2-readers.log" 2>&1 &
+  pids+=("$!")
+}
+
+status() { "$1" migrate status --json; }
+step_rows() { status "$new" | jq -r '.journal.progress.completed_units // 0'; }
+step_is_partway() { (($(step_rows) > 0)); }
+
+# Runs the binary $1 and requires that it refuses the store, reporting $3,
+# and never serves it.
+refuses_to_serve() {
+  start_zinder "$1" "$2"
+  local deadline=$((SECONDS + 10))
+  while ((SECONDS < deadline)); do
+    if ready >/dev/null || lwd GetLatestBlock '{}' >/dev/null 2>&1; then
+      fail "$2 served the store"
+    fi
+    sleep 0.5
+  done
+  stop_zinder KILL
+  # A PostgreSQL reader waits for an unfinished step without logging it.
+  grep -q "$3" "$work/$engine-$2.log" || fail "$2 did not report $3"
+}
+
+sql() { psql -X -q -A -t -v ON_ERROR_STOP=1 "$owner_url" -c "$1"; }
+
+stored_rows() {
+  if [[ "$engine" == postgres ]]; then
+    sql "SELECT height || ' ' || h || ' ' || p FROM (SELECT height,
+           (SELECT string_agg(lpad(to_hex(get_byte(block_hash, i)), 2, '0'), '' ORDER BY i DESC) FROM generate_series(0, 31) i) h,
+           (SELECT string_agg(lpad(to_hex(get_byte(parent_hash, i)), 2, '0'), '' ORDER BY i DESC) FROM generate_series(0, 31) i) p
+         FROM zinder_canonical.rehearsal_block_summary) r ORDER BY height"
+    return
+  fi
+  ZINDER_REHEARSAL_STORE=$canonical ZINDER_REHEARSAL_ROWS=$work/dump.txt \
+    RUSTFLAGS="--cfg zinder_migration_rehearsal" CARGO_TARGET_DIR=$PWD/target/rehearsal \
+    cargo test -q -p zinder-store --lib -- --ignored --exact \
+    canonical_store::rehearsal_step::tests::dump_summary_rows >"$work/dump.log" 2>&1 ||
+    fail "could not read the upgraded store; see $work/dump.log"
+  cat "$work/dump.txt"
+}
+
+check_rows() {
+  stored_rows >"$work/$engine-rows-$1.txt"
+  node_rows >"$work/$engine-node-$1.txt"
+  cmp "$work/$engine-rows-$1.txt" "$work/$engine-node-$1.txt" || fail "the new rows differ from the node"
+  say "every new row matches the node: $(wc -l <"$work/$engine-rows-$1.txt") rows ($1)"
+}
+
+configure() {
+  data=$work/$engine-data
+  rm -rf "$data"
+  mkdir -p "$data"
+  export ZINDER_NETWORK__NAME=zcash-regtest ZINDER_STORAGE__DATA_DIR=$data \
+    ZINDER_NODE__JSON_RPC_ADDR=$node ZINDER_NODE__INDEXER_GRPC_ADDR=http://127.0.0.1:26155 \
+    ZINDER_OPS__LISTEN_ADDR=127.0.0.1:26100 ZINDER_QUERY__LISTEN_ADDR=127.0.0.1:26101 \
+    ZINDER_EXPLORER__LISTEN_ADDR=127.0.0.1:26102 ZINDER_COMPAT__LISTEN_ADDR=$compat
+  if [[ "$engine" == rocksdb ]]; then
+    export ZINDER_INGEST_CONTROL__LISTEN_ADDR=127.0.0.1:26103
+    return
+  fi
+  local base=postgres://
+  owner_url=${base}zinder_owner@127.0.0.1:26432/postgres
+  psql -X -q -v ON_ERROR_STOP=1 "${base}postgres@127.0.0.1:26432/postgres" -c \
+    "CREATE ROLE zinder_owner LOGIN; CREATE ROLE zinder_writer LOGIN; CREATE ROLE zinder_reader LOGIN;
+     GRANT CREATE ON DATABASE postgres TO zinder_owner;"
+  mkdir "$data/segments"
+  export ZINDER_STORAGE__ENGINE=postgres ZINDER_STORAGE__POSTGRES__SSL_MODE=disable \
+    ZINDER_STORAGE__SEGMENT_STORE__BACKEND=fs ZINDER_STORAGE__SEGMENT_STORE__PATH=$data/segments \
+    ZINDER_STORAGE__POSTGRES__READ_URL=$owner_url
+  write_url=$owner_url
+}
+
+# Hands the store from the owner that built it to roles that cannot change
+# its schema.
+restrict_postgres_roles() {
+  stop_zinder TERM
+  sql "GRANT USAGE ON SCHEMA zinder_canonical TO zinder_writer, zinder_reader;
+       GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA zinder_canonical TO zinder_writer;
+       REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON zinder_canonical.store_header, zinder_canonical.schema_migrations FROM zinder_writer;
+       GRANT SELECT ON ALL TABLES IN SCHEMA zinder_canonical TO zinder_reader;"
+  write_url=postgres://zinder_writer@127.0.0.1:26432/postgres
+  export ZINDER_STORAGE__POSTGRES__READ_URL=postgres://zinder_reader@127.0.0.1:26432/postgres
+  start_zinder "$old" 1-old-restricted
+  await_running 90 ready || fail "the released binary did not serve with restricted roles"
+  await_running 60 serves_node_tip || fail "the released binary did not reach the node's tip"
+}
+
+apply_postgres() { ZINDER_STORAGE__POSTGRES__MIGRATE_URL=$owner_url "$new" migrate apply; }
+stored_tip() { sql "SELECT max(height) FROM zinder_canonical.block_header"; }
+
+# Starts the upgrade, and kills it once it has copied some rows.
+interrupt_upgrade() {
+  if [[ "$engine" == rocksdb ]]; then
+    stop_zinder TERM
+    [[ $(status "$new" | jq -r .code) == MIGRATION_REQUIRED ]] || fail "the store does not ask for the upgrade"
+    start_zinder "$new" 2-interrupted
+    await_running 60 step_is_partway || fail "ingest did not start the upgrade"
+    ! ready >/dev/null || fail "zinder was ready during the upgrade"
+    stop_zinder KILL
+    return
+  fi
+  # The released binary keeps running, as it would in a rolling deployment.
+  [[ $(status "$new" | jq -r .code) == MIGRATION_REQUIRED ]] || fail "the store does not ask for the upgrade"
+  ZINDER_STORAGE__POSTGRES__MIGRATE_URL=$owner_url setsid "$new" migrate apply >"$work/$engine-2-interrupted.log" 2>&1 &
+  local owner_pid=$! tip
+  await 60 step_is_partway || fail "the owner did not start the upgrade"
+  kill -KILL -- "-$owner_pid"
+  wait "$owner_pid" 2>/dev/null || true
+  tip=$(stored_tip)
+  rpc generate '[3]' >/dev/null
+  await 30 fenced || fail "the released binary stayed ready after the owner fenced the store"
+  sleep 3
+  [[ $(stored_tip) == "$tip" ]] || fail "the released writer committed during the upgrade"
+  say "the running released binary stopped serving, and its writer could not commit"
+  stop_zinder KILL
+}
+# Both the released writer and the released reader stopped being ready.
+fenced() { ! curl -sf "$ops/readyz" && ! curl -sf "$index_ops/readyz"; }
+
+rehearse() {
+  say "== $engine: build and serve with the released binary"
+  configure
+  start_zinder "$old" 1-old
+  await_running 120 ready || fail "the released binary did not become ready"
+  await_running 60 serves_node_tip || fail "the released binary did not reach the node's tip"
+  if [[ "$engine" == postgres ]]; then restrict_postgres_roles; else canonical=$(dirname "$(find "$data" -name store-header.bin -path '*canonical*' | head -1)"); fi
+  local tip derived_before rows total
+  tip=$(served_tip)
+  capture_reads "$tip" >"$work/$engine-reads-before.json"
+  derived_before=$(derived_headers)
+
+  say "== $engine: start the upgrade and kill it"
+  interrupt_upgrade
+  rows=$(step_rows)
+  total=$(status "$new" | jq -r .journal.progress.total_units)
+  ((rows > 0 && rows < total)) || fail "the kill did not land mid-step: $rows of $total"
+  say "killed after $rows of $total rows"
+  refuses_to_serve "$old" 3-old-during-upgrade STORE_NEWER_THAN_BINARY
+  [[ $(status "$new" | jq -r .code) == MIGRATION_IN_PROGRESS ]] || fail "the store lost its journal"
+
+  say "== $engine: finish the upgrade"
+  if [[ "$engine" == postgres ]]; then
+    refuses_to_serve "$new" 3-new-during-upgrade MIGRATION_IN_PROGRESS
+    apply_postgres
+  fi
+  start_zinder "$new" 4-new
+  await_running 120 ready || fail "the new binary did not become ready"
+  await_running 60 serves_node_tip || fail "the new binary did not reach the node's tip"
+  status "$new" | jq -e '.outcome == "open" and .store.schema == 2 and .store.compat_floor == 2' >/dev/null ||
+    fail "the store does not record schema 2"
+  capture_reads "$tip" >"$work/$engine-reads-after.json"
+  cmp "$work/$engine-reads-before.json" "$work/$engine-reads-after.json" || fail "a read changed"
+  say "every earlier read returns the same bytes ($(wc -c <"$work/$engine-reads-after.json"))"
+  [[ $(derived_headers) == "$derived_before" ]] || fail "a derived store was rebuilt"
+
+  say "== $engine: follow new blocks and a reorg"
+  rpc generate '[20]' >/dev/null
+  await_running 60 serves_node_tip || fail "the new binary did not follow new blocks"
+  rpc invalidateblock "[$(rpc getblockhash "[$(($(node_tip) - 2))]")]" >/dev/null
+  rpc generate '[6]' >/dev/null
+  await_running 60 serves_node_tip || fail "the new binary did not follow the reorg"
+  stop_zinder TERM
+  check_rows final
+
+  say "== $engine: the released binary refuses the upgraded store"
+  [[ $(status "$old" | jq -r .code) == STORE_NEWER_THAN_BINARY ]] || fail "the released binary accepts schema 2"
+  refuses_to_serve "$old" 5-old-after-upgrade STORE_NEWER_THAN_BINARY
+  say "PASSED: $engine"
+}
+
+# Identifies the wallet and view stores: a rebuild replaces their directories.
+derived_headers() {
+  find "$data" -name store-header.bin -not -path '*canonical*' -printf '%p %i %T@\n' | sort
+}
+
+if [[ -z "${REHEARSAL_SKIP_BUILD:-}" ]]; then
+  say "building the released and the rehearsal binaries"
+  mkdir -p "$work"
+  cargo build -q -p zinder --features migrate
+  cp target/debug/zinder "$old"
+  RUSTFLAGS="--cfg zinder_migration_rehearsal" CARGO_TARGET_DIR=$PWD/target/rehearsal \
+    cargo build -q -p zinder --features migrate
+  cp target/rehearsal/debug/zinder "$new"
+fi
+
+docker run -d --name "$zebra" -p 127.0.0.1:26232:39232 -p 127.0.0.1:26155:8155 \
+  -v "$PWD/deploy/zebra/regtest.toml:/etc/zebrad/zebrad.toml:ro" \
+  -e CONFIG_FILE_PATH=/etc/zebrad/zebrad.toml \
+  -e ZEBRA_RPC__LISTEN_ADDR=0.0.0.0:39232 -e ZEBRA_RPC__INDEXER_LISTEN_ADDR=0.0.0.0:8155 \
+  -e ZEBRA_RPC__ENABLE_COOKIE_AUTH=false -e ZEBRA_MINING__MINER_ADDRESS="$miner" \
+  docker.io/zfnd/zebra:7.3.0@sha256:c1c46dc115a080ac9c760da3d279038e5f108b58929c5c97c70c4a3a3ffc4d9e >/dev/null
+docker run -d --name "$postgres" -p 127.0.0.1:26432:5432 \
+  -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17-alpine >/dev/null
+scripts/mine-live-regtest.sh "$node" 1500
+
+for engine in "${engines[@]}"; do
+  # A subshell keeps one engine's settings out of the next run.
+  (trap 'stop_zinder KILL' EXIT; rehearse)
+done
+say "the schema migration rehearsal passed: ${engines[*]}"
