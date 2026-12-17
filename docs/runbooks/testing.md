@@ -391,7 +391,7 @@ and their `ci gate` result alone.
 | [`docs-site`](../../.github/workflows/docs-site.yml) | Every pull request, site changes on `main`, and manual runs | Builds the site, checks navigation and local links, and tests which files can be published. Only enrolled builds on `main` can request publication. |
 | `protocol-contracts` | Pull requests and `main` pushes that touch the protocol | Checked-in generated code, standalone API archive verification, capability coverage, and the protobuf compatibility checks that [Protobuf breaking changes](#protobuf-breaking-changes) describes |
 | `live-tests` | Ready node-facing PRs, pushes to `main` changing `CHANGELOG.md`, nightly Regtest, weekly Testnet, and manual runs | Tests Zebra and Zakura on Regtest, including native systemd on Zebra, and runs the [NU8 Regtest verification](#nu8-regtest-verification) on Zebra 8.0.0 |
-| `parity-compat` | The same PRs and changelog pushes, nightly, and manual runs | Builds Zinder and the benchmark tool, the nextest client archive, and the pinned CBB client in parallel. Three Regtest scenarios share the outputs. |
+| `parity-compat` | The same PRs and changelog pushes, nightly, and manual runs | Builds Zinder and the benchmark tool, the nextest client archive, and the pinned CBB client in parallel. Four Regtest scenarios share the outputs, including the [differential parity suite](#differential-parity-suite) on the NU8 chain fixture. |
 | `darkside-macos` | Changes to the Darkside CLI, gRPC-Web fixtures, protocol crate, lockfile, or build tools, and manual runs | Exercises the CLI with native gRPC and gRPC-Web on Apple Silicon |
 | `binary-archives` | Selected ready PRs, nightly, manual runs, and build inputs on `main` | Checks four archives and the two native Linux images. The nightly run skips a commit already covered by a successful nightly run. Main pushes only warm missing caches. |
 | `build-images` | Docker and deployment inputs on ready PRs, build-base inputs on `main`, and manual runs | Exercises direct Dockerfile builds on PRs and manual runs. Main pushes only refresh the base layer. |
@@ -1228,7 +1228,7 @@ The Mainnet-only tests are
 ### Parity against a reference lightwalletd
 
 These tests compare `zinder-compat-lightwalletd` with the pinned
-`electriccoinco/lightwalletd` v0.6.3, both reading the same Regtest node. CI
+`electriccoinco/lightwalletd` v0.7.0, both reading the same Regtest node. CI
 mines the [Regtest through NU7](#regtest-through-nu7) chain to height 150, so
 the compared range crosses NU7. The tests compare only the fields that the
 [lightwalletd compatibility reference](../reference/lightwalletd-compatibility.md)
@@ -1243,7 +1243,7 @@ refuse `Ping`.
 ```bash
 scripts/mine-live-regtest.sh http://127.0.0.1:39232 150
 docker run -d --name lightwalletd-reference --network host \
-  docker.io/electriccoinco/lightwalletd:v0.6.3@sha256:40d72a159150e152e099f888c154077273babb21ade60b2281ab932b7d2c752e \
+  docker.io/electriccoinco/lightwalletd:v0.7.0@sha256:7b85f1503cccbe3f20715f13252b540fe7e411f359c590f84ee93e7047edbbfe \
   --grpc-bind-addr 0.0.0.0:9088 \
   --rpchost 127.0.0.1 --rpcport 39232 --rpcuser zebra --rpcpassword zebra \
   --no-tls-very-insecure --data-dir /tmp/lwd --log-file /dev/stdout
@@ -1317,6 +1317,52 @@ runs one client per listener. Each client requests the last three blocks and
 the tree state one block below the fixed tip. The smoke requires both calls
 to succeed, every client to connect, and the range probe to succeed. CI dumps
 the JSON reports on failure. Timing is recorded without a latency threshold.
+
+### Differential parity suite
+
+`live::lightwalletd_differential` has one test per method: `GetBlock`,
+`GetBlockRange`, `GetMempoolTx`, `GetTaddressTxids`,
+`GetTaddressTransactions`, `GetTaddressBalance`, `GetTaddressBalanceStream`,
+`GetAddressUtxos`, `GetAddressUtxosStream`, and the `GetLightdInfo` network
+label and post-quantum capability flags. Each test sends the same requests to
+both servers and compares everything a wallet observes: every decoded field,
+message order, how a stream ends, and status codes. It logs a `PASS`, `FAIL`,
+or `KNOWN` line per case. A failing case names the first differing field,
+such as `Stream.messages[3].vtx[0].pq_vout[1]`.
+
+The requests come from the chain the node serves: the blocks around every
+upgrade activation, the tip by height and by hash, a future height, ranges
+under every pool selection including unknown and invalid pool values, and
+post-quantum lookup strings with and without metadata, and malformed addresses
+from `crates/zinder-core/tests/fixtures/pq_ua_lookup_vectors.json`. On the NU8
+chain fixture, the suite also selects blocks by transaction shape: mixed
+legacy and post-quantum transactions, post-quantum-only inputs, ZIP 233 NSM
+bundles, and lockbox deposits, and queries every fixture address.
+
+`KNOWN_DIVERGENCES` in the test source lists each current difference, either
+as deliberate, with the section of the
+[compatibility reference](../reference/lightwalletd-compatibility.md) that
+states it, or as a gap, with the issue that fixes it. A listed difference logs
+`KNOWN`. The suite fails when every case of an entry matches the reference, so
+a fix removes its entry in the same change, and when an entry covers no case.
+
+With the servers from the steps above, run:
+
+```bash
+ZINDER_TEST_LIVE=1 \
+  ZINDER_NETWORK=zcash-regtest \
+  ZINDER_TEST_PARITY_ZINDER_ADDR=http://127.0.0.1:9087 \
+  ZINDER_TEST_PARITY_LIGHTWALLETD_ADDR=http://127.0.0.1:9088 \
+  ZINDER_TEST_PARITY_TRANSPARENT_ADDRESS=tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx \
+  cargo nextest run -p zinder-compat-lightwalletd --profile=ci-live --run-ignored=all \
+    --success-output final -E 'test(/^live::lightwalletd_differential::/)'
+```
+
+For the NU8 leg, start Zebra 8.0.0 with `deploy/zebra/regtest-nu8.toml` and
+the parity transparent address as miner, as in
+[NU8 Regtest verification](#nu8-regtest-verification). Load the fixture with
+`scripts/load-nu8-regtest-chain.sh` instead of mining, then start the
+reference and Zinder at the loaded tip, height 133.
 
 ## Specialized procedures
 

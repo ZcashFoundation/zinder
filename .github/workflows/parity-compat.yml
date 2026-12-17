@@ -1,14 +1,17 @@
 name: parity-compat
 
 # T3 (live) fixed-fence parity diff between Zinder's `zinder-compat-lightwalletd`
-# and the pinned upstream `electriccoinco/lightwalletd` Go reference, both
-# pointed at the same pinned regtest node. One leg runs against Zebra 7.3.0 and
-# one against Zakura 1.9.1; both legs must pass on a release commit. Each
+# and the pinned upstream `electriccoinco/lightwalletd` v0.7.0 Go reference,
+# both pointed at the same pinned regtest node. One leg runs against Zebra 7.3.0
+# and one against Zakura 1.9.1; both legs must pass on a release commit. Each
 # leg also compares the qualification build with ordinary wallet serving,
 # including a signed spend and a node outage under both retention policies.
-# A separate Zebra fixture checks GetTreeState immediately before Sapling.
+# A separate Zebra fixture checks GetTreeState immediately before Sapling, and
+# a Zebra 8.0.0 leg loads the NU8 chain fixture and runs the differential suite
+# over its post-quantum, NSM, and lockbox blocks and addresses.
 #
 # Test sources: services/zinder-compat-lightwalletd/tests/live/parity_against_lightwalletd.rs
+# and services/zinder-compat-lightwalletd/tests/live/lightwalletd_differential.rs
 
 on:
   schedule:
@@ -36,8 +39,10 @@ env:
   # The reference must parse the version-6 (NU6.3 and later) transactions that
   # every block from height 6 carries on the shared Regtest schedule in
   # deploy/zebra/regtest.toml and deploy/zakura/regtest.toml.
-  # Latest released Go lightwalletd image (no upstream v0.7.0 server image is published yet).
-  REFERENCE_LIGHTWALLETD_IMAGE: docker.io/electriccoinco/lightwalletd:v0.6.3@sha256:40d72a159150e152e099f888c154077273babb21ade60b2281ab932b7d2c752e
+  # lightwalletd v0.7.0 (zcash/lightwalletd tag v0.7.0, commit
+  # b29ac5601d822012cbabff05ad0bb7e337187a6d), the release that serves
+  # lightwallet-protocol v0.7.0, which crates/zinder-proto vendors.
+  REFERENCE_LIGHTWALLETD_IMAGE: docker.io/electriccoinco/lightwalletd:v0.7.0@sha256:7b85f1503cccbe3f20715f13252b540fe7e411f359c590f84ee93e7047edbbfe
   # Past NU7 (height 140), so the fixed fence covers blocks on both sides of
   # the activation.
   PARITY_REGTEST_TIP: "150"
@@ -61,8 +66,12 @@ jobs:
           cache-key: parity
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
+      # The fixture example splits the NU8 chain fixture into the transactions
+      # scripts/load-nu8-regtest-chain.sh replays.
       - name: Build Zinder binaries
-        run: cargo build --locked --release -p zinder -p zinder-bench
+        run: |
+          cargo build --locked --release -p zinder -p zinder-bench
+          cargo build --locked --release -p zinder-testkit --example print_nu8_fixture_transactions
 
       - name: Upload Zinder binaries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -71,6 +80,7 @@ jobs:
           path: |
             target/release/zinder
             target/release/zinder-bench
+            target/release/examples/print_nu8_fixture_transactions
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
@@ -156,16 +166,24 @@ jobs:
           - node: zebra
             container: zebra-regtest
             zebra_config: regtest.toml
+            zebra_image: docker.io/zfnd/zebra:7.3.0@sha256:c1c46dc115a080ac9c760da3d279038e5f108b58929c5c97c70c4a3a3ffc4d9e
           - node: zebra-sapling-boundary
             container: zebra-regtest
             zebra_config: regtest-sapling-boundary.toml
+            zebra_image: docker.io/zfnd/zebra:7.3.0@sha256:c1c46dc115a080ac9c760da3d279038e5f108b58929c5c97c70c4a3a3ffc4d9e
             sapling_boundary: true
+          - node: zebra-nu8
+            container: zebra-regtest
+            zebra_config: regtest-nu8.toml
+            zebra_image: docker.io/zfnd/zebra:8.0.0@sha256:f067b780eb416e7cfd0b0e36f9c84a690e396e6c6a9959431a2f479ef4564571
+            nu8_fixture: true
           - node: zakura
             container: zakura-regtest
     # The legs install no toolchain. They call `cargo-nextest nextest` on the
     # archive, so rustup never reads rust-toolchain.toml.
     env:
       SAPLING_BOUNDARY: ${{ matrix.sapling_boundary && 'true' || 'false' }}
+      NU8_FIXTURE: ${{ matrix.nu8_fixture && 'true' || 'false' }}
 
     steps:
       - name: Checkout
@@ -188,7 +206,9 @@ jobs:
 
       # Artifacts drop the executable bit.
       - name: Install parity binaries
-        run: chmod +x target/release/zinder target/release/zinder-bench target/release/cbb
+        run: |
+          chmod +x target/release/zinder target/release/zinder-bench target/release/cbb \
+            target/release/examples/print_nu8_fixture_transactions
 
       # Zebra runs as a step rather than a service container because its
       # Regtest activation heights and funding streams come from a mounted
@@ -199,6 +219,7 @@ jobs:
         if: matrix.zebra_config != ''
         env:
           ZEBRA_CONFIG: ${{ matrix.zebra_config }}
+          ZEBRA_IMAGE: ${{ matrix.zebra_image }}
         run: |
           set -euo pipefail
           miner_args=()
@@ -211,7 +232,7 @@ jobs:
             -e ZEBRA_RPC__LISTEN_ADDR=0.0.0.0:39232 \
             -e ZEBRA_RPC__ENABLE_COOKIE_AUTH=false \
             "${miner_args[@]}" \
-            docker.io/zfnd/zebra:7.3.0@sha256:c1c46dc115a080ac9c760da3d279038e5f108b58929c5c97c70c4a3a3ffc4d9e
+            "${ZEBRA_IMAGE}"
 
       # Zakura runs on the host network with every listener on loopback
       # (deploy/zakura/regtest.toml), because it refuses a plaintext indexer
@@ -286,6 +307,12 @@ jobs:
               '{jsonrpc:"2.0",id:1,method:"generatetoaddress",params:[3,$address]}')
             rpc "$mine" | jq -e '.result | length == 3'
             tip=4
+          elif [[ "$NU8_FIXTURE" == true ]]; then
+            NU8_FIXTURE_TRANSACTIONS_BIN=target/release/examples/print_nu8_fixture_transactions \
+              scripts/load-nu8-regtest-chain.sh "${REGTEST_NODE_RPC_URL}"
+            tip=$(curl -fsS -H 'content-type: application/json' \
+              -d '{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}' \
+              "${REGTEST_NODE_RPC_URL}" | jq -r '.result')
           else
             scripts/mine-live-regtest.sh "${REGTEST_NODE_RPC_URL}" "${PARITY_REGTEST_TIP}"
             tip="${PARITY_REGTEST_TIP}"
@@ -403,7 +430,7 @@ jobs:
           fi
 
       - name: Run CBB interoperability smoke
-        if: '!matrix.sapling_boundary'
+        if: '!matrix.sapling_boundary && !matrix.nu8_fixture'
         run: |
           set -euo pipefail
           printf '%s\n' "$((PARITY_REGTEST_TIP - 1))" > .tmp/cbb-tree-heights.txt
@@ -423,7 +450,9 @@ jobs:
             --json-out .tmp/cbb-tree.json
           scripts/validate-cbb-interop-report.sh .tmp/cbb-tree.json GetTreeState zinder reference
 
+      # The per-test parity suite expects the miner-funded chain through NU7.
       - name: Run parity diff
+        if: '!matrix.nu8_fixture'
         env:
           ZINDER_TEST_LIVE: "1"
           ZINDER_NETWORK: zcash-regtest
@@ -444,8 +473,26 @@ jobs:
           fi
           archived-nextest run --profile=ci-live --run-ignored=all "${output[@]}" -E "$filter"
 
-      - name: Compare light-wallet qualification with wallet serving
+      # One test per method; each logs a PASS, FAIL, or KNOWN line per case
+      # and names the first differing field of a failing case.
+      - name: Run differential parity suite
         if: '!matrix.sapling_boundary'
+        env:
+          ZINDER_TEST_LIVE: "1"
+          ZINDER_NETWORK: zcash-regtest
+          ZINDER_NODE__JSON_RPC_ADDR: http://127.0.0.1:39232
+          ZINDER_NODE__AUTH__METHOD: basic
+          ZINDER_NODE__AUTH__USERNAME: zebra
+          ZINDER_NODE__AUTH__PASSWORD: zebra
+          ZINDER_TEST_PARITY_ZINDER_ADDR: http://127.0.0.1:9087
+          ZINDER_TEST_PARITY_LIGHTWALLETD_ADDR: http://127.0.0.1:9088
+          ZINDER_TEST_PARITY_TRANSPARENT_ADDRESS: ${{ env.PARITY_TRANSPARENT_ADDRESS }}
+        run: |
+          archived-nextest run --profile=ci-live --run-ignored=all --success-output final \
+            -E 'test(/^live::lightwalletd_differential::/)'
+
+      - name: Compare light-wallet qualification with wallet serving
+        if: '!matrix.sapling_boundary && !matrix.nu8_fixture'
         env:
           ZINDER_NODE__JSON_RPC_ADDR: ${{ env.REGTEST_NODE_RPC_URL }}
           ZINDER_NODE__AUTH__METHOD: basic

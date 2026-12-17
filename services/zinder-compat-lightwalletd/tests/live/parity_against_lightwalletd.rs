@@ -232,8 +232,9 @@ async fn lightd_info_advertises_matching_chain_metadata() -> Result<()> {
     })
     .await
     .map_err(|_| eyre!("Zinder did not report the reference node's build and subversion"))??;
-    assert_eq!(
-        zinder_info.chain_name, reference_info.chain_name,
+    assert_network_label_matches(
+        &zinder_info.chain_name,
+        &reference_info.chain_name,
         "chainName must agree across shims",
     );
     assert_eq!(
@@ -270,24 +271,15 @@ async fn lightd_info_advertises_matching_chain_metadata() -> Result<()> {
         zinder_info.taddr_support,
         "Zinder must advertise transparent-address support",
     );
-    // Zinder serves the vendored lightwallet-protocol v0.7.0 release tag. The
-    // parity workflow pins Go lightwalletd v0.6.3 because no upstream v0.7.0
-    // server image exists yet; verify Zinder's exact tag and allow that
-    // pinned v0.6.x reference baseline until an upstream v0.7.0 server ships
-    // (see docs/reference/lightwalletd-compatibility.md#getlightdinfo-and-getlatestblock).
+    // Both servers serve the vendored lightwallet-protocol release tag that
+    // the pinned lightwalletd v0.7.0 reference also reports.
     assert_eq!(
         zinder_info.lightwallet_protocol_version,
         lightwalletd::LIGHTWALLETD_PROTOCOL_VERSION,
     );
-    assert!(
-        reference_info.lightwallet_protocol_version == zinder_info.lightwallet_protocol_version
-            || (zinder_info.lightwallet_protocol_version == "v0.7.0"
-                && reference_info
-                    .lightwallet_protocol_version
-                    .starts_with("v0.6.")),
-        "lightwalletProtocolVersion must match v0.7.0 or the pinned v0.6.x Go reference: zinder={} reference={}",
-        zinder_info.lightwallet_protocol_version,
-        reference_info.lightwallet_protocol_version,
+    assert_eq!(
+        zinder_info.lightwallet_protocol_version, reference_info.lightwallet_protocol_version,
+        "lightwalletProtocolVersion must match the pinned v0.7.0 reference",
     );
     Ok(())
 }
@@ -1102,8 +1094,9 @@ async fn latest_tree_state_matches_reference_when_tip_matches() -> Result<()> {
         .await?
         .into_inner();
 
-    assert_eq!(
-        zinder_tree_state.network, reference_tree_state.network,
+    assert_network_label_matches(
+        &zinder_tree_state.network,
+        &reference_tree_state.network,
         "latest tree-state network labels diverge",
     );
     let height_difference = zinder_tree_state
@@ -1994,12 +1987,23 @@ fn assert_compact_block_identity_matches(
     }
 }
 
+/// Compares a network label, allowing the one known difference: the
+/// reference labels Regtest `regtest` where Zinder reports `test`. The
+/// differential suite tracks that difference on `GetLightdInfo`.
+fn assert_network_label_matches(zinder_label: &str, reference_label: &str, message: &str) {
+    if zinder_label == "test" && reference_label == "regtest" {
+        return;
+    }
+    assert_eq!(zinder_label, reference_label, "{message}");
+}
+
 fn assert_tree_state_identity_matches(
     zinder_tree_state: &lightwalletd::TreeState,
     reference_tree_state: &lightwalletd::TreeState,
 ) {
-    assert_eq!(
-        zinder_tree_state.network, reference_tree_state.network,
+    assert_network_label_matches(
+        &zinder_tree_state.network,
+        &reference_tree_state.network,
         "tree-state network labels diverge",
     );
     assert_eq!(
