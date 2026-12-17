@@ -212,6 +212,25 @@ impl AdmittedScheduleCache {
         journal_json: String,
         network: Network,
     ) -> Result<AdmittedScheduleIdentity, PostgresStoreError> {
+        self.identify_with(journal_json, move |journal| {
+            resolve_admitted_schedule(journal, network)
+        })
+        .await
+    }
+
+    /// Returns the cached identity of `journal_json`, or resolves it with
+    /// `resolve` on the blocking pool.
+    ///
+    /// The blocking job stores a successful resolution itself, so a caller
+    /// cancelled while it runs, such as by a bounded freshness read, does
+    /// not discard it: the next read finds it cached.
+    async fn identify_with(
+        &self,
+        journal_json: String,
+        resolve: impl FnOnce(&str) -> Result<AdmittedScheduleIdentity, PostgresStoreError>
+        + Send
+        + 'static,
+    ) -> Result<AdmittedScheduleIdentity, PostgresStoreError> {
         if let Some((cached_json, identity)) = &*self.last.lock()
             && **cached_json == *journal_json
         {
@@ -220,18 +239,18 @@ impl AdmittedScheduleCache {
         #[cfg(test)]
         self.resolutions
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let journal_json: Arc<str> = Arc::from(journal_json);
-        let resolving = Arc::clone(&journal_json);
-        let identity =
-            tokio::task::spawn_blocking(move || resolve_admitted_schedule(&resolving, network))
-                .await
-                .map_err(|error| {
-                    PostgresStoreError::admission(format!(
-                        "resolving the admitted schedule failed: {error}"
-                    ))
-                })??;
-        *self.last.lock() = Some((journal_json, identity));
-        Ok(identity)
+        let last = Arc::clone(&self.last);
+        tokio::task::spawn_blocking(move || {
+            let identity = resolve(&journal_json)?;
+            *last.lock() = Some((Arc::from(journal_json), identity));
+            Ok(identity)
+        })
+        .await
+        .map_err(|error| {
+            PostgresStoreError::admission(format!(
+                "resolving the admitted schedule failed: {error}"
+            ))
+        })?
     }
 }
 
@@ -353,6 +372,54 @@ mod tests {
                 .as_bytes()
         );
         assert_ne!(revised, first);
+        Ok(())
+    }
+
+    /// A resolution whose caller is cancelled while it runs is still cached.
+    ///
+    /// A bounded freshness read can give up on a slow resolution; the next
+    /// read must find it instead of replaying the journal again.
+    #[tokio::test]
+    async fn a_resolution_outlives_its_cancelled_caller() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let activations = sample_regtest_upgrade_activations();
+        let network = activations.network();
+        let journal = journal_json(&activations)?;
+        let cache = AdmittedScheduleCache::default();
+        let (started, started_rx) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let caller = tokio::spawn({
+            let cache = cache.clone();
+            let journal = journal.clone();
+            async move {
+                cache
+                    .identify_with(journal, move |journal| {
+                        let _ = started.send(());
+                        let _ = released.recv();
+                        resolve_admitted_schedule(journal, network)
+                    })
+                    .await
+            }
+        });
+        started_rx.await?;
+        caller.abort();
+        assert!(caller.await.is_err_and(|error| error.is_cancelled()));
+        release.send(())?;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while cache.last.lock().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        let identity = cache.identify(journal, network).await?;
+        assert_eq!(cache.resolutions.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            identity.fingerprint,
+            activations
+                .fingerprint(NetworkUpgradeActivationsFingerprintVersion::CURRENT)
+                .as_bytes()
+        );
         Ok(())
     }
 }
