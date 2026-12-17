@@ -1052,6 +1052,11 @@ fn ready_stage_steps(
             true,
         ),
         (
+            Some(fence_evidence(SourceBinding::ReplayStopped)?),
+            SchemaWork::ReplaceDerived(staged_header),
+            true,
+        ),
+        (
             Some(off_branch_evidence(SOURCE_TIP, Some(SOURCE_TIP))?),
             SchemaWork::PromoteDerived(staged_header),
             false,
@@ -1082,7 +1087,8 @@ fn ready_stage_steps(
 /// is replaced even when its numbers look current. A stage whose fence
 /// left the source's branch in a reorg its writer can follow catches up
 /// even level with the active store, and one whose fence the source can no
-/// longer move back is replaced. Beside an active store of a replaced
+/// longer move back is replaced. A stage whose replay stopped is replaced
+/// even when its cursor matches the source and the active store. Beside an active store of a replaced
 /// history whose fence left the source's branch, only the source's tip
 /// places the stage: at the tip it is promoted, below it it catches up, and
 /// without the tip its position stays unknown. The unfinished stage beside

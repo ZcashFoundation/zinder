@@ -1279,14 +1279,23 @@ nothing:
   while the pointer still names it as active with no staged generation
   beside it and the writer's fence holds.
 - The owner's `PrepareRebuild` updates the pointer only while it still
-  names the active and staged generations the owner assessed. Naming a new
-  staged generation invalidates every writer fence taken on the one it
-  replaces, so a writer still building a stale staged generation, or still
-  populating a superseded first generation, can never promote it. The same
-  update clears any replacement request recorded against the replaced pair.
-- The writer's `RequestReplacement` records its request on the pointer only
-  while the pointer still names the active and staged generations the writer
-  assessed, so the request is bound to that pair.
+  names the active and staged generations the owner assessed, and records
+  exactly the replacement request the owner observed, or none when it
+  observed none. Naming a new staged generation invalidates every writer
+  fence taken on the one it replaces, so a writer still building a stale
+  staged generation, or still populating a superseded first generation,
+  can never promote it. The same update clears the observed request.
+- The writer's `RequestReplacement` is one atomic `UPDATE` of the pointer.
+  It commits only while the writer's fence is the current one, the pointer
+  still names the active and staged generations the writer assessed, and
+  the pointer records no request, as the writer observed. The request is
+  therefore bound to that pair, a writer that another writer superseded
+  records nothing, and no writer overwrites a request or records a second
+  one.
+- Generation names are never reused, so a pointer that still names the
+  assessed pair was not staged again in between.
+- When any of these guards fails, the update changes nothing and the role
+  assesses again.
 
 - RocksDB marks a staged store READY durably and then switches the
   separate active-set pointer. A crash between the two leaves a READY
@@ -1315,12 +1324,37 @@ and revalidates all of these:
   serving history, at or ahead of its fence when the active history
   differs, or, when the active fence is off the source's branch, at the
   event that committed the source's tip;
+- for a materialized-view generation, that its replay-stop marker is
+  absent, read in the same snapshot or transaction as the staged
+  generation. A marker the writer cannot read stops the switch;
 - that the pointer still names the active and staged generations it
   assessed, and that its fence is still current.
 
-When any check fails, the writer switches nothing and assesses again.
-These are the engine's guards; the decision itself only names the work.
-No 0.x engine implements them.
+The derived writer's own guards do not protect the source checks. The
+canonical writer can reorganize its branch, prune retained events, change
+its replay contract, or replace its history after the checks and before
+the switch commits. The switch therefore holds a canonical source fence
+from its source checks through its commit:
+
+- The fence is a guard that every canonical commit of those kinds also
+  takes, so none of them can commit while the switch holds it. An
+  equivalent is a validation that commits atomically with the switch and
+  fails when such a canonical commit landed after the source checks.
+- On PostgreSQL, the switching transaction takes the fence.
+- On RocksDB, another process writes the canonical store, so the
+  canonical writer grants the fence.
+- A writer that cannot hold the fence, or finds that it moved, does not
+  switch.
+
+The fence covers `rebuild_derived`, `replace_derived`, and
+`promote_derived`. A canonical change that commits after the switch
+reaches the promoted generation as it reaches any active generation: its
+writer follows an ordinary reorg, and a rebuild trigger retires it
+otherwise.
+
+When any check fails, the writer switches nothing and assesses again, and
+the active generation keeps serving. These are the engine's guards; the
+decision itself only names the work. No 0.x engine implements them.
 
 The pair decides the work. After both generations' identity and network
 and the active generation's journal and readiness record are checked, a
@@ -1575,7 +1609,8 @@ as that generation. It records these facts:
   transition from the fence to the current branch and the generation keeps
   the undo data to unwind to the fork point; `fence_diverged`, when the
   fence left the branch and the generation cannot follow the source back,
-  or is ahead of the source; or `replay_contract_differs`;
+  or is ahead of the source; `replay_contract_differs`; or
+  `replay_stopped`, described below;
 - the last source event the generation applied;
 - the oldest event the source retains, which is never zero;
 - optionally, the event that committed the source's tip
@@ -1610,6 +1645,23 @@ an irrecoverable fork inside one history leaves the active cursor
 identifiers to reach these verdicts. It does no cryptographic work, and the
 status document shows only the verdicts, never a lineage or a tip.
 
+A materialized-view generation writes a terminal replay-stop marker when
+its replay meets a transition it can never finish
+([Materialized-view plane](materialized-view-plane.md#replay-and-coverage)).
+Its cursor, fence, and replay contract can still match the source
+afterwards, so the marker is a binding outcome of its own. For a
+materialized-view stage, the engine reads the marker in the same snapshot
+as the stage's cursor:
+
+- When the marker is present, the binding is `replay_stopped`, whatever
+  the fence and replay contract say.
+- Every other binding means that the engine read the marker and found it
+  absent.
+- When the engine cannot read the marker, it omits the evidence.
+
+A wallet generation has no replay-stop marker, so its engine never reports
+`replay_stopped`.
+
 The engine omits evidence it could not validate. A role that cannot read
 the canonical store, such as a PostgreSQL schema owner, omits all of it.
 Evidence describes only the pair it was validated against. The engine
@@ -1621,6 +1673,7 @@ The decision classifies the evidence in this order:
 
 | Standing | Condition |
 | --- | --- |
+| `replay_stopped` | The binding is `replay_stopped`. A stopped replay describes the stage itself, so it decides before any verdict on the source. |
 | `lineage_differs`, `cursor_event_differs`, or `cursor_unrecorded` | The stage cursor's history is not `verified`. |
 | `fence_diverged` or `replay_contract_differs` | The binding is `fence_diverged` or `replay_contract_differs`. |
 | `cursor_exhausted` | The applied event is the largest event sequence, so the cursor cannot advance. |
@@ -1631,10 +1684,12 @@ The decision classifies the evidence in this order:
 | `behind_source` | The fence order is `active_off_branch` and the applied event is below the source tip's. |
 | `current` | Every other case. |
 
-At exactly B, a stage whose standing is `lineage_differs`,
+At exactly B, a stage whose standing is `replay_stopped`, `lineage_differs`,
 `cursor_event_differs`, `cursor_unrecorded`, `fence_diverged`,
 `replay_contract_differs`, `cursor_exhausted`, or `cursor_expired` can
-never become current. It is replaced by a fresh generation at B's header,
+never become current. A `replay_stopped` stage is replaced even when its
+cursor, binding, and position all match. It is replaced by a fresh
+generation at B's header,
 or at the active header when the stage has the active S,
 whether it is finished or not: on RocksDB by `replace_derived`, with its
 rebuild requirements checked, and on PostgreSQL by the owner's
@@ -1687,9 +1742,10 @@ owner never reads either. When one of them requires a fresh generation that
 only the owner can stage, the two hand off through a replacement request
 (`ReplacementRequest`) on the active-generation pointer:
 
-1. The writer performs `request_replacement`. With DML on the pointer, and
-   only while the pointer still names the active and staged generations it
-   assessed, it records exactly the request its work carries: the target
+1. The writer performs `request_replacement`. In one atomic `UPDATE` of
+   the pointer, guarded by its current fence, the assessed pair, and the
+   absence of a recorded request, it records exactly the request its work
+   carries: the target
    header the owner stages, identity, network, S, and F, and the reason.
    The target is the active header, F included, when the replacement has
    the active S, and the writer's own fresh header when it replaces a
@@ -1710,7 +1766,9 @@ only the owner can stage, the two hand off through a replacement request
    owner built for the same S may declare different F, and the store gets
    the F the writer asked for.
 3. The owner's pointer update stages the fresh generation and clears the
-   request in the same transaction. The writer then fills the fresh stage
+   request in the same transaction. It commits only while the pointer
+   still names the pair and records exactly the request the owner
+   observed; otherwise it changes nothing and the owner assesses again. The writer then fills the fresh stage
    with `rebuild_derived`. A later trigger or failed source check on that
    stage starts a new request, bound to the new pair.
 
