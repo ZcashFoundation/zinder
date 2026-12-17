@@ -6,9 +6,12 @@ use rust_rocksdb::{DB, Options};
 use tempfile::TempDir;
 
 use super::{CanonicalStoreError, RocksDbCanonicalStore};
-use crate::schema_admission::{
-    AdmissionContext, AdmissionRole, Disposition, SchemaVersion, StoreContents, StoreHeader,
-    StoreIdentity, StoreObservation,
+use crate::{
+    kv::column_family_listings,
+    schema_admission::{
+        AdmissionContext, AdmissionRole, AdmittedSchema, Disposition, SchemaVersion, StoreContents,
+        StoreHeader, StoreIdentity, StoreObservation,
+    },
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -91,12 +94,7 @@ fn a_numbered_table_without_current_is_a_read_error() -> TestResult {
     }
 }
 
-#[test]
-fn the_inventory_of_a_rocksdb_store_is_refused_as_unsupported_before_listing() -> TestResult {
-    let temporary = TempDir::new()?;
-    let path = temporary.path().join("canonical");
-    seed_closed(&path)?;
-    let before = file_names(&path)?;
+fn baseline_admission() -> TestResult<AdmittedSchema> {
     let header = StoreHeader::new(
         StoreIdentity::Canonical,
         zinder_core::Network::ZcashRegtest,
@@ -112,20 +110,53 @@ fn the_inventory_of_a_rocksdb_store_is_refused_as_unsupported_before_listing() -
     .disposition(AdmissionRole::Reader) else {
         return Err("a baseline header must open".into());
     };
-    let error = match RocksDbCanonicalStore::admitted_inventory(&path, admitted) {
+    Ok(admitted)
+}
+
+/// Asserts the inventory of `path` is refused as unsupported at `CURRENT`
+/// without an explicit family listing.
+fn assert_inventory_refused_before_listing(path: &Path) -> TestResult {
+    let before = column_family_listings();
+    let error = match RocksDbCanonicalStore::admitted_inventory(path, baseline_admission()?) {
         Err(error) => error,
         Ok(inventory) => return Err(format!("listed {inventory:?}").into()),
     };
+    assert_eq!(
+        column_family_listings() - before,
+        0,
+        "the refused inventory listed the families"
+    );
     assert!(
         matches!(&error, CanonicalStoreError::PathUnavailable { path, source }
             if path.ends_with("CURRENT") && source.kind() == io::ErrorKind::Unsupported),
         "{error:?}"
     );
     assert!(!error.is_transient_read_failure(), "{error:?}");
+    Ok(())
+}
+
+#[test]
+fn the_inventory_of_a_rocksdb_store_is_refused_as_unsupported_before_listing() -> TestResult {
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    seed_closed(&path)?;
+    let before = file_names(&path)?;
+    assert_inventory_refused_before_listing(&path)?;
     assert_eq!(
         file_names(&path)?,
         before,
         "the refused inventory changed the store"
     );
+    Ok(())
+}
+
+#[test]
+fn the_inventory_with_a_directory_at_current_is_refused_as_unsupported_before_listing() -> TestResult
+{
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    std::fs::create_dir_all(path.join("CURRENT"))?;
+    assert_inventory_refused_before_listing(&path)?;
+    assert_eq!(file_names(&path)?, ["CURRENT"]);
     Ok(())
 }
