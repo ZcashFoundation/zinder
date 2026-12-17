@@ -1334,7 +1334,10 @@ and revalidates all of these:
   and floor;
 - that the staged cursor resumes the serving canonical history: it carries
   the serving store's lineage, and the event it numbers committed its tip
-  there ([ADR-0013](../adrs/0013-chain-event-streams.md) decision 8);
+  there ([ADR-0013](../adrs/0013-chain-event-streams.md) decision 8). In a
+  materialized-view generation this holds for the shared replay cursor and
+  for every consumer that follows its own cursor, with or without a READY
+  active generation;
 - the canonical source's fence and replay contract against the ones the
   staged generation binds;
 - that the source still retains the event after the staged generation's
@@ -1388,8 +1391,11 @@ The source fence stops canonical ingestion, so the switch holds it only for
 checks of bounded size. It compares retained consumer history, which grows
 without a limit, after it has fenced the active generation and before it
 takes the source fence. Neither generation can change after that
-comparison. The switch then takes the source fence, checks the cursor,
-retention, replay contract, fence, and tip, and commits. Optional explorer
+comparison, but the canonical store can, so the proof stands only while the
+cursor verdicts it used do. The switch then takes the source fence, verifies
+every cursor of both generations again, one per independent consumer plus
+the shared one, checks retention, replay contract, fence, and tip, and
+commits. A verdict that changed since the comparison stops the switch. Optional explorer
 work therefore never holds up canonical commits for longer than those
 checks ([ADR-0004](../adrs/0004-storage-and-deployment-topologies.md)
 decision 1).
@@ -1784,8 +1790,15 @@ own cursors. For example, `reorg_incidents` can reach event 20 while shared
 replay is at event 10. If the canonical store is then restored at event 10,
 the shared cursor still verifies, but the incidents from events 11 to 20
 belong to the abandoned history. The engine therefore verifies each such
-consumer's active cursor in the serving history separately. When any of them
-does not verify, the rules below for an active cursor from another history
+consumer's cursor separately, in both generations.
+
+A staged generation's history is `verified` only when its shared cursor and
+every such consumer's cursor verify. Otherwise the engine reports the failing
+verdict as the stage's, and the stage is replaced like any other stage from
+another history, with or without a READY active generation.
+
+When such a consumer's cursor in the active generation does not verify, the
+rules below for an active cursor from another history
 apply to that consumer, whatever the shared cursor's verdict, and the engine
 never reports `covered` or `behind`. When a consumer's cursor verifies, the
 engine also compares it in the two generations. It reports one of these:

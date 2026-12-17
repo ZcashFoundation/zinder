@@ -1687,7 +1687,8 @@ pub enum SchemaWork {
     ///
     /// - that the generation's cursor resumes the serving canonical
     ///   history, carrying its lineage with the event it numbers having
-    ///   committed the cursor's tip there (ADR-0013 decision 8);
+    ///   committed the cursor's tip there (ADR-0013 decision 8), and for
+    ///   materialized views every independent consumer's cursor too;
     /// - the canonical source's fence and replay contract;
     /// - that the source still retains the event after the generation's
     ///   cursor;
@@ -1716,7 +1717,11 @@ pub enum SchemaWork {
     /// writer fence before it reads its position or rows, and holds it
     /// through its commit. It compares retained consumer history under that
     /// fence, before it takes the source fence below, so the source fence
-    /// covers only checks of bounded size.
+    /// covers only checks of bounded size. Under the source fence it then
+    /// verifies every cursor of both generations again, each independent
+    /// consumer's included, because a restored canonical store can
+    /// invalidate one after the comparison. A changed verdict switches
+    /// nothing.
     ///
     /// The derived writer's own guards do not protect the source checks:
     /// the canonical writer can commit between those checks and the
