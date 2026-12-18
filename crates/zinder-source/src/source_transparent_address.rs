@@ -117,6 +117,14 @@ impl TransparentAddressLookup {
             .any(|(_, receiver)| receiver.is_post_quantum())
     }
 
+    /// Returns whether every address in the lookup names a post-quantum key.
+    #[must_use]
+    pub fn names_only_post_quantum_keys(&self) -> bool {
+        self.receivers
+            .iter()
+            .all(|(_, receiver)| receiver.is_post_quantum())
+    }
+
     /// Returns the request's `addresses` member.
     pub(crate) fn rpc_addresses(&self) -> impl Iterator<Item = &str> {
         self.receivers.iter().map(|(text, _)| text.as_ref())

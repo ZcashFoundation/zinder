@@ -410,6 +410,20 @@ impl NodeBackedLightWallet {
             })
     }
 
+    /// The served view `lookup` is forwarded against. A post-quantum lookup
+    /// is admitted by the schedule of the same reader, so a refresh cannot
+    /// separate the two.
+    fn lookup_view(
+        &self,
+        reader: &ServedCanonicalReader,
+        lookup: &TransparentAddressLookup,
+    ) -> Result<ServedView, Status> {
+        if lookup.names_post_quantum_key() {
+            require_post_quantum_support(self.forwards_post_quantum_addresses_at(reader))?;
+        }
+        served_view(reader)
+    }
+
     /// Verifies the node's schedule and that it holds the served tip.
     async fn node(&self, view: &ServedView) -> Result<&ZebraJsonRpcSource, Status> {
         self.query
@@ -435,11 +449,9 @@ impl NodeBackedLightWallet {
     ) -> Result<lightwalletd::Balance, Status> {
         let network = self.slot.capture().network();
         let mut distinct = HashMap::new();
-        let mut post_quantum = false;
         while let Some(address) = addresses.next().await {
             let receiver = parse_transparent_lookup(&address?, network)
                 .map_err(|error| status_from_query_error(&error))?;
-            post_quantum |= receiver.is_post_quantum();
             distinct.insert(receiver.lock_hash(), receiver);
             if distinct.len() > u32_to_usize(MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES) {
                 return Err(status_from_query_error(
@@ -453,9 +465,6 @@ impl NodeBackedLightWallet {
         if distinct.is_empty() {
             return Err(Status::invalid_argument(super::EMPTY_BALANCE_ADDRESSES));
         }
-        if post_quantum {
-            require_post_quantum_support(self.forwards_post_quantum_addresses())?;
-        }
         let lookup = TransparentAddressLookup::new(network, distinct.into_values())
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         // The node's balance RPC does not report the tip it answered at, so
@@ -463,7 +472,9 @@ impl NodeBackedLightWallet {
         let deadline = self.reads.deadline();
         let unspent = self
             .run_with_tip_wait(method, tip_wait, deadline, || async {
-                let view = served_view(&self.slot.capture()).map_err(UtxoAttemptError::Status)?;
+                let view = self
+                    .lookup_view(&self.slot.capture(), &lookup)
+                    .map_err(UtxoAttemptError::Status)?;
                 let reads = NodeReads {
                     node: self
                         .schedule_node(&view)
@@ -534,7 +545,9 @@ impl NodeBackedLightWallet {
                     .await
                     .map_err(forwarded_read_refused)
                     .map_err(UtxoAttemptError::Status)?;
-                let view = served_view(&self.slot.capture()).map_err(UtxoAttemptError::Status)?;
+                let view = self
+                    .lookup_view(&self.slot.capture(), &lookup)
+                    .map_err(UtxoAttemptError::Status)?;
                 let reads = NodeReads {
                     node: self
                         .schedule_node(&view)
@@ -590,15 +603,16 @@ impl NodeBackedLightWallet {
         }
     }
 
+    /// Forwards a history lookup admitted and bound by `reader`.
     async fn history(
         &self,
+        reader: Arc<ServedCanonicalReader>,
         filter: lightwalletd::TransparentAddressBlockFilter,
     ) -> Result<GrpcStream<lightwalletd::RawTransaction>, Status> {
-        let reader = self.slot.capture();
         let epoch = reader.chain_epoch();
         let receiver = parse_compat_receivable_address(&filter.address, epoch.network)?;
         if receiver.is_post_quantum() {
-            require_post_quantum_support(self.forwards_post_quantum_addresses())?;
+            require_post_quantum_support(self.forwards_post_quantum_addresses_at(&reader))?;
         }
         let range = transparent_address_tx_history_request(
             &filter,
@@ -1327,13 +1341,14 @@ fn served_tip_mismatch(message: &str) -> Status {
 /// Reports a node's refusal of an address lookup.
 ///
 /// Every address is validated before it is forwarded, so a node that cannot
-/// read one of a lookup with a post-quantum key lacks that format. The next
-/// support probe withdraws the advertisement.
+/// read one lacks its format. The refusal does not name the address, so it
+/// means missing post-quantum support only when the lookup holds nothing
+/// else. The next support probe then withdraws the advertisement.
 fn address_lookup_status(error: SourceError, lookup: &TransparentAddressLookup) -> Status {
     if matches!(
         error,
         SourceError::TransparentAddressUnreadableByNode { .. }
-    ) && lookup.names_post_quantum_key()
+    ) && lookup.names_only_post_quantum_keys()
     {
         Status::unimplemented(super::POST_QUANTUM_ADDRESS_UNIMPLEMENTED)
     } else {
@@ -1428,7 +1443,8 @@ impl CompatBackend for NodeBackedLightWallet {
         adapter: &LightwalletdGrpcAdapter<Self>,
         filter: lightwalletd::TransparentAddressBlockFilter,
     ) -> Result<GrpcStream<lightwalletd::RawTransaction>, Status> {
-        adapter.query_api.history(filter).await
+        let backend = &adapter.query_api;
+        backend.history(backend.slot.capture(), filter).await
     }
 
     async fn transparent_balance(
@@ -1681,42 +1697,140 @@ mod tests {
         }
     }
 
+    /// A backend whose node answered the support probe, and the reader a
+    /// refresh publishes. Its schedule differs in NU8 from the served one.
+    struct ScheduleRefresh {
+        adapter: LightwalletdGrpcAdapter<NodeBackedLightWallet>,
+        next: zinder_query::RocksDbCanonicalReader,
+        _stores: [zinder_testkit::WalletServingStoreFixture; 2],
+    }
+
+    impl ScheduleRefresh {
+        fn new(nu8_before: bool) -> eyre::Result<Self> {
+            use zinder_testkit::{ChainFixture, Nu8RegtestChain, WalletServingStoreFixture};
+
+            let with_nu8 = Nu8RegtestChain::load()?.activations().clone();
+            let without_nu8 = zinder_testkit::sample_regtest_upgrade_activations();
+            let (before, after) = if nu8_before {
+                (&with_nu8, &without_nu8)
+            } else {
+                (&without_nu8, &with_nu8)
+            };
+            let chain = ChainFixture::new(zinder_core::Network::ZcashRegtest).extend_blocks(1);
+            let mut first = WalletServingStoreFixture::from_chain(&chain, before)?;
+            let mut second = WalletServingStoreFixture::from_chain(&chain, after)?;
+            let served = zinder_query::RocksDbCanonicalReader::new(first.take_readers()?.0)?;
+            let next = zinder_query::RocksDbCanonicalReader::new(second.take_readers()?.0)?;
+            let adapter = crate::canonical_reader_slot::light_wallet_adapter_for_test(
+                CanonicalReaderSlot::new(Arc::new(served)),
+            )?;
+            adapter
+                .query_api
+                .node_serves_post_quantum
+                .store(true, Ordering::Relaxed);
+            Ok(Self {
+                adapter,
+                next,
+                _stores: [first, second],
+            })
+        }
+    }
+
+    fn post_quantum_lookup() -> String {
+        zinder_core::wire::encode_post_quantum_lookup(
+            zinder_core::Network::ZcashRegtest,
+            1,
+            &[0x5a; 32],
+        )
+    }
+
     /// The flags describe the reader the reply's tip came from, although the
     /// slot already serves a reader with another schedule.
     #[tokio::test]
     async fn post_quantum_flags_follow_the_captured_reader() -> eyre::Result<()> {
-        use zinder_testkit::{ChainFixture, Nu8RegtestChain, WalletServingStoreFixture};
-
-        let with_nu8 = Nu8RegtestChain::load()?.activations().clone();
-        let without_nu8 = zinder_testkit::sample_regtest_upgrade_activations();
-        let chain = ChainFixture::new(zinder_core::Network::ZcashRegtest).extend_blocks(1);
-        let reader_of = |store: &mut WalletServingStoreFixture| {
-            eyre::Ok(zinder_query::RocksDbCanonicalReader::new(
-                store.take_readers()?.0,
-            )?)
-        };
-        for (captured, published, scheduled) in [
-            (&with_nu8, &without_nu8, true),
-            (&without_nu8, &with_nu8, false),
-        ] {
-            let mut first = WalletServingStoreFixture::from_chain(&chain, captured)?;
-            let mut second = WalletServingStoreFixture::from_chain(&chain, published)?;
-            let slot = CanonicalReaderSlot::new(Arc::new(reader_of(&mut first)?));
-            let adapter =
-                crate::canonical_reader_slot::light_wallet_adapter_for_test(slot.clone())?;
-            let backend = &adapter.query_api;
-            backend
-                .node_serves_post_quantum
-                .store(true, Ordering::Relaxed);
-
-            let view = slot.capture();
-            drop(slot.publish(Arc::new(reader_of(&mut second)?)));
+        for scheduled in [true, false] {
+            let refresh = ScheduleRefresh::new(scheduled)?;
+            let backend = &refresh.adapter.query_api;
+            let view = backend.slot.capture();
+            let captured = view
+                .network_upgrade_schedule()
+                .map(|schedule| schedule.activations().clone());
+            drop(backend.slot.publish(Arc::new(refresh.next)));
             let served = backend.served_network_upgrades(false, view).await?;
 
-            assert_eq!(&served.activations, captured);
+            assert_eq!(Some(&served.activations), captured.as_ref());
             assert_eq!(served.serves_post_quantum_addresses, scheduled);
             assert_eq!(backend.forwards_post_quantum_addresses(), !scheduled);
         }
+        Ok(())
+    }
+
+    /// A refresh after the capture changes neither the admission of a history
+    /// lookup nor the view it is forwarded against. The test node is
+    /// unreachable, so an admitted lookup ends as `UNAVAILABLE`.
+    #[tokio::test]
+    async fn a_history_lookup_is_admitted_by_the_reader_it_is_forwarded_against() -> eyre::Result<()>
+    {
+        for (scheduled, code) in [
+            (false, tonic::Code::Unimplemented),
+            (true, tonic::Code::Unavailable),
+        ] {
+            let refresh = ScheduleRefresh::new(scheduled)?;
+            let backend = &refresh.adapter.query_api;
+            let reader = backend.slot.capture();
+            drop(backend.slot.publish(Arc::new(refresh.next)));
+            let block = |height| {
+                Some(lightwalletd::BlockId {
+                    height,
+                    hash: Vec::new(),
+                })
+            };
+            let refused = backend
+                .history(
+                    reader,
+                    lightwalletd::TransparentAddressBlockFilter {
+                        address: post_quantum_lookup(),
+                        range: Some(lightwalletd::BlockRange {
+                            start: block(1),
+                            end: block(1),
+                            pool_types: Vec::new(),
+                        }),
+                    },
+                )
+                .await
+                .err()
+                .ok_or_else(|| eyre::eyre!("the unreachable node answered"))?;
+            assert_eq!(refused.code(), code, "{refused:?}");
+        }
+        Ok(())
+    }
+
+    /// A refresh that removes NU8 while the lookup waits for a response slot
+    /// refuses it, because it would be forwarded against the new schedule.
+    #[tokio::test]
+    async fn a_utxo_lookup_is_admitted_again_after_its_slot_wait() -> eyre::Result<()> {
+        let refresh = ScheduleRefresh::new(true)?;
+        let backend = &refresh.adapter.query_api;
+        let held = take_every_slot(&backend.reads, ForwardedResponseKind::UtxoResponse).await;
+        let lookup = backend.utxos(
+            lightwalletd::GetAddressUtxosArg {
+                addresses: vec![post_quantum_lookup()],
+                ..Default::default()
+            },
+            crate::DEFAULT_MAX_LIGHTWALLETD_ADDRESS_UTXOS,
+            "get_address_utxos",
+            refresh.adapter.block_methods.tip_wait(),
+        );
+        // The lookup is polled first, so it waits for a slot before the
+        // refresh frees one.
+        let (answered, ()) = tokio::join!(lookup, async {
+            drop(backend.slot.publish(Arc::new(refresh.next)));
+            drop(held);
+        });
+        let refused = answered
+            .err()
+            .ok_or_else(|| eyre::eyre!("the lookup was served without NU8"))?;
+        assert_eq!(refused.code(), tonic::Code::Unimplemented, "{refused:?}");
         Ok(())
     }
 

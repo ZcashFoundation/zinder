@@ -300,9 +300,10 @@ async fn a_forwarded_transparent_address_the_node_cannot_read_is_a_node_fault() 
     Ok(())
 }
 
-/// The node can lose support between two probes.
+/// The node can lose support between two probes. Its refusal does not name
+/// the address, so only a lookup of post-quantum addresses alone blames them.
 #[tokio::test]
-async fn a_forwarded_lookup_the_node_cannot_read_is_unimplemented() -> Result<()> {
+async fn a_refused_lookup_is_unimplemented_only_when_every_address_is_post_quantum() -> Result<()> {
     let probed = ProbedFixture::start(
         ProbeAnswer::Balance,
         &schedule_through_nu8()?,
@@ -310,14 +311,38 @@ async fn a_forwarded_lookup_the_node_cannot_read_is_unimplemented() -> Result<()
             .reply_with(|_| RpcReply::error_with_code(-5, "parse error: invalid Bech32 encoding"))],
     )?;
     probed.next_probe_applied().await?;
-    let refused = probed
-        .fixture
-        .adapter
-        .get_address_utxos(post_quantum_utxos())
-        .await
-        .err()
-        .ok_or_else(|| eyre!("served a lookup the node refused"))?;
-    assert_eq!(refused.code(), Code::Unimplemented, "{refused:?}");
+    for (addresses, code) in [
+        (vec![lookup_string()], Code::Unimplemented),
+        (
+            vec![ADDRESS.to_owned(), lookup_string()],
+            Code::FailedPrecondition,
+        ),
+    ] {
+        let utxos = probed
+            .fixture
+            .adapter
+            .get_address_utxos(Request::new(lightwalletd::GetAddressUtxosArg {
+                addresses: addresses.clone(),
+                ..Default::default()
+            }))
+            .await
+            .err();
+        let balance = probed
+            .fixture
+            .adapter
+            .get_taddress_balance(Request::new(lightwalletd::AddressList { addresses }))
+            .await
+            .err();
+        for refused in [utxos, balance] {
+            let refused = refused.ok_or_else(|| eyre!("served a lookup the node refused"))?;
+            assert_eq!(refused.code(), code, "{refused:?}");
+            assert_eq!(
+                refused.message().contains("post-quantum"),
+                code == Code::Unimplemented,
+                "{refused:?}"
+            );
+        }
+    }
     Ok(())
 }
 

@@ -706,7 +706,10 @@ Every server validates all requested addresses first. It rejects multi-receiver
 unified addresses, companion Orchard or unrecognized data receivers,
 wrong-network addresses, and malformed encodings with `INVALID_ARGUMENT`. A valid
 post-quantum address returns `UNIMPLEMENTED` while `pqTransparentSupport` is
-false, and when the node refuses a forwarded address it cannot read.
+false, and when the node cannot read an address in a forwarded lookup that
+names only post-quantum addresses. The node does not say which address it
+refused, so a lookup that also names script addresses returns
+`FAILED_PRECONDITION` instead.
 
 The vendored `v0.7.0` schema (`refs/tags/v0.7.0`) incorporates `LightdInfo.pqTransparentSupport` (tag 19), `PqOutputData`, and `GetAddressUtxosReply.pq` (tag 7), as well as compact post-quantum fields (`CompactTx.pqVin` tag 10, `CompactTx.pqVout` tag 11, `CompactPqTxOut`, `PoolType.PQ_TRANSPARENT = 5`, and `LightdInfo.pqCompactSupport` tag 20). `LightdInfo.pqCompactSupport` is always true, as in lightwalletd v0.7.0, in every preset and on both storage engines, independently of `pqTransparentSupport`. Every store this release opens holds the post-quantum compact data of each block it serves. A chain without NU8 has no post-quantum data, so a `PQ_TRANSPARENT` selection succeeds there with empty post-quantum fields. [Schema provenance](../../crates/zinder-proto/proto/compat/lightwalletd/UPSTREAM.md).
 
