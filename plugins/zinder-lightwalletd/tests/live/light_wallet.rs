@@ -13,14 +13,13 @@ use zinder_proto::compat::lightwalletd::{
     self as rpc, BlockId, BlockRange, ChainSpec, Empty,
     compact_tx_streamer_client::CompactTxStreamerClient,
 };
-use zinder_source::{NodeSource as _, TransactionBroadcaster as _};
+use zinder_source::{
+    NodeSource as _, TransactionBroadcaster as _, ZebraJsonRpcSource, ZebraJsonRpcSourceOptions,
+};
 use zinder_testkit::live::{LiveTestEnv, init, optional_env, require_live_for};
 use zinder_testkit::standard_fee::{RegtestStandardFee, classify_regtest_standard_fee};
 
-use super::{
-    parity_against_lightwalletd::{open_parity_clients, parity_transparent_address},
-    zingolib::zebra_source,
-};
+use super::parity_against_lightwalletd::{open_parity_clients, parity_transparent_address};
 
 type Client = CompactTxStreamerClient<Channel>;
 
@@ -98,7 +97,17 @@ async fn compare_standard_fee(
     candidate: &mut Client,
     wallet: &mut Client,
 ) -> Result<()> {
-    let source = zebra_source(env)?;
+    let source = ZebraJsonRpcSource::with_options(
+        env.target.network,
+        &env.target.json_rpc_addr,
+        env.target.node_auth.clone(),
+        ZebraJsonRpcSourceOptions {
+            request_timeout: env.target.request_timeout,
+            max_response_bytes: env.target.max_response_bytes,
+            broadcast_timeout: None,
+            max_concurrent_requests: env.target.max_concurrent_requests,
+        },
+    )?;
     let node_fee = source.standard_fee().await?;
     let tip = source.tip_id().await?.height;
     let next_block_height = BlockHeight::new(tip.value().saturating_add(1));

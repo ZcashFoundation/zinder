@@ -11,12 +11,12 @@ Check the last block your node supports before you start a sync. A node can answ
 | Node | Last supported Mainnet block |
 | --- | ---: |
 | [Zebra 7.3.0](https://github.com/ZcashFoundation/zebra/releases/tag/v7.3.0) | 3,676,768 |
-| [Zakura 1.9.x](https://github.com/zakura-core/zakura/releases/tag/v1.10.0) | 3,678,627 |
+| [Zakura 1.9.1 to 1.9.3](https://github.com/zakura-core/zakura/releases/tag/v1.9.3) | 3,678,627 |
 | [Zebra 8.0.0-rc.1](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0-rc.1) | 3,680,355 |
-| [Zebra 8.0.0](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0) | 3,777,123 |
-| [Zakura 1.10.0](https://github.com/zakura-core/zakura/releases/tag/v1.10.0) | 3,728,739 |
+| [Zebra 8.0.0 and 8.0.1](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.1) | 3,777,123 |
+| [Zakura 1.10.0 to 1.10.2](https://github.com/zakura-core/zakura/releases/tag/v1.10.2) | 3,728,739 |
 
-Zebra 7.3.0, Zebra 8.0.0-rc.1, and Zakura 1.9.x stop before Mainnet NU8 at block 3,685,000. Zebra 8.0.0 and Zakura 1.10.0 include the activation height. Zinder’s [node qualification](#before-you-start) still covers only Zebra 7.3.0 and Zakura 1.9.1. Test a newer pair on separate storage before directing wallets to it. When you need a working wallet connection without running a node, [use a public server](../reference/public-endpoints.md).
+Mainnet activated NU8 at block **3,685,000**. Zebra 7.3.0, Zebra 8.0.0-rc.1, and Zakura 1.9.x stop before that block, so they cannot follow Mainnet. Run Zebra 8.0.0 or later, or Zakura 1.10.0 or later. Zinder’s [certified versions](#before-you-start) are still Zebra 7.3.0 and Zakura 1.9.1, so test a newer node with your Zinder release on separate storage before directing wallets to it. When you need a working wallet connection without running a node, [use a public server](../reference/public-endpoints.md).
 
 ## Public Testnet after NU8
 
@@ -29,7 +29,7 @@ The [NU8 Regtest checks](testing.md#nu8-regtest-verification) use stable Zebra 8
 ## Before you start
 
 - Run the same Zinder release across ingest, projector, query, compat, and Explorer.
-- Confirm in the release notes that your Zinder release decodes blocks for every upgrade the new node activates on your network. The certified node versions are **Zebra 7.3.0** and **Zakura 1.9.1**. Neither covers NU8.
+- Confirm in the release notes that your Zinder release decodes blocks for every upgrade the new node activates on your network. The certified node versions are **Zebra 7.3.0** and **Zakura 1.9.1**. Both predate NU8, which Mainnet and public Testnet have activated, so [choose a newer node](#check-mainnet-support) for those networks and qualify it first.
 - Confirm the store's tip (`current_height` on ingest `/readyz`) is below any newly activated upgrade's activation height.
 - Upgrade Zakura before Mainnet passes the release's end-of-support height. Zakura halts once the chain tip passes that height. Check `end_of_support.last_supported_height` for the height and `end_of_support.remaining_blocks` for the blocks left.
 - Before a Zakura state format upgrade, let the [non-finalized state backup](testing.md#regtest-through-nu7) catch up with the tip so your copy includes the most recent blocks.
@@ -89,8 +89,8 @@ To resume:
 
 If the hold includes `transaction_version`, read the decoder's refusal in
 `canonical_upgrade_not_decodable` and check the
-[supported draft](../architecture/node-source-boundary.md#decoding-blocks-and-transactions).
-Use a node that mines the supported draft or upgrade Zinder to a release
+[supported version 7 format](../architecture/node-source-boundary.md#decoding-blocks-and-transactions).
+Use a node that mines the supported format or upgrade Zinder to a release
 that decodes the held block.
 
 If ingest instead logs `canonical_store_past_undecodable_upgrade`, an earlier release committed blocks at or above the upgrade before ingest learned of it. Upgrade Zinder, then rebuild the canonical store and every store derived from it ([Initial sync](initial-sync.md)).

@@ -999,8 +999,8 @@ migration.
 
 ### NU8 Regtest verification
 
-Neither certified node runs an NU8 chain, so the NU8 checks use Zebra 8.0.0,
-which speaks the NU8 encoding Zinder decodes.
+The certified nodes, Zebra 7.3.0 and Zakura 1.9.1, predate NU8, so the NU8
+checks use Zebra 8.0.0, the release whose `zebra-chain` Zinder decodes with.
 [The verifier](../../scripts/verify-nu8-regtest.sh) checks served RPCs and
 routes. The live `zinder-ingest` tests compare the directly stored canonical
 facts and inspect the affected block range on each reorg branch. One reorg
