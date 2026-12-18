@@ -1683,8 +1683,12 @@ directory and builds again. It installs a published build by renaming the
 staging directory to the store path, then syncs the parent directory before it
 reopens the store. Syncing a file does not persist the entry that names it, so
 without that sync a power loss could undo an install that ingest had already
-acted on. A failed sync stops ingest; the next start finds the store or the
-staged build and installs or reopens it again.
+acted on. A failed sync stops ingest. The next start either installs the
+staged build again or finds the installed store, and it syncs the parent
+directory before it upgrades, admits, or writes that store, which completes an
+install whose sync never succeeded. A canonical or wallet build that creates
+missing directories above its store syncs the parent of each one it creates,
+so a new data directory survives a power loss along with the store in it.
 
 `RocksDbCanonicalStore::read_ready_summary`, which roles call before they open
 a store, applies the same decision to the network the header names. An edge

@@ -113,3 +113,83 @@ fn a_bare_relative_name_lives_in_the_working_directory() {
         PathBuf::from("stores")
     );
 }
+
+#[test]
+fn creating_missing_ancestors_syncs_each_new_entry_from_the_top() -> Result<(), Box<dyn Error>> {
+    let root = tempfile::tempdir()?;
+    let a = root.path().join("a");
+    let b = a.join("b");
+    let c = b.join("c");
+
+    let mut synced = Vec::new();
+    create_all_with(&c, |directory| {
+        synced.push(directory.to_path_buf());
+        sync_directory_entries(directory)
+    })?;
+
+    assert_eq!(synced, vec![root.path().to_path_buf(), a, b]);
+    assert!(c.is_dir());
+    Ok(())
+}
+
+#[test]
+fn an_existing_tree_is_not_synced_again() -> Result<(), Box<dyn Error>> {
+    let root = tempfile::tempdir()?;
+    let c = root.path().join("a").join("b").join("c");
+    fs::create_dir_all(&c)?;
+
+    let mut synced = 0_u32;
+    create_all_with(&c, |_| {
+        synced += 1;
+        Ok(())
+    })?;
+
+    assert_eq!(synced, 0);
+    Ok(())
+}
+
+#[test]
+fn creating_ancestors_stops_on_a_failed_sync() -> Result<(), Box<dyn Error>> {
+    let root = tempfile::tempdir()?;
+    let a = root.path().join("a");
+
+    let error = create_all_with(&a.join("b"), |_| {
+        Err(io::Error::other("injected sync failure"))
+    })
+    .err()
+    .ok_or("created ancestors although a sync failed")?;
+
+    assert_eq!(error.path, root.path());
+    assert!(a.is_dir());
+    assert!(!a.join("b").exists());
+    Ok(())
+}
+
+#[test]
+fn creating_under_a_file_is_refused() -> Result<(), Box<dyn Error>> {
+    let root = tempfile::tempdir()?;
+    let file = root.path().join("data");
+    fs::write(&file, b"")?;
+
+    let store = file.join("canonical");
+    let error = create_directory_all_durably(&store)
+        .err()
+        .ok_or("created a directory under a file")?;
+
+    // The filesystem refuses the lookup below the file itself.
+    assert_eq!(error.path, store);
+    assert_eq!(error.source.kind(), io::ErrorKind::NotADirectory);
+    Ok(())
+}
+
+#[test]
+fn durable_creation_and_reopen_sync_succeed_on_a_real_directory() -> Result<(), Box<dyn Error>> {
+    let root = tempfile::tempdir()?;
+    let store = root.path().join("data").join("canonical");
+
+    create_directory_all_durably(&store)?;
+    sync_containing_directory(&store)?;
+
+    assert!(store.is_dir());
+    Ok(())
+}

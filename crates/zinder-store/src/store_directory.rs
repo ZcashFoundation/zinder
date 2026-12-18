@@ -6,7 +6,8 @@
 //! [`install_staged_directory`] renames a staged store into place and syncs
 //! the directories whose entries changed before it returns, so a caller that
 //! goes on to open the store or clean up never runs ahead of a rename the disk
-//! does not hold yet.
+//! does not hold yet. [`create_directory_all_durably`] does the same for the
+//! directories a build creates above its store.
 
 use std::{
     fs::File,
@@ -23,6 +24,66 @@ pub fn sync_directory(directory: &Path) -> Result<(), StoreLocationError> {
         path: directory.to_path_buf(),
         source,
     })
+}
+
+/// Syncs the directory that holds `path`'s entry.
+///
+/// A store reopened after a stop between its install rename and the sync that
+/// follows it is visible but may not be durable. Calling this before the store
+/// is admitted completes that install.
+pub fn sync_containing_directory(path: &Path) -> Result<(), StoreLocationError> {
+    sync_directory(&containing_directory(path))
+}
+
+/// Creates `path` and every missing ancestor, syncing the parent of each
+/// directory it creates so the new entries survive a power loss.
+///
+/// An existing ancestor is left alone and not synced. A directory that another
+/// process creates first is accepted, and its parent is still synced, because
+/// this call cannot know whether that process synced it.
+pub fn create_directory_all_durably(path: &Path) -> Result<(), StoreLocationError> {
+    create_all_with(path, sync_directory_entries)
+}
+
+fn create_all_with(
+    path: &Path,
+    mut sync: impl FnMut(&Path) -> io::Result<()>,
+) -> Result<(), StoreLocationError> {
+    let location_error = |path: &Path, source| StoreLocationError {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut missing = Vec::new();
+    let mut current = path;
+    while !current.as_os_str().is_empty() {
+        match std::fs::metadata(current) {
+            Ok(metadata) if metadata.is_dir() => break,
+            Ok(_) => {
+                return Err(location_error(
+                    current,
+                    io::Error::from(io::ErrorKind::NotADirectory),
+                ));
+            }
+            Err(source) if source.kind() == io::ErrorKind::NotFound => {
+                missing.push(current);
+                match current.parent() {
+                    Some(parent) => current = parent,
+                    None => break,
+                }
+            }
+            Err(source) => return Err(location_error(current, source)),
+        }
+    }
+    for directory in missing.into_iter().rev() {
+        match std::fs::create_dir(directory) {
+            Ok(()) => {}
+            Err(source) if source.kind() == io::ErrorKind::AlreadyExists && directory.is_dir() => {}
+            Err(source) => return Err(location_error(directory, source)),
+        }
+        let parent = containing_directory(directory);
+        sync(&parent).map_err(|source| location_error(&parent, source))?;
+    }
+    Ok(())
 }
 
 /// Renames the staged store directory `staged` to `target`, then syncs the

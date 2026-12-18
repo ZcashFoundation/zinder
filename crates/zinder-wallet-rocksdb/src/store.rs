@@ -1984,9 +1984,11 @@ fn create_fresh_directory(path: &Path) -> Result<(), RocksDbWalletError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent).map_err(|source| RocksDbWalletError::PathUnavailable {
-            path: parent.to_path_buf(),
-            source,
+        zinder_store::store_directory::create_directory_all_durably(parent).map_err(|error| {
+            RocksDbWalletError::PathUnavailable {
+                path: error.path,
+                source: error.source,
+            }
         })?;
     }
     match fs::create_dir(path) {
