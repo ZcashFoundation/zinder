@@ -18,7 +18,7 @@ use zinder_segment_store::{
     S3AddressingStyle, S3SegmentBlobStore, S3SegmentBlobStoreConfig, SegmentBlobError,
     SegmentBlobStore,
 };
-use zinder_store::RawBlobRetention;
+use zinder_store::{RawBlobRetention, schema_admission::ReasonCode};
 use zinder_wallet_projection::WalletProjectionBuildState;
 
 use super::{
@@ -36,6 +36,9 @@ use crate::postgres_follow::{
 
 const INITIAL_FENCE_WAIT_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_FENCE_WAIT_BACKOFF: Duration = Duration::from_secs(1);
+/// How often the projector looks again at a wallet schema whose owner has a
+/// schema step to run or to finish.
+const WALLET_SCHEMA_WAIT_POLL: Duration = Duration::from_secs(1);
 
 pub(super) async fn project_postgres_wallet(
     config: &ProjectorConfig,
@@ -80,9 +83,21 @@ pub(super) async fn project_postgres_wallet(
         return Ok(());
     }
 
-    wallet_probe
-        .ensure_wallet_schema_initialized(&canonical_pool.schema_name, config.network)
-        .await?;
+    let mut schema_wait = WalletSchemaWait::default();
+    loop {
+        match wallet_probe
+            .ensure_wallet_schema_initialized(&canonical_pool.schema_name, config.network)
+            .await
+        {
+            Ok(()) => break,
+            Err(error) => {
+                let error = ProjectorError::from(error);
+                if !schema_wait.pause_for(error, readiness, &cancel).await? {
+                    return Ok(());
+                }
+            }
+        }
+    }
     complete_pending_phase(active_phase);
     *active_phase = Some(StartupPhase::RecoverState.start());
 
@@ -143,111 +158,185 @@ async fn run_postgres_projector_loop(
     cancel: CancellationToken,
     active_phase: &mut Option<StartupPhaseGuard>,
 ) -> Result<(), ProjectorError> {
-    let mut fence_wait_delay = INITIAL_FENCE_WAIT_BACKOFF;
-    let mut logged_fence_wait = false;
+    let mut fence_wait = WalletFenceWait::default();
+    let mut schema_wait = WalletSchemaWait::default();
     loop {
         if cancel.is_cancelled() {
             return Ok(());
         }
-        let existing_control = ctx
-            .wallet_probe
-            .inspect_wallet_control_state(ctx.config.network)
-            .await?;
-        let needs_cold_build = match existing_control {
-            None => true,
-            Some(control) => !matches!(control.build_state, WalletProjectionBuildState::Ready(_)),
+        let error =
+            match build_and_follow(ctx, readiness, &cancel, active_phase, &mut fence_wait).await {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
+        let keeps_running = if wallet_fence_is_held(&error) {
+            fence_wait.pause(ctx.owner_id, readiness, &cancel).await
+        } else {
+            schema_wait.pause_for(error, readiness, &cancel).await?
         };
-        if needs_cold_build {
-            match build_postgres_wallet(ctx.build_options(), readiness, &cancel).await {
-                Ok(true) => {
-                    fence_wait_delay = INITIAL_FENCE_WAIT_BACKOFF;
-                    logged_fence_wait = false;
-                }
-                Ok(false) => return Ok(()),
-                Err(ProjectorError::PostgresBuild(PostgresWalletBuildError::WalletStore {
-                    source,
-                })) if source.is_active_wallet_fence_held() => {
-                    if !wait_for_wallet_fence_backoff(
-                        ctx.owner_id,
-                        &mut fence_wait_delay,
-                        &mut logged_fence_wait,
-                        readiness,
-                        &cancel,
-                    )
-                    .await
-                    {
-                        return Ok(());
-                    }
-                    continue;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        if cancel.is_cancelled() {
+        if !keeps_running {
             return Ok(());
-        }
-
-        match follow_postgres_wallet(
-            ctx.follow_options(),
-            readiness,
-            cancel.clone(),
-            active_phase,
-        )
-        .await
-        {
-            Ok(()) => return Ok(()),
-            Err(ProjectorError::PostgresFollow(PostgresWalletFollowError::WalletStore {
-                source,
-            })) if source.is_active_wallet_fence_held() => {
-                if !wait_for_wallet_fence_backoff(
-                    ctx.owner_id,
-                    &mut fence_wait_delay,
-                    &mut logged_fence_wait,
-                    readiness,
-                    &cancel,
-                )
-                .await
-                {
-                    return Ok(());
-                }
-            }
-            Err(error) => return Err(error),
         }
     }
 }
 
-async fn wait_for_wallet_fence_backoff(
-    owner_id: &str,
-    delay: &mut Duration,
-    logged_wait: &mut bool,
+/// Builds the wallet when it is not READY, then follows the canonical store
+/// until shutdown. Returns the error that ended either.
+async fn build_and_follow(
+    ctx: &PostgresProjectorContext<'_>,
     readiness: &Readiness,
     cancel: &CancellationToken,
-) -> bool {
-    if *logged_wait {
-        tracing::debug!(
-            target: "zinder::projector",
-            event = "postgres_wallet_fence_held_retrying",
-            owner_id,
-            delay_ms = delay.as_millis(),
-            "wallet_writer_fence still held by another active owner; retrying"
-        );
+    active_phase: &mut Option<StartupPhaseGuard>,
+    fence_wait: &mut WalletFenceWait,
+) -> Result<(), ProjectorError> {
+    let existing_control = ctx
+        .wallet_probe
+        .inspect_wallet_control_state(ctx.config.network)
+        .await?;
+    let needs_cold_build = match existing_control {
+        None => true,
+        Some(control) => !matches!(control.build_state, WalletProjectionBuildState::Ready(_)),
+    };
+    if needs_cold_build {
+        if !build_postgres_wallet(ctx.build_options(), readiness, cancel).await? {
+            return Ok(());
+        }
+        *fence_wait = WalletFenceWait::default();
+    }
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
+    follow_postgres_wallet(
+        ctx.follow_options(),
+        readiness,
+        cancel.clone(),
+        active_phase,
+    )
+    .await
+}
+
+/// Whether another projector's active term in `wallet_writer_fence` stopped
+/// the build or the follow.
+fn wallet_fence_is_held(error: &ProjectorError) -> bool {
+    matches!(
+        error,
+        ProjectorError::PostgresBuild(PostgresWalletBuildError::WalletStore { source })
+        | ProjectorError::PostgresFollow(PostgresWalletFollowError::WalletStore { source })
+            if source.is_active_wallet_fence_held()
+    )
+}
+
+/// Backoff while another projector holds the wallet's writer fence.
+struct WalletFenceWait {
+    delay: Duration,
+    logged: bool,
+}
+
+impl Default for WalletFenceWait {
+    fn default() -> Self {
+        Self {
+            delay: INITIAL_FENCE_WAIT_BACKOFF,
+            logged: false,
+        }
+    }
+}
+
+impl WalletFenceWait {
+    /// Sleeps once and returns whether the projector keeps running.
+    async fn pause(
+        &mut self,
+        owner_id: &str,
+        readiness: &Readiness,
+        cancel: &CancellationToken,
+    ) -> bool {
+        if self.logged {
+            tracing::debug!(
+                target: "zinder::projector",
+                event = "postgres_wallet_fence_held_retrying",
+                owner_id,
+                delay_ms = self.delay.as_millis(),
+                "wallet_writer_fence still held by another active owner; retrying"
+            );
+        } else {
+            tracing::info!(
+                target: "zinder::projector",
+                event = "postgres_wallet_fence_held_waiting",
+                owner_id,
+                "wallet_writer_fence is held by another active owner; waiting with backoff"
+            );
+            self.logged = true;
+        }
+        readiness.set(ReadinessState::syncing(None, None, None));
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return false,
+            () = tokio::time::sleep(self.delay) => {}
+        }
+        self.delay = (self.delay * 2).min(MAX_FENCE_WAIT_BACKOFF);
+        true
+    }
+}
+
+/// The reason the wallet schema's owner has work to do before this projector
+/// can open it, when `error` is that wait.
+///
+/// Only the wallet schema's own admission counts. Every other error, a
+/// refused wallet included, is returned to the caller unchanged.
+fn wallet_schema_wait_code(error: &ProjectorError) -> Option<ReasonCode> {
+    let (ProjectorError::PostgresStore(source)
+    | ProjectorError::PostgresBuild(PostgresWalletBuildError::WalletStore { source })
+    | ProjectorError::PostgresFollow(PostgresWalletFollowError::WalletStore { source })) = error
+    else {
+        return None;
+    };
+    if let PostgresStoreError::SchemaAdmissionWait { code } = source {
+        Some(*code)
     } else {
-        tracing::info!(
-            target: "zinder::projector",
-            event = "postgres_wallet_fence_held_waiting",
-            owner_id,
-            "wallet_writer_fence is held by another active owner; waiting with backoff"
-        );
-        *logged_wait = true;
+        None
     }
-    readiness.set(ReadinessState::syncing(None, None, None));
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => return false,
-        () = tokio::time::sleep(*delay) => {}
+}
+
+/// Waits while the wallet schema's owner runs a schema step.
+///
+/// `zinder migrate apply` fences this projector out, changes the schema and
+/// raises its version. Until it finishes, the projector reports not ready and
+/// looks again; it opens the wallet once the header names this binary's
+/// schema.
+#[derive(Default)]
+struct WalletSchemaWait {
+    logged: Option<ReasonCode>,
+}
+
+impl WalletSchemaWait {
+    /// Sleeps once when `error` is a wallet schema wait and returns whether
+    /// the projector keeps running. Returns any other error.
+    async fn pause_for(
+        &mut self,
+        error: ProjectorError,
+        readiness: &Readiness,
+        cancel: &CancellationToken,
+    ) -> Result<bool, ProjectorError> {
+        let Some(code) = wallet_schema_wait_code(&error) else {
+            return Err(error);
+        };
+        if self.logged != Some(code) {
+            tracing::info!(
+                target: "zinder::projector",
+                event = "postgres_wallet_schema_waiting",
+                code = %code,
+                "the wallet schema needs `zinder migrate apply` to finish; waiting"
+            );
+            self.logged = Some(code);
+        }
+        readiness.set(ReadinessState::not_ready(
+            ReadinessCause::StorageUnavailable,
+        ));
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Ok(false),
+            () = tokio::time::sleep(WALLET_SCHEMA_WAIT_POLL) => Ok(true),
+        }
     }
-    *delay = (*delay * 2).min(MAX_FENCE_WAIT_BACKOFF);
-    true
 }
 
 async fn follow_postgres_wallet(
@@ -486,7 +575,81 @@ fn build_transition_logical_bytes(config: &ProjectorConfig) -> std::num::NonZero
 mod tests {
     use zinder_runtime::ZinderConfig;
 
-    use super::{super::config::resolve_projector_config_from_raw, build_transition_logical_bytes};
+    use tokio_util::sync::CancellationToken;
+    use zinder_postgres::PostgresStoreError;
+    use zinder_runtime::{Readiness, ReadinessCause, ReadinessState};
+    use zinder_store::schema_admission::ReasonCode;
+
+    use super::{
+        super::config::{ProjectorError, resolve_projector_config_from_raw},
+        PostgresWalletBuildError, PostgresWalletFollowError, WalletSchemaWait,
+        build_transition_logical_bytes, wallet_schema_wait_code,
+    };
+
+    /// The projector waits for a wallet schema step wherever it meets one,
+    /// and for nothing else: any other wallet error and a canonical store's
+    /// own wait keep their existing handling.
+    #[test]
+    fn only_a_wallet_schema_step_is_awaited() {
+        let waiting = || PostgresStoreError::SchemaAdmissionWait {
+            code: ReasonCode::MigrationInProgress,
+        };
+        for awaited in [
+            ProjectorError::PostgresStore(PostgresStoreError::SchemaAdmissionWait {
+                code: ReasonCode::MigrationRequired,
+            }),
+            ProjectorError::PostgresBuild(PostgresWalletBuildError::WalletStore {
+                source: waiting(),
+            }),
+            ProjectorError::PostgresFollow(PostgresWalletFollowError::WalletStore {
+                source: waiting(),
+            }),
+        ] {
+            assert!(wallet_schema_wait_code(&awaited).is_some(), "{awaited}");
+        }
+        for returned in [
+            ProjectorError::PostgresStore(PostgresStoreError::Config {
+                reason: "refused".to_owned(),
+            }),
+            ProjectorError::PostgresStore(PostgresStoreError::StoreNotReady {
+                schema: "wallet".to_owned(),
+            }),
+            ProjectorError::PostgresFollow(PostgresWalletFollowError::CanonicalStore {
+                source: waiting(),
+            }),
+        ] {
+            assert!(wallet_schema_wait_code(&returned).is_none(), "{returned}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wallet_schema_wait_reports_not_ready_and_stops_on_shutdown()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let readiness = Readiness::new(ReadinessState::syncing(None, None, None));
+        let cancel = CancellationToken::new();
+        let waiting = || {
+            ProjectorError::PostgresStore(PostgresStoreError::SchemaAdmissionWait {
+                code: ReasonCode::MigrationRequired,
+            })
+        };
+        let mut wait = WalletSchemaWait::default();
+        assert!(wait.pause_for(waiting(), &readiness, &cancel).await?);
+        assert_eq!(readiness.report().cause, ReadinessCause::StorageUnavailable);
+
+        cancel.cancel();
+        assert!(!wait.pause_for(waiting(), &readiness, &cancel).await?);
+
+        let refused = ProjectorError::PostgresStore(PostgresStoreError::Config {
+            reason: "refused".to_owned(),
+        });
+        assert!(matches!(
+            wait.pause_for(refused, &readiness, &cancel).await,
+            Err(ProjectorError::PostgresStore(
+                PostgresStoreError::Config { .. }
+            ))
+        ));
+        Ok(())
+    }
 
     #[test]
     fn the_cold_build_uses_the_configured_transition_limit()

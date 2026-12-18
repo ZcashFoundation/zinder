@@ -620,7 +620,7 @@ async fn control_row_building_ready_and_eleven_mutations_enforce_check_constrain
         .await?;
 
     let mutations: [ControlMutation; 11] = [
-        ("schema_version_mismatch", |row| row.schema_version = 5),
+        ("schema_version_mismatch", |row| row.schema_version = 0),
         ("contract_identity_mismatch", |row| {
             row.canonical_contract_identity = "other".to_owned();
         }),
@@ -1297,6 +1297,105 @@ async fn wallet_role_grants_enforce_least_privilege_and_reader_denies_insert() -
         "reader insert into future_probe",
     )?;
     txn.rollback().await?;
+
+    harness.cleanup().await
+}
+
+/// The privileges `role` holds on `{wallet_schema}.{table}`, as one letter
+/// each of `SELECT`, `INSERT`, `UPDATE`, `DELETE`, and `TRUNCATE`.
+async fn table_privileges(
+    client: &Client,
+    role: &str,
+    wallet_schema: &str,
+    table: &str,
+) -> Result<String> {
+    let row = client
+        .query_one(
+            "SELECT string_agg(left(privilege, 1), '' ORDER BY position)
+             FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE'])
+                  WITH ORDINALITY AS wanted(privilege, position)
+             WHERE has_table_privilege($1, $2, privilege)",
+            &[&role, &format!("{wallet_schema}.{table}")],
+        )
+        .await?;
+    Ok(row.get::<_, Option<String>>(0).unwrap_or_default())
+}
+
+/// The header and the ledger stay owner-written.
+///
+/// The writer's default privileges cover every table the owner creates later
+/// in the wallet schema. Neither table becomes writable by the writer, as
+/// first provisioned or when the owner creates the tables again.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn the_wallet_header_and_ledger_stay_owner_written() -> Result<()> {
+    let (mut harness, wallet_schema, canonical_schema) = PgHarness::connect("ledger").await?;
+    let (owner, writer, reader) = harness.create_disposable_roles("ledger").await?;
+    let roles = WalletSchemaRoles::new(&owner, &writer, &reader)?;
+    let wallet_ddl =
+        render_wallet_schema_ddl(&wallet_schema, &canonical_schema, Network::ZcashRegtest)?;
+    let grants = render_wallet_role_grants_ddl(&wallet_schema, &canonical_schema, &roles)?;
+    harness
+        .client
+        .batch_execute(&render_schema_ddl(&canonical_schema, Network::ZcashRegtest))
+        .await?;
+    harness.client.batch_execute(&wallet_ddl).await?;
+    harness.client.batch_execute(&grants).await?;
+
+    let assert_owner_written = |stage: &'static str| {
+        let (client, wallet_schema) = (&harness.client, wallet_schema.as_str());
+        let (writer, reader) = (writer.as_str(), reader.as_str());
+        async move {
+            for table in ["store_header", "schema_migrations"] {
+                assert_eq!(
+                    table_privileges(client, writer, wallet_schema, table).await?,
+                    "S",
+                    "{stage}: writer on {table}"
+                );
+            }
+            assert_eq!(
+                table_privileges(client, writer, wallet_schema, "wallet_control").await?,
+                "SIUDT",
+                "{stage}: writer on wallet_control"
+            );
+            assert_eq!(
+                table_privileges(client, reader, wallet_schema, "wallet_control").await?,
+                table_privileges(client, reader, wallet_schema, "schema_migrations").await?,
+                "{stage}: the reader reads the ledger wherever it reads the wallet"
+            );
+            Result::<()>::Ok(())
+        }
+    };
+    assert_owner_written("provisioned").await?;
+    assert_eq!(
+        table_privileges(
+            &harness.client,
+            &reader,
+            &wallet_schema,
+            "schema_migrations"
+        )
+        .await?,
+        "S"
+    );
+
+    // The owner drops the wallet's tables and creates them again, now with
+    // the writer's default privileges in place.
+    harness
+        .client
+        .batch_execute(&format!(
+            "DO $$ DECLARE dropped record; BEGIN
+                 FOR dropped IN SELECT tablename FROM pg_tables WHERE schemaname = '{wallet_schema}'
+                 LOOP EXECUTE format('DROP TABLE {wallet_schema}.%I CASCADE', dropped.tablename);
+                 END LOOP;
+                 EXECUTE format('GRANT CREATE ON DATABASE %I TO {owner}', current_database());
+             END $$;
+             SET ROLE {owner};"
+        ))
+        .await?;
+    let recreated = harness.client.batch_execute(&wallet_ddl).await;
+    harness.client.batch_execute("RESET ROLE").await?;
+    recreated?;
+    assert_owner_written("created again by the owner").await?;
 
     harness.cleanup().await
 }

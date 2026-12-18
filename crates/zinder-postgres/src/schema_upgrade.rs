@@ -1,15 +1,17 @@
-//! In-place schema upgrades of the PostgreSQL canonical store.
+//! In-place schema upgrades of the PostgreSQL canonical store and wallet.
 //!
-//! The schema owner runs them with `zinder migrate apply`. Each step creates
-//! one table and fills it from an existing one. It never changes or removes a
-//! row the source schema wrote.
+//! The schema owner runs them with `zinder migrate apply`. Each store keeps
+//! its own header, ledger, and writer fence in its own schema, and one runner
+//! upgrades either. Each step creates one table and fills it from an existing
+//! one. It never changes or removes a row the source schema wrote.
 //!
-//! 1. One transaction ends both writer terms, records the step in the ledger,
-//!    and creates the table. From its commit on, no writer or reader opens
-//!    the store, and the ended writers' commits fail.
+//! 1. One transaction ends the store's writer terms, records the step in the
+//!    ledger, and creates the table. From its commit on, no writer or reader
+//!    opens the store, and the ended writers' commits fail.
 //! 2. Each batch commits its rows together with the ledger's progress.
 //! 3. One transaction checks that every row is there, finishes the ledger
-//!    row, and records the new schema in the header.
+//!    row, and records the new schema in the header. A wallet's
+//!    `wallet_control` row records it in the same transaction.
 //!
 //! An interrupted step stays recorded. The next run continues after the last
 //! row the new table holds.
@@ -19,7 +21,8 @@ use tokio_postgres::{Transaction, types::Type};
 use zinder_core::Network;
 use zinder_store::schema_admission::{
     AdmissionContext, AdmissionRole, Disposition, MigrationStep, SchemaSupport, SchemaVersion,
-    SchemaWork, StepCompatibility, StoreEngine, StoreIdentity, StoreObservation, UpgradePlan,
+    SchemaWork, StepCompatibility, StoreContents, StoreEngine, StoreIdentity, StoreObservation,
+    UpgradePlan,
 };
 
 use crate::{
@@ -33,9 +36,98 @@ use crate::{
     },
 };
 
-const OPERATION: &str = "upgrading postgres canonical schema";
 /// Rows one transaction copies. Unit-test stores hold only a few rows.
 const BATCH_ROWS: u32 = if cfg!(test) { 2 } else { 256 };
+
+/// The store a run upgrades.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UpgradedStore {
+    /// The chain store, which the canonical and mempool writers write.
+    Canonical,
+    /// The wallet projection, which the projector writes.
+    Wallet,
+}
+
+impl UpgradedStore {
+    const fn identity(self) -> StoreIdentity {
+        match self {
+            Self::Canonical => StoreIdentity::Canonical,
+            Self::Wallet => StoreIdentity::Wallet,
+        }
+    }
+
+    const fn operation(self) -> &'static str {
+        match self {
+            Self::Canonical => "upgrading postgres canonical schema",
+            Self::Wallet => "upgrading postgres wallet schema",
+        }
+    }
+
+    const fn baseline(self) -> SchemaSupport {
+        SchemaSupport::baseline(StoreEngine::Postgres, self.identity())
+    }
+
+    /// The steps this binary can run on the store, oldest first.
+    fn steps(self) -> Vec<TableBackfill> {
+        match self {
+            Self::Canonical => canonical_steps(),
+            Self::Wallet => wallet_steps(),
+        }
+    }
+
+    fn sql(self, error: &tokio_postgres::Error) -> PostgresStoreError {
+        PostgresStoreError::sql(self.operation(), error)
+    }
+
+    fn changed(self, detail: String) -> PostgresStoreError {
+        PostgresStoreError::SerializationFailure {
+            operation: self.operation(),
+            detail,
+        }
+    }
+
+    /// The statements that end the store's writer terms and then lock its
+    /// header, in the owner's fixed lock order.
+    ///
+    /// The fence row comes first because each writer commit holds it: the
+    /// wait ends once the commit in progress does, and every later one fails.
+    ///
+    /// A wallet that no projector has claimed has no fence row, and a claim
+    /// could insert one while the step is recorded. The owner therefore
+    /// inserts the row itself, with an expired lease. Its insert waits for a
+    /// claim in progress and then ends that claim's term.
+    fn fence_sql(self, schema: &str) -> String {
+        match self {
+            Self::Canonical => format!(
+                "UPDATE {schema}.canonical_writer_fence
+                     SET lease_term = lease_term + 1,
+                         lease_expires_at = clock_timestamp() - interval '1 millisecond'
+                     WHERE id = 1;
+                 UPDATE {schema}.mempool_writer_state
+                     SET writer_term = writer_term + 1,
+                         heartbeat_expires_at = clock_timestamp() - interval '1 millisecond',
+                         certification_lost_at = CASE WHEN certified_tip_height IS NOT NULL
+                             THEN clock_timestamp() ELSE certification_lost_at END,
+                         certified_tip_height = NULL, certified_tip_hash = NULL
+                     WHERE id = 1;
+                 LOCK TABLE {schema}.{HEADER_TABLE} IN ACCESS EXCLUSIVE MODE;"
+            ),
+            Self::Wallet => format!(
+                "INSERT INTO {schema}.wallet_writer_fence AS fence
+                         (id, owner_id, lease_term, lease_expires_at)
+                     VALUES (1, '{WALLET_OWNER_FENCE_ID}', 1,
+                             clock_timestamp() - interval '1 millisecond')
+                     ON CONFLICT (id) DO UPDATE
+                     SET lease_term = fence.lease_term + 1,
+                         lease_expires_at = clock_timestamp() - interval '1 millisecond';
+                 LOCK TABLE {schema}.{HEADER_TABLE} IN ACCESS EXCLUSIVE MODE;"
+            ),
+        }
+    }
+}
+
+/// The `owner_id` of a wallet fence row the schema owner inserted.
+const WALLET_OWNER_FENCE_ID: &str = "zinder-schema-owner";
 
 /// One step: a table added to the store and filled from another, both keyed
 /// by `height`.
@@ -78,18 +170,18 @@ impl TableBackfill {
     }
 }
 
-/// What [`upgrade_canonical_schema`] did.
+/// What [`upgrade_canonical_schema`] or [`upgrade_wallet_schema`] did.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
-pub enum CanonicalSchemaUpgrade {
+pub enum SchemaUpgrade {
     /// The store already opens with this binary.
     NotNeeded,
     /// Every pending step finished, and the store records this schema.
     Finished(SchemaVersion),
 }
 
-/// The steps this binary can run, oldest first.
-fn steps() -> Vec<TableBackfill> {
+/// The canonical steps this binary can run, oldest first.
+fn canonical_steps() -> Vec<TableBackfill> {
     #[cfg(zinder_migration_rehearsal)]
     return TableBackfill::new(
         SchemaVersion::BASELINE,
@@ -105,18 +197,39 @@ fn steps() -> Vec<TableBackfill> {
     Vec::new()
 }
 
-const BASELINE: SchemaSupport =
-    SchemaSupport::baseline(StoreEngine::Postgres, StoreIdentity::Canonical);
+/// The wallet steps this binary can run, oldest first.
+///
+/// Every wallet step raises the floor to its target schema, so a binary
+/// opens a wallet only at its own schema. `wallet_control.schema_version`
+/// records that schema, and every pinned read and every writer commit
+/// requires it.
+fn wallet_steps() -> Vec<TableBackfill> {
+    #[cfg(zinder_migration_rehearsal)]
+    return TableBackfill::new(
+        SchemaVersion::BASELINE,
+        (
+            "settled_block_hash",
+            crate::wallet_schema::WALLET_REHEARSAL_TABLE,
+        ),
+        "height INT8 PRIMARY KEY, block_hash BYTEA NOT NULL",
+        // The sleep lets the rehearsal kill the owner's process mid-step.
+        "height, CASE WHEN pg_catalog.pg_sleep(0.005) IS NULL THEN NULL ELSE block_hash END",
+    )
+    .into_iter()
+    .collect();
+    #[cfg(not(zinder_migration_rehearsal))]
+    Vec::new()
+}
 
-/// The schema support that `steps` give a binary, or `None` when they do not
-/// form one chain.
-fn support_with(steps: &[TableBackfill]) -> Option<SchemaSupport> {
+/// The schema support that `steps` give a binary for `store`, or `None` when
+/// they do not form one chain.
+fn support_with(store: UpgradedStore, steps: &[TableBackfill]) -> Option<SchemaSupport> {
     let Some(last) = steps.last() else {
-        return Some(BASELINE);
+        return Some(store.baseline());
     };
     SchemaSupport::new(
         StoreEngine::Postgres,
-        StoreIdentity::Canonical,
+        store.identity(),
         last.step.to(),
         last.step.compat_floor(),
         steps.iter().map(|step| step.step.clone()).collect(),
@@ -127,7 +240,18 @@ fn support_with(steps: &[TableBackfill]) -> Option<SchemaSupport> {
 /// steps that upgrade an older store to it.
 #[must_use]
 pub fn canonical_schema_support() -> SchemaSupport {
-    support_with(&steps()).unwrap_or(BASELINE)
+    schema_support(UpgradedStore::Canonical)
+}
+
+/// Returns the PostgreSQL wallet schema this binary builds and reads, with
+/// the steps that upgrade an older wallet to it.
+#[must_use]
+pub fn wallet_schema_support() -> SchemaSupport {
+    schema_support(UpgradedStore::Wallet)
+}
+
+fn schema_support(store: UpgradedStore) -> SchemaSupport {
+    support_with(store, &store.steps()).unwrap_or_else(|| store.baseline())
 }
 
 /// Upgrades the canonical schema `pool_config` names to this binary's schema,
@@ -146,19 +270,44 @@ pub fn canonical_schema_support() -> SchemaSupport {
 pub async fn upgrade_canonical_schema(
     pool_config: &PostgresPoolConfig,
     network: Network,
-) -> Result<CanonicalSchemaUpgrade, PostgresStoreError> {
-    upgrade_with(pool_config, network, &steps()).await
+) -> Result<SchemaUpgrade, PostgresStoreError> {
+    let store = UpgradedStore::Canonical;
+    upgrade_with(store, pool_config, network, &store.steps()).await
+}
+
+/// Upgrades the wallet schema `pool_config` names to this binary's schema, in
+/// place, and continues a step an earlier run left unfinished.
+///
+/// The role must be a member of the role that owns the wallet's tables, as
+/// for [`upgrade_canonical_schema`]. A schema that is missing or holds
+/// nothing needs no upgrade: the projector creates the wallet at this
+/// binary's schema.
+///
+/// # Errors
+///
+/// As [`upgrade_canonical_schema`].
+pub async fn upgrade_wallet_schema(
+    pool_config: &PostgresPoolConfig,
+    network: Network,
+) -> Result<SchemaUpgrade, PostgresStoreError> {
+    let store = UpgradedStore::Wallet;
+    upgrade_with(store, pool_config, network, &store.steps()).await
 }
 
 async fn upgrade_with(
+    store: UpgradedStore,
     pool_config: &PostgresPoolConfig,
     network: Network,
     steps: &[TableBackfill],
-) -> Result<CanonicalSchemaUpgrade, PostgresStoreError> {
+) -> Result<SchemaUpgrade, PostgresStoreError> {
     let pool = PostgresClientPool::new_async(pool_config.clone()).await?;
     let observation = inspect_canonical_store_with_pool(&pool).await?;
-    let Some(plan) = pending_plan(&observation, network, steps)? else {
-        return Ok(CanonicalSchemaUpgrade::NotNeeded);
+    if store == UpgradedStore::Wallet && observation == StoreObservation::new(StoreContents::Empty)
+    {
+        return Ok(SchemaUpgrade::NotNeeded);
+    }
+    let Some(plan) = pending_plan(store, &observation, network, steps)? else {
+        return Ok(SchemaUpgrade::NotNeeded);
     };
     let mut resumes = plan.resumes().is_some();
     for step in plan.steps() {
@@ -170,7 +319,10 @@ async fn upgrade_with(
             })?;
         let run = StepRun {
             pool: &pool,
-            schema: validate_schema_name(pool.schema_name())?.to_owned(),
+            scope: StepScope {
+                store,
+                schema: validate_schema_name(pool.schema_name())?.to_owned(),
+            },
             network,
             backfill,
             to: i32::from(step.to().get()),
@@ -182,16 +334,17 @@ async fn upgrade_with(
         while run.copy_batch().await? {}
         run.finish().await?;
     }
-    Ok(CanonicalSchemaUpgrade::Finished(plan.target_schema()))
+    Ok(SchemaUpgrade::Finished(plan.target_schema()))
 }
 
 /// The upgrade the owner performs now, or `None` for a store that opens.
 fn pending_plan(
+    store: UpgradedStore,
     observation: &StoreObservation,
     network: Network,
     steps: &[TableBackfill],
 ) -> Result<Option<UpgradePlan>, PostgresStoreError> {
-    let support = support_with(steps).ok_or_else(|| PostgresStoreError::InvalidRequest {
+    let support = support_with(store, steps).ok_or_else(|| PostgresStoreError::InvalidRequest {
         reason: "this binary's upgrade steps do not form one chain".to_owned(),
     })?;
     let assessment = AdmissionContext::new(support, network)
@@ -204,62 +357,72 @@ fn pending_plan(
     require_open(&assessment, disposition).map(|_| None)
 }
 
-fn changed(detail: String) -> PostgresStoreError {
-    PostgresStoreError::SerializationFailure {
-        operation: OPERATION,
-        detail,
-    }
+/// The store and schema one step run changes.
+#[derive(Clone, Debug)]
+struct StepScope {
+    store: UpgradedStore,
+    schema: String,
 }
 
 struct StepRun<'run> {
     pool: &'run PostgresClientPool,
-    schema: String,
+    scope: StepScope,
     network: Network,
     backfill: &'run TableBackfill,
     to: i32,
 }
 
 impl StepRun<'_> {
-    /// Ends both writer terms, records the step, and creates its table.
+    /// Ends the store's writer terms, records the step, and creates its table.
     async fn begin(&self, steps: &[TableBackfill]) -> Result<(), PostgresStoreError> {
-        let (schema, backfill, network) =
-            (self.schema.clone(), self.backfill.clone(), self.network);
+        let (scope, backfill, network) = (self.scope.clone(), self.backfill.clone(), self.network);
         let steps = steps.to_vec();
         self.pool
-            .with_write_transaction(OPERATION, move |txn| {
+            .with_write_transaction(scope.store.operation(), move |txn| {
                 Box::pin(async move {
-                    fence_store_in_txn(&txn, &schema).await?;
-                    let observed = inspect_canonical_store_in_txn(&txn, &schema).await?;
-                    let next = pending_plan(&observed, network, &steps)?;
+                    scope.fence_in_txn(&txn).await?;
+                    let observed = inspect_canonical_store_in_txn(&txn, &scope.schema).await?;
+                    let next = pending_plan(scope.store, &observed, network, &steps)?;
                     let still_first = next.is_some_and(|plan| {
                         plan.resumes().is_none() && plan.steps().first() == Some(&backfill.step)
                     });
                     if !still_first {
-                        return Err(changed("another run changed the store first".to_owned()));
+                        return Err(scope
+                            .store
+                            .changed("another run changed the store first".to_owned()));
                     }
-                    record_step_in_txn(&txn, &schema, &backfill).await?;
-                    create_table_in_txn(&txn, &schema, &backfill).await?;
+                    scope.record_step_in_txn(&txn, &backfill).await?;
+                    scope.create_table_in_txn(&txn, &backfill).await?;
                     Ok((txn, ()))
                 })
             })
             .await?;
-        tracing::info!(
-            target: "zinder::postgres",
-            event = "canonical_schema_step_started",
-            to_schema = self.to,
-            "fenced both writers and recorded the canonical schema step"
-        );
+        match self.scope.store {
+            UpgradedStore::Canonical => tracing::info!(
+                target: "zinder::postgres",
+                event = "canonical_schema_step_started",
+                to_schema = self.to,
+                "fenced both writers and recorded the canonical schema step"
+            ),
+            UpgradedStore::Wallet => tracing::info!(
+                target: "zinder::postgres",
+                event = "wallet_schema_step_started",
+                to_schema = self.to,
+                "fenced the projector and recorded the wallet schema step"
+            ),
+        }
         Ok(())
     }
 
     /// Copies the next rows. Returns `false` when none were left.
     async fn copy_batch(&self) -> Result<bool, PostgresStoreError> {
-        let (schema, backfill, to) = (self.schema.clone(), self.backfill.clone(), self.to);
+        let (scope, backfill, to) = (self.scope.clone(), self.backfill.clone(), self.to);
         self.pool
-            .with_write_transaction(OPERATION, move |txn| {
+            .with_write_transaction(scope.store.operation(), move |txn| {
                 Box::pin(async move {
-                    assume_owner_in_txn(&txn, &schema).await?;
-                    lock_unfinished_step_in_txn(&txn, &schema, to).await?;
+                    scope.assume_owner_in_txn(&txn).await?;
+                    scope.lock_unfinished_step_in_txn(&txn, to).await?;
+                    let (store, schema) = (scope.store, &scope.schema);
                     let TableBackfill {
                         source,
                         target,
@@ -277,9 +440,9 @@ impl StepRun<'_> {
                             &[],
                         )
                         .await
-                        .map_err(|error| sql(&error))?;
+                        .map_err(|error| store.sql(&error))?;
                     let copied =
-                        i64::try_from(copied).map_err(|error| changed(error.to_string()))?;
+                        i64::try_from(copied).map_err(|error| store.changed(error.to_string()))?;
                     txn.execute_typed(
                         &format!(
                             "UPDATE {schema}.{LEDGER_TABLE} \
@@ -288,7 +451,7 @@ impl StepRun<'_> {
                         &[(&copied, Type::INT8), (&to, Type::INT4)],
                     )
                     .await
-                    .map_err(|error| sql(&error))?;
+                    .map_err(|error| store.sql(&error))?;
                     Ok((txn, copied > 0))
                 })
             })
@@ -297,202 +460,221 @@ impl StepRun<'_> {
 
     /// Checks the rows, then records the new schema.
     async fn finish(&self) -> Result<(), PostgresStoreError> {
-        let (schema, backfill, to) = (self.schema.clone(), self.backfill.clone(), self.to);
+        let (scope, backfill, to) = (self.scope.clone(), self.backfill.clone(), self.to);
         self.pool
-            .with_write_transaction(OPERATION, move |txn| {
+            .with_write_transaction(scope.store.operation(), move |txn| {
                 Box::pin(async move {
-                    fence_store_in_txn(&txn, &schema).await?;
-                    lock_unfinished_step_in_txn(&txn, &schema, to).await?;
-                    let expected = count_in_txn(&txn, &schema, backfill.source).await?;
-                    let found = count_in_txn(&txn, &schema, backfill.target).await?;
+                    scope.fence_in_txn(&txn).await?;
+                    scope.lock_unfinished_step_in_txn(&txn, to).await?;
+                    let expected = scope.count_in_txn(&txn, backfill.source).await?;
+                    let found = scope.count_in_txn(&txn, backfill.target).await?;
                     if expected != found {
-                        return Err(changed(format!(
+                        return Err(scope.store.changed(format!(
                             "the step to schema {to} filled {found} of {expected} rows"
                         )));
                     }
                     let floor = i32::from(backfill.step.compat_floor().get());
-                    txn.execute_typed(
-                        &format!(
-                            "UPDATE {schema}.{LEDGER_TABLE} \
-                             SET finished_at = clock_timestamp() WHERE to_schema = $1"
-                        ),
-                        &[(&to, Type::INT4)],
-                    )
-                    .await
-                    .map_err(|error| sql(&error))?;
-                    txn.execute_typed(
-                        &format!(
-                            "UPDATE {schema}.{HEADER_TABLE} \
-                             SET schema_version = $1, compat_floor = $2 WHERE id = 1"
-                        ),
-                        &[(&to, Type::INT4), (&floor, Type::INT4)],
-                    )
-                    .await
-                    .map_err(|error| sql(&error))?;
+                    scope.record_schema_in_txn(&txn, to, floor).await?;
                     Ok((txn, ()))
                 })
             })
             .await?;
-        tracing::info!(
-            target: "zinder::postgres",
-            event = "canonical_schema_step_finished",
-            to_schema = self.to,
-            "upgraded the canonical store"
-        );
+        match self.scope.store {
+            UpgradedStore::Canonical => tracing::info!(
+                target: "zinder::postgres",
+                event = "canonical_schema_step_finished",
+                to_schema = self.to,
+                "upgraded the canonical store"
+            ),
+            UpgradedStore::Wallet => tracing::info!(
+                target: "zinder::postgres",
+                event = "wallet_schema_step_finished",
+                to_schema = self.to,
+                "upgraded the wallet"
+            ),
+        }
         Ok(())
     }
 }
 
-fn sql(error: &tokio_postgres::Error) -> PostgresStoreError {
-    PostgresStoreError::sql(OPERATION, error)
-}
+impl StepScope {
+    /// Runs the rest of `txn` as the role that owns the store's header table,
+    /// so every table of the store keeps one owner.
+    async fn assume_owner_in_txn(&self, txn: &Transaction<'_>) -> Result<(), PostgresStoreError> {
+        let row = txn
+            .query_typed_one(
+                "SELECT pg_catalog.quote_ident(pg_catalog.pg_get_userbyid(c.relowner)) \
+                 FROM pg_catalog.pg_class c \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = $1 AND c.relname = $2",
+                &[(&self.schema, Type::TEXT), (&HEADER_TABLE, Type::TEXT)],
+            )
+            .await
+            .map_err(|error| self.store.sql(&error))?;
+        let owner: String = row.get(0);
+        txn.batch_execute(&format!("SET LOCAL ROLE {owner}"))
+            .await
+            .map_err(|error| self.store.sql(&error))
+    }
 
-/// Runs the rest of `txn` as the role that owns the store's header table, so
-/// every table of the store keeps one owner.
-async fn assume_owner_in_txn(
-    txn: &Transaction<'_>,
-    schema: &str,
-) -> Result<(), PostgresStoreError> {
-    let row = txn
-        .query_typed_one(
-            "SELECT pg_catalog.quote_ident(pg_catalog.pg_get_userbyid(c.relowner)) \
-             FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             WHERE n.nspname = $1 AND c.relname = $2",
-            &[(&schema, Type::TEXT), (&HEADER_TABLE, Type::TEXT)],
-        )
-        .await
-        .map_err(|error| sql(&error))?;
-    let owner: String = row.get(0);
-    txn.batch_execute(&format!("SET LOCAL ROLE {owner}"))
-        .await
-        .map_err(|error| sql(&error))
-}
+    /// Takes the owner's locks in their fixed order and ends the store's
+    /// writer terms. See [`UpgradedStore::fence_sql`].
+    async fn fence_in_txn(&self, txn: &Transaction<'_>) -> Result<(), PostgresStoreError> {
+        self.assume_owner_in_txn(txn).await?;
+        txn.batch_execute(&self.store.fence_sql(&self.schema))
+            .await
+            .map_err(|error| self.store.sql(&error))
+    }
 
-/// Takes the owner's locks in their fixed order and ends both writer terms.
-///
-/// The fence row comes first because each writer commit holds it: the wait
-/// ends once the commit in progress does, and every later one fails.
-async fn fence_store_in_txn(txn: &Transaction<'_>, schema: &str) -> Result<(), PostgresStoreError> {
-    assume_owner_in_txn(txn, schema).await?;
-    txn.batch_execute(&format!(
-        "UPDATE {schema}.canonical_writer_fence
-             SET lease_term = lease_term + 1,
-                 lease_expires_at = clock_timestamp() - interval '1 millisecond'
-             WHERE id = 1;
-         UPDATE {schema}.mempool_writer_state
-             SET writer_term = writer_term + 1,
-                 heartbeat_expires_at = clock_timestamp() - interval '1 millisecond',
-                 certification_lost_at = CASE WHEN certified_tip_height IS NOT NULL
-                     THEN clock_timestamp() ELSE certification_lost_at END,
-                 certified_tip_height = NULL, certified_tip_hash = NULL
-             WHERE id = 1;
-         LOCK TABLE {schema}.{HEADER_TABLE} IN ACCESS EXCLUSIVE MODE;"
-    ))
-    .await
-    .map_err(|error| sql(&error))
-}
-
-async fn record_step_in_txn(
-    txn: &Transaction<'_>,
-    schema: &str,
-    backfill: &TableBackfill,
-) -> Result<(), PostgresStoreError> {
-    let step = &backfill.step;
-    let total = count_in_txn(txn, schema, backfill.source).await?;
-    let compatibility = if step.compatibility() == StepCompatibility::Online {
-        "online"
-    } else {
-        "blocking"
-    };
-    txn.execute_typed(
-        &format!(
-            "INSERT INTO {schema}.{LEDGER_TABLE} \
-                 (from_schema, to_schema, compat_floor, step_checksum, step_compatibility, \
-                  completed_units, total_units) \
-             VALUES ($1, $2, $3, $4, $5, CASE WHEN $6 > 0 THEN 0 END, nullif($6, 0))"
-        ),
-        &[
-            (&i32::from(step.from().get()), Type::INT4),
-            (&i32::from(step.to().get()), Type::INT4),
-            (&i32::from(step.compat_floor().get()), Type::INT4),
-            (&step.checksum().as_slice(), Type::BYTEA),
-            (&compatibility, Type::TEXT),
-            (&total, Type::INT8),
-        ],
-    )
-    .await
-    .map_err(|error| sql(&error))?;
-    Ok(())
-}
-
-/// Creates the step's table with the grants its source table has.
-async fn create_table_in_txn(
-    txn: &Transaction<'_>,
-    schema: &str,
-    backfill: &TableBackfill,
-) -> Result<(), PostgresStoreError> {
-    let TableBackfill {
-        source,
-        target,
-        columns,
-        ..
-    } = backfill;
-    txn.batch_execute(&format!("CREATE TABLE {schema}.{target} ({columns})"))
-        .await
-        .map_err(|error| sql(&error))?;
-    let grants = txn
-        .query_typed(
-            "SELECT pg_catalog.format('GRANT %s ON %I.%I TO %s', g.privilege_type, $1, $3, \
-                 CASE g.grantee WHEN 0 THEN 'PUBLIC' \
-                     ELSE pg_catalog.quote_ident(pg_catalog.pg_get_userbyid(g.grantee)) END) \
-             FROM pg_catalog.pg_class c \
-             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             CROSS JOIN LATERAL pg_catalog.aclexplode(c.relacl) g \
-             WHERE n.nspname = $1 AND c.relname = $2 AND g.grantee <> c.relowner",
+    async fn record_step_in_txn(
+        &self,
+        txn: &Transaction<'_>,
+        backfill: &TableBackfill,
+    ) -> Result<(), PostgresStoreError> {
+        let schema = &self.schema;
+        let step = &backfill.step;
+        let total = self.count_in_txn(txn, backfill.source).await?;
+        let compatibility = if step.compatibility() == StepCompatibility::Online {
+            "online"
+        } else {
+            "blocking"
+        };
+        txn.execute_typed(
+            &format!(
+                "INSERT INTO {schema}.{LEDGER_TABLE} \
+                     (from_schema, to_schema, compat_floor, step_checksum, step_compatibility, \
+                      completed_units, total_units) \
+                 VALUES ($1, $2, $3, $4, $5, CASE WHEN $6 > 0 THEN 0 END, nullif($6, 0))"
+            ),
             &[
-                (&schema, Type::TEXT),
-                (source, Type::TEXT),
-                (target, Type::TEXT),
+                (&i32::from(step.from().get()), Type::INT4),
+                (&i32::from(step.to().get()), Type::INT4),
+                (&i32::from(step.compat_floor().get()), Type::INT4),
+                (&step.checksum().as_slice(), Type::BYTEA),
+                (&compatibility, Type::TEXT),
+                (&total, Type::INT8),
             ],
         )
         .await
-        .map_err(|error| sql(&error))?;
-    for grant in grants {
-        txn.batch_execute(grant.get(0))
-            .await
-            .map_err(|error| sql(&error))?;
+        .map_err(|error| self.store.sql(&error))?;
+        Ok(())
     }
-    Ok(())
-}
 
-/// Locks the step's ledger row, so runs of the same step take turns.
-async fn lock_unfinished_step_in_txn(
-    txn: &Transaction<'_>,
-    schema: &str,
-    to: i32,
-) -> Result<(), PostgresStoreError> {
-    txn.query_typed_opt(
-        &format!(
-            "SELECT 1 FROM {schema}.{LEDGER_TABLE} \
-             WHERE to_schema = $1 AND finished_at IS NULL FOR UPDATE"
-        ),
-        &[(&to, Type::INT4)],
-    )
-    .await
-    .map_err(|error| sql(&error))?
-    .map(|_| ())
-    .ok_or_else(|| changed("another run already finished the step".to_owned()))
-}
+    /// Creates the step's table with the grants its source table has.
+    async fn create_table_in_txn(
+        &self,
+        txn: &Transaction<'_>,
+        backfill: &TableBackfill,
+    ) -> Result<(), PostgresStoreError> {
+        let schema = &self.schema;
+        let TableBackfill {
+            source,
+            target,
+            columns,
+            ..
+        } = backfill;
+        txn.batch_execute(&format!("CREATE TABLE {schema}.{target} ({columns})"))
+            .await
+            .map_err(|error| self.store.sql(&error))?;
+        let grants = txn
+            .query_typed(
+                "SELECT pg_catalog.format('GRANT %s ON %I.%I TO %s', g.privilege_type, $1, $3, \
+                     CASE g.grantee WHEN 0 THEN 'PUBLIC' \
+                         ELSE pg_catalog.quote_ident(pg_catalog.pg_get_userbyid(g.grantee)) END) \
+                 FROM pg_catalog.pg_class c \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 CROSS JOIN LATERAL pg_catalog.aclexplode(c.relacl) g \
+                 WHERE n.nspname = $1 AND c.relname = $2 AND g.grantee <> c.relowner",
+                &[
+                    (schema, Type::TEXT),
+                    (source, Type::TEXT),
+                    (target, Type::TEXT),
+                ],
+            )
+            .await
+            .map_err(|error| self.store.sql(&error))?;
+        for grant in grants {
+            txn.batch_execute(grant.get(0))
+                .await
+                .map_err(|error| self.store.sql(&error))?;
+        }
+        Ok(())
+    }
 
-async fn count_in_txn(
-    txn: &Transaction<'_>,
-    schema: &str,
-    table: &str,
-) -> Result<i64, PostgresStoreError> {
-    txn.query_typed_one(&format!("SELECT count(*) FROM {schema}.{table}"), &[])
+    /// Locks the step's ledger row, so runs of the same step take turns.
+    async fn lock_unfinished_step_in_txn(
+        &self,
+        txn: &Transaction<'_>,
+        to: i32,
+    ) -> Result<(), PostgresStoreError> {
+        let schema = &self.schema;
+        txn.query_typed_opt(
+            &format!(
+                "SELECT 1 FROM {schema}.{LEDGER_TABLE} \
+                 WHERE to_schema = $1 AND finished_at IS NULL FOR UPDATE"
+            ),
+            &[(&to, Type::INT4)],
+        )
         .await
-        .map(|row| row.get(0))
-        .map_err(|error| sql(&error))
+        .map_err(|error| self.store.sql(&error))?
+        .map(|_| ())
+        .ok_or_else(|| {
+            self.store
+                .changed("another run already finished the step".to_owned())
+        })
+    }
+
+    async fn count_in_txn(
+        &self,
+        txn: &Transaction<'_>,
+        table: &str,
+    ) -> Result<i64, PostgresStoreError> {
+        let schema = &self.schema;
+        txn.query_typed_one(&format!("SELECT count(*) FROM {schema}.{table}"), &[])
+            .await
+            .map(|row| row.get(0))
+            .map_err(|error| self.store.sql(&error))
+    }
+
+    /// Finishes the step's ledger row and records schema `to` at `floor`,
+    /// the header last. A wallet's `wallet_control` row records `to` first,
+    /// so its pinned reads and its writer's commits change schema with the
+    /// header.
+    async fn record_schema_in_txn(
+        &self,
+        txn: &Transaction<'_>,
+        to: i32,
+        floor: i32,
+    ) -> Result<(), PostgresStoreError> {
+        let schema = &self.schema;
+        txn.execute_typed(
+            &format!(
+                "UPDATE {schema}.{LEDGER_TABLE} \
+                 SET finished_at = clock_timestamp() WHERE to_schema = $1"
+            ),
+            &[(&to, Type::INT4)],
+        )
+        .await
+        .map_err(|error| self.store.sql(&error))?;
+        if self.store == UpgradedStore::Wallet {
+            txn.execute_typed(
+                &format!("UPDATE {schema}.wallet_control SET schema_version = $1 WHERE id = 1"),
+                &[(&to, Type::INT4)],
+            )
+            .await
+            .map_err(|error| self.store.sql(&error))?;
+        }
+        txn.execute_typed(
+            &format!(
+                "UPDATE {schema}.{HEADER_TABLE} \
+                 SET schema_version = $1, compat_floor = $2 WHERE id = 1"
+            ),
+            &[(&to, Type::INT4), (&floor, Type::INT4)],
+        )
+        .await
+        .map_err(|error| self.store.sql(&error))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

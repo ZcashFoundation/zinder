@@ -1571,6 +1571,26 @@ They cover a kill at each crash point, a fresh schema 2 build with the same
 rows, readers that wait for the step, and a wallet that keeps its rows when the
 projector starts on a pending or unfinished step.
 
+The same cfg compiles a sample PostgreSQL wallet step,
+`rehearsal_settled_block`, which copies `settled_block_hash` and which that
+build's projector fills with it. Run its tests after changing a wallet schema
+step, the code that runs it, wallet admission, or the projector's wallet
+open path. They need the PostgreSQL test database and their own target
+directory, because the cfg rebuilds the workspace. Select them by name: the
+rest of the suite builds its stores at schema 1 and fails under the cfg.
+
+```bash
+RUSTFLAGS='--cfg zinder_migration_rehearsal' CARGO_TARGET_DIR=target/rehearsal \
+  cargo nextest run --all-features --run-ignored=all \
+  -p zinder-postgres -p zinder-projector -p zinder \
+  -E 'test(/rehearsal|apply_upgrades/)'
+```
+
+The tests interrupt the step between batches and before it finishes, check
+that the projector and readers wait and then serve, compare the table with a
+fresh build after more blocks and a reorg, and run `zinder migrate apply` on
+both stores.
+
 ### Reorg sweep
 
 `live::reorg_sweep` starts the production canonical writer, invalidates the
