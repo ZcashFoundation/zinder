@@ -466,7 +466,7 @@ docker run -d --name "$zebra" -p 127.0.0.1:26232:39232 -p 127.0.0.1:26155:8155 \
   -e CONFIG_FILE_PATH=/etc/zebrad/zebrad.toml \
   -e ZEBRA_RPC__LISTEN_ADDR=0.0.0.0:39232 -e ZEBRA_RPC__INDEXER_LISTEN_ADDR=0.0.0.0:8155 \
   -e ZEBRA_RPC__ENABLE_COOKIE_AUTH=false -e ZEBRA_MINING__MINER_ADDRESS="$miner" \
-  docker.io/zfnd/zebra:7.3.0@sha256:c1c46dc115a080ac9c760da3d279038e5f108b58929c5c97c70c4a3a3ffc4d9e >/dev/null
+  docker.io/zfnd/zebra:8.0.1@sha256:1b8419d93d1457eb21696d58d615ac1113ecab26c10208ce1768530408b609ad >/dev/null
 docker run -d --name "$postgres" -p 127.0.0.1:26432:5432 \
   -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17-alpine >/dev/null
 scripts/mine-live-regtest.sh "$node" 1500

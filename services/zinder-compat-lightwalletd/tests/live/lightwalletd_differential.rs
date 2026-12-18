@@ -26,9 +26,9 @@
 //! `NU8_FIXTURE_PENDING_LAST_BLOCK=1`. Exclusion suffixes come from their
 //! txids.
 //!
-//! [`KNOWN_DIVERGENCES`] lists every current difference: deliberate ones,
-//! which the compatibility reference documents and #1379 approves, and gaps
-//! that an issue fixes. Each entry names the fields its cases may differ in.
+//! [`KNOWN_DIVERGENCES`] lists every current difference. Each is deliberate:
+//! the compatibility reference documents it and #1379 approves it. Each entry
+//! names the fields its cases may differ in.
 //! A covered case that differs only there logs KNOWN; any other difference,
 //! or a call that times out, fails. An entry whose cases all match fails as
 //! stale, and an entry that covers no case fails as unmatched.
@@ -92,62 +92,25 @@ enum Method {
     GetLightdInfo,
 }
 
-/// The chains a known divergence appears on.
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum DivergenceChain {
-    /// Every chain.
-    Any,
-    /// A chain the NU8 fixture was not loaded into, such as the Regtest
-    /// chain through NU7.
-    BeforeNu8,
-}
-
-/// Why Zinder and the reference differ.
-#[derive(Clone, Copy)]
-enum DivergenceKind {
-    /// Zinder's documented contract differs on purpose. The anchor names the
-    /// section of `docs/reference/lightwalletd-compatibility.md` that states
-    /// it; #1379 records its approval.
-    Deliberate { contract: &'static str },
-    /// A gap the issue fixes; its fix removes the entry.
-    Gap { issue: u32 },
-}
-
-impl std::fmt::Display for DivergenceKind {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Deliberate { contract } => write!(
-                formatter,
-                "deliberate, lightwalletd-compatibility.md#{contract}, #1379"
-            ),
-            Self::Gap { issue } => write!(formatter, "#{issue}"),
-        }
-    }
-}
-
-/// Cases whose difference is known: every case of `method` whose name
-/// contains `case_contains`, on `chain`. A covered case may differ only in
+/// Cases whose difference is deliberate: every case of `method` whose name
+/// contains `case_contains`. A covered case may differ only in
 /// `differences`; any other difference fails it.
 struct KnownDivergence {
     method: Method,
     case_contains: &'static str,
-    chain: DivergenceChain,
-    kind: DivergenceKind,
+    /// The section of `docs/reference/lightwalletd-compatibility.md` that
+    /// states the difference.
+    contract: &'static str,
     differences: &'static [ExpectedDifference],
 }
 
-const fn gap(
-    method: Method,
-    (case_contains, differences): (&'static str, &'static [ExpectedDifference]),
-    chain: DivergenceChain,
-    issue: u32,
-) -> KnownDivergence {
-    KnownDivergence {
-        method,
-        case_contains,
-        chain,
-        kind: DivergenceKind::Gap { issue },
-        differences,
+impl KnownDivergence {
+    /// Where the difference is documented and approved.
+    fn approval(&self) -> String {
+        format!(
+            "deliberate, lightwalletd-compatibility.md#{}, #1379",
+            self.contract
+        )
     }
 }
 
@@ -159,8 +122,7 @@ const fn deliberate(
     KnownDivergence {
         method,
         case_contains,
-        chain: DivergenceChain::Any,
-        kind: DivergenceKind::Deliberate { contract },
+        contract,
         differences,
     }
 }
@@ -212,19 +174,11 @@ const BAD_CHECKSUM_STREAM: (&str, &[ExpectedDifference]) = (
     "malformed bad checksum",
     &[expect("Stream.end", "InvalidArgument", "Unknown")],
 );
-/// Before NU8 Zinder refuses `PQ_TRANSPARENT` with UNIMPLEMENTED before any
-/// message; the reference serves the selection.
-const PQ_POOL_REFUSED: [ExpectedDifference; 2] = [
-    expect("Stream.messages", "[]", "["),
-    expect("Stream.end", "Failed(Unimplemented)", "Completed"),
-];
-
 /// Differences between Zinder and the pinned reference.
 ///
-/// A gap is removed in the change that fixes it; a deliberate difference
-/// stays while the documented contract holds. The suite fails when a covered
-/// case differs in a way its entry does not list, when an entry's cases all
-/// match the reference, or when an entry covers no case.
+/// An entry stays while its documented contract holds. The suite fails when a
+/// covered case differs in a way its entry does not list, when an entry's
+/// cases all match the reference, or when an entry covers no case.
 const KNOWN_DIVERGENCES: &[KnownDivergence] = &[
     // Zinder refuses every invalid transparent address with
     // INVALID_ARGUMENT. The reference checks only a t-address's shape and
@@ -279,41 +233,6 @@ const KNOWN_DIVERGENCES: &[KnownDivergence] = &[
         Method::GetAddressUtxosStream,
         MAINNET_ADDRESS_STREAM,
         "invalid-transparent-addresses",
-    ),
-    // Before NU8 Zinder advertises pqCompactSupport false and refuses
-    // PQ_TRANSPARENT with UNIMPLEMENTED; the reference advertises true.
-    gap(
-        Method::GetLightdInfo,
-        (
-            "capability flags",
-            &[expect("Reply.pq_compact_support", "false", "true")],
-        ),
-        DivergenceChain::BeforeNu8,
-        1377,
-    ),
-    gap(
-        Method::GetBlockRange,
-        ("pq transparent", &PQ_POOL_REFUSED),
-        DivergenceChain::BeforeNu8,
-        1377,
-    ),
-    gap(
-        Method::GetBlockRange,
-        ("every pool", &PQ_POOL_REFUSED),
-        DivergenceChain::BeforeNu8,
-        1377,
-    ),
-    gap(
-        Method::GetMempoolTx,
-        ("pq transparent", &PQ_POOL_REFUSED),
-        DivergenceChain::BeforeNu8,
-        1377,
-    ),
-    gap(
-        Method::GetMempoolTx,
-        ("every pool", &PQ_POOL_REFUSED),
-        DivergenceChain::BeforeNu8,
-        1377,
     ),
     // Zinder reports Regtest as `test`, the Go-compatible chain name; the
     // reference reports `regtest`.
@@ -509,15 +428,13 @@ impl Fence {
 /// The outcomes of one method's cases.
 struct MethodReport {
     method: Method,
-    nu8_fixture: bool,
     outcomes: Vec<(String, CaseOutcome)>,
 }
 
 impl MethodReport {
-    const fn new(method: Method, fence: &Fence) -> Self {
+    const fn new(method: Method) -> Self {
         Self {
             method,
-            nu8_fixture: fence.nu8_fixture,
             outcomes: Vec::new(),
         }
     }
@@ -534,11 +451,7 @@ impl MethodReport {
     fn known_divergences(&self) -> Vec<&'static KnownDivergence> {
         KNOWN_DIVERGENCES
             .iter()
-            .filter(|known| {
-                known.method == self.method
-                    && (known.chain == DivergenceChain::Any
-                        || known.chain == DivergenceChain::BeforeNu8 && !self.nu8_fixture)
-            })
+            .filter(|known| known.method == self.method)
             .collect()
     }
 
@@ -563,7 +476,7 @@ impl MethodReport {
                 CaseVerdict::Matches => tracing::info!("PASS {method:?} {case}"),
                 CaseVerdict::Expected(position, differences) => tracing::info!(
                     "KNOWN ({}) {method:?} {case}: {}",
-                    known_divergences[*position].kind,
+                    known_divergences[*position].approval(),
                     joined(differences)
                 ),
                 CaseVerdict::Differs(difference) => {
@@ -583,14 +496,16 @@ impl MethodReport {
             let known = known_divergences[*position];
             failures.push(format!(
                 "  STALE \"{}\" ({}): every case matches the reference; remove the entry",
-                known.case_contains, known.kind
+                known.case_contains,
+                known.approval()
             ));
         }
         for position in &judgement.unmatched {
             let known = known_divergences[*position];
             failures.push(format!(
                 "  UNMATCHED \"{}\" ({}): the known divergence matched no cases",
-                known.case_contains, known.kind
+                known.case_contains,
+                known.approval()
             ));
         }
         if judgement.passes() {
@@ -930,7 +845,7 @@ async fn get_block_matches_reference() -> Result<()> {
     let Some((servers, fence, _)) = open_fence().await? else {
         return Ok(());
     };
-    let mut report = MethodReport::new(Method::GetBlock, &fence);
+    let mut report = MethodReport::new(Method::GetBlock);
     for height in &fence.heights {
         report.record(
             format!("height {} ({})", height.height, height.label),
@@ -962,7 +877,7 @@ async fn get_block_range_matches_reference() -> Result<()> {
     let Some((servers, fence, _)) = open_fence().await? else {
         return Ok(());
     };
-    let mut report = MethodReport::new(Method::GetBlockRange, &fence);
+    let mut report = MethodReport::new(Method::GetBlockRange);
     let first = fence.heights.first().map_or(1, |height| height.height);
     for (pools, pool_types) in POOL_SELECTIONS {
         report.record(
@@ -1037,7 +952,7 @@ async fn get_mempool_tx_matches_reference() -> Result<()> {
     };
     wait_for_pending(&servers, &pending, watched_pool_types).await?;
 
-    let mut report = MethodReport::new(Method::GetMempoolTx, &fence);
+    let mut report = MethodReport::new(Method::GetMempoolTx);
     for (pools, pool_types) in POOL_SELECTIONS {
         report.record(
             pools,
@@ -1184,7 +1099,7 @@ async fn get_taddress_txids_matches_reference() -> Result<()> {
     let Some((servers, fence, _)) = open_fence().await? else {
         return Ok(());
     };
-    let mut report = MethodReport::new(Method::GetTaddressTxids, &fence);
+    let mut report = MethodReport::new(Method::GetTaddressTxids);
     for address in &fence.addresses {
         report.record(
             address.label.clone(),
@@ -1205,7 +1120,7 @@ async fn get_taddress_transactions_matches_reference() -> Result<()> {
     let Some((servers, fence, _)) = open_fence().await? else {
         return Ok(());
     };
-    let mut report = MethodReport::new(Method::GetTaddressTransactions, &fence);
+    let mut report = MethodReport::new(Method::GetTaddressTransactions);
     for address in &fence.addresses {
         report.record(
             address.label.clone(),
@@ -1226,7 +1141,7 @@ async fn get_taddress_balance_matches_reference() -> Result<()> {
     let Some((servers, fence, _)) = open_fence().await? else {
         return Ok(());
     };
-    let mut report = MethodReport::new(Method::GetTaddressBalance, &fence);
+    let mut report = MethodReport::new(Method::GetTaddressBalance);
     let list = |addresses: Vec<String>| lightwalletd::AddressList { addresses };
     for address in &fence.addresses {
         report.record(
@@ -1264,7 +1179,7 @@ async fn get_taddress_balance_stream_matches_reference() -> Result<()> {
     let Some((servers, fence, _)) = open_fence().await? else {
         return Ok(());
     };
-    let mut report = MethodReport::new(Method::GetTaddressBalanceStream, &fence);
+    let mut report = MethodReport::new(Method::GetTaddressBalanceStream);
     for address in &fence.addresses {
         report.record(
             address.label.clone(),
@@ -1303,7 +1218,7 @@ async fn get_address_utxos_matches_reference() -> Result<()> {
     let Some((servers, fence, _)) = open_fence().await? else {
         return Ok(());
     };
-    let mut report = MethodReport::new(Method::GetAddressUtxos, &fence);
+    let mut report = MethodReport::new(Method::GetAddressUtxos);
     for address in &fence.addresses {
         report.record(
             address.label.clone(),
@@ -1336,7 +1251,7 @@ async fn get_address_utxos_stream_matches_reference() -> Result<()> {
     let Some((servers, fence, _)) = open_fence().await? else {
         return Ok(());
     };
-    let mut report = MethodReport::new(Method::GetAddressUtxosStream, &fence);
+    let mut report = MethodReport::new(Method::GetAddressUtxosStream);
     for address in &fence.addresses {
         report.record(
             address.label.clone(),
@@ -1366,13 +1281,13 @@ async fn get_address_utxos_stream_matches_reference() -> Result<()> {
 #[ignore = "live parity test; see CLAUDE.md §Live Node Tests"]
 async fn get_lightd_info_matches_reference() -> Result<()> {
     let _guard = init();
-    let Some((servers, fence, _)) = open_fence().await? else {
+    let Some((servers, _, _)) = open_fence().await? else {
         return Ok(());
     };
     // The parity suite compares the chain identity fields; here only the
     // network label and the capability flags that gate the v0.7.0 methods.
     let (zinder, reference) = observe_both!(servers, unary get_lightd_info, Empty {});
-    let mut report = MethodReport::new(Method::GetLightdInfo, &fence);
+    let mut report = MethodReport::new(Method::GetLightdInfo);
     report.record(
         "chain name",
         (

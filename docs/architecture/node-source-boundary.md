@@ -217,7 +217,7 @@ The source sends each receiver's canonical text: the `Base58Check` address,
 or the lowercase lookup string that holds the post-quantum receiver alone.
 TEX addresses are refused, because the index holds the P2PKH address a TEX
 address encodes; Zebra refuses one and Zakura matches nothing for it. Zebra
-7.3.0 and Zakura 1.9.1 answer differently, and the source gives both the
+8.0.1 and Zakura 1.10.2 answer differently, and the source gives both the
 same result:
 
 - **Row limit.** One answer holds at most 100,000 rows. Zebra refuses a
@@ -273,8 +273,7 @@ rows it drops below the start height or past a prefix. A row must name a
 receiver of the lookup. A row for an address must carry a P2PKH or P2SH
 script that pays that address, the address both nodes' indexes derive from
 the script. A row for a post-quantum key names its lookup string and carries
-an empty script, because a post-quantum coin has no script; Zakura indexes
-post-quantum coins this way, and Zebra 7.3.0 has none to index. Each
+an empty script, because a post-quantum coin has no script. Each
 `SourceTransparentUnspentOutput` returns its receiver, and `lock()` gives the
 address's script or the post-quantum lock. Rows must
 be in chain order: by height, with each transaction's outputs together and

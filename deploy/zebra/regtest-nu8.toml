@@ -1,6 +1,6 @@
 # Zebra 8 Regtest configuration through the NU8 upgrade.
 #
-# Runs docker.io/zfnd/zebra:8.0.0@sha256:f067b780eb416e7cfd0b0e36f9c84a690e396e6c6a9959431a2f479ef4564571
+# Runs docker.io/zfnd/zebra:8.0.1@sha256:1b8419d93d1457eb21696d58d615ac1113ecab26c10208ce1768530408b609ad
 # on the schedule of the NU8 chain fixture,
 # crates/zinder-testkit/fixtures/zakura-nu8-regtest-chain.json, so
 # `scripts/load-nu8-regtest-chain.sh` can load that chain into it:
