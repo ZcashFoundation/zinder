@@ -118,7 +118,7 @@ Run these in addition to the default gate when your change touches the area.
 
 | You changed | Run |
 | --- | --- |
-| `zinder-core`, `zinder-proto`, `zinder-client`, their manifests, or generated protocol files | `scripts/verify-sdk-packages.sh` |
+| `zinder-core`, `zinder-proto`, `zinder-client`, their manifests, or generated protocol files | `scripts/verify-sdk-packages.sh`, and `scripts/check-public-api.sh origin/main` |
 | A crate's dependencies or a new workspace package | `python3 -B scripts/test-dependency-boundary.py` |
 | A file a crate includes, or `scripts/check-crate-file-boundary.py` | `python3 -B scripts/check-crate-file-boundary.py`, and `python3 -B scripts/test-crate-file-boundary.py` |
 | A read conformance engine or family, a `ci-pr` test step, or `scripts/check-read-conformance-selection.py` | `python3 -B scripts/test-read-conformance-selection.py`, and `scripts/test-nextest-selectors.sh` |
@@ -132,6 +132,17 @@ Run these in addition to the default gate when your change touches the area.
 with `PROTOC` unavailable, and compiles a standalone consumer against the
 extracted packages. It catches path leakage and missing package files that a
 workspace build hides.
+
+`scripts/check-public-api.sh <base>` runs `cargo-semver-checks` on the three
+public crates against `<base>`, as a minor release, so it fails on any
+breaking change to their public Rust API: a removed or renamed item, a
+changed signature, or a removed enum variant or public field. Install the
+pinned tool with `scripts/install-ci-tool.sh cargo-semver-checks`. A
+deliberate break passes only when the change declares it with a
+`.changes/unreleased/*.yaml` fragment, added or changed since `<base>`, whose
+`Bump` is `major`. The script then names that fragment and exits 0. The
+`public SDK packages` job runs it against the first parent of the tested
+commit, which is the base branch on a pull request.
 
 `scripts/test-base-proto-compatibility.sh` builds fixture contracts with Buf
 and checks them as a pull request and its base, with and without the label.
@@ -527,7 +538,7 @@ The `ci-pr` jobs run in parallel where their inputs allow:
 | `test (shard N/4)` | The `ci` profile from the archive, split into four `hash` partitions |
 | `test tiers` | From the same archive: the nextest selector and read conformance lane checks, the paired wallet reader measurement, the ext4 protected-history tests, the `ci-postgres` profile with the standby replay tests on PostgreSQL 18 and 17 standbys, and the `ci-parity` and `ci-perf` profiles |
 | Pasta and LtHash16 parity | Assembly and portable backends on x86-64 and AArch64, including the Pasta runtime guard. Ready PRs run them for changes to their inputs. |
-| `public SDK packages` | The registry packages and an extracted consumer build |
+| `public SDK packages` | The public Rust API check against the base, the registry packages, and an extracted consumer build |
 
 All workflows follow these rules:
 
@@ -538,8 +549,8 @@ All workflows follow these rules:
   cache run can replace an older pending run.
 - **Every job has a timeout.** A hung job stops at its `timeout-minutes`.
 - **Tools come from checksum-pinned release assets.** No job compiles
-  `cargo-nextest`, `cargo-deny`, `cargo-machete`, `cargo-llvm-cov`, or
-  `cargo-mutants`. `scripts/install-ci-tool.sh <name>` reads
+  `cargo-nextest`, `cargo-deny`, `cargo-machete`, `cargo-llvm-cov`,
+  `cargo-mutants`, or `cargo-semver-checks`. `scripts/install-ci-tool.sh <name>` reads
   [`.github/ci-tools.lock`](../../.github/ci-tools.lock), verifies the
   archive's sha256 before extracting it, and installs the executable into
   `~/.cargo/bin`. To bump a tool, change its version, URL, and checksum
