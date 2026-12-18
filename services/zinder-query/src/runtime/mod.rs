@@ -19,7 +19,7 @@ use zinder_runtime::{
 };
 use zinder_source::{DEFAULT_NODE_HEALTH_POLL_INTERVAL_MS, ZebraJsonRpcSource};
 
-use self::listener::{QueryListener, serve_listener};
+use self::listener::{QueryListener, bind_before_traffic, serve_listener};
 use crate::{
     AdmittedIngestControl, ForwardedReadConfigSection, ForwardedReadLimit, NativeIndexGrpcAdapter,
     OrderedBroadcaster, WalletEndpointMetadata, WalletQueryApi, WalletServingPairConfig,
@@ -332,11 +332,15 @@ async fn serve_query(
     )
     .await?;
     let cancel = runtime.stopping();
-    let node_readiness_handle = query.spawn_node_readiness_probe(
-        serving_readiness.clone(),
-        node_poll_interval(&query_config),
-        cancel.clone(),
-    );
+    let (incoming, node_readiness_handle) =
+        bind_before_traffic(listener, query_config.listen_addr, || {
+            query.spawn_node_readiness_probe(
+                serving_readiness.clone(),
+                node_poll_interval(&query_config),
+                cancel.clone(),
+            )
+        })
+        .await?;
     let grpc_adapter = NativeIndexGrpcAdapter::new(query, endpoint_metadata)
         .with_traffic_readiness(readiness.clone())
         .with_shutdown(cancel.clone())
@@ -356,7 +360,7 @@ async fn serve_query(
     let server = serve_listener(
         &runtime,
         (servers.chain, Some(servers.wallet)),
-        listener,
+        incoming,
         &QueryListener::new(&query_config),
         &readiness,
     )?;
