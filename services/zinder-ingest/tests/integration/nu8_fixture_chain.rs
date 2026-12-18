@@ -6,11 +6,12 @@ use std::{collections::BTreeMap, error::Error, path::Path, sync::Arc};
 
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
+use zcash_primitives::transaction::bytes::TransactionBytes;
 use zinder_core::{
     BlockHeight, BlockId, CanonicalBlockFacts, CanonicalTransactionFacts, CompactBlock,
-    ConsensusBranchId, Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
-    TransactionVersion, TransparentInputFact, TransparentLock, TransparentOutPoint,
-    wire::encode_rpc_transaction_id_hex,
+    CompactShieldedAction, CompactTransaction, CompactTransparentInput, ConsensusBranchId, Network,
+    NetworkUpgradeActivation, NetworkUpgradeActivations, TransactionVersion, TransparentInputFact,
+    TransparentLock, TransparentOutPoint, wire::encode_rpc_transaction_id_hex,
 };
 use zinder_ingest::follow_canonical_tip;
 use zinder_proto::v1::ops::UpgradeNotDecodableDetail;
@@ -24,7 +25,9 @@ use zinder_testkit::{
 use super::canonical_follow::{
     RecordingParseableSource, SourceCall, publish_parseable_store, single_pass_follower,
 };
-use super::upgrade_park::{UNKNOWN_BRANCH, follower_to, report_once};
+use super::upgrade_park::{
+    NU8_BRANCH, UNKNOWN_BRANCH, follower_to, report_after_recheck, report_once,
+};
 
 mod spent_outputs;
 mod wallet_follow;
@@ -138,6 +141,7 @@ async fn stored_and_served_nu8_facts_match_the_node() -> TestResult {
 
     assert_stored_transaction_facts(&chain, &stored)?;
     assert_post_quantum_outputs_and_spends(&chain, &store, &stored)?;
+    assert_served_ironwood_actions(&chain, &store)?;
     assert_version_7_fees(&chain, &store, &stored)
 }
 
@@ -238,49 +242,142 @@ fn node_post_quantum_inputs(
         .collect()
 }
 
-/// Checks that the served compact transaction carries only the script
-/// outputs, because a post-quantum output has no script.
-///
-/// A transaction whose transparent parts are all post-quantum has nothing a
-/// compact transaction carries, so it is not served.
-fn assert_served_outputs_are_scripts(
-    served: &CompactBlock,
-    stored_transaction: &CanonicalTransactionFacts,
+/// The served compact transaction with the ID the node reports in `oracle`.
+fn served_transaction<'a>(
+    served: &'a CompactBlock,
     oracle: &Nu8TransactionOracle,
-) {
+) -> TestResult<&'a CompactTransaction> {
+    Ok(served
+        .transactions()
+        .iter()
+        .find(|transaction| transaction.transaction_id == oracle.transaction_id)
+        .ok_or_else(|| {
+            format!(
+                "{} is not served",
+                encode_rpc_transaction_id_hex(oracle.transaction_id)
+            )
+        })?)
+}
+
+/// Checks every transparent input and output of the served compact
+/// transaction, script and post-quantum, against the node's.
+fn assert_served_transparent_parts(
+    served: &CompactBlock,
+    oracle: &Nu8TransactionOracle,
+) -> TestResult {
     let transaction_id = encode_rpc_transaction_id_hex(oracle.transaction_id);
-    let Some(served_transaction) = served.transactions().iter().find(|transaction| {
-        transaction.transaction_id == stored_transaction.public_facts.transaction_id
-    }) else {
-        assert!(
-            oracle.script_inputs.is_empty()
-                && oracle.script_outputs.is_empty()
-                && !oracle.post_quantum_outputs.is_empty(),
-            "{transaction_id} is not served"
-        );
-        return;
+    let compact = &served_transaction(served, oracle)?.data;
+    let spent_outpoints = |inputs: &[CompactTransparentInput]| {
+        inputs
+            .iter()
+            .map(|input| {
+                TransparentOutPoint::new(input.previous_transaction_id, input.previous_output_index)
+            })
+            .collect::<Vec<_>>()
     };
+    if !oracle.is_coinbase {
+        assert_eq!(
+            spent_outpoints(&compact.transparent_inputs),
+            oracle.script_inputs,
+            "served script inputs of {transaction_id}"
+        );
+    }
+    assert_eq!(
+        spent_outpoints(&compact.post_quantum_inputs),
+        oracle.post_quantum_inputs,
+        "served post-quantum inputs of {transaction_id}"
+    );
     assert_eq!(
         oracle.script_pub_keys.len(),
         oracle.script_outputs.len(),
         "node script outputs of {transaction_id}"
     );
-    let served_outputs = served_transaction
-        .data
-        .transparent_outputs
-        .iter()
-        .map(|output| (output.value_zat, output.script_pub_key.as_slice()))
-        .collect::<Vec<_>>();
-    let node_outputs = oracle
-        .script_outputs
-        .iter()
-        .zip(&oracle.script_pub_keys)
-        .map(|((_, value_zat), script_pub_key)| (*value_zat, script_pub_key.as_slice()))
-        .collect::<Vec<_>>();
     assert_eq!(
-        served_outputs, node_outputs,
-        "served outputs of {transaction_id}"
+        compact
+            .transparent_outputs
+            .iter()
+            .map(|output| (output.value_zat, output.script_pub_key.as_slice()))
+            .collect::<Vec<_>>(),
+        oracle
+            .script_outputs
+            .iter()
+            .zip(&oracle.script_pub_keys)
+            .map(|((_, value_zat), script_pub_key)| (*value_zat, script_pub_key.as_slice()))
+            .collect::<Vec<_>>(),
+        "served script outputs of {transaction_id}"
     );
+    assert_eq!(
+        compact
+            .post_quantum_outputs
+            .iter()
+            .map(|output| {
+                (
+                    output.value_zat,
+                    output.format,
+                    output.scheme,
+                    output.commitment,
+                )
+            })
+            .collect::<Vec<_>>(),
+        oracle
+            .post_quantum_outputs
+            .iter()
+            .map(|output| {
+                (
+                    output.value_zat,
+                    output.format,
+                    output.scheme,
+                    output.commitment,
+                )
+            })
+            .collect::<Vec<_>>(),
+        "served post-quantum outputs of {transaction_id}"
+    );
+    Ok(())
+}
+
+/// Checks the served Ironwood actions of every fixture transaction that has
+/// them against its wire bytes, because the node's answers do not list them.
+fn assert_served_ironwood_actions(chain: &Nu8Chain, store: &RocksDbCanonicalStore) -> TestResult {
+    for height in 127..=129 {
+        let raw_transaction = chain
+            .fixture
+            .transaction_bytes(BlockHeight::new(height), 1)?;
+        let wire = TransactionBytes::read(raw_transaction.as_slice())?;
+        let wire_actions = wire
+            .body()
+            .as_v7()
+            .and_then(|body| body.ironwood())
+            .ok_or("the fixture transaction has no Ironwood bundle")?
+            .actions()
+            .iter()
+            .map(|action| {
+                Ok(CompactShieldedAction {
+                    nullifier: *action.nullifier(),
+                    commitment: *action.cmx(),
+                    ephemeral_key: *action.ephemeral_key(),
+                    ciphertext: action
+                        .enc_ciphertext()
+                        .first_chunk()
+                        .copied()
+                        .ok_or("a note ciphertext is shorter than its compact prefix")?,
+                })
+            })
+            .collect::<TestResult<Vec<_>>>()?;
+        assert_ne!(wire_actions, Vec::<CompactShieldedAction>::new());
+        let served = served_compact_block(store, height)?;
+        assert_eq!(
+            served
+                .transactions()
+                .get(1)
+                .ok_or("the Ironwood transaction is not served")?
+                .data
+                .ironwood_actions,
+            wire_actions,
+            "served Ironwood actions at height {height}"
+        );
+    }
+    Ok(())
 }
 
 fn assert_post_quantum_outputs_and_spends(
@@ -290,12 +387,26 @@ fn assert_post_quantum_outputs_and_spends(
 ) -> TestResult {
     let mut post_quantum_outputs = 0_usize;
     let mut post_quantum_inputs = 0_usize;
+    let mut post_quantum_only_transactions = 0_usize;
     for height in chain.blocks.keys() {
         let facts = stored
             .get(&height.value())
             .ok_or_else(|| format!("no stored facts at height {}", height.value()))?;
         let served = served_compact_block(store, height.value())?;
-        for (position, oracle) in chain.fixture.oracles(*height).iter().enumerate() {
+        let oracles = chain.fixture.oracles(*height);
+        assert_eq!(
+            served
+                .transactions()
+                .iter()
+                .map(|transaction| (transaction.index, transaction.transaction_id))
+                .collect::<Vec<_>>(),
+            (0_u64..)
+                .zip(oracles.iter().map(|oracle| oracle.transaction_id))
+                .collect::<Vec<_>>(),
+            "served transactions at height {}",
+            height.value()
+        );
+        for (position, oracle) in oracles.iter().enumerate() {
             let stored_transaction = facts.transactions.get(position).ok_or_else(|| {
                 format!(
                     "no stored transaction {}",
@@ -306,10 +417,21 @@ fn assert_post_quantum_outputs_and_spends(
             let expected_inputs = node_post_quantum_inputs(oracle)?;
             assert_eq!(stored_transaction.post_quantum_inputs, expected_inputs);
             post_quantum_inputs += expected_inputs.len();
-            assert_served_outputs_are_scripts(&served, stored_transaction, oracle);
+            assert_served_transparent_parts(&served, oracle)?;
+            post_quantum_only_transactions += usize::from(
+                !oracle.is_coinbase
+                    && oracle.script_inputs.is_empty()
+                    && oracle.script_outputs.is_empty()
+                    && !oracle.post_quantum_inputs.is_empty()
+                    && !oracle.post_quantum_outputs.is_empty(),
+            );
         }
     }
     assert_eq!((post_quantum_outputs, post_quantum_inputs), (14, 8));
+    assert!(
+        post_quantum_only_transactions > 0,
+        "the chain has a transaction whose transparent parts are all post-quantum"
+    );
 
     let spend = stored
         .get(&POST_QUANTUM_SPEND_HEIGHT)
@@ -359,23 +481,11 @@ fn assert_version_7_fees(
                 public_facts.zip233_amount_zat, oracle.zip233_amount_zat,
                 "stored ZIP 233 NSM amount of {transaction_id}"
             );
-            let served_transaction = served
-                .transactions()
-                .iter()
-                .find(|transaction| transaction.transaction_id == public_facts.transaction_id);
-            // A transaction with only post-quantum transparent parts is not
-            // served, so it carries no fee.
-            if let Some(served_transaction) = served_transaction {
-                assert_eq!(
-                    served_transaction.data.fee_zat, oracle.explicit_fee_zat,
-                    "served fee of {transaction_id}"
-                );
-            } else {
-                assert!(
-                    oracle.script_inputs.is_empty() && oracle.script_outputs.is_empty(),
-                    "{transaction_id}"
-                );
-            }
+            assert_eq!(
+                served_transaction(&served, oracle)?.data.fee_zat,
+                oracle.explicit_fee_zat,
+                "served fee of {transaction_id}"
+            );
             if let Some(fee_zat) = oracle.explicit_fee_zat {
                 paid_fees.push((height.value(), fee_zat));
             }
@@ -565,6 +675,77 @@ async fn the_writer_follows_across_the_nu8_activation_without_holding() -> TestR
         "the followed blocks hold version 7 transactions"
     );
     Ok(())
+}
+
+/// An unregistered bundle in the first NU8 block holds the writer on the last
+/// block below the activation.
+///
+/// The writer neither stops nor admits a block whose transaction IDs it cannot
+/// compute. Once the node serves a block there that
+/// this build decodes, the same writer follows the chain to its tip.
+#[tokio::test(start_paused = true)]
+async fn an_unregistered_bundle_at_the_nu8_activation_holds_the_writer_until_it_decodes()
+-> TestResult {
+    let chain = Nu8Chain::load()?;
+    let tip = chain.tip_height()?;
+    let temporary = tempdir()?;
+    let (store, source) = source_below_nu8(
+        &chain,
+        (*chain.activations).clone(),
+        &temporary.path().join("canonical"),
+    )
+    .await?;
+    let checkpoints = chain.fixture.tree_state_checkpoints()?;
+    let mut undecodable = chain.blocks.clone();
+    undecodable.insert(
+        NU8_ACTIVATION_HEIGHT,
+        chain
+            .fixture
+            .with_extra_coinbase_bundle(NU8_ACTIVATION_HEIGHT, 7)?,
+    );
+    source.replace_chain(undecodable, checkpoints.clone(), tip);
+
+    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+    let cancel = CancellationToken::new();
+    let follower = follower_to(&source, &chain.activations, tip, (&readiness, &cancel));
+    let drive = async {
+        let held = report_once(&readiness, |cause| {
+            matches!(cause, ReadinessCause::UpgradeNotDecodable { .. })
+        })
+        .await?;
+        source.replace_chain(chain.blocks.clone(), checkpoints.clone(), tip);
+        report_after_recheck(&readiness, |cause| *cause == ReadinessCause::Ready).await?;
+        TestResult::Ok(held)
+    };
+    // A writer that never holds or never resumes never reaches its target, so a
+    // failed wait stops it and the test reports that failure.
+    let drive = async {
+        let held = drive.await;
+        if held.is_err() {
+            cancel.cancel();
+        }
+        held
+    };
+    let (held, writer_exit) = tokio::join!(drive, follow_canonical_tip(store, follower));
+    let store = writer_exit?;
+    let held = held?;
+
+    assert_eq!(
+        held.cause.upgrade_not_decodable_detail(),
+        Some(UpgradeNotDecodableDetail {
+            height: NU8_ACTIVATION_HEIGHT.value(),
+            consensus_branch_id: NU8_BRANCH,
+            transaction_version: Some(7),
+        })
+    );
+    assert!(held.is_ready, "readers keep serving below the held block");
+    assert_eq!(held.current_height, Some(NU8_ACTIVATION_HEIGHT.value() - 1));
+    assert_eq!(readiness.writer_upgrade_park(), None);
+    assert_eq!(
+        store.event_fence().visible_tip(),
+        BlockId::new(tip, chain.fixture.tip()?.hash)
+    );
+    assert_stored_transaction_facts(&chain, &stored_facts(&store)?)
 }
 
 /// A node table that activates, above NU8, a branch neither decoding library

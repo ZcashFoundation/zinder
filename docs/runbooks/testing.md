@@ -992,8 +992,9 @@ Neither certified node runs an NU8 chain, so the NU8 checks use Zebra 8.0.0,
 which speaks the NU8 encoding Zinder decodes.
 [The verifier](../../scripts/verify-nu8-regtest.sh) checks served RPCs and
 routes. The live `zinder-ingest` tests compare the directly stored canonical
-facts and inspect the affected block range on each reorg branch. The live
-tests skip nodes that do not schedule NU8. The PR gate runs the
+facts and inspect the affected block range on each reorg branch. One reorg
+removes a post-quantum spend, and another replaces the NU8 activation block
+and the block below it. The live tests skip nodes that do not schedule NU8. The PR gate runs the
 node-independent `integration::nu8_comparison` regression tests.
 
 The `live regtest (zebra, NU8 verifier)` job in `live-tests` runs steps 1 to
@@ -1069,8 +1070,8 @@ The script prints one line per outcome from E1 to E16, each `pass`, `fail`,
 or `not run`, and exits 1 when any outcome fails. A request that fails, or an
 answer the script cannot read, is a mismatch for the check that sent it, never
 an empty answer. A `documented gap` line
-follows an outcome when the chain exercises a documented limit, such as
-post-quantum parts that compact blocks leave out; it never fails the run.
+follows an outcome when the chain exercises a documented limit, such as a
+transparent supply breakdown without node value pools; it never fails the run.
 Each mismatch prints as it happens and is also written to
 `.tmp/verify-nu8-regtest/mismatches.log`, next to `zinder.log`. The node's
 and Zinder's answers at each address step are kept under `checkpoints/`.

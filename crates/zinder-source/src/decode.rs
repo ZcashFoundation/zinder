@@ -47,9 +47,11 @@
 //!   carries.
 //! - A coinbase states its height and its lockbox deposits in its coinbase
 //!   bundle.
+//! - Its transparent bundle encodes a lock time only when it has a script or
+//!   post-quantum transparent input.
 //!
-//! Compact transaction data omits post-quantum inputs and outputs, because
-//! the lightwalletd protocol has no field for them.
+//! Compact transaction data lists post-quantum inputs and outputs apart from
+//! the script ones.
 //!
 //! [`decode_block`] checks the block's transaction IDs against its header
 //! Merkle root before it returns, so every decoded block a caller holds

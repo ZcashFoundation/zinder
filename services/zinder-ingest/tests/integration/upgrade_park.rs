@@ -42,7 +42,7 @@ use super::canonical_follow::{
 /// A consensus branch no build knows.
 pub(super) const UNKNOWN_BRANCH: u32 = 0xFFFF_FFF0;
 /// The NU8 consensus branch, which this build decodes.
-const NU8_BRANCH: u32 = 0x42E1_3092;
+pub(super) const NU8_BRANCH: u32 = 0x42E1_3092;
 /// The header field of an overwintered version 7 transaction.
 const VERSION_7_HEADER: u32 = 0x8000_0007;
 /// The version 7 version group ID this build decodes.
@@ -1200,7 +1200,9 @@ pub(super) async fn report_once(
     report_within(readiness, accepts, READINESS_DEADLINE).await
 }
 
-async fn report_after_recheck(
+/// Waits as [`report_once`] does, past the next time a held writer reads its
+/// node again.
+pub(super) async fn report_after_recheck(
     readiness: &ComposedReadiness,
     accepts: impl Fn(&ReadinessCause) -> bool,
 ) -> Result<ReadinessReport, Box<dyn std::error::Error>> {

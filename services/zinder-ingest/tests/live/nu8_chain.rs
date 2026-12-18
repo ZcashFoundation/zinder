@@ -3,7 +3,7 @@
 //! The node must schedule NU8 and hold a chain past it whose version 7
 //! transactions fund and spend a post-quantum coin, as the Testing Runbook's
 //! NU8 verification section describes. A node whose upgrade table has no NU8,
-//! or whose tip is still below it, makes both tests log and return, so the
+//! or whose tip is still below it, makes every test log and return, so the
 //! Zebra 7.3.0 and Zakura 1.9.1 lanes skip them.
 //!
 //! Each test runs the production canonical writer from genesis. Construction
@@ -59,12 +59,12 @@ use crate::common::{
 const TIP_FOLLOW_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Smallest reorg window of the test stores.
 const MIN_REORG_WINDOW_BLOCKS: u32 = 100;
-/// Bounds every writer wait of one test, and everything the reorg test does
+/// Bounds every writer wait of one test, and everything a reorg test does
 /// before it restores the node, counted from the writer's start.
 ///
 /// It stays well below the 10-minute kill window `.config/nextest.toml`
 /// grants `live::nu8_chain`, so a stalled writer or node fails the test, and
-/// the reorg test still reconsiders the blocks it invalidated before the
+/// a reorg test still reconsiders the blocks it invalidated before the
 /// runner kills it.
 const SCENARIO_DEADLINE: Duration = Duration::from_secs(300);
 /// Longest wait for one writer status answer.
@@ -99,28 +99,62 @@ async fn follower_follows_reorgs_that_remove_and_restore_a_post_quantum_spend() 
     let Some(node) = Nu8Node::probe(&env).await? else {
         return Ok(());
     };
-    let writer = LiveWriter::start(&env, &node)?;
-    let mut invalidated = Vec::new();
-    let reorgs = tokio::time::timeout_at(tokio::time::Instant::from_std(writer.deadline), async {
+    run_reorg_scenario(&env, &node, async |writer, invalidated| {
         let tip = writer.wait_for_node_tip(&env).await?;
         let spend_height = newest_post_quantum_spend_height(&env, node.nu8_height, tip.height)
             .await?
             .ok_or_else(|| eyre!("no block from NU8 to the tip spends a post-quantum coin"))?;
-        let depth = tip.height.value() - spend_height.value() + 1;
-        ensure!(
-            depth < node.reorg_window_blocks,
-            "a {depth}-block reorg exceeds the {}-block window",
-            node.reorg_window_blocks
-        );
-        reorganize_out_and_back(&env, &node, &writer, spend_height, &mut invalidated).await
+        node.ensure_window_holds_reorg_from(spend_height, &tip)?;
+        reorganize_out_and_back(&env, &node, writer, spend_height, invalidated).await
     })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "live test; see CLAUDE.md §Live Node Tests"]
+async fn follower_follows_a_reorg_that_replaces_the_nu8_activation_and_back() -> Result<()> {
+    let _guard = init();
+    let Some(env) = require_live_for(&[Network::ZcashRegtest])? else {
+        return Ok(());
+    };
+    let Some(node) = Nu8Node::probe(&env).await? else {
+        return Ok(());
+    };
+    run_reorg_scenario(&env, &node, async |writer, invalidated| {
+        ensure!(
+            node.nu8_height.value() >= 2,
+            "NU8 activates at {}, so the block below it is genesis, which a node cannot invalidate",
+            node.nu8_height.value()
+        );
+        let tip = writer.wait_for_node_tip(&env).await?;
+        let fork_height = BlockHeight::new(node.nu8_height.value() - 1);
+        node.ensure_window_holds_reorg_from(fork_height, &tip)?;
+        reorganize_across_nu8_and_back(&env, &node, writer, fork_height, invalidated).await
+    })
+    .await
+}
+
+/// Runs `reorgs` against a writer that follows the node, then reconsiders
+/// every block it left invalidated, whether it finished, failed, or ran out
+/// of time.
+async fn run_reorg_scenario(
+    env: &LiveTestEnv,
+    node: &Nu8Node,
+    reorgs: impl AsyncFnOnce(&LiveWriter, &mut Vec<String>) -> Result<()>,
+) -> Result<()> {
+    let writer = LiveWriter::start(env, node)?;
+    let mut invalidated = Vec::new();
+    let reorgs = tokio::time::timeout_at(
+        tokio::time::Instant::from_std(writer.deadline),
+        reorgs(&writer, &mut invalidated),
+    )
     .await
     .unwrap_or_else(|_| {
         Err(eyre!(
             "the reorgs did not finish before the {SCENARIO_DEADLINE:?} scenario deadline"
         ))
     });
-    let restored = reconsider_newest_first(&env, &invalidated).await;
+    let restored = reconsider_newest_first(env, &invalidated).await;
     reorgs?;
     restored?;
 
@@ -189,19 +223,7 @@ async fn reorganize_out_and_back(
         first_invalidated_height = first_invalidated_height.value(),
         "checking the affected reorg range"
     );
-    // Mine from wherever the node is to one block above the original tip.
-    let rewound_tip = node_tip(env).await?;
-    let blocks_to_mine = (original_tip.height.value() + 1)
-        .saturating_sub(rewound_tip.height.value())
-        .max(1);
-    regtest_generate_blocks(env, blocks_to_mine).await?;
-    let replaced_tip = writer.wait_for_node_tip(env).await?;
-    ensure!(
-        replaced_tip.height > original_tip.height,
-        "the replacement branch ends at {}, not above the original tip {}",
-        replaced_tip.height.value(),
-        original_tip.height.value()
-    );
+    let replaced_tip = mine_past(env, writer, &original_tip).await?;
     ensure!(
         block_spending_any(env, node.nu8_height, &spent)
             .await?
@@ -214,19 +236,117 @@ async fn reorganize_out_and_back(
         .assert_visible_chain_matches_node(env, first_invalidated_height, replaced_tip.height)
         .await?;
 
-    let replacement = rpc_block_hash_at_height(env, spend_height.value()).await?;
-    rpc_reconsider_block(env, &original).await?;
-    invalidated.retain(|block_hash| *block_hash != original);
+    restore_and_extend(
+        env,
+        writer,
+        &OriginalBranch {
+            tip: original_tip,
+            invalidated_block: original,
+            invalidated_height: spend_height,
+            first_replaced_height: first_invalidated_height,
+        },
+        invalidated,
+    )
+    .await
+}
+
+/// Replaces every block from `fork_height`, below NU8, with a longer branch
+/// the node mines across the activation, then returns to the original blocks
+/// and extends them.
+///
+/// The writer reverts the version 6 coinbase below the activation and every
+/// version 7 block above it, and its stored chain must match the node's on
+/// each branch.
+async fn reorganize_across_nu8_and_back(
+    env: &LiveTestEnv,
+    node: &Nu8Node,
+    writer: &LiveWriter,
+    fork_height: BlockHeight,
+    invalidated: &mut Vec<String>,
+) -> Result<()> {
+    let original_tip = node_tip(env).await?;
+    let original = rpc_block_hash_at_height(env, fork_height.value()).await?;
+    let original_activation = rpc_block_hash_at_height(env, node.nu8_height.value()).await?;
+    invalidated.push(original.clone());
+    rpc_invalidate_block(env, &original).await?;
+    let replaced_tip = mine_past(env, writer, &original_tip).await?;
+    ensure!(
+        rpc_block_hash_at_height(env, node.nu8_height.value()).await? != original_activation,
+        "the node kept its NU8 activation block"
+    );
+    writer.assert_no_upgrade_hold()?;
+    writer
+        .assert_visible_chain_matches_node(env, fork_height, replaced_tip.height)
+        .await?;
+    restore_and_extend(
+        env,
+        writer,
+        &OriginalBranch {
+            tip: original_tip,
+            invalidated_block: original,
+            invalidated_height: fork_height,
+            first_replaced_height: fork_height,
+        },
+        invalidated,
+    )
+    .await
+}
+
+/// Mines from wherever the node is to one block above `original_tip`, and
+/// waits for the writer to reach that tip.
+async fn mine_past(
+    env: &LiveTestEnv,
+    writer: &LiveWriter,
+    original_tip: &NodeTip,
+) -> Result<NodeTip> {
+    let rewound_tip = node_tip(env).await?;
+    let blocks_to_mine = (original_tip.height.value() + 1)
+        .saturating_sub(rewound_tip.height.value())
+        .max(1);
+    regtest_generate_blocks(env, blocks_to_mine).await?;
+    let replaced_tip = writer.wait_for_node_tip(env).await?;
+    ensure!(
+        replaced_tip.height > original_tip.height,
+        "the replacement branch ends at {}, not above the original tip {}",
+        replaced_tip.height.value(),
+        original_tip.height.value()
+    );
+    Ok(replaced_tip)
+}
+
+/// The branch a reorg replaced, and where.
+struct OriginalBranch {
+    tip: NodeTip,
+    /// Block whose invalidation removed the branch.
+    invalidated_block: String,
+    invalidated_height: BlockHeight,
+    /// Lowest height at which any block was invalidated.
+    first_replaced_height: BlockHeight,
+}
+
+/// Returns the node from the replacement branch to the shorter `original`
+/// branch, then extends that past the replacement, checking the writer after
+/// each.
+async fn restore_and_extend(
+    env: &LiveTestEnv,
+    writer: &LiveWriter,
+    original: &OriginalBranch,
+    invalidated: &mut Vec<String>,
+) -> Result<()> {
+    let replacement = rpc_block_hash_at_height(env, original.invalidated_height.value()).await?;
+    rpc_reconsider_block(env, &original.invalidated_block).await?;
+    invalidated.retain(|block_hash| *block_hash != original.invalidated_block);
     invalidated.push(replacement.clone());
     rpc_invalidate_block(env, &replacement).await?;
     let restored_tip = writer.wait_for_node_tip(env).await?;
     ensure!(
-        restored_tip == original_tip,
-        "the node returned to {restored_tip:?}, not the original tip {original_tip:?}"
+        restored_tip == original.tip,
+        "the node returned to {restored_tip:?}, not the original tip {:?}",
+        original.tip
     );
     writer.assert_no_upgrade_hold()?;
     writer
-        .assert_visible_chain_matches_node(env, first_invalidated_height, restored_tip.height)
+        .assert_visible_chain_matches_node(env, original.first_replaced_height, restored_tip.height)
         .await?;
 
     regtest_generate_blocks(env, 2).await?;
@@ -234,7 +354,7 @@ async fn reorganize_out_and_back(
     invalidated.retain(|block_hash| *block_hash != replacement);
     let extended_tip = writer.wait_for_node_tip(env).await?;
     ensure!(
-        extended_tip.height.value() == original_tip.height.value() + 2,
+        extended_tip.height.value() == original.tip.height.value() + 2,
         "reconsidering the shorter replacement branch moved the node to {extended_tip:?}"
     );
     writer.assert_no_upgrade_hold()
@@ -272,17 +392,29 @@ impl Nu8Node {
             return Ok(None);
         }
         // Construction stops one window below the tip; reaching below NU8
-        // leaves the activation to the follower.
+        // leaves the activation to the follower. The window also holds a
+        // replacement, one block longer than the original, of every block
+        // from the one below NU8.
         let reorg_window_blocks = MIN_REORG_WINDOW_BLOCKS.max(
             tip.value()
                 .saturating_sub(nu8_height.value())
-                .saturating_add(2),
+                .saturating_add(3),
         );
         Ok(Some(Self {
             activations,
             nu8_height,
             reorg_window_blocks,
         }))
+    }
+
+    fn ensure_window_holds_reorg_from(&self, height: BlockHeight, tip: &NodeTip) -> Result<()> {
+        let depth = tip.height.value() - height.value() + 1;
+        ensure!(
+            depth < self.reorg_window_blocks,
+            "a {depth}-block reorg exceeds the {}-block window",
+            self.reorg_window_blocks
+        );
+        Ok(())
     }
 }
 
