@@ -6,7 +6,7 @@
 #
 # Usage: build-stage.sh --binaries DIR --out FILE.tar.zst [--upload gs://BUCKET/PATH.tar.zst]
 #   DIR holds the unified `zinder` binary (or legacy standalone role binaries
-#   `zinder-ingest`, `zinder-wallet-projector`, `zinder-query`, `zinder-lightwalletd`,
+#   `zinder-ingest`, `zinder-projector`, `zinder-query`, `zinder-compat-lightwalletd`,
 #   and `zinder-explorer` when reproducing a historical pinned release).
 set -euo pipefail
 
@@ -37,7 +37,7 @@ mkdir -p "$stage/bin" "$stage/tools" "$stage/guest" "$stage/proto-all"
 if [[ -x "$binaries/zinder" ]]; then
   install -m 0755 "$binaries/zinder" "$stage/bin/zinder"
 else
-  for b in zinder-ingest zinder-wallet-projector zinder-query zinder-lightwalletd zinder-explorer; do
+  for b in zinder-ingest zinder-projector zinder-query zinder-compat-lightwalletd zinder-explorer; do
     install -m 0755 "$binaries/$b" "$stage/bin/$b"
   done
 fi

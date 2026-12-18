@@ -218,6 +218,21 @@ def free_port():
         return s.getsockname()[1]
 
 
+def refusal_interface(binary):
+    binary_name = Path(binary).name
+    if binary_name == 'zinder':
+        for role, env_prefix in (('lightwalletd', 'ZINDER_LIGHTWALLETD__'),
+                                 ('compat-lightwalletd', 'ZINDER_COMPAT__')):
+            probe = subprocess.run([binary, 'run', role, '--help'],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            if probe.returncode == 0:
+                return [binary, 'run', role], env_prefix
+        return [binary, 'run', 'lightwalletd'], 'ZINDER_LIGHTWALLETD__'
+    if binary_name == 'zinder-compat-lightwalletd':
+        return [binary], 'ZINDER_COMPAT__'
+    return [binary], 'ZINDER_LIGHTWALLETD__'
+
+
 def refusal(args, trusted_key):
     """Starts the reader's configuration with a different, valid publisher key and expects refusal."""
     work = Path(tempfile.mkdtemp(prefix='refusal-', dir=args.out))
@@ -229,13 +244,11 @@ def refusal(args, trusted_key):
         if wrong.read_bytes() == Path(trusted_key).read_bytes():
             raise ProbeError('generated the trusted key by chance')
         log = work / 'reader.log'
-        env = [f'ZINDER_LIGHTWALLETD__SHIELDED_HISTORY__PUBLISHER_KEY={wrong}',
-               f'ZINDER_LIGHTWALLETD__LISTEN_ADDR=127.0.0.1:{free_port()}', f'ZINDER_OPS__LISTEN_ADDR=127.0.0.1:{free_port()}',
+        reader_cmd, env_prefix = refusal_interface(args.refusal_binary)
+        env = [f'{env_prefix}SHIELDED_HISTORY__PUBLISHER_KEY={wrong}',
+               f'{env_prefix}LISTEN_ADDR=127.0.0.1:{free_port()}', f'ZINDER_OPS__LISTEN_ADDR=127.0.0.1:{free_port()}',
                f'ZINDER_STORAGE__SECONDARY_PATH={work}/canonical-secondary',
                f'ZINDER_WALLET__SECONDARY_PATH={work}/wallet-secondary']
-        reader_cmd = ([args.refusal_binary, 'run', 'lightwalletd']
-                      if Path(args.refusal_binary).name == 'zinder'
-                      else [args.refusal_binary])
         command = ['timeout', '-k', '10', str(args.refusal_timeout), 'env', *env,
                    *reader_cmd, '--config', args.refusal_config]
         if args.run_as:

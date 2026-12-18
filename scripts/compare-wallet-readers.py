@@ -87,27 +87,35 @@ def reader_ports():
         return grpc.getsockname()[1], ops.getsockname()[1]
 
 
-_UNIFIED_READER_CAPABLE = {}
+_READER_INTERFACE = {}
+
+
+def reader_interface(binary, environment):
+    key = str(binary)
+    if key not in _READER_INTERFACE:
+        interface = ([binary], "compat")
+        for role, section in (("lightwalletd", "lightwalletd"), ("compat-lightwalletd", "compat")):
+            probe = subprocess.run(
+                [key, "run", role, "--help"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=environment,
+                check=False,
+            )
+            if probe.returncode == 0:
+                interface = ([binary, "run", role], section)
+                break
+        _READER_INTERFACE[key] = interface
+    return _READER_INTERFACE[key]
 
 
 def reader_command(binary, environment):
-    key = str(binary)
-    if key not in _UNIFIED_READER_CAPABLE:
-        probe = subprocess.run(
-            [key, "run", "lightwalletd", "--help"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=environment,
-            check=False,
-        )
-        _UNIFIED_READER_CAPABLE[key] = probe.returncode == 0
-    return [binary, "run", "lightwalletd"] if _UNIFIED_READER_CAPABLE[key] else [binary]
+    return reader_interface(binary, environment)[0]
 
 
 def start_reader(stack, name, binary, scratch, evidence, ready, environment, cpu_list):
     grpc, ops = reader_ports()
-    reader_cmd = reader_command(binary, environment)
-    compat_section = "lightwalletd" if _UNIFIED_READER_CAPABLE[str(binary)] else "compat"
+    reader_cmd, compat_section = reader_interface(binary, environment)
     config = scratch / f"{name}.toml"
     config.write_text(f"""[network]
 name = "zcash-regtest"
