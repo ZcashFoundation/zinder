@@ -717,6 +717,15 @@ async fn an_unregistered_bundle_at_the_nu8_activation_holds_the_writer_until_it_
         report_after_recheck(&readiness, |cause| *cause == ReadinessCause::Ready).await?;
         TestResult::Ok(held)
     };
+    // A writer that never holds or never resumes never reaches its target, so a
+    // failed wait stops it and the test reports that failure.
+    let drive = async {
+        let held = drive.await;
+        if held.is_err() {
+            cancel.cancel();
+        }
+        held
+    };
     let (held, writer_exit) = tokio::join!(drive, follow_canonical_tip(store, follower));
     let store = writer_exit?;
     let held = held?;
