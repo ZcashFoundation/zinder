@@ -46,7 +46,3 @@ When a replacement commits, the best-chain indexes no longer hold the displaced 
 - **A smaller default, such as 300 blocks.** Any value below the node's bound still parks on reorgs the node can produce.
 - **Restart the container after a park.** The restarted writer parks on the same reorg, and clients get refused connections instead of a typed refusal.
 - **Capture displaced blocks later in the Explorer.** It races the atomic replacement and can mix epochs.
-
-## Revision history
-
-- 2026-12-13. Decision 6 extends the sticky halt to PostgreSQL, which keeps it in the store, and decision 8 parks a fork below settlement that exhausts the replacement budget during discovery.

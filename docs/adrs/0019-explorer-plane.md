@@ -106,9 +106,3 @@ Methods, capabilities, and response fields are described in
   already use canonical indexes.
 - **Height-ordered scans for time ranges.** They cannot prove completeness
   when header times repeat or go backwards.
-
-## Revision history
-
-- 2026-12-13. Decisions 1 and 2 name the `explorer-query` and `explorer-materializer` roles, the `zinder-explorer-query` and `zinder-explorer-views` packages, and `WalletIndex`, following [ADR-0027](0027-plugin-architecture.md) decision 16.
-- 2026-12-13. Decisions 2 and 3 take Explorer freshness from the writer-attested `ChainFreshness` and coverage of [ADR-0027](0027-plugin-architecture.md) instead of the Explorer's own node observation, and name the materialized tip.
-- 2026-11-29. Decision 2 names `zinder-materializer` as the view writer and links its enablement to ADR-0023. Decision 6 states the continuation rule the Explorer implements and links the planned paging contract. The consequences scope rebuildability to block-derived views.

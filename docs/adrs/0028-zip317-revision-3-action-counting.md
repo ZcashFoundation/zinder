@@ -94,9 +94,3 @@ Because Zinder computes `logical_actions` and `zip317_conventional_fee_zat` dire
 - **Bump `CONTRACT_REVISION`, `bench` `POSTGRES_SCHEMA_VERSION`, or `CURRENT_ARTIFACT_SCHEMA_VERSION`:** `TransactionComponentCounts` on the gRPC wire omits byte sizes, `logical_actions` retains its ZIP 317 contract, bench PostgreSQL tables hold opaque segment blobs rather than inline `TransactionComponentCounts`, and artifact envelopes are unchanged.
 - **Compute materialized-view aggregates on the Explorer read path:** forces views such as `block_summary` and `conventional_fee_distribution` to persist raw transparent byte sizes per transaction instead of pre-aggregated rollups.
 - **Wait for the first `zebra-chain` release containing Zebra `#12885`:** couples Zinder's canonical schema change and `zcash_primitives 0.32.0` alignment to `zebra-chain`'s pending breaking release even though Zinder owns its own action-counting and fee calculations.
-
-## Revision history
-
-- 2026-12-15. Decision 6 checks the two admitted versions explicitly so a PostgreSQL-only layout change leaves RocksDB stores readable.
-
-- 2026-12-15. Updated Context, Decisions 8 and 9, Evidence, and Consequences after advancing the workspace pins to `zebra-chain 20.0.0` (Zebra `8.0.0`, which includes `#12878` `NU8_LEGACY_INPUT_BYTE_WEIGHT = 5` and `#12885`) and released `zcash_primitives 0.32.0` / `zcash_protocol 0.12.0`.

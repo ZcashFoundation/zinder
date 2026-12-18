@@ -13,8 +13,10 @@ number.
 
 Every decision an ADR adds or revises fills in the Evidence section, so a
 reader can tell a measured limit from a chosen tolerance and knows what would
-reopen it. Decisions written before the section existed gain an entry when
-they are next revised.
+reopen it.
+
+An ADR states the current decision in the present tense and carries no
+revision log. Git history records how a decision changed.
 
 ## Template
 
