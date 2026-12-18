@@ -201,6 +201,21 @@ pub async fn inspect_canonical_store(
     inspect_canonical_store_within(&pool, deadline).await
 }
 
+/// Inspects the wallet schema `pool_config` names without changing it.
+///
+/// A wallet keeps the same header and ledger tables as the canonical store,
+/// in its own schema, so this is [`inspect_canonical_store`] on that schema.
+/// Assess the observation with [`crate::wallet_schema_support`].
+///
+/// # Errors
+///
+/// As [`inspect_canonical_store`].
+pub async fn inspect_wallet_store(
+    pool_config: &PostgresPoolConfig,
+) -> Result<StoreObservation, PostgresStoreError> {
+    inspect_canonical_store(pool_config).await
+}
+
 impl PostgresProbePool {
     /// Inspects this pool's canonical schema without changing it, reusing
     /// pooled connections. See [`inspect_canonical_store`].
@@ -380,12 +395,17 @@ async fn observe(
         }
         return Ok(StoreObservation::new(contents));
     };
-    let journal = if header.identity() == StoreIdentity::Canonical {
-        read_canonical_ledger(txn, scope, &header_table, ledger_table, header).await?
+    let keeps_ledger = matches!(
+        header.identity(),
+        StoreIdentity::Canonical | StoreIdentity::Wallet
+    );
+    let journal = if keeps_ledger {
+        read_store_ledger(txn, scope, &header_table, ledger_table, header).await?
     } else {
-        // Only the canonical store keeps a ledger. The decision refuses the
-        // identity before it looks at any journal; a ledger beside a derived
-        // header is still reported, never hidden, and is never read.
+        // Only the canonical store and the wallet keep a ledger. The
+        // decision refuses any other identity before it looks at a journal;
+        // a ledger beside such a header is still reported, never hidden, and
+        // is never read.
         ledger_journal(ledger_table.is_some())
     };
     Ok(StoreObservation::new(StoreContents::Header(header))
@@ -437,14 +457,14 @@ const fn ledger_journal(present: bool) -> JournalState {
     }
 }
 
-/// Reads the ledger of a store whose header is canonical, locking it only
-/// now, immediately before the read, and after the header, which stays
-/// locked.
+/// Reads the ledger of a store whose header is a canonical store's or a
+/// wallet's, locking it only now, immediately before the read, and after the
+/// header, which stays locked.
 ///
-/// A canonical header without a readable ledger cannot show that no step is
+/// Such a header without a readable ledger cannot show that no step is
 /// unfinished. Reporting the journal as unreadable keeps the identity and
 /// network checks ahead of it.
-async fn read_canonical_ledger(
+async fn read_store_ledger(
     txn: &Transaction<'_>,
     scope: &Scope<'_>,
     header_table: &SnapshotTable,

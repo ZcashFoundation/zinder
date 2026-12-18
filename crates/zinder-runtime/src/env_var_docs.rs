@@ -2315,7 +2315,11 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
         used_by: &["zinder migrate"],
         requirement: Requirement::ConditionalOn("zinder migrate apply"),
         sensitive: true,
-        description: "PostgreSQL connection URL (`postgres://...`) of the schema owner. Only \
+        description: "PostgreSQL connection URL (`postgres://...`) of the schema owner. Its \
+                      role is a member of the role that owns the canonical schema's \
+                      `store_header`. Under the `wallet` profile it is also a member of the \
+                      one that owns the wallet schema's, because `zinder migrate apply` then \
+                      upgrades both. Only \
                       `zinder migrate apply` reads it, and `zinder index` and `zinder serve` pass \
                       it to no role. Mutually exclusive with \
                       `ZINDER_STORAGE__POSTGRES__MIGRATE_URL_PATH`. Redacted in structured logs.",

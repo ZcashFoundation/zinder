@@ -70,21 +70,39 @@ use zinder_wallet_projection::{
 use crate::PostgresStoreError;
 use crate::canonical_admission::require_empty_in_txn;
 use crate::connection::PostgresClientPool;
-use crate::schema::{render_store_header_ddl, schema_has_non_fence_rows, validate_schema_name};
-use crate::schema_inspection::HEADER_TABLE;
-use crate::wallet_admission::{admit_wallet_in_txn, wallet_schema_support};
+use crate::schema::{
+    render_ledger_ddl, render_store_header_ddl, schema_has_non_fence_rows, validate_schema_name,
+};
+use crate::schema_inspection::{HEADER_TABLE, LEDGER_TABLE};
+use crate::schema_upgrade::wallet_schema_support;
+use crate::wallet_admission::admit_wallet_in_txn;
 
-/// Version of the PostgreSQL wallet rows, recorded in `wallet_control` and
-/// checked by every pinned read.
+/// The PostgreSQL wallet schema this binary builds and reads, recorded in
+/// `wallet_control` and required by every pinned read and writer commit.
 ///
-/// It equals the schema in `store_header`. Every wallet schema change rebuilds
-/// the wallet, so the two move together, and a read pinned before its schema
-/// was dropped and rebuilt at another version fails instead of decoding it.
-pub const WALLET_SCHEMA_FORMAT_VERSION: i32 = 1;
+/// It equals the schema in `store_header`. A build records it, and a schema
+/// step's finishing transaction updates `wallet_control` with the header. A
+/// read pinned before a step finished, or before its schema was dropped and
+/// rebuilt at another version, therefore fails instead of decoding rows of
+/// another schema.
+pub const WALLET_SCHEMA_FORMAT_VERSION: i32 = if cfg!(zinder_migration_rehearsal) {
+    2
+} else {
+    1
+};
 
-/// [`WALLET_SCHEMA_FORMAT_VERSION`] as `u16`, matching
-/// [`WALLET_PROJECTION_SCHEMA_VERSION`].
-pub const WALLET_SCHEMA_FORMAT_VERSION_U16: u16 = WALLET_PROJECTION_SCHEMA_VERSION;
+/// [`WALLET_SCHEMA_FORMAT_VERSION`] as `u16`. A release without a wallet step
+/// records [`WALLET_PROJECTION_SCHEMA_VERSION`].
+pub const WALLET_SCHEMA_FORMAT_VERSION_U16: u16 = if cfg!(zinder_migration_rehearsal) {
+    2
+} else {
+    WALLET_PROJECTION_SCHEMA_VERSION
+};
+
+/// The table the migration rehearsal's sample wallet step adds. It holds each
+/// settled block's hash by height, as `settled_block_hash` does.
+#[cfg(zinder_migration_rehearsal)]
+pub(crate) const WALLET_REHEARSAL_TABLE: &str = "rehearsal_settled_block";
 
 /// Number of settled address-history entries packed into one full
 /// `settled_address_tx_chunk` row (`K = 128`).
@@ -128,8 +146,8 @@ const fn const_bytes_eq(left: &[u8], right: &[u8]) -> bool {
 }
 
 const _: () = {
-    assert!(WALLET_SCHEMA_FORMAT_VERSION == WALLET_PROJECTION_SCHEMA_VERSION as i32);
-    assert!(WALLET_SCHEMA_FORMAT_VERSION_U16 == 1);
+    assert!(WALLET_SCHEMA_FORMAT_VERSION == WALLET_SCHEMA_FORMAT_VERSION_U16 as i32);
+    assert!(WALLET_PROJECTION_SCHEMA_VERSION == 1);
     assert!(WALLET_VALUE_ENCODING_VERSION == 1);
     assert!(const_bytes_eq(
         WALLET_STORE_IDENTITY_STR.as_bytes(),
@@ -149,7 +167,8 @@ const _: () = {
 };
 
 /// Data and control tables of a PostgreSQL wallet projection schema, which its
-/// writer mutates. The owner's `store_header` is separate.
+/// writer mutates. The owner's `store_header` and `schema_migrations` are
+/// separate.
 ///
 /// Includes `wallet_writer_fence` because both projection commits and
 /// displaced-block pruning lock and validate the writer lease row before
@@ -167,6 +186,8 @@ pub const WALLET_REQUIRED_TABLES: &[&str] = &[
     "live_spent_output",
     "live_address_transaction",
     "live_address_balance_delta",
+    #[cfg(zinder_migration_rehearsal)]
+    WALLET_REHEARSAL_TABLE,
 ];
 
 /// Suffixes of required secondary and partial indexes in a wallet projection schema.
@@ -246,7 +267,8 @@ pub struct WalletRolePrivilegeSpec {
     /// Privileges granted on the wallet schema namespace.
     pub wallet_schema_privileges: &'static str,
     /// Privileges granted on all tables in [`WALLET_REQUIRED_TABLES`]. Every
-    /// runtime role only reads the owner's `store_header`.
+    /// runtime role only reads the owner's `store_header` and
+    /// `schema_migrations`.
     pub wallet_table_privileges: &'static str,
     /// Privileges granted on the canonical schema namespace.
     pub canonical_schema_privileges: &'static str,
@@ -399,6 +421,8 @@ fn render_wallet_tables_ddl(wallet: &str, network: Network) -> String {
         "{}\n\
          {}\n\
          {}\n\
+         {}\n\
+         {}\n\
          {}",
         render_store_header_ddl(
             wallet,
@@ -406,9 +430,47 @@ fn render_wallet_tables_ddl(wallet: &str, network: Network) -> String {
             &wallet_schema_support(),
             network,
         ),
+        render_ledger_ddl(wallet),
+        render_owner_written_tables_ddl(wallet),
         render_control_and_fence_ddl(wallet),
         render_settled_tables_ddl(wallet),
         render_live_window_ddl(wallet),
+    )
+}
+
+/// Leaves every role but the owner with at most `SELECT` on the header and
+/// the ledger.
+///
+/// [`render_wallet_role_grants_ddl`] gives the wallet writer `INSERT`,
+/// `UPDATE`, `DELETE`, and `TRUNCATE` on every table the owner creates later
+/// in the schema, and an operator's own default privileges can grant more,
+/// such as PostgreSQL 17's `MAINTAIN`. An owner that creates the wallet's
+/// tables again after such grants would otherwise hand the writer both
+/// tables. Each privilege is revoked by the name the catalog lists it under,
+/// so none a newer server adds is left.
+fn render_owner_written_tables_ddl(wallet: &str) -> String {
+    format!(
+        "DO $zinder$
+DECLARE granted record;
+BEGIN
+    FOR granted IN
+        SELECT DISTINCT c.relname, g.grantee, g.privilege_type
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        CROSS JOIN LATERAL pg_catalog.aclexplode(c.relacl) g
+        WHERE n.nspname = '{wallet}'
+          AND c.relname IN ('{HEADER_TABLE}', '{LEDGER_TABLE}')
+          AND g.grantee <> c.relowner
+          AND g.privilege_type <> 'SELECT'
+    LOOP
+        EXECUTE pg_catalog.format(
+            'REVOKE %s ON %I.%I FROM %s',
+            granted.privilege_type, '{wallet}', granted.relname,
+            CASE granted.grantee WHEN 0 THEN 'PUBLIC'
+                ELSE pg_catalog.quote_ident(pg_catalog.pg_get_userbyid(granted.grantee)) END);
+    END LOOP;
+END
+$zinder$;"
     )
 }
 
@@ -557,11 +619,12 @@ pub fn render_wallet_role_grants_ddl(
          ALTER SCHEMA {wallet} OWNER TO {owner};\n\
          {wallet_ownership}\n\
          ALTER TABLE {wallet}.{HEADER_TABLE} OWNER TO {owner};\n\
+         ALTER TABLE {wallet}.{LEDGER_TABLE} OWNER TO {owner};\n\
          GRANT ALL PRIVILEGES ON SCHEMA {wallet} TO {owner};\n\
          GRANT USAGE ON SCHEMA {wallet} TO {writer}, {reader};\n\
          GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON {wallet_tables} TO {writer};\n\
          GRANT SELECT ON {reader_wallet_tables} TO {reader};\n\
-         GRANT SELECT ON {wallet}.{HEADER_TABLE} TO {writer}, {reader};\n\
+         GRANT SELECT ON {wallet}.{HEADER_TABLE}, {wallet}.{LEDGER_TABLE} TO {writer}, {reader};\n\
          ALTER DEFAULT PRIVILEGES FOR ROLE {owner} IN SCHEMA {wallet} \
              GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON TABLES TO {writer};\n\
          GRANT USAGE ON SCHEMA {canonical} TO {writer}, {reader};\n\
@@ -704,7 +767,7 @@ fn render_control_and_fence_ddl(wallet: &str) -> String {
         "CREATE TABLE {wallet}.wallet_control (
     id SMALLINT PRIMARY KEY CHECK (id = 1),
     store_identity TEXT NOT NULL CHECK (store_identity = '{WALLET_STORE_IDENTITY_STR}'),
-    schema_version INT4 NOT NULL CHECK (schema_version = {WALLET_SCHEMA_FORMAT_VERSION}),
+    schema_version INT4 NOT NULL CHECK (schema_version >= 1),
     value_encoding_version INT4 NOT NULL CHECK (value_encoding_version = {WALLET_VALUE_ENCODING_VERSION}),
     network_id INT4 NOT NULL CHECK (network_id IN ({net_mainnet}, {net_testnet}, {net_regtest})),
     canonical_contract_identity TEXT NOT NULL CHECK (canonical_contract_identity = '{REQUIRED_CANONICAL_CONTRACT_IDENTITY}' AND octet_length(canonical_contract_identity) BETWEEN 1 AND 65535),
@@ -902,8 +965,25 @@ CREATE TABLE {wallet}.settled_address_balance (
 CREATE TABLE {wallet}.settled_block_hash (
     height INT8 PRIMARY KEY CHECK (height BETWEEN 0 AND 4294967295),
     block_hash BYTEA NOT NULL UNIQUE CHECK (octet_length(block_hash) = 32)
+);{rehearsal}",
+        rehearsal = render_rehearsal_table_ddl(wallet),
+    )
+}
+
+/// The table the rehearsal's sample step adds, which a wallet built at the
+/// rehearsal's schema has from the start.
+#[cfg(zinder_migration_rehearsal)]
+fn render_rehearsal_table_ddl(wallet: &str) -> String {
+    format!(
+        "\n\nCREATE TABLE {wallet}.{WALLET_REHEARSAL_TABLE} (
+    height INT8 PRIMARY KEY, block_hash BYTEA NOT NULL
 );"
     )
+}
+
+#[cfg(not(zinder_migration_rehearsal))]
+const fn render_rehearsal_table_ddl(_wallet: &str) -> &'static str {
+    ""
 }
 
 fn render_live_window_ddl(wallet: &str) -> String {
@@ -1073,8 +1153,8 @@ mod tests {
         if row.store_identity != WALLET_STORE_IDENTITY_STR {
             return Err("store_identity mismatch");
         }
-        if row.schema_version != WALLET_SCHEMA_FORMAT_VERSION {
-            return Err("schema_version mismatch");
+        if row.schema_version < 1 {
+            return Err("schema_version below the baseline");
         }
         if row.value_encoding_version != i32::from(WALLET_VALUE_ENCODING_VERSION) {
             return Err("value_encoding_version mismatch");
@@ -1575,7 +1655,7 @@ mod tests {
     fn control_ddl_contains_head_check_constraints() -> Result<(), PostgresStoreError> {
         let ddl = render_wallet_schema_ddl("w_s", "c_s", Network::ZcashRegtest)?;
         for required_fragment in [
-            "schema_version = 1",
+            "schema_version >= 1",
             "value_encoding_version = 1",
             "store_identity = 'wallet'",
             "canonical_contract_identity = 'canonical'",
@@ -1617,7 +1697,7 @@ mod tests {
         assert!(check_control_row_model(&valid_ready).is_ok());
 
         let mutations: [fn(&mut ControlRowModel); 11] = [
-            |row| row.schema_version = 5,
+            |row| row.schema_version = 0,
             |row| row.canonical_contract_identity = "other".to_owned(),
             |row| row.build_state = BUILD_STATE_BUILDING,
             |row| row.ready = None,

@@ -273,10 +273,13 @@ fn render_header_ddl(schema: &str, network: Network) -> String {
         &canonical_schema_support(),
         network,
     );
-    format!(
-        "{header}
+    format!("{header}\n\n{}", render_ledger_ddl(schema))
+}
 
-        CREATE TABLE {schema}.{LEDGER_TABLE} (
+/// The migration ledger of the store in `schema`, with no step recorded.
+pub(crate) fn render_ledger_ddl(schema: &str) -> String {
+    format!(
+        "CREATE TABLE {schema}.{LEDGER_TABLE} (
             from_schema INT4 NOT NULL,
             to_schema INT4 PRIMARY KEY CHECK (to_schema > from_schema),
             compat_floor INT4 NOT NULL,

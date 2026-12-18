@@ -15,7 +15,7 @@ use zinder_wallet_projection::{
 
 use crate::PostgresStoreError;
 use crate::connection::PostgresClientPool;
-use crate::wallet_admission::admit_wallet_in_txn;
+use crate::wallet_admission::{admit_wallet_in_txn, recheck_wallet_writer_in_txn};
 use crate::wallet_schema::{
     BUILD_STATE_BUILDING, BUILD_STATE_READY, WALLET_ADDRESS_TX_CHUNK_ENTRIES,
     WALLET_PACKED_ENTRY_BYTES, WALLET_REQUIRED_TABLES, WALLET_SCHEMA_FORMAT_VERSION,
@@ -32,6 +32,15 @@ use zinder_wallet_projection::{
     REQUIRED_CANONICAL_CONTRACT_IDENTITY, REQUIRED_CANONICAL_FACTS_DIGEST_VERSION,
     REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION, REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION,
 };
+
+/// The tables that record each settled block's hash by height. The migration
+/// rehearsal's sample step adds a second one, which every settlement then
+/// writes with the first.
+const SETTLED_BLOCK_HASH_TABLES: &[&str] = &[
+    "settled_block_hash",
+    #[cfg(zinder_migration_rehearsal)]
+    crate::wallet_schema::WALLET_REHEARSAL_TABLE,
+];
 
 pub(crate) async fn claim_wallet_writer_fence(
     pool: &PostgresClientPool,
@@ -70,6 +79,7 @@ pub(crate) async fn claim_wallet_writer_fence(
                         PostgresStoreError::sql("inserting wallet_writer_fence", &err)
                     })?;
                 if let Some(row) = inserted {
+                    recheck_wallet_writer_in_txn(&txn, &schema).await?;
                     let term = i64_to_u64(row.get(0), "lease_term")?;
                     return Ok((txn, term));
                 }
@@ -101,6 +111,7 @@ pub(crate) async fn claim_wallet_writer_fence(
                         expected_term: 0,
                         reason: crate::error::ACTIVE_WALLET_FENCE_HELD_REASON.to_owned(),
                     })?;
+                recheck_wallet_writer_in_txn(&txn, &schema).await?;
                 let term = i64_to_u64(updated.get(0), "lease_term")?;
                 Ok((txn, term))
             })
@@ -325,17 +336,19 @@ pub(crate) async fn initialize_checkpointed_wallet_store(
             if let WalletProjectionBuildState::Ready(ready) = &control.build_state {
                 let height = u32_to_i64(ready.settled_tip.height.value());
                 let hash = ready.settled_tip.hash.as_bytes();
-                txn.execute_typed(
-                    &format!(
-                        "INSERT INTO {schema}.settled_block_hash (height, block_hash)
-                         VALUES ($1, $2)"
-                    ),
-                    &[(&height, Type::INT8), (&hash.as_slice(), Type::BYTEA)],
-                )
-                .await
-                .map_err(|err| {
-                    PostgresStoreError::sql("inserting checkpoint settled_block_hash", &err)
-                })?;
+                for table in SETTLED_BLOCK_HASH_TABLES {
+                    txn.execute_typed(
+                        &format!(
+                            "INSERT INTO {schema}.{table} (height, block_hash)
+                             VALUES ($1, $2)"
+                        ),
+                        &[(&height, Type::INT8), (&hash.as_slice(), Type::BYTEA)],
+                    )
+                    .await
+                    .map_err(|err| {
+                        PostgresStoreError::sql("inserting checkpoint settled_block_hash", &err)
+                    })?;
+                }
             }
             Ok((txn, ()))
         })
@@ -1196,18 +1209,20 @@ async fn settle_existing_live_blocks(
     let start_excl = u32_to_i64(old_settled.value());
     let end_incl = u32_to_i64(settle_end.value());
 
-    txn.execute_typed(
-        &format!(
-            "INSERT INTO {schema}.settled_block_hash (height, block_hash)
-             SELECT height, block_hash
-             FROM {schema}.live_block
-             WHERE displaced = FALSE AND height > $1 AND height <= $2
-             ORDER BY height ASC"
-        ),
-        &[(&start_excl, Type::INT8), (&end_incl, Type::INT8)],
-    )
-    .await
-    .map_err(|err| PostgresStoreError::sql("settling block_hash rows", &err))?;
+    for table in SETTLED_BLOCK_HASH_TABLES {
+        txn.execute_typed(
+            &format!(
+                "INSERT INTO {schema}.{table} (height, block_hash)
+                 SELECT height, block_hash
+                 FROM {schema}.live_block
+                 WHERE displaced = FALSE AND height > $1 AND height <= $2
+                 ORDER BY height ASC"
+            ),
+            &[(&start_excl, Type::INT8), (&end_incl, Type::INT8)],
+        )
+        .await
+        .map_err(|err| PostgresStoreError::sql("settling block_hash rows", &err))?;
+    }
 
     txn.execute_typed(
         &format!(
@@ -1694,18 +1709,22 @@ async fn apply_newly_settled_replay_blocks(
     }
     if !settled_hashes_h.is_empty() {
         let hash_slices: Vec<&[u8]> = settled_hashes_b.iter().map(<[u8; 32]>::as_slice).collect();
-        txn.execute_typed(
-            &format!(
-                "INSERT INTO {schema}.settled_block_hash (height, block_hash)
-                 SELECT * FROM unnest($1::int8[], $2::bytea[])"
-            ),
-            &[
-                (&settled_hashes_h, Type::INT8_ARRAY),
-                (&hash_slices, Type::BYTEA_ARRAY),
-            ],
-        )
-        .await
-        .map_err(|err| PostgresStoreError::sql("inserting settled replay block hashes", &err))?;
+        for table in SETTLED_BLOCK_HASH_TABLES {
+            txn.execute_typed(
+                &format!(
+                    "INSERT INTO {schema}.{table} (height, block_hash)
+                     SELECT * FROM unnest($1::int8[], $2::bytea[])"
+                ),
+                &[
+                    (&settled_hashes_h, Type::INT8_ARRAY),
+                    (&hash_slices, Type::BYTEA_ARRAY),
+                ],
+            )
+            .await
+            .map_err(|err| {
+                PostgresStoreError::sql("inserting settled replay block hashes", &err)
+            })?;
+        }
     }
 
     let settled_spent_keys: BTreeSet<WalletOutpointKey> = batch

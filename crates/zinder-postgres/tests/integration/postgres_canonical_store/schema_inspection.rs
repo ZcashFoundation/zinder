@@ -238,6 +238,17 @@ fn wallet_header() -> Result<StoreHeader> {
     .ok_or_else(|| eyre!("invalid header"))
 }
 
+/// The header of a store that keeps no ledger.
+fn views_header() -> Result<StoreHeader> {
+    StoreHeader::new(
+        StoreIdentity::MaterializedViews,
+        NETWORK,
+        schema_version(1)?,
+        schema_version(1)?,
+    )
+    .ok_or_else(|| eyre!("invalid header"))
+}
+
 fn canonical_header(schema: u16, floor: u16) -> Result<StoreHeader> {
     StoreHeader::new(
         StoreIdentity::Canonical,
@@ -2928,9 +2939,10 @@ async fn inspect_during(
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
-async fn only_a_canonical_header_needs_its_ledger_readable() -> Result<()> {
+async fn only_a_header_that_keeps_a_ledger_needs_it_readable() -> Result<()> {
     let env = PostgresTestEnv::setup("inspect_ledger_grant").await?;
-    env.provision_header("wallet", regtest_name(), 1, 1).await?;
+    env.provision_header("materialized-views", regtest_name(), 1, 1)
+        .await?;
     env.record_step(1, 2, 1, false).await?;
     let (role, config) = create_login_role(&env, "ledger_grant").await?;
     let outcome = ledger_grant_cases(&env, &role, &config).await;
@@ -2957,7 +2969,7 @@ async fn ledger_grant_cases(
             .is_err()
     );
     let regtest = regtest_name();
-    let wallet = wallet_header()?;
+    let views = views_header()?;
     let replace = "DELETE FROM {schema}.store_header;";
     let header =
         |rows: &str| format!("{replace} INSERT INTO {{schema}}.store_header VALUES {rows}");
@@ -2969,15 +2981,15 @@ async fn ledger_grant_cases(
         ))
         .with_journal(JournalState::Unreadable)
     };
-    // A header that is not canonical, or not one valid row, is classified
-    // without ever locking or reading the ledger, so the same observation
-    // comes back as for the owner. That holds for a defective header that
-    // names this store, and for one that names another network.
+    // A header of a store that keeps no ledger, or one that is not one valid
+    // row, is classified without ever locking or reading the ledger, so the
+    // same observation comes back as for the owner. That holds for a defective
+    // header that names this store, and for one that names another network.
     let cases = [
         (
             "derived",
-            header(&format!("(1, 'wallet', '{regtest}', 1, 1)")),
-            StoreObservation::new(StoreContents::Header(wallet))
+            header(&format!("(1, 'materialized-views', '{regtest}', 1, 1)")),
+            StoreObservation::new(StoreContents::Header(views))
                 .with_journal(JournalState::Unreadable)
                 .with_rebuild(RebuildState::Absent),
         ),

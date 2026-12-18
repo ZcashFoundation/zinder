@@ -2,9 +2,10 @@
 //!
 //! They include outcomes that inspecting a real store cannot reach:
 //! inspection measures neither free space nor inputs, and this binary
-//! declares no migration steps, and it inspects only the canonical store,
-//! so no real store reaches an online step, an interrupted promotion, a
-//! rebuild trigger, staged source evidence, or a replacement request.
+//! declares no migration steps, and it inspects only the canonical store and
+//! the PostgreSQL wallet schema, so no real store reaches an online step, an
+//! interrupted promotion, a rebuild trigger, staged source evidence, or a
+//! replacement request.
 
 use serde_json::{Value as JsonDocument, json};
 use std::num::NonZeroU64;

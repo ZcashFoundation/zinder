@@ -1,17 +1,20 @@
-//! In-place schema upgrades of a provisioned canonical schema.
+//! In-place schema upgrades of a provisioned canonical schema and of a wallet
+//! schema.
 
 use secrecy::SecretString;
 use zinder_core::Network;
 use zinder_store::schema_admission::{ReasonCode, RefusalReason, SchemaVersion};
 
 use super::{
-    BATCH_ROWS, CanonicalSchemaUpgrade, StepRun, TableBackfill, canonical_schema_support, steps,
-    support_with, upgrade_with,
+    BATCH_ROWS, SchemaUpgrade, StepRun, StepScope, TableBackfill, UpgradedStore,
+    canonical_schema_support, support_with, upgrade_with, wallet_schema_support,
 };
 use crate::{
     PostgresPoolConfig, PostgresStoreError, canonical_admission::admit_writer,
     connection::PostgresClientPool, schema::provision_schema,
 };
+
+const CANONICAL: UpgradedStore = UpgradedStore::Canonical;
 
 const NETWORK: Network = Network::ZcashRegtest;
 const HEADERS: i64 = 5;
@@ -45,7 +48,89 @@ fn sample_steps() -> eyre::Result<Vec<TableBackfill>> {
 
 #[test]
 fn the_steps_of_this_binary_form_one_chain() {
-    assert_eq!(support_with(&steps()), Some(canonical_schema_support()));
+    assert_eq!(
+        support_with(CANONICAL, &CANONICAL.steps()),
+        Some(canonical_schema_support())
+    );
+    let wallet = UpgradedStore::Wallet;
+    assert_eq!(
+        support_with(wallet, &wallet.steps()),
+        Some(wallet_schema_support())
+    );
+}
+
+/// Every wallet step raises the floor to its target.
+///
+/// Pinned reads and writer commits require `wallet_control.schema_version`
+/// to equal this binary's schema, which holds for every wallet the header
+/// admits only under that rule.
+#[test]
+fn this_binary_opens_a_wallet_only_at_its_own_schema() {
+    let support = wallet_schema_support();
+    assert_eq!(support.compat_floor(), support.schema());
+    assert_eq!(
+        i32::from(support.schema().get()),
+        crate::WALLET_SCHEMA_FORMAT_VERSION
+    );
+}
+
+/// Gives `schema` and every table in it to a new role that is no superuser,
+/// so row-level security can apply to the store's owner.
+async fn give_to_plain_owner(client: &tokio_postgres::Client, schema: &str) -> eyre::Result<()> {
+    client
+        .batch_execute(&format!(
+            "DROP ROLE IF EXISTS {schema}_owner;
+             CREATE ROLE {schema}_owner NOSUPERUSER;
+             ALTER SCHEMA {schema} OWNER TO {schema}_owner;
+             DO $$ DECLARE owned record; BEGIN
+                 FOR owned IN SELECT tablename FROM pg_tables WHERE schemaname = '{schema}' LOOP
+                     EXECUTE format('ALTER TABLE {schema}.%I OWNER TO {schema}_owner',
+                                    owned.tablename);
+                 END LOOP;
+             END $$;"
+        ))
+        .await?;
+    Ok(())
+}
+
+/// Lets the owner of `{schema}.{table}` see only its first two rows.
+fn hide_rows_from_owner_sql(schema: &str, table: &str) -> String {
+    format!(
+        "CREATE POLICY first_rows ON {schema}.{table} USING (height <= 2);
+         ALTER TABLE {schema}.{table} ENABLE ROW LEVEL SECURITY;
+         ALTER TABLE {schema}.{table} FORCE ROW LEVEL SECURITY;"
+    )
+}
+
+/// Whether `outcome` is PostgreSQL's `insufficient_privilege` refusal.
+///
+/// With `row_security` off, a statement that a row-level security policy
+/// would filter fails with it. The roles these tests run as hold every grant
+/// the statement needs, so no missing grant reports the same code.
+fn is_row_security_refusal<Output>(outcome: &Result<Output, PostgresStoreError>) -> bool {
+    matches!(
+        outcome,
+        Err(PostgresStoreError::Sql { code: Some(code), .. }) if code == "42501"
+    )
+}
+
+/// The grants `{schema}.{table}` carries for every role but its owner.
+const GRANTS_SQL: &str = "SELECT coalesce(string_agg(
+         pg_get_userbyid(g.grantee) || ':' || g.privilege_type || ':' || g.is_grantable, ','
+         ORDER BY g.grantee, g.privilege_type), '')
+     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+     CROSS JOIN LATERAL aclexplode(c.relacl) g
+     WHERE n.nspname = $1 AND c.relname = $2 AND g.grantee <> c.relowner";
+
+async fn grants(
+    client: &tokio_postgres::Client,
+    schema: &str,
+    table: &str,
+) -> eyre::Result<String> {
+    Ok(client
+        .query_one(GRANTS_SQL, &[&schema, &table])
+        .await?
+        .get(0))
 }
 
 struct UpgradeEnv {
@@ -100,7 +185,10 @@ impl UpgradeEnv {
     async fn cleanup(self) -> eyre::Result<()> {
         zinder_testkit::postgres::drop_test_schema(&self.client, &self.schema).await?;
         self.client
-            .batch_execute(&format!("DROP ROLE {}_reader", self.schema))
+            .batch_execute(&format!(
+                "DROP ROLE {schema}_reader; DROP ROLE IF EXISTS {schema}_owner",
+                schema = self.schema
+            ))
             .await?;
         Ok(())
     }
@@ -146,18 +234,18 @@ async fn an_owner_upgrade_runs_every_step() -> eyre::Result<()> {
     let env = UpgradeEnv::setup("all").await?;
     let steps = sample_steps()?;
     assert_eq!(
-        upgrade_with(&env.config, NETWORK, &[]).await?,
-        CanonicalSchemaUpgrade::NotNeeded
+        upgrade_with(CANONICAL, &env.config, NETWORK, &[]).await?,
+        SchemaUpgrade::NotNeeded
     );
     let target = SchemaVersion::new(3).ok_or_else(|| eyre::eyre!("schema zero"))?;
     assert_eq!(
-        upgrade_with(&env.config, NETWORK, &steps).await?,
-        CanonicalSchemaUpgrade::Finished(target)
+        upgrade_with(CANONICAL, &env.config, NETWORK, &steps).await?,
+        SchemaUpgrade::Finished(target)
     );
     env.assert_upgraded().await?;
     assert_eq!(
-        upgrade_with(&env.config, NETWORK, &steps).await?,
-        CanonicalSchemaUpgrade::NotNeeded
+        upgrade_with(CANONICAL, &env.config, NETWORK, &steps).await?,
+        SchemaUpgrade::NotNeeded
     );
     // The floor now refuses this binary, which knows only schema 1.
     assert!(matches!(
@@ -177,7 +265,10 @@ async fn an_owner_upgrade_fences_both_writers_and_continues() -> eyre::Result<()
     let backfill = steps.first().ok_or_else(|| eyre::eyre!("no first step"))?;
     let run = StepRun {
         pool: &env.pool,
-        schema: env.schema.clone(),
+        scope: StepScope {
+            store: CANONICAL,
+            schema: env.schema.clone(),
+        },
         network: NETWORK,
         backfill,
         to: 2,
@@ -223,7 +314,11 @@ async fn an_owner_upgrade_fences_both_writers_and_continues() -> eyre::Result<()
         "height, block_hash",
     )
     .ok_or_else(|| eyre::eyre!("invalid step"))?;
-    assert!(upgrade_with(&env.config, NETWORK, &[other]).await.is_err());
+    assert!(
+        upgrade_with(CANONICAL, &env.config, NETWORK, &[other])
+            .await
+            .is_err()
+    );
     // A second owner that planned the same step before it was recorded.
     assert!(matches!(
         run.begin(&steps).await,
@@ -235,7 +330,103 @@ async fn an_owner_upgrade_fences_both_writers_and_continues() -> eyre::Result<()
         Err(PostgresStoreError::SerializationFailure { .. })
     ));
 
-    upgrade_with(&env.config, NETWORK, &steps).await?;
+    upgrade_with(CANONICAL, &env.config, NETWORK, &steps).await?;
     env.assert_upgraded().await?;
     env.cleanup().await
 }
+
+/// `FORCE ROW LEVEL SECURITY` applies a policy to the table's owner. A step
+/// that read through it would count and copy only the rows the policy shows.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn an_owner_upgrade_fails_when_a_policy_hides_source_rows() -> eyre::Result<()> {
+    let env = UpgradeEnv::setup("rls").await?;
+    give_to_plain_owner(&env.client, &env.schema).await?;
+    env.client
+        .batch_execute(&hide_rows_from_owner_sql(&env.schema, "block_header"))
+        .await?;
+    let steps = sample_steps()?;
+
+    let hidden = upgrade_with(CANONICAL, &env.config, NETWORK, &steps).await;
+    assert!(is_row_security_refusal(&hidden), "{hidden:?}");
+    for (sql, expected) in [
+        ("SELECT count(*) FROM {schema}.schema_migrations", 0),
+        ("SELECT schema_version::int8 FROM {schema}.store_header", 1),
+        (
+            "SELECT count(*) FROM pg_tables WHERE schemaname = '{schema}' \
+             AND tablename = 'test_parent'",
+            0,
+        ),
+    ] {
+        assert_eq!(env.number(sql).await?, expected, "{sql}");
+    }
+
+    // A policy that appears after the step began fails its copy and its
+    // final count the same way.
+    let unforce = format!(
+        "ALTER TABLE {}.block_header NO FORCE ROW LEVEL SECURITY",
+        env.schema
+    );
+    env.client.batch_execute(&unforce).await?;
+    let backfill = steps.first().ok_or_else(|| eyre::eyre!("no first step"))?;
+    let run = StepRun {
+        pool: &env.pool,
+        scope: StepScope {
+            store: CANONICAL,
+            schema: env.schema.clone(),
+        },
+        network: NETWORK,
+        backfill,
+        to: 2,
+    };
+    run.begin(&steps).await?;
+    env.client
+        .batch_execute(&unforce.replace("NO FORCE", "FORCE"))
+        .await?;
+    assert!(is_row_security_refusal(&run.copy_batch().await));
+    assert!(is_row_security_refusal(&run.finish().await));
+    assert_eq!(
+        env.number("SELECT count(*) FROM {schema}.test_parent")
+            .await?,
+        0
+    );
+
+    env.client.batch_execute(&unforce).await?;
+    upgrade_with(CANONICAL, &env.config, NETWORK, &steps).await?;
+    env.assert_upgraded().await?;
+    env.cleanup().await
+}
+
+/// The owner's default privileges can grant more on a new table than its
+/// source table carries. The step's table keeps none of it.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn an_owner_upgrade_gives_a_table_exactly_its_source_grants() -> eyre::Result<()> {
+    let env = UpgradeEnv::setup("grants").await?;
+    env.client
+        .batch_execute(&format!(
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA {schema}
+                 GRANT ALL ON TABLES TO {schema}_reader, PUBLIC;
+             GRANT INSERT ON {schema}.block_header TO {schema}_reader WITH GRANT OPTION;",
+            schema = env.schema
+        ))
+        .await?;
+    upgrade_with(CANONICAL, &env.config, NETWORK, &sample_steps()?).await?;
+
+    let source = grants(&env.client, &env.schema, "block_header").await?;
+    assert_eq!(
+        source,
+        format!("{0}_reader:INSERT:true,{0}_reader:SELECT:false", env.schema)
+    );
+    for target in ["test_parent", "test_time"] {
+        assert_eq!(
+            grants(&env.client, &env.schema, target).await?,
+            source,
+            "{target}"
+        );
+    }
+    env.cleanup().await
+}
+
+#[path = "schema_upgrade_tests/wallet.rs"]
+mod wallet;

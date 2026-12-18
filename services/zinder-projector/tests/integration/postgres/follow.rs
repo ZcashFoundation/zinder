@@ -126,16 +126,16 @@ pub(super) async fn append_canonical_block(
     Ok((fence.chain_epoch_id(), fence.chain_event_sequence()))
 }
 
-struct ForkReplacementBundle {
-    facts: Vec<CanonicalBlockFacts>,
-    build_blocks: Vec<(
+pub(super) struct ForkReplacementBundle {
+    pub(super) facts: Vec<CanonicalBlockFacts>,
+    pub(super) build_blocks: Vec<(
         CanonicalBuildBlock,
         Vec<zinder_store::CanonicalBuildSubtreeRoot>,
     )>,
     fixture: ChainFixture,
 }
 
-fn build_fork_replacement_blocks(
+pub(super) fn build_fork_replacement_blocks(
     activations: &NetworkUpgradeActivations,
     common_ancestor: BlockId,
     end_height: u32,

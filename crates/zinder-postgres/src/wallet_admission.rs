@@ -6,33 +6,38 @@
 //! `wallet_control`, under the shared [`zinder_store::schema_admission`]
 //! decision.
 //!
-//! A wallet has no upgrade steps and no staged copy: it is rebuilt from
-//! canonical history in an empty schema. A header this binary does not read
-//! is therefore refused, where the shared decision would have a role wait
-//! for the owner to prepare a replacement.
+//! The schema owner upgrades a wallet in place where this binary declares a
+//! step from the stored schema, and records the step in the wallet's own
+//! `schema_migrations` ledger. A role that meets such a wallet, or one whose
+//! step is unfinished, waits with
+//! [`PostgresStoreError::SchemaAdmissionWait`] and opens again once the owner
+//! finishes.
+//!
+//! The one-query checks hold only while the header and the ledger are plain
+//! tables with row-level security off, as on the canonical store. A policy
+//! could hide an unfinished step from the role that asks, so any other wallet
+//! is inspected in full with `row_security` off, which fails the read for a
+//! role a policy filters.
+//!
+//! A wallet has no staged copy: without a step it is rebuilt from canonical
+//! history in an empty schema. A header this binary neither reads nor
+//! upgrades is therefore refused, where the shared decision would have a
+//! role wait for the owner to prepare a replacement.
 
 use tokio_postgres::Transaction;
 use tokio_postgres::types::Type;
 use zinder_core::Network;
 use zinder_store::schema_admission::{
-    AdmissionContext, AdmissionRole, Disposition, SchemaSupport, SchemaVersion, StoreContents,
-    StoreEngine, StoreIdentity, StoreObservation,
+    AdmissionContext, AdmissionRole, Disposition, ReasonCode, StoreContents, StoreIdentity,
+    StoreObservation,
 };
 
 use crate::PostgresStoreError;
+use crate::canonical_admission::admission_tables_are_plain_sql;
 use crate::schema_inspection::{HEADER_TABLE, LEDGER_TABLE, inspect_canonical_store_in_txn};
-use crate::wallet_schema::WALLET_SCHEMA_FORMAT_VERSION_U16;
-
-// A pinned read checks the version in `wallet_control`, so it must be the
-// header's schema.
-const _: () = assert!(SchemaVersion::BASELINE.get() == WALLET_SCHEMA_FORMAT_VERSION_U16);
+use crate::schema_upgrade::wallet_schema_support;
 
 const OPERATION: &str = "admitting postgres wallet schema";
-
-/// The wallet schema this binary builds and reads.
-pub(crate) const fn wallet_schema_support() -> SchemaSupport {
-    SchemaSupport::baseline(StoreEngine::Postgres, StoreIdentity::Wallet)
-}
 
 /// Admits the wallet schema `schema` for `role` as the first statements of
 /// `txn`, and returns `false` for a schema that is missing or holds nothing.
@@ -63,12 +68,16 @@ pub(crate) async fn admit_wallet_in_txn(
     open_or_refuse(schema, assessment.disposition(role)).map(|()| true)
 }
 
-/// Turns a disposition on a wallet that holds something into an open or a
-/// final refusal. Nothing a role could wait for ever happens to such a wallet.
+/// Turns a disposition on a wallet that holds something into an open, a wait
+/// for the schema owner's step, or a final refusal. The owner's step is the
+/// only work a role waits for on such a wallet.
 fn open_or_refuse(schema: &str, disposition: Disposition) -> Result<(), PostgresStoreError> {
     match disposition {
         Disposition::Open(_) => Ok(()),
         Disposition::Refuse(reason) => Err(PostgresStoreError::SchemaAdmissionRefused { reason }),
+        Disposition::Wait(
+            code @ (ReasonCode::MigrationRequired | ReasonCode::MigrationInProgress),
+        ) => Err(PostgresStoreError::SchemaAdmissionWait { code }),
         Disposition::Perform(_)
         | Disposition::Wait(_)
         | Disposition::CheckInputs(_)
@@ -81,8 +90,11 @@ fn open_or_refuse(schema: &str, disposition: Disposition) -> Result<(), Postgres
     }
 }
 
-/// Whether the header is a wallet's on `network` that this binary reads, with
-/// no migration ledger beside it.
+/// Whether the header is a wallet's on `network` that this binary reads, and
+/// its ledger records no unfinished step and none past the header.
+///
+/// One statement reads both tables, so they come from one snapshot. It holds
+/// only for tables no row-level security policy can filter.
 async fn header_admits(
     txn: &Transaction<'_>,
     schema: &str,
@@ -91,16 +103,16 @@ async fn header_admits(
     let sql_error = |error| PostgresStoreError::sql(OPERATION, &error);
     let header = format!("{schema}.{HEADER_TABLE}");
     let ledger = format!("{schema}.{LEDGER_TABLE}");
-    let header_alone: bool = txn
+    let both_exist: bool = txn
         .query_typed_one(
             "SELECT pg_catalog.to_regclass($1) IS NOT NULL \
-                AND pg_catalog.to_regclass($2) IS NULL",
+                AND pg_catalog.to_regclass($2) IS NOT NULL",
             &[(&header, Type::TEXT), (&ledger, Type::TEXT)],
         )
         .await
         .map_err(sql_error)?
         .get(0);
-    if !header_alone {
+    if !both_exist {
         return Ok(false);
     }
     let binary = i32::from(wallet_schema_support().schema().get());
@@ -109,8 +121,14 @@ async fn header_admits(
             &format!(
                 "SELECT pg_catalog.count(*) = 1 AND pg_catalog.bool_and( \
                      identity = $1 AND network = $2 \
-                     AND compat_floor <= $3 AND schema_version >= $3) \
-                 FROM ONLY {header}"
+                     AND compat_floor <= $3 AND schema_version >= $3 \
+                     AND NOT EXISTS ( \
+                         SELECT 1 FROM ONLY {ledger} step \
+                         WHERE step.finished_at IS NULL \
+                            OR step.to_schema > store.schema_version)) \
+                        AND {plain} \
+                 FROM ONLY {header} store",
+                plain = admission_tables_are_plain_sql(schema),
             ),
             &[
                 (&StoreIdentity::Wallet.as_str(), Type::TEXT),
@@ -127,42 +145,162 @@ async fn header_admits(
     Ok(admitted == Some(true))
 }
 
+/// Requires, inside the transaction that just took the wallet's fence row,
+/// that the header still admits this binary's writer and no step is
+/// unfinished.
+///
+/// The schema owner takes the fence row before it records a step, so a claim
+/// that passes this check either commits before the step begins, and the step
+/// then ends its term, or waits for the step's first transaction and fails
+/// here. The projector's open already admitted the wallet on its network, so
+/// this check reads the schema alone.
+///
+/// One query decides for plain tables. Where row-level security is enabled
+/// on the header or the ledger, the full inspection decides instead.
+///
+/// # Errors
+///
+/// Returns [`PostgresStoreError::SchemaAdmissionWait`] while a step is
+/// unfinished, and the admission's refusal for a header that no longer
+/// admits this binary.
+pub(crate) async fn recheck_wallet_writer_in_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+) -> Result<(), PostgresStoreError> {
+    let sql_error = |error| PostgresStoreError::sql(OPERATION, &error);
+    let no_wallet = || {
+        PostgresStoreError::admission(format!(
+            "wallet schema '{schema}' no longer holds a wallet this writer admits"
+        ))
+    };
+    let header = format!("{schema}.{HEADER_TABLE}");
+    let ledger = format!("{schema}.{LEDGER_TABLE}");
+    let both_exist: bool = txn
+        .query_typed_one(
+            "SELECT pg_catalog.to_regclass($1) IS NOT NULL \
+                AND pg_catalog.to_regclass($2) IS NOT NULL",
+            &[(&header, Type::TEXT), (&ledger, Type::TEXT)],
+        )
+        .await
+        .map_err(sql_error)?
+        .get(0);
+    if !both_exist {
+        return Err(no_wallet());
+    }
+    let binary = i32::from(wallet_schema_support().schema().get());
+    let row = txn
+        .query_typed_one(
+            &format!(
+                "SELECT (SELECT pg_catalog.count(*) = 1 AND pg_catalog.bool_and( \
+                             identity = $1 AND compat_floor <= $2 AND schema_version >= $2) \
+                         FROM ONLY {header}), \
+                        EXISTS (SELECT 1 FROM ONLY {ledger} WHERE finished_at IS NULL), \
+                        (SELECT pg_catalog.min(network) FROM ONLY {header}), \
+                        {plain}",
+                plain = admission_tables_are_plain_sql(schema),
+            ),
+            &[
+                (&StoreIdentity::Wallet.as_str(), Type::TEXT),
+                (&binary, Type::INT4),
+            ],
+        )
+        .await
+        .map_err(sql_error)?;
+    let (admitted, unfinished): (Option<bool>, bool) = (row.get(0), row.get(1));
+    // A row-level security policy can hide an unfinished step or a header
+    // row from this query, so its answers count only for plain tables.
+    let plain: bool = row.get(3);
+    if plain && unfinished {
+        return Err(PostgresStoreError::SchemaAdmissionWait {
+            code: ReasonCode::MigrationInProgress,
+        });
+    }
+    if plain && admitted == Some(true) {
+        return Ok(());
+    }
+    // The full inspection names what changed, on the network the header
+    // records. It reads with `row_security` off, so it fails for a role a
+    // policy filters and decides for every other role.
+    let recorded: Option<&str> = row.get(2);
+    let Some(network) =
+        recorded.and_then(|name| zinder_core::wire::decode_zinder_native_chain_name(name).ok())
+    else {
+        return Err(no_wallet());
+    };
+    let observation = inspect_canonical_store_in_txn(txn, schema).await?;
+    let assessment = AdmissionContext::new(wallet_schema_support(), network).assess(observation);
+    open_or_refuse(schema, assessment.disposition(AdmissionRole::Writer))?;
+    if plain {
+        return Err(no_wallet());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use eyre::{OptionExt, Result};
     use zinder_core::Network;
     use zinder_store::schema_admission::{
-        AdmissionContext, AdmissionRole, SchemaSupport, SchemaVersion, StoreContents, StoreEngine,
-        StoreHeader, StoreIdentity, StoreObservation,
+        AdmissionContext, AdmissionRole, MigrationStep, ReasonCode, SchemaSupport, SchemaVersion,
+        StoreContents, StoreEngine, StoreHeader, StoreIdentity, StoreObservation,
     };
 
     use super::open_or_refuse;
     use crate::PostgresStoreError;
 
-    #[test]
-    fn a_wallet_from_an_older_release_is_refused_instead_of_awaited() -> Result<()> {
+    fn older_wallet() -> Result<(SchemaVersion, StoreObservation)> {
         let (one, two) = (
             SchemaVersion::BASELINE,
             SchemaVersion::new(2).ok_or_eyre("schema 2")?,
         );
-        let next_release = SchemaSupport::new(
-            StoreEngine::Postgres,
-            StoreIdentity::Wallet,
-            two,
-            two,
-            Vec::new(),
-        )
-        .ok_or_eyre("support")?;
         let held = StoreHeader::new(StoreIdentity::Wallet, Network::ZcashRegtest, one, one)
             .ok_or_eyre("header")?;
-        let assessment = AdmissionContext::new(next_release, Network::ZcashRegtest)
-            .assess(StoreObservation::new(StoreContents::Header(held)));
+        Ok((two, StoreObservation::new(StoreContents::Header(held))))
+    }
+
+    fn release_at(schema: SchemaVersion, steps: Vec<MigrationStep>) -> Result<AdmissionContext> {
+        let support = SchemaSupport::new(
+            StoreEngine::Postgres,
+            StoreIdentity::Wallet,
+            schema,
+            schema,
+            steps,
+        )
+        .ok_or_eyre("support")?;
+        Ok(AdmissionContext::new(support, Network::ZcashRegtest))
+    }
+
+    #[test]
+    fn a_wallet_no_step_reaches_is_refused_instead_of_awaited() -> Result<()> {
+        let (two, older) = older_wallet()?;
+        let assessment = release_at(two, Vec::new())?.assess(older);
         for role in [AdmissionRole::Writer, AdmissionRole::Reader] {
             let refused = open_or_refuse("wallet", assessment.disposition(role));
             assert!(
                 matches!(&refused, Err(PostgresStoreError::AdmissionRefused { reason })
                     if reason.contains("wallet.postgres.schema")),
                 "{role:?}: {refused:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_wallet_a_declared_step_starts_at_is_awaited() -> Result<()> {
+        let (two, older) = older_wallet()?;
+        let step =
+            MigrationStep::new(SchemaVersion::BASELINE, two, two, [7; 32]).ok_or_eyre("step")?;
+        let assessment = release_at(two, vec![step])?.assess(older);
+        for role in [AdmissionRole::Writer, AdmissionRole::Reader] {
+            let waiting = open_or_refuse("wallet", assessment.disposition(role));
+            assert!(
+                matches!(
+                    waiting,
+                    Err(PostgresStoreError::SchemaAdmissionWait {
+                        code: ReasonCode::MigrationRequired
+                    })
+                ),
+                "{role:?}: {waiting:?}"
             );
         }
         Ok(())

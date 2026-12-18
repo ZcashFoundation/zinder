@@ -42,11 +42,7 @@ pub(super) fn build_supervision_plan(
     let cli_data_dir = validate_optional_data_dir(scope.data_dir.clone())?;
     let config_data_dir = validate_optional_data_dir(base_config.storage.data_dir.clone())?;
     let effective_data_dir = cli_data_dir.or(config_data_dir);
-    let profile = scope
-        .preset
-        .map(Preset::deployment_profile)
-        .or(base_config.deployment.profile)
-        .unwrap_or(DeploymentProfile::Wallet);
+    let profile = resolve_deployment_profile(scope, &base_config);
     let storage_engine = base_config.storage.engine.unwrap_or_default();
     validate_storage_engine_topology(scope, profile, storage_engine)?;
     let active_roles = active_roles_for(scope.mode, profile, scope.readers_only, storage_engine)?;
@@ -153,6 +149,28 @@ fn validate_combined_query_listener(
         ));
     }
     Ok(())
+}
+
+/// The profile a scope deploys: its `--preset`, else `deployment.profile`,
+/// else `wallet`.
+pub(crate) fn resolve_deployment_profile(
+    scope: &ConfigScope,
+    config: &ZinderConfig,
+) -> DeploymentProfile {
+    scope
+        .preset
+        .map(Preset::deployment_profile)
+        .or(config.deployment.profile)
+        .unwrap_or(DeploymentProfile::Wallet)
+}
+
+/// Whether a PostgreSQL deployment of `profile` keeps a wallet store.
+///
+/// Only the `wallet` profile does: it alone runs the projector on
+/// PostgreSQL and reads the wallet schema. Every other profile leaves
+/// `wallet.postgres.*` unused, so nothing resolves or connects to it.
+pub(crate) fn keeps_postgres_wallet(profile: DeploymentProfile) -> bool {
+    profile == DeploymentProfile::Wallet
 }
 
 pub(crate) fn load_combined_config(
@@ -296,14 +314,11 @@ fn derive_storage_control_wiring(
             .then(|| resolve_postgres_reader_storage(&base.storage.postgres))
             .transpose()?;
         let postgres_wallet_reader_pool = (scope.mode == SupervisorMode::Serve
-            && profile == DeploymentProfile::Wallet)
-            .then(|| {
-                resolve_postgres_wallet_reader_storage(
-                    &base.storage.postgres,
-                    &base.wallet.postgres,
-                )
-            })
-            .transpose()?;
+            && keeps_postgres_wallet(profile))
+        .then(|| {
+            resolve_postgres_wallet_reader_storage(&base.storage.postgres, &base.wallet.postgres)
+        })
+        .transpose()?;
         return Ok(StorageControlWiring {
             postgres_reader_pool,
             postgres_wallet_reader_pool,

@@ -4,6 +4,7 @@
 //!
 //! The configured write URL names an unreachable owner, so a passing test
 //! also proves inspection never connects with writer or owner credentials.
+//! `zinder migrate apply` runs through the same binary as the schema owner.
 //! The fixtures write the owner's header table and ledger with their own
 //! SQL, and every inspection leaves the schema's catalog, grants, and rows
 //! unchanged.
@@ -113,8 +114,72 @@ impl Inspection {
         self.grant_reader().await
     }
 
+    /// Creates the wallet schema as its projector does, and lets the reader
+    /// inspect it.
+    async fn provision_wallet(&self) -> Result<()> {
+        zinder_postgres::PostgresWalletStore::ensure_schema_initialized(
+            &self.harness.wallet_pool(),
+            self.schema(),
+            zinder_core::Network::ZcashRegtest,
+        )
+        .await?;
+        self.owner_sql(&format!(
+            "GRANT USAGE ON SCHEMA {wallet} TO {role}; \
+             GRANT SELECT ON ALL TABLES IN SCHEMA {wallet} TO {role};",
+            wallet = self.harness.wallet_schema,
+            role = self.reader_role
+        ))
+        .await
+    }
+
+    async fn owner_number(&self, template: &str) -> Result<i64> {
+        let (client, connection) =
+            tokio_postgres::connect(&self.harness.database_url, NoTls).await?;
+        let driver = tokio::spawn(connection);
+        let sql = template
+            .replace("{schema}", self.schema())
+            .replace("{wallet}", &self.harness.wallet_schema);
+        let read = client.query_one(&sql, &[]).await;
+        drop(client);
+        driver.abort();
+        Ok(read?.get(0))
+    }
+
     fn migrate(&self, args: &[&str], read_url: &str) -> Result<Output> {
-        let output = Command::new(zinder_testkit::bin_exe!("zinder"))
+        self.migrate_with(args, read_url, None)
+    }
+
+    /// Runs `zinder migrate apply` as the schema owner.
+    fn apply(&self) -> Result<Output> {
+        self.migrate_with(
+            &["apply"],
+            &self.reader_url,
+            Some(&self.harness.database_url),
+        )
+    }
+
+    fn migrate_with(
+        &self,
+        args: &[&str],
+        read_url: &str,
+        migrate_url: Option<&str>,
+    ) -> Result<Output> {
+        let mut command = self.command(read_url);
+        command.env(
+            "ZINDER_WALLET__POSTGRES__SCHEMA",
+            &self.harness.wallet_schema,
+        );
+        if let Some(migrate_url) = migrate_url {
+            command.env("ZINDER_STORAGE__POSTGRES__MIGRATE_URL", migrate_url);
+        }
+        Self::run(command.arg("migrate").args(args))
+    }
+
+    /// `zinder` with the canonical store's settings and no wallet setting,
+    /// so `wallet.postgres.schema` keeps its default.
+    fn command(&self, read_url: &str) -> Command {
+        let mut command = Command::new(zinder_testkit::bin_exe!("zinder"));
+        command
             .env_clear()
             .env("ZINDER_NETWORK__NAME", REGTEST)
             .env("ZINDER_STORAGE__ENGINE", "postgres")
@@ -122,10 +187,12 @@ impl Inspection {
             .env("ZINDER_STORAGE__POSTGRES__WRITE_URL", UNREACHABLE_OWNER_URL)
             .env("ZINDER_STORAGE__POSTGRES__SCHEMA", self.schema())
             .env("ZINDER_STORAGE__POSTGRES__SSL_MODE", "disable")
-            .env("ZINDER_STORAGE__POSTGRES__CONNECT_TIMEOUT_MS", "2000")
-            .arg("migrate")
-            .args(args)
-            .output()?;
+            .env("ZINDER_STORAGE__POSTGRES__CONNECT_TIMEOUT_MS", "2000");
+        command
+    }
+
+    fn run(command: &mut Command) -> Result<Output> {
+        let output = command.output()?;
         let printed = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
@@ -725,5 +792,201 @@ async fn row_level_security_on_the_reader_fails_closed() -> Result<()> {
         .await?;
     let inspected = inspection.inspect_unchanged().await?;
     assert_eq!(field(&inspected.json, "/code")?, "MIGRATION_IN_PROGRESS");
+    inspection.cleanup().await
+}
+
+/// The first line of each store's text block names the store it describes.
+fn described_stores(rendered: &str) -> Vec<&str> {
+    rendered
+        .lines()
+        .filter_map(|line| line.strip_prefix("This binary: candidate 1.x "))
+        .filter_map(|line| line.split_whitespace().next())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn status_and_plan_report_the_wallet_schema_after_the_canonical_store() -> Result<()> {
+    let inspection = Inspection::setup().await?;
+    let binary_schema = i64::from(zinder_postgres::WALLET_SCHEMA_FORMAT_VERSION);
+    inspection.provision_header(REGTEST, 1, 1).await?;
+
+    // A wallet schema that does not exist yet needs no grant and no owner.
+    let absent = inspection.inspect_unchanged().await?;
+    assert_eq!(field(&absent.json, "/identity")?, "canonical");
+    assert_eq!(field(&absent.json, "/wallet/identity")?, "wallet");
+    assert_eq!(field(&absent.json, "/wallet/engine")?, "postgres");
+    assert_eq!(
+        field(&absent.json, "/wallet/store")?,
+        &json!({ "state": "empty" })
+    );
+
+    inspection.provision_wallet().await?;
+    let inspected = inspection.inspect_unchanged().await?;
+    let status = &inspected.json;
+    assert_eq!(field(status, "/identity")?, "canonical");
+    assert_eq!(field(status, "/wallet/identity")?, "wallet");
+    assert_eq!(field(status, "/wallet/network")?, REGTEST);
+    assert_eq!(field(status, "/wallet/binary_schema")?, binary_schema);
+    assert_eq!(field(status, "/wallet/store/schema")?, binary_schema);
+    assert_eq!(field(status, "/wallet/outcome")?, "open");
+    assert_eq!(
+        field(status, "/wallet/journal")?,
+        &json!({ "state": "absent" })
+    );
+    // The wallet's document has the canonical document's members.
+    let members = |document: &JsonDocument| -> Result<Vec<String>> {
+        let object = document
+            .as_object()
+            .ok_or_else(|| eyre!("not an object: {document}"))?;
+        Ok(object
+            .keys()
+            .filter(|key| *key != "wallet")
+            .cloned()
+            .collect())
+    };
+    assert_eq!(members(status)?, members(field(status, "/wallet")?)?);
+    for text in [&inspected.status, &inspected.plan] {
+        assert_eq!(described_stores(text), ["canonical", "wallet"], "{text}");
+    }
+    inspection.cleanup().await
+}
+
+/// Only the `wallet` profile keeps a wallet on PostgreSQL.
+///
+/// For every other profile no command resolves, reads, or upgrades the
+/// wallet schema, so a canonical schema may carry the name
+/// `wallet.postgres.schema` resolves to.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_deployment_without_a_wallet_store_leaves_the_wallet_schema_alone() -> Result<()> {
+    let inspection = Inspection::setup().await?;
+    inspection.provision_header(REGTEST, 1, 1).await?;
+    let text = |output: Output| -> Result<String> { Ok(String::from_utf8(succeeded(output)?)?) };
+    let profiles: [(&[&str], Option<&str>); 3] = [
+        (&[], Some("light-wallet")),
+        (&["--preset", "light-wallet"], None),
+        (&["--preset", "explorer"], None),
+    ];
+    for (preset, profile) in profiles {
+        // The wallet schema resolves to the canonical schema's own name,
+        // which a deployment with a wallet rejects.
+        let migrate = |command: &[&str], migrate_url: Option<&str>| -> Result<Output> {
+            let mut zinder = inspection.command(&inspection.reader_url);
+            zinder.env("ZINDER_WALLET__POSTGRES__SCHEMA", inspection.schema());
+            if let Some(profile) = profile {
+                zinder.env("ZINDER_DEPLOYMENT__PROFILE", profile);
+            }
+            if let Some(migrate_url) = migrate_url {
+                zinder.env("ZINDER_STORAGE__POSTGRES__MIGRATE_URL", migrate_url);
+            }
+            Inspection::run(zinder.arg("migrate").args(command).args(preset))
+        };
+        let status: JsonDocument =
+            serde_json::from_slice(&succeeded(migrate(&["status", "--json"], None)?)?)?;
+        assert_eq!(field(&status, "/identity")?, "canonical");
+        assert_eq!(field(&status, "/outcome")?, "open");
+        assert!(status.get("wallet").is_none(), "{status}");
+        for rendering in ["status", "plan"] {
+            let rendered = text(migrate(&[rendering], None)?)?;
+            assert_eq!(described_stores(&rendered), ["canonical"], "{rendered}");
+        }
+        assert_eq!(
+            text(migrate(&["apply"], Some(&inspection.harness.database_url))?)?,
+            "The canonical store needs no upgrade.\n"
+        );
+    }
+
+    // The same settings under the `wallet` profile are a configuration error.
+    let mut with_wallet = inspection.command(&inspection.reader_url);
+    with_wallet.env("ZINDER_WALLET__POSTGRES__SCHEMA", inspection.schema());
+    let refused = Inspection::run(with_wallet.args(["migrate", "status"]))?;
+    ensure!(
+        !refused.status.success(),
+        "a wallet deployment was accepted"
+    );
+    ensure!(
+        String::from_utf8_lossy(&refused.stderr).contains("must not reuse the canonical schema"),
+        "unexpected refusal: {}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    inspection.cleanup().await
+}
+
+/// `apply` upgrades the canonical store and then the wallet schema. A
+/// released binary declares no step, so both need none. The migration
+/// rehearsal's binary declares one for each store.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn apply_upgrades_the_canonical_store_and_then_the_wallet_schema() -> Result<()> {
+    let inspection = Inspection::setup().await?;
+    // The rehearsal build's canonical writer fills a table that only its
+    // schema step creates, so the store is provisioned as that step leaves it.
+    if cfg!(zinder_migration_rehearsal) {
+        inspection
+            .owner_sql(&format!(
+                "{}CREATE TABLE {{schema}}.rehearsal_block_summary (
+                     height INT8 PRIMARY KEY,
+                     block_hash BYTEA NOT NULL,
+                     parent_hash BYTEA NOT NULL
+                 );",
+                zinder_postgres::render_schema_ddl("{schema}", zinder_core::Network::ZcashRegtest)
+            ))
+            .await?;
+    }
+    seed_canonical_store(&inspection.harness, &WalletFixture::build()?).await?;
+    inspection.grant_reader().await?;
+    inspection.provision_wallet().await?;
+    let applied = |output: Output| -> Result<String> { Ok(String::from_utf8(succeeded(output)?)?) };
+    let unchanged = "The canonical store needs no upgrade.\nThe wallet schema needs no upgrade.\n";
+    let schemas = "SELECT c.schema_version::int8 * 10 + w.schema_version \
+                   FROM {schema}.store_header c, {wallet}.store_header w";
+
+    if cfg!(zinder_migration_rehearsal) {
+        // Both stores as the released binary builds them: without the
+        // rehearsal's tables, at schema 1.
+        inspection
+            .owner_sql(&format!(
+                "DROP TABLE {{schema}}.rehearsal_block_summary, {wallet}.rehearsal_settled_block;
+                 UPDATE {{schema}}.store_header SET schema_version = 1, compat_floor = 1;
+                 UPDATE {wallet}.store_header SET schema_version = 1, compat_floor = 1;",
+                wallet = inspection.harness.wallet_schema
+            ))
+            .await?;
+        let pending = inspection.inspect_unchanged().await?;
+        for store in ["", "/wallet"] {
+            assert_eq!(field(&pending.json, &format!("{store}/work"))?, "upgrade");
+            assert_eq!(
+                field(&pending.json, &format!("{store}/code"))?,
+                "MIGRATION_REQUIRED"
+            );
+            assert_eq!(
+                field(&pending.json, &format!("{store}/command"))?,
+                "zinder migrate apply"
+            );
+        }
+        assert_eq!(
+            applied(inspection.apply()?)?,
+            "Upgraded the canonical store to schema 2.\nUpgraded the wallet schema to schema 2.\n"
+        );
+        assert_eq!(inspection.owner_number(schemas).await?, 22);
+        assert_eq!(
+            inspection
+                .owner_number(
+                    "SELECT (SELECT count(*) FROM {schema}.schema_migrations \
+                             WHERE finished_at IS NOT NULL) * 10 \
+                          + (SELECT count(*) FROM {wallet}.schema_migrations \
+                             WHERE finished_at IS NOT NULL)"
+                )
+                .await?,
+            11
+        );
+    } else {
+        assert_eq!(inspection.owner_number(schemas).await?, 11);
+    }
+    assert_eq!(applied(inspection.apply()?)?, unchanged);
+    let open = inspection.inspect_unchanged().await?;
+    assert_eq!(field(&open.json, "/outcome")?, "open");
+    assert_eq!(field(&open.json, "/wallet/outcome")?, "open");
     inspection.cleanup().await
 }

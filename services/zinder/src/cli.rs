@@ -50,7 +50,8 @@ pub enum Command {
     Config(ConfigArgs),
     /// Probe the operational `/healthz` or `/readyz` HTTP endpoint.
     Healthcheck(HealthcheckArgs),
-    /// Inspect or upgrade the canonical store's schema.
+    /// Inspect or upgrade the schema of the canonical store and of the
+    /// PostgreSQL wallet.
     #[command(subcommand)]
     Migrate(MigrateCommand),
     /// Inspect a private information retrieval (PIR) service alongside Zinder.
@@ -61,7 +62,8 @@ pub enum Command {
     Dev(DevCommand),
 }
 
-/// Canonical schema inspection and upgrades under `zinder migrate`.
+/// Schema inspection and upgrades under `zinder migrate`, for the canonical
+/// store and, on PostgreSQL, the wallet schema.
 ///
 /// No command contacts the node. `status` and `plan` change nothing and take
 /// neither the store's exclusive lock nor a writer lease. On PostgreSQL they
@@ -69,15 +71,16 @@ pub enum Command {
 /// read.
 #[derive(Debug, Subcommand)]
 pub enum MigrateCommand {
-    /// Report the canonical store's schema admission for this binary.
+    /// Report each store's schema admission for this binary.
     Status(MigrateStatusArgs),
     /// Explain who acts next, what they do, and what is still unknown.
     Plan(MigrateScopeArgs),
-    /// Upgrade the PostgreSQL canonical store to this binary's schema.
+    /// Upgrade the PostgreSQL canonical store, and then the PostgreSQL
+    /// wallet schema, to this binary's schema.
     ///
     /// Connects as the schema owner through `storage.postgres.migrate_url*`.
-    /// It stops the store's writers and readers until it finishes, and
-    /// continues a step that an earlier run left unfinished. A `RocksDB`
+    /// It stops each store's writers and readers until its step finishes,
+    /// and continues a step that an earlier run left unfinished. A `RocksDB`
     /// store needs no command: `zinder index` upgrades it when it starts.
     Apply(MigrateScopeArgs),
 }
@@ -86,9 +89,15 @@ pub enum MigrateCommand {
 ///
 /// The store, engine, and network come from the same configuration
 /// `zinder index` and the readers load. `status` and `plan` read PostgreSQL
-/// through `storage.postgres.read_url*` only.
+/// through the canonical and wallet reader URLs only. The wallet schema is
+/// part of a command only where the deployment keeps a wallet on PostgreSQL,
+/// which the `wallet` preset alone does.
 #[derive(Clone, Debug, Args)]
 pub struct MigrateScopeArgs {
+    /// Deployment preset (`light-wallet`, `wallet`, `explorer`), as passed
+    /// to `zinder index`. Without it, `deployment.profile` decides.
+    #[arg(long)]
+    pub preset: Option<Preset>,
     /// Base data directory from which the canonical store path derives.
     #[arg(long = "data-dir")]
     pub data_dir: Option<PathBuf>,
