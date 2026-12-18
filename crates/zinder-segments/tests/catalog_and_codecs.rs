@@ -951,6 +951,7 @@ fn segment_catalog_rejects_mismatched_network_schema_checkpoint_and_magic() -> R
         Err(SegmentCatalogError::InvalidFormat(_))
     ));
 
+    let json = catalog.to_json_vec()?;
     let mut legacy_json_missing_format: serde_json::Value = serde_json::from_slice(&json)?;
     if let Some(map) = legacy_json_missing_format.as_object_mut() {
         map.remove("format");
