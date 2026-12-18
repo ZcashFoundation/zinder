@@ -1,0 +1,7 @@
+kind: removed
+body: '**Breaking:** `zinder-proto` no longer exports `zinder_proto::wire::LIGHTWALLETD_POOL_TYPE_POST_QUANTUM`, which v0.41.0 deprecated. Use `zinder_proto::compat::lightwalletd::PoolType::PqTransparent as i32`, which has the same value. The wire protocol and stored data are unchanged.'
+time: 2026-12-18T20:43:03Z
+custom:
+    Bump: minor
+    PR: "1445"
+    Upgrade: compatible
