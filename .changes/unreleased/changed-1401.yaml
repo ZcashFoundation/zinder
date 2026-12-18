@@ -1,5 +1,5 @@
 kind: changed
-body: '**Breaking:** A canonical RocksDB store now keeps its identity, network, and schema in `store-header.bin`, a small file beside the database, and Zinder checks that file before it opens the database. A store built by an earlier release has no header file, so it is refused with a rebuild remedy and left unchanged. Build a new canonical store, wallet projection, and any materialized views on fresh storage, and capture new state bundles, recovery archives, and edge snapshots; earlier ones are refused too. To roll back, run the previous release with the stores it built. PostgreSQL stores are unaffected.'
+body: '**Breaking:** A canonical RocksDB store now keeps its identity, network, and schema in `store-header.bin`, a small file beside the database, and Zinder checks that file before it opens the database. A store built by an earlier release has no header file, so it is refused with a rebuild remedy and left unchanged. Build a new canonical store, wallet projection, and any materialized views on fresh storage, and capture new state bundles, recovery archives, and edge snapshots; earlier ones are refused too. To roll back, run the previous release with the stores it built. #1414 makes the same change for PostgreSQL.'
 time: 2026-12-17T15:30:00Z
 custom:
     Bump: minor

@@ -1,5 +1,5 @@
 kind: changed
-body: The PostgreSQL wallet projection build now reads planner rows for up to 256 blocks at a time instead of one block at a time. On a Testnet-shaped chain with a 1 ms round trip, the build rate rose from about 79 to about 1,152 blocks/s. Planned rows and ready evidence are unchanged.
+body: The PostgreSQL wallet projection build now reads planner rows for up to 256 blocks at a time instead of one block at a time. In a local profile of 8,192 synthetic Testnet-shaped blocks, with an unoptimized build and an emulated 1 ms round trip, the build rate rose from about 79 to about 1,152 blocks/s. Hosted databases and dense Mainnet history build far more slowly. Planned rows and ready evidence are unchanged.
 time: 2026-12-17T07:34:14Z
 custom:
     Bump: patch
