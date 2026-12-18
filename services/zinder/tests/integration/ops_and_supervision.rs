@@ -613,19 +613,30 @@ pub(super) async fn await_phase(
     }
 }
 
-pub(super) fn start_readers_only(
+fn start_readers_only(
     sandbox: &Path,
     canonical_path: &Path,
     preset: &str,
     ops_addr: SocketAddr,
 ) -> eyre::Result<std::process::Child> {
+    Ok(readers_only_command(sandbox, canonical_path, preset, ops_addr)?.spawn()?)
+}
+
+/// Returns `zinder serve --readers-only` over `canonical_path`, with the
+/// wallet store under `sandbox`.
+pub(super) fn readers_only_command(
+    sandbox: &Path,
+    canonical_path: &Path,
+    preset: &str,
+    ops_addr: SocketAddr,
+) -> eyre::Result<Command> {
     let cfg_path = write_readers_only_config(sandbox, canonical_path, ops_addr)?;
     let cfg_str = cfg_path.to_str().ok_or_else(|| eyre::eyre!("path"))?;
     let data_dir = sandbox
         .to_str()
         .ok_or_else(|| eyre::eyre!("data dir path"))?;
     let query_addr = allocate_free_port()?;
-    let child = clean_zinder_command(&[
+    let mut command = clean_zinder_command(&[
         "serve",
         "--preset",
         preset,
@@ -634,13 +645,12 @@ pub(super) fn start_readers_only(
         data_dir,
         "--config",
         cfg_str,
-    ])
-    .env("ZINDER_QUERY__LISTEN_ADDR", query_addr.to_string())
-    .stdout(Stdio::null())
-    .stderr(Stdio::piped())
-    .spawn()?;
-
-    Ok(child)
+    ]);
+    command
+        .env("ZINDER_QUERY__LISTEN_ADDR", query_addr.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    Ok(command)
 }
 
 /// Writes a readers-only configuration whose node and ingest control are

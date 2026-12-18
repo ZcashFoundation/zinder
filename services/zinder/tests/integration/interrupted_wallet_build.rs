@@ -37,7 +37,7 @@ use zinder_wallet_rocksdb::{RocksDbWalletSecondary, RocksDbWalletStore};
 
 use super::{
     ops_and_supervision::{
-        allocate_free_port, await_phase, http_get, start_readers_only, stop_supervisor,
+        allocate_free_port, await_phase, http_get, readers_only_command, stop_supervisor,
     },
     projector_recovery::{TOKEN, follow_config, projector, write_projector_config},
 };
@@ -65,6 +65,7 @@ async fn a_killed_wallet_build_keeps_the_canonical_store_and_restarts_only_the_p
     let deployment = Deployment::publish_canonical()?;
     let store = deployment.admit_without_node().await?;
     let published_fence = store.event_fence();
+    let tables_before_kill = table_digests(&deployment.canonical_path)?;
 
     deployment
         .with_canonical_writer(store, async |ingest_addr| {
@@ -81,7 +82,6 @@ async fn a_killed_wallet_build_keeps_the_canonical_store_and_restarts_only_the_p
         })
         .await?;
     ensure!(deployment.wallet_path().is_dir());
-    deployment.assert_readers_are_held_back().await?;
 
     // Every call to this node fails, so admission can only have reopened the
     // store that is already on disk.
@@ -93,20 +93,9 @@ async fn a_killed_wallet_build_keeps_the_canonical_store_and_restarts_only_the_p
         .with_canonical_writer(store, async |ingest_addr| {
             deployment.configure_projector(ingest_addr).await?;
             let canonical_before = file_digests(&deployment.canonical_path)?;
-            let mut rebuilding = projector(deployment.root())
-                .args(["--config", "projector.toml"])
-                .spawn()?;
-            timeout(WAIT, async {
-                while !deployment.wallet_is_ready()? {
-                    if let Some(status) = rebuilding.try_wait()? {
-                        bail!("the restarted projector exited before READY: {status}");
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                Ok(())
-            })
-            .await??;
-            rebuilding.kill().await?;
+            deployment
+                .rebuild_wallet_behind_readers(ingest_addr)
+                .await?;
             // The restart also discarded the unfinished wallet build.
             ensure!(
                 file_digests(&deployment.canonical_path)? == canonical_before,
@@ -116,6 +105,16 @@ async fn a_killed_wallet_build_keeps_the_canonical_store_and_restarts_only_the_p
         })
         .await?;
 
+    // Reopening the store can flush its write-ahead log into further tables,
+    // so the files held before the kill must survive rather than be the only
+    // ones.
+    let tables_after_restart = table_digests(&deployment.canonical_path)?;
+    ensure!(
+        tables_before_kill
+            .iter()
+            .all(|(path, digest)| tables_after_restart.get(path) == Some(digest)),
+        "the restart changed or removed a canonical data file"
+    );
     let wallet = RocksDbWalletStore::open_ready_for_following(
         deployment.wallet_path(),
         NETWORK,
@@ -139,10 +138,11 @@ async fn a_damaged_canonical_store_is_refused_after_a_killed_wallet_build() -> R
         })
         .await?;
 
-    let damaged_table = fs::read_dir(&deployment.canonical_path)?
-        .filter_map(std::result::Result::ok)
-        .map(|entry| entry.path())
+    // The digests are ordered by path, so every run damages the same table.
+    let damaged_table = table_digests(&deployment.canonical_path)?
+        .into_keys()
         .find(|path| path.extension().is_some_and(|extension| extension == "sst"))
+        .map(|path| deployment.canonical_path.join(path))
         .ok_or_else(|| eyre::eyre!("the canonical store holds no table file"))?;
     let table_bytes = fs::metadata(&damaged_table)?.len();
     fs::OpenOptions::new()
@@ -335,14 +335,26 @@ impl Deployment {
         bail!("every wallet build published before the kill reached it")
     }
 
-    /// Checks that supervised readers do not start on the interrupted wallet
-    /// and that `/readyz` refuses traffic meanwhile.
-    async fn assert_readers_are_held_back(&self) -> Result<()> {
-        let held = StartupStage::CatchingUpWalletProjection;
+    /// Starts supervised readers over the killed wallet build, rebuilds the
+    /// wallet, and checks that the readers start only once it is READY.
+    ///
+    /// The same supervisor runs throughout, so it probes the wallet path while
+    /// the projector discards the killed build and publishes the new one.
+    async fn rebuild_wallet_behind_readers(&self, ingest_addr: SocketAddr) -> Result<()> {
         let ops_addr = allocate_free_port()?;
         let mut readers =
-            start_readers_only(self.root(), &self.canonical_path, "wallet", ops_addr)?;
+            readers_only_command(self.root(), &self.canonical_path, "wallet", ops_addr)?
+                .env(
+                    "ZINDER_INGEST_CONTROL__ADDR",
+                    format!("http://{ingest_addr}"),
+                )
+                .env(
+                    "ZINDER_INGEST_CONTROL__BEARER_TOKEN_PATH",
+                    self.root().join("token"),
+                )
+                .spawn()?;
         let outcome = async {
+            let held = StartupStage::CatchingUpWalletProjection;
             await_phase(ops_addr, &mut readers, held).await?;
             tokio::time::sleep(STORE_PROBE_WAIT).await;
             let (status, body) = http_get(ops_addr, "/readyz").await?;
@@ -351,6 +363,30 @@ impl Deployment {
                 status == 503 && readiness["phase"] == held.as_str(),
                 "readers started on an unfinished wallet: {status} {body}"
             );
+
+            let mut rebuilding = projector(self.root())
+                .args(["--config", "projector.toml"])
+                .spawn()?;
+            timeout(WAIT, async {
+                while !self.wallet_is_ready()? {
+                    if let Some(status) = rebuilding.try_wait()? {
+                        bail!("the restarted projector exited before READY: {status}");
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Ok(())
+            })
+            .await??;
+
+            // The readers' node is unreachable, so they start without
+            // becoming ready.
+            await_phase(
+                ops_addr,
+                &mut readers,
+                StartupStage::WaitingForServingListeners,
+            )
+            .await?;
+            rebuilding.kill().await?;
             stop_supervisor(&mut readers).await
         }
         .await;

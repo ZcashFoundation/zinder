@@ -15,7 +15,10 @@ use thiserror::Error;
 use tokio::{net::TcpStream, process::Command};
 use tokio_util::sync::CancellationToken;
 use zinder_runtime::cancel_on_terminating_signal;
-use zinder_store::{CanonicalStoreError, RocksDbCanonicalStore, is_missing_table_file_error};
+use zinder_store::{
+    CanonicalStoreError, RocksDbCanonicalStore, header_admission::HeaderAdmissionError,
+    is_missing_table_file_error,
+};
 use zinder_wallet_rocksdb::{RocksDbWalletError, RocksDbWalletSecondary};
 
 use crate::{
@@ -755,6 +758,13 @@ fn can_retry_store_probe(error: &SupervisorError) -> bool {
         SupervisorError::CanonicalStoreProbe(CanonicalStoreError::PathUnavailable {
             source, ..
         }) if source.kind() == io::ErrorKind::NotFound
+    ) || matches!(
+        error,
+        // The projector can discard an unfinished build while the probe reads
+        // its directory.
+        SupervisorError::WalletStoreProbe(RocksDbWalletError::SchemaAdmission(
+            HeaderAdmissionError::Location(location),
+        )) if location.is_transient()
     )
 }
 
@@ -1164,22 +1174,31 @@ mod tests {
     };
 
     use axum::http::StatusCode;
+    use zinder_store::store_header_file::StoreLocationError;
 
     use super::*;
 
     #[tokio::test]
-    async fn readers_retry_transient_canonical_probe_errors_within_budget() {
-        for failures in [1, STORE_PROBE_ATTEMPTS] {
+    async fn readers_retry_transient_store_probe_errors_within_budget() {
+        let canonical_moved: fn() -> SupervisorError = || {
+            CanonicalStoreError::PathUnavailable {
+                path: PathBuf::from("canonical"),
+                source: io::Error::from(io::ErrorKind::NotFound),
+            }
+            .into()
+        };
+        let wallet_discarded: fn() -> SupervisorError =
+            || wallet_location_error(io::ErrorKind::NotFound);
+        for (probe_error, failures) in [canonical_moved, wallet_discarded]
+            .into_iter()
+            .flat_map(|error| [(error, 1), (error, STORE_PROBE_ATTEMPTS)])
+        {
             let attempts = Arc::new(AtomicU8::new(0));
             let probe_attempts = Arc::clone(&attempts);
             let outcome = wait_for_store_ready(&CancellationToken::new(), move || {
                 let attempt = probe_attempts.fetch_add(1, Ordering::Relaxed);
                 if attempt < failures {
-                    return Err(CanonicalStoreError::PathUnavailable {
-                        path: PathBuf::from("canonical"),
-                        source: io::Error::from(io::ErrorKind::NotFound),
-                    }
-                    .into());
+                    return Err(probe_error());
                 }
                 Ok(true)
             })
@@ -1191,6 +1210,23 @@ mod tests {
                 (failures + 1).min(STORE_PROBE_ATTEMPTS)
             );
         }
+    }
+
+    /// The error a wallet probe returns when it cannot read the store's
+    /// location.
+    fn wallet_location_error(kind: io::ErrorKind) -> SupervisorError {
+        RocksDbWalletError::from(HeaderAdmissionError::Location(StoreLocationError {
+            path: PathBuf::from("wallet"),
+            source: io::Error::from(kind),
+        }))
+        .into()
+    }
+
+    #[test]
+    fn readers_do_not_retry_a_permanent_wallet_probe_error() {
+        assert!(!can_retry_store_probe(&wallet_location_error(
+            io::ErrorKind::PermissionDenied
+        )));
     }
 
     #[tokio::test]
