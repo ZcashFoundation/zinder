@@ -32,6 +32,7 @@ use zinder_store::{
     HeightOrder, StreamCursorTokenV1,
 };
 
+mod abandonable_work;
 mod broadcast_byte_budget;
 mod byte_cache;
 mod cold_transaction;
@@ -65,6 +66,7 @@ mod wallet_serving_pair_publisher;
 mod wallet_serving_query;
 mod writer_attestation;
 
+pub use abandonable_work::run_abandonable_on_blocking_thread;
 pub use broadcast_byte_budget::BROADCAST_BYTE_BUDGET;
 pub use data_coverage::{
     DataCoveragePolicy, MethodOmission, canonical_chain_coverage_at, canonical_coverage_part,

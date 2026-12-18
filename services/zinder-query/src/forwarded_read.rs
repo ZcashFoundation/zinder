@@ -28,7 +28,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::Instrument as _;
 use zinder_source::{SourceError, SourceFailureClass, ZebraJsonRpcSource};
 
-use crate::{MinedTransactionDigest, QueryError};
+use crate::{MinedTransactionDigest, QueryError, run_abandonable_on_blocking_thread};
 use slot_pool::{ClassShare, PoolSlot, SlotPool};
 use transaction_bytes::TransactionBytes;
 
@@ -890,10 +890,11 @@ impl ForwardedReadLimit {
     /// Runs `call` as [`Self::node_call`] does, but polls it on a thread of
     /// the blocking pool, for a call whose reply takes long to parse and check.
     ///
-    /// When the caller stops waiting, `call` is dropped at its next await
-    /// point. Work between two await points runs to its end, and keeps the
-    /// slot and everything `call` owns until then. Move in anything else that
-    /// bounds the work, such as a [`ForwardedResponsePermit`].
+    /// When the caller stops waiting, a call no thread has picked up yet is
+    /// dropped at once with its slot. A started `call` is dropped at its next
+    /// await point. Work between two await points runs to its end, and keeps
+    /// the slot and everything `call` owns until then. Move in anything else
+    /// that bounds the work, such as a [`ForwardedResponsePermit`].
     ///
     /// Each call occupies one blocking thread while it waits for the node, so
     /// the kind's cap also bounds those threads.
@@ -917,7 +918,7 @@ impl ForwardedReadLimit {
             abandoned.run_until_cancelled_owned(call).await
         }
         .in_current_span();
-        let call = tokio::task::spawn_blocking(move || runtime.block_on(polled));
+        let call = run_abandonable_on_blocking_thread(move || runtime.block_on(polled));
         tracing::trace!(
             target: "zinder::wallet_serving",
             kind = kind.label(),
@@ -925,7 +926,7 @@ impl ForwardedReadLimit {
         );
         let outcome = call
             .await
-            .map_err(|join_error| join_error.to_string())
+            .map_err(|error| error.to_string())
             .and_then(|outcome| outcome.ok_or_else(|| "the caller stopped waiting".to_owned()))
             .unwrap_or_else(|reason| {
                 Err(SourceError::NodeUnavailable {

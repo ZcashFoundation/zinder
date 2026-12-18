@@ -910,6 +910,50 @@ async fn a_cancelled_blocking_call_leaves_the_worker_free_and_keeps_its_admissio
     Ok(())
 }
 
+/// The only blocking thread stays busy throughout, so the cancelled call can
+/// return its admission only without being picked up.
+#[test]
+fn a_blocking_call_cancelled_before_it_starts_returns_its_admission_at_once() -> Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(async {
+            let kind = ForwardedResponseKind::UtxoResponse;
+            let limit = ForwardedReadLimit::new(config(3, 0, 1)?.with_response_limit(
+                kind,
+                NonZeroU32::MIN,
+                0,
+            ));
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
+            let busy_thread = tokio::task::spawn_blocking(move || blocked.recv());
+            let response_permit = limit.admit_response(kind, limit.deadline()).await?;
+            let payload = Arc::new(());
+            let owned = Arc::clone(&payload);
+            let mut call = Box::pin(limit.node_call_on_blocking_thread(
+                ForwardedReadKind::Utxo,
+                limit.deadline(),
+                async move {
+                    let _owned = (response_permit, owned);
+                    Ok(())
+                },
+            ));
+            assert!(futures_util::poll!(&mut call).is_pending());
+            assert_eq!(limit.node_call_counts(ForwardedReadKind::Utxo), (1, 0));
+            assert!(limit.admit_response(kind, limit.deadline()).await.is_err());
+
+            drop(call);
+            assert_eq!(limit.node_call_counts(ForwardedReadKind::Utxo), (0, 0));
+            assert_eq!(Arc::strong_count(&payload), 1);
+            limit.admit_response(kind, limit.deadline()).await?;
+            assert!(!busy_thread.is_finished());
+
+            release.send(())?;
+            busy_thread.await??;
+            Ok(())
+        })
+}
+
 /// A request that leaves while the node has not answered stops the call, so
 /// its slot does not stay taken until the node's timeout.
 #[tokio::test]

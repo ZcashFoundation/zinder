@@ -380,7 +380,7 @@ async fn a_supporting_node_is_not_asked_before_the_schedule_names_nu8() -> Resul
 }
 
 #[test]
-fn a_post_quantum_lookup_reads_its_reply_off_the_workers_and_keeps_its_admission() -> Result<()> {
+fn a_post_quantum_lookup_reads_its_reply_off_the_workers_while_admitted() -> Result<()> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
@@ -391,8 +391,9 @@ fn a_post_quantum_lookup_reads_its_reply_off_the_workers_and_keeps_its_admission
 /// Occupies the only blocking thread, so a lookup can read its reply only once
 /// the test frees it.
 ///
-/// The only async worker must still answer the next call, and a cancelled
-/// request must keep its response slot until the blocking pool is done with it.
+/// The only async worker must still answer the next call. The queued lookup
+/// keeps its response slot until it is cancelled, and then returns it without
+/// waiting for the blocking pool.
 async fn post_quantum_reply_admission() -> Result<()> {
     let tip = served_tip(1)?;
     let row = json!({"address": lookup_string(), "txid": "02".repeat(32), "outputIndex": 3,
@@ -406,7 +407,7 @@ async fn post_quantum_reply_admission() -> Result<()> {
         ProbeAnswer::Balance,
         &schedule_through_nu8()?,
         [method("getaddressutxos").reply_with(move |_| utxos_at(tip, &json!([row])))],
-        reads,
+        reads.clone(),
     )?;
     probed.next_probe_applied().await?;
     let adapter = &probed.fixture.adapter;
@@ -430,8 +431,11 @@ async fn post_quantum_reply_admission() -> Result<()> {
             }
         }) => queued?,
     }
-    drop(lookup);
     refused_while_admitted(adapter).await?;
+    drop(lookup);
+    reads
+        .admit_response(ForwardedResponseKind::UtxoResponse, reads.deadline())
+        .await?;
     assert!(
         probed
             .fixture
@@ -445,9 +449,6 @@ async fn post_quantum_reply_admission() -> Result<()> {
         .send(())
         .map_err(|()| eyre!("blocking pool gate closed early"))?;
     blocking_slot.await?;
-    // The only blocking thread is done with the cancelled lookup before
-    // it runs this marker.
-    tokio::task::spawn_blocking(|| ()).await?;
     let served = adapter.get_address_utxos(post_quantum_utxos()).await?;
     assert_eq!(served.into_inner().address_utxos.len(), 1);
     Ok(())
@@ -473,7 +474,7 @@ async fn refused_while_admitted(
 /// rows can become replies only once the test frees it. A reply built on the
 /// async worker would answer the lookup meanwhile.
 #[test]
-fn a_reply_is_built_off_the_workers_and_keeps_its_admission() -> Result<()> {
+fn a_reply_is_built_off_the_workers_while_admitted() -> Result<()> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
@@ -505,7 +506,7 @@ async fn reply_construction_admission() -> Result<()> {
             let _ = answers.lock().recv();
             utxos_at(tip, &json!(rows))
         })],
-        reads,
+        reads.clone(),
     )?;
     probed.next_probe_applied().await?;
     let adapter = &probed.fixture.adapter;
@@ -530,16 +531,16 @@ async fn reply_construction_admission() -> Result<()> {
             }
         }) => queued?,
     }
-    drop(lookup);
     refused_while_admitted(adapter).await?;
+    drop(lookup);
+    reads
+        .admit_response(ForwardedResponseKind::UtxoResponse, reads.deadline())
+        .await?;
 
     release
         .send(())
         .map_err(|()| eyre!("blocking pool gate closed early"))?;
     blocking_slot.await??;
-    // The only blocking thread is done with the cancelled reply before it
-    // runs this marker.
-    tokio::task::spawn_blocking(|| ()).await?;
     answer.send(())?;
     let served = adapter.get_address_utxos(post_quantum_utxos()).await?;
     assert_eq!(served.into_inner().address_utxos.len(), 2_000);

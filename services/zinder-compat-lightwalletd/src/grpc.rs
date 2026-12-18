@@ -179,8 +179,8 @@ pub enum LightwalletdAdmissionError {
 pub struct LightwalletdGrpcAdapter<QueryApi> {
     query_api: QueryApi,
     response_limits: LightwalletdResponseLimits,
-    /// One permit for each long address list that decodes at once.
-    address_list_decodes: Arc<Semaphore>,
+    /// One permit for each long address list kept outside the response slots.
+    address_list_slots: Arc<Semaphore>,
     block_methods: BlockMethods,
     // Set only by admission of a local wallet projection and its raw transaction source.
     wallet_address_index: bool,
@@ -198,8 +198,12 @@ impl<QueryApi> LightwalletdGrpcAdapter<QueryApi> {
         request: lightwalletd::GetAddressUtxosArg,
     ) -> Result<AdmittedUtxoRequest, Status> {
         let decoding =
-            AddressListDecoding::admit(&self.address_list_decodes, request.addresses.len())?;
-        Ok(AdmittedUtxoRequest { request, decoding })
+            AddressListDecoding::admit(&self.address_list_slots, request.addresses.len())?;
+        Ok(AdmittedUtxoRequest {
+            request,
+            decoding,
+            list_slots: Arc::clone(&self.address_list_slots),
+        })
     }
 }
 
@@ -250,7 +254,7 @@ impl<QueryApi> LightwalletdGrpcAdapter<QueryApi> {
         Self {
             query_api,
             response_limits,
-            address_list_decodes: Arc::new(Semaphore::new(MAX_CONCURRENT_ADDRESS_LIST_DECODES)),
+            address_list_slots: Arc::new(Semaphore::new(MAX_LONG_ADDRESS_LISTS)),
             block_methods: BlockMethods::default(),
             wallet_address_index: false,
             mempool_surface: None,
@@ -974,6 +978,7 @@ where
         let AdmittedUtxoRequest {
             request,
             mut decoding,
+            list_slots: _,
         } = admitted;
         let response_limit = response_limit.map(|limit| u32_to_usize(limit.get()));
         let max_entries =
@@ -1183,17 +1188,37 @@ const POST_QUANTUM_ADDRESS_UNIMPLEMENTED: &str = "this server does not answer lo
 /// Decoding and ordering this many post-quantum addresses takes about 0.75 ms.
 const ADDRESSES_PER_DECODING_TURN: usize = 256;
 
-/// Address lists longer than one decoding turn that decode at once, per
-/// adapter.
+/// Address lists longer than one decoding turn that one adapter keeps at once
+/// outside the response slots and their waiting places: while they decode,
+/// and while their request waits for the served tip.
 ///
 /// A list keeps at most 5 MiB while it decodes: its request text and the
-/// lookup built from it. Together they keep at most 320 MiB.
-const MAX_CONCURRENT_ADDRESS_LIST_DECODES: usize = 64;
+/// lookup built from it. Only the lookup is left when it waits for the tip.
+/// Together they keep at most 320 MiB.
+const MAX_LONG_ADDRESS_LISTS: usize = 64;
+
+/// Takes a slot for a list of `address_count` addresses, or refuses it at
+/// once, because a queue would keep the lists that wait in it. A list that
+/// decodes in one turn needs no slot.
+fn long_address_list_slot(
+    slots: &Arc<Semaphore>,
+    address_count: usize,
+) -> Result<Option<OwnedSemaphorePermit>, Status> {
+    (address_count > ADDRESSES_PER_DECODING_TURN)
+        .then(|| Arc::clone(slots).try_acquire_owned())
+        .transpose()
+        .map_err(|_| {
+            RetryPushback::Backoff.apply(Status::unavailable(format!(
+                "{MAX_LONG_ADDRESS_LISTS} long address lists are already being decoded or \
+                 waiting for the served tip; retry with backoff"
+            )))
+        })
+}
 
 /// Lets other tasks run while one request decodes a long address list.
 ///
 /// The request keeps its whole list between turns, so a list longer than one
-/// turn holds one of [`MAX_CONCURRENT_ADDRESS_LIST_DECODES`] slots until this
+/// turn holds one of [`MAX_LONG_ADDRESS_LISTS`] slots until this
 /// is dropped. A shorter list decodes in one turn and needs none.
 struct AddressListDecoding {
     _slot: Option<OwnedSemaphorePermit>,
@@ -1201,20 +1226,10 @@ struct AddressListDecoding {
 }
 
 impl AddressListDecoding {
-    /// Admits a list of `address_count` addresses, or refuses it at once. A
-    /// queue would keep the lists that wait in it.
+    /// Admits a list of `address_count` addresses, or refuses it at once.
     fn admit(slots: &Arc<Semaphore>, address_count: usize) -> Result<Self, Status> {
-        let slot = (address_count > ADDRESSES_PER_DECODING_TURN)
-            .then(|| Arc::clone(slots).try_acquire_owned())
-            .transpose()
-            .map_err(|_| {
-                RetryPushback::Backoff.apply(Status::unavailable(format!(
-                    "{MAX_CONCURRENT_ADDRESS_LIST_DECODES} long address lists are already being \
-                     decoded; retry with backoff"
-                )))
-            })?;
         Ok(Self {
-            _slot: slot,
+            _slot: long_address_list_slot(slots, address_count)?,
             decoded_this_turn: 0,
         })
     }
@@ -1241,6 +1256,8 @@ impl AddressListDecoding {
 struct AdmittedUtxoRequest {
     request: lightwalletd::GetAddressUtxosArg,
     decoding: AddressListDecoding,
+    /// The slots a long list takes again if it waits for the served tip.
+    list_slots: Arc<Semaphore>,
 }
 
 /// Returns the addresses of a client's input stream, letting other tasks run

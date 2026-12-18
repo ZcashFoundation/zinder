@@ -21,7 +21,7 @@ use futures_util::{
 };
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use tokio::{
-    sync::mpsc,
+    sync::{Semaphore, mpsc},
     time::{Instant, timeout_at},
 };
 use tokio_stream::{self as stream, Stream, StreamExt as _};
@@ -43,7 +43,7 @@ use zinder_query::{
     ForwardedTransactionError, LightWalletNodeQuery, MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES,
     MinedTransactionDigest, QueryError, ServedCanonicalReader, ServedNetworkUpgrades,
     StorageReadError, SubtreeRoots, VerifiedNodeTarget, parse_transparent_lookup,
-    read_on_blocking_thread, status_from_query_error,
+    read_on_blocking_thread, run_abandonable_on_blocking_thread, status_from_query_error,
 };
 use zinder_runtime::RetryPushback;
 use zinder_source::{
@@ -57,7 +57,7 @@ use zinder_store::{ArtifactFamily, BlockHashLookup};
 use super::{
     AddressUtxoResponseBudget, AdmittedUtxoRequest, CanonicalTransactionMiss,
     CanonicalTransactionRead, CompatBackend, GrpcStream, LightwalletdGrpcAdapter, SubtreeRootReads,
-    address_utxo_height_limit_exceeded, lightwalletd_tree_state_from_hex,
+    address_utxo_height_limit_exceeded, lightwalletd_tree_state_from_hex, long_address_list_slot,
     parse_compat_receivable_address, reject_future_tree_state_height, reject_genesis_tree_state,
     require_post_quantum_support, standard_fee_response, streamed_addresses,
     transparent_address_tx_history_request, tree_state_block_lookup_status, tree_state_status,
@@ -474,8 +474,14 @@ impl NodeBackedLightWallet {
         // The node's balance RPC does not report the tip it answered at, so
         // the balance is summed from outputs the node attests at the served tip.
         let deadline = self.reads.deadline();
+        let retry = TipRetry {
+            method,
+            tip_wait,
+            deadline,
+            long_list: None,
+        };
         let unspent = self
-            .run_with_tip_wait(method, tip_wait, deadline, || async {
+            .run_with_tip_wait(retry, || async {
                 let view = self
                     .lookup_view(&self.slot.capture(), &lookup)
                     .map_err(UtxoAttemptError::Status)?;
@@ -519,6 +525,7 @@ impl NodeBackedLightWallet {
         let AdmittedUtxoRequest {
             request,
             mut decoding,
+            list_slots,
         } = admitted;
         if request.addresses.is_empty() {
             return Ok(None);
@@ -552,8 +559,14 @@ impl NodeBackedLightWallet {
         // request never holds a node-call slot while it waits, and it is
         // dropped before TipWait waits on a mismatch.
         let deadline = self.reads.deadline();
+        let retry = TipRetry {
+            method,
+            tip_wait,
+            deadline,
+            long_list: Some((&list_slots, lookup.address_count())),
+        };
         let (rows, response_permit) = self
-            .run_with_tip_wait(method, tip_wait, deadline, || async {
+            .run_with_tip_wait(retry, || async {
                 let response_permit = self
                     .reads
                     .admit_response(ForwardedResponseKind::UtxoResponse, deadline)
@@ -593,11 +606,16 @@ impl NodeBackedLightWallet {
         Ok(Some((replies, response_permit)))
     }
 
+    /// Runs `attempt`, and once more after a bounded wait when the node
+    /// answered at a tip this reader has not served yet.
+    ///
+    /// `attempt` keeps the request's lookup through the wait, after the first
+    /// run has returned its response slot. A long list therefore takes a list
+    /// slot for the wait, or is refused at once. Taking it never waits, so
+    /// waiting requests cannot block each other.
     async fn run_with_tip_wait<T, Attempt, Fut>(
         &self,
-        method: &'static str,
-        tip_wait: &TipWait,
-        deadline: Instant,
+        retry: TipRetry<'_>,
         mut attempt: Attempt,
     ) -> Result<T, Status>
     where
@@ -610,12 +628,25 @@ impl NodeBackedLightWallet {
                 served_tip,
                 answered_tip,
             }) if answered_tip.height > served_tip.height => {
-                let progress = tip_wait
-                    .await_height_until(&self.slot, method, answered_tip.height, Some(deadline))
+                let list_slot = retry
+                    .long_list
+                    .map(|(slots, address_count)| long_address_list_slot(slots, address_count))
+                    .transpose()?;
+                let progress = retry
+                    .tip_wait
+                    .await_height_until(
+                        &self.slot,
+                        retry.method,
+                        answered_tip.height,
+                        Some(retry.deadline),
+                    )
                     .await?;
                 if progress != TipWaitProgress::Reached {
                     return Err(served_tip_mismatch(TIP_MISMATCH_MESSAGE));
                 }
+                // The second run takes a response slot or a waiting place
+                // without an await in between.
+                drop(list_slot);
                 attempt().await.map_err(UtxoAttemptError::into_status)
             }
             Err(error) => Err(error.into_status()),
@@ -795,6 +826,16 @@ fn served_view_with(
     })
 }
 
+/// How a forwarded lookup waits for the served tip to reach the node's.
+struct TipRetry<'a> {
+    method: &'static str,
+    tip_wait: &'a TipWait,
+    deadline: Instant,
+    /// The slots for long address lists and this request's address count. A
+    /// balance names at most 256 addresses, so it has none.
+    long_list: Option<(&'a Arc<Semaphore>, usize)>,
+}
+
 /// One request's unspent-output lookups, each run under its own node-call
 /// slot so no slot is held between calls.
 struct NodeReads<'a> {
@@ -844,15 +885,17 @@ impl NodeReads<'_> {
     }
 }
 
-/// Runs `work` over the rows of one response on a blocking thread, which
-/// keeps the response slot until `work` ends, even when the request is
-/// cancelled first.
+/// Runs `work` over the rows of one response on a blocking thread.
+///
+/// Started work keeps the response slot until it ends, even when the request
+/// is cancelled first. Cancelling a request whose work has not started drops
+/// the rows and the slot at once.
 async fn run_holding_permit<T: Send + 'static>(
     response_permit: Option<&Arc<ForwardedResponsePermit>>,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, Status> {
     let response_permit = response_permit.cloned();
-    let running = tokio::task::spawn_blocking(move || {
+    let running = run_abandonable_on_blocking_thread(move || {
         let _response_permit = response_permit;
         work()
     });
@@ -1889,13 +1932,12 @@ mod tests {
         let backend = &refresh.adapter.query_api;
         let held = take_every_slot(&backend.reads, ForwardedResponseKind::UtxoResponse).await;
         let lookup = backend.utxos(
-            AdmittedUtxoRequest {
-                request: lightwalletd::GetAddressUtxosArg {
+            refresh
+                .adapter
+                .admit_utxo_request(lightwalletd::GetAddressUtxosArg {
                     addresses: vec![post_quantum_lookup()],
                     ..Default::default()
-                },
-                decoding: super::super::AddressListDecoding::unlisted(),
-            },
+                })?,
             crate::DEFAULT_MAX_LIGHTWALLETD_ADDRESS_UTXOS,
             "get_address_utxos",
             refresh.adapter.block_methods.tip_wait(),
@@ -2066,6 +2108,45 @@ mod tests {
 
     async fn slot_free(reads: &ForwardedReadLimit, kind: ForwardedResponseKind) -> bool {
         reads.admit_response(kind, Instant::now()).await.is_ok()
+    }
+
+    /// The only blocking thread stays busy throughout, so the cancelled work
+    /// can return its slot only without being picked up.
+    #[test]
+    fn row_work_cancelled_before_it_starts_returns_its_response_slot_at_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()?
+            .block_on(async {
+                let reads = ForwardedReadLimit::default();
+                let kind = ForwardedResponseKind::UtxoResponse;
+                let mut held = take_every_slot(&reads, kind).await;
+                let permit = Arc::new(held.pop().ok_or("no response slot")?);
+                let (release, blocked) = std::sync::mpsc::channel::<()>();
+                let busy_thread = tokio::task::spawn_blocking(move || blocked.recv());
+                let rows = Arc::new(());
+                let owned = Arc::clone(&rows);
+                let mut work = Box::pin(async move {
+                    run_holding_permit(Some(&permit), move || drop(owned)).await
+                });
+                assert!(
+                    futures_util::future::poll_immediate(&mut work)
+                        .await
+                        .is_none()
+                );
+                assert!(!slot_free(&reads, kind).await);
+
+                drop(work);
+                assert!(slot_free(&reads, kind).await);
+                assert_eq!(Arc::strong_count(&rows), 1);
+                assert!(!busy_thread.is_finished());
+
+                release.send(())?;
+                busy_thread.await??;
+                Ok(())
+            })
     }
 
     #[tokio::test]
