@@ -869,8 +869,8 @@ mod tests {
                 "00000003",
                 "0009",
                 "63616e6f6e6963616c",
-                "00000005",
-                "0005",
+                "00000001",
+                "0001",
                 "0001",
                 "00000064",
                 "0102030405060708",
@@ -1077,30 +1077,30 @@ mod tests {
 
         let replay_offset =
             encoding_offset + 2 + 4 + 2 + REQUIRED_CANONICAL_CONTRACT_IDENTITY.len();
-        for recorded in 1..REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION {
-            let mut earlier_replay = encoded.clone();
-            earlier_replay[replay_offset..replay_offset + 4]
+        for recorded in [0_u32, REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION + 1] {
+            let mut unsupported_replay = encoded.clone();
+            unsupported_replay[replay_offset..replay_offset + 4]
                 .copy_from_slice(&recorded.to_be_bytes());
             assert_eq!(
-                WalletStoreControlRecord::decode(&earlier_replay),
+                WalletStoreControlRecord::decode(&unsupported_replay),
                 Err(WalletProjectionContractError::CanonicalContractMismatch {
                     contract: "replay format",
                     recorded: u64::from(recorded),
-                    canonical: 5,
+                    canonical: u64::from(REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION),
                 })
             );
         }
         let facts_digest_offset = replay_offset + 4;
-        for recorded in 1..REQUIRED_CANONICAL_FACTS_DIGEST_VERSION {
-            let mut earlier_facts_digest = encoded.clone();
-            earlier_facts_digest[facts_digest_offset..facts_digest_offset + 2]
+        for recorded in [0_u16, REQUIRED_CANONICAL_FACTS_DIGEST_VERSION + 1] {
+            let mut unsupported_facts_digest = encoded.clone();
+            unsupported_facts_digest[facts_digest_offset..facts_digest_offset + 2]
                 .copy_from_slice(&recorded.to_be_bytes());
             assert_eq!(
-                WalletStoreControlRecord::decode(&earlier_facts_digest),
+                WalletStoreControlRecord::decode(&unsupported_facts_digest),
                 Err(WalletProjectionContractError::CanonicalContractMismatch {
                     contract: "facts digest",
                     recorded: u64::from(recorded),
-                    canonical: 5,
+                    canonical: u64::from(REQUIRED_CANONICAL_FACTS_DIGEST_VERSION),
                 })
             );
         }

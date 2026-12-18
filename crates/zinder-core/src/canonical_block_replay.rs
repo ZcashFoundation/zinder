@@ -120,18 +120,18 @@ pub enum CanonicalBlockReplayFormatVersion {
     /// post-quantum outputs and inputs, and lockbox deposits), each
     /// transaction's disjoint legacy and post-quantum transparent input sizes
     /// and output size, and schedule-independent canonical fee facts.
-    V5,
+    V1,
 }
 
 impl CanonicalBlockReplayFormatVersion {
     /// Format emitted by new replay encodings.
-    pub const CURRENT: Self = Self::V5;
+    pub const CURRENT: Self = Self::V1;
 
     /// Returns the stable numeric version carried by the replay envelope.
     #[must_use]
     pub const fn value(self) -> u32 {
         match self {
-            Self::V5 => 5,
+            Self::V1 => 1,
         }
     }
 }
@@ -148,7 +148,7 @@ impl TryFrom<u32> for CanonicalBlockReplayFormatVersion {
 
     fn try_from(encoded_version: u32) -> Result<Self, Self::Error> {
         match encoded_version {
-            5 => Ok(Self::V5),
+            1 => Ok(Self::V1),
             _ => Err(UnsupportedCanonicalBlockReplayFormatVersion { encoded_version }),
         }
     }
@@ -1367,7 +1367,7 @@ mod tests {
 
         assert_eq!(
             encoding.format_version(),
-            CanonicalBlockReplayFormatVersion::V5
+            CanonicalBlockReplayFormatVersion::V1
         );
         assert_eq!(replay.format_version(), encoding.format_version());
         assert_eq!(replay.reference_digest(), encoding.reference_digest());
@@ -1388,7 +1388,7 @@ mod tests {
         let facts = rich_block_facts();
         let encoding = encode_canonical_block_replay(
             &facts,
-            CanonicalBlockReplayFormatVersion::V5,
+            CanonicalBlockReplayFormatVersion::V1,
             CanonicalBlockFactsDigestVersion::CURRENT,
         )?;
 
@@ -1404,7 +1404,7 @@ mod tests {
     }
 
     #[test]
-    fn replay_v5_encoding_matches_its_golden_digest() -> Result<()> {
+    fn replay_v1_encoding_matches_its_golden_digest() -> Result<()> {
         let encoding = encoded_replay()?;
         let actual_digest: [u8; 32] = Sha256::digest(encoding.as_bytes()).into();
 
@@ -1412,8 +1412,8 @@ mod tests {
         assert_eq!(
             actual_digest,
             [
-                166, 247, 16, 128, 190, 73, 78, 149, 134, 35, 52, 0, 12, 62, 196, 204, 56, 252,
-                224, 141, 150, 128, 66, 176, 168, 110, 16, 246, 41, 45, 44, 86,
+                213, 91, 137, 88, 37, 195, 204, 241, 139, 2, 70, 2, 182, 88, 57, 239, 141, 107,
+                151, 190, 70, 28, 204, 247, 230, 61, 236, 150, 42, 6, 137, 138,
             ]
         );
         Ok(())
@@ -1424,17 +1424,17 @@ mod tests {
         let facts = rich_block_facts();
         let encoding = encode_canonical_block_replay(
             &facts,
-            CanonicalBlockReplayFormatVersion::V5,
+            CanonicalBlockReplayFormatVersion::V1,
             CanonicalBlockFactsDigestVersion::CURRENT,
         )?;
         let direct = ValidatedCanonicalBlockReplay::from_authenticated_facts(
             facts.clone(),
-            CanonicalBlockReplayFormatVersion::V5,
+            CanonicalBlockReplayFormatVersion::V1,
             CanonicalBlockFactsDigestVersion::CURRENT,
         );
         assert_eq!(
             direct.format_version(),
-            CanonicalBlockReplayFormatVersion::V5
+            CanonicalBlockReplayFormatVersion::V1
         );
         assert_eq!(direct.reference_digest(), encoding.reference_digest());
         assert_eq!(direct.facts(), &facts);
@@ -1502,7 +1502,7 @@ mod tests {
 
         let encoding = encode_canonical_block_replay(
             &facts,
-            CanonicalBlockReplayFormatVersion::V5,
+            CanonicalBlockReplayFormatVersion::V1,
             CanonicalBlockFactsDigestVersion::CURRENT,
         )?;
         let replay = decode_canonical_block_replay(encoding.as_bytes())?;
@@ -1514,15 +1514,11 @@ mod tests {
     #[test]
     fn replay_format_versions_fail_closed_when_unknown() {
         assert_eq!(
-            CanonicalBlockReplayFormatVersion::try_from(5),
-            Ok(CanonicalBlockReplayFormatVersion::V5)
+            CanonicalBlockReplayFormatVersion::try_from(1),
+            Ok(CanonicalBlockReplayFormatVersion::V1)
         );
         assert!(CanonicalBlockReplayFormatVersion::try_from(0).is_err());
-        assert!(CanonicalBlockReplayFormatVersion::try_from(1).is_err());
         assert!(CanonicalBlockReplayFormatVersion::try_from(2).is_err());
-        assert!(CanonicalBlockReplayFormatVersion::try_from(3).is_err());
-        assert!(CanonicalBlockReplayFormatVersion::try_from(4).is_err());
-        assert!(CanonicalBlockReplayFormatVersion::try_from(6).is_err());
     }
 
     #[test]
@@ -1557,7 +1553,7 @@ mod tests {
             assert!(matches!(
                 encode_canonical_block_replay(
                     &facts,
-                    CanonicalBlockReplayFormatVersion::V5,
+                    CanonicalBlockReplayFormatVersion::V1,
                     CanonicalBlockFactsDigestVersion::CURRENT,
                 ),
                 Err(CanonicalBlockReplayEncodeError::InconsistentField { field, reason })
@@ -1567,7 +1563,7 @@ mod tests {
             let mut envelope = CanonicalBlockReplayEnvelopeRecord::decode(
                 encode_canonical_block_replay(
                     &rich_block_facts(),
-                    CanonicalBlockReplayFormatVersion::V5,
+                    CanonicalBlockReplayFormatVersion::V1,
                     CanonicalBlockFactsDigestVersion::CURRENT,
                 )?
                 .as_bytes(),
@@ -1604,7 +1600,7 @@ mod tests {
     }
 
     #[test]
-    fn format_5_round_trips_version_7_facts_with_and_without_zip233_amount() -> Result<()> {
+    fn format_1_round_trips_version_7_facts_with_and_without_zip233_amount() -> Result<()> {
         let with_nsm = version_7_block_facts();
         let mut without_nsm = with_nsm.clone();
         if let Some(transaction) = without_nsm.transactions.first_mut() {
@@ -1618,27 +1614,27 @@ mod tests {
         for facts in [&with_nsm, &without_nsm, &zero_nsm] {
             let encoding = encode_canonical_block_replay(
                 facts,
-                CanonicalBlockReplayFormatVersion::V5,
-                CanonicalBlockFactsDigestVersion::V5,
+                CanonicalBlockReplayFormatVersion::V1,
+                CanonicalBlockFactsDigestVersion::V1,
             )?;
             let raw_envelope = CanonicalBlockReplayEnvelopeRecord::decode(encoding.as_bytes())?;
-            assert_eq!(raw_envelope.format_version, 5);
-            assert_eq!(raw_envelope.digest_version, 5);
+            assert_eq!(raw_envelope.format_version, 1);
+            assert_eq!(raw_envelope.digest_version, 1);
 
             let replay = decode_canonical_block_replay(encoding.as_bytes())?;
             assert_eq!(
                 replay.format_version(),
-                CanonicalBlockReplayFormatVersion::V5
+                CanonicalBlockReplayFormatVersion::V1
             );
             assert_eq!(replay.reference_digest(), encoding.reference_digest());
             assert_eq!(replay.into_facts(), *facts);
         }
 
-        // Absent, zero, and nonzero ZIP 233 amounts each produce distinct V5
+        // Absent, zero, and nonzero ZIP 233 amounts each produce distinct V1
         // semantic reference digests.
-        let digest_with_nsm = with_nsm.digest(CanonicalBlockFactsDigestVersion::V5);
-        let digest_without_nsm = without_nsm.digest(CanonicalBlockFactsDigestVersion::V5);
-        let digest_zero_nsm = zero_nsm.digest(CanonicalBlockFactsDigestVersion::V5);
+        let digest_with_nsm = with_nsm.digest(CanonicalBlockFactsDigestVersion::V1);
+        let digest_without_nsm = without_nsm.digest(CanonicalBlockFactsDigestVersion::V1);
+        let digest_zero_nsm = zero_nsm.digest(CanonicalBlockFactsDigestVersion::V1);
         assert_ne!(digest_with_nsm, digest_without_nsm);
         assert_ne!(digest_with_nsm, digest_zero_nsm);
         assert_ne!(digest_without_nsm, digest_zero_nsm);
@@ -1678,7 +1674,7 @@ mod tests {
         assert!(matches!(
             encode_canonical_block_replay(
                 &earlier,
-                CanonicalBlockReplayFormatVersion::V5,
+                CanonicalBlockReplayFormatVersion::V1,
                 CanonicalBlockFactsDigestVersion::CURRENT,
             ),
             Err(CanonicalBlockReplayEncodeError::InconsistentField {
@@ -1991,7 +1987,7 @@ mod tests {
     fn encoded_replay() -> Result<super::CanonicalBlockReplayEnvelope> {
         Ok(encode_canonical_block_replay(
             &rich_block_facts(),
-            CanonicalBlockReplayFormatVersion::V5,
+            CanonicalBlockReplayFormatVersion::V1,
             CanonicalBlockFactsDigestVersion::CURRENT,
         )?)
     }
