@@ -1,0 +1,7 @@
+kind: fixed
+body: '`zinder serve --readers-only` no longer exits when it checks the RocksDB wallet store at the moment the projector removes an unfinished wallet build. It keeps waiting, and starts the readers once the wallet store is READY.'
+time: 2026-12-18T07:30:00Z
+custom:
+    Bump: patch
+    PR: "1422"
+    Upgrade: compatible

@@ -27,7 +27,7 @@ use zinder_wallet_rocksdb::{
     RocksDbWalletBuildOptions, RocksDbWalletBuildStore, build_wallet_from_canonical,
 };
 
-fn allocate_free_port() -> eyre::Result<SocketAddr> {
+pub(super) fn allocate_free_port() -> eyre::Result<SocketAddr> {
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     Ok(listener.local_addr()?)
 }
@@ -45,7 +45,7 @@ fn clean_zinder_command(args: &[&str]) -> Command {
     cmd
 }
 
-async fn http_get(addr: SocketAddr, path: &str) -> eyre::Result<(u16, String)> {
+pub(super) async fn http_get(addr: SocketAddr, path: &str) -> eyre::Result<(u16, String)> {
     let mut stream = tokio::net::TcpStream::connect(addr).await?;
     let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).await?;
@@ -222,7 +222,7 @@ async fn super_verify_t0_and_sigterm(
     stop_supervisor(child).await
 }
 
-async fn stop_supervisor(child: &mut std::process::Child) -> eyre::Result<()> {
+pub(super) async fn stop_supervisor(child: &mut std::process::Child) -> eyre::Result<()> {
     #[cfg(unix)]
     if let Ok(raw_pid) = i32::try_from(child.id())
         && let Some(pid) = rustix::process::Pid::from_raw(raw_pid)
@@ -583,7 +583,7 @@ async fn the_explorer_stays_ready_without_views_attaches_them_late_and_survives_
     outcome
 }
 
-async fn await_phase(
+pub(super) async fn await_phase(
     ops_addr: SocketAddr,
     child: &mut std::process::Child,
     phase: StartupStage,
@@ -619,13 +619,24 @@ fn start_readers_only(
     preset: &str,
     ops_addr: SocketAddr,
 ) -> eyre::Result<std::process::Child> {
+    Ok(readers_only_command(sandbox, canonical_path, preset, ops_addr)?.spawn()?)
+}
+
+/// Returns `zinder serve --readers-only` over `canonical_path`, with the
+/// wallet store under `sandbox`.
+pub(super) fn readers_only_command(
+    sandbox: &Path,
+    canonical_path: &Path,
+    preset: &str,
+    ops_addr: SocketAddr,
+) -> eyre::Result<Command> {
     let cfg_path = write_readers_only_config(sandbox, canonical_path, ops_addr)?;
     let cfg_str = cfg_path.to_str().ok_or_else(|| eyre::eyre!("path"))?;
     let data_dir = sandbox
         .to_str()
         .ok_or_else(|| eyre::eyre!("data dir path"))?;
     let query_addr = allocate_free_port()?;
-    let child = clean_zinder_command(&[
+    let mut command = clean_zinder_command(&[
         "serve",
         "--preset",
         preset,
@@ -634,13 +645,12 @@ fn start_readers_only(
         data_dir,
         "--config",
         cfg_str,
-    ])
-    .env("ZINDER_QUERY__LISTEN_ADDR", query_addr.to_string())
-    .stdout(Stdio::null())
-    .stderr(Stdio::piped())
-    .spawn()?;
-
-    Ok(child)
+    ]);
+    command
+        .env("ZINDER_QUERY__LISTEN_ADDR", query_addr.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    Ok(command)
 }
 
 /// Writes a readers-only configuration whose node and ingest control are

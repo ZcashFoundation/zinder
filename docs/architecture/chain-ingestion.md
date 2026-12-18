@@ -123,8 +123,19 @@ the memory held by blocks in flight. See
 A restart during construction starts the build over. Any stop before
 publication discards staging, and the next start rebuilds from genesis.
 Within a running build, an admitted standby can take over under the
-[node endpoint failover rules](#node-endpoint-failover). The projector also
-restarts unfinished builds. See [Initial sync](../runbooks/initial-sync.md#restarts-during-the-first-sync).
+[node endpoint failover rules](#node-endpoint-failover).
+
+Once published, the canonical store does not depend on the wallet build. The
+projector opens it read-only and discards only its own unfinished wallet build,
+so stopping or killing the projector leaves the canonical store unchanged. On
+the next start, ingest reopens that store without constructing it again, and
+the projector builds the wallet from its current fence. Wallet-serving readers
+wait until the wallet store is READY.
+
+Ingest never discards a published store. If a store at `storage.path` fails
+verification when ingest opens it, startup fails and leaves it there for the
+operator to repair or move aside. See
+[Initial sync](../runbooks/initial-sync.md#restarts-during-the-first-sync).
 
 ## Continuous following
 
