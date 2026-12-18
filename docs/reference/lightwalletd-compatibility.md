@@ -869,7 +869,7 @@ The vendored protocol and the images the parity suite runs are:
 - `docker.io/zfnd/zebra:8.0.1@sha256:1b8419d93d1457eb21696d58d615ac1113ecab26c10208ce1768530408b609ad`, started on Regtest with `deploy/zebra/regtest.toml`, which activates every upgrade through NU7 and leaves NU8 pending (see [Regtest through NU7](../runbooks/testing.md#regtest-through-nu7));
 - `docker.io/zakuracore/zakura:1.10.2@sha256:e5e128082b2eaadd486fdd76651e3ed18f2b4cafa9a4a5efa7c938eab698215f`, started on Regtest with `deploy/zakura/regtest.toml`, which uses the same schedule.
 
-A release needs the parity suite to pass with both node images. The [differential parity suite](../runbooks/testing.md#differential-parity-suite) also runs on the NU8 chain fixture. Its `KNOWN_DIVERGENCES` list separates deliberate differences, each stated in a section of this page, from gaps that an issue fixes. The deliberate differences are the Regtest `chainName`, `GetBlock` by hash, [invalid script addresses](#invalid-transparent-addresses), and refusing a range above the tip before sending any block. The test setup is in [Testing](../runbooks/testing.md).
+A release needs the parity suite to pass with both node images. The [differential parity suite](../runbooks/testing.md#differential-parity-suite) also runs on the NU8 chain fixture. Its `KNOWN_DIVERGENCES` list holds only deliberate differences, each stated in a section of this page: the Regtest `chainName`, `GetBlock` by hash, [invalid script addresses](#invalid-transparent-addresses), and refusing a range above the tip before sending any block. The test setup is in [Testing](../runbooks/testing.md).
 
 ### Consumer protocol pins
 

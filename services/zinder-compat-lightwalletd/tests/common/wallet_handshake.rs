@@ -31,6 +31,7 @@ fn activations() -> Result<LocalNetwork> {
             BlockHeight::from_u32(IRONWOOD_ACTIVATION),
         ),
         (NetworkUpgrade::Nu7, BlockHeight::from_u32(NU7_ACTIVATION)),
+        (NetworkUpgrade::Nu8, BlockHeight::from_u32(NU8_ACTIVATION)),
     ])
     .map_err(|err| eyre!("invalid local activation schedule: {err}"))
 }

@@ -205,7 +205,8 @@ const CIPHERSCAN_VALUE_POOL_IDS: [&str; 6] = [
     "lockbox",
 ];
 /// Known transparent lockbox pools that only some nodes report: the ZIP 1018
-/// FDLDF lockbox, which Zebra reports from version 8 and Zakura 1.9.1 does not.
+/// FDLDF lockbox, which Zebra reports from 8.0 and Zakura from 1.10. Older
+/// releases, such as Zebra 7.x and Zakura 1.9.1, omit it.
 const OPTIONAL_CIPHERSCAN_VALUE_POOL_IDS: [&str; 1] = ["fdldf"];
 const VALUE_POOL_TOTALS_UNAVAILABLE: &str = "One or more monitored value-pool totals are unavailable, so incomplete supply fields are null.";
 const UNKNOWN_VALUE_POOL_SEMANTICS_UNAVAILABLE: &str = "The current value-pool response contains a non-zero pool whose shielded semantics are unknown to Cipherscan.";
