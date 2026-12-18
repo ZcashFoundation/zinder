@@ -154,19 +154,7 @@ async fn transparent_methods_refuse_post_quantum_without_an_index_or_schedule() 
         .ok_or_else(|| eyre!("no vector at the length cap"))?;
     assert_eq!(at_length_cap.address.len(), POST_QUANTUM_LOOKUP_MAX_LEN);
     let past_length_cap = format!("{}q", at_length_cap.address);
-    let mut activations = super::one_upgrade_per_height()?.activations().to_vec();
-    activations.extend(
-        chain
-            .activations()
-            .activations()
-            .iter()
-            .filter(|upgrade| upgrade.name == "NU8")
-            .cloned(),
-    );
-    let schedule = zinder_core::NetworkUpgradeActivations::new(
-        zinder_core::Network::ZcashRegtest,
-        activations,
-    )?;
+    let schedule = super::schedule_through_nu8()?;
     let fixture = Fixture::from_chain(
         &zinder_testkit::ChainFixture::new(zinder_core::Network::ZcashRegtest).extend_blocks(1),
         &schedule,

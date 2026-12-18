@@ -22,6 +22,7 @@ use zinder_core::{
     BlockHeight, BlockId, ChainEpoch, ChainEpochId, ChainEpochPin, Network,
     NetworkUpgradeActivations,
 };
+use zinder_source::decode::post_quantum_activation_height;
 use zinder_store::{
     CanonicalActivationSchedule, CanonicalEventFence, RawBlobRetention, ServedTreeState,
 };
@@ -276,6 +277,22 @@ impl WalletServingReadPair {
     #[must_use]
     pub fn wallet(&self) -> Option<&(dyn WalletProjectionReader + 'static)> {
         self.wallet.as_deref()
+    }
+
+    /// Returns whether this pair's wallet index answers post-quantum key
+    /// lookups and covers every block that can hold a post-quantum coin.
+    ///
+    /// Admission proves that the wallet reader is READY at exactly the
+    /// canonical tip served here. What remains is that the reader serves the
+    /// lookups, that the admitted schedule includes NU8, and that history
+    /// starts no later than NU8, so no post-quantum coin lies below it.
+    pub(crate) fn serves_post_quantum_addresses(&self) -> bool {
+        let reader_serves = self
+            .wallet()
+            .is_some_and(WalletProjectionReader::serves_post_quantum_addresses);
+        reader_serves
+            && post_quantum_activation_height(&self.network_upgrade_activations)
+                .is_some_and(|nu8| self.canonical.history_bounds().first_available_height() <= nu8)
     }
 
     /// Returns the wallet reader for a read that needs `capability`, which a

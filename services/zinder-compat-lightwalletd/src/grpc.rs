@@ -414,7 +414,8 @@ where
     /// serving pair with retained transaction bytes or a verified node byte source.
     ///
     /// The resulting `taddrSupport` claim is fixed for this process.
-    /// `pqTransparentSupport` also requires the admitted NU8 schedule.
+    /// `pqTransparentSupport` follows
+    /// [`WalletQueryApi::serves_post_quantum_addresses`] on each request.
     /// The runtime readiness gate handles serving-pair lag and node outages.
     pub fn from_admitted_compatibility_query(
         query_api: WalletServingQuery<Broadcaster>,
@@ -985,8 +986,7 @@ where
             distinct_addresses.push((receiver.canonical_text(), lock_hash));
         }
         if post_quantum {
-            require_post_quantum_index(self.wallet_address_index)?;
-            self.require_post_quantum_schedule().await?;
+            require_post_quantum_support(self.serves_post_quantum_addresses())?;
         }
         let start_height = u32::try_from(request.start_height)
             .map_err(|_| Status::invalid_argument("startHeight exceeds u32"))?;
@@ -1039,11 +1039,8 @@ where
         let receiver = parse_compat_receivable_address(
             &filter.address,
             visible_tip_block.chain_epoch.network,
-            self.wallet_address_index,
+            self.serves_post_quantum_addresses(),
         )?;
-        if receiver.is_post_quantum() {
-            self.require_post_quantum_schedule().await?;
-        }
         let request = transparent_address_tx_history_request(
             filter,
             receiver.lock_hash(),
@@ -1057,17 +1054,8 @@ where
         .await
     }
 
-    async fn require_post_quantum_schedule(&self) -> Result<(), Status> {
-        let activations = self
-            .query_api
-            .network_upgrade_activations()
-            .await
-            .map_err(|error| status_from_query_error(&error))?;
-        if crate::block_methods::schedules_post_quantum_transparent(&activations) {
-            Ok(())
-        } else {
-            Err(Status::unimplemented(POST_QUANTUM_ADDRESS_UNIMPLEMENTED))
-        }
+    fn serves_post_quantum_addresses(&self) -> bool {
+        self.wallet_address_index && self.query_api.serves_post_quantum_addresses()
     }
 
     /// Sums confirmed coins at the visible epoch after admitting the addresses.
@@ -1103,8 +1091,7 @@ where
             .await
             .map_err(|error| status_from_query_error(&error))?;
         if post_quantum {
-            require_post_quantum_index(self.wallet_address_index)?;
-            self.require_post_quantum_schedule().await?;
+            require_post_quantum_support(self.serves_post_quantum_addresses())?;
         }
         let balance = self
             .query_api
@@ -1171,29 +1158,24 @@ const POST_QUANTUM_ADDRESS_UNIMPLEMENTED: &str = "this lightwalletd endpoint doe
 fn parse_compat_receivable_address(
     text: &str,
     network: Network,
-    wallet_address_index: bool,
+    post_quantum_support: bool,
 ) -> Result<TransparentReceiver, Status> {
     let receiver = parse_transparent_receiver(text, network)
         .map_err(|error| Status::invalid_argument(error.to_string()))?;
-    admit_compat_receiver(receiver, wallet_address_index)
+    if receiver.is_post_quantum() {
+        require_post_quantum_support(post_quantum_support)?;
+    }
+    Ok(receiver)
 }
 
-fn require_post_quantum_index(wallet_address_index: bool) -> Result<(), Status> {
-    if wallet_address_index {
+/// Refuses a valid post-quantum address with `UNIMPLEMENTED` on a backend
+/// that does not advertise `pqTransparentSupport`.
+fn require_post_quantum_support(supported: bool) -> Result<(), Status> {
+    if supported {
         Ok(())
     } else {
         Err(Status::unimplemented(POST_QUANTUM_ADDRESS_UNIMPLEMENTED))
     }
-}
-
-fn admit_compat_receiver(
-    receiver: TransparentReceiver,
-    wallet_address_index: bool,
-) -> Result<TransparentReceiver, Status> {
-    if receiver.is_post_quantum() {
-        require_post_quantum_index(wallet_address_index)?;
-    }
-    Ok(receiver)
 }
 
 /// The distinct lock hashes of one balance request, in request order.
@@ -1247,6 +1229,11 @@ trait CompatBackend: SubtreeRootReads + Clone + Send + Sync + 'static {
     fn upstream_node_identity(&self) -> Option<zinder_source::NodeBuildIdentity>;
 
     fn advertises_transparent_address_support(&self, adapter_support: bool) -> bool;
+
+    /// Whether this backend answers post-quantum address lookups now. It
+    /// decides `pqTransparentSupport` and every lookup's admission, so the
+    /// two never disagree.
+    fn serves_post_quantum_addresses(&self, adapter_support: bool) -> bool;
 
     fn get_transaction(
         adapter: &LightwalletdGrpcAdapter<Self>,
@@ -1315,6 +1302,10 @@ where
 
     fn advertises_transparent_address_support(&self, adapter_support: bool) -> bool {
         adapter_support
+    }
+
+    fn serves_post_quantum_addresses(&self, adapter_support: bool) -> bool {
+        adapter_support && WalletQueryApi::serves_post_quantum_addresses(self)
     }
 
     async fn get_transaction(
@@ -1851,7 +1842,8 @@ where
             .lightd_info(
                 self.query_api.block_reads(),
                 taddr_support,
-                self.wallet_address_index,
+                self.query_api
+                    .serves_post_quantum_addresses(self.wallet_address_index),
             )
             .await?;
         if let Some(node) = self.query_api.upstream_node_identity() {

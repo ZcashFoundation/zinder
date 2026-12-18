@@ -1283,6 +1283,10 @@ impl WalletProjectionReader for RocksDbWalletReader {
         self.secondary.ready_evidence()
     }
 
+    fn serves_post_quantum_addresses(&self) -> bool {
+        true
+    }
+
     async fn address_unspent_outputs_page_from_height(
         &self,
         lock_hash: TransparentLockHash,

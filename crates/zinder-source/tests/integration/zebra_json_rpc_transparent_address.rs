@@ -878,6 +878,43 @@ async fn a_post_quantum_lookup_on_a_node_that_cannot_read_it_is_capability_missi
 }
 
 #[tokio::test]
+async fn the_post_quantum_probe_reports_what_the_node_answered() -> eyre::Result<()> {
+    for (reply, supported) in [
+        (
+            RpcReply::result(json!({ "balance": 0, "received": 0 })),
+            true,
+        ),
+        (
+            RpcReply::error_with_code(-5, NODE_UNPARSED_ADDRESS_REFUSAL),
+            false,
+        ),
+        (
+            RpcReply::error_with_code(-32_601, "Method not found"),
+            false,
+        ),
+        (RpcReply::error_with_code(-1, "state was busy"), false),
+        (RpcReply::result(json!([5, 10])), false),
+    ] {
+        let server = start_node([method("getaddressbalance").reply(reply)])?;
+        assert_eq!(
+            regtest_source(server.url())?
+                .probe_post_quantum_address_support()
+                .await?,
+            supported
+        );
+    }
+    let server = start_node([method("getaddressbalance").reply(RpcReply::RateLimited)])?;
+    let unanswered = regtest_source(server.url())?
+        .probe_post_quantum_address_support()
+        .await;
+    assert!(
+        matches!(unanswered, Err(SourceError::NodeRateLimited { .. })),
+        "unexpected outcome {unanswered:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn transparent_address_lookup_on_an_unreachable_node_is_node_unavailable() -> eyre::Result<()>
 {
     let source = regtest_source("http://127.0.0.1:1")?;

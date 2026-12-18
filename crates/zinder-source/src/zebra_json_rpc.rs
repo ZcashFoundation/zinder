@@ -31,7 +31,7 @@ use zinder_core::{
     CommitmentTreeFrontiersError, ConsensusBranchId, FinalNoteCommitmentRoot, Network,
     NetworkUpgradeActivation, NetworkUpgradeActivations, RawTransactionBytes, ShieldedProtocol,
     StandardFee, SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange, TransactionBroadcastOutcome,
-    TransactionId, ValuePoolBalance,
+    TransactionId, ValuePoolBalance, wire::encode_post_quantum_lookup,
 };
 
 use crate::diagnostic_redaction::redact_untrusted_text;
@@ -1155,6 +1155,49 @@ impl ZebraJsonRpcSource {
         Ok(balance.into())
     }
 
+    /// Asks the node whether its address index answers post-quantum lookup
+    /// strings, with a `getaddressbalance` for a key no wallet holds.
+    ///
+    /// `Ok(true)` means the node returned a balance. `Ok(false)` means it
+    /// answered anything else: a JSON-RPC error of any code, or a result that
+    /// is not a balance.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`SourceError`] of a request the node did not answer, such
+    /// as [`SourceError::NodeUnavailable`] or
+    /// [`SourceError::NodeRateLimited`]. It says nothing about the node's
+    /// support.
+    pub async fn probe_post_quantum_address_support(&self) -> Result<bool, SourceError> {
+        let method = JsonRpcMethod::GetAddressBalance;
+        let address = encode_post_quantum_lookup(
+            self.network,
+            SUPPORT_PROBE_SCHEME,
+            &SUPPORT_PROBE_COMMITMENT,
+        );
+        let mut answered = false;
+        let balance = self
+            .call_decoding(
+                method,
+                positional_params([json!({ "addresses": [address] })])?,
+                |error| {
+                    answered = true;
+                    transparent_address_call_error(method.as_str(), error)
+                },
+                |raw_result: Box<RawValue>| {
+                    Ok(
+                        serde_json::from_str::<JsonObject<ZebraAddressBalance>>(raw_result.get())
+                            .is_ok(),
+                    )
+                },
+            )
+            .await;
+        match balance {
+            Err(_) if answered => Ok(false),
+            outcome => outcome,
+        }
+    }
+
     /// Fetches the ids of the transactions that pay or spend `lookup`'s
     /// addresses in blocks `start_height..=end_height`, in chain order, using
     /// `getaddresstxids`.
@@ -2239,6 +2282,15 @@ const TRANSPARENT_INDEXES_UNAVAILABLE_REFUSAL: &str =
 /// committing a block` (`read::address` in their state crates). Their
 /// transaction-id and unspent-output refusals continue the same phrase.
 const BLOCK_COMMITTED_DURING_READ_REFUSAL: &str = "state was committing a block";
+
+/// Witness scheme of the key
+/// [`ZebraJsonRpcSource::probe_post_quantum_address_support`] looks up.
+const SUPPORT_PROBE_SCHEME: u8 = 1;
+
+/// Commitment of the key
+/// [`ZebraJsonRpcSource::probe_post_quantum_address_support`] looks up: the
+/// one lightwalletd v0.7.0 probes with, which no script hashes to.
+const SUPPORT_PROBE_COMMITMENT: [u8; 32] = [0; 32];
 
 /// JSON-RPC code both nodes answer for a failed state read (`LegacyCode::Misc`).
 const JSON_RPC_MISC_ERROR_CODE: i64 = -1;

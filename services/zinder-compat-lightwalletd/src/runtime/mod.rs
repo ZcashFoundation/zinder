@@ -582,6 +582,10 @@ async fn execute_light_wallet(
         poll_interval,
         cancel.clone(),
     );
+    let post_quantum_support_probe = adapter.spawn_post_quantum_support_probe(
+        crate::grpc::light_wallet::POST_QUANTUM_SUPPORT_PROBE_INTERVAL,
+        cancel.clone(),
+    );
     let ingest_probe = spawn_wallet_ingest_control_readiness_probe(
         ingest,
         serving_readiness.dependencies(),
@@ -605,6 +609,7 @@ async fn execute_light_wallet(
             .with_chain_event_wake(chain_event_wake)
             .spawn(cancel.clone(), runtime.serving_drained()),
         node_readiness_probe: node_probe,
+        post_quantum_support_probe,
         forwarded_read_warnings,
         ingest_control_readiness_probe: ingest_probe,
         tip_change_publisher: tip_publisher,

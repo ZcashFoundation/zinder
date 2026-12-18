@@ -127,6 +127,18 @@ const fn deliberate(
     }
 }
 
+/// A [`deliberate`] difference only a chain without NU8 shows.
+const fn deliberate_before_nu8(
+    method: Method,
+    case: (&'static str, &'static [ExpectedDifference]),
+    contract: &'static str,
+) -> KnownDivergence {
+    KnownDivergence {
+        chain: DivergenceChain::BeforeNu8,
+        ..deliberate(method, case, contract)
+    }
+}
+
 const fn expect(
     path: &'static str,
     zinder: &'static str,

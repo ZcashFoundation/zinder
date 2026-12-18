@@ -69,6 +69,10 @@ macro_rules! delegate_wallet_query_api {
                 self.$field.current_visible_tip_height()
             }
 
+            fn serves_post_quantum_addresses(&self) -> bool {
+                self.$field.serves_post_quantum_addresses()
+            }
+
             fn canonical_history_bounds(&self) -> Option<zinder_core::CanonicalHistoryBounds> {
                 self.$field.canonical_history_bounds()
             }

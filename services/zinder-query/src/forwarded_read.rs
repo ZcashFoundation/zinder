@@ -69,7 +69,7 @@ pub const FORWARDED_HISTORY_DEADLINE: Duration = Duration::from_mins(1);
 /// Default unspent-output response bodies held at once.
 ///
 /// One decoded body keeps at most [`MAX_FORWARDED_UTXO_RESPONSE_BYTES`], so
-/// 64 bodies keep at most 2.5 GiB, under a third of the default 8 GiB serving
+/// 64 bodies keep at most 3.5 GiB, under half of the default 8 GiB serving
 /// container, even when every request names an address at the row cap. A
 /// wallet body of a few outputs keeps about a kilobyte. Node replies still
 /// being decoded are bounded separately by the node-call budget.
@@ -119,12 +119,12 @@ pub const MAX_FORWARDED_RESPONSE_MAX_WAITERS: u32 = 2_048;
 
 /// Most bytes one decoded unspent-output response body keeps.
 ///
-/// A body at the 100,000-row response cap keeps about 34 MB at its peak: the
-/// node rows with the replies built from them, or the replies with their
-/// encoded message. The bound leaves room for allocator rounding. It starts
+/// A body at the 100,000-row response cap keeps at most about 47 MB at its
+/// peak, with post-quantum rows: the node rows with the replies built from
+/// them, or the replies with their encoded message. The bound leaves room for allocator rounding. It starts
 /// once the node reply is decoded; the reply's JSON and its parse happen
 /// under a node-call slot.
-pub const MAX_FORWARDED_UTXO_RESPONSE_BYTES: u64 = 40 * 1024 * 1024;
+pub const MAX_FORWARDED_UTXO_RESPONSE_BYTES: u64 = 56 * 1024 * 1024;
 
 const UTXO_RESPONSE_LIMIT: ResponseLimit = ResponseLimit {
     active: DEFAULT_FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT,

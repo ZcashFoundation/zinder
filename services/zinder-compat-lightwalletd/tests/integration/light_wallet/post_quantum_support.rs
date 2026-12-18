@@ -1,0 +1,266 @@
+//! `pqTransparentSupport` and the forwarding of post-quantum lookups follow
+//! what the node answers the support probe.
+
+use super::*;
+use zinder_core::wire::{encode_post_quantum_lookup, parse_post_quantum_lookup};
+
+/// Wait between probes, short enough for a test to see several.
+const PROBE_INTERVAL: Duration = Duration::from_millis(5);
+
+/// What the stub node answers `getaddressbalance`.
+#[derive(Clone, Copy, Debug)]
+enum ProbeAnswer {
+    Balance,
+    Refused(i64),
+    Malformed,
+    Dropped,
+    RateLimited,
+    HttpError,
+}
+
+impl ProbeAnswer {
+    fn reply(self) -> RpcReply {
+        match self {
+            Self::Balance => RpcReply::result(json!({"balance": 0, "received": 0})),
+            Self::Refused(code) => RpcReply::error_with_code(code, "refused"),
+            Self::Malformed => RpcReply::result(json!({"balance": "0"})),
+            Self::Dropped => RpcReply::Close,
+            Self::RateLimited => RpcReply::RateLimited,
+            Self::HttpError => RpcReply::HttpStatus(503),
+        }
+    }
+}
+
+/// A light-wallet fixture whose node answers the support probe with an
+/// answer the test changes while the probe runs.
+struct ProbedFixture {
+    fixture: Fixture,
+    answer: Arc<parking_lot::Mutex<ProbeAnswer>>,
+    _stop_probe: tokio_util::sync::DropGuard,
+}
+
+impl ProbedFixture {
+    fn start(
+        answer: ProbeAnswer,
+        schedule: &zinder_core::NetworkUpgradeActivations,
+        replies: impl IntoIterator<Item = JsonRpcStub>,
+    ) -> Result<Self> {
+        let answer = Arc::new(parking_lot::Mutex::new(answer));
+        let node_answer = Arc::clone(&answer);
+        let probe_reply =
+            method("getaddressbalance").reply_with(move |_| node_answer.lock().reply());
+        let fixture = Fixture::from_chain(
+            &ChainFixture::new(Network::ZcashRegtest).extend_blocks(1),
+            schedule,
+            std::iter::once(probe_reply).chain(replies),
+            Duration::from_secs(2),
+        )?;
+        assert!(
+            fixture.node.requests()?.is_empty(),
+            "the node was asked before the probe started"
+        );
+        let cancel = CancellationToken::new();
+        let _probe = fixture
+            .adapter
+            .spawn_post_quantum_support_probe(PROBE_INTERVAL, cancel.clone());
+        Ok(Self {
+            fixture,
+            answer,
+            _stop_probe: cancel.drop_guard(),
+        })
+    }
+
+    /// Waits until a probe sent after this call has been applied: the probe
+    /// after it starts only then.
+    async fn next_probe_applied(&self) -> Result<()> {
+        let probes =
+            || Ok::<_, eyre::Report>(self.fixture.node.requests_for("getaddressbalance")?.len());
+        let seen = probes()?;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while probes()? < seen + 3 {
+                tokio::time::sleep(PROBE_INTERVAL).await;
+            }
+            Ok::<_, eyre::Report>(())
+        })
+        .await?
+    }
+
+    async fn advertised_after(&self, answer: ProbeAnswer) -> Result<bool> {
+        *self.answer.lock() = answer;
+        self.next_probe_applied().await?;
+        advertises_support(&self.fixture).await
+    }
+}
+
+async fn advertises_support(fixture: &Fixture) -> Result<bool> {
+    Ok(fixture
+        .adapter
+        .get_lightd_info(Request::new(lightwalletd::Empty {}))
+        .await?
+        .into_inner()
+        .pq_transparent_support)
+}
+
+fn lookup_string() -> String {
+    encode_post_quantum_lookup(Network::ZcashRegtest, 1, &[0x5a; 32])
+}
+
+fn post_quantum_utxos() -> Request<lightwalletd::GetAddressUtxosArg> {
+    Request::new(lightwalletd::GetAddressUtxosArg {
+        addresses: vec![lookup_string()],
+        ..Default::default()
+    })
+}
+
+#[tokio::test]
+async fn the_probe_turns_support_on_and_off_with_the_node_answer() -> Result<()> {
+    let probed = ProbedFixture::start(ProbeAnswer::Refused(-5), &schedule_through_nu8()?, [])?;
+    probed.next_probe_applied().await?;
+    assert!(!advertises_support(&probed.fixture).await?);
+
+    for refusal in [
+        ProbeAnswer::Refused(-5),
+        ProbeAnswer::Refused(-32_601),
+        ProbeAnswer::Refused(-1),
+        ProbeAnswer::Refused(-32_603),
+        ProbeAnswer::Malformed,
+    ] {
+        assert!(probed.advertised_after(ProbeAnswer::Balance).await?);
+        assert!(!probed.advertised_after(refusal).await?, "{refusal:?}");
+    }
+
+    let requests = probed.fixture.node.requests_for("getaddressbalance")?;
+    assert_eq!(
+        requests[0].params,
+        json!([{"addresses": [encode_post_quantum_lookup(Network::ZcashRegtest, 1, &[0; 32])]}])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_probe_the_node_does_not_answer_keeps_the_last_value() -> Result<()> {
+    let unanswered = [
+        ProbeAnswer::Dropped,
+        ProbeAnswer::RateLimited,
+        ProbeAnswer::HttpError,
+    ];
+    let probed = ProbedFixture::start(ProbeAnswer::Dropped, &schedule_through_nu8()?, [])?;
+    for failure in unanswered {
+        assert!(!probed.advertised_after(failure).await?, "{failure:?}");
+    }
+    assert!(probed.advertised_after(ProbeAnswer::Balance).await?);
+    for failure in unanswered {
+        assert!(probed.advertised_after(failure).await?, "{failure:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn supported_lookups_are_forwarded_and_replies_carry_the_post_quantum_lock() -> Result<()> {
+    let tip = served_tip(1)?;
+    let row = json!({"address": lookup_string(), "txid": "02".repeat(32), "outputIndex": 3,
+        "script": "", "satoshis": 5_000, "height": 1});
+    let probed = ProbedFixture::start(
+        ProbeAnswer::Balance,
+        &schedule_through_nu8()?,
+        [
+            method("getaddressutxos").reply_with(move |_| utxos_at(tip, &json!([row]))),
+            method("getaddresstxids").reply_with(|_| RpcReply::result(json!([]))),
+        ],
+    )?;
+    probed.next_probe_applied().await?;
+    let adapter = &probed.fixture.adapter;
+
+    let receiver = parse_post_quantum_lookup(&lookup_string(), Network::ZcashRegtest)?;
+    let expected = lightwalletd::GetAddressUtxosReply {
+        address: lookup_string(),
+        txid: vec![0x02; 32],
+        index: 3,
+        script: Vec::new(),
+        value_zat: 5_000,
+        height: 1,
+        pq: Some(lightwalletd::PqOutputData {
+            format: 0,
+            scheme: 1,
+            commitment: receiver.commitment().to_vec(),
+        }),
+    };
+    let unary = adapter.get_address_utxos(post_quantum_utxos()).await?;
+    assert_eq!(
+        unary.into_inner().address_utxos,
+        std::slice::from_ref(&expected)
+    );
+    let streamed = adapter
+        .get_address_utxos_stream(post_quantum_utxos())
+        .await?
+        .into_inner()
+        .collect::<Result<Vec<_>, _>>()
+        .await?;
+    assert_eq!(streamed, [expected]);
+
+    let balance = adapter
+        .get_taddress_balance(Request::new(lightwalletd::AddressList {
+            addresses: vec![lookup_string()],
+        }))
+        .await?;
+    assert_eq!(balance.into_inner().value_zat, 5_000);
+
+    let mut history = history_request(1, 1);
+    history.get_mut().address = lookup_string();
+    let transactions = adapter
+        .get_taddress_transactions(history)
+        .await?
+        .into_inner()
+        .collect::<Vec<_>>()
+        .await;
+    assert!(transactions.is_empty());
+    assert_eq!(
+        probed.fixture.node.requests_for("getaddresstxids")?[0].params[0]["addresses"],
+        json!([lookup_string()])
+    );
+    Ok(())
+}
+
+/// The node can lose support between two probes.
+#[tokio::test]
+async fn a_forwarded_lookup_the_node_cannot_read_is_unimplemented() -> Result<()> {
+    let probed = ProbedFixture::start(
+        ProbeAnswer::Balance,
+        &schedule_through_nu8()?,
+        [method("getaddressutxos")
+            .reply_with(|_| RpcReply::error_with_code(-5, "parse error: invalid Bech32 encoding"))],
+    )?;
+    probed.next_probe_applied().await?;
+    let refused = probed
+        .fixture
+        .adapter
+        .get_address_utxos(post_quantum_utxos())
+        .await
+        .err()
+        .ok_or_else(|| eyre!("served a lookup the node refused"))?;
+    assert_eq!(refused.code(), Code::Unimplemented, "{refused:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_supporting_node_is_not_asked_before_the_schedule_names_nu8() -> Result<()> {
+    let probed = ProbedFixture::start(ProbeAnswer::Balance, &one_upgrade_per_height()?, [])?;
+    probed.next_probe_applied().await?;
+    assert!(!advertises_support(&probed.fixture).await?);
+    let refused = probed
+        .fixture
+        .adapter
+        .get_address_utxos(post_quantum_utxos())
+        .await
+        .err()
+        .ok_or_else(|| eyre!("served a post-quantum lookup without NU8"))?;
+    assert_eq!(refused.code(), Code::Unimplemented);
+    assert!(
+        probed
+            .fixture
+            .node
+            .requests_for("getaddressutxos")?
+            .is_empty()
+    );
+    Ok(())
+}

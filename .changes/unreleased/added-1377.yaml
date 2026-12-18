@@ -1,0 +1,7 @@
+kind: added
+body: 'GetLightdInfo.pqTransparentSupport now follows each backend. Light-wallet serving on RocksDB asks its node at startup and every 60 seconds whether it answers post-quantum address lookups, and forwards them while it does. Only a balance turns support on, any JSON-RPC error turns it off, and a probe the node does not answer keeps the last value. Wallet and explorer serving advertise support only when the READY wallet index covers every block from NU8 on. PostgreSQL deployments keep it false and never forward these lookups. A valid post-quantum address returns UNIMPLEMENTED while support is off. One held GetAddressUtxos response can now keep 56 MiB instead of 40 MiB, because post-quantum rows are larger, so the default 64 responses can hold 3.5 GiB. Lower compat.forwarded_utxo_response_max_concurrent if a light-wallet server cannot cover that.'
+time: 2026-12-18T09:00:00Z
+custom:
+    Bump: minor
+    PR: "1377"
+    Upgrade: compatible

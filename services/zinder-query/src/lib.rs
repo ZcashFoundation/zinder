@@ -253,6 +253,16 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         None
     }
 
+    /// Returns whether the serving pair current now answers balance, history,
+    /// and unspent-output lookups for post-quantum keys from a wallet index
+    /// that covers every block that can hold a post-quantum coin.
+    ///
+    /// The default is `false`, so a query that does not derive its coverage
+    /// refuses these lookups.
+    fn serves_post_quantum_addresses(&self) -> bool {
+        false
+    }
+
     /// Returns the replacement depth the canonical writer admitted with the
     /// current serving pair, or `None` when its reader does not expose one.
     fn served_reorg_window_blocks(&self) -> Option<u32> {

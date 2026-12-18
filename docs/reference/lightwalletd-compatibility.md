@@ -123,7 +123,7 @@ Both pools default to 1,024 waiting places. When 512 wallets start together and 
 
 The unspent-output pool bounds memory in two parts:
 
-- **Decoded bodies.** One decoded body keeps at most 40 MiB. A response at the 100,000-row cap of mainnet P2PKH outputs peaks at about 34 MB: 12.1 MB of node rows with 21.8 MB of replies while the replies are built, then the replies with 12.1 MB of encoded message. The rest of the 40 MiB covers allocator rounding. A wallet with a few outputs keeps about a kilobyte. Held bodies therefore keep at most `forwarded_utxo_response_max_concurrent` times 40 MiB, which is 2.5 GiB at the default of 64. A waiting request keeps no body, but it keeps its parsed request: up to 10,000 addresses, about 0.7 MiB, or about 0.7 GiB for the default 1,024 waiting places.
+- **Decoded bodies.** One decoded body keeps at most 56 MiB. Post-quantum outputs make the largest one, about 47 MB at its peak: 20.3 MB for 100,000 node rows with 26.5 MB of replies, which the 16 MiB limit on the encoded message ends at about 88,000. A response at the 100,000-row cap of mainnet P2PKH outputs peaks at about 34 MB. The rest of the 56 MiB covers allocator rounding. A wallet with a few outputs keeps about a kilobyte. Held bodies therefore keep at most `forwarded_utxo_response_max_concurrent` times 56 MiB, which is 3.5 GiB at the default of 64. A waiting request keeps no body, but it keeps its parsed request: up to 10,000 addresses, about 0.7 MiB, or about 0.7 GiB for the default 1,024 waiting places.
 - **Node replies being decoded.** Before its rows are decoded, a request holds the node's JSON reply, up to `node.max_response_bytes` (64 MiB by default), together with the rows parsed from it. The parse can use more heap than the reply's wire size, and this phase has no measured byte bound. It runs under a UTXO node-call slot, so at most the kind's node-call cap of replies decode at once: 8 at the default budget. Lower `node.max_response_bytes` to shrink this phase.
 
 A response slot is held through the request's node calls too, so in a burst every request past the pool's size waits for a slot. A burst of 512 wallets that each open two `GetAddressUtxosStream` calls sends 1,024 requests at once. In an in-process run of that burst against a node stub, 1,008 requests waited more than 1 ms at 16 slots, 960 at the default 64, and none at 1,024.
@@ -175,7 +175,7 @@ Both methods describe the serving process and its current tip. Whole messages re
 | `branch`, `buildDate`, `buildUser` | Always empty. Never compare. |
 | `estimatedHeight` | The network height estimated from the served tip, as [Stale tip](#stale-tip) describes. Never below `blockHeight`, and at most a few blocks above it while the tip advances. Never compare. |
 | `taddrSupport` | `true` in wallet and light-wallet serving. Fixed when the process starts. |
-| `pqTransparentSupport` | `true` when RocksDB wallet serving has an admitted wallet projection, access to transaction bodies, and an admitted schedule that includes NU8, as the Mainnet and public Testnet schedules do. A schedule can list NU8 before its activation height, so `true` does not mean the tip has reached NU8. |
+| `pqTransparentSupport` | Follows the backend, as [Post-quantum addresses](#post-quantum-addresses) describes. It can change while the process runs. A schedule can list NU8 before its activation height, so `true` does not mean the tip has reached NU8. |
 
 Wallet serving uses the first verified node in broadcast preference order. Light-wallet serving uses its verified forwarding node. A wallet request reads the cached identity without calling the node.
 
@@ -658,25 +658,44 @@ lightwalletd v0.7.0 applies the same rules to post-quantum addresses. It checks 
 To scan without sharing an address, see [Post-quantum payments](post-quantum.md).
 
 Before sending a post-quantum address, check `GetLightdInfo.pqTransparentSupport`.
-When it is true, the RocksDB `wallet` preset serves that address through
+When it is true, the server answers that address through
 `GetTaddressTransactions`, `GetTaddressTxids`, `GetTaddressBalance`,
 `GetTaddressBalanceStream`, `GetAddressUtxos`, and `GetAddressUtxosStream`.
+The same decision sets the flag and admits each lookup:
+
+| Serving | `pqTransparentSupport` is true when |
+| --- | --- |
+| RocksDB `wallet` and `explorer` | The admitted schedule includes NU8, the wallet projection is READY at the served tip, and history starts at or below the NU8 activation height. The index then covers every post-quantum coin. |
+| RocksDB `light-wallet` | The admitted schedule includes NU8 and the node answered the last support probe with a balance. Zinder forwards the lookups to that node. |
+| PostgreSQL | Never. Zinder does not forward these lookups from a PostgreSQL deployment, whatever its node supports. |
+
+The support probe sends the node a `getaddressbalance` for a post-quantum
+address no wallet holds, when the server starts and then every 60 seconds.
+Support starts false, and only a balance turns it on. Any JSON-RPC error, or a
+result that is not a balance, turns it off. A probe the node does not answer,
+such as one that times out or is refused with HTTP 429, keeps the last value.
+Zinder logs `post_quantum_address_support_changed` when the value changes.
+
+The probe sends the request lightwalletd v0.7.0 sends, at the same interval, and
+differs in two ways. lightwalletd turns support off only for the JSON-RPC codes
+`-5` and `-32601` and keeps its last answer for every other error. It also
+advertises whatever the node answers, without regard to the NU8 schedule.
+[lightwalletd probe](https://github.com/zcash/lightwalletd/blob/b29ac5601d822012cbabff05ad0bb7e337187a6d/common/pqsupport.go).
+
 The address must be a valid ZIP 316 Revision 2 string (`tu1`, `tutest1`, or
 `turegtest1` for the served network) holding a single post-quantum receiver
 (typecode `0x04`, a scheme byte, and a 32-byte commitment) and optional valid
-metadata, in all-lowercase or all-uppercase Bech32m. Indexed UTXO replies return
+metadata, in all-lowercase or all-uppercase Bech32m. UTXO replies return
 the canonical lowercase lookup string in `GetAddressUtxosReply.address`, and
 UTXO merges deduplicate addresses by lock hash.
 
-RocksDB and PostgreSQL `light-wallet` serving validate all requested addresses
-first (rejecting multi-receiver unified addresses, companion Orchard or
-unrecognized data receivers, wrong-network addresses, and malformed encodings
-with `INVALID_ARGUMENT`), and return `UNIMPLEMENTED` for valid post-quantum
-addresses when NU8 is absent from the admitted schedule or when wallet address
-indexing is unavailable. PostgreSQL supports only `light-wallet` on this
-service.
+Every server validates all requested addresses first. It rejects multi-receiver
+unified addresses, companion Orchard or unrecognized data receivers,
+wrong-network addresses, and malformed encodings with `INVALID_ARGUMENT`. A valid
+post-quantum address returns `UNIMPLEMENTED` while `pqTransparentSupport` is
+false, and when the node refuses a forwarded address it cannot read.
 
-The vendored `v0.7.0` schema (`refs/tags/v0.7.0`) incorporates `LightdInfo.pqTransparentSupport` (tag 19), `PqOutputData`, and `GetAddressUtxosReply.pq` (tag 7), as well as compact post-quantum fields (`CompactTx.pqVin` tag 10, `CompactTx.pqVout` tag 11, `CompactPqTxOut`, `PoolType.PQ_TRANSPARENT = 5`, and `LightdInfo.pqCompactSupport` tag 20). `LightdInfo.pqCompactSupport` is true when the admitted schedule includes NU8, as the Mainnet and public Testnet schedules do, in both `light-wallet` and `wallet` presets, independently of `pqTransparentSupport`. [Schema provenance](../../crates/zinder-proto/proto/compat/lightwalletd/UPSTREAM.md).
+The vendored `v0.7.0` schema (`refs/tags/v0.7.0`) incorporates `LightdInfo.pqTransparentSupport` (tag 19), `PqOutputData`, and `GetAddressUtxosReply.pq` (tag 7), as well as compact post-quantum fields (`CompactTx.pqVin` tag 10, `CompactTx.pqVout` tag 11, `CompactPqTxOut`, `PoolType.PQ_TRANSPARENT = 5`, and `LightdInfo.pqCompactSupport` tag 20). `LightdInfo.pqCompactSupport` is true when the admitted schedule includes NU8, in every preset and on both storage engines, independently of `pqTransparentSupport`. Every store this release opens holds the post-quantum compact data of each block it serves. Without NU8 in the schedule, the flag is false and a `PQ_TRANSPARENT` selection returns `UNIMPLEMENTED`; lightwalletd v0.7.0 always advertises true. [Schema provenance](../../crates/zinder-proto/proto/compat/lightwalletd/UPSTREAM.md).
 
 The output fields follow the ztreamer and wallet-libraries schemas.
 [ztreamer output contract](https://github.com/zcashlabs/ztreamer/blob/f15229d509e9a436b6502b8dc4e0f748c1c53924/crates/protocol/proto/lightwalletd/service.proto#L234-L258)

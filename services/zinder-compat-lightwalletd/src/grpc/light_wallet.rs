@@ -5,7 +5,10 @@ use std::{
     convert::Infallible,
     num::NonZeroU32,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
     vec::IntoIter,
@@ -42,7 +45,7 @@ use zinder_runtime::RetryPushback;
 use zinder_source::{
     SourceError, SourceTransparentUnspentOutput, SourceTransparentUtxoPage,
     TransactionBroadcaster as _, TransparentAddressLookup, TransparentAddressRowLimit,
-    ZebraJsonRpcSource, parse_transparent_receiver,
+    TransparentReceiver, ZebraJsonRpcSource, parse_transparent_receiver,
 };
 use zinder_store::{ArtifactFamily, BlockHashLookup};
 
@@ -50,7 +53,7 @@ use super::{
     AddressUtxoResponseBudget, CanonicalTransactionMiss, CanonicalTransactionRead, CompatBackend,
     GrpcStream, LightwalletdGrpcAdapter, SubtreeRootReads, address_utxo_height_limit_exceeded,
     lightwalletd_tree_state_from_hex, parse_compat_receivable_address,
-    reject_future_tree_state_height, reject_genesis_tree_state, require_post_quantum_index,
+    reject_future_tree_state_height, reject_genesis_tree_state, require_post_quantum_support,
     standard_fee_response, transparent_address_tx_history_request, tree_state_block_lookup_status,
     tree_state_status, u32_to_usize, wire_decode_error_to_status,
 };
@@ -65,7 +68,16 @@ pub struct NodeBackedLightWallet {
     query: LightWalletNodeQuery,
     reads: ForwardedReadLimit,
     fees: FeeReads,
+    /// The node the post-quantum support probe asks.
+    node: ZebraJsonRpcSource,
+    /// Whether the node answered the last conclusive support probe with a
+    /// balance. False until one does.
+    node_serves_post_quantum: Arc<AtomicBool>,
 }
+
+/// How often light-wallet serving asks its node whether it answers
+/// post-quantum address lookups. lightwalletd v0.7.0 uses the same interval.
+pub(crate) const POST_QUANTUM_SUPPORT_PROBE_INTERVAL: Duration = Duration::from_mins(1);
 
 type FeeRead = BoxFuture<'static, Result<lightwalletd::StandardFee, Status>>;
 
@@ -126,7 +138,7 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
         let current_check = slot.clone();
         let query = LightWalletNodeQuery::new(
             move || readers.capture(),
-            node,
+            node.clone(),
             replay_wait,
             replay_waiters_per_slot,
         )
@@ -136,6 +148,40 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
             query,
             reads,
             fees: FeeReads::default(),
+            node,
+            node_serves_post_quantum: Arc::default(),
+        })
+    }
+
+    /// Asks the node at once, and then every `interval`, whether it answers
+    /// post-quantum address lookups, and keeps `pqTransparentSupport` and the
+    /// forwarding of those lookups at its last answer.
+    ///
+    /// Only a balance turns support on, and any JSON-RPC error turns it off.
+    /// A probe the node did not answer keeps the last answer. Without this
+    /// task, the adapter never forwards a post-quantum lookup.
+    #[must_use]
+    pub fn spawn_post_quantum_support_probe(
+        &self,
+        interval: Duration,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        let node = self.query_api.node.clone();
+        let support = Arc::clone(&self.query_api.node_serves_post_quantum);
+        tokio::spawn(async move {
+            let probes = async {
+                loop {
+                    observe_post_quantum_support(
+                        node.probe_post_quantum_address_support().await,
+                        &support,
+                    );
+                    tokio::time::sleep(interval).await;
+                }
+            };
+            tokio::select! {
+                () = cancel.cancelled() => {}
+                () = probes => {}
+            }
         })
     }
 
@@ -346,6 +392,20 @@ async fn forwarded_transaction_evidence(
 }
 
 impl NodeBackedLightWallet {
+    /// Whether a post-quantum lookup may reach the node: the served schedule
+    /// includes NU8, the node answered the last probe, and the store is not
+    /// PostgreSQL, which answers these lookups only from its own projection.
+    fn forwards_post_quantum_addresses(&self) -> bool {
+        if !self.node_serves_post_quantum.load(Ordering::Relaxed) {
+            return false;
+        }
+        let reader = self.slot.capture();
+        !reader.is_postgres()
+            && reader.network_upgrade_schedule().is_some_and(|schedule| {
+                crate::block_methods::schedules_post_quantum_transparent(schedule.activations())
+            })
+    }
+
     /// Verifies the node's schedule and that it holds the served tip.
     async fn node(&self, view: &ServedView) -> Result<&ZebraJsonRpcSource, Status> {
         self.query
@@ -390,7 +450,7 @@ impl NodeBackedLightWallet {
             return Err(Status::invalid_argument(super::EMPTY_BALANCE_ADDRESSES));
         }
         if post_quantum {
-            require_post_quantum_index(false)?;
+            require_post_quantum_support(self.forwards_post_quantum_addresses())?;
         }
         let lookup = TransparentAddressLookup::new(network, distinct.into_values())
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -449,7 +509,7 @@ impl NodeBackedLightWallet {
             addresses.push(receiver);
         }
         if post_quantum {
-            require_post_quantum_index(false)?;
+            require_post_quantum_support(self.forwards_post_quantum_addresses())?;
         }
         let lookup = TransparentAddressLookup::new(network, addresses)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -531,7 +591,11 @@ impl NodeBackedLightWallet {
     ) -> Result<GrpcStream<lightwalletd::RawTransaction>, Status> {
         let reader = self.slot.capture();
         let epoch = reader.chain_epoch();
-        let receiver = parse_compat_receivable_address(&filter.address, epoch.network, false)?;
+        let receiver = parse_compat_receivable_address(
+            &filter.address,
+            epoch.network,
+            self.forwards_post_quantum_addresses(),
+        )?;
         let range = transparent_address_tx_history_request(
             &filter,
             receiver.lock_hash(),
@@ -577,6 +641,29 @@ impl NodeBackedLightWallet {
             return Ok(Box::pin(stream::empty()));
         }
         Ok(history.into_stream(permit))
+    }
+}
+
+/// Applies one support probe's outcome to `support`.
+fn observe_post_quantum_support(outcome: Result<bool, SourceError>, support: &AtomicBool) {
+    match outcome {
+        Ok(supported) => {
+            if support.swap(supported, Ordering::Relaxed) != supported {
+                tracing::info!(
+                    target: "zinder::compat_lightwalletd",
+                    event = "post_quantum_address_support_changed",
+                    supported,
+                    "the node's answer to post-quantum address lookups changed"
+                );
+            }
+        }
+        Err(error) => tracing::warn!(
+            target: "zinder::compat_lightwalletd",
+            event = "post_quantum_support_probe_failed",
+            supported = support.load(Ordering::Relaxed),
+            %error,
+            "the node did not answer the post-quantum support probe; keeping its last answer"
+        ),
     }
 }
 
@@ -805,11 +892,17 @@ fn utxo_page_replies(
 fn utxo_reply(
     row: &SourceTransparentUnspentOutput,
 ) -> Result<lightwalletd::GetAddressUtxosReply, Status> {
-    // The lookup holds script addresses only, and the source refuses a row
-    // for a receiver the lookup does not hold.
-    let script = row.receiver.script_pub_key().ok_or_else(|| {
-        Status::internal("a script address lookup returned a post-quantum output")
-    })?;
+    let (script, pq) = match &row.receiver {
+        TransparentReceiver::Script(address) => (address.script().as_raw_bytes().to_vec(), None),
+        TransparentReceiver::PostQuantum(lookup) => (
+            Vec::new(),
+            Some(lightwalletd::PqOutputData {
+                format: u32::from(lookup.format()),
+                scheme: u32::from(lookup.scheme()),
+                commitment: lookup.commitment().to_vec(),
+            }),
+        ),
+    };
     Ok(lightwalletd::GetAddressUtxosReply {
         address: row.receiver.canonical_text(),
         txid: encode_internal_transaction_id(row.outpoint.transaction_id).to_vec(),
@@ -819,7 +912,7 @@ fn utxo_reply(
         value_zat: i64::try_from(row.value_zat)
             .map_err(|_| Status::data_loss("transparent output value exceeds i64"))?,
         height: u64::from(row.block_height.value()),
-        pq: None,
+        pq,
     })
 }
 
@@ -1170,6 +1263,12 @@ fn node_status(error: SourceError) -> Status {
         SourceError::TransparentAddressIndexesUnavailable { .. } => {
             Status::failed_precondition(format!("transparent address index unavailable: {error}"))
         }
+        // Every address is validated before it is forwarded, so the node can
+        // only lack the post-quantum format. The next probe withdraws the
+        // advertisement.
+        SourceError::TransparentAddressUnreadableByNode { .. } => {
+            Status::unimplemented(super::POST_QUANTUM_ADDRESS_UNIMPLEMENTED)
+        }
         SourceError::BlockCommittedDuringRead { .. }
         | SourceError::ChainTipChangedDuringFetch { .. } => {
             Status::unavailable(format!("{error}; retry with backoff"))
@@ -1214,6 +1313,10 @@ impl CompatBackend for NodeBackedLightWallet {
 
     fn advertises_transparent_address_support(&self, _adapter_support: bool) -> bool {
         true
+    }
+
+    fn serves_post_quantum_addresses(&self, _adapter_support: bool) -> bool {
+        self.forwards_post_quantum_addresses()
     }
 
     async fn get_transaction(
@@ -1458,41 +1561,69 @@ mod tests {
     /// each stage the response slot covers: the node rows with the replies
     /// built from them, then the replies with their encoded message.
     ///
-    /// Every row is a mainnet P2PKH output with the widest field encodings,
-    /// the largest row the response can carry.
+    /// Every row has the widest field encodings of its receiver kind on
+    /// mainnet. Post-quantum rows are the largest, and the encoded size
+    /// limit ends their reply before the row cap does.
     #[test]
     fn a_utxo_body_at_the_row_cap_stays_within_its_documented_bytes()
     -> Result<(), Box<dyn std::error::Error>> {
-        use prost::Message as _;
-        use zinder_query::MAX_FORWARDED_UTXO_RESPONSE_BYTES;
-
-        let rows = u32_to_usize(crate::DEFAULT_MAX_LIGHTWALLETD_ADDRESS_UTXOS.get());
-        let address = zebra_chain::transparent::Address::from_pub_key_hash(
+        let network = zinder_core::Network::ZcashMainnet;
+        let script = zebra_chain::transparent::Address::from_pub_key_hash(
             zebra_chain::parameters::NetworkKind::Mainnet,
             [0xff; 20],
         );
-        let node_rows: Vec<SourceTransparentUnspentOutput> = (0..rows)
-            .map(|_| SourceTransparentUnspentOutput {
-                receiver: address.into(),
+        let rows = u32_to_usize(crate::DEFAULT_MAX_LIGHTWALLETD_ADDRESS_UTXOS.get());
+        assert_eq!(replies_within_body_budget(&script.into(), rows)?, rows);
+
+        let post_quantum = parse_transparent_receiver(
+            &zinder_core::wire::encode_post_quantum_lookup(network, u8::MAX, &[0xff; 32]),
+            network,
+        )?;
+        assert!(replies_within_body_budget(&post_quantum, rows)? < rows);
+        Ok(())
+    }
+
+    /// Builds the replies of `rows` outputs of `receiver`, one per height,
+    /// checks the bytes they keep, and returns how many replies fit.
+    fn replies_within_body_budget(
+        receiver: &TransparentReceiver,
+        rows: usize,
+    ) -> Result<usize, Box<dyn std::error::Error>> {
+        use prost::Message as _;
+        use zinder_query::MAX_FORWARDED_UTXO_RESPONSE_BYTES;
+
+        let row_cap = u32::try_from(rows)?;
+        let node_rows: Vec<SourceTransparentUnspentOutput> = (0..row_cap)
+            .map(|row| SourceTransparentUnspentOutput {
+                receiver: receiver.clone(),
                 outpoint: zinder_core::TransparentOutPoint {
                     transaction_id: zinder_core::TransactionId::from_bytes([0xff; 32]),
                     output_index: i32::MAX.unsigned_abs(),
                 },
                 value_zat: 21_000_000 * 100_000_000,
-                block_height: BlockHeight::new(u32::MAX),
+                block_height: BlockHeight::new(u32::MAX - row_cap + row),
             })
             .collect();
-        // A script receiver holds its address inline, so a row owns no heap
-        // bytes beyond itself.
-        let node_bytes = node_rows.capacity() * size_of::<SourceTransparentUnspentOutput>();
+        // A post-quantum receiver owns its lookup string on the heap; a
+        // script receiver holds its address inline.
+        let receiver_heap_bytes = if receiver.is_post_quantum() {
+            receiver.canonical_text().len()
+        } else {
+            0
+        };
+        let node_bytes = node_rows.capacity()
+            * (size_of::<SourceTransparentUnspentOutput>() + receiver_heap_bytes);
 
-        let replies = utxo_page_replies(node_rows, 0, rows)?;
-        assert_eq!(replies.len(), rows);
+        let replies = utxo_page_replies(node_rows, row_cap, rows)?;
+        let reply_count = replies.len();
         let reply_bytes = replies.capacity() * size_of::<lightwalletd::GetAddressUtxosReply>()
             + replies
                 .iter()
                 .map(|reply| {
-                    reply.address.capacity() + reply.txid.capacity() + reply.script.capacity()
+                    reply.address.capacity()
+                        + reply.txid.capacity()
+                        + reply.script.capacity()
+                        + reply.pq.as_ref().map_or(0, |pq| pq.commitment.capacity())
                 })
                 .sum::<usize>();
         let encoded_bytes = lightwalletd::GetAddressUtxosReplyList {
@@ -1504,9 +1635,9 @@ mod tests {
         assert!(
             u64::try_from(held)? <= MAX_FORWARDED_UTXO_RESPONSE_BYTES * 7 / 8,
             "a body at the row cap keeps {held} bytes: {node_bytes} node rows, \
-             {reply_bytes} replies, {encoded_bytes} encoded"
+             {reply_count} replies of {reply_bytes} bytes, {encoded_bytes} encoded"
         );
-        Ok(())
+        Ok(reply_count)
     }
 
     /// Takes every free response slot of `kind`, so the next request must

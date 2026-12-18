@@ -495,7 +495,7 @@ impl BlockMethods {
         &self,
         reads: &Reads,
         transparent_address_support: bool,
-        wallet_address_index: bool,
+        post_quantum_address_support: bool,
     ) -> Result<lightwalletd::LightdInfo, Status> {
         let upgrade_park = self
             .serving_readiness
@@ -529,7 +529,7 @@ impl BlockMethods {
             tip_height,
             estimated_height,
             transparent_address_support,
-            wallet_address_index,
+            post_quantum_address_support,
         ))
     }
 
@@ -958,9 +958,7 @@ fn block_range_height_from_id(block_id: &lightwalletd::BlockId) -> Result<BlockH
 }
 
 pub(crate) fn schedules_post_quantum_transparent(activations: &NetworkUpgradeActivations) -> bool {
-    activations.activations().iter().any(|activation| {
-        zinder_source::decode::admits_transaction_version(activation.branch_id.value(), 7)
-    })
+    zinder_source::decode::post_quantum_activation_height(activations).is_some()
 }
 
 pub(crate) async fn require_pq_compact_support<Reads: CompactBlockReads>(
@@ -987,7 +985,7 @@ fn lightd_info(
     tip_height: BlockHeight,
     estimated_height: BlockHeight,
     transparent_address_support: bool,
-    wallet_address_index: bool,
+    post_quantum_address_support: bool,
 ) -> lightwalletd::LightdInfo {
     let consensus_branch_id = activations.active_at(tip_height).map_or_else(
         || "00000000".to_owned(),
@@ -1011,8 +1009,9 @@ fn lightd_info(
         version: env!("CARGO_PKG_VERSION").to_owned(),
         vendor: "Zinder".to_owned(),
         taddr_support: transparent_address_support,
-        pq_transparent_support: wallet_address_index
-            && schedules_post_quantum_transparent(activations),
+        pq_transparent_support: post_quantum_address_support,
+        // Every store this build admits holds the post-quantum compact data
+        // of each block it serves, so the schedule alone decides.
         pq_compact_support: schedules_post_quantum_transparent(activations),
         chain_name: encode_bip70_chain_name(activations.network()).to_owned(),
         sapling_activation_height,

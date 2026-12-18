@@ -41,6 +41,7 @@ use zinder_testkit::{
 mod address_validation;
 mod canonical;
 mod history_burst;
+mod post_quantum_support;
 mod postgres_compact_pq;
 mod postgres_standard_fee;
 mod postgres_tree_state;
@@ -49,6 +50,23 @@ mod utxo_burst;
 mod utxo_transport;
 
 const ADDRESS: &str = "tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx";
+
+/// [`one_upgrade_per_height`] with the NU8 activation of the captured chain.
+fn schedule_through_nu8() -> Result<zinder_core::NetworkUpgradeActivations> {
+    let mut activations = one_upgrade_per_height()?.activations().to_vec();
+    activations.extend(
+        zinder_testkit::Nu8RegtestChain::load()?
+            .activations()
+            .activations()
+            .iter()
+            .filter(|upgrade| upgrade.name == "NU8")
+            .cloned(),
+    );
+    Ok(zinder_core::NetworkUpgradeActivations::new(
+        Network::ZcashRegtest,
+        activations,
+    )?)
+}
 
 struct Fixture {
     adapter: LightwalletdGrpcAdapter<NodeBackedLightWallet>,

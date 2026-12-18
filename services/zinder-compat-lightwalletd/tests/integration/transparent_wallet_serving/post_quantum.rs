@@ -946,3 +946,76 @@ async fn post_quantum_history_on_checkpointed_store_returns_failed_precondition_
     );
     Ok(())
 }
+
+/// Checks that `adapter` withholds `pqTransparentSupport`, refuses a valid
+/// post-quantum address with `UNIMPLEMENTED`, and a malformed one with
+/// `INVALID_ARGUMENT`.
+async fn assert_post_quantum_unsupported(adapter: &WalletServingAdapter) -> Result<()> {
+    let lightd_info = adapter
+        .get_lightd_info(Request::new(lightwalletd::Empty {}))
+        .await?
+        .into_inner();
+    assert!(lightd_info.taddr_support);
+    assert!(!lightd_info.pq_transparent_support);
+    for (address, expected) in [
+        (UNSPENT_ADDRESS.to_owned(), Code::Unimplemented),
+        (format!("{UNSPENT_ADDRESS}!"), Code::InvalidArgument),
+    ] {
+        let utxos = adapter
+            .get_address_utxos(Request::new(lightwalletd::GetAddressUtxosArg {
+                addresses: vec![address.clone()],
+                ..Default::default()
+            }))
+            .await
+            .err();
+        let balance = adapter
+            .get_taddress_balance(Request::new(lightwalletd::AddressList {
+                addresses: vec![address.clone()],
+            }))
+            .await
+            .err();
+        let history = adapter
+            .get_taddress_transactions(Request::new(transparent_history_filter(address, 3, 3)))
+            .await
+            .err();
+        for refused in [utxos, balance, history] {
+            let refused = refused.ok_or_else(|| eyre!("served an unsupported address"))?;
+            assert_eq!(refused.code(), expected, "{refused:?}");
+        }
+    }
+    Ok(())
+}
+
+/// A wallet reader that does not declare the post-quantum lookups, as the
+/// PostgreSQL one does not, withholds support although its index is READY.
+#[tokio::test]
+async fn a_wallet_reader_without_post_quantum_lookups_withholds_support() -> Result<()> {
+    let (chain, _, _) = pq_history_completeness_fixture()?;
+    let activations = Nu8RegtestChain::load()?.activations().clone();
+    let mut store = WalletServingStoreFixture::from_chain(&chain, &activations)?;
+    let (adapter, _) = counting_utxo_adapter(&mut store, None)?;
+    assert_post_quantum_unsupported(&adapter).await
+}
+
+/// History that starts above NU8 leaves post-quantum coins out of the index.
+#[tokio::test]
+async fn history_that_starts_above_nu8_withholds_post_quantum_support() -> Result<()> {
+    let (chain, _) = checkpointed_pq_history_fixture()?;
+    let upgrades = Nu8RegtestChain::load()?
+        .activations()
+        .activations()
+        .iter()
+        .cloned()
+        .map(|upgrade| zinder_core::NetworkUpgradeActivation {
+            activation_height: BlockHeight::new(1),
+            ..upgrade
+        })
+        .collect();
+    let activations = NetworkUpgradeActivations::new(Network::ZcashRegtest, upgrades)?;
+    let mut store = CanonicalWriterFixture::publish(
+        &CanonicalBaseline::new(&chain).with_history_floor(BlockHeight::new(1)),
+        &activations,
+    )?
+    .into_serving_store_fixture()?;
+    assert_post_quantum_unsupported(&build_wallet_serving_adapter(&mut store)?).await
+}

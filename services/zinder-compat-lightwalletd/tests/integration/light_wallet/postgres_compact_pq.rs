@@ -140,12 +140,17 @@ async fn postgres_and_rocksdb_serve_identical_nu8_height_133_pq_compact_blocks()
         let node = verifiable_node(
             activations,
             tip_id.hash,
-            [method("getbestblockheightandhash").reply_with(move |_| {
-                RpcReply::result(serde_json::json!({
-                    "height": tip_id.height.value(),
-                    "hash": tip_id.hash.as_bytes(),
-                }))
-            })],
+            [
+                method("getbestblockheightandhash").reply_with(move |_| {
+                    RpcReply::result(serde_json::json!({
+                        "height": tip_id.height.value(),
+                        "hash": tip_id.hash.as_bytes(),
+                    }))
+                }),
+                method("getaddressbalance").reply_with(|_| {
+                    RpcReply::result(serde_json::json!({"balance": 0, "received": 0}))
+                }),
+            ],
         )?;
         let mut pg_adapter = LightwalletdGrpcAdapter::for_light_wallet(
             pg_slot,
@@ -170,6 +175,7 @@ async fn postgres_and_rocksdb_serve_identical_nu8_height_133_pq_compact_blocks()
             .into_inner();
         assert!(rb_info.pq_compact_support);
         assert!(pg_info.pq_compact_support);
+        assert_post_quantum_lookups_stay_local(&pg_adapter, &node).await?;
 
         let id_133 = lightwalletd::BlockId {
             height: 133,
@@ -248,5 +254,46 @@ async fn postgres_and_rocksdb_serve_identical_nu8_height_133_pq_compact_blocks()
         conn_task.abort();
     }
     drop(rb_store);
+    Ok(())
+}
+
+/// A PostgreSQL-backed adapter refuses post-quantum lookups even when its
+/// node answers the support probe with a balance.
+async fn assert_post_quantum_lookups_stay_local(
+    adapter: &LightwalletdGrpcAdapter<NodeBackedLightWallet>,
+    node: &JsonRpcTestServer,
+) -> Result<()> {
+    let cancel = CancellationToken::new();
+    let probe = adapter.spawn_post_quantum_support_probe(Duration::from_millis(5), cancel.clone());
+    // The second probe starts only after the first answer is applied.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while node.requests_for("getaddressbalance")?.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Ok::<_, eyre::Report>(())
+    })
+    .await??;
+    cancel.cancel();
+    probe.await?;
+
+    let lightd_info = adapter
+        .get_lightd_info(Request::new(lightwalletd::Empty {}))
+        .await?
+        .into_inner();
+    assert!(!lightd_info.pq_transparent_support);
+    let refused = adapter
+        .get_address_utxos(Request::new(lightwalletd::GetAddressUtxosArg {
+            addresses: vec![zinder_core::wire::encode_post_quantum_lookup(
+                Network::ZcashRegtest,
+                1,
+                &[0x5a; 32],
+            )],
+            ..Default::default()
+        }))
+        .await
+        .err()
+        .ok_or_else(|| eyre!("a PostgreSQL store forwarded a post-quantum lookup"))?;
+    assert_eq!(refused.code(), Code::Unimplemented);
+    assert!(node.requests_for("getaddressutxos")?.is_empty());
     Ok(())
 }
