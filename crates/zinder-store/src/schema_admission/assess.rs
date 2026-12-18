@@ -862,8 +862,11 @@ impl AdmissionContext {
         }
         // A READY generation older than this binary is upgraded in place
         // when this binary's steps start at its schema, and replaced by a
-        // rebuild otherwise.
-        if let Some(plan) = self.support.plan_from(header).filter(|_| ready) {
+        // rebuild otherwise. A trigger or a writer's request already asks
+        // for a fresh generation, which a step would only delay.
+        let keeps_its_rows =
+            ready && observation.trigger.is_none() && observation.request.is_none();
+        if let Some(plan) = self.support.plan_from(header).filter(|_| keeps_its_rows) {
             return self
                 .pending(self.schema_actor(), SchemaWork::Upgrade(plan))
                 .into();

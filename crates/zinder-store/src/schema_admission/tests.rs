@@ -1056,10 +1056,17 @@ fn an_older_ready_derived_store_is_upgraded_by_a_declared_step() -> TestResult {
                 );
             }
 
-            // A generation that never finished its build holds nothing a
-            // step could keep, and a binary with no step from the stored
-            // schema has no way to keep the data either. Both rebuild.
+            // A generation that a trigger retires gets a fresh one, so no
+            // step runs on it. A generation that never finished its build
+            // holds nothing a step could keep, and a binary with no step
+            // from the stored schema has no way to keep the data either.
+            // All three rebuild.
             let rebuilding = [
+                (
+                    stepping.clone(),
+                    StoreObservation::new(StoreContents::Header(older))
+                        .with_rebuild_trigger(RebuildTrigger::SourceCursorExpired),
+                ),
                 (stepping, StoreObservation::from(unfinished(older))),
                 (
                     derived_context(engine, identity, 2, 2)?,
