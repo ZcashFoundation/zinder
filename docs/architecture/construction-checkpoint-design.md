@@ -5,7 +5,9 @@
 > decision 2 still applies: a restart during construction starts the build
 > over. The gate is that the owner has accepted the recorded design: a comment
 > on [#1386](https://github.com/ZcashFoundation/zinder/issues/1386) states the
-> decisions and names the commit of this page they refer to.
+> decisions and names the commit of this page they refer to. The issue's
+> acceptance criterion still says "approved by the named human owner". Its text
+> will be aligned with this gate.
 > [#1387](https://github.com/ZcashFoundation/zinder/issues/1387) and
 > [#1388](https://github.com/ZcashFoundation/zinder/issues/1388) start after
 > that comment.
@@ -36,10 +38,10 @@ refused.
   publication or an explicit reset deletes it.
 - A resumed wallet always replays forward from its checkpoint, however far
   behind it is. It never discards progress on its own.
-- A wallet build never fails for lack of space because of a checkpoint it could
-  have skipped. It checks free space first.
-- Canonical resume ships first. Wallet checkpoints follow the
-  [delivery order](#delivery-order).
+- A wallet build checks free space before it keeps files for a checkpoint, and
+  skips the checkpoint when space is short.
+- Canonical resume ships first. Wallet checkpoints are off by default until the
+  [delivery order](#delivery-order) conditions are measured.
 
 ## Why reconsider restarting from scratch
 
@@ -188,6 +190,13 @@ setting and both values.
 `target_height` and the wallet's partition layout are derived, not configured.
 A resume takes both from the record. Retained wallet runs are unreadable under
 another layout, although the layout does not change the published rows.
+
+The supported reorg depth needs care, because an operator can raise
+`ingest.reorg_window_blocks` on a published canonical store but never lower it.
+A READY wallet adopts the larger window in place. An unfinished wallet build
+does not: its record keeps the old depth, and restoring the old setting would
+no longer match canonical. That case has its own refusal, `reorg_window_raised`,
+which points to a reset.
 
 Worker counts, memory budgets, batch sizes, SST target sizes, and node
 addresses are not output-affecting. An operator can change them between runs,
@@ -357,9 +366,17 @@ delete the previous stage's files.
 
 `outpoints_resolved` has a condition. The projector writes it only if the
 volume has enough free space, as [Wallet disk](#wallet-disk) describes.
-Otherwise it logs `wallet_construction_checkpoint_skipped` with the required
-and available bytes, and continues without it. `rows_prepared` has no condition,
-because it keeps only files that the finished store needs anyway.
+Otherwise it continues without it, and reports the skip in two ways:
+
+- It logs `wallet_construction_checkpoint_skipped` with the required and
+  available bytes.
+- It writes the same values to `checkpoint-skipped.json` in staging, so that
+  `zinder construction status` can show them. This notice is not a record. No
+  resume reads it, and staging that holds only a notice is discarded like any
+  build without a record.
+
+`rows_prepared` has no condition, because it keeps only files that the finished
+store needs anyway.
 
 Publication loads by hard link, flushes, reopens, runs cold validation, and
 applies the tail. The last tail batch writes READY. Then, in order, the
@@ -476,17 +493,17 @@ of at most 1 GiB of logical bytes
 (`MAX_WALLET_PROJECTION_TRANSITION_LOGICAL_BYTES`). After a long stop that span
 can exceed the limit.
 
-**Recommendation: replay forward in bounded batches while the control still says
+**Decision: replay forward in bounded batches while the control still says
 BUILDING, whatever the lag, and write READY in the last batch.** There is no lag
 at which Zinder discards the checkpoint on its own.
 
 #### Options compared
 
-| | A. Replay forward (recommended) | B. Rebuild when behind | C. Hybrid with a lag threshold |
+| | A. Replay forward (accepted) | B. Rebuild when behind | C. Hybrid with a lag threshold |
 | --- | --- | --- | --- |
 | Behavior | Keep the checkpoint and replay from `S` | Above a small lag, discard it and rebuild at the current tip | Replay below the break-even lag, rebuild above it |
 | Time to READY | About 2 min plus lag | 12 to 16 min | The lower of the two |
-| Peak wallet disk | About 21 GB from `rows_prepared`, up to 88 GB from `outpoints_resolved` | 57 to 61 GB | Either |
+| Peak wallet disk | Not measured. See [Replay disk](#replay-disk) | 57 to 61 GB | Either |
 | Reorg safety | One fixed source fence. Only settled blocks are written before the last batch | Same as a fresh build | Both paths to prove |
 | Code | One loop over the existing transition planner | A threshold and a deletion path | Both, plus a threshold that depends on the host |
 | What the operator sees | Height rising toward the tip | Progress discarded without being asked | Either, decided by a constant |
@@ -505,13 +522,19 @@ rebuild as follows:
 | 90 days | 40 min | About 42 min |
 
 The total includes about 2 minutes to check the files, load them, run cold
-validation, and replay the reorg window. These totals are estimates from
-measured stages, not a measured resume.
+validation, and replay the reorg window.
 
-The break-even lag was 21 to 31 days from `rows_prepared`, and 13 to 19 days
-from `outpoints_resolved`. A build interrupted for that long is rare, and then
+**These totals are planning estimates, not a measured resume.** They assume that
+replay time grows in proportion to the lag, which is unverified. The rate comes
+from one unsettled batch of 1,000 blocks per build, and includes the fixed cost
+of publication. Settled batches, denser blocks, and a larger store can each
+change it.
+
+On those assumptions, the break-even lag is 21 to 31 days from `rows_prepared`,
+and 13 to 19 days from `outpoints_resolved`. A build interrupted for that long is rare, and then
 A costs some extra minutes but still finishes correctly. B would discard work
-in the common case, a restart within a day, where A is five times faster. C
+in the common case, a restart within a day, where A is estimated to
+be about five times faster. C
 gains only in the rare case, and adds a second path and a fourth reason to
 delete retained progress.
 
@@ -520,10 +543,15 @@ bounded batches, splits a batch that exceeds the limit, and writes READY with
 the last one.
 
 **Advisory threshold.** When the lag at the start of catch-up exceeds 15,000
-blocks, about 13 days, the projector logs
-`wallet_construction_catch_up_long`. The event carries the lag and the reset
-command, and says that a rebuild may be faster. It changes nothing else. The
-number is the lowest break-even measured, rounded down.
+blocks, about 13 days, the projector logs `wallet_construction_catch_up_long`
+once at warning level. It changes nothing else. The number is the lowest
+break-even above, rounded down. It is provisional and will be restated from the
+[default-on measurements](#delivery-order). The message is:
+
+> The wallet build must replay {lag} blocks, from height {S} to {target}. This
+> replay is not checkpointed: if the projector stops, it starts again from
+> height {S} and repeats all of it. A rebuild may be faster. To rebuild instead,
+> stop the projector and run `{reset command}`.
 
 #### Steps
 
@@ -531,15 +559,14 @@ number is the lowest break-even measured, rounded down.
    sequence checkpoint at `S` with the record.
 2. Load the retained rows and run cold validation at `S`, as a fresh build does.
 3. Replay from `S` to the canonical settled tip, 1,000 blocks at a time. Every
-   batch is written with a sync and leaves the control at BUILDING. A batch that
-   exceeds the byte limit is split in half and planned again, down to one block.
-   These blocks are settled, so no undo rows remain after a batch.
+   batch leaves the control at BUILDING. These blocks are settled, so no undo
+   rows remain after a batch.
 4. Refresh canonical once more. Confirm the lineage and the sequence checkpoint
    at the height reached, and fix the source fence: visible tip, settled tip,
    sequence digest, and event position, all from this one refresh.
 5. Replay any newly settled blocks as in step 3.
-6. Replay the unsettled blocks up to the fence in one batch, with their undo
-   rows and READY.
+6. Sync the write-ahead log once. Then replay the unsettled blocks up to the
+   fence in one synced batch, with their undo rows and READY.
 
 A canonical secondary changes only when the projector refreshes it, so the
 source cannot change between steps 4 and 6 and no retry loop is needed. A reorg
@@ -549,35 +576,90 @@ READY cover it. A changed tip is therefore never a disagreement. Only a changed
 lineage or settled prefix is, and it stops the projector.
 
 Undo rows cover exactly the unsettled blocks, so none exist beyond the
-supported reorg depth. The last batch has the same size limit as today, because
-it spans the reorg window and not the lag.
+supported reorg depth. The last batch spans the reorg window and not the lag, so
+its size is the same as today's.
 
-Catch-up reads canonical blocks, not retained events, so event expiry cannot
-strand a paused build. Catch-up batches are not checkpoints. A crash returns to
-`rows_prepared` and repeats the load, cold validation, and catch-up.
+**Batches are not synced.** The batches in steps 3 and 5 are not durable
+progress. A crash returns to the last checkpoint, discards the BUILDING
+database, and repeats the load, cold validation, and all of catch-up. Syncing
+each batch would cost time and protect nothing. The sync in step 6 is what
+matters: READY must never become durable before the rows it covers.
+
+**Batches that do not fit.** Two limits can refuse a plan without changing the
+store, and both are recoverable by splitting the batch in half:
+
+- The logical-byte limit (`LogicalByteLimitExceeded`).
+- The undo-memory limit (`AccountedReorgUndoMemoryLimit`). The planner collects
+  undo for every block before it prunes settled rows, so a settled batch can
+  reach this limit although it stores no undo.
+
+Splitting stops at one block. If one settled block still does not fit, or the
+final batch does not, the build stops with `transition_limit_exceeded`. The
+final batch cannot be split, because its rows and READY must appear together.
+Retained progress stays. An operator can raise the undo limit with
+`projector.build.max_accounted_reorg_undo_bytes`. The logical-byte limit is a
+fixed maximum, so exceeding it needs a new release.
+
+**Event expiry.** Catch-up reads canonical blocks, not retained events, so
+events that expire while a build is stopped or replaying do not affect it. The
+protection ends at READY. Following then needs the event named by the fence of
+step 4. If that event expires before following reads it, the projector requires
+a rebuild, as it does today for any expired cursor. The gap is the final batch,
+21 to 25 seconds in the measured builds, against a default retention of 7 days.
+A very short retention, or a projector stopped right after READY for longer
+than the retention, can still reach it.
+
+#### Replay disk
+
+The peak during catch-up has not been measured. The 21 GB above is the size of
+a store that was freshly published and replayed only 1,000 blocks. A long replay
+adds:
+
+- Write-ahead log files and flushed tables.
+- Compaction output. Compacting a hard-linked SST file writes a new one, but the
+  old data stays on disk because staging still links to it. If compaction
+  rewrote every file, the store would take twice its size, about 41 GB, before
+  temporary compaction space.
+
+No peak is stated for replay until it is measured.
 
 #### What the operator sees
 
 The projector stays `syncing`. `current_height` rises after each batch, from `S`
-toward `target_height`. Its log reports the start, with the lag and the number
-of blocks to replay, and the end. `zinder construction status` shows the fixed
-height and how far canonical is ahead:
+toward `target_height`. After every batch it logs
+`wallet_construction_catch_up_progress` with:
+
+- The height reached, the target, and the blocks remaining.
+- The observed replay rate in blocks per second, and the estimated time left.
+- `restart_height`, the height a restart would return to. It stays at `S` for
+  the whole catch-up, so the log never suggests that replayed blocks are safe.
+
+`zinder construction status` shows the fixed height and how far canonical is
+ahead:
 
 ```text
 Component:  wallet
 Store:      /var/lib/zinder/wallet (not published)
-Progress:   rows_prepared at height 3,593,347, generation 2
+Progress:   rows_prepared at height 3,593,347, generation 1
 Record:     valid (files are verified on resume)
+Skipped:    outpoints_resolved, needed 41.2 GB free, had 12.6 GB
 Canonical:  settled at 3,601,411, 8,064 blocks ahead
-On resume:  replays forward from height 3,593,347
+On resume:  replays forward from height 3,593,347, not checkpointed
 ```
 
 #### Tests
 
 - Resume with a lag of zero, one batch, and several batches. The wallet rows
   must match a fresh build at the same tip.
-- Repeat with a tiny byte limit that forces splits. The rows must not change.
-- Stop after each batch, then resume.
+- Force splits with a tiny logical-byte limit, and again with a tiny undo limit.
+  The rows must not change.
+- Make one settled block, and then the final batch, exceed each limit. The build
+  must stop with `transition_limit_exceeded` and keep its record.
+- Stop after each batch, then resume. The projector must return to `S`.
+- Lose unsynced writes before and after step 6. A store with READY must always
+  hold every row.
+- Expire the fence's event between step 4 and the first following read. The
+  projector must report that a rebuild is required, and never follow from a gap.
 - Replace the unsettled branch before step 4 and after READY.
 - Change the lineage, and the digest at `S`. Both must stop the projector and
   delete nothing.
@@ -643,6 +725,7 @@ sentence reads "Retained progress was not changed; its height is unknown."
 | Resuming | `schema_mismatch` | To rebuild with this release, run `{reset command}`. To keep the progress through height {H}, run the release that started the build: it uses schema {expected} and this release writes {observed}. (No ending.) |
 | Resuming | `network_mismatch` | The build at {path} is for {expected}, but this process is configured for {observed}. Check the network and the data directory. |
 | Resuming | `settings_mismatch` | `{setting}` was {expected} when the build started and is now {observed}. Restore the setting to continue. |
+| Resuming | `reorg_window_raised` | The canonical reorg window was raised to {observed}, but this wallet build was started for {expected}. The window cannot be lowered again, so this build cannot continue. |
 | Resuming | `file_missing` | The build needs {file}, which is missing. |
 | Resuming | `file_damaged` | {file} failed its checksum: expected {expected}, found {observed}. Check the disk before rebuilding. |
 | Resuming | `node_hash_mismatch` | The build has block {expected} at height {height}; the node has {observed}. Check that the node follows the right chain. |
@@ -653,6 +736,7 @@ sentence reads "Retained progress was not changed; its height is unknown."
 | Starting | `hard_link_unsupported` | The filesystem at {path} does not support hard links, which construction needs. Use another volume. (No ending.) |
 | Building | `storage_full` | No space left on {volume}. Free at least {required} and restart to continue from height {H}. |
 | Building | `storage_io` | Writing {file} failed: {error}. Restart to continue from height {H}. |
+| Building | `transition_limit_exceeded` | Blocks {first} to {last} need {required} bytes of {limit name}, more than the limit of {limit}. For the undo limit: Raise `projector.build.max_accounted_reorg_undo_bytes` and restart. For the logical-byte limit: This release cannot build past this height. |
 | Building | `validation_failed` | The finished build failed validation: {error}. |
 
 The `Starting` and `Building` failures log `canonical_construction_failed` or
@@ -689,7 +773,9 @@ The output always prints the resolved paths.
 
 `status` is read-only and takes no lock, so it works while a build runs. It
 prints each component's state, boundary, generation, and retained bytes, and
-whether a process holds the build lock.
+whether a process holds the build lock. If a checkpoint was skipped for lack of
+space, it prints which one, with the required and available bytes. The `--json`
+output has the same fields.
 
 It reads the record but not the retained files, so it reports one of these and
 never says a build is resumable:
@@ -778,6 +864,14 @@ The proposed limit is 3% of build time. #1387 must measure it on hosts with 2
 and 4 cores, where builds are longest, and not only on 8. The 120-second
 interval, the 256 MiB floor, and the 3% limit stay provisional until then.
 
+The wallet has its own limit, also 3% of its build time, or about 21 to 29
+seconds of the measured 8-core builds. `rows_prepared` syncs and hashes about 21
+GB. `outpoints_resolved` does the same for about 40 GB more, on every build, to
+save about 2.3 more minutes on a build that is stopped. At 1 GB/s, hashing 40 GB
+on one thread takes 40 seconds and already breaks the limit. The sorter must
+therefore hash runs while it writes them, and SST files must be hashed in
+parallel. If `outpoints_resolved` still exceeds the limit, it does not ship.
+
 ### Checks on resume
 
 The worst case is a stop near the end of a Mainnet build:
@@ -823,20 +917,24 @@ The often quoted 76 GB is not a disk measurement. It adds the separate peaks of
 two sorters, 37 GB for outpoints and 39 GB for address transactions, and leaves
 out the finished SST files. The two sorts already overlap today.
 
-**What keeping files adds.** The retained columns are upper bounds: today's
-highest use in a phase plus the largest size of the files kept through it.
+**What keeping files adds.** Every peak above 61 GB in this table is a
+provisional planning estimate, not a measurement. Each adds the largest size of
+the kept files to today's highest use in that phase. For the address stage that
+is 47 GB plus all address runs: up to 38.6 GB of address transactions and 2.4 GB
+of address index.
 
 | Option | Kept files | Peak | Average time saved per stop |
 | --- | --- | ---: | ---: |
 | No wallet checkpoints | None | 61 GB | 0 |
 | `rows_prepared` only | Files the store needs anyway | 61 GB | 1.4 min |
-| **`outpoints_resolved` and `rows_prepared`, each released when the next is durable (recommended)** | Address runs | Up to 88 GB | 3 to 4 min |
+| **`outpoints_resolved` and `rows_prepared`, each released when the next is durable (accepted)** | Address runs | 60 to 70 GB without a merge pass, up to 87 to 90 GB with one | 3 to 4 min |
 | Also a checkpoint after the scan, each released when the next is durable | Plus outpoint runs | Up to 98 GB | 4 to 5 min |
 | The same three, all kept until READY | All runs | Up to 125 GB | 4 to 5 min |
 
 The last column assumes that a stop is equally likely at any moment of a 12 to
 16 minute build. Without checkpoints, such a stop loses 6 to 8 minutes on
-average. Builds on smaller hosts take longer, and the savings grow with them.
+average. Builds on smaller hosts take longer, and the savings should grow with
+them.
 
 **Mitigations compared.**
 
@@ -847,29 +945,53 @@ average. Builds on smaller hosts take longer, and the savings grow with them.
 | Refuse to start, or ask the operator to opt in, when space is short | Protects the build but blocks or questions a build that would succeed without the checkpoint | Reject |
 | Check free space when the checkpoint is due, and skip it if space is short | The build continues exactly as today. Nobody has to decide anything | Adopt |
 
-**Recommendation.** Keep two stages, release each one promptly, and check free
-space before keeping the address runs:
+**Decision.** Keep two stages, release each one promptly, and check free space
+before keeping the address runs. `rows_prepared` ships first, because it adds no
+files. `outpoints_resolved` follows once its peak and overhead are measured.
 
-- When `outpoints_resolved` is due, the projector knows the exact size of the
-  address runs. It writes the checkpoint if the volume has at least twice that
-  size free. That leaves room for a merged copy and the output files.
-- Otherwise it skips the checkpoint, logs it, and deletes files as it uses them.
-  The build has today's peak and today's restart cost until `rows_prepared`.
-- No setting controls this, and no build is refused because of it.
+The check runs when `outpoints_resolved` is due, because only then are the real
+run sizes and counts known. It requires enough free space for:
 
-With a Mainnet canonical store on the same volume, the check should pass on
-volumes of roughly 135 to 160 GB. On the 120 GB that
-[Mainnet disk](../runbooks/deploying.md#mainnet-disk) recommends, the build
-normally skips the first checkpoint and still succeeds. The documented minimum
-therefore does not change. The larger size is worth documenting as the size that
-makes wallet builds resumable midway.
+1. The rows still to be written, at their uncompressed size, which the run
+   records give exactly. The SST files are compressed and take less.
+2. One merged copy of the address runs, but only for shards whose run count
+   exceeds the merge fan-in. Other shards merge straight into SST files and
+   write no copy.
+
+The address runs themselves are already on disk and need no further space.
+
+If there is enough space, the projector writes the checkpoint. Otherwise it
+skips it, [reports the skip](#durability-order-wallet), and deletes files as it
+uses them. The build then has today's peak, and today's restart cost until
+`rows_prepared`. No setting controls the check, and no build is refused because
+of it.
+
+Without a merge pass, the estimate is 60 to 70 GB above canonical, or about 93
+to 103 GB in total with a Mainnet canonical store. That may fit the 120 GB that
+[Mainnet disk](../runbooks/deploying.md#mainnet-disk) recommends. With a merge
+pass it does not, and the build skips the checkpoint and still succeeds. How
+often a merge pass happens depends on sort memory and the open-file limit, and
+has not been measured. The documented minimum does not change.
 
 Other processes can still fill the volume after the check. The build then stops
 with `storage_full` and keeps its progress. Freeing space continues it. If that
-is not possible, a wallet reset starts a build that skips the checkpoint.
+is not possible, a wallet reset starts a build that checks again.
 
-The factor of two and the upper bounds must be measured before wallet
-checkpoints become the default.
+### Open measurements
+
+These are unknown today. The [delivery order](#delivery-order) says which ones
+block a step.
+
+| Measurement | Why it matters |
+| --- | --- |
+| Real disk peak of a two-stage wallet build | Replaces the estimates above |
+| Run count and merge passes per shard, on 2, 4, and 8 cores | Decides whether the first checkpoint fits a 120 GB volume |
+| Time to hash and sync each wallet checkpoint | Decides whether `outpoints_resolved` ships |
+| Disk use during a long catch-up: log files, flushes, compaction, and linked files | No replay peak can be stated without it |
+| Replay rate over many settled batches | Confirms or replaces the 40 to 49 blocks per second and the advisory threshold |
+| Whether a canonical secondary stays readable through a long catch-up, while the writer compacts and deletes files | If not, step 3 must refresh between batches. That is safe, because settled blocks do not change |
+| Cold scan time when a resumed canonical build publishes | Adds to every canonical resume |
+| Canonical checkpoint overhead on 2 and 4 cores | Confirms the interval, the floor, and the 3% limit |
 
 ## Delivery order
 
@@ -877,11 +999,20 @@ checkpoints become the default.
    checkpoints.
 2. Canonical checkpoints and resume (#1387), the commands, and the crash tests
    (#1388).
-3. Wallet checkpoints, the free-space check, and catch-up, off by default.
-4. Wallet checkpoints on by default, once the canonical crash tests and the
-   wallet resume tests pass, and the measured peak confirms the free-space rule.
+3. The `rows_prepared` checkpoint and wallet catch-up, off by default.
+4. The `outpoints_resolved` checkpoint with its free-space check, off by
+   default. It needs a measured two-stage peak and an overhead within 3%.
+5. Wallet checkpoints on by default. This needs all of:
+   - The canonical crash tests and the wallet resume tests pass.
+   - A measured end-to-end resume at two lags, about 1 day and at least 15,000
+     blocks, and one resume on a host with 2 or 4 cores.
+   - The advisory threshold restated from those resumes.
+   - A measured disk peak for the build and for a long catch-up.
+   - Checkpoint overhead within 3% of wallet build time.
 
-Until step 4, an interrupted wallet build restarts alone, as today.
+`rows_prepared` can become the default without `outpoints_resolved`. Until step
+5, an interrupted wallet build restarts alone, as today. A test-only switch, not
+a configuration key, enables wallet checkpoints for the measurements.
 
 ## Alternatives rejected
 
@@ -915,34 +1046,29 @@ load, so it needs its own design.
 
 ## Decisions for the owner
 
-### Accepted so far
-
 The owner has accepted these. They take effect with the comment on #1386.
 
 1. **Resume first builds, canonical first.** This reverses ADR-0009 decision 2.
-2. **Accept the wallet record now.** Wallet checkpoints stay off by default
-   until [their conditions](#delivery-order) are met.
-3. **Use stage boundaries only for the wallet.**
-4. **Stop on damaged or unreconcilable wallet progress.**
-5. **Stop when the schema changes.** The message offers the reset first and the
+2. **Use stage boundaries only for the wallet.**
+3. **Stop on damaged or unreconcilable wallet progress.**
+4. **Stop when the schema changes.** The message offers the reset first and the
    earlier release second.
-6. **Use 120 seconds, 256 MiB, and 3% as provisional fixed constants,** with a
+5. **Use 120 seconds, 256 MiB, and 3% as provisional fixed constants,** with a
    test-only override and measurements on hosts with 2 and 4 cores.
-7. **Add `zinder construction status` and `reset`,** with `--yes` required to
+6. **Add `zinder construction status` and `reset`,** with `--yes` required to
    delete.
-8. **Stop on a filesystem without hard links,** with `hard_link_unsupported`.
+7. **Stop on a filesystem without hard links,** with `hard_link_unsupported`.
    Copying would double disk use without warning.
+8. **Replay a resumed wallet forward at any lag.** An advisory appears at 15,000
+   blocks. No lag discards progress.
+9. **Keep two wallet stages, with an automatic free-space skip.**
+   `rows_prepared` ships first. `outpoints_resolved` follows a measured peak and
+   overhead.
+10. **Keep wallet checkpoints off by default** until the
+    [delivery order](#delivery-order) conditions are measured.
 
-### To accept
-
-1. **Wallet catch-up replays forward at any lag.** The only threshold is an
-   advisory log event at 15,000 blocks. See
-   [Catching up a resumed wallet](#catching-up-a-resumed-wallet).
-2. **Wallet disk: two stages, released promptly, with a free-space check that
-   skips the first one.** This raises the peak from about 61 GB to at most about
-   88 GB above canonical, and only when the space is there. The alternative is
-   `rows_prepared` only, which adds no disk but saves 1.4 minutes per stop
-   instead of 3 to 4. See [Wallet disk](#wallet-disk).
+No decision is open. What remains is listed under
+[Open measurements](#open-measurements).
 
 ## On approval
 
