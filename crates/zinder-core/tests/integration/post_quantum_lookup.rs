@@ -4,9 +4,8 @@
 //! standalone `pq_ua_lookup_vectors.json` file. In the shared copy,
 //! `test-vectors/pq_ua_lookup_vectors.json`, the original
 //! 74 address strings were written by an independent encoder from the
-//! specifications (not by this crate), and the 2 added strings (`pq_and_unknown_receiver_revision_0`,
-//! `excess_padding_bits`) were generated directly from ZIP 316 / Bech32m rules
-//! using `f4jumble` and `bech32`. Each case's `ua_valid` verdict is derived per
+//! specifications (not by this crate), and the 11 added strings its
+//! description names were generated directly from ZIP 316 / Bech32m rules. Each case's `ua_valid` verdict is derived per
 //! `zcash_address::unified::Address::decode` (0.15.0) on the exact string, with
 //! the expected network (unlike `ZcashAddress::from_str`, which trims
 //! whitespace and does not enforce an expected network on decode). Each case's
@@ -18,7 +17,7 @@
 //!
 //! These tests exercise both `ua_valid` (via
 //! `zcash_address::unified::Address::decode` on `zcash_address` 0.15.0) and
-//! `lookup_eligible` across all 76 cases.
+//! `lookup_eligible` across all 85 cases.
 //!
 //! [zcash/zips#1530]: https://github.com/zcash/zips/pull/1530
 
@@ -72,7 +71,7 @@ fn lookup_matches_every_shared_vector() -> Result<()> {
     let cases = vectors["cases"]
         .as_array()
         .ok_or_else(|| eyre!("cases is not an array"))?;
-    assert_eq!(cases.len(), 76);
+    assert_eq!(cases.len(), 85);
     for case in cases {
         let name = text(case, "name")?;
         let network = network(text(case, "network")?)?;

@@ -1,5 +1,5 @@
 {
-  "description": "PQ lookup-string vectors: ZIP 316 Revision 2 `tu` addresses holding one post-quantum receiver (typecode 0x04, provisional, data = scheme byte || 32-byte commitment). The original 74 address strings were written by an independent encoder from the specifications, not by this crate, and the 2 added strings (pq_and_unknown_receiver_revision_0, excess_padding_bits) were generated directly from raw ZIP 316 / Bech32m encoding rules using `f4jumble` and `bech32`. Unified Address validity (ua_valid) is derived per `zcash_address::unified::Address::decode` (0.15.0) on the exact string, with the expected network; lookup eligibility (lookup_eligible) follows lightwallet-protocol v0.7.0 / zcash/zips#1530 (single 0x04 receiver plus optional valid metadata).",
+  "description": "PQ lookup-string vectors: ZIP 316 Revision 2 `tu` addresses holding one post-quantum receiver (typecode 0x04, provisional, data = scheme byte || 32-byte commitment). The original 74 address strings were written by an independent encoder from the specifications, not by this crate, and the 11 added strings (pq_and_unknown_receiver_revision_0, excess_padding_bits, pq_at_length_cap, pq_just_over_length_cap, pq_testnet_prefix, and the regtest pq_unknown_scheme, unknown_must_understand_metadata, and expiry_height_3_bytes) were generated directly from raw ZIP 316 / Bech32m encoding rules. Unified Address validity (ua_valid) is derived per `zcash_address::unified::Address::decode` (0.15.0) on the exact string, with the expected network; lookup eligibility (lookup_eligible) follows lightwallet-protocol v0.7.0 / zcash/zips#1530 (single 0x04 receiver plus optional valid metadata).",
   "max_lookup_length": 256,
   "probe": {
     "main": "tu1jkjhp9mzx0r5t78qpljzgr3s20uyhzdhnthx9mq9xh872zk30fds4tne43ftp89ac3z5cw2yxllvq27pnv7q9kax",
@@ -690,6 +690,90 @@
       "ua_valid": false,
       "lookup_eligible": false,
       "note": "19 bytes, below the 38-byte minimum. F4Jumble is undefined at this length, so the bytes are not jumbled; a parser rejects the length first."
+    },
+    {
+      "name": "pq_at_length_cap",
+      "network": "main",
+      "address": "tu1g39ascfupej2r77x0f4ym540c6kylpw98j7enc8zxayfr32l65ltr6ztfysrru3ch53lw66ztuvh03vkxupmwuy4qtm6nv8lvz0tnlvz7g3sazuchltc6t9gxzavctz2kmzmgu5t3a5c7yea5tkcu4dnprzqhzqfaepztlzp83ptphccnncmeaxcqaspx9c2qqjsw0vdmh72r9rf0dxtsv6js4ud9wnmvuesnlps27e62z4e0menq9cexquur",
+      "ua_valid": true,
+      "lookup_eligible": true,
+      "canonical": "tu1yweadkt6xp0s309relwhm44njehv35xdy64edhdmt9kwezxzyl3ecd6xnr3tapsgwqfv8u3j4dserc6h8ctuvh58",
+      "format": 0,
+      "scheme": 1,
+      "commitment_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "note": "A valid address of exactly 256 characters, padded with an unknown SHOULD-understand item."
+    },
+    {
+      "name": "pq_at_length_cap",
+      "network": "regtest",
+      "address": "turegtest1z33fmlhe0hx52ql66934y42tnh2azen5xnv5c97mdn3nxdr9nrlyk0ykhdl97clj7r0lwq5v2rx70p98aexpkpmz35k9vwyr74yr0qgh7lnrhyfhjglnsxvlpqy96ef2zq9h64xy5sc93gt9e3ft8ll2v06metgtjg0pfztjh292qemsj95ma70a8wwly99pfvrf46xt0e8qcawka5lj7tx79v8mrvgfeempa2vjssth98jczr34dp",
+      "ua_valid": true,
+      "lookup_eligible": true,
+      "canonical": "turegtest1mhglswmzvy6tezcwhg9ka3gtk4wpz4d2fhncx0fyw0jyg5qcn4ex66te43g332hutsrayxuglaxlg46ry5uyjr6z",
+      "format": 0,
+      "scheme": 1,
+      "commitment_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "note": "A valid address of exactly 256 characters, padded with an unknown SHOULD-understand item."
+    },
+    {
+      "name": "pq_just_over_length_cap",
+      "network": "main",
+      "address": "tu1jrj4p9j2zg6dtymhz0cjd9x6apv5kcfhpaam7x7d6m52u4weay2jyrejdw0fr376zmdyedczuv5fh7w33ypsrskjvfg5gz8azy8xtwtw2m0ltyvqk5t99x2sj9de9usam0jlmrvc89ksjvq7xupa25m36ts8cmc9u2ms9tm24py4dpzjnh0nl3h8ccrhkwx6u4hyx62udgx5sm0mm0m2qt6v2zr87yelndz7cddwe99k2du535dw0aadju9ryf",
+      "ua_valid": true,
+      "lookup_eligible": false,
+      "note": "The shortest valid address over the cap, 257 characters, refused before decoding."
+    },
+    {
+      "name": "pq_just_over_length_cap",
+      "network": "test",
+      "address": "tutest1unrw0q66n2w7zz50kurv90hngm0k5cnvszgd5rchkx8weaat84lwrmz5tj5fkf7txz7zsl7dqnwnwzvm7f7ap86q9mhv4268cdenqxy9pwmv9yv7rn9ch75zr7jzeearhky4e9fdglwl4t42tuzmlvhyfjzc5t70ae23ldq3gzkscrnr9zssy4ma4lneehklhnyzk5skaxe8r2tttlujwhq6zfhva7knexqxg0a49tp2fltr9cnshhd7gj",
+      "ua_valid": true,
+      "lookup_eligible": false,
+      "note": "The shortest valid address over the cap, 257 characters, refused before decoding."
+    },
+    {
+      "name": "pq_just_over_length_cap",
+      "network": "regtest",
+      "address": "turegtest13y40ghqteddaql7ahrva06263a0mm0d8xxyhll257dy2ed4wzzxu8c064ktyktmjzrzfjme03psqqn4s6lmycz88l8688w49cuxhq9axryhgsxlu0hj3vucs0a9rt9vfxkxll75qvgumpmvjds5cv4udrurxx8fvwuxfh7eqgwc5gjc7h2jkcqed6uedzc7fsd5300ftfxvecy6ur35v5rjrkn2ydvd5qqk2v8nc56ku7et8nvy8vnax",
+      "ua_valid": true,
+      "lookup_eligible": false,
+      "note": "The shortest valid address over the cap, 258 characters, refused before decoding. No Regtest address is 257 characters long."
+    },
+    {
+      "name": "pq_unknown_scheme",
+      "network": "regtest",
+      "address": "turegtest1d9e7emnf3xxj6undkz93c7s05nk3hw0ea0t7pdjll7aqjpwcksq6r3tvv7n26gxe4uhmw4ux52jsmz5s0u2wnm2h",
+      "ua_valid": true,
+      "lookup_eligible": true,
+      "canonical": "turegtest1d9e7emnf3xxj6undkz93c7s05nk3hw0ea0t7pdjll7aqjpwcksq6r3tvv7n26gxe4uhmw4ux52jsmz5s0u2wnm2h",
+      "format": 0,
+      "scheme": 7,
+      "commitment_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "note": "A consumer must not reject a receiver because it does not know its scheme."
+    },
+    {
+      "name": "unknown_must_understand_metadata",
+      "network": "regtest",
+      "address": "turegtest1zg724jdarf64cmtaete33jsakrpycexsppmhsqfy65v82vvqxkz6d9fx6qg5fgq6t3lecukmmjqlmhj8gw9vu5shd24gd",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "An unknown MUST-understand item (0xE2) makes the address invalid."
+    },
+    {
+      "name": "expiry_height_3_bytes",
+      "network": "regtest",
+      "address": "turegtest10p3tyw33kku6304ape9jep7cslqx8p2fhxcstevm5ph9z5er60ad4hk5pl2w5ruf7g6qusjr3guag2m6m5ztq4e5uc0a4ptd",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "A malformed expiry item. Catches code that drops metadata before validating it."
+    },
+    {
+      "name": "pq_testnet_prefix",
+      "network": "regtest",
+      "address": "tutest1t608s4t9qzr0a06wdfgs0z98fn6d25xts7m43dw0dur6h8npwtxjgttq5kaz9rjhsmw5mm39v5x3mtvqpu703tfx",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "A Testnet lookup string. Regtest addresses have their own prefix, although the two networks share other address encodings."
     }
   ]
 }

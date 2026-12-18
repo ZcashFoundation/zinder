@@ -641,6 +641,23 @@ to the transport. See
 
 How often forwarded UTXO reads refuse with `SERVED_TIP_MISMATCH` depends on the block interval and on reader publication lag. Use wallet serving for public Slipstream endpoints so each follow pass can refresh UTXOs at the locally indexed epoch.
 
+### Invalid transparent addresses
+
+The six transparent address methods validate every address in a request before they read its transactions or coins. An invalid address anywhere in the list is `INVALID_ARGUMENT`, even next to a valid address this server cannot serve.
+
+- A script address must be a P2PKH or P2SH address with a valid checksum for the served network. A TEX address is refused.
+- A post-quantum address may have at most 256 characters, which is checked before it is decoded. It must use the served network's prefix and hold exactly one post-quantum receiver.
+- An Address Expiry item in a post-quantum address is checked for its length and otherwise ignored, so an expired address is still served. Any other metadata item a reader must understand is refused.
+
+A valid post-quantum address that this server does not support is `UNIMPLEMENTED`. The UTXO methods return that status before they check `startHeight`.
+
+lightwalletd v0.7.0 applies the same rules to post-quantum addresses. It checks only the shape of a script address and forwards it to the node, so its answers for two invalid script addresses differ:
+
+| Script address | Zinder | lightwalletd v0.7.0 |
+| --- | --- | --- |
+| Bad checksum, balance and UTXO methods | `INVALID_ARGUMENT` | `UNKNOWN` |
+| Another network's address | `INVALID_ARGUMENT` | A successful reply with no transactions, coins, or balance |
+
 ### Post-quantum addresses
 
 Before sending a post-quantum address, check `GetLightdInfo.pqTransparentSupport`.
@@ -855,7 +872,7 @@ The vendored protocol and the images the parity suite runs are:
 - `docker.io/zfnd/zebra:7.3.0@sha256:c1c46dc115a080ac9c760da3d279038e5f108b58929c5c97c70c4a3a3ffc4d9e`, started on Regtest with `deploy/zebra/regtest.toml`, which activates every upgrade through NU7 (see [Regtest through NU7](../runbooks/testing.md#regtest-through-nu7));
 - `docker.io/zakuracore/zakura:1.9.1@sha256:99e7b901dd61b0dc27fb2d418697a496f72a8a139d780540a738c3f4ce8553c6`, started on Regtest with `deploy/zakura/regtest.toml`, which uses the same schedule.
 
-A release needs the parity suite to pass with both node images. The [differential parity suite](../runbooks/testing.md#differential-parity-suite) also runs on the NU8 chain fixture. Its `KNOWN_DIVERGENCES` list separates deliberate differences, each stated in a section of this page, from gaps that an issue fixes. The deliberate differences are the Regtest `chainName`, `GetBlock` by hash, and refusing a range above the tip before sending any block. The test setup is in [Testing](../runbooks/testing.md).
+A release needs the parity suite to pass with both node images. The [differential parity suite](../runbooks/testing.md#differential-parity-suite) also runs on the NU8 chain fixture. Its `KNOWN_DIVERGENCES` list separates deliberate differences, each stated in a section of this page, from gaps that an issue fixes. The deliberate differences are the Regtest `chainName`, `GetBlock` by hash, [invalid script addresses](#invalid-transparent-addresses), and refusing a range above the tip before sending any block. The test setup is in [Testing](../runbooks/testing.md).
 
 ### Consumer protocol pins
 
