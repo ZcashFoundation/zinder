@@ -195,7 +195,26 @@ async fn a_pre_baseline_wallet_with_unversioned_header_tables_is_refused() -> Re
              INSERT INTO {schema}.store_header VALUES (1, 'wallet', 'zcash-regtest', 1, 1);",
         )
         .await?;
-    wallet.refusals(NETWORK).await?;
+    let opens = [
+        ("projector", wallet.open_for_writer(NETWORK).await),
+        (
+            "reader",
+            PostgresWalletStore::inspect_control_state(&wallet.pool, NETWORK)
+                .await
+                .map(drop),
+        ),
+        ("build", wallet.start_build(NETWORK).await),
+    ];
+    for (role, opened) in opens {
+        assert!(
+            matches!(
+                &opened,
+                Err(PostgresStoreError::SchemaAdmissionRefused { reason })
+                    if reason.code() == zinder_store::schema_admission::ReasonCode::RebuildRequired
+            ),
+            "{role} must refuse a pre-baseline wallet with REBUILD_REQUIRED, got {opened:?}"
+        );
+    }
     let v1_created: bool = wallet
         .client
         .query_one(

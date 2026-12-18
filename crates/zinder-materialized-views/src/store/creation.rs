@@ -314,6 +314,58 @@ mod tests {
         Ok(())
     }
 
+    /// A v0.44.0 view-store header file (`store-header.bin`, `ZNDRSTHD`) without
+    /// `store-header.v1.bin` is refused with `REBUILD_REQUIRED` and left
+    /// untouched.
+    #[test]
+    fn a_pre_baseline_view_store_with_legacy_header_is_refused_unchanged() -> Result<()> {
+        use zinder_store::schema_admission::{Disposition, ReasonCode};
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path();
+        MaterializedViewStore::open(path, options())?
+            .put_chain_event_cursor(CURSOR_OWNER, b"cursor")?;
+        fs::remove_file(path.join(STORE_HEADER_FILE_NAME))?;
+
+        let identity = b"materialized-views";
+        let mut legacy_bytes = b"ZNDRSTHD".to_vec();
+        legacy_bytes.push(u8::try_from(identity.len())?);
+        legacy_bytes.extend_from_slice(identity);
+        legacy_bytes.extend_from_slice(&NETWORK.id().to_be_bytes());
+        legacy_bytes.extend_from_slice(&1_u16.to_be_bytes());
+        legacy_bytes.extend_from_slice(&1_u16.to_be_bytes());
+        let legacy_path = path.join("store-header.bin");
+        fs::write(&legacy_path, &legacy_bytes)?;
+
+        let snapshot = || -> io::Result<Vec<(OsString, u64)>> {
+            let mut entries = fs::read_dir(path)?
+                .map(|entry| {
+                    let entry = entry?;
+                    Ok((entry.file_name(), entry.metadata()?.len()))
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            entries.sort();
+            Ok(entries)
+        };
+        let before = snapshot()?;
+
+        let outcome = MaterializedViewStore::open(path, options());
+        assert!(
+            matches!(
+                &outcome,
+                Err(MaterializedViewStoreError::SchemaAdmission(
+                    HeaderAdmissionError::NotAdmitted { disposition, .. }
+                )) if matches!(&**disposition, Disposition::Refuse(reason)
+                    if reason.code() == ReasonCode::RebuildRequired)
+            ),
+            "{outcome:?}"
+        );
+        assert!(!path.join(STORE_HEADER_FILE_NAME).exists());
+        assert_eq!(fs::read(&legacy_path)?, legacy_bytes);
+        assert_eq!(snapshot()?, before);
+        Ok(())
+    }
+
     #[test]
     fn a_checkpoint_carries_the_header_and_opens() -> Result<()> {
         let directory = tempfile::tempdir()?;

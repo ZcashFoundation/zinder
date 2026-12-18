@@ -3414,7 +3414,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_shielded_and_pq_coinbase_with_unknown_fee_survives_tag1_and_live_tail_v3()
+    fn mixed_shielded_and_pq_coinbase_with_unknown_fee_survives_tag1_and_live_tail_v1()
     -> Result<(), Box<dyn std::error::Error>> {
         use zinder_core::{CompactSaplingOutput, PostQuantumOutput};
 

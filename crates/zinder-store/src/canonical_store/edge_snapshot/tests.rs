@@ -286,6 +286,97 @@ fn signature_and_paths_are_strict() -> TestResult {
 }
 
 #[test]
+fn pre_baseline_signed_manifest_is_rejected_before_staging_copies_files() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (_source_directory, source) = admitted_source()?;
+    let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+        .map_err(|_| "key generation failed")?;
+    let publisher = Ed25519KeyPair::from_pkcs8(key.as_ref()).map_err(|_| "key parsing failed")?;
+    let keys = [publisher.public_key().as_ref().try_into()?];
+    let activations = source
+        .network_upgrade_activations()
+        .ok_or("missing schedule")?
+        .clone();
+    let config = EdgeSnapshotStoreConfig {
+        activations: &activations,
+        raw_blob_retention: source.raw_blob_retention(),
+        light_client_proofs: source.light_client_proofs(),
+        reorg_policy: source.reorg_policy(),
+        required_first_available_height: BlockHeight::new(u32::MAX),
+        resource_budget: RocksDbResourceBudget::for_local_tests(),
+    };
+    let genesis = || BlockId::new(BlockHeight::new(0), Network::ZcashRegtest.genesis_hash()).into();
+    let manifest = EdgeSnapshotManifest {
+        format: FORMAT.into(),
+        anchors: ManifestAnchors {
+            canonical_schema_version: 1,
+            network_id: Network::ZcashRegtest.id(),
+            genesis_hash: Network::ZcashRegtest.genesis_hash().as_bytes(),
+            activation_fingerprint: activations
+                .fingerprint(NetworkUpgradeActivationsFingerprintVersion::CURRENT)
+                .as_bytes(),
+            raw_blob_retention: source.raw_blob_retention(),
+            light_client_proofs: source.light_client_proofs(),
+            reorg_window_blocks: source.reorg_policy().reorg_window_blocks(),
+            history_floor: genesis(),
+            snapshot: genesis(),
+            trees: [None, None, None],
+        },
+        files: [
+            format!("{CANONICAL}/CURRENT"),
+            format!("{CANONICAL}/MANIFEST-00001"),
+            format!("{CANONICAL}/{CANONICAL_CONSTRUCTION_MANIFEST_FILE_NAME}"),
+            format!("{CANONICAL}/{}", crate::SEGMENTS_MANIFEST_FILE_NAME),
+            format!("{CANONICAL}/store-header.bin"),
+            format!("{CANONICAL}/{SEGMENTS_DIR_NAME}/shielded/0000000000-0000000000.zshrng02"),
+        ]
+        .into_iter()
+        .map(|path| SnapshotFile {
+            path,
+            bytes: 0,
+            sha256: [0; 32],
+        })
+        .collect(),
+    };
+    assert!(
+        matches!(
+            manifest.validate_inventory(),
+            Err(EdgeSnapshotError::Refused(reason))
+                if reason.contains("unexpected") || reason.contains("incomplete")
+        ),
+        "validate_inventory must reject a v0.44.0 manifest inventory"
+    );
+
+    let bundle = root.path().join("legacy-bundle");
+    fs::create_dir(&bundle)?;
+    let manifest_bytes = serde_json::to_vec(&manifest)?;
+    let signature = publisher.sign(&signature_message(&manifest_bytes));
+    fs::write(bundle.join(MANIFEST_FILE), &manifest_bytes)?;
+    fs::write(bundle.join(SIGNATURE_FILE), signature.as_ref())?;
+
+    let target = root.path().join("restored");
+    let destination = EdgeSnapshotDestination::reserve(&target, false)?;
+    let input = EdgeSnapshotBootstrap {
+        source: &bundle,
+        trusted_keys: &keys,
+        spot_check_blocks: DEFAULT_SPOT_CHECK_BLOCKS,
+    };
+    let stage = &destination.stage.path;
+    let failure = stage_files(&input, stage, &config);
+    assert!(
+        matches!(failure, Err(EdgeSnapshotError::Refused(_))),
+        "stage_files must reject a signed v0.44.0 manifest: {:?}",
+        failure.err()
+    );
+    let entries = fs::read_dir(stage)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<io::Result<Vec<_>>>()?;
+    assert_eq!(entries, [WORKSPACE_MARKER]);
+    assert!(!target.exists());
+    Ok(())
+}
+
+#[test]
 fn reservation_refuses_occupied_target_or_staging_workspace() -> TestResult {
     let root = tempfile::tempdir()?;
     let target = root.path().join("canonical");

@@ -183,6 +183,72 @@ mod tests {
         Ok(())
     }
 
+    /// A v0.44.0 wallet header file (`store-header.bin`, `ZNDRSTHD`) without
+    /// `store-header.v1.bin` is refused with `REBUILD_REQUIRED` and left
+    /// untouched.
+    #[test]
+    fn a_pre_baseline_wallet_with_legacy_header_is_refused_and_kept() -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = &directory.path().join("wallet");
+        let build = create_build(path)?;
+        std::fs::remove_file(path.join(STORE_HEADER_FILE_NAME))?;
+        let mut legacy_bytes = b"ZNDRSTHD".to_vec();
+        legacy_bytes.extend_from_slice(&[6, b'w', b'a', b'l', b'l', b'e', b't']);
+        legacy_bytes.extend_from_slice(&Network::ZcashRegtest.id().to_be_bytes());
+        legacy_bytes.extend_from_slice(&1_u16.to_be_bytes());
+        legacy_bytes.extend_from_slice(&1_u16.to_be_bytes());
+        let legacy_path = path.join("store-header.bin");
+        std::fs::write(&legacy_path, &legacy_bytes)?;
+
+        let snapshot = || -> Result<Vec<(std::ffi::OsString, u64)>, std::io::Error> {
+            let mut entries = std::fs::read_dir(path)?
+                .map(|entry| {
+                    let entry = entry?;
+                    Ok((entry.file_name(), entry.metadata()?.len()))
+                })
+                .collect::<Result<Vec<_>, std::io::Error>>()?;
+            entries.sort();
+            Ok(entries)
+        };
+        let before = snapshot()?;
+
+        let network = Network::ZcashRegtest;
+        let refusals = [
+            RocksDbWalletSecondary::primary_is_ready(path, network).map(drop),
+            RocksDbWalletStore::open_ready_for_following(
+                path,
+                network,
+                RocksDbResourceBudget::for_local_tests(),
+            )
+            .map(drop),
+            RocksDbWalletSecondary::open_ready(
+                path,
+                directory.path().join("secondary"),
+                network,
+                RocksDbResourceBudget::for_local_tests(),
+            )
+            .map(drop),
+            open_build(path).map(drop),
+            build.discard_unpublished(),
+        ];
+        for refusal in refusals {
+            assert!(
+                matches!(
+                    &refusal,
+                    Err(RocksDbWalletError::SchemaAdmission(
+                        HeaderAdmissionError::NotAdmitted { disposition, .. }
+                    )) if matches!(&**disposition, Disposition::Refuse(reason)
+                        if reason.code() == ReasonCode::RebuildRequired)
+                ),
+                "{refusal:?}"
+            );
+        }
+        assert!(!path.join(STORE_HEADER_FILE_NAME).exists());
+        assert_eq!(std::fs::read(&legacy_path)?, legacy_bytes);
+        assert_eq!(snapshot()?, before);
+        Ok(())
+    }
+
     /// A finished wallet is never discarded as an unfinished build, whatever
     /// its control record says.
     #[test]

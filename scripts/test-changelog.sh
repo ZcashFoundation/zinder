@@ -654,7 +654,7 @@ custom:
 YAML
 cat > "$fixture_repository/.changes/unreleased/canonical-minimal.yaml" <<'YAML'
 kind: changed
-body: Cut serving over to ZSHRNG01 canonical settled segments and remove ZSHRNG01 catalogs.
+body: Cut serving over to ZSHRNG01 canonical settled segments and remove legacy segment catalogs.
 time: 2026-07-21T19:27:00Z
 custom:
   Bump: minor
