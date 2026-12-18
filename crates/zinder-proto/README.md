@@ -14,7 +14,7 @@ and verify these files with `scripts/regenerate-zinder-proto.sh` from the
 Zinder repository root.
 
 To generate bindings without a repository checkout, use the
-[versioned protobuf contract archive](https://github.com/ZcashFoundation/zinder/blob/main/docs/reference/integration-surfaces.md#generate-bindings-from-a-pinned-release)
+[versioned protobuf contract archive](https://github.com/ZcashFoundation/zinder/blob/main/docs/reference/generating-bindings.md)
 from a Zinder release. The archive includes a standalone Buf workspace and
 the vendored schemas with their licenses and upstream pins.
 

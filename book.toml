@@ -30,3 +30,10 @@ copyable = false
 [output.html.search]
 enable = true
 boost-title = 6
+
+[output.html.search.chapter]
+"adrs" = { enable = false }
+"adrs/README.md" = { enable = true }
+"runbooks/capturing-node-fixtures.md" = { enable = false }
+"runbooks/mainnet-benchmark-fixture.md" = { enable = false }
+"runbooks/wallet-performance-qualification.md" = { enable = false }

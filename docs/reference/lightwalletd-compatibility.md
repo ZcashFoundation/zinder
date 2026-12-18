@@ -2,15 +2,16 @@
 
 <!-- description: Check which lightwalletd methods Zinder serves and where responses differ from Go lightwalletd. -->
 
-This page is the reference for how `zinder-compat-lightwalletd` answers the lightwalletd `CompactTxStreamer` protocol, and where its behavior differs from Go lightwalletd. It is for wallet developers who point an existing lightwalletd client at Zinder, and for operators who run the compatibility runtime.
+Zinder serves `CompactTxStreamer` to lightwalletd wallets. Check the [method table](#methods) for the calls your wallet uses and [which lookups depend on a node](#node-forwarded-reads). For post-quantum payments, [check the two server flags](post-quantum.md) before requesting data.
 
-Wallet serving reads the stored data described in [Wallet data plane](../architecture/wallet-data-plane.md). The light-wallet profile combines canonical data with node-backed reads.
+<a id="claim-boundary"></a>
 
-## Claim boundary
+## Check wallet compatibility
 
-Zinder replaces the network-facing lightwalletd server. Wallet-local scanning, key custody, transaction construction, and wallet UX stay in the client.
+A wallet needs to complete a restore, find payments, and send a transaction on the intended network. A successful call to one method only tests that call.
 
-Name one of these levels in release notes and operator docs, and claim the highest level whose evidence is current:
+<details>
+<summary>What the compatibility labels mean</summary>
 
 | Level | Evidence |
 | --- | --- |
@@ -19,27 +20,23 @@ Name one of these levels in release notes and operator docs, and claim the highe
 | `client-compatible` | A named lightwalletd client completes bootstrap, restore, transparent discovery, shielded-note discovery, send, and pending-transaction observation. |
 | `public-operator-compatible` | The deployed endpoint has TLS, access control, readiness, rate limits, and log redaction in place. Zinder never records a client address, and records request parameters only at `debug` ([Client addresses and request parameters](../architecture/service-operations.md#client-addresses-and-request-parameters)); the operator keeps its edge proxy logs to the same rule. |
 
-A named wallet is supported once it passes end-to-end certification against a release on the claimed network, following [Certify a consumer](../runbooks/testing.md#certify-a-consumer). Method coverage by itself is not a support claim. When you call the adapter a drop-in replacement, name the protocol pin, the claimed methods, and the level.
+A named wallet is supported once it passes end-to-end certification against a release on the claimed network, following [Certify a consumer](../runbooks/testing.md#certify-a-consumer). When describing compatibility, name the protocol, methods, and evidence level.
 
-### Wallet kits that cannot follow NU7
+</details>
 
-Some installed wallets still run SDK generations that have no NU7 code. After NU7 activates they disconnect from every correct server, Go lightwalletd included. Against Zinder this is the expected behavior of those kits, not a Zinder defect.
+<a id="wallet-kits-that-cannot-follow-nu7"></a>
 
-| SDK generation | Evidence that it has no NU7 code |
-| --- | --- |
-| horizontalsystems Android kit (`horizontalsystems/zcash-android-wallet-sdk`, `main`) | At `29a99b31`, its `service.proto` has no `ironwoodTree` ([`TreeState`](https://github.com/horizontalsystems/zcash-android-wallet-sdk/blob/29a99b31037c19adf260fd7fe479e6a4814f6ee8/lightwallet-client-lib/src/main/proto/service.proto#L117-L120)), and its source has no NU7 or Ironwood code. |
-| horizontalsystems iOS kit (`horizontalsystems/ZcashLightClientKit`, `master`) | At `e8b9e78`, its `service.proto` has no `ironwoodTree` ([`service.proto`](https://github.com/horizontalsystems/ZcashLightClientKit/blob/e8b9e784c2f2f74662d9f751cb1b8f6c0cc68b3e/Sources/ZcashLightClientKit/Modules/Service/GRPC/ProtoBuf/proto/service.proto)), and its source has no NU7 or Ironwood code. |
-| ECC SDK path in `EdgeApp/react-native-zcash` `master`, used by older Edge builds | It ships the ECC SDKs (Swift `fb9f6cf`, 2.7.0-rc.4), which support Ironwood but not NU7. The attempt to move it to the NU7 SDKs ([#76](https://github.com/EdgeApp/react-native-zcash/pull/76)) and the zingolib port ([#79](https://github.com/EdgeApp/react-native-zcash/pull/79)) closed unmerged. |
+### If a wallet disconnects after a network upgrade
 
-Each kit compares the server's `consensusBranchId` with the branch it computes locally for the server's `blockHeight`. The Swift kits read `GetLightdInfo` on every sync and stop unless `chainName` maps to the wallet's network, `saplingActivationHeight` matches exactly, and the branch matches ([`ValidateServerAction.swift`](https://github.com/horizontalsystems/ZcashLightClientKit/blob/e8b9e784c2f2f74662d9f751cb1b8f6c0cc68b3e/Sources/ZcashLightClientKit/Block/Actions/ValidateServerAction.swift#L30-L56); react-native-zcash hit the same branch mismatch at NU6 on Testnet in [issue #59](https://github.com/EdgeApp/react-native-zcash/issues/59)). The Android kit checks the branch and the network once, when the synchronizer starts, and fails unless the app's `onSetupErrorHandler` chooses to ignore the error ([`CompactBlockProcessor.verifySetup`](https://github.com/horizontalsystems/zcash-android-wallet-sdk/blob/29a99b31037c19adf260fd7fe479e6a4814f6ee8/sdk-lib/src/main/java/cash/z/ecc/android/sdk/block/processor/CompactBlockProcessor.kt#L974-L1036)). A kit without NU7 computes a pre-NU7 branch for a post-NU7 height, while a correct server reports the NU7 branch, so the check fails with a branch mismatch.
+Check the wallet’s network and upgrade schedule. Some SDKs compare `consensusBranchId` from [`GetLightdInfo`](#getlightdinfo-and-getlatestblock) with the branch they expect at `blockHeight`. An older SDK may reject a healthy server because it doesn’t recognize the active branch.
 
-Zinder reports the branch active at the tip on the admitted schedule, as [`GetLightdInfo`](#getlightdinfo-and-getlatestblock) describes, and will not report a pre-NU7 branch to keep these kits connected. No certification lane is planned for them, and porting them to NU7 is upstream work.
+If the wallet and server agree on the network, check that both support the active upgrade before changing servers. For example, an SDK that predates NU7 can reject a connection even when the server reports the correct height.
 
-Edge's current Zcash engine is `zcash-native`, built on zingolib with the NU7 crates. It ships in edge-react-gui 4.52.3 (edge-currency-accountbased 4.104.0). Point Edge users to a release that uses it. `zcash-native` is not yet certified against Zinder; [#845](https://github.com/ZcashFoundation/zinder/issues/845) tracks its certification with zingolib and zingo-mobile.
+<a id="runtime-serving-selection"></a>
 
-## Runtime serving selection
+## Choose how to serve lightwalletd
 
-Select the [light-wallet profile](configuration.md#light-wallet-profile) to configure ingest and compatibility together, or select a serving mode with `compat.serving`, `ZINDER_COMPAT__SERVING`, or `--serving`. The default without a profile is `wallet`.
+On RocksDB, choose `wallet` or `light-wallet`. On PostgreSQL, [choose `light-wallet`](../runbooks/shared-index.md) to start the lightwalletd listener. For a standalone compatibility process, set `compat.serving`, `ZINDER_COMPAT__SERVING`, or `--serving`. The default without a profile is `wallet`.
 
 For which serving mode, history, and retention each named wallet needs, see [Which wallets an endpoint can serve](../runbooks/deploying.md#which-wallets-an-endpoint-can-serve).
 
@@ -354,8 +351,6 @@ With the default of 100 active slots and 300 queued waiters, a listener admits u
 
 A stalled stream keeps its range-stream slot until the server ends it at the send-stall deadline, unless its server side has already finished. Data the server still holds for finished streams counts against the per-connection bound in [Public gRPC listeners](configuration.md#public-grpc-listeners), not this limit, so this limit does not bound that data across the process. Other memory a stream uses beyond its stored bytes has no enforced maximum and has not been measured. Size the limit to the memory left after the block caches in [Storage backend](../architecture/storage-backend.md), and watch container memory while `zinder_compat_block_range_streams_open` is near it. lightwalletd v0.6.3 limits block-range requests with `--max-concurrent-blockrange`, 200 by default.
 
-<a id="canonical-settled-segments-and-live-tail-wire-streaming"></a>
-
 #### Canonical settled segments and live-tail wire streaming
 
 [Message compression](integration-surfaces.md#what-every-client-must-handle) is optional. Range responses use the direct path described below unless the operator enables [response compression](configuration.md#response-compression) and the client accepts an enabled encoding. A client that merely advertises `gzip` keeps the direct path on a default listener. A full block-range admission queue or an expired admission wait returns `UNAVAILABLE` with [retry pushback](error-vocabulary.md#retry-pushback).
@@ -659,6 +654,8 @@ lightwalletd v0.7.0 applies the same rules to post-quantum addresses. It checks 
 | Another network's address | `INVALID_ARGUMENT` | A successful reply with no transactions, coins, or balance |
 
 ### Post-quantum addresses
+
+To scan without sharing an address, see [Post-quantum payments](post-quantum.md).
 
 Before sending a post-quantum address, check `GetLightdInfo.pqTransparentSupport`.
 When it is true, the RocksDB `wallet` preset serves that address through

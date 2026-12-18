@@ -4,26 +4,35 @@
 
 <!-- description: PIR hides which address you look up. OHTTP hides your IP address from the wallet server. See what each service can still learn. -->
 
-Your wallet scans blocks on your device, keeping your keys and shielded balance private. When you connect directly, the wallet server sees your IP address, the blocks you request, and any transparent addresses you look up.
+Your wallet finds shielded payments on your device, so your keys and shielded balance stay there. What you reveal while syncing depends on how your wallet asks for data.
 
-Check which privacy services your wallet supports. Entering a [public server address](public-endpoints.md#hosts) alone enables neither PIR nor OHTTP.
+| How you check for a payment | What the service sees |
+| --- | --- |
+| Download blocks directly and scan them locally | The server sees your IP address and the block ranges you request. You send no address. |
+| Look up a transparent address directly | The server sees your IP address and the address you ask about. A `light-wallet` server forwards the lookup to its node. |
+| Use private information retrieval (PIR) | The lookup service can see a direct connection’s IP address, but the requested record stays private. |
+| Sync through Oblivious HTTP (OHTTP) | The relay sees your IP address. The gateway sees the request, including any address in it. |
+
+**Changing your [wallet server address](public-endpoints.md#hosts) alone leaves both PIR and OHTTP off.** Each needs support in your wallet and a separate service.
 
 <a id="hide-which-record-you-look-up"></a>
 <a id="hide-a-lookup-with-pir"></a>
 
 ## Private lookups with PIR
 
-**Private information retrieval (PIR)** lets the lookup service answer your request without learning which transparent address you chose. The service still sees your IP address if you connect directly.
+Suppose you’re checking a transparent deposit. Your wallet can ask a PIR service for the address history without identifying the address to that service.
 
-If a payment is missing, [check how far the PIR service has synced](../runbooks/private-wallet-lookup.md) before retrying. A lookup without PIR can reveal the address or transaction ID.
+If a recent payment is missing, [check how far the PIR service has synced](../runbooks/private-wallet-lookup.md) before trying a direct lookup. Switching to a direct lookup can reveal the address or transaction ID.
 
 <a id="hide-your-ip-address-from-the-wallet-server"></a>
 <a id="use-ohttp-for-wallet-sync"></a>
 
 ## Sync with OHTTP
 
-**Oblivious HTTP (OHTTP)** hides your IP address from the wallet server. The relay sees your IP address but can’t read the encrypted request. The gateway decrypts it and sees any address you query. Operators who share records may be able to link the two.
+Your wallet encrypts its request for a gateway and sends it through a relay. The wallet server sees the gateway’s connection. If the relay and gateway share records, their operators may be able to link your IP address to your request.
 
-Check the PIR connection separately because the [sync gateway](../runbooks/oblivious-http-gateway.md) doesn’t route PIR requests. [Tor](../runbooks/tor-onion-service.md#privacy-boundary-matrix) can also hide your IP address from the destination.
+The [OHTTP gateway](../runbooks/oblivious-http-gateway.md) handles wallet sync. A wallet that also uses PIR connects to the lookup service separately. [Tor](../runbooks/tor-onion-service.md#privacy-boundary-matrix) offers another way to hide your IP address from a destination.
 
-Before offering OHTTP to wallets, [test your public route](../runbooks/oblivious-http-gateway.md#qualify-a-route). The Testnet check used a simulated relay.
+## Can I check what the server sends back?
+
+Yes. With an independent checkpoint and a native Zinder server that supplies proofs, a wallet can [verify a shielded scan](verified-scans.md). This checks the data in the reply. It doesn’t change what the server learns from the request.
