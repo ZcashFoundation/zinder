@@ -31,15 +31,19 @@ mod tests {
         num::NonZeroU64,
     };
 
-    use zinder_core::{
-        BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
+    use crate::TransparentUtxoSetCommitment;
+    use zinder_canonical_facts::{
         CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigest,
         CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion,
-        CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts, ChainEpochId, LockTime,
-        Network, PrivacyShape, SerializedBytesDigest, TransactionComponentCounts, TransactionId,
+        CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts, SerializedBytesDigest,
+        ValidatedCanonicalBlockReplay,
+    };
+    use zinder_core::{
+        BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, ChainEpochId,
+        LockTime, Network, PrivacyShape, TransactionComponentCounts, TransactionId,
         TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
         TransparentInputFact, TransparentInputKind, TransparentLockHash, TransparentOutPoint,
-        TransparentOutputFact, TransparentUtxoSetCommitment, ValidatedCanonicalBlockReplay,
+        TransparentOutputFact,
     };
 
     use super::*;

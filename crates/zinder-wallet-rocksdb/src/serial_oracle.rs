@@ -3,12 +3,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use zinder_core::{
-    BlockHash, BlockHeight, BlockId, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
-    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestBuilder,
-    CanonicalBlockFactsSequenceDigestVersion, Network, TransparentInputKind, TransparentLockHash,
-    TransparentOutPoint, TransparentUtxoSetCommitment, wire::UtxoSetCommitmentElement,
+use zinder_canonical_facts::{
+    CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigest,
+    CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion,
 };
+use zinder_core::{
+    BlockHash, BlockHeight, BlockId, Network, TransparentInputKind, TransparentLockHash,
+    TransparentOutPoint, wire::UtxoSetCommitmentElement,
+};
+use zinder_wallet_projection::TransparentUtxoSetCommitment;
 
 use zinder_wallet_projection::{
     StoredWalletUnspentOutput, WalletAddressTransaction, WalletAddressTransactionKey,
@@ -468,9 +471,9 @@ fn count_rows(len: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zinder_canonical_facts::{CanonicalTransactionFacts, SerializedBytesDigest};
     use zinder_core::{
-        BlockHeaderArtifact, CanonicalTransactionFacts, LockTime, PrivacyShape,
-        SerializedBytesDigest, TransactionComponentCounts, TransactionId,
+        BlockHeaderArtifact, LockTime, PrivacyShape, TransactionComponentCounts, TransactionId,
         TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
         TransparentInputFact, TransparentOutputFact,
     };

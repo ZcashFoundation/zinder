@@ -1173,7 +1173,7 @@ impl SpendLinks {
             CanonicalReorgPolicy::new(REORG_WINDOW_BLOCKS)?,
             RocksDbResourceBudget::for_local_tests(),
         )?;
-        let facts_at = |height: u32| -> Result<zinder_core::CanonicalBlockFacts> {
+        let facts_at = |height: u32| -> Result<zinder_canonical_facts::CanonicalBlockFacts> {
             secondary
                 .block_replay_facts_at(BlockHeight::new(height))?
                 .ok_or_else(|| eyre!("the canonical store is missing height {height}"))
@@ -1188,7 +1188,7 @@ impl SpendLinks {
                 "the spending block holds its coinbase and two spends"
             ));
         };
-        let input = |transaction: &zinder_core::CanonicalTransactionFacts| {
+        let input = |transaction: &zinder_canonical_facts::CanonicalTransactionFacts| {
             transaction
                 .transparent_inputs
                 .first()

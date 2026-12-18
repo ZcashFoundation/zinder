@@ -5,11 +5,10 @@ use tokio::task::JoinHandle;
 use tokio_postgres::error::{DbError, SqlState};
 use tokio_postgres::types::Type;
 use tokio_postgres::{Client, NoTls, Transaction};
-use zinder_core::{
-    BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
-    CanonicalBlockFactsSequenceDigestVersion, ChainEpochId, Network, TransparentUtxoSetCommitment,
-    UtxoSetCommitmentScheme,
+use zinder_canonical_facts::{
+    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
 };
+use zinder_core::{BlockHash, BlockHeight, BlockId, ChainEpochId, Network};
 use zinder_postgres::{
     PostgresStoreError, WALLET_REQUIRED_INDEX_SUFFIXES, WALLET_REQUIRED_TABLES,
     WALLET_SCHEMA_FORMAT_VERSION, WalletSchemaRoles, admit_live_block_sql,
@@ -25,6 +24,7 @@ use zinder_wallet_projection::{
     WalletProjectionAccumulator, WalletProjectionEventCursor, WalletProjectionFamilyRowCounts,
     WalletProjectionReadyEvidence, WalletProjectionSourcePosition, WalletUtxoSetSummary,
 };
+use zinder_wallet_projection::{TransparentUtxoSetCommitment, UtxoSetCommitmentScheme};
 
 struct PgHarness {
     client: Client,

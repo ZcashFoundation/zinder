@@ -146,6 +146,9 @@ precede writer `READY` and publication. Each host generates a fresh
 the object layout and use the TLS-authenticated Zinder length and digest pins in
 [ADR-0014](0014-consumer-neutral-wallet-data-plane.md).
 [#697](https://github.com/ZcashFoundation/zinder/issues/697).
+These height-aligned settled segments are the only static bulk artifact for
+shielded history. The pool publishes no position-keyed note chunks and no
+mutable tail objects, as ADR-0014 decision 13 records.
 
 ## Publication and recovery
 
@@ -238,12 +241,3 @@ its validator. Run `zinder-ingest bootstrap-from-snapshot --source BUNDLE
   indefinite signature can outlive withdrawal. An expiring record and
   explicit trust rotation provide withdrawal and rollback protection
   without a separate revocation system.
-
-## Revision history
-
-- 2026-12-12. Snapshot anchors and catalog tracks use the 1.x canonical replay binding.
-
-- 2026-11-28. Added the ratified shared HTTPS segment pool, resumable transfers, and signed availability for regional bootstrap and wallet downloads.
-- 2026-11-27. Removed `canonical workload` from `ManifestAnchors` and documented `segments-manifest.json` / `segments/` within `canonical-rocksdb/` for Canonical Schema v2.
-- 2026-11-27. Retired the optional `sealed-history/` snapshot sidecar (`--include-sealed-history` / `--sealed-history-output`) after cutting lightwalletd streaming over directly to canonical `ZSHRNG02` segments inside the canonical store.
-- 2026-11-24. Renamed topology identifier `rocksdb-single-host` to `rocksdb` to match ADR-0004.

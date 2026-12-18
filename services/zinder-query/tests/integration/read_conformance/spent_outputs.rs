@@ -1,11 +1,14 @@
 //! Conformance cases for reading the spent-output record.
 
 use eyre::{ensure, eyre};
+use zinder_canonical_facts::{
+    BlockSpentOutputValues, BlockSpentOutputsWithinBudget, SpentOutputWithinBudget,
+};
 use zinder_core::{
-    BlockHeight, BlockId, BlockSpentOutputValues, BlockSpentOutputsWithinBudget, LockTime, Network,
-    PrivacyShape, SpentOutputWithinBudget, TransactionComponentCounts, TransactionId,
-    TransactionLocation, TransactionPublicFacts, TransactionVersion, TransparentLock,
-    TransparentLockHash, TransparentOutPoint, TransparentSpendFact, TransparentUnspentOutput,
+    BlockHeight, BlockId, LockTime, Network, PrivacyShape, TransactionComponentCounts,
+    TransactionId, TransactionLocation, TransactionPublicFacts, TransactionVersion,
+    TransparentLock, TransparentLockHash, TransparentOutPoint, TransparentSpendFact,
+    TransparentUnspentOutput,
 };
 use zinder_query::CanonicalReader;
 use zinder_testkit::{

@@ -57,7 +57,7 @@
 //! split-brain divergence between a stored digest and `projection_accumulator`.
 
 use tokio_postgres::{Transaction, types::Type};
-use zinder_core::{Network, UTXO_SET_COMMITMENT_LEN, UtxoSetCommitmentScheme};
+use zinder_core::Network;
 use zinder_store::schema_admission::{AdmissionRole, StoreIdentity};
 use zinder_wallet_projection::{
     REQUIRED_CANONICAL_CONTRACT_IDENTITY, REQUIRED_CANONICAL_FACTS_DIGEST_VERSION,
@@ -66,6 +66,7 @@ use zinder_wallet_projection::{
     WALLET_PROJECTION_SCHEMA_VERSION, WALLET_PROJECTION_STORE_IDENTITY,
     WALLET_PROJECTION_VALUE_ENCODING_VERSION,
 };
+use zinder_wallet_projection::{UTXO_SET_COMMITMENT_LEN, UtxoSetCommitmentScheme};
 
 use crate::PostgresStoreError;
 use crate::canonical_admission::require_empty_in_txn;
@@ -1354,8 +1355,8 @@ mod tests {
         let accumulator = zinder_wallet_projection::WalletProjectionAccumulator::empty();
         let digest = accumulator.display_digest();
         let seq_digest =
-            zinder_core::CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
-                zinder_core::CanonicalBlockFactsSequenceDigestVersion::V1,
+            zinder_canonical_facts::CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+                zinder_canonical_facts::CanonicalBlockFactsSequenceDigestVersion::V1,
                 10,
                 [0x55; 32],
             );
@@ -1391,7 +1392,7 @@ mod tests {
                 utxo_summary: WalletUtxoSetSummary {
                     utxo_count: 3,
                     total_value_zat: 15_000,
-                    commitment: zinder_core::TransparentUtxoSetCommitment::empty(),
+                    commitment: zinder_wallet_projection::TransparentUtxoSetCommitment::empty(),
                 },
             }),
         }

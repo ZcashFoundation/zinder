@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 use zinder_core::wire::UtxoSetCommitmentElement;
 use zinder_core::{
     BlockHash, BlockHeight, BlockId, Network, TransactionId, TransparentLock, TransparentOutPoint,
-    TransparentUtxoSetCommitment,
 };
+use zinder_wallet_projection::TransparentUtxoSetCommitment;
 use zinder_wallet_projection::{
     WalletAddressBalance, WalletAddressUnspentOutputKey, WalletOutpointKey,
     WalletProjectionContractError, WalletProjectionDigestBuilder, WalletProjectionRowFamily,

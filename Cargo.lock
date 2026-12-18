@@ -6475,6 +6475,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "zebra-chain",
+ "zinder-canonical-facts",
  "zinder-compat-lightwalletd",
  "zinder-core",
  "zinder-ingest",
@@ -6490,6 +6491,18 @@ dependencies = [
  "zinder-testkit",
  "zinder-wallet-projection",
  "zinder-wallet-rocksdb",
+]
+
+[[package]]
+name = "zinder-canonical-facts"
+version = "0.44.0"
+dependencies = [
+ "eyre",
+ "hex",
+ "prost",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "zinder-core",
 ]
 
 [[package]]
@@ -6566,6 +6579,7 @@ dependencies = [
  "tower",
  "tracing",
  "zebra-chain",
+ "zinder-canonical-facts",
  "zinder-core",
  "zinder-explorer",
  "zinder-materialized-views",
@@ -6625,6 +6639,7 @@ dependencies = [
  "zcash_address",
  "zcash_protocol",
  "zebra-chain",
+ "zinder-canonical-facts",
  "zinder-core",
  "zinder-ingest",
  "zinder-postgres",
@@ -6646,7 +6661,6 @@ dependencies = [
  "base16ct",
  "bech32",
  "blake2b_simd",
- "chacha20",
  "equihash",
  "eyre",
  "f4jumble",
@@ -6694,6 +6708,7 @@ dependencies = [
  "tonic-types",
  "tracing",
  "zebra-chain",
+ "zinder-canonical-facts",
  "zinder-client",
  "zinder-core",
  "zinder-ingest",
@@ -6745,6 +6760,7 @@ dependencies = [
  "tracing",
  "zcash_primitives",
  "zebra-chain",
+ "zinder-canonical-facts",
  "zinder-client",
  "zinder-core",
  "zinder-postgres",
@@ -6772,6 +6788,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
+ "zinder-canonical-facts",
  "zinder-core",
  "zinder-proto",
  "zinder-store",
@@ -6798,6 +6815,7 @@ dependencies = [
  "tonic",
  "tracing",
  "zebra-chain",
+ "zinder-canonical-facts",
  "zinder-core",
  "zinder-ingest",
  "zinder-materialized-views",
@@ -6836,6 +6854,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "url",
+ "zinder-canonical-facts",
  "zinder-core",
  "zinder-ingest",
  "zinder-proto",
@@ -6874,6 +6893,7 @@ dependencies = [
  "toml",
  "tonic",
  "tracing",
+ "zinder-canonical-facts",
  "zinder-core",
  "zinder-ingest",
  "zinder-postgres",
@@ -6942,6 +6962,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "zebra-chain",
+ "zinder-canonical-facts",
  "zinder-core",
  "zinder-postgres",
  "zinder-projector",
@@ -7077,6 +7098,7 @@ dependencies = [
  "sha2 0.11.3",
  "subtle",
  "thiserror 2.0.21",
+ "zinder-canonical-facts",
  "zinder-core",
  "zinder-proto",
  "zstd",
@@ -7160,6 +7182,7 @@ dependencies = [
  "tonic",
  "tracing",
  "zcash_primitives",
+ "zinder-canonical-facts",
  "zinder-core",
  "zinder-proto",
  "zinder-rocksdb-bulk-load",
@@ -7213,6 +7236,7 @@ dependencies = [
  "zcash_protocol",
  "zcash_transparent",
  "zebra-chain",
+ "zinder-canonical-facts",
  "zinder-core",
  "zinder-ingest",
  "zinder-materialized-views",
@@ -7229,9 +7253,11 @@ name = "zinder-wallet-projection"
 version = "0.44.0"
 dependencies = [
  "blake2b_simd",
+ "chacha20",
  "hex",
  "proptest",
  "thiserror 2.0.21",
+ "zinder-canonical-facts",
  "zinder-core",
 ]
 
@@ -7248,6 +7274,7 @@ dependencies = [
  "rust-rocksdb",
  "tempfile",
  "thiserror 2.0.21",
+ "zinder-canonical-facts",
  "zinder-core",
  "zinder-proto",
  "zinder-rocksdb-bulk-load",

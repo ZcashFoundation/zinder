@@ -8,16 +8,18 @@ use std::sync::{Arc, LazyLock};
 use parking_lot::Mutex;
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Row, Transaction};
+use zinder_canonical_facts::{
+    BlockSpentOutputValues, BlockSpentOutputs, BlockSpentOutputsWithinBudget, CanonicalBlockFacts,
+    CanonicalBlockFactsSequenceDigest,
+};
 use zinder_core::{
     ArtifactSchemaVersion, BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash,
-    BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, BlockSpentOutputValues,
-    BlockSpentOutputs, BlockSpentOutputsWithinBudget, CanonicalBlockFacts,
-    CanonicalBlockFactsSequenceDigest, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
-    ChainTipMetadata, CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CompactBlock,
-    ConsensusBranchId, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network,
-    NetworkUpgradeActivations, ShieldedProtocol, StandardFee, SubtreeRootArtifact, SubtreeRootHash,
-    SubtreeRootIndex, SubtreeRootRange, TransactionBlobArtifact, TransactionId,
-    TransactionLocation, UnixTimestampMillis,
+    BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, CanonicalHistoryBounds,
+    ChainEpoch, ChainEpochId, ChainTipMetadata, CommitmentTreeAccumulator,
+    CommitmentTreeCheckpoint, CompactBlock, ConsensusBranchId, DisplacedBlockArchiveCoverage,
+    FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations, ShieldedProtocol, StandardFee,
+    SubtreeRootArtifact, SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange,
+    TransactionBlobArtifact, TransactionId, TransactionLocation, UnixTimestampMillis,
 };
 use zinder_proto::compat::lightwalletd::EncodedBlock;
 use zinder_segment_store::{SegmentBlobKey, SegmentBlobStore};
@@ -5707,7 +5709,7 @@ mod live_page_work;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zinder_core::CanonicalBlockFactsSequenceDigestVersion;
+    use zinder_canonical_facts::CanonicalBlockFactsSequenceDigestVersion;
 
     /// Leaves in one completed subtree.
     const SUBTREE_LEAVES: u32 = 1 << 16;
@@ -6165,7 +6167,7 @@ mod tests {
         let contract = state.fence_status.fence.replay_contract();
         assert_eq!(
             contract.contract_identity(),
-            zinder_core::CANONICAL_CONTRACT_IDENTITY
+            zinder_canonical_facts::CANONICAL_CONTRACT_IDENTITY
         );
         assert_eq!(
             contract.replay_format_version(),

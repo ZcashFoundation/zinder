@@ -1039,7 +1039,8 @@ mod tests {
             ),
         ];
         let replay = zinder_testkit::encode_fixture_block_replay(header, &transactions)?;
-        block.facts = zinder_core::decode_canonical_block_replay(replay.as_bytes())?.into_facts();
+        block.facts =
+            zinder_canonical_facts::decode_canonical_block_replay(replay.as_bytes())?.into_facts();
         block.replay_envelope = replay;
         Ok(())
     }
@@ -1141,17 +1142,18 @@ mod tests {
         let tip = BlockId::new(block.height, block.hash);
         let mut header = block.block_header_artifact();
         header.parent_hash = parent_hash;
-        let facts = zinder_core::CanonicalBlockFacts {
+        let facts = zinder_canonical_facts::CanonicalBlockFacts {
             block_header: header,
-            serialized_bytes_digest: zinder_core::SerializedBytesDigest::from_serialized_bytes(&[]),
+            serialized_bytes_digest:
+                zinder_canonical_facts::SerializedBytesDigest::from_serialized_bytes(&[]),
             transactions: Vec::new(),
         };
         Ok(zinder_store::CanonicalBuildBlock {
             proof_input: None,
-            replay_envelope: zinder_core::encode_canonical_block_replay(
+            replay_envelope: zinder_canonical_facts::encode_canonical_block_replay(
                 &facts,
-                zinder_core::CanonicalBlockReplayFormatVersion::CURRENT,
-                zinder_core::CanonicalBlockFactsDigestVersion::CURRENT,
+                zinder_canonical_facts::CanonicalBlockReplayFormatVersion::CURRENT,
+                zinder_canonical_facts::CanonicalBlockFactsDigestVersion::CURRENT,
             )?,
             compact_block: zinder_core::CompactBlock::empty(
                 tip,

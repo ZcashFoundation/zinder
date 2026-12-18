@@ -36,7 +36,7 @@ use crate::{BlockHeight, TransactionId, TransparentLock, TransparentOutPoint};
 /// Exactly 16 bytes (the full `BLAKE2b` `personal` field). Domain-separates the
 /// commitment's element expansion from every other BLAKE2 use in the codebase.
 /// Its trailing `1` matches the identifier of
-/// [`crate::UtxoSetCommitmentScheme::LtHash16ChaCha12Locks`].
+/// `UtxoSetCommitmentScheme::LtHash16ChaCha12Locks`.
 pub const UTXO_SET_COMMITMENT_PERSONAL: [u8; 16] = *b"ZinderUtxoRoot_1";
 
 /// Encoding version embedded in every commitment element preimage.

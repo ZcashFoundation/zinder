@@ -3,7 +3,8 @@
 use std::{fs::File, ops::Deref, path::Path};
 
 use sha2::{Digest, Sha256};
-use zinder_core::{BlockHash, BlockHeaderArtifact, BlockHeight, SerializedBytesDigest};
+use zinder_canonical_facts::SerializedBytesDigest;
+use zinder_core::{BlockHash, BlockHeaderArtifact, BlockHeight};
 use zinder_segments::raw_block::{
     format::{DecodedRowIndexEntry, STAGING_CHUNK},
     index::{decode_wire_hash, slice_and_verify_tx, verify_index_digest},

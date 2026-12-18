@@ -14,7 +14,8 @@ use std::{
     iter::Peekable,
 };
 
-use zinder_core::{BlockHeight, ValidatedCanonicalBlockReplay};
+use zinder_canonical_facts::ValidatedCanonicalBlockReplay;
+use zinder_core::BlockHeight;
 
 use super::{AddressPrefetchKeys, WalletTransitionPlanner, collect_block_outpoints};
 use crate::{WalletProjectionRowFamily, WalletTransitionError, WalletTransitionRead};

@@ -21,19 +21,21 @@ use tonic::{
 use tonic_types::StatusExt as _;
 use zebra_chain::serialization::{ZcashDeserialize as _, ZcashSerialize as _};
 use zebra_chain::transaction::Transaction as ZebraTransaction;
+use zinder_canonical_facts::{
+    CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
+    CanonicalTransactionFacts, SerializedBytesDigest, encode_canonical_block_replay,
+};
 use zinder_core::wire::{encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex};
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
-    BlockId, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
-    CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts, ChainTipMetadata,
-    CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontier,
-    CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata, CompactSaplingOutput,
-    CompactShieldedAction, CompactTransaction, CompactTransactionData, LockTime, Network,
-    NetworkUpgradeActivations, PrivacyShape, SerializedBytesDigest, ShieldedProtocol,
+    BlockId, ChainTipMetadata, CommitmentTreeAccumulator, CommitmentTreeCheckpoint,
+    CommitmentTreeFrontier, CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata,
+    CompactSaplingOutput, CompactShieldedAction, CompactTransaction, CompactTransactionData,
+    LockTime, Network, NetworkUpgradeActivations, PrivacyShape, ShieldedProtocol,
     TransactionBlobArtifact, TransactionComponentCounts, TransactionFactsArtifact, TransactionId,
     TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
     TransactionVersion, TransparentInputFact, TransparentOutPoint, TransparentOutputFact,
-    UnixTimestampMillis, encode_canonical_block_replay,
+    UnixTimestampMillis,
 };
 use zinder_explorer::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
 use zinder_materialized_views::{
@@ -45,9 +47,9 @@ use zinder_materialized_views::{
 };
 use zinder_proto::ZINDER_ERROR_DOMAIN;
 use zinder_proto::capabilities::{
-    EXPLORER_BLOCK_FINAL_NOTE_COMMITMENT_ROOTS_V1, EXPLORER_BLOCK_PRODUCTION_SERIES_V2,
+    EXPLORER_BLOCK_FINAL_NOTE_COMMITMENT_ROOTS_V1, EXPLORER_BLOCK_PRODUCTION_SERIES_V1,
     EXPLORER_BLOCK_PRODUCTION_TIME_RANGE_V1, EXPLORER_BLOCK_SUMMARY_V1,
-    EXPLORER_BLOCK_TRANSACTIONS_V2, EXPLORER_CHAIN_DISPLACED_BLOCK_DETAIL_V1,
+    EXPLORER_BLOCK_TRANSACTIONS_V1, EXPLORER_CHAIN_DISPLACED_BLOCK_DETAIL_V1,
     EXPLORER_CHAIN_DISPLACED_BLOCK_HISTORY_V1, EXPLORER_COMMITMENT_ROOT_DISPLACED_MATCHES_V1,
     EXPLORER_COMMITMENT_ROOT_SEARCH_V1, EXPLORER_PAID_FEE_DISTRIBUTION_V1,
     EXPLORER_TRANSACTION_INTRINSIC_VALUE_BALANCES_V1,
@@ -1167,9 +1169,9 @@ async fn assert_server_info_and_unserved_paid_fees(
         .and_then(|server_info| server_info.common)
         .ok_or_else(|| eyre!("Explorer ServerInfo missing common"))?;
     for expected in [
-        EXPLORER_BLOCK_PRODUCTION_SERIES_V2,
+        EXPLORER_BLOCK_PRODUCTION_SERIES_V1,
         EXPLORER_BLOCK_PRODUCTION_TIME_RANGE_V1,
-        EXPLORER_BLOCK_TRANSACTIONS_V2,
+        EXPLORER_BLOCK_TRANSACTIONS_V1,
         EXPLORER_BLOCK_FINAL_NOTE_COMMITMENT_ROOTS_V1,
         EXPLORER_COMMITMENT_ROOT_SEARCH_V1,
         EXPLORER_COMMITMENT_ROOT_DISPLACED_MATCHES_V1,
@@ -1792,9 +1794,9 @@ async fn explorer_without_canonical_secondary_degrades_gracefully() -> Result<()
         .and_then(|server_info| server_info.common)
         .ok_or_else(|| eyre!("Explorer ServerInfo missing common"))?;
     for canonical_cap in [
-        EXPLORER_BLOCK_PRODUCTION_SERIES_V2,
+        EXPLORER_BLOCK_PRODUCTION_SERIES_V1,
         EXPLORER_BLOCK_PRODUCTION_TIME_RANGE_V1,
-        EXPLORER_BLOCK_TRANSACTIONS_V2,
+        EXPLORER_BLOCK_TRANSACTIONS_V1,
         EXPLORER_COMMITMENT_ROOT_SEARCH_V1,
         EXPLORER_CHAIN_DISPLACED_BLOCK_HISTORY_V1,
         EXPLORER_CHAIN_DISPLACED_BLOCK_DETAIL_V1,

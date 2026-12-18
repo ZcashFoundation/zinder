@@ -2029,7 +2029,7 @@ mod tests {
     fn admission_refuses_mismatched_replay_contract() -> Result<(), Box<dyn std::error::Error>> {
         use super::{CanonicalAdmission, WalletServingAdmissionError};
         use crate::{CanonicalReader, WalletProjectionReader};
-        use zinder_core::CanonicalReplayContract;
+        use zinder_canonical_facts::CanonicalReplayContract;
         use zinder_store::CanonicalEventFence;
         use zinder_wallet_projection::{
             REQUIRED_CANONICAL_CONTRACT_IDENTITY, REQUIRED_CANONICAL_FACTS_DIGEST_VERSION,

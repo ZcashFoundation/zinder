@@ -390,7 +390,7 @@ async fn store_without_a_header_is_refused_and_names_no_command() -> Result<()> 
         "{plan}"
     );
     inspected.texts_contain_line(
-        "Reason:      the location holds data without a 1.x store header: it is not a Zinder store, or a release before 1.0 wrote it",
+        "Reason:      the location holds data without a 1.x store header, so it is not a store this release can open",
     )?;
     inspected.texts_contain_line(
         "Remedy:      to run this candidate binary, build the store again in an empty PostgreSQL schema: set `storage.postgres.schema` to a schema that is absent or empty; the existing store stays untouched",
@@ -524,7 +524,7 @@ async fn unrecognized_schema_is_refused() -> Result<()> {
     let status = &inspected.json;
     assert_eq!(field(status, "/store/state")?, "unrecognized");
     inspected
-        .texts_contain_line("Reason:      the location holds data without a 1.x store header: it is not a Zinder store, or a release before 1.0 wrote it")?;
+        .texts_contain_line("Reason:      the location holds data without a 1.x store header, so it is not a store this release can open")?;
     assert_eq!(field(status, "/code")?, "REBUILD_REQUIRED");
     inspection.cleanup().await
 }

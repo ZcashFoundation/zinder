@@ -55,7 +55,10 @@ native contract, although it holds every fact they read.
    independent Rust process in any repository. It owns its state and depends
    only on the published crates, normally through `zinder-client`. It is
    separately built and versioned and never appears in Zinder's lockfile. Its
-   operator deploys and supervises it.
+   operator deploys and supervises it. A future position-keyed shielded sync
+   artifact starts here: it reads settled canonical history and adds no
+   canonical index or nullifier-to-spend reverse index, as
+   [ADR-0014](0014-consumer-neutral-wallet-data-plane.md) decision 13 requires.
 2. **A bundled plugin is reserved for integrations this repository
    maintains.** A bundled plugin is compiled into `zinder` and started as a
    role. It may use internal crates and Zinder-owned stores. The bundled
@@ -285,8 +288,8 @@ native contract, although it holds every fact they read.
     - The presets are `light-wallet`, `wallet`, and `explorer`, chosen with
       `deployment.preset` or `--preset`
       ([ADR-0023](0023-deployment-profiles.md) decision 1).
-    - No alias keeps an old name. Removed configuration keys are reported as
-      removed.
+    - No alias keeps an old name. A removed configuration key is rejected as
+      an unknown field.
     - The packages are `zinder`, `zinder-ingest`,
       `zinder-wallet-projector`, and `zinder-query` under `services/`; `zinder-lightwalletd`,
       `zinder-cipherscan`, `zinder-explorer-query`, and

@@ -1383,7 +1383,7 @@ fn validate_replay_tail_matches_ready(
     let expected_visible = CanonicalSequenceCheckpoint::from_admitted_parts(
         ready_evidence.visible_tip,
         ready_evidence.visible_block_count,
-        zinder_core::CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+        zinder_canonical_facts::CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
             ready_evidence.sequence_digest_version,
             ready_evidence.visible_block_count,
             ready_evidence.visible_sequence_digest,
@@ -2487,10 +2487,11 @@ pub(super) struct DecodedChainEvent {
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
-    use zinder_core::{
+    use zinder_canonical_facts::{
         CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigestVersion,
-        CanonicalBlockReplayFormatVersion, Network,
+        CanonicalBlockReplayFormatVersion,
     };
+    use zinder_core::Network;
 
     use super::*;
     use crate::{
@@ -3208,7 +3209,7 @@ mod tests {
             CanonicalSequenceCheckpoint::from_admitted_parts(
                 end_block,
                 11,
-                zinder_core::CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+                zinder_canonical_facts::CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
                     CanonicalBlockFactsSequenceDigestVersion::V1,
                     11,
                     [7; 32],
@@ -3266,8 +3267,8 @@ mod tests {
             sequence_checkpoint: CanonicalSequenceCheckpoint::from_admitted_parts(
                 BlockId::new(BlockHeight::new(20), BlockHash::from_bytes([2; 32])),
                 11,
-                zinder_core::CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
-                    zinder_core::CanonicalBlockFactsSequenceDigestVersion::V1,
+                zinder_canonical_facts::CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+                    zinder_canonical_facts::CanonicalBlockFactsSequenceDigestVersion::V1,
                     11,
                     [4; 32],
                 ),

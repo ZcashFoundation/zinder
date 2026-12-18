@@ -13,14 +13,17 @@ use std::{
 use parking_lot::{Condvar, Mutex};
 use sha2::{Digest as _, Sha256};
 use tempfile::{NamedTempFile, TempDir};
+use zinder_canonical_facts::{
+    CanonicalBlockFacts, CanonicalTransactionFacts, SerializedBytesDigest,
+};
 use zinder_core::{
     AuthDigest, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
-    CanonicalBlockFacts, CanonicalTransactionFacts, CompactBlock, CompactChainMetadata,
-    CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction, CompactTransaction,
-    CompactTransactionData, CompactTransparentInput, CompactTransparentOutput, ConsensusBranchId,
-    LockTime, Network, PrivacyShape, SerializedBytesDigest, TransactionComponentCounts,
-    TransactionId, TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
-    TransparentInputFact, TransparentOutPoint, TransparentOutputFact, UnsupportedSection, Wtxid,
+    CompactBlock, CompactChainMetadata, CompactSaplingOutput, CompactSaplingSpend,
+    CompactShieldedAction, CompactTransaction, CompactTransactionData, CompactTransparentInput,
+    CompactTransparentOutput, ConsensusBranchId, LockTime, Network, PrivacyShape,
+    TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
+    TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentOutPoint,
+    TransparentOutputFact, UnsupportedSection, Wtxid,
 };
 
 use crate::{
@@ -2846,7 +2849,7 @@ fn live_tail_predicted_encoded_len_matches_actual_with_and_without_transparent_i
 }
 
 #[test]
-fn live_tail_raw_block_split_codec_round_trip_and_legacy_flag_rejection() -> TestResult {
+fn live_tail_raw_block_split_codec_round_trip_and_unknown_flag_rejection() -> TestResult {
     assert_eq!(LIVE_TAIL_RAW_BLOCK_VERSION, 1);
     let fixture = build_block_fixture(19);
     let encoded_raw = fixture.raw_block.encode_v1()?;

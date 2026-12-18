@@ -78,7 +78,8 @@ pub fn expected_writer_fence(fence: CanonicalEventFence) -> CanonicalWriterFence
         fence.chain_epoch_id(),
         fence.chain_event_sequence(),
         fence.visible_tip(),
-        fence.sequence_digest(),
+        fence.sequence_digest().as_bytes(),
+        fence.sequence_digest().block_count(),
     )
 }
 
@@ -708,8 +709,7 @@ mod tests {
 
     use tokio_util::sync::CancellationToken;
     use zinder_core::{
-        BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
-        CanonicalBlockFactsSequenceDigestVersion, ChainEpochId, Network, ShieldedProtocol,
+        BlockHash, BlockHeight, BlockId, ChainEpochId, Network, ShieldedProtocol,
         wire::encode_zinder_native_chain_name,
     };
     use zinder_proto::{
@@ -746,11 +746,8 @@ mod tests {
                 BlockHeight::new(height),
                 BlockHash::from_bytes([digest_byte; 32]),
             ),
-            CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
-                CanonicalBlockFactsSequenceDigestVersion::V1,
-                event_sequence,
-                [digest_byte; 32],
-            ),
+            [digest_byte; 32],
+            event_sequence,
         )
     }
 

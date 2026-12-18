@@ -4,12 +4,15 @@ use std::{fmt, time::Instant};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use zinder_canonical_facts::{
+    CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayEnvelope,
+    CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts, SerializedBytesDigest,
+    encode_canonical_block_replay,
+};
 use zinder_core::{
-    BlockBlobArtifact, BlockHash, BlockId, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
-    CanonicalBlockReplayEnvelope, CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts,
-    ChainTipMetadata, CompactBlock, CompactChainMetadata, CompactTransaction,
-    NetworkUpgradeActivations, SerializedBytesDigest, ShieldedProtocol, TransactionBlobArtifact,
-    TransactionLocation, encode_canonical_block_replay,
+    BlockBlobArtifact, BlockHash, BlockId, ChainTipMetadata, CompactBlock, CompactChainMetadata,
+    CompactTransaction, NetworkUpgradeActivations, ShieldedProtocol, TransactionBlobArtifact,
+    TransactionLocation,
     wire::{
         derive_lightwalletd_compact_fee, encode_rpc_block_hash_hex, encode_rpc_merkle_root_hex,
         encode_rpc_transaction_id_hex,
@@ -169,7 +172,7 @@ pub enum CanonicalBlockConstructionError {
     ReplayEncodingRefused {
         /// Underlying replay encoding refusal.
         #[from]
-        source: zinder_core::CanonicalBlockReplayEncodeError,
+        source: zinder_canonical_facts::CanonicalBlockReplayEncodeError,
     },
 
     /// Parsing typed transaction facts failed.
@@ -758,7 +761,8 @@ fn compact_transactions(
         let mut scan_data = transaction.compact_transaction_data().map_err(|source| {
             CanonicalBlockConstructionError::CompactTransactionBuildFailed { index, source }
         })?;
-        scan_data.fee_zat = derive_lightwalletd_compact_fee(canonical_transaction).map(u64::from);
+        scan_data.fee_zat =
+            derive_lightwalletd_compact_fee(canonical_transaction.fee_facts()).map(u64::from);
         let compact_transaction = CompactTransaction {
             index,
             transaction_id: canonical_transaction.public_facts.transaction_id,

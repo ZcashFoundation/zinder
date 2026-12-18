@@ -22,6 +22,7 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | [check-published-proto-compatibility.sh](check-published-proto-compatibility.sh) | Checks protobuf compatibility against the most recently published release and latest stable release carrying the contract archive, reporting only breaks the pull request base does not already have |
 | [ci-pr-scope.py](ci-pr-scope.py) | Selects workspace, policy, CPU, packaging, live, parity, and macOS Darkside jobs from the PR or main diff |
 | [check-release-qualification.py](check-release-qualification.py) | Confirms successful CI, SDK, and node jobs for the exact release commit before approval |
+| [check-public-api.sh](check-public-api.sh) | Runs `cargo-semver-checks` on the published crates against a base revision, and accepts a break only with a `Bump: major` release note |
 | [install-ci-tool.sh](install-ci-tool.sh) | Installs SHA-256 verified prebuilt CI tools pinned in `.github/ci-tools.lock` |
 | [regenerate-zinder-proto.sh](regenerate-zinder-proto.sh) | Regenerates (`--write`) or drift-checks (`--check`) `crates/zinder-proto/generated/` |
 | [run-postgres-standby-replay.sh](run-postgres-standby-replay.sh) | Starts a streaming hot standby inside a disposable PostgreSQL container, runs the three standby replay tests against it, and always stops and removes it; fails when either database URL is unset, empty, or contains whitespace, or the `ci-postgres` profile does not select exactly those tests |

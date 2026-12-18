@@ -14,7 +14,7 @@ use zinder_core::{
 };
 use zinder_proto::capabilities::{
     CHAIN_BROADCAST_TRANSACTION_V1, CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
-    CHAIN_READ_TREE_STATE_AT_HEIGHT_V2,
+    CHAIN_READ_TREE_STATE_AT_HEIGHT_V1,
 };
 use zinder_proto::v1::chain;
 use zinder_proto::v1::chain::chain_index_server::ChainIndex as ChainIndexService;
@@ -253,7 +253,7 @@ async fn node_without_broadcast_fails_verification_and_receives_no_transaction()
     assert!(
         query
             .native_endpoint_capabilities()
-            .contains(CHAIN_READ_TREE_STATE_AT_HEIGHT_V2)
+            .contains(CHAIN_READ_TREE_STATE_AT_HEIGHT_V1)
     );
     assert_eq!(
         query.tree_state_at(BlockHeight::new(1), None).await?.height,
@@ -301,7 +301,7 @@ async fn verified_broadcast_is_advertised_and_invokable_beside_stored_tree_state
     node.verify(&slot).await?;
 
     for capability in [
-        CHAIN_READ_TREE_STATE_AT_HEIGHT_V2,
+        CHAIN_READ_TREE_STATE_AT_HEIGHT_V1,
         CHAIN_BROADCAST_TRANSACTION_V1,
     ] {
         assert!(query.native_endpoint_capabilities().contains(capability));
@@ -426,7 +426,7 @@ async fn query_without_a_node_omits_broadcast_and_keeps_tree_state() -> eyre::Re
     assert!(
         query
             .native_endpoint_capabilities()
-            .contains(CHAIN_READ_TREE_STATE_AT_HEIGHT_V2)
+            .contains(CHAIN_READ_TREE_STATE_AT_HEIGHT_V1)
     );
     assert!(
         !query

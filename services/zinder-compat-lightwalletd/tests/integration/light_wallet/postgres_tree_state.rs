@@ -1,11 +1,14 @@
 use prost::Message as _;
 use tokio_postgres::NoTls;
 use tonic::transport::Channel;
-use zinder_core::{
+use zinder_canonical_facts::{
     CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
+    SerializedBytesDigest, encode_canonical_block_replay,
+};
+use zinder_core::{
     CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontiers, CompactBlock,
     CompactChainMetadata, CompactShieldedAction, CompactTransaction, CompactTransactionData,
-    SerializedBytesDigest, UnixTimestampMillis, encode_canonical_block_replay,
+    UnixTimestampMillis,
     wire::{decode_rpc_block_hash_hex, encode_internal_block_hash, encode_rpc_block_hash_bytes},
 };
 use zinder_postgres::{

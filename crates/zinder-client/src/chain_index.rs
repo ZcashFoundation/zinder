@@ -67,7 +67,6 @@ pub enum ChainEventStreamFamily {
     /// Every visible chain transition, including reorgs.
     Visible,
     /// Newly settled ranges, each ending at the settled tip of its full chain epoch.
-    /// The remote endpoint must support native contract revision 12 or later.
     Settled,
 }
 
@@ -2383,7 +2382,7 @@ mod tests {
 
         async fn server_info(&self) -> Result<ServerInfo, IndexerError> {
             let mut info = ServerInfo::new(Network::ZcashRegtest, "custom-index", "0.1.0");
-            info.capabilities = vec![Capability::CompactBlockScan];
+            info.capabilities = vec![Capability::CompactBlockRange];
             info.node = Some(NodeServerInfo::new(
                 Some("1.0.0".to_owned()),
                 vec!["jsonrpc".to_owned()],

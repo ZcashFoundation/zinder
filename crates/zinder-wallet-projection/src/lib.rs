@@ -10,8 +10,10 @@ compile_error!("Zinder supports only 32-bit and 64-bit pointer-width targets.");
 mod contract_error;
 mod control;
 mod digest;
+mod lthash16;
 mod rows;
 mod transition;
+mod utxo_set_commitment;
 
 pub use contract_error::WalletProjectionContractError;
 pub use control::{
@@ -24,6 +26,7 @@ pub use digest::{
     WALLET_PROJECTION_ACCUMULATOR_LEN, WALLET_PROJECTION_ACCUMULATOR_VERSION,
     WalletProjectionAccumulator, WalletProjectionDigestBuilder, WalletProjectionRowFamily,
 };
+pub use lthash16::{LTHASH16_EXPANSION_LEN, expand_lthash16_element};
 pub use rows::{
     StoredWalletSpentOutput, StoredWalletUnspentOutput, WalletAddressBalance,
     WalletAddressTransaction, WalletAddressTransactionHistoryPage, WalletAddressTransactionKey,
@@ -41,6 +44,10 @@ pub use transition::{
     plan_wallet_transition, spending_inputs, validate_resulting_settled_tip,
     validate_transition_logical_byte_limit,
 };
+pub use utxo_set_commitment::{
+    TransparentUtxoSetCommitment, UTXO_SET_COMMITMENT_DIGEST_LEN, UTXO_SET_COMMITMENT_LEN,
+    UtxoSetCommitmentScheme, UtxoSetCommitmentSchemeMismatch,
+};
 
 /// Physical wallet schema version under the clean `wallet` identity.
 ///
@@ -53,26 +60,27 @@ pub const WALLET_PROJECTION_VALUE_ENCODING_VERSION: u16 = 1;
 
 /// Engine-neutral canonical contract identity admitted by this projection
 /// schema.
-pub const REQUIRED_CANONICAL_CONTRACT_IDENTITY: &str = zinder_core::CANONICAL_CONTRACT_IDENTITY;
+pub const REQUIRED_CANONICAL_CONTRACT_IDENTITY: &str =
+    zinder_canonical_facts::CANONICAL_CONTRACT_IDENTITY;
 
 /// Canonical replay format admitted by this projection schema: the format
 /// canonical writers record.
 pub const REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION: u32 =
-    zinder_core::CanonicalBlockReplayFormatVersion::CURRENT.value();
+    zinder_canonical_facts::CanonicalBlockReplayFormatVersion::CURRENT.value();
 
 /// Canonical block-facts digest admitted by this projection schema: the
 /// version canonical writers record.
 pub const REQUIRED_CANONICAL_FACTS_DIGEST_VERSION: u16 =
-    zinder_core::CanonicalBlockFactsDigestVersion::CURRENT.value();
+    zinder_canonical_facts::CanonicalBlockFactsDigestVersion::CURRENT.value();
 
 /// Canonical sequence digest admitted by this projection schema: the version
 /// canonical writers record.
 pub const REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION: u16 =
-    zinder_core::CanonicalBlockFactsSequenceDigestVersion::CURRENT.value();
+    zinder_canonical_facts::CanonicalBlockFactsSequenceDigestVersion::CURRENT.value();
 
 /// Engine-neutral canonical replay contract admitted by this projection schema.
-pub const REQUIRED_CANONICAL_REPLAY_CONTRACT: zinder_core::CanonicalReplayContract =
-    zinder_core::CanonicalReplayContract::new(
+pub const REQUIRED_CANONICAL_REPLAY_CONTRACT: zinder_canonical_facts::CanonicalReplayContract =
+    zinder_canonical_facts::CanonicalReplayContract::new(
         REQUIRED_CANONICAL_CONTRACT_IDENTITY,
         REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION,
         REQUIRED_CANONICAL_FACTS_DIGEST_VERSION,

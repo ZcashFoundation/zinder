@@ -1194,8 +1194,8 @@ mod tests {
             fixture_format_version: FIXTURE_FORMAT_VERSION,
             canonical_artifact_schema_version: 2,
             canonical_block_facts_digest_evidence: CanonicalBlockFactsDigestEvidence {
-                block_digest_version: zinder_core::CanonicalBlockFactsDigestVersion::CURRENT
-                    .value(),
+                block_digest_version:
+                    zinder_canonical_facts::CanonicalBlockFactsDigestVersion::CURRENT.value(),
                 sequence_digest_version: 1,
                 block_count: 10,
                 sequence_digest_sha256: "22".repeat(32),
@@ -1349,49 +1349,29 @@ mod tests {
     }
 
     #[test]
-    fn baseline_rejects_retired_and_canonical_only_reports() -> Result<(), crate::BenchError> {
+    fn baseline_rejects_unsupported_measurement_kinds() -> Result<(), crate::BenchError> {
         let fixture = test_fixture_summary();
         let expected = lifecycle_expectation(&fixture, false);
 
-        let retired_kind = write_json_temp(&serde_json::json!({
+        let unknown_kind = write_json_temp(&serde_json::json!({
             "contract_identity": "benchmark-report",
             "report_format_version": 1,
-            "measurement_kind": "retired-storage",
+            "measurement_kind": "unknown-storage",
             "storage_candidate": {
-                "id": "retired-storage-candidate",
+                "id": "unknown-storage-candidate",
                 "canonical_engine": "rocksdb",
                 "topology": "rocksdb"
             }
         }))?;
-        let retired_err = read_rocksdb_baseline_report(retired_kind.path(), &expected)
+        let unknown_err = read_rocksdb_baseline_report(unknown_kind.path(), &expected)
             .err()
-            .ok_or_else(|| crate::BenchError::report_format("retired kind must fail"))?;
+            .ok_or_else(|| crate::BenchError::report_format("unknown kind must fail"))?;
         assert!(
-            retired_err
+            unknown_err
                 .to_string()
                 .contains("unsupported baseline report measurement_kind")
         );
 
-        let retired_replay = write_json_temp(&serde_json::json!({
-            "contract_identity": "benchmark-report",
-            "report_format_version": 1,
-            "measurement_kind": "rocksdb-canonical-fixture-replay",
-            "storage_candidate": {
-                "id": "rocksdb-canonical-fixture-replay",
-                "canonical_engine": "rocksdb",
-                "topology": "rocksdb"
-            },
-            "total_seconds": 12.5,
-            "physical_store_bytes": 987_654_u64
-        }))?;
-        let replay_err = read_rocksdb_baseline_report(retired_replay.path(), &expected)
-            .err()
-            .ok_or_else(|| crate::BenchError::report_format("retired replay report must fail"))?;
-        assert!(
-            replay_err
-                .to_string()
-                .contains("unsupported baseline report measurement_kind")
-        );
         Ok(())
     }
 

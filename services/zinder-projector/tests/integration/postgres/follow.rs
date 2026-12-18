@@ -3,9 +3,10 @@ use std::num::NonZeroU64;
 use std::time::Duration;
 
 use eyre::{Result, eyre};
+use zinder_canonical_facts::CanonicalBlockFacts;
 use zinder_core::{
-    BlockHeight, BlockId, CanonicalBlockFacts, ChainEpochId, Network, NetworkUpgradeActivations,
-    TransparentInputFact, TransparentOutPoint, TransparentOutputFact, UnixTimestampMillis,
+    BlockHeight, BlockId, ChainEpochId, Network, NetworkUpgradeActivations, TransparentInputFact,
+    TransparentOutPoint, TransparentOutputFact, UnixTimestampMillis,
 };
 use zinder_postgres::{
     LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalReader, PostgresCanonicalWriter,

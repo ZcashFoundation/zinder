@@ -53,7 +53,6 @@ class CanonicalStorageDefaults(unittest.TestCase):
             with self.subTest(subcommand=subcommand):
                 storage = unified_storage_config(subcommand)
                 self.assertEqual(storage["path"], canonical)
-                self.assertNotIn("canonical_path", storage)
 
 
 if __name__ == "__main__":

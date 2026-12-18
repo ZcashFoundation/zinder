@@ -13,14 +13,16 @@ use std::{
 };
 
 use async_trait::async_trait;
+use zinder_canonical_facts::{
+    BlockSpentOutputValues, BlockSpentOutputsWithinBudget, CanonicalBlockFacts,
+};
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
-    BlockHeightRange, BlockId, BlockSelector, BlockSpentOutputValues,
-    BlockSpentOutputsWithinBudget, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch,
-    ChainEpochId, CompactBlock, DisplacedBlock, DisplacedBlockArchiveCoverage,
-    FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations, SubtreeRootArtifact,
-    SubtreeRootIndex, SubtreeRootRange, TransactionId, TransactionLocation, TransparentLockHash,
-    TransparentOutPoint, TransparentOutpointSpendStatus,
+    BlockHeightRange, BlockId, BlockSelector, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
+    CompactBlock, DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network,
+    NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootIndex, SubtreeRootRange,
+    TransactionId, TransactionLocation, TransparentLockHash, TransparentOutPoint,
+    TransparentOutpointSpendStatus,
 };
 use zinder_postgres::{
     PostgresCanonicalSnapshot, PostgresPoolConfig, PostgresSslMode, PostgresStoreError,

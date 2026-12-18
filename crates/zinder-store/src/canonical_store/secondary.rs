@@ -7,8 +7,9 @@ use std::{
 
 use rust_rocksdb::{Cache, ColumnFamilyDescriptor, DB, Options};
 use tempfile::TempDir;
+use zinder_canonical_facts::CanonicalBlockFacts;
 use zinder_core::{
-    BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts, CanonicalHistoryBounds, Network,
+    BlockHeight, BlockHeightRange, BlockId, CanonicalHistoryBounds, Network,
     NetworkUpgradeActivations, NetworkUpgradeActivationsFingerprint,
 };
 
@@ -93,7 +94,7 @@ pub struct RocksDbCanonicalSecondary {
     pub(super) bounded_open: BoundedRocksDbOpen,
     open_settings: Box<SecondaryOpenSettings>,
     pub(super) expectation: CanonicalStoreAdmissionExpectation,
-    /// The header this reader was admitted with, or `None` for a 0.x store.
+    /// The header this reader was admitted with.
     pub(super) admitted_schema: AdmittedSchema,
     pub(super) build_plan: super::CanonicalStoreBuildPlan,
     history_predecessor_digest: [u8; 32],

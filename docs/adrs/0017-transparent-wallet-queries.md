@@ -174,17 +174,3 @@ Method responses and pinning rules are in
   encode different fields. Sharing one expansion either hides row-only
   fields from the row digest or makes the commitment depend on the row
   layout, and a bad shared contribution would pass both checks.
-
-## Revision history
-
-- 2026-12-18. Decision 6 numbers `LtHash16ChaCha12Locks` as scheme 1 with encoding version 1 and the personalization `ZinderUtxoRoot_1`, because every stored format version starts at 1 in the 1.x baseline ([ADR-0004](0004-storage-and-deployment-topologies.md) decision 9).
-- 2026-12-06. Decision 3 tracks post-quantum coins and names the spender's
-  input list. Decision 6 replaces scheme 1 with scheme 2, whose element
-  carries a tagged lock so post-quantum outputs join the commitment.
-- 2026-11-24. Decision 6 assigns scheme 1 to BLAKE2b and ChaCha12 for the schema v1 cutover.
-
-- 2026-11-23. Decision 2 names the source of `GetTaddressBalance` in
-  light-wallet serving.
-- 2026-11-23. Evidence records what decision 2 rests on for light-wallet
-  serving.
-- 2026-11-23. Decision 6 expands elements with a BLAKE2b root and ChaCha12 as scheme 2, replacing BLAKE2X, and records the LtHash16 security limits.

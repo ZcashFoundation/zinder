@@ -288,14 +288,16 @@ pub fn decode_stored_record(payload: &[u8]) -> Result<BlockSummaryRecord, prost:
 
 #[cfg(test)]
 mod tests {
+    use zinder_canonical_facts::{
+        CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
+        CanonicalTransactionFacts, decode_canonical_block_replay, encode_canonical_block_replay,
+    };
     use zinder_core::wire::encode_rpc_transaction_id_hex;
     use zinder_core::{
-        BlockHash, BlockHeaderArtifact, BlockHeight, CanonicalBlockFacts,
-        CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
-        CanonicalTransactionFacts, LockTime, PrivacyShape, TransactionComponentCounts,
-        TransactionFactsArtifact, TransactionId, TransactionIntrinsicValueBalances,
-        TransactionLocation, TransactionPublicFacts, TransactionVersion, TransparentOutputFact,
-        decode_canonical_block_replay, encode_canonical_block_replay,
+        BlockHash, BlockHeaderArtifact, BlockHeight, LockTime, PrivacyShape,
+        TransactionComponentCounts, TransactionFactsArtifact, TransactionId,
+        TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
+        TransactionVersion, TransparentOutputFact,
     };
 
     use zinder_proto::v1::explorer::KnownFeeSubset;
@@ -468,9 +470,10 @@ mod tests {
                 4,
                 2_048,
             ),
-            serialized_bytes_digest: zinder_core::SerializedBytesDigest::from_serialized_bytes(
-                b"representative block",
-            ),
+            serialized_bytes_digest:
+                zinder_canonical_facts::SerializedBytesDigest::from_serialized_bytes(
+                    b"representative block",
+                ),
             transactions: vec![
                 transaction_facts(
                     0x11,
@@ -557,9 +560,8 @@ mod tests {
                 explicit_fee_zat: None,
                 zip233_amount_zat: None,
             },
-            serialized_bytes_digest: zinder_core::SerializedBytesDigest::from_serialized_bytes(&[
-                seed,
-            ]),
+            serialized_bytes_digest:
+                zinder_canonical_facts::SerializedBytesDigest::from_serialized_bytes(&[seed]),
             intrinsic_value_balances: TransactionIntrinsicValueBalances::new(
                 i64::from(seed),
                 -i64::from(seed),

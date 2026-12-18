@@ -21,12 +21,11 @@ use zinder_core::{
     TransactionId,
 };
 use zinder_proto::capabilities::{
-    CHAIN_BROADCAST_TRANSACTION_V1, CHAIN_EVENTS_CHAIN_V1, CHAIN_EVENTS_MEMPOOL_V3,
+    CHAIN_BROADCAST_TRANSACTION_V1, CHAIN_EVENTS_CHAIN_V1, CHAIN_EVENTS_MEMPOOL_V1,
     CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1, CHAIN_READ_FULL_BLOCK_AT_V1,
-    CHAIN_READ_TRANSACTION_BY_ID_V3, CHAIN_READ_TRANSACTION_BYTES_V1,
-    CHAIN_READ_TRANSACTION_BYTES_V2, CHAIN_SNAPSHOT_MEMPOOL_V4,
-    INGEST_CONTROL_CHAIN_VALUE_POOLS_AT_TIP_V1, INGEST_CONTROL_MEMPOOL_EVENTS_V3,
-    INGEST_CONTROL_MEMPOOL_SNAPSHOT_V4, INGEST_CONTROL_MEMPOOL_TRANSACTION_V3,
+    CHAIN_READ_TRANSACTION_BY_ID_V1, CHAIN_READ_TRANSACTION_BYTES_V1, CHAIN_SNAPSHOT_MEMPOOL_V1,
+    INGEST_CONTROL_CHAIN_VALUE_POOLS_AT_TIP_V1, INGEST_CONTROL_MEMPOOL_EVENTS_V1,
+    INGEST_CONTROL_MEMPOOL_SNAPSHOT_V1, INGEST_CONTROL_MEMPOOL_TRANSACTION_V1,
     INGEST_CONTROL_SERVER_INFO_V1, INGEST_CONTROL_WRITER_STATUS_V1,
 };
 use zinder_proto::v1::chain::chain_index_server::ChainIndex as ChainIndexService;
@@ -465,7 +464,10 @@ async fn ingest_control_admission_rejects_a_different_network() -> eyre::Result<
 
 #[tokio::test]
 async fn ingest_control_admission_rejects_a_different_contract_revision() -> eyre::Result<()> {
-    for revision in [12, zinder_proto::CONTRACT_REVISION + 1] {
+    for revision in [
+        zinder_proto::CONTRACT_REVISION - 1,
+        zinder_proto::CONTRACT_REVISION + 1,
+    ] {
         let ingest_control = StaticIngestControl::new().with_contract_revision(revision);
         let (ingest_control_addr, cancel, server_handle) =
             spawn_ingest_control_server(ingest_control).await?;
@@ -495,9 +497,9 @@ async fn ingest_control_admission_reports_each_missing_required_capability() -> 
     for missing_capability in [
         INGEST_CONTROL_SERVER_INFO_V1,
         INGEST_CONTROL_WRITER_STATUS_V1,
-        INGEST_CONTROL_MEMPOOL_SNAPSHOT_V4,
-        INGEST_CONTROL_MEMPOOL_TRANSACTION_V3,
-        INGEST_CONTROL_MEMPOOL_EVENTS_V3,
+        INGEST_CONTROL_MEMPOOL_SNAPSHOT_V1,
+        INGEST_CONTROL_MEMPOOL_TRANSACTION_V1,
+        INGEST_CONTROL_MEMPOOL_EVENTS_V1,
     ] {
         let ingest_control = StaticIngestControl::new().without_capability(missing_capability);
         let (ingest_control_addr, cancel, server_handle) =
@@ -889,16 +891,16 @@ async fn transaction_absence_requires_a_mempool_miss_at_the_same_epoch() -> eyre
         assert_eq!(TransactionAbsence::from_status(&mismatched)?, None);
     }
 
-    // A writer that answers without the typed absence keeps the ambiguous
-    // legacy shape rather than becoming an absence.
-    mempool_miss.set_mempool_transaction_miss(Status::not_found("legacy mempool miss"));
-    let legacy = transaction_status(&adapter, missing_transaction_id, None).await?;
-    assert_eq!(legacy.code(), Code::NotFound);
+    // A writer that answers without the typed absence produces the ambiguous
+    // failure rather than an absence.
+    mempool_miss.set_mempool_transaction_miss(Status::not_found("untyped mempool miss"));
+    let untyped = transaction_status(&adapter, missing_transaction_id, None).await?;
+    assert_eq!(untyped.code(), Code::NotFound);
     assert_eq!(
-        error_reason(&legacy),
+        error_reason(&untyped),
         Some(ops::ErrorReason::ArtifactUnavailable)
     );
-    assert!(legacy.get_error_details().resource_info().is_none());
+    assert!(untyped.get_error_details().resource_info().is_none());
 
     // An unavailable mempool view is an error, never an absence.
     mempool_miss.set_mempool_transaction_miss(Status::unavailable("mempool is hydrating"));
@@ -1178,7 +1180,7 @@ async fn lean_wallet_advertises_transaction_bytes_only_while_its_node_is_a_verif
     let advertised = |query: &WalletServingQuery<_, _>| {
         query
             .native_endpoint_capabilities()
-            .contains(CHAIN_READ_TRANSACTION_BYTES_V2)
+            .contains(CHAIN_READ_TRANSACTION_BYTES_V1)
     };
     let adapter = NativeIndexGrpcAdapter::new(query.clone(), WalletEndpointMetadata::default());
     let served = || async {
@@ -1188,7 +1190,7 @@ async fn lean_wallet_advertises_transaction_bytes_only_while_its_node_is_a_verif
                 .into_inner()
                 .info
                 .ok_or_else(|| eyre!("ServerInfo omitted its descriptor"))?;
-        Ok::<_, eyre::Report>(has_capability(&info, CHAIN_READ_TRANSACTION_BYTES_V2))
+        Ok::<_, eyre::Report>(has_capability(&info, CHAIN_READ_TRANSACTION_BYTES_V1))
     };
 
     assert!(query.has_verified_cold_tx_source());
@@ -1197,12 +1199,6 @@ async fn lean_wallet_advertises_transaction_bytes_only_while_its_node_is_a_verif
     assert!(query.refresh_transaction_byte_evidence().await);
     assert!(advertised(&query));
     assert!(served().await?, "ServerInfo kept its startup capabilities");
-    assert!(
-        !query
-            .native_endpoint_capabilities()
-            .contains(CHAIN_READ_TRANSACTION_BYTES_V1),
-        "a node-backed store advertised the lifetime promise"
-    );
     for (pruned_storage, reason) in [
         (
             serde_json::json!({"blocks": 1, "pruned": true, "pruneheight": 0}),
@@ -2109,24 +2105,19 @@ async fn assert_native_retention_case(
             .info
             .ok_or_else(|| eyre!("native ServerInfo omitted its binding-time descriptor"))?;
     assert!(
-        has_capability(&server_info, CHAIN_READ_TRANSACTION_BY_ID_V3),
+        has_capability(&server_info, CHAIN_READ_TRANSACTION_BY_ID_V1),
         "{raw_blob_retention} retention must admit typed canonical and live transaction lookup"
     );
-    for live_capability in [CHAIN_SNAPSHOT_MEMPOOL_V4, CHAIN_EVENTS_MEMPOOL_V3] {
+    for live_capability in [CHAIN_SNAPSHOT_MEMPOOL_V1, CHAIN_EVENTS_MEMPOOL_V1] {
         assert!(
             has_capability(&server_info, live_capability),
             "{raw_blob_retention} retention omitted admitted live capability {live_capability}"
         );
     }
     assert_eq!(
-        has_capability(&server_info, CHAIN_READ_TRANSACTION_BYTES_V2),
-        expect_transaction_bytes,
-        "{raw_blob_retention} retention advertised incorrect mined transaction-byte support"
-    );
-    assert_eq!(
         has_capability(&server_info, CHAIN_READ_TRANSACTION_BYTES_V1),
         expect_transaction_bytes,
-        "{raw_blob_retention} retention advertised incorrect lifetime transaction-byte support"
+        "{raw_blob_retention} retention advertised incorrect mined transaction-byte support"
     );
     assert_eq!(
         has_capability(&server_info, CHAIN_READ_FULL_BLOCK_AT_V1),
@@ -2790,9 +2781,9 @@ impl StaticIngestControl {
                 capabilities: [
                     INGEST_CONTROL_SERVER_INFO_V1,
                     INGEST_CONTROL_WRITER_STATUS_V1,
-                    INGEST_CONTROL_MEMPOOL_SNAPSHOT_V4,
-                    INGEST_CONTROL_MEMPOOL_TRANSACTION_V3,
-                    INGEST_CONTROL_MEMPOOL_EVENTS_V3,
+                    INGEST_CONTROL_MEMPOOL_SNAPSHOT_V1,
+                    INGEST_CONTROL_MEMPOOL_TRANSACTION_V1,
+                    INGEST_CONTROL_MEMPOOL_EVENTS_V1,
                 ]
                 .into_iter()
                 .map(str::to_owned)

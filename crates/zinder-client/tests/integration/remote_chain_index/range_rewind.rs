@@ -46,11 +46,9 @@ const TIP: u32 = 20;
 /// How the endpoint ends a range read at the opening epoch.
 #[derive(Clone, Copy)]
 enum OpeningEnd {
-    /// `CHAIN_EPOCH_PIN_UNAVAILABLE` reporting this settled tip, as a
-    /// revision 17 server ends it.
+    /// `CHAIN_EPOCH_PIN_UNAVAILABLE` reporting this settled tip.
     Reports(BlockId),
-    /// `CHAIN_EPOCH_PIN_UNAVAILABLE` reporting no settled tip, as a revision
-    /// 16 server ends it.
+    /// `CHAIN_EPOCH_PIN_UNAVAILABLE` reporting no settled tip.
     Silent,
     /// A transport failure without Zinder error details, as a dropped
     /// connection ends it.

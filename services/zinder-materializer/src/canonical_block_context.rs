@@ -13,12 +13,12 @@ use std::{
     sync::Arc,
 };
 
+use zinder_canonical_facts::{CanonicalTransactionFacts, ResolvedBlockFacts};
 use zinder_core::{
     BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange,
-    CanonicalTransactionFacts, CommitmentTreeAccumulator, CompactBlock, Network,
-    NetworkUpgradeActivations, ResolvedBlockFacts, TransactionFactsArtifact, TransactionId,
-    TransactionIntrinsicValueBalances, TransactionLocation, TransparentLockHash,
-    TransparentOutPoint, TransparentSpendFact,
+    CommitmentTreeAccumulator, CompactBlock, Network, NetworkUpgradeActivations,
+    TransactionFactsArtifact, TransactionId, TransactionIntrinsicValueBalances,
+    TransactionLocation, TransparentLockHash, TransparentOutPoint, TransparentSpendFact,
 };
 use zinder_materialized_views::{
     BlockCommitContext, BlockCommitInput, TransactionIntrinsicValueBalanceFacts,

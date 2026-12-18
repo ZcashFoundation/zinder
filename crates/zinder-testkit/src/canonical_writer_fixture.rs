@@ -21,10 +21,11 @@ use std::{convert::Infallible, path::PathBuf, sync::Arc};
 
 use eyre::{Context as _, ensure, eyre};
 use tempfile::TempDir;
+use zinder_canonical_facts::{CanonicalBlockReplayEnvelope, decode_canonical_block_replay};
 use zinder_core::{
-    BlockHeight, BlockHeightRange, BlockId, CanonicalBlockReplayEnvelope, ChainTipMetadata,
-    CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontiers, CompactBlock,
-    NetworkUpgradeActivations, UnixTimestampMillis, decode_canonical_block_replay,
+    BlockHeight, BlockHeightRange, BlockId, ChainTipMetadata, CommitmentTreeAccumulator,
+    CommitmentTreeCheckpoint, CommitmentTreeFrontiers, CompactBlock, NetworkUpgradeActivations,
+    UnixTimestampMillis,
 };
 use zinder_store::{
     CanonicalBaselinePublication, CanonicalBuildBlock, CanonicalBuildSubtreeRoot,

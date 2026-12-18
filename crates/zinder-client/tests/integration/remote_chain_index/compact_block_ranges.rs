@@ -30,8 +30,8 @@ use zinder_client::{
 };
 use zinder_proto::{
     capabilities::{
-        CHAIN_READ_COMPACT_BLOCK_RANGE_V2, CHAIN_READ_COMPACT_BLOCK_RANGE_V3,
-        CHAIN_READ_VISIBLE_TIP_PIN_V1, CHAIN_READ_WIDE_COMPACT_BLOCK_RANGE_V1,
+        CHAIN_READ_COMPACT_BLOCK_RANGE_V1, CHAIN_READ_VISIBLE_TIP_PIN_V1,
+        CHAIN_READ_WIDE_COMPACT_BLOCK_RANGE_V1,
     },
     v1::chain,
 };
@@ -224,8 +224,7 @@ impl RangeEndpoint {
             WalletRevision::WithCapabilities(
                 zinder_proto::CONTRACT_REVISION,
                 &[
-                    CHAIN_READ_COMPACT_BLOCK_RANGE_V2,
-                    CHAIN_READ_COMPACT_BLOCK_RANGE_V3,
+                    CHAIN_READ_COMPACT_BLOCK_RANGE_V1,
                     CHAIN_READ_VISIBLE_TIP_PIN_V1,
                     CHAIN_READ_WIDE_COMPACT_BLOCK_RANGE_V1,
                 ],
@@ -234,8 +233,7 @@ impl RangeEndpoint {
             WalletRevision::WithCapabilities(
                 zinder_proto::CONTRACT_REVISION,
                 &[
-                    CHAIN_READ_COMPACT_BLOCK_RANGE_V2,
-                    CHAIN_READ_COMPACT_BLOCK_RANGE_V3,
+                    CHAIN_READ_COMPACT_BLOCK_RANGE_V1,
                     CHAIN_READ_VISIBLE_TIP_PIN_V1,
                 ],
             )

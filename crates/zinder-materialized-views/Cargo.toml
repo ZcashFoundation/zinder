@@ -18,6 +18,7 @@ prost.workspace = true
 rust-rocksdb.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+zinder-canonical-facts.workspace = true
 zinder-core.workspace = true
 zinder-proto.workspace = true
 zinder-store.workspace = true

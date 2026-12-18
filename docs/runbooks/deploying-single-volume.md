@@ -109,7 +109,7 @@ Clients reach `<service>.railway.internal:9067` and `:9102` over Railway private
 
 ## Deploy on Kubernetes (`StatefulSet`)
 
-Check the image before applying the example. It pins v0.37.1, which predates support for the current ZIP 248 version 7 format. For NU8, choose a [release](https://github.com/ZcashFoundation/zinder/releases) that understands the network upgrade and [check the node](upgrading-the-node.md). Moving from v0.37.1 across [v0.38.0](https://github.com/ZcashFoundation/zinder/releases/tag/v0.38.0) requires a fresh volume for the rebuilt index. Keep the old volume for rollback.
+Check the image before applying the example. Replace its tag with a [release](https://github.com/ZcashFoundation/zinder/releases) that understands the active network upgrade, and [check the node](upgrading-the-node.md).
 
 [deploy/kubernetes/statefulset.yaml](../../deploy/kubernetes/statefulset.yaml) packages the single-volume `zinder serve` pattern as a single-replica Kubernetes `StatefulSet` (`replicas: 1`) with a `zinder-config` `ConfigMap` and one headless `Service`. Create the `zinder-node-cookie` `Secret` before you apply it. The pod mounts it at `/var/run/auth`, so it needs a `.cookie` key that holds your node's cookie. The manifest also sets:
 

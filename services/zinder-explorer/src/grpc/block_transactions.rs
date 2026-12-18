@@ -3,16 +3,18 @@
 use std::collections::HashMap;
 
 use tonic::{Request, Response, Status};
+use zinder_canonical_facts::{
+    CanonicalBlockFacts, CanonicalTransactionFacts, block_spent_outpoints,
+};
 use zinder_core::{
     BlockFinalNoteCommitmentRoots as CoreFinalRoots, BlockHash, BlockHeight, BlockHeightRange,
-    BlockId, CanonicalBlockFacts, CanonicalTransactionFacts, ChainEpoch, NetworkUpgradeActivations,
-    TransparentLock, TransparentOutPoint, block_spent_outpoints,
+    BlockId, ChainEpoch, NetworkUpgradeActivations, TransparentLock, TransparentOutPoint,
     wire::{decode_rpc_block_hash_hex, encode_height_key_ascending, encode_rpc_transaction_id_hex},
 };
 use zinder_materialized_views::MaterializedViewRead;
 use zinder_materialized_views::{BLOCK_SUMMARY_COLUMN_FAMILY, MaterializedViewStore};
 use zinder_proto::MAX_EXPLORER_TRANSACTION_DETAIL_RESPONSE_BYTES;
-use zinder_proto::capabilities::EXPLORER_BLOCK_TRANSACTIONS_V2;
+use zinder_proto::capabilities::EXPLORER_BLOCK_TRANSACTIONS_V1;
 use zinder_proto::v1::{
     chain,
     explorer::{
@@ -109,7 +111,7 @@ pub(crate) async fn query_block_transactions(
         context.upstream_observation_cache,
         build_explorer_freshness(
             Some(context.materialized_view_store),
-            EXPLORER_BLOCK_TRANSACTIONS_V2,
+            EXPLORER_BLOCK_TRANSACTIONS_V1,
             Some(chain_epoch_message(outcome.epoch)),
             0,
         )?,
@@ -481,11 +483,12 @@ mod tests {
     use parking_lot::RwLock;
     use prost::Message as _;
     use tempfile::TempDir;
+    use zinder_canonical_facts::SerializedBytesDigest;
     use zinder_core::{
-        LockTime, Network, PrivacyShape, SerializedBytesDigest, TransactionComponentCounts,
-        TransactionId, TransactionIntrinsicValueBalances, TransactionLocation,
-        TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentLockHash,
-        TransparentOutPoint, TransparentOutputFact, TransparentSpendFact, TransparentUnspentOutput,
+        LockTime, Network, PrivacyShape, TransactionComponentCounts, TransactionId,
+        TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
+        TransactionVersion, TransparentInputFact, TransparentLockHash, TransparentOutPoint,
+        TransparentOutputFact, TransparentSpendFact, TransparentUnspentOutput,
         wire::encode_rpc_block_hash_hex,
     };
     use zinder_materialized_views::{

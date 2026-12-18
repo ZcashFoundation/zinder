@@ -10,11 +10,13 @@ use std::{
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 use tracing::Instrument as _;
-use zinder_core::{
-    BlockHash, BlockHeight, BlockHeightRange, BlockId, BlockSelector,
+use zinder_canonical_facts::{
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
-    CanonicalHistoryBounds, ChainEpoch, ChainEpochId, ChainEpochPin, ChainValuePoolsAtTip,
-    CompactBlockNullifiers, CompactPool, MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MinedTransaction,
+};
+use zinder_core::{
+    BlockHash, BlockHeight, BlockHeightRange, BlockId, BlockSelector, CanonicalHistoryBounds,
+    ChainEpoch, ChainEpochId, ChainEpochPin, ChainValuePoolsAtTip, CompactBlockNullifiers,
+    CompactPool, MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MinedTransaction,
     MinedTransactionChainContext, NetworkUpgradeActivations, RawTransactionBytes, StandardFee,
     TransactionId, TransparentAddressBalance, TransparentAddressTxIndexArtifact,
     TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus, TxStatus,
@@ -216,10 +218,11 @@ mod compact_witnesses;
 mod tests {
     use std::{error::Error, sync::Arc, time::Duration};
 
+    use zinder_canonical_facts::{
+        CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
+    };
     use zinder_core::{
-        BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
-        CanonicalBlockFactsSequenceDigestVersion, ChainEpochId, Network, TransparentLockHash,
-        TxStatus,
+        BlockHash, BlockHeight, BlockId, ChainEpochId, Network, TransparentLockHash, TxStatus,
     };
     use zinder_testkit::{
         ChainFixture, FixtureTransactionRows, WalletServingStoreFixture,
@@ -792,7 +795,7 @@ impl<NativeIngest>
     /// does not return fails with [`QueryError::TransactionBodyUnavailable`],
     /// never with an absence.
     ///
-    /// `chain.read.transaction_bytes_v2` is advertised only while the node
+    /// `chain.read.transaction_bytes_v1` is advertised only while the node
     /// passes verification against the served chain and reports archive
     /// storage: a pruned node can drop historical bodies. The task
     /// [`Self::spawn_node_readiness_probe`] starts re-evaluates it once per
@@ -821,7 +824,7 @@ impl<NativeIngest>
 
     /// Re-evaluates whether the node that supplies omitted transaction
     /// bodies is a verified archive, which gates
-    /// `chain.read.transaction_bytes_v2`, and returns the outcome.
+    /// `chain.read.transaction_bytes_v1`, and returns the outcome.
     ///
     /// The readiness probe calls this once per poll interval; a query
     /// without a node byte source returns `false`.
@@ -2355,7 +2358,7 @@ where
                     NonZeroU16::new(u16::try_from(request.max_entries.get()).unwrap_or(u16::MAX))
                         .unwrap_or(NonZeroU16::MAX);
                 let page = pair
-                    .wallet_for(capabilities::WALLET_ADDRESS_TRANSPARENT_HISTORY_V2)?
+                    .wallet_for(capabilities::WALLET_ADDRESS_TRANSPARENT_HISTORY_V1)?
                     .address_transaction_history_range_page(
                         request.lock_hash,
                         BlockHeightRange::inclusive(request.start_height, request.end_height),
@@ -2417,7 +2420,7 @@ where
                     SpendStatusReadEnd::AllOutpoints
                 };
                 let statuses = pair
-                    .wallet_for(capabilities::WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2)?
+                    .wallet_for(capabilities::WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1)?
                     .outpoint_spend_statuses(outpoints, end)
                     .await
                     .map_err(QueryError::wallet_read)?
@@ -2459,7 +2462,7 @@ where
             serving_read::read_at(self.pin(at_epoch_id), move |pair| async move {
                 let chain_epoch = Self::chain_epoch(&pair, at_epoch_id)?;
                 let confirmed_zat = pair
-                    .wallet_for(capabilities::WALLET_ADDRESS_TRANSPARENT_BALANCES_V2)?
+                    .wallet_for(capabilities::WALLET_ADDRESS_TRANSPARENT_BALANCES_V1)?
                     .total_address_balance(addresses)
                     .await
                     .map_err(QueryError::wallet_read)?;

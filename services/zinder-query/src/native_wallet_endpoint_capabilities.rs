@@ -19,7 +19,7 @@ use crate::AdmittedIngestControl;
 /// admitted storage or upstream evidence.
 ///
 /// Every claim is fixed at composition except
-/// `chain.read.transaction_bytes_v2` for a store without transaction bodies,
+/// `chain.read.transaction_bytes_v1` for a store without transaction bodies,
 /// which follows the current evidence that the node supplying those bodies
 /// is a verified archive.
 #[derive(Clone, Debug)]
@@ -65,7 +65,7 @@ impl NativeWalletEndpointCapabilities {
     #[must_use]
     pub fn contains(&self, capability: &str) -> bool {
         self.ordered.contains(&capability)
-            || (capability == capabilities::CHAIN_READ_TRANSACTION_BYTES_V2
+            || (capability == capabilities::CHAIN_READ_TRANSACTION_BYTES_V1
                 && self.forwards_archive_transaction_bytes())
     }
 
@@ -236,10 +236,10 @@ impl NativeWalletEndpointCapabilities {
             ordered: Arc::clone(&self.ordered),
             forwarded_transaction_bytes: (self
                 .ordered
-                .contains(&capabilities::CHAIN_READ_TRANSACTION_BY_ID_V3)
+                .contains(&capabilities::CHAIN_READ_TRANSACTION_BY_ID_V1)
                 && !self
                     .ordered
-                    .contains(&capabilities::CHAIN_READ_TRANSACTION_BYTES_V2))
+                    .contains(&capabilities::CHAIN_READ_TRANSACTION_BYTES_V1))
             .then_some(archive_evidence),
             node_reads_chain_value_pools: self.node_reads_chain_value_pools,
         }
@@ -255,13 +255,13 @@ impl NativeWalletEndpointCapabilities {
     ) -> Self {
         Self::from_predicate(|capability| {
             let served_by_ingest_control = match capability {
-                capabilities::CHAIN_SNAPSHOT_MEMPOOL_V4 => {
-                    capabilities::INGEST_CONTROL_MEMPOOL_SNAPSHOT_V4
+                capabilities::CHAIN_SNAPSHOT_MEMPOOL_V1 => {
+                    capabilities::INGEST_CONTROL_MEMPOOL_SNAPSHOT_V1
                 }
-                capabilities::CHAIN_EVENTS_MEMPOOL_V3 => {
-                    capabilities::INGEST_CONTROL_MEMPOOL_EVENTS_V3
+                capabilities::CHAIN_EVENTS_MEMPOOL_V1 => {
+                    capabilities::INGEST_CONTROL_MEMPOOL_EVENTS_V1
                 }
-                _ => capabilities::INGEST_CONTROL_MEMPOOL_TRANSACTION_V3,
+                _ => capabilities::INGEST_CONTROL_MEMPOOL_TRANSACTION_V1,
             };
             Self::wallet_serving_pair_supports(capability, raw_blob_retention)
                 || (Self::live_mempool_supports(capability, raw_blob_retention)
@@ -277,15 +277,12 @@ impl NativeWalletEndpointCapabilities {
     fn live_mempool_supports(capability: &str, raw_blob_retention: RawBlobRetention) -> bool {
         matches!(
             capability,
-            capabilities::CHAIN_READ_TRANSACTION_BY_ID_V3
+            capabilities::CHAIN_READ_TRANSACTION_BY_ID_V1
                 | capabilities::CHAIN_READ_TRANSACTION_STATUS_V1
-                | capabilities::CHAIN_SNAPSHOT_MEMPOOL_V4
-                | capabilities::CHAIN_EVENTS_MEMPOOL_V3
-        ) || (matches!(
-            capability,
-            capabilities::CHAIN_READ_TRANSACTION_BYTES_V1
-                | capabilities::CHAIN_READ_TRANSACTION_BYTES_V2
-        ) && raw_blob_retention.retains_transaction_blobs())
+                | capabilities::CHAIN_SNAPSHOT_MEMPOOL_V1
+                | capabilities::CHAIN_EVENTS_MEMPOOL_V1
+        ) || (capability == capabilities::CHAIN_READ_TRANSACTION_BYTES_V1
+            && raw_blob_retention.retains_transaction_blobs())
     }
 
     fn wallet_serving_pair_supports(
@@ -298,30 +295,29 @@ impl NativeWalletEndpointCapabilities {
                 | capabilities::CHAIN_READ_SETTLED_TIP_BLOCK_V1
                 | capabilities::CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1
                 | capabilities::CHAIN_READ_BLOCK_HEADER_BY_SELECTOR_V1
-                | capabilities::CHAIN_READ_COMPACT_BLOCK_AT_V2
-                | capabilities::CHAIN_READ_COMPACT_BLOCK_RANGE_V2
-                | capabilities::CHAIN_READ_COMPACT_BLOCK_RANGE_V3
+                | capabilities::CHAIN_READ_COMPACT_BLOCK_AT_V1
+                | capabilities::CHAIN_READ_COMPACT_BLOCK_RANGE_V1
                 | capabilities::CHAIN_READ_WIDE_COMPACT_BLOCK_RANGE_V1
                 | capabilities::CHAIN_READ_VISIBLE_TIP_PIN_V1
                 | capabilities::CHAIN_READ_DATA_COVERAGE_V1
                 | capabilities::CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1
-                | capabilities::CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V2
-                | capabilities::CHAIN_READ_TREE_STATE_AT_HEIGHT_V2
-                | capabilities::CHAIN_READ_LATEST_TREE_STATE_CHECKPOINT_V2
+                | capabilities::CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V1
+                | capabilities::CHAIN_READ_TREE_STATE_AT_HEIGHT_V1
+                | capabilities::CHAIN_READ_LATEST_TREE_STATE_CHECKPOINT_V1
                 | capabilities::CHAIN_READ_SUBTREE_ROOTS_IN_RANGE_V1
                 | capabilities::CHAIN_READ_SUBTREE_ROOTS_IRONWOOD_V1
-                | capabilities::CHAIN_READ_SERVER_INFO_V2
+                | capabilities::CHAIN_READ_SERVER_INFO_V1
                 | capabilities::CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1
                 | capabilities::CHAIN_READ_NETWORK_UPGRADE_SCHEDULE_V1
                 | capabilities::CHAIN_EVENTS_CHAIN_V1
                 | capabilities::CHAIN_EVENTS_RESUME_POINT_V1
                 | capabilities::CHAIN_FOLLOW_BLOCKS_V1
-                | capabilities::WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2
+                | capabilities::WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V1
                 | capabilities::WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUT_TX_INDEX_V1
-                | capabilities::WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2
-                | capabilities::WALLET_ADDRESS_TRANSPARENT_BALANCES_V2
-                | capabilities::WALLET_ADDRESS_TRANSPARENT_HISTORY_V2
-                | capabilities::WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2
+                | capabilities::WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V1
+                | capabilities::WALLET_ADDRESS_TRANSPARENT_BALANCES_V1
+                | capabilities::WALLET_ADDRESS_TRANSPARENT_HISTORY_V1
+                | capabilities::WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1
                 | capabilities::WALLET_EVENTS_TRANSPARENT_ADDRESS_CHAIN_V1
         );
         implemented_without_optional_evidence

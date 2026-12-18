@@ -39,8 +39,8 @@ pub const POSTGRES_OWNER_COMMAND: &str = "zinder migrate apply";
 /// is malformed framing: [`Self::InvalidHeader`] with
 /// [`HeaderDefect::MissingMagic`], [`HeaderDefect::Length`], or
 /// [`HeaderDefect::ChecksumMismatch`]. A location
-/// with nothing in it is [`Self::Empty`], and one that holds anything else,
-/// a 0.x store included, is [`Self::Unrecognized`]. Of these headerless
+/// with nothing in it is [`Self::Empty`], and one that holds anything else
+/// is [`Self::Unrecognized`]. Of these headerless
 /// cases, only [`Self::Empty`] can become a fresh store; the decision
 /// refuses the others with a rebuild.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -67,7 +67,7 @@ pub enum StoreContents {
     /// when not recognized.
     #[serde(rename = "invalid_header")]
     DefectiveHeader(DefectiveHeader),
-    /// Something non-empty without any 1.x metadata, such as a 0.x store.
+    /// Something non-empty without any 1.x metadata.
     Unrecognized,
 }
 

@@ -5,7 +5,7 @@ Status: Accepted
 ## Context
 
 Zinder's runtimes share core settings: the network, the node endpoint and its
-credentials, storage paths, security policy, observability, and operational listeners. Previously, each service binary maintained its own partial TOML/env schema with separate `*Toml` projection structs, hand-written TOML/env filtering (`filter.rs`, `prune_toml_table`, `sibling_sections_for_service`), per-binary subprocess probing (`EnvVarContractProbe` with dozens of `ACCEPTED_BUT_UNCONSUMED` exceptions), and implicit empty-string sentinels. That fragmentation let typos in inactive roles pass unnoticed in unified configs, conflated container orchestration variables with `ZINDER_*` runtime settings, and risked type-coercion corrupting secret strings.
+credentials, storage paths, security policy, observability, and operational listeners. Separate per-binary TOML and environment schemas let typos in inactive roles pass unnoticed in unified configs, conflate container orchestration variables with `ZINDER_*` runtime settings, and risk type coercion corrupting secret strings.
 
 ## Decision
 
@@ -39,10 +39,3 @@ indexer TLS are explained in
 - **A private schema subset per binary with `filter.rs` / `prune_toml_table`.** Duplicated 40+ `*Toml` mirror structs and allowed typos in inactive role sections to bypass `zinder serve` validation.
 - **Accepting empty strings (`""`) as disabling toggles.** Shell/Compose empty substitutions silently altered runtime topology and masked accidental blank env values.
 - **Per-binary subprocess contract probing (`EnvVarContractProbe`) with `ACCEPTED_BUT_UNCONSUMED` allowlists.** Required manual exception lists across six crates instead of a single in-process bijection check.
-
-## Revision history
-
-- 2026-12-13. Decision 1 names one configuration section per role after the role names of [ADR-0027](0027-plugin-architecture.md) decision 16, replacing `[projector]`, `[compat]`, and `[explorer]`.
-- 2026-11-28. Unified `ZinderConfig` schema across all binaries and supervisor, replaced `*Toml` mirrors with redacting/toggle primitives, rejected blank env vars in favor of `"none"`, unified `[storage]` paths for `zinder-projector`, and switched contract verification to an in-process `ZinderConfig` bijection gate.
-- 2026-11-27. Documented zero-TOML `ZINDER_*` env-first loading, `storage.data_dir` path derivation, sibling-section tolerance, and native inline `*_pem` + bearer-token redaction.
-- 2026-11-23. Record `[deployment]` under the shared section convention.

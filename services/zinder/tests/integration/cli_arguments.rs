@@ -67,39 +67,37 @@ fn assert_network_required(
 
 #[test]
 fn backup_create_reads_network_whether_given_or_omitted() -> eyre::Result<()> {
-    for action in ["backup", "create"] {
-        for (args, expected) in [
-            (vec!["backup", action, "--archive", ARCHIVE], None),
-            (
-                vec![
-                    "backup",
-                    action,
-                    "--archive",
-                    ARCHIVE,
-                    "--network",
-                    "zcash-regtest",
-                ],
-                Some("zcash-regtest"),
-            ),
-            (
-                vec![
-                    "backup",
-                    "--network",
-                    "zcash-testnet",
-                    action,
-                    "--archive",
-                    ARCHIVE,
-                ],
-                Some("zcash-testnet"),
-            ),
-        ] {
-            let (command, network) = parse_backup(&args)??;
-            assert!(
-                matches!(command, RecoveryCommand::Backup { .. }),
-                "{command:?}"
-            );
-            assert_eq!(network.as_deref(), expected, "zinder {}", args.join(" "));
-        }
+    for (args, expected) in [
+        (vec!["backup", "create", "--archive", ARCHIVE], None),
+        (
+            vec![
+                "backup",
+                "create",
+                "--archive",
+                ARCHIVE,
+                "--network",
+                "zcash-regtest",
+            ],
+            Some("zcash-regtest"),
+        ),
+        (
+            vec![
+                "backup",
+                "--network",
+                "zcash-testnet",
+                "create",
+                "--archive",
+                ARCHIVE,
+            ],
+            Some("zcash-testnet"),
+        ),
+    ] {
+        let (command, network) = parse_backup(&args)??;
+        assert!(
+            matches!(command, RecoveryCommand::Backup { .. }),
+            "{command:?}"
+        );
+        assert_eq!(network.as_deref(), expected, "zinder {}", args.join(" "));
     }
     Ok(())
 }
@@ -180,7 +178,7 @@ fn backup_rejects_an_unknown_network_name() -> eyre::Result<()> {
 fn snapshot_subcommands_read_network_whether_given_or_omitted() -> eyre::Result<()> {
     let export = [
         "snapshot",
-        "export",
+        "export-edge-snapshot",
         "--output-dir",
         ARCHIVE,
         "--signing-key",
@@ -188,7 +186,7 @@ fn snapshot_subcommands_read_network_whether_given_or_omitted() -> eyre::Result<
     ];
     let import = [
         "snapshot",
-        "import",
+        "bootstrap-from-snapshot",
         "--source",
         ARCHIVE,
         "--public-key",

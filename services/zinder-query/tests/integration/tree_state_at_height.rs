@@ -31,7 +31,7 @@ use zinder_core::{
     NetworkUpgradeActivations, ShieldedProtocol,
     wire::{encode_height_key_ascending, encode_rpc_block_hash_hex},
 };
-use zinder_proto::capabilities::CHAIN_READ_TREE_STATE_AT_HEIGHT_V2;
+use zinder_proto::capabilities::CHAIN_READ_TREE_STATE_AT_HEIGHT_V1;
 use zinder_proto::v1::chain;
 use zinder_proto::v1::chain::chain_index_server::ChainIndex as ChainIndexService;
 use zinder_query::{
@@ -72,7 +72,7 @@ async fn tree_state_around_checkpoints_and_activations_matches_the_trees_its_com
             .advertised_capabilities()
             .await?
             .iter()
-            .any(|capability| capability == CHAIN_READ_TREE_STATE_AT_HEIGHT_V2),
+            .any(|capability| capability == CHAIN_READ_TREE_STATE_AT_HEIGHT_V1),
         "tree state at height must be advertised without a node"
     );
     for checkpoint in &expected {

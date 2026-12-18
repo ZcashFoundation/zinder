@@ -54,7 +54,7 @@ A name for a deployment shape must not become a second source of truth. Capabili
 
    A deployment retaining both full blocks and proofs also serves [authenticated shielded scans](0014-consumer-neutral-wallet-data-plane.md#decision). Both requirements come from the writer's stored retention settings. Deriving transaction openings at read time keeps the canonical format unchanged. A reader cannot add either input to a store built without it.
 
-10. **Qualify Schema v2 before depending on the settled format.** The canonical Schema v2 code cutover shipped in `v0.28.0`. Mainnet rebuild and consumer qualification remain tracked in [#384](https://github.com/ZcashFoundation/zinder/issues/384).
+10. **Qualify the settled format before depending on it.** Mainnet rebuild and consumer qualification are tracked in [#384](https://github.com/ZcashFoundation/zinder/issues/384).
 
     - **G1 (format freeze).** From-empty Mainnet builds on Zebra and Zakura must reach `READY`, pass cold certification, and produce matching canonical sequence digests. G1 unblocks [#705](https://github.com/ZcashFoundation/zinder/issues/705) and format-dependent [#697](https://github.com/ZcashFoundation/zinder/issues/697) work.
     - **G2 (consumer qualification).** Representative wallet restores, an Explorer rebuild, and epoch and cursor renewals must pass qualification. G2 closes #384 and unblocks [#385](https://github.com/ZcashFoundation/zinder/issues/385).
@@ -71,8 +71,8 @@ A name for a deployment shape must not become a second source of truth. Capabili
 - Decision 4, transparent address lookup forwarding in the light-wallet composition: judgment on measured cost. On Regtest, a wallet workload with a busy transparent address had a p95 of 13,281 ms with forwarding against 355 ms on the wallet deployment, a 140-row address history made 287 node calls, and four concurrent histories completed 6 of 24; shielded scanning with transaction enhancement stayed within tens of milliseconds of the wallet deployment ([#378](https://github.com/ZcashFoundation/zinder/issues/378)). Mainnet forwarding load is not measured. A Mainnet result in [#378](https://github.com/ZcashFoundation/zinder/issues/378) that misses its gates for shielded scanning reopens it.
 - Decision 4, verification of forwarded answers: measured, as [ADR-0003](0003-epoch-bound-reads-and-storage-roles.md) decision 7 records ([#480](https://github.com/ZcashFoundation/zinder/issues/480), [#481](https://github.com/ZcashFoundation/zinder/pull/481)).
 - Decision 5, the location and digest of every mined transaction: measured. Node bytes that differ from the recorded digest fail with `DATA_LOSS`, and the wrong-bytes and wrong-block tests fail with their guards disabled ([#481](https://github.com/ZcashFoundation/zinder/pull/481)).
-- Decision 5, authenticated settled prefix storage: implemented in Canonical Schema v2. `ZSHRNG01`, `ZSTSUP01`, and optional `ZSBLKB01` settled segments authenticate settled history via per-segment `index_sha256` / payload digests recorded in `settled_segment_index` and bound into `canonical-construction-manifest.v1.json` ([#381](https://github.com/ZcashFoundation/zinder/issues/381)).
-- Decision 6, fixed stored sets for the wallet profiles: judgment. Mainnet disk and rebuild measurements for Schema v2 are tracked in [#364](https://github.com/ZcashFoundation/zinder/issues/364).
+- Decision 5, authenticated settled prefix storage: implemented. `ZSHRNG01`, `ZSTSUP01`, and optional `ZSBLKB01` settled segments authenticate settled history via per-segment `index_sha256` / payload digests recorded in `settled_segment_index` and bound into `canonical-construction-manifest.v1.json` ([#381](https://github.com/ZcashFoundation/zinder/issues/381)).
+- Decision 6, fixed stored sets for the wallet profiles: judgment. Mainnet disk and rebuild measurements are tracked in [#364](https://github.com/ZcashFoundation/zinder/issues/364).
 - Decision 7: Judgment. [ADR-0006](0006-node-source-boundary.md#evidence) decision 9 records the horizon constraint and recovery evidence that would reopen admission.
 - Decision 8: Judgment. Rebuildable hints can evolve without changing the canonical segment format. A qualified client that cannot consume a rebuildable sidecar would reopen placement. The safety and mobile evidence is in [ADR-0014](0014-consumer-neutral-wallet-data-plane.md#evidence).
 - Decision 9: Judgment. Opt-in storage bounds the default footprint, and full-block deployments can reuse headers they already store. Reopen placement if format qualification shows reuse cannot supply byte-identical headers or meet measured proof-serving latency.
@@ -95,26 +95,3 @@ A name for a deployment shape must not become a second source of truth. Capabili
 - **Forward transparent reads in the wallet deployment.** Its consumers need exact transparent history and spend status at one epoch, which a local index gives and the node does not.
 - **Require raw block retention before admitting any pruned validator.** The recovery interval governs live-follow safety. Body availability has its own contract.
 - **Store Equihash solutions twice on full-block deployments.** The raw block already contains the required consensus header.
-
-## Revision history
-
-- 2026-12-15. Decision 9 specifies when a canonical store can serve compact block witnesses.
-
-- 2026-12-14. Decision 3 runs a native `ChainIndex` query on the PostgreSQL light-wallet readers, and its compatibility reads the mempool from the writer's tables there.
-- 2026-12-13. Decision 9 specifies the height key, rebuild boundary, and capability evidence for light-client proofs.
-- 2026-12-13. Decision 1 selects the preset with `deployment.preset` (`ZINDER_DEPLOYMENT__PRESET`) instead of `deployment.profile`, and decisions 1, 3, and 6 name the roles of [ADR-0027](0027-plugin-architecture.md) decision 16.
-- 2026-12-11. Decision 9 stores every history-tree node with its per-upgrade version, states header sizes per network, replaces nodes on reorg, and covers the PostgreSQL canonical store.
-- 2026-12-01. Retired the deprecated `deployment.profile = "wallet-archive"` alias; full-block wallet deployments use `deployment.profile = "wallet"` with `storage.full_blocks = true` (`--full-blocks`).
-- 2026-11-29. Decision 6 records that `deployment.profile` still accepts `wallet-archive` as an alias for `wallet` with `--full-blocks`, and that `--preset` does not; Decision 3 and the Consequences give Canonical Schema v2 Mainnet sizes.
-- 2026-11-29. Decision 7 describes pruned following as implemented.
-- 2026-11-29. Decisions 1 and 6 move Explorer views from the canonical writer to `zinder-materializer`, which the `explorer` preset runs.
-- 2026-11-28. Decisions 7 through 10 specify pruned following, optional shifted-key hints, the opt-in proof stored set, and Schema v2 qualification gates.
-- 2026-11-27. Removed `storage.raw_blob_policy = "transactions"` carry-forward guidance and reconciled evidence with shipped Canonical Schema v2 (`none | all`).
-- 2026-11-27. Replaced `wallet-archive` with orthogonal `--full-blocks` (`storage.full_blocks`), elevated `explorer` as a preset across unified `zinder serve` / `zinder index`, and dropped references to the removed `zinder-wallet-serving*` images.
-- 2026-11-26. Consequences reflect that `zinder-wallet-serving` defaults `deployment.profile` to `wallet`, accepts `wallet-archive`, omits the profile when `storage.raw_blob_policy` is set for legacy `transactions` stores or when Explorer views are enabled, and rejects `light-wallet`.
-- 2026-11-24. Decision 1 defines deployment profiles as compositions of orthogonal optional modules over the shared canonical core.
-- 2026-11-24. Decision 3 notes the signed settled-history projection also supplies nullifier-range payloads, which the light-wallet profile's `GetBlockRangeNullifiers` stream reads zero-copy.
-- 2026-11-24. Decisions 1, 4, and 6 add the lean wallet and wallet archive profiles.
-- 2026-11-23. Decision 1 distinguishes listener and ingest config output from the publisher's effective settings.
-- 2026-11-23. Decision 4 distinguishes the wallet deployment's node calls from the Explorer's tip observation.
-- 2026-11-23. The consequences describe bounded forwarded history concurrency and request time.

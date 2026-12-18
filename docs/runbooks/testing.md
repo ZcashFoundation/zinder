@@ -118,7 +118,7 @@ Run these in addition to the default gate when your change touches the area.
 
 | You changed | Run |
 | --- | --- |
-| `zinder-core`, `zinder-proto`, `zinder-client`, their manifests, or generated protocol files | `scripts/verify-sdk-packages.sh` |
+| `zinder-core`, `zinder-proto`, `zinder-client`, their manifests, or generated protocol files | `scripts/verify-sdk-packages.sh`, and `scripts/check-public-api.sh origin/main` |
 | A crate's dependencies or a new workspace package | `python3 -B scripts/test-dependency-boundary.py` |
 | A file a crate includes, or `scripts/check-crate-file-boundary.py` | `python3 -B scripts/check-crate-file-boundary.py`, and `python3 -B scripts/test-crate-file-boundary.py` |
 | A read conformance engine or family, a `ci-pr` test step, or `scripts/check-read-conformance-selection.py` | `python3 -B scripts/test-read-conformance-selection.py`, and `scripts/test-nextest-selectors.sh` |
@@ -132,6 +132,17 @@ Run these in addition to the default gate when your change touches the area.
 with `PROTOC` unavailable, and compiles a standalone consumer against the
 extracted packages. It catches path leakage and missing package files that a
 workspace build hides.
+
+`scripts/check-public-api.sh <base>` runs `cargo-semver-checks` on the three
+public crates against `<base>`, as a minor release, so it fails on any
+breaking change to their public Rust API: a removed or renamed item, a
+changed signature, or a removed enum variant or public field. Install the
+pinned tool with `scripts/install-ci-tool.sh cargo-semver-checks`. A
+deliberate break passes only when the change declares it with a
+`.changes/unreleased/*.yaml` fragment, added or changed since `<base>`, whose
+`Bump` is `major`. The script then names that fragment and exits 0. The
+`public SDK packages` job runs it against the first parent of the tested
+commit, which is the base branch on a pull request.
 
 `scripts/test-base-proto-compatibility.sh` builds fixture contracts with Buf
 and checks them as a pull request and its base, with and without the label.
@@ -527,7 +538,7 @@ The `ci-pr` jobs run in parallel where their inputs allow:
 | `test (shard N/4)` | The `ci` profile from the archive, split into four `hash` partitions |
 | `test tiers` | From the same archive: the nextest selector and read conformance lane checks, the paired wallet reader measurement, the ext4 protected-history tests, the `ci-postgres` profile with the standby replay tests on PostgreSQL 18 and 17 standbys, and the `ci-parity` and `ci-perf` profiles |
 | Pasta and LtHash16 parity | Assembly and portable backends on x86-64 and AArch64, including the Pasta runtime guard. Ready PRs run them for changes to their inputs. |
-| `public SDK packages` | The registry packages and an extracted consumer build |
+| `public SDK packages` | The public Rust API check against the base, the registry packages, and an extracted consumer build |
 
 All workflows follow these rules:
 
@@ -538,8 +549,8 @@ All workflows follow these rules:
   cache run can replace an older pending run.
 - **Every job has a timeout.** A hung job stops at its `timeout-minutes`.
 - **Tools come from checksum-pinned release assets.** No job compiles
-  `cargo-nextest`, `cargo-deny`, `cargo-machete`, `cargo-llvm-cov`, or
-  `cargo-mutants`. `scripts/install-ci-tool.sh <name>` reads
+  `cargo-nextest`, `cargo-deny`, `cargo-machete`, `cargo-llvm-cov`,
+  `cargo-mutants`, or `cargo-semver-checks`. `scripts/install-ci-tool.sh <name>` reads
   [`.github/ci-tools.lock`](../../.github/ci-tools.lock), verifies the
   archive's sha256 before extracting it, and installs the executable into
   `~/.cargo/bin`. To bump a tool, change its version, URL, and checksum
@@ -1999,59 +2010,57 @@ chain.read.block_header_by_selector_v1
 chain.read.consensus_header_v1
 chain.read.history_proof_v1
 chain.read.compact_block_witnesses_v1
-chain.read.compact_block_at_v2
-chain.read.compact_block_range_v2
-chain.read.compact_block_range_v3
+chain.read.compact_block_at_v1
+chain.read.compact_block_range_v1
 chain.read.wide_compact_block_range_v1
 chain.read.visible_tip_pin_v1
 chain.read.data_coverage_v1
 chain.read.compact_nullifier_range_v1
 chain.read.standard_fee_v1
-chain.read.compact_block_ironwood_v2
+chain.read.compact_block_ironwood_v1
 chain.read.full_block_at_v1
 chain.read.full_block_range_v1
-chain.read.tree_state_at_height_v2
-chain.read.latest_tree_state_checkpoint_v2
+chain.read.tree_state_at_height_v1
+chain.read.latest_tree_state_checkpoint_v1
 chain.read.subtree_roots_in_range_v1
 chain.read.subtree_roots_ironwood_v1
-chain.read.transaction_by_id_v3
+chain.read.transaction_by_id_v1
 chain.read.transaction_status_v1
 chain.read.transaction_bytes_v1
-chain.read.transaction_bytes_v2
-chain.read.server_info_v2
+chain.read.server_info_v1
 chain.read.network_upgrade_activations_v1
 chain.read.network_upgrade_schedule_v1
 chain.broadcast.transaction_v1
 chain.events.chain_v1
 chain.events.resume_point_v1
 chain.follow.blocks_v1
-chain.snapshot.mempool_v4
-chain.events.mempool_v3
+chain.snapshot.mempool_v1
+chain.events.mempool_v1
 chain.read.chain_value_pools_at_tip_v1
-wallet.address.transparent_balances_v2
-wallet.address.transparent_batch_unspent_outputs_v2
-wallet.address.transparent_unspent_outputs_v2
+wallet.address.transparent_balances_v1
+wallet.address.transparent_batch_unspent_outputs_v1
+wallet.address.transparent_unspent_outputs_v1
 wallet.address.transparent_unspent_output_tx_index_v1
-wallet.address.transparent_history_v2
-wallet.read.transparent_outpoint_spend_status_v2
+wallet.address.transparent_history_v1
+wallet.read.transparent_outpoint_spend_status_v1
 wallet.events.transparent_address_chain_v1
 explorer.server_info_v1
-explorer.transaction.detail_v5
+explorer.transaction.detail_v1
 explorer.block.summary_v1
-explorer.block.production_series_v2
+explorer.block.production_series_v1
 explorer.block.production_time_range_v1
 explorer.block.detail_v1
-explorer.block.transactions_v2
+explorer.block.transactions_v1
 explorer.block.final_note_commitment_roots_v1
 explorer.block.activity_distribution_v1
-explorer.search_v2
+explorer.search_v1
 explorer.commitment_root.search_v1
 explorer.commitment_root.displaced_matches_v1
 explorer.mempool.summary_v1
 explorer.mempool.snapshot_v1
 explorer.mempool.activity_v1
-explorer.transparent_address.activity_v3
-explorer.transparent_address.deltas_v2
+explorer.transparent_address.activity_v1
+explorer.transparent_address.deltas_v1
 explorer.fee.summary_v1
 explorer.fee.conventional_distribution_v1
 explorer.fee.paid_distribution_v1
@@ -2068,12 +2077,11 @@ explorer.chain.displaced_block_history_v1
 explorer.chain.displaced_block_detail_v1
 explorer.mempool.event_counts_v1
 explorer.transaction.fees_v1
-explorer.transaction.history_v1
 explorer.transaction.recent_v1
-explorer.transaction.history_v2
+explorer.transaction.history_v1
 explorer.transaction.intrinsic_value_balances_v1
-explorer.transaction.component_summary_v2
-explorer.transparent_address.ranking_v2
+explorer.transaction.component_summary_v1
+explorer.transparent_address.ranking_v1
 explorer.overview.snapshot_v1
 explorer.migration.overview_v1
 explorer.migration.cohorts_v1
@@ -2295,7 +2303,7 @@ The runner prepares the wallet client and builds Zinder from the same
 checkout as the publisher. It runs Zinder in a pinned Debian image and
 records the Git revision and binary digest. To check a candidate Zinder
 image, pass `--image` with its full `--revision`. The candidate must serve
-`ChainIndex` at native contract revision 20 or later.
+`ChainIndex` at native contract revision 1 or later.
 
 The runner starts an isolated Regtest node, Zinder, the publisher, and a
 wallet process. It removes the fixture and wallet data at exit. Use
@@ -2332,7 +2340,7 @@ workspace and does not change the production coverage in
 
 Start the [disposable wallet Regtest fixture](#disposable-wallet-regtest-fixtures)
 with a Zinder build from this checkout and leave it running. The publisher
-uses `ChainIndex`, which requires native contract revision 20 or later.
+uses `ChainIndex`, which requires native contract revision 1 or later.
 Use port base 42100 for the loopback addresses below.
 
 The publisher checks the writer's readiness and compares the native query

@@ -10,17 +10,19 @@ use tempfile::TempDir;
 use tokio::task::JoinHandle;
 use tokio_postgres::types::Type;
 use tokio_postgres::{Client, NoTls};
+use zinder_canonical_facts::{
+    CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
+    CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion,
+    CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts, SerializedBytesDigest,
+    ValidatedCanonicalBlockReplay, encode_canonical_block_replay,
+};
 use zinder_core::{
-    BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts,
-    CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigestBuilder,
-    CanonicalBlockFactsSequenceDigestVersion, CanonicalBlockReplayFormatVersion,
-    CanonicalTransactionFacts, ChainEpochId, ChainTipMetadata, CommitmentTreeCheckpoint,
-    CommitmentTreeFrontier, CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata, LockTime,
-    Network, NetworkUpgradeActivations, PrivacyShape, SerializedBytesDigest, ShieldedProtocol,
-    TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
+    BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, ChainEpochId,
+    ChainTipMetadata, CommitmentTreeCheckpoint, CommitmentTreeFrontier, CommitmentTreeFrontiers,
+    CompactBlock, CompactChainMetadata, LockTime, Network, NetworkUpgradeActivations, PrivacyShape,
+    ShieldedProtocol, TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
     TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentLock,
-    TransparentLockHash, TransparentOutPoint, TransparentOutputFact, TransparentUtxoSetCommitment,
-    UnixTimestampMillis, ValidatedCanonicalBlockReplay, encode_canonical_block_replay,
+    TransparentLockHash, TransparentOutPoint, TransparentOutputFact, UnixTimestampMillis,
 };
 use zinder_postgres::{
     LiveAppendCommit, PostgresCanonicalBuilder, PostgresPoolConfig, PostgresReaderConfig,
@@ -37,6 +39,7 @@ use zinder_store::{
     CanonicalStoreBuildPlan, RawBlobRetention, RocksDbCanonicalBuilder, RocksDbResourceBudget,
 };
 use zinder_testkit::sample_regtest_upgrade_activations;
+use zinder_wallet_projection::TransparentUtxoSetCommitment;
 use zinder_wallet_projection::{
     StoredWalletSpentOutput, StoredWalletUnspentOutput, WalletAddressBalance,
     WalletAddressTransactionKey, WalletAddressUnspentOutputKey, WalletBlockHash, WalletOutpointKey,

@@ -15,12 +15,14 @@ use zebra_chain::{
     serialization::{ZcashDeserializeInto, ZcashSerialize},
     transaction::Transaction as ZebraTransaction,
 };
-use zinder_core::{
-    BlockHash, BlockHeight, CanonicalBlockFactsDigestVersion,
-    CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion,
-    CanonicalTransactionFacts, ConsensusBranchId, Network, NetworkUpgradeActivation,
-    NetworkUpgradeActivations, TransactionFactsArtifact, TransactionLocation, TransparentInputFact,
+use zinder_canonical_facts::{
+    CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigestBuilder,
+    CanonicalBlockFactsSequenceDigestVersion, CanonicalTransactionFacts,
     decode_canonical_block_replay,
+};
+use zinder_core::{
+    BlockHash, BlockHeight, ConsensusBranchId, Network, NetworkUpgradeActivation,
+    NetworkUpgradeActivations, TransactionFactsArtifact, TransactionLocation, TransparentInputFact,
     wire::{encode_rpc_auth_digest_hex, encode_rpc_transaction_id_hex},
 };
 use zinder_ingest::{
@@ -796,7 +798,9 @@ fn assert_transaction_bytes_match_parsed_source(
         );
         assert_eq!(
             transaction_facts.serialized_bytes_digest,
-            zinder_core::SerializedBytesDigest::from_serialized_bytes(&parsed_transaction_bytes),
+            zinder_canonical_facts::SerializedBytesDigest::from_serialized_bytes(
+                &parsed_transaction_bytes
+            ),
             "canonical transaction facts must bind the exact source transaction bytes"
         );
     }
@@ -1153,7 +1157,7 @@ fn read_wide_fee_outputs(
         .scan_canonical_replay()?
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
-        .map(zinder_core::ValidatedCanonicalBlockReplay::into_facts)
+        .map(zinder_canonical_facts::ValidatedCanonicalBlockReplay::into_facts)
         .find(|block| block.block_header.height == height)
         .ok_or("missing canonical block facts")?;
     assert_eq!(

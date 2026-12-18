@@ -35,10 +35,10 @@ exec cargo mutants --workspace --all-features --cap-lints true "$@" \
   --file crates/zinder-core/src/wire/transaction_fee.rs \
   --file crates/zinder-core/src/transaction_fee.rs \
   --file crates/zinder-core/src/transaction_public_facts.rs \
-  --file crates/zinder-core/src/canonical_block_facts.rs \
+  --file crates/zinder-canonical-facts/src/canonical_block_facts.rs \
   --file crates/zinder-segments/src/supplement/section.rs \
   --file crates/zinder-store/src/canonical_store/live_tail.rs \
-  --file crates/zinder-core/src/canonical_block_replay.rs \
+  --file crates/zinder-canonical-facts/src/canonical_block_replay.rs \
   --file crates/zinder-source/src/source_block.rs \
   --file crates/zinder-source/src/decode/block.rs \
   --file crates/zinder-source/src/decode/transaction.rs \
@@ -54,9 +54,9 @@ exec cargo mutants --workspace --all-features --cap-lints true "$@" \
   --file crates/zinder-wallet-rocksdb/src/accumulator_hashing.rs \
   --file crates/zinder-wallet-rocksdb/src/projection_load.rs \
   --file crates/zinder-wallet-rocksdb/src/store.rs \
-  --file crates/zinder-core/src/utxo_set_commitment.rs \
+  --file crates/zinder-wallet-projection/src/utxo_set_commitment.rs \
   --file crates/zinder-wallet-projection/src/digest.rs \
-  --file crates/zinder-core/src/lthash16.rs \
+  --file crates/zinder-wallet-projection/src/lthash16.rs \
   --file crates/zinder-core/src/wire/transparent_lock_hash.rs \
   --file crates/zinder-core/src/wire/post_quantum_lookup.rs \
   --file crates/zinder-wallet-projection/src/rows.rs \

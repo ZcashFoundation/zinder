@@ -98,7 +98,7 @@ If transfer stops, resume or repeat it with your transfer client and verify agai
 The shipped commands can report a wallet projection digest at a newly captured fence. They provide no digest lookup at an operator-selected height. The sampled wallet-store check covers the returned address history page.
 
 `zinder backup verify` and `zinder backup restore` check both store schemas.
-Both commands reject a backup made by a 0.x release before reading the
+Both commands reject a backup without 1.x store headers before reading the
 payload.
 Keep that backup for rollback with the release that made it.
 [Rebuild the stores](initial-sync.md#when-the-canonical-schema-changes) and

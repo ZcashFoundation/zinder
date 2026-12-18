@@ -96,8 +96,8 @@ const TRANSACTION_NOT_FOUND_IN_CHAIN_OR_MEMPOOL: &str =
 /// same epoch. A mempool view at a different epoch may have dropped the
 /// transaction into a block this replica has not caught up to, so that case
 /// fails with `CHAIN_EPOCH_MISSING` for the writer's epoch and the caller
-/// retries. A writer that answers a miss without the typed absence keeps the
-/// legacy ambiguous `ARTIFACT_UNAVAILABLE` shape, never an absence.
+/// retries. A writer that answers a miss without the typed absence produces
+/// the ambiguous `ARTIFACT_UNAVAILABLE` failure, never an absence.
 fn mempool_transaction_after_canonical_miss(
     mempool_answer: Result<chain::TransactionStatusResponse, Status>,
     chain_epoch: ChainEpoch,
@@ -547,7 +547,7 @@ where
         &self,
         request: Request<chain::CompactBlockRequest>,
     ) -> Result<Response<chain::CompactBlockResponse>, Status> {
-        self.require_endpoint_capability(capabilities::CHAIN_READ_COMPACT_BLOCK_AT_V2)?;
+        self.require_endpoint_capability(capabilities::CHAIN_READ_COMPACT_BLOCK_AT_V1)?;
         let request = request.into_inner();
         let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
         self.view_response(
@@ -749,7 +749,7 @@ where
         &self,
         request: Request<chain::TransactionRequest>,
     ) -> Result<Response<chain::TransactionStatusResponse>, Status> {
-        self.require_endpoint_capability(capabilities::CHAIN_READ_TRANSACTION_BY_ID_V3)?;
+        self.require_endpoint_capability(capabilities::CHAIN_READ_TRANSACTION_BY_ID_V1)?;
         let request = request.into_inner();
         let transaction_id = transaction_id_from_request(&request.transaction_id)?;
         let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
@@ -815,12 +815,9 @@ where
         &self,
         request: Request<chain::CompactBlocksInRangeRequest>,
     ) -> Result<Response<Self::CompactBlocksInRangeStream>, Status> {
-        self.require_endpoint_capability(capabilities::CHAIN_READ_COMPACT_BLOCK_RANGE_V2)?;
+        self.require_endpoint_capability(capabilities::CHAIN_READ_COMPACT_BLOCK_RANGE_V1)?;
         let request = request.into_inner();
         let (block_range, order) = ordered_block_range(request.start_height, request.end_height);
-        if order == HeightOrder::Descending || !request.pool_types.is_empty() {
-            self.require_endpoint_capability(capabilities::CHAIN_READ_COMPACT_BLOCK_RANGE_V3)?;
-        }
         let pools = decode_compact_pools(request.pool_types)?;
         let at_epoch = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
         let wide = self
@@ -930,7 +927,7 @@ where
         &self,
         request: Request<chain::TreeStateAtHeightRequest>,
     ) -> Result<Response<chain::TreeStateResponse>, Status> {
-        self.require_endpoint_capability(capabilities::CHAIN_READ_TREE_STATE_AT_HEIGHT_V2)?;
+        self.require_endpoint_capability(capabilities::CHAIN_READ_TREE_STATE_AT_HEIGHT_V1)?;
         let request = request.into_inner();
         let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
         self.view_response(
@@ -948,7 +945,7 @@ where
         &self,
         request: Request<chain::LatestTreeStateCheckpointRequest>,
     ) -> Result<Response<chain::TreeStateResponse>, Status> {
-        self.require_endpoint_capability(capabilities::CHAIN_READ_LATEST_TREE_STATE_CHECKPOINT_V2)?;
+        self.require_endpoint_capability(capabilities::CHAIN_READ_LATEST_TREE_STATE_CHECKPOINT_V1)?;
         let request = request.into_inner();
         let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
         if at_epoch_id.is_none() {
@@ -1080,7 +1077,7 @@ where
         &self,
         request: Request<chain::MempoolSnapshotRequest>,
     ) -> Result<Response<chain::MempoolSnapshotResponse>, Status> {
-        self.require_endpoint_capability(capabilities::CHAIN_SNAPSHOT_MEMPOOL_V4)?;
+        self.require_endpoint_capability(capabilities::CHAIN_SNAPSHOT_MEMPOOL_V1)?;
         let started_at = Instant::now();
         let outcome = match self.query_api.mempool_snapshot(request.into_inner()).await {
             Ok(mut response) => {
@@ -1097,7 +1094,7 @@ where
         &self,
         request: Request<chain::MempoolEventsRequest>,
     ) -> Result<Response<Self::MempoolEventsStream>, Status> {
-        self.require_endpoint_capability(capabilities::CHAIN_EVENTS_MEMPOOL_V3)?;
+        self.require_endpoint_capability(capabilities::CHAIN_EVENTS_MEMPOOL_V1)?;
         let started_at = Instant::now();
         let outcome: Result<Response<MempoolEventsStream>, Status> = async {
             let watch = self.watch_writer_park("MempoolEvents");
@@ -1221,7 +1218,7 @@ where
         &self,
         request: Request<wallet::TransparentAddressBalancesRequest>,
     ) -> Result<Response<wallet::TransparentAddressBalancesResponse>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_ADDRESS_TRANSPARENT_BALANCES_V2)?;
+        self.require_endpoint_capability(capabilities::WALLET_ADDRESS_TRANSPARENT_BALANCES_V1)?;
         let request = request.into_inner();
         let addresses = self.decode_address_batch(request.addresses)?;
         let balance = self
@@ -1245,7 +1242,7 @@ where
         request: Request<wallet::TransparentAddressesUnspentOutputsRequest>,
     ) -> Result<Response<Self::TransparentAddressesUnspentOutputsStream>, Status> {
         self.require_endpoint_capability(
-            capabilities::WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2,
+            capabilities::WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V1,
         )?;
         let request = request.into_inner();
         let addresses = self.decode_address_batch(request.addresses)?;
@@ -1266,7 +1263,7 @@ where
         request: Request<wallet::TransparentAddressUnspentOutputsRequest>,
     ) -> Result<Response<Self::TransparentAddressUnspentOutputsStream>, Status> {
         self.require_endpoint_capability(
-            capabilities::WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2,
+            capabilities::WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V1,
         )?;
         let request = request.into_inner();
         let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
@@ -1288,7 +1285,7 @@ where
         &self,
         request: Request<wallet::TransparentAddressTxIdsInRangeRequest>,
     ) -> Result<Response<Self::TransparentAddressTxIdsInRangeStream>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_ADDRESS_TRANSPARENT_HISTORY_V2)?;
+        self.require_endpoint_capability(capabilities::WALLET_ADDRESS_TRANSPARENT_HISTORY_V1)?;
         let request = request.into_inner();
         let typed_request = transparent_address_tx_ids_in_range_request_from_message(
             request,
@@ -1330,7 +1327,7 @@ where
         request: Request<wallet::TransparentOutpointSpendStatusRequest>,
     ) -> Result<Response<wallet::TransparentOutpointSpendStatusResponse>, Status> {
         self.require_endpoint_capability(
-            capabilities::WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2,
+            capabilities::WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1,
         )?;
         let request = request.into_inner();
         let outpoints = request

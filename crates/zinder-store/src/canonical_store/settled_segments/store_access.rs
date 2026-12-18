@@ -7,11 +7,13 @@
 use std::{borrow::Cow, collections::BTreeMap, path::Path, sync::Arc};
 
 use rust_rocksdb::{BoundColumnFamily, DB, DBPinnableSlice, Direction, IteratorMode, ReadOptions};
+use zinder_canonical_facts::{
+    CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
+    SerializedBytesDigest, ValidatedCanonicalBlockReplay, encode_canonical_block_replay,
+};
 use zinder_core::{
     BlockBlobArtifact, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
-    CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
-    ChainTipMetadata, CompactBlock, Network, SerializedBytesDigest, TransactionBlobArtifact,
-    ValidatedCanonicalBlockReplay, encode_canonical_block_replay,
+    ChainTipMetadata, CompactBlock, Network, TransactionBlobArtifact,
     wire::{decode_height_key_ascending, decode_internal_block_hash, encode_height_key_ascending},
 };
 
@@ -1581,13 +1583,15 @@ mod tests {
     use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
     use rust_rocksdb::{ColumnFamilyDescriptor, Options};
     use tempfile::TempDir;
+    use zinder_canonical_facts::{
+        CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
+        CanonicalTransactionFacts, decode_canonical_block_replay, encode_canonical_block_replay,
+    };
     use zinder_core::{
-        BlockHash, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
-        CanonicalHistoryBounds, CanonicalTransactionFacts, ChainEpochId, CompactTransparentOutput,
+        BlockHash, CanonicalHistoryBounds, ChainEpochId, CompactTransparentOutput,
         ConsensusBranchId, LockTime, PrivacyShape, TransactionComponentCounts, TransactionId,
         TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
-        TransactionVersion, TransparentOutputFact, decode_canonical_block_replay,
-        encode_canonical_block_replay,
+        TransactionVersion, TransparentOutputFact,
     };
 
     use super::super::super::{
@@ -1962,8 +1966,8 @@ mod tests {
         let settled = entries[2].end_sequence_checkpoint;
         let ready = ready_at_settled_checkpoint(first, settled);
 
-        let mut digest = zinder_core::CanonicalBlockFactsSequenceDigestBuilder::new(
-            zinder_core::CanonicalBlockFactsSequenceDigestVersion::V1,
+        let mut digest = zinder_canonical_facts::CanonicalBlockFactsSequenceDigestBuilder::new(
+            zinder_canonical_facts::CanonicalBlockFactsSequenceDigestVersion::V1,
         );
         for (index, replay) in expected.iter().enumerate() {
             digest.try_append(replay.reference_digest())?;
@@ -2014,7 +2018,7 @@ mod tests {
         forged[1].end_sequence_checkpoint = CanonicalSequenceCheckpoint::from_admitted_parts(
             original.through(),
             original.retained_block_count(),
-            zinder_core::CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+            zinder_canonical_facts::CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
                 original.sequence_digest().version(),
                 original.sequence_digest().block_count(),
                 [0xee; 32],

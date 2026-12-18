@@ -1,10 +1,10 @@
 //! Wallet projection build, readiness, and control contracts.
 
-use zinder_core::{
-    BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
-    CanonicalBlockFactsSequenceDigestVersion, ChainEpochId, Network, TransparentUtxoSetCommitment,
-    UTXO_SET_COMMITMENT_LEN, UtxoSetCommitmentScheme,
+use crate::{TransparentUtxoSetCommitment, UTXO_SET_COMMITMENT_LEN, UtxoSetCommitmentScheme};
+use zinder_canonical_facts::{
+    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
 };
+use zinder_core::{BlockHash, BlockHeight, BlockId, ChainEpochId, Network};
 
 use crate::{
     REQUIRED_CANONICAL_CONTRACT_IDENTITY, REQUIRED_CANONICAL_FACTS_DIGEST_VERSION,
@@ -768,10 +768,11 @@ fn validate_row_evidence(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zinder_core::{
-        BlockHash, BlockHeight, CanonicalBlockFactsDigest, CanonicalBlockFactsDigestVersion,
+    use zinder_canonical_facts::{
+        CanonicalBlockFactsDigest, CanonicalBlockFactsDigestVersion,
         CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion,
     };
+    use zinder_core::{BlockHash, BlockHeight};
 
     fn sample_source_position(height: u32) -> WalletProjectionSourcePosition {
         WalletProjectionSourcePosition::new(

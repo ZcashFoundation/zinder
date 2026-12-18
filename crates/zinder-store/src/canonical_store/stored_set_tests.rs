@@ -139,10 +139,10 @@ fn missing_requirement(
 }
 
 /// A column family that the canonical set does not contain.
-const UNDECLARED_COLUMN_FAMILY: &str = "compact_block";
+const UNKNOWN_COLUMN_FAMILY: &str = "compact_block";
 
 #[test]
-fn exact_column_family_validation_requires_precisely_the_declared_set()
+fn exact_column_family_validation_requires_precisely_the_canonical_set()
 -> Result<(), Box<dyn std::error::Error>> {
     let exact = || -> Vec<String> {
         CANONICAL_DATA_COLUMN_FAMILIES
@@ -176,11 +176,7 @@ fn exact_column_family_validation_requires_precisely_the_declared_set()
             without(DEFAULT_COLUMN_FAMILY_NAME),
             false,
         ),
-        (
-            "extra undeclared family",
-            with(UNDECLARED_COLUMN_FAMILY),
-            false,
-        ),
+        ("extra unknown family", with(UNKNOWN_COLUMN_FAMILY), false),
         ("empty inventory", Vec::new(), false),
     ];
     let path = Path::new("canonical");

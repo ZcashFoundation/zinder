@@ -17,9 +17,11 @@ use async_trait::async_trait;
 use eyre::{ensure, eyre};
 use tonic::{Code, transport::Server};
 use tonic_types::StatusExt as _;
+use zinder_canonical_facts::{
+    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
+};
 use zinder_core::{
     BlockBlobArtifact, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
-    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
     CanonicalHistoryBounds, ChainEpoch, ChainEpochId, ChainTipMetadata, CommitmentTreeAccumulator,
     CommitmentTreeCheckpoint, CommitmentTreeFrontiers, CompactBlock, Network,
     NetworkUpgradeActivations, NetworkUpgradeActivationsFingerprintVersion, ShieldedProtocol,

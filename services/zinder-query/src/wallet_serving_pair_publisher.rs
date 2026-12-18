@@ -2434,7 +2434,8 @@ fn wallet_source_writer_fence(source: WalletCanonicalSourceIdentity) -> Canonica
         position.chain_epoch_id,
         position.event_sequence,
         position.tip,
-        source.source_sequence_digest(),
+        source.source_sequence_digest().as_bytes(),
+        source.source_sequence_digest().block_count(),
     )
 }
 
@@ -2621,27 +2622,29 @@ mod tests {
         server_reflection_request::MessageRequest, server_reflection_response::MessageResponse,
     };
     use tonic_types::StatusExt as _;
+    use zinder_canonical_facts::{
+        CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
+        CanonicalBlockFactsSequenceDigestVersion, CanonicalBlockReplayFormatVersion,
+        SerializedBytesDigest, encode_canonical_block_replay,
+    };
     use zinder_core::{
         BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, BlockSelector,
-        CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
-        CanonicalBlockFactsSequenceDigestVersion, CanonicalBlockReplayFormatVersion, ChainEpochId,
-        ChainTipMetadata, CommitmentTreeCheckpoint, CommitmentTreeFrontiers, ConsensusBranchId,
-        Network, NetworkUpgradeActivation, NetworkUpgradeActivations, SerializedBytesDigest,
-        TransparentLockHash, UnixTimestampMillis, encode_canonical_block_replay,
-        wire::encode_zinder_native_chain_name,
+        ChainEpochId, ChainTipMetadata, CommitmentTreeCheckpoint, CommitmentTreeFrontiers,
+        ConsensusBranchId, Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
+        TransparentLockHash, UnixTimestampMillis, wire::encode_zinder_native_chain_name,
     };
     use zinder_proto::{
         capabilities::{
             CHAIN_EVENTS_CHAIN_V1, CHAIN_READ_BLOCK_HEADER_BY_SELECTOR_V1,
-            CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1, CHAIN_READ_COMPACT_BLOCK_AT_V2,
-            CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V2, CHAIN_READ_COMPACT_BLOCK_RANGE_V2,
-            CHAIN_READ_LATEST_TREE_STATE_CHECKPOINT_V2, CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
-            CHAIN_READ_SERVER_INFO_V2, CHAIN_READ_SETTLED_TIP_BLOCK_V1,
+            CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1, CHAIN_READ_COMPACT_BLOCK_AT_V1,
+            CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V1, CHAIN_READ_COMPACT_BLOCK_RANGE_V1,
+            CHAIN_READ_LATEST_TREE_STATE_CHECKPOINT_V1, CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
+            CHAIN_READ_SERVER_INFO_V1, CHAIN_READ_SETTLED_TIP_BLOCK_V1,
             CHAIN_READ_SUBTREE_ROOTS_IN_RANGE_V1, CHAIN_READ_SUBTREE_ROOTS_IRONWOOD_V1,
-            CHAIN_READ_TRANSACTION_BY_ID_V3, CHAIN_READ_TREE_STATE_AT_HEIGHT_V2,
-            CHAIN_READ_VISIBLE_TIP_BLOCK_V1, WALLET_ADDRESS_TRANSPARENT_HISTORY_V2,
-            WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2,
-            WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2,
+            CHAIN_READ_TRANSACTION_BY_ID_V1, CHAIN_READ_TREE_STATE_AT_HEIGHT_V1,
+            CHAIN_READ_VISIBLE_TIP_BLOCK_V1, WALLET_ADDRESS_TRANSPARENT_HISTORY_V1,
+            WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V1,
+            WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1,
         },
         v1::{
             chain,
@@ -6599,20 +6602,20 @@ mod tests {
             CHAIN_READ_SETTLED_TIP_BLOCK_V1,
             CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1,
             CHAIN_READ_BLOCK_HEADER_BY_SELECTOR_V1,
-            CHAIN_READ_COMPACT_BLOCK_AT_V2,
-            CHAIN_READ_COMPACT_BLOCK_RANGE_V2,
-            CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V2,
-            CHAIN_READ_TREE_STATE_AT_HEIGHT_V2,
-            CHAIN_READ_LATEST_TREE_STATE_CHECKPOINT_V2,
+            CHAIN_READ_COMPACT_BLOCK_AT_V1,
+            CHAIN_READ_COMPACT_BLOCK_RANGE_V1,
+            CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V1,
+            CHAIN_READ_TREE_STATE_AT_HEIGHT_V1,
+            CHAIN_READ_LATEST_TREE_STATE_CHECKPOINT_V1,
             CHAIN_READ_SUBTREE_ROOTS_IN_RANGE_V1,
             CHAIN_READ_SUBTREE_ROOTS_IRONWOOD_V1,
-            CHAIN_READ_SERVER_INFO_V2,
+            CHAIN_READ_SERVER_INFO_V1,
             CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
-            CHAIN_READ_TRANSACTION_BY_ID_V3,
+            CHAIN_READ_TRANSACTION_BY_ID_V1,
             CHAIN_EVENTS_CHAIN_V1,
-            WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2,
-            WALLET_ADDRESS_TRANSPARENT_HISTORY_V2,
-            WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2,
+            WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V1,
+            WALLET_ADDRESS_TRANSPARENT_HISTORY_V1,
+            WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1,
         ] {
             assert!(
                 advertised.iter().any(|capability| capability == required),
@@ -9461,7 +9464,7 @@ mod tests {
         let tip = BlockId::new(BlockHeight::new(3), BlockHash::from_bytes([0x33; 32]));
         WalletCanonicalSourceIdentity::new(
             WalletProjectionSourcePosition::new(ChainEpochId::new(3), tip, event_sequence),
-            zinder_core::CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+            zinder_canonical_facts::CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
                 CanonicalBlockFactsSequenceDigestVersion::V1,
                 3,
                 [sequence_digest_byte; 32],
@@ -9574,7 +9577,7 @@ mod tests {
         height: BlockHeight,
         block_hash: BlockHash,
         parent_hash: BlockHash,
-    ) -> Result<CanonicalBuildBlock, zinder_core::CanonicalBlockReplayEncodeError> {
+    ) -> Result<CanonicalBuildBlock, zinder_canonical_facts::CanonicalBlockReplayEncodeError> {
         let facts = CanonicalBlockFacts {
             block_header: BlockHeaderArtifact::new(
                 height,

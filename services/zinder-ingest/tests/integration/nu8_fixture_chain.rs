@@ -7,11 +7,12 @@ use std::{collections::BTreeMap, error::Error, path::Path, sync::Arc};
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
 use zcash_primitives::transaction::bytes::TransactionBytes;
+use zinder_canonical_facts::{CanonicalBlockFacts, CanonicalTransactionFacts};
 use zinder_core::{
-    BlockHeight, BlockId, CanonicalBlockFacts, CanonicalTransactionFacts, CompactBlock,
-    CompactShieldedAction, CompactTransaction, CompactTransparentInput, ConsensusBranchId, Network,
-    NetworkUpgradeActivation, NetworkUpgradeActivations, TransactionVersion, TransparentInputFact,
-    TransparentLock, TransparentOutPoint, wire::encode_rpc_transaction_id_hex,
+    BlockHeight, BlockId, CompactBlock, CompactShieldedAction, CompactTransaction,
+    CompactTransparentInput, ConsensusBranchId, Network, NetworkUpgradeActivation,
+    NetworkUpgradeActivations, TransactionVersion, TransparentInputFact, TransparentLock,
+    TransparentOutPoint, wire::encode_rpc_transaction_id_hex,
 };
 use zinder_ingest::follow_canonical_tip;
 use zinder_proto::v1::ops::UpgradeNotDecodableDetail;

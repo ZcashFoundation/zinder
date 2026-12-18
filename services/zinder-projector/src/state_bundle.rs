@@ -17,11 +17,13 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use zinder_canonical_facts::{
+    CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigest,
+    CanonicalBlockFactsSequenceDigestVersion, CanonicalBlockReplayFormatVersion,
+};
 use zinder_core::{
-    BlockHash, BlockHeight, BlockId, CanonicalBlockFactsDigestVersion,
-    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
-    CanonicalBlockReplayFormatVersion, ChainEpochId,
-    MAX_COMMITMENT_TREE_FRONTIER_FINAL_STATE_BYTES, Network, UtxoSetCommitmentScheme,
+    BlockHash, BlockHeight, BlockId, ChainEpochId, MAX_COMMITMENT_TREE_FRONTIER_FINAL_STATE_BYTES,
+    Network,
     wire::{decode_zinder_native_chain_name, encode_zinder_native_chain_name},
 };
 use zinder_proto::{
@@ -32,6 +34,7 @@ use zinder_store::{
     CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION, CANONICAL_STORE_IDENTITY,
     CANONICAL_STORE_SCHEMA_VERSION, RawBlobRetention, RocksDbResourceBudget,
 };
+use zinder_wallet_projection::UtxoSetCommitmentScheme;
 use zinder_wallet_projection::{
     WALLET_PROJECTION_STORE_IDENTITY, WalletCanonicalSourceIdentity,
     WalletProjectionFamilyRowCounts, WalletProjectionReadyEvidence,
@@ -157,7 +160,8 @@ impl CanonicalCheckpointAdmissionEvidence {
             ChainEpochId::new(self.admission.visible_epoch),
             self.admission.visible_event_sequence,
             self.admission.visible_tip,
-            self.admission.visible_sequence_digest,
+            self.admission.visible_sequence_digest.as_bytes(),
+            self.admission.visible_sequence_digest.block_count(),
         )
     }
 
@@ -805,7 +809,7 @@ fn decode_checkpoint_response(
     )?;
     require_manifest_value(
         response.workload.is_empty(),
-        "canonical checkpoint workload field must be empty in schema v2",
+        "canonical checkpoint workload field must be empty",
     )?;
     require_manifest_value(
         !response.database_identity.is_empty() && response.database_identity.len() <= 256,
@@ -2157,9 +2161,11 @@ pub(crate) mod tests {
 
     use serde_json::Value;
     use tempfile::TempDir;
+    use zinder_canonical_facts::{
+        CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
+    };
     use zinder_core::{
-        BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
-        CanonicalBlockFactsSequenceDigestVersion, ChainEpochId, Network, NetworkUpgradeActivations,
+        BlockHash, BlockHeight, BlockId, ChainEpochId, Network, NetworkUpgradeActivations,
     };
     use zinder_proto::v1::ingest::{
         CanonicalCheckpointBlockId, CanonicalCheckpointFrontier,
@@ -2500,43 +2506,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn unsupported_format_and_legacy_topology_are_rejected()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let manifest = sample_manifest()?;
-        let valid = serde_json::to_value(manifest)?;
-
-        let mut legacy_format = valid.clone();
-        *legacy_format
-            .pointer_mut("/format_version")
-            .ok_or("format_version pointer must resolve")? = Value::from(2);
-        let format_error = serde_json::from_value::<StateBundleManifest>(legacy_format)?
-            .validate(Network::ZcashRegtest)
-            .err()
-            .ok_or("unsupported state bundle format was admitted")?
-            .to_string();
-        assert!(
-            format_error.contains("format version must be 1"),
-            "{format_error}"
-        );
-
-        let mut legacy_topology = valid;
-        *legacy_topology
-            .pointer_mut("/topology")
-            .ok_or("topology pointer must resolve")? =
-            Value::String("rocksdb-single-host".to_owned());
-        let topology_error = serde_json::from_value::<StateBundleManifest>(legacy_topology)?
-            .validate(Network::ZcashRegtest)
-            .err()
-            .ok_or("legacy topology was admitted")?
-            .to_string();
-        assert!(
-            topology_error.contains("topology must be exactly rocksdb"),
-            "{topology_error}"
-        );
-        Ok(())
-    }
-
-    #[test]
     fn manifest_admission_bounds_inner_manifest_bytes_before_json_decode()
     -> Result<(), Box<dyn std::error::Error>> {
         let temporary = TempDir::new()?;
@@ -2856,7 +2825,8 @@ pub(crate) mod tests {
             visible_epoch: sequence,
             visible_event_sequence: sequence,
             visible_block_count: sequence,
-            block_digest_version: zinder_core::CanonicalBlockFactsDigestVersion::CURRENT.value(),
+            block_digest_version: zinder_canonical_facts::CanonicalBlockFactsDigestVersion::CURRENT
+                .value(),
             replay_format_version: CanonicalBlockReplayFormatVersion::CURRENT.value(),
             visible_sequence_digest: digest,
             visible_logical_replay_bytes: sequence * 100,
@@ -2974,7 +2944,7 @@ pub(crate) mod tests {
             utxo_summary: WalletUtxoSetSummary {
                 utxo_count: 0,
                 total_value_zat: 0,
-                commitment: zinder_core::TransparentUtxoSetCommitment::empty(),
+                commitment: zinder_wallet_projection::TransparentUtxoSetCommitment::empty(),
             },
         };
         Ok(WalletAdmission {
