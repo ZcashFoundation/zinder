@@ -75,13 +75,13 @@ class WorkspaceGraph(unittest.TestCase):
             "rule 2: zinder-source -> zinder-materialized-views",
             "rule 2: zinder-runtime -> zinder-materialized-views",
             "rule 2: zinder-ingest -> zinder-materialized-views",
-            "rule 3: zinder-compat-cipherscan -> zinder-materialized-views",
+            "rule 3: zinder-cipherscan -> zinder-materialized-views",
         )
 
     def test_integration_rejects_another_integration(self):
         self.assert_rejected(
-            with_edge("zinder-compat-cipherscan", "zinder-compat-lightwalletd"),
-            "rule 3: zinder-compat-cipherscan -> zinder-compat-lightwalletd",
+            with_edge("zinder-cipherscan", "zinder-lightwalletd"),
+            "rule 3: zinder-cipherscan -> zinder-lightwalletd",
         )
 
     def test_integration_rejects_a_service_other_than_the_serving_api(self):
@@ -92,7 +92,7 @@ class WorkspaceGraph(unittest.TestCase):
 
     def test_integration_accepts_its_own_product_and_the_serving_api(self):
         metadata = with_edge("zinder-explorer", "zinder-materializer")
-        package(metadata, "zinder-compat-cipherscan")["dependencies"].append(
+        package(metadata, "zinder-cipherscan")["dependencies"].append(
             {"name": "zinder-query", "kind": None}
         )
         self.assertEqual(boundary.check(metadata), [])
@@ -122,9 +122,9 @@ class WorkspaceGraph(unittest.TestCase):
 
     def test_integration_names_a_product(self):
         tiers = dict(boundary.PACKAGES)
-        boundary.PACKAGES["zinder-compat-cipherscan"] = (boundary.INTEGRATION, None)
+        boundary.PACKAGES["zinder-cipherscan"] = (boundary.INTEGRATION, None)
         try:
-            self.assert_rejected(METADATA, "integration zinder-compat-cipherscan names no product")
+            self.assert_rejected(METADATA, "integration zinder-cipherscan names no product")
         finally:
             boundary.PACKAGES.clear()
             boundary.PACKAGES.update(tiers)
@@ -179,15 +179,15 @@ class WorkspaceGraph(unittest.TestCase):
 
     def test_tier_fixes_the_directory(self):
         metadata = copy.deepcopy(METADATA)
-        explorer = package(metadata, "zinder-explorer")
-        explorer["manifest_path"] = explorer["manifest_path"].replace(
-            "/services/zinder-explorer/", "/crates/zinder-explorer/"
+        lightwalletd = package(metadata, "zinder-lightwalletd")
+        lightwalletd["manifest_path"] = lightwalletd["manifest_path"].replace(
+            "/plugins/zinder-lightwalletd/", "/crates/zinder-lightwalletd/"
         )
         self.assert_rejected(
             metadata,
-            "zinder-explorer is in tier integration but sits at crates/zinder-explorer, "
-            "outside services/",
-            "role crate zinder-explorer must live under services/",
+            "zinder-lightwalletd is in tier integration but sits at crates/zinder-lightwalletd, "
+            "outside plugins/",
+            "role crate zinder-lightwalletd must live under plugins/",
         )
 
     def test_a_package_at_the_workspace_root_is_misplaced(self):
@@ -207,7 +207,6 @@ class WorkspaceGraph(unittest.TestCase):
     def test_role_crate_must_be_a_service(self):
         tiers = dict(boundary.PACKAGES)
         boundary.PACKAGES["zinder-explorer"] = (boundary.TOOL, None)
-        boundary.PATH_EXCEPTIONS["zinder-explorer"] = "services/zinder-explorer"
         try:
             self.assert_rejected(
                 METADATA, "role crate zinder-explorer must be a core-service or integration package"
@@ -215,7 +214,6 @@ class WorkspaceGraph(unittest.TestCase):
         finally:
             boundary.PACKAGES.clear()
             boundary.PACKAGES.update(tiers)
-            del boundary.PATH_EXCEPTIONS["zinder-explorer"]
 
 
 if __name__ == "__main__":

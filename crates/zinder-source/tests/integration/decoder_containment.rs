@@ -266,7 +266,7 @@ const ALLOWED_ITEMS: &[AllowedItems] = &[
         reason: "builds and signs test transactions",
     },
     AllowedItems {
-        source: "services/zinder-bench/src/rocksdb_tip_replay/fork.rs",
+        source: "tools/zinder-bench/src/rocksdb_tip_replay/fork.rs",
         package: "zebra-chain",
         items: &[
             "block::Hash",
@@ -277,7 +277,7 @@ const ALLOWED_ITEMS: &[AllowedItems] = &[
         reason: "rewrites captured blocks into benchmark forks",
     },
     AllowedItems {
-        source: "services/zinder-compat-cipherscan/src/lib.rs",
+        source: "plugins/zinder-cipherscan/src/lib.rs",
         package: "zebra-chain",
         items: &[
             "amount::Amount",
@@ -293,7 +293,7 @@ const ALLOWED_ITEMS: &[AllowedItems] = &[
         reason: "consensus economics and transparent addresses",
     },
     AllowedItems {
-        source: "services/zinder-compat-lightwalletd/src/network_tip_estimate.rs",
+        source: "plugins/zinder-lightwalletd/src/network_tip_estimate.rs",
         package: "zebra-chain",
         items: &["parameters::NetworkUpgrade"],
         reason: "target block spacing per network upgrade",
@@ -340,7 +340,7 @@ const DECODE_EXCEPTIONS: &[AllowedItems] = &[
         reason: "rebuilds captured test transactions; zinder-testkit is only a dev-dependency",
     },
     AllowedItems {
-        source: "services/zinder-bench/src/rocksdb_tip_replay/fork.rs",
+        source: "tools/zinder-bench/src/rocksdb_tip_replay/fork.rs",
         package: "zebra-chain",
         items: &[
             "block::Block",

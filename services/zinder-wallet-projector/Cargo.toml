@@ -1,0 +1,57 @@
+[package]
+name = "zinder-wallet-projector"
+version.workspace = true
+description = "Zinder wallet projection construction service"
+edition.workspace = true
+readme = "../../README.md"
+keywords = ["zcash", "indexer", "wallet"]
+categories = ["database"]
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap = { workspace = true, features = ["derive"] }
+getrandom.workspace = true
+hex.workspace = true
+metrics.workspace = true
+rayon.workspace = true
+rustix.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
+tokio-stream.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tonic = { workspace = true, features = ["transport"] }
+tracing.workspace = true
+zinder-canonical-facts.workspace = true
+zinder-proto.workspace = true
+zinder-core.workspace = true
+zinder-postgres.workspace = true
+zinder-rocksdb-bulk-load.workspace = true
+zinder-runtime.workspace = true
+zinder-segment-store.workspace = true
+zinder-store.workspace = true
+zinder-wallet-projection.workspace = true
+zinder-wallet-rocksdb.workspace = true
+
+[dev-dependencies]
+eyre.workspace = true
+metrics-exporter-prometheus.workspace = true
+parking_lot.workspace = true
+rust-rocksdb.workspace = true
+rustix = { workspace = true, features = ["process"] }
+secrecy.workspace = true
+tokio = { workspace = true, features = ["process", "test-util"] }
+tokio-postgres.workspace = true
+zinder-ingest.workspace = true
+zinder-source.workspace = true
+zinder-testkit.workspace = true
+
+[lints]
+workspace = true

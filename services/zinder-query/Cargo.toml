@@ -61,5 +61,5 @@ tonic = { workspace = true, features = ["transport"] }
 tonic-reflection.workspace = true
 tracing-subscriber.workspace = true
 zebra-chain.workspace = true
-zinder-projector.workspace = true
+zinder-wallet-projector.workspace = true
 zinder-testkit.workspace = true

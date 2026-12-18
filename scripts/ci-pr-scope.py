@@ -40,8 +40,8 @@ PACKAGING = (
     "scripts/*release-sbom.sh", "scripts/test-runtime-images.sh",
 )
 PACKAGED_SOURCE = re.compile(
-    r"(crates|services|tools)/[^/]+/(Cargo\.toml|build\.rs|generated/.+\.rs)"
-    r"|(crates|services|tools)/.+\.(c|cc|cpp|h|hpp|s|S|asm)"
+    r"(crates|services|plugins|tools)/[^/]+/(Cargo\.toml|build\.rs|generated/.+\.rs)"
+    r"|(crates|services|plugins|tools)/.+\.(c|cc|cpp|h|hpp|s|S|asm)"
 )
 TARGET_SPECIFIC = re.compile(
     r"\btarget_(arch|os|env|family|feature|vendor|pointer_width|endian|abi|has_atomic)\b"
@@ -52,7 +52,7 @@ TARGET_SPECIFIC = re.compile(
 GATED_MODULE = re.compile(r"(#\s*\[\s*cfg(?:_attr)?\b[^;{}]*?)\bmod\s+(\w+)\s*[;{]")
 INNER_CFG = re.compile(r"#!\s*\[\s*cfg(?:_attr)?\b[^\]]*\]")
 NODES = (
-    "crates/**", "services/**", ".config/nextest.toml", "deploy/systemd/**",
+    "crates/**", "services/**", "plugins/**", ".config/nextest.toml", "deploy/systemd/**",
     "deploy/zakura/**", "deploy/zebra/**",
     ".github/workflows/live-tests.yml", ".github/workflows/parity-compat.yml",
     ".github/actions/extract-nextest/**",
@@ -74,7 +74,7 @@ DARKSIDE = (
 # The Pasta and LtHash16 parity jobs test these crates' libraries.
 CPU_ROOTS = ("zinder-runtime", "zinder-wallet-projection")
 CPU = ("scripts/test-lthash16-backends.sh",)
-RUST_SOURCE = ("crates/**", "services/**", "tools/**")
+RUST_SOURCE = ("crates/**", "services/**", "plugins/**", "tools/**")
 POLICY_ONLY = (
     ".github/workflows/ci-pr-edits.yml", ".github/actions/read-pr-declaration/**",
     ".github/pull_request_template.md", "scripts/wallet-clients/*.py",
@@ -86,7 +86,7 @@ POLICY_ONLY = (
 
 # The docs-site workflow builds and link-checks the site on every PR.
 DOCS = ("docs/**", "site/**", "book-assets/**", "book.toml", "*.md", ".changes/README.md")
-NOT_DOCS = ("crates/**", "services/**", "tools/**", ".github/**", ".changes/**", "CHANGELOG.md")
+NOT_DOCS = ("crates/**", "services/**", "plugins/**", "tools/**", ".github/**", ".changes/**", "CHANGELOG.md")
 NOTES = ".changes/unreleased/*.yaml"
 # The archive fixture packages the real README without compiling Zinder.
 ROOT_DOCS = {"README.md": {"policy"}, "AGENTS.md": set(), "CLAUDE.md": set()}
@@ -254,7 +254,7 @@ def target_specific(repo, rev, paths, platform_imports):
     """Check source markers and the declarations of each enclosing Rust module."""
     parents = {}
     for path in paths:
-        if not re.fullmatch(r"(crates|services|tools)/[^/]+/src/.+\.rs", path):
+        if not re.fullmatch(r"(crates|services|plugins|tools)/[^/]+/src/.+\.rs", path):
             continue
         source = git(repo, "show", f"{rev}:{path}")
         if TARGET_SPECIFIC.search(source) or not platform_imports.isdisjoint(re.findall(r"\w+", source)):

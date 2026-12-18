@@ -15,7 +15,8 @@ tests may reach anything.
 5. A tool may depend on any package, and no package depends on a tool.
 
 Each package's tier fixes the directories it may live in, and every role
-crate is a core service or an integration that lives under `services/`.
+crate is a core service under `services/` or an integration under `plugins/`
+(or listed in `PATH_EXCEPTIONS`).
 
 A path dependency must resolve to the workspace package of that name, so
 no edge leads through a crate outside the workspace.
@@ -44,7 +45,7 @@ TIER_ROOTS = {
     PUBLISHED: ("crates",),
     CORE: ("crates",),
     CORE_SERVICE: ("services",),
-    INTEGRATION: ("services",),
+    INTEGRATION: ("plugins",),
     COMPOSITION: ("services",),
     TOOL: ("tools",),
 }
@@ -65,10 +66,10 @@ PACKAGES = {
     "zinder-wallet-projection": (CORE, None),
     "zinder-wallet-rocksdb": (CORE, None),
     "zinder-ingest": (CORE_SERVICE, None),
-    "zinder-projector": (CORE_SERVICE, None),
+    "zinder-wallet-projector": (CORE_SERVICE, None),
     "zinder-query": (CORE_SERVICE, None),
-    "zinder-compat-cipherscan": (INTEGRATION, "cipherscan"),
-    "zinder-compat-lightwalletd": (INTEGRATION, "lightwalletd"),
+    "zinder-cipherscan": (INTEGRATION, "cipherscan"),
+    "zinder-lightwalletd": (INTEGRATION, "lightwalletd"),
     "zinder-explorer": (INTEGRATION, "explorer"),
     "zinder-materialized-views": (INTEGRATION, "explorer"),
     "zinder-materializer": (INTEGRATION, "explorer"),
@@ -82,22 +83,23 @@ PACKAGES = {
 
 # The crates whose roles `zinder` starts, one per role.
 ROLE_CRATES = {
-    "zinder-compat-cipherscan",
-    "zinder-compat-lightwalletd",
+    "zinder-cipherscan",
+    "zinder-lightwalletd",
     "zinder-explorer",
     "zinder-ingest",
     "zinder-materializer",
-    "zinder-projector",
+    "zinder-wallet-projector",
     "zinder-query",
 }
 
 # Packages that sit outside their tier's directories until they move.
 PATH_EXCEPTIONS = {
     # Tools that predate `tools/`.
-    "zinder-bench": "services/zinder-bench",
     "zinder-testkit": "crates/zinder-testkit",
-    # Explorer's view library, which predates a directory for integrations.
+    # Explorer crates whose moves into `plugins/` are deferred.
+    "zinder-explorer": "services/zinder-explorer",
     "zinder-materialized-views": "crates/zinder-materialized-views",
+    "zinder-materializer": "services/zinder-materializer",
 }
 
 # The serving API every integration may use (rules 3 and 4).
@@ -190,11 +192,13 @@ def check_classification(workspace):
     for name in sorted(ROLE_CRATES):
         if name not in PACKAGES or tier(name) not in (CORE_SERVICE, INTEGRATION):
             errors.append(f"role crate {name} must be a core-service or integration package")
-        elif (
-            name in workspace.directories
-            and workspace.relative_directory(name).parts[:1] != ("services",)
-        ):
-            errors.append(f"role crate {name} must live under services/")
+        elif name in workspace.directories and name not in PATH_EXCEPTIONS:
+            allowed_roots = TIER_ROOTS[tier(name)]
+            if workspace.relative_directory(name).parts[:1] not in tuple(
+                (root,) for root in allowed_roots
+            ):
+                roots = ", ".join(f"{root}/" for root in allowed_roots)
+                errors.append(f"role crate {name} must live under {roots}")
     return errors
 
 
