@@ -368,7 +368,9 @@ fn pre_baseline_signed_manifest_is_rejected_before_staging_copies_files() -> Tes
     }
     let mut missing_v1_header = baseline;
     let v1_header = format!("{CANONICAL}/{STORE_HEADER_FILE_NAME}");
-    missing_v1_header.files.retain(|file| file.path != v1_header);
+    missing_v1_header
+        .files
+        .retain(|file| file.path != v1_header);
 
     for (label, manifest, expected_reason) in [
         ("legacy-header", with_legacy_header, "unexpected"),
