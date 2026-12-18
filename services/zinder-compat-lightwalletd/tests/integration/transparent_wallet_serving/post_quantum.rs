@@ -1041,10 +1041,11 @@ async fn post_quantum_support_needs_history_from_the_nu8_block_on() -> Result<()
     Ok(())
 }
 
-/// A refresh that adds or removes NU8 while `GetLightdInfo` runs gives both
-/// post-quantum flags the new schedule, as the next lookup sees it.
+/// A refresh that adds or removes NU8 while `GetLightdInfo` runs gives
+/// `pqTransparentSupport` the new schedule, as the next lookup sees it.
+/// `pqCompactSupport` is true on both schedules.
 #[tokio::test]
-async fn lightd_info_takes_both_post_quantum_flags_from_one_pair() -> Result<()> {
+async fn lightd_info_takes_post_quantum_address_support_from_the_refreshed_pair() -> Result<()> {
     let with_nu8 = Nu8RegtestChain::load()?.activations().clone();
     let without_nu8 = NetworkUpgradeActivations::new(
         Network::ZcashRegtest,
@@ -1090,7 +1091,7 @@ async fn lightd_info_takes_both_post_quantum_flags_from_one_pair() -> Result<()>
 
         assert!(refresh.lock().is_none(), "the refresh did not run");
         assert_eq!(lightd_info.pq_transparent_support, scheduled);
-        assert_eq!(lightd_info.pq_compact_support, scheduled);
+        assert!(lightd_info.pq_compact_support);
         assert_post_quantum_admission(&adapter, UNSPENT_ADDRESS, scheduled).await?;
     }
     Ok(())
