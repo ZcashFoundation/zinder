@@ -67,36 +67,11 @@ impl TransparentAddressLookup {
         network: Network,
         receivers: impl IntoIterator<Item = impl Into<TransparentReceiver>>,
     ) -> Result<Self, TransparentAddressLookupError> {
-        let mut distinct = BTreeMap::new();
+        let mut lookup = TransparentAddressLookupBuilder::new(network);
         for receiver in receivers {
-            let receiver = receiver.into();
-            if matches!(
-                receiver,
-                TransparentReceiver::Script(ZebraTransparentAddress::Tex { .. })
-            ) {
-                return Err(TransparentAddressLookupError::TexAddress);
-            }
-            if !receiver.matches_network(network) {
-                return Err(TransparentAddressLookupError::WrongNetwork { network });
-            }
-            let canonical_text = match &receiver {
-                TransparentReceiver::Script(address) => address.to_string().into(),
-                TransparentReceiver::PostQuantum(lookup) => lookup.shared_canonical(),
-            };
-            // A repeated address keeps the first receiver, whose text the key
-            // shares.
-            distinct.entry(canonical_text).or_insert(receiver);
-            if distinct.len() > MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES {
-                return Err(TransparentAddressLookupError::TooManyAddresses);
-            }
+            lookup.insert(receiver)?;
         }
-        if distinct.is_empty() {
-            return Err(TransparentAddressLookupError::NoAddresses);
-        }
-        Ok(Self {
-            network,
-            receivers: distinct.into_iter().collect(),
-        })
+        lookup.build()
     }
 
     /// Returns the network the addresses belong to.
@@ -138,6 +113,85 @@ impl TransparentAddressLookup {
             .binary_search_by(|(text, _)| text.as_ref().cmp(canonical_text))
             .ok()
             .map(|position| &self.receivers[position].1)
+    }
+}
+
+/// Collects the receivers of a [`TransparentAddressLookup`] one at a time.
+///
+/// Ordering 10,000 receivers takes milliseconds, so a caller on an async
+/// worker inserts them between yields instead of calling
+/// [`TransparentAddressLookup::new`].
+#[derive(Debug)]
+pub struct TransparentAddressLookupBuilder {
+    network: Network,
+    receivers: BTreeMap<Arc<str>, TransparentReceiver>,
+}
+
+impl TransparentAddressLookupBuilder {
+    /// Starts an empty lookup on `network`.
+    #[must_use]
+    pub const fn new(network: Network) -> Self {
+        Self {
+            network,
+            receivers: BTreeMap::new(),
+        }
+    }
+
+    /// Returns the number of distinct receivers inserted.
+    #[must_use]
+    pub fn address_count(&self) -> usize {
+        self.receivers.len()
+    }
+
+    /// Adds `receiver`. A receiver the lookup already holds changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`TransparentAddressLookup::new`], except
+    /// [`TransparentAddressLookupError::NoAddresses`].
+    pub fn insert(
+        &mut self,
+        receiver: impl Into<TransparentReceiver>,
+    ) -> Result<(), TransparentAddressLookupError> {
+        let receiver = receiver.into();
+        if matches!(
+            receiver,
+            TransparentReceiver::Script(ZebraTransparentAddress::Tex { .. })
+        ) {
+            return Err(TransparentAddressLookupError::TexAddress);
+        }
+        if !receiver.matches_network(self.network) {
+            return Err(TransparentAddressLookupError::WrongNetwork {
+                network: self.network,
+            });
+        }
+        let canonical_text = match &receiver {
+            TransparentReceiver::Script(address) => address.to_string().into(),
+            TransparentReceiver::PostQuantum(lookup) => lookup.shared_canonical(),
+        };
+        // A repeated address keeps the first receiver, whose text the key
+        // shares.
+        self.receivers.entry(canonical_text).or_insert(receiver);
+        if self.receivers.len() > MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES {
+            return Err(TransparentAddressLookupError::TooManyAddresses);
+        }
+        Ok(())
+    }
+
+    /// Returns the lookup of the inserted receivers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransparentAddressLookupError::NoAddresses`] when none was
+    /// inserted.
+    pub fn build(self) -> Result<TransparentAddressLookup, TransparentAddressLookupError> {
+        if self.receivers.is_empty() {
+            return Err(TransparentAddressLookupError::NoAddresses);
+        }
+        Ok(TransparentAddressLookup {
+            network: self.network,
+            receivers: self.receivers.into_iter().collect(),
+        })
     }
 }
 

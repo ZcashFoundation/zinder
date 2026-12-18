@@ -49,17 +49,18 @@ use zinder_runtime::RetryPushback;
 use zinder_source::{
     PostQuantumSupportAnswer, SourceError, SourceTransparentUnspentOutput,
     SourceTransparentUtxoPage, TransactionBroadcaster as _, TransparentAddressLookup,
-    TransparentAddressRowLimit, ZebraJsonRpcSource, parse_transparent_receiver,
+    TransparentAddressLookupBuilder, TransparentAddressRowLimit, ZebraJsonRpcSource,
+    parse_transparent_receiver,
 };
 use zinder_store::{ArtifactFamily, BlockHashLookup};
 
 use super::{
-    AddressUtxoResponseBudget, CanonicalTransactionMiss, CanonicalTransactionRead, CompatBackend,
-    GrpcStream, LightwalletdGrpcAdapter, SubtreeRootReads, address_utxo_height_limit_exceeded,
-    lightwalletd_tree_state_from_hex, parse_compat_receivable_address,
-    reject_future_tree_state_height, reject_genesis_tree_state, require_post_quantum_support,
-    standard_fee_response, transparent_address_tx_history_request, tree_state_block_lookup_status,
-    tree_state_status, u32_to_usize, wire_decode_error_to_status,
+    AddressDecodingTurns, AddressUtxoResponseBudget, CanonicalTransactionMiss,
+    CanonicalTransactionRead, CompatBackend, GrpcStream, LightwalletdGrpcAdapter, SubtreeRootReads,
+    address_utxo_height_limit_exceeded, lightwalletd_tree_state_from_hex,
+    parse_compat_receivable_address, reject_future_tree_state_height, reject_genesis_tree_state,
+    require_post_quantum_support, standard_fee_response, transparent_address_tx_history_request,
+    tree_state_block_lookup_status, tree_state_status, u32_to_usize, wire_decode_error_to_status,
 };
 use crate::CanonicalReaderSlot;
 use crate::block_methods::RequestedBlock;
@@ -451,7 +452,9 @@ impl NodeBackedLightWallet {
     ) -> Result<lightwalletd::Balance, Status> {
         let network = self.slot.capture().network();
         let mut distinct = HashMap::new();
+        let mut decoding = AddressDecodingTurns::default();
         while let Some(address) = addresses.next().await {
+            decoding.next_address().await;
             let receiver = parse_transparent_lookup(&address?, network)
                 .map_err(|error| status_from_query_error(&error))?;
             distinct.insert(receiver.lock_hash(), receiver);
@@ -518,18 +521,23 @@ impl NodeBackedLightWallet {
             return Ok(None);
         }
         let network = self.slot.capture().network();
-        let mut addresses = Vec::with_capacity(request.addresses.len());
+        let mut lookup = TransparentAddressLookupBuilder::new(network);
+        let mut decoding = AddressDecodingTurns::default();
         let mut post_quantum = false;
         for text in request.addresses {
+            decoding.next_address().await;
             let receiver = parse_transparent_receiver(&text, network)
                 .map_err(|error| Status::invalid_argument(error.to_string()))?;
             post_quantum |= receiver.is_post_quantum();
-            addresses.push(receiver);
+            lookup
+                .insert(receiver)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
         }
         if post_quantum {
             require_post_quantum_support(self.forwards_post_quantum_addresses())?;
         }
-        let lookup = TransparentAddressLookup::new(network, addresses)
+        let lookup = lookup
+            .build()
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let height = BlockHeight::new(
             u32::try_from(request.start_height)
@@ -793,25 +801,28 @@ struct NodeReads<'a> {
 impl NodeReads<'_> {
     /// Reads one `getaddressutxos` page, complete when `limit` is unset.
     ///
-    /// The decoding keeps the node-call slot and the response slot until it
-    /// ends, because a cancelled request does not stop it.
+    /// A reply can hold 100,000 rows, so it is parsed and checked on a
+    /// blocking thread. A cancelled request does not stop that work, which
+    /// keeps the node-call slot and the response slot until it ends.
     async fn utxo_page(
         &self,
         height: BlockHeight,
         limit: Option<TransparentAddressRowLimit>,
     ) -> Result<SourceTransparentUtxoPage, Status> {
         let response_permit = self.response_permit.cloned();
+        let (node, lookup) = (self.node.clone(), self.lookup.clone());
+        let read = async move {
+            let _response_permit = response_permit;
+            match limit {
+                None => node.fetch_transparent_address_utxos(&lookup, height).await,
+                Some(limit) => {
+                    node.fetch_transparent_address_utxo_page(&lookup, height, limit)
+                        .await
+                }
+            }
+        };
         self.limit
-            .node_call_then_decode(
-                ForwardedReadKind::Utxo,
-                self.deadline,
-                self.node
-                    .fetch_transparent_address_utxo_reply(self.lookup, height, limit),
-                move |reply| {
-                    let _response_permit = response_permit;
-                    reply.decode()
-                },
-            )
+            .node_call_on_blocking_thread(ForwardedReadKind::Utxo, self.deadline, read)
             .await
             .map_err(forwarded_read_refused)?
             .map_err(|error| address_lookup_status(error, self.lookup))

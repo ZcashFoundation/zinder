@@ -380,20 +380,20 @@ async fn a_supporting_node_is_not_asked_before_the_schedule_names_nu8() -> Resul
 }
 
 #[test]
-fn a_post_quantum_reply_decodes_off_the_workers_and_keeps_its_admission() -> Result<()> {
+fn a_post_quantum_lookup_reads_its_reply_off_the_workers_and_keeps_its_admission() -> Result<()> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
         .build()?
-        .block_on(post_quantum_reply_decode_admission())
+        .block_on(post_quantum_reply_admission())
 }
 
-/// Occupies the only blocking thread, so a reply can decode only once the
-/// test frees it.
+/// Occupies the only blocking thread, so a lookup can read its reply only once
+/// the test frees it.
 ///
 /// The only async worker must still answer the next call, and a cancelled
 /// request must keep its response slot until the blocking pool is done with it.
-async fn post_quantum_reply_decode_admission() -> Result<()> {
+async fn post_quantum_reply_admission() -> Result<()> {
     let tip = served_tip(1)?;
     let row = json!({"address": lookup_string(), "txid": "02".repeat(32), "outputIndex": 3,
         "script": "", "satoshis": 5_000, "height": 1});
@@ -410,8 +410,8 @@ async fn post_quantum_reply_decode_admission() -> Result<()> {
     )?;
     probed.next_probe_applied().await?;
     let adapter = &probed.fixture.adapter;
-    let logs = zinder_testkit::LogCapture::install_for_target("zinder::wallet_serving");
 
+    let logs = zinder_testkit::LogCapture::install_for_target("zinder::wallet_serving");
     let (occupied, entered_blocking_pool) = tokio::sync::oneshot::channel();
     let (release, blocked) = tokio::sync::oneshot::channel();
     let blocking_slot = tokio::task::spawn_blocking(move || {
@@ -421,35 +421,110 @@ async fn post_quantum_reply_decode_admission() -> Result<()> {
     entered_blocking_pool.await?;
     let mut lookup = adapter.get_address_utxos(post_quantum_utxos());
     tokio::select! {
-        _ = &mut lookup => return Err(eyre!("the reply was decoded off the blocking pool")),
+        _ = &mut lookup => return Err(eyre!("the lookup was answered off the blocking pool")),
         queued = tokio::time::timeout(Duration::from_secs(10), async {
             while !logs.events().iter().any(|event| {
-                event.message() == "queued forwarded node reply decode"
+                event.message() == "queued forwarded node call on a blocking thread"
             }) {
-                tokio::time::sleep(Duration::from_millis(1)).await;
+                tokio::task::yield_now().await;
             }
         }) => queued?,
     }
     drop(lookup);
-
-    let refused = tokio::time::timeout(
-        Duration::from_secs(5),
-        adapter.get_address_utxos(post_quantum_utxos()),
-    )
-    .await
-    .map_err(|_| eyre!("a lookup was admitted while a cancelled one was decoding"))?
-    .err()
-    .ok_or_else(|| eyre!("a lookup was answered while the blocking pool was full"))?;
-    refused_for_admission(&refused);
+    refused_while_admitted(adapter).await?;
+    assert!(
+        probed
+            .fixture
+            .node
+            .requests_for("getaddressutxos")?
+            .is_empty(),
+        "a lookup called the node outside the blocking pool"
+    );
 
     release
         .send(())
         .map_err(|()| eyre!("blocking pool gate closed early"))?;
     blocking_slot.await?;
-    // The only blocking thread is done with the cancelled decode before it
-    // runs this marker.
+    // The only blocking thread is done with the cancelled lookup before
+    // it runs this marker.
     tokio::task::spawn_blocking(|| ()).await?;
     let served = adapter.get_address_utxos(post_quantum_utxos()).await?;
     assert_eq!(served.into_inner().address_utxos.len(), 1);
+    Ok(())
+}
+
+/// Checks that another lookup still holds the only response slot.
+async fn refused_while_admitted(
+    adapter: &LightwalletdGrpcAdapter<NodeBackedLightWallet>,
+) -> Result<()> {
+    let refused = tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.get_address_utxos(post_quantum_utxos()),
+    )
+    .await
+    .map_err(|_| eyre!("a second lookup was admitted"))?
+    .err()
+    .ok_or_else(|| eyre!("a second lookup was answered"))?;
+    refused_for_admission(&refused);
+    Ok(())
+}
+
+/// Counts how often another task runs on the only worker while a request
+/// decodes 10,000 addresses. The node offers no support, so each request is
+/// refused right after its addresses are decoded.
+#[tokio::test]
+async fn decoding_a_large_address_list_lets_other_tasks_run() -> Result<()> {
+    const ADDRESSES: u32 = 10_000;
+    let fixture = Fixture::from_chain(
+        &ChainFixture::new(Network::ZcashRegtest).extend_blocks(1),
+        &schedule_through_nu8()?,
+        [],
+        Duration::from_secs(2),
+    )?;
+    let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let other_task = tokio::spawn({
+        let turns = Arc::clone(&turns);
+        async move {
+            loop {
+                turns.fetch_add(1, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+
+    let addresses = (0..ADDRESSES)
+        .map(|key| {
+            let mut commitment = [0; 32];
+            commitment[..4].copy_from_slice(&key.to_le_bytes());
+            encode_post_quantum_lookup(Network::ZcashRegtest, 1, &commitment)
+        })
+        .collect();
+    let utxos = fixture
+        .adapter
+        .get_address_utxos(Request::new(lightwalletd::GetAddressUtxosArg {
+            addresses,
+            ..Default::default()
+        }))
+        .await;
+    assert_eq!(utxos.err().map(|s| s.code()), Some(Code::Unimplemented));
+    let utxo_turns = turns.swap(0, Ordering::Relaxed);
+    // A balance request names at most 256 distinct addresses, but may repeat
+    // them.
+    let balance = fixture
+        .adapter
+        .get_taddress_balance(Request::new(lightwalletd::AddressList {
+            addresses: vec![lookup_string(); usize::try_from(ADDRESSES)?],
+        }))
+        .await;
+    assert_eq!(balance.err().map(|s| s.code()), Some(Code::Unimplemented));
+    let balance_turns = turns.load(Ordering::Relaxed);
+    other_task.abort();
+
+    for (method, turns) in [("utxos", utxo_turns), ("balance", balance_turns)] {
+        assert!(
+            turns >= usize::try_from(ADDRESSES / 64)?,
+            "another task ran {turns} times during {method}"
+        );
+    }
     Ok(())
 }

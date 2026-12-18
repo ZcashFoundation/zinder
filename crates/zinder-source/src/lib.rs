@@ -74,7 +74,7 @@ pub use source_transaction::{
 pub use source_transparent_address::{
     MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES, SourceTransparentAddressBalance,
     SourceTransparentUnspentOutput, SourceTransparentUtxoPage, TransparentAddressLookup,
-    TransparentAddressLookupError, TransparentAddressRowLimit,
+    TransparentAddressLookupBuilder, TransparentAddressLookupError, TransparentAddressRowLimit,
 };
 pub use transparent_address::{
     TransparentAddressParseError, TransparentReceiver, TransparentReceiverParseError,
@@ -102,6 +102,6 @@ pub use zebra_indexer_mempool::{
     ZebraIndexerMempoolSource, ZebraIndexerMempoolSourceOptions, ZebraIndexerSourceTarget,
 };
 pub use zebra_json_rpc::{
-    DEFAULT_MAX_JSON_RPC_RESPONSE_BYTES, PostQuantumSupportAnswer, TransparentUtxoReply,
-    UpstreamTransactionLookup, ZebraJsonRpcSource, ZebraJsonRpcSourceOptions,
+    DEFAULT_MAX_JSON_RPC_RESPONSE_BYTES, PostQuantumSupportAnswer, UpstreamTransactionLookup,
+    ZebraJsonRpcSource, ZebraJsonRpcSourceOptions,
 };

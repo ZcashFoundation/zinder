@@ -1717,13 +1717,21 @@ async fn cancelling_a_pending_unary_utxo_read_frees_admission() -> Result<()> {
     refused_for_admission(&refused);
     assert_eq!(fixture.node.requests_for("getaddressutxos")?.len(), 1);
     drop(pending);
+    // The blocking thread that polls the cancelled call returns its slots just
+    // after the drop.
+    let served = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match fixture.adapter.get_address_utxos(utxo_request(0)).await {
+                Err(status) if status.code() == Code::Unavailable => {
+                    tokio::task::yield_now().await;
+                }
+                answered => break answered,
+            }
+        }
+    })
+    .await??;
     assert_eq!(
-        fixture
-            .adapter
-            .get_address_utxos(utxo_request(0))
-            .await?
-            .into_inner()
-            .address_utxos,
+        served.into_inner().address_utxos,
         Vec::<lightwalletd::GetAddressUtxosReply>::new()
     );
     Ok(())

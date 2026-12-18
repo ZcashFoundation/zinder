@@ -2,9 +2,8 @@
 //! verified transaction bytes those reads share.
 //!
 //! Two layers bound forwarded work. The first is a budget of node calls:
-//! each forwarded read holds a slot only while one call to the node runs and
-//! any reply it decodes on the blocking pool decodes, so a slow client never
-//! keeps a node slot. Transaction lookups, address UTXO
+//! each forwarded read holds a slot only while one call to the node runs, so
+//! a slow client never keeps a node slot. Transaction lookups, address UTXO
 //! lookups, and address history pages each have a reserved floor of that
 //! budget and a cap, and share the rest. The second layer bounds what a
 //! forwarded response holds while the client reads it: unspent-output
@@ -25,10 +24,8 @@ use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 use thiserror::Error;
 use tokio::{task::JoinHandle, time::Instant};
-use tokio_util::{
-    sync::{CancellationToken, DropGuard},
-    task::AbortOnDropHandle,
-};
+use tokio_util::sync::{CancellationToken, DropGuard};
+use tracing::Instrument as _;
 use zinder_source::{SourceError, SourceFailureClass, ZebraJsonRpcSource};
 
 use crate::{MinedTransactionDigest, QueryError};
@@ -890,53 +887,53 @@ impl ForwardedReadLimit {
         Ok(outcome)
     }
 
-    /// Runs `call` under a node-call slot of `kind` as [`Self::node_call`]
-    /// does, and then `decode` on the blocking pool with its reply.
+    /// Runs `call` as [`Self::node_call`] does, but polls it on a thread of
+    /// the blocking pool, for a call whose reply takes long to parse and check.
     ///
-    /// The slot moves into the blocking work, so it stays taken until
-    /// `decode` ends or is discarded unrun, even when the caller stops
-    /// waiting. Whatever `decode` captures is kept for as long, so move in
-    /// anything else that bounds the work, such as a
-    /// [`ForwardedResponsePermit`]. A decode still queued when the caller
-    /// stops waiting never runs.
+    /// When the caller stops waiting, `call` is dropped at its next await
+    /// point. Work between two await points runs to its end, and keeps the
+    /// slot and everything `call` owns until then. Move in anything else that
+    /// bounds the work, such as a [`ForwardedResponsePermit`].
+    ///
+    /// Each call occupies one blocking thread while it waits for the node, so
+    /// the kind's cap also bounds those threads.
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`Self::node_call`]. A decode that panics is
+    /// Returns the errors of [`Self::node_call`]. A call that panics is
     /// reported as [`SourceError::NodeUnavailable`].
-    pub async fn node_call_then_decode<Reply, T>(
+    pub async fn node_call_on_blocking_thread<T: Send + 'static>(
         &self,
         kind: ForwardedReadKind,
         deadline: Instant,
-        call: impl Future<Output = Result<Reply, SourceError>>,
-        decode: impl FnOnce(Reply) -> Result<T, SourceError> + Send + 'static,
-    ) -> Result<Result<T, SourceError>, ForwardedReadRefused>
-    where
-        Reply: Send + 'static,
-        T: Send + 'static,
-    {
+        call: impl Future<Output = Result<T, SourceError>> + Send + 'static,
+    ) -> Result<Result<T, SourceError>, ForwardedReadRefused> {
         let slot = self.node_call_slot(kind, deadline).await?;
-        let reply = call.await;
-        record_rate_limit(kind, &reply);
-        let reply = match reply {
-            Ok(reply) => reply,
-            Err(error) => return Ok(Err(error)),
-        };
-        let span = tracing::Span::current();
-        let decoding = AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
+        let abandoned = CancellationToken::new();
+        let _abandon_on_drop = abandoned.clone().drop_guard();
+        let runtime = tokio::runtime::Handle::current();
+        let polled = async move {
             let _slot = slot;
-            span.in_scope(|| decode(reply))
-        }));
+            abandoned.run_until_cancelled_owned(call).await
+        }
+        .in_current_span();
+        let call = tokio::task::spawn_blocking(move || runtime.block_on(polled));
         tracing::trace!(
             target: "zinder::wallet_serving",
             kind = kind.label(),
-            "queued forwarded node reply decode"
+            "queued forwarded node call on a blocking thread"
         );
-        Ok(decoding.await.unwrap_or_else(|join_error| {
-            Err(SourceError::NodeUnavailable {
-                reason: format!("forwarded node reply decode failed: {join_error}"),
-            })
-        }))
+        let outcome = call
+            .await
+            .map_err(|join_error| join_error.to_string())
+            .and_then(|outcome| outcome.ok_or_else(|| "the caller stopped waiting".to_owned()))
+            .unwrap_or_else(|reason| {
+                Err(SourceError::NodeUnavailable {
+                    reason: format!("forwarded node call did not finish: {reason}"),
+                })
+            });
+        record_rate_limit(kind, &outcome);
+        Ok(outcome)
     }
 
     async fn node_call_slot(

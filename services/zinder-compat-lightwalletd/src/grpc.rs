@@ -972,7 +972,9 @@ where
         let mut seen_lock_hashes = HashSet::new();
         let mut distinct_addresses = Vec::new();
         let mut post_quantum = false;
+        let mut decoding = AddressDecodingTurns::default();
         for address in request.addresses {
+            decoding.next_address().await;
             let receiver =
                 parse_transparent_receiver(&address, visible_tip_block.chain_epoch.network)
                     .map_err(|error| Status::invalid_argument(error.to_string()))?;
@@ -1070,7 +1072,9 @@ where
         let network = self.compat_visible_tip_block().await?.chain_epoch.network;
         let mut distinct = DistinctBalanceAddresses::default();
         let mut post_quantum = false;
+        let mut decoding = AddressDecodingTurns::default();
         while let Some(address) = addresses.next().await {
+            decoding.next_address().await;
             let address = address?;
             let lock_hash = if has_post_quantum_lookup_prefix(&address) {
                 let receiver = parse_transparent_lookup(&address, network)
@@ -1155,6 +1159,31 @@ const EMPTY_BALANCE_ADDRESSES: &str = "addresses list must not be empty";
 
 const POST_QUANTUM_ADDRESS_UNIMPLEMENTED: &str = "this server does not answer lookups for \
      post-quantum transparent addresses; check pqTransparentSupport in GetLightdInfo";
+
+/// Lets other tasks run while one request decodes a long address list.
+///
+/// A request may name 10,000 addresses, and decoding and ordering that many
+/// post-quantum ones takes about 30 ms. The work stays on the async worker,
+/// because it runs before the request is admitted and nothing would bound how
+/// many lists wait in the blocking pool. It yields often enough that no turn
+/// lasts much longer than 100 microseconds.
+#[derive(Default)]
+struct AddressDecodingTurns {
+    decoded_this_turn: usize,
+}
+
+impl AddressDecodingTurns {
+    const ADDRESSES_PER_TURN: usize = 32;
+
+    /// Call before decoding each address.
+    async fn next_address(&mut self) {
+        if self.decoded_this_turn == Self::ADDRESSES_PER_TURN {
+            self.decoded_this_turn = 0;
+            tokio::task::yield_now().await;
+        }
+        self.decoded_this_turn += 1;
+    }
+}
 
 /// Parses a receivable address with the lightwalletd validation messages.
 fn parse_compat_receivable_address(
