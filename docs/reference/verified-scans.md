@@ -1,0 +1,61 @@
+# Verify a shielded scan
+
+<!-- description: Check shielded payment and spend data against a block hash your wallet trusts independently. Learn what the proof covers and when to stop a scan. -->
+
+A wallet restoring from a backup needs to find payments it hasn’t seen yet. If a server changed the encrypted data for one payment, the wallet could miss it even if the starting tree was correct. An **authenticated scan** checks the data the wallet uses to recognize payments and spends before it updates your balance.
+
+## Where trust starts
+
+Choose a later block whose height and hash you know independently, for example from your own validating node. This block is the **anchor**. If the server supplies both the data and the only copy of the anchor, the wallet has no independent check on the chain it received.
+
+For example, with a trusted block at height 3,500,000, you can verify blocks 3,499,900 through 3,499,999. To include block 3,500,000 itself, you need a later anchor.
+
+## Choose a check
+
+- **Starting a restore at a known height?** [Verify the tree state](../architecture/wallet-data-plane.md#verify-a-historical-tree-state) to check where the scan begins. Use a wallet checkpoint for the starting tree sizes.
+- **Checking the payments themselves?** Verify the starting state and the shielded scan data for each block. This requires a native `ChainIndex` server [configured for proofs and full blocks](../runbooks/deploying.md#wallet-verification). The public lightwalletd endpoints don’t provide this API.
+
+## Which blocks can you verify?
+
+When a block has shielded activity, Zinder needs [proof data for every transaction](../architecture/wallet-data-plane.md#compact-witness-encoding) in that block. It can produce this data for transaction versions 4, 5, and 6.
+
+After the NU8 upgrade, **a block with both shielded activity and a version 7 transaction stops the scan**, even if that transaction is entirely transparent. Blocks without shielded activity need no transaction proofs.
+
+## Verify a range in Rust
+
+Enable `history-proofs` on `zinder-client` in the [Rust quickstart](integration-surfaces.md#quickstart). The client checks the [server’s capabilities](capabilities.md#native-index-capabilities) before requesting proofs. A server can offer proofs without covering every block. If any proof is missing, the call fails and returns no partial scan.
+
+Request up to 1,000 consecutive blocks in ascending order. The block before the range must be at or after Heartwood. For the Mainnet example above, supply the independently trusted hash of block 3,500,000.
+
+```rust
+use zinder_client::{
+    AuthenticatedScan, BlockHash, BlockHeight, BlockHeightRange, BlockId,
+    ChainIndex, HistoryAnchor, IndexerError, Network,
+};
+
+pub async fn verify_range(
+    index: &dyn ChainIndex,
+    trusted_hash: BlockHash,
+) -> Result<AuthenticatedScan, IndexerError> {
+    let checkpoint = BlockId::new(BlockHeight::new(3_500_000), trusted_hash);
+    let anchor = HistoryAnchor::new(Network::ZcashMainnet, checkpoint)?;
+    let range = BlockHeightRange::inclusive(
+        BlockHeight::new(3_499_900),
+        BlockHeight::new(3_499_999),
+    );
+    index.authenticated_scan(range, &anchor, None).await
+}
+```
+
+On success, call `into_parts()` on the returned scan to get `(prior, blocks, end)`.
+
+1. Compare `prior` with your wallet checkpoint, including the tree sizes.
+2. Scan `blocks` locally. Compare the resulting roots and sizes with `end` before saving progress.
+
+## If verification fails
+
+Keep your last verified checkpoint. If you get `IndexerError::AuthenticatedScanTooLarge`, retry with fewer blocks from the same starting height. A shorter range can’t fix an unsupported transaction. Don’t skip the block or save unverified progress.
+
+## What remains unchecked?
+
+A valid proof ties the [shielded scan fields](../architecture/wallet-data-plane.md#authenticate-a-shielded-scan) to your anchor. You still need to decide whether that anchor belongs to the current chain. The proof excludes transparent data, memos, fees, and transaction authorization.

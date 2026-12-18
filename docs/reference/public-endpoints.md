@@ -52,7 +52,7 @@ grpcurl -import-path crates/zinder-proto/proto/compat/lightwalletd \
 
 The reply contains a block `height` and `hash`. The height may have advanced since your status check. To verify the network over gRPC, replace `GetLatestBlock` with `GetLightdInfo` and look for `chainName` set to `test`.
 
-If `grpcurl` cannot find `service.proto`, check your working directory. You can also use the [protocol archive from a release](integration-surfaces.md#generate-bindings-from-a-pinned-release) and set `-import-path proto/compat/lightwalletd` from its extracted root.
+If `grpcurl` cannot find `service.proto`, check your working directory. You can also use the [protocol archive from a release](generating-bindings.md) and set `-import-path proto/compat/lightwalletd` from its extracted root.
 
 <a id="transports"></a>
 
@@ -60,7 +60,7 @@ If `grpcurl` cannot find `service.proto`, check your working directory. You can 
 
 Both hosts serve `CompactTxStreamer` over gRPC and [gRPC-Web](integration-surfaces.md#browser-wallets). They allow cross-origin gRPC-Web requests from any browser origin. Use HTTP/2 unless the host advertises HTTP/3 with `Alt-Svc`.
 
-The public servers offer lightwalletd only. For [post-quantum address lookups](lightwalletd-compatibility.md#post-quantum-addresses), use `wallet` on RocksDB. For native queries or an explorer, [run your own server](integration-surfaces.md#choose-a-protocol).
+The public servers offer lightwalletd only. For [post-quantum payments](post-quantum.md), check compact scans and address lookups separately. For native queries or an explorer, [run your own server](integration-surfaces.md#choose-a-protocol).
 
 ## Client guidance
 
