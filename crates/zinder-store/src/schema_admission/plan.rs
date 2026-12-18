@@ -338,8 +338,8 @@ impl MigrationStep {
 ///
 /// It holds the binary's schema (B), the floor it writes into a fresh store,
 /// and its contiguous chain of adjacent steps ending at B. A derived store
-/// declares its [`RebuildRequirements`] instead of steps. Each engine
-/// numbers its schemas independently.
+/// also declares the [`RebuildRequirements`] of the rebuild that replaces it
+/// where no step applies. Each engine numbers its schemas independently.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SchemaSupport {
     engine: StoreEngine,
@@ -356,9 +356,11 @@ impl SchemaSupport {
     /// the schema, with floors that never decrease and a last floor equal to
     /// the fresh floor. An online step keeps its predecessor's floor, and an
     /// online first step has a floor no higher than its source schema, the
-    /// highest floor a store at that schema can record. A derived store declares no steps: its writer
-    /// rebuilds it, with [`RebuildRequirements::new`] until
-    /// [`Self::with_rebuild_requirements`] declares measured ones.
+    /// highest floor a store at that schema can record.
+    ///
+    /// A derived store may declare steps as well. Its writer rebuilds it
+    /// from a schema no step starts at, with [`RebuildRequirements::new`]
+    /// until [`Self::with_rebuild_requirements`] declares measured ones.
     #[must_use]
     pub fn new(
         engine: StoreEngine,
@@ -387,11 +389,7 @@ impl SchemaSupport {
                 .compatibility
                 .permits_floor(first.compat_floor.min(first.from), first.compat_floor)
         });
-        let valid = compat_floor <= schema
-            && first_holds
-            && chained
-            && ends_at_binary
-            && (steps.is_empty() || !identity.is_derived());
+        let valid = compat_floor <= schema && first_holds && chained && ends_at_binary;
         valid.then(|| Self {
             engine,
             identity,

@@ -309,17 +309,23 @@ fn declarations_reject_gaps_lowered_floors_and_invalid_progress() -> TestResult 
             "B={binary} F={floor}"
         );
     }
-    assert_eq!(
-        SchemaSupport::new(
-            StoreEngine::RocksDb,
-            StoreIdentity::Wallet,
-            schema(2),
-            schema(1),
-            vec![step(1, 2, 1)?]
-        ),
-        None,
-        "derived stores are rebuilt, never migrated"
-    );
+    for identity in DERIVED {
+        assert!(
+            support(StoreEngine::RocksDb, identity, 2, 1, vec![step(1, 2, 1)?]).is_ok(),
+            "{identity:?} declares steps as the canonical store does"
+        );
+        assert_eq!(
+            SchemaSupport::new(
+                StoreEngine::RocksDb,
+                identity,
+                schema(3),
+                schema(1),
+                vec![step(1, 2, 1)?]
+            ),
+            None,
+            "{identity:?}: the chain stops below the binary"
+        );
+    }
     canonical_v3(StoreEngine::RocksDb).map(drop)
 }
 
@@ -919,39 +925,81 @@ fn assert_older_binary_waits_for_the_rebuild(
 }
 
 #[test]
-fn derived_stores_refuse_every_journal_after_identity_and_network() -> TestResult {
+fn derived_stores_admit_a_journal_only_as_an_unfinished_step() -> TestResult {
     let testnet = |identity| {
         StoreHeader::new(identity, Network::ZcashTestnet, schema(2), schema(2))
             .ok_or_else(|| "invalid header".to_owned())
     };
     for engine in ENGINES {
         for identity in DERIVED {
-            let context =
-                AdmissionContext::new(support(engine, identity, 2, 2, Vec::new())?, NETWORK);
-            for recorded in [
-                JournalState::Recorded(journal(1, 2, 1)?),
-                JournalState::Unreadable,
+            let context = with_every_input(AdmissionContext::new(
+                support(engine, identity, 2, 2, vec![step(1, 2, 2)?])?,
+                NETWORK,
+            ));
+            let (source, recorded) = (header(identity, 1, 1)?, journal(1, 2, 2)?);
+            let label = format!("{engine:?} {identity:?}");
+
+            // The step this binary declares continues where it stopped.
+            let resumed = context.assess(journaled(StoreContents::Header(source), recorded));
+            let actor = match engine {
+                StoreEngine::RocksDb => AdmissionRole::Writer,
+                StoreEngine::Postgres => AdmissionRole::SchemaOwner,
+            };
+            let plan = performed_plan(resumed.disposition(actor))?;
+            assert_eq!(plan.resumes(), Some(recorded), "{label}");
+            assert_eq!(
+                resumed.disposition(AdmissionRole::Reader),
+                Disposition::Wait(ReasonCode::MigrationInProgress),
+                "{label}"
+            );
+
+            // A journal the header does not continue, or one that cannot be
+            // read, stops every role with the journal's own recovery.
+            for (observation, remedy) in [
+                (
+                    journaled(StoreContents::Header(header(identity, 2, 2)?), recorded),
+                    Remedy::RecoverJournal,
+                ),
+                (
+                    StoreObservation::new(StoreContents::Header(source))
+                        .with_journal(JournalState::Unreadable),
+                    Remedy::RecoverJournal,
+                ),
             ] {
-                for found in [header(identity, 1, 1)?, header(identity, 2, 2)?] {
-                    let assessment = context.assess(
-                        StoreObservation::new(StoreContents::Header(found)).with_journal(recorded),
-                    );
-                    assert_refused_everywhere(
-                        &assessment,
-                        ReasonCode::RebuildRequired,
-                        Remedy::RebuildOnFreshPath,
-                    );
-                    assert_eq!(
-                        assessment.decision(),
-                        &AdmissionDecision::Refused(RefusalReason::RebuildRequired {
-                            cause: RebuildCause::UnexpectedJournal
-                        }),
-                        "{engine:?} {identity:?} {recorded:?}"
-                    );
-                }
+                assert_refused_everywhere(
+                    &context.assess(observation),
+                    ReasonCode::MigrationInProgress,
+                    remedy,
+                );
+            }
+
+            // No step runs on a generation that is still being built, or
+            // beside a staged one, so a journal there belongs to nothing.
+            let building = StoreObservation::from(
+                unfinished(source).with_journal(JournalState::Recorded(recorded)),
+            );
+            let beside_a_stage = journaled(StoreContents::Header(source), recorded)
+                .with_staged_generation(unfinished(header(identity, 2, 2)?));
+            for observation in [building, beside_a_stage] {
+                let assessment = context.assess(observation);
+                assert_eq!(
+                    assessment.decision(),
+                    &AdmissionDecision::Refused(RefusalReason::RebuildRequired {
+                        cause: RebuildCause::UnexpectedJournal
+                    }),
+                    "{label} {observation:?}"
+                );
+                assert_refused_everywhere(
+                    &assessment,
+                    ReasonCode::RebuildRequired,
+                    Remedy::RebuildOnFreshPath,
+                );
+            }
+
+            for found in [JournalState::Recorded(recorded), JournalState::Unreadable] {
                 let elsewhere = context.assess(
                     StoreObservation::new(StoreContents::Header(testnet(identity)?))
-                        .with_journal(recorded),
+                        .with_journal(found),
                 );
                 assert_refused_everywhere(
                     &elsewhere,
@@ -960,6 +1008,13 @@ fn derived_stores_refuse_every_journal_after_identity_and_network() -> TestResul
                 );
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_canonical_store_refuses_an_unfinished_rebuild() -> TestResult {
+    for engine in ENGINES {
         let canonical_context = AdmissionContext::new(canonical_v3(engine)?, NETWORK);
         for contents in [canonical(3, 3)?, StoreContents::Empty] {
             let fenced = canonical_context
@@ -970,6 +1025,54 @@ fn derived_stores_refuse_every_journal_after_identity_and_network() -> TestResul
                     cause: RebuildCause::UnexpectedRebuild
                 })
             );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_older_ready_derived_store_is_upgraded_by_a_declared_step() -> TestResult {
+    for engine in ENGINES {
+        for identity in DERIVED {
+            let label = format!("{engine:?} {identity:?}");
+            let older = header(identity, 1, 1)?;
+            let stepping = with_every_input(AdmissionContext::new(
+                support(engine, identity, 2, 2, vec![step(1, 2, 2)?])?,
+                NETWORK,
+            ));
+            let assessment = stepping.assess(StoreObservation::new(StoreContents::Header(older)));
+            let (actor, waiting) = match engine {
+                StoreEngine::RocksDb => (AdmissionRole::Writer, AdmissionRole::Reader),
+                StoreEngine::Postgres => (AdmissionRole::SchemaOwner, AdmissionRole::Writer),
+            };
+            let plan = performed_plan(assessment.disposition(actor))?;
+            assert_eq!((plan.source(), plan.resumes()), (older, None), "{label}");
+            assert_eq!(plan.target_schema(), schema(2), "{label}");
+            for role in [waiting, AdmissionRole::Reader] {
+                assert_eq!(
+                    assessment.disposition(role),
+                    Disposition::Wait(ReasonCode::MigrationRequired),
+                    "{label} {role:?}"
+                );
+            }
+
+            // A generation that never finished its build holds nothing a
+            // step could keep, and a binary with no step from the stored
+            // schema has no way to keep the data either. Both rebuild.
+            let rebuilding = [
+                (stepping, StoreObservation::from(unfinished(older))),
+                (
+                    derived_context(engine, identity, 2, 2)?,
+                    StoreObservation::new(StoreContents::Header(older)),
+                ),
+            ];
+            for (context, observation) in rebuilding {
+                assert_eq!(
+                    context.assess(observation).code(),
+                    Some(ReasonCode::RebuildRequired),
+                    "{label} {observation:?}"
+                );
+            }
         }
     }
     Ok(())
