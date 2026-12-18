@@ -105,7 +105,7 @@ pub enum Command {
 
 /// How the shared runtime names this service and reports its fatal failure.
 pub const SERVICE: ServiceIdentity = ServiceIdentity {
-    name: "zinder-explorer",
+    name: "explorer-query",
     default_ops_listen_addr: "127.0.0.1:9069",
     log_run_failure,
 };
@@ -177,7 +177,7 @@ pub async fn serve_supervised(
         .local_addr()
         .map_err(|source| RuntimeSupervisionError::GrpcServer { source })?;
     guard_public_grpc_bind(
-        "explorer.listen_addr",
+        "explorer_query.listen_addr",
         explorer_config.listen_addr,
         explorer_config.allow_public_bind,
         explorer_config.tls.as_ref(),

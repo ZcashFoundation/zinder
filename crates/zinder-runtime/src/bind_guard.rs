@@ -4,8 +4,8 @@
 //! configuration validation time. It allows loopback and private ranges.
 //! Public and unspecified plaintext binds require `security.allow_public_bind`
 //! and log a warning. Query, lightwalletd compatibility, and Explorer can
-//! also bind publicly by enabling `[query.tls]`, `[compat.tls]`, or
-//! `[explorer.tls]` through [`crate::guard_public_grpc_bind`].
+//! also bind publicly by enabling `[query.tls]`, `[lightwalletd.tls]`, or
+//! `[explorer_query.tls]` through [`crate::guard_public_grpc_bind`].
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 

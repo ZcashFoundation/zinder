@@ -371,7 +371,10 @@ fn print_config_rejects_a_zero_fence_convergence_timeout() -> eyre::Result<()> {
     let tempdir = tempdir()?;
 
     let output = projector_command()
-        .env("ZINDER_PROJECTOR__FENCE_CONVERGENCE_TIMEOUT_SECONDS", "0")
+        .env(
+            "ZINDER_WALLET_PROJECTOR__FENCE_CONVERGENCE_TIMEOUT_SECONDS",
+            "0",
+        )
         .args([
             "--print-config",
             "--network",
@@ -388,7 +391,9 @@ fn print_config_rejects_a_zero_fence_convergence_timeout() -> eyre::Result<()> {
     assert!(!output.status.success(), "{output:?}");
     let stderr = String::from_utf8(output.stderr)?;
     assert!(
-        stderr.contains("projector.fence_convergence_timeout_seconds must be greater than zero"),
+        stderr.contains(
+            "wallet_projector.fence_convergence_timeout_seconds must be greater than zero"
+        ),
         "{stderr}"
     );
     Ok(())
@@ -409,7 +414,7 @@ path = "{}"
 secondary_path = "{}"
 unsupported_path = "{}"
 
-[projector]
+[wallet_projector]
 reorg_window_blocks = 100
 "#,
             path_str(&tempdir.path().join("canonical"))?,
@@ -477,7 +482,7 @@ fn node_cli_flag_and_unknown_sections_are_rejected_while_sibling_node_is_tolerat
 
 fn projector_command() -> Command {
     let mut command = Command::new(zinder_testkit::bin_exe!("zinder"));
-    command.args(["run", "projector"]);
+    command.args(["run", "wallet-projector"]);
     command
 }
 
@@ -500,7 +505,7 @@ fn wallet_profiles_supply_omitted_retention_and_round_trip_printed_config() -> e
             command
                 .env_clear()
                 .args(["--print-config", "--network", "zcash-regtest"])
-                .env("ZINDER_DEPLOYMENT__PROFILE", profile);
+                .env("ZINDER_DEPLOYMENT__PRESET", profile);
             if let Some(full_blocks) = full_blocks {
                 command.env("ZINDER_STORAGE__FULL_BLOCKS", full_blocks);
             }
@@ -509,7 +514,7 @@ fn wallet_profiles_supply_omitted_retention_and_round_trip_printed_config() -> e
         let output = initial().output()?;
         assert!(output.status.success(), "{output:?}");
         let rendered = String::from_utf8(output.stdout)?;
-        assert!(rendered.contains(&format!("[deployment]\nprofile = \"{profile}\"")));
+        assert!(rendered.contains(&format!("[deployment]\npreset = \"{profile}\"")));
         if full_blocks == Some("true") {
             assert!(rendered.contains("full_blocks = true"), "{rendered}");
         }
@@ -623,7 +628,9 @@ fn data_dir_and_inline_bearer_tokens_work() -> eyre::Result<()> {
     assert!(
         stdout.contains(&format!(
             "secondary_path = \"{}\"",
-            custom_dir.join("canonical-secondary/projector").display()
+            custom_dir
+                .join("canonical-secondary/wallet-projector")
+                .display()
         )),
         "{stdout}"
     );
@@ -652,12 +659,12 @@ fn projector_tolerates_shared_storage_and_wallet_profile() -> eyre::Result<()> {
         .env("ZINDER_STORAGE__DATA_DIR", &custom_dir)
         .env("ZINDER_STORAGE__PATH", custom_dir.join("canonical"))
         .env("ZINDER_WALLET__SECONDARY_PATH", custom_dir.join("wsec"))
-        .env("ZINDER_DEPLOYMENT__PROFILE", "wallet")
+        .env("ZINDER_DEPLOYMENT__PRESET", "wallet")
         .output()?;
     assert!(shared_toleration.status.success(), "{shared_toleration:?}");
     let shared_stdout = String::from_utf8(shared_toleration.stdout)?;
     assert!(
-        shared_stdout.contains("profile = \"wallet\""),
+        shared_stdout.contains("preset = \"wallet\""),
         "{shared_stdout}"
     );
     assert!(
@@ -713,15 +720,15 @@ fn print_config_scales_build_defaults_from_container_budget_and_honors_overrides
 
     let overrides = [
         (
-            "ZINDER_PROJECTOR__BUILD__MAX_OUTPOINT_SORT_MEMORY_BYTES",
+            "ZINDER_WALLET_PROJECTOR__BUILD__MAX_OUTPOINT_SORT_MEMORY_BYTES",
             "123456789",
         ),
         (
-            "ZINDER_PROJECTOR__BUILD__MAX_SECONDARY_SORT_MEMORY_BYTES_PER_SORTER",
+            "ZINDER_WALLET_PROJECTOR__BUILD__MAX_SECONDARY_SORT_MEMORY_BYTES_PER_SORTER",
             "23456789",
         ),
         (
-            "ZINDER_PROJECTOR__BUILD__MAX_ACCOUNTED_REORG_UNDO_BYTES",
+            "ZINDER_WALLET_PROJECTOR__BUILD__MAX_ACCOUNTED_REORG_UNDO_BYTES",
             "3456789",
         ),
     ];

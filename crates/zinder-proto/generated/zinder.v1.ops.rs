@@ -11,8 +11,9 @@ pub struct ServerInfo {
     /// Network identifier: `zcash-mainnet`, `zcash-testnet`, or `zcash-regtest`.
     #[prost(string, tag = "1")]
     pub network: ::prost::alloc::string::String,
-    /// Service name. Stable diagnostic identifier such as `zinder-ingest`,
-    /// `zinder-query`, `zinder-compat-lightwalletd`, `zinder-explorer`.
+    /// Service name. Stable role identifier such as `ingest`, `wallet-projector`,
+    /// `query`, `lightwalletd`, `cipherscan`, `explorer-query`, or
+    /// `explorer-materializer`.
     #[prost(string, tag = "2")]
     pub service_name: ::prost::alloc::string::String,
     /// Service semantic version sourced from `CARGO_PKG_VERSION`.

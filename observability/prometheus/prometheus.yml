@@ -7,7 +7,7 @@ rule_files:
   - /etc/prometheus/rules/smoke/*.yml
 
 scrape_configs:
-  - job_name: "zinder-ingest"
+  - job_name: "ingest"
     scrape_interval: 5s
     scrape_timeout: 3s
     metrics_path: "/metrics"
@@ -15,9 +15,9 @@ scrape_configs:
       - targets: ["host.docker.internal:9190"]
         labels:
           stack: "zinder-local"
-          service: "zinder-ingest"
+          service: "ingest"
 
-  - job_name: "zinder-projector"
+  - job_name: "wallet-projector"
     scrape_interval: 5s
     scrape_timeout: 3s
     metrics_path: "/metrics"
@@ -25,9 +25,9 @@ scrape_configs:
       - targets: ["host.docker.internal:9194"]
         labels:
           stack: "zinder-local"
-          service: "zinder-projector"
+          service: "wallet-projector"
 
-  - job_name: "zinder-query"
+  - job_name: "query"
     scrape_interval: 5s
     scrape_timeout: 3s
     metrics_path: "/metrics"
@@ -35,9 +35,9 @@ scrape_configs:
       - targets: ["host.docker.internal:9193"]
         labels:
           stack: "zinder-local"
-          service: "zinder-query"
+          service: "query"
 
-  - job_name: "zinder-compat-lightwalletd"
+  - job_name: "lightwalletd"
     scrape_interval: 5s
     scrape_timeout: 3s
     metrics_path: "/metrics"
@@ -45,4 +45,4 @@ scrape_configs:
       - targets: ["host.docker.internal:9192"]
         labels:
           stack: "zinder-local"
-          service: "zinder-compat-lightwalletd"
+          service: "lightwalletd"

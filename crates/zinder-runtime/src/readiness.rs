@@ -170,7 +170,7 @@ pub enum ReadinessCause {
         covered: Option<u64>,
     },
     /// The wallet projector refused its next following transition because it
-    /// needs more logical bytes than `projector.follow.max_transition_logical_bytes`
+    /// needs more logical bytes than `wallet_projector.follow.max_transition_logical_bytes`
     /// allows. The projector stays parked with the wallet unchanged until it
     /// restarts with a larger limit or a later canonical event changes the
     /// transition.

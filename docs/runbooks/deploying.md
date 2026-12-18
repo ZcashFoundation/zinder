@@ -12,7 +12,7 @@ Zinder is in alpha. Pin an exact release, [match your client to the server](../r
 
 ## Step 1: Choose a preset
 
-Choose for the data your clients need. Set `--preset` on the command line or `ZINDER_DEPLOYMENT__PROFILE` in the environment. Every preset indexes the chain from block 1. Check [your wallet’s requirements](#which-wallets-an-endpoint-can-serve) before the first sync.
+Choose for the data your clients need. Set `--preset` on the command line or `ZINDER_DEPLOYMENT__PRESET` in the environment. Every preset indexes the chain from block 1. Check [your wallet’s requirements](#which-wallets-an-endpoint-can-serve) before the first sync.
 
 | On one host with RocksDB | What you get |
 | --- | --- |
@@ -87,7 +87,7 @@ If a fork exceeds the configured reorg window, PostgreSQL readers refuse request
 
 On PostgreSQL, [`light-wallet`](../reference/capabilities.md#capabilities-by-preset) serves lightwalletd and `ChainIndex`, including mempool queries. The `explorer` preset serves only canonical `ExplorerQuery` reads. Use RocksDB for `WalletIndex`, materialized views, or Cipherscan.
 
-A reader can face a managed load balancer without a reverse proxy beside it. Bind `compat.listen_addr` to the platform's container port, which needs `security.allow_public_bind = true`, and have the platform send cleartext HTTP/2 to it (on Cloud Run, name the container port `h2c`). Set `compat.public_status = true` to serve `GET /status` on that port, `compat.grpc_reflection = false` to keep the schema undiscoverable, `compat.trust_proxy_client_address = true` when the load balancer replaces the `x-zinder-client-address` header, and `observability.wallet_rpc_log_sampling_rate` to log each call's gRPC outcome. [Public status and reflection](../reference/configuration.md#public-status-and-reflection) and [Wallet RPC logs](../reference/configuration.md#wallet-rpc-logs) describe them.
+A reader can face a managed load balancer without a reverse proxy beside it. Bind `lightwalletd.listen_addr` to the platform's container port, which needs `security.allow_public_bind = true`, and have the platform send cleartext HTTP/2 to it (on Cloud Run, name the container port `h2c`). Set `lightwalletd.public_status = true` to serve `GET /status` on that port, `lightwalletd.grpc_reflection = false` to keep the schema undiscoverable, `lightwalletd.trust_proxy_client_address = true` when the load balancer replaces the `x-zinder-client-address` header, and `observability.wallet_rpc_log_sampling_rate` to log each call's gRPC outcome. [Public status and reflection](../reference/configuration.md#public-status-and-reflection) and [Wallet RPC logs](../reference/configuration.md#wallet-rpc-logs) describe them.
 
 Route each wallet connection to one reader, as [Service operations](../architecture/service-operations.md#route-each-wallet-connection-to-one-reader) describes. `zinder backup` does not apply to `postgres`; back up with your database provider's backups and with versioning on the segment bucket. [Configuration](../reference/configuration.md) lists every `ZINDER_STORAGE__POSTGRES__*` and `ZINDER_STORAGE__SEGMENT_STORE__*` setting.
 
@@ -154,7 +154,7 @@ The finished `wallet` stores include 32.49 GB of canonical data and 20.49 GB of 
 - Before the first build starts, give the Zinder volume at least **120 GB** of free space for `wallet` and **45 GB** for `light-wallet`. These figures add about 30 percent to the highest measured peak, for chain growth and the sampling interval.
 - The build consumes this space: the peak counts the stores and the temporary files together, so the volume needs no further free space on top of it. After the build, the space above the finished stores covers their growth with the chain, and the build peak grows with the chain too.
 - To check the sort files on your own data, read `peak_temporary_file_bytes` from the projector's [`wallet_projection_construction_complete`](../reference/metrics.md#structured-logs) log event. It adds up each sorter's own peak, and the sorters need not peak at the same moment, so treat it as a conservative allowance for sort files rather than their share of the disk peak. It leaves out the stores and the SST files staged on the same volume, so do not subtract it from a measured peak to find store usage. To measure total use of the volume, sample its disk usage during the build.
-- Do not size the volume from `projector.build.max_temporary_file_bytes_per_sorter`. That setting (192 GiB by default) stops a build when one sorter's temporary files would exceed it. It does not bound total disk use, because several sorters write temporary files at the same time, and the stores share the volume with them.
+- Do not size the volume from `wallet_projector.build.max_temporary_file_bytes_per_sorter`. That setting (192 GiB by default) stops a build when one sorter's temporary files would exceed it. It does not bound total disk use, because several sorters write temporary files at the same time, and the stores share the volume with them.
 - Allow at least **500 GB** of free space for the `explorer` preset with `--full-blocks`, including temporary files and growth. This is a planning allowance, not a measurement. The full-blocks option (`storage.full_blocks = true`, `raw_blob_policy = "all"`) stores a single Zstd-compressed copy of full consensus blocks plus 40-byte transaction slice descriptors (`ZSBLKB01` + `live_tail_raw_block`).
 
 Builds with less sort memory, and `--full-blocks` builds, have not been measured.
@@ -200,7 +200,7 @@ Both ports listen on this computer only. To serve another device, [set up TLS](e
 
 ### Connect a browser wallet
 
-Set `ZINDER_COMPAT__CORS_ORIGINS` to the wallet’s exact origin, including the port if it uses one, before starting Zinder. For example, run `export ZINDER_COMPAT__CORS_ORIGINS=https://wallet.example.org` in the first terminal. Then [configure TLS and check the browser request](exposing-over-tls.md#enable-browser-clients).
+Set `ZINDER_LIGHTWALLETD__CORS_ORIGINS` to the wallet’s exact origin, including the port if it uses one, before starting Zinder. For example, run `export ZINDER_LIGHTWALLETD__CORS_ORIGINS=https://wallet.example.org` in the first terminal. Then [configure TLS and check the browser request](exposing-over-tls.md#enable-browser-clients).
 
 <a id="what-you-deploy"></a>
 
@@ -212,10 +212,10 @@ In `deploy/docker-compose.yml`, `zinder-index` (`zinder index`) writes the canon
 | --- | --- | --- | --- |
 | `zinder serve` ops | Supervisor `/healthz`, `/readyz`, `/metrics` | `9108` | Default ops listener for `zinder serve` |
 | `zinder index` ops | Writer supervisor `/healthz`, `/readyz`, `/metrics` | `9105` | Default ops listener for `zinder index` (and standalone `zinder-ingest`) |
-| `zinder-compat-lightwalletd` | lightwalletd `CompactTxStreamer` gRPC + gRPC-Web | `9067` | All presets |
+| `zinder-lightwalletd` | lightwalletd `CompactTxStreamer` gRPC + gRPC-Web | `9067` | All presets |
 | `zinder-query` | [Native gRPC](../reference/integration-surfaces.md#match-your-client-to-the-server) | `9102` | `wallet` and `explorer` presets |
 | `zinder-explorer` | `ExplorerQuery` gRPC | `9068` | `explorer` preset |
-| `zinder-compat-cipherscan` | Cipherscan-compatible REST & WebSocket | `9070` | `explorer` preset |
+| `zinder-cipherscan` | Cipherscan-compatible REST & WebSocket | `9070` | `explorer` preset |
 
 When running individual roles directly via `zinder run <role>`, per-role standalone ops defaults remain `9105` (`ingest`), `9110` (`projector`), `9106` (`query`), `9107` (`compat-lightwalletd`), `9069` (`explorer`), `9108` (`compat-cipherscan`), and `9111` (`materializer`). The serving gRPC ports also serve `grpc.health.v1.Health` ([gRPC health](../reference/readiness.md#grpc-health)).
 
@@ -263,7 +263,7 @@ Use this path to connect Zinder to an **existing, synced Testnet node**. You nee
    head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' | sudo install -o root -g 10001 -m 0440 /dev/stdin /etc/zinder/control-secrets/checkpoint.token
    ```
 
-4. **Pull the signed image and start Zinder.** Add `-portable` to the tag for baseline x86-64. Keep `--no-build` to use the published image. The default profile is `wallet`. To change it, set `ZINDER_DEPLOYMENT__PROFILE` in the matching `zinder.env`. The optional `--profile observability` adds Prometheus on `19095` and Grafana on `13002`.
+4. **Pull the signed image and start Zinder.** Add `-portable` to the tag for baseline x86-64. Keep `--no-build` to use the published image. The default profile is `wallet`. To change it, set `ZINDER_DEPLOYMENT__PRESET` in the matching `zinder.env`. The optional `--profile observability` adds Prometheus on `19095` and Grafana on `13002`.
 
    ```bash
    export DEPLOY_VERSION=vX.Y.Z
@@ -344,7 +344,7 @@ A wallet-facing endpoint keeps all history from block 1, never a checkpoint star
 Every preset enforces this:
 
 - Ingest rejects `ingest.run_overrides.checkpoint_height` and refuses an existing store whose history starts after block 1.
-- The wallet-facing readers, `zinder-query` and `zinder-compat-lightwalletd`, refuse to serve a store that starts later.
+- The wallet-facing readers, `zinder-query` and `zinder-lightwalletd`, refuse to serve a store that starts later.
 - Edge-snapshot bootstrap refuses a snapshot whose first retained block is above block 1. Bootstrap only from a snapshot whose history starts at block 1.
 
 Following the chain cannot repair omitted history, so rebuild the store. [ADR-0014](../adrs/0014-consumer-neutral-wallet-data-plane.md) decision 3 records this contract. Only a hand-configured deployment with no preset can open a checkpointed store, and it is not wallet-facing.
@@ -385,6 +385,6 @@ connection limits. Keep operational, control, and observability ports private.
 
 ## What happens next
 
-- Do not restart `zinder-index` (or `zinder-ingest` / `zinder-projector`) while stores are constructing; a restart discards the unfinished build and starts over.
+- Do not restart `zinder-index` (or `zinder-ingest` / `zinder-wallet-projector`) while stores are constructing; a restart discards the unfinished build and starts over.
 - Follow construction progress and phases in [Initial sync](initial-sync.md) and `/readyz` causes in [Readiness](../reference/readiness.md).
 - For production VM setup with systemd, failover nodes, indexer mTLS, or Explorer, continue to [Deploying on a VM](deploying-on-a-vm.md).

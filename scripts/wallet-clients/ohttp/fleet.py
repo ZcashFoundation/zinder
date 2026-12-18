@@ -52,8 +52,8 @@ DATABASE = 'zinder'
 
 # The profile settings that name addresses of one deployment. Every other
 # setting in the profile reaches the readers unchanged.
-PROFILE_LISTEN = 'ZINDER_COMPAT__LISTEN_ADDR'
-PROFILE_TRUSTED = 'ZINDER_COMPAT__RANGE_ADMISSION__TRUSTED_AGGREGATOR_CIDRS'
+PROFILE_LISTEN = 'ZINDER_LIGHTWALLETD__LISTEN_ADDR'
+PROFILE_TRUSTED = 'ZINDER_LIGHTWALLETD__RANGE_ADMISSION__TRUSTED_AGGREGATOR_CIDRS'
 
 # Static addresses in each /28: dynamic allocation stays in the lower /29, so
 # Docker never hands the gateway's address to another container.
@@ -199,8 +199,8 @@ def compose_model(project, owner, net, files, profile):
     for name in READERS:
         ops = f'{core[name]}:{READER_OPS_PORT}'
         environment = dict(zinder_common(core['node']), ZINDER_STORAGE__POSTGRES__READ_URL_PATH=READ_URL_FILE,
-                           ZINDER_OPS__LISTEN_ADDR=ops, ZINDER_COMPAT__STALE_TIP_LIMIT_MS='0',
-                           ZINDER_COMPAT__PING_VERY_INSECURE='true')
+                           ZINDER_OPS__LISTEN_ADDR=ops, ZINDER_LIGHTWALLETD__STALE_TIP_LIMIT_MS='0',
+                           ZINDER_LIGHTWALLETD__PING_VERY_INSECURE='true')
         environment.update(apply_profile(profile, backend[name], gateway_ip))
         reader = zinder_service(['serve', '--readers-only', '--preset', 'light-wallet'], environment, ops)
         reader.update(
@@ -562,7 +562,7 @@ class Fleet:
             fixture_differences=[
                 'PostgreSQL runs on one container without TLS or a read replica',
                 'settled segments use a shared read-only filesystem volume instead of object storage',
-                'readers set ZINDER_COMPAT__STALE_TIP_LIMIT_MS=0 because Regtest mines only on request',
+                'readers set ZINDER_LIGHTWALLETD__STALE_TIP_LIMIT_MS=0 because Regtest mines only on request',
                 'the isolated readers enable Ping for delayed unary calls',
             ])
         text = json.dumps(receipt)

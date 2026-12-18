@@ -458,7 +458,7 @@ impl CompatProcess {
                 "[network]\nname = \"zcash-regtest\"\n[storage]\npath = \"{canonical}\"\n\
                  secondary_path = \"{}\"\nraw_blob_policy = \"{retention}\"\n{wallet_config}\n\
                  [ops]\nlisten_addr = \"127.0.0.1:0\"\n[ingest_control]\naddr = \"http://{control_addr}\"\n\
-                 [compat]\nserving = \"{serving}\"\nlisten_addr = \"127.0.0.1:0\"\n\
+                 [lightwalletd]\nserving = \"{serving}\"\nlisten_addr = \"127.0.0.1:0\"\n\
                  reorg_window_blocks = 100\nstale_tip_limit_ms = 0\n{origin_setting}\n{compat_settings}\n",
                 reader.display(),
             ),
@@ -531,7 +531,7 @@ async fn post_web_request(
 }
 
 async fn start_listener(config: &Path, log: &Path) -> Result<(SocketAddr, tokio::process::Child)> {
-    let mut child = crate::common::zinder_role_tokio_command("compat-lightwalletd")
+    let mut child = crate::common::zinder_role_tokio_command("lightwalletd")
         .arg("--config")
         .arg(config)
         .stderr(fs::File::create(log)?)

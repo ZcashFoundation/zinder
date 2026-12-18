@@ -83,13 +83,13 @@ pub struct ExplorerConfigOverrides {
     pub storage_path: Option<PathBuf>,
     /// Override for `storage.secondary_path`.
     pub secondary_path: Option<PathBuf>,
-    /// Override for `explorer.listen_addr`.
+    /// Override for `explorer_query.listen_addr`.
     pub listen_addr: Option<SocketAddr>,
     /// Override for `ops.listen_addr`.
     pub ops_listen_addr: Option<SocketAddr>,
-    /// Override for `explorer.bearer_token_path`.
+    /// Override for `explorer_query.bearer_token_path`.
     pub bearer_token_path: Option<PathBuf>,
-    /// Override for `explorer.wallet_query_endpoint`.
+    /// Override for `explorer_query.wallet_query_endpoint`.
     pub wallet_query_endpoint: Option<String>,
 }
 
@@ -195,16 +195,19 @@ fn load_explorer_config_from_loader(
         .with_override_path_if("storage.path", overrides.storage_path)?
         .with_override_path_if("storage.secondary_path", overrides.secondary_path)?
         .with_override_if(
-            "explorer.listen_addr",
+            "explorer_query.listen_addr",
             overrides.listen_addr.map(|addr| addr.to_string()),
         )?
-        .with_override_path_if("explorer.bearer_token_path", overrides.bearer_token_path)?
+        .with_override_path_if(
+            "explorer_query.bearer_token_path",
+            overrides.bearer_token_path,
+        )?
         .with_override_if(
             "ops.listen_addr",
             overrides.ops_listen_addr.map(|addr| addr.to_string()),
         )?
         .with_override_if(
-            "explorer.wallet_query_endpoint",
+            "explorer_query.wallet_query_endpoint",
             overrides.wallet_query_endpoint,
         )?
         .load()?;
@@ -241,7 +244,7 @@ pub fn explorer_config_toml(config: &ExplorerConfig) -> Result<String, ExplorerC
         observability: config.observability.clone(),
         security: SecuritySection::from_resolved(config.allow_public_bind),
         storage,
-        explorer: ExplorerSection {
+        explorer_query: ExplorerSection {
             listen_addr: Some(config.listen_addr.to_string()),
             tls: config.tls.as_ref().map(PublicGrpcTls::identity_section),
             grpc_web: Some(config.grpc_web),
@@ -281,24 +284,24 @@ pub fn resolve_explorer_config_from_raw(
     let (storage, postgres_reader, segment_store, postgres_section, segment_store_section) =
         resolve_explorer_storage_backend(storage_engine, &mut raw.storage)?;
     let listen_addr_text = raw
-        .explorer
+        .explorer_query
         .listen_addr
         .take()
         .unwrap_or_else(|| DEFAULT_LISTEN_ADDR.to_owned());
-    let listen_addr = parse_socket_addr("explorer.listen_addr", &listen_addr_text)?;
+    let listen_addr = parse_socket_addr("explorer_query.listen_addr", &listen_addr_text)?;
     let bearer_token_path = validate_optional_path(
-        raw.explorer.bearer_token_path.take(),
-        "explorer.bearer_token_path",
+        raw.explorer_query.bearer_token_path.take(),
+        "explorer_query.bearer_token_path",
     )?;
-    reject_wildcard_cors_with_bearer_token(&raw.explorer, bearer_token_path.as_deref())?;
+    reject_wildcard_cors_with_bearer_token(&raw.explorer_query, bearer_token_path.as_deref())?;
     let bearer_token = resolve_optional_bearer_token(
         bearer_token_path.as_deref(),
-        raw.explorer
+        raw.explorer_query
             .bearer_token
             .as_ref()
             .map(SecretInput::expose_secret),
-        "explorer.bearer_token_path",
-        "explorer.bearer_token",
+        "explorer_query.bearer_token_path",
+        "explorer_query.bearer_token",
     )?;
     let ops_listen_addr = resolve_ops_listen_addr(raw.ops)?;
     let allow_public_bind = resolve_allow_public_bind(SecuritySection {
@@ -309,9 +312,9 @@ pub fn resolve_explorer_config_from_raw(
         ),
     })?;
     let (client_address_source, tls) =
-        resolve_listener_tls(&mut raw.explorer, listen_addr, allow_public_bind)?;
+        resolve_listener_tls(&mut raw.explorer_query, listen_addr, allow_public_bind)?;
     guard_optional_serving_bind("ops.listen_addr", ops_listen_addr, allow_public_bind)?;
-    let wallet_query_endpoint = match raw.explorer.wallet_query_endpoint {
+    let wallet_query_endpoint = match raw.explorer_query.wallet_query_endpoint {
         Toggle::Defaulted | Toggle::Disabled => None,
         Toggle::Enabled(endpoint) => Some(endpoint.into_inner()),
     };
@@ -334,9 +337,9 @@ pub fn resolve_explorer_config_from_raw(
         segment_store_section,
         listen_addr,
         tls,
-        grpc_web: raw.explorer.grpc_web.unwrap_or(DEFAULT_GRPC_WEB),
-        cors_origins: raw.explorer.cors_origins,
-        response_compression: raw.explorer.response_compression,
+        grpc_web: raw.explorer_query.grpc_web.unwrap_or(DEFAULT_GRPC_WEB),
+        cors_origins: raw.explorer_query.cors_origins,
+        response_compression: raw.explorer_query.response_compression,
         ops_listen_addr,
         observability: raw.observability,
         allow_public_bind,
@@ -349,14 +352,14 @@ pub fn resolve_explorer_config_from_raw(
 }
 
 fn reject_wildcard_cors_with_bearer_token(
-    explorer: &ExplorerSection,
+    explorer_query: &ExplorerSection,
     bearer_token_path: Option<&Path>,
 ) -> Result<(), ConfigError> {
-    if explorer.cors_origins.allows_any_origin()
-        && (bearer_token_path.is_some() || explorer.bearer_token.is_some())
+    if explorer_query.cors_origins.allows_any_origin()
+        && (bearer_token_path.is_some() || explorer_query.bearer_token.is_some())
     {
         return Err(ConfigError::invalid(
-            "explorer.cors_origins requires specific origins when an Explorer bearer token is configured",
+            "explorer_query.cors_origins requires specific origins when an Explorer bearer token is configured",
         ));
     }
     Ok(())
@@ -373,10 +376,12 @@ fn resolve_listener_tls(
     let tls = section
         .tls
         .take()
-        .map(|section| PublicGrpcTls::resolve("explorer", section.into(), client_address_source))
+        .map(|section| {
+            PublicGrpcTls::resolve("explorer_query", section.into(), client_address_source)
+        })
         .transpose()?;
     guard_public_grpc_bind(
-        "explorer.listen_addr",
+        "explorer_query.listen_addr",
         listen_addr,
         allow_public_bind,
         tls.as_ref(),

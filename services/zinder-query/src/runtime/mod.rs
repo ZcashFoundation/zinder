@@ -104,7 +104,7 @@ pub enum Command {
 
 /// How the shared runtime names this service and reports its fatal failure.
 pub const SERVICE: ServiceIdentity = ServiceIdentity {
-    name: "zinder-query",
+    name: "query",
     default_ops_listen_addr: "127.0.0.1:9106",
     log_run_failure,
 };

@@ -199,7 +199,7 @@ loader, so the loader emits no `tree_hashing_final_roots` samples.
 Set `endpoint` to the client-facing lightwalletd URL. Choose a fixed birthday
 and end height at or below the build tip and use the same range across runs.
 Run this from a client that reaches the public listener. Add the applicable
-[TLS options](../services/zinder-bench/README.md#7-drive-wallet-shaped-load-at-an-endpoint) if
+[TLS options](../tools/zinder-bench/README.md#7-drive-wallet-shaped-load-at-an-endpoint) if
 the listener uses a private CA.
 
 ```bash

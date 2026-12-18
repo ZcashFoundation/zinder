@@ -41,13 +41,13 @@ Attach one persistent volume at `/var/lib/zinder`, sized per [Size your host](de
 | `ZINDER_NODE__AUTH__METHOD` | `cookie` (or `basic` / `none`) |
 | `ZINDER_NODE__AUTH__COOKIE` | Inline `user:password` cookie string (or `ZINDER_NODE__AUTH__PATH` for mounted files) |
 
-Set `ZINDER_OPS__LISTEN_ADDR=[::]:9108`, `ZINDER_QUERY__LISTEN_ADDR=[::]:9102`, `ZINDER_COMPAT__LISTEN_ADDR=[::]:9067`, and `ZINDER_SECURITY__ALLOW_PUBLIC_BIND=true` (plus `ZINDER_EXPLORER__LISTEN_ADDR=[::]:9068` and `ZINDER_CIPHERSCAN__LISTEN_ADDR=[::]:9070` for `--preset explorer`) when platform health probes or private networking reach listeners off container loopback.
+Set `ZINDER_OPS__LISTEN_ADDR=[::]:9108`, `ZINDER_QUERY__LISTEN_ADDR=[::]:9102`, `ZINDER_LIGHTWALLETD__LISTEN_ADDR=[::]:9067`, and `ZINDER_SECURITY__ALLOW_PUBLIC_BIND=true` (plus `ZINDER_EXPLORER_QUERY__LISTEN_ADDR=[::]:9068` and `ZINDER_CIPHERSCAN__LISTEN_ADDR=[::]:9070` for `--preset explorer`) when platform health probes or private networking reach listeners off container loopback.
 
 ### Optional variables
 
 | Variable | Effect |
 | --- | --- |
-| `ZINDER_DEPLOYMENT__PROFILE` | Preset (`light-wallet`, `wallet` default, or `explorer`; also selectable via `--preset`). |
+| `ZINDER_DEPLOYMENT__PRESET` | Preset (`light-wallet`, `wallet` default, or `explorer`; also selectable via `--preset`). |
 | `ZINDER_STORAGE__FULL_BLOCKS` | Set `true` (or pass `--full-blocks`) to retain all raw blocks and transactions locally (`raw_blob_policy = "all"`). |
 | `ZINDER_STORAGE__DATA_DIR` | Root persistent storage directory (defaults to `/var/lib/zinder`), from which canonical, wallet, secondary, checkpoint, and explorer paths derive. |
 | `ZINDER_NODE__INDEXER_GRPC_ADDR` | Optional node indexer gRPC URL (`http://...` or `https://...` for mTLS); falls back to JSON-RPC mempool polling when unset. |
@@ -129,7 +129,7 @@ See [Backups and Edge Snapshots](private-backups.md) for coherent `zinder backup
 
 `zinder serve` binds `/healthz` at T=0, monitors child processes and `/readyz`, and drains children for up to 20 seconds on `SIGTERM`. When a core role or the deployment's only reader exits unexpectedly, the supervisor **fails fast**: it drains the other roles and exits non-zero, so Railway or Kubernetes restarts the container cleanly.
 
-Beside `zinder-query`, `zinder-compat-lightwalletd`, `zinder-explorer`, `zinder-compat-cipherscan`, and `zinder-materializer` fail alone ([Core and bundled roles](../architecture/overview.md#core-and-bundled-roles)). When one exits, the other roles keep serving and the supervisor restarts it, waiting 1 second and doubling the wait for each further failure in a row. A stopped role closes its listener until it restarts; a stopped materializer stops updating the views. `/readyz` returns HTTP 503 while lightwalletd compatibility restarts, because the platform routes `:9067` behind it, and stays ready while the other roles restart. After 5 restarts in a row, a role stays down and reports why in `/readyz`; lightwalletd compatibility instead drains every role so the platform restarts the container. Alert on `zinder_supervisor_role_ready` and `zinder_supervisor_role_restarts_total` for each role whose port the platform routes to.
+Beside `zinder-query`, `zinder-lightwalletd`, `zinder-explorer`, `zinder-cipherscan`, and `zinder-materializer` fail alone ([Core and bundled roles](../architecture/overview.md#core-and-bundled-roles)). When one exits, the other roles keep serving and the supervisor restarts it, waiting 1 second and doubling the wait for each further failure in a row. A stopped role closes its listener until it restarts; a stopped materializer stops updating the views. `/readyz` returns HTTP 503 while lightwalletd compatibility restarts, because the platform routes `:9067` behind it, and stays ready while the other roles restart. After 5 restarts in a row, a role stays down and reports why in `/readyz`; lightwalletd compatibility instead drains every role so the platform restarts the container. Alert on `zinder_supervisor_role_ready` and `zinder_supervisor_role_restarts_total` for each role whose port the platform routes to.
 
 | Symptom | Cause | Container behavior | Action |
 | --- | --- | --- | --- |
@@ -157,13 +157,13 @@ If the writer still refuses the data after you fix the storage problem, [restore
 
 ### Wallet transition exceeds its logical-byte limit
 
-When a deep reorg or busy-address transition exceeds `projector.follow.max_transition_logical_bytes` (default `536870912`), the projector logs `wallet_projection_following_parked`, leaves the wallet unchanged, and reports `wallet_transition_limit_exceeded` (`required_bytes`, `configured_bytes`) on `/readyz`. Query and compat keep serving briefly, then return `SERVICE_NOT_READY`.
+When a deep reorg or busy-address transition exceeds `wallet_projector.follow.max_transition_logical_bytes` (default `536870912`), the projector logs `wallet_projection_following_parked`, leaves the wallet unchanged, and reports `wallet_transition_limit_exceeded` (`required_bytes`, `configured_bytes`) on `/readyz`. Query and compat keep serving briefly, then return `SERVICE_NOT_READY`.
 
-Recover by setting `ZINDER_PROJECTOR__FOLLOW__MAX_TRANSITION_LOGICAL_BYTES` well above `required_bytes` (at most `1073741824`) and redeploying, adding `1.5x` the added byte delta to container/pod RAM. If `required_bytes` exceeds `1073741824`, rebuild the wallet on a fresh volume and cut over.
+Recover by setting `ZINDER_WALLET_PROJECTOR__FOLLOW__MAX_TRANSITION_LOGICAL_BYTES` well above `required_bytes` (at most `1073741824`) and redeploying, adding `1.5x` the added byte delta to container/pod RAM. If `required_bytes` exceeds `1073741824`, rebuild the wallet on a fresh volume and cut over.
 
 ## Serve the Explorer from the same volume
 
-Pass `--preset explorer` (or set `ZINDER_DEPLOYMENT__PROFILE=explorer`) on `zinder serve` to add `zinder-materializer` (Explorer views), `zinder-explorer` (`ExplorerQuery` on `:9068`), and `zinder-compat-cipherscan` (`:9070`). Add RAM and disk beyond the 8 GB `wallet` minimum. To rebuild materialized views after a schema change, move `/var/lib/zinder/canonical/materialized-views` out of the canonical directory on the same volume and restart (`zinder-index` / `zinder serve`).
+Pass `--preset explorer` (or set `ZINDER_DEPLOYMENT__PRESET=explorer`) on `zinder serve` to add `zinder-materializer` (Explorer views), `zinder-explorer` (`ExplorerQuery` on `:9068`), and `zinder-cipherscan` (`:9070`). Add RAM and disk beyond the 8 GB `wallet` minimum. To rebuild materialized views after a schema change, move `/var/lib/zinder/canonical/materialized-views` out of the canonical directory on the same volume and restart (`zinder-index` / `zinder serve`).
 
 ## Standalone canonical writer (`zinder index`)
 

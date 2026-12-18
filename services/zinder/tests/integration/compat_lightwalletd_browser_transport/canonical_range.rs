@@ -15,13 +15,13 @@ use tonic::{
 };
 use tonic_web::GrpcWebLayer;
 use tower::{ServiceBuilder, ServiceExt as _};
-use zinder_compat_lightwalletd::LightwalletdGrpcAdapter;
 use zinder_core::{
     BlockHeight, BlockId, CompactBlock, CompactChainMetadata, CompactSaplingOutput,
     CompactSaplingSpend, CompactShieldedAction, CompactTransaction, CompactTransactionData,
     CompactTransparentInput, CompactTransparentOutput, Network, TransactionId,
     wire::encode_height_key_ascending,
 };
+use zinder_lightwalletd::LightwalletdGrpcAdapter;
 use zinder_proto::compat::lightwalletd::{
     self, CompactBlock as LwdCompactBlock, PoolType,
     compact_tx_streamer_client::CompactTxStreamerClient, compact_tx_streamer_server::SERVICE_NAME,

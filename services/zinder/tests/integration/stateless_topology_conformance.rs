@@ -20,13 +20,13 @@ use tokio_util::sync::CancellationToken;
 use toml::Value as TomlValue;
 use tonic::transport::Server;
 use tonic_web::GrpcWebLayer;
-use zinder_compat_cipherscan::{
+use zinder_cipherscan::{
     CipherscanMarketPriceEndpoints, CipherscanRestAdapter,
     runtime::{CipherscanConfig, serve_supervised},
 };
-use zinder_compat_lightwalletd::LightwalletdGrpcAdapter;
 use zinder_core::{BlockHeight, Network, TransactionId, wire::encode_zinder_native_chain_name};
 use zinder_explorer::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
+use zinder_lightwalletd::LightwalletdGrpcAdapter;
 use zinder_materialized_views::{MaterializedViewStore, MaterializedViewStoreOptions};
 use zinder_materializer::{MaterializedViewReplayConfig, MaterializedViewTailer};
 use zinder_proto::{
@@ -581,7 +581,7 @@ async fn spawn_cipherscan_ops(
     readiness: Readiness,
 ) -> eyre::Result<(SocketAddr, OpsEndpointHandle)> {
     let ops_handle = spawn_ops_endpoint_for(
-        zinder_compat_cipherscan::runtime::SERVICE.name,
+        zinder_cipherscan::runtime::SERVICE.name,
         Some("127.0.0.1:0".parse()?),
         env!("CARGO_PKG_VERSION"),
         encode_zinder_native_chain_name(Network::ZcashRegtest),

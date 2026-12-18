@@ -124,9 +124,9 @@ fn every_documented_env_var_name_is_accepted_by_zinder_config() -> Result<()> {
 #[test]
 fn compatibility_shutdown_timeouts_reject_zero_in_toml_and_environment() -> Result<()> {
     for field in ["grpc_drain_timeout_ms", "grpc_close_timeout_ms"] {
-        let path = format!("compat.{field}");
+        let path = format!("lightwalletd.{field}");
         let env_name = expected_env_var_name(&path);
-        let toml = format!("[compat]\n{field} = 0");
+        let toml = format!("[lightwalletd]\n{field} = 0");
         assert!(toml::from_str::<ZinderConfig>(&toml).is_err());
 
         let outcome = ConfigLoader::new()
@@ -167,8 +167,8 @@ fn dummy_value_for(toml_path: &str) -> &'static str {
         | "ingest_control.listen_addr"
         | "projector_control.listen_addr"
         | "query.listen_addr"
-        | "compat.listen_addr"
-        | "explorer.listen_addr"
+        | "lightwalletd.listen_addr"
+        | "explorer_query.listen_addr"
         | "cipherscan.listen_addr" => "127.0.0.1:9100",
         "security.allow_public_bind"
         | "storage.full_blocks"
@@ -177,11 +177,11 @@ fn dummy_value_for(toml_path: &str) -> &'static str {
         | "ingest.tree_state_densification.during_construction"
         | "ingest.tree_state_verification.enabled"
         | "query.trust_proxy_client_address"
-        | "compat.ping_very_insecure"
-        | "compat.public_status"
-        | "compat.grpc_reflection"
-        | "compat.trust_proxy_client_address"
-        | "explorer.trust_proxy_client_address" => "false",
+        | "lightwalletd.ping_very_insecure"
+        | "lightwalletd.public_status"
+        | "lightwalletd.grpc_reflection"
+        | "lightwalletd.trust_proxy_client_address"
+        | "explorer_query.trust_proxy_client_address" => "false",
         "storage.raw_blob_policy" => "none",
         "storage.engine" => "rocksdb",
         "storage.postgres.ssl_mode" => "verify-full",
@@ -192,8 +192,8 @@ fn dummy_value_for(toml_path: &str) -> &'static str {
         | "wallet.rocksdb.statistics_level" => "tickers",
         "ingest.tree_state_densification.selection" => "every-block",
         "ingest.run_overrides.coverage" => "explicit",
-        "deployment.profile" | "compat.serving" => "wallet",
-        "query.range_admission.client_key" | "compat.range_admission.client_key" => "connection",
+        "deployment.preset" | "lightwalletd.serving" => "wallet",
+        path if path.ends_with(".range_admission.client_key") => "connection",
         path if path.ends_with(".method") => "none",
         path if path.ends_with(".cors_origins") => "https://wallet.example",
         path if path.ends_with(".grpc_web") => "false",

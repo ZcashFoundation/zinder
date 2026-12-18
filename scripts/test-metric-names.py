@@ -16,7 +16,7 @@ REGISTER = re.compile(r"\b(counter|gauge|histogram)!\s*\(\s*")
 NAME_ARG = re.compile(r'("[^"]+"|[\w:]+|metric_names\.\w+\(\))\s*(?=[,)])')
 RPC_PAIR = re.compile(rf"RpcMetricNames::for_service\(\s*{QUOTED_NAME},\s*{QUOTED_NAME}")
 BUCKET_MATCHER = re.compile(r"set_buckets_for_metric\(\s*Matcher::(\w+)\(([^.]+)\.to_owned\(\)")
-BENCH = ROOT / "services/zinder-bench/src"
+BENCH = ROOT / "tools/zinder-bench/src"
 SMOKE = ROOT / "scripts/observability-smoke.sh"
 RECORDER = ROOT / "crates/zinder-runtime/src/metrics.rs"
 
@@ -41,7 +41,7 @@ def name_from_arg(arg, local_constants, constants):
 def metric_inventory():
     sources = {
         path: production_source(path)
-        for directory in ("crates", "services")
+        for directory in ("crates", "services", "plugins")
         for path in (ROOT / directory).glob("*/src/**/*.rs")
         if not path.stem.endswith("_tests") and path.stem != "tests"
     }

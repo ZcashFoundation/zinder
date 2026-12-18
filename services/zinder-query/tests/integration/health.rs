@@ -178,7 +178,7 @@ async fn spawn_readyz(readiness: &Readiness) -> Result<(SocketAddr, OpsEndpointH
     let handle = zinder_runtime::spawn_ops_endpoint(
         "127.0.0.1:0".parse()?,
         OpsServer {
-            service_name: "zinder-query",
+            service_name: "query",
             service_version: "0.0.0",
             network_name: "zcash-regtest",
             advertised_capabilities: Arc::from([]),

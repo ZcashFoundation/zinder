@@ -747,9 +747,9 @@ async fn explorer_query_serves_authenticated_browser_calls_when_configured() -> 
         std::fs::write(
             &config_file,
             if browser_enabled {
-                format!("[explorer]\ncors_origins = [\"{ALLOWED_ORIGIN}\"]\n")
+                format!("[explorer_query]\ncors_origins = [\"{ALLOWED_ORIGIN}\"]\n")
             } else {
-                "[explorer]\ngrpc_web = false\n".to_owned()
+                "[explorer_query]\ngrpc_web = false\n".to_owned()
             },
         )?;
         let incoming = TcpListener::bind("127.0.0.1:0").await?;
@@ -768,7 +768,7 @@ async fn explorer_query_serves_authenticated_browser_calls_when_configured() -> 
                 ..ExplorerConfigOverrides::default()
             },
             [(
-                "ZINDER_EXPLORER__BEARER_TOKEN".to_owned(),
+                "ZINDER_EXPLORER_QUERY__BEARER_TOKEN".to_owned(),
                 EXPLORER_TOKEN.to_owned(),
             )],
         )?;
@@ -910,7 +910,7 @@ async fn explorer_query_serves_server_info_over_tls() -> Result<()> {
             secondary_path: Some(secondary_path),
             ..ExplorerConfigOverrides::default()
         },
-        listener_identity_env("EXPLORER", &identity),
+        listener_identity_env("EXPLORER_QUERY", &identity),
     )?;
     let cancel = CancellationToken::new();
     let _cancel_on_drop = cancel.clone().drop_guard();
@@ -953,8 +953,8 @@ async fn tls_supervisor_reloads_files_and_keeps_plaintext_role_running() -> Resu
 
     let mut command = wallet_supervisor_command(&fixture, [query_addr, compat_addr])?;
     command
-        .env("ZINDER_COMPAT__TLS__CERT_PATH", &cert_path)
-        .env("ZINDER_COMPAT__TLS__KEY_PATH", &key_path);
+        .env("ZINDER_LIGHTWALLETD__TLS__CERT_PATH", &cert_path)
+        .env("ZINDER_LIGHTWALLETD__TLS__KEY_PATH", &key_path);
     #[cfg(not(target_os = "linux"))]
     drop(reservations);
     let child = command.spawn()?;
@@ -1114,9 +1114,9 @@ fn wallet_supervisor_command(
         )
         .env("ZINDER_QUERY__REORG_WINDOW_BLOCKS", &reorg_window)
         .env("ZINDER_QUERY__LISTEN_ADDR", query_addr.to_string())
-        .env("ZINDER_COMPAT__REORG_WINDOW_BLOCKS", &reorg_window)
-        .env("ZINDER_COMPAT__LISTEN_ADDR", compat_addr.to_string())
-        .env("ZINDER_COMPAT__STALE_TIP_LIMIT_MS", "0")
+        .env("ZINDER_LIGHTWALLETD__REORG_WINDOW_BLOCKS", &reorg_window)
+        .env("ZINDER_LIGHTWALLETD__LISTEN_ADDR", compat_addr.to_string())
+        .env("ZINDER_LIGHTWALLETD__STALE_TIP_LIMIT_MS", "0")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)

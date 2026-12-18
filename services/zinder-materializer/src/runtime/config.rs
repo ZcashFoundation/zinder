@@ -22,7 +22,7 @@ use zinder_store::RocksDbResourceBudget;
 use crate::{DEFAULT_EXPLORER_VIEWS_MIN_FREE_BYTES, MaterializerError};
 
 /// Service slug of the materializer's canonical secondary under a data directory.
-const CANONICAL_SECONDARY_SLUG: &str = "materializer";
+const CANONICAL_SECONDARY_SLUG: &str = "explorer-materializer";
 
 /// Resolved `zinder-materializer` configuration.
 #[derive(Clone, Debug)]
@@ -174,7 +174,7 @@ pub fn resolve_materializer_config_from_raw(
         ingest_control: resolve_ingest_control_reader(raw.ingest_control)?,
         retention: resolve_retention(raw.retention)?,
         min_free_bytes: raw
-            .materializer
+            .explorer_materializer
             .min_free_bytes
             .unwrap_or(DEFAULT_EXPLORER_VIEWS_MIN_FREE_BYTES),
         ops_listen_addr,
@@ -213,7 +213,7 @@ pub fn materializer_config_toml(
             ..IngestControlSection::default()
         },
         retention: RetentionSection::from_resolved(config.retention),
-        materializer: MaterializerSection {
+        explorer_materializer: MaterializerSection {
             min_free_bytes: Some(config.min_free_bytes),
         },
         ..ZinderConfig::default()
@@ -277,7 +277,7 @@ mod tests {
     fn the_free_space_floor_defaults_to_ten_gib_and_accepts_zero() -> Result<(), Box<dyn Error>> {
         assert!(rendered("", &[])?.contains("min_free_bytes = 10737418240"));
         assert!(
-            rendered("", &[("ZINDER_MATERIALIZER__MIN_FREE_BYTES", "0")])?
+            rendered("", &[("ZINDER_EXPLORER_MATERIALIZER__MIN_FREE_BYTES", "0")])?
                 .contains("min_free_bytes = 0")
         );
         Ok(())

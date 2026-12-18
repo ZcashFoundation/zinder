@@ -391,7 +391,7 @@ mod tests {
 
     fn admissions(section: &GrpcRangeAdmission) -> Result<Arc<RangeAdmissions>> {
         Ok(RangeAdmissions::new(
-            section.resolve("compat", ClientAddressSource::Connection, None)?,
+            section.resolve("lightwalletd", ClientAddressSource::Connection, None)?,
             ClientAddressSource::Connection,
             "lightwalletd",
         ))
@@ -571,8 +571,11 @@ mod tests {
 
     #[test]
     fn a_forwarding_header_never_makes_a_peer_a_trusted_aggregator() -> Result<()> {
-        let policy =
-            trusting("192.0.2.0/24")?.resolve("compat", ClientAddressSource::Connection, None)?;
+        let policy = trusting("192.0.2.0/24")?.resolve(
+            "lightwalletd",
+            ClientAddressSource::Connection,
+            None,
+        )?;
         let admissions =
             RangeAdmissions::new(policy, ClientAddressSource::ProxyHeader, "lightwalletd");
         let spoofed = range_request("198.51.100.1:50", Some("192.0.2.7:50"))?;
@@ -593,34 +596,34 @@ mod tests {
         let source = ClientAddressSource::Connection;
         for list in ["192.0.2.15", "192.0.2.0/24,", "0.0.0.0/0", "::/0"] {
             let error = trusting(list)?
-                .resolve("compat", source, None)
+                .resolve("lightwalletd", source, None)
                 .err()
                 .ok_or_else(|| eyre!("accepted {list:?}"))?;
             assert!(
                 error
                     .to_string()
-                    .contains("compat.range_admission.trusted_aggregator_cidrs requires"),
+                    .contains("lightwalletd.range_admission.trusted_aggregator_cidrs requires"),
                 "{error}"
             );
         }
         assert!(toml::from_str::<GrpcRangeAdmission>("trusted_aggregator_cidrs = \"\"").is_err());
-        let disabled = trusting("none")?.resolve("compat", source, None)?;
+        let disabled = trusting("none")?.resolve("lightwalletd", source, None)?;
         assert!(disabled.trusted_aggregators.is_empty());
         assert!(disabled.section().trusted_aggregator_cidrs.is_defaulted());
 
         let header = trusting("192.0.2.0/24")?
-            .resolve("compat", ClientAddressSource::ProxyHeader, None)
+            .resolve("lightwalletd", ClientAddressSource::ProxyHeader, None)
             .err()
             .ok_or_else(|| eyre!("accepted a forwarding header"))?;
         assert!(
             header
                 .to_string()
-                .contains("cannot be combined with compat.trust_proxy_client_address"),
+                .contains("cannot be combined with lightwalletd.trust_proxy_client_address"),
             "{header}"
         );
         let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
         let tls = PublicGrpcTls::resolve(
-            "compat",
+            "lightwalletd",
             QueryTlsSection {
                 cert_pem: Some(SecretInput::new(certified.cert.pem()).map_err(|e| eyre!(e))?),
                 key_pem: Some(
@@ -632,22 +635,22 @@ mod tests {
             source,
         )?;
         let with_tls = trusting("192.0.2.0/24")?
-            .resolve("compat", source, Some(&tls))
+            .resolve("lightwalletd", source, Some(&tls))
             .err()
             .ok_or_else(|| eyre!("accepted built-in TLS"))?;
         assert!(
             with_tls
                 .to_string()
-                .contains("cannot be combined with compat.tls"),
+                .contains("cannot be combined with lightwalletd.tls"),
             "{with_tls}"
         );
         assert!(
             GrpcRangeAdmission::default()
-                .resolve("compat", source, Some(&tls))
+                .resolve("lightwalletd", source, Some(&tls))
                 .is_ok()
         );
 
-        let policy = trusting("192.0.2.0/24")?.resolve("compat", source, None)?;
+        let policy = trusting("192.0.2.0/24")?.resolve("lightwalletd", source, None)?;
         let printed = toml::to_string(policy.section())?;
         assert!(
             printed.contains("trusted_aggregator_cidrs = \"[REDACTED]\""),

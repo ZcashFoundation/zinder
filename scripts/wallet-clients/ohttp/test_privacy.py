@@ -48,7 +48,7 @@ def exposition(counts, extra):
     rows += [f'zinder_wallet_rpc_requests_total{{surface="lightwalletd",method="{m}",grpc_code="{c}",'
              f'error_class="none"}} {n}' for (m, c), n in sorted(counts.items())]
     rows += ['# TYPE zinder_build_info gauge',
-             f'zinder_build_info{{service="zinder-query",version="0.40.1",git_commit="{ZINDER_COMMIT}",'
+             f'zinder_build_info{{service="query",version="0.40.1",git_commit="{ZINDER_COMMIT}",'
              'network="zcash-regtest"} 1',
              '# TYPE zinder_compat_visible_height gauge', f'zinder_compat_visible_height {TIP}',
              '# TYPE zinder_node_request_duration_seconds histogram',
@@ -86,7 +86,7 @@ class Sim:
         prior = Counter({privacy._label(pair): 1 for pair in privacy.PAIRS})
         self.counts = [Counter({tuple(k.split()): n for k, n in prior.items()}) for _ in READERS]
         self.labels = [list(labels), list(labels)]
-        self.env = ['PATH=/usr/bin', 'ZINDER_COMPAT__LISTEN_ADDR=10.0.0.1:9067']
+        self.env = ['PATH=/usr/bin', 'ZINDER_LIGHTWALLETD__LISTEN_ADDR=10.0.0.1:9067']
         if 'debug filter' in self.faults:
             self.env.append('RUST_LOG=debug')
         if 'explicit info' in self.faults:
@@ -166,7 +166,7 @@ class Sim:
                 logs.append(line('INFO', 'block served', height=height))
             if 'height label' in faults:
                 self.labels[READERS.index(name)].append(
-                    f'zinder_compat_tip_wait_total{{method="get_block",blocks_ahead="{height}"}} 1')
+                    f'zinder_lightwalletd_tip_wait_total{{method="get_block",blocks_ahead="{height}"}} 1')
             if 'address log' in faults:
                 logs.append(line('WARN', f'forwarded read refused from {GATEWAY}:53412'))
             if 'forwarded address' in faults:
@@ -328,7 +328,7 @@ class FaultTests(unittest.TestCase):
                  'txid log': 'INFO log line names a requested transaction ID',
                  'txid array log': 'INFO log line names a requested transaction ID',
                  'txid array label': 'zinder_compat_calls label names a requested transaction ID',
-                 'height label': 'zinder_compat_tip_wait_total label names a requested height',
+                 'height label': 'zinder_lightwalletd_tip_wait_total label names a requested height',
                  'peer label': 'has a per-call identifier label',
                  'ident label': 'label value looks like a per-call identifier'}
         for fault, reason in cases.items():

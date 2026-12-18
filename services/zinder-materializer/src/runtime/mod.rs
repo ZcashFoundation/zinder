@@ -98,7 +98,7 @@ impl From<Cli> for MaterializerConfigOverrides {
 
 /// How the shared runtime names this service and reports its fatal failure.
 pub const SERVICE: ServiceIdentity = ServiceIdentity {
-    name: "zinder-materializer",
+    name: "explorer-materializer",
     default_ops_listen_addr: "127.0.0.1:9111",
     log_run_failure,
 };

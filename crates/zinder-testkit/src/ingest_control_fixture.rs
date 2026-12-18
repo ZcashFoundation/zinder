@@ -287,7 +287,7 @@ impl IngestControl for IngestControlFixtureService {
         Ok(Response::new(ServerInfoResponse {
             server_info: Some(ops::ServerInfo {
                 network: encode_zinder_native_chain_name(self.network).to_owned(),
-                service_name: "zinder-ingest".to_owned(),
+                service_name: "ingest".to_owned(),
                 service_version: "test".to_owned(),
                 build_git_commit: "test".to_owned(),
                 capabilities: [

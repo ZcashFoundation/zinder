@@ -26,13 +26,13 @@ change under the [forward upgrade policy](../adrs/0004-storage-and-deployment-to
 clients must use the public APIs.
 
 **Experimental** interfaces can change during 1.x. These include
-`zinder.v1.explorer`, `explorer.*` capabilities, Cipherscan, and `zinder dev`.
+`zinder.v1.explorer`, `explorer_query.*` capabilities, Cipherscan, and `zinder dev`.
 
 ## Core vocabulary
 
 Zinder keeps three kinds of state apart. Canonical state is the chain as
 Zinder indexed it from the node. The wallet projection is query state that
-`zinder-projector` derives from canonical state for wallets. Materialized views
+`zinder-wallet-projector` derives from canonical state for wallets. Materialized views
 are optional explorer aggregates. Use `canonical`, `wallet projection`, and
 `materialized view` for these three things and for nothing else.
 
@@ -169,12 +169,12 @@ above, and brevity.
 | --- | --- |
 | `zinder` (`services/zinder`) | Unified CLI (`serve`, `index`, `run`, `snapshot`, `backup`, `config`, `healthcheck`) and preset supervisor shipped as the single release binary and OCI image |
 | `zinder-ingest` | Only canonical writer and owner of the live mempool |
-| `zinder-projector` | Only wallet projection writer |
+| `zinder-wallet-projector` | Only wallet projection writer |
 | `zinder-materializer` | Only materialized-view writer |
 | `zinder-query` | Native `ChainIndex` and `WalletIndex` gRPC server |
-| `zinder-compat-lightwalletd` | Lightwalletd-compatible `CompactTxStreamer` server |
+| `zinder-lightwalletd` | Lightwalletd-compatible `CompactTxStreamer` server |
 | `zinder-explorer` | Optional `ExplorerQuery` server |
-| `zinder-compat-cipherscan` | Optional Cipherscan-compatible REST and WebSocket adapter |
+| `zinder-cipherscan` | Optional Cipherscan-compatible REST and WebSocket adapter |
 
 [Architecture overview](overview.md) explains how they fit together and which roles each `--preset` (`light-wallet`, `wallet`, `explorer`) activates.
 
@@ -286,9 +286,9 @@ crates use their own types and convert at the service adapter.
 | Native chain API | `zinder_proto::v1::chain` | `ChainIndex` | `zinder-query` |
 | Native wallet API | `zinder_proto::v1::wallet` | `WalletIndex` | `zinder-query` |
 | Native explorer API | `zinder_proto::v1::explorer` | `ExplorerQuery` | `zinder-explorer` |
-| Private control APIs | `zinder_proto::v1::ingest` | `CanonicalControl`, `ProjectorControl`, `IngestControl` | `zinder-ingest`, `zinder-projector` |
+| Private control APIs | `zinder_proto::v1::ingest` | `CanonicalControl`, `ProjectorControl`, `IngestControl` | `zinder-ingest`, `zinder-wallet-projector` |
 | Shared operations messages | `zinder_proto::v1::ops` | `ServerInfo`, `ErrorReason`, readiness messages | Embedded in the surfaces above |
-| Lightwalletd compatibility | `zinder_proto::compat::lightwalletd` | `CompactTxStreamer` | `zinder-compat-lightwalletd` |
+| Lightwalletd compatibility | `zinder_proto::compat::lightwalletd` | `CompactTxStreamer` | `zinder-lightwalletd` |
 | Darkside test control | `zinder_proto::compat::lightwalletd` | `DarksideStreamer` | Standalone test servers |
 | Zebra indexer client | `zinder_proto::external::zebra_indexer_rpc` | `Indexer` (client only) | Called by `zinder-source` |
 

@@ -141,7 +141,7 @@ lists the version group and refusal rules.
    cargo nextest run --profile=ci \
      -p zinder-testkit -p zinder-source -p zinder-core -p zinder-ingest \
      -p zinder-query -p zinder-explorer -p zinder-materializer \
-     -p zinder-compat-cipherscan -p zinder-client
+     -p zinder-cipherscan -p zinder-client
    ```
 
 6. Check the independent Python lookup encoder and decoded-node comparisons

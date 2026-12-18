@@ -294,7 +294,7 @@ impl IngestRunOverridesSection {
     }
 }
 
-/// Raw `[projector]` configuration section.
+/// Raw `[wallet_projector]` configuration section.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProjectorSection {
@@ -313,7 +313,7 @@ pub struct ProjectorSection {
 }
 
 impl ProjectorSection {
-    /// Reports whether every field and subsection in `[projector]` is unset.
+    /// Reports whether every field and subsection in `[wallet_projector]` is unset.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.reorg_window_blocks.is_none()
@@ -323,7 +323,7 @@ impl ProjectorSection {
     }
 }
 
-/// Raw `[projector.build]` configuration subsection.
+/// Raw `[wallet_projector.build]` configuration subsection.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProjectorBuildSection {
@@ -360,7 +360,7 @@ impl ProjectorBuildSection {
     }
 }
 
-/// Raw `[projector.follow]` configuration subsection.
+/// Raw `[wallet_projector.follow]` configuration subsection.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProjectorFollowSection {
@@ -496,7 +496,7 @@ impl CompatServing {
     }
 }
 
-/// Raw `[compat]` configuration section.
+/// Raw `[lightwalletd]` configuration section.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CompatSection {
@@ -651,7 +651,7 @@ impl Default for CompatSection {
 }
 
 impl CompatSection {
-    /// Reports whether every field in `[compat]` equals its omitted default.
+    /// Reports whether every field in `[lightwalletd]` equals its omitted default.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.listen_addr.is_none()
@@ -689,7 +689,7 @@ impl CompatSection {
     }
 }
 
-/// Raw `[explorer]` configuration section.
+/// Raw `[explorer_query]` configuration section.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ExplorerSection {
@@ -723,7 +723,7 @@ pub struct ExplorerSection {
 }
 
 impl ExplorerSection {
-    /// Reports whether every field in `[explorer]` is unset.
+    /// Reports whether every field in `[explorer_query]` is unset.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.listen_addr.is_none()
@@ -738,7 +738,7 @@ impl ExplorerSection {
     }
 }
 
-/// Raw `[materializer]` configuration section.
+/// Raw `[explorer_materializer]` configuration section.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MaterializerSection {
@@ -748,7 +748,7 @@ pub struct MaterializerSection {
 }
 
 impl MaterializerSection {
-    /// Reports whether every field in `[materializer]` is unset.
+    /// Reports whether every field in `[explorer_materializer]` is unset.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.min_free_bytes.is_none()

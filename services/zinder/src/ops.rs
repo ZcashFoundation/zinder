@@ -825,23 +825,18 @@ mod tests {
 
         let mut output = String::new();
         let mut seen = HashSet::new();
-        append_prometheus_section(&mut output, query_metrics, "zinder-query", &mut seen);
-        append_prometheus_section(
-            &mut output,
-            compat_metrics,
-            "zinder-compat-lightwalletd",
-            &mut seen,
-        );
+        append_prometheus_section(&mut output, query_metrics, "query", &mut seen);
+        append_prometheus_section(&mut output, compat_metrics, "lightwalletd", &mut seen);
 
         assert!(output.contains(
-            "zinder_rocksdb_property{service=\"zinder-query\",cf=\"default\",store_role=\"canonical_secondary\"} 123"
+            "zinder_rocksdb_property{service=\"query\",cf=\"default\",store_role=\"canonical_secondary\"} 123"
         ));
         assert!(output.contains(
-            "zinder_rocksdb_property{service=\"zinder-compat-lightwalletd\",cf=\"default\",store_role=\"canonical_secondary\"} 456"
+            "zinder_rocksdb_property{service=\"lightwalletd\",cf=\"default\",store_role=\"canonical_secondary\"} 456"
         ));
         assert!(output.contains("zinder_child_ready{service=\"custom-query\",other=\"a,b\"} 1"));
-        assert!(output.contains("zinder_bare_counter{service=\"zinder-query\"} 42"));
-        assert!(output.contains("zinder_empty_braces{service=\"zinder-query\"} 7"));
+        assert!(output.contains("zinder_bare_counter{service=\"query\"} 42"));
+        assert!(output.contains("zinder_empty_braces{service=\"query\"} 7"));
         assert_eq!(
             output
                 .matches("# HELP zinder_rocksdb_property Sample RocksDB property.")

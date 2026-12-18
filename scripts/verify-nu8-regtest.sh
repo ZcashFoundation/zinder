@@ -528,16 +528,16 @@ start_zinder() {
     ZINDER_INGEST_CONTROL__ADDR="http://127.0.0.1:$ingest_port"
     ZINDER_INGEST_CONTROL__BEARER_TOKEN="$ingest_control_token"
     ZINDER_INGEST_CONTROL__CHECKPOINT_BEARER_TOKEN="$checkpoint_token"
-    ZINDER_COMPAT__LISTEN_ADDR="127.0.0.1:$compat_port"
-    ZINDER_COMPAT__STALE_TIP_LIMIT_MS=0
+    ZINDER_LIGHTWALLETD__LISTEN_ADDR="127.0.0.1:$compat_port"
+    ZINDER_LIGHTWALLETD__STALE_TIP_LIMIT_MS=0
     ZINDER_QUERY__LISTEN_ADDR="127.0.0.1:$query_port"
-    ZINDER_EXPLORER__LISTEN_ADDR="127.0.0.1:$explorer_port"
-    ZINDER_EXPLORER__WALLET_QUERY_ENDPOINT="http://127.0.0.1:$query_port"
+    ZINDER_EXPLORER_QUERY__LISTEN_ADDR="127.0.0.1:$explorer_port"
+    ZINDER_EXPLORER_QUERY__WALLET_QUERY_ENDPOINT="http://127.0.0.1:$query_port"
     ZINDER_CIPHERSCAN__LISTEN_ADDR="127.0.0.1:$cipherscan_port"
     ZINDER_CIPHERSCAN__EXPLORER_QUERY_ENDPOINT="http://127.0.0.1:$explorer_port"
     ZINDER_CIPHERSCAN__WALLET_QUERY_ENDPOINT="http://127.0.0.1:$query_port"
     ZINDER_OPS__LISTEN_ADDR="127.0.0.1:$ops_port"
-    ZINDER_MATERIALIZER__MIN_FREE_BYTES=1073741824
+    ZINDER_EXPLORER_MATERIALIZER__MIN_FREE_BYTES=1073741824
   )
   env "${settings[@]}" "$zinder_bin" serve --preset explorer --full-blocks --data-dir "$work/data" \
     >"$work/zinder.log" 2>&1 &
@@ -586,7 +586,7 @@ start_postgres_composition() {
     "$zinder_bin" index --preset light-wallet --data-dir "$work/pg-index" >"$work/pg-index.log" 2>&1 &
   pg_writer_pid=$!
   env "${common[@]}" ZINDER_STORAGE__POSTGRES__READ_URL="$url" \
-    ZINDER_COMPAT__LISTEN_ADDR="127.0.0.1:$pg_compat_port" ZINDER_COMPAT__STALE_TIP_LIMIT_MS=0 \
+    ZINDER_LIGHTWALLETD__LISTEN_ADDR="127.0.0.1:$pg_compat_port" ZINDER_LIGHTWALLETD__STALE_TIP_LIMIT_MS=0 \
     ZINDER_OPS__LISTEN_ADDR="127.0.0.1:$pg_reader_ops_port" \
     "$zinder_bin" serve --readers-only --preset light-wallet --data-dir "$work/pg-serve" \
     >"$work/pg-serve.log" 2>&1 &

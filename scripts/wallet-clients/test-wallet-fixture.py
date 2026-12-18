@@ -188,9 +188,9 @@ class FixtureTests(unittest.TestCase):
         for candidate, fixture, revision, ops, endpoint in (
                 (None, self.release, 'zinder_commit', 'compat_ops', 'lightwalletd'),
                 (self.candidate, self.overlay, 'source_commit', 'ops_endpoint', 'client_endpoint')):
-            health = {'service': 'zinder-compat-lightwalletd', 'network': 'zcash-regtest',
+            health = {'service': 'lightwalletd', 'network': 'zcash-regtest',
                       'git_commit': fixture[revision]}
-            for field, wrong in [('git_commit', 'f' * 40), ('network', 'zcash-testnet'), ('service', 'zinder-query')]:
+            for field, wrong in [('git_commit', 'f' * 40), ('network', 'zcash-testnet'), ('service', 'query')]:
                 with self.subTest(candidate=bool(candidate), field=field):
                     opener = Mock()
                     opener.open.return_value = io.BytesIO(json.dumps(dict(health, **{field: wrong})).encode())
@@ -207,7 +207,7 @@ class FixtureTests(unittest.TestCase):
         revision = self.release['zinder_commit']
         health = {'service': 'zinder', 'status': 'alive', 'network': 'zcash-regtest',
                   'git_commit': revision}
-        ready_bad = {'status': 'ready', 'roles': [{'role': 'compat-lightwalletd', 'ready': False, 'state': 'not_ready'}]}
+        ready_bad = {'status': 'ready', 'roles': [{'role': 'lightwalletd', 'ready': False, 'state': 'not_ready'}]}
 
         def opener_for(payloads):
             opener = Mock()
@@ -219,7 +219,7 @@ class FixtureTests(unittest.TestCase):
              self.assertRaisesRegex(ValueError, 'live service identity'):
             run(args)
 
-        ready_ok = {'status': 'ready', 'roles': [{'role': 'compat-lightwalletd', 'ready': True, 'state': 'ready'}]}
+        ready_ok = {'status': 'ready', 'roles': [{'role': 'lightwalletd', 'ready': True, 'state': 'ready'}]}
         opener_ok = opener_for([health, ready_ok])
         with patch.dict(run.__globals__, build_opener=Mock(return_value=opener_ok)), \
              self.assertRaises(StopIteration):

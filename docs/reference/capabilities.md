@@ -55,7 +55,7 @@ For example, `chain.read.compact_block_range_v1` gates
 The same `ServerInfo` also carries `contract_revision`, which increases when
 the meaning of an existing wire surface changes. A client can require a
 minimum revision as well as specific capabilities. `zinder-query` and
-`zinder-compat-lightwalletd` admit ingest control only at their own contract
+`zinder-lightwalletd` admit ingest control only at their own contract
 revision, so the runtimes of one deployment must share a revision; see
 [Upgrading the node](../runbooks/upgrading-the-node.md#before-you-start).
 
@@ -308,65 +308,65 @@ answers `ServerInfo`. For `ValuePoolSummary`, it also checks the wallet
 endpoint's advertised capabilities. It caches a successful probe for 60
 seconds. A probe has two seconds to connect and read the descriptor. When a
 probe fails, the Explorer omits the capability and can retry after five seconds. In the table, "wallet query" means
-`explorer.wallet_query_endpoint` is set, "views" means the Explorer
+`explorer_query.wallet_query_endpoint` is set, "views" means the Explorer
 materialized-view store is open (which requires a running
 `zinder-materializer`), and "canonical store" means the read-only canonical secondary
 for `storage.path` is open.
 
 | Capability | Gates | Advertised when |
 | --- | --- | --- |
-| `explorer.server_info_v1` | `ServerInfo` | Always |
-| `explorer.search_v1` | `Search` | Wallet query |
-| `explorer.mempool.summary_v1` | `MempoolSummary` | Wallet query |
-| `explorer.mempool.snapshot_v1` | `MempoolSnapshot` | Wallet query |
-| `explorer.mempool.activity_v1` | `MempoolActivity` | Wallet query |
-| `explorer.value_pool.summary_v1` | `ValuePoolSummary` | Wallet query that advertises `chain.read.chain_value_pools_at_tip_v1` |
-| `explorer.network_upgrade.status_v1` | `NetworkUpgradeStatus` | Wallet query |
-| `explorer.chain.reorg_history_v1` | `ChainReorgHistory` | Views |
-| `explorer.chain.displaced_block_history_v1` | `DisplacedBlockHistory` | Canonical store |
-| `explorer.chain.displaced_block_detail_v1` | `DisplacedBlockDetail` | Canonical store |
-| `explorer.transaction.detail_v1` | `TransactionDetail` | Views and wallet query |
-| `explorer.transaction.fees_v1` | Input values and paid fee on `TransactionDetail` | Views and wallet query |
-| `explorer.transaction.intrinsic_value_balances_v1` | `intrinsic_value_balances` on `TransactionDetail` and `TransactionHistory` | Views, wallet query, and canonical store |
-| `explorer.transaction.recent_v1` | `RecentTransactions` | Views and wallet query |
-| `explorer.transaction.component_summary_v1` | `TransactionComponentSummary` | Views and wallet query |
-| `explorer.transaction.history_v1` | `TransactionHistory` | Wallet query, canonical store, and complete transaction-history coverage matching the canonical tip |
-| `explorer.block.summary_v1` | `BlockSummariesInRange` | Views and wallet query |
-| `explorer.block.production_series_v1` | `BlockProductionSeries` | Views and canonical store |
-| `explorer.block.production_time_range_v1` | `BlockProductionInTimeRange` | Views, canonical store, and the block production time view covers the chain |
-| `explorer.block.detail_v1` | `BlockDetail` | Views and wallet query |
-| `explorer.block.transactions_v1` | `BlockTransactions` | Views, wallet query, and canonical store |
-| `explorer.block.final_note_commitment_roots_v1` | `final_note_commitment_roots` on `BlockTransactions` | Views, wallet query, and canonical store |
-| `explorer.block.activity_distribution_v1` | `BlockActivityDistribution` | Views and wallet query |
-| `explorer.commitment_root.search_v1` | `CommitmentRootSearch` | Views and canonical store |
-| `explorer.commitment_root.displaced_matches_v1` | Displaced matches and coverage on `CommitmentRootSearch` | Views and canonical store |
-| `explorer.transparent_address.activity_v1` | `TransparentAddressActivity` | Views and wallet query, and the address ranking is built |
-| `explorer.transparent_address.ranking_v1` | `TransparentAddressRanking` | Views and wallet query, and the address ranking is built |
-| `explorer.transparent_address.deltas_v1` | `TransparentAddressDeltas` | Views and wallet query |
-| `explorer.fee.summary_v1` | `FeeSummary` | Views and wallet query |
-| `explorer.fee.conventional_distribution_v1` | `ConventionalFeeDistribution` | Views and wallet query, and the distribution covers the chain |
-| `explorer.fee.paid_distribution_v1` | `PaidFeeDistribution` | Unadvertised. The materializer builds the `paid_fee_distribution` view, but `zinder-explorer` does not serve it |
-| `explorer.value_pool.flow_history_v1` | `ValuePoolFlowHistory` | Views and wallet query |
-| `explorer.value_pool.flow_events_in_range_v1` | `ValuePoolFlowEventsInRange` | Views and wallet query |
-| `explorer.value_pool.flow_summary_v1` | `ValuePoolFlowSummary` | Views and wallet query |
-| `explorer.value_pool.flow_amount_threshold_summary_v1` | `ValuePoolFlowAmountThresholdSummary` | Views and wallet query |
-| `explorer.value_pool.flow_rounded_amount_summary_v1` | `ValuePoolFlowRoundedAmountSummary` | Views and wallet query |
-| `explorer.value_pool.balance_history_v1` | `ValuePoolBalanceHistory` | Unadvertised. No runtime writes balance history |
-| `explorer.mempool.event_counts_v1` | `MempoolEventCounts` | Unadvertised. No runtime indexes mempool event counts |
-| `explorer.overview.snapshot_v1` | `OverviewSnapshot` | Views and wallet query |
-| `explorer.migration.overview_v1` | `MigrationOverview` | Views and wallet query |
-| `explorer.migration.cohorts_v1` | `MigrationCohorts` | Views and wallet query |
-| `explorer.migration.denominations_v1` | `MigrationDenominations` | Views and wallet query |
+| `explorer_query.server_info_v1` | `ServerInfo` | Always |
+| `explorer_query.search_v1` | `Search` | Wallet query |
+| `explorer_query.mempool.summary_v1` | `MempoolSummary` | Wallet query |
+| `explorer_query.mempool.snapshot_v1` | `MempoolSnapshot` | Wallet query |
+| `explorer_query.mempool.activity_v1` | `MempoolActivity` | Wallet query |
+| `explorer_query.value_pool.summary_v1` | `ValuePoolSummary` | Wallet query that advertises `chain.read.chain_value_pools_at_tip_v1` |
+| `explorer_query.network_upgrade.status_v1` | `NetworkUpgradeStatus` | Wallet query |
+| `explorer_query.chain.reorg_history_v1` | `ChainReorgHistory` | Views |
+| `explorer_query.chain.displaced_block_history_v1` | `DisplacedBlockHistory` | Canonical store |
+| `explorer_query.chain.displaced_block_detail_v1` | `DisplacedBlockDetail` | Canonical store |
+| `explorer_query.transaction.detail_v1` | `TransactionDetail` | Views and wallet query |
+| `explorer_query.transaction.fees_v1` | Input values and paid fee on `TransactionDetail` | Views and wallet query |
+| `explorer_query.transaction.intrinsic_value_balances_v1` | `intrinsic_value_balances` on `TransactionDetail` and `TransactionHistory` | Views, wallet query, and canonical store |
+| `explorer_query.transaction.recent_v1` | `RecentTransactions` | Views and wallet query |
+| `explorer_query.transaction.component_summary_v1` | `TransactionComponentSummary` | Views and wallet query |
+| `explorer_query.transaction.history_v1` | `TransactionHistory` | Wallet query, canonical store, and complete transaction-history coverage matching the canonical tip |
+| `explorer_query.block.summary_v1` | `BlockSummariesInRange` | Views and wallet query |
+| `explorer_query.block.production_series_v1` | `BlockProductionSeries` | Views and canonical store |
+| `explorer_query.block.production_time_range_v1` | `BlockProductionInTimeRange` | Views, canonical store, and the block production time view covers the chain |
+| `explorer_query.block.detail_v1` | `BlockDetail` | Views and wallet query |
+| `explorer_query.block.transactions_v1` | `BlockTransactions` | Views, wallet query, and canonical store |
+| `explorer_query.block.final_note_commitment_roots_v1` | `final_note_commitment_roots` on `BlockTransactions` | Views, wallet query, and canonical store |
+| `explorer_query.block.activity_distribution_v1` | `BlockActivityDistribution` | Views and wallet query |
+| `explorer_query.commitment_root.search_v1` | `CommitmentRootSearch` | Views and canonical store |
+| `explorer_query.commitment_root.displaced_matches_v1` | Displaced matches and coverage on `CommitmentRootSearch` | Views and canonical store |
+| `explorer_query.transparent_address.activity_v1` | `TransparentAddressActivity` | Views and wallet query, and the address ranking is built |
+| `explorer_query.transparent_address.ranking_v1` | `TransparentAddressRanking` | Views and wallet query, and the address ranking is built |
+| `explorer_query.transparent_address.deltas_v1` | `TransparentAddressDeltas` | Views and wallet query |
+| `explorer_query.fee.summary_v1` | `FeeSummary` | Views and wallet query |
+| `explorer_query.fee.conventional_distribution_v1` | `ConventionalFeeDistribution` | Views and wallet query, and the distribution covers the chain |
+| `explorer_query.fee.paid_distribution_v1` | `PaidFeeDistribution` | Unadvertised. The materializer builds the `paid_fee_distribution` view, but `zinder-explorer` does not serve it |
+| `explorer_query.value_pool.flow_history_v1` | `ValuePoolFlowHistory` | Views and wallet query |
+| `explorer_query.value_pool.flow_events_in_range_v1` | `ValuePoolFlowEventsInRange` | Views and wallet query |
+| `explorer_query.value_pool.flow_summary_v1` | `ValuePoolFlowSummary` | Views and wallet query |
+| `explorer_query.value_pool.flow_amount_threshold_summary_v1` | `ValuePoolFlowAmountThresholdSummary` | Views and wallet query |
+| `explorer_query.value_pool.flow_rounded_amount_summary_v1` | `ValuePoolFlowRoundedAmountSummary` | Views and wallet query |
+| `explorer_query.value_pool.balance_history_v1` | `ValuePoolBalanceHistory` | Unadvertised. No runtime writes balance history |
+| `explorer_query.mempool.event_counts_v1` | `MempoolEventCounts` | Unadvertised. No runtime indexes mempool event counts |
+| `explorer_query.overview.snapshot_v1` | `OverviewSnapshot` | Views and wallet query |
+| `explorer_query.migration.overview_v1` | `MigrationOverview` | Views and wallet query |
+| `explorer_query.migration.cohorts_v1` | `MigrationCohorts` | Views and wallet query |
+| `explorer_query.migration.denominations_v1` | `MigrationDenominations` | Views and wallet query |
 
 These explorer capabilities are defined on the wire but a Zinder deployment never advertises them:
 
-- `explorer.fee.paid_distribution_v1`
-- `explorer.value_pool.balance_history_v1`
-- `explorer.mempool.event_counts_v1`
+- `explorer_query.fee.paid_distribution_v1`
+- `explorer_query.value_pool.balance_history_v1`
+- `explorer_query.mempool.event_counts_v1`
 
-`explorer.search_v1`, `explorer.transparent_address.activity_v1`,
-`explorer.transparent_address.deltas_v1`, `explorer.transparent_address.ranking_v1`,
-and `explorer.transaction.detail_v1` take and return tagged lock hashes and
+`explorer_query.search_v1`, `explorer_query.transparent_address.activity_v1`,
+`explorer_query.transparent_address.deltas_v1`, `explorer_query.transparent_address.ranking_v1`,
+and `explorer_query.transaction.detail_v1` take and return tagged lock hashes and
 name post-quantum keys.
 
 [Explorer plane](../architecture/explorer-plane.md) describes what each

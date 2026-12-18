@@ -126,17 +126,17 @@ pub enum RoleSection {
     Ingest,
     /// `[retention]`.
     Retention,
-    /// `[materializer]`.
+    /// `[explorer_materializer]`.
     Materializer,
-    /// `[projector]`.
+    /// `[wallet_projector]`.
     Projector,
     /// `[projector_control]`.
     ProjectorControl,
     /// `[query]`.
     Query,
-    /// `[compat]`.
+    /// `[lightwalletd]`.
     Compat,
-    /// `[explorer]`.
+    /// `[explorer_query]`.
     Explorer,
     /// `[cipherscan]`.
     Cipherscan,
@@ -287,40 +287,42 @@ impl ServiceRole {
                     },
                 },
             },
-            Self::Projector => RoleDefinition {
-                name: "projector",
-                summary: "Wallet projection writer",
-                service: zinder_projector::runtime::SERVICE,
-                tier: RoleTier::Core,
-                kind: RoleKind::Writer,
-                entry_point: |args| {
-                    Box::pin(zinder_projector::runtime::run_process_from_args(
-                        zinder_projector::runtime::SERVICE.name,
-                        args,
-                    ))
-                },
-                startup_gate: StartupGateRule::WalletPrimaryReady,
-                startup_stage: Some(StartupStage::CatchingUpWalletProjection),
-                exit_policy: ExitPolicy::StopDeployment,
-                readiness: ReadinessRule::FollowsFailureScope,
-                reports_served_chain: false,
-                advertises_capabilities: false,
-                config: RoleConfig {
-                    sections: &[RoleSection::Projector, RoleSection::ProjectorControl],
-                    serves: None,
-                    calls: &[InternalEndpoint::IngestControl],
-                    fit: role_wiring::projector,
-                    validate: |raw| {
-                        let loaded =
-                            zinder_projector::runtime::resolve_projector_config_from_raw(raw)
-                                .map_err(|error| error.to_string())?;
-                        zinder_projector::runtime::projector_config_toml(&loaded)
-                            .map_err(|error| error.to_string())
+            Self::Projector => {
+                RoleDefinition {
+                    name: "wallet-projector",
+                    summary: "Wallet projection writer",
+                    service: zinder_wallet_projector::runtime::SERVICE,
+                    tier: RoleTier::Core,
+                    kind: RoleKind::Writer,
+                    entry_point: |args| {
+                        Box::pin(zinder_wallet_projector::runtime::run_process_from_args(
+                            zinder_wallet_projector::runtime::SERVICE.name,
+                            args,
+                        ))
                     },
-                },
-            },
+                    startup_gate: StartupGateRule::WalletPrimaryReady,
+                    startup_stage: Some(StartupStage::CatchingUpWalletProjection),
+                    exit_policy: ExitPolicy::StopDeployment,
+                    readiness: ReadinessRule::FollowsFailureScope,
+                    reports_served_chain: false,
+                    advertises_capabilities: false,
+                    config: RoleConfig {
+                        sections: &[RoleSection::Projector, RoleSection::ProjectorControl],
+                        serves: None,
+                        calls: &[InternalEndpoint::IngestControl],
+                        fit: role_wiring::projector,
+                        validate: |raw| {
+                            let loaded =
+                            zinder_wallet_projector::runtime::resolve_projector_config_from_raw(raw)
+                                .map_err(|error| error.to_string())?;
+                            zinder_wallet_projector::runtime::projector_config_toml(&loaded)
+                                .map_err(|error| error.to_string())
+                        },
+                    },
+                }
+            }
             Self::Materializer => RoleDefinition {
-                name: "materializer",
+                name: "explorer-materializer",
                 summary: "Materialized-view writer for the Explorer",
                 service: zinder_materializer::runtime::SERVICE,
                 tier: RoleTier::Bundled,
@@ -387,14 +389,14 @@ impl ServiceRole {
                 },
             },
             Self::CompatLightwalletd => RoleDefinition {
-                name: "compat-lightwalletd",
+                name: "lightwalletd",
                 summary: "Lightwalletd-compatible gRPC reader",
-                service: zinder_compat_lightwalletd::runtime::SERVICE,
+                service: zinder_lightwalletd::runtime::SERVICE,
                 tier: RoleTier::Bundled,
                 kind: RoleKind::Reader,
                 entry_point: |args| {
-                    Box::pin(zinder_compat_lightwalletd::runtime::run_process_from_args(
-                        zinder_compat_lightwalletd::runtime::SERVICE.name,
+                    Box::pin(zinder_lightwalletd::runtime::run_process_from_args(
+                        zinder_lightwalletd::runtime::SERVICE.name,
                         args,
                     ))
                 },
@@ -414,15 +416,16 @@ impl ServiceRole {
                     calls: &[InternalEndpoint::IngestControl],
                     fit: role_wiring::compat_lightwalletd,
                     validate: |raw| {
-                        let loaded = zinder_compat_lightwalletd::runtime::resolve_lightwalletd_config_from_raw(raw)
-                            .map_err(|error| error.to_string())?;
-                        zinder_compat_lightwalletd::runtime::lightwalletd_config_toml(&loaded)
+                        let loaded =
+                            zinder_lightwalletd::runtime::resolve_lightwalletd_config_from_raw(raw)
+                                .map_err(|error| error.to_string())?;
+                        zinder_lightwalletd::runtime::lightwalletd_config_toml(&loaded)
                             .map_err(|error| error.to_string())
                     },
                 },
             },
             Self::Explorer => RoleDefinition {
-                name: "explorer",
+                name: "explorer-query",
                 summary: "Explorer materialized-view gRPC reader",
                 service: zinder_explorer::runtime::SERVICE,
                 tier: RoleTier::Bundled,
@@ -453,42 +456,41 @@ impl ServiceRole {
                     },
                 },
             },
-            Self::CompatCipherscan => {
-                RoleDefinition {
-                    name: "compat-cipherscan",
-                    summary: "Cipherscan-compatible REST adapter",
-                    service: zinder_compat_cipherscan::runtime::SERVICE,
-                    tier: RoleTier::Bundled,
-                    kind: RoleKind::Reader,
-                    entry_point: |args| {
-                        Box::pin(zinder_compat_cipherscan::runtime::run_process_from_args(
-                            zinder_compat_cipherscan::runtime::SERVICE.name,
-                            args,
-                        ))
+            Self::CompatCipherscan => RoleDefinition {
+                name: "cipherscan",
+                summary: "Cipherscan-compatible REST adapter",
+                service: zinder_cipherscan::runtime::SERVICE,
+                tier: RoleTier::Bundled,
+                kind: RoleKind::Reader,
+                entry_point: |args| {
+                    Box::pin(zinder_cipherscan::runtime::run_process_from_args(
+                        zinder_cipherscan::runtime::SERVICE.name,
+                        args,
+                    ))
+                },
+                startup_gate: StartupGateRule::None,
+                startup_stage: None,
+                exit_policy: ExitPolicy::RestartBesideCoreReader,
+                readiness: ReadinessRule::FollowsFailureScope,
+                reports_served_chain: false,
+                advertises_capabilities: false,
+                config: RoleConfig {
+                    sections: &[RoleSection::Cipherscan],
+                    serves: None,
+                    calls: &[
+                        InternalEndpoint::ExplorerQuery,
+                        InternalEndpoint::WalletQuery,
+                    ],
+                    fit: role_wiring::compat_cipherscan,
+                    validate: |raw| {
+                        let loaded =
+                            zinder_cipherscan::runtime::resolve_cipherscan_config_from_raw(raw)
+                                .map_err(|error| error.to_string())?;
+                        zinder_cipherscan::runtime::cipherscan_config_toml(&loaded)
+                            .map_err(|error| error.to_string())
                     },
-                    startup_gate: StartupGateRule::None,
-                    startup_stage: None,
-                    exit_policy: ExitPolicy::RestartBesideCoreReader,
-                    readiness: ReadinessRule::FollowsFailureScope,
-                    reports_served_chain: false,
-                    advertises_capabilities: false,
-                    config: RoleConfig {
-                        sections: &[RoleSection::Cipherscan],
-                        serves: None,
-                        calls: &[
-                            InternalEndpoint::ExplorerQuery,
-                            InternalEndpoint::WalletQuery,
-                        ],
-                        fit: role_wiring::compat_cipherscan,
-                        validate: |raw| {
-                            let loaded = zinder_compat_cipherscan::runtime::resolve_cipherscan_config_from_raw(raw)
-                            .map_err(|error| error.to_string())?;
-                            zinder_compat_cipherscan::runtime::cipherscan_config_toml(&loaded)
-                                .map_err(|error| error.to_string())
-                        },
-                    },
-                }
-            }
+                },
+            },
         }
     }
 

@@ -375,7 +375,7 @@ def readiness(path, pins, engine, release):
             if name == "serve":
                 roles = entry.get("roles")
                 require(isinstance(roles, list), f"{engine}: invalid serve roles")
-                for required_role in ("query", "compat-lightwalletd"):
+                for required_role in ("query", "lightwalletd"):
                     require(any(
                         isinstance(role_entry, dict)
                         and role_entry.get("role") == required_role

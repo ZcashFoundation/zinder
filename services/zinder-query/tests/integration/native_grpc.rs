@@ -2775,7 +2775,7 @@ impl StaticIngestControl {
         Self {
             server_info: Some(ops::ServerInfo {
                 network: "zcash-regtest".to_owned(),
-                service_name: "zinder-ingest".to_owned(),
+                service_name: "ingest".to_owned(),
                 service_version: "test".to_owned(),
                 build_git_commit: "test".to_owned(),
                 capabilities: [

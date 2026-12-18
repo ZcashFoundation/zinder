@@ -94,14 +94,14 @@ def reader_command(binary, environment):
     key = str(binary)
     if key not in _UNIFIED_READER_CAPABLE:
         probe = subprocess.run(
-            [key, "run", "compat-lightwalletd", "--help"],
+            [key, "run", "lightwalletd", "--help"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             env=environment,
             check=False,
         )
         _UNIFIED_READER_CAPABLE[key] = probe.returncode == 0
-    return [binary, "run", "compat-lightwalletd"] if _UNIFIED_READER_CAPABLE[key] else [binary]
+    return [binary, "run", "lightwalletd"] if _UNIFIED_READER_CAPABLE[key] else [binary]
 
 
 def start_reader(stack, name, binary, scratch, evidence, ready, environment, cpu_list):
@@ -234,8 +234,8 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", required=True, help="baseline zinder (or legacy zinder-compat-lightwalletd) binary")
-    parser.add_argument("--candidate", required=True, help="candidate zinder (or legacy zinder-compat-lightwalletd) binary")
+    parser.add_argument("--baseline", required=True, help="baseline zinder (or legacy zinder-lightwalletd) binary")
+    parser.add_argument("--candidate", required=True, help="candidate zinder (or legacy zinder-lightwalletd) binary")
     parser.add_argument("--bench", default="zinder-bench", help="benchmark client")
     parser.add_argument("--writer", default="wallet-reader-fixture", help="fixture writer example")
     parser.add_argument("--output", required=True, type=Path, help="new directory for reports and raw observations")

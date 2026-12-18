@@ -398,7 +398,7 @@ fn apply_deployment_profile(
     config: &mut ZinderConfig,
     storage_engine: StorageEngine,
 ) -> Result<(), ConfigError> {
-    let profile = config.deployment.profile;
+    let profile = config.deployment.preset;
     if let Some(profile) = profile {
         match (storage_engine, profile) {
             (StorageEngine::Rocksdb, DeploymentProfile::LightWallet) => {
@@ -565,7 +565,7 @@ pub fn resolve_query_config_from_raw(
     let (node, node_fallbacks) = resolve_query_nodes(network, config.node, config.node_fallbacks)?;
 
     Ok(QueryConfig {
-        profile: config.deployment.profile,
+        profile: config.deployment.preset,
         network,
         storage: stores.storage,
         postgres: stores.postgres,
@@ -630,7 +630,7 @@ fn resolve_query_stores(
             )
             .into());
         }
-        let wallet_configured = config.deployment.profile == Some(DeploymentProfile::Wallet)
+        let wallet_configured = config.deployment.preset == Some(DeploymentProfile::Wallet)
             || !config.wallet.is_empty();
         let wallet_section = std::mem::take(&mut config.wallet.postgres);
         let postgres_section = std::mem::take(&mut config.storage.postgres);

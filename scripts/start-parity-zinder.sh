@@ -75,8 +75,8 @@ if [ -z "${writer_restored}" ]; then
 fi
 
 # The mined Regtest timestamps predate the outage by years.
-ZINDER_COMPAT__STALE_TIP_LIMIT_MS=0 ZINDER_STORAGE__RAW_BLOB_POLICY=all \
-  ./target/release/zinder run compat-lightwalletd --network zcash-regtest \
+ZINDER_LIGHTWALLETD__STALE_TIP_LIMIT_MS=0 ZINDER_STORAGE__RAW_BLOB_POLICY=all \
+  ./target/release/zinder run lightwalletd --network zcash-regtest \
   --canonical-primary-path .tmp/parity-store \
   --canonical-secondary-root .tmp/parity-secondary-compat-canonical \
   --wallet-primary-path .tmp/parity-wallet-store \

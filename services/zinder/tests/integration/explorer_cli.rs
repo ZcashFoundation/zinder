@@ -69,7 +69,7 @@ fn print_config_accepts_explorer_bearer_token_path() -> eyre::Result<()> {
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8(output.stdout)?;
     let stderr = String::from_utf8(output.stderr)?;
-    assert!(stdout.contains("[explorer]"), "{stdout}");
+    assert!(stdout.contains("[explorer_query]"), "{stdout}");
     assert!(
         stdout.contains(&format!(
             "bearer_token_path = \"{}\"",
@@ -93,11 +93,14 @@ fn cors_origins_reject_wildcard_with_inline_or_file_bearer_auth() -> eyre::Resul
     for origin in ["*", "https://explorer.example"] {
         fs::write(
             &config_path,
-            format!("[explorer]\ncors_origins = [\"{origin}\"]\n"),
+            format!("[explorer_query]\ncors_origins = [\"{origin}\"]\n"),
         )?;
         for (name, configured_token) in [
-            ("ZINDER_EXPLORER__BEARER_TOKEN", token),
-            ("ZINDER_EXPLORER__BEARER_TOKEN_PATH", path_str(&token_path)?),
+            ("ZINDER_EXPLORER_QUERY__BEARER_TOKEN", token),
+            (
+                "ZINDER_EXPLORER_QUERY__BEARER_TOKEN_PATH",
+                path_str(&token_path)?,
+            ),
         ] {
             let output = zinder_explorer_command()
                 .env_clear()
@@ -112,7 +115,7 @@ fn cors_origins_reject_wildcard_with_inline_or_file_bearer_auth() -> eyre::Resul
             if origin == "*" {
                 assert!(!output.status.success(), "{stdout}");
                 assert!(
-                    stderr.contains("explorer.cors_origins requires specific origins"),
+                    stderr.contains("explorer_query.cors_origins requires specific origins"),
                     "{stderr}"
                 );
             } else {
@@ -135,9 +138,9 @@ fn wallet_serving_explorer_image_config_resolves() -> eyre::Result<()> {
             "ZINDER_STORAGE__SECONDARY_PATH",
             "/var/lib/zinder/explorer/secondary",
         )
-        .env("ZINDER_EXPLORER__LISTEN_ADDR", "[::]:9068")
+        .env("ZINDER_EXPLORER_QUERY__LISTEN_ADDR", "[::]:9068")
         .env(
-            "ZINDER_EXPLORER__WALLET_QUERY_ENDPOINT",
+            "ZINDER_EXPLORER_QUERY__WALLET_QUERY_ENDPOINT",
             "http://127.0.0.1:9102",
         )
         .env("ZINDER_OPS__LISTEN_ADDR", "[::]:9069")
@@ -295,11 +298,11 @@ async fn runtime_starts_without_materialized_view_store_and_omits_materialized_v
 }
 
 fn zinder_explorer_command() -> Command {
-    crate::common::zinder_role_command("explorer")
+    crate::common::zinder_role_command("explorer-query")
 }
 
 fn zinder_explorer_tokio_command() -> TokioCommand {
-    let mut command = crate::common::zinder_role_tokio_command("explorer");
+    let mut command = crate::common::zinder_role_tokio_command("explorer-query");
     command.stdout(Stdio::null()).stderr(Stdio::null());
     command
 }
@@ -317,7 +320,7 @@ name = "zcash-regtest"
 path = "{}"
 secondary_path = "{}"
 
-[explorer]
+[explorer_query]
 listen_addr = "{}"
 wallet_query_endpoint = "http://127.0.0.1:1"
 
@@ -361,7 +364,10 @@ fn data_dir_and_inline_bearer_token_work_with_redaction() -> eyre::Result<()> {
         .args(["--print-config"])
         .env("ZINDER_NETWORK__NAME", "zcash-regtest")
         .env("ZINDER_STORAGE__DATA_DIR", &custom_dir)
-        .env("ZINDER_EXPLORER__BEARER_TOKEN", "explorer-inline-secret")
+        .env(
+            "ZINDER_EXPLORER_QUERY__BEARER_TOKEN",
+            "explorer-inline-secret",
+        )
         .env("ZINDER_INGEST__SOURCE", "zebra-json-rpc")
         .output()?;
     assert!(output.status.success(), "{output:?}");
@@ -387,10 +393,13 @@ fn data_dir_and_inline_bearer_token_work_with_redaction() -> eyre::Result<()> {
         .args(["--print-config"])
         .env("ZINDER_NETWORK__NAME", "zcash-regtest")
         .env(
-            "ZINDER_EXPLORER__BEARER_TOKEN_PATH",
+            "ZINDER_EXPLORER_QUERY__BEARER_TOKEN_PATH",
             scratch.path().join("tok"),
         )
-        .env("ZINDER_EXPLORER__BEARER_TOKEN", "explorer-inline-secret")
+        .env(
+            "ZINDER_EXPLORER_QUERY__BEARER_TOKEN",
+            "explorer-inline-secret",
+        )
         .output()?;
     assert!(!conflict.status.success(), "{conflict:?}");
     let stderr = String::from_utf8(conflict.stderr)?;

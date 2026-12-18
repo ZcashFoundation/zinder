@@ -388,8 +388,8 @@ if [[ -n "$compose_contract" ]]; then
     def allowed_profile($value):
       ($value == "light-wallet" or $value == "wallet" or $value == "explorer");
     def profile_matches($index_env; $serve_env):
-      (($index_env.ZINDER_DEPLOYMENT__PROFILE // null) as $ip
-       | ($serve_env.ZINDER_DEPLOYMENT__PROFILE // null) as $sp
+      (($index_env.ZINDER_DEPLOYMENT__PRESET // null) as $ip
+       | ($serve_env.ZINDER_DEPLOYMENT__PRESET // null) as $sp
        | ($ip == $sp) and ($ip == null or allowed_profile($ip)));
     def clean_runtime_env($env):
       (($env // {}) | keys | all((startswith("DEPLOY_") | not) and . != "ZINDER_PRESET"));
@@ -402,9 +402,9 @@ if [[ -n "$compose_contract" ]]; then
     and ($services | has("zinder-serve"))
     and ([
         "zinder-ingest",
-        "zinder-projector",
+        "zinder-wallet-projector",
         "zinder-query",
-        "zinder-compat-lightwalletd",
+        "zinder-lightwalletd",
         "zinder-explorer",
         "zinder-history-publisher"
       ] | all(. as $legacy | ($services | has($legacy) | not)))
@@ -416,7 +416,7 @@ if [[ -n "$compose_contract" ]]; then
       ))
     and all($services[];
       ((.environment // {}) | keys | all(
-        (startswith("ZINDER_COMPAT__SHIELDED_HISTORY__") | not)
+        (startswith("ZINDER_LIGHTWALLETD__SHIELDED_HISTORY__") | not)
         and (startswith("ZINDER_HISTORY_PUBLISHER__") | not)
       )))
     and ($services["state-init"].user == "0:0")
@@ -475,9 +475,9 @@ if [[ -n "$compose_contract" ]]; then
     and (($services["zinder-serve"].environment // {}) | keys | all(startswith("ZINDER_NODE__INDEXER_TLS__") | not))
     and (($services["zinder-serve"].environment // {}) | keys | all(test("^ZINDER_NODE_FALLBACKS__.*__INDEXER_TLS__") | not))
     and ($services["zinder-serve"].environment.ZINDER_OPS__LISTEN_ADDR == "[::]:9108")
-    and ($services["zinder-serve"].environment.ZINDER_COMPAT__LISTEN_ADDR == "[::]:9067")
+    and ($services["zinder-serve"].environment.ZINDER_LIGHTWALLETD__LISTEN_ADDR == "[::]:9067")
     and ($services["zinder-serve"].environment.ZINDER_QUERY__LISTEN_ADDR == "[::]:9102")
-    and ($services["zinder-serve"].environment.ZINDER_EXPLORER__LISTEN_ADDR == "[::]:9068")
+    and ($services["zinder-serve"].environment.ZINDER_EXPLORER_QUERY__LISTEN_ADDR == "[::]:9068")
     and ($services["zinder-serve"].environment.ZINDER_CIPHERSCAN__LISTEN_ADDR == "[::]:9070")
     and ($services["zinder-serve"].environment.ZINDER_SECURITY__ALLOW_PUBLIC_BIND == "true")
     and ($services["zinder-serve"].healthcheck | exact_healthcheck(["--addr", "127.0.0.1:9108"]))
@@ -1029,7 +1029,7 @@ EOF
       <<< "$binary_export_stage" | sort
   )"
   if [[ "$exported_binary_catalog" != "$configured_release_images" ]] \
-    || grep -Eq 'zinder-(bench|compat-cipherscan|proto-codegen|ingest|projector|query|compat-lightwalletd|explorer)' <<< "$binary_export_stage" \
+    || grep -Eq 'zinder-(bench|cipherscan|proto-codegen|ingest|wallet-projector|query|lightwalletd|explorer)' <<< "$binary_export_stage" \
     || ! grep -Fq 'ARG RUST_VERSION=1.100.0' "$dockerfile" \
     || ! grep -Eq '^ARG RUST_IMAGE_DIGEST=sha256:[0-9a-f]{64}$' "$dockerfile" \
     || ! grep -Eq '^ARG DEBIAN_IMAGE_DIGEST=sha256:[0-9a-f]{64}$' "$dockerfile" \
@@ -1200,7 +1200,7 @@ EOF
     exit 1
   fi
 
-  if grep -Eq 'FROM .* AS zinder-(ingest|projector|query|compat-lightwalletd|explorer|canonical-runtime|wallet-serving|wallet-serving-explorer)$' "$dockerfile"; then
+  if grep -Eq 'FROM .* AS zinder-(ingest|wallet-projector|query|lightwalletd|explorer|canonical-runtime|wallet-serving|wallet-serving-explorer)$' "$dockerfile"; then
     cat >&2 <<'EOF'
 release admission rejected: deploy/Dockerfile must not declare legacy
 per-service or split single-volume release stages.

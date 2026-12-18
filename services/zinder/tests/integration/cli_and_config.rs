@@ -85,12 +85,12 @@ fn pir_check_reports_invalid_origins_without_echoing_them() -> eyre::Result<()> 
 fn run_subcommand_accepts_every_role() -> eyre::Result<()> {
     for role in [
         "ingest",
-        "projector",
-        "materializer",
+        "wallet-projector",
+        "explorer-materializer",
         "query",
-        "compat-lightwalletd",
-        "explorer",
-        "compat-cipherscan",
+        "lightwalletd",
+        "explorer-query",
+        "cipherscan",
     ] {
         let output = zinder_command(&["run", role, "--help"]).output()?;
         assert!(
@@ -111,12 +111,12 @@ fn role_startup_distinguishes_config_sources_from_observability_settings() -> ey
         .ok_or_else(|| eyre::eyre!("non-UTF-8 config path"))?;
     for role in [
         "ingest",
-        "projector",
-        "materializer",
+        "wallet-projector",
+        "explorer-materializer",
         "query",
-        "compat-lightwalletd",
-        "explorer",
-        "compat-cipherscan",
+        "lightwalletd",
+        "explorer-query",
+        "cipherscan",
     ] {
         let output = zinder_command(&["run", role, "--config", missing_path]).output()?;
         assert!(!output.status.success(), "{role}");
@@ -256,7 +256,7 @@ fn light_wallet_serve_print_config_renders_the_response_pools() -> eyre::Result<
         "--print-config",
     ])
     .env(
-        "ZINDER_COMPAT__FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT",
+        "ZINDER_LIGHTWALLETD__FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT",
         "1024",
     )
     .output()?;
@@ -307,7 +307,7 @@ fn serve_and_index_print_config_follow_preset_precedence() -> eyre::Result<()> {
         cfg_str,
         "--print-config",
     ])
-    .env("ZINDER_DEPLOYMENT__PROFILE", "light-wallet")
+    .env("ZINDER_DEPLOYMENT__PRESET", "light-wallet")
     .output()?;
     assert!(
         serve_out.status.success(),
@@ -315,7 +315,7 @@ fn serve_and_index_print_config_follow_preset_precedence() -> eyre::Result<()> {
         String::from_utf8_lossy(&serve_out.stderr)
     );
     let serve_toml = String::from_utf8_lossy(&serve_out.stdout);
-    assert!(serve_toml.contains("profile = \"wallet\""), "{serve_toml}");
+    assert!(serve_toml.contains("preset = \"wallet\""), "{serve_toml}");
     assert!(serve_toml.contains("full_blocks = true"), "{serve_toml}");
     assert!(serve_toml.contains(dir_str), "{serve_toml}");
 
@@ -336,16 +336,16 @@ fn serve_and_index_print_config_follow_preset_precedence() -> eyre::Result<()> {
         String::from_utf8_lossy(&index_out.stderr)
     );
     let index_toml = String::from_utf8_lossy(&index_out.stdout);
-    assert!(
-        index_toml.contains("profile = \"explorer\""),
-        "{index_toml}"
-    );
+    assert!(index_toml.contains("preset = \"explorer\""), "{index_toml}");
     assert!(
         index_toml.contains("[storage.materialized_views.rocksdb]"),
         "{index_toml}"
     );
-    assert!(index_toml.contains("[projector]"), "{index_toml}");
-    assert!(index_toml.contains("[materializer]"), "{index_toml}");
+    assert!(index_toml.contains("[wallet_projector]"), "{index_toml}");
+    assert!(
+        index_toml.contains("[explorer_materializer]"),
+        "{index_toml}"
+    );
     assert!(index_toml.contains("127.0.0.1:9105"), "{index_toml}");
 
     let index_lw_out = zinder_command(&[
@@ -361,7 +361,10 @@ fn serve_and_index_print_config_follow_preset_precedence() -> eyre::Result<()> {
     .output()?;
     assert!(index_lw_out.status.success());
     let index_lw_toml = String::from_utf8_lossy(&index_lw_out.stdout);
-    assert!(!index_lw_toml.contains("[projector]"), "{index_lw_toml}");
+    assert!(
+        !index_lw_toml.contains("[wallet_projector]"),
+        "{index_lw_toml}"
+    );
     Ok(())
 }
 
@@ -418,7 +421,7 @@ fn explorer_print_config_preserves_cors_origins_and_redacts_urls() -> eyre::Resu
             "[network]\nname = \"zcash-regtest\"\n\n",
             "[storage]\ndata_dir = \"{}\"\n\n",
             "[node]\njson_rpc_addr = \"http://127.0.0.1:18232\"\n\n",
-            "[explorer]\nwallet_query_endpoint = \"http://exp-user:exp-secret@127.0.0.1:9102/?tok=wq-secret#frag\"\n",
+            "[explorer_query]\nwallet_query_endpoint = \"http://exp-user:exp-secret@127.0.0.1:9102/?tok=wq-secret#frag\"\n",
             "cors_origins = [\"https://explorer.example\"]\n\n",
             "[cipherscan]\n",
             "explorer_query_endpoint = \"http://cs-exp:cs-exp-secret@127.0.0.1:9068/?k=1\"\n",
@@ -474,7 +477,7 @@ fn explorer_print_config_preserves_cors_origins_and_redacts_urls() -> eyre::Resu
         let printed: toml::Table = toml::from_str(&stdout)?;
         for (role, origin) in [
             ("query", "https://wallet.example"),
-            ("explorer", "https://explorer.example"),
+            ("explorer_query", "https://explorer.example"),
         ] {
             assert_eq!(
                 printed[role]["cors_origins"],
@@ -560,7 +563,7 @@ fn inactive_role_typos_in_toml_and_env_fail_closed() -> eyre::Result<()> {
         "--config",
         clean_str,
     ])
-    .env("ZINDER_PROJECTOR__TYPO_KEY", "1")
+    .env("ZINDER_WALLET_PROJECTOR__TYPO_KEY", "1")
     .output()?;
     assert!(!typo_env.status.success());
 
@@ -577,7 +580,7 @@ fn inactive_role_typos_in_toml_and_env_fail_closed() -> eyre::Result<()> {
     .output()?;
     assert!(!readers_typo_env.status.success());
 
-    let bad_toml = format!("{base}\n[projector]\ntypo_key = 1\n");
+    let bad_toml = format!("{base}\n[wallet_projector]\ntypo_key = 1\n");
     let bad_cfg = write_test_config(sandbox.path(), &bad_toml)?;
     let bad_str = bad_cfg.to_str().ok_or_else(|| eyre::eyre!("path"))?;
     for extra in [&["--preset", "light-wallet"][..], &["--readers-only"]] {
@@ -1003,7 +1006,7 @@ fn public_bind_requires_tls_or_opt_in_and_ops_stays_plaintext() -> eyre::Result<
     let mut command = tls_config_command("print", "wallet");
     command
         .env("ZINDER_QUERY__LISTEN_ADDR", "[::]:9102")
-        .env("ZINDER_COMPAT__LISTEN_ADDR", "0.0.0.0:9067");
+        .env("ZINDER_LIGHTWALLETD__LISTEN_ADDR", "0.0.0.0:9067");
     let refused = command.output()?;
     assert!(!refused.status.success());
     let stderr = String::from_utf8_lossy(&refused.stderr);
@@ -1016,9 +1019,9 @@ fn public_bind_requires_tls_or_opt_in_and_ops_stays_plaintext() -> eyre::Result<
             "ZINDER_QUERY__TLS__KEY_PEM",
             identity.signing_key.serialize_pem(),
         )
-        .env("ZINDER_COMPAT__TLS__CERT_PEM", identity.cert.pem())
+        .env("ZINDER_LIGHTWALLETD__TLS__CERT_PEM", identity.cert.pem())
         .env(
-            "ZINDER_COMPAT__TLS__KEY_PEM",
+            "ZINDER_LIGHTWALLETD__TLS__KEY_PEM",
             identity.signing_key.serialize_pem(),
         );
     let enabled = command.output()?;
@@ -1031,7 +1034,7 @@ fn public_bind_requires_tls_or_opt_in_and_ops_stays_plaintext() -> eyre::Result<
     assert!(!printed.contains("BEGIN CERTIFICATE"));
     assert!(!printed.contains("BEGIN PRIVATE KEY"));
     let config: toml::Table = toml::from_str(&printed)?;
-    for section in ["query", "compat"] {
+    for section in ["query", "lightwalletd"] {
         assert_eq!(
             config[section]["tls"]["cert_pem"].as_str(),
             Some("[REDACTED]")
@@ -1140,10 +1143,13 @@ fn tls_rejects_forwarded_addresses_and_reserves_client_cas_for_query() -> eyre::
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("query.trust_proxy_client_address"));
     let refused = tls_config_command("validate", "wallet")
-        .env("ZINDER_COMPAT__TLS__CLIENT_CA_PEM", cert)
+        .env("ZINDER_LIGHTWALLETD__TLS__CLIENT_CA_PEM", cert)
         .output()?;
     assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("ZINDER_COMPAT__TLS__CLIENT_CA_PEM"));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("ZINDER_LIGHTWALLETD__TLS__CLIENT_CA_PEM")
+    );
     Ok(())
 }
 
@@ -1152,22 +1158,22 @@ fn explorer_preset_requires_explicit_upstreams_for_tls_listeners() -> eyre::Resu
     let identity = rcgen::generate_simple_self_signed(vec!["wallet.example".to_owned()])?;
     let mut command = tls_config_command("validate", "explorer");
     command
-        .env("ZINDER_EXPLORER__LISTEN_ADDR", "[::]:9068")
+        .env("ZINDER_EXPLORER_QUERY__LISTEN_ADDR", "[::]:9068")
         .env("ZINDER_QUERY__TLS__CERT_PEM", identity.cert.pem())
         .env(
             "ZINDER_QUERY__TLS__KEY_PEM",
             identity.signing_key.serialize_pem(),
         )
-        .env("ZINDER_EXPLORER__TLS__CERT_PEM", identity.cert.pem())
+        .env("ZINDER_EXPLORER_QUERY__TLS__CERT_PEM", identity.cert.pem())
         .env(
-            "ZINDER_EXPLORER__TLS__KEY_PEM",
+            "ZINDER_EXPLORER_QUERY__TLS__KEY_PEM",
             identity.signing_key.serialize_pem(),
         );
     for (setting, endpoint, expected) in [
         (
-            "ZINDER_EXPLORER__WALLET_QUERY_ENDPOINT",
+            "ZINDER_EXPLORER_QUERY__WALLET_QUERY_ENDPOINT",
             "https://wallet.example:9102",
-            "explorer.wallet_query_endpoint",
+            "explorer_query.wallet_query_endpoint",
         ),
         (
             "ZINDER_CIPHERSCAN__EXPLORER_QUERY_ENDPOINT",
@@ -1225,7 +1231,7 @@ fn combined_explorer_preset_rejects_query_mtls_with_explicit_upstreams() -> eyre
                 identity.signing_key.serialize_pem(),
             )
             .env(
-                "ZINDER_EXPLORER__WALLET_QUERY_ENDPOINT",
+                "ZINDER_EXPLORER_QUERY__WALLET_QUERY_ENDPOINT",
                 "https://wallet.example:9102",
             )
             .env(
@@ -1443,7 +1449,7 @@ fn postgres_light_wallet_query_shares_the_compat_reorg_window() -> eyre::Result<
         "postgres://reader:read-secret@127.0.0.1:6432/zinder".to_owned(),
     ));
     reader_env.push((
-        "ZINDER_COMPAT__REORG_WINDOW_BLOCKS".to_owned(),
+        "ZINDER_LIGHTWALLETD__REORG_WINDOW_BLOCKS".to_owned(),
         "100".to_owned(),
     ));
     let mut overridden_env = reader_env.clone();

@@ -177,7 +177,7 @@ fn metric_value(rendered: &str, series: &str) -> f64 {
 async fn mainnet_mix_pipelined_construction_batches_checkpoints_and_matches_serial()
 -> eyre::Result<()> {
     let metrics_handle = install_metrics_recorder(&OpsServer {
-        service_name: "zinder-ingest",
+        service_name: "ingest",
         service_version: "0.0.0",
         network_name: "zcash-regtest",
         advertised_capabilities: Arc::from([]),

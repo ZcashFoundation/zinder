@@ -122,7 +122,7 @@ fn mempool_transaction_after_canonical_miss(
             ErrorDetails::with_resource_info(
                 zinder_core::artifact_family::CHAIN_EPOCH,
                 format!("chain_epoch:{}", mempool_absence.chain_epoch_id.value()),
-                "zinder-query",
+                "query",
                 "the writer's mempool epoch is not visible to this replica",
             ),
         )),

@@ -511,7 +511,9 @@ fn tls_reload_signal(plan: &SupervisionPlan) -> std::io::Result<TlsReloadSignal>
     use tokio::signal::unix::{SignalKind, signal};
     if plan.roles.iter().any(|spec| {
         let config = &spec.validation_config;
-        config.query.tls.is_some() || config.compat.tls.is_some() || config.explorer.tls.is_some()
+        config.query.tls.is_some()
+            || config.lightwalletd.tls.is_some()
+            || config.explorer_query.tls.is_some()
     }) {
         signal(SignalKind::hangup()).map(Some)
     } else {
@@ -558,12 +560,12 @@ fn role_has_file_tls(spec: &RoleLaunchSpec) -> bool {
         .as_ref()
         .is_some_and(zinder_runtime::QueryTlsSection::has_files)
         || config
-            .compat
+            .lightwalletd
             .tls
             .as_ref()
             .is_some_and(zinder_runtime::PublicGrpcTlsSection::has_files)
         || config
-            .explorer
+            .explorer_query
             .tls
             .as_ref()
             .is_some_and(zinder_runtime::PublicGrpcTlsSection::has_files)
@@ -1306,7 +1308,7 @@ mod tests {
         let query = zinder_runtime::spawn_ops_endpoint(
             (Ipv4Addr::LOCALHOST, 0).into(),
             zinder_runtime::OpsServer {
-                service_name: "zinder-query",
+                service_name: "query",
                 service_version: env!("CARGO_PKG_VERSION"),
                 network_name: "zcash-regtest",
                 advertised_capabilities: std::sync::Arc::from([]),

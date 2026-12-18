@@ -31,7 +31,7 @@ if [[ -n "${NEXTEST_EXTRACTED:-}" ]]; then
 elif [[ -n "${NEXTEST_ARCHIVE_FILE:-}" ]]; then
   nextest_run=(cargo-nextest nextest run --archive-file "$NEXTEST_ARCHIVE_FILE" --workspace-remap "$PWD")
 else
-  nextest_run=(cargo nextest run --locked -p zinder-compat-lightwalletd --test acceptance)
+  nextest_run=(cargo nextest run --locked -p zinder-lightwalletd --test acceptance)
 fi
 
 # Both nodes can identify Regtest as BIP70 "test". The matrix activation
@@ -103,13 +103,13 @@ start_candidate() {
   local policy=$1 port=$2
   local -a ingest_selection compat_selection
   if [[ $policy == none ]]; then
-    ingest_selection=(ZINDER_DEPLOYMENT__PROFILE=light-wallet)
-    compat_selection=(ZINDER_DEPLOYMENT__PROFILE=light-wallet)
+    ingest_selection=(ZINDER_DEPLOYMENT__PRESET=light-wallet)
+    compat_selection=(ZINDER_DEPLOYMENT__PRESET=light-wallet)
   else
     ingest_selection=("ZINDER_STORAGE__RAW_BLOB_POLICY=$policy" ZINDER_INGEST__RUN_OVERRIDES__COVERAGE=wallet-serving)
-    compat_selection=("ZINDER_STORAGE__RAW_BLOB_POLICY=$policy" ZINDER_COMPAT__SERVING=light-wallet)
+    compat_selection=("ZINDER_STORAGE__RAW_BLOB_POLICY=$policy" ZINDER_LIGHTWALLETD__SERVING=light-wallet)
   fi
-  env -u ZINDER_DEPLOYMENT__PROFILE -u ZINDER_STORAGE__RAW_BLOB_POLICY -u ZINDER_INGEST__RUN_OVERRIDES__COVERAGE \
+  env -u ZINDER_DEPLOYMENT__PRESET -u ZINDER_STORAGE__RAW_BLOB_POLICY -u ZINDER_INGEST__RUN_OVERRIDES__COVERAGE \
     "${ingest_selection[@]}" \
     ZINDER_INGEST_CONTROL__LISTEN_ADDR="127.0.0.1:$port" \
     ZINDER_OPS__LISTEN_ADDR="127.0.0.1:$((port + 1))" \
@@ -118,12 +118,12 @@ start_candidate() {
   pids+=("$!")
   wait_ready "$!" "$((port + 1))" false
 
-  env -u ZINDER_DEPLOYMENT__PROFILE -u ZINDER_STORAGE__RAW_BLOB_POLICY -u ZINDER_COMPAT__SERVING \
+  env -u ZINDER_DEPLOYMENT__PRESET -u ZINDER_STORAGE__RAW_BLOB_POLICY -u ZINDER_LIGHTWALLETD__SERVING \
     "${compat_selection[@]}" \
     ZINDER_INGEST_CONTROL__ADDR="http://127.0.0.1:$port" \
-    ZINDER_COMPAT__STALE_TIP_LIMIT_MS=0 \
+    ZINDER_LIGHTWALLETD__STALE_TIP_LIMIT_MS=0 \
     ZINDER_OPS__LISTEN_ADDR="127.0.0.1:$((port + 3))" \
-    "$bin_dir/zinder" run compat-lightwalletd --network zcash-regtest \
+    "$bin_dir/zinder" run lightwalletd --network zcash-regtest \
       --listen-addr "127.0.0.1:$((port + 2))" \
       --canonical-primary-path "$root/$policy-canonical" \
       --canonical-secondary-root "$root/$policy-secondary" >"$root/$policy-compat.log" 2>&1 &

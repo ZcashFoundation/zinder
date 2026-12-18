@@ -17,7 +17,7 @@ use std::{
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
-/// Default `materializer.min_free_bytes`: 10 GiB.
+/// Default `explorer_materializer.min_free_bytes`: 10 GiB.
 pub const DEFAULT_EXPLORER_VIEWS_MIN_FREE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
 /// Watches available space on the volume holding the canonical and Explorer
@@ -123,7 +123,7 @@ impl VolumeSpaceGuard {
                 available_bytes,
                 min_free_bytes,
                 resume_free_bytes = resume_free_bytes(min_free_bytes),
-                "Explorer view replay paused because the storage volume has less available space than materializer.min_free_bytes; canonical ingest and wallet serving continue"
+                "Explorer view replay paused because the storage volume has less available space than explorer_materializer.min_free_bytes; canonical ingest and wallet serving continue"
             );
         } else {
             tracing::info!(

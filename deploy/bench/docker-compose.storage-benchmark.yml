@@ -150,7 +150,7 @@ services:
   # of it. Both engines get the same aggregate arm envelope. Each RocksDB
   # container gets all of it. The PostgreSQL client and database containers
   # split it, and PgBouncer runs beside them in its own small envelope.
-  # services/zinder-bench/README.md describes the measurement, and
+  # tools/zinder-bench/README.md describes the measurement, and
   # deploy/storage-benchmark.md gives the campaign procedure.
   rocksdb-baseline:
     image: ${ZINDER_BENCH_IMAGE:?set ZINDER_BENCH_IMAGE to an immutable image ID or digest-pinned reference}

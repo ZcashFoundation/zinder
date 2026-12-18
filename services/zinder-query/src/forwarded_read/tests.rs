@@ -1355,7 +1355,7 @@ async fn a_refusal_burst_logs_one_warning_with_its_count_after_one_window() -> R
         "history_stream",
         "waiters_full",
         BURST,
-        "compat.forwarded_history_stream_max_waiters",
+        "lightwalletd.forwarded_history_stream_max_waiters",
     )];
     assert_eq!(refusal_warnings(&capture), expected);
 
@@ -1498,7 +1498,7 @@ async fn dropping_the_guard_stops_the_warning_task_and_logs_what_is_left() -> Re
             "history_stream",
             "waiters_full",
             1,
-            "compat.forwarded_history_stream_max_waiters",
+            "lightwalletd.forwarded_history_stream_max_waiters",
         )]
     );
     Ok(())

@@ -14,12 +14,12 @@ fail() {
 
 producer_lifecycle_report_format_version="$(sed -n \
   's/^pub const ROCKSDB_STORAGE_LIFECYCLE_REPORT_FORMAT_VERSION: u32 = \([0-9][0-9]*\);$/\1/p' \
-  "$repository_root/services/zinder-bench/src/report.rs")"
+  "$repository_root/tools/zinder-bench/src/report.rs")"
 [[ "$producer_lifecycle_report_format_version" == "2" ]] ||
   fail "rocksdb-storage-lifecycle producer report format version must be v2"
 producer_postgres_report_format_version="$(sed -n \
   's/^pub const POSTGRES_STORAGE_REPORT_FORMAT_VERSION: u32 = \([0-9][0-9]*\);$/\1/p' \
-  "$repository_root/services/zinder-bench/src/report.rs")"
+  "$repository_root/tools/zinder-bench/src/report.rs")"
 [[ "$producer_postgres_report_format_version" == "6" ]] ||
   fail "postgres-storage producer report format version must be v6"
 grep -Fq ".report_format_version == $producer_postgres_report_format_version" \
@@ -27,7 +27,7 @@ grep -Fq ".report_format_version == $producer_postgres_report_format_version" \
   fail "$(basename "$validator") does not require postgres report format $producer_postgres_report_format_version"
 producer_fixture_format_version="$(sed -n \
   's/^pub const FIXTURE_FORMAT_VERSION: u32 = \([0-9][0-9]*\);$/\1/p' \
-  "$repository_root/services/zinder-bench/src/fixture.rs")"
+  "$repository_root/tools/zinder-bench/src/fixture.rs")"
 [[ "$producer_fixture_format_version" == "1" ]] ||
   fail "producer fixture format version must be the exact v1 campaign contract"
 grep -Fq ".report_format_version == $producer_lifecycle_report_format_version" \

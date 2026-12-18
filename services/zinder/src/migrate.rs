@@ -19,7 +19,7 @@
 //! renderings print it after the canonical store's.
 //!
 //! The supervisor's own rule decides whether a deployment keeps that wallet:
-//! the profile from `--preset`, else `deployment.profile`, else `wallet`, and
+//! the profile from `--preset`, else `deployment.preset`, else `wallet`, and
 //! on PostgreSQL only the `wallet` profile. For every other profile no
 //! command resolves `wallet.postgres.*`, connects to the wallet schema, or
 //! reports it, and `apply` upgrades the canonical store alone.

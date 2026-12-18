@@ -36,4 +36,4 @@ pub use settled_backfill::{
 pub use writer_phase::{WRITER_PHASE_POLL_INTERVAL, spawn_writer_phase_observer};
 
 /// Stable service name used in logs and operational endpoint labels.
-pub const MATERIALIZER_SERVICE_NAME: &str = "zinder-materializer";
+pub const MATERIALIZER_SERVICE_NAME: &str = "explorer-materializer";

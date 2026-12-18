@@ -6,12 +6,12 @@ Run the private Regtest comparison for a quick PR decision. Use the frozen Testn
 
 ## Compare two binaries locally
 
-Use Linux with Python 3.11 or later and `taskset`. Choose a baseline and a candidate `zinder` binary (built via `cargo build --release --locked -p zinder --bin zinder`; `scripts/compare-wallet-readers.py` invokes `zinder` with `run compat-lightwalletd --config <config>` and still supports legacy standalone `zinder-compat-lightwalletd` binaries for historical comparisons) built for the same target with the same Rust version, profile, features, and allocator. Keep each binary next to its original `BUILD-INFO.json` if available. Build the measurement tools once on the same harness revision for both arms.
+Use Linux with Python 3.11 or later and `taskset`. Choose a baseline and a candidate `zinder` binary (built via `cargo build --release --locked -p zinder --bin zinder`; `scripts/compare-wallet-readers.py` invokes `zinder` with `run compat-lightwalletd --config <config>` and still supports legacy standalone `zinder-lightwalletd` binaries for historical comparisons) built for the same target with the same Rust version, profile, features, and allocator. Keep each binary next to its original `BUILD-INFO.json` if available. Build the measurement tools once on the same harness revision for both arms.
 
 ```bash
 cargo build --release --locked -p zinder-bench --bin zinder-bench
 cargo build --release --locked -p zinder --bin zinder
-cargo build --release --locked -p zinder-compat-lightwalletd --example wallet-reader-fixture
+cargo build --release --locked -p zinder-lightwalletd --example wallet-reader-fixture
 scripts/compare-wallet-readers.py \
   --baseline "$BASELINE_READER" --candidate "$CANDIDATE_READER" \
   --bench target/release/zinder-bench --writer target/release/examples/wallet-reader-fixture \
@@ -64,7 +64,7 @@ A byte-identical replay establishes what the archived runs measured. Fresh relea
 
 ## Qualify a broader claim
 
-For restore performance, run the same wallet cohort on the same frozen window and transport for each reader. Count restores that return the expected tree and block responses. Record replay admissions, refusals, server CPU per completed restore, latency, and client headroom. [Wallet workloads](../../services/zinder-bench/README.md#7-drive-wallet-shaped-load-at-an-endpoint) · [Mainnet baseline](https://github.com/ZcashFoundation/zinder/issues/360)
+For restore performance, run the same wallet cohort on the same frozen window and transport for each reader. Count restores that return the expected tree and block responses. Record replay admissions, refusals, server CPU per completed restore, latency, and client headroom. [Wallet workloads](../../tools/zinder-bench/README.md#7-drive-wallet-shaped-load-at-an-endpoint) · [Mainnet baseline](https://github.com/ZcashFoundation/zinder/issues/360)
 
 For moving-tip behavior, append the same block on both arms and check the published height and hash. Measure the first request after publication separately from repeated requests. Record CPU and canonical MultiGet calls, keys, and bytes at several request rates. [Disposable wallet Regtest fixtures](testing.md#disposable-wallet-regtest-fixtures)
 

@@ -151,7 +151,7 @@ fn validate_combined_query_listener(
     Ok(())
 }
 
-/// The profile a scope deploys: its `--preset`, else `deployment.profile`,
+/// The preset a scope deploys: its `--preset`, else `deployment.preset`,
 /// else `wallet`.
 pub(crate) fn resolve_deployment_profile(
     scope: &ConfigScope,
@@ -160,7 +160,7 @@ pub(crate) fn resolve_deployment_profile(
     scope
         .preset
         .map(Preset::deployment_profile)
-        .or(config.deployment.profile)
+        .or(config.deployment.preset)
         .unwrap_or(DeploymentProfile::Wallet)
 }
 
@@ -398,8 +398,8 @@ fn derive_wiring(
         ingest_control_url: sc.ingest_control_url,
         query_listen_addr,
         query_tls: base.query.tls.is_some(),
-        compat_reorg_window_blocks: base.compat.reorg_window_blocks,
-        explorer_tls: base.explorer.tls.is_some(),
+        compat_reorg_window_blocks: base.lightwalletd.reorg_window_blocks,
+        explorer_tls: base.explorer_query.tls.is_some(),
         explorer_listen_addr,
         generated_read_token: sc.generated_read_token,
         generated_checkpoint_token: sc.generated_checkpoint_token,
@@ -542,11 +542,11 @@ fn resolve_explorer_endpoints(
     };
     let explorer_addr = if wires_internal_endpoint(active_roles, InternalEndpoint::ExplorerQuery) {
         let raw = base
-            .explorer
+            .explorer_query
             .listen_addr
             .as_deref()
             .unwrap_or(DEFAULT_EXPLORER_ADDR);
-        Some(parse_socket_addr("explorer.listen_addr", raw)?)
+        Some(parse_socket_addr("explorer_query.listen_addr", raw)?)
     } else {
         None
     };

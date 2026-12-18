@@ -2,7 +2,7 @@
 
 <!-- description: Learn which queries ChainIndex and WalletIndex support, how reads stay consistent, and which work belongs in the wallet. -->
 
-This page describes what the native `zinder.v1.chain.ChainIndex` and `zinder.v1.wallet.WalletIndex` gRPC services return and the rules a client can rely on: which reads agree with each other, how ranges and pages are bounded, and which errors to handle. It is for developers who build a wallet backend or SDK against `zinder-query`. Clients of the lightwalletd protocol use `zinder-compat-lightwalletd` instead, described in [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md).
+This page describes what the native `zinder.v1.chain.ChainIndex` and `zinder.v1.wallet.WalletIndex` gRPC services return and the rules a client can rely on: which reads agree with each other, how ranges and pages are bounded, and which errors to handle. It is for developers who build a wallet backend or SDK against `zinder-query`. Clients of the lightwalletd protocol use `zinder-lightwalletd` instead, described in [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md).
 
 Zinder serves public chain data. Keys, trial decryption, note and account state, and transaction building stay in the wallet, as [Overview](overview.md) explains. The reasons for this API shape are recorded in [ADR-0014](../adrs/0014-consumer-neutral-wallet-data-plane.md) and [ADR-0015](../adrs/0015-wallet-runtime-composition.md). Capability strings are listed in [Capabilities](../reference/capabilities.md), and error reasons with their retry rules in [Error vocabulary](../reference/error-vocabulary.md).
 
@@ -591,13 +591,13 @@ The query hands each tree state to its adapters as typed per-pool frontier bytes
 | A request needs reconstruction and its admission deadline expires, or every waiting place is taken | `RESOURCE_EXHAUSTED`, `TREE_STATE_REPLAY_LIMIT_REACHED` |
 | A required seed checkpoint or retained header is missing, or replayed history does not link or reach the recorded tree sizes | `UNAVAILABLE`, `STORAGE_UNAVAILABLE` (store damage) |
 
-Stored checkpoints and settled cache hits bypass rebuild admission. Each process has one rebuild slot per available CPU. The default wait for a slot is 2 seconds, with a maximum setting of 5 seconds. The same deadline applies across reader replacements. Set `query.tree_state_replay_wait_ms` for native query or `compat.tree_state_replay_wait_ms` for wallet-serving lightwalletd.
+Stored checkpoints and settled cache hits bypass rebuild admission. Each process has one rebuild slot per available CPU. The default wait for a slot is 2 seconds, with a maximum setting of 5 seconds. The same deadline applies across reader replacements. Set `query.tree_state_replay_wait_ms` for native query or `lightwalletd.tree_state_replay_wait_ms` for wallet-serving lightwalletd.
 
 On PostgreSQL light-wallet deployments, preparation admits one replay per
 available CPU, with a minimum of two slots to overlap reads with hashing.
 Preparation reads the target header and projects shielded commitments without
 reading transparent supplements. A prepared replay gets a fresh wait of
-`compat.tree_state_replay_wait_ms` for a hashing slot. It releases its
+`lightwalletd.tree_state_replay_wait_ms` for a hashing slot. It releases its
 preparation slot when the hashing worker starts or when its last caller
 disconnects while it waits for hashing.
 
@@ -607,7 +607,7 @@ inputs. A missing pinned header at or below the published tip is storage damage.
 See [lightwalletd tree-state statuses](../reference/lightwalletd-compatibility.md#gettreestate-and-getlatesttreestate)
 for the retry response when a reorg invalidates the pin.
 
-The default waiting capacity is 64 requests per hashing slot. A request joining an existing rebuild uses one waiting place, including while the rebuild is running. Set `query.tree_state_replay_waiters_per_slot` or `compat.tree_state_replay_waiters_per_slot` to a value from 1 to 256. A disconnect releases the caller's place. Other callers keep their place in the queue and can still receive the answer. When the last caller leaves, the worker can stop at its next cancellation check. The slot becomes available when the worker exits.
+The default waiting capacity is 64 requests per hashing slot. A request joining an existing rebuild uses one waiting place, including while the rebuild is running. Set `query.tree_state_replay_waiters_per_slot` or `lightwalletd.tree_state_replay_waiters_per_slot` to a value from 1 to 256. A disconnect releases the caller's place. Other callers keep their place in the queue and can still receive the answer. When the last caller leaves, the worker can stop at its next cancellation check. The slot becomes available when the worker exits.
 
 A single rebuild in dense history can exceed the default 2-second wait. Retry a refused request after a short delay. `zinder_query_tree_state_replay_refusals_total` counts refusals by reason.
 
@@ -733,7 +733,7 @@ Address text is one of:
 
 Text is taken exactly as sent: leading or trailing whitespace is refused, never trimmed, and oversized text is refused before decoding. Any other text, an invalid address, a TEX address, or an address for another network fails with `INVALID_ARGUMENT` and `INVALID_ADDRESS`. `zinder_client::TransparentLockHash::of_address` applies the same rules before a request is sent, and its `TransparentAddressError` tells a wrong network, an address without a transparent lock, and malformed text apart. Balance, unspent outputs, history, and spend status read script and post-quantum coins alike.
 
-These reads come from the wallet store that `zinder-projector` writes. Its history matches the canonical store's. A wallet-serving store starts at height 1. Wallets that restore from an old birthday need a store with complete history, because a store built from a recent checkpoint lacks older rows.
+These reads come from the wallet store that `zinder-wallet-projector` writes. Its history matches the canonical store's. A wallet-serving store starts at height 1. Wallets that restore from an old birthday need a store with complete history, because a store built from a recent checkpoint lacks older rows.
 
 ### Unspent outputs
 

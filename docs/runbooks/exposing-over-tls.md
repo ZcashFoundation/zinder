@@ -19,9 +19,9 @@ Set the listener address and identity in the runtime environment. For the
 lightwalletd listener:
 
 ```bash
-export ZINDER_COMPAT__LISTEN_ADDR=0.0.0.0:9067
-export ZINDER_COMPAT__TLS__CERT_PATH=/run/secrets/lightwalletd-chain.pem
-export ZINDER_COMPAT__TLS__KEY_PATH=/run/secrets/lightwalletd-key.pem
+export ZINDER_LIGHTWALLETD__LISTEN_ADDR=0.0.0.0:9067
+export ZINDER_LIGHTWALLETD__TLS__CERT_PATH=/run/secrets/lightwalletd-chain.pem
+export ZINDER_LIGHTWALLETD__TLS__KEY_PATH=/run/secrets/lightwalletd-key.pem
 zinder config validate
 ```
 
@@ -34,7 +34,7 @@ sends over the mixnet require an `https://` endpoint on port `443` and use
 `GetTransaction`. Bind the public listener to `:443` or terminate TLS on an
 edge proxy at `:443` and forward HTTP/2 to Zinder.
 
-Use the corresponding `ZINDER_QUERY__TLS__*` or `ZINDER_EXPLORER__TLS__*`
+Use the corresponding `ZINDER_QUERY__TLS__*` or `ZINDER_EXPLORER_QUERY__TLS__*`
 variables for the other listeners. The query listener can require a client
 certificate through `ZINDER_QUERY__TLS__CLIENT_CA_PATH`. Review the
 [public gRPC TLS settings](../reference/configuration.md#public-grpc-tls)
@@ -118,9 +118,9 @@ closed. The example uses a supplied certificate and does not advertise HTTP/3.
    then start NGINX or run `nginx -s reload` on a running instance.
 3. Check [listener isolation](#keep-wallets-apart-in-the-receive-limit).
    Only after NGINX replaces the client header on every route, set
-   `ZINDER_COMPAT__TRUST_PROXY_CLIENT_ADDRESS=true` in the runtime environment
+   `ZINDER_LIGHTWALLETD__TRUST_PROXY_CLIENT_ADDRESS=true` in the runtime environment
    and recreate the reader with the deployment's env file and Compose overlays.
-   For a standalone role, set `compat.trust_proxy_client_address = true` and restart.
+   For a standalone role, set `lightwalletd.trust_proxy_client_address = true` and restart.
 4. [Verify from outside](#verify-from-outside). When adding readers, preserve
    [connection affinity](../architecture/service-operations.md#route-each-wallet-connection-to-one-reader)
    and probe the reader that will serve the call.
@@ -165,7 +165,7 @@ Leave `TRUST_PROXY_CLIENT_ADDRESS` off (`false`) when wallets connect directly w
 
 ## Forward client addresses from a TCP proxy
 
-Terminate TLS at the edge and configure the TCP proxy to prepend [PROXY v1 or v2](https://www.haproxy.org/download/2.9/doc/proxy-protocol.txt) to each plaintext connection to Zinder. Bind each backend on a private address and restrict access to the proxy in your firewall. Set `ZINDER_COMPAT__PROXY_PROTOCOL_TRUSTED_CIDRS` or `ZINDER_QUERY__PROXY_PROTOCOL_TRUSTED_CIDRS` to the **proxy's backend source networks**, for example `192.0.2.10/32,2001:db8::10/128` (to explicitly disable PROXY protocol, omit the variable or set it to `none`; empty `KEY=` values are rejected). Leave HTTP header forwarding disabled on that listener.
+Terminate TLS at the edge and configure the TCP proxy to prepend [PROXY v1 or v2](https://www.haproxy.org/download/2.9/doc/proxy-protocol.txt) to each plaintext connection to Zinder. Bind each backend on a private address and restrict access to the proxy in your firewall. Set `ZINDER_LIGHTWALLETD__PROXY_PROTOCOL_TRUSTED_CIDRS` or `ZINDER_QUERY__PROXY_PROTOCOL_TRUSTED_CIDRS` to the **proxy's backend source networks**, for example `192.0.2.10/32,2001:db8::10/128` (to explicitly disable PROXY protocol, omit the variable or set it to `none`; empty `KEY=` values are rejected). Leave HTTP header forwarding disabled on that listener.
 
 Probe `/readyz` on the private ops port for backend readiness, or send a valid PROXY preface before a backend gRPC probe. Verify wallet RPCs through the public endpoint after enabling forwarding. For rollback, remove the allowlist and disable the proxy's preface together before directing traffic to the backend.
 
@@ -217,7 +217,7 @@ use the corresponding private ops port below.
 | Listener | Mainnet gRPC | Standalone ops | Enable only after isolation and reload |
 | --- | --- | --- | --- |
 | `ChainIndex` and `WalletIndex` | 9102 | 9106 | `ZINDER_QUERY__TRUST_PROXY_CLIENT_ADDRESS=true` |
-| `ExplorerQuery` | 9068 | 9069 | `ZINDER_EXPLORER__TRUST_PROXY_CLIENT_ADDRESS=true` |
+| `ExplorerQuery` | 9068 | 9069 | `ZINDER_EXPLORER_QUERY__TRUST_PROXY_CLIENT_ADDRESS=true` |
 
 Verify `ChainIndex/ServerInfo` or `ExplorerQuery/ServerInfo` on the corresponding host. See [Integration surfaces](../reference/integration-surfaces.md).
 
@@ -270,7 +270,7 @@ Wallet apps are supported by name after end-to-end certification ([Claim boundar
 
 If a change to NGINX or certificate rotation breaks serving, roll back in this order so Zinder stops trusting `X-Zinder-Client-Address` **before** NGINX loads a configuration that omits header replacement:
 
-1. Set `ZINDER_COMPAT__TRUST_PROXY_CLIENT_ADDRESS=false` (and `ZINDER_QUERY__TRUST_PROXY_CLIENT_ADDRESS=false` / `ZINDER_EXPLORER__TRUST_PROXY_CLIENT_ADDRESS=false` if enabled) in your `zinder.env` file, then recreate the reader service using your `deploy.env` file and `-f` list:
+1. Set `ZINDER_LIGHTWALLETD__TRUST_PROXY_CLIENT_ADDRESS=false` (and `ZINDER_QUERY__TRUST_PROXY_CLIENT_ADDRESS=false` / `ZINDER_EXPLORER_QUERY__TRUST_PROXY_CLIENT_ADDRESS=false` if enabled) in your `zinder.env` file, then recreate the reader service using your `deploy.env` file and `-f` list:
 
    ```bash
    env_file=deploy/profiles/mainnet/deploy.env

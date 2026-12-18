@@ -181,7 +181,7 @@ impl PgE2eHarness {
                 REORG_WINDOW.to_string(),
             ),
             (
-                "ZINDER_PROJECTOR__REORG_WINDOW_BLOCKS".to_owned(),
+                "ZINDER_WALLET_PROJECTOR__REORG_WINDOW_BLOCKS".to_owned(),
                 REORG_WINDOW.to_string(),
             ),
             ("ZINDER_OPS__LISTEN_ADDR".to_owned(), ops_addr.to_string()),
@@ -196,7 +196,7 @@ impl PgE2eHarness {
     ) -> Result<Vec<(String, String)>> {
         let segments_path = path_str(self.segments.path())?;
         Ok(vec![
-            ("ZINDER_DEPLOYMENT__PROFILE".to_owned(), "wallet".to_owned()),
+            ("ZINDER_DEPLOYMENT__PRESET".to_owned(), "wallet".to_owned()),
             (
                 "ZINDER_NETWORK__NAME".to_owned(),
                 "zcash-regtest".to_owned(),

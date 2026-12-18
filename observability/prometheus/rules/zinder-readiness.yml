@@ -199,7 +199,7 @@ groups:
           description: "{{ $labels.service }} anonymous memory exceeds 85% of its cgroup memory ceiling."
 
       - alert: ZinderCompatBlockRangeRefusals
-        expr: sum by (service, reason) (rate(zinder_compat_block_range_stream_refusals_total[5m])) > 0
+        expr: sum by (service, reason) (rate(zinder_lightwalletd_block_range_stream_refusals_total[5m])) > 0
         for: 2m
         labels:
           severity: warning

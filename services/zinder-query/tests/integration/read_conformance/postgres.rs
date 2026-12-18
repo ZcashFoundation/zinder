@@ -35,12 +35,6 @@ use zinder_postgres::{
     PostgresWriterFreshnessPublisher, PostgresWriterReorgHalt, WALLET_REQUIRED_TABLES,
     render_wallet_schema_ddl,
 };
-use zinder_projector::{
-    postgres_build::{PostgresWalletBuildOptions, build_postgres_wallet_from_canonical},
-    postgres_follow::{
-        PostgresWalletFollowOptions, PostgresWalletFollowSession, PostgresWalletFollowStep,
-    },
-};
 use zinder_query::{
     NativeIndexGrpcAdapter, OpenedPostgresCanonical, PostgresLiveMempool, PostgresSnapshotReader,
     PostgresWalletReader, WalletEndpointMetadata, WalletServingPairSlot, WalletServingQuery,
@@ -49,6 +43,12 @@ use zinder_segment_store::{FsSegmentBlobStore, SegmentBlobStore};
 use zinder_testkit::{
     CanonicalBaseline, ChainFixture, canonical_live_blocks, postgres::drop_test_schema,
     sample_regtest_upgrade_activations,
+};
+use zinder_wallet_projector::{
+    postgres_build::{PostgresWalletBuildOptions, build_postgres_wallet_from_canonical},
+    postgres_follow::{
+        PostgresWalletFollowOptions, PostgresWalletFollowSession, PostgresWalletFollowStep,
+    },
 };
 
 use zinder_store::{SpentOutputResolver, next_spent_output_run_range};
@@ -597,7 +597,7 @@ fn query_environment(
             "ZINDER_NETWORK__NAME",
             encode_zinder_native_chain_name(network),
         ),
-        ("ZINDER_DEPLOYMENT__PROFILE", "light-wallet"),
+        ("ZINDER_DEPLOYMENT__PRESET", "light-wallet"),
         ("ZINDER_STORAGE__ENGINE", "postgres"),
         ("ZINDER_STORAGE__POSTGRES__READ_URL", &read_url),
         ("ZINDER_STORAGE__POSTGRES__SCHEMA", &schema.name),

@@ -82,7 +82,7 @@ sed -e 's/^ZINDER_NETWORK__NAME=.*/ZINDER_NETWORK__NAME=zcash-regtest/' \
   -e "s|^ZINDER_NODE__JSON_RPC_ADDR=.*|ZINDER_NODE__JSON_RPC_ADDR=$rpc_addr|" \
   -e '/^ZINDER_NODE__AUTH__/d' \
   "$scratch/systemd/zinder.env" > "$scratch/regtest.env"
-grep -Fxq 'ZINDER_DEPLOYMENT__PROFILE=wallet' "$scratch/regtest.env" \
+grep -Fxq 'ZINDER_DEPLOYMENT__PRESET=wallet' "$scratch/regtest.env" \
   || { echo >&2 "Expected the archive to default to the wallet profile"; exit 1; }
 echo 'ZINDER_NODE__AUTH__METHOD=none' >> "$scratch/regtest.env"
 sudo install -m 0600 "$scratch/regtest.env" "$config/zinder.env"
@@ -121,7 +121,7 @@ echo "All four wallet roles returned HTTP 200 on /readyz after both writer retri
 proto="$repo_root/crates/zinder-proto/proto"
 grpcurl -plaintext -max-time 10 -import-path "$proto" -proto zinder/v1/chain/chain.proto \
   -d '{}' 127.0.0.1:9102 zinder.v1.chain.ChainIndex/ServerInfo \
-  | jq -e '.info.common.network == "zcash-regtest" and .info.common.serviceName == "zinder-query"' >/dev/null
+  | jq -e '.info.common.network == "zcash-regtest" and .info.common.serviceName == "query"' >/dev/null
 grpcurl -plaintext -max-time 10 -import-path "$proto/compat/lightwalletd" -proto service.proto \
   -d '{}' 127.0.0.1:9067 cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo \
   | jq -e '.chainName == "test" and (.blockHeight | tonumber) >= 60' >/dev/null
@@ -129,9 +129,9 @@ echo "ChainIndex ServerInfo and GetLightdInfo returned Regtest data"
 
 sudo systemctl stop "$target"
 sudo rm -rf -- "${retry_dropins[@]}"
-sed 's/^ZINDER_DEPLOYMENT__PROFILE=wallet$/ZINDER_DEPLOYMENT__PROFILE=explorer/' \
+sed 's/^ZINDER_DEPLOYMENT__PRESET=wallet$/ZINDER_DEPLOYMENT__PRESET=explorer/' \
   "$scratch/regtest.env" > "$scratch/explorer.env"
-echo 'ZINDER_MATERIALIZER__MIN_FREE_BYTES=1073741824' >> "$scratch/explorer.env"
+echo 'ZINDER_EXPLORER_MATERIALIZER__MIN_FREE_BYTES=1073741824' >> "$scratch/explorer.env"
 sudo install -m 0600 "$scratch/explorer.env" "$config/zinder.env"
 sudo systemctl enable --runtime "${optional_units[@]}"
 timeout 180 sudo systemctl start "$target"
@@ -140,5 +140,5 @@ for port in 9111 9069 9108; do
 done
 grpcurl -plaintext -max-time 10 -import-path "$proto" -proto zinder/v1/explorer/explorer.proto \
   -d '{}' 127.0.0.1:9068 zinder.v1.explorer.ExplorerQuery/ServerInfo \
-  | jq -e '.info.common.network == "zcash-regtest" and .info.common.serviceName == "zinder-explorer"' >/dev/null
+  | jq -e '.info.common.network == "zcash-regtest" and .info.common.serviceName == "explorer-query"' >/dev/null
 echo "The materializer, Explorer, and Cipherscan are ready and ExplorerQuery ServerInfo returned Regtest data"

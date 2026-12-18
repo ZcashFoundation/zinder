@@ -65,7 +65,7 @@ impl DeploymentProfile {
                 ""
             };
             return Err(crate::ConfigError::invalid(format!(
-                "deployment.profile = \"{}\"{modifier} requires storage.raw_blob_policy = \"{}\"",
+                "deployment.preset = \"{}\"{modifier} requires storage.raw_blob_policy = \"{}\"",
                 self.as_str(),
                 retention.as_kebab_case(),
             )));
@@ -116,22 +116,22 @@ pub fn resolve_manual_raw_blob_retention(
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DeploymentSection {
-    /// Named deployment profile. Unset keeps the runtime's own settings.
+    /// Named deployment preset. Unset keeps the runtime's own settings.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub profile: Option<DeploymentProfile>,
+    pub preset: Option<DeploymentProfile>,
 }
 
 impl DeploymentSection {
-    /// Builds a `[deployment]` section projection from the selected profile.
+    /// Builds a `[deployment]` section projection from the selected preset.
     #[must_use]
-    pub const fn from_resolved(profile: Option<DeploymentProfile>) -> Self {
-        Self { profile }
+    pub const fn from_resolved(preset: Option<DeploymentProfile>) -> Self {
+        Self { preset }
     }
 
     /// Reports whether the entire section can be omitted.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.profile.is_none()
+        self.preset.is_none()
     }
 }
 
@@ -153,11 +153,12 @@ mod tests {
             ("wallet", DeploymentProfile::Wallet),
             ("explorer", DeploymentProfile::Explorer),
         ] {
-            let section: DeploymentSection = toml::from_str(&format!("profile = \"{encoded}\""))?;
-            assert_eq!(section.profile, Some(expected));
+            let section: DeploymentSection = toml::from_str(&format!("preset = \"{encoded}\""))?;
+            assert_eq!(section.preset, Some(expected));
         }
         assert_eq!(DeploymentProfile::default(), DeploymentProfile::Wallet);
-        assert!(toml::from_str::<DeploymentSection>("profile = \"wallet-archive\"").is_err());
+        assert!(toml::from_str::<DeploymentSection>("preset = \"wallet-archive\"").is_err());
+        assert!(toml::from_str::<DeploymentSection>("profile = \"wallet\"").is_err());
         Ok(())
     }
 

@@ -2,7 +2,7 @@
 
 Use this runbook when canonical or wallet construction hits OOM, stalls, or runs slower than host hardware allows.
 
-Both `zinder-ingest` and `zinder-projector` scale default construction budgets from the detected container cgroup memory limit and CPU count, so most deployments need no overrides. Inspect resolved values with `zinder config print` or `--print-config` ([Inspect a runtime container](deploying-on-a-vm.md#inspect-a-runtime-container)) and tune only the bottleneck shown in `/metrics`.
+Both `zinder-ingest` and `zinder-wallet-projector` scale default construction budgets from the detected container cgroup memory limit and CPU count, so most deployments need no overrides. Inspect resolved values with `zinder config print` or `--print-config` ([Inspect a runtime container](deploying-on-a-vm.md#inspect-a-runtime-container)) and tune only the bottleneck shown in `/metrics`.
 
 ## Find the limiting resource
 
@@ -17,15 +17,15 @@ Change one setting at a time and compare throughput and peak memory over the sam
 
 ## Construction settings
 
-Ingest construction keys live under `[ingest.construction]` (`ZINDER_INGEST__CONSTRUCTION__*`), and projector build keys live under `[projector.build]` (`ZINDER_PROJECTOR__BUILD__*`). See [Configuration](../reference/configuration.md) for all variables.
+Ingest construction keys live under `[ingest.construction]` (`ZINDER_INGEST__CONSTRUCTION__*`), and projector build keys live under `[projector.build]` (`ZINDER_WALLET_PROJECTOR__BUILD__*`). See [Configuration](../reference/configuration.md) for all variables.
 
 | Symptom | Setting | Default | Effect |
 | --- | --- | --- | --- |
 | Ingest OOM | `block_prepare_concurrency` | `min(CPUs, 16)` | Lower first to reduce concurrent in-flight block preparation. |
 | Ingest still OOM | `block_prepare_memory_watermark_bytes` | `clamp(container_mem / 64, 128 MiB, 512 MiB)` | Lower to bound prepared blocks waiting for write. |
 | Ingest OOM with full fetch queue | `source_fetch_max_in_flight_bytes` | `max(node.max_response_bytes, clamp(container_mem / 64, 128 MiB, 384 MiB))` | Lower to hold fewer fetched node responses (must be ≥ largest `node.max_response_bytes` across fallbacks). |
-| Projector OOM | `projector.build.max_outpoint_sort_memory_bytes` and `projector.build.max_secondary_sort_memory_bytes_per_sorter` | Cgroup-scaled: `40%` (`64 MiB..=4 GiB`) and `10%` (`32 MiB..=1 GiB`); `4 GiB` / `1 GiB` without a cgroup limit | Lower together so sorters spill sooner. After outpoint drain frees its buffer, address-transaction sort recycles up to half of `max_outpoint_sort_memory_bytes` (10 GiB defaults peak at ~3 GiB). Lowering also clamps concurrent key-prefix drain shards below a 256 MiB per-shard sort floor within `MAX_MERGE_FAN_IN`. |
-| Idle CPUs during wallet build (`canonical_scan`, `*_drain`, or `cold_validation_family_readback` dominate) | `projector.build.accumulator_hashing_workers` | `min(logical CPUs, 4)` (1 if unknown) | Raise toward idle CPUs (up to 64; sharded key-prefix drains cap at 8 shards within the 256 MiB per-shard sort floor), or lower to reserve CPU for ingest/node. |
+| Projector OOM | `wallet_projector.build.max_outpoint_sort_memory_bytes` and `wallet_projector.build.max_secondary_sort_memory_bytes_per_sorter` | Cgroup-scaled: `40%` (`64 MiB..=4 GiB`) and `10%` (`32 MiB..=1 GiB`); `4 GiB` / `1 GiB` without a cgroup limit | Lower together so sorters spill sooner. After outpoint drain frees its buffer, address-transaction sort recycles up to half of `max_outpoint_sort_memory_bytes` (10 GiB defaults peak at ~3 GiB). Lowering also clamps concurrent key-prefix drain shards below a 256 MiB per-shard sort floor within `MAX_MERGE_FAN_IN`. |
+| Idle CPUs during wallet build (`canonical_scan`, `*_drain`, or `cold_validation_family_readback` dominate) | `wallet_projector.build.accumulator_hashing_workers` | `min(logical CPUs, 4)` (1 if unknown) | Raise toward idle CPUs (up to 64; sharded key-prefix drains cap at 8 shards within the 256 MiB per-shard sort floor), or lower to reserve CPU for ingest/node. |
 | Container ceiling too small for defaults | `DEPLOY_INDEX_MEMORY_LIMIT`, `DEPLOY_SERVE_MEMORY_LIMIT` | `20g` / `8g` (Mainnet Compose; single-volume `8g`+) | Raise ceiling; cgroup-scaled construction budgets scale up automatically (projector defaults cap at `4 GiB` / `1 GiB` / `512 MiB`). |
 | Slow node or timeouts | `source_fetch_max_in_flight_requests` | `12` | Lower to reduce node pressure; raise only with spare node headroom. |
 | Node rejects large batches | `source_segment_target_response_bytes` | `min(node.max_response_bytes, 32 MiB)` (smallest across fallbacks) | Keep below node limit (50 MiB default on Zebra 7.3.0 and Zakura 1.9.1). |

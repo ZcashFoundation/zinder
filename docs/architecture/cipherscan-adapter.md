@@ -1,20 +1,20 @@
 # Cipherscan adapter
 
-This page explains what `zinder-compat-cipherscan` does, where its responsibilities end, and what each Cipherscan route returns. It is for operators deciding whether to point Cipherscan at Zinder and for developers changing the adapter.
+This page explains what `zinder-cipherscan` does, where its responsibilities end, and what each Cipherscan route returns. It is for operators deciding whether to point Cipherscan at Zinder and for developers changing the adapter.
 
 ## What it is
 
-Cipherscan is a Zcash block explorer with its own REST and WebSocket API. `zinder-compat-cipherscan` keeps Cipherscan's routes and JSON shapes and answers them from Zinder's native `ExplorerQuery` and `ChainIndex` services. Cipherscan can switch its API base URL to the adapter without frontend changes.
+Cipherscan is a Zcash block explorer with its own REST and WebSocket API. `zinder-cipherscan` keeps Cipherscan's routes and JSON shapes and answers them from Zinder's native `ExplorerQuery` and `ChainIndex` services. Cipherscan can switch its API base URL to the adapter without frontend changes.
 
 ```text
 Cipherscan UI
-    -> zinder-compat-cipherscan     REST and WebSocket routes, Cipherscan JSON
+    -> zinder-cipherscan     REST and WebSocket routes, Cipherscan JSON
         -> ExplorerQuery            zinder-explorer
         -> ChainIndex               zinder-query
         -> market-price provider    CoinGecko by default
 ```
 
-The adapter is optional. Enable it via `zinder serve --preset explorer` (or `zinder run compat-cipherscan`) from the unified `zinder` binary and `ghcr.io/zcashfoundation/zinder` OCI image. It pairs with [Explorer](explorer-plane.md) and `zinder-query`, opens no storage of its own, and keeps only bounded in-memory caches, so it restarts without a backfill. The [service README](../../services/zinder-compat-cipherscan/README.md) documents flags and environment variables.
+The adapter is optional. Enable it via `zinder serve --preset explorer` (or `zinder run cipherscan`) from the unified `zinder` binary and `ghcr.io/zcashfoundation/zinder` OCI image. It pairs with [Explorer](explorer-plane.md) and `zinder-query`, opens no storage of its own, and keeps only bounded in-memory caches, so it restarts without a backfill. The [service README](../../plugins/zinder-cipherscan/README.md) documents flags and environment variables.
 
 ## Boundaries
 
@@ -26,7 +26,7 @@ When a page needs a reusable chain fact that the native APIs cannot supply, the 
 
 ## How failures reach Cipherscan
 
-`zinder-explorer` serves the canonical-backed explorer methods (`BlockProductionSeries`, `BlockProductionInTimeRange`, `BlockTransactions`, `CommitmentRootSearch`, `DisplacedBlockHistory`, and `DisplacedBlockDetail`), plus `intrinsic_value_balances` and `explorer.transaction.history_v1` once its canonical secondary and view coverage match the canonical tip ([Explorer plane](explorer-plane.md)). `PaidFeeDistribution`, `ValuePoolBalanceHistory`, and `MempoolEventCounts` are not advertised. Routes that call `ValuePoolSummary` without checking a capability first, such as `/api/supply`, `/api/supply/transparent-breakdown`, `/api/network/stats`, and `/api/migration/overview`, answer 502 `upstream_error` when the wallet query does not serve chain value pools, which happens when the writer's node does not report them ([Explorer capabilities](../reference/capabilities.md#explorer-capabilities)). When a route's required capability is unadvertised or the canonical/view coverage is not ready yet, it responds in one of three ways:
+`zinder-explorer` serves the canonical-backed explorer methods (`BlockProductionSeries`, `BlockProductionInTimeRange`, `BlockTransactions`, `CommitmentRootSearch`, `DisplacedBlockHistory`, and `DisplacedBlockDetail`), plus `intrinsic_value_balances` and `explorer_query.transaction.history_v1` once its canonical secondary and view coverage match the canonical tip ([Explorer plane](explorer-plane.md)). `PaidFeeDistribution`, `ValuePoolBalanceHistory`, and `MempoolEventCounts` are not advertised. Routes that call `ValuePoolSummary` without checking a capability first, such as `/api/supply`, `/api/supply/transparent-breakdown`, `/api/network/stats`, and `/api/migration/overview`, answer 502 `upstream_error` when the wallet query does not serve chain value pools, which happens when the writer's node does not report them ([Explorer capabilities](../reference/capabilities.md#explorer-capabilities)). When a route's required capability is unadvertised or the canonical/view coverage is not ready yet, it responds in one of three ways:
 
 - If the adapter calls the method directly, a native `FAILED_PRECONDITION` becomes HTTP 502 with code `upstream_error`. The one exception is a pending transaction whose format this Zinder build cannot decode, described under [Pending transactions](#pending-transactions).
 - If the adapter checks the capability first, it returns HTTP 503 with code `upstream_field_unavailable`.
@@ -63,7 +63,7 @@ Status is what each route family does against the current Explorer runtime when 
 | `/api/blocks`, `/api/blocks/list`, `/api/network/blocks/recent`, `/api/block/:heightOrHash` | Works (`BlockDetail` / `BlockTransactions` / `DisplacedBlockDetail` for orphaned hashes) | `BlockProductionSeries`, `BlockTransactions`, `DisplacedBlockDetail` |
 | `/api/tx/:txid`, `/api/tx/:txid/raw`, `/api/tx/raw/batch` (POST), `/api/tx/:txid/verbose` | Works for retained bytes and for [pending transactions](#pending-transactions). Verbose decoding is degraded. Output `spent` is `null` while the spend view does not cover the response epoch. See [Transaction fees](#transaction-fees) for `fee` and `feeSource` | `TransactionDetail`, `ChainIndex.Transaction` |
 | `/api/tx/broadcast` (POST) | Works | `ChainIndex.BroadcastTransaction` |
-| `/api/transactions/list`, `/api/tx/shielded` | Works once transaction history covers the canonical tip (`explorer.transaction.history_v1`) | `TransactionHistory` |
+| `/api/transactions/list`, `/api/tx/shielded` | Works once transaction history covers the canonical tip (`explorer_query.transaction.history_v1`) | `TransactionHistory` |
 | `/api/scan/orchard` (POST) | Works under the same condition. Answers 503 with code `candidate_scan_unavailable` when transaction-history coverage does not include the requested range, such as a range above the indexed tip, when the range exceeds the bounded scan, or when a candidate lacks retained raw bytes | `TransactionHistory`, `ChainIndex.Transaction` |
 | `/api/search/anchor/:root` | Works, including retained displaced matches | `CommitmentRootSearch` |
 | `/api/mempool`, `/api/mempool/tx/:txid` | Works. See [Pending transactions](#pending-transactions) | `MempoolSnapshot`, `TransactionDetail`, `ChainIndex.Transaction` |
@@ -72,7 +72,7 @@ Status is what each route family does against the current Explorer runtime when 
 | `/api/labels`, `/api/label/:address` | Unavailable: needs a label sidecar | None |
 | `/api/supply`, `/api/supply/transparent-breakdown` | Works when the wallet query serves chain value pools; otherwise 502 `upstream_error` | `ValuePoolSummary`, `TransparentAddressRanking` |
 | `/api/circulating-supply`, `/api/network/halving` | Works | Visible tip height and local consensus rules |
-| `/api/network/emission`, `/api/pools/overview`, `/api/network/pool-history` | 503 while the Explorer omits `explorer.value_pool.balance_history_v1` | `ValuePoolSummary`, `ValuePoolBalanceHistory` |
+| `/api/network/emission`, `/api/pools/overview`, `/api/network/pool-history` | 503 while the Explorer omits `explorer_query.value_pool.balance_history_v1` | `ValuePoolSummary`, `ValuePoolBalanceHistory` |
 | `/api/network/stats` | Works when the wallet query serves chain value pools; otherwise 502 `upstream_error` | `ValuePoolSummary`, `BlockProductionSeries` |
 | `/api/network/fees` | Works. The fee tiers use the [marginal fee](explorer-plane.md#fees) for the block after the summarized range | `FeeSummary` |
 | `/api/network/fee-distribution` | Degraded to conventional fees, because `PaidFeeDistribution` is never advertised | `ConventionalFeeDistribution` |
@@ -97,7 +97,7 @@ Status is what each route family does against the current Explorer runtime when 
 | `/api/uncle/report` (POST), `/api/crosslink/fork-monitor/report` (POST), `/api/crosslink/fork-monitor/report/:node` (DELETE), `/api/crosslink`, other `/api/crosslink/*`, `/api/finalizers*`, `/api/finalizer/:pubkey*` | Unavailable: needs a registry, fork-monitor, or Crosslink consensus sidecar | None |
 | `/api/migration/overview` | Works when the wallet query serves chain value pools; otherwise 502 `upstream_error` | `ValuePoolSummary`, `TransactionHistory` |
 | `/api/migration/cohorts`, `/api/migration/denominations` | Works once transaction history covers the canonical tip with intrinsic value balances | `TransactionHistory` |
-| `/api/lightwalletd/scan` | 404: not implemented. Compact-block scans belong to `zinder-compat-lightwalletd` | None |
+| `/api/lightwalletd/scan` | 404: not implemented. Compact-block scans belong to `zinder-lightwalletd` | None |
 | `/api/network/chain-size-history` | Degraded: needs operational telemetry | None |
 
 ## Transaction fees
@@ -105,7 +105,7 @@ Status is what each route family does against the current Explorer runtime when 
 `/api/tx/:txid` and the rows of `/api/transactions/list` show one fee and name its source in `feeSource`:
 
 - `paid-fee`: `fee` is the [paid fee](explorer-plane.md#fees), which `paid_fee_zat` also carries. A proven zero fee shows as `0`.
-- `zip317-conventional`: the paid fee is unknown, so `fee` is the [conventional fee](explorer-plane.md#fees). `/api/tx/:txid` reads the conventional fee only while the Explorer advertises `explorer.transaction.detail_v1`.
+- `zip317-conventional`: the paid fee is unknown, so `fee` is the [conventional fee](explorer-plane.md#fees). `/api/tx/:txid` reads the conventional fee only while the Explorer advertises `explorer_query.transaction.detail_v1`.
 - `unavailable`: neither fee is known, and `fee` is `null`.
 - `coinbase`: `fee` is `null`.
 
@@ -153,7 +153,7 @@ Both routes return HTTP 501 for an [opaque mempool entry](wallet-data-plane.md#o
 ```json
 {
   "success": false,
-  "source": "zinder-compat-cipherscan",
+  "source": "zinder-cipherscan",
   "code": "pending_transaction_opaque",
   "error": "Zinder keeps this pending transaction opaque",
   "txid": "<txid>",

@@ -5,7 +5,6 @@ use std::{
 
 use futures_util::stream;
 use tonic::{Request, Response, Status, Streaming};
-use zinder_compat_lightwalletd::{MempoolExclusions, address_utxo_height_limit_exceeded};
 use zinder_core::{
     BlockHash,
     wire::{
@@ -13,6 +12,7 @@ use zinder_core::{
         decode_rpc_block_hash_hex, encode_rpc_transaction_id_hex,
     },
 };
+use zinder_lightwalletd::{MempoolExclusions, address_utxo_height_limit_exceeded};
 use zinder_proto::compat::lightwalletd::{
     Address, AddressList, Balance, BlockId, BlockRange, ChainMetadata, ChainSpec, CompactBlock,
     CompactTx, Duration as PingDuration, Empty, GetAddressUtxosArg, GetAddressUtxosReply,

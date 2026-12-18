@@ -82,11 +82,11 @@ jq -n \
   --arg rocksdb_version "$rocksdb_version" \
   --argjson zinder "$(cargo_package zinder)" \
   --argjson ingest "$(cargo_package zinder-ingest)" \
-  --argjson projector "$(cargo_package zinder-projector)" \
+  --argjson projector "$(cargo_package zinder-wallet-projector)" \
   --argjson query "$(cargo_package zinder-query)" \
-  --argjson compat "$(cargo_package zinder-compat-lightwalletd)" \
+  --argjson compat "$(cargo_package zinder-lightwalletd)" \
   --argjson explorer "$(cargo_package zinder-explorer)" \
-  --argjson cipherscan "$(cargo_package zinder-compat-cipherscan)" '{
+  --argjson cipherscan "$(cargo_package zinder-cipherscan)" '{
     spdxVersion: "SPDX-2.3",
     dataLicense: "CC0-1.0",
     SPDXID: "SPDXRef-DOCUMENT",
@@ -236,7 +236,7 @@ expect_rejected "an image package without explicit license evidence" \
     --amd64-digest "$amd64_digest" --arm64-digest "$arm64_digest" \
     --amd64-sbom "$missing_image_license_sbom" --arm64-sbom "$arm64_sbom"
 
-for required_package in zinder zinder-ingest zinder-projector zinder-query zinder-compat-lightwalletd zinder-explorer zinder-compat-cipherscan; do
+for required_package in zinder zinder-ingest zinder-wallet-projector zinder-query zinder-lightwalletd zinder-explorer zinder-cipherscan; do
   missing_runtime_sbom="$scratch/missing-${required_package}.spdx.json"
   jq --arg name "$required_package" 'del(.packages[] | select(.name == $name))' \
     "$amd64_sbom" > "$missing_runtime_sbom"

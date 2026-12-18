@@ -14,7 +14,7 @@ ConfigurationDirectory=zinder/native
 ConfigurationDirectoryMode=0750
 Environment=ZINDER_OPS__LISTEN_ADDR=127.0.0.1:9108
 EnvironmentFile=/etc/zinder/native/zinder.env
-ExecStart=/usr/local/bin/zinder run compat-cipherscan
+ExecStart=/usr/local/bin/zinder run cipherscan
 ExecStartPost=/bin/sh -c 'while kill -0 "$$MAINPID" 2>/dev/null; do /usr/local/bin/zinder healthcheck --ready 2>/dev/null && exit 0; sleep 2; done; exit 1'
 TimeoutStartSec=infinity
 TimeoutStopSec=120

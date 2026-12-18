@@ -6,7 +6,7 @@ use crate::ErrorChain;
 ///
 /// Readers compare an `IngestControl` endpoint's reported service name with
 /// this value before they admit it.
-pub const INGEST_SERVICE_NAME: &str = "zinder-ingest";
+pub const INGEST_SERVICE_NAME: &str = "ingest";
 
 /// The facts the shared runtime needs about one deployable Zinder service.
 ///
@@ -16,7 +16,7 @@ pub const INGEST_SERVICE_NAME: &str = "zinder-ingest";
 /// [`Self::name`] alone.
 #[derive(Clone, Copy, Debug)]
 pub struct ServiceIdentity {
-    /// Stable service name, such as `zinder-query`. It is the `service`
+    /// Stable service name, such as `query`. It is the `service`
     /// Prometheus label, the OTLP service name, and the service named in
     /// supervision logs, so it stays the same across releases.
     pub name: &'static str,

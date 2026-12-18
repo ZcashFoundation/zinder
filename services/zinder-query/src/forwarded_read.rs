@@ -447,7 +447,7 @@ impl ForwardedResponseKind {
 pub enum ForwardedReadConfigSection {
     /// `[query]`, for native wallet serving.
     Query,
-    /// `[compat]`, for lightwalletd-compatible serving.
+    /// `[lightwalletd]`, for lightwalletd-compatible serving.
     Compat,
 }
 
@@ -456,19 +456,21 @@ impl ForwardedReadConfigSection {
     const fn node_call_key(self, reason: RefusalReason) -> &'static str {
         match (self, reason) {
             (Self::Query, RefusalReason::WaitersFull) => "query.forwarded_read_waiters_per_slot",
-            (Self::Compat, RefusalReason::WaitersFull) => "compat.forwarded_read_waiters_per_slot",
+            (Self::Compat, RefusalReason::WaitersFull) => {
+                "lightwalletd.forwarded_read_waiters_per_slot"
+            }
             (Self::Query, RefusalReason::WaitTimeout | RefusalReason::NodeRateLimited) => {
                 "query.forwarded_read_wait_ms"
             }
             (Self::Compat, RefusalReason::WaitTimeout | RefusalReason::NodeRateLimited) => {
-                "compat.forwarded_read_wait_ms"
+                "lightwalletd.forwarded_read_wait_ms"
             }
         }
     }
 
     /// The key that bounds response refusals of `kind` for `reason`.
     ///
-    /// Only `[compat]` configures response pools, so their waiting places are
+    /// Only `[lightwalletd]` configures response pools, so their waiting places are
     /// always named there.
     const fn response_key(
         self,
@@ -477,10 +479,10 @@ impl ForwardedReadConfigSection {
     ) -> &'static str {
         match (kind, reason) {
             (ForwardedResponseKind::UtxoResponse, RefusalReason::WaitersFull) => {
-                "compat.forwarded_utxo_response_max_waiters"
+                "lightwalletd.forwarded_utxo_response_max_waiters"
             }
             (ForwardedResponseKind::HistoryStream, RefusalReason::WaitersFull) => {
-                "compat.forwarded_history_stream_max_waiters"
+                "lightwalletd.forwarded_history_stream_max_waiters"
             }
             (
                 ForwardedResponseKind::UtxoResponse | ForwardedResponseKind::HistoryStream,

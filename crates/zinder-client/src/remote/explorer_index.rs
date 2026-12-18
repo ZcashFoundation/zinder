@@ -1449,7 +1449,7 @@ mod tests {
     fn descriptor(capabilities: &[&str]) -> ExplorerServerInfo {
         ExplorerServerInfo {
             network: Network::ZcashRegtest,
-            service_name: "zinder-explorer".to_owned(),
+            service_name: "explorer-query".to_owned(),
             service_version: "0.0.0".to_owned(),
             capabilities: capabilities.iter().map(|&name| name.to_owned()).collect(),
             contract_revision: zinder_proto::CONTRACT_REVISION,

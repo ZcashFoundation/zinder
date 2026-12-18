@@ -1,10 +1,10 @@
 # Verify the Cipherscan adapter
 
-Use this procedure to confirm that an unchanged Cipherscan frontend works against `zinder-compat-cipherscan`, after you deploy the adapter or change it or the Explorer. The [coverage matrix](../architecture/cipherscan-adapter.md) says what each route should return.
+Use this procedure to confirm that an unchanged Cipherscan frontend works against `zinder-cipherscan`, after you deploy the adapter or change it or the Explorer. The [coverage matrix](../architecture/cipherscan-adapter.md) says what each route should return.
 
 ## Prerequisites
 
-- Run `zinder serve --preset explorer` (which starts `zinder-materializer`, `zinder-explorer`, `zinder-query`, and `zinder-compat-cipherscan` together), or run `zinder-compat-cipherscan` (`zinder run compat-cipherscan`) pointing at running `zinder-explorer` and `zinder-query` instances ([Explorer plane](../architecture/explorer-plane.md)).
+- Run `zinder serve --preset explorer` (which starts `zinder-materializer`, `zinder-explorer`, `zinder-query`, and `zinder-cipherscan` together), or run `zinder-cipherscan` (`zinder run cipherscan`) pointing at running `zinder-explorer` and `zinder-query` instances ([Explorer plane](../architecture/explorer-plane.md)).
 - The adapter listens for REST on `127.0.0.1:9070` and exposes `/healthz` and `/readyz` on `127.0.0.1:9108` (`zinder serve` aggregates `/healthz` and `/readyz` across all roles on `:9108`). Adjust the commands below if you changed them.
 - A Cipherscan checkout whose API base URL points at the adapter.
 
@@ -32,7 +32,7 @@ Use this procedure to confirm that an unchanged Cipherscan frontend works agains
 
    Each must return 200 with Cipherscan's JSON shape. `/api/supply` returns the node's value pools only when the node reports them; otherwise it returns 502 with `"code": "upstream_error"`, as the matrix lists. A body with `"degraded": true` is acceptable only where the matrix lists that route as degraded.
 
-3. Probe one route from each family the matrix lists as failing, and confirm the documented status. For example, `/api/network/emission` returns 503 with `"code": "upstream_field_unavailable"` because the Explorer does not advertise `explorer.value_pool.balance_history_v1`. A failing route must never return 200 with zeroes or an empty list.
+3. Probe one route from each family the matrix lists as failing, and confirm the documented status. For example, `/api/network/emission` returns 503 with `"code": "upstream_field_unavailable"` because the Explorer does not advertise `explorer_query.value_pool.balance_history_v1`. A failing route must never return 200 with zeroes or an empty list.
 
 4. Open the Cipherscan frontend and load the home page, one block, one transaction, the mempool, one transparent address, and the rich list. Each must leave its loading state and show real content, with no new application error. The shielded-flow panels on the pools and charts pages must also show content. Panels that read balance history fail with the status the matrix lists and stay in their loading state.
 

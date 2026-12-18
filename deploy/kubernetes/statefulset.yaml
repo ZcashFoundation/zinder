@@ -5,7 +5,7 @@ metadata:
   labels:
     app.kubernetes.io/name: zinder
 data:
-  ZINDER_DEPLOYMENT__PROFILE: wallet
+  ZINDER_DEPLOYMENT__PRESET: wallet
   ZINDER_NETWORK__NAME: zcash-mainnet
   ZINDER_NODE__JSON_RPC_ADDR: http://zcash-node:8232
   ZINDER_NODE__AUTH__METHOD: cookie
@@ -78,11 +78,11 @@ spec:
               value: /var/lib/zinder
             - name: ZINDER_OPS__LISTEN_ADDR
               value: "[::]:9108"
-            - name: ZINDER_COMPAT__LISTEN_ADDR
+            - name: ZINDER_LIGHTWALLETD__LISTEN_ADDR
               value: "[::]:9067"
             - name: ZINDER_QUERY__LISTEN_ADDR
               value: "[::]:9102"
-            - name: ZINDER_EXPLORER__LISTEN_ADDR
+            - name: ZINDER_EXPLORER_QUERY__LISTEN_ADDR
               value: "[::]:9068"
             - name: ZINDER_CIPHERSCAN__LISTEN_ADDR
               value: "[::]:9070"

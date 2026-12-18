@@ -172,7 +172,7 @@ async fn supervised_serve_exposes_t0_ops_and_drains_cleanly_on_sigterm() -> eyre
              [node]\njson_rpc_addr = \"http://{unreachable_node}\"\n\n\
              [ingest_control]\nlisten_addr = \"{ingest_ctrl_addr}\"\n\
              addr = \"http://{ingest_ctrl_addr}\"\n\n\
-             [compat]\nlisten_addr = \"{compat_addr}\"\n"
+             [lightwalletd]\nlisten_addr = \"{compat_addr}\"\n"
         ),
     )?;
 
@@ -389,13 +389,13 @@ async fn the_explorer_serves_its_canonical_methods_with_a_view_store_it_refuses(
             "[network]\nname = \"zcash-regtest\"\n\n\
              [ops]\nlisten_addr = \"{ops_addr}\"\n\n\
              [storage]\npath = \"{}\"\nsecondary_path = \"{}\"\n\n\
-             [explorer]\nlisten_addr = \"{explorer_addr}\"\n",
+             [explorer_query]\nlisten_addr = \"{explorer_addr}\"\n",
             canonical.canonical_primary_path().display(),
             sandbox.path().join("explorer-secondary").display(),
         ),
     )?;
     let cfg_str = cfg_path.to_str().ok_or_else(|| eyre::eyre!("path"))?;
-    let mut child = clean_zinder_command(&["run", "explorer", "--config", cfg_str])
+    let mut child = clean_zinder_command(&["run", "explorer-query", "--config", cfg_str])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()?;
@@ -452,13 +452,13 @@ fn start_explorer(
             "[network]\nname = \"zcash-regtest\"\n\n\
              [ops]\nlisten_addr = \"{ops_addr}\"\n\n\
              [storage]\npath = \"{}\"\nsecondary_path = \"{}\"\n\n\
-             [explorer]\nlisten_addr = \"{explorer_addr}\"\n",
+             [explorer_query]\nlisten_addr = \"{explorer_addr}\"\n",
             canonical_path.display(),
             sandbox.join("explorer-secondary").display(),
         ),
     )?;
     let cfg_str = cfg_path.to_str().ok_or_else(|| eyre::eyre!("path"))?;
-    let child = clean_zinder_command(&["run", "explorer", "--config", cfg_str])
+    let child = clean_zinder_command(&["run", "explorer-query", "--config", cfg_str])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()?;
@@ -675,7 +675,7 @@ fn write_readers_only_config(
              [node]\njson_rpc_addr = \"http://{unreachable_node}\"\n\n\
              [storage]\npath = \"{canon_display}\"\nsecondary_path = \"{sec_display}\"\ninitial_catchup_timeout_ms = 200\n\n\
              [ingest_control]\naddr = \"http://{unreachable_ctrl}\"\n\n\
-             [compat]\nlisten_addr = \"{compat_addr}\"\n"
+             [lightwalletd]\nlisten_addr = \"{compat_addr}\"\n"
         ),
     )?;
     Ok(cfg_path)
@@ -774,14 +774,17 @@ fn start_explorer_readers(
         reorg_window.to_string(),
     )
     .env(
-        "ZINDER_COMPAT__REORG_WINDOW_BLOCKS",
+        "ZINDER_LIGHTWALLETD__REORG_WINDOW_BLOCKS",
         reorg_window.to_string(),
     )
     .env(
         "ZINDER_QUERY__LISTEN_ADDR",
         allocate_free_port()?.to_string(),
     )
-    .env("ZINDER_EXPLORER__LISTEN_ADDR", explorer_addr.to_string())
+    .env(
+        "ZINDER_EXPLORER_QUERY__LISTEN_ADDR",
+        explorer_addr.to_string(),
+    )
     .env(
         "ZINDER_CIPHERSCAN__LISTEN_ADDR",
         allocate_free_port()?.to_string(),

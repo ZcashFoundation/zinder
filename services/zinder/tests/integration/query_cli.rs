@@ -100,7 +100,7 @@ fn print_config_accepts_a_query_without_a_node() -> eyre::Result<()> {
     assert!(!stdout.contains("[node]"), "{stdout}");
     assert!(!stdout.contains("json_rpc_addr"), "{stdout}");
     let lean = command
-        .env("ZINDER_DEPLOYMENT__PROFILE", "wallet")
+        .env("ZINDER_DEPLOYMENT__PRESET", "wallet")
         .output()?;
     assert!(!lean.status.success(), "{lean:?}");
     assert!(String::from_utf8(lean.stderr)?.contains("requires [node]"));
@@ -407,7 +407,7 @@ fn assert_profile_policy_rejections(
     };
     let mut conflict_command = query_command(temporary, secondary);
     conflict_command
-        .env("ZINDER_DEPLOYMENT__PROFILE", profile)
+        .env("ZINDER_DEPLOYMENT__PRESET", profile)
         .env("ZINDER_STORAGE__RAW_BLOB_POLICY", conflicting_policy);
     if let Some(full_blocks) = full_blocks {
         conflict_command.env("ZINDER_STORAGE__FULL_BLOCKS", full_blocks);
@@ -429,7 +429,7 @@ fn wallet_profiles_render_without_injected_retention() -> eyre::Result<()> {
         ("explorer", None),
     ] {
         let mut command = query_command(&temporary, &secondary);
-        command.env("ZINDER_DEPLOYMENT__PROFILE", profile);
+        command.env("ZINDER_DEPLOYMENT__PRESET", profile);
         if let Some(full_blocks) = full_blocks {
             command.env("ZINDER_STORAGE__FULL_BLOCKS", full_blocks);
         }
@@ -437,7 +437,7 @@ fn wallet_profiles_render_without_injected_retention() -> eyre::Result<()> {
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8(output.stdout)?;
         assert!(
-            stdout.contains(&format!("profile = \"{profile}\"")),
+            stdout.contains(&format!("preset = \"{profile}\"")),
             "{stdout}"
         );
         if full_blocks == Some("true") {
@@ -452,7 +452,7 @@ fn wallet_profiles_render_without_injected_retention() -> eyre::Result<()> {
         .args(["--print-config", "--network", "zcash-regtest"])
         .env("ZINDER_STORAGE__DATA_DIR", &root)
         .env("ZINDER_INGEST_CONTROL__BEARER_TOKEN", "query-inline-token")
-        .env("ZINDER_COMPAT__SERVING", "wallet")
+        .env("ZINDER_LIGHTWALLETD__SERVING", "wallet")
         .output()?;
     assert!(derived.status.success(), "{derived:?}");
     let derived_stdout = String::from_utf8(derived.stdout)?;
@@ -520,7 +520,7 @@ async fn wallet_profiles_refuse_checkpointed_canonical_history() -> eyre::Result
         let directory = tempfile::tempdir()?;
         let mut command = crate::common::zinder_role_tokio_command("query");
         command
-            .env("ZINDER_DEPLOYMENT__PROFILE", profile)
+            .env("ZINDER_DEPLOYMENT__PRESET", profile)
             .env("ZINDER_NETWORK__NAME", "zcash-regtest")
             .env("ZINDER_STORAGE__PATH", writer.canonical_primary_path())
             .env(
