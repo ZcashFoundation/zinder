@@ -857,6 +857,99 @@ async fn a_rate_limited_node_call_is_counted_and_keeps_its_class() -> Result<()>
     Ok(())
 }
 
+/// On a single-threaded runtime a decode on the async worker would stop this
+/// test too, so reaching the assertions while the decode blocks shows that it
+/// runs elsewhere.
+#[tokio::test]
+async fn a_cancelled_decode_leaves_the_worker_free_and_keeps_its_admission() -> Result<()> {
+    let limit = ForwardedReadLimit::new(config(3, 0, 1)?.with_response_limit(
+        ForwardedResponseKind::UtxoResponse,
+        NonZeroU32::MIN,
+        0,
+    ));
+    let response_permit = limit
+        .admit_response(ForwardedResponseKind::UtxoResponse, limit.deadline())
+        .await?;
+    let (entered, decoding) = tokio::sync::oneshot::channel();
+    let (finish, finished) = std::sync::mpsc::channel::<()>();
+    let request = tokio::spawn({
+        let limit = limit.clone();
+        async move {
+            limit
+                .node_call_then_decode(
+                    ForwardedReadKind::Utxo,
+                    limit.deadline(),
+                    async { Ok(()) },
+                    move |()| {
+                        let _response_permit = response_permit;
+                        let _ = entered.send(());
+                        let _ = finished.recv_timeout(Duration::from_secs(10));
+                        Ok(())
+                    },
+                )
+                .await
+        }
+    });
+    decoding.await?;
+    request.abort();
+    assert!(request.await.is_err_and(|error| error.is_cancelled()));
+
+    assert_eq!(limit.node_call_counts(ForwardedReadKind::Utxo), (1, 0));
+    assert!(
+        limit
+            .admit_response(ForwardedResponseKind::UtxoResponse, limit.deadline())
+            .await
+            .is_err(),
+        "a response was admitted while the cancelled request still decoded"
+    );
+
+    finish.send(())?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while limit.node_call_counts(ForwardedReadKind::Utxo) != (0, 0) {
+            tokio::task::yield_now().await;
+        }
+        // The decode drops what it captured before it returns the node slot.
+        limit
+            .admit_response(ForwardedResponseKind::UtxoResponse, limit.deadline())
+            .await
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_decode_is_an_error_and_returns_its_slot() -> Result<()> {
+    let limit = ForwardedReadLimit::default();
+    let kind = ForwardedReadKind::Utxo;
+    let refused = limit
+        .node_call_then_decode(kind, limit.deadline(), async { Ok(()) }, |()| {
+            Err::<(), _>(SourceError::SourceProtocolMismatch { reason: "bad row" })
+        })
+        .await?;
+    assert!(matches!(
+        refused,
+        Err(SourceError::SourceProtocolMismatch { reason: "bad row" })
+    ));
+    let unanswered = limit
+        .node_call_then_decode(
+            kind,
+            limit.deadline(),
+            async {
+                Err::<(), _>(SourceError::NodeRateLimited {
+                    operation: "getaddressutxos",
+                })
+            },
+            Ok,
+        )
+        .await?;
+    assert!(matches!(
+        unanswered,
+        Err(SourceError::NodeRateLimited { .. })
+    ));
+    assert_eq!(limit.node_call_counts(kind), (0, 0));
+    Ok(())
+}
+
 #[test]
 fn a_shared_source_error_keeps_its_class_for_every_caller() {
     let hex_error = hex::FromHexError::InvalidHexCharacter { c: 'z', index: 0 };

@@ -45,15 +45,25 @@ impl ProbedFixture {
         schedule: &zinder_core::NetworkUpgradeActivations,
         replies: impl IntoIterator<Item = JsonRpcStub>,
     ) -> Result<Self> {
+        Self::start_with_reads(answer, schedule, replies, ForwardedReadLimit::default())
+    }
+
+    fn start_with_reads(
+        answer: ProbeAnswer,
+        schedule: &zinder_core::NetworkUpgradeActivations,
+        replies: impl IntoIterator<Item = JsonRpcStub>,
+        reads: ForwardedReadLimit,
+    ) -> Result<Self> {
         let answer = Arc::new(parking_lot::Mutex::new(answer));
         let node_answer = Arc::clone(&answer);
         let probe_reply =
             method("getaddressbalance").reply_with(move |_| node_answer.lock().reply());
-        let fixture = Fixture::from_chain(
+        let fixture = Fixture::with_reads(
             &ChainFixture::new(Network::ZcashRegtest).extend_blocks(1),
             schedule,
             std::iter::once(probe_reply).chain(replies),
             Duration::from_secs(2),
+            reads,
         )?;
         assert!(
             fixture.node.requests()?.is_empty(),
@@ -366,5 +376,80 @@ async fn a_supporting_node_is_not_asked_before_the_schedule_names_nu8() -> Resul
             .requests_for("getaddressutxos")?
             .is_empty()
     );
+    Ok(())
+}
+
+#[test]
+fn a_post_quantum_reply_decodes_off_the_workers_and_keeps_its_admission() -> Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(post_quantum_reply_decode_admission())
+}
+
+/// Occupies the only blocking thread, so a reply can decode only once the
+/// test frees it.
+///
+/// The only async worker must still answer the next call, and a cancelled
+/// request must keep its response slot until the blocking pool is done with it.
+async fn post_quantum_reply_decode_admission() -> Result<()> {
+    let tip = served_tip(1)?;
+    let row = json!({"address": lookup_string(), "txid": "02".repeat(32), "outputIndex": 3,
+        "script": "", "satoshis": 5_000, "height": 1});
+    let reads = ForwardedReadLimit::new(ForwardedReadConfig::default().with_response_limit(
+        ForwardedResponseKind::UtxoResponse,
+        std::num::NonZeroU32::MIN,
+        0,
+    ));
+    let probed = ProbedFixture::start_with_reads(
+        ProbeAnswer::Balance,
+        &schedule_through_nu8()?,
+        [method("getaddressutxos").reply_with(move |_| utxos_at(tip, &json!([row])))],
+        reads,
+    )?;
+    probed.next_probe_applied().await?;
+    let adapter = &probed.fixture.adapter;
+    let logs = zinder_testkit::LogCapture::install_for_target("zinder::wallet_serving");
+
+    let (occupied, entered_blocking_pool) = tokio::sync::oneshot::channel();
+    let (release, blocked) = tokio::sync::oneshot::channel();
+    let blocking_slot = tokio::task::spawn_blocking(move || {
+        let _ = occupied.send(());
+        let _ = blocked.blocking_recv();
+    });
+    entered_blocking_pool.await?;
+    let mut lookup = adapter.get_address_utxos(post_quantum_utxos());
+    tokio::select! {
+        _ = &mut lookup => return Err(eyre!("the reply was decoded off the blocking pool")),
+        queued = tokio::time::timeout(Duration::from_secs(10), async {
+            while !logs.events().iter().any(|event| {
+                event.message() == "queued forwarded node reply decode"
+            }) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }) => queued?,
+    }
+    drop(lookup);
+
+    let refused = tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.get_address_utxos(post_quantum_utxos()),
+    )
+    .await
+    .map_err(|_| eyre!("a lookup was admitted while a cancelled one was decoding"))?
+    .err()
+    .ok_or_else(|| eyre!("a lookup was answered while the blocking pool was full"))?;
+    refused_for_admission(&refused);
+
+    release
+        .send(())
+        .map_err(|()| eyre!("blocking pool gate closed early"))?;
+    blocking_slot.await?;
+    // The only blocking thread is done with the cancelled decode before it
+    // runs this marker.
+    tokio::task::spawn_blocking(|| ()).await?;
+    let served = adapter.get_address_utxos(post_quantum_utxos()).await?;
+    assert_eq!(served.into_inner().address_utxos.len(), 1);
     Ok(())
 }

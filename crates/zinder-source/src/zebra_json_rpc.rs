@@ -1362,7 +1362,9 @@ impl ZebraJsonRpcSource {
         lookup: &TransparentAddressLookup,
         start_height: BlockHeight,
     ) -> Result<SourceTransparentUtxoPage, SourceError> {
-        self.fetch_bounded_address_utxos(lookup, start_height, UtxoRowBound::Complete)
+        self.fetch_transparent_address_utxo_reply(lookup, start_height, None)
+            .await?
+            .decode_on_blocking_pool()
             .await
     }
 
@@ -1410,16 +1412,33 @@ impl ZebraJsonRpcSource {
         start_height: BlockHeight,
         requested_rows: TransparentAddressRowLimit,
     ) -> Result<SourceTransparentUtxoPage, SourceError> {
-        self.fetch_bounded_address_utxos(lookup, start_height, UtxoRowBound::Prefix(requested_rows))
+        self.fetch_transparent_address_utxo_reply(lookup, start_height, Some(requested_rows))
+            .await?
+            .decode_on_blocking_pool()
             .await
     }
 
-    async fn fetch_bounded_address_utxos(
+    /// Fetches the reply [`Self::fetch_transparent_address_utxo_page`]
+    /// decodes, or the one [`Self::fetch_transparent_address_utxos`] decodes
+    /// when `requested_rows` is unset, and leaves the decoding to the caller.
+    ///
+    /// A caller that bounds its lookups uses this to run
+    /// [`TransparentUtxoReply::decode`] on the blocking pool together with
+    /// whatever admits the lookup, so a cancelled request cannot free its
+    /// place while its decoding still runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::fetch_transparent_address_balance`] and
+    /// [`SourceError::SourceResponseTooLarge`] when the reply exceeds
+    /// `node.max_response_bytes`.
+    pub async fn fetch_transparent_address_utxo_reply(
         &self,
         lookup: &TransparentAddressLookup,
         start_height: BlockHeight,
-        bound: UtxoRowBound,
-    ) -> Result<SourceTransparentUtxoPage, SourceError> {
+        requested_rows: Option<TransparentAddressRowLimit>,
+    ) -> Result<TransparentUtxoReply, SourceError> {
+        let bound = requested_rows.map_or(UtxoRowBound::Complete, UtxoRowBound::Prefix);
         self.check_transparent_address_lookup(lookup)?;
         let method = JsonRpcMethod::GetAddressUtxos;
         let JsonObject(reply): JsonObject<ZebraAddressUtxosAtTip> = self
@@ -1435,21 +1454,11 @@ impl ZebraJsonRpcSource {
                 "getaddressutxos returned a result without unspent outputs and the tip they describe",
             )
             .await?;
-        let tip = BlockId::new(
-            BlockHeight::new(reply.height),
-            decode_rpc_block_hash(&reply.hash)?,
-        );
-        let rows: Vec<_> = reply.utxos.into_iter().map(|JsonObject(row)| row).collect();
-        if rows.iter().any(|row| row.height() > reply.height) {
-            return Err(SourceError::SourceProtocolMismatch {
-                reason: "getaddressutxos returned an output above the tip it reports",
-            });
-        }
-        let decoded = decode_address_utxos(&rows, lookup, start_height, bound)?;
-        Ok(SourceTransparentUtxoPage {
-            outputs: decoded.outputs,
-            complete: decoded.complete,
-            tip,
+        Ok(TransparentUtxoReply {
+            reply,
+            lookup: lookup.clone(),
+            start_height,
+            bound,
         })
     }
 
@@ -3417,6 +3426,73 @@ where
         M: MapAccess<'de>,
     {
         Members::deserialize(MapAccessDeserializer::new(map)).map(JsonObject)
+    }
+}
+
+/// A `getaddressutxos` reply whose rows have not been checked or decoded.
+///
+/// [`ZebraJsonRpcSource::fetch_transparent_address_utxo_reply`] returns it.
+pub struct TransparentUtxoReply {
+    reply: ZebraAddressUtxosAtTip,
+    lookup: TransparentAddressLookup,
+    start_height: BlockHeight,
+    bound: UtxoRowBound,
+}
+
+impl std::fmt::Debug for TransparentUtxoReply {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TransparentUtxoReply")
+            .field("rows", &self.reply.utxos.len())
+            .field("start_height", &self.start_height)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TransparentUtxoReply {
+    /// Checks every row against the lookup and decodes the page.
+    ///
+    /// This is CPU work over up to 100,000 rows and 10,000 distinct
+    /// addresses, so run it on a thread that may block.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SourceError::TransparentAddressRowLimitExceeded`] when a
+    /// complete lookup matches more than [`TransparentAddressRowLimit::MAX`]
+    /// outputs, and [`SourceError::SourceProtocolMismatch`] when any row
+    /// names an address outside the lookup, has a script that does not pay
+    /// its address, is out of chain order, repeats an outpoint, or lies above
+    /// the reported tip.
+    pub fn decode(self) -> Result<SourceTransparentUtxoPage, SourceError> {
+        let tip = BlockId::new(
+            BlockHeight::new(self.reply.height),
+            decode_rpc_block_hash(&self.reply.hash)?,
+        );
+        let rows: Vec<_> = self
+            .reply
+            .utxos
+            .into_iter()
+            .map(|JsonObject(row)| row)
+            .collect();
+        if rows.iter().any(|row| row.height() > self.reply.height) {
+            return Err(SourceError::SourceProtocolMismatch {
+                reason: "getaddressutxos returned an output above the tip it reports",
+            });
+        }
+        let decoded = decode_address_utxos(&rows, &self.lookup, self.start_height, self.bound)?;
+        Ok(SourceTransparentUtxoPage {
+            outputs: decoded.outputs,
+            complete: decoded.complete,
+            tip,
+        })
+    }
+
+    async fn decode_on_blocking_pool(self) -> Result<SourceTransparentUtxoPage, SourceError> {
+        tokio::task::spawn_blocking(move || self.decode())
+            .await
+            .map_err(|join_error| SourceError::NodeUnavailable {
+                reason: format!("unspent-output decode task failed: {join_error}"),
+            })?
     }
 }
 

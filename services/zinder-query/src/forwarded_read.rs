@@ -2,8 +2,9 @@
 //! verified transaction bytes those reads share.
 //!
 //! Two layers bound forwarded work. The first is a budget of node calls:
-//! each forwarded read holds a slot only while one call to the node runs, so
-//! a slow client never keeps a node slot. Transaction lookups, address UTXO
+//! each forwarded read holds a slot only while one call to the node runs and
+//! any reply it decodes on the blocking pool decodes, so a slow client never
+//! keeps a node slot. Transaction lookups, address UTXO
 //! lookups, and address history pages each have a reserved floor of that
 //! budget and a cap, and share the rest. The second layer bounds what a
 //! forwarded response holds while the client reads it: unspent-output
@@ -24,7 +25,10 @@ use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 use thiserror::Error;
 use tokio::{task::JoinHandle, time::Instant};
-use tokio_util::sync::{CancellationToken, DropGuard};
+use tokio_util::{
+    sync::{CancellationToken, DropGuard},
+    task::AbortOnDropHandle,
+};
 use zinder_source::{SourceError, SourceFailureClass, ZebraJsonRpcSource};
 
 use crate::{MinedTransactionDigest, QueryError};
@@ -882,17 +886,57 @@ impl ForwardedReadLimit {
         let slot = self.node_call_slot(kind, deadline).await?;
         let outcome = call.await;
         drop(slot);
-        if let Err(error) = &outcome
-            && error.upstream_classification() == SourceFailureClass::NodeRateLimited
-        {
-            metrics::counter!(
-                REFUSALS_COUNTER,
-                "kind" => kind.label(),
-                "reason" => RefusalReason::NodeRateLimited.label(),
-            )
-            .increment(1);
-        }
+        record_rate_limit(kind, &outcome);
         Ok(outcome)
+    }
+
+    /// Runs `call` under a node-call slot of `kind` as [`Self::node_call`]
+    /// does, and then `decode` on the blocking pool with its reply.
+    ///
+    /// The slot moves into the blocking work, so it stays taken until
+    /// `decode` ends or is discarded unrun, even when the caller stops
+    /// waiting. Whatever `decode` captures is kept for as long, so move in
+    /// anything else that bounds the work, such as a
+    /// [`ForwardedResponsePermit`]. A decode still queued when the caller
+    /// stops waiting never runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::node_call`]. A decode that panics is
+    /// reported as [`SourceError::NodeUnavailable`].
+    pub async fn node_call_then_decode<Reply, T>(
+        &self,
+        kind: ForwardedReadKind,
+        deadline: Instant,
+        call: impl Future<Output = Result<Reply, SourceError>>,
+        decode: impl FnOnce(Reply) -> Result<T, SourceError> + Send + 'static,
+    ) -> Result<Result<T, SourceError>, ForwardedReadRefused>
+    where
+        Reply: Send + 'static,
+        T: Send + 'static,
+    {
+        let slot = self.node_call_slot(kind, deadline).await?;
+        let reply = call.await;
+        record_rate_limit(kind, &reply);
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(error) => return Ok(Err(error)),
+        };
+        let span = tracing::Span::current();
+        let decoding = AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            span.in_scope(|| decode(reply))
+        }));
+        tracing::trace!(
+            target: "zinder::wallet_serving",
+            kind = kind.label(),
+            "queued forwarded node reply decode"
+        );
+        Ok(decoding.await.unwrap_or_else(|join_error| {
+            Err(SourceError::NodeUnavailable {
+                reason: format!("forwarded node reply decode failed: {join_error}"),
+            })
+        }))
     }
 
     async fn node_call_slot(
@@ -1059,6 +1103,20 @@ impl ForwardedReadLimit {
     /// waiting for one.
     pub(crate) fn node_call_counts(&self, kind: ForwardedReadKind) -> (u32, usize) {
         self.inner.node_calls.counts(kind.class())
+    }
+}
+
+/// Counts a call the node refused with HTTP 429.
+fn record_rate_limit<T>(kind: ForwardedReadKind, outcome: &Result<T, SourceError>) {
+    if let Err(error) = outcome
+        && error.upstream_classification() == SourceFailureClass::NodeRateLimited
+    {
+        metrics::counter!(
+            REFUSALS_COUNTER,
+            "kind" => kind.label(),
+            "reason" => RefusalReason::NodeRateLimited.label(),
+        )
+        .increment(1);
     }
 }
 

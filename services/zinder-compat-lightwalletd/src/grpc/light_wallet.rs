@@ -484,7 +484,7 @@ impl NodeBackedLightWallet {
                         .map_err(UtxoAttemptError::Status)?,
                     lookup: &lookup,
                     limit: &self.reads,
-                    kind: ForwardedReadKind::Utxo,
+                    response_permit: None,
                     deadline,
                 };
                 served_utxo_page(&reads, BlockHeight::new(0), None, view.tip).await
@@ -510,7 +510,7 @@ impl NodeBackedLightWallet {
     ) -> Result<
         Option<(
             Vec<lightwalletd::GetAddressUtxosReply>,
-            ForwardedResponsePermit,
+            Arc<ForwardedResponsePermit>,
         )>,
         Status,
     > {
@@ -545,6 +545,7 @@ impl NodeBackedLightWallet {
                     .reads
                     .admit_response(ForwardedResponseKind::UtxoResponse, deadline)
                     .await
+                    .map(Arc::new)
                     .map_err(forwarded_read_refused)
                     .map_err(UtxoAttemptError::Status)?;
                 let view = self
@@ -557,7 +558,7 @@ impl NodeBackedLightWallet {
                         .map_err(UtxoAttemptError::Status)?,
                     lookup: &lookup,
                     limit: &self.reads,
-                    kind: ForwardedReadKind::Utxo,
+                    response_permit: Some(&response_permit),
                     deadline,
                 };
                 let max_entries = request.max_entries.min(response_limit.get());
@@ -778,23 +779,39 @@ fn served_view_with(
     })
 }
 
-/// One request's node calls of a single kind, each run under its own
-/// node-call slot so no slot is held between calls.
+/// One request's unspent-output lookups, each run under its own node-call
+/// slot so no slot is held between calls.
 struct NodeReads<'a> {
     node: &'a ZebraJsonRpcSource,
     lookup: &'a TransparentAddressLookup,
     limit: &'a ForwardedReadLimit,
-    kind: ForwardedReadKind,
+    /// The request's response slot, unless it has none.
+    response_permit: Option<&'a Arc<ForwardedResponsePermit>>,
     deadline: Instant,
 }
 
 impl NodeReads<'_> {
-    async fn call<T>(
+    /// Reads one `getaddressutxos` page, complete when `limit` is unset.
+    ///
+    /// The decoding keeps the node-call slot and the response slot until it
+    /// ends, because a cancelled request does not stop it.
+    async fn utxo_page(
         &self,
-        call: impl Future<Output = Result<T, SourceError>>,
-    ) -> Result<T, Status> {
+        height: BlockHeight,
+        limit: Option<TransparentAddressRowLimit>,
+    ) -> Result<SourceTransparentUtxoPage, Status> {
+        let response_permit = self.response_permit.cloned();
         self.limit
-            .node_call(self.kind, self.deadline, call)
+            .node_call_then_decode(
+                ForwardedReadKind::Utxo,
+                self.deadline,
+                self.node
+                    .fetch_transparent_address_utxo_reply(self.lookup, height, limit),
+                move |reply| {
+                    let _response_permit = response_permit;
+                    reply.decode()
+                },
+            )
             .await
             .map_err(forwarded_read_refused)?
             .map_err(|error| address_lookup_status(error, self.lookup))
@@ -838,20 +855,10 @@ async fn served_utxo_page(
     limit: Option<TransparentAddressRowLimit>,
     served: BlockId,
 ) -> Result<SourceTransparentUtxoPage, UtxoAttemptError> {
-    let (node, lookup) = (reads.node, reads.lookup);
-    let page = match limit {
-        None => {
-            reads
-                .call(node.fetch_transparent_address_utxos(lookup, height))
-                .await
-        }
-        Some(limit) => {
-            reads
-                .call(node.fetch_transparent_address_utxo_page(lookup, height, limit))
-                .await
-        }
-    }
-    .map_err(UtxoAttemptError::Status)?;
+    let page = reads
+        .utxo_page(height, limit)
+        .await
+        .map_err(UtxoAttemptError::Status)?;
     if page.tip == served {
         Ok(page)
     } else {
@@ -1542,9 +1549,9 @@ impl CompatBackend for NodeBackedLightWallet {
         let mut response = Response::new(lightwalletd::GetAddressUtxosReplyList {
             address_utxos: rows,
         });
-        response.extensions_mut().insert(UtxoResponsePermit {
-            _permit: Arc::new(permit),
-        });
+        response
+            .extensions_mut()
+            .insert(UtxoResponsePermit { _permit: permit });
         Ok(response)
     }
 

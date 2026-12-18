@@ -41,12 +41,14 @@ pub const MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES: usize = 10_000;
 /// of one [`Network`]. A ZIP 320 TEX address is refused: a node indexes the
 /// P2PKH address a TEX address is derived from, so Zebra refuses a TEX
 /// address and Zakura matches nothing for it.
+///
+/// Clones share the receivers.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TransparentAddressLookup {
     network: Network,
     /// Receivers with their canonical text, the text the node is sent, in
     /// text order. A post-quantum key's text is shared with its receiver.
-    receivers: Box<[(Arc<str>, TransparentReceiver)]>,
+    receivers: Arc<[(Arc<str>, TransparentReceiver)]>,
 }
 
 impl TransparentAddressLookup {
@@ -105,7 +107,7 @@ impl TransparentAddressLookup {
 
     /// Returns the number of distinct addresses.
     #[must_use]
-    pub const fn address_count(&self) -> usize {
+    pub fn address_count(&self) -> usize {
         self.receivers.len()
     }
 
@@ -844,7 +846,7 @@ mod tests {
                 MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES
             );
             let mut held = size_of_val(&*lookup.receivers);
-            for (text, receiver) in &lookup.receivers {
+            for (text, receiver) in lookup.receivers.iter() {
                 let TransparentReceiver::PostQuantum(key) = receiver else {
                     return Err("expected a post-quantum receiver".into());
                 };

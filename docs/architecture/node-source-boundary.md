@@ -212,6 +212,7 @@ calculates confirmed balances from the verified outputs.
 | `fetch_transparent_address_utxos` | `getaddressutxos` | Every unspent output at or above a height, in chain order, and the tip the node answered at |
 | `fetch_transparent_address_utxo_prefix` | `getaddressutxos` | The first `max_rows` unspent outputs at or above a height, in chain order |
 | `fetch_transparent_address_utxo_page` | `getaddressutxos` | A chain-ordered prefix, including extra rows the node supplied, whether it covers every match, and the tip the node answered at |
+| `fetch_transparent_address_utxo_reply` | `getaddressutxos` | The undecoded reply, whose `decode` the caller runs on a blocking thread with the permits that admit the request |
 
 Every method takes a `TransparentAddressLookup`: 1 to 10,000 distinct
 receivers of the source's network. A receiver is a P2PKH or P2SH address, or

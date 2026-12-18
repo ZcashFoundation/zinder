@@ -94,7 +94,7 @@ Post-quantum addresses follow the same table on RocksDB: `wallet` answers them l
 
 Each process bounds its forwarded reads in two layers.
 
-The first layer is a budget of node calls, `compat.forwarded_read_max_concurrent` (32 by default). A forwarded read holds a slot only while one node call runs. It never holds a slot while a client reads its response. Each kind of read has a reserved floor and a cap, and the remaining slots are shared:
+The first layer is a budget of node calls, `compat.forwarded_read_max_concurrent` (32 by default). A forwarded read holds a slot only while one node call runs and, for unspent outputs, while its reply decodes. It never holds a slot while a client reads its response. Each kind of read has a reserved floor and a cap, and the remaining slots are shared:
 
 | Kind | Reserved at 32 slots | Cap at 32 slots |
 | --- | --- | --- |
@@ -127,7 +127,7 @@ The unspent-output pool bounds memory in three parts:
 
 - **Decoded bodies.** One decoded body keeps at most 52 MiB. Post-quantum outputs with small values make the largest one, about 50 MB at its peak with allocator rounding: 33.4 MB of replies with the 16.8 MB encoded message, whose 16 MiB limit ends the reply just short of the 100,000-row cap. A response at that cap of mainnet P2PKH outputs peaks at about 39 MB. A wallet with a few outputs keeps about a kilobyte. Held bodies therefore keep at most `forwarded_utxo_response_max_concurrent` times 52 MiB, which is 2.44 GiB at the default of 48.
 - **Waiting requests.** A waiting request keeps no body, but it keeps its parsed request of up to 10,000 addresses: at most 2.25 MiB with post-quantum addresses. The default 1,024 waiting places therefore keep at most 2.25 GiB, and 2,048 places 4.5 GiB.
-- **Node replies being decoded.** Before its rows are decoded, a request holds the node's JSON reply, up to `node.max_response_bytes` (64 MiB by default), together with the rows parsed from it. The parse can use more heap than the reply's wire size, and this phase has no measured byte bound. It runs under a UTXO node-call slot, so at most the kind's node-call cap of replies decode at once: 8 at the default budget. Lower `node.max_response_bytes` to shrink this phase.
+- **Node replies being decoded.** Until its rows are decoded, a request holds the node's JSON reply, up to `node.max_response_bytes` (64 MiB by default), together with the rows parsed from it. The parse can use more heap than the reply's wire size, and this phase has no measured byte bound. The rows decode on the blocking thread pool, so a large reply does not delay other calls. The UTXO node-call slot covers the phase until its decoding ends, even when the client cancels the request first, so at most the kind's node-call cap of replies decode at once: 8 at the default budget. Lower `node.max_response_bytes` to shrink this phase.
 
 A response slot is held through the request's node calls too, so in a burst every request past the pool's size waits for a slot. A burst of 512 wallets that each open two `GetAddressUtxosStream` calls sends 1,024 requests at once. Against a node that has not answered yet, 976 of them find no free slot at the default 48, and none at 1,024.
 
