@@ -704,7 +704,7 @@ within each process.
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
-| `zinder_store_block_cache_capacity_bytes` | gauge | `store_role` | Block cache capacity. Excludes canonical settled-segment (`ZSHRNG02` / `ZSTSUP01` / `ZSBLKB01`) file reads, which use OS buffered I/O and rely on the Linux OS page cache. |
+| `zinder_store_block_cache_capacity_bytes` | gauge | `store_role` | Block cache capacity. Excludes canonical settled-segment (`ZSHRNG01` / `ZSTSUP01` / `ZSBLKB01`) file reads, which use OS buffered I/O and rely on the Linux OS page cache. |
 | `zinder_store_block_cache_usage_bytes` | gauge | `store_role` | Block cache use. It can exceed capacity by pinned index and filter blocks. Settled-segment file pages are accounted for by the OS. |
 | `zinder_store_settled_segment_corpus_bytes` | gauge | `store_role` | Sum of the logical file lengths of admitted shielded, supplement, and raw-block segments. |
 | `zinder_store_settled_segment_memory_budget_bytes` | gauge | `store_role` | Tightest finite cgroup v2 memory budget detected at canonical open. `+Inf` means no finite limit was detected. |
@@ -821,7 +821,7 @@ admission under the `zinder::store` target: `open_ms`, `control_ms`,
 
 ### Settled-segment readers
 
-The `kind` label is `shielded` for `ZSHRNG02`, `supplement` for `ZSTSUP01`,
+The `kind` label is `shielded` for `ZSHRNG01`, `supplement` for `ZSTSUP01`,
 and `block_blob` for `ZSBLKB01`. Cache metrics sum across the process's
 canonical settled-segment reader caches. Each resident reader counts once,
 even when several generations share it. Older caches contribute until their
@@ -837,7 +837,7 @@ last generation closes.
 | `zinder_store_settled_segment_pread_bytes_total` | counter | `kind` | Bytes returned by successful positional file reads, including headers and indexes read during admission. |
 | `zinder_store_settled_segment_pread_duration_seconds` | histogram | `kind` | Wall time per non-empty positional file read, including failed reads and retries within the operation. |
 | `zinder_store_settled_segment_reader_open_duration_seconds` | histogram | `kind`, `integrity` | Time to open one reader after a cache miss, including its index authentication, and admit it to the cache. Opens or admissions that fail, and lookups that joined an open in flight, record nothing. |
-| `zinder_store_settled_segment_frame_check_duration_seconds` | histogram | `check`, `integrity` | Time one `ZSHRNG02` frame read spent in one check: `payload_digest` (the SHA-256 of the row's payload) or `wire` (validating the `CompactBlock` wire fields, on a row's first read only). |
+| `zinder_store_settled_segment_frame_check_duration_seconds` | histogram | `check`, `integrity` | Time one `ZSHRNG01` frame read spent in one check: `payload_digest` (the SHA-256 of the row's payload) or `wire` (validating the `CompactBlock` wire fields, on a row's first read only). |
 | `zinder_store_settled_segment_deferred_payload_strides` | gauge | | Deferred strides that open writers have yet to verify successfully. This includes strides waiting for writer acceptance, strides in progress, and strides whose scan failed or could not start. Closing a writer removes its outstanding count. |
 | `zinder_store_settled_segment_deferred_payload_scans_total` | counter | `outcome` | Strides the background scan finished. `vouched` counts successful verification and `failed` counts verification errors, including I/O errors. A stride interrupted by shutdown counts toward neither outcome. A [persisted failure marker](../architecture/storage-backend.md#admission-and-background-verification) forces the next start to verify unrecorded strides before readiness. |
 | `zinder_store_settled_unary_read_phase_duration_seconds` | histogram | `phase` | Time one settled single-block read spent getting its shielded reader (`shielded_reader`) or supplement reader (`supplement_reader`) from the cache, reading its shielded slab (`shielded_slab`), or reading and splicing its supplement chunk (`supplement_chunk`). The reader phases include any open on a miss. When a read opens both readers, the two reader phases can run at the same time, so the phases can sum to more than the read's latency. |

@@ -99,13 +99,13 @@ for the accuracy of historical rows outside those checks.
 The shipped `zinder-edge-snapshot.v1` path above retrieves whole files. The
 ratified distribution contract uses one public, versioned catalog and
 content-addressed object layout on static HTTPS. Published objects are
-immutable settled segments (`ZSHRNG02`, `ZSTSUP01`, `ZSBLKB01`).
+immutable settled segments (`ZSHRNG01`, `ZSTSUP01`, `ZSBLKB01`).
 Within the versioned layout, the catalog and objects have immutable
 addresses derived from their SHA-256 digests. Each segment entry binds
 its format, height interval, byte length, and whole-segment SHA-256 digest.
-For `ZSHRNG02`, this digest covers all bytes preceding the trailer and
+For `ZSHRNG01`, this digest covers all bytes preceding the trailer and
 is recorded in the trailer itself. The signed catalog also binds each
-`ZSHRNG02` entry's `index_sha256` pin. A partial HTTPS `Range` reader
+`ZSHRNG01` entry's `index_sha256` pin. A partial HTTPS `Range` reader
 checks the trailer against the whole-segment digest and authenticates the
 header, raw row index, and trailer against `index_sha256` before reading
 row slices. The authenticated index supplies the row digests, so a reader
@@ -203,7 +203,7 @@ its validator. Run `zinder-ingest bootstrap-from-snapshot --source BUNDLE
   content can be shared across consumers, while each regional host needs
   its own admitted writer. Regional recovery that cannot meet its objective
   using the shared objects would reopen the split.
-- Partial segment verification: Judgment. The existing `ZSHRNG02` decoder
+- Partial segment verification: Judgment. The existing `ZSHRNG01` decoder
   checks a trusted `index_sha256` over the header, raw index, and trailer.
   A reader cannot recompute the whole-segment digest from those ranges.
   Reopen the catalog contract if the pins cannot authenticate a requested

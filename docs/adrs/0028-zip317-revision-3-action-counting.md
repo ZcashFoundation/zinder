@@ -41,28 +41,25 @@ Because Zinder computes `logical_actions` and `zip317_conventional_fee_zat` dire
    - non-zero `transparent_pq_input_size_bytes` is allowed only for `TransactionVersion::V7`;
    - any non-zero `transparent_pq_input_size_bytes` is at least 43 bytes (`36` outpoint + `4` `nSequence` + `2` `sighashInfo` + `1` minimum `compactSize` length prefix) and fits within `transparent_input_count`;
    - combined legacy and PQ input counts and byte sizes satisfy the minimum per-input byte floor (`41` bytes for pre-v7 legacy inputs, `43` bytes for version 7 legacy and PQ inputs).
-6. **Bump affected canonical and view schemas together, leaving stable wire, wallet, and benchmark-table schemas unchanged.** Changing `TransactionComponentCounts` and `FeeRecord` pairs with the following version updates (see [Storage backend](../architecture/storage-backend.md#schema-admission) and [Public interfaces](../architecture/public-interfaces.md)):
+6. **Store the split in every canonical and view format that holds counts or fees, leaving wire, wallet, and benchmark-table formats unchanged.** These formats encode `TransactionComponentCounts` and `FeeRecord` (see [Storage backend](../architecture/storage-backend.md#schema-admission) and [Public interfaces](../architecture/public-interfaces.md)):
 
-   | Component | Change | Basis |
-   | --- | --- | --- |
-   | `CanonicalBlockFactsDigestVersion` | `V4` to `V5` | Required; digest encodes `TransactionComponentCounts` and `FeeRecord` |
-   | `CanonicalBlockReplayFormatVersion` | `V4` to `V5` | Required; replay protobuf adds disjoint input sizes and changes `FeeRecord` |
-   | `ZSLVTL01` `LIVE_TAIL_RECORD_VERSION` | `1` to `2` (`COMPONENT_COUNTS_LEN`: `9 * 4` to `10 * 4`) | Required; fixed-width count record expands by 4 bytes |
-   | `ZSTSUP01` Tag 2 (`SECTION_TAG_CANONICAL_METADATA`) | `V1` to `V2` (Tag 1 stays `V1`, enforced via separate per-tag version constants `TAG1_SECTION_VERSION_V1` and `TAG2_SECTION_VERSION_V2`) | Chosen for self-describing segment records when `encode_counts` and `FeeRecord` change |
-   | RocksDB `CANONICAL_STORE_SCHEMA_VERSION` | `6` to `7` | Required; refuses pre-split canonical stores |
-   | Wallet-bound `REQUIRED_CANONICAL_STORE_SCHEMA_VERSION` | `6` to `7` | Required; paired at compile time with RocksDB canonical schema |
-   | PostgreSQL `CANONICAL_SCHEMA_FORMAT_VERSION` | `7` to `8` | Required; refuses pre-split PostgreSQL canonical stores |
-   | Affected MV consumer schemas | 5 consumers bumped (decision 7) | Required; view rows persist `logical_actions` or conventional fees |
+   | Component | Basis |
+   | --- | --- |
+   | `CanonicalBlockFactsDigestVersion` | The digest encodes `TransactionComponentCounts` and `FeeRecord` |
+   | `CanonicalBlockReplayFormatVersion` | The replay protobuf carries disjoint input sizes and `FeeRecord` |
+   | `ZSLVTL01` `LIVE_TAIL_RECORD_VERSION` | Its fixed-width count record holds ten counts (`COMPONENT_COUNTS_LEN = 10 * 4`) |
+   | `ZSTSUP01` Tag 2 (`SECTION_TAG_CANONICAL_METADATA`) | Its self-describing segment records hold `encode_counts` and `FeeRecord`. Tag 1 and Tag 2 have separate version constants, `TAG1_SECTION_VERSION` and `TAG2_SECTION_VERSION` |
+   | Affected MV consumer schemas | The rows of five consumers persist `logical_actions` or conventional fees (decision 7) |
 
-   The following versions do **not** bump:
-   - `CURRENT_ARTIFACT_SCHEMA_VERSION` (`1`), compact-block/`ZSHRNG02` wire formats (`CompactTx.fee` is paid fee), and mempool/stream cursor codecs (`STREAM_CURSOR_SCHEMA_VERSION = 1`, `CHAIN_EVENT_CURSOR_SCHEMA_VERSION = 2`).
-   - `WALLET_PROJECTION_SCHEMA_VERSION` / `WALLET_ROCKSDB_SCHEMA_VERSION` (`5`), whose layout does not store action counts or byte sizes (only its required canonical schema binding bumps).
+   The following formats do **not** store them:
+   - `CURRENT_ARTIFACT_SCHEMA_VERSION` (`1`), compact-block/`ZSHRNG01` wire formats (`CompactTx.fee` is paid fee), and mempool/stream cursor codecs (`STREAM_CURSOR_SCHEMA_VERSION`).
+   - `WALLET_PROJECTION_SCHEMA_VERSION` / `WALLET_ROCKSDB_SCHEMA_VERSION`, whose layout does not store action counts or byte sizes (only its required canonical schema binding bumps).
    - Bench `POSTGRES_SCHEMA_VERSION` (`4`), because benchmark PostgreSQL tables store opaque settled segment blobs and tail payloads rather than inline `TransactionComponentCounts` columns.
    - `CONTRACT_REVISION` (`21`). Unlike contract revision 18 in [ADR-0018](0018-transaction-facts-status-and-broadcast.md#revision-history), where Zinder changed its own definition of `logical_actions` and `BlockSummary.fees_collected_zat`, the wire `TransactionComponentCounts` message omits byte sizes and `logical_actions` retains its ZIP 317 meaning; adopting ZIP 317 Revision 3 at NU8 activation is a scheduled protocol rule transition like ZIP 2009's marginal-fee reduction at `FEE_REDUCTION_HEIGHT`.
 
    A compile-time assertion checks the reviewed pair of RocksDB and PostgreSQL canonical schema versions. A change to a shared record requires reviewing both versions. A table used by only one engine can advance its schema independently. The wallet schema binding still matches the RocksDB canonical version.
 7. **Distinguish materialized-view write-path aggregates from read-path derivations.**
-   - **Materialized-view aggregates (`apply_block` write path):** add the admitted `NetworkUpgradeActivations` to `BlockCommitInput` and `BlockCommitContext` in `zinder-materialized-views`, supplied by `zinder-materializer`. Consumers that persist `logical_actions` or `zip317_conventional_fee_zat` compute them in `apply_block` rather than on the read path so block-summary and UTC-day aggregates stay precomputed without storing raw transparent byte sizes per row. Five consumers bump their schema versions: `block_summary` (`3` to `4`), `conventional_fee_distribution` (`2` to `3`), `transaction_history` (`2` to `3`), `recent_transactions` (`2` to `3`), and `transaction_fees` (`3` to `4`). Three related consumers keep their schema versions unchanged: `paid_fee_distribution` (`2`) and `value_pool_flow_history` (`3`) call `transaction_fee_zat` (paid fees, unaffected by Revision 3; bump together only if `transaction_fee_zat` changes), and `transaction_component_summary` (`2`) aggregates counts and predicates where `transparent_input_count` already includes PQ inputs (bump only if PQ inputs change classification).
+   - **Materialized-view aggregates (`apply_block` write path):** add the admitted `NetworkUpgradeActivations` to `BlockCommitInput` and `BlockCommitContext` in `zinder-materialized-views`, supplied by `zinder-materializer`. Consumers that persist `logical_actions` or `zip317_conventional_fee_zat` compute them in `apply_block` rather than on the read path so block-summary and UTC-day aggregates stay precomputed without storing raw transparent byte sizes per row. Five consumers store them: `block_summary`, `conventional_fee_distribution`, `transaction_history`, `recent_transactions`, and `transaction_fees`. Three related consumers do not: `paid_fee_distribution` and `value_pool_flow_history` call `transaction_fee_zat` (paid fees, unaffected by Revision 3; bump together only if `transaction_fee_zat` changes), and `transaction_component_summary` aggregates counts and predicates where `transparent_input_count` already includes PQ inputs (bump only if PQ inputs change classification).
    - **Read-path derivations:** the two read-path fee derivations resolve the writer-admitted `NetworkUpgradeActivations` from `ExplorerQueryGrpcAdapter`'s `NetworkUpgradeActivationsCache` instead of calling `NetworkUpgradeActivations::empty(network)`:
      - Explorer `TransactionDetail` reads `ExplorerQueryGrpcAdapter`'s `NetworkUpgradeActivationsCache`.
      - Explorer mempool handlers (`MempoolSummary`, `MempoolSnapshot`, `MempoolActivity`) read that same `NetworkUpgradeActivationsCache` and evaluate at `visible_tip.height + 1` (reporting `logical_actions = 0` and absent conventional fee when no tip height is known).
@@ -96,6 +93,8 @@ Because Zinder computes `logical_actions` and `zip317_conventional_fee_zat` dire
 - **Wait for the first `zebra-chain` release containing Zebra `#12885`:** couples Zinder's canonical schema change and `zcash_primitives 0.32.0` alignment to `zebra-chain`'s pending breaking release even though Zinder owns its own action-counting and fee calculations.
 
 ## Revision history
+
+- 2026-12-18. Decisions 6 and 7 name the formats that store the split without their earlier version numbers, which reset to 1 in the 1.x baseline ([ADR-0004](0004-storage-and-deployment-topologies.md) decision 9).
 
 - 2026-12-15. Decision 6 checks the two admitted versions explicitly so a PostgreSQL-only layout change leaves RocksDB stores readable.
 

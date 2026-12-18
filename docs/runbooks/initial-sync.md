@@ -80,7 +80,7 @@ rebuild it before rebuilding the wallet.
 | --- | --- |
 | A projector or reader opens a wallet at another schema | `wallet store uses projection schema version 2, and this release reads only version 1` |
 | A projector or reader opens a PostgreSQL wallet that an older release built | `this release does not read the wallet in schema 'wallet'` |
-| A projector or reader opens a wallet built with facts digest version 2 | `wallet store was built against canonical facts digest version 2, and canonical stores carry version 5` |
+| A projector or reader opens a wallet built with facts digest version 2 | `wallet store was built against canonical facts digest version 2, and canonical stores carry version 1` |
 | `zinder backup verify` or `zinder backup restore` checks a wallet at another schema | `wallet checkpoint uses wallet schema version 6, and this release reads only version 1` |
 
 To keep serving during the rebuild, follow the [side-by-side cutover procedure](deploying-on-a-vm.md#side-by-side-wallet-rebuild-and-cutover).
@@ -96,7 +96,7 @@ To keep serving during the rebuild, follow the [side-by-side cutover procedure](
 
 A canonical store that this release can upgrade needs no rebuild. [Upgrade, restart, and roll back](deploying-on-a-vm.md#upgrade-restart-and-roll-back) gives the steps.
 
-A store built by v0.43.0 or earlier has no store header and cannot be
+A store built by a 0.x release has no 1.x store header and cannot be
 upgraded. Build fresh canonical, wallet, and materialized-view
 stores on empty paths, or in separate empty PostgreSQL schemas. Choose
 [`storage.light_client_proofs`](../reference/configuration.md) before the
