@@ -30,6 +30,9 @@ use crate::decode::{
     decode_transaction_prefix, transaction_merkle_root,
 };
 
+mod bundle_shapes;
+mod lock_time;
+
 /// One fixture transaction decoded from its block, with the node's answer.
 struct DecodedFixtureTransaction {
     height: u32,
@@ -1138,8 +1141,8 @@ fn upstream_validates_version_7(raw_transaction: &[u8]) -> bool {
 /// The decoder accepts a version 7 transaction only when the upstream ZIP 248
 /// validation accepts it.
 ///
-/// The test covers every fixture transaction and single-byte edits and
-/// truncations of them. The decoder may refuse more, because `zebra-chain`
+/// The test covers every fixture transaction, every shielded bundle shape,
+/// and single-byte edits and truncations of them. The decoder may refuse more, because `zebra-chain`
 /// adds consensus checks the byte layer does not make.
 #[test]
 fn version_7_decoding_agrees_with_upstream_validation() -> Result<(), Box<dyn Error>> {
@@ -1149,6 +1152,7 @@ fn version_7_decoding_agrees_with_upstream_validation() -> Result<(), Box<dyn Er
             version_7_transactions.push(transaction.raw_transaction);
         }
     }
+    version_7_transactions.extend(bundle_shapes::shielded_transactions()?);
     for raw_transaction in &version_7_transactions {
         assert!(upstream_validates_version_7(raw_transaction));
         decode_transaction(raw_transaction)?;
