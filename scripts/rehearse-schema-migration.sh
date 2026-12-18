@@ -254,6 +254,41 @@ interrupt_upgrade() {
   say "the running released binary stopped serving, and its writer could not commit"
   stop_zinder KILL
 }
+# Lets the new binary finish the canonical step and start the wallet's, and
+# kills it partway through the wallet's.
+interrupt_wallet_upgrade() {
+  start_zinder "$new" 3-wallet-interrupted
+  await_running 60 wallet_step_logged 3-wallet-interrupted started || fail "the projector did not start the wallet step"
+  sleep 3
+  ! ready >/dev/null || fail "zinder was ready during the wallet step"
+  stop_zinder KILL
+  ! wallet_step_logged 3-wallet-interrupted finished || fail "the kill landed after the wallet step"
+  [[ $(derived_stores) == "$derived_before" ]] || fail "the kill replaced a derived store"
+  say "killed partway through the wallet step"
+}
+wallet_step_logged() { grep -q "wallet_schema_step_$2" "$work/$engine-$1.log"; }
+# The run logged in $1 continued the wallet step from rows already copied.
+wallet_step_resumed() {
+  local copied
+  copied=$(grep -m1 wallet_schema_step_started "$work/$engine-$1.log" | grep -o 'completed_rows=[0-9]*' | cut -d= -f2)
+  ((${copied:-0} > 0)) && wallet_step_logged "$1" finished && say "the wallet step resumed after $copied rows"
+}
+
+# Every row the wallet step added, and every one the upgraded projector added
+# after it, holds the node's block hash.
+check_wallet_rows() {
+  ZINDER_REHEARSAL_WALLET=$data/wallet ZINDER_REHEARSAL_WALLET_ROWS=$work/wallet-dump.txt \
+    RUSTFLAGS="--cfg zinder_migration_rehearsal" CARGO_TARGET_DIR=$PWD/target/rehearsal \
+    cargo test -q -p zinder-wallet-rocksdb --lib -- --ignored --exact \
+    rehearsal_step::tests::dump_block_hash_copy_rows >"$work/wallet-dump.log" 2>&1 ||
+    fail "the wallet's new rows differ from its own block hashes; see $work/wallet-dump.log"
+  awk '$1 > 0 { hash = ""; for (i = length($2) - 1; i > 0; i -= 2) hash = hash substr($2, i, 2); print $1, hash }' \
+    "$work/wallet-dump.txt" >"$work/wallet-rows.txt"
+  cut -d' ' -f1,2 "$work/$engine-node-final.txt" >"$work/wallet-node.txt"
+  cmp "$work/wallet-rows.txt" "$work/wallet-node.txt" || fail "the wallet's new rows differ from the node"
+  say "every new wallet row matches the node: $(wc -l <"$work/wallet-rows.txt") rows"
+}
+
 # Both the released writer and the released reader stopped being ready.
 fenced() { ! curl -sf "$ops/readyz" && ! curl -sf "$index_ops/readyz"; }
 
@@ -274,7 +309,7 @@ rehearse() {
   local tip derived_before rows total
   tip=$(served_tip)
   capture_reads "$tip" >"$work/$engine-reads-before.json"
-  derived_before=$(derived_headers)
+  derived_before=$(derived_stores)
 
   say "== $engine: start the upgrade and kill it"
   interrupt_upgrade
@@ -289,7 +324,7 @@ rehearse() {
   if [[ "$engine" == postgres ]]; then
     refuses_to_serve "$new" 3-new-during-upgrade MIGRATION_IN_PROGRESS
     apply_postgres
-  fi
+  else interrupt_wallet_upgrade; fi
   start_zinder "$new" 4-new
   await_running 120 ready || fail "the new binary did not become ready"
   await_running 60 serves_node_tip || fail "the new binary did not reach the node's tip"
@@ -298,7 +333,8 @@ rehearse() {
   capture_reads "$tip" >"$work/$engine-reads-after.json"
   cmp "$work/$engine-reads-before.json" "$work/$engine-reads-after.json" || fail "a read changed"
   say "every earlier read returns the same bytes ($(wc -c <"$work/$engine-reads-after.json"))"
-  [[ $(derived_headers) == "$derived_before" ]] || fail "a derived store was rebuilt"
+  [[ $(derived_stores) == "$derived_before" ]] || fail "a derived store was rebuilt"
+  [[ "$engine" != rocksdb ]] || wallet_step_resumed 4-new || fail "the wallet step started again from its first row"
 
   say "== $engine: follow new blocks and a reorg"
   rpc generate '[20]' >/dev/null
@@ -314,6 +350,7 @@ rehearse() {
   fi
   stop_zinder TERM
   check_rows final
+  [[ "$engine" != rocksdb ]] || check_wallet_rows
 
   say "== $engine: the released binary refuses the upgraded store"
   [[ $(status "$old" | jq -r .code) == STORE_NEWER_THAN_BINARY ]] || fail "the released binary accepts schema 2"
@@ -364,9 +401,14 @@ start_index() {
 both_ready() { curl -sf "$ops/readyz" && curl -sf "$index_ops/readyz"; }
 reader_unready() { ! curl -sf "$ops/readyz"; }
 
-# Identifies the wallet and view stores: a rebuild replaces their directories.
-derived_headers() {
-  find "$data" -name store-header.bin -not -path '*canonical*' -printf '%p %i %T@\n' | sort
+# Identifies the wallet and view databases. A rebuild creates a new database
+# with a new identity, and a step in place keeps the one it has.
+derived_stores() {
+  local header
+  find "$data" -name store-header.bin -not -path "$data/canonical/store-header.bin" | sort |
+    while read -r header; do
+      printf '%s %s\n' "$(dirname "$header")" "$(cat "$(dirname "$header")/IDENTITY")"
+    done
 }
 
 if [[ -z "${REHEARSAL_SKIP_BUILD:-}" ]]; then
