@@ -1073,7 +1073,7 @@ fn verify_supplement_linkage(
     }
     if reader.first_previous_block_hash()? != ctx.first_prev_hash {
         return Err(SettledSegmentsError::ChainLinkage(format!(
-            "ZSTSUP01 first_previous_block_hash at {}..={} disagrees with ZSHRNG02",
+            "ZSTSUP01 first_previous_block_hash at {}..={} disagrees with ZSHRNG01",
             sup_id.start_height.value(),
             sup_id.end_block.height.value()
         )));
@@ -1081,14 +1081,14 @@ fn verify_supplement_linkage(
     let sup_hashes = reader.read_all_block_hashes()?;
     if sup_hashes.len() != ctx.shielded_hashes.len() {
         return Err(SettledSegmentsError::ChainLinkage(
-            "ZSTSUP01 block count disagrees with ZSHRNG02".to_owned(),
+            "ZSTSUP01 block count disagrees with ZSHRNG01".to_owned(),
         ));
     }
     for (idx, (&sup_hash, &shielded_hash)) in sup_hashes.iter().zip(ctx.shielded_hashes).enumerate()
     {
         if sup_hash != shielded_hash {
             return Err(SettledSegmentsError::ChainLinkage(format!(
-                "ZSTSUP01 block hash at height {} disagrees with ZSHRNG02",
+                "ZSTSUP01 block hash at height {} disagrees with ZSHRNG01",
                 ctx.entry.start_height.value() + u32::try_from(idx).unwrap_or(0)
             )));
         }
@@ -1111,7 +1111,7 @@ fn verify_raw_block_linkage(
     }
     if raw_reader.first_previous_block_hash()? != ctx.first_prev_hash {
         return Err(SettledSegmentsError::ChainLinkage(format!(
-            "ZSBLKB01 first_previous_block_hash at {}..={} disagrees with ZSHRNG02",
+            "ZSBLKB01 first_previous_block_hash at {}..={} disagrees with ZSHRNG01",
             raw_id.start_height.value(),
             raw_id.end_block.height.value()
         )));
@@ -1119,7 +1119,7 @@ fn verify_raw_block_linkage(
     let raw_rows = raw_reader.read_all_row_hashes_and_digests()?;
     if raw_rows.len() != ctx.shielded_hashes.len() {
         return Err(SettledSegmentsError::ChainLinkage(
-            "ZSBLKB01 block count disagrees with ZSHRNG02".to_owned(),
+            "ZSBLKB01 block count disagrees with ZSHRNG01".to_owned(),
         ));
     }
     for (idx, ((raw_hash, _), &shielded_hash)) in
@@ -1127,7 +1127,7 @@ fn verify_raw_block_linkage(
     {
         if *raw_hash != shielded_hash {
             return Err(SettledSegmentsError::ChainLinkage(format!(
-                "ZSBLKB01 block hash at height {} disagrees with ZSHRNG02",
+                "ZSBLKB01 block hash at height {} disagrees with ZSHRNG01",
                 ctx.entry.start_height.value() + u32::try_from(idx).unwrap_or(0)
             )));
         }

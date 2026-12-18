@@ -1,4 +1,4 @@
-//! Binary framing, header, and compact row-index definitions for `ZSHRNG02`.
+//! Binary framing, header, and compact row-index definitions for `ZSHRNG01`.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -12,13 +12,13 @@ use super::{
     SettledShieldedSegmentError, ShieldedSegmentIdentity,
 };
 
-/// Fixed byte length of the `ZSHRNG02` segment header (`128` bytes).
+/// Fixed byte length of the `ZSHRNG01` segment header (`128` bytes).
 pub const HEADER_LEN: usize = 128;
 /// Fixed gRPC frame prefix byte length preceding each `Slab 0` `CompactBlock` (`5` bytes).
 pub const FRAME_PREFIX_LEN: usize = EncodedBlock::PREFIX_LEN;
 /// Fixed gRPC frame prefix byte length (`u32` form of [`FRAME_PREFIX_LEN`]).
 pub const FRAME_PREFIX_U32: u32 = 5;
-/// Fixed byte length of one on-disk `ZSHRNG02` row index record (`80` bytes).
+/// Fixed byte length of one on-disk `ZSHRNG01` row index record (`80` bytes).
 pub const ROW_INDEX_ENTRY_LEN: usize = 80;
 /// Fixed byte length of the trailing whole-segment SHA-256 digest (`32` bytes).
 pub const TRAILER_LEN: usize = 32;
@@ -51,7 +51,7 @@ pub const VALIDATION_INVALID: u8 = 2;
 pub const ROW_FLAG_UNREPRESENTABLE_WIRE_FEE: u8 = 0x01;
 pub(crate) const ROW_KNOWN_FLAGS: u8 = ROW_FLAG_UNREPRESENTABLE_WIRE_FEE;
 
-/// Fixed 128-byte header of one `ZSHRNG02` settled shielded segment.
+/// Fixed 128-byte header of one `ZSHRNG01` settled shielded segment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ShieldedSegmentHeader {
     pub(crate) network_tag: u32,
@@ -94,7 +94,7 @@ impl ShieldedSegmentHeader {
     /// # Errors
     ///
     /// Returns [`SettledShieldedSegmentError::InvalidFormat`] if flags, counts,
-    /// or offsets violate `ZSHRNG02` invariants.
+    /// or offsets violate `ZSHRNG01` invariants.
     pub fn new(fields: ShieldedSegmentHeaderFields) -> Result<Self, SettledShieldedSegmentError> {
         let header = Self {
             network_tag: fields.network_tag,
@@ -111,7 +111,7 @@ impl ShieldedSegmentHeader {
         Ok(header)
     }
 
-    /// Decodes a `128`-byte `ZSHRNG02` header and verifies its structural fields,
+    /// Decodes a `128`-byte `ZSHRNG01` header and verifies its structural fields,
     /// segment `expected` identity, and total byte length.
     ///
     /// # Errors
@@ -146,7 +146,7 @@ impl ShieldedSegmentHeader {
         header
     }
 
-    /// Decodes a `128`-byte `ZSHRNG02` header and checks structural invariants
+    /// Decodes a `128`-byte `ZSHRNG01` header and checks structural invariants
     /// without checking an external [`ShieldedSegmentIdentity`].
     ///
     /// # Errors

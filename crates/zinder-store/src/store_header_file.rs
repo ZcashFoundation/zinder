@@ -30,12 +30,17 @@ use crate::schema_admission::{
 };
 
 /// Name of the header file in a store directory.
-pub const STORE_HEADER_FILE_NAME: &str = "store-header.bin";
+///
+/// The name identifies a 1.x store: its `v1` is the version of the frozen
+/// file format, which every 1.x release reads. A directory without a file of
+/// this name holds no 1.x store, whatever else it holds, so a store written
+/// before the 1.x baseline is [`StoreContents::Unrecognized`].
+pub const STORE_HEADER_FILE_NAME: &str = "store-header.v1.bin";
 const CHECKSUM_DOMAIN: &[u8] = b"zinder.store-header.file.v1\0";
 const CHECKSUM_LENGTH: usize = 32;
 const JOURNAL_MAGIC: [u8; 8] = *b"ZNDRMJNL";
 /// Name of the file a replacement writes before its rename.
-const TEMPORARY_FILE_NAME: &str = "store-header.bin.tmp";
+const TEMPORARY_FILE_NAME: &str = "store-header.v1.bin.tmp";
 const REBUILD_FINISHED: u8 = 0;
 const REBUILD_UNFINISHED: u8 = 1;
 const STEP_BLOCKING: u8 = 0;

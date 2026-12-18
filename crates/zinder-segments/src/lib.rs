@@ -6,7 +6,7 @@
 //! cleanly for `wasm32-unknown-unknown` with `--no-default-features`.
 //!
 //! Supported formats:
-//! - `ZSHRNG02` ([`shielded`]): settled shielded `CompactBlock` segments.
+//! - `ZSHRNG01` ([`shielded`]): settled shielded `CompactBlock` segments.
 //! - `ZSTSUP01` ([`supplement`]): settled transparent and canonical metadata
 //!   supplement segments and byte-level `CompactBlock` wire splicing.
 //! - `ZSBLKB01` ([`raw_block`]): settled consensus raw block and transaction

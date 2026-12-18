@@ -23,14 +23,14 @@ const NETWORK: Network = Network::ZcashRegtest;
 
 /// The owner's header table and ledger, with a canonical header at schema
 /// 1 and floor 1.
-const OWNER_PROVISIONING: &str = "CREATE TABLE {schema}.store_header (
+const OWNER_PROVISIONING: &str = "CREATE TABLE {schema}.store_header_v1 (
         id SMALLINT,
         identity TEXT,
         network TEXT,
         schema_version INT4,
         compat_floor INT4
     );
-    CREATE TABLE {schema}.schema_migrations (
+    CREATE TABLE {schema}.schema_migrations_v1 (
         from_schema INT4,
         to_schema INT4,
         compat_floor INT4,
@@ -41,17 +41,17 @@ const OWNER_PROVISIONING: &str = "CREATE TABLE {schema}.store_header (
         started_at TIMESTAMPTZ DEFAULT now(),
         finished_at TIMESTAMPTZ
     );
-    INSERT INTO {schema}.store_header VALUES (1, 'canonical', 'zcash-regtest', 1, 1);";
+    INSERT INTO {schema}.store_header_v1 VALUES (1, 'canonical', 'zcash-regtest', 1, 1);";
 
 /// What an owner runs before it records a blocking step: it ends both
 /// writer terms under the fence and mempool writer rows, and then takes
 /// the header table, in that order.
 fn lock_header() -> String {
-    format!("{END_LEASE_TERM}; LOCK TABLE {{schema}}.store_header IN ACCESS EXCLUSIVE MODE")
+    format!("{END_LEASE_TERM}; LOCK TABLE {{schema}}.store_header_v1 IN ACCESS EXCLUSIVE MODE")
 }
 
 /// Records an unfinished blocking step from schema 1 to 2.
-const RECORD_BLOCKING_STEP: &str = "INSERT INTO {schema}.schema_migrations \
+const RECORD_BLOCKING_STEP: &str = "INSERT INTO {schema}.schema_migrations_v1 \
      (from_schema, to_schema, compat_floor, step_checksum, step_compatibility) \
      VALUES (1, 2, 1, decode(repeat('5a', 32), 'hex'), 'blocking')";
 
@@ -184,16 +184,16 @@ async fn a_retained_snapshot_waits_on_a_blocking_step_recorded_after_it_was_issu
     assert_reads_wait(&snapshot, "after a refresh waited").await?;
 
     // An online step keeps the snapshot's header serving.
-    env.execute_sql("UPDATE {schema}.schema_migrations SET step_compatibility = 'online'")
+    env.execute_sql("UPDATE {schema}.schema_migrations_v1 SET step_compatibility = 'online'")
         .await?;
     assert_reads_serve(&snapshot, "online step").await?;
 
     // A finished step that still admits the header serves both the
     // retained snapshot and a refresh; nothing was latched.
     env.execute_sql(
-        "UPDATE {schema}.schema_migrations SET step_compatibility = 'blocking', \
+        "UPDATE {schema}.schema_migrations_v1 SET step_compatibility = 'blocking', \
              finished_at = now(); \
-         UPDATE {schema}.store_header SET schema_version = 2",
+         UPDATE {schema}.store_header_v1 SET schema_version = 2",
     )
     .await?;
     assert_reads_serve(&snapshot, "finished step").await?;
@@ -221,13 +221,13 @@ async fn a_retained_snapshot_refuses_a_ledger_it_cannot_trust() -> Result<()> {
     for (slug, change) in [
         (
             "rs_admit_view",
-            "ALTER TABLE {schema}.schema_migrations RENAME TO hidden_migrations; \
-             CREATE VIEW {schema}.schema_migrations AS \
+            "ALTER TABLE {schema}.schema_migrations_v1 RENAME TO hidden_migrations; \
+             CREATE VIEW {schema}.schema_migrations_v1 AS \
                  SELECT * FROM {schema}.hidden_migrations WHERE false",
         ),
         (
             "rs_admit_invalid_step",
-            "INSERT INTO {schema}.schema_migrations \
+            "INSERT INTO {schema}.schema_migrations_v1 \
                  (from_schema, to_schema, compat_floor, step_checksum, step_compatibility) \
              VALUES (5, 6, 1, decode(repeat('5a', 32), 'hex'), 'online')",
         ),
@@ -272,7 +272,7 @@ async fn check_hidden_step(env: &PostgresTestEnv, role: &str) -> Result<()> {
     assert_reads_serve(&snapshot, "before the policy").await?;
     env.execute_sql(&format!(
         "{}; {RECORD_BLOCKING_STEP}; \
-         ALTER TABLE {{schema}}.schema_migrations ENABLE ROW LEVEL SECURITY",
+         ALTER TABLE {{schema}}.schema_migrations_v1 ENABLE ROW LEVEL SECURITY",
         lock_header()
     ))
     .await?;
@@ -302,17 +302,17 @@ async fn a_mempool_reader_stops_when_the_header_no_longer_admits_it() -> Result<
         (
             "blocking step",
             RECORD_BLOCKING_STEP,
-            "DELETE FROM {schema}.schema_migrations",
+            "DELETE FROM {schema}.schema_migrations_v1",
         ),
         (
             "raised floor",
-            "UPDATE {schema}.store_header SET schema_version = 2, compat_floor = 2",
-            "UPDATE {schema}.store_header SET schema_version = 1, compat_floor = 1",
+            "UPDATE {schema}.store_header_v1 SET schema_version = 2, compat_floor = 2",
+            "UPDATE {schema}.store_header_v1 SET schema_version = 1, compat_floor = 1",
         ),
         (
             "ledger policy",
-            "ALTER TABLE {schema}.schema_migrations ENABLE ROW LEVEL SECURITY",
-            "ALTER TABLE {schema}.schema_migrations DISABLE ROW LEVEL SECURITY",
+            "ALTER TABLE {schema}.schema_migrations_v1 ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE {schema}.schema_migrations_v1 DISABLE ROW LEVEL SECURITY",
         ),
     ] {
         env.execute_sql(change).await?;
@@ -390,7 +390,7 @@ async fn a_read_queued_behind_the_owner_sees_the_step_the_owner_commits() -> Res
             "{path:?}: a read queued behind the owner served the state before the step: \
              {outcome:?}"
         );
-        env.execute_sql("DELETE FROM {schema}.schema_migrations")
+        env.execute_sql("DELETE FROM {schema}.schema_migrations_v1")
             .await?;
     }
 
@@ -524,7 +524,7 @@ async fn a_standby_behind_the_opening_position_never_latches_a_refusal() -> Resu
         return Ok(());
     };
     let env = build_released("rs_admit_standby").await?;
-    env.execute_sql("DROP TABLE {schema}.store_header, {schema}.schema_migrations")
+    env.execute_sql("DROP TABLE {schema}.store_header_v1, {schema}.schema_migrations_v1")
         .await?;
     let (primary, primary_task) = connect(env.write_url.expose_secret()).await?;
     let (standby, standby_task) = connect(&standby_url).await?;
@@ -592,8 +592,8 @@ async fn check_standby_lag(
 
         // A refusal the caught-up standby confirms is latched.
         env.execute_sql(&format!(
-            "{}; DELETE FROM {{schema}}.schema_migrations; \
-             UPDATE {{schema}}.store_header SET network = 'zcash-mainnet'",
+            "{}; DELETE FROM {{schema}}.schema_migrations_v1; \
+             UPDATE {{schema}}.store_header_v1 SET network = 'zcash-mainnet'",
             lock_header()
         ))
         .await?;

@@ -1,4 +1,4 @@
-//! Single-pass atomic writer for `ZSHRNG02` settled shielded segments.
+//! Single-pass atomic writer for `ZSHRNG01` settled shielded segments.
 
 use std::{
     fs::File,
@@ -28,7 +28,7 @@ use zinder_segments::shielded::{
     wire_projection::encode_default_shielded_block_with_options,
 };
 
-/// Single-pass staged writer for one immutable `ZSHRNG02` segment.
+/// Single-pass staged writer for one immutable `ZSHRNG01` segment.
 pub struct SettledShieldedSegmentWriter {
     identity: ShieldedSegmentIdentity,
     target: PathBuf,
@@ -40,7 +40,7 @@ pub struct SettledShieldedSegmentWriter {
 }
 
 impl SettledShieldedSegmentWriter {
-    /// Creates a staged `ZSHRNG02` writer destined for `target`.
+    /// Creates a staged `ZSHRNG01` writer destined for `target`.
     ///
     /// # Errors
     ///
@@ -54,7 +54,7 @@ impl SettledShieldedSegmentWriter {
         Self::create_target(target.to_owned(), StagedSegmentTarget::Temp(staged), span)
     }
 
-    /// Creates a staged `ZSHRNG02` writer backed directly by a caller-owned `File`.
+    /// Creates a staged `ZSHRNG01` writer backed directly by a caller-owned `File`.
     pub(crate) fn create_in_file(
         staged: File,
         span: ShieldedSegmentIdentity,

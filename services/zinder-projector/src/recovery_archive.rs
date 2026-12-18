@@ -1629,8 +1629,8 @@ mod tests {
             "canonical.rocksdb/CURRENT",
             construction_manifest_path.as_str(),
             segments_manifest_path.as_str(),
-            "canonical.rocksdb/segments/shielded/0000000000-0000000000.zshrng02",
-            "canonical.rocksdb/segments/shielded/0000000001-0000004096.zshrng02",
+            "canonical.rocksdb/segments/shielded/0000000000-0000000000.zshrng01",
+            "canonical.rocksdb/segments/shielded/0000000001-0000004096.zshrng01",
             "canonical.rocksdb/segments/supplement/0000000001-0000004096.zstsup01",
             "canonical.rocksdb/segments/raw_block/0000000001-0000004096.zsblkb01",
             "canonical.rocksdb/segments/raw_block/4294967295-4294967295.zsblkb01",
@@ -1645,26 +1645,26 @@ mod tests {
             "canonical.rocksdb",
             "canonical.rocksdb/segments",
             "canonical.rocksdb/other/000001.sst",
-            "canonical.rocksdb/segments/0000000001-0000004096.zshrng02",
-            "canonical.rocksdb/segments/.staging/0000000001-0000004096.zshrng02",
-            "canonical.rocksdb/segments/other/0000000001-0000004096.zshrng02",
-            "canonical.rocksdb/segments/shielded/nested/0000000001-0000004096.zshrng02",
+            "canonical.rocksdb/segments/0000000001-0000004096.zshrng01",
+            "canonical.rocksdb/segments/.staging/0000000001-0000004096.zshrng01",
+            "canonical.rocksdb/segments/other/0000000001-0000004096.zshrng01",
+            "canonical.rocksdb/segments/shielded/nested/0000000001-0000004096.zshrng01",
             "canonical.rocksdb/segments/shielded/0000000001-0000004096.zstsup01",
             "canonical.rocksdb/segments/shielded/0000000001-0000004096.zsblkb01",
-            "canonical.rocksdb/segments/supplement/0000000001-0000004096.zshrng02",
+            "canonical.rocksdb/segments/supplement/0000000001-0000004096.zshrng01",
             "canonical.rocksdb/segments/supplement/0000000001-0000004096.zsblkb01",
-            "canonical.rocksdb/segments/raw_block/0000000001-0000004096.zshrng02",
+            "canonical.rocksdb/segments/raw_block/0000000001-0000004096.zshrng01",
             "canonical.rocksdb/segments/raw_block/0000000001-0000004096.zstsup01",
-            "canonical.rocksdb/segments/shielded/1-4096.zshrng02",
-            "canonical.rocksdb/segments/shielded/00000000001-0000004096.zshrng02",
-            "canonical.rocksdb/segments/shielded/0000004096-0000000001.zshrng02",
-            "canonical.rocksdb/segments/shielded/4294967296-4294967296.zshrng02",
-            "canonical.rocksdb/segments/shielded/000000000a-0000004096.zshrng02",
-            "canonical.rocksdb/segments/shielded/0000000001_0000004096.zshrng02",
-            "canonical.rocksdb/segments/shielded/0000000001-0000004096.ZSHRNG02",
+            "canonical.rocksdb/segments/shielded/1-4096.zshrng01",
+            "canonical.rocksdb/segments/shielded/00000000001-0000004096.zshrng01",
+            "canonical.rocksdb/segments/shielded/0000004096-0000000001.zshrng01",
+            "canonical.rocksdb/segments/shielded/4294967296-4294967296.zshrng01",
+            "canonical.rocksdb/segments/shielded/000000000a-0000004096.zshrng01",
+            "canonical.rocksdb/segments/shielded/0000000001_0000004096.zshrng01",
+            "canonical.rocksdb/segments/shielded/0000000001-0000004096.ZSHRNG01",
             "canonical.rocksdb/segments/shielded/0000000001-0000004096",
             "wallet.rocksdb/nested/000001.sst",
-            "wallet.rocksdb/segments/shielded/0000000001-0000004096.zshrng02",
+            "wallet.rocksdb/segments/shielded/0000000001-0000004096.zshrng01",
             "canonical.rocksdb//CURRENT",
             "canonical.rocksdb/./CURRENT",
             "canonical.rocksdb/CURRENT/",
@@ -1697,7 +1697,7 @@ mod tests {
             canonical.join(zinder_store::SEGMENTS_MANIFEST_FILE_NAME),
             b"{}",
         )?;
-        fs::write(shielded.join("0000000001-0000004096.zshrng02"), b"shielded")?;
+        fs::write(shielded.join("0000000001-0000004096.zshrng01"), b"shielded")?;
         fs::write(
             supplement.join("0000000001-0000004096.zstsup01"),
             b"supplement",
@@ -1728,7 +1728,7 @@ mod tests {
                 .join(CANONICAL_CHECKPOINT_DIRECTORY_NAME)
                 .join(SEGMENTS_DIR_NAME)
                 .join(SHIELDED_SEGMENT_DIR)
-                .join("0000000001-0000004096.zshrng02");
+                .join("0000000001-0000004096.zshrng01");
             fs::hard_link(&shielded_file, temporary.path().join("live-segment-link"))?;
         }
 
@@ -1777,7 +1777,7 @@ mod tests {
                 .join(CANONICAL_CHECKPOINT_DIRECTORY_NAME)
                 .join(SEGMENTS_DIR_NAME)
                 .join(SHIELDED_SEGMENT_DIR)
-                .join("0000000001-0000004096.zshrng02");
+                .join("0000000001-0000004096.zshrng01");
             assert_eq!(fs::metadata(sealed_seg)?.nlink(), 1);
         }
         let pair = scratch.join("pair");
@@ -1818,7 +1818,7 @@ mod tests {
 
         let deployed_segments = deployed.join("canonical").join("segments");
         assert_eq!(
-            fs::read(deployed_segments.join("shielded/0000000001-0000004096.zshrng02"))?,
+            fs::read(deployed_segments.join("shielded/0000000001-0000004096.zshrng01"))?,
             b"shielded"
         );
         assert_eq!(
@@ -1873,7 +1873,7 @@ mod tests {
                 .join(CANONICAL_CHECKPOINT_DIRECTORY_NAME)
                 .join(SEGMENTS_DIR_NAME);
             fs::create_dir_all(&segments)?;
-            fs::write(segments.join("0000000001-0000004096.zshrng02"), b"bad")?;
+            fs::write(segments.join("0000000001-0000004096.zshrng01"), b"bad")?;
             Ok(())
         })?;
         assert_disallowed_tree_rejected(|root| {
@@ -1960,7 +1960,7 @@ mod tests {
                 .join(SEGMENTS_DIR_NAME)
                 .join(SHIELDED_SEGMENT_DIR);
             fs::create_dir_all(&shielded)?;
-            let seg_name = "0000000001-0000004096.zshrng02";
+            let seg_name = "0000000001-0000004096.zshrng01";
             symlink(&outside_file, shielded.join(seg_name))?;
             Ok(())
         })?;
@@ -1981,8 +1981,8 @@ mod tests {
             .join(SEGMENTS_DIR_NAME)
             .join(SHIELDED_SEGMENT_DIR);
         fs::create_dir_all(&shielded)?;
-        let first_name = "0000000001-0000004096.zshrng02";
-        let second_name = "0000004097-0000008192.zshrng02";
+        let first_name = "0000000001-0000004096.zshrng01";
+        let second_name = "0000004097-0000008192.zshrng01";
         let first = shielded.join(first_name);
         let second = shielded.join(second_name);
         fs::write(&first, b"seg")?;

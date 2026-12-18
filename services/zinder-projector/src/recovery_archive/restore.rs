@@ -720,7 +720,7 @@ mod tests {
             canonical.join(zinder_store::SEGMENTS_MANIFEST_FILE_NAME),
             b"{}",
         )?;
-        fs::write(shielded.join("0000000001-0000004096.zshrng02"), b"shielded")?;
+        fs::write(shielded.join("0000000001-0000004096.zshrng01"), b"shielded")?;
         fs::write(
             supplement.join("0000000001-0000004096.zstsup01"),
             b"supplement",
@@ -745,7 +745,7 @@ mod tests {
         {
             let target = temporary.path().join("outside");
             fs::write(&target, b"outside")?;
-            let link = shielded.join("0000004097-0000008192.zshrng02");
+            let link = shielded.join("0000004097-0000008192.zshrng01");
             std::os::unix::fs::symlink(&target, &link)?;
             assert!(sync_store_tree(&canonical).is_err());
         }
@@ -853,7 +853,7 @@ mod tests {
         {
             let target = root.join("outside");
             fs::write(&target, b"outside")?;
-            let link = shielded.join("0000000001-0000004096.zshrng02");
+            let link = shielded.join("0000000001-0000004096.zshrng01");
             std::os::unix::fs::symlink(&target, &link)?;
             let dest_link = root.join("refused-link");
             assert!(verify_private_backup(archive, network, digest, budget).is_err());

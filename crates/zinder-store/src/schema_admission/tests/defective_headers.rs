@@ -207,7 +207,7 @@ fn defective_headers_report_their_recognized_fields() -> TestResult {
         "{document}"
     );
     let broken = context.assess(StoreObservation::new(StoreContents::from_encoded_header(
-        b"ZNDRSTHD",
+        b"ZNDRSH01",
     )));
     let document = json(&broken)?;
     assert!(

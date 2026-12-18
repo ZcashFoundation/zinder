@@ -1304,7 +1304,7 @@ mod tests {
         let mut bytes = [0_u8; 32];
         bytes[..8].copy_from_slice(&index.to_le_bytes());
         CanonicalBlockFactsDigest::from_reference_encoding(
-            CanonicalBlockFactsDigestVersion::V5,
+            CanonicalBlockFactsDigestVersion::V1,
             &bytes,
         )
     }

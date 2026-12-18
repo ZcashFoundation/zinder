@@ -39,14 +39,14 @@ const STEP_CHECKSUM: [u8; 32] = [0x5a; 32];
 /// The owner's header table and ledger, without constraints so fixtures can
 /// also record values a correct owner never writes.
 const OWNER_TABLES: &str = "CREATE SCHEMA {schema};
-    CREATE TABLE {schema}.store_header (
+    CREATE TABLE {schema}.store_header_v1 (
         id SMALLINT,
         identity TEXT,
         network TEXT,
         schema_version INT4,
         compat_floor INT4
     );
-    CREATE TABLE {schema}.schema_migrations (
+    CREATE TABLE {schema}.schema_migrations_v1 (
         from_schema INT4,
         to_schema INT4,
         compat_floor INT4,
@@ -91,7 +91,7 @@ impl PostgresTestEnv {
     ) -> Result<()> {
         self.execute_sql(OWNER_TABLES).await?;
         self.execute_sql(&format!(
-            "INSERT INTO {{schema}}.store_header VALUES (1, '{identity}', '{network}', {schema}, {floor})"
+            "INSERT INTO {{schema}}.store_header_v1 VALUES (1, '{identity}', '{network}', {schema}, {floor})"
         ))
         .await
     }
@@ -99,7 +99,7 @@ impl PostgresTestEnv {
     async fn record_step(&self, from: i32, to: i32, floor: i32, finished: bool) -> Result<()> {
         let finished_at = if finished { "now()" } else { "NULL" };
         self.execute_sql(&format!(
-            "INSERT INTO {{schema}}.schema_migrations \
+            "INSERT INTO {{schema}}.schema_migrations_v1 \
              (from_schema, to_schema, compat_floor, step_checksum, finished_at) \
              VALUES ({from}, {to}, {floor}, decode('{STEP_CHECKSUM_HEX}', 'hex'), {finished_at})"
         ))
@@ -111,7 +111,7 @@ impl PostgresTestEnv {
     async fn record_classed(&self, floor: i32, class: &str, finished: bool) -> Result<()> {
         let finished_at = if finished { "now()" } else { "NULL" };
         self.execute_sql(&format!(
-            "INSERT INTO {{schema}}.schema_migrations \
+            "INSERT INTO {{schema}}.schema_migrations_v1 \
              (from_schema, to_schema, compat_floor, step_checksum, step_compatibility, \
               finished_at) \
              VALUES (1, 2, {floor}, decode('{STEP_CHECKSUM_HEX}', 'hex'), {class}, \
@@ -125,7 +125,7 @@ impl PostgresTestEnv {
     /// total_units, finished_at)`.
     async fn record_raw(&self, values: &str) -> Result<()> {
         self.execute_sql(&format!(
-            "INSERT INTO {{schema}}.schema_migrations \
+            "INSERT INTO {{schema}}.schema_migrations_v1 \
              (from_schema, to_schema, compat_floor, step_checksum, completed_units, \
               total_units, finished_at) VALUES ({values})"
         ))
@@ -352,7 +352,7 @@ async fn a_store_this_release_writes_is_unrecognized_without_a_header() -> Resul
     )
     .await?;
     writer.release_lease().await?;
-    env.execute_sql("DROP TABLE {schema}.store_header, {schema}.schema_migrations")
+    env.execute_sql("DROP TABLE {schema}.store_header_v1, {schema}.schema_migrations_v1")
         .await?;
 
     let observation = env.inspect_unchanged().await?;
@@ -373,35 +373,35 @@ async fn a_store_this_release_writes_is_unrecognized_without_a_header() -> Resul
     let v1_relations = [
         (
             "ledger table",
-            "CREATE TABLE {schema}.schema_migrations (from_schema INT4)",
-            "DROP TABLE {schema}.schema_migrations",
+            "CREATE TABLE {schema}.schema_migrations_v1 (from_schema INT4)",
+            "DROP TABLE {schema}.schema_migrations_v1",
         ),
         (
             "ledger view",
-            "CREATE VIEW {schema}.schema_migrations AS SELECT 1 AS from_schema",
-            "DROP VIEW {schema}.schema_migrations",
+            "CREATE VIEW {schema}.schema_migrations_v1 AS SELECT 1 AS from_schema",
+            "DROP VIEW {schema}.schema_migrations_v1",
         ),
         (
             "ledger index",
-            "CREATE INDEX schema_migrations ON {schema}.store_metadata (network)",
-            "DROP INDEX {schema}.schema_migrations",
+            "CREATE INDEX schema_migrations_v1 ON {schema}.store_metadata (network)",
+            "DROP INDEX {schema}.schema_migrations_v1",
         ),
         (
             "header view",
-            "CREATE VIEW {schema}.store_header AS \
+            "CREATE VIEW {schema}.store_header_v1 AS \
              SELECT 'canonical'::text AS identity, 'zcash-regtest'::text AS network, \
                     1 AS schema_version, 1 AS compat_floor",
-            "DROP VIEW {schema}.store_header",
+            "DROP VIEW {schema}.store_header_v1",
         ),
         (
             "header sequence",
-            "CREATE SEQUENCE {schema}.store_header",
-            "DROP SEQUENCE {schema}.store_header",
+            "CREATE SEQUENCE {schema}.store_header_v1",
+            "DROP SEQUENCE {schema}.store_header_v1",
         ),
         (
             "header composite type",
-            "CREATE TYPE {schema}.store_header AS (identity TEXT)",
-            "DROP TYPE {schema}.store_header",
+            "CREATE TYPE {schema}.store_header_v1 AS (identity TEXT)",
+            "DROP TYPE {schema}.store_header_v1",
         ),
     ];
     for (case, create, drop) in v1_relations {
@@ -420,11 +420,44 @@ async fn a_store_this_release_writes_is_unrecognized_without_a_header() -> Resul
         env.execute_sql(drop).await?;
     }
     assert_missing_beside_runtime_tables(&env).await?;
+    assert_pre_baseline_tables_unrecognized(&env).await?;
     assert_eq!(
         env.inspect_unchanged().await?,
         StoreObservation::new(StoreContents::Unrecognized)
     );
     env.cleanup().await
+}
+
+/// Requires pre-baseline v0.44.0 table names (`store_header`,
+/// `schema_migrations`) to be classified as unrecognized without mutation.
+async fn assert_pre_baseline_tables_unrecognized(env: &PostgresTestEnv) -> Result<()> {
+    env.execute_sql(
+        "CREATE TABLE {schema}.store_header (
+             id SMALLINT, identity TEXT, network TEXT,
+             schema_version INT4, compat_floor INT4
+         );
+         CREATE TABLE {schema}.schema_migrations (
+             from_schema INT4, to_schema INT4, step_compatibility TEXT,
+             finished_at TIMESTAMPTZ, compat_floor INT4,
+             step_checksum BYTEA, completed_units INT8, total_units INT8
+         );
+         INSERT INTO {schema}.store_header VALUES (1, 'canonical', 'zcash-regtest', 1, 1);",
+    )
+    .await?;
+    let legacy_observation = env.inspect_unchanged().await?;
+    assert_eq!(
+        legacy_observation,
+        StoreObservation::new(StoreContents::Unrecognized)
+    );
+    let legacy_assessment = assess(canonical_schema_support(), &legacy_observation);
+    assert_eq!(legacy_assessment.code(), Some(ReasonCode::RebuildRequired));
+    assert_eq!(
+        refusal_remedy(&legacy_assessment),
+        Some(Remedy::RebuildOnFreshPath)
+    );
+    assert_probe_is_refused(env).await;
+    env.execute_sql("DROP TABLE {schema}.store_header, {schema}.schema_migrations")
+        .await
 }
 
 /// Requires the readiness probe to refuse the store by its header.
@@ -446,13 +479,13 @@ async fn assert_missing_beside_runtime_tables(env: &PostgresTestEnv) -> Result<(
         (
             "frozen ledger",
             LEDGER_ONLY.replace("CREATE SCHEMA {schema};", ""),
-            "DROP TABLE {schema}.schema_migrations",
+            "DROP TABLE {schema}.schema_migrations_v1",
             JournalState::Unreadable,
         ),
         (
             "empty frozen header",
             HEADER_ONLY.to_owned(),
-            "DROP TABLE {schema}.store_header",
+            "DROP TABLE {schema}.store_header_v1",
             JournalState::Absent,
         ),
     ];
@@ -491,26 +524,26 @@ async fn unknown_and_incomplete_schemas_are_refused_without_mutation() -> Result
         ),
         (
             "ledger_without_header",
-            "CREATE SCHEMA {schema}; CREATE TABLE {schema}.schema_migrations (from_schema INT4)",
+            "CREATE SCHEMA {schema}; CREATE TABLE {schema}.schema_migrations_v1 (from_schema INT4)",
         ),
         (
             "header_view",
-            "CREATE SCHEMA {schema}; CREATE TABLE {schema}.schema_migrations (from_schema INT4); \
-             CREATE VIEW {schema}.store_header AS SELECT 'canonical'::text AS identity, \
+            "CREATE SCHEMA {schema}; CREATE TABLE {schema}.schema_migrations_v1 (from_schema INT4); \
+             CREATE VIEW {schema}.store_header_v1 AS SELECT 'canonical'::text AS identity, \
                     'zcash-regtest'::text AS network, 1 AS schema_version, 1 AS compat_floor",
         ),
         (
             "header_missing_column",
-            "CREATE SCHEMA {schema}; CREATE TABLE {schema}.store_header \
+            "CREATE SCHEMA {schema}; CREATE TABLE {schema}.store_header_v1 \
                           (identity TEXT, network TEXT, schema_version INT4); \
-                          INSERT INTO {schema}.store_header VALUES ('canonical', 'zcash-regtest', 1)",
+                          INSERT INTO {schema}.store_header_v1 VALUES ('canonical', 'zcash-regtest', 1)",
         ),
         (
             "header_types",
-            "CREATE SCHEMA {schema}; CREATE TABLE {schema}.store_header \
+            "CREATE SCHEMA {schema}; CREATE TABLE {schema}.store_header_v1 \
                           (identity TEXT, network TEXT, schema_version INT8, compat_floor INT8); \
-                          CREATE TABLE {schema}.schema_migrations (from_schema INT4); \
-                          INSERT INTO {schema}.store_header VALUES ('canonical', 'zcash-regtest', 1, 1)",
+                          CREATE TABLE {schema}.schema_migrations_v1 (from_schema INT4); \
+                          INSERT INTO {schema}.store_header_v1 VALUES ('canonical', 'zcash-regtest', 1, 1)",
         ),
     ];
     for (slug, sql) in fixtures {
@@ -539,7 +572,7 @@ async fn unknown_and_incomplete_schemas_are_refused_without_mutation() -> Result
     env.provision_header("canonical", regtest_name(), 1, 1)
         .await?;
     env.execute_sql(
-        "INSERT INTO {schema}.store_header VALUES (2, 'canonical', 'zcash-regtest', 1, 1)",
+        "INSERT INTO {schema}.store_header_v1 VALUES (2, 'canonical', 'zcash-regtest', 1, 1)",
     )
     .await?;
     assert_eq!(
@@ -555,12 +588,12 @@ const MISSING_HEADER: StoreContents = StoreContents::InvalidHeader {
 };
 
 /// The frozen header table with no rows, inside an existing schema.
-const HEADER_ONLY: &str = "CREATE TABLE {schema}.store_header \
+const HEADER_ONLY: &str = "CREATE TABLE {schema}.store_header_v1 \
     (identity TEXT, network TEXT, schema_version INT4, compat_floor INT4)";
 
 /// A ledger with the owner's frozen columns, which only a 1.x store writes.
 const LEDGER_ONLY: &str = "CREATE SCHEMA {schema};
-    CREATE TABLE {schema}.schema_migrations (
+    CREATE TABLE {schema}.schema_migrations_v1 (
         from_schema INT4,
         to_schema INT4,
         compat_floor INT4,
@@ -653,7 +686,7 @@ fn assert_missing_header(
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_one_x_store_without_its_header_row_is_missing_its_header() -> Result<()> {
-    let ledger_view = "CREATE VIEW {schema}.schema_migrations AS SELECT 1::INT4 AS from_schema";
+    let ledger_view = "CREATE VIEW {schema}.schema_migrations_v1 AS SELECT 1::INT4 AS from_schema";
     let cases: [(&str, Vec<&str>, JournalState); 4] = [
         (
             "empty header",
@@ -700,7 +733,7 @@ async fn a_ledger_name_without_the_frozen_ledger_is_unrecognized() -> Result<()>
         (
             "ledger view",
             "CREATE SCHEMA {schema}; \
-             CREATE VIEW {schema}.schema_migrations AS SELECT 1::INT4 AS from_schema"
+             CREATE VIEW {schema}.schema_migrations_v1 AS SELECT 1::INT4 AS from_schema"
                 .to_owned(),
         ),
         (
@@ -746,13 +779,16 @@ async fn a_missing_header_needs_no_ledger_grant() -> Result<()> {
         env.execute_sql(UNREAD_LEDGER).await?;
         env.execute_sql(&format!(
             "GRANT USAGE ON SCHEMA {{schema}} TO {role};
-             GRANT SELECT ON {{schema}}.store_header TO {role};"
+             GRANT SELECT ON {{schema}}.store_header_v1 TO {role};"
         ))
         .await?;
         assert!(
-            count_as(&config, "SELECT count(*) FROM {schema}.schema_migrations")
-                .await
-                .is_err()
+            count_as(
+                &config,
+                "SELECT count(*) FROM {schema}.schema_migrations_v1"
+            )
+            .await
+            .is_err()
         );
         let before = env.fingerprint().await?;
         let observation = inspect_through_both(&config).await?;
@@ -762,12 +798,13 @@ async fn a_missing_header_needs_no_ledger_grant() -> Result<()> {
 
         // The header table's grant is still required to see it is empty.
         env.execute_sql(&format!(
-            "REVOKE SELECT ON {{schema}}.store_header FROM {role}"
+            "REVOKE SELECT ON {{schema}}.store_header_v1 FROM {role}"
         ))
         .await?;
         assert_denied_through_both(&env, &config, "empty header without its grant").await?;
 
-        env.execute_sql("DROP TABLE {schema}.store_header").await?;
+        env.execute_sql("DROP TABLE {schema}.store_header_v1")
+            .await?;
         let before = env.fingerprint().await?;
         let observation = inspect_through_both(&config).await?;
         assert_eq!(env.fingerprint().await?, before, "ledger only");
@@ -1119,8 +1156,8 @@ impl DefectiveRow {
     /// Replaces the header with this row.
     async fn write(&self, env: &PostgresTestEnv) -> Result<()> {
         env.execute_sql(&format!(
-            "DELETE FROM {{schema}}.store_header; \
-             INSERT INTO {{schema}}.store_header VALUES (1, {})",
+            "DELETE FROM {{schema}}.store_header_v1; \
+             INSERT INTO {{schema}}.store_header_v1 VALUES (1, {})",
             self.sql_values()
         ))
         .await
@@ -1196,9 +1233,9 @@ async fn assert_defective_rows(
 
 /// Ledger rows that no header can explain, so a test fails if the ledger is
 /// read: a null step, an unfinished step, and a second unfinished step.
-const UNREAD_LEDGER: &str = "INSERT INTO {schema}.schema_migrations (from_schema) VALUES (NULL);
-    INSERT INTO {schema}.schema_migrations (from_schema, to_schema, compat_floor) VALUES (9, 10, 9);
-    INSERT INTO {schema}.schema_migrations (from_schema, to_schema, compat_floor) VALUES (9, 11, 9);";
+const UNREAD_LEDGER: &str = "INSERT INTO {schema}.schema_migrations_v1 (from_schema) VALUES (NULL);
+    INSERT INTO {schema}.schema_migrations_v1 (from_schema, to_schema, compat_floor) VALUES (9, 10, 9);
+    INSERT INTO {schema}.schema_migrations_v1 (from_schema, to_schema, compat_floor) VALUES (9, 11, 9);";
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
@@ -1275,8 +1312,8 @@ async fn header_text_the_server_refuses_to_send_is_a_read_error_beside_a_readabl
         ];
         for row in rows {
             env.execute_sql(&format!(
-                "DELETE FROM {{schema}}.store_header; \
-                 INSERT INTO {{schema}}.store_header VALUES (1, {row})"
+                "DELETE FROM {{schema}}.store_header_v1; \
+                 INSERT INTO {{schema}}.store_header_v1 VALUES (1, {row})"
             ))
             .await?;
             let before = env.header_rows().await?;
@@ -1320,7 +1357,7 @@ impl PostgresTestEnv {
             let _ = connection.await;
         });
         let mut rows = String::new();
-        for table in ["store_header", "schema_migrations"] {
+        for table in ["store_header_v1", "schema_migrations_v1"] {
             let hashed: String = client
                 .query_one(
                     &format!(
@@ -1386,9 +1423,9 @@ fn defective_header_status(journal_state: &str) -> String {
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_defective_header_reports_the_ledger_beside_it_without_reading_it() -> Result<()> {
     let row = format!("'canonical', '{}', 0, 1", regtest_name());
-    let header_row = format!("INSERT INTO {{schema}}.store_header VALUES ({row})");
-    let owner_row = format!("INSERT INTO {{schema}}.store_header VALUES (1, {row})");
-    let ledger_view = "CREATE VIEW {schema}.schema_migrations AS SELECT 1::INT4 AS from_schema";
+    let header_row = format!("INSERT INTO {{schema}}.store_header_v1 VALUES ({row})");
+    let owner_row = format!("INSERT INTO {{schema}}.store_header_v1 VALUES (1, {row})");
+    let ledger_view = "CREATE VIEW {schema}.schema_migrations_v1 AS SELECT 1::INT4 AS from_schema";
     let cases: [(&str, Vec<&str>, JournalState, &str); 4] = [
         (
             "no ledger",
@@ -1465,13 +1502,16 @@ async fn a_defective_header_needs_no_ledger_grant() -> Result<()> {
         env.execute_sql(UNREAD_LEDGER).await?;
         env.execute_sql(&format!(
             "GRANT USAGE ON SCHEMA {{schema}} TO {role};
-             GRANT SELECT ON {{schema}}.store_header TO {role};"
+             GRANT SELECT ON {{schema}}.store_header_v1 TO {role};"
         ))
         .await?;
         assert!(
-            count_as(&config, "SELECT count(*) FROM {schema}.schema_migrations")
-                .await
-                .is_err()
+            count_as(
+                &config,
+                "SELECT count(*) FROM {schema}.schema_migrations_v1"
+            )
+            .await
+            .is_err()
         );
         for (rows, code) in [
             (MATCHING_DEFECTIVE_ROWS, ReasonCode::RebuildRequired),
@@ -1496,7 +1536,7 @@ async fn a_defective_header_needs_no_ledger_grant() -> Result<()> {
         }
 
         // Without a ledger relation, the same role reports no journal.
-        env.execute_sql("DROP TABLE {schema}.schema_migrations")
+        env.execute_sql("DROP TABLE {schema}.schema_migrations_v1")
             .await?;
         let row = MATCHING_DEFECTIVE_ROWS
             .first()
@@ -1568,7 +1608,7 @@ async fn a_header_without_the_canonical_ledger_keeps_identity_and_network_first(
     env.execute_sql("CREATE SCHEMA {schema}").await?;
     env.execute_sql(HEADER_ONLY).await?;
     env.execute_sql(
-        "INSERT INTO {schema}.store_header VALUES ('canonical', 'zcash-mainnet', 1, 1)",
+        "INSERT INTO {schema}.store_header_v1 VALUES ('canonical', 'zcash-mainnet', 1, 1)",
     )
     .await?;
     let assessment = assess(canonical_schema_support(), &env.inspect_unchanged().await?);
@@ -1585,14 +1625,14 @@ async fn a_header_without_the_canonical_ledger_keeps_identity_and_network_first(
         ("missing", ""),
         (
             "view",
-            "CREATE VIEW {schema}.schema_migrations AS SELECT 1::INT4 AS from_schema",
+            "CREATE VIEW {schema}.schema_migrations_v1 AS SELECT 1::INT4 AS from_schema",
         ),
     ] {
         let env = PostgresTestEnv::setup(&format!("inspect_ledger_{case}")).await?;
         env.execute_sql("CREATE SCHEMA {schema}").await?;
         env.execute_sql(HEADER_ONLY).await?;
         env.execute_sql(&format!(
-            "INSERT INTO {{schema}}.store_header VALUES ('canonical', '{}', 1, 1)",
+            "INSERT INTO {{schema}}.store_header_v1 VALUES ('canonical', '{}', 1, 1)",
             regtest_name()
         ))
         .await?;
@@ -1966,7 +2006,7 @@ async fn an_older_serving_reader_continues_only_through_a_recorded_online_step()
         );
 
         // A blocking step stops the serving reader too.
-        env.execute_sql("UPDATE {schema}.schema_migrations SET step_compatibility = 'blocking'")
+        env.execute_sql("UPDATE {schema}.schema_migrations_v1 SET step_compatibility = 'blocking'")
             .await?;
         let blocking = env.inspect_unchanged().await?;
         assert_eq!(
@@ -1997,7 +2037,7 @@ async fn an_online_checksum_binds_its_release_and_a_raised_floor_binds_every_rol
     let outcome = async {
         let admitted = admitted_at_schema_one(&env).await?;
         env.execute_sql(
-            "INSERT INTO {schema}.schema_migrations \
+            "INSERT INTO {schema}.schema_migrations_v1 \
              (from_schema, to_schema, compat_floor, step_checksum, step_compatibility) \
              VALUES (1, 2, 1, decode(repeat('a5', 32), 'hex'), 'online')",
         )
@@ -2012,7 +2052,7 @@ async fn an_online_checksum_binds_its_release_and_a_raised_floor_binds_every_rol
             "another checksum",
         );
 
-        env.execute_sql("UPDATE {schema}.schema_migrations SET compat_floor = 2")
+        env.execute_sql("UPDATE {schema}.schema_migrations_v1 SET compat_floor = 2")
             .await?;
         let raising = assess(canonical_schema_support(), &env.inspect_unchanged().await?);
         assert!(matches!(
@@ -2069,7 +2109,7 @@ async fn a_missing_or_unknown_step_class_is_unreadable() -> Result<()> {
     let outcome = async {
         env.provision_header("canonical", regtest_name(), 1, 1)
             .await?;
-        env.execute_sql("ALTER TABLE {schema}.schema_migrations DROP COLUMN step_compatibility")
+        env.execute_sql("ALTER TABLE {schema}.schema_migrations_v1 DROP COLUMN step_compatibility")
             .await?;
         assert_unreadable_ledger(
             &env.inspect_unchanged().await?,
@@ -2122,7 +2162,7 @@ async fn finished_online_steps_keep_the_floor_they_ran_on() -> Result<()> {
             .await?;
             for (from, to, step_floor, class) in *chain {
                 env.execute_sql(&format!(
-                    "INSERT INTO {{schema}}.schema_migrations \
+                    "INSERT INTO {{schema}}.schema_migrations_v1 \
                      (from_schema, to_schema, compat_floor, step_checksum, \
                       step_compatibility, finished_at) \
                      VALUES ({from}, {to}, {step_floor}, \
@@ -2250,8 +2290,10 @@ async fn an_unfinished_ledger_step_fences_every_open() -> Result<()> {
     env.provision_header("canonical", regtest_name(), 1, 1)
         .await?;
     env.record_step(1, 2, 1, false).await?;
-    env.execute_sql("UPDATE {schema}.schema_migrations SET completed_units = 3, total_units = 8")
-        .await?;
+    env.execute_sql(
+        "UPDATE {schema}.schema_migrations_v1 SET completed_units = 3, total_units = 8",
+    )
+    .await?;
     let observation = env.inspect_unchanged().await?;
     let resumed = assess(schema_two_support()?, &observation);
     assert_eq!(resumed.code(), Some(ReasonCode::MigrationInProgress));
@@ -2299,7 +2341,7 @@ async fn an_unfinished_ledger_step_fences_every_open() -> Result<()> {
     let env = PostgresTestEnv::setup("inspect_ledger_shape").await?;
     env.provision_header("canonical", regtest_name(), 1, 1)
         .await?;
-    env.execute_sql("ALTER TABLE {schema}.schema_migrations DROP COLUMN step_checksum")
+    env.execute_sql("ALTER TABLE {schema}.schema_migrations_v1 DROP COLUMN step_checksum")
         .await?;
     let observation = env.inspect_unchanged().await?;
     let refused = assess(schema_two_support()?, &observation);
@@ -2347,8 +2389,8 @@ async fn a_compatible_newer_store_opens_and_keeps_its_additions() -> Result<()> 
         .await?;
     env.record_step(1, 2, 1, true).await?;
     env.execute_sql(
-        "ALTER TABLE {schema}.store_header ADD COLUMN provisioned_by TEXT DEFAULT 'owner';
-         ALTER TABLE {schema}.schema_migrations ADD COLUMN note TEXT;
+        "ALTER TABLE {schema}.store_header_v1 ADD COLUMN provisioned_by TEXT DEFAULT 'owner';
+         ALTER TABLE {schema}.schema_migrations_v1 ADD COLUMN note TEXT;
          CREATE TABLE {schema}.added_in_schema_two (id INT8 PRIMARY KEY);
          INSERT INTO {schema}.added_in_schema_two VALUES (7);",
     )
@@ -2386,7 +2428,7 @@ async fn a_select_only_role_inspects_and_any_missing_grant_is_an_error() -> Resu
         "DROP ROLE IF EXISTS {role};
          CREATE ROLE {role} LOGIN PASSWORD '{pass}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
          GRANT USAGE ON SCHEMA {{schema}} TO {role};
-         GRANT SELECT ON {{schema}}.store_header, {{schema}}.schema_migrations TO {role};"
+         GRANT SELECT ON {{schema}}.store_header_v1, {{schema}}.schema_migrations_v1 TO {role};"
     ))
     .await?;
     let outcome = inspect_as(&env, &role, pass).await;
@@ -2419,8 +2461,8 @@ async fn inspect_as(env: &PostgresTestEnv, role: &str, pass: &str) -> Result<()>
     // Each missing grant is a read error from both entry points, never an
     // observation, and changes nothing.
     let revocations = [
-        ("header", "SELECT ON {schema}.store_header"),
-        ("ledger", "SELECT ON {schema}.schema_migrations"),
+        ("header", "SELECT ON {schema}.store_header_v1"),
+        ("ledger", "SELECT ON {schema}.schema_migrations_v1"),
         ("schema", "USAGE ON SCHEMA {schema}"),
     ];
     for (case, privilege) in revocations {
@@ -2629,15 +2671,15 @@ async fn row_security_cases(
 ) -> Result<()> {
     env.execute_sql(&format!(
         "GRANT USAGE ON SCHEMA {{schema}} TO {role};
-         GRANT SELECT ON {{schema}}.store_header, {{schema}}.schema_migrations TO {role};
-         ALTER TABLE {{schema}}.schema_migrations ENABLE ROW LEVEL SECURITY;
-         CREATE POLICY finished_only ON {{schema}}.schema_migrations FOR SELECT
+         GRANT SELECT ON {{schema}}.store_header_v1, {{schema}}.schema_migrations_v1 TO {role};
+         ALTER TABLE {{schema}}.schema_migrations_v1 ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY finished_only ON {{schema}}.schema_migrations_v1 FOR SELECT
            USING (finished_at IS NOT NULL);"
     ))
     .await?;
     // The policy hides the unfinished step from an ordinary read by the role.
     assert_eq!(
-        count_as(config, "SELECT count(*) FROM {schema}.schema_migrations").await?,
+        count_as(config, "SELECT count(*) FROM {schema}.schema_migrations_v1").await?,
         0
     );
     assert_denied_through_both(env, config, "hidden unfinished step").await?;
@@ -2650,21 +2692,21 @@ async fn row_security_cases(
     );
 
     env.execute_sql(
-        "ALTER TABLE {schema}.schema_migrations DISABLE ROW LEVEL SECURITY;
-         DELETE FROM {schema}.schema_migrations;
-         INSERT INTO {schema}.store_header VALUES (2, 'canonical', 'zcash-regtest', 1, 1);
-         ALTER TABLE {schema}.store_header ENABLE ROW LEVEL SECURITY;
-         CREATE POLICY first_only ON {schema}.store_header FOR SELECT USING (id = 1);",
+        "ALTER TABLE {schema}.schema_migrations_v1 DISABLE ROW LEVEL SECURITY;
+         DELETE FROM {schema}.schema_migrations_v1;
+         INSERT INTO {schema}.store_header_v1 VALUES (2, 'canonical', 'zcash-regtest', 1, 1);
+         ALTER TABLE {schema}.store_header_v1 ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY first_only ON {schema}.store_header_v1 FOR SELECT USING (id = 1);",
     )
     .await?;
     assert_eq!(
-        count_as(config, "SELECT count(*) FROM {schema}.store_header").await?,
+        count_as(config, "SELECT count(*) FROM {schema}.store_header_v1").await?,
         1
     );
     assert_denied_through_both(env, config, "hidden duplicate header").await?;
 
     // Without the policy the role sees both header rows.
-    env.execute_sql("ALTER TABLE {schema}.store_header DISABLE ROW LEVEL SECURITY")
+    env.execute_sql("ALTER TABLE {schema}.store_header_v1 DISABLE ROW LEVEL SECURITY")
         .await?;
     assert_eq!(
         inspect_through_both(config).await?,
@@ -2715,7 +2757,7 @@ async fn search_path_cases(
     env.execute_sql(&format!(
         "CREATE SCHEMA {{schema}}_shadow;
          GRANT USAGE ON SCHEMA {{schema}}, {{schema}}_shadow TO {role};
-         GRANT SELECT ON {{schema}}.store_header, {{schema}}.schema_migrations TO {role};
+         GRANT SELECT ON {{schema}}.store_header_v1, {{schema}}.schema_migrations_v1 TO {role};
          ALTER ROLE {role} SET search_path = {{schema}}_shadow, pg_catalog;
          CREATE FUNCTION {{schema}}_shadow.format_type(OID, TEXT) RETURNS TEXT
            LANGUAGE sql AS $$ SELECT 'text' $$;"
@@ -2727,7 +2769,7 @@ async fn search_path_cases(
         count_as(
             config,
             "SELECT count(*) FROM pg_attribute \
-             WHERE attrelid = '{schema}.store_header'::regclass AND attnum > 0 \
+             WHERE attrelid = '{schema}.store_header_v1'::regclass AND attnum > 0 \
                AND format_type(atttypid, NULL) = 'text'"
         )
         .await?,
@@ -2757,24 +2799,24 @@ async fn a_ledger_rewritten_after_the_snapshot_is_read_again_not_taken_as_empty(
     let rewrites = [
         (
             "truncate",
-            "TRUNCATE {schema}.schema_migrations;
-             INSERT INTO {schema}.schema_migrations
+            "TRUNCATE {schema}.schema_migrations_v1;
+             INSERT INTO {schema}.schema_migrations_v1
                (from_schema, to_schema, compat_floor, step_checksum)
                VALUES (1, 2, 1, decode('5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a', 'hex'))",
         ),
         (
             "alter",
             // A type that needs a conversion function rewrites every row.
-            "ALTER TABLE {schema}.schema_migrations ALTER COLUMN started_at TYPE TEXT",
+            "ALTER TABLE {schema}.schema_migrations_v1 ALTER COLUMN started_at TYPE TEXT",
         ),
         (
             // The snapshot's table keeps its OID and storage under another
             // name, and the name now resolves to a table it cannot see.
             "rename_and_replace",
-            "ALTER TABLE {schema}.schema_migrations RENAME TO schema_migrations_old;
-             CREATE TABLE {schema}.schema_migrations
+            "ALTER TABLE {schema}.schema_migrations_v1 RENAME TO schema_migrations_old;
+             CREATE TABLE {schema}.schema_migrations_v1
                (LIKE {schema}.schema_migrations_old INCLUDING ALL);
-             INSERT INTO {schema}.schema_migrations
+             INSERT INTO {schema}.schema_migrations_v1
                SELECT * FROM {schema}.schema_migrations_old",
         ),
     ];
@@ -2783,7 +2825,7 @@ async fn a_ledger_rewritten_after_the_snapshot_is_read_again_not_taken_as_empty(
         env.provision_header("canonical", regtest_name(), 1, 1)
             .await?;
         env.record_step(1, 2, 1, false).await?;
-        let observation = inspect_during(&env, rewrite, "schema_migrations").await;
+        let observation = inspect_during(&env, rewrite, "schema_migrations_v1").await;
         env.cleanup().await?;
         assert_eq!(
             observation?,
@@ -2804,14 +2846,14 @@ async fn a_header_rewritten_after_the_snapshot_is_read_again_not_taken_as_missin
     let rewrites = [
         (
             "truncate",
-            "TRUNCATE {schema}.store_header;
-             INSERT INTO {schema}.store_header VALUES (1, 'canonical', 'zcash-regtest', 1, 1)",
+            "TRUNCATE {schema}.store_header_v1;
+             INSERT INTO {schema}.store_header_v1 VALUES (1, 'canonical', 'zcash-regtest', 1, 1)",
         ),
         (
             "rename_and_replace",
-            "ALTER TABLE {schema}.store_header RENAME TO store_header_old;
-             CREATE TABLE {schema}.store_header (LIKE {schema}.store_header_old INCLUDING ALL);
-             INSERT INTO {schema}.store_header SELECT * FROM {schema}.store_header_old",
+            "ALTER TABLE {schema}.store_header_v1 RENAME TO store_header_old;
+             CREATE TABLE {schema}.store_header_v1 (LIKE {schema}.store_header_old INCLUDING ALL);
+             INSERT INTO {schema}.store_header_v1 SELECT * FROM {schema}.store_header_old",
         ),
     ];
     for (slug, rewrite) in rewrites {
@@ -2819,7 +2861,7 @@ async fn a_header_rewritten_after_the_snapshot_is_read_again_not_taken_as_missin
         env.provision_header("canonical", regtest_name(), 1, 1)
             .await?;
         env.record_step(1, 2, 1, false).await?;
-        let observation = inspect_during(&env, rewrite, "store_header").await;
+        let observation = inspect_during(&env, rewrite, "store_header_v1").await;
         env.cleanup().await?;
         assert_eq!(
             observation?,
@@ -2841,7 +2883,7 @@ async fn a_schema_dropped_after_the_snapshot_is_read_again_not_an_error() -> Res
     env.record_step(1, 2, 1, false).await?;
     // The snapshot lists the schema; once the drop commits, locking the
     // header finds no schema under its name.
-    let observation = inspect_during(&env, "DROP SCHEMA {schema} CASCADE", "store_header").await;
+    let observation = inspect_during(&env, "DROP SCHEMA {schema} CASCADE", "store_header_v1").await;
     env.cleanup().await?;
     assert_eq!(observation?, StoreObservation::new(StoreContents::Empty));
     Ok(())
@@ -2853,9 +2895,9 @@ async fn indexed_tables_and_out_of_line_values_are_read_as_the_snapshot_found_th
     // Planning a read locks the table's indexes until the transaction ends,
     // and fetching an out-of-line value locks its TOAST table and index;
     // none of them is another relation the name led to.
-    let indexes = "ALTER TABLE {schema}.store_header ADD PRIMARY KEY (id);
-         CREATE INDEX ON {schema}.schema_migrations (from_schema, to_schema);
-         ALTER TABLE {schema}.store_header ALTER COLUMN identity SET STORAGE EXTERNAL;";
+    let indexes = "ALTER TABLE {schema}.store_header_v1 ADD PRIMARY KEY (id);
+         CREATE INDEX ON {schema}.schema_migrations_v1 (from_schema, to_schema);
+         ALTER TABLE {schema}.store_header_v1 ALTER COLUMN identity SET STORAGE EXTERNAL;";
     let env = PostgresTestEnv::setup("inspect_indexed").await?;
     let outcome = async {
         env.provision_header("canonical", regtest_name(), 1, 1)
@@ -2864,7 +2906,7 @@ async fn indexed_tables_and_out_of_line_values_are_read_as_the_snapshot_found_th
         env.record_step(1, 2, 1, false).await?;
         let fenced = env.inspect_unchanged().await?;
         // An identity stored out of line in the TOAST table.
-        env.execute_sql("UPDATE {schema}.store_header SET identity = repeat('canonical', 1000)")
+        env.execute_sql("UPDATE {schema}.store_header_v1 SET identity = repeat('canonical', 1000)")
             .await?;
         let toasted = env.inspect_unchanged().await?;
         Ok::<_, eyre::Report>((fenced, toasted))
@@ -2959,20 +3001,20 @@ async fn ledger_grant_cases(
 ) -> Result<()> {
     env.execute_sql(&format!(
         "GRANT USAGE ON SCHEMA {{schema}} TO {role};
-         GRANT SELECT ON {{schema}}.store_header TO {role};"
+         GRANT SELECT ON {{schema}}.store_header_v1 TO {role};"
     ))
     .await?;
     // The role can neither read nor lock the ledger.
     assert!(
-        count_as(config, "SELECT count(*) FROM {schema}.schema_migrations")
+        count_as(config, "SELECT count(*) FROM {schema}.schema_migrations_v1")
             .await
             .is_err()
     );
     let regtest = regtest_name();
     let views = views_header()?;
-    let replace = "DELETE FROM {schema}.store_header;";
+    let replace = "DELETE FROM {schema}.store_header_v1;";
     let header =
-        |rows: &str| format!("{replace} INSERT INTO {{schema}}.store_header VALUES {rows}");
+        |rows: &str| format!("{replace} INSERT INTO {{schema}}.store_header_v1 VALUES {rows}");
     // A defective header is reported beside the ledger relation, which is
     // never locked or read behind it.
     let defective = |identity, network, schema, floor| {
@@ -3035,7 +3077,7 @@ async fn ledger_grant_cases(
         .await?;
     assert_denied_through_both(env, config, "canonical").await?;
     env.execute_sql(&format!(
-        "GRANT SELECT ON {{schema}}.schema_migrations TO {role}"
+        "GRANT SELECT ON {{schema}}.schema_migrations_v1 TO {role}"
     ))
     .await?;
     assert_eq!(
@@ -3067,19 +3109,19 @@ async fn partitioned_or_inherited_metadata_tables_are_refused() -> Result<()> {
             "header_partitioned",
             format!(
                 "CREATE SCHEMA {{schema}};
-                 CREATE TABLE {{schema}}.store_header {HEADER_COLUMNS} PARTITION BY LIST (id);
-                 CREATE TABLE {{schema}}.store_header_one PARTITION OF {{schema}}.store_header
+                 CREATE TABLE {{schema}}.store_header_v1 {HEADER_COLUMNS} PARTITION BY LIST (id);
+                 CREATE TABLE {{schema}}.store_header_one PARTITION OF {{schema}}.store_header_v1
                    FOR VALUES IN (1);
-                 CREATE TABLE {{schema}}.schema_migrations {LEDGER_COLUMNS};
-                 INSERT INTO {{schema}}.store_header VALUES {header_row};"
+                 CREATE TABLE {{schema}}.schema_migrations_v1 {LEDGER_COLUMNS};
+                 INSERT INTO {{schema}}.store_header_v1 VALUES {header_row};"
             ),
         ),
         (
             "header_inherited",
             format!(
                 "{OWNER_TABLES}
-                 INSERT INTO {{schema}}.store_header VALUES {header_row};
-                 CREATE TABLE {{schema}}.store_header_child () INHERITS ({{schema}}.store_header);
+                 INSERT INTO {{schema}}.store_header_v1 VALUES {header_row};
+                 CREATE TABLE {{schema}}.store_header_child () INHERITS ({{schema}}.store_header_v1);
                  INSERT INTO {{schema}}.store_header_child VALUES (2, 'canonical', '{regtest}', 1, 1);"
             ),
         ),
@@ -3102,22 +3144,22 @@ async fn partitioned_or_inherited_metadata_tables_are_refused() -> Result<()> {
             "ledger_partitioned",
             format!(
                 "CREATE SCHEMA {{schema}};
-                 CREATE TABLE {{schema}}.store_header {HEADER_COLUMNS};
-                 CREATE TABLE {{schema}}.schema_migrations {LEDGER_COLUMNS}
+                 CREATE TABLE {{schema}}.store_header_v1 {HEADER_COLUMNS};
+                 CREATE TABLE {{schema}}.schema_migrations_v1 {LEDGER_COLUMNS}
                    PARTITION BY LIST (to_schema);
                  CREATE TABLE {{schema}}.schema_migrations_two
-                   PARTITION OF {{schema}}.schema_migrations FOR VALUES IN (2);
-                 INSERT INTO {{schema}}.store_header VALUES {header_row};
-                 INSERT INTO {{schema}}.schema_migrations {step_columns} VALUES {unfinished};"
+                   PARTITION OF {{schema}}.schema_migrations_v1 FOR VALUES IN (2);
+                 INSERT INTO {{schema}}.store_header_v1 VALUES {header_row};
+                 INSERT INTO {{schema}}.schema_migrations_v1 {step_columns} VALUES {unfinished};"
             ),
         ),
         (
             "ledger_inherited",
             format!(
                 "{OWNER_TABLES}
-                 INSERT INTO {{schema}}.store_header VALUES {header_row};
+                 INSERT INTO {{schema}}.store_header_v1 VALUES {header_row};
                  CREATE TABLE {{schema}}.schema_migrations_child ()
-                   INHERITS ({{schema}}.schema_migrations);
+                   INHERITS ({{schema}}.schema_migrations_v1);
                  INSERT INTO {{schema}}.schema_migrations_child {step_columns}
                    VALUES {unfinished};"
             ),
@@ -3142,8 +3184,8 @@ async fn partitioned_or_inherited_metadata_tables_are_refused() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn unlogged_metadata_tables_never_open() -> Result<()> {
-    let unlogged_header = "ALTER TABLE {schema}.store_header SET UNLOGGED";
-    let unlogged_ledger = "ALTER TABLE {schema}.schema_migrations SET UNLOGGED";
+    let unlogged_header = "ALTER TABLE {schema}.store_header_v1 SET UNLOGGED";
+    let unlogged_ledger = "ALTER TABLE {schema}.schema_migrations_v1 SET UNLOGGED";
     let header = canonical_header(1, 1)?;
 
     // An unlogged header table lacks the frozen shape, ahead of any ledger.
@@ -3230,7 +3272,7 @@ async fn unlogged_metadata_tables_never_open() -> Result<()> {
     let env = PostgresTestEnv::setup("inspect_unlogged_after_snapshot").await?;
     env.provision_header("canonical", regtest_name(), 1, 1)
         .await?;
-    let observation = inspect_during(&env, unlogged_ledger, "schema_migrations").await;
+    let observation = inspect_during(&env, unlogged_ledger, "schema_migrations_v1").await;
     env.cleanup().await?;
     assert_unreadable_ledger(&observation?, header, "ledger made unlogged")
 }
@@ -3250,9 +3292,9 @@ async fn a_read_column_must_be_stored_and_other_columns_may_be_computed() -> Res
     // and changing its expression rewrites the table.
     let mut opens = vec![(
         "stored",
-        "ALTER TABLE {schema}.store_header DROP COLUMN identity,
+        "ALTER TABLE {schema}.store_header_v1 DROP COLUMN identity,
              ADD COLUMN identity TEXT GENERATED ALWAYS AS (lower(source)) STORED;
-         ALTER TABLE {schema}.schema_migrations DROP COLUMN finished_at,
+         ALTER TABLE {schema}.schema_migrations_v1 DROP COLUMN finished_at,
              ADD COLUMN finished_at TIMESTAMPTZ GENERATED ALWAYS AS (to_timestamp(0)) STORED;",
     )];
     // PostgreSQL 18 computes a virtual column on every read, so only a
@@ -3261,24 +3303,24 @@ async fn a_read_column_must_be_stored_and_other_columns_may_be_computed() -> Res
     if virtual_columns {
         opens.push((
             "virtual addition",
-            "ALTER TABLE {schema}.store_header DROP COLUMN identity,
+            "ALTER TABLE {schema}.store_header_v1 DROP COLUMN identity,
                  ADD COLUMN identity TEXT GENERATED ALWAYS AS (lower(source)) STORED,
                  ADD COLUMN label TEXT GENERATED ALWAYS AS (upper(source)) VIRTUAL;
-             ALTER TABLE {schema}.schema_migrations DROP COLUMN finished_at,
+             ALTER TABLE {schema}.schema_migrations_v1 DROP COLUMN finished_at,
                  ADD COLUMN finished_at TIMESTAMPTZ GENERATED ALWAYS AS (to_timestamp(0)) STORED,
                  ADD COLUMN done BOOLEAN GENERATED ALWAYS AS (to_schema > from_schema) VIRTUAL;",
         ));
         refused.extend([
             (
                 "virtual header column",
-                "ALTER TABLE {schema}.store_header DROP COLUMN identity,
+                "ALTER TABLE {schema}.store_header_v1 DROP COLUMN identity,
                      ADD COLUMN identity TEXT GENERATED ALWAYS AS (lower(source)) VIRTUAL;",
             ),
             (
                 "virtual ledger column",
-                "ALTER TABLE {schema}.store_header DROP COLUMN identity,
+                "ALTER TABLE {schema}.store_header_v1 DROP COLUMN identity,
                      ADD COLUMN identity TEXT GENERATED ALWAYS AS (lower(source)) STORED;
-                 ALTER TABLE {schema}.schema_migrations DROP COLUMN finished_at,
+                 ALTER TABLE {schema}.schema_migrations_v1 DROP COLUMN finished_at,
                      ADD COLUMN finished_at TIMESTAMPTZ
                          GENERATED ALWAYS AS (to_timestamp(0)) VIRTUAL;",
             ),
@@ -3319,11 +3361,11 @@ async fn a_read_column_must_be_stored_and_other_columns_may_be_computed() -> Res
 fn generated_fixture(columns: &str) -> String {
     format!(
         "{OWNER_TABLES}
-         ALTER TABLE {{schema}}.store_header ADD COLUMN source TEXT;
+         ALTER TABLE {{schema}}.store_header_v1 ADD COLUMN source TEXT;
          {columns}
-         INSERT INTO {{schema}}.store_header (id, source, network, schema_version, compat_floor)
+         INSERT INTO {{schema}}.store_header_v1 (id, source, network, schema_version, compat_floor)
              VALUES (1, 'CANONICAL', '{}', 2, 1);
-         INSERT INTO {{schema}}.schema_migrations (from_schema, to_schema, compat_floor, step_checksum)
+         INSERT INTO {{schema}}.schema_migrations_v1 (from_schema, to_schema, compat_floor, step_checksum)
              VALUES (1, 2, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'));",
         regtest_name()
     )

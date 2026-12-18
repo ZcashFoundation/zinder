@@ -1,4 +1,4 @@
-//! Bounded segment index cache and coalesced object-store readers (`ZSHRNG02`, `ZSTSUP01`, `ZSBLKB01`).
+//! Bounded segment index cache and coalesced object-store readers (`ZSHRNG01`, `ZSTSUP01`, `ZSBLKB01`).
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};

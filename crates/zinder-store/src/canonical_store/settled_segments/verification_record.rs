@@ -281,7 +281,7 @@ pub(crate) const ROLLING_REVERIFICATION_DIVISOR: usize = 32;
 
 /// Changes whenever a stride's scan starts checking more, so a record from
 /// an older scan cannot vouch for a stride the current scan would check.
-const RECORD_FORMAT_VERSION: u32 = 2;
+const RECORD_FORMAT_VERSION: u32 = 1;
 pub(super) const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
 
 /// The stamp of the verification record file in `store_root`, or `None`

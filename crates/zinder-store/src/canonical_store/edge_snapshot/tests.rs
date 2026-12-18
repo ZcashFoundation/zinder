@@ -885,7 +885,7 @@ fn export_refuses_a_kernel_verified_stride_whose_payload_disagrees_with_its_inde
     }
     let shielded = segments
         .iter()
-        .find(|segment| fs::read(segment).is_ok_and(|bytes| bytes.starts_with(b"ZSHRNG02")))
+        .find(|segment| fs::read(segment).is_ok_and(|bytes| bytes.starts_with(b"ZSHRNG01")))
         .ok_or("the source sealed no shielded segment")?;
     // An interior block's payload, between the header's slab and row index
     // offsets, which admission reads only when it streams the stride.

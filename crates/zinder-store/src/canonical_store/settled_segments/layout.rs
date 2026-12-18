@@ -31,7 +31,7 @@ pub use zinder_segments::catalog::{
 /// Staging directory name under `<store_root>/segments` holding in-flight files.
 pub const SEGMENTS_STAGING_DIR_NAME: &str = ".staging";
 /// Schema revision recorded in [`CanonicalSegmentsManifest`].
-pub(crate) const CANONICAL_SEGMENTS_MANIFEST_SCHEMA_VERSION: u32 = 2;
+pub(crate) const CANONICAL_SEGMENTS_MANIFEST_SCHEMA_VERSION: u32 = 1;
 /// Binary format version of encoded [`SettledSegmentIndexEntry`] records.
 pub(crate) const SETTLED_SEGMENT_INDEX_FORMAT_V1: u16 = 1;
 
@@ -43,7 +43,7 @@ const MAX_SEGMENTS_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
 /// Kind of external settled segment file within `<store_root>/segments/`.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum SettledSegmentKind {
-    /// Always-present `ZSHRNG02` settled shielded segment.
+    /// Always-present `ZSHRNG01` settled shielded segment.
     Shielded,
     /// Optional `ZSTSUP01` transparent and canonical-metadata supplement segment.
     Supplement,
@@ -108,7 +108,7 @@ fn map_catalog_error(error: SegmentCatalogError) -> SettledSegmentsError {
     }
 }
 
-/// Optional external settled segment modules active alongside `ZSHRNG02`.
+/// Optional external settled segment modules active alongside `ZSHRNG01`.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub(crate) struct SettledSegmentModules {
     /// Whether `ZSTSUP01` supplement segments are retained.
@@ -218,7 +218,7 @@ pub(crate) fn segment_file_path(
 #[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SettledSegmentFilePaths {
-    /// Always-present `ZSHRNG02` file path.
+    /// Always-present `ZSHRNG01` file path.
     pub(crate) shielded: PathBuf,
     /// Present when `modules.supplement` is `true`.
     pub(crate) supplement: Option<PathBuf>,
@@ -264,7 +264,7 @@ pub(crate) struct SettledSegmentIndexEntry {
     pub(crate) end_block: BlockId,
     /// Enabled optional segment modules (`supplement`, `raw_bodies`).
     pub(crate) modules: SettledSegmentModules,
-    /// Authenticated identity of the mandatory `ZSHRNG02` shielded file.
+    /// Authenticated identity of the mandatory `ZSHRNG01` shielded file.
     pub(crate) shielded_identity: ShieldedSegmentIdentity,
     /// Authenticated identity of the optional `ZSTSUP01` supplement file.
     pub(crate) supplement_identity: Option<SupplementSegmentIdentity>,

@@ -207,11 +207,11 @@ impl UpgradeEnv {
                 HEADERS,
             ),
             (
-                "SELECT schema_version::int8 * 10 + compat_floor FROM {schema}.store_header",
+                "SELECT schema_version::int8 * 10 + compat_floor FROM {schema}.store_header_v1",
                 33,
             ),
             (
-                "SELECT count(*) FROM {schema}.schema_migrations \
+                "SELECT count(*) FROM {schema}.schema_migrations_v1 \
                  WHERE finished_at IS NOT NULL AND completed_units = 5 AND total_units = 5",
                 2,
             ),
@@ -281,7 +281,7 @@ async fn an_owner_upgrade_fences_both_writers_and_continues() -> eyre::Result<()
         .await?;
     assert_eq!(copied, i64::from(BATCH_ROWS));
     assert_eq!(
-        env.number("SELECT completed_units FROM {schema}.schema_migrations")
+        env.number("SELECT completed_units FROM {schema}.schema_migrations_v1")
             .await?,
         copied
     );
@@ -350,8 +350,11 @@ async fn an_owner_upgrade_fails_when_a_policy_hides_source_rows() -> eyre::Resul
     let hidden = upgrade_with(CANONICAL, &env.config, NETWORK, &steps).await;
     assert!(is_row_security_refusal(&hidden), "{hidden:?}");
     for (sql, expected) in [
-        ("SELECT count(*) FROM {schema}.schema_migrations", 0),
-        ("SELECT schema_version::int8 FROM {schema}.store_header", 1),
+        ("SELECT count(*) FROM {schema}.schema_migrations_v1", 0),
+        (
+            "SELECT schema_version::int8 FROM {schema}.store_header_v1",
+            1,
+        ),
         (
             "SELECT count(*) FROM pg_tables WHERE schemaname = '{schema}' \
              AND tablename = 'test_parent'",

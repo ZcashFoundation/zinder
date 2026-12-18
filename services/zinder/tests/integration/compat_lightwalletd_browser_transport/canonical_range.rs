@@ -141,7 +141,7 @@ fn attach_boundary_block(
 
 fn verify_only_first_segment_sealed(primary: &Path) -> Result<()> {
     let shielded_dir = primary.join("segments").join("shielded");
-    let expected_name = format!("0000000001-{SEALED_SEGMENT_BLOCKS:010}.zshrng02");
+    let expected_name = format!("0000000001-{SEALED_SEGMENT_BLOCKS:010}.zshrng01");
     ensure!(
         shielded_dir.join(&expected_name).is_file(),
         "expected sealed segment {expected_name} in {}",
@@ -150,7 +150,7 @@ fn verify_only_first_segment_sealed(primary: &Path) -> Result<()> {
     let mut segment_names = Vec::new();
     for entry in fs::read_dir(&shielded_dir)? {
         let name = entry?.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".zshrng02") {
+        if name.ends_with(".zshrng01") {
             segment_names.push(name);
         }
     }

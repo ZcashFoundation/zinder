@@ -819,7 +819,7 @@ fn segment_catalog_roundtrip_validation_and_hmac() -> Result<()> {
             .end_block
             == b2_id
     );
-    ensure!(catalog.entries[0].shielded.canonical_filename()? == "0000000001-0000000002.zshrng02");
+    ensure!(catalog.entries[0].shielded.canonical_filename()? == "0000000001-0000000002.zshrng01");
 
     let bin = catalog.to_binary_vec()?;
     let decoded_bin = SegmentCatalog::from_binary_slice(&bin)?;
@@ -878,15 +878,15 @@ fn segment_catalog_rejects_linkage_and_filename_violations() -> Result<()> {
 
     ensure!(zinder_segments::validate_settled_segment_filename(
         zinder_segments::SHIELDED_SEGMENT_DIR,
-        "0000000001-0000004096.zshrng02"
+        "0000000001-0000004096.zshrng01"
     ));
     ensure!(!zinder_segments::validate_settled_segment_filename(
         zinder_segments::SHIELDED_SEGMENT_DIR,
-        "../0000000001-0000004096.zshrng02"
+        "../0000000001-0000004096.zshrng01"
     ));
     ensure!(!zinder_segments::validate_settled_segment_filename(
         zinder_segments::SUPPLEMENT_SEGMENT_DIR,
-        "0000000001-0000004096.zshrng02"
+        "0000000001-0000004096.zshrng01"
     ));
     ensure!(
         zinder_segments::aligned_segment_end_height(BlockHeight::new(1), 4096)?

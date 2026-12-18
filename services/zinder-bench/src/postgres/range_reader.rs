@@ -2,7 +2,7 @@
 //!
 //! Each chunk runs in its own short `REPEATABLE READ READ ONLY` transaction,
 //! the shape a transaction-mode pooler can multiplex. Settled heights are
-//! rebuilt from the `ZSHRNG02` shielded and `ZSTSUP01` supplement segment
+//! rebuilt from the `ZSHRNG01` shielded and `ZSTSUP01` supplement segment
 //! blobs with positioned reads, coalesced to one read per segment section;
 //! heights above the settled tip come from `canonical_live_tail`.
 

@@ -8,7 +8,7 @@
 //!
 //! The schema owner upgrades a wallet in place where this binary declares a
 //! step from the stored schema, and records the step in the wallet's own
-//! `schema_migrations` ledger. A role that meets such a wallet, or one whose
+//! `schema_migrations_v1` ledger. A role that meets such a wallet, or one whose
 //! step is unfinished, waits with
 //! [`PostgresStoreError::SchemaAdmissionWait`] and opens again once the owner
 //! finishes.

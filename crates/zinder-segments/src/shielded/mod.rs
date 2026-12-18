@@ -1,9 +1,9 @@
 //! Sans-I/O codec, wire projection, and range planner for settled shielded
-//! history segments (`ZSHRNG02`).
+//! history segments (`ZSHRNG01`).
 //!
 //! Each immutable segment covers one contiguous settled height interval with:
 //!
-//! - `[0..128)`: Fixed big-endian [`ShieldedSegmentHeader`] (`ZSHRNG02`, network
+//! - `[0..128)`: Fixed big-endian [`ShieldedSegmentHeader`] (`ZSHRNG01`, network
 //!   tag, `artifact_schema_version`, flags, `start_height`, `block_count`,
 //!   `first_prev_hash_wire`, `last_block_hash_wire`, `slab_offset`,
 //!   `index_offset`).
@@ -46,8 +46,8 @@ pub use wire_projection::{
     synthesize_empty_nullifier_payload, validate_shielded_block_wire,
 };
 
-/// Magic header identifying the `ZSHRNG02` settled shielded segment format.
-pub const SETTLED_SHIELDED_SEGMENT_MAGIC: &[u8; 8] = b"ZSHRNG02";
+/// Magic header identifying the `ZSHRNG01` settled shielded segment format.
+pub const SETTLED_SHIELDED_SEGMENT_MAGIC: &[u8; 8] = b"ZSHRNG01";
 
 /// Maximum encoded protobuf payload length accepted for a single block (`16 MiB`).
 pub const SETTLED_SHIELDED_SEGMENT_MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
@@ -55,7 +55,7 @@ pub const SETTLED_SHIELDED_SEGMENT_MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 /// Header segment flag bit reserved for a future `shifted_epk` sidecar.
 pub const SEGMENT_FLAG_RESERVED_SHIFTED_EPK: u16 = 0x0002;
 
-/// Errors returned while encoding, admitting, planning, or decoding a `ZSHRNG02` segment.
+/// Errors returned while encoding, admitting, planning, or decoding a `ZSHRNG01` segment.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum SettledShieldedSegmentError {
@@ -98,7 +98,7 @@ pub enum SettledShieldedSegmentError {
     },
 }
 
-/// Per-block presence bits for shielded components recorded in `ZSHRNG02`.
+/// Per-block presence bits for shielded components recorded in `ZSHRNG01`.
 ///
 /// Distinguishes Sapling spends from Sapling outputs so `GetBlockRangeNullifiers`
 /// preserves Sapling output-only deposit shells (`{index, txid, fee}`) per
@@ -169,7 +169,7 @@ impl PoolPresenceMask {
     }
 }
 
-/// Portable interval and integrity pins for one settled `ZSHRNG02` segment.
+/// Portable interval and integrity pins for one settled `ZSHRNG01` segment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ShieldedSegmentIdentity {
     /// Network the segment belongs to.
@@ -230,7 +230,7 @@ impl ShieldedSegmentIdentity {
     }
 }
 
-/// Shielded pool and redaction projection applied when reading `ZSHRNG02` blocks.
+/// Shielded pool and redaction projection applied when reading `ZSHRNG01` blocks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[allow(
     clippy::struct_excessive_bools,

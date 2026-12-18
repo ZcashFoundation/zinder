@@ -30,7 +30,7 @@ pub const REORG_INCIDENTS_CONSUMER_NAME: MaterializedViewConsumerName =
 pub const REORG_INCIDENTS_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         REORG_INCIDENTS_CONSUMER_NAME,
-        2,
+        1,
         &[REORG_INCIDENTS_COLUMN_FAMILY],
     );
 

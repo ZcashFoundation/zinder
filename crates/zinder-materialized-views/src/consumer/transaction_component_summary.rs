@@ -44,14 +44,11 @@ pub const TRANSACTION_COMPONENT_SUMMARY_COLUMN_FAMILIES: &[&str] = &[
 pub const TRANSACTION_COMPONENT_SUMMARY_CONSUMER_NAME: MaterializedViewConsumerName =
     MaterializedViewConsumerName::from_static("transaction_component_summary");
 
-/// Version 2 appends transaction predicate totals to the fixed-width rows.
-///
-/// Version-1 rows are not readable as version 2, so this change requires a
-/// fresh materialized-view store rebuilt from a certified recovery source.
+/// The fixed-width rows end with the transaction predicate totals.
 pub const TRANSACTION_COMPONENT_SUMMARY_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         TRANSACTION_COMPONENT_SUMMARY_CONSUMER_NAME,
-        2,
+        1,
         TRANSACTION_COMPONENT_SUMMARY_COLUMN_FAMILIES,
     );
 

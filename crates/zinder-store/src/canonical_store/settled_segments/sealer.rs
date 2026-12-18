@@ -55,7 +55,7 @@ use super::{
 
 /// Default number of contiguous blocks sealed per aligned settled segment stride.
 pub const DEFAULT_SETTLED_SEGMENT_BLOCKS: u32 = 4_096;
-/// Default sealed segment byte cap (`256 MiB`) across `ZSHRNG02`, `ZSTSUP01`, and `ZSBLKB01`.
+/// Default sealed segment byte cap (`256 MiB`) across `ZSHRNG01`, `ZSTSUP01`, and `ZSBLKB01`.
 pub(crate) const DEFAULT_MAX_SETTLED_SEGMENT_BYTES: u64 = 256 * 1024 * 1024;
 const DEFAULT_MAX_STAGING_SPOOL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_SPOOL_RECORD_BYTES: usize = 64 * 1024 * 1024;
@@ -74,11 +74,11 @@ const _: () =
 pub(crate) struct SettledSegmentSealerConfig {
     /// Network identity recorded in segment headers and index entries.
     pub(crate) network: Network,
-    /// Schema version of compact block artifacts stored in `ZSHRNG02`/`ZSTSUP01`.
+    /// Schema version of compact block artifacts stored in `ZSHRNG01`/`ZSTSUP01`.
     pub(crate) artifact_schema_version: u16,
     /// Aligned block stride per settled segment (`DEFAULT_SETTLED_SEGMENT_BLOCKS` by default).
     pub(crate) segment_blocks: u32,
-    /// Optional external modules enabled alongside `ZSHRNG02`.
+    /// Optional external modules enabled alongside `ZSHRNG01`.
     pub(crate) modules: SettledSegmentModules,
     /// Encoding options for `ZSTSUP01` when `modules.supplement` is `true`.
     pub(crate) supplement_options: SettledSupplementSegmentWriteOptions,
@@ -86,7 +86,7 @@ pub(crate) struct SettledSegmentSealerConfig {
     pub(crate) raw_block_codec: RawBlockCodec,
     /// Explicit byte ceiling enforced across one active `.staging/` spool.
     pub(crate) max_spool_bytes: u64,
-    /// Maximum total `ZSHRNG02` segment byte size before presplitting (default `256 MiB`).
+    /// Maximum total `ZSHRNG01` segment byte size before presplitting (default `256 MiB`).
     pub(crate) max_shielded_segment_bytes: u64,
     /// Maximum total `ZSTSUP01` segment byte size before presplitting (default `256 MiB`).
     pub(crate) max_supplement_segment_bytes: u64,
@@ -155,7 +155,7 @@ impl SettledSegmentSealerConfig {
         self
     }
 
-    /// Overrides the `ZSHRNG02` segment byte rollover cap in unit tests.
+    /// Overrides the `ZSHRNG01` segment byte rollover cap in unit tests.
     #[cfg(test)]
     #[must_use]
     pub(crate) const fn with_max_shielded_segment_bytes(
@@ -235,9 +235,9 @@ impl SettledSegmentSealerConfig {
 /// One contiguous canonical block supplied to [`SettledSegmentSealer::push_block`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SettledSegmentBlockInput {
-    /// Structured compact block artifact written into `ZSHRNG02`/`ZSTSUP01`.
+    /// Structured compact block artifact written into `ZSHRNG01`/`ZSTSUP01`.
     pub(crate) compact_block: CompactBlock,
-    /// Canonical uncompressed native byte budget tracked in `ZSHRNG02` row index.
+    /// Canonical uncompressed native byte budget tracked in `ZSHRNG01` row index.
     pub(crate) native_bytes: usize,
     /// Full canonical block facts advancing `CanonicalSequenceCheckpoint` and Tag 2 metadata.
     pub(crate) canonical_facts: CanonicalBlockFacts,

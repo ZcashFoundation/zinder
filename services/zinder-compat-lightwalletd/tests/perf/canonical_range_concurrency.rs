@@ -139,10 +139,10 @@ fn build_bench_fixture() -> Result<BenchFixture> {
         .canonical_primary_path()
         .join("segments")
         .join("shielded")
-        .join(format!("0000000001-{SEALED_SEGMENT_BLOCKS:010}.zshrng02"));
+        .join(format!("0000000001-{SEALED_SEGMENT_BLOCKS:010}.zshrng01"));
     ensure!(
         sealed_segment.is_file(),
-        "expected sealed canonical ZSHRNG02 segment at {}",
+        "expected sealed canonical ZSHRNG01 segment at {}",
         sealed_segment.display()
     );
     let mut store = writer.into_serving_store_fixture()?;

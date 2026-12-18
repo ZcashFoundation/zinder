@@ -1,4 +1,4 @@
-//! Blocking segment sealing for `ZSHRNG02`, `ZSTSUP01`, and `ZSBLKB01` segments
+//! Blocking segment sealing for `ZSHRNG01`, `ZSTSUP01`, and `ZSBLKB01` segments
 //! with recursive `max_segment_bytes` pre-split enforcement.
 
 use std::fs;
@@ -37,7 +37,7 @@ pub struct PreparedSettledBlock {
     pub previous_block_hash: BlockHash,
     /// Positioned native compact block artifact.
     pub compact_block: CompactBlock,
-    /// Native protobuf byte length used for `ZSHRNG02` size accounting.
+    /// Native protobuf byte length used for `ZSHRNG01` size accounting.
     pub compact_block_proto_len: usize,
     /// Encoded `CompactBlock` protobuf bytes for live-tail storage.
     pub compact_block_bytes: Vec<u8>,
@@ -60,7 +60,7 @@ pub struct PreparedSettledBlock {
 /// Complete sealed artifact trio produced for one contiguous settled span.
 #[derive(Clone, Debug)]
 pub struct SealedSegmentBundle {
-    /// Shielded history segment (`ZSHRNG02`).
+    /// Shielded history segment (`ZSHRNG01`).
     pub shielded: SealedSegmentBytes,
     /// Compact/canonical supplement segment (`ZSTSUP01`, 16-block Zstd chunks).
     pub supplement: SealedSegmentBytes,
@@ -149,7 +149,7 @@ pub fn encode_compact_block_for_tail(compact_block: &CompactBlock) -> Vec<u8> {
     encode_compact_block_artifact(compact_block)
 }
 
-/// Seals settled spans into immutable `ZSHRNG02`, `ZSTSUP01`, and optional `ZSBLKB01`
+/// Seals settled spans into immutable `ZSHRNG01`, `ZSTSUP01`, and optional `ZSBLKB01`
 /// segments inside a blocking worker thread, recursively subdividing any batch
 /// whose sealed bytes exceed `max_segment_bytes`.
 pub async fn seal_settled_segments(

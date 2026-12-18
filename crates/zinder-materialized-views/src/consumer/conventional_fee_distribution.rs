@@ -47,11 +47,11 @@ pub const CONVENTIONAL_FEE_DISTRIBUTION_COLUMN_FAMILIES: &[&str] = &[
 pub const CONVENTIONAL_FEE_DISTRIBUTION_CONSUMER_NAME: MaterializedViewConsumerName =
     MaterializedViewConsumerName::from_static("conventional_fee_distribution");
 
-/// Consumer-local schema version 3: computes ZIP 317 Revision 3 from NU8 activation.
+/// Consumer-local schema: computes ZIP 317 Revision 3 from NU8 activation.
 pub const CONVENTIONAL_FEE_DISTRIBUTION_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         CONVENTIONAL_FEE_DISTRIBUTION_CONSUMER_NAME,
-        3,
+        1,
         CONVENTIONAL_FEE_DISTRIBUTION_COLUMN_FAMILIES,
     );
 

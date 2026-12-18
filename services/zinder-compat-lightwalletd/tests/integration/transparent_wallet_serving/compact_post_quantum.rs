@@ -34,7 +34,7 @@ async fn nu8_height_133_serves_pq_compact_data_across_settled_live_tail_and_pres
     assert_eq!(tip_height.value(), 133);
 
     // Build two stores from the identical chain:
-    // - sealed: height 133 is settled inside ZSHRNG02 + ZSTSUP01
+    // - sealed: height 133 is settled inside ZSHRNG01 + ZSTSUP01
     // - live_tail: height 133 stays unsealed in ZSLVTL01 (settled at 131, reorg window = 2)
     let sealed_dir = tempfile::TempDir::new()?;
     let live_tail_dir = tempfile::TempDir::new()?;
@@ -98,7 +98,7 @@ async fn nu8_height_133_serves_pq_compact_data_across_settled_live_tail_and_pres
     assert_eq!(pq_only_tx.data.orchard_actions, Vec::new());
     assert_eq!(pq_only_tx.data.ironwood_actions, Vec::new());
 
-    // DEFAULT_RANGE omits the PQ-only tx from BOTH ZSHRNG02 (sealed) and ZSLVTL01 (live tail)
+    // DEFAULT_RANGE omits the PQ-only tx from BOTH ZSHRNG01 (sealed) and ZSLVTL01 (live tail)
     // while wire validation (which rejects has_empty_tx) passes.
     let range_133 = BlockHeightRange::inclusive(tip_height, tip_height);
     for (label, secondary) in [

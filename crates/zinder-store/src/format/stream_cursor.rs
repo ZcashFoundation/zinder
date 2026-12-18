@@ -16,8 +16,6 @@ use crate::MempoolEventPosition;
 pub const STREAM_CURSOR_TOKEN_V1_LEN: usize = 82;
 
 const STREAM_CURSOR_SCHEMA_VERSION: u8 = 1;
-/// Chain-event cursors carry the issuing store's lineage after the fixed body.
-const CHAIN_EVENT_CURSOR_SCHEMA_VERSION: u8 = 2;
 const STREAM_FAMILY_MASK: u8 = 0x0f;
 const STREAM_RESERVED_FLAGS_MASK: u8 = 0xf0;
 const MEMPOOL_EVENT_FLAGS: u8 = 0x2;
@@ -257,7 +255,7 @@ impl StreamCursorTokenV1 {
                 + additional_entries.len() * CHAIN_EVENT_LOCATOR_ENTRY_LEN
                 + AUTH_TAG_LEN,
         );
-        cursor_bytes.push(CHAIN_EVENT_CURSOR_SCHEMA_VERSION);
+        cursor_bytes.push(STREAM_CURSOR_SCHEMA_VERSION);
         cursor_bytes.extend_from_slice(&network.id().to_be_bytes());
         cursor_bytes.extend_from_slice(&event_sequence.to_be_bytes());
         cursor_bytes.extend_from_slice(&tip.height.value().to_be_bytes());
@@ -306,7 +304,7 @@ impl StreamCursorTokenV1 {
             });
         }
 
-        if self.0[0] != CHAIN_EVENT_CURSOR_SCHEMA_VERSION {
+        if self.0[0] != STREAM_CURSOR_SCHEMA_VERSION {
             return Err(StreamCursorError::UnsupportedSchemaVersion { version: self.0[0] });
         }
 
@@ -948,7 +946,7 @@ mod tests {
             cursor_bytes.len(),
             STREAM_CURSOR_TOKEN_V1_LEN + STORE_LINEAGE_ID_LEN + 1
         );
-        assert_eq!(cursor_bytes[0], 2);
+        assert_eq!(cursor_bytes[0], 1);
         assert_eq!(
             &cursor_bytes[1..5],
             &Network::ZcashRegtest.id().to_be_bytes()
@@ -1154,14 +1152,13 @@ mod tests {
 
     #[test]
     fn unsupported_schema_version_is_rejected() -> Result<(), StreamCursorError> {
-        // Version 1 chain-event cursors carried no store lineage.
         let mut cursor_bytes = test_cursor()?.as_bytes().to_vec();
-        cursor_bytes[0] = 1;
+        cursor_bytes[0] = 2;
         let cursor = StreamCursorTokenV1::from_bytes(cursor_bytes);
 
         assert!(matches!(
             cursor.decode_chain_event(Network::ZcashRegtest, CURSOR_AUTH_KEY),
-            Err(StreamCursorError::UnsupportedSchemaVersion { version: 1 })
+            Err(StreamCursorError::UnsupportedSchemaVersion { version: 2 })
         ));
         Ok(())
     }

@@ -66,7 +66,7 @@ const CHAIN_METADATA_TAG_IRONWOOD: u32 = 3;
 const EMPTY_CHAIN_METADATA_WIRE: [u8; 2] = [0x42, 0x00];
 
 /// Selection flags controlling how [`splice_compact_block_wire`] merges
-/// `ZSTSUP01` Tag-1 supplements onto a `ZSHRNG02` `CompactBlock`.
+/// `ZSTSUP01` Tag-1 supplements onto a `ZSHRNG01` `CompactBlock`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[allow(
     clippy::struct_excessive_bools,
@@ -356,7 +356,7 @@ pub fn splice_chunk_rows_ordered<P: AsRef<[u8]>>(
     Ok(())
 }
 
-/// Merges one `ZSHRNG02` `Slab 0` projected `CompactBlock` protobuf payload with
+/// Merges one `ZSHRNG01` `Slab 0` projected `CompactBlock` protobuf payload with
 /// its `ZSTSUP01` Tag-1 transparent supplement into one gRPC-framed [`EncodedBlock`].
 ///
 /// The emitted `vtx` entries are strictly ordered by ascending `CompactTx.index`
@@ -1076,7 +1076,7 @@ fn validate_transparent_supplement_wire_fees(
     Ok(())
 }
 
-/// Losslessly reconstructs a [`CompactBlock`] from a `ZSHRNG02` `Slab 0`
+/// Losslessly reconstructs a [`CompactBlock`] from a `ZSHRNG01` `Slab 0`
 /// `CompactBlock` protobuf payload and its decoded `ZSTSUP01` [`BlockSupplementRecord`].
 ///
 /// # Errors

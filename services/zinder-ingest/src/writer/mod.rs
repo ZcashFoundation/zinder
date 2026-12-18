@@ -2104,7 +2104,7 @@ mod tests {
         let tempdir = tempdir()?;
         let storage_path = tempdir.path().join("store");
         let staging_path = construction_staging_path(&storage_path);
-        for name in ["store-header.bin", "store-header.bin.tmp"] {
+        for name in ["store-header.v1.bin", "store-header.v1.bin.tmp"] {
             std::fs::create_dir(&staging_path)?;
             std::fs::write(staging_path.join(name), b"header")?;
 

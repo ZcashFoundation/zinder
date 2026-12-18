@@ -52,7 +52,7 @@ pub const PAID_FEE_DISTRIBUTION_CONSUMER_NAME: MaterializedViewConsumerName =
 pub const PAID_FEE_DISTRIBUTION_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         PAID_FEE_DISTRIBUTION_CONSUMER_NAME,
-        2,
+        1,
         PAID_FEE_DISTRIBUTION_COLUMN_FAMILIES,
     );
 

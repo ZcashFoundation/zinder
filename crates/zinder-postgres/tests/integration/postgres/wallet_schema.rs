@@ -1077,8 +1077,11 @@ async fn verify_reader_role(
     verify_canonical_admission_reads(txn, canonical_schema, reader).await?;
     txn.batch_execute(&format!("SET LOCAL ROLE {reader}"))
         .await?;
-    txn.query_typed_one(&format!("SELECT 1 FROM {wallet_schema}.store_header"), &[])
-        .await?;
+    txn.query_typed_one(
+        &format!("SELECT 1 FROM {wallet_schema}.store_header_v1"),
+        &[],
+    )
+    .await?;
     let _: i64 = txn
         .query_typed_one(
             &format!("SELECT COUNT(*) FROM {wallet_schema}.live_block"),
@@ -1151,9 +1154,9 @@ async fn verify_canonical_admission_reads(
 ) -> Result<()> {
     txn.batch_execute(&format!(
         "SET LOCAL ROLE {role};
-         LOCK TABLE ONLY {canonical_schema}.store_header IN ACCESS SHARE MODE;
-         SELECT 1 FROM {canonical_schema}.store_header;
-         SELECT 1 FROM {canonical_schema}.schema_migrations;"
+         LOCK TABLE ONLY {canonical_schema}.store_header_v1 IN ACCESS SHARE MODE;
+         SELECT 1 FROM {canonical_schema}.store_header_v1;
+         SELECT 1 FROM {canonical_schema}.schema_migrations_v1;"
     ))
     .await?;
     Ok(())
@@ -1168,12 +1171,15 @@ async fn verify_writer_role(
     verify_canonical_admission_reads(txn, canonical_schema, writer).await?;
     txn.batch_execute(&format!("SET LOCAL ROLE {writer}"))
         .await?;
-    txn.query_typed_one(&format!("SELECT 1 FROM {wallet_schema}.store_header"), &[])
-        .await?;
+    txn.query_typed_one(
+        &format!("SELECT 1 FROM {wallet_schema}.store_header_v1"),
+        &[],
+    )
+    .await?;
     txn.batch_execute("SAVEPOINT writer_header").await?;
     let header_write = txn
         .execute_typed(
-            &format!("UPDATE {wallet_schema}.store_header SET schema_version = 2"),
+            &format!("UPDATE {wallet_schema}.store_header_v1 SET schema_version = 2"),
             &[],
         )
         .await;
@@ -1368,7 +1374,7 @@ async fn the_wallet_header_and_ledger_stay_owner_written() -> Result<()> {
         let (client, wallet_schema) = (&harness.client, wallet_schema.as_str());
         let (writer, reader) = (writer.as_str(), reader.as_str());
         async move {
-            for table in ["store_header", "schema_migrations"] {
+            for table in ["store_header_v1", "schema_migrations_v1"] {
                 assert_eq!(
                     granted_privileges(client, writer, wallet_schema, table).await?,
                     "SELECT",

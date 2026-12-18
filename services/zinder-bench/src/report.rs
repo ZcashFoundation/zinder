@@ -997,7 +997,7 @@ pub struct PostgresValidationSummary {
     pub tip_height: u32,
     /// Hex-encoded internal byte-order hash at `tip_height`.
     pub tip_hash_hex: String,
-    /// Count of settled blocks reconstructed via `ZSHRNG02` + `ZSTSUP01`.
+    /// Count of settled blocks reconstructed via `ZSHRNG01` + `ZSTSUP01`.
     pub settled_blocks_verified: u64,
     /// Count of live-tail blocks verified from `canonical_live_tail`.
     pub live_tail_blocks_verified: u64,

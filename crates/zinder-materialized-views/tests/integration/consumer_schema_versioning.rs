@@ -102,7 +102,7 @@ fn block_summaries_without_fee_coverage_are_refused_at_open() -> Result<()> {
         Err(MaterializedViewStoreError::ConsumerSchemaMismatch {
             consumer,
             persisted: Some(2),
-            running: 4,
+            running: 1,
         }) if consumer == BLOCK_SUMMARY_CONSUMER_NAME.as_str()
     ));
     Ok(())

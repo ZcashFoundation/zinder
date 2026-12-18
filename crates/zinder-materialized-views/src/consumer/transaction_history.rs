@@ -37,12 +37,12 @@ pub const TRANSACTION_HISTORY_CONSUMER_NAME: MaterializedViewConsumerName =
 
 /// On-disk schema declaration for canonical transaction history.
 ///
-/// Version 3 computes ZIP 317 Revision 3 logical actions and conventional fees
-/// from node-admitted NU8 activation heights.
+/// It computes ZIP 317 Revision 3 logical actions and conventional fees from
+/// node-admitted NU8 activation heights.
 pub const TRANSACTION_HISTORY_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         TRANSACTION_HISTORY_CONSUMER_NAME,
-        3,
+        1,
         &[TRANSACTION_HISTORY_COLUMN_FAMILY],
     );
 

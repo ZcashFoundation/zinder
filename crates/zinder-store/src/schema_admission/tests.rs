@@ -174,7 +174,7 @@ fn header_round_trips_its_frozen_shape() -> TestResult {
         assert!(encoded.starts_with(&STORE_HEADER_MAGIC));
         assert_eq!(StoreHeader::decode(&encoded), Ok(original));
     }
-    let mut expected = b"ZNDRSTHD\x09canonical".to_vec();
+    let mut expected = b"ZNDRSH01\x09canonical".to_vec();
     expected.extend_from_slice(&[0, 0, 0, 3, 0, 1, 0, 1]);
     assert_eq!(
         header(StoreIdentity::Canonical, 1, 1)?.encode(),

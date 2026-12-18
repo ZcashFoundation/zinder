@@ -119,7 +119,7 @@ fn header_bytes(network: Network, schema: u16, floor: u16) -> Vec<u8> {
 
 /// The frozen header frame around arbitrary, possibly defective, fields.
 fn framed_header(identity: &str, network_id: u32, schema: u16, floor: u16) -> Vec<u8> {
-    let mut encoded = b"ZNDRSTHD".to_vec();
+    let mut encoded = b"ZNDRSH01".to_vec();
     encoded.push(u8::try_from(identity.len()).unwrap_or(u8::MAX));
     encoded.extend_from_slice(identity.as_bytes());
     encoded.extend_from_slice(&network_id.to_be_bytes());
@@ -161,7 +161,7 @@ fn rocksdb_store(header: &[u8], journal: &[u8]) -> Result<tempfile::TempDir> {
     checksum.update(b"zinder.store-header.file.v1\0");
     checksum.update(&encoded);
     encoded.extend_from_slice(&checksum.finalize());
-    fs::write(store.join("store-header.bin"), encoded)?;
+    fs::write(store.join("store-header.v1.bin"), encoded)?;
     fs::write(store.join("CURRENT"), b"damaged")?;
     Ok(data_dir)
 }
@@ -289,7 +289,7 @@ fn store_without_a_header_is_refused_and_names_no_command() -> Result<()> {
     assert_eq!(field(&live, "/store/state")?, "header");
     assert_eq!(field(&live, "/outcome")?, "open");
     drop(writer.take_canonical_primary()?);
-    fs::remove_file(store.join("store-header.bin"))?;
+    fs::remove_file(store.join("store-header.v1.bin"))?;
     let inspected = inspect_unchanged(REGTEST, &store)?;
     let (status, plan) = (&inspected.json, &inspected.plan);
     assert_eq!(
@@ -526,7 +526,7 @@ fn damaged_header_file_requires_a_rebuild() -> Result<()> {
         &journal_bytes(1, 2, 1, None),
     )?;
     let store = data_dir.path().join("canonical");
-    let header = store.join("store-header.bin");
+    let header = store.join("store-header.v1.bin");
     let mut encoded = fs::read(&header)?;
     let last = encoded.last_mut().ok_or_else(|| eyre!("empty header"))?;
     *last ^= 1;

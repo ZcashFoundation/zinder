@@ -1736,7 +1736,7 @@ fn writer_push_with_supplement_marks_wide_fees_for_reconstruction_only() -> Test
         wide_block.height(),
         BlockId::new(wide_block.height(), wide_block.block_hash()),
     );
-    let reject_path = dir.path().join("reject-wide.zshrng02");
+    let reject_path = dir.path().join("reject-wide.zshrng01");
     let mut strict_writer = SettledShieldedSegmentWriter::create(
         &reject_path,
         NamedTempFile::new_in(dir.path())?,
@@ -1747,7 +1747,7 @@ fn writer_push_with_supplement_marks_wide_fees_for_reconstruction_only() -> Test
         Err(SettledShieldedSegmentError::PayloadIntegrity(_))
     ));
 
-    let sup_path = dir.path().join("wide-sup.zshrng02");
+    let sup_path = dir.path().join("wide-sup.zshrng01");
     let mut sup_writer =
         SettledShieldedSegmentWriter::create(&sup_path, NamedTempFile::new_in(dir.path())?, span)?;
     sup_writer.push_with_supplement(&wide_block, 512)?;
@@ -1827,7 +1827,7 @@ fn writer_push_rejects_omitted_transparent_and_componentless_wide_fees() -> Test
         .enumerate()
     {
         let mut writer = SettledShieldedSegmentWriter::create(
-            &dir.path().join(format!("strict-{idx}.zshrng02")),
+            &dir.path().join(format!("strict-{idx}.zshrng01")),
             NamedTempFile::new_in(dir.path())?,
             single_block_span(blk),
         )?;
@@ -1836,7 +1836,7 @@ fn writer_push_rejects_omitted_transparent_and_componentless_wide_fees() -> Test
             Err(SettledShieldedSegmentError::PayloadIntegrity(_))
         ));
     }
-    let sup_path = dir.path().join("transparent-wide-sup.zshrng02");
+    let sup_path = dir.path().join("transparent-wide-sup.zshrng01");
     let mut sup_writer = SettledShieldedSegmentWriter::create(
         &sup_path,
         NamedTempFile::new_in(dir.path())?,
@@ -2191,7 +2191,7 @@ fn decode_wire_messages_from_frames(frame_chunks: &[Bytes]) -> TestOutcome<Vec<E
 fn cold_open_source_reads_header_and_index_only_without_touching_slab() -> TestOutcome {
     let dir = TempDir::new()?;
     let blocks = mixed_fixture_blocks()?;
-    let (path, identity) = write_segment(dir.path(), "cold-open.zshrng02", &blocks)?;
+    let (path, identity) = write_segment(dir.path(), "cold-open.zshrng01", &blocks)?;
     let raw = fs::read(&path)?;
     let header_bytes: &[u8; HEADER_LEN] = raw[..HEADER_LEN].try_into()?;
     let portable_id = ShieldedSegmentIdentity {
@@ -2300,7 +2300,7 @@ fn build_skip_slab_fixture() -> TestOutcome<Vec<CompactBlock>> {
 fn cold_nullifier_can_skip_slab_reads_zero_slab_bytes() -> TestOutcome {
     let dir = TempDir::new()?;
     let blocks = build_skip_slab_fixture()?;
-    let (path, identity) = write_segment(dir.path(), "skip-slab.zshrng02", &blocks)?;
+    let (path, identity) = write_segment(dir.path(), "skip-slab.zshrng01", &blocks)?;
     let portable_id = ShieldedSegmentIdentity {
         fs_verity_sha256: None,
         ..identity
@@ -2374,7 +2374,7 @@ fn cold_nullifier_can_skip_slab_reads_zero_slab_bytes() -> TestOutcome {
 fn warm_kernel_verified_index_plans_zero_index_reads() -> TestOutcome {
     let dir = TempDir::new()?;
     let blocks = mixed_fixture_blocks()?;
-    let (path, identity) = write_segment(dir.path(), "warm-kernel.zshrng02", &blocks)?;
+    let (path, identity) = write_segment(dir.path(), "warm-kernel.zshrng01", &blocks)?;
     let raw = fs::read(&path)?;
     let header_bytes: &[u8; HEADER_LEN] = raw[..HEADER_LEN].try_into()?;
     let total_len = u64::try_from(raw.len())?;
@@ -2519,7 +2519,7 @@ fn decode_via_sans_io_plans(
 fn sans_io_byte_range_roundtrip_without_file_io() -> TestOutcome {
     let dir = TempDir::new()?;
     let blocks = mixed_fixture_blocks()?;
-    let (path, identity) = write_segment(dir.path(), "sans-io.zshrng02", &blocks)?;
+    let (path, identity) = write_segment(dir.path(), "sans-io.zshrng01", &blocks)?;
     let raw = fs::read(&path)?;
     let header_bytes: &[u8; HEADER_LEN] = raw[..HEADER_LEN].try_into()?;
     let total_len = u64::try_from(raw.len())?;
@@ -2646,7 +2646,7 @@ fn assert_repacked_short_batches_bounded(blocks: &[EncodedBlock], large_idx: usi
 fn slab_target_512kib_and_large_row_isolation_and_repacking() -> TestOutcome {
     let dir = TempDir::new()?;
     let blocks = build_slab_and_large_row_corpus()?;
-    let (path, identity) = write_segment(dir.path(), "slab-isolation.zshrng02", &blocks)?;
+    let (path, identity) = write_segment(dir.path(), "slab-isolation.zshrng01", &blocks)?;
     let reader = SettledShieldedSegmentReader::open(
         &path,
         &identity,
@@ -2760,7 +2760,7 @@ fn verify_streamed_batcher_order(
 fn append_projected_frames_emits_8kib_32kib_and_zero_copy_large_frames() -> TestOutcome {
     let dir = TempDir::new()?;
     let blocks = build_slab_and_large_row_corpus()?;
-    let (path, identity) = write_segment(dir.path(), "batcher-frames.zshrng02", &blocks)?;
+    let (path, identity) = write_segment(dir.path(), "batcher-frames.zshrng01", &blocks)?;
     let reader = SettledShieldedSegmentReader::open(
         &path,
         &identity,
@@ -2849,7 +2849,7 @@ fn compact_4096_block_heap_metadata_budget() -> TestOutcome {
         };
         blocks.push(block);
     }
-    let (path, identity) = write_segment(dir.path(), "heap-4096.zshrng02", &blocks)?;
+    let (path, identity) = write_segment(dir.path(), "heap-4096.zshrng01", &blocks)?;
     let raw = fs::read(&path)?;
     let header_bytes: &[u8; HEADER_LEN] = raw[..HEADER_LEN].try_into()?;
     let total_len = u64::try_from(raw.len())?;
@@ -2885,8 +2885,8 @@ fn compact_4096_block_heap_metadata_budget() -> TestOutcome {
 fn portable_post_admission_index_page_tamper_fails_closed_and_latches_invalid() -> TestOutcome {
     let dir = TempDir::new()?;
     let blocks = mixed_fixture_blocks()?;
-    let (path, identity) = write_segment(dir.path(), "portable-idx-tamper.zshrng02", &blocks)?;
-    let portable_path = dir.path().join("portable-idx-copy.zshrng02");
+    let (path, identity) = write_segment(dir.path(), "portable-idx-tamper.zshrng01", &blocks)?;
+    let portable_path = dir.path().join("portable-idx-copy.zshrng01");
     let original = fs::read(&path)?;
     fs::write(&portable_path, &original)?;
     let portable_id = ShieldedSegmentIdentity {
@@ -3000,7 +3000,7 @@ fn expected_pair(
 fn block_link_pair_coalesces_portable_pages_and_matches_single_reads() -> TestOutcome {
     let dir = TempDir::new()?;
     let blocks = empty_chain_blocks(140);
-    let (path, identity) = write_segment(dir.path(), "portable-links.zshrng02", &blocks)?;
+    let (path, identity) = write_segment(dir.path(), "portable-links.zshrng01", &blocks)?;
     let raw = fs::read(&path)?;
     let source = CountingByteSource::new(raw);
     let reader = SettledShieldedSegmentReader::open_source(
@@ -3045,7 +3045,7 @@ fn block_link_pair_coalesces_portable_pages_and_matches_single_reads() -> TestOu
 fn block_link_pair_coalesces_adjacent_external_reads_without_spanning_gaps() -> TestOutcome {
     let dir = TempDir::new()?;
     let blocks = empty_chain_blocks(140);
-    let (path, identity) = write_segment(dir.path(), "external-links.zshrng02", &blocks)?;
+    let (path, identity) = write_segment(dir.path(), "external-links.zshrng01", &blocks)?;
     let raw = fs::read(&path)?;
     let source = CountingByteSource::new(raw);
     let reader = SettledShieldedSegmentReader::open_externally_authenticated_source_for_test(

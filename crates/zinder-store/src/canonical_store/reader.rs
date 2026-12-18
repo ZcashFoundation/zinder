@@ -336,7 +336,7 @@ macro_rules! impl_canonical_typed_reads {
             }
 
             /// Reads encoded lightwalletd `CompactBlock` wire payloads or pre-batched
-            /// frames directly from canonical `ZSHRNG02` segments and `live_tail_block`,
+            /// frames directly from canonical `ZSHRNG01` segments and `live_tail_block`,
             /// stopping at `request.max_bytes` while always keeping at least one block.
             ///
             /// Returns `Ok(None)` when `request.range` is empty (`start > end`), or
@@ -351,7 +351,7 @@ macro_rules! impl_canonical_typed_reads {
             }
 
             /// Reads one encoded lightwalletd `CompactBlock` wire message at `height`
-            /// directly from `ZSHRNG02` + `ZSTSUP01` or `live_tail_block`, skipping
+            /// directly from `ZSHRNG01` + `ZSTSUP01` or `live_tail_block`, skipping
             /// `ZSTSUP01` chunk decompression when no Tag-1 supplement is needed.
             ///
             /// Returns `Ok(None)` when `height` falls outside retained history,

@@ -124,10 +124,10 @@ pub enum HeaderDefect {
     },
 }
 
-/// Leading bytes of every encoded header. Stores written before the 1.0
-/// baseline never carry them, so an older store that also recorded schema 1
-/// cannot be mistaken for a baseline store.
-pub const STORE_HEADER_MAGIC: [u8; 8] = *b"ZNDRSTHD";
+/// Leading bytes of every encoded header. Their last two name the 1.x
+/// baseline. No store written before that baseline carries them, so one that
+/// also recorded schema 1 is never read as a baseline store.
+pub const STORE_HEADER_MAGIC: [u8; 8] = *b"ZNDRSH01";
 
 /// The frozen record every store carries. Its shape never changes: the
 /// identity, the network, the store's schema (S), and the oldest binary schema

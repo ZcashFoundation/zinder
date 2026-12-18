@@ -900,11 +900,9 @@ mod tests {
 
         let block_digest_version = block_count + 8;
         for (version, expected_error) in [
-            (1_u16, "unsupported canonical block facts digest version 1"),
+            (0_u16, "unsupported canonical block facts digest version 0"),
             (2_u16, "unsupported canonical block facts digest version 2"),
             (3_u16, "unsupported canonical block facts digest version 3"),
-            (4_u16, "unsupported canonical block facts digest version 4"),
-            (6_u16, "unsupported canonical block facts digest version 6"),
         ] {
             let mut wrong_version = encoded.clone();
             wrong_version[block_digest_version..block_digest_version + 2]

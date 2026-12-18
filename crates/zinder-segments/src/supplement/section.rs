@@ -31,14 +31,14 @@ const BLOCK_ENVELOPE_HEADER_LEN: usize = 74;
 const SECTION_TAG_TRANSPARENT_SUPPLEMENT: u16 = 1;
 const SECTION_TAG_CANONICAL_METADATA: u16 = 2;
 const SECTION_TAG_OPTIONAL_MASK: u16 = 0x8000;
-const TAG1_SECTION_VERSION_V2: u16 = 2;
-const TAG2_SECTION_VERSION_V2: u16 = 2;
+const TAG1_SECTION_VERSION: u16 = 1;
+const TAG2_SECTION_VERSION: u16 = 1;
 
 const EXT_TAG_OPTIONAL_MASK: u16 = 0x8000;
 const EXT_TAG_EXPLICIT_TRANSPARENT_FACTS: u16 = 0x0001;
 const EXT_TAG_VERSION_7_FACTS: u16 = 0x0002;
 /// Explicit transparent facts whose outputs each carry a lock kind.
-const EXPLICIT_TRANSPARENT_FACTS_VERSION: u8 = 2;
+const EXPLICIT_TRANSPARENT_FACTS_VERSION: u8 = 1;
 const VERSION_7_FACTS_VERSION_V1: u8 = 1;
 const OUTPUT_LOCK_SCRIPT: u8 = 0;
 const OUTPUT_LOCK_POST_QUANTUM: u8 = 1;
@@ -672,7 +672,7 @@ pub fn encode_block_record(
     append_section(
         &mut encoded,
         SECTION_TAG_TRANSPARENT_SUPPLEMENT,
-        TAG1_SECTION_VERSION_V2,
+        TAG1_SECTION_VERSION,
         &tag1,
     )?;
     let mut row_flags = 0_u8;
@@ -687,7 +687,7 @@ pub fn encode_block_record(
         append_section(
             &mut encoded,
             SECTION_TAG_CANONICAL_METADATA,
-            TAG2_SECTION_VERSION_V2,
+            TAG2_SECTION_VERSION,
             &tag2,
         )?;
         row_flags |= ROW_FLAG_HAS_CANONICAL_METADATA;
@@ -834,7 +834,7 @@ fn dispatch_section(
                     "duplicate Tag 1 section in block record".to_owned(),
                 ));
             }
-            if section_version != TAG1_SECTION_VERSION_V2 {
+            if section_version != TAG1_SECTION_VERSION {
                 return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
                     "unsupported Tag 1 section version {section_version}"
                 )));
@@ -847,7 +847,7 @@ fn dispatch_section(
                     "duplicate Tag 2 section in block record".to_owned(),
                 ));
             }
-            if section_version != TAG2_SECTION_VERSION_V2 {
+            if section_version != TAG2_SECTION_VERSION {
                 return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
                     "unsupported Tag 2 section version {section_version}"
                 )));

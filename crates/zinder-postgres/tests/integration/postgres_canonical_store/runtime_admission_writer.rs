@@ -28,8 +28,8 @@ use super::{PostgresTestEnv, make_mempool_entry, wait_for_lock_waiter};
 
 /// An unfinished blocking step from the fixture's schema 1 to 2, recorded
 /// under the header table after the owner ended both writer terms.
-const RECORD_BLOCKING_STEP: &str = "LOCK TABLE {schema}.store_header IN ACCESS EXCLUSIVE MODE; \
-     INSERT INTO {schema}.schema_migrations \
+const RECORD_BLOCKING_STEP: &str = "LOCK TABLE {schema}.store_header_v1 IN ACCESS EXCLUSIVE MODE; \
+     INSERT INTO {schema}.schema_migrations_v1 \
      (from_schema, to_schema, compat_floor, step_checksum) \
      VALUES (1, 2, 1, decode(repeat('5a', 32), 'hex'))";
 
@@ -136,7 +136,7 @@ async fn drop_open_stalled_at(
             let opening = spawn_open(config);
             wait_for_lock_waiter(&gate_txn, gate_pid).await?;
             let (txn, pid) = blocker
-                .begin("LOCK TABLE {schema}.store_header IN ACCESS EXCLUSIVE MODE")
+                .begin("LOCK TABLE {schema}.store_header_v1 IN ACCESS EXCLUSIVE MODE")
                 .await?;
             gate_txn.rollback().await?;
             wait_for_lock_waiter(&txn, pid).await?;
@@ -231,7 +231,7 @@ async fn a_connection_lost_during_the_recheck_cannot_displace_a_replacement() ->
     let opening = spawn_open(original.clone());
     wait_for_lock_waiter(&gate_txn, gate_pid).await?;
     let (txn, pid) = blocker
-        .begin("LOCK TABLE {schema}.store_header IN ACCESS EXCLUSIVE MODE")
+        .begin("LOCK TABLE {schema}.store_header_v1 IN ACCESS EXCLUSIVE MODE")
         .await?;
     gate_txn.rollback().await?;
     wait_for_lock_waiter(&txn, pid).await?;
@@ -331,8 +331,8 @@ async fn a_required_table_moved_after_preflight_rolls_back_the_claim() -> Result
     let (txn, _) = owner
         .begin(&format!(
             "{END_LEASE_TERM}; {MOVE_BACK}; \
-             UPDATE {{schema}}.schema_migrations SET finished_at = now(); \
-             UPDATE {{schema}}.store_header SET schema_version = 2"
+             UPDATE {{schema}}.schema_migrations_v1 SET finished_at = now(); \
+             UPDATE {{schema}}.store_header_v1 SET schema_version = 2"
         ))
         .await?;
     txn.commit().await?;
@@ -501,7 +501,7 @@ async fn mempool_work_racing_the_owner_fails_after_it_commits() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn the_owner_lock_order_never_deadlocks_with_a_claim_in_its_recheck() -> Result<()> {
-    const LOCK_HEADER: &str = "LOCK TABLE {schema}.store_header IN ACCESS EXCLUSIVE MODE";
+    const LOCK_HEADER: &str = "LOCK TABLE {schema}.store_header_v1 IN ACCESS EXCLUSIVE MODE";
     const HOLD_FENCE: &str =
         "SELECT 1 FROM {schema}.canonical_writer_fence WHERE id = 1 FOR UPDATE";
     let env = admitted_store("rt_writer_lock_order").await?;
@@ -551,8 +551,8 @@ async fn the_owner_lock_order_never_deadlocks_with_a_claim_in_its_recheck() -> R
 
     // Finish the step, then show the reverse order deadlocks.
     env.execute_sql(
-        "UPDATE {schema}.schema_migrations SET finished_at = now(); \
-         UPDATE {schema}.store_header SET schema_version = 2",
+        "UPDATE {schema}.schema_migrations_v1 SET finished_at = now(); \
+         UPDATE {schema}.store_header_v1 SET schema_version = 2",
     )
     .await?;
     let (gate_txn, gate_pid) = gate.begin(HOLD_FENCE).await?;
