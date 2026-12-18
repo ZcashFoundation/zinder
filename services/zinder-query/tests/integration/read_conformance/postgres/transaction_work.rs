@@ -15,9 +15,7 @@ use std::ops::RangeInclusive;
 use eyre::{ensure, eyre};
 use metrics_exporter_prometheus::PrometheusBuilder;
 use zinder_core::{BlockHeight, Network, TransactionId, TransactionLocation};
-use zinder_query::{
-    CanonicalReader, IndexedTransaction, PostgresCanonicalReader, StorageReadError,
-};
+use zinder_query::{CanonicalReader, IndexedTransaction, PostgresSnapshotReader, StorageReadError};
 use zinder_store::{ArtifactFamily, RawBlobRetention};
 use zinder_testkit::{
     CanonicalBaseline, ChainFixture, FixtureTransactionRows, sample_regtest_upgrade_activations,
@@ -377,7 +375,7 @@ impl PostgresReaderHarness {
 
 /// Reads `ids` through both batch reads of `reader`.
 async fn batched(
-    reader: &PostgresCanonicalReader,
+    reader: &PostgresSnapshotReader,
     ids: &[TransactionId],
 ) -> eyre::Result<(BatchAnswers, TransactionWork)> {
     measured(async {

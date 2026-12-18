@@ -158,7 +158,7 @@ async fn build_commitment_store(env: &PostgresTestEnv, owner: &str) -> Result<Co
     let (writer, _) = builder
         .finish_baseline(settled_tip, UnixTimestampMillis::new(1), &activations)
         .await?;
-    let (_, snapshot, _) = PostgresSnapshotReader::open(env.reader_config(network, false)).await?;
+    let (_, snapshot, _) = PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
     Ok(CommitmentStore {
         _writer: writer,
         snapshot,

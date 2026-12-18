@@ -126,7 +126,7 @@ async fn fee_adapter(
     JsonRpcTestServer,
 )> {
     let network = schedule.network();
-    let (_, snapshot, _) = zinder_postgres::PostgresSnapshotReader::open(
+    let (_, snapshot, _) = zinder_postgres::PostgresCanonicalReader::open(
         PostgresReaderConfig::new(config.pool.clone(), Arc::clone(&config.blob_store), network),
     )
     .await?;
@@ -149,7 +149,7 @@ async fn fee_adapter(
     let source =
         ZebraJsonRpcSource::new(network, node.url(), NodeAuth::None, Duration::from_secs(2))?;
     let adapter = LightwalletdGrpcAdapter::for_light_wallet(
-        CanonicalReaderSlot::new(Arc::new(zinder_query::PostgresCanonicalReader::new(
+        CanonicalReaderSlot::new(Arc::new(zinder_query::PostgresSnapshotReader::new(
             snapshot,
         ))),
         source,

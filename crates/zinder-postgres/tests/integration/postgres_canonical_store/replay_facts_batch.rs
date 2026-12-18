@@ -87,7 +87,7 @@ async fn a_batch_replay_read_skips_the_segments_and_blocks_between_sparse_height
     let activations = sample_regtest_upgrade_activations();
     let (_writer, hashes) = sealed_chain(&env, &activations).await?;
     let (_reader, snapshot, _) =
-        PostgresSnapshotReader::open(env.reader_config(activations.network(), false)).await?;
+        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
     assert_eq!(
         env.count_query("SELECT COUNT(*) FROM {schema}.settled_segment_catalog")
             .await?,
@@ -159,7 +159,7 @@ async fn a_live_block_below_settled_blocks_leaves_their_sections_readable() -> R
         "block 193 stays in the live tail"
     );
     let (_reader, snapshot, _) =
-        PostgresSnapshotReader::open(env.reader_config(activations.network(), false)).await?;
+        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
 
     // Block 193 is read from the live tail, and 208 and 222 share a settled
     // section whose headers the read must load.

@@ -10,7 +10,7 @@ const STORED_WINDOW: u32 = 100;
 
 type OpenOutcome = Result<
     (
-        PostgresSnapshotReader,
+        PostgresCanonicalReader,
         zinder_postgres::PostgresCanonicalSnapshot,
         PostgresWriterFenceStatus,
     ),
@@ -35,7 +35,7 @@ async fn readers_bind_to_the_reorg_window_they_open_with() -> Result<()> {
 }
 
 async fn open_exact(env: &PostgresTestEnv, network: Network, blocks: u32) -> Result<OpenOutcome> {
-    Ok(PostgresSnapshotReader::open_with_reorg_policy(
+    Ok(PostgresCanonicalReader::open_with_reorg_policy(
         env.reader_config(network, false),
         CanonicalReorgPolicy::new(blocks)?,
     )
@@ -72,7 +72,7 @@ async fn verify_open_admission(env: &PostgresTestEnv, network: Network) -> Resul
         (STORED_WINDOW + 1, false),
     ] {
         floor.min_reorg_window_blocks = blocks;
-        let outcome = PostgresSnapshotReader::open(floor.clone()).await;
+        let outcome = PostgresCanonicalReader::open(floor.clone()).await;
         eyre::ensure!(
             if admitted {
                 outcome.is_ok()
@@ -85,7 +85,7 @@ async fn verify_open_admission(env: &PostgresTestEnv, network: Network) -> Resul
     }
     eyre::ensure!(
         refused(
-            &PostgresSnapshotReader::open_with_reorg_policy(
+            &PostgresCanonicalReader::open_with_reorg_policy(
                 floor,
                 CanonicalReorgPolicy::new(STORED_WINDOW)?,
             )
@@ -102,7 +102,7 @@ async fn verify_a_raise_refuses_open_readers(
     built_epoch: zinder_core::ChainEpoch,
 ) -> Result<()> {
     let (exact, exact_snapshot, _) = open_exact(env, network, STORED_WINDOW).await??;
-    let (adopted, _, _) = PostgresSnapshotReader::open(env.reader_config(network, false)).await?;
+    let (adopted, _, _) = PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
     let raised = CanonicalReorgPolicy::new(DEFAULT_REORG_WINDOW_BLOCKS)?;
     let writer = PostgresCanonicalWriter::open_ready(
         env.writer_config("reorg-raise", 2, Duration::from_secs(60)),
@@ -135,7 +135,7 @@ async fn verify_a_raise_refuses_open_readers(
     );
     let (reopened, _, _) = open_exact(env, network, DEFAULT_REORG_WINDOW_BLOCKS).await??;
     let _ = reopened.refresh_snapshot().await?;
-    let (adopting, _, _) = PostgresSnapshotReader::open(env.reader_config(network, false)).await?;
+    let (adopting, _, _) = PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
     let _ = adopting.refresh_snapshot().await?;
 
     let requested = CanonicalReorgPolicy::new(DEFAULT_REORG_WINDOW_BLOCKS + 1)?;

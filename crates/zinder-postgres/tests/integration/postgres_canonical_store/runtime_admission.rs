@@ -12,7 +12,7 @@ use secrecy::ExposeSecret as _;
 use tokio_postgres::NoTls;
 use zinder_core::Network;
 use zinder_postgres::{
-    PostgresCanonicalWriter, PostgresSnapshotReader, PostgresStoreError, PostgresWriterConfig,
+    PostgresCanonicalReader, PostgresCanonicalWriter, PostgresStoreError, PostgresWriterConfig,
     probe_ready_store,
 };
 use zinder_store::schema_admission::ReasonCode;
@@ -118,9 +118,9 @@ impl PostgresTestEnv {
             .await?)
     }
 
-    async fn open_reader(&self) -> Result<PostgresSnapshotReader> {
+    async fn open_reader(&self) -> Result<PostgresCanonicalReader> {
         let (reader, _, _) =
-            PostgresSnapshotReader::open(self.reader_config(NETWORK, false)).await?;
+            PostgresCanonicalReader::open(self.reader_config(NETWORK, false)).await?;
         Ok(reader)
     }
 
@@ -197,7 +197,7 @@ pub(super) async fn assert_opens_fail_unchanged(
         .await
         .map(drop);
     assert_admission_error(writer, expected, &format!("{case} writer"))?;
-    let reader = PostgresSnapshotReader::open(env.reader_config(NETWORK, false))
+    let reader = PostgresCanonicalReader::open(env.reader_config(NETWORK, false))
         .await
         .map(drop);
     assert_admission_error(reader, expected, &format!("{case} reader"))?;
@@ -379,7 +379,7 @@ async fn a_serving_reader_waits_on_a_blocking_step_and_is_readmitted() -> Result
     env.execute_sql("UPDATE {schema}.schema_migrations_v1 SET step_compatibility = 'online'")
         .await?;
     reader.refresh_snapshot().await?;
-    let new_reader = PostgresSnapshotReader::open(env.reader_config(NETWORK, false))
+    let new_reader = PostgresCanonicalReader::open(env.reader_config(NETWORK, false))
         .await
         .map(drop);
     assert_admission_error(
@@ -747,7 +747,7 @@ async fn concurrent_refreshes_keep_the_newest_admission() -> Result<()> {
             "{END_LEASE_TERM}; LOCK TABLE {{schema}}.store_header_v1 IN ACCESS EXCLUSIVE MODE"
         ))
         .await?;
-    let refresh = |reader: std::sync::Arc<PostgresSnapshotReader>| {
+    let refresh = |reader: std::sync::Arc<PostgresCanonicalReader>| {
         tokio::spawn(async move { reader.refresh_snapshot().await.map(drop) })
     };
     let first = refresh(std::sync::Arc::clone(&reader));

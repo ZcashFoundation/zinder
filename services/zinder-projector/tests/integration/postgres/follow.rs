@@ -9,8 +9,8 @@ use zinder_core::{
     TransparentOutPoint, TransparentOutputFact, UnixTimestampMillis,
 };
 use zinder_postgres::{
-    LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalWriter, PostgresPoolConfig,
-    PostgresSnapshotReader, PostgresStoreError, PostgresWalletStore, render_wallet_schema_ddl,
+    LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalReader, PostgresCanonicalWriter,
+    PostgresPoolConfig, PostgresStoreError, PostgresWalletStore, render_wallet_schema_ddl,
 };
 use zinder_projector::postgres_build::build_postgres_wallet_from_canonical;
 use zinder_projector::postgres_follow::{
@@ -974,7 +974,8 @@ async fn postgres_wallet_ready_and_follow_pair_with_snapshot_at_epoch_on_unseale
     .await?;
     let network = activations.network();
     let fixture = build_rich_chain_fixture(network, 8)?;
-    let (canonical_reader, _, _) = PostgresSnapshotReader::open(env.reader_config(network)).await?;
+    let (canonical_reader, _, _) =
+        PostgresCanonicalReader::open(env.reader_config(network)).await?;
 
     // Wallet was built at E_1 where sealed_tip = 2 < settled_tip = 3 < visible_tip = 5.
     let wallet_e1 = PostgresWalletStore::open(env.wallet_pool(), network, None).await?;

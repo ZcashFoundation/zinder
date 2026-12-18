@@ -20,9 +20,9 @@ use zinder_core::{
     wire::encode_zinder_native_chain_name,
 };
 use zinder_postgres::{
-    LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalWriter, PostgresMempoolDelta,
-    PostgresMempoolHeartbeat, PostgresMempoolRemoval, PostgresMempoolWriter, PostgresPoolConfig,
-    PostgresReaderConfig, PostgresSnapshotReader, PostgresSslMode, PostgresStandardFeePublisher,
+    LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalReader, PostgresCanonicalWriter,
+    PostgresMempoolDelta, PostgresMempoolHeartbeat, PostgresMempoolRemoval, PostgresMempoolWriter,
+    PostgresPoolConfig, PostgresReaderConfig, PostgresSslMode, PostgresStandardFeePublisher,
     PostgresStoreError, PostgresWriterConfig, PostgresWriterFreshnessPublisher,
     PostgresWriterReorgHalt, PostgresWriterUpgradePark, probe_ready_store,
 };
@@ -179,7 +179,7 @@ pub(crate) async fn probe_postgres_ready_tip(
         return Ok(None);
     }
     let blob_store = build_writable_segment_blob_store(seg_settings)?;
-    let (_reader, snapshot, _fence) = PostgresSnapshotReader::open(PostgresReaderConfig::new(
+    let (_reader, snapshot, _fence) = PostgresCanonicalReader::open(PostgresReaderConfig::new(
         pool_cfg,
         blob_store,
         runtime_config.node.network,

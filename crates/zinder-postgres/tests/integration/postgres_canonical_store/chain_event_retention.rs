@@ -21,7 +21,7 @@ async fn a_resume_across_a_prune_expires_or_delivers_contiguous_events() -> Resu
         append_settled(&mut writer, &activations, height).await?;
     }
     let (reader, admitted, _) =
-        PostgresSnapshotReader::open(env.reader_config(activations.network(), false)).await?;
+        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
     let mut cursors = Vec::new();
     for family in [
         ChainEventStreamFamily::Visible,

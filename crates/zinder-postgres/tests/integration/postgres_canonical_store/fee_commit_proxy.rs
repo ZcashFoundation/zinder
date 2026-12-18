@@ -253,7 +253,7 @@ async fn withheld_standard_fee_commit_response_requires_fencing_before_activatio
     assert!(fence.try_activate(|| ()).is_none());
 
     let (_, snapshot, _) =
-        PostgresSnapshotReader::open(env.reader_config(epoch.network, false)).await?;
+        PostgresCanonicalReader::open(env.reader_config(epoch.network, false)).await?;
     assert_eq!(snapshot.published_standard_fee().await?, Some(fee));
     tokio::time::timeout(Duration::from_secs(3), writer.renew_lease()).await??;
     assert_blocked_invalidation_preserves_lease_renewal(&env, &writer, &publisher).await?;

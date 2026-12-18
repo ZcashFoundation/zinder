@@ -21,7 +21,7 @@ use zinder_proto::{
     wire::decode_reorg_window_exceeded_metadata,
 };
 use zinder_query::{
-    NativeIndexGrpcAdapter, PostgresCanonicalReader, PostgresCanonicalRefresh, PostgresLiveMempool,
+    NativeIndexGrpcAdapter, PostgresCanonicalRefresh, PostgresLiveMempool, PostgresSnapshotReader,
     WalletEndpointMetadata, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
     WalletServingReadiness, publish_postgres_storage_readiness, spawn_postgres_canonical_refresh,
 };
@@ -117,7 +117,7 @@ impl HaltEndpoint {
         let runtime = SupervisedRuntime::new(zinder_query::runtime::SERVICE.name);
         let stopping = runtime.stopping();
         let slot = WalletServingPairSlot::new(Arc::new(WalletServingReadPair::canonical_only(
-            Arc::new(PostgresCanonicalReader::new(snapshot.clone())),
+            Arc::new(PostgresSnapshotReader::new(snapshot.clone())),
         )?));
         let (mempool, poller) =
             PostgresLiveMempool::spawn(reader.mempool_reader(), stopping.clone());

@@ -14,7 +14,7 @@ use tokio::{net::TcpListener, task::JoinHandle, time::Instant};
 use tokio_util::sync::CancellationToken;
 use zinder_core::wire::encode_zinder_native_chain_name;
 use zinder_postgres::{
-    PostgresCanonicalSnapshot, PostgresMempoolReader, PostgresSnapshotReader,
+    PostgresCanonicalReader, PostgresCanonicalSnapshot, PostgresMempoolReader,
     PostgresWalletSnapshot, PostgresWriterFenceStatus,
 };
 use zinder_runtime::{
@@ -29,8 +29,8 @@ use super::{
 };
 use crate::{
     ForwardedReadConfigSection, ForwardedReadLimit, NativeIndexGrpcAdapter,
-    OpenedPostgresWalletPair, PostgresCanonicalFollowError, PostgresCanonicalReader,
-    PostgresCanonicalRefresh, PostgresLiveMempool, PostgresWalletFollowError,
+    OpenedPostgresWalletPair, PostgresCanonicalFollowError, PostgresCanonicalRefresh,
+    PostgresLiveMempool, PostgresSnapshotReader, PostgresWalletFollowError,
     PostgresWalletFollowPolicy, PostgresWalletRefresh, QueryError, WalletQueryApi as _,
     WalletServingPairSlot, WalletServingPairUpdater, WalletServingQuery, WalletServingReadPair,
     WalletServingReadiness, build_postgres_pool_config, open_postgres_canonical,
@@ -270,7 +270,7 @@ impl PostgresPairRefresh {
 /// The reader and fence that publish each refreshed canonical-only snapshot as
 /// the served pair.
 struct ChainIndexPairRefresh {
-    pg_reader: PostgresSnapshotReader,
+    pg_reader: PostgresCanonicalReader,
     fence: PostgresWriterFenceStatus,
     served: PostgresCanonicalSnapshot,
     pair_updater: WalletServingPairUpdater,
@@ -302,7 +302,7 @@ impl ChainIndexPairRefresh {
 
 /// The readers and fence that converge and publish canonical+wallet pairs.
 struct WalletPairRefresh {
-    pg_reader: PostgresSnapshotReader,
+    pg_reader: PostgresCanonicalReader,
     wallet_snapshot: PostgresWalletSnapshot,
     head_fence: PostgresWriterFenceStatus,
     attestation_deadline: Option<Instant>,
@@ -471,7 +471,7 @@ async fn open_canonical_pair(
 fn canonical_only_pair(
     snapshot: PostgresCanonicalSnapshot,
 ) -> Result<Arc<WalletServingReadPair>, QueryError> {
-    WalletServingReadPair::canonical_only(Arc::new(PostgresCanonicalReader::new(snapshot)))
+    WalletServingReadPair::canonical_only(Arc::new(PostgresSnapshotReader::new(snapshot)))
         .map(Arc::new)
 }
 

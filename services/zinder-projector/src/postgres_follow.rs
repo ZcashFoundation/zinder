@@ -5,12 +5,12 @@
 //! 1. **Admission & fencing**: Opens an existing `BUILD_STATE_READY`
 //!    PostgreSQL wallet via [`zinder_postgres::PostgresWalletStore::open`] after
 //!    claiming a [`zinder_postgres::PostgresWalletWriterFence`] on
-//!    `wallet_writer_fence`, and opens [`zinder_postgres::PostgresSnapshotReader`]
+//!    `wallet_writer_fence`, and opens [`zinder_postgres::PostgresCanonicalReader`]
 //!    on the canonical store. A background lease heartbeat renews the wallet
 //!    writer fence for the session lifetime, and every write transaction
 //!    re-verifies the fence inside PostgreSQL.
 //! 2. **Epoch observation**: Polls `store_metadata` / `chain_event` via
-//!    [`zinder_postgres::PostgresSnapshotReader::refresh_snapshot`] on
+//!    [`zinder_postgres::PostgresCanonicalReader::refresh_snapshot`] on
 //!    `secondary_catchup_interval` (defaulting to `250ms`), or wakes early
 //!    through [`crate::postgres_follow::PostgresWalletFollowSession::wake_handle`] when an external hint
 //!    (such as an optional `LISTEN` signal) arrives.
@@ -57,8 +57,8 @@ use zinder_canonical_facts::{
 };
 use zinder_core::{BlockHash, BlockHeight, BlockHeightRange, BlockId};
 use zinder_postgres::{
-    PostgresCanonicalSnapshot, PostgresPoolConfig, PostgresReaderConfig,
-    PostgresSnapshotInvalidation, PostgresSnapshotReader, PostgresStoreError, PostgresWalletStore,
+    PostgresCanonicalReader, PostgresCanonicalSnapshot, PostgresPoolConfig, PostgresReaderConfig,
+    PostgresSnapshotInvalidation, PostgresStoreError, PostgresWalletStore,
     PostgresWalletWriterFence, validate_postgres_identifier,
 };
 use zinder_store::{ChainEvent, ChainEventEnvelope, MAX_CANONICAL_INCREMENTAL_REPLAY_BLOCKS};
@@ -310,7 +310,7 @@ struct ParkedRefusal {
 /// wallet projection from the canonical PostgreSQL + `.zseg` store.
 pub struct PostgresWalletFollowSession {
     options: PostgresWalletFollowOptions,
-    canonical_reader: PostgresSnapshotReader,
+    canonical_reader: PostgresCanonicalReader,
     wallet_store: PostgresWalletStore,
     fence: PostgresWalletWriterFence,
     heartbeat: LeaseHeartbeatGuard,
@@ -343,7 +343,7 @@ impl PostgresWalletFollowSession {
         }
 
         let (canonical_reader, canonical_snapshot, _) =
-            PostgresSnapshotReader::open(options.canonical_reader.clone())
+            PostgresCanonicalReader::open(options.canonical_reader.clone())
                 .await
                 .map_err(|source| PostgresWalletFollowError::CanonicalStore { source })?;
         validate_canonical_contract(&canonical_snapshot)?;
@@ -1518,7 +1518,7 @@ fn validate_follow_options(
         options.max_transition_logical_bytes,
     )
     .map_err(|source| PostgresWalletFollowError::Transition { source })?;
-    PostgresSnapshotReader::validate_config(&options.canonical_reader)
+    PostgresCanonicalReader::validate_config(&options.canonical_reader)
         .map_err(|source| PostgresWalletFollowError::CanonicalStore { source })?;
     let _ = validate_postgres_identifier(&options.wallet_pool.schema_name, "wallet schema name")
         .map_err(|source| PostgresWalletFollowError::WalletStore { source })?;

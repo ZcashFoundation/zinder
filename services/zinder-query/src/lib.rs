@@ -110,7 +110,7 @@ pub use postgres_mempool_feed::{
     PostgresMempoolEventFeed, PostgresMempoolEvents, PostgresMempoolFeedError,
 };
 pub use postgres_serving_readers::{
-    PostgresCanonicalReader, PostgresWalletReader, build_postgres_pool_config,
+    PostgresSnapshotReader, PostgresWalletReader, build_postgres_pool_config,
     build_segment_blob_store, map_postgres_store_error,
 };
 pub use postgres_wallet_follow::{

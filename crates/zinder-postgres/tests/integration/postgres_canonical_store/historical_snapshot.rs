@@ -192,8 +192,8 @@ async fn open_and_snapshot_at_e1_after_e2_through_e5_match_wallet_source() -> Re
 
     let reader_cfg = env.reader_config(network, false);
     for opened in [
-        PostgresSnapshotReader::open_at_epoch(reader_cfg.clone(), ChainEpochId::new(1)).await?,
-        PostgresSnapshotReader::open_at_epoch_with_reorg_policy(
+        PostgresCanonicalReader::open_at_epoch(reader_cfg.clone(), ChainEpochId::new(1)).await?,
+        PostgresCanonicalReader::open_at_epoch_with_reorg_policy(
             reader_cfg.clone(),
             reorg_policy,
             ChainEpochId::new(1),
@@ -205,7 +205,7 @@ async fn open_and_snapshot_at_e1_after_e2_through_e5_match_wallet_source() -> Re
             .await?;
     }
 
-    let (tip_reader, snap_e5, _) = PostgresSnapshotReader::open(reader_cfg).await?;
+    let (tip_reader, snap_e5, _) = PostgresCanonicalReader::open(reader_cfg).await?;
     assert_eq!(snap_e5.chain_epoch().id, ChainEpochId::new(5));
     let (snap_e1, fence_e1) = tip_reader.snapshot_at_epoch(ChainEpochId::new(1)).await?;
     assert_e1_snapshot_matches(&snap_e1, &fence_e1, e1_epoch, e1_fence, wallet_e1_source).await?;
@@ -215,7 +215,7 @@ async fn open_and_snapshot_at_e1_after_e2_through_e5_match_wallet_source() -> Re
         Err(PostgresStoreError::StoreNotReady { .. })
     ));
     assert!(matches!(
-        PostgresSnapshotReader::open_at_epoch(
+        PostgresCanonicalReader::open_at_epoch(
             env.reader_config(network, false),
             ChainEpochId::new(6),
         )
@@ -293,7 +293,7 @@ async fn reorg_past_e1_invalidates_historical_epoch_snapshot() -> Result<()> {
 
     let _ = append_block_with_settled_height(&mut writer, &activations, 4, 1, 1).await?;
     let reader_cfg = env.reader_config(network, false);
-    let (reader, _, _) = PostgresSnapshotReader::open(reader_cfg.clone()).await?;
+    let (reader, _, _) = PostgresCanonicalReader::open(reader_cfg.clone()).await?;
     let (before_reorg, _) = reader.snapshot_at_epoch(ChainEpochId::new(1)).await?;
     assert_eq!(
         before_reorg.chain_epoch().visible_tip_height,
@@ -310,7 +310,7 @@ async fn reorg_past_e1_invalidates_historical_epoch_snapshot() -> Result<()> {
         }) if pinned_height == BlockHeight::new(3)
     ));
     assert!(matches!(
-        PostgresSnapshotReader::open_at_epoch(reader_cfg, ChainEpochId::new(1)).await,
+        PostgresCanonicalReader::open_at_epoch(reader_cfg, ChainEpochId::new(1)).await,
         Err(PostgresStoreError::SnapshotInvalidated {
             epoch_id: 1,
             reason: PostgresSnapshotInvalidation::TipReplaced { pinned_height },
@@ -375,7 +375,7 @@ async fn a_historical_epoch_whose_events_were_pruned_is_refused() -> Result<()> 
     .await?;
 
     assert!(matches!(
-        PostgresSnapshotReader::open_at_epoch(
+        PostgresCanonicalReader::open_at_epoch(
             env.reader_config(network, false),
             ChainEpochId::new(1),
         )
@@ -510,7 +510,7 @@ async fn snapshot_at_epoch_matches_real_wallet_source_and_preserves_sealed_check
     );
 
     let (reader, _, _) =
-        PostgresSnapshotReader::open(env.reader_config(activations.network(), false)).await?;
+        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
     let (snap_e1, _) = reader.snapshot_at_epoch(ChainEpochId::new(1)).await?;
     let (snap_e2, _) = reader.snapshot_at_epoch(ChainEpochId::new(2)).await?;
     assert_eq!(
@@ -609,7 +609,7 @@ async fn live_replacement_on_unsealed_tail_recomputes_visible_digest_and_persist
     reopened.release_lease().await?;
 
     let (reader, _, _) =
-        PostgresSnapshotReader::open(env.reader_config(activations.network(), false)).await?;
+        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
     let (snap, snap_status) = reader.snapshot_at_epoch(fork_epoch.id).await?;
     assert_eq!(snap.event_fence(), fork_fence);
     assert_eq!(snap.chain_epoch(), fork_epoch);

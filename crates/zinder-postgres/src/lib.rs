@@ -41,9 +41,9 @@ pub use mempool::{
     PostgresMempoolReaderConfig, PostgresMempoolSnapshotPage, PostgresMempoolTransactionLookup,
 };
 pub use reader::{
-    LocatedMinedTransaction, PostgresCanonicalSnapshot, PostgresReaderConfig,
-    PostgresSnapshotReader, PostgresWriterFenceStatus, PostgresWriterUpgradePark,
-    PreparedTreeState, PreparedTreeStateReplay, probe_ready_store, probe_ready_store_summary,
+    LocatedMinedTransaction, PostgresCanonicalReader, PostgresCanonicalSnapshot,
+    PostgresReaderConfig, PostgresWriterFenceStatus, PostgresWriterUpgradePark, PreparedTreeState,
+    PreparedTreeStateReplay, probe_ready_store, probe_ready_store_summary,
 };
 pub use reorg_halt::PostgresWriterReorgHalt;
 pub use schema::{

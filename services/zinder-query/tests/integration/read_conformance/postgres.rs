@@ -42,7 +42,7 @@ use zinder_projector::{
     },
 };
 use zinder_query::{
-    NativeIndexGrpcAdapter, OpenedPostgresCanonical, PostgresCanonicalReader, PostgresLiveMempool,
+    NativeIndexGrpcAdapter, OpenedPostgresCanonical, PostgresLiveMempool, PostgresSnapshotReader,
     PostgresWalletReader, WalletEndpointMetadata, WalletServingPairSlot, WalletServingQuery,
 };
 use zinder_segment_store::{FsSegmentBlobStore, SegmentBlobStore};
@@ -88,7 +88,7 @@ pub(crate) struct PostgresReaderHarness {
 
 /// The `PostgreSQL` and `RocksDB` readers of one published baseline.
 struct PublishedReaders {
-    postgres: PostgresCanonicalReader,
+    postgres: PostgresSnapshotReader,
     rocksdb: <RocksDbReaderHarness as ReaderHarness>::Canonical,
     // Declared after the readers, so each reader closes before its store.
     _postgres_harness: PostgresReaderHarness,
@@ -110,7 +110,7 @@ impl PublishedReaders {
 }
 
 impl ReaderHarness for PostgresReaderHarness {
-    type Canonical = PostgresCanonicalReader;
+    type Canonical = PostgresSnapshotReader;
 
     // A reader confirms on every read that its pinned tip is still the stored
     // best chain, so a reorg that replaces that tip invalidates it.
@@ -152,8 +152,8 @@ impl ReaderHarness for PostgresReaderHarness {
         Ok(())
     }
 
-    fn canonical_reader(&mut self) -> eyre::Result<PostgresCanonicalReader> {
-        Ok(PostgresCanonicalReader::new(self.snapshot()?))
+    fn canonical_reader(&mut self) -> eyre::Result<PostgresSnapshotReader> {
+        Ok(PostgresSnapshotReader::new(self.snapshot()?))
     }
 }
 
@@ -311,7 +311,7 @@ impl PostgresReaderHarness {
     fn open_reader(
         &self,
     ) -> eyre::Result<(
-        zinder_postgres::PostgresSnapshotReader,
+        zinder_postgres::PostgresCanonicalReader,
         PostgresCanonicalSnapshot,
     )> {
         let (reader, snapshot, _) = self.open_reader_with_fence()?;
@@ -326,7 +326,7 @@ impl PostgresReaderHarness {
             Arc::clone(&self.blob_store),
             self.activations.network(),
         );
-        Ok(block_on(zinder_postgres::PostgresSnapshotReader::open(
+        Ok(block_on(zinder_postgres::PostgresCanonicalReader::open(
             config,
         ))?)
     }

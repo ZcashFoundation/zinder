@@ -931,9 +931,9 @@ impl RewoundFollower {
         )
     }
 
-    async fn open_reader(&self) -> eyre::Result<zinder_postgres::PostgresSnapshotReader> {
+    async fn open_reader(&self) -> eyre::Result<zinder_postgres::PostgresCanonicalReader> {
         let (reader, _, _) =
-            zinder_postgres::PostgresSnapshotReader::open(self.reader_config()).await?;
+            zinder_postgres::PostgresCanonicalReader::open(self.reader_config()).await?;
         Ok(reader)
     }
 
@@ -942,7 +942,7 @@ impl RewoundFollower {
         &self,
     ) -> eyre::Result<Option<zinder_postgres::PostgresWriterReorgHalt>> {
         let (_, _, fence) =
-            zinder_postgres::PostgresSnapshotReader::open(self.reader_config()).await?;
+            zinder_postgres::PostgresCanonicalReader::open(self.reader_config()).await?;
         Ok(fence.reorg_window_exceeded)
     }
 
@@ -1137,7 +1137,7 @@ async fn upgrade_hold_fixture(
 ) -> eyre::Result<(
     PostgresIngestFixture,
     zinder_postgres::PostgresWriterConfig,
-    zinder_postgres::PostgresSnapshotReader,
+    zinder_postgres::PostgresCanonicalReader,
 )> {
     let network = zinder_core::Network::ZcashRegtest;
     let fixture = postgres_ingest_fixture(None, "upgrade_hold", CancellationToken::new(), server)?;
@@ -1153,7 +1153,7 @@ async fn upgrade_hold_fixture(
     )
     .await?;
     let (reader, _, _) =
-        zinder_postgres::PostgresSnapshotReader::open(zinder_postgres::PostgresReaderConfig::new(
+        zinder_postgres::PostgresCanonicalReader::open(zinder_postgres::PostgresReaderConfig::new(
             config.pool.clone(),
             Arc::clone(&config.blob_store),
             network,
@@ -1310,7 +1310,7 @@ async fn postgres_ingest_keeps_tip_refusal_while_rechecking_a_decodable_hold() -
     };
     record_earlier_writer_hold(config.clone(), reorg, &activations, recorded).await?;
     let (reader, _, _) =
-        zinder_postgres::PostgresSnapshotReader::open(zinder_postgres::PostgresReaderConfig::new(
+        zinder_postgres::PostgresCanonicalReader::open(zinder_postgres::PostgresReaderConfig::new(
             config.pool.clone(),
             Arc::clone(&config.blob_store),
             network,
@@ -2101,7 +2101,7 @@ async fn postgres_tip_publication_refreshes_a_sleeping_mempool_poll() -> eyre::R
     publish_postgres_ingest_test_baseline(config.clone(), reorg, &activations).await?;
     let mut writer = open_successor_writer(config.clone(), reorg, &activations).await?;
     let (reader, _, _) =
-        zinder_postgres::PostgresSnapshotReader::open(zinder_postgres::PostgresReaderConfig::new(
+        zinder_postgres::PostgresCanonicalReader::open(zinder_postgres::PostgresReaderConfig::new(
             config.pool.clone(),
             Arc::clone(&config.blob_store),
             activations.network(),
@@ -2234,7 +2234,7 @@ impl PostgresMempoolHarness {
             &activations,
         )
         .await?;
-        let (reader, _, _) = zinder_postgres::PostgresSnapshotReader::open(
+        let (reader, _, _) = zinder_postgres::PostgresCanonicalReader::open(
             zinder_postgres::PostgresReaderConfig::new(
                 config.pool.clone(),
                 Arc::clone(&config.blob_store),

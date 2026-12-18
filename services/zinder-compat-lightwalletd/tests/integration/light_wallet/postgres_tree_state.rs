@@ -540,12 +540,12 @@ async fn open_adapter(
     blobs: Arc<dyn SegmentBlobStore>,
     network: Network,
 ) -> Result<LightwalletdGrpcAdapter<NodeBackedLightWallet>> {
-    let (_, snapshot, _) = zinder_postgres::PostgresSnapshotReader::open(
+    let (_, snapshot, _) = zinder_postgres::PostgresCanonicalReader::open(
         PostgresReaderConfig::new(pool, blobs, network),
     )
     .await?;
     Ok(LightwalletdGrpcAdapter::for_light_wallet(
-        CanonicalReaderSlot::new(Arc::new(zinder_query::PostgresCanonicalReader::new(
+        CanonicalReaderSlot::new(Arc::new(zinder_query::PostgresSnapshotReader::new(
             snapshot,
         ))),
         ZebraJsonRpcSource::new(

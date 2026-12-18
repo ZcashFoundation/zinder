@@ -353,11 +353,11 @@ async fn open_postgres_tree_state_fixture(
         .finish_baseline(settled, UnixTimestampMillis::new(1), &activations)
         .await?;
 
-    let (_, snapshot, _) = zinder_postgres::PostgresSnapshotReader::open(
+    let (_, snapshot, _) = zinder_postgres::PostgresCanonicalReader::open(
         PostgresReaderConfig::new(pool, blobs, network),
     )
     .await?;
-    let captured = Arc::new(crate::PostgresCanonicalReader::new(snapshot)).into_arc_served_reader();
+    let captured = Arc::new(crate::PostgresSnapshotReader::new(snapshot)).into_arc_served_reader();
     Ok((writer, captured))
 }
 

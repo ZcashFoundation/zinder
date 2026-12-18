@@ -28,7 +28,7 @@ use zinder_store::{
 
 use crate::{
     CanonicalReader, CanonicalReplayFactsStream, EncodedCompactBlockLookup, IndexedTransaction,
-    PostgresCanonicalReader, RocksDbCanonicalReader, StorageReadError,
+    PostgresSnapshotReader, RocksDbCanonicalReader, StorageReadError,
 };
 
 /// Canonical reader enum unifying `RocksDB` secondary and `PostgreSQL`
@@ -38,7 +38,7 @@ pub enum ServedCanonicalReader {
     /// Local `RocksDB` secondary reader.
     RocksDb(Arc<RocksDbCanonicalReader>),
     /// Shared `PostgreSQL` snapshot + object-store reader.
-    Postgres(Arc<PostgresCanonicalReader>),
+    Postgres(Arc<PostgresSnapshotReader>),
 }
 
 /// Converts a concrete or wrapped canonical reader handle into
@@ -66,7 +66,7 @@ impl IntoArcServedReader for Arc<RocksDbCanonicalReader> {
     }
 }
 
-impl IntoArcServedReader for Arc<PostgresCanonicalReader> {
+impl IntoArcServedReader for Arc<PostgresSnapshotReader> {
     fn into_arc_served_reader(self) -> Arc<ServedCanonicalReader> {
         Arc::new(ServedCanonicalReader::Postgres(self))
     }
@@ -78,8 +78,8 @@ impl From<Arc<RocksDbCanonicalReader>> for ServedCanonicalReader {
     }
 }
 
-impl From<Arc<PostgresCanonicalReader>> for ServedCanonicalReader {
-    fn from(reader: Arc<PostgresCanonicalReader>) -> Self {
+impl From<Arc<PostgresSnapshotReader>> for ServedCanonicalReader {
+    fn from(reader: Arc<PostgresSnapshotReader>) -> Self {
         Self::Postgres(reader)
     }
 }
@@ -155,7 +155,7 @@ impl ServedCanonicalReader {
     /// Returns the underlying `PostgreSQL` canonical reader when backed by
     /// `PostgreSQL`.
     #[must_use]
-    pub fn as_postgres(&self) -> Option<&PostgresCanonicalReader> {
+    pub fn as_postgres(&self) -> Option<&PostgresSnapshotReader> {
         match self {
             Self::RocksDb(_) => None,
             Self::Postgres(reader) => Some(reader.as_ref()),
@@ -190,7 +190,7 @@ impl ServedCanonicalReader {
 #[derive(Clone)]
 pub(crate) enum WeakServedReader {
     RocksDb(std::sync::Weak<RocksDbCanonicalReader>),
-    Postgres(std::sync::Weak<PostgresCanonicalReader>),
+    Postgres(std::sync::Weak<PostgresSnapshotReader>),
 }
 
 impl WeakServedReader {

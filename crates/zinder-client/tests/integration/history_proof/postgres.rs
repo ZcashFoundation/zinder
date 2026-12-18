@@ -22,7 +22,7 @@ use zinder_postgres::{
     LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalWriter, PostgresPoolConfig,
     PostgresReaderConfig, PostgresSslMode, PostgresWriterConfig,
 };
-use zinder_query::{CanonicalReader, PostgresCanonicalReader};
+use zinder_query::{CanonicalReader, PostgresSnapshotReader};
 use zinder_segment_store::{FsSegmentBlobStore, SegmentBlobStore};
 use zinder_store::{CanonicalReorgPolicy, CanonicalStoreBuildPlan};
 use zinder_testkit::postgres::drop_test_schema;
@@ -165,8 +165,8 @@ impl HistoryStore for PostgresHistoryStore {
             Arc::clone(&self.blob_store),
             self.activations.network(),
         );
-        let (_, snapshot, _) = zinder_postgres::PostgresSnapshotReader::open(config).await?;
-        Ok(Arc::new(PostgresCanonicalReader::new(snapshot)))
+        let (_, snapshot, _) = zinder_postgres::PostgresCanonicalReader::open(config).await?;
+        Ok(Arc::new(PostgresSnapshotReader::new(snapshot)))
     }
 }
 
