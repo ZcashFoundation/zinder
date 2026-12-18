@@ -28,9 +28,11 @@ cargo semver-checks --baseline-rev "$base_rev" --release-type minor --all-featur
 [[ "$status" -eq "$breaking_change_status" ]] || exit "$status"
 
 declared=""
+major_bump_pattern="[[:space:]]+Bump:[[:space:]]*[\"']?major[\"']?[[:space:]]*(#.*)?\$"
 while IFS= read -r fragment; do
   [[ -f "$fragment" ]] || continue
-  if grep -Eq '^[[:space:]]+Bump: major[[:space:]]*$' "$fragment"; then
+  if grep -Eq "^${major_bump_pattern}" "$fragment" \
+    && git diff -U0 "$base_rev" -- "$fragment" | grep -Eq "^\+${major_bump_pattern}"; then
     declared="$fragment"
     break
   fi

@@ -741,10 +741,23 @@ jobs:
           cache-key: sdk
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
-      # The first parent is the base branch on a pull request merge and the
-      # previous commit on main.
+      # Compare a pull request merge with its base branch, a push with its
+      # previous tip on main (even for multi-commit pushes), and anything else
+      # with its first parent.
       - name: Check public Rust API compatibility
-        run: scripts/check-public-api.sh "$(git rev-parse HEAD^1)"
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_BEFORE: ${{ github.event.before }}
+        run: |
+          if [[ "$EVENT_NAME" == "push" && -n "$EVENT_BEFORE" && "$EVENT_BEFORE" != "0000000000000000000000000000000000000000" ]]; then
+            if ! git cat-file -e "${EVENT_BEFORE}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "$EVENT_BEFORE"
+            fi
+            base_rev="$EVENT_BEFORE"
+          else
+            base_rev="$(git rev-parse HEAD^1)"
+          fi
+          scripts/check-public-api.sh "$base_rev"
 
       - name: Check the domain-only SDK and offline proof verification for WebAssembly
         run: |
