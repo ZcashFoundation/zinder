@@ -1,0 +1,7 @@
+kind: changed
+body: '**Breaking:** The PostgreSQL wallet schema keeps a `schema_migrations` ledger beside its store header, and a projector or reader refuses a wallet without one. Rebuild the wallet projection once: set `wallet.postgres.schema` to a new name and restart the projector, and with least-privilege roles have the schema owner create that schema first, with only `SELECT` on `store_header` and `schema_migrations` for the projector and readers. Later wallet schema changes then upgrade in place. On PostgreSQL, `zinder migrate status` and `plan` report the wallet schema after the canonical store, with the wallet''s status document in a `wallet` member of `status --json`, and `zinder migrate apply` upgrades the canonical store and then the wallet schema, so the role behind `storage.postgres.migrate_url` must be a member of both schema owner roles. The projector and wallet readers stay unready and retry while a wallet step is pending or running, instead of exiting. To roll back, point the previous release at the previous wallet schema or rebuild the wallet with it.'
+time: 2026-12-18T12:30:00Z
+custom:
+    Bump: minor
+    PR: "1429"
+    Upgrade: projection-rebuild
