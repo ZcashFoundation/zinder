@@ -288,8 +288,8 @@ native contract, although it holds every fact they read.
     - The presets are `light-wallet`, `wallet`, and `explorer`, chosen with
       `deployment.preset` or `--preset`
       ([ADR-0023](0023-deployment-profiles.md) decision 1).
-    - No alias keeps an old name. Removed configuration keys are reported as
-      removed.
+    - No alias keeps an old name. A removed configuration key is rejected as
+      an unknown field.
     - The packages are `zinder`, `zinder-ingest`,
       `zinder-wallet-projector`, and `zinder-query` under `services/`; `zinder-lightwalletd`,
       `zinder-cipherscan`, `zinder-explorer-query`, and

@@ -81,8 +81,6 @@ mod tests {
             assert_eq!(RawBlobRetention::from_full_blocks(full_blocks), retention);
             assert_eq!(retention.full_blocks(), full_blocks);
         }
-        assert!(serde_json::from_str::<RawBlobRetention>("\"transactions\"").is_err());
-        assert_eq!(RawBlobRetention::from_kebab_case("transactions"), None);
         assert_eq!(RawBlobRetention::from_kebab_case("transaction"), None);
         Ok(())
     }

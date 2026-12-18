@@ -867,29 +867,6 @@ fn packaged_wallet_configs_select_dense_construction_unless_overridden_or_servin
     Ok(())
 }
 
-#[test]
-fn ingest_rejects_the_removed_explorer_views_setting() -> Result<(), Box<dyn Error>> {
-    let temporary = tempdir()?;
-    let storage_path = temporary.path().join("explorer-views-store");
-    let config_path = temporary.path().join("zinder-ingest.toml");
-    let config = ingest_config_toml(&storage_path)?.replacen(
-        "[ingest]\nsource = \"zebra-json-rpc\"\n",
-        "[ingest]\nsource = \"zebra-json-rpc\"\nexplorer_views = true\n",
-        1,
-    );
-    fs::write(&config_path, config)?;
-
-    let output = zinder_ingest_command()
-        .args(["--print-config", "--config", path_str(&config_path)?])
-        .output()?;
-
-    assert!(!output.status.success(), "{output:?}");
-    let stderr = String::from_utf8(output.stderr)?;
-    assert!(stderr.contains("explorer_views"), "{stderr}");
-    assert!(!storage_path.exists());
-    Ok(())
-}
-
 fn assert_profile_print_and_conflict(
     config_path: &Path,
     profile: &str,

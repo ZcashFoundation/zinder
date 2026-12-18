@@ -194,7 +194,8 @@ with their retry rules are in
 - A fee rule change also reaches every surface together. A view that stores
   a fee raises its schema version, so the views rebuild on a fresh path.
 - A fact that needs a new canonical replay format changes the replay
-  contract: canonical data migrates and affected projections rebuild
+  contract. A build decodes only its own replay format, so the change needs a
+  forward step, and affected projections rebuild
   ([ADR-0004](0004-storage-and-deployment-topologies.md#decision) decision 9).
 - A checkpoint-bootstrapped store never answers a transaction absence.
   Wallet-serving deployments build complete history, so they are unaffected.
