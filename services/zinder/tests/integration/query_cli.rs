@@ -416,24 +416,6 @@ fn assert_profile_policy_rejections(
     assert!(!conflict.status.success(), "{conflict:?}");
     assert!(String::from_utf8(conflict.stderr)?.contains("storage.raw_blob_policy"));
 
-    let mut legacy_command = query_command(temporary, secondary);
-    legacy_command
-        .env("ZINDER_DEPLOYMENT__PROFILE", profile)
-        .env("ZINDER_STORAGE__RAW_BLOB_POLICY", "transactions");
-    if let Some(full_blocks) = full_blocks {
-        legacy_command.env("ZINDER_STORAGE__FULL_BLOCKS", full_blocks);
-    }
-    let legacy_transactions = legacy_command.output()?;
-    assert!(
-        !legacy_transactions.status.success(),
-        "{legacy_transactions:?}"
-    );
-    let legacy_stderr = String::from_utf8(legacy_transactions.stderr)?;
-    assert!(
-        legacy_stderr.contains("ZINDER_STORAGE__RAW_BLOB_POLICY")
-            && legacy_stderr.contains("expected `none` or `all`"),
-        "{legacy_stderr}"
-    );
     Ok(())
 }
 

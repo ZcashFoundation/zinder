@@ -27,7 +27,7 @@ The unified `ghcr.io/zcashfoundation/zinder` OCI image runs `zinder serve` (or `
 
 ## Deployment profiles
 
-Set `deployment.profile` on each participating runtime, or pass `--preset` to `zinder serve` / `zinder index` (`light-wallet`, `wallet` default, or `explorer`; add `--full-blocks` or `storage.full_blocks = true` on any preset to retain full raw blocks). Matching explicit settings are accepted; conflicting settings fail configuration resolution. `--print-config` prints the profile and omits the settings it supplies. `--preset lightwalletd` is an alias for `--preset light-wallet`.
+Set `deployment.profile` on each participating runtime, or pass `--preset` to `zinder serve` / `zinder index` (`light-wallet`, `wallet` default, or `explorer`; add `--full-blocks` or `storage.full_blocks = true` on any preset to retain full raw blocks). Matching explicit settings are accepted; conflicting settings fail configuration resolution. `--print-config` prints the profile and omits the settings it supplies.
 
 | Profile | Canonical modules | Raw blobs | Serving |
 | --- | --- | --- | --- |
@@ -53,7 +53,7 @@ Allow disk space for history nodes and authorization roots. Unless you retain
 full blocks, also allow 1,344 bytes per Mainnet or Testnet block for the
 Equihash solution before database overhead and compression.
 
-All profiles build complete canonical history, and changing retention requires a new store. `light-wallet` and `wallet` forward mined transaction body reads (plus address history in `light-wallet`) to `[node]` through a bounded call budget, wait queue, and verified byte cache (`forwarded_read_*` and `forwarded_transaction_cache_bytes` under `[query]` or `[compat]`; see [Node-forwarded reads](lightwalletd-compatibility.md#node-forwarded-reads)). When your node is remote, pruning, or shared, or under heavy public traffic, add `storage.full_blocks = true` (`--full-blocks`, resolving `storage.raw_blob_policy = "all"`), which stores single-copy full consensus blocks in `ZSBLKB01` / `live_tail_raw_block` without duplicate transaction copies. `storage.raw_blob_policy = "transactions"` is not a valid value and fails startup.
+All profiles build complete canonical history, and changing retention requires a new store. `light-wallet` and `wallet` forward mined transaction body reads (plus address history in `light-wallet`) to `[node]` through a bounded call budget, wait queue, and verified byte cache (`forwarded_read_*` and `forwarded_transaction_cache_bytes` under `[query]` or `[compat]`; see [Node-forwarded reads](lightwalletd-compatibility.md#node-forwarded-reads)). When your node is remote, pruning, or shared, or under heavy public traffic, add `storage.full_blocks = true` (`--full-blocks`, resolving `storage.raw_blob_policy = "all"`), which stores single-copy full consensus blocks in `ZSBLKB01` / `live_tail_raw_block` without duplicate transaction copies.
 
 ## Light-wallet profile
 
@@ -83,14 +83,6 @@ The loader enforces these rules:
 - `ZINDER_TEST_*` variables never reach the loader. They are test-only knobs.
 - `RUST_LOG` sets the log filter and has no TOML field. Unset or blank means `info`. A value that does not parse fails startup.
 - Every binary directly accepts both `*_path` and inline (`*_pem`, `bearer_token`) credentials natively, and derives unset canonical/wallet/explorer storage paths from `storage.data_dir` (defaulting to `/var/lib/zinder` when neither `storage.data_dir` nor explicit storage paths are overridden). See [single-volume deployment](../runbooks/deploying-single-volume.md).
-
-### Renamed keys
-
-Every runtime, the projector included, reads its stores from `storage.path` and `storage.secondary_path`. The strict loader rejects `storage.canonical_path` and `storage.canonical_secondary_path`, and their `ZINDER_STORAGE__CANONICAL_PATH` and `ZINDER_STORAGE__CANONICAL_SECONDARY_PATH` variables, with `unknown field`, and the error names the replacement. Rename the key and keep the path. On `zinder-projector`, the matching command-line flags are `--canonical-path` and `--canonical-secondary-path`.
-
-The loader also rejects `query.browser_origins`, `compat.browser_origins`, and `explorer.browser_origins`, and their `ZINDER_QUERY__BROWSER_ORIGINS`, `ZINDER_COMPAT__BROWSER_ORIGINS`, and `ZINDER_EXPLORER__BROWSER_ORIGINS` variables, and the error names `grpc_web` and `cors_origins` in the same section. Move the origin list to `cors_origins`. gRPC-Web framing is controlled by `grpc_web`, which defaults to `true`; set it to `false` to keep a listener on native HTTP/2 gRPC. See [Browser access](#browser-access).
-
-The loader also rejects removed build-lease keys `projector.build_owner_hex` (`ZINDER_PROJECTOR__BUILD_OWNER_HEX`) and `projector.lease_duration_seconds` (`ZINDER_PROJECTOR__LEASE_DURATION_SECONDS`) without replacement because settled-tip cold wallet builds no longer acquire canonical build leases. Remove both keys from existing configurations.
 
 [ADR-0021](../adrs/0021-shared-configuration-sections.md) records why sections such as `[node]`, `[ops]`, and `[security]` are shared by every runtime.
 
