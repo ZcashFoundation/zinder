@@ -750,8 +750,11 @@ impl AdmissionContext {
         })
     }
 
-    /// A derived store is rebuilt rather than migrated, so any journal is
-    /// unexpected, readable or not.
+    /// A derived store is upgraded in place by the steps its binary
+    /// declares and rebuilt otherwise. A journal on a READY active
+    /// generation with no stage beside it is an unfinished step and decides
+    /// as on the canonical store ([`Self::with_journal`]); any other journal
+    /// is unexpected, readable or not.
     ///
     /// Runs after both generations' identity and network and the active
     /// readiness record were checked. A READY active generation then
@@ -779,11 +782,23 @@ impl AdmissionContext {
     /// because no release records one there.
     fn derived(&self, header: StoreHeader, observation: &StoreObservation) -> Decided {
         let active = observation.active;
-        if active.journal != JournalState::Absent {
-            return rebuild(RebuildCause::UnexpectedJournal).into();
-        }
         let binary = self.support.schema();
         let ready = active.rebuild == RebuildState::Absent;
+        // A step runs only on a READY generation with no stage beside it,
+        // so a journal anywhere else belongs to no step.
+        let steppable = ready && observation.staged.is_none();
+        match active.journal {
+            JournalState::Absent => {}
+            JournalState::Recorded(journal) if steppable => {
+                return self.with_journal(header, journal).into();
+            }
+            JournalState::Unreadable if steppable => {
+                return in_progress(JournalConflict::Unreadable, None).into();
+            }
+            JournalState::Recorded(_) | JournalState::Unreadable => {
+                return rebuild(RebuildCause::UnexpectedJournal).into();
+            }
+        }
         // A READY active generation whose floor excludes this binary is
         // answered by its own floor: no staged work, damaged or not, can
         // make an older binary usable, so its remedy is a compatible binary.
@@ -844,6 +859,17 @@ impl AdmissionContext {
                 minimum_schema: header.compat_floor(),
             })
             .into();
+        }
+        // A READY generation older than this binary is upgraded in place
+        // when this binary's steps start at its schema, and replaced by a
+        // rebuild otherwise. A trigger or a writer's request already asks
+        // for a fresh generation, which a step would only delay.
+        let keeps_its_rows =
+            ready && observation.trigger.is_none() && observation.request.is_none();
+        if let Some(plan) = self.support.plan_from(header).filter(|_| keeps_its_rows) {
+            return self
+                .pending(self.schema_actor(), SchemaWork::Upgrade(plan))
+                .into();
         }
         self.replacement(observation).into()
     }
@@ -2031,8 +2057,8 @@ pub enum RebuildCause {
         defect: HeaderDefect,
     },
     /// A migration journal, readable or not, where none can exist: beside
-    /// no header, or in a derived store, which is rebuilt rather than
-    /// migrated.
+    /// no header, or in a derived generation that is unfinished or has a
+    /// staged generation beside it.
     UnexpectedJournal,
     /// An unfinished rebuild, staged generation, rebuild trigger, or
     /// replacement request where none can exist: beside no header, or in a

@@ -1125,8 +1125,14 @@ independently. A binary declares its schema, its floor for fresh stores, and
 one contiguous chain of adjacent `MigrationStep`s ending at B in a
 `SchemaSupport`. Each step goes from one schema to the next and never skips
 one. Floors never decrease along the chain, the last step's floor
-is the fresh-store floor, and a plan never lowers the store's floor. Derived
-stores declare no steps.
+is the fresh-store floor, and a plan never lowers the store's floor.
+
+A derived store declares steps the same way. A READY active generation
+whose schema a step starts at, with no staged generation beside it and no
+trigger or writer's request for a fresh one, is upgraded in place by the store's schema actor, and its readers wait as they
+do for a canonical step. Every other older generation is rebuilt: one that
+never finished its build holds nothing a step could keep, and a schema no
+step starts at has no path.
 
 A recorded journal fences every new open until its step finishes. A step
 is blocking by default. The release that declares a step may classify it as
@@ -1502,9 +1508,12 @@ for exactly the unfinished generation's S builds it. An older binary that F stil
 the target layout. As the actor it refuses with `REBUILD_REQUIRED` and
 `run_rebuild_schema`, the status document reports the work as blocked and
 names no command, and its readers wait. It still opens any READY store it
-admits. A journal, readable or not, in a derived store's active generation
-is refused as `REBUILD_REQUIRED`, as is an unfinished rebuild in a
-canonical store.
+admits. A journal in a derived store's READY active generation, with no
+staged generation beside it, is an unfinished step and decides as it does in
+a canonical store. A journal, readable or not, in a generation that is not
+READY or that has a staged generation beside it belongs to no step and is
+refused as `REBUILD_REQUIRED`, as is an unfinished rebuild in a canonical
+store.
 
 A derived store's `SchemaSupport` carries its `RebuildRequirements`: the
 sources the rebuild reads, always including the canonical store
@@ -2163,12 +2172,12 @@ behavior: no 0.x engine records or reports a request.
 | --- | --- | --- | --- |
 | `STORE_UNINITIALIZED` | Pending or blocked | The location is empty. The actor initializes it at B's schema and this binary's declared floor. The RocksDB writer of a derived store is blocked when its rebuild requirements are unmet. | None, or the unmet requirement's remedy. |
 | `MIGRATION_REQUIRED` | Pending or blocked | B is above S and the plan is complete. | None, or the unmet requirement's remedy. |
-| `MIGRATION_REQUIRED` | Refused | B is above S and this binary has no steps from S, or the first would lower F or change it while online. | `obtain_migration_path` |
+| `MIGRATION_REQUIRED` | Refused | B is above a canonical store's S and this binary has no steps from S, or the first would lower F or change it while online. | `obtain_migration_path` |
 | `MIGRATION_IN_PROGRESS` | Pending or blocked | A matching journal resumes. | None, or the unmet requirement's remedy. |
 | `MIGRATION_IN_PROGRESS` | Blocked | Another release must finish a recorded step that admits B. | `resolve_recorded_step` |
 | `MIGRATION_IN_PROGRESS` | Refused | The journal is unreadable, contradicts the header (including an online step that changes F), or skips a schema. | `recover_journal` |
 | `MIGRATION_IN_PROGRESS` | Refused | The journal records a step that differs from this binary's, or that it does not know. | `resolve_recorded_step` |
-| `REBUILD_REQUIRED` | Pending or blocked | An obsolete derived store, an unfinished or staged generation at exactly B, a READY RocksDB staged store at exactly B awaiting validation, catch-up, or promotion, a READY active generation that a trigger or a writer's request retires, or a PostgreSQL writer's request for a fresh generation. Readers of a retired active generation keep serving it. | None, or the unmet requirement's remedy. |
+| `REBUILD_REQUIRED` | Pending or blocked | An obsolete derived store that no step of this binary starts at, an unfinished or staged generation at exactly B, a READY RocksDB staged store at exactly B awaiting validation, catch-up, or promotion, a READY active generation that a trigger or a writer's request retires, or a PostgreSQL writer's request for a fresh generation. Readers of a retired active generation keep serving it. | None, or the unmet requirement's remedy. |
 | `REBUILD_REQUIRED` | Blocked | An unfinished derived generation, or a staged one awaiting its rebuild or, on RocksDB, its validation, catch-up, or interrupted promotion, whose S is above B, which F admits. Also the replacement of a READY active generation that a trigger retires, or of a staged one that can never become current, whose S is above B. | `run_rebuild_schema`: the writer, or the PostgreSQL owner, built for that S finishes the rebuild, promotion, or replacement. |
 | `REBUILD_REQUIRED` | Refused | An unrecognized location, an invalid header, an unreadable readiness record, or a journal, unfinished rebuild, or staged generation where none can exist. | `rebuild_on_fresh_path` |
 | `REBUILD_REQUIRED` | Refused | A staged generation this binary depends on is damaged or contradicts the active one. | `retire_staged_generation` |

@@ -391,8 +391,8 @@ fn a_trigger_never_weakens_foreign_floor_journal_or_stage_checks() -> TestResult
                     ready_active(active)
                         .with_journal(JournalState::Unreadable)
                         .with_rebuild_trigger(trigger),
-                    ReasonCode::RebuildRequired,
-                    Remedy::RebuildOnFreshPath,
+                    ReasonCode::MigrationInProgress,
+                    Remedy::RecoverJournal,
                 ),
                 (
                     ready_active(header(identity, 3, 3)?).with_rebuild_trigger(trigger),
