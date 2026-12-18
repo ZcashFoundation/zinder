@@ -1160,7 +1160,8 @@ admitted schema is not a step and records no journal here.
 
 The engine validates the journal before it reports it, and the decision
 trusts that report. `absent` means the engine verified that no step is
-unfinished. On the PostgreSQL canonical store the `schema_migrations`
+unfinished. On the PostgreSQL canonical store and the PostgreSQL wallet
+schema the `schema_migrations`
 ledger is the journal, so `absent` also means that the ledger exists and
 its finished history is consistent with the header. That history is empty
 for a store the owner provisioned directly at its header, and otherwise
@@ -2228,9 +2229,10 @@ unmeasured estimate, or a sum of estimates above `u64::MAX`, is `null`.
 
 ### Running a schema step
 
-A canonical schema step creates one new column family or table and fills it
+A schema step creates one new column family or table and fills it
 from an existing one, a row per source row. It never changes or deletes an
-existing row. Each step declares its source and target schema, the
+existing row. The canonical store runs steps on both engines, and the
+[PostgreSQL wallet schema](#wallet-schema-and-roles) runs them on PostgreSQL. Each step declares its source and target schema, the
 compatibility floor the store records when it finishes, and a checksum of its
 definition. Both engines record the step first and the new schema last, so a
 store that stops partway reports `MIGRATION_IN_PROGRESS` and the next run
@@ -2255,8 +2257,11 @@ Admission accepts the family set of any schema in this binary's chain of
 steps there, and requires the current set in the database itself.
 
 **PostgreSQL.** The schema owner runs `zinder migrate apply` with
-`storage.postgres.migrate_url` or `migrate_url_path`. Every transaction
-assumes the role that owns `store_header`:
+`storage.postgres.migrate_url` or `migrate_url_path`. It upgrades the
+canonical store first and then the wallet schema, and prints one line for
+each. Every transaction assumes the role that owns that schema's
+`store_header`, so the migrate role is a member of the canonical owner role
+and of the wallet's `SchemaOwner`. The canonical store's step runs this way:
 
 1. In one transaction, end the canonical and mempool writer leases, lock
    `store_header`, insert the step's `schema_migrations` row, create the
@@ -2267,20 +2272,54 @@ assumes the role that owns `store_header`:
 3. In one transaction, check the row count, finish the ledger row, and record
    the new schema in `store_header`.
 
-Runtimes of the new release that start during the step wait and continue when
-it finishes. `zinder index` and `zinder serve` pass `migrate_url*` to no role, and
+A wallet step runs in `wallet.postgres.schema` with the wallet's own header,
+ledger, and writer fence, and the same three transactions:
+
+1. In one transaction, end the projector's term in `wallet_writer_fence`,
+   lock `store_header`, insert the step's `schema_migrations` row, create the
+   table, and give it the source table's grants. The owner writes the fence
+   row whether or not a projector ever claimed it, so it waits for a first
+   claim in progress. Every wallet write locks that row and checks its term
+   in the same transaction, so from that commit the running projector cannot
+   commit or renew. A projector that then claims the wallet finds the
+   unfinished step in the same transaction and gives the claim up.
+2. Copy the rows in batches. Each batch commits with its progress in the
+   ledger.
+3. In one transaction, check the row count, finish the ledger row, record
+   the new schema in `wallet_control.schema_version`, and record it in
+   `store_header` last.
+
+`wallet_control.schema_version` always equals the header's schema. Every
+pinned read and every writer commit requires the schema of its own binary
+there, so the control row and the header change in one transaction. Every
+wallet step raises the compatibility floor to its target schema, so a binary
+opens a wallet only at its own schema: a projector that does not fill the new
+table and a reader that expects another layout are both refused with
+`STORE_NEWER_THAN_BINARY`. A step also runs on a wallet whose build is
+unfinished. The projector of the new release then starts that build again in
+the upgraded schema.
+
+Runtimes of the new release that start before or during a step wait and
+continue when it finishes. On the wallet schema, the projector reports
+`storage_unavailable`, logs `postgres_wallet_schema_waiting` with
+`MIGRATION_REQUIRED` or `MIGRATION_IN_PROGRESS`, and looks again every
+second. The query and lightwalletd readers stay unready and retry the same
+way they wait for a wallet that is still building. No runtime exits, and
+none asks for a new schema name. `zinder index` and `zinder serve` pass `migrate_url*` to no role, and
 `zinder serve --readers-only` rejects it, so configure it only where
 `zinder migrate apply` runs. On RocksDB, `apply`
 changes nothing and names `zinder index` as the process that upgrades the
 store.
 
 [The schema upgrade rehearsal](../runbooks/testing.md#schema-upgrade-rehearsal)
-runs a sample step on both engines with the `zinder` binary.
+runs a sample canonical step on both engines with the `zinder` binary, and
+the rehearsal build's tests run a sample wallet step on PostgreSQL.
 
 ### Inspecting with `zinder migrate`
 
-`zinder migrate status` and `zinder migrate plan` print this decision for the
-canonical store in the inspector role. Every `zinder` binary includes them,
+`zinder migrate status` and `zinder migrate plan` print this decision in the
+inspector role: for the canonical store, and on PostgreSQL also for the
+wallet schema. Every `zinder` binary includes them,
 and the release archive check fails one that does not.
 
 ```bash
@@ -2310,6 +2349,12 @@ store location, and nothing else:
   describes. Without them the read fails: the command exits 1 with nothing on
   stdout, and never reports the schema as empty or open. A schema dropped
   after inspection's snapshot is a concurrent change, never a denied grant.
+- On PostgreSQL they then inspect `wallet.postgres.schema` the same way,
+  through `wallet.postgres.read_url*`, or
+  `storage.postgres.read_url*` when the wallet has none. The same grant rules
+  apply to that schema. A wallet schema that does not exist yet reads as
+  empty and needs no grant. Neither command inspects a RocksDB wallet
+  store.
 
 Neither command creates, repairs, or migrates a store, and neither contacts
 the node. Neither takes a RocksDB store's exclusive lock or the PostgreSQL
@@ -2333,8 +2378,16 @@ and exits 1. Running the command again is safe after any of these. No
 deployment runs an owner job yet, so a PostgreSQL report names the
 `owner_command` actor.
 
-`status --json` prints the status document above, unchanged and in its key
-order. `status` prints a short text summary. Both text forms describe only
+`status --json` prints the status document above for the canonical store,
+unchanged and in its key order. On PostgreSQL the document has one more
+member, `wallet`, last: the wallet schema's status document, with the same
+keys and `"identity": "wallet"`. A RocksDB document has no `wallet` member.
+`status` prints a short text summary, and `plan` its plan; on PostgreSQL each
+prints the canonical store's block, an empty line, and the wallet schema's
+block. `apply` prints `Upgraded the canonical store to schema N.` or
+`The canonical store needs no upgrade.`, and then the same line for
+`the wallet schema`. When the canonical upgrade fails, `apply` exits before
+it touches the wallet. Both text forms describe only
 whether this candidate binary admits the store's schema. A `Scope` line in
 each says so, and says that inspection checks neither the store's inventory
 nor runtime readiness. The readiness effect in `plan` follows that scope:
@@ -2816,17 +2869,17 @@ Inspection classifies the schema in this order:
    network with `check_store_path` before it looks at the journal or the
    defect.
 7. A valid header is reported as `Header`, whatever its identity. The
-   decision then refuses a derived or foreign-network header with
-   `check_store_path` before it reads any journal. A derived header reports
-   no journal. If a ledger relation exists beside it, the journal is
-   unreadable. Inspection never locks or reads that ledger.
-8. A canonical header without a permanent `schema_migrations` ordinary
+   decision then refuses a header of another identity or network with
+   `check_store_path` before it reads any journal. A materialized-view
+   header reports no journal. If a ledger relation exists beside it, the
+   journal is unreadable. Inspection never locks or reads that ledger.
+8. A canonical or wallet header without a permanent `schema_migrations` ordinary
    table that has the ledger columns, none of them virtual, and no
    inheriting or partition child has an unreadable journal, even when an
    unlogged ledger is empty. The store refuses with `MIGRATION_IN_PROGRESS` and
    `recover_journal`.
 
-For a canonical header, inspection reads the whole ledger and checks it.
+For a canonical or wallet header, inspection reads the whole ledger and checks it.
 The journal is unreadable when any of these holds:
 
 - A row has a null or out-of-range schema, `from_schema` not below
@@ -2866,9 +2919,9 @@ would prepare a named statement that outlives the transaction.
 
 The inspecting role needs `USAGE` on the schema and `SELECT` on
 `store_header`. It needs `SELECT` on `schema_migrations` only when the
-header is canonical, because only then is the ledger locked and read; a
-derived, malformed, missing, or duplicated header is classified without
-it. The `SELECT` grant also covers the `ACCESS SHARE` locks, which a
+header is canonical or wallet, because only then is the ledger locked and
+read; a materialized-view, malformed, missing, or duplicated header is
+classified without it. The `SELECT` grant also covers the `ACCESS SHARE` locks, which a
 read-only transaction may take. Every role can read the catalogs and
 `pg_locks`.
 A runtime role needs `SELECT` on both tables: the check on each retained
@@ -3335,17 +3388,27 @@ no DDL authority), and `Reader` (`SELECT`-only across wallet tables and
 canonical admission metadata).
 
 The schema's `store_header` row records the `wallet` identity, the network, and
-the schema. `render_wallet_schema_ddl` writes it with the tables, and only
-`SchemaOwner` may change it; both runtime roles hold `SELECT` on it. Every open,
-every reader refresh, and every build start admits the header in the same
-transaction that then reads `wallet_control`. A missing or empty schema is a
+the schema, and its `schema_migrations` ledger records every schema step, in
+the [canonical ledger's shape](#postgresql-schema-admission-inspection).
+`render_wallet_schema_ddl` writes both with the tables, and only
+`SchemaOwner` may change them. Both runtime roles hold `SELECT` on them and
+nothing else: the DDL revokes every other privilege that a default-privilege
+grant gave a non-owner role on the two tables. Every open,
+every reader refresh, and every build start admits the header and the ledger
+in the same transaction that then reads `wallet_control`. A projector's claim
+of `wallet_writer_fence` admits them again in the claiming transaction. A missing or empty schema is a
 wallet that is yet to be built: the projector creates it, and readers wait. A
 schema that `SchemaOwner` created in advance needs no DDL from the projector,
 which also checks that every table in `WALLET_REQUIRED_TABLES` exists.
 
-Any other schema is refused and left unchanged: a wallet without a header, at a
-schema this release does not read, or on another network. A wallet has no
-upgrade steps. To rebuild it, set `wallet.postgres.schema` to a new name and
+A wallet at an earlier schema that this release's steps start at, or with an
+unfinished step, waits for the schema owner, as
+[Running a schema step](#running-a-schema-step) describes. This release
+declares no wallet step, because schema 1 is the only wallet schema.
+
+Any other schema is refused and left unchanged: a wallet without a header or
+a ledger, at a schema this release neither reads nor steps from, or on
+another network. To rebuild a wallet, set `wallet.postgres.schema` to a new name and
 restart the projector, which builds the wallet from the canonical store. When
 the projector's role cannot create schemas, `SchemaOwner` first creates the new
 schema with its tables, header, and grants.

@@ -34,6 +34,9 @@ use super::{
     run_from_scratch_oracle,
 };
 
+#[cfg(zinder_migration_rehearsal)]
+mod rehearsal;
+
 fn projector_env(env: &PgBuildTestEnv, writer_id: &str) -> Vec<(String, String)> {
     vec![
         (

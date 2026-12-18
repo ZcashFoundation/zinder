@@ -1,17 +1,20 @@
-//! In-place schema upgrades of a provisioned canonical schema.
+//! In-place schema upgrades of a provisioned canonical schema and of a wallet
+//! schema.
 
 use secrecy::SecretString;
 use zinder_core::Network;
 use zinder_store::schema_admission::{ReasonCode, RefusalReason, SchemaVersion};
 
 use super::{
-    BATCH_ROWS, CanonicalSchemaUpgrade, StepRun, TableBackfill, canonical_schema_support, steps,
-    support_with, upgrade_with,
+    BATCH_ROWS, SchemaUpgrade, StepRun, StepScope, TableBackfill, UpgradedStore,
+    canonical_schema_support, support_with, upgrade_with, wallet_schema_support,
 };
 use crate::{
     PostgresPoolConfig, PostgresStoreError, canonical_admission::admit_writer,
     connection::PostgresClientPool, schema::provision_schema,
 };
+
+const CANONICAL: UpgradedStore = UpgradedStore::Canonical;
 
 const NETWORK: Network = Network::ZcashRegtest;
 const HEADERS: i64 = 5;
@@ -45,7 +48,30 @@ fn sample_steps() -> eyre::Result<Vec<TableBackfill>> {
 
 #[test]
 fn the_steps_of_this_binary_form_one_chain() {
-    assert_eq!(support_with(&steps()), Some(canonical_schema_support()));
+    assert_eq!(
+        support_with(CANONICAL, &CANONICAL.steps()),
+        Some(canonical_schema_support())
+    );
+    let wallet = UpgradedStore::Wallet;
+    assert_eq!(
+        support_with(wallet, &wallet.steps()),
+        Some(wallet_schema_support())
+    );
+}
+
+/// Every wallet step raises the floor to its target.
+///
+/// Pinned reads and writer commits require `wallet_control.schema_version`
+/// to equal this binary's schema, which holds for every wallet the header
+/// admits only under that rule.
+#[test]
+fn this_binary_opens_a_wallet_only_at_its_own_schema() {
+    let support = wallet_schema_support();
+    assert_eq!(support.compat_floor(), support.schema());
+    assert_eq!(
+        i32::from(support.schema().get()),
+        crate::WALLET_SCHEMA_FORMAT_VERSION
+    );
 }
 
 struct UpgradeEnv {
@@ -146,18 +172,18 @@ async fn an_owner_upgrade_runs_every_step() -> eyre::Result<()> {
     let env = UpgradeEnv::setup("all").await?;
     let steps = sample_steps()?;
     assert_eq!(
-        upgrade_with(&env.config, NETWORK, &[]).await?,
-        CanonicalSchemaUpgrade::NotNeeded
+        upgrade_with(CANONICAL, &env.config, NETWORK, &[]).await?,
+        SchemaUpgrade::NotNeeded
     );
     let target = SchemaVersion::new(3).ok_or_else(|| eyre::eyre!("schema zero"))?;
     assert_eq!(
-        upgrade_with(&env.config, NETWORK, &steps).await?,
-        CanonicalSchemaUpgrade::Finished(target)
+        upgrade_with(CANONICAL, &env.config, NETWORK, &steps).await?,
+        SchemaUpgrade::Finished(target)
     );
     env.assert_upgraded().await?;
     assert_eq!(
-        upgrade_with(&env.config, NETWORK, &steps).await?,
-        CanonicalSchemaUpgrade::NotNeeded
+        upgrade_with(CANONICAL, &env.config, NETWORK, &steps).await?,
+        SchemaUpgrade::NotNeeded
     );
     // The floor now refuses this binary, which knows only schema 1.
     assert!(matches!(
@@ -177,7 +203,10 @@ async fn an_owner_upgrade_fences_both_writers_and_continues() -> eyre::Result<()
     let backfill = steps.first().ok_or_else(|| eyre::eyre!("no first step"))?;
     let run = StepRun {
         pool: &env.pool,
-        schema: env.schema.clone(),
+        scope: StepScope {
+            store: CANONICAL,
+            schema: env.schema.clone(),
+        },
         network: NETWORK,
         backfill,
         to: 2,
@@ -223,7 +252,11 @@ async fn an_owner_upgrade_fences_both_writers_and_continues() -> eyre::Result<()
         "height, block_hash",
     )
     .ok_or_else(|| eyre::eyre!("invalid step"))?;
-    assert!(upgrade_with(&env.config, NETWORK, &[other]).await.is_err());
+    assert!(
+        upgrade_with(CANONICAL, &env.config, NETWORK, &[other])
+            .await
+            .is_err()
+    );
     // A second owner that planned the same step before it was recorded.
     assert!(matches!(
         run.begin(&steps).await,
@@ -235,7 +268,10 @@ async fn an_owner_upgrade_fences_both_writers_and_continues() -> eyre::Result<()
         Err(PostgresStoreError::SerializationFailure { .. })
     ));
 
-    upgrade_with(&env.config, NETWORK, &steps).await?;
+    upgrade_with(CANONICAL, &env.config, NETWORK, &steps).await?;
     env.assert_upgraded().await?;
     env.cleanup().await
 }
+
+#[path = "schema_upgrade_tests/wallet.rs"]
+mod wallet;

@@ -638,6 +638,19 @@ pub fn resolve_postgres_wallet_reader_storage(
     Ok(resolved)
 }
 
+/// Resolves the schema owner's PostgreSQL pool settings for the wallet
+/// schema, for `zinder migrate apply`: `storage.postgres.migrate_url*` with
+/// `wallet.postgres.schema`.
+pub fn resolve_postgres_wallet_owner_storage(
+    storage: &PostgresStorageSection,
+    wallet: &WalletPostgresSection,
+) -> Result<ResolvedPostgresPoolSettings, ConfigError> {
+    let wallet_schema = resolve_postgres_wallet_schema(storage, wallet)?;
+    let mut resolved = resolve_postgres_owner_storage(storage)?;
+    resolved.schema_name = wallet_schema;
+    Ok(resolved)
+}
+
 fn resolve_postgres_wallet_schema(
     storage: &PostgresStorageSection,
     wallet: &WalletPostgresSection,

@@ -50,9 +50,10 @@ pub use schema::{
     CANONICAL_SCHEMA_FORMAT_VERSION, CANONICAL_SCHEMA_FORMAT_VERSION_U16,
     CANONICAL_SCHEMA_REPLAY_CONTRACT, render_schema_ddl, validate_schema_name,
 };
-pub use schema_inspection::inspect_canonical_store;
+pub use schema_inspection::{inspect_canonical_store, inspect_wallet_store};
 pub use schema_upgrade::{
-    CanonicalSchemaUpgrade, canonical_schema_support, upgrade_canonical_schema,
+    SchemaUpgrade, canonical_schema_support, upgrade_canonical_schema, upgrade_wallet_schema,
+    wallet_schema_support,
 };
 
 /// Checks the canonical inventory inside a transaction the caller holds,
