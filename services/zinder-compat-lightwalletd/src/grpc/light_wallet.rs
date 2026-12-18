@@ -29,7 +29,7 @@ use tonic::{Request, Response, Status, body::Body, server::NamedService, service
 use tower::{Service, util::MapResponseLayer};
 use tracing::Instrument as _;
 use zinder_core::{
-    BlockHeight, BlockId, ChainEpoch, RawTransactionBytes, SubtreeRootRange,
+    BlockHeight, BlockHeightRange, BlockId, ChainEpoch, RawTransactionBytes, SubtreeRootRange,
     TransactionBroadcastOutcome, TransactionId, TransactionLocation, TransparentOutPoint,
     wire::decode_internal_transaction_id,
 };
@@ -58,9 +58,9 @@ use super::{
     AddressUtxoResponseBudget, AdmittedUtxoRequest, CanonicalTransactionMiss,
     CanonicalTransactionRead, CompatBackend, GrpcStream, LightwalletdGrpcAdapter, SubtreeRootReads,
     address_utxo_height_limit_exceeded, lightwalletd_tree_state_from_hex, long_address_list_slot,
-    parse_compat_receivable_address, reject_future_tree_state_height, reject_genesis_tree_state,
-    require_post_quantum_support, standard_fee_response, streamed_addresses,
-    transparent_address_tx_history_request, tree_state_block_lookup_status, tree_state_status,
+    parse_compat_receivable_address, post_quantum_history_bounds, reject_future_tree_state_height,
+    reject_genesis_tree_state, require_post_quantum_support, script_history_bounds,
+    standard_fee_response, streamed_addresses, tree_state_block_lookup_status, tree_state_status,
     u32_to_usize, wire_decode_error_to_status,
 };
 use crate::CanonicalReaderSlot;
@@ -661,19 +661,37 @@ impl NodeBackedLightWallet {
     ) -> Result<GrpcStream<lightwalletd::RawTransaction>, Status> {
         let epoch = reader.chain_epoch();
         let receiver = parse_compat_receivable_address(&filter.address, epoch.network)?;
-        if receiver.is_post_quantum() {
+        let (range, pq_end) = if receiver.is_post_quantum() {
             require_post_quantum_support(self.forwards_post_quantum_addresses_at(&reader))?;
-        }
-        let range = transparent_address_tx_history_request(
-            &filter,
-            receiver.lock_hash(),
-            epoch.visible_tip_height,
-        )?;
+            let (start, end) = post_quantum_history_bounds(&filter, epoch.visible_tip_height)?;
+            let end_block = if end == epoch.visible_tip_height {
+                BlockId::new(end, epoch.visible_tip_hash)
+            } else {
+                let hash = read_block_hash_at_height(&reader, end).await?;
+                BlockId::new(end, hash)
+            };
+            (start.map(|start_height| (start_height, end)), Some(end_block))
+        } else {
+            let range = script_history_bounds(&filter, &receiver, epoch.visible_tip_height)?;
+            (Some(range), None)
+        };
         let lookup = TransparentAddressLookup::new(epoch.network, [receiver])
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let view = served_view(&reader)?;
         drop(reader);
         let deadline = Instant::now() + FORWARDED_HISTORY_DEADLINE;
+        let Some(range) = range else {
+            let end = pq_end.ok_or_else(|| Status::internal("missing post-quantum end block"))?;
+            let slot = self.slot.clone();
+            let query = self.query.clone();
+            let reads = self.reads.clone();
+            return Ok(Box::pin(futures_util::stream::once(async move {
+                verify_pq_end(&slot, &query, &reads, end, deadline)
+                    .await
+                    .map(|()| None)
+            })
+            .filter_map(|item| item.transpose())));
+        };
         let permit = self
             .reads
             .admit_response(
@@ -692,11 +710,12 @@ impl NodeBackedLightWallet {
                 reads: self.reads.clone(),
                 slot: self.slot.clone(),
                 lookup,
-                pending: vec![(range.start_height, range.end_height)],
+                pending: vec![range],
                 served: view.tip,
+                pq_end,
                 page: IntoIter::default(),
                 locations: IntoIter::default(),
-                page_range: (range.start_height, range.end_height),
+                page_range: range,
                 last_position: None,
                 deadline,
             };
@@ -705,7 +724,8 @@ impl NodeBackedLightWallet {
         })
         .await
         .map_err(|_| history_deadline_exceeded())??;
-        if history.page.as_slice().is_empty() && history.pending.is_empty() {
+        if history.page.as_slice().is_empty() && history.pending.is_empty() && history.pq_end.is_none()
+        {
             return Ok(Box::pin(stream::empty()));
         }
         Ok(history.into_stream(permit))
@@ -1134,6 +1154,7 @@ struct NodeAddressHistory {
     lookup: TransparentAddressLookup,
     pending: Vec<(BlockHeight, BlockHeight)>,
     served: BlockId,
+    pq_end: Option<BlockId>,
     page: IntoIter<TransactionId>,
     locations: IntoIter<Option<TransactionLocation>>,
     page_range: (BlockHeight, BlockHeight),
@@ -1374,7 +1395,11 @@ impl NodeAddressHistory {
                 continue;
             }
             if self.pending.is_empty() {
-                self.verify_served_tip().await?;
+                if let Some(end) = self.pq_end {
+                    verify_pq_end(&self.slot, &self.query, &self.reads, end, self.deadline).await?;
+                } else {
+                    self.verify_served_tip().await?;
+                }
                 return Ok(None);
             }
             self.read_page().await?;
@@ -1392,6 +1417,74 @@ fn history_transaction_status(error: ForwardedTransactionError) -> Status {
     match error {
         ForwardedTransactionError::OutsideServedView => history_changed(),
         error => forwarded_transaction_status(error),
+    }
+}
+
+async fn read_block_hash_at_height(
+    reader: &Arc<ServedCanonicalReader>,
+    height: BlockHeight,
+) -> Result<zinder_core::BlockHash, Status> {
+    let range = BlockHeightRange::new(height, height)
+        .map_err(|error| Status::invalid_argument(error.to_string()))?;
+    let hashes = if reader.is_postgres() {
+        reader.block_hashes_in_range(range).await
+    } else {
+        let reader = Arc::clone(reader);
+        tokio::task::spawn_blocking(move || {
+            read_on_blocking_thread(reader.block_hashes_in_range(range))
+        })
+        .await
+        .map_err(|error| {
+            Status::unavailable(format!("post-quantum history end read failed: {error}"))
+        })?
+    }
+    .map_err(storage_status)?;
+    hashes
+        .into_iter()
+        .next()
+        .ok_or_else(|| Status::unavailable("post-quantum history end block unavailable"))
+}
+
+async fn verify_pq_end(
+    slot: &CanonicalReaderSlot,
+    query: &LightWalletNodeQuery,
+    reads: &ForwardedReadLimit,
+    end: BlockId,
+    deadline: Instant,
+) -> Result<(), Status> {
+    let reader = slot.capture();
+    let epoch = reader.chain_epoch();
+    let local_holds = BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash) == end
+        || if reader.is_postgres() {
+            reader.block_hash_lookup(end.hash).await
+        } else {
+            let reader = Arc::clone(&reader);
+            tokio::task::spawn_blocking(move || {
+                read_on_blocking_thread(reader.block_hash_lookup(end.hash))
+            })
+            .await
+            .map_err(|error| {
+                Status::unavailable(format!("post-quantum history end check failed: {error}"))
+            })?
+        }
+        .map_err(storage_status)?
+            == BlockHashLookup::Resolved(end);
+    if !local_holds {
+        return Err(history_changed());
+    }
+    if query
+        .node_holds_block_admitted(
+            end,
+            reads,
+            ForwardedReadKind::History,
+            reads.deadline().min(deadline),
+        )
+        .await
+        .map_err(forwarded_query_status)?
+    {
+        Ok(())
+    } else {
+        Err(history_changed())
     }
 }
 
