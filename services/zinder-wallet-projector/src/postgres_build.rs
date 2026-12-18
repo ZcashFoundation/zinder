@@ -277,6 +277,10 @@ pub async fn build_postgres_wallet_from_canonical_with_cancellation(
     let plan = validate_canonical_admission(&canonical_snapshot, &fence_status, &options)?;
     check_cancelled(&cancelled)?;
 
+    PostgresWalletStore::admit_writer(&options.wallet_pool, canonical_snapshot.network())
+        .await
+        .map_err(|source| PostgresWalletBuildError::WalletStore { source })?;
+
     let fence = PostgresWalletStore::claim_writer_fence(
         &options.wallet_pool,
         &options.writer_owner_id,

@@ -10,8 +10,8 @@ use std::net::SocketAddrV4;
 use tokio_stream::StreamExt;
 use zakura_pir_publisher::transparent::filter::BlockHash;
 use zinder_client::{
-    BlockHeight, BlockHeightRange, BlockSelector, VisibleTipPin, ChainSnapshot, CompactBlock,
-    Network, RemoteChainIndex, TxStatus,
+    BlockHeight, BlockHeightRange, BlockSelector, ChainSnapshot, CompactBlock, Network,
+    RemoteChainIndex, TxStatus, VisibleTipPin,
 };
 use zinder_source::{NodeAuth, ZebraJsonRpcSource};
 
