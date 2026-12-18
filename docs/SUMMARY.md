@@ -41,6 +41,7 @@
   - [Chain ingestion](architecture/chain-ingestion.md)
   - [Node source boundary](architecture/node-source-boundary.md)
   - [Storage backend](architecture/storage-backend.md)
+    - [Proposal: construction checkpoints](architecture/construction-checkpoint-design.md)
   - [Materialized views](architecture/materialized-view-plane.md)
   - [Public interfaces](architecture/public-interfaces.md)
   - [Zcash chain workload eras](architecture/zcash-chain-workload-eras.md)
