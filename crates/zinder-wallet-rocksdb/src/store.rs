@@ -1453,7 +1453,7 @@ impl RocksDbWalletFollowingStore {
         Ok(WalletOwnerCheckpointEvidence {
             database_identity,
             store_identity: WALLET_PROJECTION_STORE_IDENTITY,
-            schema_version: WALLET_ROCKSDB_SCHEMA_VERSION,
+            schema_version: schema.get(),
             network: expected_network,
             ready_evidence: ready_evidence.clone(),
         })
@@ -1557,7 +1557,7 @@ impl RocksDbWalletFollowingStore {
         Ok(WalletOwnerCheckpointEvidence {
             database_identity: cold_database_identity,
             store_identity: WALLET_PROJECTION_STORE_IDENTITY,
-            schema_version: WALLET_ROCKSDB_SCHEMA_VERSION,
+            schema_version: cold_checkpoint.store.admitted_schema.store().schema().get(),
             network: cold_checkpoint.network(),
             ready_evidence: cold_checkpoint.ready_evidence().clone(),
         })

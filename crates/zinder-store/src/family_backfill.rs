@@ -274,6 +274,10 @@ pub fn upgrade<S: BackfillStore>(
     steps: &[FamilyBackfill<S::Error>],
     stop: &dyn Fn() -> bool,
 ) -> Result<SchemaUpgrade, S::Error> {
+    // Every header replacement below must land beside the database this
+    // call opens, so a link in `path` is resolved once, here.
+    let resolved = path.canonicalize().ok();
+    let path = resolved.as_deref().unwrap_or(path);
     let Some(plan) = pending_plan::<S>(path, network, steps)? else {
         return Ok(SchemaUpgrade::NotPending);
     };
