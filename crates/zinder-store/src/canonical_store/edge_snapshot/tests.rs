@@ -289,7 +289,8 @@ fn valid_v1_signed_manifest(
     source: &RocksDbCanonicalStore,
     activations: &NetworkUpgradeActivations,
 ) -> EdgeSnapshotManifest {
-    let genesis = || BlockId::new(BlockHeight::new(0), Network::ZcashRegtest.genesis_hash()).into();
+    let network = activations.network();
+    let genesis = || BlockId::new(BlockHeight::new(0), network.genesis_hash()).into();
     let shielded_segment = format!("{SEGMENTS_DIR_NAME}/shielded/0000000000-0000000000.zshrng01");
     let files = [
         "CURRENT",
@@ -303,8 +304,8 @@ fn valid_v1_signed_manifest(
         format: FORMAT.into(),
         anchors: ManifestAnchors {
             canonical_schema_version: 1,
-            network_id: Network::ZcashRegtest.id(),
-            genesis_hash: Network::ZcashRegtest.genesis_hash().as_bytes(),
+            network_id: network.id(),
+            genesis_hash: network.genesis_hash().as_bytes(),
             activation_fingerprint: activations
                 .fingerprint(NetworkUpgradeActivationsFingerprintVersion::CURRENT)
                 .as_bytes(),
