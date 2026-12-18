@@ -1,60 +1,57 @@
-# Features and roadmap
-
+<a id="features-and-roadmap"></a>
 <a id="what-can-i-use-today"></a>
-<a id="why-choose-zinder"></a>
 
-Use the [Foundation’s public servers](reference/public-endpoints.md) to sync a lightwalletd wallet on Mainnet or Testnet. Run Zinder yourself to serve wallets, track payments, and power a block explorer from one index.
+# Why choose Zinder?
+
+A wallet, a payment tracker, and a block explorer can share one Zcash index. When a customer asks about a deposit, your app can check the transaction and its block against the same snapshot, even as the chain advances.
+
+[Connect a wallet](reference/public-endpoints.md) to use the public lightwalletd servers. Run Zinder yourself for native queries, proofs, or explorer analytics.
 
 ## Track payments as the chain changes
 
-While your app [imports past payments](architecture/chain-events.md#start-from-a-snapshot), new blocks can arrive. Zinder gives you a cursor so you can pick up from the next block without missing a deposit. If a fork replaces blocks, [`FollowBlocks`](architecture/wallet-data-plane.md#follow-blocks) tells your app where to rewind.
-
-<a id="deployment-flexibility"></a>
-
-## Deployment profiles
-
-On one RocksDB host, [choose a preset](runbooks/deploying.md#step-1-choose-a-preset) based on the queries you need to serve.
-
-| Preset | What it provides |
-| --- | --- |
-| `light-wallet` | Lightwalletd with transparent lookups forwarded to your node. |
-| `wallet` (default) | Local transparent history and native wallet queries alongside lightwalletd. |
-| `explorer` | Everything in `wallet` plus [search and analytics](architecture/explorer-plane.md) and a [Cipherscan adapter](architecture/cipherscan-adapter.md). |
-
-For [post-quantum payments](reference/lightwalletd-compatibility.md#post-quantum-addresses), check `GetLightdInfo`. `light-wallet` and `wallet` can serve compact data when `pqCompactSupport` is true. Address lookups require `pqTransparentSupport` on a RocksDB wallet server.
-
-By default, Zinder fetches mined transactions from the node and verifies them. Choose `--full-blocks` before the first sync to [store them locally](runbooks/deploying.md#mainnet-disk). Changing this setting later requires a rebuild.
-
-<a id="packaging-options"></a>
-<a id="supported-today-alpha"></a>
-
-For multiple regions, [share one index](runbooks/deploying.md#stateless-readers-on-postgresql) across `light-wallet` readers using PostgreSQL and object storage. These readers also serve `ChainIndex`, including mempool queries.
+When you import past deposits, Zinder gives you a [place to resume](architecture/chain-events.md#start-from-a-snapshot) so you can pick up the blocks that arrived during the import. If a fork replaces blocks, a client [following the chain](architecture/wallet-data-plane.md#follow-blocks) learns where to rewind.
 
 ## Wallet privacy
 
-[Private information retrieval (PIR)](reference/wallet-privacy.md#private-lookups-with-pir) hides the requested address from the lookup service, while [Oblivious HTTP (OHTTP)](reference/wallet-privacy.md#sync-with-ohttp) hides your IP address from the wallet server. Both require wallet support and separate services. If a payment is missing, [check whether the PIR service has caught up](runbooks/private-wallet-lookup.md).
+Your wallet scans for shielded payments on your device. For transparent lookups, private information retrieval (PIR) can hide the address from the lookup service. For sync, Oblivious HTTP (OHTTP) can hide your IP address from the wallet server. [Each needs wallet support and a separate service](reference/wallet-privacy.md).
+
+## Verify shielded scans
+
+With a block hash from an independent source, a wallet can [check the shielded payment and spend data](reference/verified-scans.md) a server sends for earlier blocks. This catches changes that checking the starting tree alone would miss.
+
+## Post-quantum payments
+
+A wallet can [scan compact blocks for post-quantum payments](reference/post-quantum.md) without disclosing an address. If you want to look up a balance directly, check that the server supports address queries first.
+
+<a id="deployment-flexibility"></a>
+<a id="packaging-options"></a>
+<a id="supported-today-alpha"></a>
+<a id="status-and-roadmap"></a>
+<a id="work-in-progress"></a>
+<a id="decided-and-planned-not-implemented-or-certified"></a>
+
+## Deployment profiles
+
+[On one host](runbooks/deploying.md), RocksDB keeps the index on local disk. To [share the index across hosts](runbooks/shared-index.md), use PostgreSQL and object storage. The APIs available with each preset depend on the storage engine.
+
+| Preset | RocksDB | PostgreSQL |
+| --- | --- | --- |
+| `light-wallet` | Lightwalletd with transparent lookups forwarded to the node | Lightwalletd and the native chain API |
+| `wallet` (default) | Lightwalletd, native chain and wallet APIs, and local transparent history | Native chain and wallet APIs only |
+| `explorer` | Everything in `wallet` plus explorer queries, analytics, and Cipherscan | A [subset of explorer queries](reference/integration-surfaces.md#explorer-and-analytics-backends) only |
+
+**Use RocksDB for `WalletIndex` in production.** The PostgreSQL `wallet` preset serves native queries, but its wallet index [hasn’t passed the performance checks](adrs/0004-storage-and-deployment-topologies.md#decision). For a shared lightwalletd service, choose `light-wallet`.
 
 <a id="built-for-reliability-and-verification"></a>
 
 ## What if the node goes offline?
 
-As long as the writer runs, wallets can fetch indexed blocks during a node outage. With `wallet`, a [verified standby](runbooks/deploying.md#node-failover) can supply new blocks and accept broadcasts. The `light-wallet` preset accepts only one node.
+While the writer runs, wallets can still fetch indexed blocks. A [verified standby](runbooks/deploying.md#node-failover) can supply new blocks and accept broadcasts with the `wallet` preset. The `light-wallet` preset accepts one node.
 
-Broadcasts and forwarded lookups require a working node. By default, [lightwalletd tip requests fail](reference/lightwalletd-compatibility.md#stale-tip) when the latest block Zinder serves is more than 25 minutes old and the node no longer confirms it as the chain tip.
+Without a working node, broadcasts and forwarded lookups stop. If the node can no longer confirm the latest block, [lightwalletd tip requests fail](reference/lightwalletd-compatibility.md#stale-tip) once that block is too old.
 
-If Zinder cannot decode a network upgrade, it stops before that block, reports [`upgrade_hold`](reference/readiness.md#response-bodies), and refuses tip requests. Earlier history stays available.
+[Compare how other indexers handle an outage](reference/indexer-comparison.md#when-the-validator-is-down).
 
-## Verify shielded scans
+## Plan an upgrade
 
-Before scanning for shielded payments, your wallet can check the server’s data against a later block it trusts independently. The Rust SDK can verify both [the starting tree state](architecture/wallet-data-plane.md#verify-a-historical-tree-state) and [the payment and spend data in each block](architecture/wallet-data-plane.md#authenticate-a-shielded-scan).
-
-Use a [native server configured to serve proofs](runbooks/deploying.md#wallet-verification) and check which proofs it offers. These checks aren’t available over lightwalletd.
-
-<a id="status-and-roadmap"></a>
-<a id="decided-and-planned-not-implemented-or-certified"></a>
-
-## Work in progress
-
-- **Privacy.** A funded wallet restore over PIR and a [public OHTTP route](runbooks/oblivious-http-gateway.md#qualify-a-route) still need testing.
-- **PostgreSQL.** [Performance testing](adrs/0004-storage-and-deployment-topologies.md) continues. Support for `wallet` and `WalletIndex` is planned.
-- **Initial sync.** An interrupted [first build](runbooks/initial-sync.md) still starts over from block 1.
+Before taking a server offline, [inspect the store with the new binary](runbooks/upgrading-zinder.md). The plan tells you whether the binary accepts the schema and who needs to act if an upgrade is required.

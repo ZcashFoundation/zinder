@@ -27,7 +27,7 @@ function design(path) {
   if (/wallet-privacy|private-wallet-lookup|oblivious-http|exposing-over-tls|tor-onion/.test(path)) {
     return ["privacy", "dark", "Privacy"];
   }
-  if (/public-endpoints|lightwalletd-compatibility|use-cases/.test(path)) return ["wallet", "light", "Wallets"];
+  if (/public-endpoints|lightwalletd-compatibility|use-cases|post-quantum|verified-scans/.test(path)) return ["wallet", "light", "Wallets"];
   if (/indexer-comparison/.test(path)) return ["compare", "light", "Comparison"];
   if (/benchmark|performance|metrics|tuning|census/.test(path)) return ["gauge", "dark", "Performance"];
   if (path.startsWith("docs/runbooks/")) return ["server", "light", "Guides"];

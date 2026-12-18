@@ -1,0 +1,7 @@
+kind: changed
+body: The Zinder handbook now shows how to verify shielded scans, check post-quantum payment support, and share a wallet index through PostgreSQL and object storage.
+time: 2026-12-18T19:17:50.255282805Z
+custom:
+    Bump: patch
+    PR: "1440"
+    Upgrade: compatible
