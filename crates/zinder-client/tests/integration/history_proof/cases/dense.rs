@@ -3,7 +3,7 @@
 use super::{Branch, HistoryBranches, HistoryStore, MAIN_TIP, deploy};
 use eyre::{OptionExt as _, ensure};
 use prost::Message as _;
-use zinder_client::{BlockHeight, BlockHeightRange, ChainEpochPin, ChainSnapshot};
+use zinder_client::{BlockHeight, BlockHeightRange, ChainSnapshot, VisibleTipPin};
 use zinder_core::{
     history::{CompactBlockWitness, HistoryVerificationError, verify_compact_scan},
     wire::encode_rpc_transaction_id_hex,
@@ -12,7 +12,7 @@ use zinder_ingest::RawBlobPolicy;
 use zinder_proto::{
     MAX_COMPACT_WITNESS_PAGE_BYTES,
     v1::chain::{CompactBlockWitnessesRequest, chain_index_client::ChainIndexClient},
-    wire::{chain_epoch_pin_message, decode_compact_witness},
+    wire::{decode_compact_witness, visible_tip_pin_message},
 };
 
 const SPEND_TXID: &str = "5f1982e7418b58e18d6539d3c2c0729e0745081b9f0ca26576ea99197dd21f5b";
@@ -86,10 +86,10 @@ pub(in super::super) async fn dense_witness_pages_bind_a_v6_sapling_spend<S: His
 async fn cold_pages(
     chain: &HistoryBranches,
     endpoint: &str,
-    pin: ChainEpochPin,
+    pin: VisibleTipPin,
 ) -> eyre::Result<Vec<CompactBlockWitness>> {
     let mut client = ChainIndexClient::connect(endpoint.to_owned()).await?;
-    let tip = chain_epoch_pin_message(pin);
+    let tip = visible_tip_pin_message(pin);
     let mut witnesses = Vec::new();
     let mut start = 4;
     for last in [4, 23, 26] {

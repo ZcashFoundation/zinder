@@ -3,10 +3,10 @@
 use std::{cmp::Ordering, time::Instant};
 
 use zinder_core::{
-    BlockHeight, BlockId, BlockSelector, ChainEpoch, ChainEpochPin, ChainFreshness,
-    DEFAULT_CHAIN_FRESHNESS_MAX_AGE,
+    BlockHeight, BlockId, BlockSelector, ChainEpoch, ChainFreshness,
+    DEFAULT_CHAIN_FRESHNESS_MAX_AGE, VisibleTipPin,
 };
-use zinder_proto::{v1::chain, wire::chain_epoch_pin_message, wire::decode_chain_freshness};
+use zinder_proto::{v1::chain, wire::decode_chain_freshness, wire::visible_tip_pin_message};
 
 use super::{
     RemoteChainIndex, block_id_from_message, block_selector_to_message,
@@ -220,7 +220,7 @@ impl RemoteChainIndex {
     async fn served_block_at(
         &self,
         height: BlockHeight,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<ServedBlock, IndexerError> {
         let selector = BlockSelector::Height(height);
         let admitted = self.require_capabilities_channel(REQUIRED).await?;
@@ -233,7 +233,7 @@ impl RemoteChainIndex {
                     include_consensus_header: false,
                     selector: Some(block_selector_to_message(selector)?),
                     at_epoch_id: None,
-                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
+                    at_visible_tip: at_epoch.map(visible_tip_pin_message),
                 },
                 async |mut client, request| client.chain.block_id_by_selector(request).await,
             )

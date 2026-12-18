@@ -26,15 +26,15 @@ use zinder_core::wire::{
 };
 use zinder_core::{
     ArtifactSchemaVersion, BlockBlobArtifact, BlockHash, BlockHeader, BlockHeight,
-    BlockHeightRange, BlockSelector, ChainEpoch, ChainEpochPin, ChainValuePool,
-    ChainValuePoolsAtTip, CompactBlock, CompactBlockNullifiers, CompactPool, ConsensusBranchId,
-    DataClass, MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MAX_TRANSPARENT_ADDRESSES_PER_BATCH,
-    MempoolEntry, MempoolEvictionReason, MinedTransaction, MinedTransactionChainContext, Network,
+    BlockHeightRange, BlockSelector, ChainEpoch, ChainValuePool, ChainValuePoolsAtTip,
+    CompactBlock, CompactBlockNullifiers, CompactPool, ConsensusBranchId, DataClass,
+    MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MAX_TRANSPARENT_ADDRESSES_PER_BATCH, MempoolEntry,
+    MempoolEvictionReason, MinedTransaction, MinedTransactionChainContext, Network,
     NetworkUpgradeActivation, NetworkUpgradeActivations, RawTransactionBytes, ShieldedProtocol,
     StandardFee, SubtreeRootArtifact, SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange,
     TransactionBroadcastOutcome, TransactionId, TransactionLocation, TransparentAddressBalance,
     TransparentAddressTxIndexArtifact, TransparentLockHash, TransparentOutPoint,
-    TransparentOutpointSpendStatus, TreeStateArtifact, TxStatus,
+    TransparentOutpointSpendStatus, TreeStateArtifact, TxStatus, VisibleTipPin,
 };
 use zinder_proto::v1::{
     chain::{self, chain_index_client::ChainIndexClient},
@@ -42,12 +42,12 @@ use zinder_proto::v1::{
 };
 use zinder_proto::wire::{
     CHAIN_EVENT_FAMILY_HEADER, TransactionAbsence, WalletWireDecodeError,
-    chain_coverage_from_message, chain_epoch_from_message, chain_epoch_pin_message,
+    chain_coverage_from_message, chain_epoch_from_message,
     compact_block_from_message as compact_block_from_wire_message,
     compact_block_nullifiers_from_message, compact_pool_message, decode_data_class,
     decode_history_retention, mempool_entry_from_message, outpoint_message,
     standard_fee_from_message, transparent_outpoint_spend_status_entry_from_message,
-    transparent_unspent_output_from_message,
+    transparent_unspent_output_from_message, visible_tip_pin_message,
 };
 
 use crate::error::ZINDER_ERROR_DOMAIN;
@@ -267,7 +267,7 @@ enum SlotRpcFailure {
 struct UnspentOutputStreamFilter {
     addresses: HashSet<TransparentLockHash>,
     start_height: BlockHeight,
-    at_epoch: Option<ChainEpochPin>,
+    at_epoch: Option<VisibleTipPin>,
 }
 
 /// Remote chain index backed by the native wallet gRPC API.
@@ -620,7 +620,7 @@ impl RemoteChainIndex {
     async fn transaction_lookup(
         &self,
         transaction_id: TransactionId,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
         status_only: bool,
     ) -> Result<TxStatus, IndexerError> {
         let required = pinned_capabilities(
@@ -643,7 +643,7 @@ impl RemoteChainIndex {
                 chain::TransactionRequest {
                     transaction_id: encode_rpc_transaction_id_hex(transaction_id),
                     at_epoch_id: None,
-                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
+                    at_visible_tip: at_epoch.map(visible_tip_pin_message),
                     status_only,
                 },
                 async |mut client, request| client.chain.transaction(request).await,
@@ -883,7 +883,7 @@ impl RemoteChainIndex {
                     start_height: query.start_height.value(),
                     end_height: query.end_height.value(),
                     at_epoch_id: None,
-                    at_visible_tip: query.at_epoch.map(chain_epoch_pin_message),
+                    at_visible_tip: query.at_epoch.map(visible_tip_pin_message),
                     pool_types: encode_compact_pools(&query.pools),
                 },
                 async |mut client, request| client.chain.compact_blocks_in_range(request).await,
@@ -1037,7 +1037,7 @@ impl RemoteChainIndex {
     /// typed `TRANSACTION_NOT_FOUND` absence signal.
     fn tx_status_from_lookup_failure(
         status: &tonic::Status,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<TxStatus, IndexerError> {
         let details = status.get_error_details();
         match TransactionAbsence::from_error_details(status.code(), &details) {
@@ -1071,7 +1071,7 @@ impl RemoteChainIndex {
         &self,
         anchor: BlockId,
         heights: &[BlockHeight],
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
         required: &[Capability],
     ) -> Result<(ChainEpoch, crate::HistoryProof), IndexerError> {
         crate::chain_index::check_history_heights(anchor, heights)?;
@@ -1087,7 +1087,7 @@ impl RemoteChainIndex {
                     }),
                     leaf_heights: heights.iter().map(|height| height.value()).collect(),
                     at_epoch_id: None,
-                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
+                    at_visible_tip: at_epoch.map(visible_tip_pin_message),
                 },
                 async |client, request| {
                     client
@@ -1120,7 +1120,7 @@ impl RemoteChainIndex {
         &self,
         heights: &[BlockHeight],
         anchor: &crate::HistoryAnchor,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<Vec<crate::VerifiedTreeState>, IndexerError> {
         const REQUIRED: &[Capability] = &[
             Capability::HistoryProof,
@@ -1139,7 +1139,7 @@ impl RemoteChainIndex {
     async fn transparent_outpoint_spend_status_batch(
         &self,
         outpoints: &[TransparentOutPoint],
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<(ChainEpoch, Vec<TransparentOutpointSpendStatus>), IndexerError> {
         let required = pinned_capabilities(
             &[Capability::TransparentOutpointSpendStatus],
@@ -1153,7 +1153,7 @@ impl RemoteChainIndex {
                 wallet::TransparentOutpointSpendStatusRequest {
                     outpoints: outpoints.iter().map(outpoint_message).collect(),
                     at_epoch_id: None,
-                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
+                    at_visible_tip: at_epoch.map(visible_tip_pin_message),
                 },
                 async |mut client, request| {
                     client
@@ -1288,14 +1288,14 @@ impl ChainIndex for RemoteChainIndex {
 
     async fn visible_tip_block(
         &self,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<BlockId, IndexerError> {
         let (_slot, response) = self
             .read_pinned_rpc(
                 at_epoch.is_some(),
                 chain::VisibleTipBlockRequest {
                     at_epoch_id: None,
-                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
+                    at_visible_tip: at_epoch.map(visible_tip_pin_message),
                 },
                 async |mut client, request| client.chain.visible_tip_block(request).await,
             )
@@ -1327,14 +1327,14 @@ impl ChainIndex for RemoteChainIndex {
 
     async fn settled_tip_block(
         &self,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<BlockId, IndexerError> {
         let (_slot, response) = self
             .read_pinned_rpc(
                 at_epoch.is_some(),
                 chain::SettledTipBlockRequest {
                     at_epoch_id: None,
-                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
+                    at_visible_tip: at_epoch.map(visible_tip_pin_message),
                 },
                 async |mut client, request| client.chain.settled_tip_block(request).await,
             )
@@ -1368,7 +1368,7 @@ impl ChainIndex for RemoteChainIndex {
     async fn block_id_by_selector(
         &self,
         selector: BlockSelector,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<BlockId, IndexerError> {
         let (_slot, response) = self
             .read_pinned_rpc(
@@ -1377,7 +1377,7 @@ impl ChainIndex for RemoteChainIndex {
                     include_consensus_header: false,
                     selector: Some(block_selector_to_message(selector)?),
                     at_epoch_id: None,
-                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
+                    at_visible_tip: at_epoch.map(visible_tip_pin_message),
                 },
                 async |mut client, request| client.chain.block_id_by_selector(request).await,
             )
@@ -1389,7 +1389,7 @@ impl ChainIndex for RemoteChainIndex {
     async fn block_header_by_selector(
         &self,
         selector: BlockSelector,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<BlockHeader, IndexerError> {
         let (_slot, response) = self
             .read_pinned_rpc(
@@ -1398,7 +1398,7 @@ impl ChainIndex for RemoteChainIndex {
                     include_consensus_header: false,
                     selector: Some(block_selector_to_message(selector)?),
                     at_epoch_id: None,
-                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
+                    at_visible_tip: at_epoch.map(visible_tip_pin_message),
                 },
                 async |mut client, request| client.chain.block_header_by_selector(request).await,
             )
@@ -1410,7 +1410,7 @@ impl ChainIndex for RemoteChainIndex {
     async fn consensus_header_by_selector(
         &self,
         selector: BlockSelector,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<Vec<u8>, IndexerError> {
         let required = pinned_capabilities(&[Capability::ConsensusHeader], at_epoch.is_some());
         let admitted = self.require_capabilities_channel(&required).await?;
@@ -1422,7 +1422,7 @@ impl ChainIndex for RemoteChainIndex {
                     selector: Some(block_selector_to_message(selector)?),
                     include_consensus_header: true,
                     at_epoch_id: None,
-                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
+                    at_visible_tip: at_epoch.map(visible_tip_pin_message),
                 },
                 async |mut client, request| client.chain.block_header_by_selector(request).await,
             )
@@ -1455,7 +1455,7 @@ impl ChainIndex for RemoteChainIndex {
         &self,
         anchor: BlockId,
         heights: &[BlockHeight],
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<crate::HistoryProof, IndexerError> {
         let required = pinned_capabilities(&[Capability::HistoryProof], at_epoch.is_some());
         self.history_proof_with_epoch(anchor, heights, at_epoch, &required)
@@ -1468,7 +1468,7 @@ impl ChainIndex for RemoteChainIndex {
         &self,
         range: BlockHeightRange,
         anchor: &crate::HistoryAnchor,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<crate::AuthenticatedScan, IndexerError> {
         let heights = crate::history::scan_boundaries(range)?;
         anchor.check_request(self.network, &heights)?;
@@ -1485,7 +1485,7 @@ impl ChainIndex for RemoteChainIndex {
         &self,
         heights: &[BlockHeight],
         anchor: &crate::HistoryAnchor,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<Vec<crate::VerifiedTreeState>, IndexerError> {
         anchor.check_request(self.network, heights)?;
         // A failed pin invalidates every state in the batch, including any
@@ -1504,7 +1504,7 @@ impl ChainIndex for RemoteChainIndex {
     async fn compact_block_at(
         &self,
         height: BlockHeight,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<CompactBlock, IndexerError> {
         let (_slot, response) = self
             .read_pinned_rpc(
@@ -1512,7 +1512,7 @@ impl ChainIndex for RemoteChainIndex {
                 chain::CompactBlockRequest {
                     height: height.value(),
                     at_epoch_id: None,
-                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
+                    at_visible_tip: at_epoch.map(visible_tip_pin_message),
                 },
                 async |mut client, request| client.chain.compact_block(request).await,
             )
@@ -1538,7 +1538,7 @@ impl ChainIndex for RemoteChainIndex {
     async fn compact_blocks_in_range(
         &self,
         block_range: BlockHeightRange,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<IndexStream<CompactBlock>, IndexerError> {
         if block_range.start > block_range.end {
             return Err(IndexerError::invalid_request(
@@ -1598,7 +1598,7 @@ impl ChainIndex for RemoteChainIndex {
                     start_height: query.start_height.value(),
                     end_height: query.end_height.value(),
                     at_epoch_id: None,
-                    at_visible_tip: query.at_epoch.map(chain_epoch_pin_message),
+                    at_visible_tip: query.at_epoch.map(visible_tip_pin_message),
                     pool_types: encode_compact_pools(&query.pools),
                 },
                 async |mut client, request| client.chain.compact_nullifiers_in_range(request).await,
@@ -1626,7 +1626,7 @@ impl ChainIndex for RemoteChainIndex {
     async fn full_block_at(
         &self,
         height: BlockHeight,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<BlockBlobArtifact, IndexerError> {
         let (_slot, response) = self
             .read_pinned_rpc(
@@ -1634,7 +1634,7 @@ impl ChainIndex for RemoteChainIndex {
                 chain::FullBlockRequest {
                     height: height.value(),
                     at_epoch_id: None,
-                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
+                    at_visible_tip: at_epoch.map(visible_tip_pin_message),
                 },
                 async |mut client, request| client.chain.full_block(request).await,
             )
@@ -1660,7 +1660,7 @@ impl ChainIndex for RemoteChainIndex {
     async fn full_blocks_in_range(
         &self,
         block_range: BlockHeightRange,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<IndexStream<BlockBlobArtifact>, IndexerError> {
         let (slot, response) = self
             .read_pinned_rpc(
@@ -1669,7 +1669,7 @@ impl ChainIndex for RemoteChainIndex {
                     start_height: block_range.start.value(),
                     end_height: block_range.end.value(),
                     at_epoch_id: None,
-                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
+                    at_visible_tip: at_epoch.map(visible_tip_pin_message),
                 },
                 async |mut client, request| client.chain.full_blocks_in_range(request).await,
             )
@@ -1744,7 +1744,7 @@ impl ChainIndex for RemoteChainIndex {
     async fn tree_state_at(
         &self,
         height: BlockHeight,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<TreeStateArtifact, IndexerError> {
         let (_slot, response) = self
             .read_pinned_rpc(
@@ -1752,7 +1752,7 @@ impl ChainIndex for RemoteChainIndex {
                 chain::TreeStateAtHeightRequest {
                     height: height.value(),
                     at_epoch_id: None,
-                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
+                    at_visible_tip: at_epoch.map(visible_tip_pin_message),
                 },
                 async |mut client, request| client.chain.tree_state_at_height(request).await,
             )
@@ -1786,14 +1786,14 @@ impl ChainIndex for RemoteChainIndex {
 
     async fn latest_tree_state_checkpoint(
         &self,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<TreeStateArtifact, IndexerError> {
         let (_slot, response) = self
             .read_pinned_rpc(
                 at_epoch.is_some(),
                 chain::LatestTreeStateCheckpointRequest {
                     at_epoch_id: None,
-                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
+                    at_visible_tip: at_epoch.map(visible_tip_pin_message),
                 },
                 async |mut client, request| {
                     client.chain.latest_tree_state_checkpoint(request).await
@@ -1820,7 +1820,7 @@ impl ChainIndex for RemoteChainIndex {
     async fn subtree_roots_in_range(
         &self,
         subtree_root_range: SubtreeRootRange,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<Vec<SubtreeRootArtifact>, IndexerError> {
         let (_slot, response) = self
             .read_pinned_rpc(
@@ -1831,7 +1831,7 @@ impl ChainIndex for RemoteChainIndex {
                     start_index: subtree_root_range.start_index.value(),
                     max_entries: subtree_root_range.max_entries.get(),
                     at_epoch_id: None,
-                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
+                    at_visible_tip: at_epoch.map(visible_tip_pin_message),
                 },
                 async |mut client, request| client.chain.subtree_roots(request).await,
             )
@@ -1848,7 +1848,7 @@ impl ChainIndex for RemoteChainIndex {
     async fn transaction_by_id(
         &self,
         transaction_id: TransactionId,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<TxStatus, IndexerError> {
         self.transaction_lookup(transaction_id, at_epoch, false)
             .await
@@ -1857,7 +1857,7 @@ impl ChainIndex for RemoteChainIndex {
     async fn transaction_status(
         &self,
         transaction_id: TransactionId,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<TxStatus, IndexerError> {
         self.transaction_lookup(transaction_id, at_epoch, true)
             .await
@@ -1871,7 +1871,7 @@ impl ChainIndex for RemoteChainIndex {
             address: Some(address_lookup_message(query.lock_hash)),
             start_height: query.start_height.value(),
             at_epoch_id: None,
-            at_visible_tip: query.at_epoch.map(chain_epoch_pin_message),
+            at_visible_tip: query.at_epoch.map(visible_tip_pin_message),
         };
         let required = pinned_capabilities(
             &[Capability::TransparentAddressUnspentOutputs],
@@ -1906,7 +1906,7 @@ impl ChainIndex for RemoteChainIndex {
     async fn transparent_address_balances(
         &self,
         addresses: &[TransparentLockHash],
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<TransparentAddressBalance, IndexerError> {
         let required = pinned_capabilities(
             &[Capability::TransparentAddressBalances],
@@ -1925,7 +1925,7 @@ impl ChainIndex for RemoteChainIndex {
                         .map(address_lookup_message)
                         .collect(),
                     at_epoch_id: None,
-                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
+                    at_visible_tip: at_epoch.map(visible_tip_pin_message),
                 },
                 async |mut client, request| {
                     client.wallet.transparent_address_balances(request).await
@@ -1954,7 +1954,7 @@ impl ChainIndex for RemoteChainIndex {
         &self,
         addresses: &[TransparentLockHash],
         start_height: BlockHeight,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<TransparentAddressUnspentOutputsStream, IndexerError> {
         let required = pinned_capabilities(
             &[Capability::TransparentAddressesUnspentOutputs],
@@ -1974,7 +1974,7 @@ impl ChainIndex for RemoteChainIndex {
                         .collect(),
                     start_height: start_height.value(),
                     at_epoch_id: None,
-                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
+                    at_visible_tip: at_epoch.map(visible_tip_pin_message),
                 },
                 async |mut client, request| {
                     client
@@ -2057,7 +2057,7 @@ impl ChainIndex for RemoteChainIndex {
     async fn transparent_outpoint_spend_status(
         &self,
         outpoints: &[TransparentOutPoint],
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<TransparentOutpointSpendStatuses, IndexerError> {
         let mut batches = outpoints.chunks(MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST);
         let first_batch = batches.next().ok_or_else(|| {
@@ -2337,7 +2337,7 @@ fn incomplete_full_block_stream_error(
 
 fn subtree_roots_from_response(
     expected_network: Network,
-    expected_pin: Option<ChainEpochPin>,
+    expected_pin: Option<VisibleTipPin>,
     subtree_root_range: SubtreeRootRange,
     response: chain::SubtreeRootsResponse,
 ) -> Result<Vec<SubtreeRootArtifact>, IndexerError> {
@@ -2981,7 +2981,7 @@ fn chain_epoch_from_chain_view_with_network(
 
 fn chain_epoch_from_chain_view_with_pin(
     expected_network: Network,
-    expected_epoch: Option<ChainEpochPin>,
+    expected_epoch: Option<VisibleTipPin>,
     chain_view: Option<chain::ChainView>,
 ) -> Result<ChainEpoch, IndexerError> {
     let chain_epoch = chain_epoch_from_chain_view_with_network(expected_network, chain_view)?;
@@ -3053,7 +3053,7 @@ fn subtree_root_from_message(
 /// second header, is a protocol violation.
 struct TransparentHistoryStreamState {
     expected_network: Network,
-    expected_pin: Option<ChainEpochPin>,
+    expected_pin: Option<VisibleTipPin>,
     lock_hash: TransparentLockHash,
     pinned_chain_epoch: Option<ChainEpoch>,
     header_seen: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -3159,7 +3159,7 @@ fn transparent_address_tx_ids_stream_item(
 /// second header, is a protocol violation.
 fn transparent_unspent_output_stream_item(
     expected_network: Network,
-    expected_pin: Option<ChainEpochPin>,
+    expected_pin: Option<VisibleTipPin>,
     pinned_chain_epoch: &mut Option<ChainEpoch>,
     message: wallet::TransparentUnspentOutputsChunk,
 ) -> Result<Option<TransparentUnspentOutputChunk>, IndexerError> {
@@ -3205,7 +3205,7 @@ pub(super) fn compact_range_needs_wide(start: BlockHeight, end: BlockHeight) -> 
 /// requested height and must not exceed the header epoch's visible tip.
 struct CompactBlockRangeStreamState {
     expected_network: Network,
-    expected_pin: Option<ChainEpochPin>,
+    expected_pin: Option<VisibleTipPin>,
     /// Settled tip of the pinned range, which a header must not contradict.
     expected_settled_tip: Option<BlockId>,
     block_range: BlockHeightRange,
@@ -3216,7 +3216,7 @@ struct CompactBlockRangeStreamState {
 impl CompactBlockRangeStreamState {
     const fn new(
         expected_network: Network,
-        expected_pin: Option<ChainEpochPin>,
+        expected_pin: Option<VisibleTipPin>,
         block_range: BlockHeightRange,
     ) -> Self {
         Self {
@@ -4155,7 +4155,7 @@ fn block_selector_to_message(
 /// indexed height cannot prove one.
 fn verify_transaction_absence(
     absence: TransactionAbsence,
-    at_epoch: Option<ChainEpochPin>,
+    at_epoch: Option<VisibleTipPin>,
 ) -> Result<(), IndexerError> {
     let first_indexed_height = BlockHeight::new(1);
     if absence.first_covered_height > first_indexed_height {
@@ -4200,7 +4200,7 @@ fn verify_transaction_absence(
 fn tx_status_from_message(
     expected_network: Network,
     expected_transaction_id: TransactionId,
-    expected_pin: Option<ChainEpochPin>,
+    expected_pin: Option<VisibleTipPin>,
     status_only: bool,
     response: chain::TransactionStatusResponse,
 ) -> Result<TxStatus, IndexerError> {
@@ -4280,7 +4280,7 @@ fn block_id_from_message(block_id: Option<chain::BlockId>) -> Result<BlockId, In
 
 fn block_id_from_selector_response(
     expected_network: Network,
-    expected_pin: Option<ChainEpochPin>,
+    expected_pin: Option<VisibleTipPin>,
     requested_selector: BlockSelector,
     response: chain::BlockIdResponse,
 ) -> Result<BlockId, IndexerError> {
@@ -4298,7 +4298,7 @@ fn block_id_from_selector_response(
 
 fn block_header_from_selector_response(
     expected_network: Network,
-    expected_pin: Option<ChainEpochPin>,
+    expected_pin: Option<VisibleTipPin>,
     requested_selector: BlockSelector,
     response: chain::BlockHeaderResponse,
 ) -> Result<BlockHeader, IndexerError> {
@@ -4678,13 +4678,13 @@ mod tests {
     }
 
     /// Pin of the synthetic epoch.
-    fn synthetic_pin() -> ChainEpochPin {
-        ChainEpochPin::new(BlockHeight::new(42), BlockHash::from_bytes([0x11; 32]))
+    fn synthetic_pin() -> VisibleTipPin {
+        VisibleTipPin::new(BlockHeight::new(42), BlockHash::from_bytes([0x11; 32]))
     }
 
     /// Pin of another chain at the synthetic epoch's height.
-    fn foreign_pin() -> ChainEpochPin {
-        ChainEpochPin::new(BlockHeight::new(42), BlockHash::from_bytes([0x99; 32]))
+    fn foreign_pin() -> VisibleTipPin {
+        VisibleTipPin::new(BlockHeight::new(42), BlockHash::from_bytes([0x99; 32]))
     }
 
     fn synthetic_chain_view(network: Network) -> chain::ChainView {
@@ -4737,7 +4737,7 @@ mod tests {
 
     fn synthetic_selector_response_results(
         expected_network: Network,
-        expected_pin: Option<ChainEpochPin>,
+        expected_pin: Option<VisibleTipPin>,
         requested_selector: BlockSelector,
         chain_view: chain::ChainView,
         block_id: chain::BlockId,
@@ -5786,7 +5786,7 @@ mod tests {
     /// error.
     async fn decode_compact_block_range(
         chunks: Vec<Result<chain::CompactBlocksInRangeChunk, IndexerError>>,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Vec<Result<BlockHeight, IndexerError>> {
         decode_compact_block_range_over(
             BlockHeightRange::inclusive(BlockHeight::new(40), BlockHeight::new(41)),
@@ -5799,7 +5799,7 @@ mod tests {
     async fn decode_compact_block_range_over(
         block_range: BlockHeightRange,
         chunks: Vec<Result<chain::CompactBlocksInRangeChunk, IndexerError>>,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Vec<Result<BlockHeight, IndexerError>> {
         let compact_blocks = compact_range_stream(
             Box::pin(futures_util::stream::iter(

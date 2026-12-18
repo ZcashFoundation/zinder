@@ -5,13 +5,14 @@ use zinder_core::history::CompactBlockWitness;
 use zinder_proto::{
     MAX_COMPACT_WITNESS_PAGE_BLOCKS, MAX_COMPACT_WITNESS_PAGE_BYTES,
     v1::chain,
-    wire::{chain_epoch_pin_message, decode_compact_witness},
+    wire::{decode_compact_witness, visible_tip_pin_message},
 };
 
 use super::{RemoteChainIndex, chain_epoch_from_chain_view_with_pin};
 use crate::{
-    AuthenticatedScan, BlockHeight, BlockHeightRange, Capability, ChainEpochPin, ChainIndex,
-    CompactBlock, CompactPool, CompactRangeQuery, HistoryAnchor, IndexerError, history::ScanInputs,
+    AuthenticatedScan, BlockHeight, BlockHeightRange, Capability, ChainIndex, CompactBlock,
+    CompactPool, CompactRangeQuery, HistoryAnchor, IndexerError, VisibleTipPin,
+    history::ScanInputs,
 };
 
 const REQUIRED: &[Capability] = &[
@@ -31,7 +32,7 @@ impl RemoteChainIndex {
         range: BlockHeightRange,
         heights: [BlockHeight; 2],
         anchor: &HistoryAnchor,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<AuthenticatedScan, IndexerError> {
         let (epoch, proof) = self
             .history_proof_with_epoch(anchor.block(), &heights, at_epoch, REQUIRED)
@@ -57,7 +58,7 @@ impl RemoteChainIndex {
     async fn shielded_blocks(
         &self,
         range: BlockHeightRange,
-        pin: ChainEpochPin,
+        pin: VisibleTipPin,
     ) -> Result<Vec<CompactBlock>, IndexerError> {
         let query = CompactRangeQuery {
             pools: vec![
@@ -89,7 +90,7 @@ impl RemoteChainIndex {
     async fn witnesses(
         &self,
         range: BlockHeightRange,
-        pin: ChainEpochPin,
+        pin: VisibleTipPin,
     ) -> Result<Vec<CompactBlockWitness>, IndexerError> {
         let admitted = self.require_capabilities_channel(REQUIRED).await?;
         let mut expected = range.into_iter().peekable();
@@ -108,7 +109,7 @@ impl RemoteChainIndex {
                     chain::CompactBlockWitnessesRequest {
                         start_height,
                         end_height,
-                        at_visible_tip: Some(chain_epoch_pin_message(pin)),
+                        at_visible_tip: Some(visible_tip_pin_message(pin)),
                     },
                     async |client, request| {
                         client

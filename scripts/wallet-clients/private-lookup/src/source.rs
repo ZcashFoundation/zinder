@@ -10,7 +10,7 @@ use std::net::SocketAddrV4;
 use tokio_stream::StreamExt;
 use zakura_pir_publisher::transparent::filter::BlockHash;
 use zinder_client::{
-    BlockHeight, BlockHeightRange, BlockSelector, ChainEpochPin, ChainSnapshot, CompactBlock,
+    BlockHeight, BlockHeightRange, BlockSelector, VisibleTipPin, ChainSnapshot, CompactBlock,
     Network, RemoteChainIndex, TxStatus,
 };
 use zinder_source::{NodeAuth, ZebraJsonRpcSource};
@@ -30,7 +30,7 @@ struct Readiness {
 }
 
 impl Readiness {
-    fn confirms(&self, pin: ChainEpochPin, node_hash: zinder_client::BlockHash) -> bool {
+    fn confirms(&self, pin: VisibleTipPin, node_hash: zinder_client::BlockHash) -> bool {
         self.mode == "index"
             && self.network == "zcash-regtest"
             && self.status == "ready"
@@ -68,7 +68,7 @@ impl WriterReadiness {
         })
     }
 
-    pub async fn check(&self, pin: ChainEpochPin) -> Result<()> {
+    pub async fn check(&self, pin: VisibleTipPin) -> Result<()> {
         let response = self.client.get(&self.readiness).send().await?;
         ensure!(response.status() == 200, "Regtest index is not ready");
         let ready: Readiness = serde_json::from_slice(&response.bytes().await?)?;
@@ -140,10 +140,10 @@ impl Chain {
         Ok(())
     }
 
-    pub fn pin(&self) -> Option<ChainEpochPin> {
+    pub fn pin(&self) -> Option<VisibleTipPin> {
         self.blocks
             .last()
-            .map(|b| ChainEpochPin::new(b.height(), b.block_hash()))
+            .map(|b| VisibleTipPin::new(b.height(), b.block_hash()))
     }
 
     async fn agrees(
@@ -257,7 +257,7 @@ pub(crate) struct Changes {
     pub common: u64,
     pub blocks: Vec<CompactBlock>,
     pub bodies: Bodies,
-    pub pin: ChainEpochPin,
+    pub pin: VisibleTipPin,
     pub settled: u64,
     pub settled_hash: BlockHash,
 }
@@ -269,7 +269,7 @@ mod tests {
     #[test]
     fn a_ready_reader_cannot_substitute_for_the_writer_at_the_same_height() {
         let hash = zinder_client::BlockHash::from_bytes([1; 32]);
-        let pin = ChainEpochPin::new(BlockHeight::new(100), hash);
+        let pin = VisibleTipPin::new(BlockHeight::new(100), hash);
         let mut response = Readiness {
             mode: "index".into(),
             network: "zcash-regtest".into(),

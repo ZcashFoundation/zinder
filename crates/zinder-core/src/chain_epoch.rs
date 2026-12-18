@@ -252,8 +252,8 @@ pub struct ChainEpoch {
 impl ChainEpoch {
     /// Returns the pin that names this epoch on any reader of its network.
     #[must_use]
-    pub const fn pin(&self) -> ChainEpochPin {
-        ChainEpochPin::new(self.visible_tip_height, self.visible_tip_hash)
+    pub const fn pin(&self) -> VisibleTipPin {
+        VisibleTipPin::new(self.visible_tip_height, self.visible_tip_hash)
     }
 }
 
@@ -265,14 +265,14 @@ impl ChainEpoch {
 /// same chain on every reader. A reader answers a pin from its current or a
 /// retained epoch with this exact tip, or refuses it.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct ChainEpochPin {
+pub struct VisibleTipPin {
     /// Visible tip height of the pinned epoch.
     pub visible_tip_height: BlockHeight,
     /// Visible tip hash of the pinned epoch.
     pub visible_tip_hash: BlockHash,
 }
 
-impl ChainEpochPin {
+impl VisibleTipPin {
     /// Creates a pin from an epoch's visible tip height and hash.
     #[must_use]
     pub const fn new(visible_tip_height: BlockHeight, visible_tip_hash: BlockHash) -> Self {

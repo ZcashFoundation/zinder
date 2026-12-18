@@ -131,7 +131,7 @@ pub async fn verified_boundaries(
     before: BlockHeight,
     through: BlockHeight,
     trusted: &HistoryAnchor,
-    pin: zinder_client::ChainEpochPin,
+    pin: zinder_client::VisibleTipPin,
 ) -> Result<Vec<VerifiedTreeState>, IndexerError> {
     const _: () = assert!(zinder_client::MAX_HISTORY_PROOF_LEAVES >= 2);
     index.verified_tree_states_at(&[before, through], trusted, Some(pin)).await

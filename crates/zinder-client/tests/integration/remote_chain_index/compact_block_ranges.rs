@@ -25,8 +25,8 @@ use tonic::{
     transport::Server,
 };
 use zinder_client::{
-    BOUNDED_RANGE_MAX_BLOCKS, BlockHeight, BlockHeightRange, ChainEpochPin, ChainIndex,
-    CompactRangeQuery, IndexerError, Network, RemoteChainIndex, RemoteOpenOptions,
+    BOUNDED_RANGE_MAX_BLOCKS, BlockHeight, BlockHeightRange, ChainIndex, CompactRangeQuery,
+    IndexerError, Network, RemoteChainIndex, RemoteOpenOptions, VisibleTipPin,
 };
 use zinder_proto::{
     capabilities::{
@@ -144,10 +144,10 @@ impl TestChain {
 }
 
 /// Pin of the endpoint's opening epoch.
-fn opening_pin() -> Result<ChainEpochPin> {
+fn opening_pin() -> Result<VisibleTipPin> {
     let chain = TestChain::default();
     let tip = chain.block_id(VISIBLE_TIP, EPOCH_ID)?;
-    Ok(ChainEpochPin::new(tip.height, tip.hash))
+    Ok(VisibleTipPin::new(tip.height, tip.hash))
 }
 
 fn expired_pin() -> Status {

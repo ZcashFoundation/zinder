@@ -19,8 +19,8 @@ use tokio::{
 };
 use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
 use zinder_core::{
-    BlockHeight, BlockId, ChainEpoch, ChainEpochId, ChainEpochPin, Network,
-    NetworkUpgradeActivations,
+    BlockHeight, BlockId, ChainEpoch, ChainEpochId, Network, NetworkUpgradeActivations,
+    VisibleTipPin,
 };
 use zinder_store::{
     CanonicalActivationSchedule, CanonicalEventFence, RawBlobRetention, ServedTreeState,
@@ -838,7 +838,7 @@ impl PublishedPairs {
     /// qualifies.
     fn chain_epoch_id_for_pin(
         &self,
-        pin: ChainEpochPin,
+        pin: VisibleTipPin,
         chain_epoch_id: Option<ChainEpochId>,
         now: Instant,
         retention: EpochPinRetention,
@@ -1050,7 +1050,7 @@ impl WalletServingPairSlot {
     #[must_use]
     pub(crate) fn chain_epoch_id_for_pin(
         &self,
-        pin: ChainEpochPin,
+        pin: VisibleTipPin,
         chain_epoch_id: Option<ChainEpochId>,
     ) -> Option<ChainEpochId> {
         self.published.load().chain_epoch_id_for_pin(
@@ -1375,7 +1375,7 @@ mod tests {
 
     use tokio::time::Instant;
     use zinder_core::{
-        BlockHash, BlockHeight, ChainEpochPin, Network, NetworkUpgradeActivations, TransactionId,
+        BlockHash, BlockHeight, Network, NetworkUpgradeActivations, TransactionId, VisibleTipPin,
     };
     use zinder_store::RawBlobRetention;
     use zinder_testkit::{
@@ -1661,7 +1661,7 @@ mod tests {
             Some(current.chain_epoch().id)
         );
         let initial_tip = initial.chain_epoch();
-        let other_chain = ChainEpochPin::new(
+        let other_chain = VisibleTipPin::new(
             initial_tip.visible_tip_height,
             BlockHash::from_bytes([0xee; 32]),
         );

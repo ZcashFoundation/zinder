@@ -15,11 +15,11 @@ use zinder_canonical_facts::{
 };
 use zinder_core::{
     BlockHash, BlockHeight, BlockHeightRange, BlockId, BlockSelector, CanonicalHistoryBounds,
-    ChainEpoch, ChainEpochId, ChainEpochPin, ChainValuePoolsAtTip, CompactBlockNullifiers,
-    CompactPool, MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MinedTransaction,
-    MinedTransactionChainContext, NetworkUpgradeActivations, RawTransactionBytes, StandardFee,
-    TransactionId, TransparentAddressBalance, TransparentAddressTxIndexArtifact,
-    TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus, TxStatus,
+    ChainEpoch, ChainEpochId, ChainValuePoolsAtTip, CompactBlockNullifiers, CompactPool,
+    MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MinedTransaction, MinedTransactionChainContext,
+    NetworkUpgradeActivations, RawTransactionBytes, StandardFee, TransactionId,
+    TransparentAddressBalance, TransparentAddressTxIndexArtifact, TransparentLockHash,
+    TransparentOutPoint, TransparentOutpointSpendStatus, TxStatus, VisibleTipPin,
 };
 use zinder_proto::capabilities::{
     self, CHAIN_BROADCAST_TRANSACTION_V1, CHAIN_READ_FULL_BLOCK_AT_V1,
@@ -1575,7 +1575,7 @@ where
 
     fn chain_epoch_id_for_pin(
         &self,
-        pin: ChainEpochPin,
+        pin: VisibleTipPin,
         chain_epoch_id: Option<ChainEpochId>,
     ) -> Option<ChainEpochId> {
         self.serving_pair_slot

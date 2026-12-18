@@ -17,7 +17,7 @@ use tonic::{Code, Status};
 use tonic_types::{ErrorDetails, StatusExt as _};
 #[cfg(feature = "grpc")]
 use zinder_core::wire::{decode_rpc_block_hash_hex, encode_rpc_block_hash_hex};
-use zinder_core::{BlockHash, BlockHeight, ChainEpoch, ChainEpochId, ChainEpochPin};
+use zinder_core::{BlockHash, BlockHeight, ChainEpoch, ChainEpochId, VisibleTipPin};
 
 #[cfg(feature = "grpc")]
 use crate::error_policy::{ZINDER_ERROR_DOMAIN, status_with_reason_and_metadata};
@@ -75,8 +75,8 @@ impl TransactionAbsence {
 
     /// Returns the pin that names the searched epoch on any reader.
     #[must_use]
-    pub const fn pin(&self) -> ChainEpochPin {
-        ChainEpochPin::new(self.visible_tip_height, self.visible_tip_hash)
+    pub const fn pin(&self) -> VisibleTipPin {
+        VisibleTipPin::new(self.visible_tip_height, self.visible_tip_hash)
     }
 
     /// Encodes this verdict as a `NOT_FOUND` status with reason

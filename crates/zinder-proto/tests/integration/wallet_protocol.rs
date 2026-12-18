@@ -3122,28 +3122,28 @@ fn transaction_absence_survives_status_detail_bytes() -> eyre::Result<()> {
 
 #[test]
 fn visible_tip_pins_round_trip_through_prost() -> eyre::Result<()> {
-    use zinder_core::ChainEpochPin;
-    use zinder_proto::wire::{chain_epoch_pin_from_message, chain_epoch_pin_message};
+    use zinder_core::VisibleTipPin;
+    use zinder_proto::wire::{visible_tip_pin_from_message, visible_tip_pin_message};
 
-    let pin = ChainEpochPin::new(BlockHeight::new(42), BlockHash::from_bytes([0x42; 32]));
+    let pin = VisibleTipPin::new(BlockHeight::new(42), BlockHash::from_bytes([0x42; 32]));
     let request = wallet::TransparentOutpointSpendStatusRequest {
         outpoints: Vec::new(),
         at_epoch_id: None,
-        at_visible_tip: Some(chain_epoch_pin_message(pin)),
+        at_visible_tip: Some(visible_tip_pin_message(pin)),
     };
     let decoded = round_trip(&request)?;
     assert_eq!(decoded, request);
     let visible_tip = decoded
         .at_visible_tip
         .ok_or_else(|| eyre!("at_visible_tip missing"))?;
-    assert_eq!(chain_epoch_pin_from_message(&visible_tip)?, pin);
+    assert_eq!(visible_tip_pin_from_message(&visible_tip)?, pin);
 
     let request = chain::SubtreeRootsRequest {
         shielded_protocol: chain::ShieldedProtocol::Orchard as i32,
         start_index: 3,
         max_entries: 8,
         at_epoch_id: Some(7),
-        at_visible_tip: Some(chain_epoch_pin_message(pin)),
+        at_visible_tip: Some(visible_tip_pin_message(pin)),
     };
     assert_eq!(round_trip(&request)?, request);
 
@@ -3151,7 +3151,7 @@ fn visible_tip_pins_round_trip_through_prost() -> eyre::Result<()> {
         height: 42,
         hash: "not hex".to_owned(),
     };
-    assert!(chain_epoch_pin_from_message(&malformed).is_err());
+    assert!(visible_tip_pin_from_message(&malformed).is_err());
     Ok(())
 }
 
