@@ -12,8 +12,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use zinder_core::{BlockHash, ChainEpochId, wire::encode_zinder_native_chain_name};
 use zinder_postgres::{
-    PostgresCanonicalReader as PgCanonicalReader, PostgresCanonicalSnapshot, PostgresReaderConfig,
-    PostgresStoreError, PostgresWriterFenceStatus, PostgresWriterUpgradePark,
+    PostgresCanonicalSnapshot, PostgresReaderConfig, PostgresSnapshotReader, PostgresStoreError,
+    PostgresWriterFenceStatus, PostgresWriterUpgradePark,
 };
 use zinder_proto::v1::explorer::explorer_query_server::SERVICE_NAME;
 use zinder_query::{
@@ -39,7 +39,7 @@ use crate::{
 
 struct PostgresSlotState {
     config: PostgresReaderConfig,
-    reader: Option<PgCanonicalReader>,
+    reader: Option<PostgresSnapshotReader>,
     writer_freshness: PostgresWriterFreshnessSlot,
     last_epoch_key: Option<(ChainEpochId, BlockHash)>,
     last_active_lease_at: Option<Instant>,
@@ -251,7 +251,7 @@ fn build_slot_state(
     let pool_cfg = build_postgres_pool_config(pg_settings);
     let blob_store = build_segment_blob_store(seg_settings)?;
     let reader_cfg = PostgresReaderConfig::new(pool_cfg, blob_store, explorer_config.network);
-    PgCanonicalReader::validate_config(&reader_cfg)?;
+    PostgresSnapshotReader::validate_config(&reader_cfg)?;
     Ok(PostgresSlotState {
         config: reader_cfg,
         reader: None,
@@ -436,7 +436,7 @@ async fn read_or_open_snapshot(
     if let Some(reader) = state.reader.as_ref() {
         return reader.refresh_snapshot().await;
     }
-    let (reader, snapshot, fence) = PgCanonicalReader::open(state.config.clone()).await?;
+    let (reader, snapshot, fence) = PostgresSnapshotReader::open(state.config.clone()).await?;
     state
         .writer_freshness
         .store(Some(Arc::new(reader.mempool_reader())));

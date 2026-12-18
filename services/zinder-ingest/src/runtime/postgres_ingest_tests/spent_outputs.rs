@@ -7,7 +7,7 @@ use eyre::eyre;
 use tokio_util::sync::CancellationToken;
 use zinder_core::{BlockHeight, BlockHeightRange, BlockId, TransparentLock, UnixTimestampMillis};
 use zinder_postgres::{
-    PostgresCanonicalReader, PostgresCanonicalSnapshot, PostgresSpentOutputSource,
+    PostgresCanonicalSnapshot, PostgresSnapshotReader, PostgresSpentOutputSource,
     PostgresWriterConfig,
 };
 use zinder_runtime::{ComposedReadiness, Readiness};
@@ -57,7 +57,7 @@ async fn postgres_records_the_spent_outputs_rocksdb_records() -> eyre::Result<()
     .await?;
 
     let (_temporary, rocksdb) = recorded_rocksdb_store(&chain).await?;
-    let (reader, postgres, _) = PostgresCanonicalReader::open(reader_config(&config)).await?;
+    let (reader, postgres, _) = PostgresSnapshotReader::open(reader_config(&config)).await?;
     assert_eq!(
         postgres.spent_outputs_recorded_through().await?,
         rocksdb.spent_outputs_recorded_through()?,
@@ -164,7 +164,7 @@ async fn recorded_through_is(
     {
         return Ok(false);
     }
-    let (_reader, snapshot, _) = PostgresCanonicalReader::open(reader_config(config)).await?;
+    let (_reader, snapshot, _) = PostgresSnapshotReader::open(reader_config(config)).await?;
     Ok(snapshot.spent_outputs_recorded_through().await? == Some(height))
 }
 

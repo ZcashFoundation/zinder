@@ -165,7 +165,7 @@ impl HistoryStore for PostgresHistoryStore {
             Arc::clone(&self.blob_store),
             self.activations.network(),
         );
-        let (_, snapshot, _) = zinder_postgres::PostgresCanonicalReader::open(config).await?;
+        let (_, snapshot, _) = zinder_postgres::PostgresSnapshotReader::open(config).await?;
         Ok(Arc::new(PostgresCanonicalReader::new(snapshot)))
     }
 }

@@ -3292,7 +3292,7 @@ a later epoch, so even a matching hash cannot confirm that epoch. The
 original pin remains usable once the replica catches up.
 
 To pair a canonical snapshot with a lagging wallet projection at an older epoch
-`E_w`, `PostgresCanonicalReader` also provides `open_at_epoch`,
+`E_w`, `PostgresSnapshotReader` also provides `open_at_epoch`,
 `open_at_epoch_with_reorg_policy`, and `snapshot_at_epoch`. In one
 `REPEATABLE READ` transaction, the reader checks `store_metadata` and
 `chain_epoch` at `E_w` (returning `StoreNotReady` when `E_w` exceeds

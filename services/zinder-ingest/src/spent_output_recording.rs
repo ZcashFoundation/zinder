@@ -30,7 +30,7 @@ use tokio::{runtime::Handle, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use zinder_core::{BlockHeight, NetworkUpgradeActivations};
 use zinder_postgres::{
-    PostgresCanonicalReader, PostgresReaderConfig, PostgresSpentOutputSource,
+    PostgresReaderConfig, PostgresSnapshotReader, PostgresSpentOutputSource,
     PostgresSpentOutputWriter, PostgresStoreError,
 };
 use zinder_store::{
@@ -399,14 +399,14 @@ impl SecondaryRuns {
 /// after a read refuses its admission.
 struct PostgresRuns {
     config: PostgresReaderConfig,
-    reader: Option<PostgresCanonicalReader>,
+    reader: Option<PostgresSnapshotReader>,
     runtime: Handle,
 }
 
 impl PostgresRuns {
     fn read_next_run(
         &self,
-        reader: &PostgresCanonicalReader,
+        reader: &PostgresSnapshotReader,
         resolver: &mut SpentOutputResolver,
     ) -> Result<NextRun, PostgresStoreError> {
         let (snapshot, _) = self.runtime.block_on(reader.refresh_snapshot())?;
@@ -442,7 +442,7 @@ impl RunSource for PostgresRuns {
         } else {
             let (reader, _, _) = self
                 .runtime
-                .block_on(PostgresCanonicalReader::open(self.config.clone()))
+                .block_on(PostgresSnapshotReader::open(self.config.clone()))
                 .map_err(unavailable)?;
             reader
         };

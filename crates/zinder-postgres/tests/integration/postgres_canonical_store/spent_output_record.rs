@@ -160,7 +160,7 @@ async fn replace_blocks_4_and_5(
 /// snapshot of the new tip.
 async fn append_and_record_block_6(
     writer: &mut PostgresCanonicalWriter,
-    reader: &PostgresCanonicalReader,
+    reader: &PostgresSnapshotReader,
     activations: &NetworkUpgradeActivations,
     parent: BlockHash,
     settled_tip: BlockId,
@@ -193,7 +193,7 @@ async fn the_record_extends_only_the_stored_chain_and_a_replacement_deletes_it()
     let (mut writer, hashes) = four_block_store(writer_config(&env), &activations).await?;
     let recorder = writer.spent_output_writer();
     let (reader, before, _) =
-        PostgresCanonicalReader::open(env.reader_config(network, true)).await?;
+        PostgresSnapshotReader::open(env.reader_config(network, true)).await?;
     assert_eq!(
         before.history_bounds().first_available_height(),
         BlockHeight::new(1)
@@ -262,7 +262,7 @@ async fn a_commit_whose_response_never_arrives_fails_at_its_deadline() -> Result
     let (env, proxy, writer) = stalled_writer("spent_output_stalled_commit").await?;
     let network = sample_regtest_upgrade_activations().network();
     let (reader, snapshot, _) =
-        PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
+        PostgresSnapshotReader::open(env.reader_config(network, false)).await?;
     let range = next_spent_output_run_range(
         None,
         snapshot.history_bounds().first_available_height(),
@@ -354,7 +354,7 @@ async fn a_slow_commit_holds_no_fence_and_checks_the_run_again() -> Result<()> {
     let (mut writer, hashes) = four_block_store(writer_config(&env), &activations).await?;
     let recorder = writer.spent_output_writer();
     let (reader, before, _) =
-        PostgresCanonicalReader::open(env.reader_config(activations.network(), true)).await?;
+        PostgresSnapshotReader::open(env.reader_config(activations.network(), true)).await?;
     let stale = resolve(&before, (1, 4)).await?;
 
     let held = HeldRecordHeight::hold(&env, 4).await?;
@@ -415,7 +415,7 @@ async fn a_commit_stalled_on_the_fence_lets_the_writer_renew() -> Result<()> {
     let activations = sample_regtest_upgrade_activations();
     let (writer, _) = four_block_store(config, &activations).await?;
     let (reader, snapshot, _) =
-        PostgresCanonicalReader::open(env.reader_config(activations.network(), true)).await?;
+        PostgresSnapshotReader::open(env.reader_config(activations.network(), true)).await?;
     let run = resolve(&snapshot, (1, 4)).await?;
     writer.renew_lease().await?;
 

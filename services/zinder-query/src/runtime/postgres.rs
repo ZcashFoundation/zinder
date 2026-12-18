@@ -14,7 +14,7 @@ use tokio::{net::TcpListener, task::JoinHandle, time::Instant};
 use tokio_util::sync::CancellationToken;
 use zinder_core::wire::encode_zinder_native_chain_name;
 use zinder_postgres::{
-    PostgresCanonicalReader as PgCanonicalReader, PostgresCanonicalSnapshot, PostgresMempoolReader,
+    PostgresCanonicalSnapshot, PostgresMempoolReader, PostgresSnapshotReader,
     PostgresWalletSnapshot, PostgresWriterFenceStatus,
 };
 use zinder_runtime::{
@@ -270,7 +270,7 @@ impl PostgresPairRefresh {
 /// The reader and fence that publish each refreshed canonical-only snapshot as
 /// the served pair.
 struct ChainIndexPairRefresh {
-    pg_reader: PgCanonicalReader,
+    pg_reader: PostgresSnapshotReader,
     fence: PostgresWriterFenceStatus,
     served: PostgresCanonicalSnapshot,
     pair_updater: WalletServingPairUpdater,
@@ -302,7 +302,7 @@ impl ChainIndexPairRefresh {
 
 /// The readers and fence that converge and publish canonical+wallet pairs.
 struct WalletPairRefresh {
-    pg_reader: PgCanonicalReader,
+    pg_reader: PostgresSnapshotReader,
     wallet_snapshot: PostgresWalletSnapshot,
     head_fence: PostgresWriterFenceStatus,
     attestation_deadline: Option<Instant>,

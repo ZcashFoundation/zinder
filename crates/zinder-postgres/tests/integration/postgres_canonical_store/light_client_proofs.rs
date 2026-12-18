@@ -441,8 +441,7 @@ async fn open_snapshot(
     full_blocks: bool,
 ) -> Result<PostgresCanonicalSnapshot> {
     let (_, snapshot, _) =
-        PostgresCanonicalReader::open(env.reader_config(Network::ZcashRegtest, full_blocks))
-            .await?;
+        PostgresSnapshotReader::open(env.reader_config(Network::ZcashRegtest, full_blocks)).await?;
     Ok(snapshot)
 }
 
@@ -568,7 +567,7 @@ async fn public_network_proofs_keep_activation_headers_and_check_shortened_rows(
         )
         .await?;
     let (_, snapshot, _) =
-        PostgresCanonicalReader::open(env.reader_config(Network::ZcashTestnet, false)).await?;
+        PostgresSnapshotReader::open(env.reader_config(Network::ZcashTestnet, false)).await?;
     let plan = HistoryProofPlan::new(
         &chain.activations,
         anchor,
@@ -689,7 +688,7 @@ async fn proofs_reuse_checked_activation_headers_without_admitting_raw_bodies() 
         blob_store: Arc::clone(&probe) as Arc<dyn SegmentBlobStore>,
         ..env.reader_config(Network::ZcashRegtest, true)
     };
-    let (_, snapshot, _) = PostgresCanonicalReader::open(config).await?;
+    let (_, snapshot, _) = PostgresSnapshotReader::open(config).await?;
     let reads = || probe.calls[0].load(Ordering::SeqCst);
     let anchor = (Branch::Main, BASELINE_TIP);
     let wrong = BlockId::new(
@@ -1023,13 +1022,13 @@ async fn schema_11_and_missing_proof_tables_are_refused_by_admission() -> Result
         .release_lease()
         .await?;
     let reader_config = || env.reader_config(Network::ZcashRegtest, false);
-    PostgresCanonicalReader::open(reader_config()).await?;
+    PostgresSnapshotReader::open(reader_config()).await?;
     let lease_term = "SELECT lease_term FROM {schema}.canonical_writer_fence";
     let term = env.count_query(lease_term).await?;
 
     execute_sql(&env, "DROP TABLE {schema}.light_client_proof").await??;
     assert_refused(
-        PostgresCanonicalReader::open(reader_config()).await,
+        PostgresSnapshotReader::open(reader_config()).await,
         "light_client_proof",
     );
     assert_refused(
@@ -1073,7 +1072,7 @@ async fn proof_metadata_after_a_checkpoint_is_refused() -> Result<()> {
     )
     .await??;
     assert_refused(
-        PostgresCanonicalReader::open(env.reader_config(Network::ZcashRegtest, false)).await,
+        PostgresSnapshotReader::open(env.reader_config(Network::ZcashRegtest, false)).await,
         "checkpoint",
     );
     assert_refused(

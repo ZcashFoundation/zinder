@@ -7,7 +7,7 @@
 //! 1. Read the wallet projection's `READY` source position `E_w` from
 //!    [`zinder_postgres::PostgresWalletSnapshot`].
 //! 2. Open the canonical snapshot at that exact epoch via
-//!    [`zinder_postgres::PostgresCanonicalReader::snapshot_at_epoch`].
+//!    [`zinder_postgres::PostgresSnapshotReader::snapshot_at_epoch`].
 //! 3. Construct and validate [`WalletServingReadPair::new`] over
 //!    `(PostgresCanonicalReader, PostgresWalletReader)` and publish it into
 //!    [`WalletServingPairSlot`].
@@ -36,8 +36,8 @@ use tokio::{task::JoinHandle, time::Instant};
 use tokio_util::sync::CancellationToken;
 use zinder_core::{ChainEpoch, ChainEpochId, Network};
 use zinder_postgres::{
-    PostgresCanonicalReader as PgCanonicalReader, PostgresCanonicalSnapshot, PostgresPoolConfig,
-    PostgresReaderConfig, PostgresStoreError, PostgresWalletSnapshot, PostgresWriterFenceStatus,
+    PostgresCanonicalSnapshot, PostgresPoolConfig, PostgresReaderConfig, PostgresSnapshotReader,
+    PostgresStoreError, PostgresWalletSnapshot, PostgresWriterFenceStatus,
     PostgresWriterUpgradePark,
 };
 use zinder_runtime::{ReadinessCause, ReadinessState};
@@ -289,7 +289,7 @@ fn publish_schema_mismatch(readiness: &WalletServingReadiness) {
 /// Initial converged `PostgreSQL` canonical and wallet-projection state.
 pub struct OpenedPostgresWalletPair {
     /// Admitted `PostgreSQL` canonical reader.
-    pub canonical_reader: PgCanonicalReader,
+    pub canonical_reader: PostgresSnapshotReader,
     /// Admitted `PostgreSQL` wallet snapshot pinned at the initial pair.
     pub wallet_snapshot: PostgresWalletSnapshot,
     /// Converged initial serving pair.
@@ -305,7 +305,7 @@ pub struct OpenedPostgresWalletPair {
 /// Parameters for [`spawn_postgres_wallet_refresh`].
 pub struct PostgresWalletRefresh {
     /// Admitted `PostgreSQL` canonical reader.
-    pub canonical_reader: PgCanonicalReader,
+    pub canonical_reader: PostgresSnapshotReader,
     /// Wallet snapshot pinned at the currently served pair.
     pub wallet_snapshot: PostgresWalletSnapshot,
     /// Canonical writer fence observed at startup.
@@ -440,7 +440,7 @@ pub fn spawn_postgres_wallet_refresh(
 }
 
 struct WalletRefreshState {
-    canonical_reader: PgCanonicalReader,
+    canonical_reader: PostgresSnapshotReader,
     wallet_snapshot: PostgresWalletSnapshot,
     serving_slot: WalletServingPairUpdater,
     rejections: PairRejectionTracker,
@@ -747,7 +747,7 @@ async fn open_ready_wallet_snapshot(
 }
 
 async fn refresh_canonical_for_open(
-    reader: &PgCanonicalReader,
+    reader: &PostgresSnapshotReader,
 ) -> Result<(PostgresCanonicalSnapshot, PostgresWriterFenceStatus), PostgresWalletFollowError> {
     match reader.refresh_snapshot().await {
         Ok(refreshed) => Ok(refreshed),

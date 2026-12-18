@@ -69,8 +69,8 @@ async fn build_released(slug: &str) -> Result<PostgresTestEnv> {
 
 async fn open_reader(
     config: PostgresReaderConfig,
-) -> Result<(PostgresCanonicalReader, PostgresCanonicalSnapshot)> {
-    let (reader, snapshot, _) = PostgresCanonicalReader::open(config).await?;
+) -> Result<(PostgresSnapshotReader, PostgresCanonicalSnapshot)> {
+    let (reader, snapshot, _) = PostgresSnapshotReader::open(config).await?;
     Ok((reader, snapshot))
 }
 

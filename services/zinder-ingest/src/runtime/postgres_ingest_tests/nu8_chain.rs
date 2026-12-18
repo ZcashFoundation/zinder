@@ -11,7 +11,7 @@ use zinder_core::{
     CommitmentTreeFrontiers, Network, TransparentInputFact, TransparentLock,
     wire::encode_rpc_block_hash_hex,
 };
-use zinder_postgres::{PostgresCanonicalReader, PostgresReaderConfig, PostgresWriterConfig};
+use zinder_postgres::{PostgresReaderConfig, PostgresSnapshotReader, PostgresWriterConfig};
 use zinder_runtime::{ComposedReadiness, Readiness};
 use zinder_store::{ChainEventStreamFamily, light_client_proofs::HistoryProofPlan};
 use zinder_testkit::{
@@ -58,7 +58,7 @@ async fn postgres_ingest_follows_the_nu8_chain_and_stores_its_post_quantum_coins
     })
     .await?;
 
-    let (reader, snapshot, _) = PostgresCanonicalReader::open(reader_config(&config)).await?;
+    let (reader, snapshot, _) = PostgresSnapshotReader::open(reader_config(&config)).await?;
     let heights = (NU8_ACTIVATION_HEIGHT.value()..=tip.height.value())
         .map(BlockHeight::new)
         .collect::<Vec<_>>();
@@ -132,7 +132,7 @@ async fn postgres_ingest_keeps_light_client_proofs_through_construction_and_foll
     })
     .await?;
 
-    let (reader, snapshot, _) = PostgresCanonicalReader::open(reader_config(&config)).await?;
+    let (reader, snapshot, _) = PostgresSnapshotReader::open(reader_config(&config)).await?;
     assert!(snapshot.light_client_proofs());
     for height in (1..=tip.height.value()).map(BlockHeight::new) {
         let raw_block = chain
@@ -301,7 +301,7 @@ async fn visible_tip_is(config: &PostgresWriterConfig, tip: BlockId) -> eyre::Re
     if !zinder_postgres::probe_ready_store(&config.pool, Network::ZcashRegtest).await? {
         return Ok(false);
     }
-    let (_reader, snapshot, _) = PostgresCanonicalReader::open(reader_config(config)).await?;
+    let (_reader, snapshot, _) = PostgresSnapshotReader::open(reader_config(config)).await?;
     let epoch = snapshot.chain_epoch();
     Ok(BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash) == tip)
 }
@@ -434,7 +434,7 @@ async fn ingest_resumes_after_losing_a_durable_append_acknowledgement() -> eyre:
     }
 
     // Keep ingest paused while an independent reader confirms what survived the disconnect.
-    let (reader, snapshot, before) = PostgresCanonicalReader::open(reader_config(&config)).await?;
+    let (reader, snapshot, before) = PostgresSnapshotReader::open(reader_config(&config)).await?;
     let original_term = before
         .lease_term
         .ok_or_else(|| eyre!("missing writer lease"))?;
@@ -444,7 +444,7 @@ async fn ingest_resumes_after_losing_a_durable_append_acknowledgement() -> eyre:
     drop(reader);
     timeout(deadline, run).await??;
 
-    let (reader, snapshot, after) = PostgresCanonicalReader::open(reader_config(&config)).await?;
+    let (reader, snapshot, after) = PostgresSnapshotReader::open(reader_config(&config)).await?;
     assert_eq!(after.lease_term, Some(original_term + 1));
     assert_eq!(snapshot.chain_epoch().visible_tip_hash, tip.hash);
     let events = snapshot

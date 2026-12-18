@@ -13,7 +13,7 @@ use zinder_core::{
     BlockHash, BlockHeight, BlockId, CommitmentTreeFrontier, CommitmentTreeFrontiers,
     NetworkUpgradeActivations, ShieldedProtocol,
 };
-use zinder_postgres::{PostgresCanonicalReader, PostgresReaderConfig, PostgresWriterConfig};
+use zinder_postgres::{PostgresReaderConfig, PostgresSnapshotReader, PostgresWriterConfig};
 use zinder_runtime::{ComposedReadiness, IngestPhase, Readiness, ReadinessCause};
 use zinder_store::{CanonicalReorgPolicy, CanonicalStoreDamage, CanonicalStoreDamageSite};
 
@@ -343,7 +343,7 @@ impl VerifiedStore {
 
     /// Returns the store damage a reader reads with the writer status.
     async fn reader_damage(&self) -> eyre::Result<Option<CanonicalStoreDamage>> {
-        let (_reader, _snapshot, fence) = PostgresCanonicalReader::open(PostgresReaderConfig::new(
+        let (_reader, _snapshot, fence) = PostgresSnapshotReader::open(PostgresReaderConfig::new(
             self.config.pool.clone(),
             Arc::clone(&self.config.blob_store),
             self.activations.network(),

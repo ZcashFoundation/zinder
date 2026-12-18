@@ -6,8 +6,7 @@ use tokio::{net::TcpListener, sync::watch, time::Instant};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use zinder_core::wire::encode_zinder_native_chain_name;
 use zinder_postgres::{
-    PostgresCanonicalReader as PgCanonicalReader, PostgresCanonicalSnapshot,
-    PostgresWriterFenceStatus,
+    PostgresCanonicalSnapshot, PostgresSnapshotReader, PostgresWriterFenceStatus,
 };
 use zinder_query::{
     ForwardedReadConfigSection, ForwardedReadLimit, PostgresCanonicalFollowError,
@@ -130,7 +129,7 @@ fn build_server_and_tasks(
     ),
     (slot, pg_reader, served_snapshot, last_active_lease_at): (
         CanonicalReaderSlot,
-        PgCanonicalReader,
+        PostgresSnapshotReader,
         PostgresCanonicalSnapshot,
         Option<Instant>,
     ),
@@ -244,7 +243,7 @@ async fn open_initial_postgres_reader(
     serving_readiness: &LightWalletServingReadiness,
 ) -> Result<
     (
-        PgCanonicalReader,
+        PostgresSnapshotReader,
         PostgresCanonicalSnapshot,
         PostgresWriterFenceStatus,
     ),
@@ -463,7 +462,7 @@ mod tests {
             PostgresReaderConfig::new(pool.clone(), Arc::clone(&blobs), schedule.network());
         let config = zinder_postgres::PostgresWriterConfig::new(pool, blobs, "mempool-tip");
         let mut writer = open_after_schema_creation(&reader_cfg, config, &schedule).await?;
-        let (reader, opening, _) = PgCanonicalReader::open(reader_cfg).await?;
+        let (reader, opening, _) = PostgresSnapshotReader::open(reader_cfg).await?;
         let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
         let driver = tokio::spawn(conn);
         verify_stale_mempool_lookup(&writer, &reader, opening.clone(), (&client, &schema)).await?;
@@ -537,7 +536,7 @@ mod tests {
 
     async fn verify_stale_mempool_lookup(
         writer: &zinder_postgres::PostgresCanonicalWriter,
-        reader: &PgCanonicalReader,
+        reader: &PostgresSnapshotReader,
         opening: PostgresCanonicalSnapshot,
         (client, schema): (&tokio_postgres::Client, &str),
     ) -> eyre::Result<()> {
@@ -619,7 +618,7 @@ mod tests {
             .await?;
         let reader_cfg =
             PostgresReaderConfig::new(pool.clone(), Arc::clone(&blobs), schedule.network());
-        let (reader, opening, _) = PgCanonicalReader::open(reader_cfg).await?;
+        let (reader, opening, _) = PostgresSnapshotReader::open(reader_cfg).await?;
         writer.release_lease().await?;
         let successor = zinder_postgres::PostgresCanonicalWriter::open_ready(
             config("successor"),
@@ -678,7 +677,7 @@ mod tests {
 
     async fn verify_mempool_tip_transition(
         writer: &mut zinder_postgres::PostgresCanonicalWriter,
-        reader: &PgCanonicalReader,
+        reader: &PostgresSnapshotReader,
         opening: PostgresCanonicalSnapshot,
         schedule: &zinder_core::NetworkUpgradeActivations,
     ) -> eyre::Result<()> {
@@ -762,7 +761,7 @@ mod tests {
 
     async fn assert_mempool_stream_waits_for_tip(
         stream: &mut crate::grpc::GrpcStream<zinder_proto::compat::lightwalletd::RawTransaction>,
-        reader: &PgCanonicalReader,
+        reader: &PostgresSnapshotReader,
         tip_tx: &watch::Sender<u64>,
     ) -> eyre::Result<()> {
         use tokio_stream::StreamExt as _;
@@ -785,7 +784,7 @@ mod tests {
 
     async fn verify_mempool_stream_during_reorg(
         writer: &mut zinder_postgres::PostgresCanonicalWriter,
-        reader: &PgCanonicalReader,
+        reader: &PostgresSnapshotReader,
         schedule: &zinder_core::NetworkUpgradeActivations,
     ) -> eyre::Result<()> {
         use tokio_stream::StreamExt as _;
@@ -867,7 +866,7 @@ mod tests {
 
     async fn verify_mempool_streams_wait_for_the_first_append_after_reorg(
         writer: &mut zinder_postgres::PostgresCanonicalWriter,
-        reader: &PgCanonicalReader,
+        reader: &PostgresSnapshotReader,
         schedule: &zinder_core::NetworkUpgradeActivations,
     ) -> eyre::Result<()> {
         use tokio_stream::StreamExt as _;
@@ -945,7 +944,7 @@ mod tests {
 
     async fn verify_mempool_stream_during_pagination(
         writer: &mut zinder_postgres::PostgresCanonicalWriter,
-        reader: &PgCanonicalReader,
+        reader: &PostgresSnapshotReader,
         schedule: &zinder_core::NetworkUpgradeActivations,
     ) -> eyre::Result<()> {
         use tokio_stream::StreamExt as _;
@@ -1197,9 +1196,12 @@ mod tests {
             "peer-health",
         );
         let _writer = build_slot_store(config, &schedule).await?;
-        let (_reader, snapshot, _) =
-            PgCanonicalReader::open(PostgresReaderConfig::new(pool, blobs, schedule.network()))
-                .await?;
+        let (_reader, snapshot, _) = PostgresSnapshotReader::open(PostgresReaderConfig::new(
+            pool,
+            blobs,
+            schedule.network(),
+        ))
+        .await?;
         let (ready_answer, answer_feed) =
             watch::channel::<ReadyAnswer>(Some((503, "insufficient peers")));
         let (ready_url, ready_server) = serve_ready_endpoint(answer_feed).await?;

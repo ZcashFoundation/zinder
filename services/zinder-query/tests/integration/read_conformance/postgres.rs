@@ -311,7 +311,7 @@ impl PostgresReaderHarness {
     fn open_reader(
         &self,
     ) -> eyre::Result<(
-        zinder_postgres::PostgresCanonicalReader,
+        zinder_postgres::PostgresSnapshotReader,
         PostgresCanonicalSnapshot,
     )> {
         let (reader, snapshot, _) = self.open_reader_with_fence()?;
@@ -326,7 +326,7 @@ impl PostgresReaderHarness {
             Arc::clone(&self.blob_store),
             self.activations.network(),
         );
-        Ok(block_on(zinder_postgres::PostgresCanonicalReader::open(
+        Ok(block_on(zinder_postgres::PostgresSnapshotReader::open(
             config,
         ))?)
     }

@@ -1,4 +1,4 @@
-//! PostgreSQL canonical store reader (`PostgresCanonicalReader`, `PostgresCanonicalSnapshot`).
+//! PostgreSQL canonical store reader (`PostgresSnapshotReader`, `PostgresCanonicalSnapshot`).
 
 use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroU32;
@@ -81,7 +81,7 @@ mod light_client_proofs;
 
 const DEFAULT_SEGMENT_INDEX_CACHE_ENTRIES: usize = usize::MAX;
 
-/// Configuration for opening [`PostgresCanonicalReader`].
+/// Configuration for opening [`PostgresSnapshotReader`].
 #[derive(Clone, Debug)]
 pub struct PostgresReaderConfig {
     /// Read pool configuration pointing at PostgreSQL primary, replica, or TLS `PgBouncer`.
@@ -94,7 +94,7 @@ pub struct PostgresReaderConfig {
     pub require_raw_blobs: bool,
     /// Smallest canonical reorg window the store may hold at admission.
     ///
-    /// [`PostgresCanonicalReader::open_with_reorg_policy`] also requires an
+    /// [`PostgresSnapshotReader::open_with_reorg_policy`] also requires an
     /// exact window.
     pub min_reorg_window_blocks: u32,
     /// Refuses a store whose block history starts above this height, as one
@@ -362,7 +362,7 @@ struct PostgresCanonicalShared {
 }
 
 /// Admitted PostgreSQL + object-storage canonical reader issuing pinned [`PostgresCanonicalSnapshot`]s.
-pub struct PostgresCanonicalReader {
+pub struct PostgresSnapshotReader {
     shared: Arc<PostgresCanonicalShared>,
 }
 
@@ -386,7 +386,7 @@ fn require_reader_window(
     Ok(())
 }
 
-impl PostgresCanonicalReader {
+impl PostgresSnapshotReader {
     /// Validates reader pool and TLS settings without opening network connections.
     pub fn validate_config(config: &PostgresReaderConfig) -> Result<(), PostgresStoreError> {
         let _pool = PostgresClientPool::new(config.pool.clone())?;

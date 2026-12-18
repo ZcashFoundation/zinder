@@ -2,7 +2,7 @@
 //!
 //! # Build State Machine
 //!
-//! 1. **Admission**: Opens the canonical store through [`zinder_postgres::PostgresCanonicalReader`]
+//! 1. **Admission**: Opens the canonical store through [`zinder_postgres::PostgresSnapshotReader`]
 //!    at a fixed [`zinder_postgres::PostgresCanonicalSnapshot`] (either the latest READY epoch or
 //!    an explicit historical `ChainEpochId`), verifies there is no recorded
 //!    canonical damage and that the replay contract matches
@@ -54,7 +54,7 @@ use zinder_canonical_facts::{
 };
 use zinder_core::{BlockHash, BlockHeight, BlockHeightRange, BlockId, ChainEpoch};
 use zinder_postgres::{
-    PostgresCanonicalReader, PostgresCanonicalSnapshot, PostgresPoolConfig, PostgresReaderConfig,
+    PostgresCanonicalSnapshot, PostgresPoolConfig, PostgresReaderConfig, PostgresSnapshotReader,
     PostgresStoreError, PostgresWalletBuildSession, PostgresWalletStore, PostgresWalletWriterFence,
     PostgresWriterFenceStatus, validate_postgres_identifier,
 };
@@ -513,7 +513,7 @@ fn validate_build_options(
         options.max_transition_logical_bytes,
     )
     .map_err(|source| PostgresWalletBuildError::Transition { source })?;
-    PostgresCanonicalReader::validate_config(&options.canonical_reader)
+    PostgresSnapshotReader::validate_config(&options.canonical_reader)
         .map_err(|source| PostgresWalletBuildError::CanonicalStore { source })?;
     let _ = validate_postgres_identifier(&options.wallet_pool.schema_name, "wallet schema name")
         .map_err(|source| PostgresWalletBuildError::WalletStore { source })?;
@@ -524,7 +524,7 @@ async fn admit_canonical_source(
     options: &PostgresWalletBuildOptions,
 ) -> Result<
     (
-        PostgresCanonicalReader,
+        PostgresSnapshotReader,
         PostgresCanonicalSnapshot,
         PostgresWriterFenceStatus,
     ),
@@ -532,8 +532,8 @@ async fn admit_canonical_source(
 > {
     let reader_cfg = options.canonical_reader.clone();
     match options.canonical_epoch {
-        Some(epoch_id) => PostgresCanonicalReader::open_at_epoch(reader_cfg, epoch_id).await,
-        None => PostgresCanonicalReader::open(reader_cfg).await,
+        Some(epoch_id) => PostgresSnapshotReader::open_at_epoch(reader_cfg, epoch_id).await,
+        None => PostgresSnapshotReader::open(reader_cfg).await,
     }
     .map_err(|source| PostgresWalletBuildError::CanonicalStore { source })
 }

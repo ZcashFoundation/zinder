@@ -35,7 +35,7 @@ async fn absent_rows_read_as_absent_under_a_backend_statement_timeout() -> Resul
     let mut reader_config =
         env.reader_config(sample_regtest_upgrade_activations().network(), false);
     reader_config.pool.database_url = env.backend_statement_timeout_url(5_000);
-    let (reader, _, _) = PostgresCanonicalReader::open(reader_config).await?;
+    let (reader, _, _) = PostgresSnapshotReader::open(reader_config).await?;
     let mempool = reader.mempool_reader();
 
     assert_eq!(mempool.writer_freshness().await?, None);
@@ -76,7 +76,7 @@ async fn the_attestation_is_read_with_the_admitted_schedule_revision() -> Result
     let mut writer = build_fee_test_writer(&env).await?;
     let activations = sample_regtest_upgrade_activations();
     let (reader, _, _) =
-        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
+        PostgresSnapshotReader::open(env.reader_config(activations.network(), false)).await?;
     let mempool = reader.mempool_reader();
     let published = writer
         .writer_freshness_publisher()
@@ -134,7 +134,7 @@ async fn the_attestation_is_read_with_the_admitted_schedule_revision() -> Result
 
 async fn check_halt_grants(
     writer: &PostgresCanonicalWriter,
-    reader: &PostgresCanonicalReader,
+    reader: &PostgresSnapshotReader,
 ) -> Result<()> {
     // The first halt inserts the row. The second updates the cleared row.
     for _ in 0..2 {
@@ -168,7 +168,7 @@ async fn check_attestation(
     .await?;
     let mut reader_config = env.reader_config(epoch.network, false);
     reader_config.pool.database_url = role_url(env, &roles.reader)?;
-    let (reader, _, _) = PostgresCanonicalReader::open(reader_config).await?;
+    let (reader, _, _) = PostgresSnapshotReader::open(reader_config).await?;
     check_halt_grants(&writer, &reader).await?;
     let mempool = reader.mempool_reader();
     assert_eq!(mempool.writer_freshness().await?, None);

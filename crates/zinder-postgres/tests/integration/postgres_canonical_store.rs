@@ -24,8 +24,8 @@ use zinder_core::{
 };
 use zinder_postgres::{
     DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES, LiveAppendCommit, PostgresCanonicalBuilder,
-    PostgresCanonicalReader, PostgresCanonicalWriter, PostgresMempoolDelta,
-    PostgresMempoolTransactionLookup, PostgresPoolConfig, PostgresReaderConfig, PostgresSslMode,
+    PostgresCanonicalWriter, PostgresMempoolDelta, PostgresMempoolTransactionLookup,
+    PostgresPoolConfig, PostgresReaderConfig, PostgresSnapshotReader, PostgresSslMode,
     PostgresStoreError, PostgresWriterConfig, PostgresWriterFreshnessPublisher,
     PostgresWriterReorgHalt, PostgresWriterUpgradePark, probe_ready_store,
 };
@@ -498,7 +498,7 @@ async fn endpoint_switch_rolls_back_a_standard_fee_publication_blocked_in_sql() 
     assert!(!tokio::time::timeout(Duration::from_secs(5), publication).await??);
     lock.rollback().await?;
     let (_, snapshot, _) =
-        PostgresCanonicalReader::open(env.reader_config(epoch.network, false)).await?;
+        PostgresSnapshotReader::open(env.reader_config(epoch.network, false)).await?;
     assert_eq!(snapshot.published_standard_fee().await?, Some(original));
     driver.abort();
     env.cleanup().await
@@ -550,7 +550,7 @@ async fn standard_fee_can_age_out_while_publication_waits_for_pool_checkout() ->
     assert!(publication.await?);
 
     let (_, snapshot, fence) =
-        PostgresCanonicalReader::open(env.reader_config(epoch.network, false)).await?;
+        PostgresSnapshotReader::open(env.reader_config(epoch.network, false)).await?;
     assert!(fence.lease_active);
     assert_eq!(snapshot.published_standard_fee().await?, None);
     assert!(publisher.publish(epoch, fee, Instant::now()).await?);
@@ -667,7 +667,7 @@ async fn cold_baseline_seals_external_segments_and_serves_settled_and_live_reads
     assert_eq!(seg_count, 1);
 
     let (reader, snapshot, fence_status) =
-        PostgresCanonicalReader::open(env.reader_config(network, true)).await?;
+        PostgresSnapshotReader::open(env.reader_config(network, true)).await?;
     assert!(fence_status.lease_active);
     assert_eq!(
         snapshot.chain_epoch().visible_tip_height,
@@ -765,7 +765,7 @@ async fn version_7_facts_round_trip_through_settled_segments_and_the_live_tail()
     assert_eq!(settled_in_live_tail, 0);
 
     let (_reader, snapshot, _) =
-        PostgresCanonicalReader::open(env.reader_config(network, true)).await?;
+        PostgresSnapshotReader::open(env.reader_config(network, true)).await?;
     let read = snapshot
         .block_replay_facts_batch(&[BlockHeight::new(2), BlockHeight::new(5)])
         .await?;
@@ -831,7 +831,7 @@ async fn body_free_mined_transaction_read_survives_an_unreadable_body() -> Resul
     driver.abort();
 
     let (_reader, snapshot, _) =
-        PostgresCanonicalReader::open(env.reader_config(network, true)).await?;
+        PostgresSnapshotReader::open(env.reader_config(network, true)).await?;
     let live_id = make_tx_id(5, 1);
     assert!(snapshot.mined_transactions(&[live_id]).await.is_err());
 
@@ -904,7 +904,7 @@ async fn verify_repeated_mined_transaction_ids(
 
 async fn verify_settled_and_live_reads(
     snapshot: &zinder_postgres::PostgresCanonicalSnapshot,
-    reader: &PostgresCanonicalReader,
+    reader: &PostgresSnapshotReader,
 ) -> Result<()> {
     verify_encoded_range_reads(snapshot).await?;
     verify_compact_plan_by_hash(snapshot).await?;
@@ -1027,7 +1027,7 @@ async fn a_resolved_hash_without_its_compact_block_reports_the_block_unavailable
     let activations = sample_regtest_upgrade_activations();
     let _writer = build_two_segment_store(&env, &activations).await?;
     let (_, snapshot, _) =
-        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
+        PostgresSnapshotReader::open(env.reader_config(activations.network(), false)).await?;
     remove_settled_and_live_compact_blocks(&env).await?;
 
     for height in [2, 5] {
@@ -1307,7 +1307,7 @@ async fn live_append_reorg_displaced_archive_and_snapshot_invalidation() -> Resu
         .await?;
 
     let (reader, old_snap, _) =
-        PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
+        PostgresSnapshotReader::open(env.reader_config(network, false)).await?;
     let pending_txid = verify_mempool_waits_for_appended_tip(&mut mp_writer, &reader).await?;
     let resume = old_snap
         .resolve_wallet_chain_event_stream_start(
@@ -1399,7 +1399,7 @@ async fn a_displaced_mixed_coinbase_reads_back_every_output_in_order() -> Result
         .await?;
 
     let (_reader, snapshot, _) =
-        PostgresCanonicalReader::open(env.reader_config(network, true)).await?;
+        PostgresSnapshotReader::open(env.reader_config(network, true)).await?;
     let page = snapshot
         .displaced_block_summary_page(None, NonZeroU32::new(10).unwrap_or(NonZeroU32::MIN))
         .await?;
@@ -1506,7 +1506,7 @@ async fn verify_withdrawal_timestamp(
 
 async fn verify_mempool_waits_for_appended_tip(
     mp_writer: &mut zinder_postgres::PostgresMempoolWriter,
-    reader: &PostgresCanonicalReader,
+    reader: &PostgresSnapshotReader,
 ) -> Result<zinder_core::TransactionId> {
     let (snap, _) = reader.refresh_snapshot().await?;
     let epoch = snap.chain_epoch();
@@ -1632,7 +1632,7 @@ async fn refuse_replacement_beyond_the_window(
 
 async fn verify_reorg_displaced_archive_and_cursor(
     writer: &mut PostgresCanonicalWriter,
-    reader: &PostgresCanonicalReader,
+    reader: &PostgresSnapshotReader,
     old_snap: &zinder_postgres::PostgresCanonicalSnapshot,
     hashes: (BlockHash, BlockHash),
     cursor_and_activations: (
@@ -1730,7 +1730,7 @@ async fn a_pin_read_behind_its_epoch_is_retryable_while_a_reorg_refuses_it() -> 
         pool: env.write_pool_config(),
         ..env.reader_config(activations.network(), false)
     };
-    let (_reader, snapshot, _) = PostgresCanonicalReader::open(config).await?;
+    let (_reader, snapshot, _) = PostgresSnapshotReader::open(config).await?;
     assert!(snapshot.chain_epoch().id > baseline.id);
     let (client, connection) =
         tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
@@ -1950,7 +1950,7 @@ async fn releasing_writer_leases_allows_immediate_takeover_and_ignores_stale_ter
     let term = current.lease_term();
     current.release_lease().await?;
     let (_, _, fence_status) =
-        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
+        PostgresSnapshotReader::open(env.reader_config(activations.network(), false)).await?;
     assert!(!fence_status.lease_active);
     assert_eq!(fence_status.lease_term, Some(term));
     let successor = open("successor").await?;
@@ -1980,7 +1980,7 @@ async fn the_upgrade_park_outlives_the_lease_term_that_recorded_it() -> Result<(
     )
     .await?;
     let (reader, _, opened) =
-        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
+        PostgresSnapshotReader::open(env.reader_config(activations.network(), false)).await?;
     assert_eq!(opened.upgrade_not_decodable, None);
     assert_eq!(writer.upgrade_park().await?, None);
 
@@ -1994,7 +1994,7 @@ async fn the_upgrade_park_outlives_the_lease_term_that_recorded_it() -> Result<(
     let (_, held) = reader.refresh_snapshot().await?;
     assert_eq!(held.upgrade_not_decodable, Some(park));
     let (_, _, reopened) =
-        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
+        PostgresSnapshotReader::open(env.reader_config(activations.network(), false)).await?;
     assert_eq!(reopened.upgrade_not_decodable, Some(park));
 
     writer.clear_upgrade_park().await?;
@@ -2054,7 +2054,7 @@ async fn the_upgrade_park_reads_under_a_backend_statement_timeout() -> Result<()
     let writer = build_fee_test_writer_with_config(writer_config).await?;
     let mut reader_config = env.reader_config(activations.network(), false);
     reader_config.pool.database_url = timeout_url;
-    let (reader, _, opened) = PostgresCanonicalReader::open(reader_config).await?;
+    let (reader, _, opened) = PostgresSnapshotReader::open(reader_config).await?;
     assert_eq!(opened.upgrade_not_decodable, None);
     assert_eq!(writer.upgrade_park().await?, None);
     let (_, refreshed) = reader.refresh_snapshot().await?;
@@ -2084,7 +2084,7 @@ async fn a_reader_keeps_damage_an_older_verification_record_does_not_name() -> R
     let writer = build_fee_test_writer(&env).await?;
     let verifier = writer.tree_state_verifier();
     let (reader, _, _) =
-        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
+        PostgresSnapshotReader::open(env.reader_config(activations.network(), false)).await?;
     let damage = zinder_store::CanonicalStoreDamage {
         site: zinder_store::CanonicalStoreDamageSite::Row(BlockHeight::new(1)),
         pool: Some(ShieldedProtocol::Sapling),
@@ -2187,7 +2187,7 @@ async fn a_verifier_that_lost_its_lease_cannot_change_the_verification_record() 
     ));
     assert_eq!(stored(client.query_one(&record_sql, &[]).await?), recorded);
     let (_, _, fence_status) =
-        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
+        PostgresSnapshotReader::open(env.reader_config(activations.network(), false)).await?;
     assert_eq!(fence_status.canonical_store_damaged, Some(damage));
     driver.abort();
     env.cleanup().await
@@ -2202,7 +2202,7 @@ async fn a_store_without_the_upgrade_park_table_is_refused() -> Result<()> {
     let activations = sample_regtest_upgrade_activations();
     let writer = build_fee_test_writer(&env).await?;
     let (reader, _, _) =
-        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
+        PostgresSnapshotReader::open(env.reader_config(activations.network(), false)).await?;
     let (client, connection) =
         tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
     let driver = tokio::spawn(connection);
@@ -2218,7 +2218,7 @@ async fn a_store_without_the_upgrade_park_table_is_refused() -> Result<()> {
         "{refresh:?}"
     );
     assert!(
-        PostgresCanonicalReader::open(env.reader_config(activations.network(), false))
+        PostgresSnapshotReader::open(env.reader_config(activations.network(), false))
             .await
             .is_err()
     );
@@ -2264,7 +2264,7 @@ async fn the_reorg_halt_outlives_the_lease_term_that_recorded_it() -> Result<()>
     )
     .await?;
     let (reader, _, opened) =
-        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
+        PostgresSnapshotReader::open(env.reader_config(activations.network(), false)).await?;
     assert_eq!(opened.reorg_window_exceeded, None);
     assert_eq!(writer.reorg_halt().await?, None);
     assert!(!writer.clear_reorg_halt().await?);
@@ -2276,7 +2276,7 @@ async fn the_reorg_halt_outlives_the_lease_term_that_recorded_it() -> Result<()>
     assert_eq!(halted.epoch, opened.epoch);
     assert_eq!(halted.reorg_window_exceeded, Some(REORG_HALT));
     let (_, _, reopened) =
-        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
+        PostgresSnapshotReader::open(env.reader_config(activations.network(), false)).await?;
     assert_eq!(reopened.reorg_window_exceeded, Some(REORG_HALT));
 
     // The lease the halt was recorded under expires, and a successor that
@@ -2330,7 +2330,7 @@ async fn a_reader_keeps_a_reorg_halt_an_older_record_does_not_name() -> Result<(
     let activations = sample_regtest_upgrade_activations();
     let writer = build_fee_test_writer(&env).await?;
     let (reader, _, _) =
-        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
+        PostgresSnapshotReader::open(env.reader_config(activations.network(), false)).await?;
     writer.record_reorg_halt(REORG_HALT).await?;
     writer.record_reorg_halt(REORG_HALT).await?;
     assert_eq!(
@@ -2398,7 +2398,7 @@ async fn a_store_without_the_reorg_halt_table_is_refused() -> Result<()> {
     let activations = sample_regtest_upgrade_activations();
     let writer = build_fee_test_writer(&env).await?;
     let (reader, _, _) =
-        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
+        PostgresSnapshotReader::open(env.reader_config(activations.network(), false)).await?;
     let (client, connection) =
         tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
     let driver = tokio::spawn(connection);
@@ -2414,7 +2414,7 @@ async fn a_store_without_the_reorg_halt_table_is_refused() -> Result<()> {
         "{refresh:?}"
     );
     assert!(
-        PostgresCanonicalReader::open(env.reader_config(activations.network(), false))
+        PostgresSnapshotReader::open(env.reader_config(activations.network(), false))
             .await
             .is_err()
     );
@@ -2930,7 +2930,7 @@ async fn admitted_schedule(
     env: &PostgresTestEnv,
     network: Network,
 ) -> Result<zinder_store::CanonicalActivationSchedule> {
-    let (_, snapshot, _) = PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
+    let (_, snapshot, _) = PostgresSnapshotReader::open(env.reader_config(network, false)).await?;
     snapshot
         .network_upgrade_schedule()
         .cloned()
@@ -3019,7 +3019,7 @@ async fn open_mempool_store(
     lease_ttl: Duration,
 ) -> Result<(
     PostgresCanonicalWriter,
-    PostgresCanonicalReader,
+    PostgresSnapshotReader,
     zinder_core::ChainEpoch,
 )> {
     let activations = sample_regtest_upgrade_activations();
@@ -3052,8 +3052,7 @@ async fn open_mempool_store(
         )
         .await?;
 
-    let (reader, snap, _) =
-        PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
+    let (reader, snap, _) = PostgresSnapshotReader::open(env.reader_config(network, false)).await?;
     Ok((writer, reader, snap.chain_epoch()))
 }
 
@@ -3089,8 +3088,7 @@ async fn opaque_mempool_entry_reads_as_pending_until_mined() -> Result<()> {
             &activations,
         )
         .await?;
-    let (reader, snap, _) =
-        PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
+    let (reader, snap, _) = PostgresSnapshotReader::open(env.reader_config(network, false)).await?;
     let mut mp_writer = writer.open_mempool_writer().await?;
     let mp_reader = reader.mempool_reader();
     verify_opaque_mempool_entry(&mut mp_writer, &mp_reader, snap.chain_epoch()).await?;
@@ -3705,7 +3703,7 @@ async fn none_retention_preserves_tx_digests_and_replays_early_tree_state() -> R
             &activations,
         )
         .await?;
-    let (_, snap, _) = PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
+    let (_, snap, _) = PostgresSnapshotReader::open(env.reader_config(network, false)).await?;
     assert_none_tx_digests_and_early_tree(&snap, network.genesis_hash()).await?;
     env.cleanup().await
 }
@@ -4178,12 +4176,12 @@ async fn assert_overlap_pruned_and_falls_back(
     ).await?;
     assert_eq!(removed, 1);
     assert_buffered_settled_state(env, network, 3, 5, 11).await?;
-    let (_, snap, _) = PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
+    let (_, snap, _) = PostgresSnapshotReader::open(env.reader_config(network, false)).await?;
     assert_bounded_overlap_reads(&snap, 6, 11).await?;
 
     // Both ends can fill a small page without reaching the hole at 7.
     let empty_segments = TempDir::new()?;
-    let (_, snap, _) = PostgresCanonicalReader::open(PostgresReaderConfig {
+    let (_, snap, _) = PostgresSnapshotReader::open(PostgresReaderConfig {
         blob_store: Arc::new(FsSegmentBlobStore::open(empty_segments.path())?),
         ..env.reader_config(network, false)
     })
@@ -4208,7 +4206,7 @@ async fn assert_overlap_point_reads(
         blob_store: Arc::new(FsSegmentBlobStore::open(empty_segments.path())?),
         ..env.reader_config(network, false)
     };
-    let (_, snapshot, _) = PostgresCanonicalReader::open(config).await?;
+    let (_, snapshot, _) = PostgresSnapshotReader::open(config).await?;
     let by_hash = snapshot
         .encoded_compact_block_by_hash(block.hash, CompactBlockSpliceSelection::FULL_BLOCK)
         .await?;
@@ -4375,7 +4373,7 @@ async fn assert_buffered_settled_state(
             .await?,
         expected_live_rows
     );
-    let (_, snap, _) = PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
+    let (_, snap, _) = PostgresSnapshotReader::open(env.reader_config(network, false)).await?;
     for h in [2_u32, 3, 4, expected_tip] {
         assert!(
             snap.encoded_compact_block_at(
@@ -4451,7 +4449,7 @@ async fn a_bounded_compact_page_reads_only_the_segments_it_keeps() -> Result<()>
         blob_store: Arc::clone(&store) as Arc<dyn SegmentBlobStore>,
         ..env.reader_config(network, false)
     };
-    let (_reader, snap, _) = PostgresCanonicalReader::open(config).await?;
+    let (_reader, snap, _) = PostgresSnapshotReader::open(config).await?;
     let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(6));
     // Segments hold heights 1-2, 3-4, 5-6, and 7-8. Each one-block page
     // refuses the segments it must not read.
@@ -4530,7 +4528,7 @@ async fn a_bounded_compact_page_refuses_a_missing_settled_segment() -> Result<()
     driver.abort();
     assert_eq!(deleted, 1);
     let (_reader, snap, _) =
-        PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
+        PostgresSnapshotReader::open(env.reader_config(network, false)).await?;
     for (order, missing, before_gap) in [
         (HeightOrder::Ascending, 3, [1, 2]),
         (HeightOrder::Descending, 4, [6, 5]),
@@ -4719,7 +4717,7 @@ async fn check_suffix_change(slug: &str, shape: PageShape, change: SuffixChange)
         blob_store: Arc::clone(&store) as Arc<dyn SegmentBlobStore>,
         ..env.reader_config(network, false)
     };
-    let (_reader, snap, _) = PostgresCanonicalReader::open(config).await?;
+    let (_reader, snap, _) = PostgresSnapshotReader::open(config).await?;
 
     store.armed.store(true, Ordering::SeqCst);
     let page = read_page_links(&snap, shape);
@@ -5140,7 +5138,7 @@ async fn settled_prefetch_is_bounded_cancellable_ordered_and_cached() -> Result<
         blob_store: Arc::clone(&probe) as Arc<dyn SegmentBlobStore>,
         ..env.reader_config(network, false)
     };
-    let (_reader, snap, _) = PostgresCanonicalReader::open(config).await?;
+    let (_reader, snap, _) = PostgresSnapshotReader::open(config).await?;
     tokio::time::timeout(Duration::from_secs(5), async {
         while probe.calls[3].load(Ordering::SeqCst) < 2 {
             probe.started.notified().await;
@@ -5200,7 +5198,7 @@ async fn reader_refresh_requires_readmission_after_store_rebuilds() -> Result<()
     let meta = format!("{}.store_metadata", env.schema_name);
     let _ = rebuild_catalog_fixture(&env, 8, 21, 2, CURSOR_AUTH_KEY).await?;
     let (mut reader, mut opening, _) =
-        PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
+        PostgresSnapshotReader::open(env.reader_config(network, false)).await?;
     assert_historical_range_hash(&opening, 21).await?;
 
     client
@@ -5227,7 +5225,7 @@ async fn reader_refresh_requires_readmission_after_store_rebuilds() -> Result<()
             Err(PostgresStoreError::AdmissionRefused { .. })
         ));
         (reader, opening, _) =
-            PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
+            PostgresSnapshotReader::open(env.reader_config(network, false)).await?;
         assert_historical_range_hash(&opening, salt).await?;
     }
     driver.abort();
@@ -5259,7 +5257,7 @@ async fn retained_mempool_reader_refuses_a_rebuilt_store_with_a_rotated_key() ->
     let env = PostgresTestEnv::setup("mempool_rebuild").await?;
     let config = env.reader_config(Network::ZcashRegtest, false);
     let writer = rebuild_catalog_fixture(&env, 4, 21, 2, CURSOR_AUTH_KEY).await?;
-    let (reader, _, _) = PostgresCanonicalReader::open(config.clone()).await?;
+    let (reader, _, _) = PostgresSnapshotReader::open(config.clone()).await?;
     let retained = reader.mempool_reader();
     let rotate = [0x43; 32];
     let limit = NonZeroU32::MIN;
@@ -5287,7 +5285,7 @@ async fn retained_mempool_reader_refuses_a_rebuilt_store_with_a_rotated_key() ->
     drop(writer);
 
     let rebuilt = rebuild_catalog_fixture(&env, 4, 21, 2, rotate).await?;
-    let (fresh, _, _) = PostgresCanonicalReader::open(config).await?;
+    let (fresh, _, _) = PostgresSnapshotReader::open(config).await?;
     let current = fresh.mempool_reader();
     let txid = verify_mempool_publication_gap(&env, &rebuilt, &current).await?;
     assert_eq!(
@@ -5365,7 +5363,7 @@ async fn a_retained_reader_reads_no_attestation_from_a_store_rebuilt_at_the_same
         },
     )
     .await?;
-    let (reader, _, _) = PostgresCanonicalReader::open(config.clone()).await?;
+    let (reader, _, _) = PostgresSnapshotReader::open(config.clone()).await?;
     let retained = reader.mempool_reader();
     assert!(
         writer
@@ -5396,7 +5394,7 @@ async fn a_retained_reader_reads_no_attestation_from_a_store_rebuilt_at_the_same
             .publish(&current, Duration::ZERO)
             .await?
     );
-    let (fresh, _, _) = PostgresCanonicalReader::open(config).await?;
+    let (fresh, _, _) = PostgresSnapshotReader::open(config).await?;
     let rebuilt_attestation = fresh
         .mempool_reader()
         .writer_attestation()

@@ -126,7 +126,7 @@ async fn fee_adapter(
     JsonRpcTestServer,
 )> {
     let network = schedule.network();
-    let (_, snapshot, _) = zinder_postgres::PostgresCanonicalReader::open(
+    let (_, snapshot, _) = zinder_postgres::PostgresSnapshotReader::open(
         PostgresReaderConfig::new(config.pool.clone(), Arc::clone(&config.blob_store), network),
     )
     .await?;

@@ -14,9 +14,8 @@ use tokio::{task::JoinHandle, time::Instant};
 use tokio_util::sync::CancellationToken;
 use zinder_core::{ChainEpoch, Network};
 use zinder_postgres::{
-    PostgresCanonicalReader as PgCanonicalReader, PostgresCanonicalSnapshot, PostgresMempoolReader,
-    PostgresReaderConfig, PostgresStoreError, PostgresWriterFenceStatus, PostgresWriterUpgradePark,
-    probe_ready_store,
+    PostgresCanonicalSnapshot, PostgresMempoolReader, PostgresReaderConfig, PostgresSnapshotReader,
+    PostgresStoreError, PostgresWriterFenceStatus, PostgresWriterUpgradePark, probe_ready_store,
 };
 use zinder_runtime::{
     ReadinessCause, ReadinessInput, ReadinessState, ResolvedPostgresPoolSettings,
@@ -54,7 +53,7 @@ pub enum PostgresCanonicalFollowError {
 /// The first admitted snapshot of a `PostgreSQL` canonical store, the writer
 /// fence recorded with it, and the reader that refreshes it.
 pub type OpenedPostgresCanonical = (
-    PgCanonicalReader,
+    PostgresSnapshotReader,
     PostgresCanonicalSnapshot,
     PostgresWriterFenceStatus,
 );
@@ -108,15 +107,16 @@ pub async fn open_postgres_canonical(
 ) -> Result<OpenedPostgresCanonical, PostgresStoreError> {
     let mut first_wait = true;
     loop {
-        let opened =
-            match probe_ready_store(&reader_config.pool, reader_config.expected_network).await {
-                Ok(true) => Some(
-                    PgCanonicalReader::open_with_reorg_policy(reader_config.clone(), reorg_policy)
-                        .await,
-                ),
-                Ok(false) => None,
-                Err(error) => Some(Err(error)),
-            };
+        let opened = match probe_ready_store(&reader_config.pool, reader_config.expected_network)
+            .await
+        {
+            Ok(true) => Some(
+                PostgresSnapshotReader::open_with_reorg_policy(reader_config.clone(), reorg_policy)
+                    .await,
+            ),
+            Ok(false) => None,
+            Err(error) => Some(Err(error)),
+        };
         match opened {
             Some(Ok(opened)) => return Ok(opened),
             None => {}
@@ -186,7 +186,7 @@ pub struct PostgresCanonicalRefresh {
 /// The task fails when the store refuses the reader for good or `publish`
 /// fails.
 pub fn spawn_postgres_canonical_refresh<Publish>(
-    reader: PgCanonicalReader,
+    reader: PostgresSnapshotReader,
     readiness: WalletServingReadiness,
     refresh: PostgresCanonicalRefresh,
     mut publish: Publish,

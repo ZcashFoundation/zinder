@@ -17,7 +17,7 @@ pub(super) async fn verify_lagging_replica(env: &PostgresTestEnv, standby_url: &
     let writer = rebuild_catalog_fixture(env, 10, 25, 2, CURSOR_AUTH_KEY).await?;
     publish_fixture_mempool(&writer).await?;
     let (old_reader, _, _) =
-        PostgresCanonicalReader::open(env.reader_config(Network::ZcashRegtest, false)).await?;
+        PostgresSnapshotReader::open(env.reader_config(Network::ZcashRegtest, false)).await?;
     assert!(
         old_reader
             .mempool_reader()
@@ -105,7 +105,7 @@ async fn check_replica_admission(
         task: proxy_task,
     } = ProxiedReader::start(env, standby_url).await?;
     let outcome = async {
-        let (old_reader, old_snapshot, _) = PostgresCanonicalReader::open(config.clone()).await?;
+        let (old_reader, old_snapshot, _) = PostgresSnapshotReader::open(config.clone()).await?;
         let old_mempool = old_reader.mempool_reader();
         let _ = rebuild_catalog_fixture(env, 8, 26, 1, CURSOR_AUTH_KEY).await?;
         eyre::ensure!(
@@ -116,7 +116,7 @@ async fn check_replica_admission(
             .query_one("SELECT pg_snapshot_xmax(pg_current_snapshot())::text", &[])
             .await?
             .get(0);
-        let (reader, snapshot, _) = PostgresCanonicalReader::open(config).await?;
+        let (reader, snapshot, _) = PostgresSnapshotReader::open(config).await?;
         snapshot.validate_pin().await?;
 
         backend.send_replace(standby_addr);
@@ -234,7 +234,7 @@ async fn check_standby_reorg_window_raise(
     raise_reorg_window(env, 5).await?;
     let proxy = ProxiedReader::start(env, standby_url).await?;
     let outcome = async {
-        let (reader, original, _) = PostgresCanonicalReader::open_with_reorg_policy(
+        let (reader, original, _) = PostgresSnapshotReader::open_with_reorg_policy(
             proxy.config.clone(),
             CanonicalReorgPolicy::new(5)?,
         )
@@ -279,7 +279,7 @@ async fn replay_during_window_refresh(
     schema: &str,
     primary: &tokio_postgres::Client,
     standby: &mut tokio_postgres::Client,
-    reader: &PostgresCanonicalReader,
+    reader: &PostgresSnapshotReader,
 ) -> Result<()> {
     let lock = standby.transaction().await?;
     let pid = lock
@@ -358,7 +358,7 @@ async fn check_standby_reorg_halt(
     drop(build_fee_test_writer(env).await?);
     let proxy = ProxiedReader::start(env, standby_url).await?;
     let outcome = async {
-        let (reader, pin, initial) = PostgresCanonicalReader::open(proxy.config.clone()).await?;
+        let (reader, pin, initial) = PostgresSnapshotReader::open(proxy.config.clone()).await?;
         eyre::ensure!(
             initial.reorg_window_exceeded.is_none(),
             "a new store must not report a halt",
@@ -395,7 +395,7 @@ struct ReorgHaltReplica<'a> {
     proxy: &'a ProxiedReader,
     primary: &'a tokio_postgres::Client,
     standby: &'a tokio_postgres::Client,
-    reader: &'a PostgresCanonicalReader,
+    reader: &'a PostgresSnapshotReader,
 }
 
 impl ReorgHaltReplica<'_> {
@@ -565,7 +565,7 @@ pub(super) async fn wait_for_pause(standby: &tokio_postgres::Client) -> Result<(
 }
 
 async fn assert_terminal_refusal(
-    reader: &PostgresCanonicalReader,
+    reader: &PostgresSnapshotReader,
     snapshot: &zinder_postgres::PostgresCanonicalSnapshot,
     mempool: &zinder_postgres::PostgresMempoolReader,
 ) -> Result<()> {
@@ -591,7 +591,7 @@ async fn assert_terminal_refusal(
 }
 
 async fn assert_standby_lag(
-    reader: &PostgresCanonicalReader,
+    reader: &PostgresSnapshotReader,
     snapshot: &zinder_postgres::PostgresCanonicalSnapshot,
 ) -> Result<()> {
     for _ in 0..3 {
@@ -647,7 +647,7 @@ async fn relay(proxy: TcpListener, route: watch::Receiver<SocketAddr>) {
 }
 
 pub(super) async fn refresh_after_switch(
-    reader: &PostgresCanonicalReader,
+    reader: &PostgresSnapshotReader,
 ) -> Result<
     (
         zinder_postgres::PostgresCanonicalSnapshot,

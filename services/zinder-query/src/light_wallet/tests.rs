@@ -353,7 +353,7 @@ async fn open_postgres_tree_state_fixture(
         .finish_baseline(settled, UnixTimestampMillis::new(1), &activations)
         .await?;
 
-    let (_, snapshot, _) = zinder_postgres::PostgresCanonicalReader::open(
+    let (_, snapshot, _) = zinder_postgres::PostgresSnapshotReader::open(
         PostgresReaderConfig::new(pool, blobs, network),
     )
     .await?;
