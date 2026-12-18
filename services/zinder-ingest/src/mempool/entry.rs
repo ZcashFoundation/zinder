@@ -499,7 +499,7 @@ mod tests {
         let (_, transaction_bytes) = version_six_transaction()?;
         let unknown_branch = with_header_field(transaction_bytes.clone(), 8, 0x7719_0AD8);
         let version_eight = with_header_field(transaction_bytes.clone(), 0, 0x8000_0008);
-        let other_version_7_draft = with_header_field(
+        let other_version_7_format = with_header_field(
             with_header_field(transaction_bytes, 0, 0x8000_0007),
             4,
             0xFFFF_FFF7,
@@ -519,7 +519,7 @@ mod tests {
         for raw_transaction_bytes in [
             unknown_branch,
             version_eight,
-            other_version_7_draft,
+            other_version_7_format,
             unregistered_bundle,
             unknown_branch_changed_transparent,
             unregistered_bundle_changed_transparent,

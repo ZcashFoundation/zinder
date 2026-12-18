@@ -11,7 +11,7 @@ Check the last block your node supports before you start a sync. A node can answ
 | Node | Last supported Mainnet block |
 | --- | ---: |
 | [Zebra 7.3.0](https://github.com/ZcashFoundation/zebra/releases/tag/v7.3.0) | 3,676,768 |
-| [Zakura 1.9.x](https://github.com/zakura-core/zakura/releases/tag/v1.9.3) | 3,678,627 |
+| [Zakura 1.9.1 to 1.9.3](https://github.com/zakura-core/zakura/releases/tag/v1.9.3) | 3,678,627 |
 | [Zebra 8.0.0-rc.1](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0-rc.1) | 3,680,355 |
 | [Zebra 8.0.0 and 8.0.1](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.1) | 3,777,123 |
 | [Zakura 1.10.0 to 1.10.2](https://github.com/zakura-core/zakura/releases/tag/v1.10.2) | 3,728,739 |
@@ -89,8 +89,8 @@ To resume:
 
 If the hold includes `transaction_version`, read the decoder's refusal in
 `canonical_upgrade_not_decodable` and check the
-[supported draft](../architecture/node-source-boundary.md#decoding-blocks-and-transactions).
-Use a node that mines the supported draft or upgrade Zinder to a release
+[supported version 7 format](../architecture/node-source-boundary.md#decoding-blocks-and-transactions).
+Use a node that mines the supported format or upgrade Zinder to a release
 that decodes the held block.
 
 If ingest instead logs `canonical_store_past_undecodable_upgrade`, an earlier release committed blocks at or above the upgrade before ingest learned of it. Upgrade Zinder, then rebuild the canonical store and every store derived from it ([Initial sync](initial-sync.md)).

@@ -22,9 +22,9 @@
 //! when that branch admits the version. ZIP 248 assigns version group ID
 //! `0x8787A320` and defines one post-quantum scheme, but its bundle registry
 //! is open, so a node can mine version 7 under NU8 using another version group
-//! ID, bundle, or post-quantum scheme that this build does not decode. No upgrade table names such a hold, so the writer
-//! reads the refused block again on each recheck, and only a commit at or
-//! above it ends the hold.
+//! ID, bundle, or post-quantum scheme that this build does not decode. No
+//! upgrade table names such a hold, so the writer reads the refused block
+//! again on each recheck, and only a commit at or above it ends the hold.
 
 use std::{sync::Arc, time::Duration};
 
@@ -772,7 +772,7 @@ mod tests {
             classify(&version_seven(DECODED_VERSION_7_GROUP), &unknown_active),
             None
         );
-        // Another version 7 draft under a decodable branch that does not
+        // Another version 7 format under a decodable branch that does not
         // admit version 7.
         let nu7_active = activations(&[(SAPLING_BRANCH, 1), (NU7_BRANCH, 10)])?;
         for version_group_id in OTHER_VERSION_7_GROUPS {
@@ -817,14 +817,14 @@ mod tests {
     /// where NU8, which admits version 7, is active, naming the version and
     /// the version group ID. No upgrade table names such a hold.
     #[test]
-    fn another_version_7_draft_under_nu8_parks() -> Result<(), String> {
+    fn another_version_7_format_under_nu8_parks() -> Result<(), String> {
         let schedule = activations(&[(NU7_BRANCH, 1), (NU8_BRANCH, 10)])?;
         for (version_group_id, hex) in OTHER_VERSION_7_GROUPS
             .into_iter()
             .zip(["fffffff7", "6e755f38"])
         {
             let upgrade = classify(&version_seven(version_group_id), &schedule)
-                .ok_or("another version 7 draft under NU8 must park")?;
+                .ok_or("another version 7 format under NU8 must park")?;
             assert_eq!(
                 upgrade.detail(),
                 UpgradeNotDecodableDetail {
@@ -845,7 +845,7 @@ mod tests {
         // Under a branch this build does not decode, the schedule names it.
         let unknown_active = activations(&[(NU8_BRANCH, 1), (UNKNOWN_BRANCH, 10)])?;
         let upgrade = classify(&version_seven(0xFFFF_FFF7), &unknown_active)
-            .ok_or("a version 7 draft under an unknown active branch must park")?;
+            .ok_or("a version 7 format under an unknown active branch must park")?;
         assert_eq!(upgrade.transaction_version, Some(7));
         assert!(upgrade.named_by_schedule());
         Ok(())
