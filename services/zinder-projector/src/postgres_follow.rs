@@ -348,6 +348,10 @@ impl PostgresWalletFollowSession {
                 .map_err(|source| PostgresWalletFollowError::CanonicalStore { source })?;
         validate_canonical_contract(&canonical_snapshot)?;
 
+        PostgresWalletStore::admit_writer(&options.wallet_pool, canonical_snapshot.network())
+            .await
+            .map_err(|source| PostgresWalletFollowError::WalletStore { source })?;
+
         let fence = PostgresWalletStore::claim_writer_fence(
             &options.wallet_pool,
             &options.writer_owner_id,

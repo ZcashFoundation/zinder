@@ -1,8 +1,11 @@
 use super::*;
 use crate::{publication::Coverage, records::Records, source::Chain};
 use axum::body::{Body, to_bytes};
-use zinder_client::{BlockHash, BlockHeight, BlockId, VisibleTipPin, CompactBlock, TransactionId};
-use zinder_core::{CompactChainMetadata, CompactTransaction, CompactTransactionData, CompactTransparentInput, CompactTransparentOutput};
+use zinder_client::{BlockHash, BlockHeight, BlockId, CompactBlock, TransactionId, VisibleTipPin};
+use zinder_core::{
+    CompactChainMetadata, CompactTransaction, CompactTransactionData, CompactTransparentInput,
+    CompactTransparentOutput,
+};
 
 fn block(height: u32, parent: BlockHash, txs: Vec<CompactTransaction>) -> Result<CompactBlock> {
     let mut hash = [0; 32];
