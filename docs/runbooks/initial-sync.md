@@ -2,20 +2,21 @@
 
 <!-- description: Follow your first Zinder sync, check when wallets can connect, and find out how to recover if indexing stops. -->
 
-This runbook covers starting Zinder on empty storage: what each runtime builds, how to track construction progress on `/readyz` and `/metrics`, and how to recover if a build stops.
+Zinder first builds its chain index, then any additional stores your preset needs. A `light-wallet` server skips the wallet store. The `wallet` preset builds one to answer transparent address queries locally.
 
-On an empty store, `zinder-ingest` builds the canonical store from genesis (or an edge snapshot; see [Backups and Edge Snapshots](private-backups.md)), `zinder-projector` derives the wallet store from it, and `zinder-query` and `zinder-compat-lightwalletd` start serving once both stores are published. Mainnet disk budgets are in [Size your host](deploying.md#what-you-need).
+**Let the first build finish.** A restart [discards unfinished work](#restarts-during-the-first-sync). Once Zinder publishes a store, it can reopen it after a restart.
 
 ## Before you start
 
 - Use a synced archive node. Check its [Mainnet support window](upgrading-the-node.md#check-mainnet-support). For Zakura, sync without fast sync so Zinder can read historical commitment trees. For [public Testnet after NU8](upgrading-the-node.md#public-testnet-after-nu8), confirm the node follows the canonical chain before indexing.
-- `storage.path` (or `--data-dir` / `storage.data_dir`) is empty or absent, and `wallet.path` does not exist. The projector opens any existing `wallet.path`, even an empty directory, as a wallet store.
-- Your `--preset` (`deployment.profile`) and `--full-blocks` (`storage.full_blocks` / `storage.raw_blob_policy`) match your intended configuration before starting (see [Step 1: Choose a preset](deploying.md#choose-a-profile)).
+- On RocksDB, [size the host](deploying.md#what-you-need) and start with an empty or absent `storage.path`. Leave `wallet.path` absent. The projector treats even an empty directory as an existing wallet store.
+- On PostgreSQL, [prepare the database and bucket](shared-index.md#prepare-the-stores).
+- [Choose your preset](deploying.md#choose-a-profile), full block retention, and [wallet verification settings](deploying.md#wallet-verification) before starting.
 
 ## Start and watch the sync
 
-1. Run the start command from [Deploying Zinder](deploying.md#quickstart-with-docker-compose) or [Deploying on a VM](deploying-on-a-vm.md).
-2. In Compose, poll the writer's `/readyz` on port `9105` for Mainnet while stores are building. Once the readers start, poll their `/readyz` on port `9108` and run the smoke calls in the [quickstart](deploying.md#quickstart-with-docker-compose). In a single `zinder serve` process, follow the whole startup on port `9108`. See [Readiness](../reference/readiness.md#readiness-causes) for every `/readyz` cause.
+1. Start [a local server](deploying.md#personal-node-compose), [a VM deployment](deploying-on-a-vm.md), or [a PostgreSQL writer](shared-index.md#start-one-writer).
+2. With separate writers and readers, poll the writer’s `/readyz` on port `9105` for Mainnet while stores are building. Once the readers start, poll their `/readyz` on port `9108` and run the smoke calls in the [quickstart](deploying.md#quickstart-with-docker-compose). In a single `zinder serve` process, follow the whole startup on port `9108`. See [Readiness](../reference/readiness.md#readiness-causes) for every `/readyz` cause.
 
 When `zinder serve` supervises writers, ingest publishes the canonical store and opens its control listener before the next writer starts. On the `explorer` preset, the materializer starts next and the projector right after it; nothing waits for the materializer to become ready. On the `wallet` and `explorer` presets, readers start once the wallet store is READY, which a restart finds at once and a first build reaches when the projector publishes it. A reader that starts behind the projector waits for it to catch up before it listens. The Explorer serves its canonical methods at once and attaches the view store once the materializer has recorded its manifest. The supervisor's `/readyz` never requires the materializer, nor the Explorer and Cipherscan when they run beside `zinder-query`. This order also applies to warm restarts. In split deployments, `zinder serve --readers-only` waits for the canonical store and, when the preset uses one, the wallet store to publish READY state before starting any reader.
 
@@ -38,8 +39,6 @@ Under `wallet-serving` coverage with Explorer views off, ingest densifies tree-s
 ## When each runtime becomes ready
 
 Route wallet traffic only after `/readyz` returns `200` on `zinder-serve` (or all split reader `/readyz` endpoints) and smoke calls succeed ([Per-runtime readiness](../reference/readiness.md#per-runtime-readiness)). To expose traffic externally, follow [Exposing over TLS](exposing-over-tls.md).
-
-<a id="restarts-during-the-first-sync"></a>
 
 ## Restarts during the first sync
 
@@ -66,8 +65,6 @@ ingest. Leave staging
 directories under the writer's control while processes may be running. See
 [Node endpoint failover](../architecture/chain-ingestion.md#node-endpoint-failover).
 
-<a id="rebuild-a-refused-wallet-store"></a>
-
 ## Rebuild a refused wallet store
 
 The `light-wallet` preset has no wallet projection to rebuild.
@@ -87,6 +84,8 @@ To keep serving during the rebuild, follow the [side-by-side cutover procedure](
 
 ### Rebuild the wallet in place
 
+These steps apply to RocksDB. On PostgreSQL, follow the [wallet schema and rebuild instructions](../architecture/storage-backend.md#postgresql-wallet-projection).
+
 1. Verify a [backup](private-backups.md) with the old release. Drain traffic and stop every Zinder process in the deployment, including standalone `zinder-ingest` and `zinder-materializer` roles that do not open the wallet store. The new release restarts them, and a writer left running holds the RocksDB primary locks.
 2. Move `wallet.path` aside for rollback. With `--data-dir`, the default path is `<data-dir>/wallet`. Leave the path absent. The projector treats even an empty directory as an existing store.
 3. Start the new release with the same preset and storage settings. Use `zinder serve` for a single process. For split deployments, start `zinder index` before `zinder serve --readers-only`. The projector builds the wallet from the canonical store.
@@ -94,10 +93,9 @@ To keep serving during the rebuild, follow the [side-by-side cutover procedure](
 
 ### When the canonical schema changes
 
-A canonical store that this release can upgrade needs no rebuild. [Upgrade, restart, and roll back](deploying-on-a-vm.md#upgrade-restart-and-roll-back) gives the steps.
+[Check the upgrade plan](upgrading-zinder.md) before rebuilding. If the new binary can upgrade the chain index in place, keep the index and follow the steps for your storage engine.
 
-A store without a store header cannot be upgraded: every open refuses it
-with `REBUILD_REQUIRED`. Build fresh canonical, wallet, and materialized-view
+A store without a header requires a rebuild. Build fresh canonical, wallet, and materialized-view
 stores on empty paths, or in separate empty PostgreSQL schemas. Choose
 [`storage.light_client_proofs`](../reference/configuration.md) before the
 build. Keep the previous stores together for rollback, and capture a new

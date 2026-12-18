@@ -2,19 +2,19 @@
 
 <!-- description: Find the Zinder API for syncing a wallet, tracking a payment, or building a block explorer. Check which features you can use today. -->
 
-The public servers support lightwalletd. For native queries, [match your client to the server version](reference/integration-surfaces.md#match-your-client-to-the-server) before you start.
+For a wallet that already speaks lightwalletd, start with a server address. For an app that needs a consistent view of the chain across requests, use the native APIs on a server you run.
 
 <a id="at-a-glance"></a>
 
 ## Light wallets
 
-[Connect to a public server](reference/public-endpoints.md#hosts) or [run your own](runbooks/deploying.md#personal-node-compose). To serve transparent address history locally, run the [`wallet` preset](features.md#deployment-profiles).
+[Connect to a public server](reference/public-endpoints.md#hosts) or [run your own](runbooks/deploying.md#personal-node-compose). To serve transparent address history locally over lightwalletd, choose [`wallet` on RocksDB](features.md#deployment-profiles).
 
-Check [what the server sees](reference/wallet-privacy.md) before looking up an address. For [post-quantum payments](reference/lightwalletd-compatibility.md#post-quantum-addresses), check `GetLightdInfo.pqCompactSupport` and include `PQ_TRANSPARENT` in `GetBlockRange`. Address lookups require a separate flag, `pqTransparentSupport`, which the public servers don’t offer.
+If you need to find [post-quantum payments](reference/post-quantum.md), decide whether to scan blocks locally or [share an address with the server](reference/wallet-privacy.md).
 
 ## Browser wallets
 
-Configure your browser SDK (such as WebZjs) to fetch block ranges over [binary gRPC-Web](reference/integration-surfaces.md#browser-wallets) from the server’s HTTPS address. On self-hosted servers, [allow the app’s origin](runbooks/exposing-over-tls.md#enable-browser-clients).
+Configure your browser SDK to fetch block ranges over [binary gRPC-Web](reference/integration-surfaces.md#browser-wallets) from the server’s HTTPS address. On self-hosted servers, [allow the app’s origin](runbooks/exposing-over-tls.md#enable-browser-clients).
 
 ## Native wallets and backends
 
@@ -24,17 +24,21 @@ The [Rust quickstart](reference/integration-surfaces.md#quickstart) uses the `wa
 2. Read blocks, trees, and addresses from one snapshot to keep the results consistent as new blocks arrive. Check [how current it is](architecture/wallet-data-plane.md#chain-freshness) before showing a balance.
 3. To keep a local copy, use [`FollowBlocks`](architecture/wallet-data-plane.md#follow-blocks). After a fork, `Rewind` tells you where to undo changes before you apply the replacement blocks.
 
-With a trusted checkpoint and a server that offers proofs, your wallet can [verify shielded scan data](architecture/wallet-data-plane.md#authenticate-a-shielded-scan) for blocks before that checkpoint.
+With a trusted checkpoint and a server that offers proofs, your wallet can [verify shielded scan data](reference/verified-scans.md) for blocks before that checkpoint.
 
 Use `zinder dev darkside` to [test your SDK against a scripted chain](runbooks/testing.md#run-darkside-in-wallet-sdk-ci) without running a node.
 
+### Mobile wallet wake-ups
+
+If you run a notification service, open [`ChainEvents`](architecture/chain-events.md) at `live_tail` on each connection. Use a new block as a signal to wake the wallet, then sync from the wallet’s saved height. Your service handles push delivery.
+
 ## Payment and deposit tracking
 
-To check whether one payment was mined, use [`Transaction` with `status_only`](architecture/wallet-data-plane.md#transactions-and-status).
+To check whether one payment was mined, [look up its status](architecture/wallet-data-plane.md#transactions-and-status).
 
-To track many deposits, [request a snapshot and cursor together](architecture/chain-events.md#start-from-a-snapshot) with `ChainEventsResumePoint`. Import payments through the snapshot’s last block, then resume from the cursor to catch blocks that arrived during the import.
+To track many deposits, [request a snapshot and cursor together](architecture/chain-events.md#start-from-a-snapshot). Import payments through the snapshot’s last block, then resume from the cursor to catch blocks that arrived during the import.
 
-Save each cursor with the update it represents. If it expires, [start from a new snapshot](architecture/chain-events.md#resume-with-a-cursor).
+If a fork replaces the block containing a deposit, [undo the credit and check the replacement blocks](architecture/chain-events.md#event-contents). The same transaction may appear again. Save each cursor with the update it represents so you can resume after a disconnect. If the cursor expires, [start from a new snapshot](architecture/chain-events.md#resume-with-a-cursor).
 
 For transparent deposits, [check unspent outputs](architecture/wallet-data-plane.md#transparent-address-data) or [find which transaction spent an output](architecture/wallet-data-plane.md#outpoint-spend-status). For shielded deposits, scan compact blocks with your own viewing keys.
 
@@ -46,14 +50,8 @@ Sign the transaction in your app, then call `BroadcastTransaction` and [check th
 
 Run the `explorer` preset on RocksDB. Before querying [analytics](architecture/explorer-plane.md#query-families), check `ExplorerQuery.ServerInfo` because explorer views can lag behind the wallet index.
 
-The explorer uses [ZIP 317 Revision 3](architecture/explorer-plane.md#fees) to calculate conventional fees for blocks from NU8 onward.
-
 The [Rust `ExplorerIndex` client](reference/integration-surfaces.md#explorer-and-analytics-backends) can read a block and its transactions from one snapshot. For a Cipherscan frontend, use the [REST and WebSocket adapter](architecture/cipherscan-adapter.md).
 
 ## Multi-product operators
 
-One RocksDB host can serve wallets, a payment tracker, and an explorer from the same index. To serve lightwalletd across hosts, use [stateless PostgreSQL readers](runbooks/deploying.md#stateless-readers-on-postgresql).
-
-## Mobile wallet wake-ups
-
-Zinder does not send push notifications. A [proposed companion service](adrs/0013-chain-event-streams.md) would follow the latest `ChainEvents` with `live_tail` and tell wallet operators when the chain advances. Each wallet would sync from its own saved state.
+One RocksDB host can serve wallets, a payment tracker, and an explorer from the same index. To serve lightwalletd across hosts, use [stateless PostgreSQL readers](runbooks/shared-index.md).

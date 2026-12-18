@@ -2,38 +2,34 @@
 
 # Get started with Zinder
 
-[Connect your wallet](reference/public-endpoints.md#hosts) to the Zcash Foundation’s public lightwalletd servers without running a node. Before looking up a payment, [check what the server can see](reference/wallet-privacy.md).
+Zinder serves wallets, payment apps, and explorers from one Zcash index. You can try it with a wallet or a Testnet request before running your own server.
 
 <a id="start--evaluate"></a>
 <a id="try-zinder"></a>
+<a id="check-the-testnet-server"></a>
 
-## Check the Testnet server
+## Connect a wallet
 
-```sh
-curl -fsS https://testnet.lwd.zfnd.org/status
-```
+[Choose a Mainnet or Testnet address](reference/public-endpoints.md#hosts) for a wallet that supports lightwalletd. The Zcash Foundation runs both servers. Your keys stay on your device, but a direct connection reveals your IP address and the transparent addresses you look up.
 
-Check that `network` is `zcash-testnet` and `status` is `ready` before you [read the latest block](reference/public-endpoints.md#read-the-latest-block-on-testnet). If the server is still catching up, [check the cause](reference/public-endpoints.md#check-server-status).
-
-<a id="deploy--operate"></a>
-
-## Run a server
-
-- [Run a wallet server](runbooks/deploying.md#personal-node-compose) alongside a synced archive Zebra node.
-- [Choose what to index](runbooks/deploying.md#step-1-choose-a-preset) for a wallet, app, or explorer.
-- [Set up NGINX](runbooks/exposing-over-tls.md#production-proxy-setup) to serve wallets over TLS and limit requests per client.
-- [Share a PostgreSQL index across regions](runbooks/deploying.md#stateless-readers-on-postgresql) for `light-wallet` servers.
-
-Zinder is in alpha. Pin a release and check the [upgrade instructions](runbooks/deploying-on-a-vm.md#upgrade-restart-and-roll-back) before changing versions.
+[See what PIR and OHTTP can hide](reference/wallet-privacy.md) or [try a Testnet request](reference/public-endpoints.md#read-the-latest-block-on-testnet).
 
 <a id="integrate-clients"></a>
 <a id="build-an-application"></a>
 
 ## Build an app
 
-On RocksDB, choose `wallet` for [payment tracking](architecture/chain-events.md) or `explorer` to add [explorer queries](architecture/explorer-plane.md).
+The public servers offer lightwalletd. For native queries, [choose an API](reference/integration-surfaces.md) and connect to a self-hosted server. The [Rust quickstart](reference/integration-surfaces.md#quickstart) reads the chain tip.
 
-Try the [Rust quickstart](reference/integration-surfaces.md#quickstart) to read the chain tip, or [choose an API](reference/integration-surfaces.md#choose-a-protocol) for your app.
+- **Wallets** can [verify a shielded scan](reference/verified-scans.md) or [scan for post-quantum payments](reference/post-quantum.md).
+- **Payment apps** can [import deposits and keep up with new blocks](use-cases.md#payment-and-deposit-tracking).
+- **Explorers** can [look up transactions and query network activity](use-cases.md#block-explorers).
+
+<a id="deploy--operate"></a>
+
+## Run a server
+
+With a synced archive node, [start a local wallet server](runbooks/deploying.md#personal-node-compose) using RocksDB. To add servers without indexing the chain again, [share an index through PostgreSQL and a private bucket](runbooks/shared-index.md).
 
 <a id="reference"></a>
 <a id="architecture-adrs--contribute"></a>
@@ -44,4 +40,4 @@ Try the [Rust quickstart](reference/integration-surfaces.md#quickstart) to read 
 
 ## More guides
 
-[Compare indexers](reference/indexer-comparison.md), [choose an API by task](use-cases.md), check [feature availability](features.md), or explore the [architecture](architecture/overview.md).
+[Plan an upgrade](runbooks/upgrading-zinder.md), [explore Zinder’s features](features.md), [compare indexers](reference/indexer-comparison.md), or [follow a block through Zinder](architecture/overview.md).

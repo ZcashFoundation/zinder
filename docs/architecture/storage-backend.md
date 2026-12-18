@@ -2638,8 +2638,8 @@ A private recovery archive binds every payload file to that bundle.
 With `storage.engine = "postgres"`, the `zinder-postgres` crate stores
 canonical and mempool data in PostgreSQL, and settled segments in the
 deployment's `SegmentBlobStore`. One fenced `zinder index` writer commits, and
-stateless `light-wallet` and canonical Explorer readers serve from the
-database and the segment store. The store's
+stateless readers serve from the database and the segment store.
+The `wallet` preset also reads a [wallet projection](#postgresql-wallet-projection). The store's
 [header](#postgresql-runtime-admission) decides whether a role opens it.
 The required `canonical_writer_reorg_halt` table keeps a deep-fork halt
 across a writer restart or lease takeover. A missing table refuses the open.
@@ -2653,14 +2653,15 @@ privilege. The statements fail on a schema that already has any of the
 tables, so an existing store never gains a header. Opening a constructed
 store runs no DDL.
 
-A schema without a header is refused with `REBUILD_REQUIRED`. Build a fresh PostgreSQL
-canonical store and any dependent projections in a new schema. Keep the
+If an existing store lacks a header, Zinder returns `REBUILD_REQUIRED`.
+Build the canonical store and each dependent projection in fresh PostgreSQL
+schemas. Keep the
 previous schema, segment blobs, and projections together for rollback.
 Schedule downtime to drain traffic, switch the writer and readers together,
 and check readiness before restoring traffic. Roll back by switching all
 roles to the previous binaries and their matching stores.
 
-[Stateless readers on PostgreSQL](../runbooks/deploying.md#stateless-readers-on-postgresql)
+[Stateless readers on PostgreSQL](../runbooks/shared-index.md)
 describes the deployment.
 
 `zinder-bench` also has a PostgreSQL benchmark arm, which builds canonical
