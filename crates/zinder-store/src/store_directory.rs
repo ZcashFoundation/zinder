@@ -38,9 +38,15 @@ pub fn sync_containing_directory(path: &Path) -> Result<(), StoreLocationError> 
 /// Creates `path` and every missing ancestor, syncing the parent of each
 /// directory it creates so the new entries survive a power loss.
 ///
-/// An existing ancestor is left alone and not synced. A directory that another
-/// process creates first is accepted, and its parent is still synced, because
-/// this call cannot know whether that process synced it.
+/// Directories are created from the top down, and each one's parent is synced
+/// before the next is created. An earlier call that failed or was interrupted
+/// can therefore have left at most one unsynced entry: the last directory it
+/// created, which is now the deepest existing component of `path`. Every call
+/// first syncs the parent of that component, so a retry completes the sync the
+/// failed call missed, and a call on an existing tree is idempotent at the
+/// cost of one sync. Ancestors above that component are not synced. A
+/// directory that another process creates first is accepted, and its parent is
+/// still synced, because this call cannot know whether that process synced it.
 pub fn create_directory_all_durably(path: &Path) -> Result<(), StoreLocationError> {
     create_all_with(path, sync_directory_entries)
 }
@@ -54,10 +60,14 @@ fn create_all_with(
         source,
     };
     let mut missing = Vec::new();
+    let mut deepest_existing = None;
     let mut current = path;
     while !current.as_os_str().is_empty() {
         match std::fs::metadata(current) {
-            Ok(metadata) if metadata.is_dir() => break,
+            Ok(metadata) if metadata.is_dir() => {
+                deepest_existing = Some(current);
+                break;
+            }
             Ok(_) => {
                 return Err(location_error(
                     current,
@@ -73,6 +83,14 @@ fn create_all_with(
             }
             Err(source) => return Err(location_error(current, source)),
         }
+    }
+    // A filesystem root, `.`, or `..` names no entry this function could have
+    // created, so it has no outstanding parent sync.
+    if let Some(existing) = deepest_existing
+        && existing.file_name().is_some()
+    {
+        let parent = containing_directory(existing);
+        sync(&parent).map_err(|source| location_error(&parent, source))?;
     }
     for directory in missing.into_iter().rev() {
         match std::fs::create_dir(directory) {

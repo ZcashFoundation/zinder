@@ -127,41 +127,83 @@ fn creating_missing_ancestors_syncs_each_new_entry_from_the_top() -> Result<(), 
         sync_directory_entries(directory)
     })?;
 
-    assert_eq!(synced, vec![root.path().to_path_buf(), a, b]);
+    // The deepest existing directory is the temporary root itself, so its
+    // parent is synced first in case an earlier call created it.
+    let root_parent = root.path().parent().ok_or("temporary root has no parent")?;
+    assert_eq!(
+        synced,
+        vec![root_parent.to_path_buf(), root.path().to_path_buf(), a, b]
+    );
     assert!(c.is_dir());
     Ok(())
 }
 
 #[test]
-fn an_existing_tree_is_not_synced_again() -> Result<(), Box<dyn Error>> {
+fn an_existing_tree_syncs_only_the_parent_of_its_leaf() -> Result<(), Box<dyn Error>> {
     let root = tempfile::tempdir()?;
-    let c = root.path().join("a").join("b").join("c");
+    let b = root.path().join("a").join("b");
+    let c = b.join("c");
     fs::create_dir_all(&c)?;
 
-    let mut synced = 0_u32;
-    create_all_with(&c, |_| {
-        synced += 1;
+    let mut synced = Vec::new();
+    create_all_with(&c, |directory| {
+        synced.push(directory.to_path_buf());
         Ok(())
     })?;
 
-    assert_eq!(synced, 0);
+    // An earlier call may have created `c` and stopped before syncing `b`.
+    assert_eq!(synced, vec![b]);
     Ok(())
 }
 
 #[test]
-fn creating_ancestors_stops_on_a_failed_sync() -> Result<(), Box<dyn Error>> {
+fn creating_ancestors_stops_on_a_failed_sync_and_a_retry_completes_it() -> Result<(), Box<dyn Error>>
+{
     let root = tempfile::tempdir()?;
     let a = root.path().join("a");
+    let b = a.join("b");
 
-    let error = create_all_with(&a.join("b"), |_| {
-        Err(io::Error::other("injected sync failure"))
+    let error = create_all_with(&b, |directory| {
+        if directory == root.path() {
+            Err(io::Error::other("injected sync failure"))
+        } else {
+            Ok(())
+        }
     })
     .err()
     .ok_or("created ancestors although a sync failed")?;
 
     assert_eq!(error.path, root.path());
     assert!(a.is_dir());
-    assert!(!a.join("b").exists());
+    assert!(!b.exists());
+
+    // The retry finds `a` already there and must still persist its entry in
+    // the root before creating `b`.
+    let mut synced = Vec::new();
+    create_all_with(&b, |directory| {
+        synced.push(directory.to_path_buf());
+        Ok(())
+    })?;
+
+    assert_eq!(synced, vec![root.path().to_path_buf(), a]);
+    assert!(b.is_dir());
+    Ok(())
+}
+
+#[test]
+fn the_filesystem_root_and_the_working_directory_need_no_outer_sync() -> Result<(), Box<dyn Error>>
+{
+    let mut synced = Vec::new();
+    create_all_with(Path::new("/"), |directory| {
+        synced.push(directory.to_path_buf());
+        Ok(())
+    })?;
+    create_all_with(Path::new("."), |directory| {
+        synced.push(directory.to_path_buf());
+        Ok(())
+    })?;
+
+    assert_eq!(synced, Vec::<PathBuf>::new());
     Ok(())
 }
 
