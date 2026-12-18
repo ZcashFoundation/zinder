@@ -229,7 +229,7 @@ Every release declares an `**Upgrade class:**` line at the top of its release no
 - **`compatible`:** Upgrade in place against the existing stores. Roll back by redeploying the previous release against the same stores.
 - **Any other class:** Follow the upgrade and rollback steps in that release's notes before you start the new runtimes. They name the affected stores or projections and any command to run. Back up or keep the previous stores until the new release is serving.
 
-Releases up to v0.38.0 use the earlier classes `projection-layout` and `canonical-layout`, which mean a rebuild from scratch of the named projection or of the canonical store in fresh empty paths ([Schema admission](../architecture/storage-backend.md#schema-admission)). Single-volume `rocksdb` hosts restart every runtime at each release, whatever the class.
+Single-volume `rocksdb` hosts restart every runtime at each release, whatever the class.
 
 1. Fetch tags, check out the release, and update `DEPLOY_VERSION` in `/etc/zinder/deploy.env`:
 

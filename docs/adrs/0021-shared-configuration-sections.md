@@ -5,7 +5,7 @@ Status: Accepted
 ## Context
 
 Zinder's runtimes share core settings: the network, the node endpoint and its
-credentials, storage paths, security policy, observability, and operational listeners. Previously, each service binary maintained its own partial TOML/env schema with separate `*Toml` projection structs, hand-written TOML/env filtering (`filter.rs`, `prune_toml_table`, `sibling_sections_for_service`), per-binary subprocess probing (`EnvVarContractProbe` with dozens of `ACCEPTED_BUT_UNCONSUMED` exceptions), and implicit empty-string sentinels. That fragmentation let typos in inactive roles pass unnoticed in unified configs, conflated container orchestration variables with `ZINDER_*` runtime settings, and risked type-coercion corrupting secret strings.
+credentials, storage paths, security policy, observability, and operational listeners. Separate per-binary TOML and environment schemas let typos in inactive roles pass unnoticed in unified configs, conflate container orchestration variables with `ZINDER_*` runtime settings, and risk type coercion corrupting secret strings.
 
 ## Decision
 

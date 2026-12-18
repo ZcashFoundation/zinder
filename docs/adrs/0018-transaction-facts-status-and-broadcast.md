@@ -27,7 +27,7 @@ matched substrings of node messages broke whenever the wording changed.
    block, and every reader uses them. Readers do not re-parse on the normal
    path. Adding a public fact is a storage schema and API change. Raw
    transaction bytes are stored only as the deployment's raw-blob retention
-   allows. Canonical replay format 2 carries the facts that only version 7
+   allows. The canonical replay format carries the facts that only version 7
    transactions have: an explicit fee, post-quantum outputs and inputs, and
    lockbox deposits. A post-quantum input or output counts as transparent in
    the transaction's component counts and privacy shape.
@@ -193,9 +193,9 @@ with their retry rules are in
 - A parser fix reaches every reader together.
 - A fee rule change also reaches every surface together. A view that stores
   a fee raises its schema version, so the views rebuild on a fresh path.
-- A fact that needs a new canonical replay format makes RocksDB canonical
-  and wallet stores of an earlier format fail admission, so they rebuild.
-  A build decodes only its own replay format.
+- A fact that needs a new canonical replay format changes the replay
+  contract: canonical data migrates and affected projections rebuild
+  ([ADR-0004](0004-storage-and-deployment-topologies.md#decision) decision 9).
 - A checkpoint-bootstrapped store never answers a transaction absence.
   Wallet-serving deployments build complete history, so they are unaffected.
 - A replica behind its writer answers an unpinned miss with
