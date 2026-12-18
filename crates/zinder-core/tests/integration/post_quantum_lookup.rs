@@ -236,3 +236,49 @@ fn refusals_name_the_rule_the_string_breaks() -> Result<()> {
     ));
     Ok(())
 }
+
+#[test]
+fn boundary_refusals_name_the_rule_on_each_network() -> Result<()> {
+    let vectors = vectors()?;
+    let cases = vectors["cases"]
+        .as_array()
+        .ok_or_else(|| eyre!("cases is not an array"))?;
+    let refusal = |wanted: &str, label: &str, network| -> Result<PostQuantumLookupError> {
+        let case = cases
+            .iter()
+            .find(|case| case["name"] == wanted && case["network"] == label)
+            .ok_or_else(|| eyre!("no {label} vector {wanted}"))?;
+        parse_post_quantum_lookup(text(case, "address")?, network)
+            .err()
+            .ok_or_else(|| eyre!("{label} {wanted} parsed"))
+    };
+    // Bech32m has no valid 257-character string under the Regtest prefix.
+    for (label, network, length) in [
+        ("main", Network::ZcashMainnet, 257),
+        ("test", Network::ZcashTestnet, 257),
+        ("regtest", Network::ZcashRegtest, 258),
+    ] {
+        assert_eq!(
+            refusal("pq_just_over_length_cap", label, network)?,
+            PostQuantumLookupError::TooLong { length },
+            "{label}"
+        );
+    }
+    assert_eq!(
+        refusal("pq_testnet_prefix", "regtest", Network::ZcashRegtest)?,
+        PostQuantumLookupError::WrongNetwork {
+            expected: Network::ZcashRegtest,
+            found: Network::ZcashTestnet,
+        }
+    );
+    for malformed_metadata in ["unknown_must_understand_metadata", "expiry_height_3_bytes"] {
+        assert!(
+            matches!(
+                refusal(malformed_metadata, "regtest", Network::ZcashRegtest)?,
+                PostQuantumLookupError::InvalidAddress { .. }
+            ),
+            "{malformed_metadata}"
+        );
+    }
+    Ok(())
+}

@@ -317,6 +317,7 @@ async fn assert_outputs_are_indexed_after_legacy_outputs(
             .get(position)
             .ok_or_else(|| eyre!("no post-quantum output at position {position}"))?;
         assert_eq!(utxo.value_zat, i64::try_from(output.value_zat)?);
+        assert!(utxo.script.is_empty(), "a post-quantum coin has a script");
         assert_eq!(
             utxo.pq,
             Some(lightwalletd::PqOutputData {
@@ -487,17 +488,51 @@ async fn assert_unadmitted_index_refused(query: &WalletServingQuery<()>) -> Resu
         );
     }
 
-    // The address is unsupported whatever the rest of the request holds.
-    let unsupported_status = no_index
-        .get_address_utxos(Request::new(lightwalletd::GetAddressUtxosArg {
-            addresses: vec![UNSPENT_ADDRESS.to_owned()],
+    assert_utxo_refusal_precedence(&no_index).await
+}
+
+/// Both UTXO methods report an invalid address first, then an unsupported
+/// post-quantum address, and only then an out-of-range `startHeight`.
+async fn assert_utxo_refusal_precedence(
+    no_index: &LightwalletdGrpcAdapter<WalletServingQuery<()>>,
+) -> Result<()> {
+    for (addresses, expected) in [
+        (vec![UNSPENT_ADDRESS], Code::Unimplemented),
+        (
+            vec![UNSPENT_ADDRESS, "not-an-address"],
+            Code::InvalidArgument,
+        ),
+    ] {
+        let request = lightwalletd::GetAddressUtxosArg {
+            addresses: addresses.iter().map(ToString::to_string).collect(),
             start_height: u64::MAX,
             ..Default::default()
-        }))
-        .await
-        .err()
-        .ok_or_else(|| eyre!("an adapter without an admitted index returned outputs"))?;
-    assert_eq!(unsupported_status.code(), Code::Unimplemented);
+        };
+        let unary = no_index
+            .get_address_utxos(Request::new(request.clone()))
+            .await
+            .err()
+            .ok_or_else(|| eyre!("GetAddressUtxos accepted {addresses:?}"))?;
+        assert_eq!(unary.code(), expected, "unary {addresses:?}: {unary:?}");
+        let streamed = no_index
+            .get_address_utxos_stream(Request::new(request))
+            .await
+            .err()
+            .ok_or_else(|| eyre!("GetAddressUtxosStream accepted {addresses:?}"))?;
+        assert_eq!(
+            streamed.code(),
+            expected,
+            "stream {addresses:?}: {streamed:?}"
+        );
+        if expected == Code::InvalidArgument {
+            for status in [unary, streamed] {
+                assert!(
+                    !status.message().contains("startHeight"),
+                    "startHeight was reported before the address: {status:?}"
+                );
+            }
+        }
+    }
     Ok(())
 }
 
