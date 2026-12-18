@@ -122,7 +122,6 @@ impl CapturedListener {
         let incoming = TcpListener::from_std(incoming)?;
         let address = incoming.local_addr()?;
         let listener = QueryListener {
-            listen_addr: address,
             grpc_web: false,
             cors_origins: &CorsOrigins::default(),
             client_address,
@@ -136,7 +135,7 @@ impl CapturedListener {
         runtime.spawn(serve_listener(
             &supervision,
             (servers.chain, Some(servers.wallet)),
-            Some(incoming),
+            incoming,
             &listener,
             &readiness,
         )?);

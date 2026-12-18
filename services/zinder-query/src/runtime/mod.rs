@@ -19,7 +19,7 @@ use zinder_runtime::{
 };
 use zinder_source::{DEFAULT_NODE_HEALTH_POLL_INTERVAL_MS, ZebraJsonRpcSource};
 
-use self::listener::{QueryListener, serve_listener};
+use self::listener::{QueryListener, bind_before_traffic, bind_listener, serve_listener};
 use crate::{
     AdmittedIngestControl, ForwardedReadConfigSection, ForwardedReadLimit, NativeIndexGrpcAdapter,
     OrderedBroadcaster, WalletEndpointMetadata, WalletQueryApi, WalletServingPairConfig,
@@ -333,11 +333,15 @@ async fn serve_query(
     )
     .await?;
     let cancel = runtime.stopping();
-    let node_readiness_handle = query.spawn_node_readiness_probe(
-        serving_readiness.clone(),
-        node_poll_interval(&query_config),
-        cancel.clone(),
-    );
+    let (incoming, node_readiness_handle) =
+        bind_before_traffic(listener, query_config.listen_addr, || {
+            query.spawn_node_readiness_probe(
+                serving_readiness.clone(),
+                node_poll_interval(&query_config),
+                cancel.clone(),
+            )
+        })
+        .await?;
     let grpc_adapter = NativeIndexGrpcAdapter::new(query, endpoint_metadata)
         .with_traffic_readiness(readiness.clone())
         .with_shutdown(cancel.clone())
@@ -357,7 +361,7 @@ async fn serve_query(
     let server = serve_listener(
         &runtime,
         (servers.chain, Some(servers.wallet)),
-        listener,
+        incoming,
         &QueryListener::new(&query_config, &readiness),
         &readiness,
     )?;
@@ -413,12 +417,15 @@ pub struct InProcessQueryServer {
 /// `IngestControl`. Set `enable_wallet_serving` to `false` for canonical-only
 /// `light-wallet` deployments so `WalletIndex` capabilities and service are
 /// never exposed.
+///
+/// Binds `query.listen_addr` before it starts the node readiness probe, so a
+/// bind failure is returned here while readiness is still held.
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "single composition-root entrypoint keeps serving readiness, writer backend, and profile gating explicit"
 )]
-pub fn build_in_process_query_server(
+pub async fn build_in_process_query_server(
     query_config: &QueryConfig,
     runtime: &SupervisedRuntime,
     pair_slot: crate::WalletServingPairSlot,
@@ -434,6 +441,9 @@ pub fn build_in_process_query_server(
     )?;
     let node_broadcast =
         build_node_broadcast(query_config.node.as_ref(), &query_config.node_fallbacks)?;
+    // Every arm below starts the node probe, which can release the last hold
+    // on readiness, so the port is bound first.
+    let incoming = bind_listener(query_config.listen_addr).await?;
     let forwarded_reads = ForwardedReadLimit::new(query_config.forwarded_reads);
     let cancel = runtime.stopping();
     let readiness = serving_readiness.runtime_readiness();
@@ -458,7 +468,7 @@ pub fn build_in_process_query_server(
             let server = serve_listener(
                 runtime,
                 (servers.chain, Some(servers.wallet)),
-                None,
+                incoming,
                 &listener,
                 &readiness,
             )?;
@@ -488,7 +498,7 @@ pub fn build_in_process_query_server(
             let server = serve_listener(
                 runtime,
                 (servers.chain, false.then_some(servers.wallet)),
-                None,
+                incoming,
                 &listener,
                 &readiness,
             )?;
@@ -518,7 +528,7 @@ pub fn build_in_process_query_server(
             let server = serve_listener(
                 runtime,
                 (servers.chain, Some(servers.wallet)),
-                None,
+                incoming,
                 &listener,
                 &readiness,
             )?;
@@ -548,7 +558,7 @@ pub fn build_in_process_query_server(
             let server = serve_listener(
                 runtime,
                 (servers.chain, false.then_some(servers.wallet)),
-                None,
+                incoming,
                 &listener,
                 &readiness,
             )?;

@@ -76,7 +76,6 @@ impl PublicListener {
         let incoming = TcpListener::bind("127.0.0.1:0").await?;
         let address = incoming.local_addr()?;
         let listener = QueryListener {
-            listen_addr: address,
             grpc_web,
             cors_origins: &CorsOrigins::default(),
             client_address: ClientAddressSource::Connection,
@@ -99,7 +98,7 @@ impl PublicListener {
         tokio::spawn(serve_listener(
             &supervision,
             (servers.chain, Some(servers.wallet)),
-            Some(incoming),
+            incoming,
             &listener,
             &readiness,
         )?);
