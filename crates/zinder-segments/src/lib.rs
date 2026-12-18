@@ -23,9 +23,10 @@ pub mod supplement;
 
 pub use catalog::{
     CatalogSequenceCheckpoint, RAW_BLOCK_SEGMENT_DIR, RAW_BLOCK_SEGMENT_EXT,
-    SEGMENT_CATALOG_BINARY_FORMAT_VERSION, SEGMENT_CATALOG_SCHEMA_VERSION, SHIELDED_SEGMENT_DIR,
-    SHIELDED_SEGMENT_EXT, SUPPLEMENT_SEGMENT_DIR, SUPPLEMENT_SEGMENT_EXT, SegmentByteSpan,
-    SegmentCatalog, SegmentCatalogEntry, SegmentCatalogError, SegmentCodec, SegmentFileDescriptor,
+    SEGMENT_CATALOG_BINARY_FORMAT_VERSION, SEGMENT_CATALOG_JSON_FORMAT,
+    SEGMENT_CATALOG_SCHEMA_VERSION, SHIELDED_SEGMENT_DIR, SHIELDED_SEGMENT_EXT,
+    SUPPLEMENT_SEGMENT_DIR, SUPPLEMENT_SEGMENT_EXT, SegmentByteSpan, SegmentCatalog,
+    SegmentCatalogEntry, SegmentCatalogError, SegmentCodec, SegmentFileDescriptor,
     SegmentFormatMetadata, SegmentKind, SegmentOffsets, aligned_segment_end_height,
     format_segment_filename, is_aligned_segment_end_height, parse_segment_filename,
     validate_settled_segment_filename,

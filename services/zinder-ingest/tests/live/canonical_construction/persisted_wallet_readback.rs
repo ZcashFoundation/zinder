@@ -243,7 +243,7 @@ fn load_segments_manifest_if_needed(
     let parsed: Value = serde_json::from_slice(&manifest_bytes)?;
     assert_eq!(
         parsed.get("schema_version").and_then(Value::as_u64),
-        Some(2)
+        Some(1)
     );
     Ok(Some(parsed))
 }
