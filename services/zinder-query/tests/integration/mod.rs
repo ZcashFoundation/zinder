@@ -5,6 +5,7 @@ mod cross_service_pin;
 mod full_block_range;
 mod health;
 mod native_grpc;
+mod newest_first_restore;
 mod node_backed_capabilities;
 mod query_config;
 mod query_request_metrics;

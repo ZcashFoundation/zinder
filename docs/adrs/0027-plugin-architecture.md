@@ -55,7 +55,10 @@ native contract, although it holds every fact they read.
    independent Rust process in any repository. It owns its state and depends
    only on the published crates, normally through `zinder-client`. It is
    separately built and versioned and never appears in Zinder's lockfile. Its
-   operator deploys and supervises it.
+   operator deploys and supervises it. A future position-keyed shielded sync
+   artifact starts here: it reads settled canonical history and adds no
+   canonical index or nullifier-to-spend reverse index, as
+   [ADR-0014](0014-consumer-neutral-wallet-data-plane.md) decision 13 requires.
 2. **A bundled plugin is reserved for integrations this repository
    maintains.** A bundled plugin is compiled into `zinder` and started as a
    role. It may use internal crates and Zinder-owned stores. The bundled
@@ -580,3 +583,9 @@ async fn publish_pir_dataset(options: Options, out: &mut Dataset) -> Result<(), 
   from 1, so the cursor would name no event.
 - **Resume silently from the earliest retained event after a replacement.**
   The plugin's state would then mix two stores' histories without any sign.
+
+## Revision history
+
+- 2026-12-17. Decision 1 makes an external plugin the starting point for a
+  future position-keyed shielded sync artifact
+  ([ADR-0014](0014-consumer-neutral-wallet-data-plane.md) decision 13).

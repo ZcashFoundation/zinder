@@ -26,7 +26,7 @@ Several optional fields, such as a fee that needs resolved inputs or a raw trans
 
    Canonical storage owns coverage and chain identity. Each `ZSHRNG02` settled segment records its artifact schema version so future ZIP-231 full ciphertexts can coexist with stored prefixes without rewriting history. For non-transparent `GetBlockRange` and `GetBlockRangeNullifiers` selections, the adapter reads the authenticated segment or `live_tail_block` frame directly. It streams matching frames without copying and projects other selections on the fly. If a stored ciphertext exceeds the requested width, the adapter must project its prefix before streaming. See [lightwalletd compatibility](../reference/lightwalletd-compatibility.md#canonical-settled-segments-and-live-tail-wire-streaming) for how range requests read settled segments and the live tail.
 
-9. **Settled segment downloads are an optional native client path.** Under [#697](https://github.com/ZcashFoundation/zinder/issues/697), a wallet can fetch immutable `ZSHRNG02` objects with HTTPS `Range` requests. This work depends on [#384](https://github.com/ZcashFoundation/zinder/issues/384) for a frozen, cold-certified settled Schema v2 format ([ADR-0023](0023-deployment-profiles.md#decision) decision 10) and on [#478](https://github.com/ZcashFoundation/zinder/issues/478) for the shared HTTPS segment pool and signed catalog ([ADR-0024](0024-verified-edge-snapshot-bootstrap.md#shared-https-settled-segment-pool)). It is independent of the PostgreSQL read-through cache ([#678](https://github.com/ZcashFoundation/zinder/issues/678)).
+9. **Settled segment downloads are an optional native client path.** Under [#697](https://github.com/ZcashFoundation/zinder/issues/697), a wallet can fetch immutable `ZSHRNG02` objects with HTTPS `Range` requests. A named consumer that transfers through operating-system background transfer, a browser, or a CDN triggers the work. This work depends on [#384](https://github.com/ZcashFoundation/zinder/issues/384) for a frozen, cold-certified settled Schema v2 format ([ADR-0023](0023-deployment-profiles.md#decision) decision 10) and on [#478](https://github.com/ZcashFoundation/zinder/issues/478) for the shared HTTPS segment pool and signed catalog ([ADR-0024](0024-verified-edge-snapshot-bootstrap.md#shared-https-settled-segment-pool)). It is independent of the PostgreSQL read-through cache ([#678](https://github.com/ZcashFoundation/zinder/issues/678)).
 
    TLS-authenticated Zinder `WalletQuery` gRPC responses anchor the expected SHA-256 digest of the bytes preceding the trailer, byte length, and `index_sha256` pin for each `ZSHRNG02` segment. These are the trusted inputs for partial `Range` verification under [ADR-0024](0024-verified-edge-snapshot-bootstrap.md#shared-https-settled-segment-pool). Wallets need no publisher signing key. Extract sans-I/O `ZSHRNG02` verification from `zinder-store` into code that consumers can use without linking `rust-rocksdb`. This download path is ratified and pending implementation.
 
@@ -49,6 +49,23 @@ Several optional fields, such as a fee that needs resolved inputs or a raw trans
 
     [Authenticated shielded scans](../architecture/wallet-data-plane.md#authenticate-a-shielded-scan) describes the version 4 through 6 wire format and the scope of the result. A failed check rejects the full range. The existing compact stream and the lightwalletd compatibility surface keep their contracts.
 
+13. **Shielded sync artifacts are keyed by height, and no surface accepts a wallet's shielded nullifiers.**
+
+    - **Compact blocks stay the canonical shielded scan representation.** Zinder keeps no position-keyed copy of note data and no canonical index from a commitment-tree position to a note, block, or chunk.
+    - **No Zinder method, plugin contract, or canonical index accepts a wallet's shielded nullifiers.** A server that answers "which of these nullifiers are spent" learns which notes the wallet holds, and a batch links them to one wallet. An oblivious relay such as the [OHTTP gateway](0025-oblivious-http-gateway-boundary.md) hides the client's network address, not the queried set: the gateway and the backend still see every nullifier in the batch together. Spend detection reads compact blocks or `CompactNullifiersInRange`, which take only heights and pools, and the wallet matches its own nullifiers locally. A future private spend lookup distributes the whole nullifier set or uses a separately reviewed PIR protocol under [ADR-0026](0026-private-information-retrieval-sidecar-boundary.md).
+    - **Sealed `ZSHRNG02` segments are the only static bulk artifact.** Height-aligned, settled-only segments served over authenticated HTTPS `Range` under decision 9 are the one static path for shielded history.
+    - **Wallets can sync newest-first today.** Descending pool-filtered compact ranges, locally retained nullifiers, deferred dense ranges, and the skipped-range rule need no new method. [Restore newest-first](../architecture/wallet-data-plane.md#restore-newest-first) describes the procedure.
+    - **A future position-keyed artifact starts as an external plugin.** It follows [ADR-0027](0027-plugin-architecture.md), reads settled canonical history, and adds neither a canonical index nor a nullifier-to-spend reverse index. Zinder adopts an open, versioned record specification with test vectors and does not reproduce a private third-party API.
+
+    Zinder does not build position-keyed note, memo, or outgoing-ciphertext chunks; a nullifier lookup on any transport; a Merkle chunk service; a height-to-chunk endpoint; or mutable tail chunks behind static caches.
+
+    The decision reopens only when all of these hold:
+
+    - An open protocol specification with test vectors defines the artifact, and a named wallet commits to consume it from Zinder with an integration owner.
+    - Spend detection stays private: no plaintext nullifier leaves the wallet.
+    - On the same device, with private spend detection on both sides, the artifact cuts total bytes or time to spendable balance by at least 25 percent against sealed-segment ranges.
+    - The artifact ships first as an external plugin.
+
 [Wallet data plane](../architecture/wallet-data-plane.md) describes what each method returns. [Capabilities](../reference/capabilities.md) lists the capability strings.
 
 ## Evidence
@@ -68,6 +85,11 @@ Several optional fields, such as a fee that needs resolved inputs or a raw trans
 
 - Decision 12, scope of verification. [ZIP 221](https://zips.z.cash/zip-0221) binds per-pool transaction counts and roots, so it can prove absence. A wallet also needs the nullifiers, ephemeral keys, and ciphertext prefixes it scans. [ZIP 244](https://zips.z.cash/zip-0244) and [ZIP 229](https://zips.z.cash/zip-0229) let it reconstruct a transaction ID using the compact fields and complementary hashes. Version 4 requires the transaction bytes.
 
+- Decision 13, byte gain: Measured from the record layouts. Position-keyed records drop block framing and metadata, but Orchard and Ironwood records still carry each action's nullifier for trial decryption, 148 bytes per action. Across all pools they save at most about 13 percent of note bytes against the pre-encoded compact-block frames decision 8 already streams, and client trial decryption and parsing cost do not change. Memo and outgoing-ciphertext tiers would add tens of gigabytes across shielded history and need full transaction retention ([#1402](https://github.com/ZcashFoundation/zinder/issues/1402)).
+- Decision 13, height alignment: Judgment. A sealed segment never changes once it is below the reorg window. A chunk sealed by note count stays open until its pool fills it, which in a slow pool can take weeks, so a static cache could hold orphaned data under a long-lived immutable header.
+- Decision 13, nullifier lookups: Judgment. Hiding the client's address does not hide the batch, and a batch of one wallet's nullifiers is a linkable fingerprint of its notes.
+- Decision 13, reopening: Judgment. No open Zcash specification defines position-chunked artifacts, and no wallet has committed to consume them from Zinder.
+
 ## Consequences
 
 - Compatibility work has one general target instead of per-app exceptions.
@@ -85,6 +107,7 @@ Several optional fields, such as a fee that needs resolved inputs or a raw trans
 - Consumers branch on field presence and on `ServerInfo` capabilities, never on sentinel values.
 - A wallet that opts into segment downloads verifies the bytes before using them. Ordinary compact-block RPCs remain available to clients without the download path.
 - Header and proof coverage requires the optional stored set, and shifted-key hints require a separate consumer opt-in.
+- A wallet that wants its balance before a full scan restores newest-first and decides spends locally. Zinder never learns which nullifiers a wallet holds, and a position-keyed artifact remains outside the canonical store.
 - A proof for an old block against the current tip grows with the number of network upgrades between them, by one path, one activation header, and, from NU5 on, one `hashAuthDataRoot` per upgrade.
 - Reorg handling for the history tree is a release gate for the stored set. After a reorg, every stored node above the fork point is replaced before the store serves a proof against the new tip.
 
@@ -106,9 +129,14 @@ Several optional fields, such as a fee that needs resolved inputs or a raw trans
 - **Refuse a leaf from before the tip's upgrade.** The activation-block commitment already links each upgrade's tree to the next, so a defined proof costs one extra path per upgrade.
 - **Build proofs from Zebra's in-memory history tree.** It keeps only the peaks, so it cannot produce sibling paths for older leaves.
 - **Add shifted keys or full consensus headers to the default compact payload.** Every scanner would pay extra bytes, and unverified shifted keys can lose receipts.
+- **A position-keyed canonical index or note-chunk API.** It duplicates note data the compact blocks already hold for a gain of at most about 13 percent of note bytes, and chunks sealed by note count can stay mutable for weeks.
+- **Transpose compact blocks into position chunks on demand.** It adds a second scan representation and read path without changing what the wallet decrypts.
+- **A nullifier-spend lookup, including behind OHTTP.** The server or gateway learns the wallet's notes from the queried set.
+- **Bundle a third-party position-chunk API.** Its private, still-changing format would become a Zinder contract without an open specification or a committed consumer.
 
 ## Revision history
 
+- 2026-12-17. Decision 13 keys shielded sync artifacts by height, refuses wallet shielded nullifiers on every surface, records newest-first sync, and sets the reopening criteria for a position-keyed artifact. Decision 9 adds browser and CDN consumers to the #697 trigger ([#1402](https://github.com/ZcashFoundation/zinder/issues/1402)).
 - 2026-12-15. Decision 12 records opt-in authenticated shielded scans, the two-store retention requirement, and the wallet verification boundary.
 
 - 2026-12-13. Decision 11 specifies the exclusive anchor, activation links, client checks, and limits of a verified tree state on `ChainIndex` ([#705](https://github.com/ZcashFoundation/zinder/issues/705)).
