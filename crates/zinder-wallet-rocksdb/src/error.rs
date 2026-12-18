@@ -3,13 +3,13 @@
 use std::{io, path::PathBuf};
 
 use thiserror::Error;
-use zinder_core::{
-    CanonicalBlockFactsSequenceLengthOverflow, Network, UtxoSetCommitmentSchemeMismatch,
-};
+use zinder_canonical_facts::CanonicalBlockFactsSequenceLengthOverflow;
+use zinder_core::Network;
 use zinder_rocksdb_bulk_load::BulkLoadError;
 use zinder_store::{
     CanonicalStoreError, header_admission::HeaderAdmissionError, schema_admission::ReasonCode,
 };
+use zinder_wallet_projection::UtxoSetCommitmentSchemeMismatch;
 use zinder_wallet_projection::{WalletCanonicalSourceIdentity, WalletProjectionContractError};
 
 /// Failure to create, publish, admit, or query a wallet store.

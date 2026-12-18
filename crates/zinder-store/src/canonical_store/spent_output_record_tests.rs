@@ -10,11 +10,14 @@ use std::{
 };
 
 use tempfile::TempDir;
+use zinder_canonical_facts::{
+    BlockSpentOutputValues, BlockSpentOutputs, BlockSpentOutputsWithinBudget,
+    SerializedBytesDigest, SpentOutput, SpentOutputWithinBudget,
+};
 use zinder_core::{
-    BlockHash, BlockHeight, BlockHeightRange, BlockId, BlockSpentOutputValues, BlockSpentOutputs,
-    BlockSpentOutputsWithinBudget, SerializedBytesDigest, SpentOutput, SpentOutputWithinBudget,
-    TransactionBlobArtifact, TransactionId, TransactionLocation, TransparentInputFact,
-    TransparentLock, TransparentOutPoint, TransparentOutputFact, UnixTimestampMillis,
+    BlockHash, BlockHeight, BlockHeightRange, BlockId, TransactionBlobArtifact, TransactionId,
+    TransactionLocation, TransparentInputFact, TransparentLock, TransparentOutPoint,
+    TransparentOutputFact, UnixTimestampMillis,
 };
 
 use super::{

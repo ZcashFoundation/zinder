@@ -1,9 +1,11 @@
 //! Exact version-2 wallet projection query rows and durable byte layouts.
 
+use zinder_canonical_facts::{
+    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
+};
 use zinder_core::wire::UtxoSetCommitmentElement;
 use zinder_core::{
-    BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
-    CanonicalBlockFactsSequenceDigestVersion, Network, TransactionId, TransparentInputKind,
+    BlockHash, BlockHeight, BlockId, Network, TransactionId, TransparentInputKind,
     TransparentInputKindMismatch, TransparentLock, TransparentLockHash, TransparentOutPoint,
 };
 

@@ -14,11 +14,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use prost::Message;
 use std::{path::Path, sync::Arc};
-use zinder_core::{
-    BlockHash, BlockHeight, BlockId, CompactBlock, CompactChainMetadata, CompactSaplingOutput,
-    CompactSaplingSpend, CompactShieldedAction, CompactTransaction, CompactTransactionData,
-    CompactTransparentInput, CompactTransparentOutput, TransactionId,
-};
+use zinder_core::{BlockHash, BlockHeight, BlockId, CompactBlock, CompactChainMetadata, CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction, CompactTransaction, CompactTransactionData, CompactTransparentInput, CompactTransparentOutput, TransactionId};
 use zinder_proto::compat::lightwalletd::{self, CompactOrchardAction, CompactTx, RawTransaction};
 use zinder_source::decode::decode_transaction;
 

@@ -27,15 +27,15 @@ const _: () = {
     ));
     assert!(
         zinder_wallet_projection::REQUIRED_CANONICAL_REPLAY_CONTRACT.replay_format_version()
-            == zinder_core::CanonicalBlockReplayFormatVersion::CURRENT.value()
+            == zinder_canonical_facts::CanonicalBlockReplayFormatVersion::CURRENT.value()
     );
     assert!(
         zinder_wallet_projection::REQUIRED_CANONICAL_REPLAY_CONTRACT.block_digest_version()
-            == zinder_core::CanonicalBlockFactsDigestVersion::CURRENT.value()
+            == zinder_canonical_facts::CanonicalBlockFactsDigestVersion::CURRENT.value()
     );
     assert!(
         zinder_wallet_projection::REQUIRED_CANONICAL_REPLAY_CONTRACT.sequence_digest_version()
-            == zinder_core::CanonicalBlockFactsSequenceDigestVersion::CURRENT.value()
+            == zinder_canonical_facts::CanonicalBlockFactsSequenceDigestVersion::CURRENT.value()
     );
 };
 

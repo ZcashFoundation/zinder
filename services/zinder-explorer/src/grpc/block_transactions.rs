@@ -3,10 +3,12 @@
 use std::collections::HashMap;
 
 use tonic::{Request, Response, Status};
+use zinder_canonical_facts::{
+    CanonicalBlockFacts, CanonicalTransactionFacts, block_spent_outpoints,
+};
 use zinder_core::{
     BlockFinalNoteCommitmentRoots as CoreFinalRoots, BlockHash, BlockHeight, BlockHeightRange,
-    BlockId, CanonicalBlockFacts, CanonicalTransactionFacts, ChainEpoch, NetworkUpgradeActivations,
-    TransparentLock, TransparentOutPoint, block_spent_outpoints,
+    BlockId, ChainEpoch, NetworkUpgradeActivations, TransparentLock, TransparentOutPoint,
     wire::{decode_rpc_block_hash_hex, encode_height_key_ascending, encode_rpc_transaction_id_hex},
 };
 use zinder_materialized_views::MaterializedViewRead;
@@ -481,11 +483,12 @@ mod tests {
     use parking_lot::RwLock;
     use prost::Message as _;
     use tempfile::TempDir;
+    use zinder_canonical_facts::SerializedBytesDigest;
     use zinder_core::{
-        LockTime, Network, PrivacyShape, SerializedBytesDigest, TransactionComponentCounts,
-        TransactionId, TransactionIntrinsicValueBalances, TransactionLocation,
-        TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentLockHash,
-        TransparentOutPoint, TransparentOutputFact, TransparentSpendFact, TransparentUnspentOutput,
+        LockTime, Network, PrivacyShape, TransactionComponentCounts, TransactionId,
+        TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
+        TransactionVersion, TransparentInputFact, TransparentLockHash, TransparentOutPoint,
+        TransparentOutputFact, TransparentSpendFact, TransparentUnspentOutput,
         wire::encode_rpc_block_hash_hex,
     };
     use zinder_materialized_views::{

@@ -9,9 +9,7 @@ use zakura_pir_publisher::transparent::{
     txid::{DisplayEntry, DisplayFacts, DisplayOutput},
 };
 use zinder_client::{BlockHeight, CompactBlock, Network, TransactionId};
-use zinder_core::{
-    CompactTransaction, CompactTransactionData, NetworkUpgradeActivations, transaction_fee_zat,
-};
+use zinder_core::{CompactTransaction, CompactTransactionData, NetworkUpgradeActivations, transaction_fee_zat};
 use zinder_source::decode::decode_transaction;
 
 /// Bodies for the public block range, fetched by the publisher before any wallet request.

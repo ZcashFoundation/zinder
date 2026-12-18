@@ -2434,7 +2434,8 @@ fn wallet_source_writer_fence(source: WalletCanonicalSourceIdentity) -> Canonica
         position.chain_epoch_id,
         position.event_sequence,
         position.tip,
-        source.source_sequence_digest(),
+        source.source_sequence_digest().as_bytes(),
+        source.source_sequence_digest().block_count(),
     )
 }
 
@@ -2621,14 +2622,16 @@ mod tests {
         server_reflection_request::MessageRequest, server_reflection_response::MessageResponse,
     };
     use tonic_types::StatusExt as _;
+    use zinder_canonical_facts::{
+        CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
+        CanonicalBlockFactsSequenceDigestVersion, CanonicalBlockReplayFormatVersion,
+        SerializedBytesDigest, encode_canonical_block_replay,
+    };
     use zinder_core::{
         BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, BlockSelector,
-        CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
-        CanonicalBlockFactsSequenceDigestVersion, CanonicalBlockReplayFormatVersion, ChainEpochId,
-        ChainTipMetadata, CommitmentTreeCheckpoint, CommitmentTreeFrontiers, ConsensusBranchId,
-        Network, NetworkUpgradeActivation, NetworkUpgradeActivations, SerializedBytesDigest,
-        TransparentLockHash, UnixTimestampMillis, encode_canonical_block_replay,
-        wire::encode_zinder_native_chain_name,
+        ChainEpochId, ChainTipMetadata, CommitmentTreeCheckpoint, CommitmentTreeFrontiers,
+        ConsensusBranchId, Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
+        TransparentLockHash, UnixTimestampMillis, wire::encode_zinder_native_chain_name,
     };
     use zinder_proto::{
         capabilities::{
@@ -9461,7 +9464,7 @@ mod tests {
         let tip = BlockId::new(BlockHeight::new(3), BlockHash::from_bytes([0x33; 32]));
         WalletCanonicalSourceIdentity::new(
             WalletProjectionSourcePosition::new(ChainEpochId::new(3), tip, event_sequence),
-            zinder_core::CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+            zinder_canonical_facts::CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
                 CanonicalBlockFactsSequenceDigestVersion::V1,
                 3,
                 [sequence_digest_byte; 32],
@@ -9574,7 +9577,7 @@ mod tests {
         height: BlockHeight,
         block_hash: BlockHash,
         parent_hash: BlockHash,
-    ) -> Result<CanonicalBuildBlock, zinder_core::CanonicalBlockReplayEncodeError> {
+    ) -> Result<CanonicalBuildBlock, zinder_canonical_facts::CanonicalBlockReplayEncodeError> {
         let facts = CanonicalBlockFacts {
             block_header: BlockHeaderArtifact::new(
                 height,

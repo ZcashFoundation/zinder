@@ -38,11 +38,14 @@ use std::{
 
 use rust_rocksdb::{BoundColumnFamily, DB, DBPinnableSlice, WriteBatch};
 use std::sync::Arc;
+use zinder_canonical_facts::{
+    BlockSpentOutputValues, BlockSpentOutputs, BlockSpentOutputsWithinBudget, CanonicalBlockFacts,
+    HashedSpentOutput, ResolvedBlockFacts, SpentOutput, SpentOutputWithinBudget,
+    block_spent_outpoints,
+};
 use zinder_core::{
-    BlockHash, BlockHeight, BlockHeightRange, BlockId, BlockSpentOutputValues, BlockSpentOutputs,
-    BlockSpentOutputsWithinBudget, CanonicalBlockFacts, HashedSpentOutput, ResolvedBlockFacts,
-    SpentOutput, SpentOutputWithinBudget, TransactionId, TransactionLocation, TransparentLock,
-    TransparentLockHash, TransparentOutPoint, TransparentOutputFact, block_spent_outpoints,
+    BlockHash, BlockHeight, BlockHeightRange, BlockId, TransactionId, TransactionLocation,
+    TransparentLock, TransparentLockHash, TransparentOutPoint, TransparentOutputFact,
     wire::decode_height_key_ascending,
 };
 
@@ -2209,10 +2212,11 @@ impl RocksDbCanonicalStore {
 
 #[cfg(test)]
 mod tests {
+    use zinder_canonical_facts::{CanonicalTransactionFacts, SerializedBytesDigest};
     use zinder_core::{
-        BlockHash, BlockHeaderArtifact, CanonicalTransactionFacts, LockTime, PrivacyShape,
-        SerializedBytesDigest, TransactionComponentCounts, TransactionIntrinsicValueBalances,
-        TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentLock,
+        BlockHash, BlockHeaderArtifact, LockTime, PrivacyShape, TransactionComponentCounts,
+        TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
+        TransparentInputFact, TransparentLock,
     };
 
     use super::*;

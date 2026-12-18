@@ -51,10 +51,11 @@ use std::{
 use thiserror::Error;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
-use zinder_core::{
-    BlockHash, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFactsDigestVersion,
-    CanonicalBlockReplayFormatVersion, ValidatedCanonicalBlockReplay,
+use zinder_canonical_facts::{
+    CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
+    ValidatedCanonicalBlockReplay,
 };
+use zinder_core::{BlockHash, BlockHeight, BlockHeightRange, BlockId};
 use zinder_postgres::{
     PostgresCanonicalReader, PostgresCanonicalSnapshot, PostgresPoolConfig, PostgresReaderConfig,
     PostgresSnapshotInvalidation, PostgresStoreError, PostgresWalletStore,

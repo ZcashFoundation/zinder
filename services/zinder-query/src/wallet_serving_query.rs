@@ -10,11 +10,13 @@ use std::{
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 use tracing::Instrument as _;
-use zinder_core::{
-    BlockHash, BlockHeight, BlockHeightRange, BlockId, BlockSelector,
+use zinder_canonical_facts::{
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
-    CanonicalHistoryBounds, ChainEpoch, ChainEpochId, ChainEpochPin, ChainValuePoolsAtTip,
-    CompactBlockNullifiers, CompactPool, MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MinedTransaction,
+};
+use zinder_core::{
+    BlockHash, BlockHeight, BlockHeightRange, BlockId, BlockSelector, CanonicalHistoryBounds,
+    ChainEpoch, ChainEpochId, ChainEpochPin, ChainValuePoolsAtTip, CompactBlockNullifiers,
+    CompactPool, MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MinedTransaction,
     MinedTransactionChainContext, NetworkUpgradeActivations, RawTransactionBytes, StandardFee,
     TransactionId, TransparentAddressBalance, TransparentAddressTxIndexArtifact,
     TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus, TxStatus,
@@ -216,10 +218,11 @@ mod compact_witnesses;
 mod tests {
     use std::{error::Error, sync::Arc, time::Duration};
 
+    use zinder_canonical_facts::{
+        CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
+    };
     use zinder_core::{
-        BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
-        CanonicalBlockFactsSequenceDigestVersion, ChainEpochId, Network, TransparentLockHash,
-        TxStatus,
+        BlockHash, BlockHeight, BlockId, ChainEpochId, Network, TransparentLockHash, TxStatus,
     };
     use zinder_testkit::{
         ChainFixture, FixtureTransactionRows, WalletServingStoreFixture,

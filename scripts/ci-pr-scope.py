@@ -72,7 +72,7 @@ DARKSIDE = (
     ".github/workflows/ci-pr.yml", "scripts/ci-pr-scope.py", "scripts/test-ci-pr-scope.py",
 )
 # The Pasta and LtHash16 parity jobs test these crates' libraries.
-CPU_ROOTS = ("zinder-core", "zinder-runtime")
+CPU_ROOTS = ("zinder-runtime", "zinder-wallet-projection")
 CPU = ("scripts/test-lthash16-backends.sh",)
 RUST_SOURCE = ("crates/**", "services/**", "tools/**")
 POLICY_ONLY = (

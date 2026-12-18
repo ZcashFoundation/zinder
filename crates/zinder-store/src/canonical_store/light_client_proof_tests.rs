@@ -10,16 +10,17 @@ use std::{collections::BTreeMap, path::Path};
 use rust_rocksdb::{DB, Options};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
+use zinder_canonical_facts::{
+    CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
+    CanonicalTransactionFacts, SerializedBytesDigest, encode_canonical_block_replay,
+};
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
-    BlockId, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
-    CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts, ChainTipMetadata,
-    CommitmentTreeCheckpoint, CompactBlock, CompactChainMetadata, ConsensusBranchId,
-    FinalNoteCommitmentRoot, LockTime, Network, NetworkUpgradeActivation,
-    NetworkUpgradeActivations, PrivacyShape, SerializedBytesDigest, TransactionBlobArtifact,
-    TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
-    TransactionLocation, TransactionPublicFacts, TransactionVersion, UnixTimestampMillis,
-    encode_canonical_block_replay,
+    BlockId, ChainTipMetadata, CommitmentTreeCheckpoint, CompactBlock, CompactChainMetadata,
+    ConsensusBranchId, FinalNoteCommitmentRoot, LockTime, Network, NetworkUpgradeActivation,
+    NetworkUpgradeActivations, PrivacyShape, TransactionBlobArtifact, TransactionComponentCounts,
+    TransactionId, TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
+    TransactionVersion, UnixTimestampMillis,
     history::{HistoryProof, HistoryTree, HistoryVersion},
     wire::{decode_internal_block_hash, encode_internal_block_hash},
 };

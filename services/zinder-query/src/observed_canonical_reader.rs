@@ -16,11 +16,13 @@ use std::{
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use tokio::sync::{Notify, Semaphore};
+use zinder_canonical_facts::{
+    BlockSpentOutputValues, BlockSpentOutputsWithinBudget, CanonicalBlockFacts,
+};
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
-    BlockHeightRange, BlockSelector, BlockSpentOutputValues, BlockSpentOutputsWithinBudget,
-    CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CompactBlock,
-    DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network,
+    BlockHeightRange, BlockSelector, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
+    CompactBlock, DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network,
     NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootRange, TransactionId,
     TransactionLocation,
 };

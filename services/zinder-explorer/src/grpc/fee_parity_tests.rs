@@ -14,11 +14,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use zinder_canonical_facts::{CanonicalTransactionFacts, SerializedBytesDigest};
 use zinder_core::{
-    ArtifactSchemaVersion, BlockHash, BlockHeight, BlockHeightRange, CanonicalTransactionFacts,
-    ChainEpoch, ChainEpochId, ChainTipMetadata, LockTime, Network, SerializedBytesDigest,
-    TransactionComponentCounts, TransactionFactsArtifact, TransactionId,
-    TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
+    ArtifactSchemaVersion, BlockHash, BlockHeight, BlockHeightRange, ChainEpoch, ChainEpochId,
+    ChainTipMetadata, LockTime, Network, TransactionComponentCounts, TransactionFactsArtifact,
+    TransactionId, TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
     TransactionVersion, TransparentInputFact, TransparentLockHash, TransparentOutPoint,
     TransparentOutputFact, TransparentSpendFact, UnixTimestampMillis, UnsupportedSection,
     classify_privacy_shape, transaction_fee_zat, wire::derive_lightwalletd_compact_fee,
@@ -265,7 +265,8 @@ fn compact_pending_block_and_view_fees_agree_with_the_core_fee() -> eyre::Result
             case.expected_fee_zat
         );
         let fee_without_prevouts = core_fee_zat.filter(|_| case.prevout_values_zat.is_empty());
-        let compact_fee_zat = derive_lightwalletd_compact_fee(&built_case.facts).map(u64::from);
+        let compact_fee_zat =
+            derive_lightwalletd_compact_fee(built_case.facts.fee_facts()).map(u64::from);
         eyre::ensure!(
             compact_fee_zat == fee_without_prevouts,
             "{}: compact fee {compact_fee_zat:?}",

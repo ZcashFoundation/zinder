@@ -1,9 +1,9 @@
 use prost::Message;
 
-use crate::{CanonicalFeeFacts, CanonicalTransactionFacts};
+use crate::CanonicalFeeFacts;
 
-/// Derives the lightwalletd `CompactTx.fee` for a transaction in a block
-/// being indexed.
+/// Derives the lightwalletd `CompactTx.fee` from the canonical fee facts of a
+/// transaction in a block being indexed.
 ///
 /// Indexing has no previous outputs, so the fee is known only where
 /// [`crate::TransactionFeeBasis::new`] needs no previous-output value. That is a
@@ -24,8 +24,8 @@ use crate::{CanonicalFeeFacts, CanonicalTransactionFacts};
 /// servers agree wherever this returns `None` and Zinder alone fills in the
 /// fees the protocol says a server can provide.
 #[must_use]
-pub fn derive_lightwalletd_compact_fee(transaction: &CanonicalTransactionFacts) -> Option<u32> {
-    u32::try_from(transaction.fee_facts().paid_fee_zat?).ok()
+pub fn derive_lightwalletd_compact_fee(fee_facts: CanonicalFeeFacts) -> Option<u32> {
+    u32::try_from(fee_facts.paid_fee_zat?).ok()
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -71,24 +71,44 @@ pub fn encode_canonical_fee_facts(facts: CanonicalFeeFacts) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::{
-        LockTime, SerializedBytesDigest, TransactionComponentCounts, TransactionId,
-        TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
-        TransparentInputFact, TransparentOutPoint, TransparentOutputFact, classify_privacy_shape,
+        LockTime, TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
+        TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentOutPoint,
+        TransparentOutputFact, classify_privacy_shape,
     };
+
+    /// The parts of a transaction's canonical facts that fee facts read.
+    struct FeeFixture {
+        public_facts: TransactionPublicFacts,
+        intrinsic_value_balances: TransactionIntrinsicValueBalances,
+        transparent_inputs: Vec<TransparentInputFact>,
+        transparent_outputs: Vec<TransparentOutputFact>,
+    }
+
+    impl FeeFixture {
+        fn fee_facts(&self) -> CanonicalFeeFacts {
+            CanonicalFeeFacts::new(
+                &self.public_facts,
+                self.intrinsic_value_balances,
+                &self.transparent_inputs,
+                false,
+                &self.transparent_outputs,
+            )
+        }
+    }
 
     fn transaction(
         balances: TransactionIntrinsicValueBalances,
         transparent_input_count: u32,
         transparent_output_values_zat: &[u64],
         is_coinbase: bool,
-    ) -> CanonicalTransactionFacts {
+    ) -> FeeFixture {
         let counts = TransactionComponentCounts {
             transparent_input_count,
             transparent_output_count: u32::try_from(transparent_output_values_zat.len())
                 .unwrap_or(u32::MAX),
             ..TransactionComponentCounts::EMPTY
         };
-        CanonicalTransactionFacts {
+        FeeFixture {
             public_facts: TransactionPublicFacts {
                 transaction_id: TransactionId::from_bytes([9; 32]),
                 auth_digest: None,
@@ -108,7 +128,6 @@ mod tests {
                 explicit_fee_zat: None,
                 zip233_amount_zat: None,
             },
-            serialized_bytes_digest: SerializedBytesDigest::from_bytes([0; 32]),
             intrinsic_value_balances: balances,
             transparent_inputs: (0..transparent_input_count)
                 .map(|input_index| {
@@ -125,8 +144,6 @@ mod tests {
                     TransparentOutputFact::script(output_index, *value_zat, Vec::new())
                 })
                 .collect(),
-            post_quantum_inputs: Vec::new(),
-            lockbox_deposits: Vec::new(),
         }
     }
 
@@ -144,7 +161,7 @@ mod tests {
         tx.public_facts.counts.transparent_output_size_bytes = 35;
         let facts = tx.fee_facts();
         assert_eq!(facts.paid_fee_zat, Some(u64::from(u32::MAX) + 1));
-        assert_eq!(derive_lightwalletd_compact_fee(&tx), None);
+        assert_eq!(derive_lightwalletd_compact_fee(tx.fee_facts()), None);
         assert_eq!(facts.burned_zat, Some(0));
         assert_eq!(
             facts.pool_deltas().collect::<Vec<_>>(),
@@ -207,7 +224,7 @@ mod tests {
     fn compact_fee_uses_signed_balances_and_all_outputs() {
         let balances = TransactionIntrinsicValueBalances::new(-11, 30, -5, 50);
         assert_eq!(
-            derive_lightwalletd_compact_fee(&transaction(balances, 0, &[12, 20], false)),
+            derive_lightwalletd_compact_fee(transaction(balances, 0, &[12, 20], false).fee_facts()),
             Some(32)
         );
     }
@@ -216,20 +233,17 @@ mod tests {
     fn compact_fee_respects_the_unsigned_wire_range() {
         let balances = TransactionIntrinsicValueBalances::new(0, 0, 0, i64::from(u32::MAX) + 1);
         assert_eq!(
-            derive_lightwalletd_compact_fee(&transaction(balances, 0, &[], false)),
+            derive_lightwalletd_compact_fee(transaction(balances, 0, &[], false).fee_facts()),
             None
         );
         assert_eq!(
-            derive_lightwalletd_compact_fee(&transaction(balances, 0, &[1], false)),
+            derive_lightwalletd_compact_fee(transaction(balances, 0, &[1], false).fee_facts()),
             Some(u32::MAX)
         );
         assert_eq!(
-            derive_lightwalletd_compact_fee(&transaction(
-                balances,
-                0,
-                &[u64::from(u32::MAX) + 1],
-                false
-            )),
+            derive_lightwalletd_compact_fee(
+                transaction(balances, 0, &[u64::from(u32::MAX) + 1], false).fee_facts()
+            ),
             Some(0)
         );
     }
@@ -238,11 +252,11 @@ mod tests {
     fn compact_fee_is_absent_without_input_values_or_for_a_coinbase() {
         let balances = TransactionIntrinsicValueBalances::new(0, 100, 0, 0);
         assert_eq!(
-            derive_lightwalletd_compact_fee(&transaction(balances, 1, &[10], false)),
+            derive_lightwalletd_compact_fee(transaction(balances, 1, &[10], false).fee_facts()),
             None
         );
         assert_eq!(
-            derive_lightwalletd_compact_fee(&transaction(balances, 0, &[10], true)),
+            derive_lightwalletd_compact_fee(transaction(balances, 0, &[10], true).fee_facts()),
             None
         );
     }
@@ -254,12 +268,15 @@ mod tests {
         spend.public_facts.version = TransactionVersion::V7;
         spend.public_facts.explicit_fee_zat = Some(1_200);
         spend.public_facts.zip233_amount_zat = Some(100);
-        assert_eq!(derive_lightwalletd_compact_fee(&spend), Some(1_200));
+        assert_eq!(
+            derive_lightwalletd_compact_fee(spend.fee_facts()),
+            Some(1_200)
+        );
 
         // A version 7 coinbase has no coinbase input and states no fee.
         let mut coinbase = transaction(balances, 0, &[10], true);
         coinbase.public_facts.version = TransactionVersion::V7;
-        assert_eq!(derive_lightwalletd_compact_fee(&coinbase), None);
+        assert_eq!(derive_lightwalletd_compact_fee(coinbase.fee_facts()), None);
     }
 
     #[test]
@@ -273,7 +290,7 @@ mod tests {
         pre_overwinter.public_facts.unsupported_sections =
             vec![crate::UnsupportedSection::FutureVersionHeader];
         assert_eq!(
-            derive_lightwalletd_compact_fee(&pre_overwinter),
+            derive_lightwalletd_compact_fee(pre_overwinter.fee_facts()),
             Some(5_000)
         );
 
@@ -281,14 +298,19 @@ mod tests {
             effective_version: 7,
             version_group_id: Some(0x26A7_270A),
         };
-        assert_eq!(derive_lightwalletd_compact_fee(&pre_overwinter), None);
+        assert_eq!(
+            derive_lightwalletd_compact_fee(pre_overwinter.fee_facts()),
+            None
+        );
     }
 
     #[test]
     fn compact_fee_is_absent_for_an_impossible_fee() {
         let balances = TransactionIntrinsicValueBalances::new(0, 0, 0, 0);
         assert_eq!(
-            derive_lightwalletd_compact_fee(&transaction(balances, 0, &[u64::MAX], false)),
+            derive_lightwalletd_compact_fee(
+                transaction(balances, 0, &[u64::MAX], false).fee_facts()
+            ),
             None
         );
     }

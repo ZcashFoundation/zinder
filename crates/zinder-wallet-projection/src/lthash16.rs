@@ -216,7 +216,7 @@ mod tests {
     fn expansion_matches_the_reference_in_every_block() {
         let personalizations = [
             *PROJECTION_ROW_PERSONAL,
-            crate::wire::UTXO_SET_COMMITMENT_PERSONAL,
+            zinder_core::wire::UTXO_SET_COMMITMENT_PERSONAL,
             [0; 16],
         ];
         let elements = [
@@ -290,7 +290,7 @@ mod tests {
             ),
         ),
         (
-            &crate::wire::UTXO_SET_COMMITMENT_PERSONAL,
+            &zinder_core::wire::UTXO_SET_COMMITMENT_PERSONAL,
             0,
             concat!(
                 "13827a75d088466acae443556339ba22ec26b790e222fc81a35d4893cf4d3c59",
@@ -302,7 +302,7 @@ mod tests {
             ),
         ),
         (
-            &crate::wire::UTXO_SET_COMMITMENT_PERSONAL,
+            &zinder_core::wire::UTXO_SET_COMMITMENT_PERSONAL,
             256,
             concat!(
                 "e77ef3f5d9fb416eed72e27f177e98a17e43615c077c7cf8cc8df1cbb55f1348",

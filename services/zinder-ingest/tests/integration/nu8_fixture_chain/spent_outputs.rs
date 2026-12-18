@@ -16,9 +16,11 @@ use std::{
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
 use zebra_chain::{serialization::ZcashDeserialize as _, transaction::Transaction};
+use zinder_canonical_facts::{
+    BlockSpentOutputs, CanonicalBlockFacts, ResolvedBlockFacts, SpentOutput,
+};
 use zinder_core::{
-    BlockHeight, BlockHeightRange, BlockId, BlockSpentOutputs, CanonicalBlockFacts,
-    CommitmentTreeCheckpoint, Network, ResolvedBlockFacts, SpentOutput, TransparentLock,
+    BlockHeight, BlockHeightRange, BlockId, CommitmentTreeCheckpoint, Network, TransparentLock,
     TransparentOutPoint,
 };
 use zinder_ingest::{

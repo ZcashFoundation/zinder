@@ -137,8 +137,3 @@ pub enum WireDecodeError {
         input: String,
     },
 }
-
-pub use crate::canonical_block_replay::{
-    STORED_UNSUPPORTED_TRANSACTION_VERSION_KIND, decode_stored_supported_transaction_version,
-    encode_stored_transaction_version_kind,
-};

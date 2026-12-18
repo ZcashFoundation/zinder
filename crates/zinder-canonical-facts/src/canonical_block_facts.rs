@@ -3,12 +3,14 @@
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::wire::{encode_canonical_fee_facts, encode_stored_transaction_version_kind};
-use crate::{
-    BlockHeaderArtifact, ConsensusBranchId, LockTime, LockboxDeposit, PrivacyShape,
-    TransactionComponentCounts, TransactionIntrinsicValueBalances, TransactionPublicFacts,
-    TransactionVersion, TransparentInputFact, TransparentLock, TransparentOutPoint,
-    TransparentOutputFact, UnsupportedSection,
+use zinder_core::wire::encode_canonical_fee_facts;
+
+use crate::canonical_block_replay::encode_stored_transaction_version_kind;
+use zinder_core::{
+    BlockHeaderArtifact, CanonicalFeeFacts, ConsensusBranchId, LockTime, LockboxDeposit,
+    PrivacyShape, TransactionComponentCounts, TransactionIntrinsicValueBalances,
+    TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentLock,
+    TransparentOutPoint, TransparentOutputFact, UnsupportedSection,
 };
 
 const BLOCK_DIGEST_DOMAIN: &[u8] = b"zinder:canonical-block-facts:fact-only:sha256\0";
@@ -382,6 +384,22 @@ pub struct CanonicalTransactionFacts {
     pub lockbox_deposits: Vec<LockboxDeposit>,
 }
 
+impl CanonicalTransactionFacts {
+    /// Returns the facts committed by canonical storage, without resolving
+    /// previous outputs. Views complete a pending fee with
+    /// [`zinder_core::transaction_fee_zat`].
+    #[must_use]
+    pub fn fee_facts(&self) -> CanonicalFeeFacts {
+        CanonicalFeeFacts::new(
+            &self.public_facts,
+            self.intrinsic_value_balances,
+            &self.transparent_inputs,
+            !self.post_quantum_inputs.is_empty(),
+            &self.transparent_outputs,
+        )
+    }
+}
+
 /// Source-block-local canonical facts used by deterministic projections.
 ///
 /// Every field is immutable and computable from one source block. Chain
@@ -550,11 +568,11 @@ fn encode_transaction_public_facts(facts: &TransactionPublicFacts) -> Vec<u8> {
     fields.field(1, &transaction_id.as_bytes());
     fields.field(
         2,
-        &encode_optional_bytes((*auth_digest).map(crate::AuthDigest::as_bytes)),
+        &encode_optional_bytes((*auth_digest).map(zinder_core::AuthDigest::as_bytes)),
     );
     fields.field(
         3,
-        &encode_optional_bytes((*wtxid).map(crate::Wtxid::as_bytes)),
+        &encode_optional_bytes((*wtxid).map(zinder_core::Wtxid::as_bytes)),
     );
     fields.field(4, &encode_transaction_version(*version));
     fields.field(
@@ -564,7 +582,7 @@ fn encode_transaction_public_facts(facts: &TransactionPublicFacts) -> Vec<u8> {
     fields.field(6, &encode_lock_time(*lock_time));
     fields.field(
         7,
-        &encode_optional_u32((*expiry_height).map(crate::BlockHeight::value)),
+        &encode_optional_u32((*expiry_height).map(zinder_core::BlockHeight::value)),
     );
     fields.field(8, &size_bytes.to_le_bytes());
     fields.field(9, &encode_transaction_counts(*counts));
@@ -664,11 +682,7 @@ const fn privacy_shape_code(privacy_shape: PrivacyShape) -> u8 {
 }
 
 fn encode_unsupported_section(section: UnsupportedSection) -> Vec<u8> {
-    let code = match section {
-        UnsupportedSection::FutureVersionHeader => 1,
-        UnsupportedSection::FutureShieldedProtocol => 2,
-    };
-    vec![code]
+    vec![section.stored_code()]
 }
 
 fn encode_transparent_input_fact(input: &TransparentInputFact) -> Vec<u8> {
@@ -827,7 +841,8 @@ mod tests {
         CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion,
         CanonicalBlockFactsSequenceLengthOverflow,
     };
-    use crate::{BlockHash, BlockHeaderArtifact, BlockHeight, SerializedBytesDigest};
+    use crate::SerializedBytesDigest;
+    use zinder_core::{BlockHash, BlockHeaderArtifact, BlockHeight};
 
     #[test]
     fn reference_encoding_recomputes_the_canonical_digest_from_stored_bytes() {

@@ -6454,8 +6454,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "zinder-canonical-facts"
+version = "0.44.0"
+dependencies = [
+ "prost",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "zinder-core",
+]
+
+[[package]]
 name = "zinder-client"
-version = "0.40.1"
+version = "0.44.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -6480,29 +6490,30 @@ dependencies = [
 
 [[package]]
 name = "zinder-core"
-version = "0.40.1"
+version = "0.44.0"
 dependencies = [
  "base16ct",
  "bech32",
  "blake2b_simd",
- "chacha20",
  "f4jumble",
  "hex",
  "incrementalmerkletree 0.9.2",
  "orchard",
+ "primitive-types",
  "prost",
  "rayon",
  "sapling-crypto",
  "sha2 0.11.3",
  "thiserror 2.0.21",
  "zcash_address",
+ "zcash_history",
  "zcash_primitives",
  "zcash_protocol",
 ]
 
 [[package]]
 name = "zinder-materialized-views"
-version = "0.40.1"
+version = "0.44.0"
 dependencies = [
  "metrics",
  "parking_lot 0.13.0",
@@ -6510,6 +6521,7 @@ dependencies = [
  "rust-rocksdb",
  "thiserror 2.0.21",
  "tracing",
+ "zinder-canonical-facts",
  "zinder-core",
  "zinder-proto",
  "zinder-store",
@@ -6548,7 +6560,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-proto"
-version = "0.40.1"
+version = "0.44.0"
 dependencies = [
  "http-body",
  "prost",
@@ -6561,7 +6573,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-rocksdb-bulk-load"
-version = "0.40.1"
+version = "0.44.0"
 dependencies = [
  "parking_lot 0.13.0",
  "rust-rocksdb",
@@ -6573,7 +6585,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-segments"
-version = "0.40.1"
+version = "0.44.0"
 dependencies = [
  "bytes",
  "hex",
@@ -6584,6 +6596,7 @@ dependencies = [
  "sha2 0.11.3",
  "subtle",
  "thiserror 2.0.21",
+ "zinder-canonical-facts",
  "zinder-core",
  "zinder-proto",
  "zstd",
@@ -6591,11 +6604,12 @@ dependencies = [
 
 [[package]]
 name = "zinder-source"
-version = "0.40.1"
+version = "0.44.0"
 dependencies = [
  "arc-swap",
  "async-trait",
  "base64 0.23.1",
+ "blake2b_simd",
  "bytes",
  "const-hex",
  "futures-util",
@@ -6630,7 +6644,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-store"
-version = "0.40.1"
+version = "0.44.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -6652,6 +6666,7 @@ dependencies = [
  "tokio",
  "tonic",
  "tracing",
+ "zinder-canonical-facts",
  "zinder-core",
  "zinder-proto",
  "zinder-rocksdb-bulk-load",
@@ -6661,7 +6676,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-testkit"
-version = "0.40.1"
+version = "0.44.0"
 dependencies = [
  "async-trait",
  "color-eyre",
@@ -6704,6 +6719,7 @@ dependencies = [
  "zcash_protocol",
  "zcash_transparent",
  "zebra-chain",
+ "zinder-canonical-facts",
  "zinder-core",
  "zinder-materialized-views",
  "zinder-proto",
@@ -6715,22 +6731,25 @@ dependencies = [
 
 [[package]]
 name = "zinder-wallet-projection"
-version = "0.40.1"
+version = "0.44.0"
 dependencies = [
  "blake2b_simd",
+ "chacha20",
  "thiserror 2.0.21",
+ "zinder-canonical-facts",
  "zinder-core",
 ]
 
 [[package]]
 name = "zinder-wallet-rocksdb"
-version = "0.40.1"
+version = "0.44.0"
 dependencies = [
  "metrics",
  "parking_lot 0.13.0",
  "rayon",
  "rust-rocksdb",
  "thiserror 2.0.21",
+ "zinder-canonical-facts",
  "zinder-core",
  "zinder-rocksdb-bulk-load",
  "zinder-store",

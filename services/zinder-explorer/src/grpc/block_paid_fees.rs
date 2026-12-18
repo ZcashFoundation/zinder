@@ -4,9 +4,10 @@ use std::collections::{HashMap, HashSet};
 
 use tokio_stream::StreamExt as _;
 use tonic::Status;
+use zinder_canonical_facts::{CanonicalTransactionFacts, block_spent_outpoints};
 use zinder_core::{
-    BlockHash, BlockHeight, BlockId, CanonicalTransactionFacts, ChainEpoch, PendingTransactionFee,
-    TransactionFeeBasis, TransparentOutPoint, TransparentOutputFact, block_spent_outpoints,
+    BlockHash, BlockHeight, BlockId, ChainEpoch, PendingTransactionFee, TransactionFeeBasis,
+    TransparentOutPoint, TransparentOutputFact,
 };
 use zinder_proto::v1::explorer::{BlockSummary, CoinbaseTransactionSummary};
 use zinder_query::CanonicalReader;
@@ -583,11 +584,12 @@ mod tests {
     use std::sync::Arc;
 
     use parking_lot::RwLock;
+    use zinder_canonical_facts::SerializedBytesDigest;
     use zinder_core::{
-        LockTime, Network, PrivacyShape, SerializedBytesDigest, TransactionComponentCounts,
-        TransactionId, TransactionIntrinsicValueBalances, TransactionLocation,
-        TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentLockHash,
-        TransparentOutPoint, TransparentOutputFact, TransparentSpendFact, TransparentUnspentOutput,
+        LockTime, Network, PrivacyShape, TransactionComponentCounts, TransactionId,
+        TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
+        TransactionVersion, TransparentInputFact, TransparentLockHash, TransparentOutPoint,
+        TransparentOutputFact, TransparentSpendFact, TransparentUnspentOutput,
     };
     use zinder_testkit::{
         ChainFixture, FixtureTransactionRows, WalletServingStoreFixture,

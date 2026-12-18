@@ -1,7 +1,7 @@
 //! Order-independent, deletion-capable wallet projection row accumulator.
 
+use crate::{LTHASH16_EXPANSION_LEN, expand_lthash16_element};
 use blake2b_simd::Params;
-use zinder_core::{LTHASH16_EXPANSION_LEN, expand_lthash16_element};
 
 use crate::contract_error::encoded_len;
 use crate::{

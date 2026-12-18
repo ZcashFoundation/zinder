@@ -12,19 +12,20 @@
 //! protocol surfaces). Tests that exercise `derive_*_artifact` should pull
 //! real Zcash bytes from `crates/zinder-testkit/fixtures/`.
 
+use zinder_canonical_facts::{
+    CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayEncodeError,
+    CanonicalBlockReplayEnvelope, CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts,
+    SerializedBytesDigest, encode_canonical_block_replay,
+};
 use zinder_core::{
     BlockBlobArtifact, BlockHash, BlockHeaderArtifact, BlockHeight, BlockId,
-    BlockTransactionIndexArtifact, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
-    CanonicalBlockReplayEncodeError, CanonicalBlockReplayEnvelope,
-    CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts, ChainEpoch, ChainEpochId,
-    ChainTipMetadata, CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata,
-    CompactTransaction, CompactTransactionData, CompactTransparentInput, CompactTransparentOutput,
-    LockTime, Network, PrivacyShape, SerializedBytesDigest, TransactionBlobArtifact,
-    TransactionComponentCounts, TransactionFactsArtifact, TransactionId,
-    TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
+    BlockTransactionIndexArtifact, ChainEpoch, ChainEpochId, ChainTipMetadata,
+    CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata, CompactTransaction,
+    CompactTransactionData, CompactTransparentInput, CompactTransparentOutput, LockTime, Network,
+    PrivacyShape, TransactionBlobArtifact, TransactionComponentCounts, TransactionFactsArtifact,
+    TransactionId, TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
     TransactionVersion, TransparentInputFact, TransparentOutputFact, TransparentSpendFact,
     TransparentUnspentOutput, TreeStateArtifact, UnixTimestampMillis, UnsupportedSection,
-    encode_canonical_block_replay,
 };
 use zinder_source::{SourceBlock, SourceBlockHeader};
 use zinder_store::{CURRENT_ARTIFACT_SCHEMA_VERSION, RawBlobRetention};
@@ -1047,9 +1048,9 @@ mod tests {
     use std::error::Error;
 
     use super::{ChainFixture, ChainFixtureError, FixtureTransactionRows, synthetic_block_hash};
+    use zinder_canonical_facts::decode_canonical_block_replay;
     use zinder_core::{
         BlockHeight, ChainEpochId, Network, TransactionId, TransactionIntrinsicValueBalances,
-        decode_canonical_block_replay,
     };
     use zinder_store::RawBlobRetention;
 

@@ -8,15 +8,17 @@
 use prost::Message;
 use thiserror::Error;
 
-use crate::wire::{
+use crate::{
+    CanonicalBlockFacts, CanonicalBlockFactsDigest, CanonicalBlockFactsDigestVersion,
+    CanonicalBlockFactsSequenceDigestVersion, CanonicalTransactionFacts, SerializedBytesDigest,
+};
+use zinder_core::wire::{
     encode_canonical_fee_facts, encode_internal_block_hash, encode_internal_transaction_id,
 };
-use crate::{
-    AuthDigest, BlockHash, BlockHeaderArtifact, BlockHeight, CanonicalBlockFacts,
-    CanonicalBlockFactsDigest, CanonicalBlockFactsDigestVersion,
-    CanonicalBlockFactsSequenceDigestVersion, CanonicalTransactionFacts, ConsensusBranchId,
-    LockTime, LockboxDeposit, PrivacyShape, SerializedBytesDigest, TransactionComponentCounts,
-    TransactionId, TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
+use zinder_core::{
+    AuthDigest, BlockHash, BlockHeaderArtifact, BlockHeight, ConsensusBranchId, LockTime,
+    LockboxDeposit, PrivacyShape, TransactionComponentCounts, TransactionId,
+    TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
     TransparentInputFact, TransparentLock, TransparentOutPoint, TransparentOutputFact,
     UnsupportedSection, Wtxid,
 };
@@ -965,10 +967,7 @@ fn privacy_shape_from_id(
 }
 
 const fn unsupported_section_id(section: UnsupportedSection) -> u32 {
-    match section {
-        UnsupportedSection::FutureVersionHeader => 1,
-        UnsupportedSection::FutureShieldedProtocol => 2,
-    }
+    section.stored_code() as u32
 }
 
 fn unsupported_section_from_id(
@@ -1347,12 +1346,15 @@ mod tests {
         encode_canonical_block_replay,
     };
     use crate::{
-        AuthDigest, BlockHash, BlockHeaderArtifact, BlockHeight, CanonicalBlockFacts,
-        CanonicalBlockFactsDigestVersion, CanonicalTransactionFacts, ConsensusBranchId, LockTime,
-        LockboxDeposit, PrivacyShape, SerializedBytesDigest, TransactionComponentCounts,
-        TransactionId, TransactionIntrinsicValueBalances, TransactionPublicFacts,
-        TransactionVersion, TransparentInputFact, TransparentOutPoint, TransparentOutputFact,
-        UnsupportedSection, Wtxid,
+        CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalTransactionFacts,
+        SerializedBytesDigest,
+    };
+    use zinder_core::{
+        AuthDigest, BlockHash, BlockHeaderArtifact, BlockHeight, ConsensusBranchId, LockTime,
+        LockboxDeposit, PrivacyShape, TransactionComponentCounts, TransactionId,
+        TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
+        TransparentInputFact, TransparentOutPoint, TransparentOutputFact, UnsupportedSection,
+        Wtxid,
     };
 
     #[test]

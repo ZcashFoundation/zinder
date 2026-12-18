@@ -2761,11 +2761,13 @@ fn test_build_block(
     block_id: zinder_core::BlockId,
     parent: zinder_core::BlockHash,
 ) -> eyre::Result<zinder_store::CanonicalBuildBlock> {
+    use zinder_canonical_facts::{
+        CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
+        SerializedBytesDigest, encode_canonical_block_replay,
+    };
     use zinder_core::{
-        BlockHeaderArtifact, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
-        CanonicalBlockReplayFormatVersion, ChainTipMetadata, CommitmentTreeCheckpoint,
-        CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata, SerializedBytesDigest,
-        encode_canonical_block_replay,
+        BlockHeaderArtifact, ChainTipMetadata, CommitmentTreeCheckpoint, CommitmentTreeFrontiers,
+        CompactBlock, CompactChainMetadata,
     };
 
     let facts = CanonicalBlockFacts {
