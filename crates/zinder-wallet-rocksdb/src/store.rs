@@ -422,12 +422,11 @@ impl RocksDbWalletBuildStore {
         write_control_sync(&bounded_open, &control)?;
         drop(bounded_open);
         crash_point("wallet_projection.build_store.before_wallet_path_rename");
-        fs::rename(&initialization_path, path).map_err(|source| {
-            RocksDbWalletError::PathUnavailable {
-                path: path.to_path_buf(),
-                source,
-            }
-        })?;
+        zinder_store::store_directory::install_staged_directory(&initialization_path, path)
+            .map_err(|error| RocksDbWalletError::PathUnavailable {
+                path: error.path,
+                source: error.source,
+            })?;
         let store_path =
             fs::canonicalize(path).map_err(|source| RocksDbWalletError::PathUnavailable {
                 path: path.to_path_buf(),

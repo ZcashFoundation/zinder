@@ -810,16 +810,19 @@ fn path_exists(path: &std::path::Path) -> Result<bool, CanonicalWriterError> {
         })
 }
 
+/// Installs the staged READY store at `storage_path` and syncs the directory
+/// entry before the store is reopened, so a power loss cannot revert an
+/// install the writer already acted on.
 fn install_staged_store(
     staging_path: &std::path::Path,
     storage_path: &std::path::Path,
 ) -> Result<(), CanonicalWriterError> {
-    std::fs::rename(staging_path, storage_path).map_err(|source| {
-        CanonicalWriterError::PathUnavailable {
-            path: storage_path.to_path_buf(),
-            source,
-        }
-    })
+    zinder_store::store_directory::install_staged_directory(staging_path, storage_path).map_err(
+        |error| CanonicalWriterError::PathUnavailable {
+            path: error.path,
+            source: error.source,
+        },
+    )
 }
 
 /// Logical CPUs of the measured run in which every-block construction reached
