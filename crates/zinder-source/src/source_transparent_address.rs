@@ -11,7 +11,7 @@
 //! post-quantum coin with that string as `address` and an empty `script`.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, btree_map};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -143,7 +143,8 @@ impl TransparentAddressLookupBuilder {
         self.receivers.len()
     }
 
-    /// Adds `receiver`. A receiver the lookup already holds changes nothing.
+    /// Adds `receiver`. A receiver the lookup already holds changes nothing,
+    /// and neither does one this refuses.
     ///
     /// # Errors
     ///
@@ -169,13 +170,18 @@ impl TransparentAddressLookupBuilder {
             TransparentReceiver::Script(address) => address.to_string().into(),
             TransparentReceiver::PostQuantum(lookup) => lookup.shared_canonical(),
         };
-        // A repeated address keeps the first receiver, whose text the key
-        // shares.
-        self.receivers.entry(canonical_text).or_insert(receiver);
-        if self.receivers.len() > MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES {
-            return Err(TransparentAddressLookupError::TooManyAddresses);
+        let full = self.receivers.len() >= MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES;
+        match self.receivers.entry(canonical_text) {
+            // The first receiver stays, because the key shares its text.
+            btree_map::Entry::Occupied(_) => Ok(()),
+            btree_map::Entry::Vacant(_) if full => {
+                Err(TransparentAddressLookupError::TooManyAddresses)
+            }
+            btree_map::Entry::Vacant(unused) => {
+                unused.insert(receiver);
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     /// Returns the lookup of the inserted receivers.
@@ -183,10 +189,14 @@ impl TransparentAddressLookupBuilder {
     /// # Errors
     ///
     /// Returns [`TransparentAddressLookupError::NoAddresses`] when none was
-    /// inserted.
+    /// inserted, and [`TransparentAddressLookupError::TooManyAddresses`] above
+    /// [`MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES`].
     pub fn build(self) -> Result<TransparentAddressLookup, TransparentAddressLookupError> {
         if self.receivers.is_empty() {
             return Err(TransparentAddressLookupError::NoAddresses);
+        }
+        if self.receivers.len() > MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES {
+            return Err(TransparentAddressLookupError::TooManyAddresses);
         }
         Ok(TransparentAddressLookup {
             network: self.network,
@@ -861,6 +871,40 @@ mod tests {
                 .collect::<Vec<_>>(),
             [TransparentReceiver::Script(script_hash_address)]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_lookup_refuses_a_new_address_and_still_builds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let network = Network::ZcashRegtest;
+        let address = |key: u32| {
+            let mut commitment = [0; 32];
+            commitment[..4].copy_from_slice(&key.to_le_bytes());
+            let text = zinder_core::wire::encode_post_quantum_lookup(network, 1, &commitment);
+            crate::parse_transparent_receiver(&text, network)
+        };
+        let cap = u32::try_from(MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES)?;
+        let mut lookup = TransparentAddressLookupBuilder::new(network);
+        for key in 0..cap {
+            lookup.insert(address(key)?)?;
+        }
+
+        assert_eq!(
+            lookup.insert(address(cap)?),
+            Err(TransparentAddressLookupError::TooManyAddresses)
+        );
+        lookup.insert(address(0)?)?;
+        assert_eq!(
+            lookup.address_count(),
+            MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES
+        );
+        let lookup = lookup.build()?;
+        assert_eq!(
+            lookup.address_count(),
+            MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES
+        );
+        assert!(lookup.receiver(&address(cap)?.canonical_text()).is_none());
         Ok(())
     }
 

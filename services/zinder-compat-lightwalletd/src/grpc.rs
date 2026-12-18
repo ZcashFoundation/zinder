@@ -17,6 +17,7 @@ use std::{
 
 use prost::Message as _;
 use thiserror::Error;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant as TokioInstant, timeout_at};
 use tokio_stream as stream;
 use tokio_stream::StreamExt as _;
@@ -178,6 +179,8 @@ pub enum LightwalletdAdmissionError {
 pub struct LightwalletdGrpcAdapter<QueryApi> {
     query_api: QueryApi,
     response_limits: LightwalletdResponseLimits,
+    /// One permit for each long address list that decodes at once.
+    address_list_decodes: Arc<Semaphore>,
     block_methods: BlockMethods,
     // Set only by admission of a local wallet projection and its raw transaction source.
     wallet_address_index: bool,
@@ -186,6 +189,18 @@ pub struct LightwalletdGrpcAdapter<QueryApi> {
     donation_address: Option<Arc<str>>,
     ping: LightwalletdPing,
     response_compression: ResponseCompression,
+}
+
+impl<QueryApi> LightwalletdGrpcAdapter<QueryApi> {
+    /// Admits an unspent-output request before it decodes its addresses.
+    fn admit_utxo_request(
+        &self,
+        request: lightwalletd::GetAddressUtxosArg,
+    ) -> Result<AdmittedUtxoRequest, Status> {
+        let decoding =
+            AddressListDecoding::admit(&self.address_list_decodes, request.addresses.len())?;
+        Ok(AdmittedUtxoRequest { request, decoding })
+    }
 }
 
 impl<QueryApi: std::fmt::Debug> std::fmt::Debug for LightwalletdGrpcAdapter<QueryApi> {
@@ -235,6 +250,7 @@ impl<QueryApi> LightwalletdGrpcAdapter<QueryApi> {
         Self {
             query_api,
             response_limits,
+            address_list_decodes: Arc::new(Semaphore::new(MAX_CONCURRENT_ADDRESS_LIST_DECODES)),
             block_methods: BlockMethods::default(),
             wallet_address_index: false,
             mempool_surface: None,
@@ -952,9 +968,13 @@ where
     /// before it queries the node.
     async fn address_utxo_merge(
         &self,
-        request: lightwalletd::GetAddressUtxosArg,
+        admitted: AdmittedUtxoRequest,
         response_limit: Option<NonZeroU32>,
     ) -> Result<AddressUtxoMerge, Status> {
+        let AdmittedUtxoRequest {
+            request,
+            mut decoding,
+        } = admitted;
         let response_limit = response_limit.map(|limit| u32_to_usize(limit.get()));
         let max_entries =
             NonZeroU32::new(request.max_entries).map(|max_entries| u32_to_usize(max_entries.get()));
@@ -972,7 +992,6 @@ where
         let mut seen_lock_hashes = HashSet::new();
         let mut distinct_addresses = Vec::new();
         let mut post_quantum = false;
-        let mut decoding = AddressDecodingTurns::default();
         for address in request.addresses {
             decoding.next_address().await;
             let receiver =
@@ -985,6 +1004,7 @@ where
             post_quantum |= receiver.is_post_quantum();
             distinct_addresses.push((receiver.canonical_text(), lock_hash));
         }
+        drop(decoding);
         if post_quantum {
             self.admit_post_quantum_lookup().await?;
         }
@@ -1072,9 +1092,7 @@ where
         let network = self.compat_visible_tip_block().await?.chain_epoch.network;
         let mut distinct = DistinctBalanceAddresses::default();
         let mut post_quantum = false;
-        let mut decoding = AddressDecodingTurns::default();
         while let Some(address) = addresses.next().await {
-            decoding.next_address().await;
             let address = address?;
             let lock_hash = if has_post_quantum_lookup_prefix(&address) {
                 let receiver = parse_transparent_lookup(&address, network)
@@ -1160,29 +1178,88 @@ const EMPTY_BALANCE_ADDRESSES: &str = "addresses list must not be empty";
 const POST_QUANTUM_ADDRESS_UNIMPLEMENTED: &str = "this server does not answer lookups for \
      post-quantum transparent addresses; check pqTransparentSupport in GetLightdInfo";
 
+/// Addresses decoded before other tasks get a turn on the async worker.
+///
+/// Decoding and ordering this many post-quantum addresses takes about 0.75 ms.
+const ADDRESSES_PER_DECODING_TURN: usize = 256;
+
+/// Address lists longer than one decoding turn that decode at once, per
+/// adapter.
+///
+/// A list keeps at most 5 MiB while it decodes: its request text and the
+/// lookup built from it. Together they keep at most 320 MiB.
+const MAX_CONCURRENT_ADDRESS_LIST_DECODES: usize = 64;
+
 /// Lets other tasks run while one request decodes a long address list.
 ///
-/// A request may name 10,000 addresses, and decoding and ordering that many
-/// post-quantum ones takes about 30 ms. The work stays on the async worker,
-/// because it runs before the request is admitted and nothing would bound how
-/// many lists wait in the blocking pool. It yields often enough that no turn
-/// lasts much longer than 100 microseconds.
-#[derive(Default)]
-struct AddressDecodingTurns {
+/// The request keeps its whole list between turns, so a list longer than one
+/// turn holds one of [`MAX_CONCURRENT_ADDRESS_LIST_DECODES`] slots until this
+/// is dropped. A shorter list decodes in one turn and needs none.
+struct AddressListDecoding {
+    _slot: Option<OwnedSemaphorePermit>,
     decoded_this_turn: usize,
 }
 
-impl AddressDecodingTurns {
-    const ADDRESSES_PER_TURN: usize = 32;
+impl AddressListDecoding {
+    /// Admits a list of `address_count` addresses, or refuses it at once. A
+    /// queue would keep the lists that wait in it.
+    fn admit(slots: &Arc<Semaphore>, address_count: usize) -> Result<Self, Status> {
+        let slot = (address_count > ADDRESSES_PER_DECODING_TURN)
+            .then(|| Arc::clone(slots).try_acquire_owned())
+            .transpose()
+            .map_err(|_| {
+                RetryPushback::Backoff.apply(Status::unavailable(format!(
+                    "{MAX_CONCURRENT_ADDRESS_LIST_DECODES} long address lists are already being \
+                     decoded; retry with backoff"
+                )))
+            })?;
+        Ok(Self {
+            _slot: slot,
+            decoded_this_turn: 0,
+        })
+    }
+
+    /// Takes no slot, for addresses whose whole list the caller never holds.
+    const fn unlisted() -> Self {
+        Self {
+            _slot: None,
+            decoded_this_turn: 0,
+        }
+    }
 
     /// Call before decoding each address.
     async fn next_address(&mut self) {
-        if self.decoded_this_turn == Self::ADDRESSES_PER_TURN {
+        if self.decoded_this_turn == ADDRESSES_PER_DECODING_TURN {
             self.decoded_this_turn = 0;
             tokio::task::yield_now().await;
         }
         self.decoded_this_turn += 1;
     }
+}
+
+/// An unspent-output request admitted to decode its address list.
+struct AdmittedUtxoRequest {
+    request: lightwalletd::GetAddressUtxosArg,
+    decoding: AddressListDecoding,
+}
+
+/// Returns the addresses of a client's input stream, letting other tasks run
+/// between turns, because buffered messages can arrive without a wait.
+///
+/// The limit on open client streams bounds what these calls keep. A unary
+/// balance request needs no turns: its field limit is two turns long.
+fn streamed_addresses(
+    received: impl stream::Stream<Item = Result<lightwalletd::Address, Status>> + Send + Unpin,
+) -> impl stream::Stream<Item = Result<String, Status>> + Send + Unpin {
+    let decoding = AddressListDecoding::unlisted();
+    Box::pin(futures_util::stream::unfold(
+        (received, decoding),
+        |(mut received, mut decoding)| async move {
+            decoding.next_address().await;
+            let address = received.next().await?;
+            Some((address.map(|address| address.address), (received, decoding)))
+        },
+    ))
 }
 
 /// Parses a receivable address with the lightwalletd validation messages.
@@ -1452,9 +1529,7 @@ where
         adapter: &LightwalletdGrpcAdapter<Self>,
         stream: tonic::Streaming<lightwalletd::Address>,
     ) -> Result<lightwalletd::Balance, Status> {
-        adapter
-            .compat_balance(stream.map(|received| received.map(|address| address.address)))
-            .await
+        adapter.compat_balance(streamed_addresses(stream)).await
     }
 
     async fn tree_state(
@@ -1497,7 +1572,10 @@ where
         request: lightwalletd::GetAddressUtxosArg,
     ) -> Result<Response<lightwalletd::GetAddressUtxosReplyList>, Status> {
         let mut merge = adapter
-            .address_utxo_merge(request, Some(adapter.response_limits.max_address_utxos))
+            .address_utxo_merge(
+                adapter.admit_utxo_request(request)?,
+                Some(adapter.response_limits.max_address_utxos),
+            )
             .await?;
         let mut replies = Vec::new();
         while let Some(reply) = merge.next().await {
@@ -1514,7 +1592,9 @@ where
     ) -> Result<GrpcStream<lightwalletd::GetAddressUtxosReply>, Status> {
         let response_limit =
             (request.max_entries != 0).then_some(adapter.response_limits.max_address_utxos);
-        let merge = adapter.address_utxo_merge(request, response_limit).await?;
+        let merge = adapter
+            .address_utxo_merge(adapter.admit_utxo_request(request)?, response_limit)
+            .await?;
         Ok(spawn_response_stream(
             merge,
             ADDRESS_UTXO_STREAM_CHANNEL_CAPACITY,
@@ -4157,6 +4237,37 @@ mod tests {
 
         assert_eq!(txids, vec![vec![0x11; 32], vec![0x33; 32]]);
         Ok(())
+    }
+
+    /// Buffered messages of a client stream arrive without a wait, so only the
+    /// turns let another task run.
+    #[tokio::test]
+    async fn buffered_streamed_addresses_let_other_tasks_run() {
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let other_task = tokio::spawn({
+            let runs = Arc::clone(&runs);
+            async move {
+                loop {
+                    runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+        let turns = 8;
+        let buffered = tokio_stream::iter(
+            (0..=turns * super::ADDRESSES_PER_DECODING_TURN)
+                .map(|_| Ok(lightwalletd::Address::default())),
+        );
+        let received = super::streamed_addresses(buffered)
+            .collect::<Vec<_>>()
+            .await;
+        let runs = runs.load(std::sync::atomic::Ordering::Relaxed);
+        other_task.abort();
+        assert_eq!(
+            received.len(),
+            turns * super::ADDRESSES_PER_DECODING_TURN + 1
+        );
+        assert!(runs >= turns, "another task ran {runs} times");
     }
 
     #[test]

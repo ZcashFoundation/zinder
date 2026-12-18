@@ -469,18 +469,116 @@ async fn refused_while_admitted(
     Ok(())
 }
 
-/// Counts how often another task runs on the only worker while a request
-/// decodes 10,000 addresses. The node offers no support, so each request is
-/// refused right after its addresses are decoded.
-#[tokio::test]
-async fn decoding_a_large_address_list_lets_other_tasks_run() -> Result<()> {
-    const ADDRESSES: u32 = 10_000;
-    let fixture = Fixture::from_chain(
+/// Takes the only blocking thread as soon as the node has answered, so the
+/// rows can become replies only once the test frees it. A reply built on the
+/// async worker would answer the lookup meanwhile.
+#[test]
+fn a_reply_is_built_off_the_workers_and_keeps_its_admission() -> Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(reply_construction_admission())
+}
+
+async fn reply_construction_admission() -> Result<()> {
+    let tip = served_tip(1)?;
+    let rows = (0..2_000)
+        .map(|index| {
+            json!({"address": lookup_string(), "txid": "02".repeat(32), "outputIndex": index,
+                "script": "", "satoshis": 5_000, "height": 1})
+        })
+        .collect::<Vec<_>>();
+    let (asked, mut node_asked) = tokio::sync::mpsc::unbounded_channel();
+    let (answer, answers) = std::sync::mpsc::channel::<()>();
+    let answers = parking_lot::Mutex::new(answers);
+    let reads = ForwardedReadLimit::new(ForwardedReadConfig::default().with_response_limit(
+        ForwardedResponseKind::UtxoResponse,
+        std::num::NonZeroU32::MIN,
+        0,
+    ));
+    let probed = ProbedFixture::start_with_reads(
+        ProbeAnswer::Balance,
+        &schedule_through_nu8()?,
+        [method("getaddressutxos").reply_with(move |_| {
+            let _ = asked.send(());
+            let _ = answers.lock().recv();
+            utxos_at(tip, &json!(rows))
+        })],
+        reads,
+    )?;
+    probed.next_probe_applied().await?;
+    let adapter = &probed.fixture.adapter;
+    let logs = zinder_testkit::LogCapture::install_for_target("zinder::compat_lightwalletd");
+
+    let mut lookup = adapter.get_address_utxos(post_quantum_utxos());
+    tokio::select! {
+        _ = &mut lookup => return Err(eyre!("the lookup was answered before its node")),
+        asked = node_asked.recv() => asked.ok_or_else(|| eyre!("the node stopped"))?,
+    }
+    // Queued behind the node call, which holds the thread until it returns.
+    let (release, blocked) = tokio::sync::oneshot::channel::<()>();
+    let blocking_slot = tokio::task::spawn_blocking(move || blocked.blocking_recv());
+    answer.send(())?;
+    tokio::select! {
+        _ = &mut lookup => return Err(eyre!("the reply was built off the blocking pool")),
+        queued = tokio::time::timeout(Duration::from_secs(10), async {
+            while !logs.events().iter().any(|event| {
+                event.message() == "queued unspent-output rows on a blocking thread"
+            }) {
+                tokio::task::yield_now().await;
+            }
+        }) => queued?,
+    }
+    drop(lookup);
+    refused_while_admitted(adapter).await?;
+
+    release
+        .send(())
+        .map_err(|()| eyre!("blocking pool gate closed early"))?;
+    blocking_slot.await??;
+    // The only blocking thread is done with the cancelled reply before it
+    // runs this marker.
+    tokio::task::spawn_blocking(|| ()).await?;
+    answer.send(())?;
+    let served = adapter.get_address_utxos(post_quantum_utxos()).await?;
+    assert_eq!(served.into_inner().address_utxos.len(), 2_000);
+    Ok(())
+}
+
+fn distinct_lookup_strings(count: u32) -> Vec<String> {
+    (0..count)
+        .map(|key| {
+            let mut commitment = [0; 32];
+            commitment[..4].copy_from_slice(&key.to_le_bytes());
+            encode_post_quantum_lookup(Network::ZcashRegtest, 1, &commitment)
+        })
+        .collect()
+}
+
+fn utxos_of(addresses: Vec<String>) -> Request<lightwalletd::GetAddressUtxosArg> {
+    Request::new(lightwalletd::GetAddressUtxosArg {
+        addresses,
+        ..Default::default()
+    })
+}
+
+fn unsupporting_fixture() -> Result<Fixture> {
+    Fixture::from_chain(
         &ChainFixture::new(Network::ZcashRegtest).extend_blocks(1),
         &schedule_through_nu8()?,
         [],
         Duration::from_secs(2),
-    )?;
+    )
+}
+
+/// Counts how often another task runs on the only worker while a request
+/// decodes 10,000 addresses. The node offers no support, so the request is
+/// refused right after its addresses are decoded.
+#[tokio::test]
+async fn decoding_a_large_address_list_lets_other_tasks_run() -> Result<()> {
+    const ADDRESSES: u32 = 10_000;
+    let fixture = unsupporting_fixture()?;
     let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let other_task = tokio::spawn({
         let turns = Arc::clone(&turns);
@@ -491,40 +589,60 @@ async fn decoding_a_large_address_list_lets_other_tasks_run() -> Result<()> {
             }
         }
     });
-
-    let addresses = (0..ADDRESSES)
-        .map(|key| {
-            let mut commitment = [0; 32];
-            commitment[..4].copy_from_slice(&key.to_le_bytes());
-            encode_post_quantum_lookup(Network::ZcashRegtest, 1, &commitment)
-        })
-        .collect();
     let utxos = fixture
         .adapter
-        .get_address_utxos(Request::new(lightwalletd::GetAddressUtxosArg {
-            addresses,
-            ..Default::default()
-        }))
+        .get_address_utxos(utxos_of(distinct_lookup_strings(ADDRESSES)))
         .await;
-    assert_eq!(utxos.err().map(|s| s.code()), Some(Code::Unimplemented));
-    let utxo_turns = turns.swap(0, Ordering::Relaxed);
-    // A balance request names at most 256 distinct addresses, but may repeat
-    // them.
-    let balance = fixture
-        .adapter
-        .get_taddress_balance(Request::new(lightwalletd::AddressList {
-            addresses: vec![lookup_string(); usize::try_from(ADDRESSES)?],
-        }))
-        .await;
-    assert_eq!(balance.err().map(|s| s.code()), Some(Code::Unimplemented));
-    let balance_turns = turns.load(Ordering::Relaxed);
+    let turns = turns.load(Ordering::Relaxed);
     other_task.abort();
+    assert_eq!(utxos.err().map(|s| s.code()), Some(Code::Unimplemented));
+    assert!(
+        turns >= usize::try_from(ADDRESSES / 512)?,
+        "another task ran {turns} times"
+    );
+    Ok(())
+}
 
-    for (method, turns) in [("utxos", utxo_turns), ("balance", balance_turns)] {
+/// A list that yields while it decodes is kept outside the response pool, so
+/// only 64 may do so at once. Short lists decode in one turn and need no slot.
+#[tokio::test]
+async fn long_address_lists_past_the_decoding_limit_are_refused_at_once() -> Result<()> {
+    let fixture = unsupporting_fixture()?;
+    let adapter = &fixture.adapter;
+    let long_list = distinct_lookup_strings(257);
+    let mut decoding = Vec::new();
+    for _ in 0..64 {
+        let mut lookup = adapter.get_address_utxos(utxos_of(long_list.clone()));
         assert!(
-            turns >= usize::try_from(ADDRESSES / 64)?,
-            "another task ran {turns} times during {method}"
+            futures_util::future::poll_immediate(&mut lookup)
+                .await
+                .is_none(),
+            "a long list decoded in one turn"
         );
+        decoding.push(lookup);
     }
+
+    let mut refusals = Vec::new();
+    refusals.push(
+        adapter
+            .get_address_utxos(utxos_of(long_list.clone()))
+            .await
+            .err(),
+    );
+    refusals.push(
+        adapter
+            .get_address_utxos_stream(utxos_of(long_list.clone()))
+            .await
+            .err(),
+    );
+    for refused in refusals {
+        refused_for_admission(&refused.ok_or_else(|| eyre!("a 65th long list decoded"))?);
+    }
+    let short = adapter.get_address_utxos(post_quantum_utxos()).await;
+    assert_eq!(short.err().map(|s| s.code()), Some(Code::Unimplemented));
+
+    drop(decoding.pop());
+    let admitted = adapter.get_address_utxos(utxos_of(long_list)).await;
+    assert_eq!(admitted.err().map(|s| s.code()), Some(Code::Unimplemented));
     Ok(())
 }

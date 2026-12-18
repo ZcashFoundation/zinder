@@ -30,7 +30,7 @@ use tower::{Service, util::MapResponseLayer};
 use tracing::Instrument as _;
 use zinder_core::{
     BlockHeight, BlockId, ChainEpoch, RawTransactionBytes, SubtreeRootRange,
-    TransactionBroadcastOutcome, TransactionId, TransactionLocation,
+    TransactionBroadcastOutcome, TransactionId, TransactionLocation, TransparentOutPoint,
     wire::decode_internal_transaction_id,
 };
 use zinder_proto::{
@@ -55,12 +55,13 @@ use zinder_source::{
 use zinder_store::{ArtifactFamily, BlockHashLookup};
 
 use super::{
-    AddressDecodingTurns, AddressUtxoResponseBudget, CanonicalTransactionMiss,
+    AddressUtxoResponseBudget, AdmittedUtxoRequest, CanonicalTransactionMiss,
     CanonicalTransactionRead, CompatBackend, GrpcStream, LightwalletdGrpcAdapter, SubtreeRootReads,
     address_utxo_height_limit_exceeded, lightwalletd_tree_state_from_hex,
     parse_compat_receivable_address, reject_future_tree_state_height, reject_genesis_tree_state,
-    require_post_quantum_support, standard_fee_response, transparent_address_tx_history_request,
-    tree_state_block_lookup_status, tree_state_status, u32_to_usize, wire_decode_error_to_status,
+    require_post_quantum_support, standard_fee_response, streamed_addresses,
+    transparent_address_tx_history_request, tree_state_block_lookup_status, tree_state_status,
+    u32_to_usize, wire_decode_error_to_status,
 };
 use crate::CanonicalReaderSlot;
 use crate::block_methods::RequestedBlock;
@@ -452,9 +453,7 @@ impl NodeBackedLightWallet {
     ) -> Result<lightwalletd::Balance, Status> {
         let network = self.slot.capture().network();
         let mut distinct = HashMap::new();
-        let mut decoding = AddressDecodingTurns::default();
         while let Some(address) = addresses.next().await {
-            decoding.next_address().await;
             let receiver = parse_transparent_lookup(&address?, network)
                 .map_err(|error| status_from_query_error(&error))?;
             distinct.insert(receiver.lock_hash(), receiver);
@@ -506,7 +505,7 @@ impl NodeBackedLightWallet {
 
     async fn utxos(
         &self,
-        request: lightwalletd::GetAddressUtxosArg,
+        admitted: AdmittedUtxoRequest,
         response_limit: NonZeroU32,
         method: &'static str,
         tip_wait: &TipWait,
@@ -517,12 +516,15 @@ impl NodeBackedLightWallet {
         )>,
         Status,
     > {
+        let AdmittedUtxoRequest {
+            request,
+            mut decoding,
+        } = admitted;
         if request.addresses.is_empty() {
             return Ok(None);
         }
         let network = self.slot.capture().network();
         let mut lookup = TransparentAddressLookupBuilder::new(network);
-        let mut decoding = AddressDecodingTurns::default();
         let mut post_quantum = false;
         for text in request.addresses {
             decoding.next_address().await;
@@ -543,6 +545,9 @@ impl NodeBackedLightWallet {
             u32::try_from(request.start_height)
                 .map_err(|_| Status::invalid_argument("startHeight exceeds u32"))?,
         );
+        // The request takes a response slot or a waiting place next, without
+        // an await in between, so its lookup is always counted.
+        drop(decoding);
         // The response slot is taken before any node-call slot, so this
         // request never holds a node-call slot while it waits, and it is
         // dropped before TipWait waits on a mismatch.
@@ -574,11 +579,14 @@ impl NodeBackedLightWallet {
                 Ok((rows, response_permit))
             })
             .await?;
-        let replies = utxo_page_replies(
-            rows,
-            request.max_entries,
-            u32_to_usize(response_limit.get()),
-        )?;
+        let replies = run_holding_permit(Some(&response_permit), move || {
+            utxo_page_replies(
+                rows,
+                request.max_entries,
+                u32_to_usize(response_limit.get()),
+            )
+        })
+        .await??;
         if replies.is_empty() {
             return Ok(None);
         }
@@ -799,6 +807,13 @@ struct NodeReads<'a> {
 }
 
 impl NodeReads<'_> {
+    async fn run_on_blocking_thread<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, Status> {
+        run_holding_permit(self.response_permit, work).await
+    }
+
     /// Reads one `getaddressutxos` page, complete when `limit` is unset.
     ///
     /// A reply can hold 100,000 rows, so it is parsed and checked on a
@@ -827,6 +842,27 @@ impl NodeReads<'_> {
             .map_err(forwarded_read_refused)?
             .map_err(|error| address_lookup_status(error, self.lookup))
     }
+}
+
+/// Runs `work` over the rows of one response on a blocking thread, which
+/// keeps the response slot until `work` ends, even when the request is
+/// cancelled first.
+async fn run_holding_permit<T: Send + 'static>(
+    response_permit: Option<&Arc<ForwardedResponsePermit>>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Status> {
+    let response_permit = response_permit.cloned();
+    let running = tokio::task::spawn_blocking(move || {
+        let _response_permit = response_permit;
+        work()
+    });
+    tracing::trace!(
+        target: "zinder::compat_lightwalletd",
+        "queued unspent-output rows on a blocking thread"
+    );
+    running
+        .await
+        .map_err(|error| Status::internal(format!("unspent-output response failed: {error}")))
 }
 
 /// Reports a forwarded read refused for want of a slot as `UNAVAILABLE`.
@@ -917,13 +953,16 @@ async fn height_complete_utxos(
     // earlier page: it repeats, in order, the longest run of cutoff-height
     // outputs seen so far, and names no output an earlier page placed below
     // the cutoff.
-    let mut verified = rows.split_off(before_cutoff);
-    let earlier: HashSet<_> = rows.iter().map(|row| row.outpoint).collect();
+    let mut outputs = node
+        .run_on_blocking_thread(move || CutoffOutputs::split(rows, before_cutoff))
+        .await
+        .map_err(UtxoAttemptError::Status)?;
     let mut tail_limit = limit;
     loop {
         // The RPC has no end height. Later outputs can push a bounded read
         // over the node limit and leave the cutoff block's final order unknown.
-        let unbounded = verified.len() == u32_to_usize(TransparentAddressRowLimit::MAX.get());
+        let unbounded =
+            outputs.at_cutoff.len() == u32_to_usize(TransparentAddressRowLimit::MAX.get());
         let page = if unbounded {
             served_utxo_page(node, cutoff, None, served).await?
         } else {
@@ -931,29 +970,60 @@ async fn height_complete_utxos(
                 .unwrap_or(TransparentAddressRowLimit::MAX);
             served_utxo_page(node, cutoff, Some(tail_limit), served).await?
         };
-        let at_cutoff = page
-            .outputs
-            .partition_point(|row| row.block_height == cutoff);
-        let agrees = page.outputs[..at_cutoff].starts_with(&verified)
-            && !page
-                .outputs
-                .iter()
-                .any(|row| earlier.contains(&row.outpoint));
-        if !agrees {
-            return Err(UtxoAttemptError::PagesDisagreed);
+        let (agreed, passed_cutoff) = node
+            .run_on_blocking_thread(move || outputs.extend(page.outputs, cutoff))
+            .await
+            .map_err(UtxoAttemptError::Status)??;
+        outputs = agreed;
+        if before_cutoff > 0 && before_cutoff + outputs.at_cutoff.len() > max_entries {
+            return Ok(outputs.below);
         }
-        if before_cutoff > 0 && before_cutoff + at_cutoff > max_entries {
-            return Ok(rows);
-        }
-        let finished = unbounded || page.complete || at_cutoff < page.outputs.len();
-        verified = page.outputs;
-        verified.truncate(at_cutoff);
-        if finished {
+        if unbounded || page.complete || passed_cutoff {
             break;
         }
     }
-    rows.append(&mut verified);
+    let mut rows = outputs.below;
+    rows.append(&mut outputs.at_cutoff);
     Ok(rows)
+}
+
+/// Outputs read so far, split at the height whose outputs are read again.
+struct CutoffOutputs {
+    below: Vec<SourceTransparentUnspentOutput>,
+    below_outpoints: HashSet<TransparentOutPoint>,
+    at_cutoff: Vec<SourceTransparentUnspentOutput>,
+}
+
+impl CutoffOutputs {
+    fn split(mut rows: Vec<SourceTransparentUnspentOutput>, before_cutoff: usize) -> Self {
+        let at_cutoff = rows.split_off(before_cutoff);
+        Self {
+            below_outpoints: rows.iter().map(|row| row.outpoint).collect(),
+            below: rows,
+            at_cutoff,
+        }
+    }
+
+    /// Replaces the outputs at the cutoff height with those of `reread`, and
+    /// returns whether it also holds outputs above that height.
+    fn extend(
+        mut self,
+        mut reread: Vec<SourceTransparentUnspentOutput>,
+        cutoff: BlockHeight,
+    ) -> Result<(Self, bool), UtxoAttemptError> {
+        let at_cutoff = reread.partition_point(|row| row.block_height == cutoff);
+        let agrees = reread[..at_cutoff].starts_with(&self.at_cutoff)
+            && !reread
+                .iter()
+                .any(|row| self.below_outpoints.contains(&row.outpoint));
+        if !agrees {
+            return Err(UtxoAttemptError::PagesDisagreed);
+        }
+        let passed_cutoff = at_cutoff < reread.len();
+        reread.truncate(at_cutoff);
+        self.at_cutoff = reread;
+        Ok((self, passed_cutoff))
+    }
 }
 
 fn utxo_page_replies(
@@ -1482,7 +1552,7 @@ impl CompatBackend for NodeBackedLightWallet {
         adapter
             .query_api
             .balance(
-                stream.map(|row| row.map(|address| address.address)),
+                streamed_addresses(stream),
                 "get_taddress_balance_stream",
                 adapter.block_methods.tip_wait(),
             )
@@ -1546,7 +1616,7 @@ impl CompatBackend for NodeBackedLightWallet {
         let outputs = adapter
             .query_api
             .utxos(
-                request,
+                adapter.admit_utxo_request(request)?,
                 adapter.response_limits.max_address_utxos,
                 "get_address_utxos",
                 adapter.block_methods.tip_wait(),
@@ -1576,7 +1646,7 @@ impl CompatBackend for NodeBackedLightWallet {
         let outputs = adapter
             .query_api
             .utxos(
-                request,
+                adapter.admit_utxo_request(request)?,
                 adapter.response_limits.max_address_utxos,
                 "get_address_utxos_stream",
                 adapter.block_methods.tip_wait(),
@@ -1819,9 +1889,12 @@ mod tests {
         let backend = &refresh.adapter.query_api;
         let held = take_every_slot(&backend.reads, ForwardedResponseKind::UtxoResponse).await;
         let lookup = backend.utxos(
-            lightwalletd::GetAddressUtxosArg {
-                addresses: vec![post_quantum_lookup()],
-                ..Default::default()
+            AdmittedUtxoRequest {
+                request: lightwalletd::GetAddressUtxosArg {
+                    addresses: vec![post_quantum_lookup()],
+                    ..Default::default()
+                },
+                decoding: super::super::AddressListDecoding::unlisted(),
             },
             crate::DEFAULT_MAX_LIGHTWALLETD_ADDRESS_UTXOS,
             "get_address_utxos",
@@ -1993,6 +2066,37 @@ mod tests {
 
     async fn slot_free(reads: &ForwardedReadLimit, kind: ForwardedResponseKind) -> bool {
         reads.admit_response(kind, Instant::now()).await.is_ok()
+    }
+
+    #[tokio::test]
+    async fn cancelled_row_work_keeps_its_response_slot_until_it_ends()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let reads = ForwardedReadLimit::default();
+        let kind = ForwardedResponseKind::UtxoResponse;
+        let mut held = take_every_slot(&reads, kind).await;
+        let permit = Arc::new(held.pop().ok_or("no response slot")?);
+        let (entered, working) = tokio::sync::oneshot::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let request = tokio::spawn(async move {
+            run_holding_permit(Some(&permit), move || {
+                let _ = entered.send(());
+                let _ = finished.recv_timeout(Duration::from_secs(10));
+            })
+            .await
+        });
+        working.await?;
+        request.abort();
+        assert!(request.await.is_err_and(|error| error.is_cancelled()));
+        assert!(!slot_free(&reads, kind).await);
+
+        finish.send(())?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !slot_free(&reads, kind).await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
