@@ -157,6 +157,10 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
     /// post-quantum address lookups, and keeps `pqTransparentSupport` and the
     /// forwarding of those lookups at its last answer.
     ///
+    /// The interval runs from the start of one probe to the start of the next.
+    /// Probes never overlap: one that outlasts the interval is followed at
+    /// once by the next.
+    ///
     /// Only a balance turns support on, and any JSON-RPC error turns it off.
     /// A probe the node did not answer keeps the last answer. Without this
     /// task, the adapter never forwards a post-quantum lookup.
@@ -169,15 +173,12 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
         let node = self.query_api.node.clone();
         let support = Arc::clone(&self.query_api.node_serves_post_quantum);
         tokio::spawn(async move {
-            let probes = async {
-                loop {
-                    observe_post_quantum_support(
-                        node.probe_post_quantum_address_support().await,
-                        &support,
-                    );
-                    tokio::time::sleep(interval).await;
-                }
-            };
+            let probes = repeat_from_start(interval, || async {
+                observe_post_quantum_support(
+                    node.probe_post_quantum_address_support().await,
+                    &support,
+                );
+            });
             tokio::select! {
                 () = cancel.cancelled() => {}
                 () = probes => {}
@@ -642,6 +643,20 @@ impl NodeBackedLightWallet {
             return Ok(Box::pin(stream::empty()));
         }
         Ok(history.into_stream(permit))
+    }
+}
+
+/// Runs `task` at once and then every `interval`, measured from start to
+/// start. Runs never overlap: one that outlasts the interval is followed at
+/// once by the next.
+async fn repeat_from_start<Fut: Future<Output = ()>>(
+    interval: Duration,
+    mut task: impl FnMut() -> Fut,
+) {
+    loop {
+        let next_start = Instant::now() + interval;
+        task().await;
+        tokio::time::sleep_until(next_start).await;
     }
 }
 
@@ -1565,6 +1580,25 @@ impl HttpBody for ReservedUtxoBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A support probe that times out takes 30 seconds of its minute.
+    #[tokio::test(start_paused = true)]
+    async fn repeated_runs_start_on_the_interval_whatever_a_run_takes() {
+        let origin = Instant::now();
+        let starts = parking_lot::Mutex::new(Vec::new());
+        let run_seconds = [30, 0, 90, 30, 0];
+        let runs = repeat_from_start(POST_QUANTUM_SUPPORT_PROBE_INTERVAL, || async {
+            let run = starts.lock().len();
+            starts.lock().push(origin.elapsed().as_secs());
+            let seconds = run_seconds.get(run).copied().unwrap_or(0);
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+        });
+        let stopped = tokio::time::timeout(Duration::from_secs(300), runs).await;
+
+        assert!(stopped.is_err());
+        // The 90-second run started at 120, so the next starts as it ends.
+        assert_eq!(starts.lock()[..5], [0, 60, 120, 210, 270]);
+    }
 
     /// Fields of an unspent output whose encoded size depends on their value.
     #[derive(Clone, Copy)]
