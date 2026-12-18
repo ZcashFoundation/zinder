@@ -26,7 +26,7 @@ change under the [forward upgrade policy](../adrs/0004-storage-and-deployment-to
 clients must use the public APIs.
 
 **Experimental** interfaces can change during 1.x. These include
-`zinder.v1.explorer`, `explorer_query.*` capabilities, Cipherscan, and `zinder dev`.
+`zinder.v1.explorer`, `explorer.*` capabilities, Cipherscan, and `zinder dev`.
 
 ## Core vocabulary
 
