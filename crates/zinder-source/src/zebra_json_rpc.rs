@@ -1164,10 +1164,9 @@ impl ZebraJsonRpcSource {
     /// Asks the node whether its address index answers post-quantum lookup
     /// strings, with a `getaddressbalance` for a key no wallet holds.
     ///
-    /// `Ok(true)` means the node returned a balance. `Ok(false)` means it
-    /// answered anything else: a JSON-RPC error of any code, or a result that
-    /// is not a balance. Both answers count as `ok` in the request metrics, so
-    /// a node without support raises no node-error alert.
+    /// Every answer, a refusal included, counts as `ok` in the request
+    /// metrics, so a node without support raises no node-error alert. The
+    /// returned [`PostQuantumSupportAnswer`] carries the refusal instead.
     ///
     /// # Errors
     ///
@@ -1175,7 +1174,9 @@ impl ZebraJsonRpcSource {
     /// as [`SourceError::NodeUnavailable`] or
     /// [`SourceError::NodeRateLimited`]. It says nothing about the node's
     /// support.
-    pub async fn probe_post_quantum_address_support(&self) -> Result<bool, SourceError> {
+    pub async fn probe_post_quantum_address_support(
+        &self,
+    ) -> Result<PostQuantumSupportAnswer, SourceError> {
         let method = JsonRpcMethod::GetAddressBalance;
         let address = encode_post_quantum_lookup(
             self.network,
@@ -1186,12 +1187,20 @@ impl ZebraJsonRpcSource {
         self.call_decoding_admitted(
             method,
             positional_params([json!({ "addresses": [address] })])?,
-            |_| Ok(false),
+            |error| {
+                Ok(PostQuantumSupportAnswer::Refused {
+                    code: error.code,
+                    reason: error.into_reason(),
+                })
+            },
             |raw_result: Box<RawValue>| {
-                Ok(
-                    serde_json::from_str::<JsonObject<ZebraAddressBalance>>(raw_result.get())
-                        .is_ok(),
-                )
+                let balance =
+                    serde_json::from_str::<JsonObject<ZebraAddressBalance>>(raw_result.get());
+                Ok(if balance.is_ok() {
+                    PostQuantumSupportAnswer::Balance
+                } else {
+                    PostQuantumSupportAnswer::UnexpectedReply
+                })
             },
         )
         .await
@@ -3422,6 +3431,23 @@ struct ZebraStandardFee {
     /// A node that omits the estimator version runs the static ZIP 317 fee.
     #[serde(default)]
     version: u32,
+}
+
+/// What a node answered
+/// [`ZebraJsonRpcSource::probe_post_quantum_address_support`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PostQuantumSupportAnswer {
+    /// The node returned a balance, so it reads post-quantum lookup strings.
+    Balance,
+    /// The node refused the request with a JSON-RPC error.
+    Refused {
+        /// JSON-RPC error code, when the node sent one.
+        code: Option<i64>,
+        /// The node's message, redacted as untrusted text.
+        reason: String,
+    },
+    /// The node returned a result that is not a balance.
+    UnexpectedReply,
 }
 
 /// Domain-shaped JSON-RPC `error` object after we strip jsonrpsee internals.

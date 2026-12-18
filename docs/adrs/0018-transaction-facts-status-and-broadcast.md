@@ -137,8 +137,9 @@ matched substrings of node messages broke whenever the wording changed.
     exposes the same index on RocksDB wallet serving for canonical
     single-receiver post-quantum addresses. It advertises support when the
     admitted serving pair can answer history, balances, and unspent outputs,
-    and its schedule includes NU8. Forwarding compositions refuse those
-    addresses. A post-quantum UTXO carries its lock metadata in `pq`, with
+    and its schedule includes NU8. RocksDB light-wallet serving forwards
+    those addresses while its node answers a support probe, and PostgreSQL
+    serving refuses them. A post-quantum UTXO carries its lock metadata in `pq`, with
     an empty script and the shared transparent outpoint index.
 
 Method behavior is in
@@ -248,6 +249,9 @@ with their retry rules are in
   marginal-fee schedule.
 
 - 2026-12-11. Decision 9 adds the status-only selector on `WalletQuery.Transaction` ([#810](https://github.com/ZcashFoundation/zinder/issues/810)), advertised as `wallet.read.transaction_status_v1` at `contract_revision` 19. A status watcher on a store that follows a pruned node no longer retries `TRANSACTION_BODY_UNAVAILABLE` without end. Answering the existing request with the mined arm and no bytes was rejected, because clients at revision 18 accept that shape and would not fail closed. The full lookup keeps whole-lookup unavailability and its retry classification.
+
+- 2026-12-18. Decision 13 lets RocksDB light-wallet serving forward
+  post-quantum addresses to a node that supports them.
 
 - 2026-12-08. Decision 13 specifies indexed post-quantum lightwalletd
   address serving and the paired capability and UTXO fields.

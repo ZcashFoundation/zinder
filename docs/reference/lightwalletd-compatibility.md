@@ -88,6 +88,8 @@ Some methods read data the store does not hold from the configured `[node]`. Whi
 
 A `light-wallet` store that retains transaction bodies serves mined `GetTransaction` locally and forwards only the address methods.
 
+Post-quantum addresses follow the same table on RocksDB: `wallet` answers them locally, and `light-wallet` forwards them while its node supports them. PostgreSQL `light-wallet` serving forwards script addresses only. See [Post-quantum addresses](#post-quantum-addresses).
+
 ### Admission
 
 Each process bounds its forwarded reads in two layers.
@@ -675,7 +677,13 @@ address no wallet holds, when the server starts and then every 60 seconds.
 Support starts false, and only a balance turns it on. Any JSON-RPC error, or a
 result that is not a balance, turns it off. A probe the node does not answer,
 such as one that times out or is refused with HTTP 429, keeps the last value.
-Zinder logs `post_quantum_address_support_changed` when the value changes.
+
+A refused probe counts as `status="ok"` in `zinder_node_request_total`, so a node
+without post-quantum support does not fire `ZinderNodeRpcErrors`. To see why
+support is off, read `zinder_compat_post_quantum_support_probes_total` and the
+`post_quantum_support_answer_changed` log event. Zinder logs it for the first
+answer and whenever the outcome or error code changes, with the node's JSON-RPC
+`code` and `reason`. See [Metrics](metrics.md#zinder-compat-lightwalletd).
 
 The probe sends the request lightwalletd v0.7.0 sends, at the same interval, and
 differs in two ways. lightwalletd turns support off only for the JSON-RPC codes

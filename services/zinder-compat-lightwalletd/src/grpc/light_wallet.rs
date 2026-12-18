@@ -43,9 +43,10 @@ use zinder_query::{
 };
 use zinder_runtime::RetryPushback;
 use zinder_source::{
-    SourceError, SourceTransparentUnspentOutput, SourceTransparentUtxoPage,
-    TransactionBroadcaster as _, TransparentAddressLookup, TransparentAddressRowLimit,
-    TransparentReceiver, ZebraJsonRpcSource, parse_transparent_receiver,
+    PostQuantumSupportAnswer, SourceError, SourceTransparentUnspentOutput,
+    SourceTransparentUtxoPage, TransactionBroadcaster as _, TransparentAddressLookup,
+    TransparentAddressRowLimit, TransparentReceiver, ZebraJsonRpcSource,
+    parse_transparent_receiver,
 };
 use zinder_store::{ArtifactFamily, BlockHashLookup};
 
@@ -171,13 +172,11 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
         cancel: tokio_util::sync::CancellationToken,
     ) -> tokio::task::JoinHandle<()> {
         let node = self.query_api.node.clone();
-        let support = Arc::clone(&self.query_api.node_serves_post_quantum);
+        let observer =
+            PostQuantumSupportObserver::new(Arc::clone(&self.query_api.node_serves_post_quantum));
         tokio::spawn(async move {
             let probes = repeat_from_start(interval, || async {
-                observe_post_quantum_support(
-                    node.probe_post_quantum_address_support().await,
-                    &support,
-                );
+                observer.observe(node.probe_post_quantum_address_support().await);
             });
             tokio::select! {
                 () = cancel.cancelled() => {}
@@ -660,26 +659,81 @@ async fn repeat_from_start<Fut: Future<Output = ()>>(
     }
 }
 
-/// Applies one support probe's outcome to `support`.
-fn observe_post_quantum_support(outcome: Result<bool, SourceError>, support: &AtomicBool) {
-    match outcome {
-        Ok(supported) => {
-            if support.swap(supported, Ordering::Relaxed) != supported {
-                tracing::info!(
-                    target: "zinder::compat_lightwalletd",
-                    event = "post_quantum_address_support_changed",
-                    supported,
-                    "the node's answer to post-quantum address lookups changed"
-                );
-            }
+/// Support probes of the node, by outcome.
+const SUPPORT_PROBES_COUNTER: &str = "zinder_compat_post_quantum_support_probes_total";
+
+/// The `outcome` of a support probe the node did not answer.
+const UNANSWERED_PROBE: &str = "unanswered";
+
+/// Applies support probe outcomes to the flag the lookups read, and reports
+/// them apart from the node request metrics, which count a refusal as `ok`.
+struct PostQuantumSupportObserver {
+    support: Arc<AtomicBool>,
+    /// Outcome and error code of the last answer, logged when they change.
+    last_answer: parking_lot::Mutex<Option<(&'static str, Option<i64>)>>,
+}
+
+impl PostQuantumSupportObserver {
+    /// Registers the probe counter at zero for every outcome.
+    fn new(support: Arc<AtomicBool>) -> Self {
+        metrics::describe_counter!(
+            SUPPORT_PROBES_COUNTER,
+            metrics::Unit::Count,
+            "Post-quantum support probes of the node, by outcome: `balance` turns support on, \
+             `refused` and `unexpected_reply` turn it off, and `unanswered` keeps it."
+        );
+        for outcome in ["balance", "refused", "unexpected_reply", UNANSWERED_PROBE] {
+            metrics::counter!(SUPPORT_PROBES_COUNTER, "outcome" => outcome).increment(0);
         }
-        Err(error) => tracing::warn!(
-            target: "zinder::compat_lightwalletd",
-            event = "post_quantum_support_probe_failed",
-            supported = support.load(Ordering::Relaxed),
-            %error,
-            "the node did not answer the post-quantum support probe; keeping its last answer"
-        ),
+        Self {
+            support,
+            last_answer: parking_lot::Mutex::default(),
+        }
+    }
+
+    fn observe(&self, probed: Result<PostQuantumSupportAnswer, SourceError>) {
+        let answer = match probed {
+            Ok(answer) => answer,
+            Err(error) => {
+                metrics::counter!(SUPPORT_PROBES_COUNTER, "outcome" => UNANSWERED_PROBE)
+                    .increment(1);
+                tracing::warn!(
+                    target: "zinder::compat_lightwalletd",
+                    event = "post_quantum_support_probe_failed",
+                    supported = self.support.load(Ordering::Relaxed),
+                    %error,
+                    "the node did not answer the post-quantum support probe; keeping its last answer"
+                );
+                return;
+            }
+        };
+        let (outcome, code, reason) = match &answer {
+            PostQuantumSupportAnswer::Balance => ("balance", None, None),
+            PostQuantumSupportAnswer::Refused { code, reason } => {
+                ("refused", *code, Some(reason.as_str()))
+            }
+            PostQuantumSupportAnswer::UnexpectedReply => ("unexpected_reply", None, None),
+        };
+        let supported = answer == PostQuantumSupportAnswer::Balance;
+        self.support.store(supported, Ordering::Relaxed);
+        metrics::counter!(SUPPORT_PROBES_COUNTER, "outcome" => outcome).increment(1);
+        if self.is_new_answer(outcome, code) {
+            tracing::info!(
+                target: "zinder::compat_lightwalletd",
+                event = "post_quantum_support_answer_changed",
+                supported,
+                outcome,
+                code,
+                reason,
+                "the node's answer to the post-quantum support probe changed"
+            );
+        }
+    }
+
+    /// Records the answer and returns whether it differs from the last one.
+    /// The refusal text is left out, because it may vary between probes.
+    fn is_new_answer(&self, outcome: &'static str, code: Option<i64>) -> bool {
+        self.last_answer.lock().replace((outcome, code)) != Some((outcome, code))
     }
 }
 
@@ -1598,6 +1652,20 @@ mod tests {
         assert!(stopped.is_err());
         // The 90-second run started at 120, so the next starts as it ends.
         assert_eq!(starts.lock()[..5], [0, 60, 120, 210, 270]);
+    }
+
+    #[test]
+    fn a_support_answer_is_new_only_when_its_outcome_or_code_changes() {
+        let observer = PostQuantumSupportObserver::new(Arc::default());
+        for (outcome, code, is_new) in [
+            ("refused", Some(-5), true),
+            ("refused", Some(-5), false),
+            ("refused", Some(-32_601), true),
+            ("balance", None, true),
+            ("balance", None, false),
+        ] {
+            assert_eq!(observer.is_new_answer(outcome, code), is_new, "{outcome}");
+        }
     }
 
     /// Fields of an unspent output whose encoded size depends on their value.

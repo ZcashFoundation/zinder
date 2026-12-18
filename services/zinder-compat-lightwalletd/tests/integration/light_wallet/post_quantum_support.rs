@@ -137,6 +137,37 @@ async fn the_probe_turns_support_on_and_off_with_the_node_answer() -> Result<()>
     Ok(())
 }
 
+/// A refusal raises no node-error alert, so this counter shows it.
+#[tokio::test]
+async fn probes_are_counted_by_outcome() -> Result<()> {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let rendered = recorder.handle();
+    let _local_recorder = metrics::set_default_local_recorder(&recorder);
+    let counted = |outcome: &str| {
+        let series =
+            format!("zinder_compat_post_quantum_support_probes_total{{outcome=\"{outcome}\"}} ");
+        rendered
+            .render()
+            .lines()
+            .find_map(|line| line.strip_prefix(&series)?.parse::<u64>().ok())
+            .ok_or_else(|| eyre!("no {outcome} series"))
+    };
+    let probed = ProbedFixture::start(ProbeAnswer::Balance, &schedule_through_nu8()?, [])?;
+    for outcome in ["balance", "refused", "unexpected_reply", "unanswered"] {
+        assert_eq!(counted(outcome)?, 0, "{outcome}");
+    }
+    for (answer, outcome) in [
+        (ProbeAnswer::Balance, "balance"),
+        (ProbeAnswer::Refused(-5), "refused"),
+        (ProbeAnswer::Malformed, "unexpected_reply"),
+        (ProbeAnswer::RateLimited, "unanswered"),
+    ] {
+        probed.advertised_after(answer).await?;
+        assert!(counted(outcome)? > 0, "{outcome}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_probe_the_node_does_not_answer_keeps_the_last_value() -> Result<()> {
     let unanswered = [

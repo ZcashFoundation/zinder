@@ -78,7 +78,7 @@ Use `--preset light-wallet` or set `ZINDER_DEPLOYMENT__PROFILE=light-wallet`. Co
 
 **RocksDB.** Give ingest and lightwalletd the same canonical store path and reorg window. Give lightwalletd its own secondary path and set `ingest_control.addr`.
 
-On RocksDB, the compatibility server also asks `[node]` at startup and every 60 seconds whether it answers post-quantum address lookups, with one `getaddressbalance` call. The interval is fixed. See [Post-quantum addresses](lightwalletd-compatibility.md#post-quantum-addresses).
+With `compat.serving = "light-wallet"` on RocksDB, the compatibility server also asks `[node]` at startup and every 60 seconds whether it answers post-quantum address lookups, with one `getaddressbalance` call. The interval is fixed. Wallet serving and PostgreSQL deployments send no probe. The [probe counter and log event](metrics.md#zinder-compat-lightwalletd) show the node's answer. See [Post-quantum addresses](lightwalletd-compatibility.md#post-quantum-addresses).
 
 **PostgreSQL.** [Start the writer and readers](../runbooks/shared-index.md) with the same database schema and segment store. Give the writer `storage.postgres.write_url` and the readers `storage.postgres.read_url`. Omit local store paths and `ingest_control` settings. The native `ChainIndex` reader rejects `ingest_control` settings.
 
