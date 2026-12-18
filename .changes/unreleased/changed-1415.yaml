@@ -1,7 +1,0 @@
-kind: changed
-body: '**Breaking:** A RocksDB wallet store now keeps its identity, network, schema, and build state in `store-header.bin`, like the canonical store, and Zinder checks that file before it opens the wallet. A wallet built by an earlier release has no header file, so the projector refuses it with a rebuild remedy and leaves it unchanged. Build the wallet on fresh storage together with the canonical store. To roll back, run the previous release with the stores it built. #1420 and #1429 make the same change for PostgreSQL wallets.'
-time: 2026-12-17T19:30:00Z
-custom:
-    Bump: minor
-    PR: "1415"
-    Upgrade: projection-rebuild
