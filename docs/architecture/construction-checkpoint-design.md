@@ -3,10 +3,12 @@
 > **Status: proposal, pending human approval.** Nothing on this page is
 > implemented. [ADR-0009](../adrs/0009-ingest-lifecycle-and-construction.md)
 > decision 2 still applies: a restart during construction starts the build
-> over. The named human owner must record approval on
-> [#1386](https://github.com/ZcashFoundation/zinder/issues/1386) before
-> [#1387](https://github.com/ZcashFoundation/zinder/issues/1387) or
-> [#1388](https://github.com/ZcashFoundation/zinder/issues/1388) starts.
+> over. The gate is that the owner has accepted the recorded design: a comment
+> on [#1386](https://github.com/ZcashFoundation/zinder/issues/1386) states the
+> decisions and names the commit of this page they refer to.
+> [#1387](https://github.com/ZcashFoundation/zinder/issues/1387) and
+> [#1388](https://github.com/ZcashFoundation/zinder/issues/1388) start after
+> that comment.
 >
 > **This page is temporary.** `docs/` does not keep plans or dated evidence.
 > Each part moves to its owning page when it ships, and this page is deleted
@@ -32,8 +34,12 @@ refused.
 - READY stays the only publication signal. Readers never read a record.
 - When a check fails, the process stops and keeps all retained progress. Only
   publication or an explicit reset deletes it.
-- Canonical resume ships first. Wallet checkpoints stay off by default until
-  the conditions in [Delivery order](#delivery-order) are met.
+- A resumed wallet always replays forward from its checkpoint, however far
+  behind it is. It never discards progress on its own.
+- A wallet build never fails for lack of space because of a checkpoint it could
+  have skipped. It checks free space first.
+- Canonical resume ships first. Wallet checkpoints follow the
+  [delivery order](#delivery-order).
 
 ## Why reconsider restarting from scratch
 
@@ -130,9 +136,10 @@ Other deletion rules:
 
 - The canonical build keeps the sort runs that a record names until READY. A
   merge deletes only its own intermediate outputs.
-- The wallet build keeps a stage's inputs until the next stage's record is
-  durable. It removes staging only after READY. Today it removes staging
-  before.
+- The wallet build keeps the files a record names until the next stage's record
+  is durable, then deletes them at once. It removes staging only after READY.
+  Today it removes staging before. Files that no record names are deleted as
+  soon as they are consumed, as today.
 - Cleanup of unreferenced segments takes its list of referenced segments from
   the store's index. It must never run on a store without READY, where that
   index can be empty.
@@ -226,9 +233,10 @@ stage at `S`.
 
 | Stage | Durable output | Saved on resume, 8-core Mainnet run |
 | --- | --- | ---: |
-| `outputs_scanned` | Outpoint runs, block-hash rows, and counters for every replay chunk through `S` | 2 min |
-| `outpoints_resolved` | Primary SST files, address runs, the projection accumulator, and the UTXO summary | About 9 min |
-| `rows_prepared` | Every SST file the load needs | About 14 min of 16 |
+| `outpoints_resolved` | Block-hash and primary SST files, address runs, the projection accumulator, and the UTXO summary | 7 to 9 min |
+| `rows_prepared` | Every SST file the load needs | 10 to 14 min |
+
+The complete builds took 12 to 16 minutes.
 
 | Field | Why a resume needs it | Advance rule |
 | --- | --- | --- |
@@ -238,10 +246,10 @@ stage at `S`.
 | `stage` | Last completed stage | To the next stage |
 | `row_counts`, `accumulator`, `utxo_summary` | Evidence that cold validation checks | Written by the stage that completes them |
 
-The batch boundary is the whole scan through `S`. Stages are the only wallet
-boundaries. Runs from different scan chunks interleave, so a checkpoint inside
-the scan would need a full flush and more runs to merge, to save about two
-minutes.
+The batch boundary is the whole scan through `S`. There is no checkpoint inside
+the scan or right after it. The scan takes about two minutes, and keeping its
+outpoint runs would add up to 37 GB at the moment the build already uses the
+most disk. See [Wallet disk](#wallet-disk).
 
 Undo rows are not checkpointed. They depend on the canonical tip at
 publication, so the tail step always derives them again.
@@ -345,7 +353,13 @@ above.
 
 A stage checkpoint syncs the stage's files, syncs the staging directory,
 replaces the record, and syncs the directory again. Only then may the projector
-delete the previous stage's inputs.
+delete the previous stage's files.
+
+`outpoints_resolved` has a condition. The projector writes it only if the
+volume has enough free space, as [Wallet disk](#wallet-disk) describes.
+Otherwise it logs `wallet_construction_checkpoint_skipped` with the required
+and available bytes, and continues without it. `rows_prepared` has no condition,
+because it keeps only files that the finished store needs anyway.
 
 Publication loads by hard link, flushes, reopens, runs cold validation, and
 applies the tail. The last tail batch writes READY. Then, in order, the
@@ -456,33 +470,120 @@ canonical.
 
 ### Catching up a resumed wallet
 
-> **Open.** Approving this proposal approves the wallet record, not this
-> section. It needs its own review before wallet resume is implemented.
-
+A resumed wallet is complete only through `S`, while canonical has moved on.
 Today the build publishes everything from `S` to the canonical tip in one batch
 of at most 1 GiB of logical bytes
 (`MAX_WALLET_PROJECTION_TRANSITION_LOGICAL_BYTES`). After a long stop that span
-can exceed the limit. Any solution must meet these requirements:
+can exceed the limit.
+
+**Recommendation: replay forward in bounded batches while the control still says
+BUILDING, whatever the lag, and write READY in the last batch.** There is no lag
+at which Zinder discards the checkpoint on its own.
+
+#### Options compared
+
+| | A. Replay forward (recommended) | B. Rebuild when behind | C. Hybrid with a lag threshold |
+| --- | --- | --- | --- |
+| Behavior | Keep the checkpoint and replay from `S` | Above a small lag, discard it and rebuild at the current tip | Replay below the break-even lag, rebuild above it |
+| Time to READY | About 2 min plus lag | 12 to 16 min | The lower of the two |
+| Peak wallet disk | About 21 GB from `rows_prepared`, up to 88 GB from `outpoints_resolved` | 57 to 61 GB | Either |
+| Reorg safety | One fixed source fence. Only settled blocks are written before the last batch | Same as a fresh build | Both paths to prove |
+| Code | One loop over the existing transition planner | A threshold and a deletion path | Both, plus a threshold that depends on the host |
+| What the operator sees | Height rising toward the tip | Progress discarded without being asked | Either, decided by a constant |
+| Tests | Vary the lag and the batch limit | Both sides of the threshold | Both sets, and the boundary |
+
+The times come from four Mainnet builds on 8 cores. In each, the tail step
+replayed 1,000 blocks in 21 to 25 seconds, or 40 to 49 blocks per second. At 43
+blocks per second, resuming from `rows_prepared` compares with a 16-minute
+rebuild as follows:
+
+| Canonical is ahead by | Replay | Total to READY |
+| --- | ---: | ---: |
+| 1 day, 1,152 blocks | 27 s | About 2.5 min |
+| 7 days | 3 min | About 5 min |
+| 30 days | 13 min | About 15 min |
+| 90 days | 40 min | About 42 min |
+
+The total includes about 2 minutes to check the files, load them, run cold
+validation, and replay the reorg window. These totals are estimates from
+measured stages, not a measured resume.
+
+The break-even lag was 21 to 31 days from `rows_prepared`, and 13 to 19 days
+from `outpoints_resolved`. A build interrupted for that long is rare, and then
+A costs some extra minutes but still finishes correctly. B would discard work
+in the common case, a restart within a day, where A is five times faster. C
+gains only in the rare case, and adds a second path and a fourth reason to
+delete retained progress.
+
+A has a precedent. The PostgreSQL wallet build replays canonical blocks in
+bounded batches, splits a batch that exceeds the limit, and writes READY with
+the last one.
+
+**Advisory threshold.** When the lag at the start of catch-up exceeds 15,000
+blocks, about 13 days, the projector logs
+`wallet_construction_catch_up_long`. The event carries the lag and the reset
+command, and says that a rebuild may be faster. It changes nothing else. The
+number is the lowest break-even measured, rounded down.
+
+#### Steps
 
 1. Refresh the canonical secondary. Compare its lineage and its complete
    sequence checkpoint at `S` with the record.
-2. Choose one source fence from a single canonical read: visible tip, settled
-   tip, sequence digest, and event position. Never combine values from two
-   reads.
-3. Apply the settled blocks above `S` in bounded batches while the control
-   still says BUILDING. Each batch ends at a settled height, which is a
-   verified boundary for the running process.
-4. Prune undo rows beyond the supported reorg depth as batches advance.
-5. Derive undo rows for the final reorg window, and write that window with
-   READY in one batch.
-6. Refresh canonical again before that batch. If the unsettled branch changed,
-   choose a new fence and repeat steps 5 and 6 from the last settled boundary.
-7. Treat a changed tip as normal. Only a changed lineage or settled prefix is a
-   disagreement.
+2. Load the retained rows and run cold validation at `S`, as a fresh build does.
+3. Replay from `S` to the canonical settled tip, 1,000 blocks at a time. Every
+   batch is written with a sync and leaves the control at BUILDING. A batch that
+   exceeds the byte limit is split in half and planned again, down to one block.
+   These blocks are settled, so no undo rows remain after a batch.
+4. Refresh canonical once more. Confirm the lineage and the sequence checkpoint
+   at the height reached, and fix the source fence: visible tip, settled tip,
+   sequence digest, and event position, all from this one refresh.
+5. Replay any newly settled blocks as in step 3.
+6. Replay the unsettled blocks up to the fence in one batch, with their undo
+   rows and READY.
 
-Settled batches are not checkpoints. A crash during catch-up returns to
-`rows_prepared`. Catch-up reads canonical blocks, not retained events, so event
-expiry cannot strand a paused build.
+A canonical secondary changes only when the projector refreshes it, so the
+source cannot change between steps 4 and 6 and no retry loop is needed. A reorg
+of the unsettled branch before step 4 is simply part of what step 4 reads. A
+reorg after it arrives as an ordinary event, and the undo rows written with
+READY cover it. A changed tip is therefore never a disagreement. Only a changed
+lineage or settled prefix is, and it stops the projector.
+
+Undo rows cover exactly the unsettled blocks, so none exist beyond the
+supported reorg depth. The last batch has the same size limit as today, because
+it spans the reorg window and not the lag.
+
+Catch-up reads canonical blocks, not retained events, so event expiry cannot
+strand a paused build. Catch-up batches are not checkpoints. A crash returns to
+`rows_prepared` and repeats the load, cold validation, and catch-up.
+
+#### What the operator sees
+
+The projector stays `syncing`. `current_height` rises after each batch, from `S`
+toward `target_height`. Its log reports the start, with the lag and the number
+of blocks to replay, and the end. `zinder construction status` shows the fixed
+height and how far canonical is ahead:
+
+```text
+Component:  wallet
+Store:      /var/lib/zinder/wallet (not published)
+Progress:   rows_prepared at height 3,593,347, generation 2
+Record:     valid (files are verified on resume)
+Canonical:  settled at 3,601,411, 8,064 blocks ahead
+On resume:  replays forward from height 3,593,347
+```
+
+#### Tests
+
+- Resume with a lag of zero, one batch, and several batches. The wallet rows
+  must match a fresh build at the same tip.
+- Repeat with a tiny byte limit that forces splits. The rows must not change.
+- Stop after each batch, then resume.
+- Replace the unsettled branch before step 4 and after READY.
+- Change the lineage, and the digest at `S`. Both must stop the projector and
+  delete nothing.
+
+The batch size and byte limit are constructor arguments in tests, not
+configuration.
 
 ## Stop or restart
 
@@ -508,7 +609,7 @@ Retained progress is deleted in exactly three cases:
 
 1. The build it belongs to is READY, and installed in the canonical case.
 2. The operator runs the reset command.
-3. A newer durable record supersedes an older wallet stage's inputs.
+3. A newer durable record supersedes an older wallet stage's files.
 
 In every case the record that names a file stops being durable before the file
 is deleted. The process deletes or replaces the record, syncs its directory,
@@ -550,7 +651,7 @@ sentence reads "Retained progress was not changed; its height is unknown."
 | Resuming | `canonical_replaced` | The wallet build reads canonical store {expected}; the store at {path} is {observed}. |
 | Resuming | `canonical_digest_mismatch` | The canonical blocks through height {S} differ from those the wallet build read. |
 | Starting | `hard_link_unsupported` | The filesystem at {path} does not support hard links, which construction needs. Use another volume. (No ending.) |
-| Building | `storage_full` | No space left on {volume}. Free space and restart to continue from height {H}. |
+| Building | `storage_full` | No space left on {volume}. Free at least {required} and restart to continue from height {H}. |
 | Building | `storage_io` | Writing {file} failed: {error}. Restart to continue from height {H}. |
 | Building | `validation_failed` | The finished build failed validation: {error}. |
 
@@ -657,7 +758,8 @@ record and no READY.
 | --- | --- |
 | Canonical block load | Up to the longer of 120 seconds and the time to load 256 MiB, plus one stride |
 | Canonical final load, merge, ingestion, validation, or publication | All of these phases, from the last eligible stride |
-| Wallet build | The whole stage in progress |
+| Wallet build, before `outpoints_resolved` or if it was skipped | The wallet build so far |
+| Wallet build, after `outpoints_resolved` | The address stage |
 | Wallet load, cold validation, or catch-up | All of these phases, from `rows_prepared` |
 
 A stop also costs the checks on resume and, for canonical, the cold scan at
@@ -691,13 +793,83 @@ read when it is active, because segments hold nearly all of the added bytes.
 The cold scan at publication reads the store again and has not been measured on
 a resumed build.
 
-### Disk
+### Canonical disk
 
-Canonical hard links cost no extra space. Its sort runs stay until READY.
+Hard links cost no extra space. The sort runs stay until READY.
 
-A wallet stage keeps its inputs while it writes its outputs. Measured sort
-peaks were 37 GB for outpoints and 39 GB for addresses. If they overlap, the
-build needs about 76 GB of temporary space.
+### Wallet disk
+
+**The problem.** The wallet build sorts more data than it keeps. It first sorts
+every output and spend, then every address entry, and writes both sorts to
+temporary files. Today it deletes each file as soon as it has been used. A
+checkpoint works only if its files stay, so every checkpoint makes the build
+hold files it would otherwise have deleted.
+
+That matters most on a small volume. A build that fits today could run out of
+space only because it kept files for a restart that never happens. The
+checkpoint would then cause the failure it exists to soften.
+
+**What the build uses today.** Four Mainnet builds were sampled every 5 seconds.
+Sizes are above the canonical store's 32.5 GB:
+
+| Phase | Highest disk use |
+| --- | ---: |
+| Scan and outpoint sort | 35 GB |
+| Resolving outpoints, where outpoint runs and address runs overlap | 57 to 61 GB |
+| Address sort and rows | 42 to 47 GB |
+| Load, validation, and publication | 21 GB |
+
+The often quoted 76 GB is not a disk measurement. It adds the separate peaks of
+two sorters, 37 GB for outpoints and 39 GB for address transactions, and leaves
+out the finished SST files. The two sorts already overlap today.
+
+**What keeping files adds.** The retained columns are upper bounds: today's
+highest use in a phase plus the largest size of the files kept through it.
+
+| Option | Kept files | Peak | Average time saved per stop |
+| --- | --- | ---: | ---: |
+| No wallet checkpoints | None | 61 GB | 0 |
+| `rows_prepared` only | Files the store needs anyway | 61 GB | 1.4 min |
+| **`outpoints_resolved` and `rows_prepared`, each released when the next is durable (recommended)** | Address runs | Up to 88 GB | 3 to 4 min |
+| Also a checkpoint after the scan, each released when the next is durable | Plus outpoint runs | Up to 98 GB | 4 to 5 min |
+| The same three, all kept until READY | All runs | Up to 125 GB | 4 to 5 min |
+
+The last column assumes that a stop is equally likely at any moment of a 12 to
+16 minute build. Without checkpoints, such a stop loses 6 to 8 minutes on
+average. Builds on smaller hosts take longer, and the savings grow with them.
+
+**Mitigations compared.**
+
+| Mitigation | Effect | Verdict |
+| --- | --- | --- |
+| Release each stage's files as soon as the next stage is durable | Cuts the worst case from 125 to 98 GB and loses nothing, because a resume needs only the newest stage | Adopt |
+| Limit which stages are kept | Dropping the scan checkpoint removes its 37 GB from the phase that already peaks, for about one minute of average savings | Adopt |
+| Refuse to start, or ask the operator to opt in, when space is short | Protects the build but blocks or questions a build that would succeed without the checkpoint | Reject |
+| Check free space when the checkpoint is due, and skip it if space is short | The build continues exactly as today. Nobody has to decide anything | Adopt |
+
+**Recommendation.** Keep two stages, release each one promptly, and check free
+space before keeping the address runs:
+
+- When `outpoints_resolved` is due, the projector knows the exact size of the
+  address runs. It writes the checkpoint if the volume has at least twice that
+  size free. That leaves room for a merged copy and the output files.
+- Otherwise it skips the checkpoint, logs it, and deletes files as it uses them.
+  The build has today's peak and today's restart cost until `rows_prepared`.
+- No setting controls this, and no build is refused because of it.
+
+With a Mainnet canonical store on the same volume, the check should pass on
+volumes of roughly 135 to 160 GB. On the 120 GB that
+[Mainnet disk](../runbooks/deploying.md#mainnet-disk) recommends, the build
+normally skips the first checkpoint and still succeeds. The documented minimum
+therefore does not change. The larger size is worth documenting as the size that
+makes wallet builds resumable midway.
+
+Other processes can still fill the volume after the check. The build then stops
+with `storage_full` and keeps its progress. Freeing space continues it. If that
+is not possible, a wallet reset starts a build that skips the checkpoint.
+
+The factor of two and the upper bounds must be measured before wallet
+checkpoints become the default.
 
 ## Delivery order
 
@@ -705,14 +877,11 @@ build needs about 76 GB of temporary space.
    checkpoints.
 2. Canonical checkpoints and resume (#1387), the commands, and the crash tests
    (#1388).
-3. The wallet catch-up design, reviewed on its own.
-4. Wallet checkpoints, off by default.
-5. Wallet checkpoints on by default, once the canonical crash tests pass and
-   peak disk use is handled. Handling it means lowering the overlap, or
-   checking for enough free space and building without checkpoints when there
-   is too little.
+3. Wallet checkpoints, the free-space check, and catch-up, off by default.
+4. Wallet checkpoints on by default, once the canonical crash tests and the
+   wallet resume tests pass, and the measured peak confirms the free-space rule.
 
-Until step 5, an interrupted wallet build restarts alone, as today.
+Until step 4, an interrupted wallet build restarts alone, as today.
 
 ## Alternatives rejected
 
@@ -730,6 +899,11 @@ Until step 5, an interrupted wallet build restarts alone, as today.
   the database cannot commit them together.
 - **One record for both components.** It needs two writers for one file, and a
   wallet failure could then block a canonical resume.
+- **Rebuild a wallet that has fallen far behind.** See
+  [the comparison](#options-compared).
+- **Publish the wallet at `S` and let normal following catch up.** Following
+  needs a retained event that names the wallet's position. No event names `S`,
+  and the events after it may have expired.
 - **Discard automatically on a mismatch.** A wrong network or a changed setting
   would delete hours of work that restoring the setting recovers.
 
@@ -739,14 +913,15 @@ Materialized views, PostgreSQL construction, and per-block construction commits
 are not covered. PostgreSQL defers its WAL flush to the end of the baseline
 load, so it needs its own design.
 
-## Decisions for the human owner
+## Decisions for the owner
 
-### To approve
+### Accepted so far
+
+The owner has accepted these. They take effect with the comment on #1386.
 
 1. **Resume first builds, canonical first.** This reverses ADR-0009 decision 2.
-2. **Accept the wallet record now.** Wallet catch-up stays open, and wallet
-   checkpoints stay off by default until
-   [their conditions](#delivery-order) are met.
+2. **Accept the wallet record now.** Wallet checkpoints stay off by default
+   until [their conditions](#delivery-order) are met.
 3. **Use stage boundaries only for the wallet.**
 4. **Stop on damaged or unreconcilable wallet progress.**
 5. **Stop when the schema changes.** The message offers the reset first and the
@@ -755,21 +930,25 @@ load, so it needs its own design.
    test-only override and measurements on hosts with 2 and 4 cores.
 7. **Add `zinder construction status` and `reset`,** with `--yes` required to
    delete.
+8. **Stop on a filesystem without hard links,** with `hard_link_unsupported`.
+   Copying would double disk use without warning.
 
-### Still open
+### To accept
 
-1. Who is the named approver, and where on #1386 is the approval recorded?
-2. How does a resumed wallet catch up? The
-   [requirements](#catching-up-a-resumed-wallet) are set, the design is not.
-3. How is the wallet's 76 GB disk peak handled: less overlap, or a free-space
-   check?
-4. Is it acceptable that construction stops on a filesystem without hard links?
-   *Recommendation: yes. Copying would double disk use without warning.*
+1. **Wallet catch-up replays forward at any lag.** The only threshold is an
+   advisory log event at 15,000 blocks. See
+   [Catching up a resumed wallet](#catching-up-a-resumed-wallet).
+2. **Wallet disk: two stages, released promptly, with a free-space check that
+   skips the first one.** This raises the peak from about 61 GB to at most about
+   88 GB above canonical, and only when the space is there. The alternative is
+   `rows_prepared` only, which adds no disk but saves 1.4 minutes per stop
+   instead of 3 to 4. See [Wallet disk](#wallet-disk).
 
 ## On approval
 
-The approver records the decision on #1386. The change that implements each
-part then moves its content to the owning page:
+The design is approved when the owner has accepted it as recorded on #1386. The
+comment there lists the decisions above and the commit of this page. The change
+that implements each part then moves its content to the owning page:
 
 - ADR-0009: decision 2, its evidence, the consequence about stopping a first
   sync, the rejected alternative on resuming, and the revision history.
