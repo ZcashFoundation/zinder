@@ -1,4 +1,4 @@
-//! PostgreSQL wallet projection runtime orchestration for `zinder-projector`.
+//! PostgreSQL wallet projection runtime orchestration for `zinder-wallet-projector`.
 
 use std::{sync::Arc, time::Duration};
 

@@ -1,4 +1,4 @@
-//! Reusable runtime entrypoints and CLI parsing for `zinder-compat-cipherscan`.
+//! Reusable runtime entrypoints and CLI parsing for `zinder-cipherscan`.
 
 pub mod config;
 
@@ -23,9 +23,9 @@ pub use config::{
     load_cipherscan_config, load_cipherscan_config_with_env, resolve_cipherscan_config_from_raw,
 };
 
-/// Command-line interface for the `zinder-compat-cipherscan` adapter.
+/// Command-line interface for the `zinder-cipherscan` adapter.
 #[derive(Debug, Parser)]
-#[command(name = "zinder-compat-cipherscan")]
+#[command(name = "zinder-cipherscan")]
 #[command(about = "Cipherscan-compatible REST adapter over Zinder native gRPC services")]
 #[command(version)]
 pub struct Cli {

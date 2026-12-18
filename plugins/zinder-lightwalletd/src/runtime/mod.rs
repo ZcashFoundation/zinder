@@ -1,4 +1,4 @@
-//! Reusable runtime entrypoints and CLI parsing for `zinder-compat-lightwalletd`.
+//! Reusable runtime entrypoints and CLI parsing for `zinder-lightwalletd`.
 
 mod config;
 mod light_wallet_serving;
@@ -41,9 +41,9 @@ pub use config::{
 pub use light_wallet_serving::LightWalletServingError;
 use supervision::{LightWalletServingTasks, WalletServingTasks};
 
-/// Command-line interface for the `zinder-compat-lightwalletd` gRPC server.
+/// Command-line interface for the `zinder-lightwalletd` gRPC server.
 #[derive(Parser)]
-#[command(name = "zinder-compat-lightwalletd")]
+#[command(name = "zinder-lightwalletd")]
 #[command(about = "Zinder lightwalletd-compatible gRPC server")]
 #[command(version)]
 pub struct Cli {
@@ -101,7 +101,7 @@ pub struct Cli {
     pub command: Option<Command>,
 }
 
-/// Subcommands supported by `zinder-compat-lightwalletd`.
+/// Subcommands supported by `zinder-lightwalletd`.
 #[derive(Subcommand)]
 pub enum Command {
     /// Probe the operational endpoint once and exit 0 only when it answers

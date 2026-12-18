@@ -275,10 +275,10 @@ pub struct WalletPostgresSection {
     /// File path containing the read-only PostgreSQL URL override for wallet readers. Mutually exclusive with `read_url`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_url_path: Option<PathBuf>,
-    /// Read-write PostgreSQL URL (`postgres://...`) override for `zinder-projector`. Mutually exclusive with `write_url_path` and rejected in `--readers-only`.
+    /// Read-write PostgreSQL URL (`postgres://...`) override for `zinder-wallet-projector`. Mutually exclusive with `write_url_path` and rejected in `--readers-only`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub write_url: Option<SecretInput>,
-    /// File path containing the read-write PostgreSQL URL override for `zinder-projector`. Mutually exclusive with `write_url` and rejected in `--readers-only`.
+    /// File path containing the read-write PostgreSQL URL override for `zinder-wallet-projector`. Mutually exclusive with `write_url` and rejected in `--readers-only`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub write_url_path: Option<PathBuf>,
     /// Stable identifier for one wallet projector writer slot across restarts.
@@ -548,7 +548,7 @@ pub fn resolve_postgres_owner_storage(
     resolve_postgres_common(section, database_url)
 }
 
-/// Resolves canonical reader-role PostgreSQL pool settings for `zinder-projector`.
+/// Resolves canonical reader-role PostgreSQL pool settings for `zinder-wallet-projector`.
 ///
 /// Uses `storage.postgres.read_url*` when configured, falling back to
 /// `storage.postgres.write_url*` when `read_url*` is omitted so single-credential

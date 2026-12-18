@@ -554,7 +554,7 @@ secondary_path = "${projector_canonical_secondary_path}"
 [wallet]
 path = "${wallet_path}"
 
-[projector]
+[wallet_projector]
 reorg_window_blocks = 100
 
 [ingest_control]
@@ -620,7 +620,7 @@ secondary_path = "${compat_wallet_secondary_path}"
 [ingest_control]
 addr = "http://${INGEST_CONTROL_ADDR}"
 
-[compat]
+[lightwalletd]
 listen_addr = "${COMPAT_GRPC_ADDR}"
 
 [ops]
@@ -797,7 +797,7 @@ start_service() {
       ;;
     zinder-projector)
       start_process zinder-projector \
-        "${ROOT_DIR}/target/debug/zinder" run projector \
+        "${ROOT_DIR}/target/debug/zinder" run wallet-projector \
         --config "$PROJECTOR_CONFIG" \
         --ops-listen-addr "$PROJECTOR_OPS_ADDR"
       ;;
@@ -809,7 +809,7 @@ start_service() {
       ;;
     zinder-compat-lightwalletd)
       start_process zinder-compat-lightwalletd \
-        "${ROOT_DIR}/target/debug/zinder" run compat-lightwalletd \
+        "${ROOT_DIR}/target/debug/zinder" run lightwalletd \
         --config "$COMPAT_CONFIG" \
         --ops-listen-addr "$COMPAT_OPS_ADDR"
       ;;

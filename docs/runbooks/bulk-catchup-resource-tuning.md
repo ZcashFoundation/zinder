@@ -17,7 +17,7 @@ Change one setting at a time and compare throughput and peak memory over the sam
 
 ## Construction settings
 
-Ingest construction keys live under `[ingest.construction]` (`ZINDER_INGEST__CONSTRUCTION__*`), and projector build keys live under `[projector.build]` (`ZINDER_WALLET_PROJECTOR__BUILD__*`). See [Configuration](../reference/configuration.md) for all variables.
+Ingest construction keys live under `[ingest.construction]` (`ZINDER_INGEST__CONSTRUCTION__*`), and projector build keys live under `[wallet_projector.build]` (`ZINDER_WALLET_PROJECTOR__BUILD__*`). See [Configuration](../reference/configuration.md) for all variables.
 
 | Symptom | Setting | Default | Effect |
 | --- | --- | --- | --- |

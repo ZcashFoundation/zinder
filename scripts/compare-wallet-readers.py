@@ -106,6 +106,8 @@ def reader_command(binary, environment):
 
 def start_reader(stack, name, binary, scratch, evidence, ready, environment, cpu_list):
     grpc, ops = reader_ports()
+    reader_cmd = reader_command(binary, environment)
+    compat_section = "lightwalletd" if _UNIFIED_READER_CAPABLE[str(binary)] else "compat"
     config = scratch / f"{name}.toml"
     config.write_text(f"""[network]
 name = "zcash-regtest"
@@ -115,7 +117,7 @@ secondary_path = {json.dumps(str(scratch / (name + '-secondary')))}
 raw_blob_policy = {json.dumps(ready['raw_blob_retention'])}
 [ingest_control]
 addr = {json.dumps(ready['control_endpoint'])}
-[compat]
+[{compat_section}]
 listen_addr = "127.0.0.1:{grpc}"
 reorg_window_blocks = {int(ready['reorg_window'])}
 stale_tip_limit_ms = 0
@@ -127,7 +129,6 @@ listen_addr = "127.0.0.1:{ops}"
 [security]
 allow_public_bind = false
 """, encoding="utf-8")
-    reader_cmd = reader_command(binary, environment)
     process = start(stack, ["taskset", "-c", cpu_list, *reader_cmd, "--config", config],
                     evidence / f"{name}.log", environment)
     wait_ready(lambda: ready_url(f"http://127.0.0.1:{ops}/readyz"), process, name)

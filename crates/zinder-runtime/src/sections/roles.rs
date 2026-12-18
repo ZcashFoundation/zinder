@@ -474,7 +474,7 @@ impl QuerySection {
     }
 }
 
-/// Serving contract mode selectable on `zinder-compat-lightwalletd`.
+/// Serving contract mode selectable on `zinder-lightwalletd`.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum CompatServing {

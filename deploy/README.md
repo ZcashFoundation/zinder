@@ -8,11 +8,11 @@ Pass `--preset <preset>` (`light-wallet`, `wallet` default, or `explorer`) or se
 
 | Preset | Roles started | Ports |
 | --- | --- | --- |
-| `light-wallet` | `ingest`, `compat-lightwalletd`, and `query` on PostgreSQL storage | `9067` (compat), `9102` (query, PostgreSQL), `9105`/`9108` (ops) |
-| `wallet` | `ingest`, `projector`, `query`, `compat-lightwalletd` | `9067` (compat), `9102` (query), `9105`/`9108` (ops) |
-| `explorer` | `wallet` roles + `materializer`, `explorer`, `compat-cipherscan` | `9067`, `9068` (explorer), `9070` (cipherscan), `9102`, `9105`/`9108` |
+| `light-wallet` | `ingest`, `lightwalletd`, and `query` on PostgreSQL storage | `9067` (lightwalletd), `9102` (query, PostgreSQL), `9105`/`9108` (ops) |
+| `wallet` | `ingest`, `wallet-projector`, `query`, `lightwalletd` | `9067` (lightwalletd), `9102` (query), `9105`/`9108` (ops) |
+| `explorer` | `wallet` roles + `explorer-materializer`, `explorer-query`, `cipherscan` | `9067`, `9068` (explorer-query), `9070` (cipherscan), `9102`, `9105`/`9108` |
 
-Single-container deployments run `zinder serve --preset <preset>` (writer + readers supervised together). Two-container Compose deployments split writer lock ownership (`zinder index`) from readers (`zinder serve --readers-only`) over one shared `data` volume. `--readers-only` skips the writer roles: `ingest`, `projector`, and, under `explorer`, `materializer`.
+Single-container deployments run `zinder serve --preset <preset>` (writer + readers supervised together). Two-container Compose deployments split writer lock ownership (`zinder index`) from readers (`zinder serve --readers-only`) over one shared `data` volume. `--readers-only` skips the writer roles: `ingest`, `wallet-projector`, and, under `explorer`, `explorer-materializer`.
 
 With `storage.engine = "postgres"`, one `zinder index` writer and any number of stateless `zinder serve --readers-only` readers share managed PostgreSQL and an S3-compatible segment store instead of a volume. That topology serves the `light-wallet` preset; [Stateless readers on PostgreSQL](../docs/runbooks/deploying.md#stateless-readers-on-postgresql) describes it.
 

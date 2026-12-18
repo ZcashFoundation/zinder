@@ -25,7 +25,7 @@ with `ZINDER_LIGHTWALLETD__GRPC_WEB=true`, `ZINDER_LIGHTWALLETD__CORS_ORIGINS=*`
   public ingress).
 - **Explicit method allowlist (`OPTIONS` and `POST`)** -> checked first against
   internal `HEAD http://container/readyz` (`:9108`), then forwarded to container
-  TCP `9067` (`[compat]`, gRPC-Web) with spoofed proxy headers stripped and
+  TCP `9067` (`[lightwalletd]`, gRPC-Web) with spoofed proxy headers stripped and
   `X-Zinder-Client-Address` set from `CF-Connecting-IP`:
   - `/grpc.health.v1.Health/Check`
   - `/cash.z.wallet.sdk.rpc.CompactTxStreamer/{GetLatestBlock,GetBlock,GetBlockNullifiers,GetBlockRange,GetBlockRangeNullifiers,GetTransaction,SendTransaction,GetTaddressTxids,GetTaddressTransactions,GetTaddressBalance,GetTaddressBalanceStream,GetMempoolTx,GetMempoolStream,GetTreeState,GetLatestTreeState,GetSubtreeRoots,GetAddressUtxos,GetAddressUtxosStream,GetLightdInfo,GetStandardFee}`

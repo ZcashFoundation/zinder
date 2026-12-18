@@ -14,7 +14,7 @@ fn version_reports_the_product_version() -> eyre::Result<()> {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         String::from_utf8(output.stdout)?,
-        format!("zinder-compat-lightwalletd {}\n", env!("CARGO_PKG_VERSION"))
+        format!("zinder-lightwalletd {}\n", env!("CARGO_PKG_VERSION"))
     );
 
     Ok(())

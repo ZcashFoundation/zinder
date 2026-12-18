@@ -1,4 +1,4 @@
-//! Reusable runtime entrypoints and CLI parsing for `zinder-projector`.
+//! Reusable runtime entrypoints and CLI parsing for `zinder-wallet-projector`.
 
 mod canonical_writer_control;
 pub mod config;
@@ -87,9 +87,9 @@ const FOLLOW_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// again while the writer has yet to raise the store's reorg window.
 const REORG_WINDOW_RAISE_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Command-line interface for the `zinder-projector` runtime.
+/// Command-line interface for the `zinder-wallet-projector` runtime.
 #[derive(Debug, Parser)]
-#[command(name = "zinder-projector")]
+#[command(name = "zinder-wallet-projector")]
 #[command(about = "Zinder wallet projection construction service")]
 #[command(version)]
 pub struct Cli {
@@ -137,7 +137,7 @@ pub struct Cli {
     pub command: Option<Command>,
 }
 
-/// Subcommands supported by `zinder-projector`.
+/// Subcommands supported by `zinder-wallet-projector`.
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Probe the operational endpoint once and exit 0 only when it answers

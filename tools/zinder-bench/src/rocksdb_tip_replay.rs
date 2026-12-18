@@ -4,7 +4,7 @@
 //! positioned just before the fixture. Each block runs one production follow iteration (`follow_canonical_tip`
 //! stopping at that height) against the fixture, then catches up a canonical
 //! secondary and applies the block's retained event to the following wallet
-//! with `apply_canonical_event_range`, as `zinder-projector` does. The two
+//! with `apply_canonical_event_range`, as `zinder-wallet-projector` does. The two
 //! stores stay separate databases, as they are in production.
 
 mod compare;

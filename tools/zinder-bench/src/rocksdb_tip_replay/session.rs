@@ -121,7 +121,7 @@ pub(super) struct ReplayStores {
 }
 
 impl ReplayStores {
-    /// Opens the scratch stores the way `zinder-ingest` and `zinder-projector` do.
+    /// Opens the scratch stores the way `zinder-ingest` and `zinder-wallet-projector` do.
     pub(super) fn open(
         paths: &StorePaths<'_>,
         settings: &StoreSettings,
@@ -417,7 +417,7 @@ impl ReplayStores {
         })
     }
 
-    /// Applies `reorg` the way `zinder-projector` applies one retained event,
+    /// Applies `reorg` the way `zinder-wallet-projector` applies one retained event,
     /// returning the wallet transition's own outcome and how long the log
     /// sync after an admitted transition took.
     pub(super) fn apply_retained_reorg(

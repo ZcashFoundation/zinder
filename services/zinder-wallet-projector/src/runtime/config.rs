@@ -1,4 +1,4 @@
-//! Configuration loading for the `zinder-projector` runtime.
+//! Configuration loading for the `zinder-wallet-projector` runtime.
 
 use std::{
     net::SocketAddr,
@@ -112,7 +112,7 @@ impl ProjectorConfig {
     }
 }
 
-/// Resolved PostgreSQL and segment-store settings for `zinder-projector`.
+/// Resolved PostgreSQL and segment-store settings for `zinder-wallet-projector`.
 #[derive(Clone, Debug)]
 pub struct ProjectorPostgresConfig {
     /// Canonical PostgreSQL read pool settings (`[storage.postgres]`).
@@ -682,7 +682,7 @@ fn resolve_projector_paths(
 }
 
 /// Validates and resolves an already-deserialized unified [`ZinderConfig`] for
-/// `zinder-projector`.
+/// `zinder-wallet-projector`.
 pub fn resolve_projector_config_from_raw(
     mut raw: ZinderConfig,
 ) -> Result<ProjectorConfig, ProjectorError> {

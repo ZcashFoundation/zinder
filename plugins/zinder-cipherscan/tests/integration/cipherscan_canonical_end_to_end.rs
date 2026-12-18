@@ -1,4 +1,4 @@
-//! End-to-end integration test exercising `zinder-compat-cipherscan` over
+//! End-to-end integration test exercising `zinder-cipherscan` over
 //! real canonical + materialized-view + wallet + explorer stores and WebSocket.
 
 use std::{

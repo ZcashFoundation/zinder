@@ -281,7 +281,7 @@ impl<QueryApi> LightwalletdGrpcAdapter<QueryApi> {
     /// `GetLightdInfo` fail with `UNAVAILABLE`.
     ///
     /// The adapter defaults to [`StaleTipLimit::DISABLED`]; the
-    /// `zinder-compat-lightwalletd` binary sets the configured limit.
+    /// `zinder-lightwalletd` binary sets the configured limit.
     #[must_use]
     pub const fn with_stale_tip_limit(mut self, stale_tip_limit: StaleTipLimit) -> Self {
         self.block_methods.stale_tip_limit = stale_tip_limit;
@@ -321,7 +321,7 @@ impl<QueryApi> LightwalletdGrpcAdapter<QueryApi> {
     /// transparent balance reads observe a node tip ahead of the served tip.
     /// It also bounds the wait for a newer writer epoch in `GetTransaction`.
     /// The adapter defaults to [`TipWait::disabled`]; the
-    /// `zinder-compat-lightwalletd` binary sets the configured wait.
+    /// `zinder-lightwalletd` binary sets the configured wait.
     #[must_use]
     pub fn with_tip_wait(mut self, tip_wait: TipWait) -> Self {
         self.block_methods = self.block_methods.with_tip_wait(tip_wait);

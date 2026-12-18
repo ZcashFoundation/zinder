@@ -1,5 +1,5 @@
 //! A deep reorg at the tip through production canonical following and the
-//! wallet transition `zinder-projector` runs for it.
+//! wallet transition `zinder-wallet-projector` runs for it.
 //!
 //! The command replays fixture blocks up to the reorg tip, as a tip replay
 //! does, then presents a competing branch that rewrites the newest blocks and

@@ -54,7 +54,7 @@ Compose, or the environment file of a native or Kubernetes deployment.
 4. Recreate the services that read the changed files. In Compose, run
    `docker compose up -d` with the same `--env-file` and `-f` arguments,
    including the override file. `zinder config print` then shows
-   `trusted_aggregator_cidrs = "[REDACTED]"` under `[compat.range_admission]`.
+   `trusted_aggregator_cidrs = "[REDACTED]"` under `[lightwalletd.range_admission]`.
 
 ## Pool gateway connections only with the trusted-aggregator setting
 

@@ -66,7 +66,7 @@ secondary_path = "$root/projector/canonical-secondary"
 raw_blob_policy = "none"
 [wallet]
 path = "$wallet"
-[projector]
+[wallet_projector]
 reorg_window_blocks = $reorg
 [ingest_control]
 addr = "http://127.0.0.1:$(p 9100)"
@@ -107,8 +107,8 @@ listen_addr = "127.0.0.1:$ops"
 allow_public_bind = false
 T
   if [[ $role == query ]]; then printf '[query]\nlisten_addr = "127.0.0.1:%s"\nreorg_window_blocks = %s\npair_convergence_attempts = 12\n' "$lst" "$reorg"
-  else printf '[compat]\nlisten_addr = "127.0.0.1:%s"\nreorg_window_blocks = %s\npair_convergence_attempts = 12\nmax_concurrent_block_range_streams = 100\nping_very_insecure = false\nserving = "wallet"\n' "$lst" "$reorg"
-    [[ -z $history_dir ]] || printf '[compat.shielded_history]\ndirectory = "%s"\npublisher_key = "%s"\nrequire_fs_verity = %s\n' "$history_dir" "$history_key" "$history_verity"
+  else printf '[lightwalletd]\nlisten_addr = "127.0.0.1:%s"\nreorg_window_blocks = %s\npair_convergence_attempts = 12\nmax_concurrent_block_range_streams = 100\nping_very_insecure = false\nserving = "wallet"\n' "$lst" "$reorg"
+    [[ -z $history_dir ]] || printf '[lightwalletd.shielded_history]\ndirectory = "%s"\npublisher_key = "%s"\nrequire_fs_verity = %s\n' "$history_dir" "$history_key" "$history_verity"
   fi
   } > "$cfg/$role.toml"
 done

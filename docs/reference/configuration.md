@@ -591,7 +591,7 @@ clients that opt in to it.
 
 ## Public gRPC TLS
 
-Set `[query.tls]`, `[compat.tls]`, or `[explorer.tls]` to enable TLS on the
+Set `[query.tls]`, `[lightwalletd.tls]`, or `[explorer_query.tls]` to enable TLS on the
 corresponding listener. Provide one certificate chain source
 (`cert_path` or `cert_pem`) and one matching private key source
 (`key_path` or `key_pem`). List the leaf certificate first in the chain.

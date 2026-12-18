@@ -19,7 +19,7 @@ fn version_reports_the_product_version() -> eyre::Result<()> {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         String::from_utf8(output.stdout)?,
-        format!("zinder-projector {}\n", env!("CARGO_PKG_VERSION"))
+        format!("zinder-wallet-projector {}\n", env!("CARGO_PKG_VERSION"))
     );
 
     Ok(())

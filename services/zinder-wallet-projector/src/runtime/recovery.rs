@@ -1,4 +1,4 @@
-//! Private backup operations for the `zinder-projector` runtime.
+//! Private backup operations for the `zinder-wallet-projector` runtime.
 
 use std::{
     num::{NonZeroU32, NonZeroU64},
