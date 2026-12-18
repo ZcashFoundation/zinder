@@ -285,6 +285,46 @@ fn signature_and_paths_are_strict() -> TestResult {
     Ok(())
 }
 
+fn legacy_signed_manifest(
+    source: &RocksDbCanonicalStore,
+    activations: &NetworkUpgradeActivations,
+) -> EdgeSnapshotManifest {
+    let genesis = || BlockId::new(BlockHeight::new(0), Network::ZcashRegtest.genesis_hash()).into();
+    let files = [
+        "CURRENT",
+        "MANIFEST-00001",
+        CANONICAL_CONSTRUCTION_MANIFEST_FILE_NAME,
+        crate::SEGMENTS_MANIFEST_FILE_NAME,
+        "store-header.bin",
+        "settled-segments/shielded/0000000000-0000000000.zshrng02",
+    ];
+    EdgeSnapshotManifest {
+        format: FORMAT.into(),
+        anchors: ManifestAnchors {
+            canonical_schema_version: 1,
+            network_id: Network::ZcashRegtest.id(),
+            genesis_hash: Network::ZcashRegtest.genesis_hash().as_bytes(),
+            activation_fingerprint: activations
+                .fingerprint(NetworkUpgradeActivationsFingerprintVersion::CURRENT)
+                .as_bytes(),
+            raw_blob_retention: source.raw_blob_retention(),
+            light_client_proofs: source.light_client_proofs(),
+            reorg_window_blocks: source.reorg_policy().reorg_window_blocks(),
+            history_floor: genesis(),
+            snapshot: genesis(),
+            trees: [None, None, None],
+        },
+        files: files
+            .into_iter()
+            .map(|name| SnapshotFile {
+                path: format!("{CANONICAL}/{name}"),
+                bytes: 0,
+                sha256: [0; 32],
+            })
+            .collect(),
+    }
+}
+
 #[test]
 fn pre_baseline_signed_manifest_is_rejected_before_staging_copies_files() -> TestResult {
     let root = tempfile::tempdir()?;
@@ -305,54 +345,21 @@ fn pre_baseline_signed_manifest_is_rejected_before_staging_copies_files() -> Tes
         required_first_available_height: BlockHeight::new(u32::MAX),
         resource_budget: RocksDbResourceBudget::for_local_tests(),
     };
-    let genesis = || BlockId::new(BlockHeight::new(0), Network::ZcashRegtest.genesis_hash()).into();
-    let manifest = EdgeSnapshotManifest {
-        format: FORMAT.into(),
-        anchors: ManifestAnchors {
-            canonical_schema_version: 1,
-            network_id: Network::ZcashRegtest.id(),
-            genesis_hash: Network::ZcashRegtest.genesis_hash().as_bytes(),
-            activation_fingerprint: activations
-                .fingerprint(NetworkUpgradeActivationsFingerprintVersion::CURRENT)
-                .as_bytes(),
-            raw_blob_retention: source.raw_blob_retention(),
-            light_client_proofs: source.light_client_proofs(),
-            reorg_window_blocks: source.reorg_policy().reorg_window_blocks(),
-            history_floor: genesis(),
-            snapshot: genesis(),
-            trees: [None, None, None],
-        },
-        files: [
-            format!("{CANONICAL}/CURRENT"),
-            format!("{CANONICAL}/MANIFEST-00001"),
-            format!("{CANONICAL}/{CANONICAL_CONSTRUCTION_MANIFEST_FILE_NAME}"),
-            format!("{CANONICAL}/{}", crate::SEGMENTS_MANIFEST_FILE_NAME),
-            format!("{CANONICAL}/store-header.bin"),
-            format!("{CANONICAL}/{SEGMENTS_DIR_NAME}/shielded/0000000000-0000000000.zshrng02"),
-        ]
-        .into_iter()
-        .map(|path| SnapshotFile {
-            path,
-            bytes: 0,
-            sha256: [0; 32],
-        })
-        .collect(),
-    };
-    assert!(
-        matches!(
-            manifest.validate_inventory(),
-            Err(EdgeSnapshotError::Refused(reason))
-                if reason.contains("unexpected") || reason.contains("incomplete")
-        ),
-        "validate_inventory must reject a v0.44.0 manifest inventory"
-    );
+    let manifest = legacy_signed_manifest(&source, &activations);
+    assert!(matches!(
+        manifest.validate_inventory(),
+        Err(EdgeSnapshotError::Refused(reason))
+            if reason.contains("unexpected") || reason.contains("incomplete")
+    ));
 
     let bundle = root.path().join("legacy-bundle");
     fs::create_dir(&bundle)?;
     let manifest_bytes = serde_json::to_vec(&manifest)?;
-    let signature = publisher.sign(&signature_message(&manifest_bytes));
     fs::write(bundle.join(MANIFEST_FILE), &manifest_bytes)?;
-    fs::write(bundle.join(SIGNATURE_FILE), signature.as_ref())?;
+    fs::write(
+        bundle.join(SIGNATURE_FILE),
+        publisher.sign(&signature_message(&manifest_bytes)).as_ref(),
+    )?;
 
     let target = root.path().join("restored");
     let destination = EdgeSnapshotDestination::reserve(&target, false)?;
@@ -365,12 +372,12 @@ fn pre_baseline_signed_manifest_is_rejected_before_staging_copies_files() -> Tes
     let failure = stage_files(&input, stage, &config);
     assert!(
         matches!(failure, Err(EdgeSnapshotError::Refused(_))),
-        "stage_files must reject a signed v0.44.0 manifest: {:?}",
+        "{:?}",
         failure.err()
     );
-    let entries = fs::read_dir(stage)?
-        .map(|entry| entry.map(|entry| entry.file_name()))
-        .collect::<io::Result<Vec<_>>>()?;
+    let entries: Vec<_> = fs::read_dir(stage)?
+        .map(|entry| entry.map(|e| e.file_name()))
+        .collect::<io::Result<_>>()?;
     assert_eq!(entries, [WORKSPACE_MARKER]);
     assert!(!target.exists());
     Ok(())

@@ -187,7 +187,8 @@ mod tests {
     /// `store-header.v1.bin` is refused with `REBUILD_REQUIRED` and left
     /// untouched.
     #[test]
-    fn a_pre_baseline_wallet_with_legacy_header_is_refused_and_kept() -> Result<(), Box<dyn Error>> {
+    fn a_pre_baseline_wallet_with_legacy_header_is_refused_and_kept() -> Result<(), Box<dyn Error>>
+    {
         let directory = tempfile::tempdir()?;
         let path = &directory.path().join("wallet");
         let build = create_build(path)?;
