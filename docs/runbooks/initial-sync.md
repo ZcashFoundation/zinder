@@ -96,7 +96,8 @@ To keep serving during the rebuild, follow the [side-by-side cutover procedure](
 
 A canonical store that this release can upgrade needs no rebuild. [Upgrade, restart, and roll back](deploying-on-a-vm.md#upgrade-restart-and-roll-back) gives the steps.
 
-No 0.x store upgrades. Build fresh canonical, wallet, and materialized-view
+A store built by v0.43.0 or earlier has no store header and cannot be
+upgraded. Build fresh canonical, wallet, and materialized-view
 stores on empty paths, or in separate empty PostgreSQL schemas. Choose
 [`storage.light_client_proofs`](../reference/configuration.md) before the
 build. Keep the previous stores together for rollback, and capture a new

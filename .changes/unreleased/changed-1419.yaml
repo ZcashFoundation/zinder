@@ -1,7 +1,0 @@
-kind: changed
-body: '**Breaking:** Canonical and wallet stores start again at schema 1, on RocksDB and PostgreSQL. A store built by any earlier release is refused and left unchanged. Build the canonical store, the wallet, and any Explorer views on fresh storage, and capture new backups afterwards. To roll back, run the previous release with the stores it built.'
-time: 2026-12-17T22:30:00Z
-custom:
-    Bump: minor
-    PR: "1419"
-    Upgrade: canonical-rebuild

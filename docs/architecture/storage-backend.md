@@ -1091,8 +1091,9 @@ it is immutable to every runtime role and separate from the writer's
 control records.
 
 A non-empty location without any of this 1.x metadata is `Unrecognized` and is
-refused with `REBUILD_REQUIRED`. That includes every 0.x store: admission does
-not look for earlier layouts, and no release converts one.
+refused with `REBUILD_REQUIRED`. That includes every 0.x store, which on this
+page means one built by v0.43.0 or earlier: admission does not look for
+earlier layouts, and no release converts one.
 A canonical store whose active header is missing, although the store
 holds metadata only a 1.x store writes, such as a migration journal, is
 missing a required record. It is neither unrecognized nor empty. The

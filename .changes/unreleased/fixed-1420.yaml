@@ -1,7 +1,0 @@
-kind: fixed
-body: On PostgreSQL, a reorg that ends on a longer chain no longer stops the wallet projector for good with `canonical unsettled suffix exceeds the wallet's configured undo capacity`.
-time: 2026-12-17T23:31:00Z
-custom:
-    Bump: patch
-    PR: "1420"
-    Upgrade: compatible

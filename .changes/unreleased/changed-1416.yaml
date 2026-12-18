@@ -1,7 +1,0 @@
-kind: changed
-body: '**Breaking:** The RocksDB materialized-view store now keeps its identity, network, and schema in `store-header.bin`, like the canonical and wallet stores, and Zinder checks that file before it opens the views. A view store built by an earlier release has no header file, so the materializer refuses it with a rebuild remedy and leaves it unchanged, and the Explorer serves only its canonical methods until the views are rebuilt. Rebuild the views on a fresh path together with the canonical and wallet stores. To roll back, run the previous release with the stores it built. PostgreSQL stores are unaffected.'
-time: 2026-12-17T21:00:00Z
-custom:
-    Bump: minor
-    PR: "1416"
-    Upgrade: projection-rebuild
