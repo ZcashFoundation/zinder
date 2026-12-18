@@ -31,9 +31,12 @@ use tracing::Instrument as _;
 use zinder_core::{
     BlockHeight, BlockId, ChainEpoch, RawTransactionBytes, SubtreeRootRange,
     TransactionBroadcastOutcome, TransactionId, TransactionLocation,
-    wire::{decode_internal_transaction_id, encode_internal_transaction_id},
+    wire::decode_internal_transaction_id,
 };
-use zinder_proto::{compat::lightwalletd, status_for_reason, v1::ops::ErrorReason};
+use zinder_proto::{
+    compat::lightwalletd, status_for_reason, v1::ops::ErrorReason,
+    wire::lightwalletd_address_utxo_message,
+};
 use zinder_query::{
     ArtifactKey, CanonicalReader, FORWARDED_HISTORY_DEADLINE, ForwardedReadKind,
     ForwardedReadLimit, ForwardedReadRefused, ForwardedResponseKind, ForwardedResponsePermit,
@@ -46,8 +49,7 @@ use zinder_runtime::RetryPushback;
 use zinder_source::{
     PostQuantumSupportAnswer, SourceError, SourceTransparentUnspentOutput,
     SourceTransparentUtxoPage, TransactionBroadcaster as _, TransparentAddressLookup,
-    TransparentAddressRowLimit, TransparentReceiver, ZebraJsonRpcSource,
-    parse_transparent_receiver,
+    TransparentAddressRowLimit, ZebraJsonRpcSource, parse_transparent_receiver,
 };
 use zinder_store::{ArtifactFamily, BlockHashLookup};
 
@@ -976,28 +978,14 @@ fn utxo_page_replies(
 fn utxo_reply(
     row: &SourceTransparentUnspentOutput,
 ) -> Result<lightwalletd::GetAddressUtxosReply, Status> {
-    let (script, pq) = match &row.receiver {
-        TransparentReceiver::Script(address) => (address.script().as_raw_bytes().to_vec(), None),
-        TransparentReceiver::PostQuantum(lookup) => (
-            Vec::new(),
-            Some(lightwalletd::PqOutputData {
-                format: u32::from(lookup.format()),
-                scheme: u32::from(lookup.scheme()),
-                commitment: lookup.commitment().to_vec(),
-            }),
-        ),
-    };
-    Ok(lightwalletd::GetAddressUtxosReply {
-        address: row.receiver.canonical_text(),
-        txid: encode_internal_transaction_id(row.outpoint.transaction_id).to_vec(),
-        index: i32::try_from(row.outpoint.output_index)
-            .map_err(|_| Status::data_loss("transparent output index exceeds i32"))?,
-        script,
-        value_zat: i64::try_from(row.value_zat)
-            .map_err(|_| Status::data_loss("transparent output value exceeds i64"))?,
-        height: u64::from(row.block_height.value()),
-        pq,
-    })
+    lightwalletd_address_utxo_message(
+        row.receiver.canonical_text(),
+        row.lock(),
+        row.outpoint,
+        row.value_zat,
+        row.block_height,
+    )
+    .map_err(super::address_utxo_status)
 }
 
 const HISTORY_LOCATION_BATCH_SIZE: usize = 32;
@@ -1921,7 +1909,7 @@ mod tests {
     /// Builds the replies of `rows` outputs of `receiver`, 1,000 per height,
     /// checks the bytes they keep, and returns how many replies fit.
     fn replies_within_body_budget(
-        receiver: &TransparentReceiver,
+        receiver: &zinder_source::TransparentReceiver,
         scalars: ScalarFields,
         rows: u32,
     ) -> Result<usize, Box<dyn std::error::Error>> {

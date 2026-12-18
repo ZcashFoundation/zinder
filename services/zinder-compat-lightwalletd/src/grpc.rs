@@ -2744,12 +2744,23 @@ fn lightwalletd_address_utxo(
     address: &str,
     utxo: TransparentUnspentOutput,
 ) -> Result<lightwalletd::GetAddressUtxosReply, Status> {
-    lightwalletd_address_utxo_message(address, utxo).map_err(|error| match error {
+    lightwalletd_address_utxo_message(
+        address.to_owned(),
+        utxo.lock,
+        utxo.outpoint,
+        utxo.value_zat,
+        utxo.block_height,
+    )
+    .map_err(address_utxo_status)
+}
+
+fn address_utxo_status(error: LightwalletdAddressUtxoError) -> Status {
+    match error {
         LightwalletdAddressUtxoError::Index | LightwalletdAddressUtxoError::Value => {
             Status::data_loss(error.to_string())
         }
         LightwalletdAddressUtxoError::LockKind => Status::internal(error.to_string()),
-    })
+    }
 }
 
 fn standard_fee_response(
