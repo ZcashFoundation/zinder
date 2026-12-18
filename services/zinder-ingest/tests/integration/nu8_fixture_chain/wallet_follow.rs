@@ -8,7 +8,9 @@
 //! chain ends below the invalidated block. Zinder replaces that block and
 //! every block above it with a block holding only its coinbase, so the
 //! expected answers are the node's answers plus those coinbases' outputs,
-//! which the fixture records.
+//! which the fixture records. No capture covers a reorganization across the
+//! NU8 activation, so that one is checked against stores that only ever saw the
+//! winning branch.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -17,8 +19,9 @@ use std::{
 };
 
 use zinder_core::{
-    BlockHash, BlockHeight, BlockId, Network, TransactionId, TransparentInputKind,
-    TransparentLockHash, TransparentOutPoint, wire::encode_internal_block_hash,
+    BlockHash, BlockHeight, BlockId, Network, TransactionId, TransactionVersion,
+    TransparentInputKind, TransparentLockHash, TransparentOutPoint,
+    wire::encode_internal_block_hash,
 };
 use zinder_source::{SourceBlock, parse_transparent_receiver};
 use zinder_store::{
@@ -34,8 +37,9 @@ use zinder_wallet_rocksdb::{
 };
 
 use super::{
-    Nu8Chain, RecordingParseableSource, TestResult, coinbase_only_nu8_block, follow_source_once,
-    publish_parseable_store,
+    Nu8Chain, RecordingParseableSource, TestResult, assert_stored_transaction_facts,
+    coinbase_only_nu8_block, follow_source_once, publish_parseable_store, served_compact_block,
+    stored_facts,
 };
 
 /// Reorg window of the canonical store and the wallet: deep enough to
@@ -51,6 +55,9 @@ const MAX_FOLLOW_PASSES: usize = 64;
 
 /// Byte offset of the previous block hash in a serialized block header.
 const PREVIOUS_HASH_OFFSET: usize = 4;
+
+/// Byte offset of the nonce in a serialized block header.
+const NONCE_OFFSET: usize = 108;
 
 /// Logical byte budget of one wallet transition.
 const TRANSITION_BYTES: NonZeroU64 = match NonZeroU64::new(64 * 1024 * 1024) {
@@ -127,6 +134,91 @@ async fn a_followed_wallet_matches_the_node_at_the_tip_and_across_both_reorganiz
     Ok(())
 }
 
+/// A reorganization that forks below the NU8 activation replaces the last
+/// version 6 blocks and every version 7 block above them.
+///
+/// The canonical store and the followed wallet end up equal to ones that only ever saw the winning
+/// branch, and return to the node's answers when the original branch wins
+/// again.
+#[tokio::test]
+async fn a_reorganization_across_the_nu8_activation_converges_to_the_winning_branch() -> TestResult
+{
+    let fork = BlockHeight::new(NU8_ACTIVATION_HEIGHT.value() - 2);
+    let losing_tip = BlockHeight::new(NU8_ACTIVATION_HEIGHT.value() + 6);
+    let winning_tip = BlockHeight::new(losing_tip.value() + 1);
+    let chain = Nu8Chain::load()?;
+    let temporary = tempfile::tempdir()?;
+    let mut followed = FollowedWallet::start(&chain, &temporary.path().join("followed")).await?;
+    let losing = blocks_through(&chain.blocks, losing_tip);
+    followed.follow(&chain, &losing).await?;
+
+    let winning = Nu8Chain {
+        blocks: blocks_through(&coinbase_only_from(&chain.blocks, fork)?, winning_tip),
+        ..Nu8Chain::load()?
+    };
+    for (height, block) in losing.range(fork..) {
+        assert_ne!(
+            winning.blocks.get(height).map(|winner| winner.hash),
+            Some(block.hash),
+            "the branches differ at height {}",
+            height.value()
+        );
+    }
+    let applied = followed.follow(&chain, &winning.blocks).await?;
+    assert_eq!(applied.reverted_from, [fork]);
+    assert_post_quantum_spends(&followed.wallet, &chain, fork, Replayed::RolledBack)?;
+
+    let mut only_winning =
+        FollowedWallet::start(&winning, &temporary.path().join("only-winning")).await?;
+    let applied = only_winning.follow(&winning, &winning.blocks).await?;
+    assert_eq!(applied.reverted_from, Vec::<BlockHeight>::new());
+    let stored = stored_facts(followed.store()?)?;
+    assert_eq!(stored, stored_facts(only_winning.store()?)?);
+    for height in winning.blocks.keys().map(|height| height.value()) {
+        assert_eq!(
+            served_compact_block(followed.store()?, height)?,
+            served_compact_block(only_winning.store()?, height)?,
+            "served compact block {height}"
+        );
+    }
+    for (height, facts) in stored.range(fork.value()..) {
+        let [coinbase] = facts.transactions.as_slice() else {
+            return Err(format!("the winning block {height} holds one coinbase").into());
+        };
+        assert_eq!(
+            coinbase.public_facts.version == TransactionVersion::V7,
+            *height >= NU8_ACTIVATION_HEIGHT.value(),
+            "coinbase version at height {height}"
+        );
+    }
+    let cold = followed.cold_build(temporary.path().join("wallet-cold"))?;
+    assert_eq!(
+        followed.wallet.utxo_summary(),
+        only_winning.wallet.utxo_summary()
+    );
+    assert_eq!(followed.wallet.utxo_summary(), cold.utxo_summary());
+
+    let applied = followed.follow(&chain, &chain.blocks).await?;
+    assert_eq!(applied.reverted_from, [fork]);
+    assert_matches_node(
+        &followed.wallet,
+        chain.fixture.address_capture(Nu8ChainState::Final)?,
+        &[],
+    )?;
+    assert_post_quantum_spends(&followed.wallet, &chain, fork, Replayed::Reapplied)?;
+    assert_stored_transaction_facts(&chain, &stored_facts(followed.store()?)?)
+}
+
+fn blocks_through(
+    blocks: &BTreeMap<BlockHeight, SourceBlock>,
+    tip: BlockHeight,
+) -> BTreeMap<BlockHeight, SourceBlock> {
+    blocks
+        .range(..=tip)
+        .map(|(height, block)| (*height, block.clone()))
+        .collect()
+}
+
 /// A canonical store the ingest follower advances and a wallet built from
 /// it before NU8 activation, which then follows its events.
 struct FollowedWallet {
@@ -143,11 +235,7 @@ impl FollowedWallet {
     /// wallet through a followed event.
     async fn start(chain: &Nu8Chain, root: &Path) -> TestResult<Self> {
         let base_height = BlockHeight::new(NU8_ACTIVATION_HEIGHT.value() - 1);
-        let blocks = chain
-            .blocks
-            .range(..=base_height)
-            .map(|(height, block)| (*height, block.clone()))
-            .collect::<BTreeMap<_, _>>();
+        let blocks = blocks_through(&chain.blocks, base_height);
         let source = RecordingParseableSource::new(
             blocks.clone(),
             Nu8RegtestChain::tree_state_checkpoints_for(&blocks, &chain.activations)?,
@@ -206,8 +294,11 @@ impl FollowedWallet {
     /// Builds a second wallet from the canonical store in one pass, as a
     /// fresh deployment does.
     fn cold_build(&self, wallet_path: PathBuf) -> TestResult<RocksDbWalletStore> {
-        let store = self.store.as_ref().ok_or("the canonical store is held")?;
-        Ok(build_wallet_from_canonical(store, wallet_path, wallet_options())?.store)
+        Ok(build_wallet_from_canonical(self.store()?, wallet_path, wallet_options())?.store)
+    }
+
+    fn store(&self) -> TestResult<&RocksDbCanonicalStore> {
+        Ok(self.store.as_ref().ok_or("the canonical store is held")?)
     }
 
     /// Opens a fresh canonical secondary, which sees every event the
@@ -281,6 +372,9 @@ fn apply_every_event(
 
 /// The chain with every block from `fork` up replaced by a block holding
 /// only its coinbase, each linked to the replacement below it.
+///
+/// Each replacement has another nonce, so it differs from the original even
+/// where that holds only its coinbase too.
 fn coinbase_only_from(
     original: &BTreeMap<BlockHeight, SourceBlock>,
     fork: BlockHeight,
@@ -288,14 +382,14 @@ fn coinbase_only_from(
     let mut chain = original.clone();
     let mut previous: Option<BlockHash> = None;
     for (height, block) in original.range(fork..) {
-        let mut replacement = coinbase_only_nu8_block(block)?;
+        let mut raw_block = coinbase_only_nu8_block(block)?.raw_block_bytes;
+        raw_block[NONCE_OFFSET] ^= 0xFF;
         if let Some(previous) = previous {
-            let mut raw_block = replacement.raw_block_bytes.clone();
             raw_block[PREVIOUS_HASH_OFFSET..PREVIOUS_HASH_OFFSET + 32]
                 .copy_from_slice(&encode_internal_block_hash(previous));
-            replacement =
-                SourceBlock::from_raw_block_bytes(Network::ZcashRegtest, *height, raw_block)?;
         }
+        let replacement =
+            SourceBlock::from_raw_block_bytes(Network::ZcashRegtest, *height, raw_block)?;
         previous = Some(replacement.hash);
         chain.insert(*height, replacement);
     }

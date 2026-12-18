@@ -522,6 +522,46 @@ impl Nu8RegtestChain {
         Ok(rewritten)
     }
 
+    /// The version 7 block at `height` whose coinbase also carries a bundle of
+    /// type `bundle_type`, with two bytes of effecting and of authorizing data.
+    ///
+    /// The block keeps its header, and so its hash. A type outside the ZIP 248
+    /// registry gives the coinbase a transaction ID this build cannot compute,
+    /// so no header could commit to it here.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the fixture has no block at `height`, when its
+    /// coinbase is not a version 7 transaction, or when `bundle_type` does not
+    /// sort after every bundle the coinbase has.
+    pub fn with_extra_coinbase_bundle(
+        &self,
+        height: BlockHeight,
+        bundle_type: u64,
+    ) -> Result<SourceBlock> {
+        let block = self
+            .blocks
+            .get(&height)
+            .ok_or_else(|| eyre!("the NU8 fixture has no block at {}", height.value()))?;
+        let coinbase = decode_block(&block.raw_block_bytes)?
+            .transactions()
+            .first()
+            .ok_or_else(|| eyre!("block {} has no coinbase", height.value()))?
+            .byte_range();
+        let rewritten = with_appended_bundle(
+            &self.transaction_bytes(height, 0)?,
+            bundle_type,
+            &[0xFF, 0xFF],
+        )?;
+        let mut raw_block_bytes = block.raw_block_bytes.clone();
+        raw_block_bytes.splice(coinbase, rewritten);
+        Ok(SourceBlock::from_raw_block_bytes(
+            Network::ZcashRegtest,
+            height,
+            raw_block_bytes,
+        )?)
+    }
+
     /// The block height, block position, and commitment of the first
     /// transaction that creates a post-quantum output.
     fn first_post_quantum_output(&self) -> Result<(BlockHeight, usize, [u8; 32])> {
@@ -1035,6 +1075,44 @@ fn transparent_effects(transaction: &[u8]) -> Result<(usize, Range<usize>)> {
     Err(eyre!("the transaction has no transparent effects"))
 }
 
+/// Appends a bundle of type `bundle_type`, variant 0, to the effect bundles
+/// and to the auth bundles of a version 7 transaction, with `payload` in each.
+fn with_appended_bundle(transaction: &[u8], bundle_type: u64, payload: &[u8]) -> Result<Vec<u8>> {
+    let (_, mut position) = value_pool_deltas_and_effects_offset(transaction)?;
+    let mut rewritten = transaction
+        .get(..position)
+        .ok_or_else(|| eyre!("the value pool deltas end past the transaction"))?
+        .to_vec();
+    for _ in ["effect bundles", "auth bundles"] {
+        let count = compact_size_at(transaction, &mut position)?;
+        let entries_start = position;
+        for _ in 0..count {
+            let present_type = compact_size_at(transaction, &mut position)?;
+            eyre::ensure!(
+                present_type < bundle_type,
+                "bundle type {bundle_type} does not sort after type {present_type}"
+            );
+            compact_size_at(transaction, &mut position)?;
+            position += usize::try_from(compact_size_at(transaction, &mut position)?)?;
+        }
+        rewritten.extend(encode_compact_size(count + 1));
+        rewritten.extend_from_slice(
+            transaction
+                .get(entries_start..position)
+                .ok_or_else(|| eyre!("a bundle ends past the transaction"))?,
+        );
+        rewritten.extend(encode_compact_size(bundle_type));
+        rewritten.extend(encode_compact_size(0));
+        rewritten.extend(encode_compact_size(u64::try_from(payload.len())?));
+        rewritten.extend_from_slice(payload);
+    }
+    eyre::ensure!(
+        position == transaction.len(),
+        "the transaction has bytes after its auth bundles"
+    );
+    Ok(rewritten)
+}
+
 /// Appends `extra_outputs` copies of the last post-quantum output, with no
 /// value, to the effecting data of a version 7 transparent bundle.
 ///
@@ -1130,7 +1208,7 @@ fn encode_compact_size(count: u64) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use zinder_core::{BlockHeight, TransparentOutPoint};
-    use zinder_source::decode::{decode_block, decode_transaction};
+    use zinder_source::decode::{NewerProtocol, decode_block, decode_transaction};
 
     use super::{
         NU8_ACTIVATION_HEIGHT, Nu8ChainState, Nu8RegtestChain, ValuePoolDelta, transparent_effects,
@@ -1201,6 +1279,27 @@ mod tests {
         assert_eq!(chain.post_quantum_lookup_strings().len(), 16);
         let truncated = chain.truncated_at(BlockHeight::new(123))?;
         assert_eq!(truncated.tip()?.height.value(), 123);
+        Ok(())
+    }
+
+    #[test]
+    fn an_extra_coinbase_bundle_is_refused_by_name_under_the_same_block_hash() -> eyre::Result<()> {
+        let chain = Nu8RegtestChain::load()?;
+        let block = chain.with_extra_coinbase_bundle(NU8_ACTIVATION_HEIGHT, 7)?;
+        assert_eq!(
+            Some(block.hash),
+            chain
+                .source_blocks()
+                .get(&NU8_ACTIVATION_HEIGHT)
+                .map(|original| original.hash)
+        );
+        let refusal = decode_block(&block.raw_block_bytes)
+            .err()
+            .ok_or_else(|| eyre::eyre!("an unregistered bundle decoded"))?;
+        assert_eq!(
+            refusal.newer_protocol(),
+            Some(NewerProtocol::BundleType { bundle_type: 7 })
+        );
         Ok(())
     }
 
