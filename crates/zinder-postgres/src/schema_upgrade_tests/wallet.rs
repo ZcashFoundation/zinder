@@ -6,7 +6,9 @@ use secrecy::SecretString;
 use zinder_core::{BlockHash, BlockHeight, BlockId};
 use zinder_store::schema_admission::{ReasonCode, RefusalReason, SchemaVersion};
 
-use super::NETWORK;
+use super::{
+    NETWORK, give_to_plain_owner, grants, hide_rows_from_owner_sql, is_row_security_refusal,
+};
 use crate::{
     PostgresPoolConfig, PostgresStoreError, PostgresWalletStore, PostgresWalletWriterFence,
     connection::PostgresClientPool,
@@ -92,6 +94,36 @@ impl WalletEnv {
             .map(drop)
     }
 
+    /// Creates a login role with the wallet writer's grants, as a projector
+    /// that is no superuser connects, and returns its pool configuration.
+    async fn projector_role(&self) -> eyre::Result<PostgresPoolConfig> {
+        let (schema, admin) = (
+            &self.schema,
+            std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?,
+        );
+        self.client
+            .batch_execute(&format!(
+                "DROP ROLE IF EXISTS {schema}_writer;
+                 CREATE ROLE {schema}_writer LOGIN PASSWORD 'projector' NOSUPERUSER;
+                 GRANT USAGE ON SCHEMA {schema} TO {schema}_writer;
+                 GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE
+                     ON ALL TABLES IN SCHEMA {schema} TO {schema}_writer;
+                 REVOKE INSERT, UPDATE, DELETE, TRUNCATE
+                     ON {schema}.store_header, {schema}.schema_migrations FROM {schema}_writer;"
+            ))
+            .await?;
+        let (protocol, rest) = admin
+            .split_once("://")
+            .ok_or_else(|| eyre::eyre!("database URL without a scheme"))?;
+        let (_, host) = rest
+            .rsplit_once('@')
+            .ok_or_else(|| eyre::eyre!("database URL without credentials"))?;
+        Ok(PostgresPoolConfig::new(
+            SecretString::from(format!("{protocol}://{schema}_writer:projector@{host}")),
+            schema,
+        ))
+    }
+
     async fn settle_blocks(&self) -> eyre::Result<()> {
         self.client
             .batch_execute(&format!(
@@ -125,7 +157,12 @@ impl WalletEnv {
     async fn cleanup(self) -> eyre::Result<()> {
         zinder_testkit::postgres::drop_test_schema(&self.client, &self.schema).await?;
         self.client
-            .batch_execute(&format!("DROP ROLE {}_reader", self.schema))
+            .batch_execute(&format!(
+                "DROP ROLE {schema}_reader;
+                 DROP ROLE IF EXISTS {schema}_owner;
+                 DROP ROLE IF EXISTS {schema}_writer;",
+                schema = self.schema
+            ))
             .await?;
         Ok(())
     }
@@ -432,6 +469,152 @@ async fn a_wallet_upgrade_fences_a_wallet_no_projector_claimed() -> eyre::Result
     ));
     upgrade_with(WALLET, &env.config, NETWORK, &steps).await?;
     env.assert_newer_than_this_binary().await;
+    env.cleanup().await
+}
+
+/// A row-level security policy on the ledger can show a role only finished
+/// steps.
+///
+/// The projector's open and its claim must not take the ledger's word for it
+/// then: the owner has expired the lease and is copying rows.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_policy_cannot_hide_an_unfinished_step_from_the_projector() -> eyre::Result<()> {
+    let env = WalletEnv::setup("rls_ledger").await?;
+    let projector = env.projector_role().await?;
+    env.client
+        .batch_execute(&format!(
+            "ALTER TABLE {schema}.schema_migrations ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY finished_steps ON {schema}.schema_migrations
+                 FOR SELECT TO {schema}_writer USING (finished_at IS NOT NULL);",
+            schema = env.schema
+        ))
+        .await?;
+    // A role no policy filters opens and claims the wallet as before.
+    env.start_build().await?;
+    env.settle_blocks().await?;
+    let steps = sample_steps()?;
+    let backfill = steps.first().ok_or_else(|| eyre::eyre!("no first step"))?;
+    env.run(backfill).begin(&steps).await?;
+
+    let opens = [
+        PostgresWalletStore::ensure_schema_initialized(&projector, "canonical", NETWORK).await,
+        PostgresWalletStore::claim_writer_fence(&projector, "projector", LEASE)
+            .await
+            .map(drop),
+        PostgresWalletStore::inspect_control_state(&projector, NETWORK)
+            .await
+            .map(drop),
+    ];
+    for opened in opens {
+        assert!(is_row_security_refusal(&opened), "{opened:?}");
+    }
+    assert_eq!(
+        env.number(
+            "SELECT count(*) FROM {schema}.wallet_writer_fence \
+             WHERE lease_term = 2 AND lease_expires_at < clock_timestamp()"
+        )
+        .await?,
+        1,
+        "the refused claim leaves the fence as the owner set it"
+    );
+    // A role no policy filters reads the step. The full inspection decides
+    // for it, and this binary declares no step to the sample's schema.
+    let unfiltered = env.claim().await;
+    assert!(
+        matches!(
+            unfiltered,
+            Err(PostgresStoreError::SchemaAdmissionRefused {
+                reason: RefusalReason::StoreNewerThanBinary { .. }
+            } | PostgresStoreError::SchemaAdmissionWait {
+                code: ReasonCode::MigrationInProgress
+            })
+        ),
+        "{unfiltered:?}"
+    );
+    env.cleanup().await
+}
+
+/// `FORCE ROW LEVEL SECURITY` applies a policy to the table's owner. A step
+/// that read through it would count and copy only the rows the policy shows.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_wallet_upgrade_fails_when_a_policy_hides_source_rows() -> eyre::Result<()> {
+    let env = WalletEnv::setup("rls_source").await?;
+    env.start_build().await?;
+    env.settle_blocks().await?;
+    give_to_plain_owner(&env.client, &env.schema).await?;
+    env.client
+        .batch_execute(&hide_rows_from_owner_sql(&env.schema, "settled_block_hash"))
+        .await?;
+    let steps = sample_steps()?;
+
+    let hidden = upgrade_with(WALLET, &env.config, NETWORK, &steps).await;
+    assert!(is_row_security_refusal(&hidden), "{hidden:?}");
+    for (sql, expected) in [
+        ("SELECT count(*) FROM {schema}.schema_migrations", 0),
+        ("SELECT schema_version::int8 FROM {schema}.store_header", 1),
+        (
+            "SELECT schema_version::int8 FROM {schema}.wallet_control",
+            1,
+        ),
+    ] {
+        assert_eq!(env.number(sql).await?, expected, "{sql}");
+    }
+
+    // A policy that appears after the step began fails its copy and its
+    // final count the same way.
+    let unforce = format!(
+        "ALTER TABLE {}.settled_block_hash NO FORCE ROW LEVEL SECURITY",
+        env.schema
+    );
+    env.client.batch_execute(&unforce).await?;
+    let backfill = steps.first().ok_or_else(|| eyre::eyre!("no first step"))?;
+    let run = env.run(backfill);
+    run.begin(&steps).await?;
+    env.client
+        .batch_execute(&unforce.replace("NO FORCE", "FORCE"))
+        .await?;
+    assert!(is_row_security_refusal(&run.copy_batch().await));
+    assert!(is_row_security_refusal(&run.finish().await));
+    assert_eq!(
+        env.number("SELECT count(*) FROM {schema}.test_settled")
+            .await?,
+        0
+    );
+
+    env.client.batch_execute(&unforce).await?;
+    upgrade_with(WALLET, &env.config, NETWORK, &steps).await?;
+    env.assert_upgraded().await?;
+    env.cleanup().await
+}
+
+/// The owner's default privileges can grant more on a new table than its
+/// source table carries. The step's table keeps none of it.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_wallet_upgrade_gives_a_table_exactly_its_source_grants() -> eyre::Result<()> {
+    let env = WalletEnv::setup("grants").await?;
+    env.start_build().await?;
+    env.settle_blocks().await?;
+    env.client
+        .batch_execute(&format!(
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA {schema}
+                 GRANT ALL ON TABLES TO {schema}_reader, PUBLIC;",
+            schema = env.schema
+        ))
+        .await?;
+    upgrade_with(WALLET, &env.config, NETWORK, &sample_steps()?).await?;
+
+    let source = grants(&env.client, &env.schema, "settled_block_hash").await?;
+    assert_eq!(source, format!("{}_reader:SELECT:false", env.schema));
+    for target in ["test_settled", "test_settled_again"] {
+        assert_eq!(
+            grants(&env.client, &env.schema, target).await?,
+            source,
+            "{target}"
+        );
+    }
     env.cleanup().await
 }
 

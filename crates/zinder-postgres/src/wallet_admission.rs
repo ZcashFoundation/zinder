@@ -13,6 +13,12 @@
 //! [`PostgresStoreError::SchemaAdmissionWait`] and opens again once the owner
 //! finishes.
 //!
+//! The one-query checks hold only while the header and the ledger are plain
+//! tables with row-level security off, as on the canonical store. A policy
+//! could hide an unfinished step from the role that asks, so any other wallet
+//! is inspected in full with `row_security` off, which fails the read for a
+//! role a policy filters.
+//!
 //! A wallet has no staged copy: without a step it is rebuilt from canonical
 //! history in an empty schema. A header this binary neither reads nor
 //! upgrades is therefore refused, where the shared decision would have a
@@ -27,6 +33,7 @@ use zinder_store::schema_admission::{
 };
 
 use crate::PostgresStoreError;
+use crate::canonical_admission::admission_tables_are_plain_sql;
 use crate::schema_inspection::{HEADER_TABLE, LEDGER_TABLE, inspect_canonical_store_in_txn};
 use crate::schema_upgrade::wallet_schema_support;
 
@@ -86,7 +93,8 @@ fn open_or_refuse(schema: &str, disposition: Disposition) -> Result<(), Postgres
 /// Whether the header is a wallet's on `network` that this binary reads, and
 /// its ledger records no unfinished step and none past the header.
 ///
-/// One statement reads both tables, so they come from one snapshot.
+/// One statement reads both tables, so they come from one snapshot. It holds
+/// only for tables no row-level security policy can filter.
 async fn header_admits(
     txn: &Transaction<'_>,
     schema: &str,
@@ -118,7 +126,9 @@ async fn header_admits(
                          SELECT 1 FROM ONLY {ledger} step \
                          WHERE step.finished_at IS NULL \
                             OR step.to_schema > store.schema_version)) \
-                 FROM ONLY {header} store"
+                        AND {plain} \
+                 FROM ONLY {header} store",
+                plain = admission_tables_are_plain_sql(schema),
             ),
             &[
                 (&StoreIdentity::Wallet.as_str(), Type::TEXT),
@@ -144,6 +154,9 @@ async fn header_admits(
 /// then ends its term, or waits for the step's first transaction and fails
 /// here. The projector's open already admitted the wallet on its network, so
 /// this check reads the schema alone.
+///
+/// One query decides for plain tables. Where row-level security is enabled
+/// on the header or the ledger, the full inspection decides instead.
 ///
 /// # Errors
 ///
@@ -182,7 +195,9 @@ pub(crate) async fn recheck_wallet_writer_in_txn(
                              identity = $1 AND compat_floor <= $2 AND schema_version >= $2) \
                          FROM ONLY {header}), \
                         EXISTS (SELECT 1 FROM ONLY {ledger} WHERE finished_at IS NULL), \
-                        (SELECT pg_catalog.min(network) FROM ONLY {header})"
+                        (SELECT pg_catalog.min(network) FROM ONLY {header}), \
+                        {plain}",
+                plain = admission_tables_are_plain_sql(schema),
             ),
             &[
                 (&StoreIdentity::Wallet.as_str(), Type::TEXT),
@@ -192,16 +207,20 @@ pub(crate) async fn recheck_wallet_writer_in_txn(
         .await
         .map_err(sql_error)?;
     let (admitted, unfinished): (Option<bool>, bool) = (row.get(0), row.get(1));
-    if unfinished {
+    // A row-level security policy can hide an unfinished step or a header
+    // row from this query, so its answers count only for plain tables.
+    let plain: bool = row.get(3);
+    if plain && unfinished {
         return Err(PostgresStoreError::SchemaAdmissionWait {
             code: ReasonCode::MigrationInProgress,
         });
     }
-    if admitted == Some(true) {
+    if plain && admitted == Some(true) {
         return Ok(());
     }
     // The full inspection names what changed, on the network the header
-    // records.
+    // records. It reads with `row_security` off, so it fails for a role a
+    // policy filters and decides for every other role.
     let recorded: Option<&str> = row.get(2);
     let Some(network) =
         recorded.and_then(|name| zinder_core::wire::decode_zinder_native_chain_name(name).ok())
@@ -211,7 +230,10 @@ pub(crate) async fn recheck_wallet_writer_in_txn(
     let observation = inspect_canonical_store_in_txn(txn, schema).await?;
     let assessment = AdmissionContext::new(wallet_schema_support(), network).assess(observation);
     open_or_refuse(schema, assessment.disposition(AdmissionRole::Writer))?;
-    Err(no_wallet())
+    if plain {
+        return Err(no_wallet());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

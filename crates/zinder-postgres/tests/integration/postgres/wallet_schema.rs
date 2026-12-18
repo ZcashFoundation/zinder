@@ -1321,11 +1321,33 @@ async fn table_privileges(
     Ok(row.get::<_, Option<String>>(0).unwrap_or_default())
 }
 
+/// Every privilege granted to `role` on `{wallet_schema}.{table}`, by the
+/// name the catalog lists it under, so one a newer server adds is included.
+async fn granted_privileges(
+    client: &Client,
+    role: &str,
+    wallet_schema: &str,
+    table: &str,
+) -> Result<String> {
+    let row = client
+        .query_one(
+            "SELECT string_agg(g.privilege_type, ',' ORDER BY g.privilege_type)
+             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+             CROSS JOIN LATERAL aclexplode(c.relacl) g
+             WHERE n.nspname = $1 AND c.relname = $2 AND pg_get_userbyid(g.grantee) = $3",
+            &[&wallet_schema, &table, &role],
+        )
+        .await?;
+    Ok(row.get::<_, Option<String>>(0).unwrap_or_default())
+}
+
 /// The header and the ledger stay owner-written.
 ///
 /// The writer's default privileges cover every table the owner creates later
-/// in the wallet schema. Neither table becomes writable by the writer, as
-/// first provisioned or when the owner creates the tables again.
+/// in the wallet schema, and an operator can widen them to `ALL`, which
+/// includes PostgreSQL 17's `MAINTAIN`. Both runtime roles hold `SELECT` on
+/// the two tables and nothing else, as first provisioned and when the owner
+/// creates the tables again.
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn the_wallet_header_and_ledger_stay_owner_written() -> Result<()> {
@@ -1342,48 +1364,50 @@ async fn the_wallet_header_and_ledger_stay_owner_written() -> Result<()> {
     harness.client.batch_execute(&wallet_ddl).await?;
     harness.client.batch_execute(&grants).await?;
 
-    let assert_owner_written = |stage: &'static str| {
+    let assert_owner_written = |stage: &'static str, reader_is_granted: bool| {
         let (client, wallet_schema) = (&harness.client, wallet_schema.as_str());
         let (writer, reader) = (writer.as_str(), reader.as_str());
         async move {
             for table in ["store_header", "schema_migrations"] {
                 assert_eq!(
-                    table_privileges(client, writer, wallet_schema, table).await?,
-                    "S",
+                    granted_privileges(client, writer, wallet_schema, table).await?,
+                    "SELECT",
                     "{stage}: writer on {table}"
                 );
+                if reader_is_granted {
+                    assert_eq!(
+                        granted_privileges(client, reader, wallet_schema, table).await?,
+                        "SELECT",
+                        "{stage}: reader on {table}"
+                    );
+                }
             }
             assert_eq!(
                 table_privileges(client, writer, wallet_schema, "wallet_control").await?,
                 "SIUDT",
                 "{stage}: writer on wallet_control"
             );
-            assert_eq!(
-                table_privileges(client, reader, wallet_schema, "wallet_control").await?,
-                table_privileges(client, reader, wallet_schema, "schema_migrations").await?,
-                "{stage}: the reader reads the ledger wherever it reads the wallet"
-            );
+            if reader_is_granted {
+                assert_eq!(
+                    granted_privileges(client, reader, wallet_schema, "wallet_control").await?,
+                    "SELECT",
+                    "{stage}: the reader reads the wallet"
+                );
+            }
             Result::<()>::Ok(())
         }
     };
-    assert_owner_written("provisioned").await?;
-    assert_eq!(
-        table_privileges(
-            &harness.client,
-            &reader,
-            &wallet_schema,
-            "schema_migrations"
-        )
-        .await?,
-        "S"
-    );
+    assert_owner_written("provisioned", true).await?;
 
-    // The owner drops the wallet's tables and creates them again, now with
-    // the writer's default privileges in place.
+    // An operator widens the writer's default privileges to every table
+    // privilege. The owner then drops the wallet's tables and creates them
+    // again.
     harness
         .client
         .batch_execute(&format!(
-            "DO $$ DECLARE dropped record; BEGIN
+            "ALTER DEFAULT PRIVILEGES FOR ROLE {owner} IN SCHEMA {wallet_schema}
+                 GRANT ALL ON TABLES TO {writer};
+             DO $$ DECLARE dropped record; BEGIN
                  FOR dropped IN SELECT tablename FROM pg_tables WHERE schemaname = '{wallet_schema}'
                  LOOP EXECUTE format('DROP TABLE {wallet_schema}.%I CASCADE', dropped.tablename);
                  END LOOP;
@@ -1395,7 +1419,11 @@ async fn the_wallet_header_and_ledger_stay_owner_written() -> Result<()> {
     let recreated = harness.client.batch_execute(&wallet_ddl).await;
     harness.client.batch_execute("RESET ROLE").await?;
     recreated?;
-    assert_owner_written("created again by the owner").await?;
+    // No default privilege names the reader, so it holds nothing until the
+    // grants are applied again.
+    assert_owner_written("created again by the owner", false).await?;
+    harness.client.batch_execute(&grants).await?;
+    assert_owner_written("granted again", true).await?;
 
     harness.cleanup().await
 }

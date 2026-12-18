@@ -397,7 +397,10 @@ impl RetainedAdmission {
 /// A boolean that holds while the header and the ledger are tables that no
 /// row-level security policy can filter. A view or a policy could hide an
 /// unfinished step, and only inspection reports one.
-fn admission_tables_are_plain_sql(schema: &str) -> String {
+///
+/// Wallet admission carries it too: a wallet schema keeps the same two
+/// tables under the same names.
+pub(crate) fn admission_tables_are_plain_sql(schema: &str) -> String {
     format!(
         "(SELECT pg_catalog.count(*) = 2 FROM pg_catalog.pg_class relation
           WHERE relation.relnamespace = '\"{schema}\"'::pg_catalog.regnamespace
