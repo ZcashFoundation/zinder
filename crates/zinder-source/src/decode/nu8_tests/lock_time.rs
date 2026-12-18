@@ -12,18 +12,54 @@ use super::*;
 
 const FINAL_SEQUENCE: u32 = u32::MAX;
 
-/// Fixture transactions, as `(height, index in block)`, by the transparent
-/// inputs they have.
-const LEGACY_INPUT_ONLY: (u32, usize) = (115, 1);
-const POST_QUANTUM_INPUT_ONLY: (u32, usize) = (112, 1);
-const BOTH_INPUT_KINDS: (u32, usize) = (125, 1);
-const NO_INPUT: (u32, usize) = (128, 1);
+/// A fixture transaction chosen for the kinds of transparent input it has.
+#[derive(Clone, Copy, Debug)]
+struct InputKindFixture {
+    height: u32,
+    index: usize,
+    has_legacy_input: bool,
+    has_post_quantum_input: bool,
+}
 
-fn raw_fixture_transaction((height, index): (u32, usize)) -> Result<Vec<u8>, Box<dyn Error>> {
+const LEGACY_INPUT_ONLY: InputKindFixture = InputKindFixture {
+    height: 115,
+    index: 1,
+    has_legacy_input: true,
+    has_post_quantum_input: false,
+};
+const POST_QUANTUM_INPUT_ONLY: InputKindFixture = InputKindFixture {
+    height: 112,
+    index: 1,
+    has_legacy_input: false,
+    has_post_quantum_input: true,
+};
+const BOTH_INPUT_KINDS: InputKindFixture = InputKindFixture {
+    height: 125,
+    index: 1,
+    has_legacy_input: true,
+    has_post_quantum_input: true,
+};
+const NO_INPUT: InputKindFixture = InputKindFixture {
+    height: 128,
+    index: 1,
+    has_legacy_input: false,
+    has_post_quantum_input: false,
+};
+
+/// The bytes of `fixture`, after checking against the node's answer that it
+/// still has the input kinds it was chosen for.
+fn raw_fixture_transaction(fixture: InputKindFixture) -> Result<Vec<u8>, Box<dyn Error>> {
     let chain = decoded_fixture_chain()?;
-    Ok(fixture_transaction(&chain, height, index)?
-        .raw_transaction
-        .clone())
+    let transaction = fixture_transaction(&chain, fixture.height, fixture.index)?;
+    assert_eq!(
+        (
+            !transaction.oracle.script_inputs.is_empty(),
+            !transaction.oracle.post_quantum_inputs.is_empty(),
+        ),
+        (fixture.has_legacy_input, fixture.has_post_quantum_input),
+        "input kinds of {fixture:?}"
+    );
+    Ok(transaction.raw_transaction.clone())
 }
 
 /// `raw_transaction` with `lock_time`, and with `legacy_sequence` and

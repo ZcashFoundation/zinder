@@ -180,6 +180,9 @@ fn ironwood_shape() -> Result<ShieldedShape, Box<dyn Error>> {
             })
         })
         .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+    if ironwood_actions.is_empty() {
+        return Err("the fixture's Ironwood bundle has no action".into());
+    }
     Ok(ShieldedShape {
         bundle_type: BundleType::IRONWOOD,
         balance_zat: IRONWOOD_BALANCE_ZAT,
@@ -234,6 +237,55 @@ pub(super) fn shielded_transactions() -> Result<Vec<Vec<u8>>, Box<dyn Error>> {
     Ok(transactions)
 }
 
+/// Checks the pool balances, Orchard anchor, and fee of a transaction that
+/// [`shielded_transaction`] built from `shapes`.
+fn assert_pool_facts(
+    decoded: &DecodedTransaction,
+    shapes: &[ShieldedShape],
+) -> Result<(), Box<dyn Error>> {
+    let balance_of = |bundle_type| {
+        shapes
+            .iter()
+            .find(|shape| shape.bundle_type == bundle_type)
+            .map(|shape| shape.balance_zat)
+    };
+    let [sapling, orchard, ironwood] = [
+        BundleType::SAPLING,
+        BundleType::ORCHARD,
+        BundleType::IRONWOOD,
+    ]
+    .map(balance_of);
+    let orchard_anchor = shapes.iter().find_map(|shape| {
+        if let V7AuthBundleBytes::Orchard(auth) = &shape.auth {
+            auth.anchor().copied()
+        } else {
+            None
+        }
+    });
+    let fact_set = decoded.public_fact_set(Some(NU8_ACTIVATION_HEIGHT), &regtest_activations())?;
+    assert_eq!(
+        fact_set.intrinsic_value_balances,
+        zinder_core::TransactionIntrinsicValueBalances::new(
+            0,
+            sapling.unwrap_or(0),
+            orchard.unwrap_or(0),
+            ironwood.unwrap_or(0),
+        )
+    );
+    let facts = &fact_set.public_facts;
+    assert_eq!(
+        (
+            facts.orchard_value_balance_zat,
+            facts.orchard_anchor,
+            facts.ironwood_value_balance_zat,
+        ),
+        (orchard, orchard_anchor, ironwood)
+    );
+    let fee_zat = shapes.iter().map(|shape| shape.balance_zat).sum::<i64>();
+    assert_eq!(facts.explicit_fee_zat, Some(u64::try_from(fee_zat)?));
+    Ok(())
+}
+
 /// Checks the compact data, component counts, pool balances, fee, and
 /// transaction ID of a version 7 transaction that holds only `shapes`.
 fn assert_decodes_to(shapes: &[ShieldedShape]) -> Result<(), Box<dyn Error>> {
@@ -243,13 +295,6 @@ fn assert_decodes_to(shapes: &[ShieldedShape]) -> Result<(), Box<dyn Error>> {
     assert!(!decoded.has_transparent_inputs());
 
     let mut expected = CompactTransactionData::default();
-    let balance_of = |bundle_type| {
-        shapes
-            .iter()
-            .filter(|shape| shape.bundle_type == bundle_type)
-            .map(|shape| shape.balance_zat)
-            .sum::<i64>()
-    };
     for shape in shapes {
         let part = shape.expected.clone();
         expected.sapling_spends.extend(part.sapling_spends);
@@ -278,25 +323,7 @@ fn assert_decodes_to(shapes: &[ShieldedShape]) -> Result<(), Box<dyn Error>> {
             0,
         ]
     );
-    let balances = [
-        balance_of(BundleType::SAPLING),
-        balance_of(BundleType::ORCHARD),
-        balance_of(BundleType::IRONWOOD),
-    ];
-    let fact_set = decoded.public_fact_set(Some(NU8_ACTIVATION_HEIGHT), &regtest_activations())?;
-    assert_eq!(
-        fact_set.intrinsic_value_balances,
-        zinder_core::TransactionIntrinsicValueBalances::new(
-            0,
-            balances[0],
-            balances[1],
-            balances[2]
-        )
-    );
-    assert_eq!(
-        fact_set.public_facts.explicit_fee_zat,
-        Some(u64::try_from(balances.iter().sum::<i64>())?)
-    );
+    assert_pool_facts(&decoded, shapes)?;
     let wire_transaction_id = TransactionBytes::read(raw_transaction.as_slice())?.v7_txid(&())?;
     assert_eq!(
         decoded.transaction_id(),
@@ -331,6 +358,10 @@ fn mined_ironwood_bundles_decode_beside_transparent_bundles() -> Result<(), Box<
             .iter()
             .map(|action| *action.nullifier())
             .collect::<Vec<_>>();
+        assert!(
+            !nullifiers.is_empty(),
+            "block {height} has Ironwood actions"
+        );
         let compact = transaction.decoded.compact_transaction_data()?;
         assert_eq!(
             compact

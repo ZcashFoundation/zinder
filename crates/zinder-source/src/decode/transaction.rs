@@ -482,8 +482,8 @@ impl DecodedTransaction {
     }
 
     /// Reads a version 7 transaction's post-quantum outputs and the outpoints
-    /// its post-quantum inputs spend, which [`Self::compact_transaction_data`]
-    /// leaves out. Both lists are empty for any other transaction.
+    /// its post-quantum inputs spend. Both lists are empty for any other
+    /// transaction.
     #[must_use]
     pub fn post_quantum_transparent_facts(&self) -> PostQuantumTransparentFacts {
         let Some(bundle) = self.transaction.transparent_bundle() else {

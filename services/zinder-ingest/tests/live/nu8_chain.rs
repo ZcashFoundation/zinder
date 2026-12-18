@@ -121,8 +121,13 @@ async fn follower_follows_a_reorg_that_replaces_the_nu8_activation_and_back() ->
         return Ok(());
     };
     run_reorg_scenario(&env, &node, async |writer, invalidated| {
+        ensure!(
+            node.nu8_height.value() >= 2,
+            "NU8 activates at {}, so the block below it is genesis, which a node cannot invalidate",
+            node.nu8_height.value()
+        );
         let tip = writer.wait_for_node_tip(&env).await?;
-        let fork_height = BlockHeight::new(node.nu8_height.value().saturating_sub(1));
+        let fork_height = BlockHeight::new(node.nu8_height.value() - 1);
         node.ensure_window_holds_reorg_from(fork_height, &tip)?;
         reorganize_across_nu8_and_back(&env, &node, writer, fork_height, invalidated).await
     })

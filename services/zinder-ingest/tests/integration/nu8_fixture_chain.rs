@@ -6,9 +6,10 @@ use std::{collections::BTreeMap, error::Error, path::Path, sync::Arc};
 
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
+use zcash_primitives::transaction::bytes::TransactionBytes;
 use zinder_core::{
     BlockHeight, BlockId, CanonicalBlockFacts, CanonicalTransactionFacts, CompactBlock,
-    CompactTransaction, CompactTransparentInput, ConsensusBranchId, Network,
+    CompactShieldedAction, CompactTransaction, CompactTransparentInput, ConsensusBranchId, Network,
     NetworkUpgradeActivation, NetworkUpgradeActivations, TransactionVersion, TransparentInputFact,
     TransparentLock, TransparentOutPoint, wire::encode_rpc_transaction_id_hex,
 };
@@ -140,6 +141,7 @@ async fn stored_and_served_nu8_facts_match_the_node() -> TestResult {
 
     assert_stored_transaction_facts(&chain, &stored)?;
     assert_post_quantum_outputs_and_spends(&chain, &store, &stored)?;
+    assert_served_ironwood_actions(&chain, &store)?;
     assert_version_7_fees(&chain, &store, &stored)
 }
 
@@ -334,6 +336,50 @@ fn assert_served_transparent_parts(
     Ok(())
 }
 
+/// Checks the served Ironwood actions of every fixture transaction that has
+/// them against its wire bytes, because the node's answers do not list them.
+fn assert_served_ironwood_actions(chain: &Nu8Chain, store: &RocksDbCanonicalStore) -> TestResult {
+    for height in 127..=129 {
+        let raw_transaction = chain
+            .fixture
+            .transaction_bytes(BlockHeight::new(height), 1)?;
+        let wire = TransactionBytes::read(raw_transaction.as_slice())?;
+        let wire_actions = wire
+            .body()
+            .as_v7()
+            .and_then(|body| body.ironwood())
+            .ok_or("the fixture transaction has no Ironwood bundle")?
+            .actions()
+            .iter()
+            .map(|action| {
+                Ok(CompactShieldedAction {
+                    nullifier: *action.nullifier(),
+                    commitment: *action.cmx(),
+                    ephemeral_key: *action.ephemeral_key(),
+                    ciphertext: action
+                        .enc_ciphertext()
+                        .first_chunk()
+                        .copied()
+                        .ok_or("a note ciphertext is shorter than its compact prefix")?,
+                })
+            })
+            .collect::<TestResult<Vec<_>>>()?;
+        assert_ne!(wire_actions, Vec::<CompactShieldedAction>::new());
+        let served = served_compact_block(store, height)?;
+        assert_eq!(
+            served
+                .transactions()
+                .get(1)
+                .ok_or("the Ironwood transaction is not served")?
+                .data
+                .ironwood_actions,
+            wire_actions,
+            "served Ironwood actions at height {height}"
+        );
+    }
+    Ok(())
+}
+
 fn assert_post_quantum_outputs_and_spends(
     chain: &Nu8Chain,
     store: &RocksDbCanonicalStore,
@@ -341,12 +387,26 @@ fn assert_post_quantum_outputs_and_spends(
 ) -> TestResult {
     let mut post_quantum_outputs = 0_usize;
     let mut post_quantum_inputs = 0_usize;
+    let mut post_quantum_only_transactions = 0_usize;
     for height in chain.blocks.keys() {
         let facts = stored
             .get(&height.value())
             .ok_or_else(|| format!("no stored facts at height {}", height.value()))?;
         let served = served_compact_block(store, height.value())?;
-        for (position, oracle) in chain.fixture.oracles(*height).iter().enumerate() {
+        let oracles = chain.fixture.oracles(*height);
+        assert_eq!(
+            served
+                .transactions()
+                .iter()
+                .map(|transaction| (transaction.index, transaction.transaction_id))
+                .collect::<Vec<_>>(),
+            (0_u64..)
+                .zip(oracles.iter().map(|oracle| oracle.transaction_id))
+                .collect::<Vec<_>>(),
+            "served transactions at height {}",
+            height.value()
+        );
+        for (position, oracle) in oracles.iter().enumerate() {
             let stored_transaction = facts.transactions.get(position).ok_or_else(|| {
                 format!(
                     "no stored transaction {}",
@@ -358,9 +418,20 @@ fn assert_post_quantum_outputs_and_spends(
             assert_eq!(stored_transaction.post_quantum_inputs, expected_inputs);
             post_quantum_inputs += expected_inputs.len();
             assert_served_transparent_parts(&served, oracle)?;
+            post_quantum_only_transactions += usize::from(
+                !oracle.is_coinbase
+                    && oracle.script_inputs.is_empty()
+                    && oracle.script_outputs.is_empty()
+                    && !oracle.post_quantum_inputs.is_empty()
+                    && !oracle.post_quantum_outputs.is_empty(),
+            );
         }
     }
     assert_eq!((post_quantum_outputs, post_quantum_inputs), (14, 8));
+    assert!(
+        post_quantum_only_transactions > 0,
+        "the chain has a transaction whose transparent parts are all post-quantum"
+    );
 
     let spend = stored
         .get(&POST_QUANTUM_SPEND_HEIGHT)
