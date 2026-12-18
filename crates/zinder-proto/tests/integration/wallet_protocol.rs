@@ -17,7 +17,7 @@ use zinder_core::{
     TransactionId, TransparentInputKind, TransparentLock, TransparentLockHash, TransparentOutPoint,
     TransparentOutpointSpendStatus, TransparentUnspentOutput, UnixTimestampMillis,
 };
-use zinder_proto::capabilities::CHAIN_READ_COMPACT_BLOCK_RANGE_V3;
+use zinder_proto::capabilities::CHAIN_READ_COMPACT_BLOCK_RANGE_V1;
 use zinder_proto::v1::{chain, ingest, ops, wallet};
 use zinder_proto::wire::{
     WalletWireDecodeError, chain_coverage_from_message, chain_coverage_message, encode_data_class,
@@ -137,7 +137,7 @@ fn data_coverage_policy_round_trips_through_prost() -> eyre::Result<()> {
         ],
         history_retention: encode_history_retention(HistoryRetention::FromCheckpoint) as i32,
         method_omissions: vec![chain::MethodOmission {
-            capability: CHAIN_READ_COMPACT_BLOCK_RANGE_V3.to_owned(),
+            capability: CHAIN_READ_COMPACT_BLOCK_RANGE_V1.to_owned(),
             omitted_classes: vec![encode_data_class(DataClass::PostQuantumData) as i32],
         }],
     };
@@ -1429,9 +1429,8 @@ fn compact_blocks_in_range_chunk_item_round_trips_through_prost() -> eyre::Resul
     Ok(())
 }
 
-/// A revision 17 wide range request names heights beyond the bounded width
-/// with the same message, so a wide request round-trips unchanged and stays
-/// readable by earlier servers that refuse it by width.
+/// A wide range request names heights beyond the bounded width with the same
+/// message as a bounded one, so it round-trips unchanged.
 #[test]
 fn wide_compact_blocks_in_range_request_round_trips_through_prost() -> eyre::Result<()> {
     let bounded = zinder_proto::BOUNDED_RANGE_MAX_BLOCKS.get();
@@ -1445,7 +1444,6 @@ fn wide_compact_blocks_in_range_request_round_trips_through_prost() -> eyre::Res
         };
         assert_eq!(round_trip(&request)?, request);
     }
-    assert_eq!(zinder_proto::CONTRACT_REVISION, 23);
     assert_eq!(bounded, 1_000);
     Ok(())
 }
@@ -1512,11 +1510,10 @@ fn transparent_unspent_outputs_chunk_item_round_trips_through_prost() -> eyre::R
     Ok(())
 }
 
-/// Revision 19 adds `status_only` to `TransactionRequest`.
+/// `TransactionRequest` carries the `status_only` selector as field 4.
 ///
 /// A status-only request round-trips with the selector set, and a request
-/// without it encodes exactly as a revision 18 request, so existing callers
-/// send the same bytes.
+/// without it encodes no selector bytes.
 #[test]
 fn transaction_request_status_only_round_trips_through_prost() -> eyre::Result<()> {
     let status_only = chain::TransactionRequest {
@@ -1544,10 +1541,10 @@ fn transaction_request_status_only_round_trips_through_prost() -> eyre::Result<(
     Ok(())
 }
 
-/// Revision 19 adds `tx_index_in_block` with explicit presence.
+/// `tx_index_in_block` has explicit presence.
 ///
 /// A coinbase position 0 survives the round trip as `Some(0)`, and an output
-/// from a server that predates the field decodes as `None`, not as a coinbase.
+/// without the field decodes as `None`, not as a coinbase.
 #[test]
 fn transparent_unspent_output_tx_index_in_block_keeps_presence() -> eyre::Result<()> {
     let output = |tx_index_in_block| wallet::TransparentUnspentOutput {
@@ -1576,7 +1573,6 @@ fn transparent_unspent_output_tx_index_in_block_keeps_presence() -> eyre::Result
         absent.len() + 2,
         "an explicit position 0 is encoded as field 8, not dropped as a default"
     );
-    assert_eq!(zinder_proto::CONTRACT_REVISION, 23);
     Ok(())
 }
 

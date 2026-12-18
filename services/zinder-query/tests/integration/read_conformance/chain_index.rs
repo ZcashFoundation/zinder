@@ -102,9 +102,9 @@ pub(crate) async fn a_canonical_only_listener_advertises_no_wallet_or_mempool_re
         );
     }
     for served in [
-        capabilities::CHAIN_READ_SERVER_INFO_V2,
-        capabilities::CHAIN_READ_COMPACT_BLOCK_RANGE_V3,
-        capabilities::CHAIN_READ_TREE_STATE_AT_HEIGHT_V2,
+        capabilities::CHAIN_READ_SERVER_INFO_V1,
+        capabilities::CHAIN_READ_COMPACT_BLOCK_RANGE_V1,
+        capabilities::CHAIN_READ_TREE_STATE_AT_HEIGHT_V1,
         capabilities::CHAIN_EVENTS_CHAIN_V1,
         capabilities::CHAIN_EVENTS_RESUME_POINT_V1,
     ] {
@@ -115,8 +115,8 @@ pub(crate) async fn a_canonical_only_listener_advertises_no_wallet_or_mempool_re
     }
     for mempool_read in [
         capabilities::CHAIN_READ_TRANSACTION_STATUS_V1,
-        capabilities::CHAIN_SNAPSHOT_MEMPOOL_V4,
-        capabilities::CHAIN_EVENTS_MEMPOOL_V3,
+        capabilities::CHAIN_SNAPSHOT_MEMPOOL_V1,
+        capabilities::CHAIN_EVENTS_MEMPOOL_V1,
     ] {
         ensure!(
             !advertised

@@ -9,8 +9,7 @@ use zinder_client::{
     RemoteOpenOptions, RetryPolicy,
 };
 use zinder_proto::capabilities::{
-    CHAIN_READ_COMPACT_BLOCK_AT_V2, CHAIN_READ_COMPACT_BLOCK_RANGE_V2,
-    CHAIN_READ_COMPACT_BLOCK_RANGE_V3,
+    CHAIN_READ_COMPACT_BLOCK_AT_V1, CHAIN_READ_COMPACT_BLOCK_RANGE_V1,
 };
 use zinder_query::{
     AdmittedIngestControl, NativeIndexGrpcAdapter, RocksDbCanonicalReader, RocksDbWalletReader,
@@ -106,15 +105,11 @@ async fn server_info_lists_the_classes_the_wallet_serving_query_serves() -> eyre
         omissions,
         [
             (
-                CHAIN_READ_COMPACT_BLOCK_AT_V2,
+                CHAIN_READ_COMPACT_BLOCK_AT_V1,
                 [DataClass::PostQuantumData].as_slice()
             ),
             (
-                CHAIN_READ_COMPACT_BLOCK_RANGE_V2,
-                [DataClass::PostQuantumData].as_slice()
-            ),
-            (
-                CHAIN_READ_COMPACT_BLOCK_RANGE_V3,
+                CHAIN_READ_COMPACT_BLOCK_RANGE_V1,
                 [DataClass::PostQuantumData].as_slice()
             ),
         ]

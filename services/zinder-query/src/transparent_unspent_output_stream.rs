@@ -418,7 +418,7 @@ async fn read_page(
     QueryError,
 > {
     let page = pair
-        .wallet_for(capabilities::WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2)?
+        .wallet_for(capabilities::WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V1)?
         .address_unspent_outputs_page_from_height(lock_hash, start_height, after, page_size)
         .await
         .map_err(QueryError::wallet_read)?;

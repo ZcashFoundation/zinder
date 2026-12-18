@@ -14,7 +14,7 @@ use zinder_core::{
 use zinder_materialized_views::MaterializedViewRead;
 use zinder_materialized_views::{BLOCK_SUMMARY_COLUMN_FAMILY, MaterializedViewStore};
 use zinder_proto::MAX_EXPLORER_TRANSACTION_DETAIL_RESPONSE_BYTES;
-use zinder_proto::capabilities::EXPLORER_BLOCK_TRANSACTIONS_V2;
+use zinder_proto::capabilities::EXPLORER_BLOCK_TRANSACTIONS_V1;
 use zinder_proto::v1::{
     chain,
     explorer::{
@@ -111,7 +111,7 @@ pub(crate) async fn query_block_transactions(
         context.upstream_observation_cache,
         build_explorer_freshness(
             Some(context.materialized_view_store),
-            EXPLORER_BLOCK_TRANSACTIONS_V2,
+            EXPLORER_BLOCK_TRANSACTIONS_V1,
             Some(chain_epoch_message(outcome.epoch)),
             0,
         )?,

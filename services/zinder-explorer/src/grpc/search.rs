@@ -27,7 +27,7 @@ use zinder_core::explorer_search::{
     UnifiedAddressReceiverClassification, classify_search_input,
 };
 use zinder_core::wire::{encode_transparent_lock_hash, encode_zinder_native_chain_name};
-use zinder_proto::capabilities::EXPLORER_SEARCH_V2;
+use zinder_proto::capabilities::EXPLORER_SEARCH_V1;
 use zinder_proto::v1::chain::{self, chain_index_client::ChainIndexClient};
 use zinder_proto::v1::chain::{BlockSelector, block_selector, transaction_location};
 use zinder_proto::v1::explorer::{
@@ -418,7 +418,7 @@ async fn build_freshness(
     let chain_epoch = resolve_chain_epoch(chain_client, None).await?;
     Ok(optional_view_freshness(
         materialized_view_store,
-        EXPLORER_SEARCH_V2,
+        EXPLORER_SEARCH_V1,
         Some(chain_epoch),
         0,
     ))

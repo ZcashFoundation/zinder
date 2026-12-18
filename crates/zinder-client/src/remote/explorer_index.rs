@@ -1381,12 +1381,8 @@ mod tests {
     }
 
     #[test]
-    fn descriptor_serves_a_method_through_any_of_its_capabilities() {
+    fn descriptor_serves_a_method_through_its_capability() {
         let history = rpc_method!(TransactionHistory);
-        assert!(
-            descriptor(&[zinder_proto::capabilities::EXPLORER_TRANSACTION_HISTORY_V2])
-                .serves(history)
-        );
         assert!(
             descriptor(&[zinder_proto::capabilities::EXPLORER_TRANSACTION_HISTORY_V1])
                 .serves(history)

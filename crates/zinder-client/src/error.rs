@@ -1149,8 +1149,8 @@ mod tests {
         }
     }
 
-    /// A status without Zinder error details, such as one a proxy or an
-    /// older server sends, keeps the pushback mark's meaning.
+    /// A status without Zinder error details, such as one a proxy sends,
+    /// keeps the pushback mark's meaning.
     #[test]
     fn a_bare_unavailable_status_marked_not_retryable_requires_an_operator() {
         let with_pushback = |pushback: &'static str| {

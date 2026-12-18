@@ -402,10 +402,10 @@ async fn a_postgres_chain_index_reads_value_pools_from_its_node() -> eyre::Resul
 /// mempool reads and no read that needs transaction bodies or ingest control.
 fn assert_mempool_capabilities(advertised: &[String]) -> eyre::Result<()> {
     for served in [
-        capabilities::CHAIN_READ_TRANSACTION_BY_ID_V3,
+        capabilities::CHAIN_READ_TRANSACTION_BY_ID_V1,
         capabilities::CHAIN_READ_TRANSACTION_STATUS_V1,
-        capabilities::CHAIN_SNAPSHOT_MEMPOOL_V4,
-        capabilities::CHAIN_EVENTS_MEMPOOL_V3,
+        capabilities::CHAIN_SNAPSHOT_MEMPOOL_V1,
+        capabilities::CHAIN_EVENTS_MEMPOOL_V1,
     ] {
         ensure!(
             advertised.iter().any(|capability| capability == served),
@@ -416,9 +416,8 @@ fn assert_mempool_capabilities(advertised: &[String]) -> eyre::Result<()> {
         advertised
             .iter()
             .all(|capability| capability.starts_with("chain.")
-                && capability != capabilities::CHAIN_READ_TRANSACTION_BYTES_V1
                 && capability != capabilities::CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1),
-        "a PostgreSQL ChainIndex without transaction bodies or ingest control advertised {advertised:?}"
+        "a PostgreSQL ChainIndex without ingest control advertised {advertised:?}"
     );
     Ok(())
 }

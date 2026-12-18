@@ -591,9 +591,9 @@ pub struct CompactTransaction {
 }
 /// Wallet scan fields shared by mined and mempool transactions.
 ///
-/// From contract revision 22, unfiltered reads also carry
-/// `post_quantum_inputs` and `post_quantum_outputs` and retain transactions that
-/// have only post-quantum transparent inputs or outputs.
+/// Unfiltered reads also carry `post_quantum_inputs` and
+/// `post_quantum_outputs` and retain transactions that have only post-quantum
+/// transparent inputs or outputs.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CompactTransactionData {
@@ -882,10 +882,8 @@ pub struct TransactionRequest {
     /// block location and chain context and never `raw_transaction_bytes`, so
     /// it succeeds when the server cannot supply the body and never fails with
     /// `TRANSACTION_BODY_UNAVAILABLE`. Mempool and absence answers are
-    /// unchanged. Requires `chain.read.transaction_status_v1`, from contract
-    /// revision 19; a server without it refuses the request with
-    /// `ENDPOINT_CAPABILITY_UNAVAILABLE`, and an older server ignores the field
-    /// and answers as if it were unset, so check the capability first.
+    /// unchanged. Requires `chain.read.transaction_status_v1`; a server
+    /// without it refuses the request with `ENDPOINT_CAPABILITY_UNAVAILABLE`.
     #[prost(bool, tag = "4")]
     pub status_only: bool,
 }
@@ -951,7 +949,7 @@ pub struct MinedTransaction {
     /// source exists. A located body that node does not return, as a pruned
     /// node answers for a body it dropped, fails the lookup with
     /// `TRANSACTION_BODY_UNAVAILABLE` instead. The
-    /// `chain.read.transaction_bytes_v2` capability says every body is
+    /// `chain.read.transaction_bytes_v1` capability says every body is
     /// available: the store retains them, or that node is a verified archive
     /// now. Without it, clients still branch on presence.
     #[prost(bytes = "vec", optional, tag = "3")]
@@ -1198,8 +1196,8 @@ pub struct TreeStateResponse {
     /// Encoded tree-state payload bytes.
     #[prost(bytes = "vec", tag = "4")]
     pub payload_bytes: ::prost::alloc::vec::Vec<u8>,
-    /// Block timestamp in Unix seconds. Presence is required by contract
-    /// revision 2 so clients can reject responses from older implementations.
+    /// Block timestamp in Unix seconds. Presence is required, so clients
+    /// reject a response without it.
     #[prost(uint32, optional, tag = "5")]
     pub block_time_seconds: ::core::option::Option<u32>,
 }
@@ -1232,8 +1230,7 @@ pub struct NetworkUpgradeActivationsRequest {
     ///
     /// Unset, the server answers with the table alone and keeps no pair, so a
     /// client that polls the table never holds a generation. A server that
-    /// advertises `chain.read.network_upgrade_schedule_v1` honors this field
-    /// from contract revision 23; an older server ignores it.
+    /// advertises `chain.read.network_upgrade_schedule_v1` honors this field.
     #[prost(bool, tag = "1")]
     pub include_chain_view: bool,
 }
@@ -1250,8 +1247,8 @@ pub struct NetworkUpgradeActivationsResponse {
     /// carried a view. `chain_view.chain_epoch` is the epoch of the serving pair
     /// the activations were read from, so a client decides whether each upgrade
     /// is active from `chain_view.chain_epoch.visible_tip.height` without a
-    /// second request. Set from contract revision 23 when the request sets
-    /// `include_chain_view`, and absent otherwise.
+    /// second request. Set when the request sets `include_chain_view`, and
+    /// absent otherwise.
     #[prost(message, optional, tag = "2")]
     pub chain_view: ::core::option::Option<ChainView>,
 }
@@ -1736,7 +1733,7 @@ pub struct IndexServerInfo {
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct MethodOmission {
     /// Capability string that names the method, such as
-    /// `chain.read.compact_block_range_v3`.
+    /// `chain.read.compact_block_range_v1`.
     #[prost(string, tag = "1")]
     pub capability: ::prost::alloc::string::String,
     /// Classes the method's responses omit.
@@ -3103,7 +3100,7 @@ pub mod chain_index_client {
             self.inner.unary(req, path, codec).await
         }
         /// Stream replayable chain events, unfiltered. `WalletIndex` serves the
-        /// address-filtered stream. From contract revision 12, a subscription
+        /// address-filtered stream. A subscription
         /// whose resolved family is Settled carries initial gRPC metadata
         /// `zinder-chain-event-family: settled`, including when resuming from a cursor.
         /// A cursor issued by a replaced store fails with FAILED_PRECONDITION and
@@ -3544,7 +3541,7 @@ pub mod chain_index_server {
             + std::marker::Send
             + 'static;
         /// Stream replayable chain events, unfiltered. `WalletIndex` serves the
-        /// address-filtered stream. From contract revision 12, a subscription
+        /// address-filtered stream. A subscription
         /// whose resolved family is Settled carries initial gRPC metadata
         /// `zinder-chain-event-family: settled`, including when resuming from a cursor.
         /// A cursor issued by a replaced store fails with FAILED_PRECONDITION and

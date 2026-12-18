@@ -53,8 +53,8 @@ use zinder_materialized_views::{
     TransparentSpendFacts,
 };
 use zinder_proto::capabilities::{
-    CHAIN_EVENTS_CHAIN_V1, CHAIN_EVENTS_MEMPOOL_V3, CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
-    CHAIN_SNAPSHOT_MEMPOOL_V4, EXPLORER_TRANSACTION_HISTORY_V2,
+    CHAIN_EVENTS_CHAIN_V1, CHAIN_EVENTS_MEMPOOL_V1, CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
+    CHAIN_SNAPSHOT_MEMPOOL_V1, EXPLORER_TRANSACTION_HISTORY_V1,
 };
 use zinder_proto::v1::chain::{
     self,
@@ -377,9 +377,9 @@ impl ChainIndex for TestWalletQuery {
         if let Some(descriptor) = response.info.as_mut().and_then(|srv| srv.common.as_mut()) {
             for extra in [
                 CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
-                CHAIN_SNAPSHOT_MEMPOOL_V4,
+                CHAIN_SNAPSHOT_MEMPOOL_V1,
                 CHAIN_EVENTS_CHAIN_V1,
-                CHAIN_EVENTS_MEMPOOL_V3,
+                CHAIN_EVENTS_MEMPOOL_V1,
             ] {
                 if !descriptor.capabilities.iter().any(|cap| cap == extra) {
                     descriptor.capabilities.push(extra.to_owned());
@@ -2132,8 +2132,8 @@ async fn transaction_history_routes_serve_exact_history_when_coverage_is_complet
     assert!(
         capabilities
             .iter()
-            .any(|capability| capability == EXPLORER_TRANSACTION_HISTORY_V2),
-        "the Explorer must advertise {EXPLORER_TRANSACTION_HISTORY_V2}: {capabilities:?}"
+            .any(|capability| capability == EXPLORER_TRANSACTION_HISTORY_V1),
+        "the Explorer must advertise {EXPLORER_TRANSACTION_HISTORY_V1}: {capabilities:?}"
     );
 
     let (status, list) = HistoryRoute::TransactionsList.send(&client, &base).await?;
@@ -2238,8 +2238,8 @@ async fn transaction_history_routes_report_unavailable_while_coverage_is_incompl
         assert!(
             !capabilities
                 .iter()
-                .any(|capability| capability == EXPLORER_TRANSACTION_HISTORY_V2),
-            "{coverage:?}: the Explorer must withhold {EXPLORER_TRANSACTION_HISTORY_V2}"
+                .any(|capability| capability == EXPLORER_TRANSACTION_HISTORY_V1),
+            "{coverage:?}: the Explorer must withhold {EXPLORER_TRANSACTION_HISTORY_V1}"
         );
 
         for route in [
@@ -2254,7 +2254,7 @@ async fn transaction_history_routes_report_unavailable_while_coverage_is_incompl
             assert!(
                 body["error"]
                     .as_str()
-                    .is_some_and(|error| error.contains(EXPLORER_TRANSACTION_HISTORY_V2)),
+                    .is_some_and(|error| error.contains(EXPLORER_TRANSACTION_HISTORY_V1)),
                 "{coverage:?}: the error must name the missing capability: {body}"
             );
         }

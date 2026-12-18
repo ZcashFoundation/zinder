@@ -140,8 +140,8 @@ pub struct TransparentUnspentOutput {
     /// Position of the creating transaction inside its block, for script and
     /// post-quantum outputs alike. A coinbase output has position 0. Set by
     /// servers that advertise
-    /// `wallet.address.transparent_unspent_output_tx_index_v1`, from contract
-    /// revision 19; absent from earlier servers, so absence is not position 0.
+    /// `wallet.address.transparent_unspent_output_tx_index_v1`; absence is not
+    /// position 0.
     #[prost(uint32, optional, tag = "8")]
     pub tx_index_in_block: ::core::option::Option<u32>,
     /// What spending the output must satisfy. Exactly one arm is set.
@@ -623,7 +623,7 @@ pub mod wallet_index_client {
         /// one chain epoch. A store whose history starts after a checkpoint cannot
         /// prove an outpoint absent, so a request that misses one fails with
         /// `FAILED_PRECONDITION` and `CANONICAL_HISTORY_UNAVAILABLE`. Capability:
-        /// `wallet.read.transparent_outpoint_spend_status_v2`.
+        /// `wallet.read.transparent_outpoint_spend_status_v1`.
         pub async fn transparent_outpoint_spend_status(
             &mut self,
             request: impl tonic::IntoRequest<
@@ -777,7 +777,7 @@ pub mod wallet_index_server {
         /// one chain epoch. A store whose history starts after a checkpoint cannot
         /// prove an outpoint absent, so a request that misses one fails with
         /// `FAILED_PRECONDITION` and `CANONICAL_HISTORY_UNAVAILABLE`. Capability:
-        /// `wallet.read.transparent_outpoint_spend_status_v2`.
+        /// `wallet.read.transparent_outpoint_spend_status_v1`.
         async fn transparent_outpoint_spend_status(
             &self,
             request: tonic::Request<super::TransparentOutpointSpendStatusRequest>,

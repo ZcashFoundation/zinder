@@ -72,7 +72,7 @@ A cursor records its family. With `after_cursor`, the cursor's family applies.
 The request's `family` must be left at its default or match the cursor, or the
 request fails with `INVALID_ARGUMENT`.
 
-For a Settled stream, check for `zinder-chain-event-family: settled` in the initial gRPC metadata, including when you resume. Servers have sent this header since revision 12. The Rust client also checks the [supported contract revision](#resume-with-a-cursor) before subscribing.
+For a Settled stream, check for `zinder-chain-event-family: settled` in the initial gRPC metadata, including when you resume. The Rust client also checks the [supported contract revision](#resume-with-a-cursor) before subscribing.
 
 ### Start from a snapshot
 
@@ -140,12 +140,11 @@ The stream continues only with later events. If you disconnect before applying
 the replacement, reconnect with your saved cursor and the server computes
 recovery against the tip it then serves.
 
-Durable synthesized-reorg recovery across pruning was added in
-`contract_revision` 10, and the current `zinder-client` Rust SDK requires
-`contract_revision` 20 or later (`MIN_SUPPORTED_CONTRACT_REVISION = 20`). Before
-opening a chain event stream, `zinder-client` validates `ServerInfo` on the
-serving channel and rejects servers below revision 20 with `FailedPrecondition`
-before subscribing. If the revision lookup times out
+Synthesized-reorg recovery is durable across pruning. The `zinder-client`
+Rust SDK requires `contract_revision` 1 or later
+(`MIN_SUPPORTED_CONTRACT_REVISION = 1`). Before opening a chain event stream,
+`zinder-client` validates `ServerInfo` on the serving channel and rejects a
+server below that revision with `FailedPrecondition` before subscribing. If the revision lookup times out
 or `ServerInfo` is unavailable, the SDK returns `ServiceUnavailable`.
 Reconnect with your last saved cursor.
 
@@ -207,7 +206,7 @@ slow client only falls behind, and its cursor can expire.
 
 | Status and reason | Cause | What the client does |
 | --- | --- | --- |
-| `INVALID_ARGUMENT`, `CHAIN_EVENT_CURSOR_INVALID` | The cursor fails authentication, belongs to another network or family, names a sequence outside the event history, or predates `contract_revision` 21 | Do not retry with this cursor. Restart from a known position. |
+| `INVALID_ARGUMENT`, `CHAIN_EVENT_CURSOR_INVALID` | The cursor fails authentication, belongs to another network or family, names a sequence outside the event history, or has an unsupported cursor schema version | Do not retry with this cursor. Restart from a known position. |
 | `FAILED_PRECONDITION`, `CHAIN_EVENT_CURSOR_EXPIRED` | The cursor is older than retention, or its chain cannot be matched to the current chain | Rebuild state from a new resume point, or replay from `earliest_retained`. The error detail names the oldest retained sequence. |
 | `FAILED_PRECONDITION`, `STORE_REPLACED` | Another store issued the cursor, or the event it names committed a different block in this store's history | Discard the state built from the stream, take a new resume point, and follow from its cursor. `zinder-client` reports `IndexerError::StoreReplaced` with policy `Resnapshot`. |
 | `FAILED_PRECONDITION`, `REORG_WINDOW_EXCEEDED` | Ingest found a reorg deeper than its window and stopped following | The server ends every open stream with this status. Reconnect after an operator resolves it. |

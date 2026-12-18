@@ -6,12 +6,12 @@
 use eyre::eyre;
 use prost::Message;
 use zinder_proto::capabilities::{
-    EXPLORER_BLOCK_ACTIVITY_DISTRIBUTION_V1, EXPLORER_BLOCK_PRODUCTION_SERIES_V2,
-    EXPLORER_BLOCK_PRODUCTION_TIME_RANGE_V1, EXPLORER_BLOCK_TRANSACTIONS_V2,
+    EXPLORER_BLOCK_ACTIVITY_DISTRIBUTION_V1, EXPLORER_BLOCK_PRODUCTION_SERIES_V1,
+    EXPLORER_BLOCK_PRODUCTION_TIME_RANGE_V1, EXPLORER_BLOCK_TRANSACTIONS_V1,
     EXPLORER_MEMPOOL_SNAPSHOT_V1, EXPLORER_MIGRATION_COHORTS_V1,
     EXPLORER_MIGRATION_DENOMINATIONS_V1, EXPLORER_MIGRATION_OVERVIEW_V1,
     EXPLORER_NETWORK_UPGRADE_STATUS_V1, EXPLORER_OVERVIEW_SNAPSHOT_V1,
-    EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V2,
+    EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V1,
 };
 use zinder_proto::v1::{chain, explorer};
 
@@ -165,7 +165,7 @@ fn conventional_totals_distinguish_a_known_subset_from_an_exact_zero() -> eyre::
 fn block_production_series_round_trips_coverage_header_and_coinbase() -> eyre::Result<()> {
     let response = explorer::BlockProductionSeriesResponse {
         freshness: Some(explorer::ExplorerFreshness {
-            capability_version: EXPLORER_BLOCK_PRODUCTION_SERIES_V2.to_owned(),
+            capability_version: EXPLORER_BLOCK_PRODUCTION_SERIES_V1.to_owned(),
             ..Default::default()
         }),
         start_height: 99,
@@ -566,7 +566,7 @@ fn block_transactions_response_preserves_optional_facts_and_transparent_rows() -
             .freshness
             .ok_or_else(|| eyre!("freshness envelope missing"))?
             .capability_version,
-        EXPLORER_BLOCK_TRANSACTIONS_V2
+        EXPLORER_BLOCK_TRANSACTIONS_V1
     );
     Ok(())
 }
@@ -574,7 +574,7 @@ fn block_transactions_response_preserves_optional_facts_and_transparent_rows() -
 fn block_transactions_response_fixture() -> explorer::BlockTransactionsResponse {
     explorer::BlockTransactionsResponse {
         freshness: Some(explorer::ExplorerFreshness {
-            capability_version: EXPLORER_BLOCK_TRANSACTIONS_V2.to_owned(),
+            capability_version: EXPLORER_BLOCK_TRANSACTIONS_V1.to_owned(),
             ..Default::default()
         }),
         summary: Some(explorer::BlockSummary {
@@ -852,7 +852,7 @@ fn transparent_address_deltas_entry_round_trips_signed_values() -> eyre::Result<
 fn transparent_address_deltas_response_carries_freshness_and_cursor() -> eyre::Result<()> {
     let response = explorer::TransparentAddressDeltasResponse {
         freshness: Some(explorer::ExplorerFreshness {
-            capability_version: EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V2.to_owned(),
+            capability_version: EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V1.to_owned(),
             ..Default::default()
         }),
         entries: vec![explorer::TransparentAddressDeltasEntry::default()],
@@ -867,7 +867,7 @@ fn transparent_address_deltas_response_carries_freshness_and_cursor() -> eyre::R
             .freshness
             .ok_or_else(|| eyre!("freshness envelope missing"))?
             .capability_version,
-        EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V2
+        EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V1
     );
     Ok(())
 }

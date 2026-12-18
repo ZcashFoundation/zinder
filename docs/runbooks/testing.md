@@ -1999,59 +1999,57 @@ chain.read.block_header_by_selector_v1
 chain.read.consensus_header_v1
 chain.read.history_proof_v1
 chain.read.compact_block_witnesses_v1
-chain.read.compact_block_at_v2
-chain.read.compact_block_range_v2
-chain.read.compact_block_range_v3
+chain.read.compact_block_at_v1
+chain.read.compact_block_range_v1
 chain.read.wide_compact_block_range_v1
 chain.read.visible_tip_pin_v1
 chain.read.data_coverage_v1
 chain.read.compact_nullifier_range_v1
 chain.read.standard_fee_v1
-chain.read.compact_block_ironwood_v2
+chain.read.compact_block_ironwood_v1
 chain.read.full_block_at_v1
 chain.read.full_block_range_v1
-chain.read.tree_state_at_height_v2
-chain.read.latest_tree_state_checkpoint_v2
+chain.read.tree_state_at_height_v1
+chain.read.latest_tree_state_checkpoint_v1
 chain.read.subtree_roots_in_range_v1
 chain.read.subtree_roots_ironwood_v1
-chain.read.transaction_by_id_v3
+chain.read.transaction_by_id_v1
 chain.read.transaction_status_v1
 chain.read.transaction_bytes_v1
-chain.read.transaction_bytes_v2
-chain.read.server_info_v2
+chain.read.server_info_v1
 chain.read.network_upgrade_activations_v1
 chain.read.network_upgrade_schedule_v1
 chain.broadcast.transaction_v1
 chain.events.chain_v1
 chain.events.resume_point_v1
 chain.follow.blocks_v1
-chain.snapshot.mempool_v4
-chain.events.mempool_v3
+chain.snapshot.mempool_v1
+chain.events.mempool_v1
 chain.read.chain_value_pools_at_tip_v1
-wallet.address.transparent_balances_v2
-wallet.address.transparent_batch_unspent_outputs_v2
-wallet.address.transparent_unspent_outputs_v2
+wallet.address.transparent_balances_v1
+wallet.address.transparent_batch_unspent_outputs_v1
+wallet.address.transparent_unspent_outputs_v1
 wallet.address.transparent_unspent_output_tx_index_v1
-wallet.address.transparent_history_v2
-wallet.read.transparent_outpoint_spend_status_v2
+wallet.address.transparent_history_v1
+wallet.read.transparent_outpoint_spend_status_v1
 wallet.events.transparent_address_chain_v1
 explorer.server_info_v1
-explorer.transaction.detail_v5
+explorer.transaction.detail_v1
 explorer.block.summary_v1
-explorer.block.production_series_v2
+explorer.block.production_series_v1
 explorer.block.production_time_range_v1
 explorer.block.detail_v1
-explorer.block.transactions_v2
+explorer.block.transactions_v1
 explorer.block.final_note_commitment_roots_v1
 explorer.block.activity_distribution_v1
-explorer.search_v2
+explorer.search_v1
 explorer.commitment_root.search_v1
 explorer.commitment_root.displaced_matches_v1
 explorer.mempool.summary_v1
 explorer.mempool.snapshot_v1
 explorer.mempool.activity_v1
-explorer.transparent_address.activity_v3
-explorer.transparent_address.deltas_v2
+explorer.transparent_address.activity_v1
+explorer.transparent_address.deltas_v1
 explorer.fee.summary_v1
 explorer.fee.conventional_distribution_v1
 explorer.fee.paid_distribution_v1
@@ -2068,12 +2066,11 @@ explorer.chain.displaced_block_history_v1
 explorer.chain.displaced_block_detail_v1
 explorer.mempool.event_counts_v1
 explorer.transaction.fees_v1
-explorer.transaction.history_v1
 explorer.transaction.recent_v1
-explorer.transaction.history_v2
+explorer.transaction.history_v1
 explorer.transaction.intrinsic_value_balances_v1
-explorer.transaction.component_summary_v2
-explorer.transparent_address.ranking_v2
+explorer.transaction.component_summary_v1
+explorer.transparent_address.ranking_v1
 explorer.overview.snapshot_v1
 explorer.migration.overview_v1
 explorer.migration.cohorts_v1
@@ -2295,7 +2292,7 @@ The runner prepares the wallet client and builds Zinder from the same
 checkout as the publisher. It runs Zinder in a pinned Debian image and
 records the Git revision and binary digest. To check a candidate Zinder
 image, pass `--image` with its full `--revision`. The candidate must serve
-`ChainIndex` at native contract revision 20 or later.
+`ChainIndex` at native contract revision 1 or later.
 
 The runner starts an isolated Regtest node, Zinder, the publisher, and a
 wallet process. It removes the fixture and wallet data at exit. Use
@@ -2332,7 +2329,7 @@ workspace and does not change the production coverage in
 
 Start the [disposable wallet Regtest fixture](#disposable-wallet-regtest-fixtures)
 with a Zinder build from this checkout and leave it running. The publisher
-uses `ChainIndex`, which requires native contract revision 20 or later.
+uses `ChainIndex`, which requires native contract revision 1 or later.
 Use port base 42100 for the loopback addresses below.
 
 The publisher checks the writer's readiness and compares the native query

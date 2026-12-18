@@ -18,7 +18,7 @@ const REQUIRED: &[Capability] = &[
     Capability::HistoryProof,
     Capability::TreeState,
     Capability::VisibleTipPin,
-    Capability::CompactBlockScan,
+    Capability::CompactBlockRange,
     Capability::CompactBlockWitnesses,
 ];
 

@@ -118,7 +118,7 @@ disposition and the Rust client's policy.
 | `SUBTREE_ROOT_RANGE_TOO_LARGE` | `max_entries` is above 1,024. |
 | `TRANSPARENT_OUTPOINT_COUNT_OUT_OF_RANGE` | A `TransparentOutpointSpendStatus` request has no outpoints or more than 1,024. |
 | `TRANSPARENT_BALANCE_ADDRESS_COUNT_EXCEEDED` | A lightwalletd transparent balance request has no addresses or more than 256. |
-| `CHAIN_EVENT_CURSOR_INVALID` | The cursor does not parse, belongs to another network or stream family, disagrees with the requested family, or predates `contract_revision` 21. |
+| `CHAIN_EVENT_CURSOR_INVALID` | The cursor does not parse, belongs to another network or stream family, disagrees with the requested family, or has an unsupported cursor schema version. |
 | `ADDRESS_OUTPUT_CURSOR_INVALID` | The same, for address-output streams. |
 | `TRANSPARENT_HISTORY_CURSOR_INVALID` | The same, for transparent-history streams. |
 | `SNAPSHOT_PAGE_CURSOR_INVALID` | The same, for `MempoolSnapshot` page cursors. |

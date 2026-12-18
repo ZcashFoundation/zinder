@@ -69,7 +69,7 @@ are optional explorer aggregates. Use `canonical`, `wallet projection`, and
 | `transaction_fee_zat` | The paid fee: what a transaction paid, from its stated fee or its transparent values, shielded balances, and burn. The only paid-fee derivation; [Fees](explorer-plane.md#fees) describes both fees. | `zinder-core` |
 | `zip317_conventional_fee_zat` | The conventional fee: the ZIP 317 fee a wallet should attach to a transaction of that shape, priced for its network and height. The only conventional-fee derivation. | `zinder-core` |
 
-Native services advertise network contract revision 23. Store admission checks
+Native services advertise network contract revision 1. Store admission checks
 the [canonical schema](storage-backend.md#schema-admission) independently.
 Every store schema starts at 1 and only increases.
 The canonical replay format (`CanonicalBlockReplayFormatVersion`, currently 5)

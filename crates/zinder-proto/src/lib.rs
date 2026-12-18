@@ -26,7 +26,7 @@ pub use error_policy::{
 /// existing wire surface are revised in place. Consumers require the minimum
 /// revision they implement and may accept newer revisions when the server's
 /// advertised capabilities satisfy their requirements.
-pub const CONTRACT_REVISION: u32 = 23;
+pub const CONTRACT_REVISION: u32 = 1;
 
 pub use zinder_core::history::{MAX_HISTORY_PROOF_HEADERS, MAX_HISTORY_PROOF_LEAVES};
 /// Maximum number of encoded nodes, counting repeated nodes on shared paths.
@@ -49,12 +49,10 @@ pub const fn valid_compact_witness_range(range: zinder_core::BlockHeightRange) -
 
 /// Most heights one bounded `ChainIndex` range request may name.
 ///
-/// From [`CONTRACT_REVISION`] 17, `CompactNullifiersInRange` and
-/// `FullBlocksInRange` are always bounded, and `CompactBlocksInRange` is
-/// bounded only on a server that does not advertise
-/// [`capabilities::CHAIN_READ_WIDE_COMPACT_BLOCK_RANGE_V1`]. Earlier
-/// revisions bound every native range method. A bounded server refuses a wider
-/// range with `BLOCK_RANGE_TOO_LARGE`.
+/// `CompactNullifiersInRange` and `FullBlocksInRange` are always bounded, and
+/// `CompactBlocksInRange` is bounded only on a server that does not advertise
+/// [`capabilities::CHAIN_READ_WIDE_COMPACT_BLOCK_RANGE_V1`]. A bounded server
+/// refuses a wider range with `BLOCK_RANGE_TOO_LARGE`.
 pub const BOUNDED_RANGE_MAX_BLOCKS: NonZeroU32 = NonZeroU32::MIN.saturating_add(999);
 
 /// Byte limit for an encoded Explorer transaction detail, including spend records.
