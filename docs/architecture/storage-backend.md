@@ -1128,8 +1128,8 @@ one. Floors never decrease along the chain, the last step's floor
 is the fresh-store floor, and a plan never lowers the store's floor.
 
 A derived store declares steps the same way. A READY active generation
-whose schema a step starts at, with no staged generation beside it, is
-upgraded in place by the store's schema actor, and its readers wait as they
+whose schema a step starts at, with no staged generation beside it and no
+trigger or writer's request for a fresh one, is upgraded in place by the store's schema actor, and its readers wait as they
 do for a canonical step. Every other older generation is rebuilt: one that
 never finished its build holds nothing a step could keep, and a schema no
 step starts at has no path.
