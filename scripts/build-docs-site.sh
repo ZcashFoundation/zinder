@@ -79,7 +79,8 @@ cp "$stage/book.toml" "$control/"
 cp -a "$stage/book-assets" "$control/"
 printf '# Summary\n\n[Control](README.md)\n' > "$control/docs/SUMMARY.md"
 printf '# Control\n' > "$control/docs/README.md"
-build_book "$control" "$repo_root/$scratch/control-out"
+# The control book has none of the chapters named in the handbook search rules.
+MDBOOK_OUTPUT__HTML__SEARCH__CHAPTER='{}' build_book "$control" "$repo_root/$scratch/control-out"
 # mdBook 0.5 adds a content hash to a few top-level assets (toc-<hash>.js), so
 # the hash is dropped before comparing names.
 unhash() { sed -E 's|^(docs/[^/]+)-[0-9a-f]{8}(\.[a-z]+)$|\1\2|'; }

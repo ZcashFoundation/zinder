@@ -1,14 +1,14 @@
 # Configuration
 
-This page lists the settings each Zinder runtime reads, how they combine, and the fixed limits that public listeners enforce. It is for operators who deploy Zinder and for client developers who need to know why a request was refused.
+Use `zinder serve --print-config` to check which settings Zinder will use before you start it. If the server refuses a request, check the [listener limits](#listener-and-request-limits).
 
 ## Settings for a first deployment
 
-Most settings have working defaults. A wallet-serving deployment of `zinder-ingest`, `zinder-projector`, `zinder-query`, and `zinder-compat-lightwalletd` needs the settings below.
+For a working example, start with [one RocksDB host](../runbooks/deploying.md#personal-node-compose) or [a shared PostgreSQL index](../runbooks/shared-index.md). The settings below cover a RocksDB wallet deployment.
 
 | Setting | Runtimes | Value |
 | --- | --- | --- |
-| `deployment.profile` | ingest, projector, query, compat | `wallet` (recommended production default: complete history without raw blobs; requires a verified primary `[node]`), `explorer` (adds Explorer views, `ExplorerQuery`, and `zinder-compat-cipherscan`), or `light-wallet` (ingest and compat, plus a `ChainIndex` query on PostgreSQL storage). Combine any preset with `storage.full_blocks = true` (`--full-blocks`) to retain full serialized blocks and transaction slices locally (`storage.raw_blob_policy = "all"`). |
+| `deployment.profile` | ingest, projector, query, compat | [Choose a preset](#deployment-profiles) for your clients. The default is `wallet`. |
 | `network.name` | all | `zcash-mainnet`, `zcash-testnet`, or `zcash-regtest` |
 | `node.json_rpc_addr` | ingest; query and compat to broadcast and serve lean-mode transaction bytes | JSON-RPC URL of a Zebra or Zakura node. Building a store needs an archive node; a pruned node can follow an existing store. See [The node sections](#the-node-sections). |
 | `node.auth.method` | wherever `[node]` is set | `cookie`, with a cookie file in `node.auth.path`; or `basic`, with `node.auth.username` and `node.auth.password` |
@@ -19,7 +19,7 @@ Most settings have working defaults. A wallet-serving deployment of `zinder-inge
 | `ingest_control.bearer_token_path` | ingest, projector, query, compat | File holding a shared secret. Ingest requires it when `ingest_control.listen_addr` is not a loopback address. |
 | `security.allow_public_bind` | plaintext listeners bound to `0.0.0.0`, `::`, or a public address | `true` on a network that restricts access to your proxy |
 
-Most deployments need no TOML files at all and configure everything through `ZINDER_*` environment variables (with `[storage].data_dir` path derivation). Combined TOML files passed via `--config <path>` tolerate sibling service sections, and [Deploying Zinder](../runbooks/deploying.md) walks through the zero-TOML Compose setup. Run `zinder config print` or `zinder serve --print-config` (or `--print-config` on any role binary) to see the merged result before starting.
+You can configure a server entirely through `ZINDER_*` environment variables. If you prefer a TOML file, pass `--config <path>`. Several processes can use the same file, and each reads the sections it needs.
 
 Every standalone listener binds to loopback by default. The [security boundary](../architecture/service-operations.md#security-boundary) explains which addresses `security.allow_public_bind` admits and when to use an edge proxy.
 
@@ -27,13 +27,30 @@ The unified `ghcr.io/zcashfoundation/zinder` OCI image runs `zinder serve` (or `
 
 ## Deployment profiles
 
-Set `deployment.profile` on each participating runtime, or pass `--preset` to `zinder serve` / `zinder index` (`light-wallet`, `wallet` default, or `explorer`; add `--full-blocks` or `storage.full_blocks = true` on any preset to retain full raw blocks). Matching explicit settings are accepted; conflicting settings fail configuration resolution. `--print-config` prints the profile and omits the settings it supplies.
+Pass `--preset` to `zinder serve` or `zinder index`, or set `deployment.profile` on each runtime. Use the same preset for the writer and its readers. If an explicit setting conflicts with the preset, Zinder refuses to start. `--print-config` shows the profile and omits the values it supplies.
 
-| Profile | Canonical modules | Raw blobs | Serving |
-| --- | --- | --- | --- |
-| `light-wallet` | `ZSHRNG02` + `ZSTSUP01` | None (or All with `ZSBLKB01` / `live_tail_raw_block` when `storage.full_blocks = true`) | Ingest and node-backed lightwalletd compatibility, plus a native `ChainIndex` query on PostgreSQL storage |
-| `wallet` | `ZSHRNG02` + `ZSTSUP01` | None (or All with `ZSBLKB01` / `live_tail_raw_block` when `storage.full_blocks = true`) | Ingest, projector, native query, and wallet compatibility |
-| `explorer` | `ZSHRNG02` + `ZSTSUP01` | None (or All with `ZSBLKB01` / `live_tail_raw_block` when `storage.full_blocks = true`) | Ingest, projector, materializer (Explorer views), native query, wallet compatibility, Explorer, and Cipherscan compat |
+| Preset | Roles on RocksDB |
+| --- | --- |
+| `light-wallet` | Ingest and lightwalletd with node-backed address lookups |
+| `wallet` (default) | Ingest, wallet projector, native queries, and lightwalletd |
+| `explorer` | All `wallet` roles plus the materializer, Explorer, and Cipherscan adapter |
+
+[Compare the APIs on RocksDB and PostgreSQL](../features.md#deployment-profiles) before choosing a storage engine.
+
+### Retain full blocks
+
+By default, Zinder [fetches mined transaction bodies from the node](lightwalletd-compatibility.md#node-forwarded-reads) and verifies them against the index. To keep them locally, set `storage.full_blocks = true` or add `--full-blocks` before indexing. This can reduce the load on a shared or remote node. Changing retention requires a rebuild.
+
+<details>
+<summary>Storage formats and cache settings</summary>
+
+All presets store complete canonical history in `ZSHRNG02` and `ZSTSUP01`. Full blocks set `storage.raw_blob_policy = "all"` and use `ZSBLKB01` and `live_tail_raw_block`. Transactions share the block bytes. Zinder rejects `storage.raw_blob_policy = "transactions"` at startup.
+
+For node reads, use `forwarded_read_*` under `[query]` or `[compat]` to limit concurrent calls and waiting requests. Set `forwarded_transaction_cache_bytes` to bound the cache of verified transaction bodies.
+
+</details>
+
+### Serve wallet proofs
 
 To serve [verified tree states](../architecture/wallet-data-plane.md#verify-a-historical-tree-state),
 set `storage.light_client_proofs = true` on the writer before building the
@@ -43,7 +60,7 @@ PostgreSQL require a rebuild to change this setting. Query readers discover
 proof support from the store they open.
 
 Expose a native `ChainIndex` endpoint for proof requests. The `wallet` and
-`explorer` presets do this on RocksDB. On PostgreSQL, use `light-wallet`.
+`explorer` presets do this on RocksDB. On PostgreSQL, use `light-wallet` or `wallet`.
 The RocksDB `light-wallet` preset serves only the compatibility API, so
 enabling storage alone there gives wallets no way to request proofs.
 
@@ -53,16 +70,19 @@ Allow disk space for history nodes and authorization roots. Unless you retain
 full blocks, also allow 1,344 bytes per Mainnet or Testnet block for the
 Equihash solution before database overhead and compression.
 
-All profiles build complete canonical history, and changing retention requires a new store. `light-wallet` and `wallet` forward mined transaction body reads (plus address history in `light-wallet`) to `[node]` through a bounded call budget, wait queue, and verified byte cache (`forwarded_read_*` and `forwarded_transaction_cache_bytes` under `[query]` or `[compat]`; see [Node-forwarded reads](lightwalletd-compatibility.md#node-forwarded-reads)). When your node is remote, pruning, or shared, or under heavy public traffic, add `storage.full_blocks = true` (`--full-blocks`, resolving `storage.raw_blob_policy = "all"`), which stores single-copy full consensus blocks in `ZSBLKB01` / `live_tail_raw_block` without duplicate transaction copies.
+For [authenticated scans](verified-scans.md), enable both proofs and full blocks before the first sync.
 
 ## Light-wallet profile
 
-Set `deployment.profile = "light-wallet"` (or `ZINDER_DEPLOYMENT__PROFILE=light-wallet` / `--preset light-wallet`) on `zinder serve`, `zinder index`, or standalone `zinder-ingest` and `zinder-compat-lightwalletd`. Every role needs the same network and one archive node with transparent address indexes. The rest depends on `storage.engine`:
+Use `--preset light-wallet` or set `ZINDER_DEPLOYMENT__PROFILE=light-wallet`. Configure the same network and a single archive node with transparent address indexes.
 
-- On RocksDB (the default), give ingest and compatibility the same canonical primary path and reorg window, plus a unique secondary path and `ingest_control.addr` for compatibility.
-- On PostgreSQL, run `zinder index` as the writer and `zinder serve --readers-only` as the readers, or the standalone `zinder-compat-lightwalletd` and `zinder-query` readers. Give every role the same `storage.postgres` schema and `storage.segment_store`, with `storage.postgres.write_url` for the writer and `storage.postgres.read_url` for the readers. The readers use no canonical or secondary path and no `ingest_control` settings, and `zinder-query` refuses `ingest_control` settings. The native query serves `ChainIndex`. Under `zinder serve`, its `query.reorg_window_blocks` defaults to `compat.reorg_window_blocks`. A standalone `zinder run query` defaults to 1000. Both readers require an exact match with the stored reorg window.
+**RocksDB.** Give ingest and lightwalletd the same canonical store path and reorg window. Give lightwalletd its own secondary path and set `ingest_control.addr`.
 
-Compatibility requires complete block history and a complete subtree-root prefix, and also admits a store with retained blobs (`all`). Without the profile, setting `compat.serving = "light-wallet"` applies the same requirements against `storage.raw_blob_policy` (which defaults to `none`; set `all` or `storage.full_blocks = true` when requiring local raw blocks). See [Lightwalletd compatibility](lightwalletd-compatibility.md#runtime-serving-selection) and [Node-forwarded reads](lightwalletd-compatibility.md#node-forwarded-reads).
+**PostgreSQL.** [Start the writer and readers](../runbooks/shared-index.md) with the same database schema and segment store. Give the writer `storage.postgres.write_url` and the readers `storage.postgres.read_url`. Omit local store paths and `ingest_control` settings. The native `ChainIndex` reader rejects `ingest_control` settings.
+
+Both PostgreSQL readers need the same reorg window as the store. With `zinder serve`, `query.reorg_window_blocks` defaults to `compat.reorg_window_blocks`. With `zinder run query`, it defaults to 1000.
+
+Lightwalletd needs complete block history and all subtree roots from the start of the chain. For a [standalone process](lightwalletd-compatibility.md#runtime-serving-selection) with `compat.serving = "light-wallet"`, set `storage.raw_blob_policy` to match the writer (`none` by default, `all` for full blocks).
 
 ## How configuration is loaded
 

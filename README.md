@@ -1,6 +1,6 @@
 # Zinder
 
-Zinder is the Zcash Foundation’s open-source indexer for [Zebra](https://github.com/ZcashFoundation/zebra) and [Zakura](https://github.com/zakura-core/zakura). One index can serve wallets, payment apps, and a block explorer on the same host. For a regional wallet service, [share an index across servers](docs/runbooks/deploying.md#stateless-readers-on-postgresql) without rebuilding it in each region.
+Zinder is the Zcash Foundation’s open-source indexer for [Zebra](https://github.com/ZcashFoundation/zebra) and [Zakura](https://github.com/zakura-core/zakura). One index can serve wallets, payment apps, and a block explorer on the same host. For a regional wallet service, [share an index across servers](docs/runbooks/shared-index.md) without rebuilding it in each region.
 
 [Documentation](docs/README.md) · [Compare indexers](docs/reference/indexer-comparison.md) · [Performance](https://perf.zinder.zfnd.org/) · [Releases](https://github.com/ZcashFoundation/zinder/releases)
 
@@ -46,7 +46,8 @@ The `zinder` binary and [container image](deploy/README.md) both offer three pre
 
 Use [`ChainIndex` for blocks and events and `WalletIndex` for transparent address queries](docs/reference/integration-surfaces.md#match-your-client-to-the-server).
 
-- [Connect a client](docs/reference/integration-surfaces.md) using lightwalletd, gRPC-Web, the Rust client, or the [release protocol files](docs/reference/integration-surfaces.md#generate-bindings-from-a-pinned-release).
+- [Connect a client](docs/reference/integration-surfaces.md) using lightwalletd, gRPC-Web, the Rust client, or the [release protocol files](docs/reference/generating-bindings.md).
+- [Verify shielded scans](docs/reference/verified-scans.md) against an independent checkpoint or [scan for post-quantum payments](docs/reference/post-quantum.md).
 - [Track payments](docs/use-cases.md#payment-and-deposit-tracking) across restarts and chain reorganizations.
 - [Test a wallet SDK](docs/runbooks/testing.md#run-darkside-in-wallet-sdk-ci) against a scripted chain with `zinder dev darkside`.
 - [Explore the architecture](docs/architecture/overview.md) and [what keeps working if a node goes offline](docs/reference/indexer-comparison.md#when-the-validator-is-down).

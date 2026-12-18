@@ -5,38 +5,51 @@
 # Use Zinder
 
 - [Connect a wallet](reference/public-endpoints.md)
-- [Wallet privacy](reference/wallet-privacy.md)
-- [Choose a client API](reference/integration-surfaces.md)
-- [Use cases](use-cases.md)
-- [Features and roadmap](features.md)
+- [Why choose Zinder?](features.md)
 - [Compare indexers](reference/indexer-comparison.md)
+
+# Wallet privacy
+
+- [What the server can see](reference/wallet-privacy.md)
+- [Check a PIR service](runbooks/private-wallet-lookup.md)
+- [Set up an OHTTP gateway](runbooks/oblivious-http-gateway.md)
+- [Serve wallets over Tor](runbooks/tor-onion-service.md)
+
+# Build an app
+
+- [Wallets, payments, and explorers](use-cases.md)
+- [Choose a client API](reference/integration-surfaces.md)
+  - [Generate client bindings](reference/generating-bindings.md)
+  - [Lightwalletd compatibility](reference/lightwalletd-compatibility.md)
+- [Verify a shielded scan](reference/verified-scans.md)
+- [Post-quantum payments](reference/post-quantum.md)
+- [Native wallet queries](architecture/wallet-data-plane.md)
+- [Follow chain events](architecture/chain-events.md)
+- [Explorer queries](architecture/explorer-plane.md)
+  - [Cipherscan adapter](architecture/cipherscan-adapter.md)
 
 # Run a server
 
-- [Deploy Zinder](runbooks/deploying.md)
-  - [Run on a VM](runbooks/deploying-on-a-vm.md)
-  - [Use a single volume or Kubernetes](runbooks/deploying-single-volume.md)
+- [Deploy on one host](runbooks/deploying.md)
+  - [Use a VM](runbooks/deploying-on-a-vm.md)
+  - [Use a volume or Kubernetes](runbooks/deploying-single-volume.md)
+- [PostgreSQL and object storage](runbooks/shared-index.md)
 - [Initial sync](runbooks/initial-sync.md)
   - [Tune resources](runbooks/bulk-catchup-resource-tuning.md)
 - [Expose a server over TLS](runbooks/exposing-over-tls.md)
-  - [Serve wallets over Tor](runbooks/tor-onion-service.md)
-  - [Check a PIR server](runbooks/private-wallet-lookup.md)
-  - [Use an OHTTP gateway](runbooks/oblivious-http-gateway.md)
-- [Upgrade the node](runbooks/upgrading-the-node.md)
+- [Check readiness and status](reference/readiness.md)
+  - [Metrics and logs](reference/metrics.md)
+  - [Service operations](architecture/service-operations.md)
 - [Backups and edge snapshots](runbooks/private-backups.md)
+- [Upgrade Zinder](runbooks/upgrading-zinder.md)
+- [Upgrade the node](runbooks/upgrading-the-node.md)
 
 # Reference
 
 - [Configuration](reference/configuration.md)
-- [Readiness and status](reference/readiness.md)
-- [Metrics and logs](reference/metrics.md)
-- [Lightwalletd compatibility](reference/lightwalletd-compatibility.md)
 - [Capabilities](reference/capabilities.md)
 - [Error vocabulary](reference/error-vocabulary.md)
 - [Chain data catalog](reference/chain-data-catalog.md)
-
-# Architecture
-
 - [How Zinder works](architecture/overview.md)
   - [Chain ingestion](architecture/chain-ingestion.md)
   - [Node source boundary](architecture/node-source-boundary.md)
@@ -44,12 +57,7 @@
   - [Materialized views](architecture/materialized-view-plane.md)
   - [Public interfaces](architecture/public-interfaces.md)
   - [Zcash chain workload eras](architecture/zcash-chain-workload-eras.md)
-- [Wallet data plane](architecture/wallet-data-plane.md)
-- [Chain events](architecture/chain-events.md)
-- [Explorer](architecture/explorer-plane.md)
-  - [Cipherscan adapter](architecture/cipherscan-adapter.md)
-- [Service operations](architecture/service-operations.md)
-- [Architecture decision records](adrs/README.md)
+- [Design decisions](adrs/README.md)
   - [ADR-0001: RocksDB chain storage](adrs/0001-rocksdb-canonical-store.md)
   - [ADR-0002: Serialization and byte order](adrs/0002-serialization-and-byte-order.md)
   - [ADR-0003: Epoch-bound reads and storage roles](adrs/0003-epoch-bound-reads-and-storage-roles.md)
