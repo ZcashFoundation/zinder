@@ -20,10 +20,9 @@
 //! A refused transaction format, version 7 bundle, or post-quantum output
 //! format and scheme under a branch this build decodes holds the writer too,
 //! when that branch admits the version. ZIP 248 assigns version group ID
-//! `0x8787A320` and has an open bundle registry, NU8 is a draft, and only
-//! one post-quantum scheme is defined, so a node can mine version 7 under NU8
-//! using another version group ID, bundle, or post-quantum scheme that this
-//! build does not decode. No upgrade table names such a hold, so the writer
+//! `0x8787A320` and defines one post-quantum scheme, but its bundle registry
+//! is open, so a node can mine version 7 under NU8 using another version group
+//! ID, bundle, or post-quantum scheme that this build does not decode. No upgrade table names such a hold, so the writer
 //! reads the refused block again on each recheck, and only a commit at or
 //! above it ends the hold.
 
@@ -338,8 +337,8 @@ where
 /// format, a bundle, or a post-quantum output scheme this build does not
 /// decode. Under a branch this build decodes, the refusal must name a
 /// transaction format, bundle, or post-quantum output scheme whose version
-/// that branch admits, such as version 7 under NU8 in a draft this build does
-/// not decode.
+/// that branch admits, such as version 7 under NU8 in an encoding this build
+/// does not decode.
 fn corroborate(
     height: BlockHeight,
     newer_protocol: NewerProtocol,

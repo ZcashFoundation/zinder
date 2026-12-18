@@ -1058,7 +1058,7 @@ fn with_coinbase_header(
     })
 }
 
-/// A version 7 transaction under NU8 in the draft this build decodes, whose
+/// A version 7 transaction under NU8 in the encoding this build decodes, whose
 /// only entry is a value pool delta of `bundle` (a bundle type and variant),
 /// with empty effecting and authorizing maps.
 fn version_7_with_delta(bundle: [u8; 2]) -> Vec<u8> {

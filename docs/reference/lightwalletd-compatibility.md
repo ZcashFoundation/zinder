@@ -175,7 +175,7 @@ Both methods describe the serving process and its current tip. Whole messages re
 | `branch`, `buildDate`, `buildUser` | Always empty. Never compare. |
 | `estimatedHeight` | The network height estimated from the served tip, as [Stale tip](#stale-tip) describes. Never below `blockHeight`, and at most a few blocks above it while the tip advances. Never compare. |
 | `taddrSupport` | `true` in wallet and light-wallet serving. Fixed when the process starts. |
-| `pqTransparentSupport` | `true` when RocksDB wallet serving has an admitted wallet projection, access to transaction bodies, and an admitted schedule that includes NU8. NU8 can be pending or active. |
+| `pqTransparentSupport` | `true` when RocksDB wallet serving has an admitted wallet projection, access to transaction bodies, and an admitted schedule that includes NU8, as the Mainnet and public Testnet schedules do. A schedule can list NU8 before its activation height, so `true` does not mean the tip has reached NU8. |
 
 Wallet serving uses the first verified node in broadcast preference order. Light-wallet serving uses its verified forwarding node. A wallet request reads the cached identity without calling the node.
 
@@ -291,7 +291,7 @@ Go lightwalletd v0.6.3 leaves `CompactTx.fee` unset for every transaction. A cli
 
 Both serving modes answer every non-transparent `GetBlockRange` pool selection and every `GetBlockRangeNullifiers` pool selection directly from `zinder-store`'s canonical `ZSHRNG02` settled segments and `live_tail_block` (`ZSLVTL01`) column family via `encoded_compact_block_range_up_to`. Default shielded and nullifier selections, and `SAPLING`-and-`ORCHARD` selections whose highest requested height is proven below Ironwood activation on the admitted schedule, serve the stored frames directly without protobuf decoding or re-encoding; all other non-transparent pool subsets project protobuf wire fields from the authenticated stored frame (`Slab 1` for Sapling-omitting nullifier subsets, `Slab 0` otherwise) while sharing the same 16-read encoded-range concurrency limit, chunk sizing, 512 KiB slab allocation cap, and uncompressed 8 KiB / 32 KiB gRPC batching. `GetBlockRange` requests that include `TRANSPARENT` or `PQ_TRANSPARENT` splice Tag-1 supplements from `ZSTSUP01` or `ZSLVTL01` onto the shielded wire frames under the same chunk budget, emitting only the selected transparent fields (omitting script bytes when only `PQ_TRANSPARENT` is requested) while preserving shared `n + j` outpoint indices.
 
-For both range methods, repeated pool values select a pool once. Aligning with `lightwallet-protocol` v0.7.0 (`zcash/zips#1530`, `lightwalletd#649`) rather than Go lightwalletd v0.6.3 empty selections, every entry in `poolTypes` is validated first and any value outside `{1, 2, 3, 4, 5}` (including `POOL_TYPE_INVALID` (0) and unrecognized numeric values) fails with `INVALID_ARGUMENT` before checking support. When `LightdInfo.pqCompactSupport` is false, `GetBlockRange` rejects `PoolType::PQ_TRANSPARENT` (5) with `UNIMPLEMENTED` while `GetBlockRangeNullifiers` still ignores it; when `pqCompactSupport` is true, `GetBlockRange` serves `pqVin`, `pqVout`, and post-quantum-only transactions. `GetBlock` omits `pqVin` and `pqVout` when `pqCompactSupport` is false and populates them when true.
+For both range methods, repeated pool values select a pool once. As `lightwallet-protocol` v0.7.0 specifies and lightwalletd v0.7.0 does, every entry in `poolTypes` is validated first and any value outside `{1, 2, 3, 4, 5}` (including `POOL_TYPE_INVALID` (0) and unrecognized numeric values) fails with `INVALID_ARGUMENT` before checking support. When `LightdInfo.pqCompactSupport` is false, `GetBlockRange` rejects `PoolType::PQ_TRANSPARENT` (5) with `UNIMPLEMENTED` while `GetBlockRangeNullifiers` still ignores it; when `pqCompactSupport` is true, `GetBlockRange` serves `pqVin`, `pqVout`, and post-quantum-only transactions. `GetBlock` omits `pqVin` and `pqVout` when `pqCompactSupport` is false and populates them when true.
 
 A Sapling-only request includes transactions with Sapling outputs even when they have no Sapling spends. For those transactions, the response contains only the transaction’s position in the block, its ID, and its fee.
 
@@ -676,7 +676,7 @@ addresses when NU8 is absent from the admitted schedule or when wallet address
 indexing is unavailable. PostgreSQL supports only `light-wallet` on this
 service.
 
-The vendored `v0.7.0` schema (`refs/tags/v0.7.0`) incorporates `LightdInfo.pqTransparentSupport` (tag 19), `PqOutputData`, and `GetAddressUtxosReply.pq` (tag 7), as well as compact post-quantum fields (`CompactTx.pqVin` tag 10, `CompactTx.pqVout` tag 11, `CompactPqTxOut`, `PoolType.PQ_TRANSPARENT = 5`, and `LightdInfo.pqCompactSupport` tag 20). `LightdInfo.pqCompactSupport` is true whenever compact serving admits NU8 on the chain schedule, in both `light-wallet` and `wallet` presets, independently of `pqTransparentSupport`. [Schema provenance](../../crates/zinder-proto/proto/compat/lightwalletd/UPSTREAM.md).
+The vendored `v0.7.0` schema (`refs/tags/v0.7.0`) incorporates `LightdInfo.pqTransparentSupport` (tag 19), `PqOutputData`, and `GetAddressUtxosReply.pq` (tag 7), as well as compact post-quantum fields (`CompactTx.pqVin` tag 10, `CompactTx.pqVout` tag 11, `CompactPqTxOut`, `PoolType.PQ_TRANSPARENT = 5`, and `LightdInfo.pqCompactSupport` tag 20). `LightdInfo.pqCompactSupport` is true when the admitted schedule includes NU8, as the Mainnet and public Testnet schedules do, in both `light-wallet` and `wallet` presets, independently of `pqTransparentSupport`. [Schema provenance](../../crates/zinder-proto/proto/compat/lightwalletd/UPSTREAM.md).
 
 The output fields follow the ztreamer and wallet-libraries schemas.
 [ztreamer output contract](https://github.com/zcashlabs/ztreamer/blob/f15229d509e9a436b6502b8dc4e0f748c1c53924/crates/protocol/proto/lightwalletd/service.proto#L234-L258)
@@ -684,8 +684,8 @@ The output fields follow the ztreamer and wallet-libraries schemas.
 
 Bonsai checks `pqTransparentSupport` before revealing a receiver, reads full mined history
 with explicit start and end heights and empty `poolTypes`, and rechecks the
-tip hash. Its transaction decoder and the server still need to support the
-same NU8 wire format. [Bonsai history client](https://github.com/zakura-core/wallet-libraries/blob/e2c304b41257a7b01c84ec1d4ee73d2fe9dd0c63/librustzcash/zcash_client_backend/src/pq_transparent/history.rs#L141-L248).
+tip hash. Its transaction decoder and the server must support the same
+NU8 wire format. [Bonsai history client](https://github.com/zakura-core/wallet-libraries/blob/e2c304b41257a7b01c84ec1d4ee73d2fe9dd0c63/librustzcash/zcash_client_backend/src/pq_transparent/history.rs#L141-L248).
 
 Post-quantum inputs and outputs remain absent from `CompactTx.vin` and `CompactTx.vout` and appear only in `CompactTx.pqVin` and `CompactTx.pqVout` when selected (`PoolType.PQ_TRANSPARENT` in `GetBlockRange`/`GetMempoolTx`, or `GetBlock` with `pqCompactSupport = true`). `GetBlockRange` omits a transaction with nothing else left after the requested `poolTypes` apply, so a transaction that only moves post-quantum coins is absent from a `[TRANSPARENT]` or empty-`poolTypes` selection. Zinder never synthesizes a script for a post-quantum coin.
 
@@ -718,7 +718,7 @@ When suffixes overlap, the shortest matching suffix takes precedence, as in Go l
 
 Zinder omits an [opaque mempool entry](../architecture/wallet-data-plane.md#opaque-mempool-entries) because it carries no compact form. Its suffix still counts toward exclusion matching. `GetMempoolStream` and `GetTransaction` still return its raw bytes.
 
-Aligning with `lightwallet-protocol` v0.7.0 (`zcash/zips#1530`, `lightwalletd#649`) rather than Go lightwalletd v0.6.3 empty selections, a request containing `POOL_TYPE_INVALID` (0) or any unrecognized numeric value outside `{1, 2, 3, 4, 5}` anywhere in `poolTypes` fails with `INVALID_ARGUMENT` before checking `PoolType` 5 or sending any transaction; otherwise `PoolType` 5 returns `UNIMPLEMENTED` when `LightdInfo.pqCompactSupport` is false and emits `pqVin` and `pqVout` for pending post-quantum entries when true. See [native mempool paging](../architecture/wallet-data-plane.md#mempool) for the snapshot limits.
+As `lightwallet-protocol` v0.7.0 specifies and lightwalletd v0.7.0 does, a request containing `POOL_TYPE_INVALID` (0) or any unrecognized numeric value outside `{1, 2, 3, 4, 5}` anywhere in `poolTypes` fails with `INVALID_ARGUMENT` before checking `PoolType` 5 or sending any transaction; otherwise `PoolType` 5 returns `UNIMPLEMENTED` when `LightdInfo.pqCompactSupport` is false and emits `pqVin` and `pqVout` for pending post-quantum entries when true. See [native mempool paging](../architecture/wallet-data-plane.md#mempool) for the snapshot limits.
 
 ### `GetMempoolStream`
 

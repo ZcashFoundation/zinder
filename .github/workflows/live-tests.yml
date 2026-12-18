@@ -8,9 +8,8 @@ name: live-tests
 #     same schedule (deploy/zebra/regtest.toml, deploy/zakura/regtest.toml).
 #     The Zebra leg reads the indexer over plaintext and the Zakura leg over
 #     mutual TLS. Both legs must pass on a release commit.
-#   - the NU8 verifier runs whenever regtest does, against the Zebra
-#     8.0.0-rc.1 release candidate on the NU8 chain fixture's schedule
-#     (deploy/zebra/regtest-nu8.toml)
+#   - the NU8 verifier runs whenever regtest does, against Zebra 8.0.0
+#     on the NU8 chain fixture's schedule (deploy/zebra/regtest-nu8.toml)
 #   - testnet runs weekly against a hosted testnet node
 #   - mainnet is workflow_dispatch-only until runner topology and trigger
 #     ownership are settled.
@@ -354,8 +353,8 @@ jobs:
         if: failure()
         run: docker logs ${{ matrix.container }} 2>&1 | tail -n 100 || true
 
-  # Neither certified node runs an NU8 chain, so this job runs the Zebra
-  # release candidate that speaks the draft NU8 encoding the decoder pin reads.
+  # The certified nodes predate NU8, so this job runs Zebra 8.0.0, the release
+  # whose zebra-chain the decoder pins.
   # It loads the NU8 chain fixture, runs every outcome of
   # scripts/verify-nu8-regtest.sh against the Zinder built from this commit,
   # and then the live NU8 ingest tests on the chain the verifier leaves behind.
