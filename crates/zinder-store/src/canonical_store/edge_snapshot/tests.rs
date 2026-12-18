@@ -350,13 +350,13 @@ fn pre_baseline_signed_manifest_is_rejected_before_staging_copies_files() -> Tes
     baseline.validate_inventory()?;
     baseline.validate_store_config(&config)?;
 
-    let mut with_legacy_header = baseline.clone();
+    let mut with_legacy_header = valid_v1_signed_manifest(&source, &activations);
     with_legacy_header.files.push(SnapshotFile {
         path: format!("{CANONICAL}/store-header.bin"),
         bytes: 0,
         sha256: [0; 32],
     });
-    let mut with_legacy_segment = baseline.clone();
+    let mut with_legacy_segment = valid_v1_signed_manifest(&source, &activations);
     let old_segment =
         format!("{CANONICAL}/{SEGMENTS_DIR_NAME}/shielded/0000000000-0000000000.zshrng01");
     let legacy_segment =
