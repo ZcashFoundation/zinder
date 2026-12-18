@@ -596,11 +596,10 @@ impl NodeBackedLightWallet {
     ) -> Result<GrpcStream<lightwalletd::RawTransaction>, Status> {
         let reader = self.slot.capture();
         let epoch = reader.chain_epoch();
-        let receiver = parse_compat_receivable_address(
-            &filter.address,
-            epoch.network,
-            self.forwards_post_quantum_addresses(),
-        )?;
+        let receiver = parse_compat_receivable_address(&filter.address, epoch.network)?;
+        if receiver.is_post_quantum() {
+            require_post_quantum_support(self.forwards_post_quantum_addresses())?;
+        }
         let range = transparent_address_tx_history_request(
             &filter,
             receiver.lock_hash(),

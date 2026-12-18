@@ -986,7 +986,7 @@ where
             distinct_addresses.push((receiver.canonical_text(), lock_hash));
         }
         if post_quantum {
-            require_post_quantum_support(self.serves_post_quantum_addresses())?;
+            self.admit_post_quantum_lookup().await?;
         }
         let start_height = u32::try_from(request.start_height)
             .map_err(|_| Status::invalid_argument("startHeight exceeds u32"))?;
@@ -1039,8 +1039,10 @@ where
         let receiver = parse_compat_receivable_address(
             &filter.address,
             visible_tip_block.chain_epoch.network,
-            self.serves_post_quantum_addresses(),
         )?;
+        if receiver.is_post_quantum() {
+            self.admit_post_quantum_lookup().await?;
+        }
         let request = transparent_address_tx_history_request(
             filter,
             receiver.lock_hash(),
@@ -1054,8 +1056,10 @@ where
         .await
     }
 
-    fn serves_post_quantum_addresses(&self) -> bool {
-        self.wallet_address_index && self.query_api.serves_post_quantum_addresses()
+    /// Admits a post-quantum lookup by the answer `GetLightdInfo` advertises.
+    async fn admit_post_quantum_lookup(&self) -> Result<(), Status> {
+        let served = admitted_network_upgrades(&self.query_api, self.wallet_address_index).await?;
+        require_post_quantum_support(served.serves_post_quantum_addresses)
     }
 
     /// Sums confirmed coins at the visible epoch after admitting the addresses.
@@ -1091,7 +1095,7 @@ where
             .await
             .map_err(|error| status_from_query_error(&error))?;
         if post_quantum {
-            require_post_quantum_support(self.serves_post_quantum_addresses())?;
+            self.admit_post_quantum_lookup().await?;
         }
         let balance = self
             .query_api
@@ -1158,14 +1162,23 @@ const POST_QUANTUM_ADDRESS_UNIMPLEMENTED: &str = "this server does not answer lo
 fn parse_compat_receivable_address(
     text: &str,
     network: Network,
-    post_quantum_support: bool,
 ) -> Result<TransparentReceiver, Status> {
-    let receiver = parse_transparent_receiver(text, network)
-        .map_err(|error| Status::invalid_argument(error.to_string()))?;
-    if receiver.is_post_quantum() {
-        require_post_quantum_support(post_quantum_support)?;
-    }
-    Ok(receiver)
+    parse_transparent_receiver(text, network)
+        .map_err(|error| Status::invalid_argument(error.to_string()))
+}
+
+/// What `query_api` serves, without post-quantum lookups unless the adapter
+/// was admitted with a wallet address index.
+async fn admitted_network_upgrades(
+    query_api: &impl WalletQueryApi,
+    wallet_address_index: bool,
+) -> Result<ServedNetworkUpgrades, Status> {
+    let mut served = query_api
+        .served_network_upgrades()
+        .await
+        .map_err(|error| status_from_query_error(&error))?;
+    served.serves_post_quantum_addresses &= wallet_address_index;
+    Ok(served)
 }
 
 /// Refuses a valid post-quantum address with `UNIMPLEMENTED` on a backend
@@ -1313,13 +1326,7 @@ where
         adapter_support: bool,
         _view: WalletView,
     ) -> Result<ServedNetworkUpgrades, Status> {
-        let served = WalletQueryApi::served_network_upgrades(self)
-            .await
-            .map_err(|error| status_from_query_error(&error))?;
-        Ok(ServedNetworkUpgrades {
-            serves_post_quantum_addresses: adapter_support && served.serves_post_quantum_addresses,
-            ..served
-        })
+        admitted_network_upgrades(self, adapter_support).await
     }
 
     async fn get_transaction(
@@ -4123,7 +4130,7 @@ mod tests {
             .ok_or("malformed address must fail")?
             .to_string();
         let malformed_status =
-            super::parse_compat_receivable_address(malformed, Network::ZcashMainnet, false)
+            super::parse_compat_receivable_address(malformed, Network::ZcashMainnet)
                 .err()
                 .ok_or("malformed address must be rejected")?;
         assert_eq!(malformed_status.code(), tonic::Code::InvalidArgument);
@@ -4135,7 +4142,7 @@ mod tests {
             .ok_or("overlong address must fail")?
             .to_string();
         let overlong_status =
-            super::parse_compat_receivable_address(&overlong, Network::ZcashMainnet, false)
+            super::parse_compat_receivable_address(&overlong, Network::ZcashMainnet)
                 .err()
                 .ok_or("overlong address must be rejected")?;
         assert_eq!(overlong_status.code(), tonic::Code::InvalidArgument);

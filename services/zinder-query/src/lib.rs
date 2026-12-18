@@ -253,16 +253,6 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         None
     }
 
-    /// Returns whether the serving pair current now answers balance, history,
-    /// and unspent-output lookups for post-quantum keys from a wallet index
-    /// that covers every block that can hold a post-quantum coin.
-    ///
-    /// The default is `false`, so a query that does not derive its coverage
-    /// refuses these lookups.
-    fn serves_post_quantum_addresses(&self) -> bool {
-        false
-    }
-
     /// Returns the replacement depth the canonical writer admitted with the
     /// current serving pair, or `None` when its reader does not expose one.
     fn served_reorg_window_blocks(&self) -> Option<u32> {
@@ -288,10 +278,12 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     /// Returns the current serving pair's activation table and whether that
     /// same pair serves post-quantum address lookups.
     ///
-    /// A pair published between two separate reads could answer one of them,
-    /// so a reply that states both reads them here. Like
+    /// This is the only source of that support: a server advertises it and
+    /// admits each lookup from this answer, so a wrapper cannot advertise
+    /// lookups it refuses. Both fields come from one pair, because a pair
+    /// published between two reads could answer one of them. Like
     /// [`Self::network_upgrade_activations`], this does not keep the pair
-    /// readable for pins, and a wrapper delegates it.
+    /// readable for pins.
     async fn served_network_upgrades(&self) -> Result<ServedNetworkUpgrades, QueryError>;
 
     /// Reads the visible-tip block identity.
@@ -1100,8 +1092,9 @@ pub struct NetworkUpgradeSchedule {
 pub struct ServedNetworkUpgrades {
     /// Activation table the canonical writer admitted with the pair.
     pub activations: NetworkUpgradeActivations,
-    /// Whether the pair answers post-quantum address lookups, as
-    /// [`WalletQueryApi::serves_post_quantum_addresses`] describes.
+    /// Whether the pair answers balance, history, and unspent-output lookups
+    /// for post-quantum keys from a wallet index that covers every block that
+    /// can hold a post-quantum coin.
     pub serves_post_quantum_addresses: bool,
 }
 

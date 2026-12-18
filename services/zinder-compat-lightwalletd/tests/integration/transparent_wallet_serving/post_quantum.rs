@@ -13,7 +13,7 @@ use zinder_testkit::{NU8_ACTIVATION_HEIGHT, Nu8AddressAnswer, Nu8ChainState, Nu8
 
 use super::*;
 use crate::common::lookup_vectors::{
-    regtest_lookup_vectors, served_method_failures, transparent_method_failures,
+    assert_post_quantum_admission, regtest_lookup_vectors, transparent_method_failures,
 };
 
 const SPENT_ADDRESS: &str = "turegtest1tfskvad8h4e6w67rky9ftysqf20twdxntuld6cns4ak23c8ncxw823v8zvy0pe7ydm0dgdpzallq383x2qhn4scu";
@@ -949,31 +949,6 @@ async fn post_quantum_history_on_checkpointed_store_returns_failed_precondition_
     Ok(())
 }
 
-/// Checks that `adapter` withholds `pqTransparentSupport`, refuses a valid
-/// post-quantum address with `UNIMPLEMENTED`, and a malformed one with
-/// `INVALID_ARGUMENT`.
-async fn assert_post_quantum_unsupported(adapter: &WalletServingAdapter) -> Result<()> {
-    let lightd_info = adapter
-        .get_lightd_info(Request::new(lightwalletd::Empty {}))
-        .await?
-        .into_inner();
-    assert!(lightd_info.taddr_support);
-    assert!(!lightd_info.pq_transparent_support);
-    for (address, expected) in [
-        (UNSPENT_ADDRESS.to_owned(), Code::Unimplemented),
-        (format!("{UNSPENT_ADDRESS}!"), Code::InvalidArgument),
-    ] {
-        for (method, failure) in served_method_failures(adapter.clone(), &address).await? {
-            assert_eq!(
-                failure.as_ref().map(tonic::Status::code),
-                Some(expected),
-                "{method}: {failure:?}"
-            );
-        }
-    }
-    Ok(())
-}
-
 /// A wallet reader that does not declare the post-quantum lookups, as the
 /// PostgreSQL one does not, withholds support although its index is READY.
 #[tokio::test]
@@ -982,8 +957,34 @@ async fn a_wallet_reader_without_post_quantum_lookups_withholds_support() -> Res
     let activations = Nu8RegtestChain::load()?.activations().clone();
     let mut store = WalletServingStoreFixture::from_chain(&chain, &activations)?;
     let (adapter, _) = counting_utxo_adapter(&mut store, None)?;
-    assert_post_quantum_unsupported(&adapter).await
+    assert_post_quantum_admission(&adapter, UNSPENT_ADDRESS, false).await
 }
+
+/// A query wrapper advertises and admits lookups by one answer.
+///
+/// A generic adapter is not admitted with a wallet address index, so it
+/// withholds support although the wrapped pair serves the lookups.
+#[tokio::test]
+async fn a_wrapped_query_refuses_the_lookups_it_does_not_advertise() -> Result<()> {
+    let (chain, _, _) = pq_history_completeness_fixture()?;
+    let activations = Nu8RegtestChain::load()?.activations().clone();
+    let mut store = WalletServingStoreFixture::from_chain(&chain, &activations)?;
+    let slot = WalletServingPairSlot::new(take_pair(&mut store)?);
+    let query = WalletServingQuery::from_serving_pair_slot(slot);
+    let admitted = LightwalletdGrpcAdapter::from_admitted_compatibility_query(query.clone())?;
+    assert_post_quantum_admission(&admitted, UNSPENT_ADDRESS, true).await?;
+
+    let wrapper = DelegatingQuery(query);
+    let upgrades = wrapper.served_network_upgrades().await?;
+    assert!(upgrades.serves_post_quantum_addresses);
+    let generic = LightwalletdGrpcAdapter::new(wrapper);
+    assert_post_quantum_admission(&generic, UNSPENT_ADDRESS, false).await
+}
+
+#[derive(Clone)]
+struct DelegatingQuery(WalletServingQuery<()>);
+
+crate::common::delegate_wallet_query_api!(DelegatingQuery, 0);
 
 /// Support starts at the history floor that keeps the whole NU8 block.
 ///
@@ -1015,7 +1016,7 @@ async fn post_quantum_support_needs_history_from_the_nu8_block_on() -> Result<()
         .into_serving_store_fixture()?;
         let adapter = build_wallet_serving_adapter(&mut store)?;
         if !supported {
-            assert_post_quantum_unsupported(&adapter).await?;
+            assert_post_quantum_admission(&adapter, UNSPENT_ADDRESS, false).await?;
             continue;
         }
         let lightd_info = adapter
@@ -1078,7 +1079,8 @@ async fn lightd_info_takes_both_post_quantum_flags_from_one_pair() -> Result<()>
             WalletServingPairSlot::with_updater(Arc::new(pair), EpochPinRetention::default());
         let query = WalletServingQuery::from_serving_pair_slot(slot);
         *refresh.lock() = Some((updater, take_pair(&mut next)?));
-        assert_eq!(query.serves_post_quantum_addresses(), !scheduled);
+        let before_refresh = query.served_network_upgrades().await?;
+        assert_eq!(before_refresh.serves_post_quantum_addresses, !scheduled);
         let adapter = LightwalletdGrpcAdapter::from_admitted_compatibility_query(query)?;
 
         let lightd_info = adapter
@@ -1089,13 +1091,7 @@ async fn lightd_info_takes_both_post_quantum_flags_from_one_pair() -> Result<()>
         assert!(refresh.lock().is_none(), "the refresh did not run");
         assert_eq!(lightd_info.pq_transparent_support, scheduled);
         assert_eq!(lightd_info.pq_compact_support, scheduled);
-        for (method, failure) in served_method_failures(adapter, UNSPENT_ADDRESS).await? {
-            assert_eq!(
-                failure.map(|status| status.code()),
-                (!scheduled).then_some(Code::Unimplemented),
-                "{method}"
-            );
-        }
+        assert_post_quantum_admission(&adapter, UNSPENT_ADDRESS, scheduled).await?;
     }
     Ok(())
 }

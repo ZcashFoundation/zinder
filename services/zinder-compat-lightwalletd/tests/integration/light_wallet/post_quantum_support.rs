@@ -252,6 +252,34 @@ async fn supported_lookups_are_forwarded_and_replies_carry_the_post_quantum_lock
     Ok(())
 }
 
+/// Advertisement and admission follow the same probe answer on every method.
+#[tokio::test]
+async fn each_address_method_admits_what_the_probe_answer_advertises() -> Result<()> {
+    let tip = served_tip(1)?;
+    let probed = ProbedFixture::start(
+        ProbeAnswer::Refused(-5),
+        &schedule_through_nu8()?,
+        [
+            method("getaddressutxos").reply_with(move |_| utxos_at(tip, &json!([]))),
+            method("getaddresstxids").reply_with(|_| RpcReply::result(json!([]))),
+        ],
+    )?;
+    for (answer, supported) in [
+        (ProbeAnswer::Refused(-5), false),
+        (ProbeAnswer::Balance, true),
+        (ProbeAnswer::Refused(-32_601), false),
+    ] {
+        assert_eq!(probed.advertised_after(answer).await?, supported);
+        crate::common::lookup_vectors::assert_post_quantum_admission(
+            &probed.fixture.adapter,
+            &lookup_string(),
+            supported,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// A transparent address the node cannot read is a node fault, so the status
 /// does not name post-quantum support.
 #[tokio::test]

@@ -1579,11 +1579,6 @@ where
             .chain_epoch_id_for_pin(pin, chain_epoch_id)
     }
 
-    fn serves_post_quantum_addresses(&self) -> bool {
-        self.serving_pair_slot
-            .with_ephemeral(|pair| pair.serves_post_quantum_addresses())
-    }
-
     fn canonical_history_bounds(&self) -> Option<zinder_core::CanonicalHistoryBounds> {
         Some(
             self.serving_pair_slot
