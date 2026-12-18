@@ -1,0 +1,7 @@
+kind: changed
+body: 'Rename `ChainEpochPin` (in `zinder-core` and re-exported by `zinder-client`) to `VisibleTipPin`, rename `zinder_proto::wire::chain_epoch_pin_message` and `chain_epoch_pin_from_message` to `visible_tip_pin_message` and `visible_tip_pin_from_message`, and rename `zinder_postgres::PostgresCanonicalReader` to `PostgresSnapshotReader`. `ErrorReason::ChainEpochPinUnavailable` and `CHAIN_EPOCH_PIN_UNAVAILABLE` keep their names. Stored data, schemas, and wire bytes are unchanged, so no store rebuild is required; callers of the renamed Rust types or wire helpers must update their imports.'
+time: 2026-12-18T20:39:00Z
+custom:
+    Bump: major
+    PR: "1444"
+    Upgrade: compatible
