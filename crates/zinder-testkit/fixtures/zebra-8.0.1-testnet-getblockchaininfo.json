@@ -12,7 +12,7 @@
     "size_on_disk": 0,
     "commitments": 0,
     "bestblockhash": "05a60a92d99d85997cce3b87616c089f6124d7342af37106edc76126334a2c38",
-    "estimatedheight": 3680724,
+    "estimatedheight": 3682380,
     "chainSupply": {
       "chainValue": 0.0,
       "chainValueZat": 0,
@@ -51,6 +51,12 @@
       },
       {
         "id": "ironwood",
+        "chainValue": 0.0,
+        "chainValueZat": 0,
+        "monitored": false
+      },
+      {
+        "id": "fdldf",
         "chainValue": 0.0,
         "chainValueZat": 0,
         "monitored": false
@@ -116,6 +122,11 @@
       "77190ad9": {
         "name": "NU7",
         "activationheight": 4465026,
+        "status": "pending"
+      },
+      "42e13092": {
+        "name": "NU8",
+        "activationheight": 4726000,
         "status": "pending"
       }
     },

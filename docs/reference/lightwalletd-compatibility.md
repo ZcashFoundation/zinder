@@ -281,7 +281,7 @@ Go lightwalletd v0.6.3 leaves `CompactTx.fee` unset for every transaction. A cli
 
 ### `CompactTx` field 10
 
-`lightwallet-protocol` `v0.7.0` assigns `CompactTx` field 10 to `pqVin`. Zkool's ZSA build already uses field 10 for [`issuances`](https://github.com/hhanh00/zkool2/blob/4ec0b5cb35ec60aac3c96550c79d9e2f01c4b55a/protos/compact_formats.proto#L48). It decodes each post-quantum input as an issuance with an empty issuer key, and its scanner then [stops with an invalid issuer key error](https://github.com/hhanh00/zkool2/blob/4ec0b5cb35ec60aac3c96550c79d9e2f01c4b55a/rust/src/warp/sync/shielded.rs#L336-L337), so that build cannot sync past a block whose compact data includes `pqVin`. Zinder writes field 10 only for version 7 transactions with post-quantum inputs, so the conflict arises only on networks where NU8 is active.
+`lightwallet-protocol` `v0.7.0` assigns `CompactTx` field 10 to `pqVin`. Zkool's ZSA build already uses field 10 for [`issuances`](https://github.com/hhanh00/zkool2/blob/4ec0b5cb35ec60aac3c96550c79d9e2f01c4b55a/protos/compact_formats.proto#L48). It decodes each post-quantum input as an issuance with an empty issuer key, and its scanner then [stops with an invalid issuer key error](https://github.com/hhanh00/zkool2/blob/4ec0b5cb35ec60aac3c96550c79d9e2f01c4b55a/rust/src/warp/sync/shielded.rs#L336-L337), so that build cannot sync past a block whose compact data includes `pqVin`. Zinder writes field 10 only for version 7 transactions with post-quantum inputs, so the conflict arises from NU8 activation, at block 3,685,000 on Mainnet and 4,726,000 on Testnet.
 
 ### `GetBlockRange` and `GetBlockRangeNullifiers`
 
@@ -500,8 +500,8 @@ forwards the node's value, so the estimate is as current as the node.
 
 | Certified runtime | Reported fee, with estimator version 0 |
 | --- | --- |
-| Zebra 7.3.0 | Mainnet: 5,000 before block 3,590,000 and 1,000 from it. Testnet and Regtest: 1,000 at every height. |
-| Zakura 1.9.1 | 1,000 at every height on every network. |
+| Zebra 8.0.1 | Mainnet: 5,000 before block 3,590,000 and 1,000 from it. Testnet and Regtest: 1,000 at every height. |
+| Zakura 1.10.2 | 1,000 at every height on every network. |
 
 Both runtimes report Revision 2 on a Regtest chain below NU7, where zingolib's Regtest schedule gives 5,000. The live NU7 test records that as a known divergence, requires 1,000 with estimator version 0 from NU7 on both runtimes, and rejects any other fee below NU7. A node that still reports 5,000 after `FEE_REDUCTION_HEIGHT` makes wallets overpay by a factor of five, because they price at the reported fee, but it does not make them fail.
 
@@ -866,8 +866,8 @@ The vendored protocol and the images the parity suite runs are:
 - `lightwallet-protocol` `v0.7.0` (`release/v0.7.0`, `f32801f231d57228546f4b237b5fdb10cbb7854b`);
 - `lightwalletd` `v0.7.0` (`b29ac5601d822012cbabff05ad0bb7e337187a6d`), which serves `lightwallet-protocol` `v0.7.0` and parses the version-6 and version-7 transactions of NU6.3 and NU8;
 - `electriccoinco/lightwalletd:v0.7.0@sha256:7b85f1503cccbe3f20715f13252b540fe7e411f359c590f84ee93e7047edbbfe`;
-- `docker.io/zfnd/zebra:7.3.0@sha256:c1c46dc115a080ac9c760da3d279038e5f108b58929c5c97c70c4a3a3ffc4d9e`, started on Regtest with `deploy/zebra/regtest.toml`, which activates every upgrade through NU7 (see [Regtest through NU7](../runbooks/testing.md#regtest-through-nu7));
-- `docker.io/zakuracore/zakura:1.9.1@sha256:99e7b901dd61b0dc27fb2d418697a496f72a8a139d780540a738c3f4ce8553c6`, started on Regtest with `deploy/zakura/regtest.toml`, which uses the same schedule.
+- `docker.io/zfnd/zebra:8.0.1@sha256:1b8419d93d1457eb21696d58d615ac1113ecab26c10208ce1768530408b609ad`, started on Regtest with `deploy/zebra/regtest.toml`, which activates every upgrade through NU7 and leaves NU8 pending (see [Regtest through NU7](../runbooks/testing.md#regtest-through-nu7));
+- `docker.io/zakuracore/zakura:1.10.2@sha256:e5e128082b2eaadd486fdd76651e3ed18f2b4cafa9a4a5efa7c938eab698215f`, started on Regtest with `deploy/zakura/regtest.toml`, which uses the same schedule.
 
 A release needs the parity suite to pass with both node images. The [differential parity suite](../runbooks/testing.md#differential-parity-suite) also runs on the NU8 chain fixture. Its `KNOWN_DIVERGENCES` list separates deliberate differences, each stated in a section of this page, from gaps that an issue fixes. The deliberate differences are the Regtest `chainName`, `GetBlock` by hash, [invalid script addresses](#invalid-transparent-addresses), and refusing a range above the tip before sending any block. The test setup is in [Testing](../runbooks/testing.md).
 

@@ -22,7 +22,7 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 MINING_SCRIPT = ROOT / 'scripts/mine-live-regtest.sh'
-NODE_IMAGE = 'docker.io/zfnd/zebra:7.3.0@sha256:c1c46dc115a080ac9c760da3d279038e5f108b58929c5c97c70c4a3a3ffc4d9e'
+NODE_IMAGE = 'docker.io/zfnd/zebra:8.0.1@sha256:1b8419d93d1457eb21696d58d615ac1113ecab26c10208ce1768530408b609ad'
 MINER_ADDRESS = 'tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx'
 SERVICES = {'index': 5, 'serve': 8}
 NODE_RELAY_PORT = (32, 39232)

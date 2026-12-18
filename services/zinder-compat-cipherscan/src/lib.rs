@@ -205,7 +205,7 @@ const CIPHERSCAN_VALUE_POOL_IDS: [&str; 6] = [
     "lockbox",
 ];
 /// Known transparent lockbox pools that only some nodes report: the ZIP 1018
-/// FDLDF lockbox, which Zebra 8 reports and Zakura 1.9.1 does not.
+/// FDLDF lockbox, which Zebra reports from version 8 and Zakura 1.9.1 does not.
 const OPTIONAL_CIPHERSCAN_VALUE_POOL_IDS: [&str; 1] = ["fdldf"];
 const VALUE_POOL_TOTALS_UNAVAILABLE: &str = "One or more monitored value-pool totals are unavailable, so incomplete supply fields are null.";
 const UNKNOWN_VALUE_POOL_SEMANTICS_UNAVAILABLE: &str = "The current value-pool response contains a non-zero pool whose shielded semantics are unknown to Cipherscan.";
@@ -21496,8 +21496,8 @@ mod tests {
         ("lockbox", 400),
     ];
 
-    /// Zakura 1.9.1 reports six value pools, and Zebra 8 adds the ZIP 1018
-    /// FDLDF lockbox as a seventh.
+    /// Zakura 1.9.1 reports six value pools. Both certified nodes add the
+    /// ZIP 1018 FDLDF lockbox as a seventh.
     fn known_value_pools(
         fdldf_zat: Option<u64>,
     ) -> Result<Vec<chain::ChainValuePool>, CipherscanRestError> {

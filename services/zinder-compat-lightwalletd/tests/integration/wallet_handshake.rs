@@ -115,7 +115,7 @@ fn fixture(height: u64) -> (LightdInfo, TreeState) {
     let (branch, pending_name, pending_height) = if height == 139 {
         ("37a5165b", "NU7", 140)
     } else {
-        ("77190ad9", "", 0)
+        ("77190ad9", "NU8", 100_000)
     };
     (
         LightdInfo {

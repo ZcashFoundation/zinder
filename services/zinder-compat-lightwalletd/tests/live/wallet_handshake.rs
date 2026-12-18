@@ -28,7 +28,7 @@ use zinder_testkit::{
 use crate::{CanonicalReaderSlot, LightwalletdGrpcAdapter};
 
 use super::handshake_predicates::{
-    HANDSHAKE_HEIGHTS, IRONWOOD_ACTIVATION, NU7_ACTIVATION, check_handshake,
+    HANDSHAKE_HEIGHTS, IRONWOOD_ACTIVATION, NU7_ACTIVATION, NU8_ACTIVATION, check_handshake,
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -55,10 +55,14 @@ async fn wallets_accept_the_server_across_activation() -> Result<()> {
     )?;
     source.probe_capabilities().await?;
     let activations = Arc::new(source.fetch_network_upgrade_activations().await?);
-    for (name, height) in [("NU6.3", IRONWOOD_ACTIVATION), ("NU7", NU7_ACTIVATION)] {
+    for (name, height) in [
+        ("NU6.3", IRONWOOD_ACTIVATION),
+        ("NU7", NU7_ACTIVATION),
+        ("NU8", NU8_ACTIVATION),
+    ] {
         ensure!(
             activations.activation_height_by_name(name) == Some(BlockHeight::new(height)),
-            "Regtest through NU7 requires {name} at height {height}"
+            "the live Regtest schedule requires {name} at height {height}"
         );
     }
 

@@ -10,6 +10,8 @@ use zinder_proto::compat::lightwalletd::{LightdInfo, TreeState};
 pub(crate) const SAPLING_ACTIVATION: u32 = 1;
 pub(crate) const IRONWOOD_ACTIVATION: u32 = 6;
 pub(crate) const NU7_ACTIVATION: u32 = 140;
+/// Pending on the live Regtest schedule: no test mines this far.
+pub(crate) const NU8_ACTIVATION: u32 = 100_000;
 pub(crate) const HANDSHAKE_HEIGHTS: [u32; 3] =
     [NU7_ACTIVATION - 1, NU7_ACTIVATION, NU7_ACTIVATION + 1];
 
@@ -55,7 +57,7 @@ pub(crate) fn check_handshake(
     let pending = if height < NU7_ACTIVATION {
         ("NU7", u64::from(NU7_ACTIVATION))
     } else {
-        ("", 0)
+        ("NU8", u64::from(NU8_ACTIVATION))
     };
     ensure!(
         (reply.upgrade_name.as_str(), reply.upgrade_height) == pending,

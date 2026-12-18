@@ -2190,7 +2190,7 @@ check_e16() {
   note E16 "$count ZIP 233 NSM transactions ($total_nsm zat removed from circulation)"
 }
 
-not_run[E9]="run the Zebra 7.3.0 and Zakura 1.9.1 live suites in the Testing runbook"
+not_run[E9]="run the Zebra 8.0.1 and Zakura 1.10.2 live suites in the Testing runbook"
 not_run[E10]="covered offline; the NU8 Regtest node schedules no upgrade this build cannot decode"
 checkpoint_count=0
 last_checkpoint=""
