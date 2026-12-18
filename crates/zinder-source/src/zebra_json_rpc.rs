@@ -369,7 +369,8 @@ pub struct ZebraJsonRpcSourceOptions {
     ///
     /// A call waits for a free slot for at most its own timeout, then fails
     /// with [`SourceError::NodeUnavailable`] without contacting the node.
-    /// Upstream-health probes use a separate slot.
+    /// Upstream-health probes and the post-quantum support probe each use a
+    /// separate slot.
     pub max_concurrent_requests: NonZeroU32,
 }
 
@@ -1183,7 +1184,11 @@ impl ZebraJsonRpcSource {
             SUPPORT_PROBE_SCHEME,
             &SUPPORT_PROBE_COMMITMENT,
         );
-        let _slot = self.admit(NodeCallLane::Shared, method.as_str()).await?;
+        // A probe the node never answers runs for a whole request timeout, so
+        // it holds neither a wallet call's slot nor the readiness probe's.
+        let _slot = self
+            .admit(NodeCallLane::SupportProbe, method.as_str())
+            .await?;
         self.call_decoding_admitted(
             method,
             positional_params([json!({ "addresses": [address] })])?,

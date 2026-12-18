@@ -985,25 +985,57 @@ async fn a_wallet_reader_without_post_quantum_lookups_withholds_support() -> Res
     assert_post_quantum_unsupported(&adapter).await
 }
 
-/// History that starts above NU8 leaves post-quantum coins out of the index.
+/// Support starts at the history floor that keeps the whole NU8 block.
+///
+/// The stored history starts at height 2, and the first post-quantum coin is
+/// in that block. An index that starts one block above NU8 can miss a coin.
+/// One that starts at NU8, or one block below it, holds every coin.
 #[tokio::test]
-async fn history_that_starts_above_nu8_withholds_post_quantum_support() -> Result<()> {
-    let (chain, _) = checkpointed_pq_history_fixture()?;
-    let upgrades = Nu8RegtestChain::load()?
-        .activations()
-        .activations()
-        .iter()
-        .cloned()
-        .map(|upgrade| zinder_core::NetworkUpgradeActivation {
-            activation_height: BlockHeight::new(1),
-            ..upgrade
-        })
-        .collect();
-    let activations = NetworkUpgradeActivations::new(Network::ZcashRegtest, upgrades)?;
-    let mut store = CanonicalWriterFixture::publish(
-        &CanonicalBaseline::new(&chain).with_history_floor(BlockHeight::new(1)),
-        &activations,
-    )?
-    .into_serving_store_fixture()?;
-    assert_post_quantum_unsupported(&build_wallet_serving_adapter(&mut store)?).await
+async fn post_quantum_support_needs_history_from_the_nu8_block_on() -> Result<()> {
+    let (chain, address) = checkpointed_pq_history_fixture()?;
+    for (nu8_height, supported) in [(1, false), (2, true), (3, true)] {
+        let upgrades = Nu8RegtestChain::load()?
+            .activations()
+            .activations()
+            .iter()
+            .cloned()
+            .map(|upgrade| {
+                let height = if upgrade.name == "NU8" { nu8_height } else { 1 };
+                zinder_core::NetworkUpgradeActivation {
+                    activation_height: BlockHeight::new(height),
+                    ..upgrade
+                }
+            })
+            .collect();
+        let activations = NetworkUpgradeActivations::new(Network::ZcashRegtest, upgrades)?;
+        let mut store = CanonicalWriterFixture::publish(
+            &CanonicalBaseline::new(&chain).with_history_floor(BlockHeight::new(1)),
+            &activations,
+        )?
+        .into_serving_store_fixture()?;
+        let adapter = build_wallet_serving_adapter(&mut store)?;
+        if !supported {
+            assert_post_quantum_unsupported(&adapter).await?;
+            continue;
+        }
+        let lightd_info = adapter
+            .get_lightd_info(Request::new(lightwalletd::Empty {}))
+            .await?
+            .into_inner();
+        assert!(lightd_info.pq_transparent_support, "NU8 at {nu8_height}");
+        // The coin is created in the first stored block and spent in the next.
+        let history = adapter
+            .get_taddress_transactions(Request::new(transparent_history_filter(
+                address.clone(),
+                2,
+                3,
+            )))
+            .await?
+            .into_inner()
+            .map(|row| row.map(|transaction| transaction.height))
+            .collect::<Result<Vec<_>, _>>()
+            .await?;
+        assert_eq!(history, [2, 3], "NU8 at {nu8_height}");
+    }
+    Ok(())
 }

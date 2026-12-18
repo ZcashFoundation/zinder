@@ -47,7 +47,10 @@ the node verification the probe runs first. Every node verification a reader
 shares with its readiness probe also uses that slot: the light-wallet schedule
 check and each broadcast endpoint's verification, whether a request or the
 probe starts it. Calls that hold every shared slot therefore never delay a
-readiness probe.
+readiness probe. The post-quantum support probe of light-wallet serving has a
+slot of its own too. It can run for a whole request timeout, so in the shared
+budget it could hold up a wallet's call, and in the readiness slot it could
+hold up readiness.
 [Configuration](../reference/configuration.md#the-node-sections) gives the
 default and the sizing rule.
 

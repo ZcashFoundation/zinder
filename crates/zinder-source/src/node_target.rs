@@ -197,7 +197,7 @@ pub struct NodeTarget {
     ///
     /// Calls beyond it wait for a free slot, for at most their own timeout.
     /// Upstream-health probes use a separate slot, so a saturated budget
-    /// never fails readiness.
+    /// never fails readiness. The post-quantum support probe uses another.
     pub max_concurrent_requests: NonZeroU32,
     /// Resolved upstream-health probe configuration.
     ///
