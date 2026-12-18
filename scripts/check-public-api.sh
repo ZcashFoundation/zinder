@@ -23,7 +23,9 @@ cd "$repo_root"
 breaking_change_status=100
 
 status=0
-cargo semver-checks --baseline-rev "$base_rev" --release-type minor --all-features \
+# Unset CARGO_TARGET_DIR so cargo-semver-checks keeps the current and baseline
+# rustdoc JSON outputs separate instead of reusing the same target/doc file.
+env -u CARGO_TARGET_DIR cargo semver-checks --baseline-rev "$base_rev" --release-type minor --all-features \
   -p zinder-core -p zinder-proto -p zinder-client || status=$?
 [[ "$status" -eq "$breaking_change_status" ]] || exit "$status"
 
