@@ -2278,15 +2278,25 @@ chain of steps there, and requires the current set in the database itself.
 
 **PostgreSQL.** The schema owner runs `zinder migrate apply` with
 `storage.postgres.migrate_url` or `migrate_url_path`. It upgrades the
-canonical store first and then the wallet schema, and prints one line for
-each. Every transaction assumes the role that owns that schema's
-`store_header`, so the migrate role is a member of the canonical owner role
-and of the wallet's `SchemaOwner`. The canonical store's step runs this way:
+canonical store first and then, in a deployment that
+[keeps a wallet on PostgreSQL](#inspecting-with-zinder-migrate), the wallet
+schema, and prints one line for each. Every transaction assumes the role
+that owns that schema's `store_header`, so the migrate role is a member of
+the canonical owner role and, in such a deployment, of the wallet's
+`SchemaOwner`. Every transaction also turns `row_security` off for itself. A
+row-level security policy that would filter the owner's rows, as under
+`FORCE ROW LEVEL SECURITY`, therefore fails the statement and the step,
+which never counts or copies a filtered subset. Remove the policy, or stop
+forcing it on the owner, and run the command again. The canonical store's
+step runs this way:
 
 1. In one transaction, end the canonical and mempool writer leases, lock
    `store_header`, insert the step's `schema_migrations` row, create the
-   table, and give it the source table's grants. From that commit, writers of
-   the earlier release cannot commit, and its readers stop serving.
+   table, and make its grants equal the source table's: it revokes whatever
+   the owner's default privileges granted on the new table, then repeats
+   each of the source table's grants, with its grant option. From that
+   commit, writers of the earlier release cannot commit, and its readers
+   stop serving.
 2. Copy the rows in batches. Each batch commits with its progress in the
    ledger.
 3. In one transaction, check the row count, finish the ledger row, and record
@@ -2297,7 +2307,7 @@ ledger, and writer fence, and the same three transactions:
 
 1. In one transaction, end the projector's term in `wallet_writer_fence`,
    lock `store_header`, insert the step's `schema_migrations` row, create the
-   table, and give it the source table's grants. The owner writes the fence
+   table, and make its grants equal the source table's. The owner writes the fence
    row whether or not a projector ever claimed it, so it waits for a first
    claim in progress. Every wallet write locks that row and checks its term
    in the same transaction, so from that commit the running projector cannot
@@ -2341,8 +2351,8 @@ adds `rehearsal_settled_block`, a copy of `settled_block_hash`.
 ### Inspecting with `zinder migrate`
 
 `zinder migrate status` and `zinder migrate plan` print this decision in the
-inspector role: for the canonical store, and on PostgreSQL also for the
-wallet schema. Every `zinder` binary includes them,
+inspector role: for the canonical store, and also for the wallet schema in a
+deployment that keeps a wallet on PostgreSQL. Every `zinder` binary includes them,
 and the release archive check fails one that does not.
 
 ```bash
@@ -2352,7 +2362,16 @@ zinder migrate plan --data-dir /var/lib/zinder
 
 Both commands load configuration the same way as `zinder index`: `--config`,
 then `ZINDER_*` variables, then `--data-dir`. They need `network.name` and the
-store location, and nothing else:
+store location, and nothing else.
+
+All three `zinder migrate` commands decide whether the deployment keeps a
+wallet on PostgreSQL as the supervisor does. The profile is `--preset`, else
+`deployment.profile`, else `wallet`, and on PostgreSQL only the `wallet`
+profile runs the projector and reads the wallet schema. Under `light-wallet`
+or `explorer`, no command resolves `wallet.postgres.*`, connects to the
+wallet schema, or reports it, so the canonical schema may carry any name,
+including the wallet schema's default, and the migrate role needs only the
+canonical owner role. Pass `--preset` wherever `zinder index` gets it.
 
 - On RocksDB they inspect `storage.path`, or `<data_dir>/canonical`, through
   `RocksDbCanonicalStore::observe_schema`, which reads the
@@ -2372,7 +2391,8 @@ store location, and nothing else:
   describes. Without them the read fails: the command exits 1 with nothing on
   stdout, and never reports the schema as empty or open. A schema dropped
   after inspection's snapshot is a concurrent change, never a denied grant.
-- On PostgreSQL they then inspect `wallet.postgres.schema` the same way,
+- Under the `wallet` profile on PostgreSQL they then inspect
+  `wallet.postgres.schema` the same way,
   through `wallet.postgres.read_url*`, or
   `storage.postgres.read_url*` when the wallet has none. The same grant rules
   apply to that schema. A wallet schema that does not exist yet reads as
@@ -2402,15 +2422,16 @@ deployment runs an owner job yet, so a PostgreSQL report names the
 `owner_command` actor.
 
 `status --json` prints the status document above for the canonical store,
-unchanged and in its key order. On PostgreSQL the document has one more
-member, `wallet`, last: the wallet schema's status document, with the same
-keys and `"identity": "wallet"`. A RocksDB document has no `wallet` member.
-`status` prints a short text summary, and `plan` its plan; on PostgreSQL each
-prints the canonical store's block, an empty line, and the wallet schema's
-block. `apply` prints `Upgraded the canonical store to schema N.` or
-`The canonical store needs no upgrade.`, and then the same line for
-`the wallet schema`. When the canonical upgrade fails, `apply` exits before
-it touches the wallet. Both text forms describe only
+unchanged and in its key order. Where the deployment keeps a wallet on
+PostgreSQL, the document has one more member, `wallet`, last: the wallet
+schema's status document, with the same keys and `"identity": "wallet"`. No
+other document has a `wallet` member.
+`status` prints a short text summary, and `plan` its plan; with a wallet on
+PostgreSQL each prints the canonical store's block, an empty line, and the
+wallet schema's block. `apply` prints `Upgraded the canonical store to schema N.` or
+`The canonical store needs no upgrade.`, and then, with a wallet on
+PostgreSQL, the same line for `the wallet schema`. When the canonical upgrade
+fails, `apply` exits before it touches the wallet. Both text forms describe only
 whether this candidate binary admits the store's schema. A `Scope` line in
 each says so, and says that inspection checks neither the store's inventory
 nor runtime readiness. The readiness effect in `plan` follows that scope:
@@ -3416,10 +3437,18 @@ the [canonical ledger's shape](#postgresql-schema-admission-inspection).
 `render_wallet_schema_ddl` writes both with the tables, and only
 `SchemaOwner` may change them. Both runtime roles hold `SELECT` on them and
 nothing else: the DDL revokes every other privilege that a default-privilege
-grant gave a non-owner role on the two tables. Every open,
+grant gave a non-owner role on the two tables, by the name the server's
+catalog lists it under, so PostgreSQL 17's `MAINTAIN` goes with the rest.
+Every open,
 every reader refresh, and every build start admits the header and the ledger
 in the same transaction that then reads `wallet_control`. A projector's claim
-of `wallet_writer_fence` admits them again in the claiming transaction. A missing or empty schema is a
+of `wallet_writer_fence` admits them again in the claiming transaction.
+One query decides the common case, and only while both are ordinary tables
+without row-level security, as for a
+[retained canonical snapshot](#postgresql-runtime-admission). On
+any other wallet the full inspection decides with `row_security` off, so a
+policy that would hide an unfinished step from the projector or a reader
+fails its open and its claim instead. A missing or empty schema is a
 wallet that is yet to be built: the projector creates it, and readers wait. A
 schema that `SchemaOwner` created in advance needs no DDL from the projector,
 which also checks that every table in `WALLET_REQUIRED_TABLES` exists.

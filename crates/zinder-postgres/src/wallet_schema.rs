@@ -443,15 +443,18 @@ fn render_wallet_tables_ddl(wallet: &str, network: Network) -> String {
 ///
 /// [`render_wallet_role_grants_ddl`] gives the wallet writer `INSERT`,
 /// `UPDATE`, `DELETE`, and `TRUNCATE` on every table the owner creates later
-/// in the schema. An owner that creates the wallet's tables again after it
-/// applied those grants would otherwise hand the writer both tables.
+/// in the schema, and an operator's own default privileges can grant more,
+/// such as PostgreSQL 17's `MAINTAIN`. An owner that creates the wallet's
+/// tables again after such grants would otherwise hand the writer both
+/// tables. Each privilege is revoked by the name the catalog lists it under,
+/// so none a newer server adds is left.
 fn render_owner_written_tables_ddl(wallet: &str) -> String {
     format!(
         "DO $zinder$
 DECLARE granted record;
 BEGIN
     FOR granted IN
-        SELECT DISTINCT c.relname, g.grantee
+        SELECT DISTINCT c.relname, g.grantee, g.privilege_type
         FROM pg_catalog.pg_class c
         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
         CROSS JOIN LATERAL pg_catalog.aclexplode(c.relacl) g
@@ -461,8 +464,8 @@ BEGIN
           AND g.privilege_type <> 'SELECT'
     LOOP
         EXECUTE pg_catalog.format(
-            'REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON %I.%I FROM %s',
-            '{wallet}', granted.relname,
+            'REVOKE %s ON %I.%I FROM %s',
+            granted.privilege_type, '{wallet}', granted.relname,
             CASE granted.grantee WHEN 0 THEN 'PUBLIC'
                 ELSE pg_catalog.quote_ident(pg_catalog.pg_get_userbyid(granted.grantee)) END);
     END LOOP;

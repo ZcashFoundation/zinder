@@ -13,6 +13,10 @@
 //!    row, and records the new schema in the header. A wallet's
 //!    `wallet_control` row records it in the same transaction.
 //!
+//! Every transaction runs as the store's owner with `row_security` off, so a
+//! row-level security policy that would filter the owner's rows fails the
+//! step instead of shortening what it counts and copies.
+//!
 //! An interrupted step stays recorded. The next run continues after the last
 //! row the new table holds.
 
@@ -258,8 +262,9 @@ fn schema_support(store: UpgradedStore) -> SchemaSupport {
 /// in place, and continues a step an earlier run left unfinished.
 ///
 /// The role must be a member of the role that owns the store's tables. Every
-/// statement runs as that owner, and a new table gets the grants its source
-/// table has.
+/// statement runs as that owner with `row_security` off, so a row-level
+/// security policy that would filter the owner's rows fails the step. A new
+/// table gets exactly the grants its source table has.
 ///
 /// # Errors
 ///
@@ -499,7 +504,14 @@ impl StepRun<'_> {
 
 impl StepScope {
     /// Runs the rest of `txn` as the role that owns the store's header table,
-    /// so every table of the store keeps one owner.
+    /// so every table of the store keeps one owner, and with `row_security`
+    /// off.
+    ///
+    /// Every step transaction starts here. A row-level security policy that
+    /// applies to the owner, as under `FORCE ROW LEVEL SECURITY`, would
+    /// otherwise filter the rows a step counts and copies, and the step
+    /// would publish a partial table. With the setting off, a statement such
+    /// a policy would filter fails instead.
     async fn assume_owner_in_txn(&self, txn: &Transaction<'_>) -> Result<(), PostgresStoreError> {
         let row = txn
             .query_typed_one(
@@ -512,9 +524,11 @@ impl StepScope {
             .await
             .map_err(|error| self.store.sql(&error))?;
         let owner: String = row.get(0);
-        txn.batch_execute(&format!("SET LOCAL ROLE {owner}"))
-            .await
-            .map_err(|error| self.store.sql(&error))
+        txn.batch_execute(&format!(
+            "SET LOCAL row_security = off; SET LOCAL ROLE {owner}"
+        ))
+        .await
+        .map_err(|error| self.store.sql(&error))
     }
 
     /// Takes the owner's locks in their fixed order and ends the store's
@@ -560,7 +574,11 @@ impl StepScope {
         Ok(())
     }
 
-    /// Creates the step's table with the grants its source table has.
+    /// Creates the step's table with exactly the grants its source table
+    /// has.
+    ///
+    /// The owner's default privileges can grant more on a new table than the
+    /// source table carries, so the grants creation made are revoked first.
     async fn create_table_in_txn(
         &self,
         txn: &Transaction<'_>,
@@ -576,15 +594,22 @@ impl StepScope {
         txn.batch_execute(&format!("CREATE TABLE {schema}.{target} ({columns})"))
             .await
             .map_err(|error| self.store.sql(&error))?;
-        let grants = txn
+        // The revocations sort first. Each names one privilege the catalog
+        // lists, so the statement holds on every server version.
+        let statements = txn
             .query_typed(
-                "SELECT pg_catalog.format('GRANT %s ON %I.%I TO %s', g.privilege_type, $1, $3, \
+                "SELECT pg_catalog.format( \
+                     CASE WHEN c.relname = $3 THEN 'REVOKE %s ON %I.%I FROM %s CASCADE' \
+                          WHEN g.is_grantable THEN 'GRANT %s ON %I.%I TO %s WITH GRANT OPTION' \
+                          ELSE 'GRANT %s ON %I.%I TO %s' END, \
+                     g.privilege_type, $1, $3, \
                      CASE g.grantee WHEN 0 THEN 'PUBLIC' \
                          ELSE pg_catalog.quote_ident(pg_catalog.pg_get_userbyid(g.grantee)) END) \
                  FROM pg_catalog.pg_class c \
                  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
                  CROSS JOIN LATERAL pg_catalog.aclexplode(c.relacl) g \
-                 WHERE n.nspname = $1 AND c.relname = $2 AND g.grantee <> c.relowner",
+                 WHERE n.nspname = $1 AND c.relname IN ($2, $3) AND g.grantee <> c.relowner \
+                 ORDER BY c.relname = $3 DESC",
                 &[
                     (schema, Type::TEXT),
                     (source, Type::TEXT),
@@ -593,8 +618,8 @@ impl StepScope {
             )
             .await
             .map_err(|error| self.store.sql(&error))?;
-        for grant in grants {
-            txn.batch_execute(grant.get(0))
+        for statement in statements {
+            txn.batch_execute(statement.get(0))
                 .await
                 .map_err(|error| self.store.sql(&error))?;
         }

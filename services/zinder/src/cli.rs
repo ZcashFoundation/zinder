@@ -89,9 +89,15 @@ pub enum MigrateCommand {
 ///
 /// The store, engine, and network come from the same configuration
 /// `zinder index` and the readers load. `status` and `plan` read PostgreSQL
-/// through the canonical and wallet reader URLs only.
+/// through the canonical and wallet reader URLs only. The wallet schema is
+/// part of a command only where the deployment keeps a wallet on PostgreSQL,
+/// which the `wallet` preset alone does.
 #[derive(Clone, Debug, Args)]
 pub struct MigrateScopeArgs {
+    /// Deployment preset (`light-wallet`, `wallet`, `explorer`), as passed
+    /// to `zinder index`. Without it, `deployment.profile` decides.
+    #[arg(long)]
+    pub preset: Option<Preset>,
     /// Base data directory from which the canonical store path derives.
     #[arg(long = "data-dir")]
     pub data_dir: Option<PathBuf>,
