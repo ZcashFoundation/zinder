@@ -135,6 +135,14 @@ impl PostQuantumLookup {
     pub fn shared_canonical(&self) -> Arc<str> {
         Arc::clone(&self.canonical)
     }
+
+    /// Consumes the lookup and returns its canonical string as an owned copy.
+    ///
+    /// Use [`Self::shared_canonical`] to keep the string without copying it.
+    #[must_use]
+    pub fn into_canonical(self) -> String {
+        self.canonical.as_ref().to_owned()
+    }
 }
 
 /// Why [`parse_post_quantum_lookup`] refused a string.

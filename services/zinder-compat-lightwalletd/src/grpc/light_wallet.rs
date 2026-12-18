@@ -1566,22 +1566,48 @@ impl HttpBody for ReservedUtxoBody {
 mod tests {
     use super::*;
 
-    /// Bytes the rows of one unspent-output body keep at the row cap, at
-    /// each stage the response slot covers: the node rows with the replies
-    /// built from them, then the replies with their encoded message.
+    /// Fields of an unspent output whose encoded size depends on their value.
+    #[derive(Clone, Copy)]
+    struct ScalarFields {
+        output_index: u32,
+        value_zat: u64,
+        first_height: u32,
+        scheme: u8,
+    }
+
+    /// Bytes one unspent-output body keeps at the row cap, at each stage the
+    /// response slot covers: the node rows with the replies built from them,
+    /// then the replies with their encoded message.
     ///
-    /// Every row has the widest field encodings of its receiver kind.
-    /// Post-quantum rows are the largest, and the encoded size limit ends
-    /// their reply before the row cap does.
+    /// Post-quantum rows are the largest. The encoded size limit ends their
+    /// reply before the row cap does, so the smallest scalar fields fit the
+    /// most replies and keep the most bytes.
     #[test]
     fn a_utxo_body_at_the_row_cap_stays_within_its_documented_bytes()
     -> Result<(), Box<dyn std::error::Error>> {
+        let rows = crate::DEFAULT_MAX_LIGHTWALLETD_ADDRESS_UTXOS.get();
+        let smallest = ScalarFields {
+            output_index: 0,
+            value_zat: 0,
+            first_height: 1,
+            scheme: 1,
+        };
+        let widest = ScalarFields {
+            output_index: i32::MAX.unsigned_abs(),
+            value_zat: 21_000_000 * 100_000_000,
+            first_height: u32::MAX - rows,
+            scheme: u8::MAX,
+        };
         let script = zebra_chain::transparent::Address::from_pub_key_hash(
             zebra_chain::parameters::NetworkKind::Mainnet,
             [0xff; 20],
         );
-        let rows = u32_to_usize(crate::DEFAULT_MAX_LIGHTWALLETD_ADDRESS_UTXOS.get());
-        assert_eq!(replies_within_body_budget(&script.into(), rows)?, rows);
+        for scalars in [smallest, widest] {
+            assert_eq!(
+                replies_within_body_budget(&script.into(), scalars, rows)?,
+                u32_to_usize(rows)
+            );
+        }
 
         // Networks differ in the length of their lookup strings.
         for network in [
@@ -1589,50 +1615,79 @@ mod tests {
             zinder_core::Network::ZcashTestnet,
             zinder_core::Network::ZcashRegtest,
         ] {
-            let post_quantum = parse_transparent_receiver(
-                &zinder_core::wire::encode_post_quantum_lookup(network, u8::MAX, &[0xff; 32]),
-                network,
-            )?;
-            assert!(replies_within_body_budget(&post_quantum, rows)? < rows);
+            let undefined_scheme = ScalarFields {
+                scheme: 0,
+                ..smallest
+            };
+            let [most, common, fewest] = [undefined_scheme, smallest, widest].map(|scalars| {
+                let lookup = zinder_core::wire::encode_post_quantum_lookup(
+                    network,
+                    scalars.scheme,
+                    &[0xff; 32],
+                );
+                replies_within_body_budget(
+                    &parse_transparent_receiver(&lookup, network)?,
+                    scalars,
+                    rows,
+                )
+            });
+            let (most, common, fewest) = (most?, common?, fewest?);
+            assert!(
+                fewest < common && common <= most && most < u32_to_usize(rows),
+                "{network:?} fits {fewest}, {common}, and {most} replies"
+            );
         }
         Ok(())
     }
 
-    /// Builds the replies of `rows` outputs of `receiver`, one per height,
+    /// Bytes an allocation of `capacity` keeps: the allocator adds a header
+    /// of 8 bytes and rounds up to 16.
+    fn allocated_bytes(capacity: usize) -> usize {
+        if capacity == 0 {
+            0
+        } else {
+            (capacity + 8).next_multiple_of(16)
+        }
+    }
+
+    /// Builds the replies of `rows` outputs of `receiver`, 1,000 per height,
     /// checks the bytes they keep, and returns how many replies fit.
     fn replies_within_body_budget(
         receiver: &TransparentReceiver,
-        rows: usize,
+        scalars: ScalarFields,
+        rows: u32,
     ) -> Result<usize, Box<dyn std::error::Error>> {
         use prost::Message as _;
         use zinder_query::MAX_FORWARDED_UTXO_RESPONSE_BYTES;
 
-        let row_cap = u32::try_from(rows)?;
-        let node_rows: Vec<SourceTransparentUnspentOutput> = (0..row_cap)
+        let node_rows: Vec<SourceTransparentUnspentOutput> = (0..rows)
             .map(|row| SourceTransparentUnspentOutput {
                 receiver: receiver.clone(),
                 outpoint: zinder_core::TransparentOutPoint {
                     transaction_id: zinder_core::TransactionId::from_bytes([0xff; 32]),
-                    output_index: i32::MAX.unsigned_abs(),
+                    output_index: scalars.output_index,
                 },
-                value_zat: 21_000_000 * 100_000_000,
-                block_height: BlockHeight::new(u32::MAX - row_cap + row),
+                value_zat: scalars.value_zat,
+                block_height: BlockHeight::new(scalars.first_height + row / 1_000),
             })
             .collect();
         // Rows of one receiver share its lookup string, so a row owns no heap
         // bytes beyond itself.
         let node_bytes = node_rows.capacity() * size_of::<SourceTransparentUnspentOutput>();
 
-        let replies = utxo_page_replies(node_rows, row_cap, rows)?;
+        let replies = utxo_page_replies(node_rows, rows, u32_to_usize(rows))?;
         let reply_count = replies.len();
         let reply_bytes = replies.capacity() * size_of::<lightwalletd::GetAddressUtxosReply>()
             + replies
                 .iter()
                 .map(|reply| {
-                    reply.address.capacity()
-                        + reply.txid.capacity()
-                        + reply.script.capacity()
-                        + reply.pq.as_ref().map_or(0, |pq| pq.commitment.capacity())
+                    allocated_bytes(reply.address.capacity())
+                        + allocated_bytes(reply.txid.capacity())
+                        + allocated_bytes(reply.script.capacity())
+                        + reply
+                            .pq
+                            .as_ref()
+                            .map_or(0, |pq| allocated_bytes(pq.commitment.capacity()))
                 })
                 .sum::<usize>();
         let encoded_bytes = lightwalletd::GetAddressUtxosReplyList {
@@ -1642,7 +1697,7 @@ mod tests {
 
         let held = (node_bytes + reply_bytes).max(reply_bytes + encoded_bytes);
         assert!(
-            u64::try_from(held)? <= MAX_FORWARDED_UTXO_RESPONSE_BYTES * 7 / 8,
+            u64::try_from(held)? <= MAX_FORWARDED_UTXO_RESPONSE_BYTES * 15 / 16,
             "a body at the row cap keeps {held} bytes: {node_bytes} node rows, \
              {reply_count} replies of {reply_bytes} bytes, {encoded_bytes} encoded"
         );

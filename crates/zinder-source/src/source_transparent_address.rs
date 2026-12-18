@@ -81,7 +81,9 @@ impl TransparentAddressLookup {
                 TransparentReceiver::Script(address) => address.to_string().into(),
                 TransparentReceiver::PostQuantum(lookup) => lookup.shared_canonical(),
             };
-            distinct.insert(canonical_text, receiver);
+            // A repeated address keeps the first receiver, whose text the key
+            // shares.
+            distinct.entry(canonical_text).or_insert(receiver);
             if distinct.len() > MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES {
                 return Err(TransparentAddressLookupError::TooManyAddresses);
             }
@@ -378,22 +380,25 @@ fn checked_payee<'lookup>(
         hex::decode(script_hex).map_err(|_| SourceError::SourceProtocolMismatch {
             reason: "getaddressutxos returned a script that is not hex",
         })?;
-    let canonical_text: Arc<str> = if has_post_quantum_lookup_prefix(address_text) {
-        parse_post_quantum_lookup(address_text, lookup.network())
-            .map_err(|_| SourceError::SourceProtocolMismatch {
+    let post_quantum;
+    let script_address;
+    let canonical_text = if has_post_quantum_lookup_prefix(address_text) {
+        post_quantum = parse_post_quantum_lookup(address_text, lookup.network()).map_err(|_| {
+            SourceError::SourceProtocolMismatch {
                 reason: "getaddressutxos returned an invalid post-quantum lookup string",
-            })?
-            .shared_canonical()
+            }
+        })?;
+        post_quantum.canonical()
     } else {
-        parse_transparent_address(address_text)
+        script_address = parse_transparent_address(address_text)
             .map_err(|_| SourceError::SourceProtocolMismatch {
                 reason: "getaddressutxos returned an invalid transparent address",
             })?
-            .to_string()
-            .into()
+            .to_string();
+        &script_address
     };
     let receiver = lookup
-        .receiver(&canonical_text)
+        .receiver(canonical_text)
         .ok_or(SourceError::SourceProtocolMismatch {
             reason: "getaddressutxos returned an output of an address the lookup does not hold",
         })?;
@@ -807,7 +812,11 @@ mod tests {
             Network::ZcashTestnet,
             Network::ZcashRegtest,
         ] {
-            let receivers = (0..u32::try_from(MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES)?)
+            // Every address is parsed twice, so each key has a duplicate with
+            // its own string.
+            let keys = u32::try_from(MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES)?;
+            let receivers = (0..keys)
+                .chain(0..keys)
                 .map(|key| {
                     let mut commitment = [0; 32];
                     commitment[..4].copy_from_slice(&key.to_le_bytes());
@@ -822,6 +831,10 @@ mod tests {
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let lookup = TransparentAddressLookup::new(network, receivers)?;
+            assert_eq!(
+                lookup.address_count(),
+                MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES
+            );
             let mut held = size_of_val(&*lookup.receivers);
             for (text, receiver) in &lookup.receivers {
                 let TransparentReceiver::PostQuantum(key) = receiver else {
