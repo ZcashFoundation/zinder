@@ -130,6 +130,12 @@ that decodes never takes that path.
 - A version 7 transaction uses an unregistered or reserved bundle type, or a bundle variant other than 0.
 - A version 7 post-quantum output uses a format and scheme pair other than format 0, scheme 1 (Bonsai). The decoder identifies the pair only when replacing it with a defined pair lets the transaction decode. A transaction whose bytes still fail to decode is malformed.
 
+The decoder steps over an unregistered bundle's payloads by their declared
+lengths only to name its type. It does not return the rest of the transaction,
+because ZIP 248 leaves a bundle's effects digest to the ZIP that registers the
+bundle. Without that digest the transaction has no computable ID, so the
+block's Merkle root cannot be checked.
+
 The decoder applies the pinned library's version 7 transaction rules, which
 its parser leaves to the caller, and refuses a transaction that is not a
 coinbase but spends the null outpoint. Each
@@ -151,6 +157,9 @@ A version 7 transaction adds facts that earlier versions lack:
   commitment instead of a script.
 - Post-quantum inputs spend outpoints. The decoder lists them apart from
   script inputs.
+- The transparent bundle encodes a lock time only when the transaction has a
+  script or post-quantum transparent input. A non-final sequence number on
+  either kind of input enables it.
 - The fee is explicit: the negated value of the fee bundle.
 - Any ZIP 233 NSM removal (bundle type 6) is explicit: the negated value of
   its value pool delta, carried separately from the paid fee.
