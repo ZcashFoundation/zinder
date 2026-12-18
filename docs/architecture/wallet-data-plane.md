@@ -2,9 +2,9 @@
 
 <!-- description: Learn which queries ChainIndex and WalletIndex support, how reads stay consistent, and which work belongs in the wallet. -->
 
-This page describes what the native `zinder.v1.chain.ChainIndex` and `zinder.v1.wallet.WalletIndex` gRPC services return and the rules a client can rely on: which reads agree with each other, how ranges and pages are bounded, and which errors to handle. It is for developers who build a wallet backend or SDK against `zinder-query`. Clients of the lightwalletd protocol use `zinder-lightwalletd` instead, described in [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md).
+Use `ChainIndex` for blocks, events, and broadcasts. Use `WalletIndex` for transparent address history and spend tracking. The [Rust quickstart](../reference/integration-surfaces.md#quickstart) reads a snapshot. For a lightwalletd wallet, see [CompactTxStreamer](../reference/lightwalletd-compatibility.md) instead.
 
-Zinder serves public chain data. Keys, trial decryption, note and account state, and transaction building stay in the wallet, as [Overview](overview.md) explains. The reasons for this API shape are recorded in [ADR-0014](../adrs/0014-consumer-neutral-wallet-data-plane.md) and [ADR-0015](../adrs/0015-wallet-runtime-composition.md). Capability strings are listed in [Capabilities](../reference/capabilities.md), and error reasons with their retry rules in [Error vocabulary](../reference/error-vocabulary.md).
+Your wallet keeps its keys, scans for notes, and builds transactions. Check [server capabilities](../reference/capabilities.md) before requesting optional data, and use [error reasons](../reference/error-vocabulary.md) to decide when to retry.
 
 ## How reads stay consistent
 
@@ -269,7 +269,7 @@ Pin each range to one snapshot and [resume on one branch](#resume-a-range-on-one
 
 ## Handle forks with FollowBlocks
 
-Use `ChainIndex.FollowBlocks` on `main` to keep a local copy of the chain up to date. If a fork replaces blocks, the server tells you how far to rewind. For an app that only needs the ranges that changed, [subscribe to chain events](chain-events.md).
+Use `ChainIndex.FollowBlocks` to keep a local copy of the chain up to date. If a fork replaces blocks, the server tells you how far to rewind. For an app that only needs the ranges that changed, [subscribe to chain events](chain-events.md).
 
 Call `FollowBlocks(start, family)` with the first height to apply or a checkpoint the stream issued earlier. The stream stays open and sends four kinds of steps.
 
@@ -291,6 +291,8 @@ An upgrade hold lets `FollowBlocks` continue on the last decodable chain. A reor
 A stream holds one of the process's compact-block stream places, described under [compact blocks](#compact-blocks), while it reads blocks and until the client has read every step it queued, including the failure that ends it. A caught-up stream holds none and reads again when its reader publishes a new chain epoch. A stream that opens while every place is taken fails with `RESOURCE_EXHAUSTED` and `COMPACT_BLOCK_STREAM_LIMIT_REACHED`. A later pass waits for a place and keeps sending `Idle` steps while it waits. An open stream also counts against its client's block-range quota until it closes, and an excess stream fails with `UNAVAILABLE` and `BLOCK_RANGE_ADMISSION_REFUSED`.
 
 ## Authenticate a shielded scan
+
+For a Rust example, see [how to choose a trusted block and verify a range](../reference/verified-scans.md).
 
 A server can leave a note commitment unchanged while altering the ciphertext
 a wallet needs to recognize the payment. Checking the tree state alone
@@ -369,7 +371,16 @@ noncompact spend digest if it has spends, and the memo and noncompact
 output digests if it has outputs. Each action bundle adds its memo and
 noncompact digests, one flags byte, and its eight-byte balance. A version
 5 Orchard bundle also adds its 32-byte anchor. Version 6 permits Ironwood.
-A block requiring an unsupported transaction opening fails the scan.
+
+If a block has shielded activity, even a transparent version 7 transaction
+requires an opening. Zinder cannot produce that opening, so
+`CompactBlockWitnesses` returns `FAILED_PRECONDITION` with the reason
+[`ENDPOINT_CAPABILITY_UNAVAILABLE`](../reference/error-vocabulary.md#failed_precondition).
+This can happen even when the server advertises
+`chain.read.compact_block_witnesses_v1`. Any range that includes the same
+block will fail. This limit affects authenticated scans only. Wallets can
+still request [post-quantum compact data](../reference/post-quantum.md#scan-without-sending-an-address)
+over lightwalletd.
 
 ### Range limits and recovery
 

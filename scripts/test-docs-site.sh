@@ -45,10 +45,16 @@ reject() {
 
 reject 'site sources have changed' env -u DOCS_SITE_ALLOW_DIRTY scripts/build-docs-site.sh .tmp/out
 export DOCS_SITE_ALLOW_DIRTY=1
+export MDBOOK_OUTPUT__HTML__SEARCH__CHAPTER='{"architecture/block-index.md":{"enable":false}}'
 unset DOCS_SITE_HOSTNAME
 scripts/check-docs-nav.sh
 scripts/build-docs-site.sh .tmp/out >build.log
 grep -Fq 'property="og:image" content="/assets/' .tmp/out/index.html
+grep -Fq 'index.html#home' .tmp/out/docs/searchindex-*.js
+if grep -Fq 'architecture/block-index.html' .tmp/out/docs/searchindex-*.js; then
+  echo 'The search index includes a chapter excluded from search' >&2
+  exit 1
+fi
 cp .tmp/out/docs/architecture/block-index.html original.html
 cp .tmp/out/assets/zinder-social-card-1200x630.png original.png
 sed -i 's/^# Blocks /# Transactions /' docs/architecture/block-index.md

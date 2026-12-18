@@ -1,8 +1,6 @@
 # Readiness
 
-This page lists what each Zinder runtime reports on its health and readiness
-endpoints, what every readiness cause means, and what you should do about it.
-It is for operators who wire probes and alerts or who triage an incident.
+Use `/healthz` to check whether the process is alive and `/readyz` to decide whether it can accept traffic. To check for stalled sync, compare the served height with the node’s tip.
 
 Each runtime serves these routes on its operational endpoint,
 `ops.listen_addr`:
@@ -14,9 +12,7 @@ Each runtime serves these routes on its operational endpoint,
 | `/status` | Public JSON summary of readiness, build identity, and known served heights. | 200 while the process answers HTTP. |
 | `/metrics` | Prometheus metrics. See [Metrics](metrics.md). | 200 |
 
-A live process is not always ready. A writer can be alive while it catches
-up, and a reader can be alive while it cannot attest the chain view it would
-serve. Point liveness probes at `/healthz` and load balancers at `/readyz`.
+A writer can be alive while it catches up. Check the [readiness cause](#readiness-causes) before restarting a process.
 
 The operational endpoint serves without authentication. Keep it private, as
 [Service operations](../architecture/service-operations.md#security-boundary)
@@ -316,7 +312,7 @@ snapshot for up to 30 seconds while it loads the next one.
 | Cause | When |
 | --- | --- |
 | `starting` | Until startup finishes. With `node.health.addr` set, also until the first successful health probe. |
-| `storage_unavailable` | Ingest is [reconnecting to PostgreSQL](../runbooks/deploying.md#stateless-readers-on-postgresql). It retries in the same process. |
+| `storage_unavailable` | Ingest is [reconnecting to PostgreSQL](../runbooks/shared-index.md). It retries in the same process. |
 | `syncing` | During fresh construction, while trailing the node, when the certified mempool snapshot trails the tip for 30 seconds, or when a replacement has waited 30 seconds for certification. |
 | `node_unavailable` | The active node fails. During following, ingest keeps its state and retries. During construction, see the failover conditions below. |
 | `upstream_not_ready` | The `[node.health]` probe reports the node not synchronized. |
