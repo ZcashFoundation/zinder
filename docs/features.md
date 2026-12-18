@@ -32,13 +32,15 @@ A wallet can [scan compact blocks for post-quantum payments](reference/post-quan
 
 ## Deployment profiles
 
-[On one host](runbooks/deploying.md), RocksDB keeps the index on local disk. To [share the index across hosts](runbooks/shared-index.md), use PostgreSQL and object storage. The same preset can serve different APIs depending on where you keep the index.
+[On one host](runbooks/deploying.md), RocksDB keeps the index on local disk. To [share the index across hosts](runbooks/shared-index.md), use PostgreSQL and object storage. The APIs available with each preset depend on the storage engine.
 
 | Preset | RocksDB | PostgreSQL |
 | --- | --- | --- |
 | `light-wallet` | Lightwalletd with transparent lookups forwarded to the node | Lightwalletd and the native chain API |
 | `wallet` (default) | Lightwalletd, native chain and wallet APIs, and local transparent history | Native chain and wallet APIs only |
 | `explorer` | Everything in `wallet` plus explorer queries, analytics, and Cipherscan | A [subset of explorer queries](reference/integration-surfaces.md#explorer-and-analytics-backends) only |
+
+**Use RocksDB for `WalletIndex` in production.** The PostgreSQL `wallet` preset serves native queries, but its wallet index [hasn’t passed the performance checks](adrs/0004-storage-and-deployment-topologies.md#decision). For a shared lightwalletd service, choose `light-wallet`.
 
 <a id="built-for-reliability-and-verification"></a>
 

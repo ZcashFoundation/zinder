@@ -269,7 +269,7 @@ Pin each range to one snapshot and [resume on one branch](#resume-a-range-on-one
 
 ## Handle forks with FollowBlocks
 
-Use `ChainIndex.FollowBlocks` on `main` to keep a local copy of the chain up to date. If a fork replaces blocks, the server tells you how far to rewind. For an app that only needs the ranges that changed, [subscribe to chain events](chain-events.md).
+Use `ChainIndex.FollowBlocks` to keep a local copy of the chain up to date. If a fork replaces blocks, the server tells you how far to rewind. For an app that only needs the ranges that changed, [subscribe to chain events](chain-events.md).
 
 Call `FollowBlocks(start, family)` with the first height to apply or a checkpoint the stream issued earlier. The stream stays open and sends four kinds of steps.
 

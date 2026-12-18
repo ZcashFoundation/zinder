@@ -4,7 +4,7 @@
 
 To serve wallets in a new region, add a reader there. One writer follows the chain for all readers, so each new host can serve existing history without repeating the initial sync.
 
-This guide uses **`light-wallet`** for lightwalletd and the native `ChainIndex` API. The default `wallet` preset on PostgreSQL serves native queries only. [Compare the presets](../features.md#deployment-profiles) if you need local address history or explorer analytics.
+This guide uses **`light-wallet`** for lightwalletd and the native `ChainIndex` API. The default `wallet` preset on PostgreSQL serves native queries only. For production `WalletIndex` traffic, [use `wallet` on RocksDB](../features.md#deployment-profiles).
 
 ## What goes in the bucket?
 

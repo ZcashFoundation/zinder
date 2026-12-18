@@ -18,7 +18,7 @@ On a single host, [choose a preset](../runbooks/deploying.md#step-1-choose-a-pre
 | On one host with `rocksdb` | The writers and readers share a disk or a Kubernetes `ReadWriteOnce` volume. All three presets work here. |
 | Across hosts with `postgres` | One writer updates PostgreSQL and puts settled blocks in object storage. New readers can start in other regions without building another index. |
 
-For a shared lightwalletd service, [deploy `light-wallet` readers](../runbooks/shared-index.md). For native wallet queries, use `wallet`. Check [which APIs each preset exposes](../features.md#deployment-profiles) before choosing a storage engine.
+For a shared lightwalletd service, [deploy `light-wallet` readers](../runbooks/shared-index.md). For production `WalletIndex` queries, use [`wallet` on RocksDB](../features.md#deployment-profiles).
 
 See [deployment examples](../../deploy/README.md), [host sizing](../runbooks/deploying.md#step-3-size-your-host), and [the storage decision](../adrs/0004-storage-and-deployment-topologies.md).
 

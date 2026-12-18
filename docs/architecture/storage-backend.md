@@ -2659,9 +2659,9 @@ privilege. The statements fail on a schema that already has any of the
 tables, so an existing store never gains a header. Opening a constructed
 store runs no DDL.
 
-A schema without a header, which includes every one created by a 0.x
-release, is refused with `REBUILD_REQUIRED`. Build a fresh PostgreSQL
-canonical store and any dependent projections in a new schema. Keep the
+If an existing store lacks a header, Zinder returns `REBUILD_REQUIRED`.
+Build the canonical store and each dependent projection in fresh PostgreSQL
+schemas. Keep the
 previous schema, segment blobs, and projections together for rollback.
 Schedule downtime to drain traffic, switch the writer and readers together,
 and check readiness before restoring traffic. Roll back by switching all

@@ -31,6 +31,8 @@ Follow all the steps in the release notes that apply to your deployment. A migra
 | `projection-rebuild` | [Rebuild the affected wallet store or explorer views](initial-sync.md#rebuild-a-refused-wallet-store) from the chain index. |
 | `canonical-rebuild` | [Build a fresh chain index](initial-sync.md#when-the-canonical-schema-changes) and new projections. Drain traffic before switching all roles together. |
 
+If the chain index has no store header, Zinder returns `REBUILD_REQUIRED`. An in-place migration can’t add the missing header. [Rebuild the index and its projections](initial-sync.md#when-the-canonical-schema-changes) in fresh directories or empty PostgreSQL schemas. Keep the old stores for rollback.
+
 For a migration, the storage engine determines who updates the schema.
 
 - **RocksDB** writers perform supported [schema upgrades](../architecture/storage-backend.md#running-a-schema-step) at startup. [Verify your backup](private-backups.md) before restarting.
@@ -40,6 +42,6 @@ For a migration, the storage engine determines who updates the schema.
 
 1. Restart with the new release. For systemd and Compose, use the [VM upgrade steps](deploying-on-a-vm.md#upgrade-restart-and-roll-back).
 2. Check [readiness](../reference/readiness.md) and confirm that the served height follows the node. Test a wallet read before routing traffic.
-3. If an upgrade invalidates event cursors, [take a new snapshot and cursor together](../architecture/chain-events.md#start-from-a-snapshot) before resuming payment tracking.
+3. After rebuilding the chain index, [take a new snapshot and cursor together](../architecture/chain-events.md#start-from-a-snapshot) before resuming payment tracking. The new index rejects [`FollowBlocks` checkpoints](../architecture/wallet-data-plane.md#follow-blocks) from the previous store. Restart the stream at the first height you need to apply.
 
 If you need to roll back, stop the new processes first. Restore the previous binary with its matching stores and configuration unless the release notes confirm you can reuse the upgraded stores.

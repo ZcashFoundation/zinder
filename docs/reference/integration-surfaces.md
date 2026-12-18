@@ -59,7 +59,7 @@ WebZjs requests binary gRPC-Web by default. If your SDK supports binary server s
 
 ## Native gRPC clients
 
-Use `ChainIndex` for blocks, events, mempool queries, and broadcasts. Use `WalletIndex` for transparent address history and to find out which transaction spent an output. The `wallet` preset serves both APIs on either storage engine. On PostgreSQL, `light-wallet` serves only `ChainIndex` on the native port.
+Use `ChainIndex` for blocks, events, mempool queries, and broadcasts. Use `WalletIndex` for transparent address history and to find out which transaction spent an output. The `wallet` preset serves both APIs on either storage engine. [Use RocksDB for production `WalletIndex` traffic](../features.md#deployment-profiles). On PostgreSQL, `light-wallet` serves only `ChainIndex` on the native port.
 
 With a local native server, check the network and request ten compact blocks.
 
