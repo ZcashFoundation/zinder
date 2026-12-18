@@ -1591,7 +1591,7 @@ pub enum QueryError {
 
     /// No current or retained epoch of this reader has the pinned visible
     /// tip.
-    #[error("chain-epoch pin is unavailable: {pin:?}")]
+    #[error("visible-tip pin is unavailable: {pin:?}")]
     VisibleTipPinUnavailable {
         /// Requested pin.
         pin: VisibleTipPin,
