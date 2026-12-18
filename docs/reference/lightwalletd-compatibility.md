@@ -672,6 +672,10 @@ The same decision sets the flag and admits each lookup:
 | RocksDB `light-wallet` | The admitted schedule includes NU8 and the node answered the last support probe with a balance. Zinder forwards the lookups to that node. |
 | PostgreSQL | Never. Zinder does not forward these lookups from a PostgreSQL deployment, whatever its node supports. |
 
+One `GetLightdInfo` reply takes `pqTransparentSupport` and `pqCompactSupport`
+from the same served state, so a schedule change during the call cannot give a
+reply that mixes the two schedules.
+
 The support probe sends the node a `getaddressbalance` for a post-quantum
 address no wallet holds, when the server starts and then every 60 seconds.
 Support starts false, and only a balance turns it on. Any JSON-RPC error, or a

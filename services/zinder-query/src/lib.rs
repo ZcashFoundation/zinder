@@ -285,6 +285,15 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     /// delegates both methods, so it keeps the wrapped query's retention.
     async fn network_upgrade_activations(&self) -> Result<NetworkUpgradeActivations, QueryError>;
 
+    /// Returns the current serving pair's activation table and whether that
+    /// same pair serves post-quantum address lookups.
+    ///
+    /// A pair published between two separate reads could answer one of them,
+    /// so a reply that states both reads them here. Like
+    /// [`Self::network_upgrade_activations`], this does not keep the pair
+    /// readable for pins, and a wrapper delegates it.
+    async fn served_network_upgrades(&self) -> Result<ServedNetworkUpgrades, QueryError>;
+
     /// Reads the visible-tip block identity.
     async fn visible_tip_block(
         &self,
@@ -1084,6 +1093,16 @@ pub struct NetworkUpgradeSchedule {
     pub chain_epoch: ChainEpoch,
     /// Activation table the canonical writer admitted with that pair.
     pub activations: NetworkUpgradeActivations,
+}
+
+/// What one serving pair serves across network upgrades.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServedNetworkUpgrades {
+    /// Activation table the canonical writer admitted with the pair.
+    pub activations: NetworkUpgradeActivations,
+    /// Whether the pair answers post-quantum address lookups, as
+    /// [`WalletQueryApi::serves_post_quantum_addresses`] describes.
+    pub serves_post_quantum_addresses: bool,
 }
 
 /// The visible tip and the Unix time in its header, read from one pair for a

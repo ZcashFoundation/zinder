@@ -35,6 +35,7 @@ use zinder_core::{
     },
 };
 use zinder_proto::compat::lightwalletd::{self, EncodedBlock, LIGHTWALLETD_PROTOCOL_VERSION};
+use zinder_query::ServedNetworkUpgrades;
 use zinder_runtime::{Readiness, WalletRpcMetricsLayer};
 use zinder_store::{
     CompactBlockSpliceSelection, EncodedCompactBlockRange, EncodedCompactBlockRangeRequest,
@@ -491,12 +492,22 @@ impl BlockMethods {
     /// stale-tip limit does not refuse it: `estimatedHeight` reaches at least
     /// the undecodable block instead, which reports the served tip as behind
     /// the chain rather than as its tip.
-    pub(crate) async fn lightd_info<Reads: CompactBlockReads>(
+    ///
+    /// `served_upgrades` reads the schedule and post-quantum address support
+    /// from one served state, so the reply's flags never describe two. It
+    /// runs after the tip read: a later state can only carry the same or a
+    /// newer admitted schedule, and revisions never change activations at or
+    /// below the tip they were admitted at.
+    pub(crate) async fn lightd_info<Reads, Served>(
         &self,
         reads: &Reads,
         transparent_address_support: bool,
-        post_quantum_address_support: bool,
-    ) -> Result<lightwalletd::LightdInfo, Status> {
+        served_upgrades: impl FnOnce(Reads::View) -> Served + Send,
+    ) -> Result<lightwalletd::LightdInfo, Status>
+    where
+        Reads: CompactBlockReads,
+        Served: Future<Output = Result<ServedNetworkUpgrades, Status>> + Send,
+    {
         let upgrade_park = self
             .serving_readiness
             .as_ref()
@@ -505,10 +516,10 @@ impl BlockMethods {
             Some(_) => self.capture_served_tip(reads).await?,
             None => self.served_tip(reads, "get_lightd_info").await?,
         };
-        // Read after the tip: a later view can only carry the same or a newer
-        // admitted schedule, and revisions never change activations at or
-        // below the tip they were admitted at.
-        let activations = reads.view_activations(&served_tip.view).await?;
+        let ServedNetworkUpgrades {
+            activations,
+            serves_post_quantum_addresses,
+        } = served_upgrades(served_tip.view).await?;
         if served_tip.chain_epoch.network != activations.network() {
             return Err(Status::failed_precondition(
                 "network upgrade activations do not match the chain epoch network",
@@ -529,7 +540,7 @@ impl BlockMethods {
             tip_height,
             estimated_height,
             transparent_address_support,
-            post_quantum_address_support,
+            serves_post_quantum_addresses,
         ))
     }
 
@@ -1547,7 +1558,12 @@ mod tests {
         let lightd_info_reads = SlowTipHeaderReads::new();
         let lightd_info_response = lightd_info_reads
             .methods()
-            .lightd_info(&lightd_info_reads, true, false)
+            .lightd_info(&lightd_info_reads, true, |_view| {
+                std::future::ready(Ok(zinder_query::ServedNetworkUpgrades {
+                    activations: zinder_testkit::sample_regtest_upgrade_activations(),
+                    serves_post_quantum_addresses: false,
+                }))
+            })
             .await;
         assert_eq!(
             lightd_info_response.err().map(|status| status.code()),

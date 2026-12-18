@@ -3999,6 +3999,12 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
         self.inner.network_upgrade_activations().await
     }
 
+    async fn served_network_upgrades(
+        &self,
+    ) -> Result<zinder_query::ServedNetworkUpgrades, QueryError> {
+        self.inner.served_network_upgrades().await
+    }
+
     async fn visible_tip_block(
         &self,
         at_epoch_id: Option<ChainEpochId>,

@@ -1039,3 +1039,63 @@ async fn post_quantum_support_needs_history_from_the_nu8_block_on() -> Result<()
     }
     Ok(())
 }
+
+/// A refresh that adds or removes NU8 while `GetLightdInfo` runs gives both
+/// post-quantum flags the new schedule, as the next lookup sees it.
+#[tokio::test]
+async fn lightd_info_takes_both_post_quantum_flags_from_one_pair() -> Result<()> {
+    let with_nu8 = Nu8RegtestChain::load()?.activations().clone();
+    let without_nu8 = NetworkUpgradeActivations::new(
+        Network::ZcashRegtest,
+        with_nu8
+            .activations()
+            .iter()
+            .filter(|upgrade| upgrade.name != "NU8")
+            .cloned()
+            .collect(),
+    )?;
+    let chain = ChainFixture::new(Network::ZcashRegtest)
+        .with_raw_blob_retention(RawBlobRetention::All)
+        .extend_blocks(1);
+    for (before, after, scheduled) in [
+        (&with_nu8, &without_nu8, false),
+        (&without_nu8, &with_nu8, true),
+    ] {
+        let mut initial = WalletServingStoreFixture::from_chain(&chain, before)?;
+        let mut next = WalletServingStoreFixture::from_chain_after_admitted_live_append(
+            &chain.clone().extend_blocks(1),
+            before,
+            after,
+        )?;
+        let (canonical, wallet) = initial.take_readers()?;
+        let canonical = InstrumentedCanonicalReader::new(canonical)?;
+        let refresh = Arc::clone(&canonical.refresh_on_header_read);
+        let pair = WalletServingReadPair::new(
+            Arc::new(canonical),
+            Arc::new(RocksDbWalletReader::new(wallet)),
+        )?;
+        let (slot, updater) =
+            WalletServingPairSlot::with_updater(Arc::new(pair), EpochPinRetention::default());
+        let query = WalletServingQuery::from_serving_pair_slot(slot);
+        *refresh.lock() = Some((updater, take_pair(&mut next)?));
+        assert_eq!(query.serves_post_quantum_addresses(), !scheduled);
+        let adapter = LightwalletdGrpcAdapter::from_admitted_compatibility_query(query)?;
+
+        let lightd_info = adapter
+            .get_lightd_info(Request::new(lightwalletd::Empty {}))
+            .await?
+            .into_inner();
+
+        assert!(refresh.lock().is_none(), "the refresh did not run");
+        assert_eq!(lightd_info.pq_transparent_support, scheduled);
+        assert_eq!(lightd_info.pq_compact_support, scheduled);
+        for (method, failure) in served_method_failures(adapter, UNSPENT_ADDRESS).await? {
+            assert_eq!(
+                failure.map(|status| status.code()),
+                (!scheduled).then_some(Code::Unimplemented),
+                "{method}"
+            );
+        }
+    }
+    Ok(())
+}

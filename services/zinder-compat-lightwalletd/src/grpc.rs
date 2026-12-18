@@ -41,11 +41,11 @@ use zinder_proto::{
 };
 use zinder_query::{
     ArtifactKey, ChainEpochHold, CompactBlockRangeRead, EncodedCompactBlockRangeRead,
-    MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES, PendingTransaction, QueryError, StorageReadError,
-    SubtreeRoots, TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE, TransactionStatus, TransactionsInOrder,
-    TransparentAddressTxIdsInRangeRequest, TransparentAddressUnspentOutputs,
-    TransparentAddressUnspentOutputsRequest, WalletQueryApi, WalletServingQuery,
-    parse_transparent_lock, parse_transparent_lookup, status_from_query_error,
+    MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES, PendingTransaction, QueryError,
+    ServedNetworkUpgrades, StorageReadError, SubtreeRoots, TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE,
+    TransactionStatus, TransactionsInOrder, TransparentAddressTxIdsInRangeRequest,
+    TransparentAddressUnspentOutputs, TransparentAddressUnspentOutputsRequest, WalletQueryApi,
+    WalletServingQuery, parse_transparent_lock, parse_transparent_lookup, status_from_query_error,
 };
 use zinder_runtime::{Readiness, RepeatedFieldGuard, ResponseCompression, RetryPushback};
 use zinder_source::{NodeCapability, SourceError, TransparentReceiver, parse_transparent_receiver};
@@ -415,7 +415,7 @@ where
     ///
     /// The resulting `taddrSupport` claim is fixed for this process.
     /// `pqTransparentSupport` follows
-    /// [`WalletQueryApi::serves_post_quantum_addresses`] on each request.
+    /// [`WalletQueryApi::served_network_upgrades`] on each request.
     /// The runtime readiness gate handles serving-pair lag and node outages.
     pub fn from_admitted_compatibility_query(
         query_api: WalletServingQuery<Broadcaster>,
@@ -1230,10 +1230,14 @@ trait CompatBackend: SubtreeRootReads + Clone + Send + Sync + 'static {
 
     fn advertises_transparent_address_support(&self, adapter_support: bool) -> bool;
 
-    /// Whether this backend answers post-quantum address lookups now. It
-    /// decides `pqTransparentSupport` and every lookup's admission, so the
-    /// two never disagree.
-    fn serves_post_quantum_addresses(&self, adapter_support: bool) -> bool;
+    /// The schedule and post-quantum address support of one served state, for
+    /// the `GetLightdInfo` flags. The state is `view`'s or a newer one, and
+    /// support follows the rule that admits each lookup.
+    fn served_network_upgrades(
+        &self,
+        adapter_support: bool,
+        view: <Self::BlockReads as CompactBlockReads>::View,
+    ) -> impl Future<Output = Result<ServedNetworkUpgrades, Status>> + Send;
 
     fn get_transaction(
         adapter: &LightwalletdGrpcAdapter<Self>,
@@ -1304,8 +1308,18 @@ where
         adapter_support
     }
 
-    fn serves_post_quantum_addresses(&self, adapter_support: bool) -> bool {
-        adapter_support && WalletQueryApi::serves_post_quantum_addresses(self)
+    async fn served_network_upgrades(
+        &self,
+        adapter_support: bool,
+        _view: WalletView,
+    ) -> Result<ServedNetworkUpgrades, Status> {
+        let served = WalletQueryApi::served_network_upgrades(self)
+            .await
+            .map_err(|error| status_from_query_error(&error))?;
+        Ok(ServedNetworkUpgrades {
+            serves_post_quantum_addresses: adapter_support && served.serves_post_quantum_addresses,
+            ..served
+        })
     }
 
     async fn get_transaction(
@@ -1839,12 +1853,10 @@ where
             .advertises_transparent_address_support(self.wallet_address_index);
         let mut lightd_info = self
             .block_methods
-            .lightd_info(
-                self.query_api.block_reads(),
-                taddr_support,
+            .lightd_info(self.query_api.block_reads(), taddr_support, |view| {
                 self.query_api
-                    .serves_post_quantum_addresses(self.wallet_address_index),
-            )
+                    .served_network_upgrades(self.wallet_address_index, view)
+            })
             .await?;
         if let Some(node) = self.query_api.upstream_node_identity() {
             lightd_info.zcashd_build = node.build;

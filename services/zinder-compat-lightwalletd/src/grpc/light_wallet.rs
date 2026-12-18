@@ -38,8 +38,9 @@ use zinder_query::{
     ArtifactKey, CanonicalReader, FORWARDED_HISTORY_DEADLINE, ForwardedReadKind,
     ForwardedReadLimit, ForwardedReadRefused, ForwardedResponseKind, ForwardedResponsePermit,
     ForwardedTransactionError, LightWalletNodeQuery, MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES,
-    MinedTransactionDigest, QueryError, ServedCanonicalReader, StorageReadError, SubtreeRoots,
-    VerifiedNodeTarget, parse_transparent_lookup, read_on_blocking_thread, status_from_query_error,
+    MinedTransactionDigest, QueryError, ServedCanonicalReader, ServedNetworkUpgrades,
+    StorageReadError, SubtreeRoots, VerifiedNodeTarget, parse_transparent_lookup,
+    read_on_blocking_thread, status_from_query_error,
 };
 use zinder_runtime::RetryPushback;
 use zinder_source::{
@@ -396,11 +397,14 @@ impl NodeBackedLightWallet {
     /// includes NU8, the node answered the last probe, and the store is not
     /// PostgreSQL, which answers these lookups only from its own projection.
     fn forwards_post_quantum_addresses(&self) -> bool {
-        if !self.node_serves_post_quantum.load(Ordering::Relaxed) {
-            return false;
-        }
-        let reader = self.slot.capture();
-        !reader.is_postgres()
+        self.forwards_post_quantum_addresses_at(&self.slot.capture())
+    }
+
+    /// [`Self::forwards_post_quantum_addresses`] for the schedule and store of
+    /// `reader`.
+    fn forwards_post_quantum_addresses_at(&self, reader: &ServedCanonicalReader) -> bool {
+        self.node_serves_post_quantum.load(Ordering::Relaxed)
+            && !reader.is_postgres()
             && reader.network_upgrade_schedule().is_some_and(|schedule| {
                 crate::block_methods::schedules_post_quantum_transparent(schedule.activations())
             })
@@ -1393,8 +1397,18 @@ impl CompatBackend for NodeBackedLightWallet {
         true
     }
 
-    fn serves_post_quantum_addresses(&self, _adapter_support: bool) -> bool {
-        self.forwards_post_quantum_addresses()
+    async fn served_network_upgrades(
+        &self,
+        _adapter_support: bool,
+        view: Arc<ServedCanonicalReader>,
+    ) -> Result<ServedNetworkUpgrades, Status> {
+        Ok(ServedNetworkUpgrades {
+            activations: crate::block_methods::CompactBlockReads::view_activations(
+                &self.slot, &view,
+            )
+            .await?,
+            serves_post_quantum_addresses: self.forwards_post_quantum_addresses_at(&view),
+        })
     }
 
     async fn get_transaction(
@@ -1666,6 +1680,45 @@ mod tests {
         ] {
             assert_eq!(observer.is_new_answer(outcome, code), is_new, "{outcome}");
         }
+    }
+
+    /// The flags describe the reader the reply's tip came from, although the
+    /// slot already serves a reader with another schedule.
+    #[tokio::test]
+    async fn post_quantum_flags_follow_the_captured_reader() -> eyre::Result<()> {
+        use zinder_testkit::{ChainFixture, Nu8RegtestChain, WalletServingStoreFixture};
+
+        let with_nu8 = Nu8RegtestChain::load()?.activations().clone();
+        let without_nu8 = zinder_testkit::sample_regtest_upgrade_activations();
+        let chain = ChainFixture::new(zinder_core::Network::ZcashRegtest).extend_blocks(1);
+        let reader_of = |store: &mut WalletServingStoreFixture| {
+            eyre::Ok(zinder_query::RocksDbCanonicalReader::new(
+                store.take_readers()?.0,
+            )?)
+        };
+        for (captured, published, scheduled) in [
+            (&with_nu8, &without_nu8, true),
+            (&without_nu8, &with_nu8, false),
+        ] {
+            let mut first = WalletServingStoreFixture::from_chain(&chain, captured)?;
+            let mut second = WalletServingStoreFixture::from_chain(&chain, published)?;
+            let slot = CanonicalReaderSlot::new(Arc::new(reader_of(&mut first)?));
+            let adapter =
+                crate::canonical_reader_slot::light_wallet_adapter_for_test(slot.clone())?;
+            let backend = &adapter.query_api;
+            backend
+                .node_serves_post_quantum
+                .store(true, Ordering::Relaxed);
+
+            let view = slot.capture();
+            drop(slot.publish(Arc::new(reader_of(&mut second)?)));
+            let served = backend.served_network_upgrades(false, view).await?;
+
+            assert_eq!(&served.activations, captured);
+            assert_eq!(served.serves_post_quantum_addresses, scheduled);
+            assert_eq!(backend.forwards_post_quantum_addresses(), !scheduled);
+        }
+        Ok(())
     }
 
     /// Fields of an unspent output whose encoded size depends on their value.
