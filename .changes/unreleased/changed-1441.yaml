@@ -1,0 +1,7 @@
+kind: changed
+body: 'The native wire contract starts again at version 1, and a 0.x client or server does not work with this release. `ServerInfo.contract_revision` is 1 and `zinder-client` requires revision 1 or later. Every capability string ends in `_v1`, so replace each `_v2` to `_v5` string with its `_v1` name. Three pairs became one string each: `chain.read.compact_block_range_v2` and `_v3` are `chain.read.compact_block_range_v1`, which covers descending ranges and pool filters; `chain.read.transaction_bytes_v1` and `_v2` are `chain.read.transaction_bytes_v1`, which a store without transaction bodies advertises only while its node is a verified archive, so read it from `ServerInfo` per request; `explorer.transaction.history_v1` and `_v2` are `explorer.transaction.history_v1`, advertised only when transaction history covers the canonical tip. `zinder-client` removes `Capability::CompactBlockScan` and `Capability::TransactionBytesForProcessLifetime`, and `zinder-proto` removes `AdvertisePolicy::RequiresTransactionBlobs`, `AdvertisePolicy::RequiresTransactionHistory`, and `ExplorerReadiness::transaction_history_available`. `zinder-core` no longer exports the storage internals: the `CanonicalBlockFacts`, `CanonicalBlockReplayEnvelope`, and `SpentOutput` families, `expand_lthash16_element`, and the UTXO-set commitment types. `zinder_core::wire::derive_lightwalletd_compact_fee` takes `CanonicalFeeFacts`. Stored data is unchanged, so no store is rebuilt.'
+time: 2026-12-18T18:00:00Z
+custom:
+    Bump: major
+    PR: "1441"
+    Upgrade: compatible
