@@ -59,14 +59,7 @@ pub use explorer_field_path::{
 pub use history::{
     decode_compact_witness, decode_history_proof, encode_compact_witness, encode_history_proof,
 };
-#[allow(
-    deprecated,
-    reason = "Preserve legacy constant re-export during transition to PoolType::PqTransparent."
-)]
-pub use lightwalletd::{
-    LIGHTWALLETD_POOL_TYPE_POST_QUANTUM, LightwalletdAddressUtxoError,
-    lightwalletd_address_utxo_message,
-};
+pub use lightwalletd::{LightwalletdAddressUtxoError, lightwalletd_address_utxo_message};
 pub use mempool_entry_size::{mempool_entry_encoded_len, mempool_snapshot_entry_encoded_len};
 pub use node_retained_history::node_retained_history_insufficient_detail;
 pub use privacy_shape::{decode_privacy_shape, encode_privacy_shape};
