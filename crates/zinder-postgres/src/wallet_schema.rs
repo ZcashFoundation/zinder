@@ -507,7 +507,7 @@ pub(crate) async fn ensure_wallet_schema_initialized(
     verify_required_wallet_tables_present(pool, wallet).await
 }
 
-async fn admit_wallet_writer(
+pub(crate) async fn admit_wallet_writer(
     pool: &PostgresClientPool,
     network: Network,
 ) -> Result<bool, PostgresStoreError> {

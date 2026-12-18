@@ -1484,6 +1484,22 @@ pub struct PostgresWalletStore {
 }
 
 impl PostgresWalletStore {
+    /// Admits an existing PostgreSQL wallet schema for its writer on
+    /// `network` before claiming `wallet_writer_fence`.
+    pub async fn admit_writer(
+        pool_config: &PostgresPoolConfig,
+        network: Network,
+    ) -> Result<(), PostgresStoreError> {
+        let wallet = validate_postgres_identifier(&pool_config.schema_name, "wallet schema name")?;
+        let pool = PostgresClientPool::new_async(pool_config.clone()).await?;
+        if !crate::wallet_schema::admit_wallet_writer(&pool, network).await? {
+            return Err(PostgresStoreError::StoreNotReady {
+                schema: wallet.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     /// Claims or reclaims `wallet.wallet_writer_fence` for `owner_id` with
     /// `lease_ttl`.
     pub async fn claim_writer_fence(
