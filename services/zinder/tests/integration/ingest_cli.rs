@@ -867,48 +867,6 @@ fn packaged_wallet_configs_select_dense_construction_unless_overridden_or_servin
     Ok(())
 }
 
-#[test]
-fn ingest_rejects_the_removed_explorer_views_setting() -> Result<(), Box<dyn Error>> {
-    let temporary = tempdir()?;
-    let storage_path = temporary.path().join("explorer-views-store");
-    let config_path = temporary.path().join("zinder-ingest.toml");
-    let config = ingest_config_toml(&storage_path)?.replacen(
-        "[ingest]\nsource = \"zebra-json-rpc\"\n",
-        "[ingest]\nsource = \"zebra-json-rpc\"\nexplorer_views = true\n",
-        1,
-    );
-    fs::write(&config_path, config)?;
-
-    let output = zinder_ingest_command()
-        .args(["--print-config", "--config", path_str(&config_path)?])
-        .output()?;
-
-    assert!(!output.status.success(), "{output:?}");
-    let stderr = String::from_utf8(output.stderr)?;
-    assert!(stderr.contains("explorer_views"), "{stderr}");
-    assert!(!storage_path.exists());
-    Ok(())
-}
-
-#[test]
-fn wallet_serving_allows_default_none_retention_and_rejects_legacy_transactions()
--> Result<(), Box<dyn Error>> {
-    assert_ingest_cli_rejects(
-        |root| {
-            Ok(
-                wallet_serving_ingest_config_toml(&root.join("wallet-serving-store"))?.replacen(
-                    "[storage]\n",
-                    "[storage]\nraw_blob_policy = \"transactions\"\n",
-                    1,
-                ),
-            )
-        },
-        &[],
-        &[],
-        "unknown variant `transactions`, expected `none` or `all`",
-    )
-}
-
 fn assert_profile_print_and_conflict(
     config_path: &Path,
     profile: &str,
@@ -952,22 +910,6 @@ fn assert_profile_print_and_conflict(
     let conflict = conflict_command.output()?;
     assert!(!conflict.status.success(), "{conflict:?}");
     assert!(String::from_utf8(conflict.stderr)?.contains("remove conflicting overrides"));
-
-    let legacy_transactions = zinder_ingest_command()
-        .args(["--print-config", "--config", path_str(config_path)?])
-        .env("ZINDER_DEPLOYMENT__PROFILE", profile)
-        .env("ZINDER_STORAGE__RAW_BLOB_POLICY", "transactions")
-        .output()?;
-    assert!(
-        !legacy_transactions.status.success(),
-        "{legacy_transactions:?}"
-    );
-    let legacy_stderr = String::from_utf8(legacy_transactions.stderr)?;
-    assert!(
-        legacy_stderr.contains("ZINDER_STORAGE__RAW_BLOB_POLICY")
-            && legacy_stderr.contains("expected `none` or `all`"),
-        "{legacy_stderr}"
-    );
     Ok(())
 }
 
@@ -988,12 +930,6 @@ fn deployment_profiles_render_and_reject_conflicting_retention() -> Result<(), B
     ] {
         assert_profile_print_and_conflict(&config_path, profile, full_blocks)?;
     }
-
-    let legacy_key = zinder_ingest_command()
-        .args(["--print-config", "--config", path_str(&config_path)?])
-        .env("ZINDER_PROFILE", "light-wallet")
-        .output()?;
-    assert!(!legacy_key.status.success(), "{legacy_key:?}");
 
     Ok(())
 }
@@ -1359,7 +1295,7 @@ fn zero_poll_interval_fails_before_storage_creation() -> Result<(), Box<dyn Erro
 }
 
 #[test]
-fn storage_path_env_override_keeps_the_legacy_store() -> Result<(), Box<dyn Error>> {
+fn storage_path_env_override_sets_the_store_path() -> Result<(), Box<dyn Error>> {
     let output = zinder_ingest_command()
         .env("ZINDER_STORAGE__PATH", "/var/lib/zinder/store")
         .args([
@@ -1487,53 +1423,6 @@ fn run_wallet_serving_ingest_print_config(
         }
     }
     Ok(command.output()?)
-}
-
-fn assert_single_volume_legacy_transactions_fails_closed(
-    temporary_root: &Path,
-    config_path: &Path,
-    store_path: &Path,
-) -> Result<(), Box<dyn Error>> {
-    let rejected = run_wallet_serving_ingest_print_config(
-        temporary_root,
-        config_path,
-        store_path,
-        Some("transactions"),
-        None,
-    )?;
-    assert!(!rejected.status.success(), "{rejected:?}");
-    let stderr = String::from_utf8(rejected.stderr)?;
-    assert!(
-        stderr.contains("ZINDER_STORAGE__RAW_BLOB_POLICY")
-            && stderr.contains("expected `none` or `all`"),
-        "{stderr}"
-    );
-    Ok(())
-}
-
-#[test]
-fn legacy_transactions_policy_fails_closed_under_wallet_serving_override()
--> Result<(), Box<dyn Error>> {
-    let directory = tempdir()?;
-    let wallet_serving_ingest_config = directory.path().join("wallet-serving-ingest.toml");
-    fs::write(
-        &wallet_serving_ingest_config,
-        concat!(
-            "[storage]\npath = \"/var/lib/zinder/canonical\"\n\n",
-            "[ingest]\nsource = \"zebra-indexer-grpc\"\nreorg_window_blocks = 1000\n\n",
-            "[ingest.run_overrides]\ncoverage = \"wallet-serving\"\n\n",
-            "[ingest_control]\nlisten_addr = \"127.0.0.1:9100\"\n",
-            "checkpoint_staging_root = \"/var/lib/zinder/checkpoints\"\n",
-            "bearer_token_path = \"/var/run/zinder-control/ingest.token\"\n",
-            "checkpoint_bearer_token_path = \"/var/run/zinder-checkpoint/checkpoint.token\"\n",
-        ),
-    )?;
-    let store_path = directory.path().join("canonical");
-    assert_single_volume_legacy_transactions_fails_closed(
-        directory.path(),
-        &wallet_serving_ingest_config,
-        &store_path,
-    )
 }
 
 #[test]

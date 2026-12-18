@@ -809,7 +809,7 @@ fn decode_checkpoint_response(
     )?;
     require_manifest_value(
         response.workload.is_empty(),
-        "canonical checkpoint workload field must be empty in schema v2",
+        "canonical checkpoint workload field must be empty",
     )?;
     require_manifest_value(
         !response.database_identity.is_empty() && response.database_identity.len() <= 256,
@@ -2502,43 +2502,6 @@ pub(crate) mod tests {
                 });
             assert!(rejected, "corruption at {pointer} was admitted");
         }
-        Ok(())
-    }
-
-    #[test]
-    fn v1_format_and_legacy_topology_are_rejected_with_v2_errors()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let manifest = sample_manifest()?;
-        let valid = serde_json::to_value(manifest)?;
-
-        let mut legacy_format = valid.clone();
-        *legacy_format
-            .pointer_mut("/format_version")
-            .ok_or("format_version pointer must resolve")? = Value::from(1);
-        let format_error = serde_json::from_value::<StateBundleManifest>(legacy_format)?
-            .validate(Network::ZcashRegtest)
-            .err()
-            .ok_or("v1 state bundle format was admitted")?
-            .to_string();
-        assert!(
-            format_error.contains("format version must be 2"),
-            "{format_error}"
-        );
-
-        let mut legacy_topology = valid;
-        *legacy_topology
-            .pointer_mut("/topology")
-            .ok_or("topology pointer must resolve")? =
-            Value::String("rocksdb-single-host".to_owned());
-        let topology_error = serde_json::from_value::<StateBundleManifest>(legacy_topology)?
-            .validate(Network::ZcashRegtest)
-            .err()
-            .ok_or("legacy topology was admitted")?
-            .to_string();
-        assert!(
-            topology_error.contains("topology must be exactly rocksdb"),
-            "{topology_error}"
-        );
         Ok(())
     }
 

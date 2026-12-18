@@ -27,7 +27,7 @@ matched substrings of node messages broke whenever the wording changed.
    block, and every reader uses them. Readers do not re-parse on the normal
    path. Adding a public fact is a storage schema and API change. Raw
    transaction bytes are stored only as the deployment's raw-blob retention
-   allows. Canonical replay format 2 carries the facts that only version 7
+   allows. The canonical replay format carries the facts that only version 7
    transactions have: an explicit fee, post-quantum outputs and inputs, and
    lockbox deposits. A post-quantum input or output counts as transparent in
    the transaction's component counts and privacy shape.
@@ -193,9 +193,10 @@ with their retry rules are in
 - A parser fix reaches every reader together.
 - A fee rule change also reaches every surface together. A view that stores
   a fee raises its schema version, so the views rebuild on a fresh path.
-- A fact that needs a new canonical replay format makes RocksDB canonical
-  and wallet stores of an earlier format fail admission, so they rebuild.
-  A build decodes only its own replay format.
+- A fact that needs a new canonical replay format changes the replay
+  contract. A build decodes only its own replay format, so the change needs a
+  forward step, and affected projections rebuild
+  ([ADR-0004](0004-storage-and-deployment-topologies.md#decision) decision 9).
 - A checkpoint-bootstrapped store never answers a transaction absence.
   Wallet-serving deployments build complete history, so they are unaffected.
 - A replica behind its writer answers an unpinned miss with
@@ -238,35 +239,3 @@ with their retry rules are in
 - **Count each transparent input and output as one logical action.** It
   overstates the fee for 75 or more compressed-key P2PKH inputs and for many
   short outputs, and understates it for multisig inputs and long scripts.
-
-## Revision history
-
-- 2026-12-14. Decision 12 aligns conventional-fee action counting with
-  [ADR-0028](0028-zip317-revision-3-action-counting.md), deriving
-  `logical_actions` from `(NetworkUpgradeActivations, BlockHeight)` instead of
-  persisting it in `CanonicalFeeFacts` while keeping the `(Network, BlockHeight)`
-  marginal-fee schedule.
-
-- 2026-12-11. Decision 9 adds the status-only selector on `WalletQuery.Transaction` ([#810](https://github.com/ZcashFoundation/zinder/issues/810)), advertised as `wallet.read.transaction_status_v1` at `contract_revision` 19. A status watcher on a store that follows a pruned node no longer retries `TRANSACTION_BODY_UNAVAILABLE` without end. Answering the existing request with the mined arm and no bytes was rejected, because clients at revision 18 accept that shape and would not fail closed. The full lookup keeps whole-lookup unavailability and its retry classification.
-
-- 2026-12-08. Decision 13 specifies indexed post-quantum lightwalletd
-  address serving and the paired capability and UTXO fields.
-
-- 2026-12-08. Decisions 1 and 11 through 13 define version 7 replay facts,
-  opaque mempool entries, shared fee derivations, and tagged lock hashes.
-  Paid-fee and logical-action fields, including
-  `BlockSummary.fees_collected_zat`, change meaning in contract revision 18.
-  Capabilities for changed address and transaction payloads have distinct
-  names in the [capabilities reference](../reference/capabilities.md).
-
-- 2026-11-30. Decision 7 specifies `-27` for typed duplicate outcomes.
-
-- 2026-11-29. Decision 9 names the `TRANSACTION_BODY_UNAVAILABLE` reason both surfaces return for a located body the validator does not return. `MinedTransaction.raw_transaction_bytes` changes meaning in place, since it can be present without the capability that describes it, so it shares `contract_revision` 17 with the other changes of this release window. `wallet.read.transaction_bytes_v2`, which a node-backed endpoint can withdraw, joins `wallet.read.transaction_bytes_v1`, which keeps its lifetime promise on stores that retain every body. Native `Transaction` keeps whole-lookup unavailability; a mined status without bytes is tracked in [#810](https://github.com/ZcashFoundation/zinder/issues/810).
-
-- 2026-11-28. Decisions 9 and 10 define pruned-history errors and reaffirm validator authority for byte forwarding and broadcast.
-
-- 2026-11-27. Updated decision 8 to reflect Canonical Schema v2 (`none` or `all` raw-blob retention on `transaction_location`).
-
-- 2026-11-24. Mined byte reads can use the verified primary node and a bounded cache.
-
-- 2026-11-24. Added the canonical transaction location byte commitment.

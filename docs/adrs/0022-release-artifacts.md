@@ -220,19 +220,3 @@ The release procedure and how operators verify a download are in
   Each wrapper would establish a separate integration contract to maintain.
 - **Lower the SDK MSRV for binary consumers.** SwiftPM, Maven Central, and npm
   consumers install packaged artifacts without compiling Rust.
-
-## Revision history
-
-- 2026-12-13. Decision 10 has the UniFFI and TypeScript wrappers wait for the `FollowBlocks` stream of [ADR-0027](0027-plugin-architecture.md), which replaces `sync_compact_blocks`.
-- 2026-12-13. Decision 6 requires exact-commit CI, SDK, and node results before publication approval.
-
-- 2026-12-12. Decision 2 binds 1.x migrations and upgrade classes to the released binary.
-
-- 2026-12-01. Extended decision 12 so `edge-images` also supports manual dispatches from non-`main` branches under isolated `exp-branch-<slug>-<ref-hash>` and `exp-sha-<ref-hash>-<commit>` tags (plus optional `zinder-bench` when `include_bench=true`).
-- 2026-11-29. Decision 12 adds on-demand `edge` images from `main` for pre-release validation, and decision 6 scopes the approval gate to release publication.
-- 2026-11-28. Added portable image tags and a digest-pinned personal-node Compose manifest for baseline x86-64 hosts.
-- 2026-11-28. Decisions 10 and 11 record the implemented contract packaging, remaining SDK rollout gate, and workspace MSRV policy.
-- 2026-11-27. Added Apple Silicon and baseline x86-64 archives to the reproducible release workflow and included the personal-node Compose manifest in the signed asset catalog.
-- 2026-11-27. Removed the retired shielded history publisher role from decision 2 after Canonical Schema v2 cutover.
-- 2026-11-27. Consolidated the five runtime executables and separate runtime/single-volume images into the single `bin/zinder` archive binary and single distroless `ghcr.io/zcashfoundation/zinder` OCI image (`deploy/release-images.json`).
-- 2026-11-28. Added native systemd units and a loopback environment sample to the GNU/Linux archives.

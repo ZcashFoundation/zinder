@@ -2985,8 +2985,8 @@ async fn concurrent_clients_at_default_capacity_and_256_burst_suffer_no_refusals
         clients.push(CompactTxStreamerClient::connect(endpoint.clone()).await?);
     }
 
-    // 200 concurrent clients running back-to-back streams (previously hit
-    // `waiters_full` when finished streams held slots until body drop).
+    // 200 concurrent clients running back-to-back streams: a finished stream
+    // releases its slot before its body drops, so no wave hits `waiters_full`.
     run_concurrent_block_range_wave(&clients, 200, 3).await?;
     // 256-client simultaneous burst queued cleanly under the 3x (300) waiter cap.
     run_concurrent_block_range_wave(&clients, 256, 1).await?;
@@ -3361,9 +3361,9 @@ async fn nullifier_range_pool_selection_matches_reference_transactions() -> eyre
 
     // Go lightwalletd v0.6.2 served the mixed transaction and Sapling output-only
     // deposit from nullifier_parity_store through its GetBlockRangeNullifiers handler.
-    // The four legacy unknown-pool cases ([99], [-1,99], [1,99], [99,4,4]) were removed
-    // from the parity fixture because Zinder aligns with lightwallet-protocol v0.7.0
-    // (zcash/zips#1530, lightwalletd#649) and rejects unknown pool values with INVALID_ARGUMENT.
+    // The parity fixture has no unknown-pool cases: Zinder follows lightwallet-protocol
+    // v0.7.0 (zcash/zips#1530, lightwalletd#649) and rejects unknown pool values with
+    // INVALID_ARGUMENT.
     let cases: Vec<Case> = serde_json::from_str(include_str!(
         "fixtures/lightwalletd-v0.6.2-nullifier-pools.json"
     ))?;

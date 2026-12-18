@@ -905,7 +905,7 @@ fn describe_rebuild_cause(cause: Option<&JsonDocument>) -> String {
         return "cause unknown".to_owned();
     };
     match text(cause, "kind") {
-        "unrecognized" => "the location holds data without a 1.x store header: it is not a Zinder store, or a release before 1.0 wrote it".to_owned(),
+        "unrecognized" => "the location holds data without a 1.x store header, so it is not a store this release can open".to_owned(),
         "invalid_header" => format!(
             "the header cannot be read ({})",
             cause

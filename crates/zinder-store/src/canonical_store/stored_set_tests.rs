@@ -138,11 +138,11 @@ fn missing_requirement(
     }
 }
 
-/// A Schema v1 canonical column family that the v2 set does not contain.
-const RETIRED_V1_COLUMN_FAMILY: &str = "compact_block";
+/// A column family that the canonical set does not contain.
+const UNKNOWN_COLUMN_FAMILY: &str = "compact_block";
 
 #[test]
-fn exact_column_family_validation_requires_precisely_the_v2_set()
+fn exact_column_family_validation_requires_precisely_the_canonical_set()
 -> Result<(), Box<dyn std::error::Error>> {
     let exact = || -> Vec<String> {
         CANONICAL_DATA_COLUMN_FAMILIES
@@ -176,11 +176,7 @@ fn exact_column_family_validation_requires_precisely_the_v2_set()
             without(DEFAULT_COLUMN_FAMILY_NAME),
             false,
         ),
-        (
-            "extra retired v1 family",
-            with(RETIRED_V1_COLUMN_FAMILY),
-            false,
-        ),
+        ("extra unknown family", with(UNKNOWN_COLUMN_FAMILY), false),
         ("empty inventory", Vec::new(), false),
     ];
     let path = Path::new("canonical");

@@ -178,7 +178,7 @@ pub struct DarksideArgs {
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, ValueEnum)]
 pub enum Preset {
     /// Canonical writer plus lightwalletd-compatible reader without wallet projection.
-    #[value(name = "light-wallet", alias = "lightwalletd")]
+    #[value(name = "light-wallet")]
     LightWallet,
     /// Full wallet serving over canonical and wallet projection stores.
     #[default]
@@ -334,10 +334,10 @@ impl SnapshotArgs {
 #[derive(Debug, Subcommand)]
 pub enum SnapshotAction {
     /// Export a signed canonical edge-snapshot bundle.
-    #[command(name = "export-edge-snapshot", alias = "export")]
+    #[command(name = "export-edge-snapshot")]
     ExportEdgeSnapshot(ExportArgs),
     /// Bootstrap and verify a canonical store from a signed edge snapshot.
-    #[command(name = "bootstrap-from-snapshot", alias = "import")]
+    #[command(name = "bootstrap-from-snapshot")]
     BootstrapFromSnapshot(BootstrapArgs),
 }
 
@@ -371,7 +371,7 @@ impl BackupArgs {
     #[must_use]
     pub fn into_parts(self) -> (RecoveryCommand, Option<PathBuf>, ProjectorConfigOverrides) {
         let command = match self.action {
-            BackupAction::Backup {
+            BackupAction::Create {
                 archive,
                 capture_timeout_seconds,
                 copy_workers,
@@ -411,8 +411,7 @@ impl BackupArgs {
 #[derive(Debug, Subcommand)]
 pub enum BackupAction {
     /// Capture canonical and wallet stores via the running projector into a sealed backup.
-    #[command(alias = "create")]
-    Backup {
+    Create {
         /// Destination archive directory.
         #[arg(long)]
         archive: PathBuf,

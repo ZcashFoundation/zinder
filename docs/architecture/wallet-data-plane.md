@@ -243,6 +243,28 @@ Step 3 reads from one epoch whose chain contains the cutoff block, so the result
 
 The client learns an unpinned range's cutoff only when the range ends. To save progress durably while a range runs, pin it to a snapshot, whose settled tip is known before the first block, and verify the saved block against the chain before keeping state built on it after a restart.
 
+### Restore newest-first
+
+A restoring wallet can scan from the tip down to its birthday and learn which of its notes are unspent before the oldest blocks arrive. No request names a nullifier, a note, or a transaction ID, so the server learns only which heights and pools the wallet read. Zinder never accepts a wallet's shielded nullifiers; [ADR-0014](../adrs/0014-consumer-neutral-wallet-data-plane.md) decision 13 explains why.
+
+1. Read `CompactBlocksInRange` with `start_height` above `end_height` and `pool_types` set to the pools the wallet holds. Trial-decrypt each block's outputs and actions, and keep each block's commitments of those pools.
+2. Keep every nullifier you scan, whether or not it belongs to a note you have found yet. Newest-first, a spend arrives before the note it spends, so a note found later is checked against nullifiers already scanned.
+3. Defer a range that is too dense to scan now, and continue below it. Record the deferred range.
+4. Treat a note as known unspent only after its nullifier has been checked against every block above its height. This is the skipped-range rule: a note found below a deferred range stays pending until that range is checked. `CompactNullifiersInRange` checks a deferred range for spends without downloading outputs.
+5. Scan each deferred range for outputs before treating the balance as complete, because a deferred range can hold notes the wallet received.
+
+A note found above every deferred range is known unspent as soon as the scan passes it, unless a scanned nullifier spends it.
+
+A known-unspent note becomes spendable once the wallet holds its witness, the note's Merkle authentication path at an anchor the wallet accepts, such as a block a chosen number of confirmations below the tip. Build the witness forward, in ascending height order:
+
+1. Take the lowest height of the scanned interval that contains the note and the anchor. Read `TreeStateAtHeight` for the block just below it, which gives each pool's commitment tree after that block, as [Tree states and subtree roots](#tree-states-and-subtree-roots) describes.
+2. Append that pool's commitments from every block from the interval's first block through the anchor, in ascending height and transaction order, and mark the note's position as it is appended. Each block's `chain_metadata` gives the pool's tree size after the block, so check the appended count against it.
+3. The tree after the anchor block gives the note's witness at that anchor. Keep appending as new blocks arrive to move the anchor forward.
+
+A pool-filtered range still carries every commitment of the selected pools, so a newest-first scan already holds the commitments the witness needs. A nullifier pass does not: a note below a deferred range needs that range's commitments, or the subtree roots that cover it, before it can be witnessed at an anchor above the range.
+
+Pin each range to one snapshot and [resume on one branch](#resume-a-range-on-one-branch) after an interruption, exactly as for an ascending scan.
+
 <a id="follow-blocks"></a>
 
 ## Handle forks with FollowBlocks

@@ -891,16 +891,16 @@ async fn transaction_absence_requires_a_mempool_miss_at_the_same_epoch() -> eyre
         assert_eq!(TransactionAbsence::from_status(&mismatched)?, None);
     }
 
-    // A writer that answers without the typed absence keeps the ambiguous
-    // legacy shape rather than becoming an absence.
-    mempool_miss.set_mempool_transaction_miss(Status::not_found("legacy mempool miss"));
-    let legacy = transaction_status(&adapter, missing_transaction_id, None).await?;
-    assert_eq!(legacy.code(), Code::NotFound);
+    // A writer that answers without the typed absence produces the ambiguous
+    // failure rather than an absence.
+    mempool_miss.set_mempool_transaction_miss(Status::not_found("untyped mempool miss"));
+    let untyped = transaction_status(&adapter, missing_transaction_id, None).await?;
+    assert_eq!(untyped.code(), Code::NotFound);
     assert_eq!(
-        error_reason(&legacy),
+        error_reason(&untyped),
         Some(ops::ErrorReason::ArtifactUnavailable)
     );
-    assert!(legacy.get_error_details().resource_info().is_none());
+    assert!(untyped.get_error_details().resource_info().is_none());
 
     // An unavailable mempool view is an error, never an absence.
     mempool_miss.set_mempool_transaction_miss(Status::unavailable("mempool is hydrating"));

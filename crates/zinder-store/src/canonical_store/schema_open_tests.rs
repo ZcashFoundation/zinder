@@ -187,7 +187,7 @@ fn a_fresh_build_opens_for_both_roles_and_keeps_its_header() -> TestResult {
     Ok(())
 }
 
-/// A 0.x store, or one whose header was lost, is refused by every open.
+/// A store without a header is refused by every open.
 #[test]
 fn a_store_without_a_header_file_is_refused_and_left_unchanged() -> TestResult {
     let temporary = TempDir::new()?;

@@ -79,7 +79,7 @@ rebuild it before rebuilding the wallet.
 | Operation | Error message excerpt |
 | --- | --- |
 | A projector or reader opens a wallet at another schema | `wallet store uses projection schema version 2, and this release reads only version 1` |
-| A projector or reader opens a PostgreSQL wallet that an older release built | `this release does not read the wallet in schema 'wallet'` |
+| A projector or reader opens a PostgreSQL wallet at a schema this release does not read | `this release does not read the wallet in schema 'wallet'` |
 | A projector or reader opens a wallet built with facts digest version 2 | `wallet store was built against canonical facts digest version 2, and canonical stores carry version 5` |
 | `zinder backup verify` or `zinder backup restore` checks a wallet at another schema | `wallet checkpoint uses wallet schema version 6, and this release reads only version 1` |
 
@@ -96,8 +96,8 @@ To keep serving during the rebuild, follow the [side-by-side cutover procedure](
 
 A canonical store that this release can upgrade needs no rebuild. [Upgrade, restart, and roll back](deploying-on-a-vm.md#upgrade-restart-and-roll-back) gives the steps.
 
-A store built by v0.43.0 or earlier has no store header and cannot be
-upgraded. Build fresh canonical, wallet, and materialized-view
+A store without a store header cannot be upgraded: every open refuses it
+with `REBUILD_REQUIRED`. Build fresh canonical, wallet, and materialized-view
 stores on empty paths, or in separate empty PostgreSQL schemas. Choose
 [`storage.light_client_proofs`](../reference/configuration.md) before the
 build. Keep the previous stores together for rollback, and capture a new
@@ -112,7 +112,7 @@ stores in their own paths for a later upgrade.
 
 ## Problems
 
-The projector uses `<wallet>.build-lock` to hold exclusive access during construction. Remove any `projector.build_owner_hex` or `projector.lease_duration_seconds` settings from older configurations; the strict loader rejects them.
+The projector uses `<wallet>.build-lock` to hold exclusive access during construction.
 
 | Symptom | Cause | Action |
 | --- | --- | --- |

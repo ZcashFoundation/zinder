@@ -36,7 +36,3 @@ Native TLS on control listeners (`IngestControl` and `ProjectorControl`) would d
 - **Mutual TLS.** It is the strongest option, but per-reader certificates, rotation, and CA distribution cost more than a single-operator deployment with a few fixed readers needs. A fleet that wants it can add it at a proxy.
 - **A compile-time feature flag for authentication.** It saves one branch per request at the cost of two binary variants and a larger CI matrix.
 - **Hot reload of the token file.** A partially rotated set of processes is harder to diagnose than a planned restart.
-
-## Revision history
-
-- 2026-11-28. Narrowed Context and Decision 5 to the control plane (`IngestControl` and `ProjectorControl`), removing the broader claim that every Zinder listener relies on a TLS proxy and pointing public serving listeners to ADR-0007 ([#300](https://github.com/ZcashFoundation/zinder/issues/300)) and [#245](https://github.com/ZcashFoundation/zinder/issues/245).

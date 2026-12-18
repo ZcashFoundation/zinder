@@ -314,26 +314,3 @@ The `zodl-ohttp` citations are to
 - **Rate-limit on client addresses at the gateway, or forward them to
   Zinder.** Either would recreate the identity link that the independent
   relay removes.
-
-## Revision history
-
-- 2026-12-14. The evidence for decision 2 distinguishes the client byte
-  limit from the upstream deadlines and links to the measured configurations.
-- 2026-12-13. Decisions 4 and 8 distinguish the 256 MiB qualification
-  target from the client's 257 MiB sealed limit. Decision 6 records when
-  the gateway waits for a replay replica to acknowledge a write.
-- 2026-12-02. Decision 7 names the listeners it covers, the three sources of
-  a client address, and the request parameters that stay below `info` and
-  out of metric labels. Its evidence cites ZIP 307, ZIP 318's broadcast
-  separation, and the listener tests that enforce it.
-- 2026-11-30. The consequences name the trusted-aggregator setting that
-  admits the gateway under decision 3.
-- 2026-11-29. Decision 1 recognizes third-party lightwalletd-gRPC gateways,
-  with `zodl-ohttp` as the deployed example, as the supported route.
-  Decisions 2 and 3 define Zinder's role as a qualified backend. Decision 4
-  allows bounded server streams over chunked OHTTP. Decisions 5 and 6 defer
-  key publication and replay protection to the gateway. Decision 7 adds the
-  request-privacy logging rule, and decision 8 sets interoperability, size
-  limits included, for any Zinder-built gateway. The consequences record
-  that OHTTP is no privacy claim for Tor and Nym clients and that the
-  deployed gateway's AGPL-3.0 code stays out of the MIT-licensed Zinder.

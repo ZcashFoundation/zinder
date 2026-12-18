@@ -202,8 +202,6 @@ pub type RoleRun = Pin<Box<dyn Future<Output = ExitCode> + Send>>;
 pub struct RoleDefinition {
     /// Role name used by `zinder run`, status payloads, and logs.
     pub name: &'static str,
-    /// Other names `zinder run` accepts.
-    pub aliases: &'static [&'static str],
     /// One-line description `zinder run --help` shows.
     pub summary: &'static str,
     /// The service the role runs as: its name in metrics and logs, and its
@@ -260,7 +258,6 @@ impl ServiceRole {
         match self {
             Self::Ingest => RoleDefinition {
                 name: "ingest",
-                aliases: &[],
                 summary: "Canonical store writer and indexer",
                 service: zinder_ingest::runtime::SERVICE,
                 tier: RoleTier::Core,
@@ -292,7 +289,6 @@ impl ServiceRole {
             },
             Self::Projector => RoleDefinition {
                 name: "projector",
-                aliases: &["wallet-index"],
                 summary: "Wallet projection writer",
                 service: zinder_projector::runtime::SERVICE,
                 tier: RoleTier::Core,
@@ -325,7 +321,6 @@ impl ServiceRole {
             },
             Self::Materializer => RoleDefinition {
                 name: "materializer",
-                aliases: &[],
                 summary: "Materialized-view writer for the Explorer",
                 service: zinder_materializer::runtime::SERVICE,
                 tier: RoleTier::Bundled,
@@ -362,7 +357,6 @@ impl ServiceRole {
             },
             Self::Query => RoleDefinition {
                 name: "query",
-                aliases: &["wallet-grpc"],
                 summary: "Native `ChainIndex` and `WalletIndex` gRPC reader",
                 service: zinder_query::runtime::SERVICE,
                 tier: RoleTier::Core,
@@ -394,7 +388,6 @@ impl ServiceRole {
             },
             Self::CompatLightwalletd => RoleDefinition {
                 name: "compat-lightwalletd",
-                aliases: &["lightwalletd"],
                 summary: "Lightwalletd-compatible gRPC reader",
                 service: zinder_compat_lightwalletd::runtime::SERVICE,
                 tier: RoleTier::Bundled,
@@ -430,7 +423,6 @@ impl ServiceRole {
             },
             Self::Explorer => RoleDefinition {
                 name: "explorer",
-                aliases: &[],
                 summary: "Explorer materialized-view gRPC reader",
                 service: zinder_explorer::runtime::SERVICE,
                 tier: RoleTier::Bundled,
@@ -464,7 +456,6 @@ impl ServiceRole {
             Self::CompatCipherscan => {
                 RoleDefinition {
                     name: "compat-cipherscan",
-                    aliases: &["cipherscan"],
                     summary: "Cipherscan-compatible REST adapter",
                     service: zinder_compat_cipherscan::runtime::SERVICE,
                     tier: RoleTier::Bundled,
@@ -550,11 +541,7 @@ impl ValueEnum for ServiceRole {
 
     fn to_possible_value(&self) -> Option<PossibleValue> {
         let row = self.definition();
-        Some(
-            PossibleValue::new(row.name)
-                .aliases(row.aliases.iter().copied())
-                .help(row.summary),
-        )
+        Some(PossibleValue::new(row.name).help(row.summary))
     }
 }
 
@@ -565,15 +552,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn role_names_aliases_and_services_are_unique() {
+    fn role_names_and_services_are_unique() {
         let mut names = HashSet::new();
         let mut services = HashSet::new();
         let mut ops_addrs = HashSet::new();
         for role in ServiceRole::ALL {
             let row = role.definition();
-            for name in std::iter::once(row.name).chain(row.aliases.iter().copied()) {
-                assert!(names.insert(name), "`{name}` names two roles");
-            }
+            assert!(names.insert(row.name), "`{}` names two roles", row.name);
             assert!(services.insert(row.service.name), "{}", row.service.name);
             // A single host can run every role at once without a port conflict.
             assert!(
@@ -618,12 +603,10 @@ mod tests {
     }
 
     #[test]
-    fn every_role_parses_from_its_name_and_aliases() {
+    fn every_role_parses_from_its_name() {
         for role in ServiceRole::ALL {
-            let row = role.definition();
-            for name in std::iter::once(row.name).chain(row.aliases.iter().copied()) {
-                assert_eq!(ServiceRole::from_str(name, false), Ok(role), "{name}");
-            }
+            let name = role.definition().name;
+            assert_eq!(ServiceRole::from_str(name, false), Ok(role), "{name}");
         }
     }
 

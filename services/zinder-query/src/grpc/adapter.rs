@@ -96,8 +96,8 @@ const TRANSACTION_NOT_FOUND_IN_CHAIN_OR_MEMPOOL: &str =
 /// same epoch. A mempool view at a different epoch may have dropped the
 /// transaction into a block this replica has not caught up to, so that case
 /// fails with `CHAIN_EPOCH_MISSING` for the writer's epoch and the caller
-/// retries. A writer that answers a miss without the typed absence keeps the
-/// legacy ambiguous `ARTIFACT_UNAVAILABLE` shape, never an absence.
+/// retries. A writer that answers a miss without the typed absence produces
+/// the ambiguous `ARTIFACT_UNAVAILABLE` failure, never an absence.
 fn mempool_transaction_after_canonical_miss(
     mempool_answer: Result<chain::TransactionStatusResponse, Status>,
     chain_epoch: ChainEpoch,
