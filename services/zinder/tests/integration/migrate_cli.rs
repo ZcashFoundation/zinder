@@ -318,7 +318,7 @@ fn store_without_a_header_is_refused_and_names_no_command() -> Result<()> {
         "Remedy:      to run this candidate binary, build the store again at an empty RocksDB path: set `storage.path`, or `storage.data_dir` whose `canonical` subdirectory the store uses, to a location that is absent or empty; the existing store stays untouched",
     )?;
     inspected.texts_contain_line(
-        "Reason:      the location holds data without a 1.x store header: it is not a Zinder store, or a release before 1.0 wrote it",
+        "Reason:      the location holds data without a 1.x store header, so it is not a store this release can open",
     )?;
     ensure!(!plan.contains("zinder migrate"), "{plan}");
     Ok(())
@@ -333,7 +333,7 @@ fn unrecognized_directory_is_refused_without_mutation() -> Result<()> {
     let status = &inspected.json;
     assert_eq!(field(status, "/store/state")?, "unrecognized");
     inspected.texts_contain_line(
-        "Reason:      the location holds data without a 1.x store header: it is not a Zinder store, or a release before 1.0 wrote it",
+        "Reason:      the location holds data without a 1.x store header, so it is not a store this release can open",
     )?;
     assert_eq!(field(status, "/code")?, "REBUILD_REQUIRED");
     assert_eq!(field(status, "/remedy")?, "rebuild_on_fresh_path");

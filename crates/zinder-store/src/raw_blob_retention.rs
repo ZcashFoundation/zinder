@@ -32,7 +32,7 @@ impl RawBlobRetention {
     }
 
     /// Decodes the exact persisted configuration spelling, failing closed on
-    /// retired legacy values such as `"transactions"`.
+    /// any other value.
     #[must_use]
     pub fn from_kebab_case(encoded: &str) -> Option<Self> {
         match encoded {

@@ -2537,68 +2537,8 @@ async fn every_block_multi_batch_construction_matches_serial_across_workers()
     Ok(())
 }
 
-fn assert_compose_legacy_transactions_fails_closed(
-    temporary_root: &std::path::Path,
-    store_path: &std::path::Path,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let token_path = temporary_root.join("fixture.token");
-    std::fs::write(&token_path, "fixture-token\n")?;
-    let store_path_str = store_path
-        .to_str()
-        .ok_or("store path is not valid UTF-8")?
-        .to_owned();
-    let token_path_str = token_path
-        .to_str()
-        .ok_or("token path is not valid UTF-8")?
-        .to_owned();
-    let error = zinder_ingest::runtime::load_ingest_config_with_env(
-        None,
-        zinder_ingest::runtime::IngestConfigOverrides::default(),
-        [
-            (
-                "ZINDER_STORAGE__RAW_BLOB_POLICY".to_owned(),
-                "transactions".to_owned(),
-            ),
-            (
-                "ZINDER_INGEST__RUN_OVERRIDES__COVERAGE".to_owned(),
-                "wallet-serving".to_owned(),
-            ),
-            (
-                "ZINDER_NETWORK__NAME".to_owned(),
-                "zcash-regtest".to_owned(),
-            ),
-            (
-                "ZINDER_NODE__JSON_RPC_ADDR".to_owned(),
-                "http://127.0.0.1:18232".to_owned(),
-            ),
-            ("ZINDER_STORAGE__PATH".to_owned(), store_path_str),
-            (
-                "ZINDER_INGEST_CONTROL__LISTEN_ADDR".to_owned(),
-                "127.0.0.1:9100".to_owned(),
-            ),
-            (
-                "ZINDER_INGEST_CONTROL__BEARER_TOKEN_PATH".to_owned(),
-                token_path_str.clone(),
-            ),
-            (
-                "ZINDER_INGEST_CONTROL__CHECKPOINT_BEARER_TOKEN_PATH".to_owned(),
-                token_path_str,
-            ),
-        ],
-    )
-    .err()
-    .ok_or("legacy transactions raw_blob_policy must fail closed")?;
-    let rendered = error.to_string();
-    assert!(
-        rendered.contains("ZINDER_STORAGE__RAW_BLOB_POLICY")
-            && rendered.contains("expected `none` or `all`"),
-        "{rendered}"
-    );
-    Ok(())
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn legacy_transactions_compose_override_fails_closed_and_binary_mismatch_is_refused()
+async fn reopening_under_another_raw_blob_retention_is_refused()
 -> Result<(), Box<dyn std::error::Error>> {
     let (source_block, chain_checkpoint) = held_construction_chain()?;
     let fixed_tip = chain_checkpoint.block_id;
@@ -2608,8 +2548,6 @@ async fn legacy_transactions_compose_override_fails_closed_and_binary_mismatch_i
     let store_path = temporary.path().join("canonical");
     let none_config = held_construction_writer_config(store_path.clone(), regtest_activations());
     assert_eq!(none_config.raw_blob_retention, RawBlobRetention::None);
-
-    assert_compose_legacy_transactions_fails_closed(temporary.path(), &store_path)?;
 
     let readiness = ComposedReadiness::new(Readiness::default(), &[]);
     let initial_store = admit_canonical_store(

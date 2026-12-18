@@ -671,7 +671,7 @@ mod tests {
     #[test]
     fn revision_journal_is_durable_and_reopens_as_one_future_only_schedule()
     -> Result<(), Box<dyn std::error::Error>> {
-        let legacy = NetworkUpgradeActivations::new(
+        let baseline_activations = NetworkUpgradeActivations::new(
             Network::ZcashRegtest,
             vec![NetworkUpgradeActivation {
                 branch_id: ConsensusBranchId::new(1),
@@ -679,7 +679,7 @@ mod tests {
                 name: "Sapling".to_owned(),
             }],
         )?;
-        let baseline = legacy
+        let baseline = baseline_activations
             .fingerprint(NetworkUpgradeActivationsFingerprintVersion::V1)
             .as_bytes();
         let first = CanonicalActivationSchedule::initial(activations(2, 10)?, baseline, 1, tip(3))?;
