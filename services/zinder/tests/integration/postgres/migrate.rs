@@ -164,6 +164,20 @@ impl Inspection {
         read_url: &str,
         migrate_url: Option<&str>,
     ) -> Result<Output> {
+        let mut command = self.command(read_url);
+        command.env(
+            "ZINDER_WALLET__POSTGRES__SCHEMA",
+            &self.harness.wallet_schema,
+        );
+        if let Some(migrate_url) = migrate_url {
+            command.env("ZINDER_STORAGE__POSTGRES__MIGRATE_URL", migrate_url);
+        }
+        Self::run(command.arg("migrate").args(args))
+    }
+
+    /// `zinder` with the canonical store's settings and no wallet setting,
+    /// so `wallet.postgres.schema` keeps its default.
+    fn command(&self, read_url: &str) -> Command {
         let mut command = Command::new(zinder_testkit::bin_exe!("zinder"));
         command
             .env_clear()
@@ -172,16 +186,13 @@ impl Inspection {
             .env("ZINDER_STORAGE__POSTGRES__READ_URL", read_url)
             .env("ZINDER_STORAGE__POSTGRES__WRITE_URL", UNREACHABLE_OWNER_URL)
             .env("ZINDER_STORAGE__POSTGRES__SCHEMA", self.schema())
-            .env(
-                "ZINDER_WALLET__POSTGRES__SCHEMA",
-                &self.harness.wallet_schema,
-            )
             .env("ZINDER_STORAGE__POSTGRES__SSL_MODE", "disable")
             .env("ZINDER_STORAGE__POSTGRES__CONNECT_TIMEOUT_MS", "2000");
-        if let Some(migrate_url) = migrate_url {
-            command.env("ZINDER_STORAGE__POSTGRES__MIGRATE_URL", migrate_url);
-        }
-        let output = command.arg("migrate").args(args).output()?;
+        command
+    }
+
+    fn run(command: &mut Command) -> Result<Output> {
+        let output = command.output()?;
         let printed = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
@@ -838,6 +849,67 @@ async fn status_and_plan_report_the_wallet_schema_after_the_canonical_store() ->
     for text in [&inspected.status, &inspected.plan] {
         assert_eq!(described_stores(text), ["canonical", "wallet"], "{text}");
     }
+    inspection.cleanup().await
+}
+
+/// Only the `wallet` profile keeps a wallet on PostgreSQL.
+///
+/// For every other profile no command resolves, reads, or upgrades the
+/// wallet schema, so a canonical schema may carry the name
+/// `wallet.postgres.schema` resolves to.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_deployment_without_a_wallet_store_leaves_the_wallet_schema_alone() -> Result<()> {
+    let inspection = Inspection::setup().await?;
+    inspection.provision_header(REGTEST, 1, 1).await?;
+    let text = |output: Output| -> Result<String> { Ok(String::from_utf8(succeeded(output)?)?) };
+    let profiles: [(&[&str], Option<&str>); 3] = [
+        (&[], Some("light-wallet")),
+        (&["--preset", "light-wallet"], None),
+        (&["--preset", "explorer"], None),
+    ];
+    for (preset, profile) in profiles {
+        // The wallet schema resolves to the canonical schema's own name,
+        // which a deployment with a wallet rejects.
+        let migrate = |command: &[&str], migrate_url: Option<&str>| -> Result<Output> {
+            let mut zinder = inspection.command(&inspection.reader_url);
+            zinder.env("ZINDER_WALLET__POSTGRES__SCHEMA", inspection.schema());
+            if let Some(profile) = profile {
+                zinder.env("ZINDER_DEPLOYMENT__PROFILE", profile);
+            }
+            if let Some(migrate_url) = migrate_url {
+                zinder.env("ZINDER_STORAGE__POSTGRES__MIGRATE_URL", migrate_url);
+            }
+            Inspection::run(zinder.arg("migrate").args(command).args(preset))
+        };
+        let status: JsonDocument =
+            serde_json::from_slice(&succeeded(migrate(&["status", "--json"], None)?)?)?;
+        assert_eq!(field(&status, "/identity")?, "canonical");
+        assert_eq!(field(&status, "/outcome")?, "open");
+        assert!(status.get("wallet").is_none(), "{status}");
+        for rendering in ["status", "plan"] {
+            let rendered = text(migrate(&[rendering], None)?)?;
+            assert_eq!(described_stores(&rendered), ["canonical"], "{rendered}");
+        }
+        assert_eq!(
+            text(migrate(&["apply"], Some(&inspection.harness.database_url))?)?,
+            "The canonical store needs no upgrade.\n"
+        );
+    }
+
+    // The same settings under the `wallet` profile are a configuration error.
+    let mut with_wallet = inspection.command(&inspection.reader_url);
+    with_wallet.env("ZINDER_WALLET__POSTGRES__SCHEMA", inspection.schema());
+    let refused = Inspection::run(with_wallet.args(["migrate", "status"]))?;
+    ensure!(
+        !refused.status.success(),
+        "a wallet deployment was accepted"
+    );
+    ensure!(
+        String::from_utf8_lossy(&refused.stderr).contains("must not reuse the canonical schema"),
+        "unexpected refusal: {}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
     inspection.cleanup().await
 }
 

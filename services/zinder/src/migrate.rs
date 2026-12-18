@@ -1,7 +1,7 @@
 //! `zinder migrate status`, `zinder migrate plan`, and `zinder migrate apply`.
 //!
 //! `apply` runs the PostgreSQL schema owner's upgrade of the canonical store
-//! and then of the wallet schema, and connects only through
+//! and then of the deployment's wallet schema, and connects only through
 //! `storage.postgres.migrate_url*`. The other two are read-only. Both
 //! resolve the canonical store from the same configuration
 //! `zinder index` and the readers load, observe it with the engine's
@@ -13,10 +13,16 @@
 //! `wallet.postgres.read_url*`, and inspection holds a transaction-scoped
 //! `ACCESS SHARE` lock on each metadata table it reads.
 //!
-//! On PostgreSQL they also assess the wallet schema,
-//! `wallet.postgres.schema`. Its document has the canonical document's shape
-//! and is the `wallet` member of the JSON output; the text renderings print
-//! it after the canonical store's.
+//! Where the deployment keeps a wallet on PostgreSQL they also assess the
+//! wallet schema, `wallet.postgres.schema`. Its document has the canonical
+//! document's shape and is the `wallet` member of the JSON output; the text
+//! renderings print it after the canonical store's.
+//!
+//! The supervisor's own rule decides whether a deployment keeps that wallet:
+//! the profile from `--preset`, else `deployment.profile`, else `wallet`, and
+//! on PostgreSQL only the `wallet` profile. For every other profile no
+//! command resolves `wallet.postgres.*`, connects to the wallet schema, or
+//! reports it, and `apply` upgrades the canonical store alone.
 //!
 //! On `RocksDB` they read only the store's header file, never the database, so
 //! damage to the database or a running writer cannot affect them.
@@ -50,7 +56,10 @@ use crate::{
     cli::{ConfigScopeArgs, MigrateCommand, MigrateScopeArgs},
     config::{
         ConfigScope, UnifiedConfigError,
-        plan::{load_combined_config, resolve_canonical_primary},
+        plan::{
+            keeps_postgres_wallet, load_combined_config, resolve_canonical_primary,
+            resolve_deployment_profile,
+        },
     },
     emit_cli_error,
 };
@@ -94,8 +103,9 @@ enum InspectionTarget {
     },
     Postgres {
         pool: Box<PostgresPoolConfig>,
-        /// The wallet schema, in the same database role class as `pool`.
-        wallet_pool: Box<PostgresPoolConfig>,
+        /// The wallet schema, in the same database role class as `pool`,
+        /// or `None` for a deployment that keeps no wallet on PostgreSQL.
+        wallet_pool: Option<Box<PostgresPoolConfig>>,
         network: Network,
     },
 }
@@ -185,11 +195,12 @@ async fn inspect(scope: MigrateScopeArgs, rendering: Rendering) -> Result<String
         .join("\n\n"))
 }
 
-/// Upgrades the PostgreSQL canonical store and then the wallet schema, as
-/// their schema owner.
+/// Upgrades the PostgreSQL canonical store and then the deployment's wallet
+/// schema, as their schema owner.
 ///
 /// The canonical store's outcome is printed before the wallet's step starts,
-/// so a wallet failure does not hide it.
+/// so a wallet failure does not hide it. A deployment without a wallet on
+/// PostgreSQL upgrades the canonical store alone.
 async fn apply(scope: MigrateScopeArgs) -> Result<String, InspectionError> {
     let target = resolve_target(scope, OWNER)?;
     let InspectionTarget::Postgres {
@@ -203,7 +214,11 @@ async fn apply(scope: MigrateScopeArgs) -> Result<String, InspectionError> {
     let canonical = zinder_postgres::upgrade_canonical_schema(&pool, network)
         .await
         .map_err(InspectionError::Upgrade)?;
-    emit_stdout(&describe_upgrade("canonical store", canonical));
+    let canonical = describe_upgrade("canonical store", canonical);
+    let Some(wallet_pool) = wallet_pool else {
+        return Ok(canonical);
+    };
+    emit_stdout(&canonical);
     let wallet = zinder_postgres::upgrade_wallet_schema(&wallet_pool, network)
         .await
         .map_err(InspectionError::WalletUpgrade)?;
@@ -229,7 +244,7 @@ fn resolve_target(
     roles: PoolRoles,
 ) -> Result<InspectionTarget, InspectionError> {
     let config_scope = ConfigScope::index(ConfigScopeArgs {
-        preset: None,
+        preset: scope.preset,
         readers_only: false,
         full_blocks: false,
         data_dir: scope.data_dir,
@@ -238,6 +253,7 @@ fn resolve_target(
     let environment: Vec<(String, String)> = std::env::vars().collect();
     let config = load_combined_config(&config_scope, &environment)?;
     let network = config.network.clone().resolve()?;
+    let profile = resolve_deployment_profile(&config_scope, &config);
     // Like the supervision loader, reject a blank or placeholder data
     // directory before choosing an engine, so `--data-dir` is checked even
     // where PostgreSQL does not use it.
@@ -245,10 +261,15 @@ fn resolve_target(
     let config_data_dir = validate_optional_data_dir(config.storage.data_dir.clone())?;
     if config.storage.engine.unwrap_or_default() == StorageEngine::Postgres {
         let settings = (roles.canonical)(&config.storage.postgres)?;
-        let wallet = (roles.wallet)(&config.storage.postgres, &config.wallet.postgres)?;
+        // Resolved only for a deployment that keeps a wallet: its schema
+        // defaults to a name another deployment's canonical schema may use.
+        let wallet = keeps_postgres_wallet(profile)
+            .then(|| (roles.wallet)(&config.storage.postgres, &config.wallet.postgres))
+            .transpose()?;
         return Ok(InspectionTarget::Postgres {
             pool: Box::new(zinder_query::build_postgres_pool_config(&settings)),
-            wallet_pool: Box::new(zinder_query::build_postgres_pool_config(&wallet)),
+            wallet_pool: wallet
+                .map(|wallet| Box::new(zinder_query::build_postgres_pool_config(&wallet))),
             network,
         });
     }
@@ -279,16 +300,21 @@ impl InspectionTarget {
                 network,
             } => {
                 let canonical = observe_postgres(&pool).await?;
-                let wallet = observe_postgres(&wallet_pool)
-                    .await
-                    .map_err(InspectionError::WalletPostgres)?;
+                let wallet = match wallet_pool {
+                    Some(wallet_pool) => Some(
+                        observe_postgres(&wallet_pool)
+                            .await
+                            .map_err(InspectionError::WalletPostgres)?,
+                    ),
+                    None => None,
+                };
                 (
                     AdmissionContext::new(zinder_postgres::canonical_schema_support(), network)
                         .assess(canonical),
-                    Some(
+                    wallet.map(|wallet| {
                         AdmissionContext::new(zinder_postgres::wallet_schema_support(), network)
-                            .assess(wallet),
-                    ),
+                            .assess(wallet)
+                    }),
                 )
             }
         };
