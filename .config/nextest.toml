@@ -266,13 +266,6 @@ slow-timeout = { period = "180s", terminate-after = 1 }
 retries = { count = 0, backoff = "fixed", delay = "0s" }
 
 [[profile.ci-live.overrides]]
-# The real-client flow creates a wallet, spends a unique UTXO, and mines
-# confirmations. Retrying after a failure would exercise a different chain
-# state, not the failed client interaction.
-filter = "test(zingolib_bootstrap_restore_shield_and_mempool_flow_certifies_zinder)"
-retries = { count = 0, backoff = "fixed", delay = "0s" }
-
-[[profile.ci-live.overrides]]
 # Tests that share or contend on the upstream node's process state must
 # serialize through `node-mutating`. The Zebra indexer gRPC port is a single
 # upstream resource: any test that opens an indexer stream races with the
@@ -280,7 +273,7 @@ retries = { count = 0, backoff = "fixed", delay = "0s" }
 # `source_blocks_reencode_to_node_bytes_across_the_chain` and `live::nu8_chain`
 # read every block up to the tip they observed, which a concurrent reorg test
 # could invalidate.
-filter = "test(live::deep_chain) or test(live::cli) or test(/live::broadcast_fallback::/) or test(/live::zebra_indexer_mempool::/) or test(/live::mempool_broadcast_cycle::/) or test(/live::parity_against_lightwalletd::/) or test(/live::lightwalletd_differential::/) or test(/live::zingolib::/) or test(/live::reorg_sweep::/) or test(/live::nu7_(activation|burst)::/) or test(/live::nu8_chain::/) or test(/live::wallet_handshake::/) or test(source_blocks_reencode_to_node_bytes_across_the_chain)"
+filter = "test(live::deep_chain) or test(live::cli) or test(/live::broadcast_fallback::/) or test(/live::zebra_indexer_mempool::/) or test(/live::mempool_broadcast_cycle::/) or test(/live::parity_against_lightwalletd::/) or test(/live::lightwalletd_differential::/) or test(/live::reorg_sweep::/) or test(/live::nu7_(activation|burst)::/) or test(/live::nu8_chain::/) or test(/live::wallet_handshake::/) or test(source_blocks_reencode_to_node_bytes_across_the_chain)"
 test-group = "node-mutating"
 
 [[profile.ci-live.overrides]]
