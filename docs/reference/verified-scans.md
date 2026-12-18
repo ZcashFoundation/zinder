@@ -15,11 +15,17 @@ For example, with a trusted block at height 3,500,000, you can verify blocks 3,4
 - **Starting a restore at a known height?** [Verify the tree state](../architecture/wallet-data-plane.md#verify-a-historical-tree-state) to check where the scan begins. Use a wallet checkpoint for the starting tree sizes.
 - **Checking the payments themselves?** Verify the starting state and the shielded scan data for each block. This requires a native `ChainIndex` server [configured for proofs and full blocks](../runbooks/deploying.md#wallet-verification). The public lightwalletd endpoints don’t provide this API.
 
+## Which blocks can you verify?
+
+When a block has shielded activity, Zinder needs [proof data for every transaction](../architecture/wallet-data-plane.md#compact-witness-encoding) in that block. It can produce this data for transaction versions 4, 5, and 6.
+
+After the NU8 upgrade, **a block with both shielded activity and a version 7 transaction stops the scan**, even if that transaction is entirely transparent. Blocks without shielded activity need no transaction proofs.
+
 ## Verify a range in Rust
 
-Enable `history-proofs` on `zinder-client` in the [Rust quickstart](integration-surfaces.md#quickstart). The client checks the [server’s capabilities](capabilities.md#native-index-capabilities), including history proofs and compact block witnesses. If the server can’t provide a required proof, the call fails without returning a partial scan.
+Enable `history-proofs` on `zinder-client` in the [Rust quickstart](integration-surfaces.md#quickstart). The client checks the [server’s capabilities](capabilities.md#native-index-capabilities) before requesting proofs. A server can offer proofs without covering every block. If any proof is missing, the call fails and returns no partial scan.
 
-For the Mainnet example above, supply the independently trusted hash of block 3,500,000. The client verifies the entire range in one snapshot.
+Request up to 1,000 consecutive blocks in ascending order. The block before the range must be at or after Heartwood. For the Mainnet example above, supply the independently trusted hash of block 3,500,000.
 
 ```rust
 use zinder_client::{
@@ -45,9 +51,10 @@ On success, call `into_parts()` on the returned scan to get `(prior, blocks, end
 
 1. Compare `prior` with your wallet checkpoint, including the tree sizes.
 2. Scan `blocks` locally. Compare the resulting roots and sizes with `end` before saving progress.
-3. On a mismatch, keep your previous checkpoint. If the range exceeds the byte limit, retry with fewer blocks.
 
-Request up to 1,000 blocks at a time in ascending order. The block before the range must be at or after Heartwood.
+## If verification fails
+
+Keep your last verified checkpoint. If you get `IndexerError::AuthenticatedScanTooLarge`, retry with fewer blocks from the same starting height. A shorter range can’t fix an unsupported transaction. Don’t skip the block or save unverified progress.
 
 ## What remains unchecked?
 

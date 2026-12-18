@@ -371,7 +371,16 @@ noncompact spend digest if it has spends, and the memo and noncompact
 output digests if it has outputs. Each action bundle adds its memo and
 noncompact digests, one flags byte, and its eight-byte balance. A version
 5 Orchard bundle also adds its 32-byte anchor. Version 6 permits Ironwood.
-A block requiring an unsupported transaction opening fails the scan.
+
+If a block has shielded activity, even a transparent version 7 transaction
+requires an opening. Zinder cannot produce that opening, so
+`CompactBlockWitnesses` returns `FAILED_PRECONDITION` with the reason
+[`ENDPOINT_CAPABILITY_UNAVAILABLE`](../reference/error-vocabulary.md#failed_precondition).
+This can happen even when the server advertises
+`chain.read.compact_block_witnesses_v1`. Any range that includes the same
+block will fail. This limit affects authenticated scans only. Wallets can
+still request [post-quantum compact data](../reference/post-quantum.md#scan-without-sending-an-address)
+over lightwalletd.
 
 ### Range limits and recovery
 

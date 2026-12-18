@@ -79,8 +79,8 @@
         <div class="split" id="features">
           <section aria-labelledby="sync-title">
             <h2 id="sync-title">Verify a shielded scan</h2>
-            <p>When you restore a wallet, Zinder’s Rust client can verify the shielded payment and spend data in each block. It uses a later block hash from a source you trust independently.</p>
-            <a class="guide" href="/docs/reference/verified-scans.html">Verify a range in Rust</a>
+            <p>During a restore, Zinder’s Rust client checks shielded payment and spend data against a later block hash from a source you trust independently. If it can’t verify a block, the scan stops.</p>
+            <a class="guide" href="/docs/reference/verified-scans.html#which-blocks-can-you-verify">See which blocks you can verify</a>
           </section>
 
           <section aria-labelledby="payments-title">

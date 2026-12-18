@@ -50,7 +50,7 @@ If all nodes go offline, Zinder can serve indexed history while its writer runs.
 
 ## Verify a shielded scan
 
-A wallet that verifies a starting tree still needs to check the data it scans for payments. Zaino offers [block headers and history proofs](https://github.com/umbriel-sys/zaino/blob/zainod-0.12.0/docs/rpc_api.md#L39-L45) with its history index. Zinder’s Rust client can [authenticate a whole range](verified-scans.md), including the encrypted fields a wallet uses to find payments. This requires an independently trusted later block and a native server configured for proofs and full blocks.
+A wallet that verifies a starting tree still needs to check the data it scans for payments. Zaino offers [block headers and history proofs](https://github.com/umbriel-sys/zaino/blob/zainod-0.12.0/docs/rpc_api.md#L39-L45) with its history index. Zinder’s Rust client can [verify shielded scans for supported blocks](verified-scans.md#which-blocks-can-you-verify), including the encrypted fields a wallet uses to find payments. This requires an independently trusted later block and a native server configured for proofs and full blocks.
 
 ## Wallet privacy
 

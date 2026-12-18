@@ -319,8 +319,9 @@ coverage of their own epoch when the reader can state it.
 Use `ChainIndex::authenticated_scan` with the `history-proofs` SDK feature.
 The endpoint must support visible-tip pins, history proofs, tree states,
 and shielded compact range filters. A store retaining only proofs still
-serves verified tree states. A wallet that opts into authenticated scans
-must stop if the witness capability is missing.
+serves verified tree states. Stop the scan if the witness capability is
+missing. Even with this capability, Zinder cannot prove a [block with both
+shielded activity and a version 7 transaction](verified-scans.md#which-blocks-can-you-verify).
 
 ## Explorer capabilities
 
