@@ -1,4 +1,5 @@
 use super::*;
+use crate::common::lookup_vectors::served_method_failures;
 use zinder_core::{BlockHeightRange, UnixTimestampMillis};
 use zinder_ingest::{
     CommitmentTreeSizes, RawBlobPolicy, position_canonical_block, prepare_canonical_block,
@@ -281,19 +282,22 @@ async fn assert_post_quantum_lookups_stay_local(
         .await?
         .into_inner();
     assert!(!lightd_info.pq_transparent_support);
-    let refused = adapter
-        .get_address_utxos(Request::new(lightwalletd::GetAddressUtxosArg {
-            addresses: vec![zinder_core::wire::encode_post_quantum_lookup(
-                Network::ZcashRegtest,
-                1,
-                &[0x5a; 32],
-            )],
-            ..Default::default()
-        }))
-        .await
-        .err()
-        .ok_or_else(|| eyre!("a PostgreSQL store forwarded a post-quantum lookup"))?;
-    assert_eq!(refused.code(), Code::Unimplemented);
-    assert!(node.requests_for("getaddressutxos")?.is_empty());
+    let lookup =
+        zinder_core::wire::encode_post_quantum_lookup(Network::ZcashRegtest, 1, &[0x5a; 32]);
+    for (address, expected) in [
+        (format!("{lookup}!"), Code::InvalidArgument),
+        (lookup, Code::Unimplemented),
+    ] {
+        for (method, failure) in served_method_failures(adapter.clone(), &address).await? {
+            assert_eq!(
+                failure.as_ref().map(tonic::Status::code),
+                Some(expected),
+                "{method}: {failure:?}"
+            );
+        }
+    }
+    for forwarded in ["getaddressutxos", "getaddresstxids"] {
+        assert!(node.requests_for(forwarded)?.is_empty(), "{forwarded}");
+    }
     Ok(())
 }

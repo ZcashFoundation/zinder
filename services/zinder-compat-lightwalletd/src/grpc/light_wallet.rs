@@ -465,11 +465,12 @@ impl NodeBackedLightWallet {
                         .schedule_node(&view)
                         .await
                         .map_err(UtxoAttemptError::Status)?,
+                    lookup: &lookup,
                     limit: &self.reads,
                     kind: ForwardedReadKind::Utxo,
                     deadline,
                 };
-                served_utxo_page(&reads, &lookup, BlockHeight::new(0), None, view.tip).await
+                served_utxo_page(&reads, BlockHeight::new(0), None, view.tip).await
             })
             .await?;
         let exceeds = || Status::out_of_range("transparent address balance exceeds i64");
@@ -535,13 +536,13 @@ impl NodeBackedLightWallet {
                         .schedule_node(&view)
                         .await
                         .map_err(UtxoAttemptError::Status)?,
+                    lookup: &lookup,
                     limit: &self.reads,
                     kind: ForwardedReadKind::Utxo,
                     deadline,
                 };
                 let max_entries = request.max_entries.min(response_limit.get());
-                let rows =
-                    height_complete_utxos(&reads, &lookup, height, max_entries, view.tip).await?;
+                let rows = height_complete_utxos(&reads, height, max_entries, view.tip).await?;
                 Ok((rows, response_permit))
             })
             .await?;
@@ -693,6 +694,7 @@ fn served_view_with(
 /// node-call slot so no slot is held between calls.
 struct NodeReads<'a> {
     node: &'a ZebraJsonRpcSource,
+    lookup: &'a TransparentAddressLookup,
     limit: &'a ForwardedReadLimit,
     kind: ForwardedReadKind,
     deadline: Instant,
@@ -707,7 +709,7 @@ impl NodeReads<'_> {
             .node_call(self.kind, self.deadline, call)
             .await
             .map_err(forwarded_read_refused)?
-            .map_err(node_status)
+            .map_err(|error| address_lookup_status(error, self.lookup))
     }
 }
 
@@ -744,12 +746,11 @@ fn forwarded_transaction_status(error: ForwardedTransactionError) -> Status {
 /// A complete page is read when `limit` is unset.
 async fn served_utxo_page(
     reads: &NodeReads<'_>,
-    lookup: &TransparentAddressLookup,
     height: BlockHeight,
     limit: Option<TransparentAddressRowLimit>,
     served: BlockId,
 ) -> Result<SourceTransparentUtxoPage, UtxoAttemptError> {
-    let node = reads.node;
+    let (node, lookup) = (reads.node, reads.lookup);
     let page = match limit {
         None => {
             reads
@@ -779,20 +780,17 @@ async fn served_utxo_page(
 /// exhaust its row budget.
 async fn height_complete_utxos(
     node: &NodeReads<'_>,
-    lookup: &TransparentAddressLookup,
     height: BlockHeight,
     max_entries: u32,
     served: BlockId,
 ) -> Result<Vec<SourceTransparentUnspentOutput>, UtxoAttemptError> {
     let max_entries = max_entries.min(TransparentAddressRowLimit::MAX.get());
     let Some(requested) = TransparentAddressRowLimit::new(max_entries) else {
-        return Ok(served_utxo_page(node, lookup, height, None, served)
-            .await?
-            .outputs);
+        return Ok(served_utxo_page(node, height, None, served).await?.outputs);
     };
     let limit = TransparentAddressRowLimit::new(requested.get() + 1)
         .unwrap_or(TransparentAddressRowLimit::MAX);
-    let page = served_utxo_page(node, lookup, height, Some(limit), served).await?;
+    let page = served_utxo_page(node, height, Some(limit), served).await?;
     let mut rows = page.outputs;
     let max_entries = u32_to_usize(requested.get());
     if rows.len() < max_entries {
@@ -821,11 +819,11 @@ async fn height_complete_utxos(
         // over the node limit and leave the cutoff block's final order unknown.
         let unbounded = verified.len() == u32_to_usize(TransparentAddressRowLimit::MAX.get());
         let page = if unbounded {
-            served_utxo_page(node, lookup, cutoff, None, served).await?
+            served_utxo_page(node, cutoff, None, served).await?
         } else {
             tail_limit = TransparentAddressRowLimit::new(tail_limit.get() * 2)
                 .unwrap_or(TransparentAddressRowLimit::MAX);
-            served_utxo_page(node, lookup, cutoff, Some(tail_limit), served).await?
+            served_utxo_page(node, cutoff, Some(tail_limit), served).await?
         };
         let at_cutoff = page
             .outputs
@@ -1064,7 +1062,7 @@ impl NodeAddressHistory {
                     self.pending.push((BlockHeight::new(mid + 1), end));
                     self.pending.push((start, BlockHeight::new(mid)));
                 }
-                Err(error) => return Err(node_status(error)),
+                Err(error) => return Err(address_lookup_status(error, &self.lookup)),
             }
         }
         Ok(())
@@ -1254,6 +1252,23 @@ fn served_tip_mismatch(message: &str) -> Status {
         .apply(status_for_reason(ErrorReason::ServedTipMismatch, message))
 }
 
+/// Reports a node's refusal of an address lookup.
+///
+/// Every address is validated before it is forwarded, so a node that cannot
+/// read one of a lookup with a post-quantum key lacks that format. The next
+/// support probe withdraws the advertisement.
+fn address_lookup_status(error: SourceError, lookup: &TransparentAddressLookup) -> Status {
+    if matches!(
+        error,
+        SourceError::TransparentAddressUnreadableByNode { .. }
+    ) && lookup.names_post_quantum_key()
+    {
+        Status::unimplemented(super::POST_QUANTUM_ADDRESS_UNIMPLEMENTED)
+    } else {
+        node_status(error)
+    }
+}
+
 #[allow(
     clippy::wildcard_enum_match_arm,
     reason = "Other node errors follow the shared query status policy."
@@ -1262,12 +1277,6 @@ fn node_status(error: SourceError) -> Status {
     match error {
         SourceError::TransparentAddressIndexesUnavailable { .. } => {
             Status::failed_precondition(format!("transparent address index unavailable: {error}"))
-        }
-        // Every address is validated before it is forwarded, so the node can
-        // only lack the post-quantum format. The next probe withdraws the
-        // advertisement.
-        SourceError::TransparentAddressUnreadableByNode { .. } => {
-            Status::unimplemented(super::POST_QUANTUM_ADDRESS_UNIMPLEMENTED)
         }
         SourceError::BlockCommittedDuringRead { .. }
         | SourceError::ChainTipChangedDuringFetch { .. } => {
@@ -1561,13 +1570,12 @@ mod tests {
     /// each stage the response slot covers: the node rows with the replies
     /// built from them, then the replies with their encoded message.
     ///
-    /// Every row has the widest field encodings of its receiver kind on
-    /// mainnet. Post-quantum rows are the largest, and the encoded size
-    /// limit ends their reply before the row cap does.
+    /// Every row has the widest field encodings of its receiver kind.
+    /// Post-quantum rows are the largest, and the encoded size limit ends
+    /// their reply before the row cap does.
     #[test]
     fn a_utxo_body_at_the_row_cap_stays_within_its_documented_bytes()
     -> Result<(), Box<dyn std::error::Error>> {
-        let network = zinder_core::Network::ZcashMainnet;
         let script = zebra_chain::transparent::Address::from_pub_key_hash(
             zebra_chain::parameters::NetworkKind::Mainnet,
             [0xff; 20],
@@ -1575,11 +1583,18 @@ mod tests {
         let rows = u32_to_usize(crate::DEFAULT_MAX_LIGHTWALLETD_ADDRESS_UTXOS.get());
         assert_eq!(replies_within_body_budget(&script.into(), rows)?, rows);
 
-        let post_quantum = parse_transparent_receiver(
-            &zinder_core::wire::encode_post_quantum_lookup(network, u8::MAX, &[0xff; 32]),
-            network,
-        )?;
-        assert!(replies_within_body_budget(&post_quantum, rows)? < rows);
+        // Networks differ in the length of their lookup strings.
+        for network in [
+            zinder_core::Network::ZcashMainnet,
+            zinder_core::Network::ZcashTestnet,
+            zinder_core::Network::ZcashRegtest,
+        ] {
+            let post_quantum = parse_transparent_receiver(
+                &zinder_core::wire::encode_post_quantum_lookup(network, u8::MAX, &[0xff; 32]),
+                network,
+            )?;
+            assert!(replies_within_body_budget(&post_quantum, rows)? < rows);
+        }
         Ok(())
     }
 
@@ -1604,15 +1619,9 @@ mod tests {
                 block_height: BlockHeight::new(u32::MAX - row_cap + row),
             })
             .collect();
-        // A post-quantum receiver owns its lookup string on the heap; a
-        // script receiver holds its address inline.
-        let receiver_heap_bytes = if receiver.is_post_quantum() {
-            receiver.canonical_text().len()
-        } else {
-            0
-        };
-        let node_bytes = node_rows.capacity()
-            * (size_of::<SourceTransparentUnspentOutput>() + receiver_heap_bytes);
+        // Rows of one receiver share its lookup string, so a row owns no heap
+        // bytes beyond itself.
+        let node_bytes = node_rows.capacity() * size_of::<SourceTransparentUnspentOutput>();
 
         let replies = utxo_page_replies(node_rows, row_cap, rows)?;
         let reply_count = replies.len();

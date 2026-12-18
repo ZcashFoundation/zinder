@@ -69,12 +69,12 @@ pub const FORWARDED_HISTORY_DEADLINE: Duration = Duration::from_mins(1);
 /// Default unspent-output response bodies held at once.
 ///
 /// One decoded body keeps at most [`MAX_FORWARDED_UTXO_RESPONSE_BYTES`], so
-/// 64 bodies keep at most 3.5 GiB, under half of the default 8 GiB serving
-/// container, even when every request names an address at the row cap. A
-/// wallet body of a few outputs keeps about a kilobyte. Node replies still
+/// 48 bodies keep at most 2.25 GiB even when every request names an address at
+/// the row cap. With the default waiting places full of the largest requests,
+/// that is at most 4.5 GiB of the default 8 GiB serving container. A wallet body of a few outputs keeps about a kilobyte. Node replies still
 /// being decoded are bounded separately by the node-call budget.
 pub const DEFAULT_FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT: NonZeroU32 =
-    NonZeroU32::MIN.saturating_add(63);
+    NonZeroU32::MIN.saturating_add(47);
 
 /// Most unspent-output response bodies an operator may let be held at once.
 pub const MAX_FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT: NonZeroU32 =
@@ -112,19 +112,19 @@ pub const DEFAULT_FORWARDED_HISTORY_STREAM_MAX_WAITERS: u32 = 2 * WALLET_STARTUP
 /// Most requests an operator may let wait for one response pool.
 ///
 /// A waiting request holds its parsed request but no response body. A UTXO
-/// request may name 10,000 addresses, about 0.7 MiB, so a full queue of
-/// 2,048 keeps under 1.5 GiB of requests and leaves the queue short enough
-/// to scan when a waiter leaves.
+/// request may name 10,000 addresses. With post-quantum addresses, the
+/// largest, it keeps at most 2.25 MiB, so a full queue of 2,048 keeps at most
+/// 4.5 GiB of requests. The queue stays short enough to scan when a waiter
+/// leaves.
 pub const MAX_FORWARDED_RESPONSE_MAX_WAITERS: u32 = 2_048;
 
 /// Most bytes one decoded unspent-output response body keeps.
 ///
-/// A body at the 100,000-row response cap keeps at most about 47 MB at its
-/// peak, with post-quantum rows: the node rows with the replies built from
-/// them, or the replies with their encoded message. The bound leaves room for allocator rounding. It starts
-/// once the node reply is decoded; the reply's JSON and its parse happen
-/// under a node-call slot.
-pub const MAX_FORWARDED_UTXO_RESPONSE_BYTES: u64 = 56 * 1024 * 1024;
+/// A body at the 100,000-row response cap keeps at most 43.4 MB at its peak,
+/// when post-quantum replies are held with their encoded message. The bound
+/// leaves room for allocator rounding. It starts once the node reply is
+/// decoded; the reply's JSON and its parse happen under a node-call slot.
+pub const MAX_FORWARDED_UTXO_RESPONSE_BYTES: u64 = 48 * 1024 * 1024;
 
 const UTXO_RESPONSE_LIMIT: ResponseLimit = ResponseLimit {
     active: DEFAULT_FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT,

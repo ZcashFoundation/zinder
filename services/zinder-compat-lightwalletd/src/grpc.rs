@@ -1151,8 +1151,8 @@ where
 
 const EMPTY_BALANCE_ADDRESSES: &str = "addresses list must not be empty";
 
-const POST_QUANTUM_ADDRESS_UNIMPLEMENTED: &str = "this lightwalletd endpoint does not serve \
-     this post-quantum transparent address; use the native WalletIndex API";
+const POST_QUANTUM_ADDRESS_UNIMPLEMENTED: &str = "this server does not answer lookups for \
+     post-quantum transparent addresses; check pqTransparentSupport in GetLightdInfo";
 
 /// Parses a receivable address with the lightwalletd validation messages.
 fn parse_compat_receivable_address(

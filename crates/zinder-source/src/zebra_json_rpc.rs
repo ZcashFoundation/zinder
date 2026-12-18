@@ -762,16 +762,20 @@ impl ZebraJsonRpcSource {
         WireResponse: for<'de> Deserialize<'de>,
     {
         let _slot = self.admit(NodeCallLane::Shared, method.as_str()).await?;
-        self.call_decoding_admitted(method, params, map_call_error, decode)
+        self.call_decoding_admitted(method, params, |error| Err(map_call_error(error)), decode)
             .await
     }
 
     /// Calls `method` on a call slot the caller holds.
+    ///
+    /// `resolve_call_error` decides what a JSON-RPC error reply means. The
+    /// request metrics record its outcome, so a caller that expects the reply
+    /// returns `Ok` and the call counts as answered.
     async fn call_decoding_admitted<WireResponse, Response>(
         &self,
         method: JsonRpcMethod,
         params: ArrayParams,
-        map_call_error: impl FnOnce(JsonRpcCallError) -> SourceError,
+        resolve_call_error: impl FnOnce(JsonRpcCallError) -> Result<Response, SourceError>,
         decode: impl FnOnce(WireResponse) -> Result<Response, SourceError>,
     ) -> Result<Response, SourceError>
     where
@@ -790,7 +794,7 @@ impl ZebraJsonRpcSource {
         ));
         let rpc_outcome = match client_result {
             Ok(response) => decode(response),
-            Err(ClientError::Call(error)) => Err(map_call_error(JsonRpcCallError::from(error))),
+            Err(ClientError::Call(error)) => resolve_call_error(JsonRpcCallError::from(error)),
             Err(error) => Err(map_transport_error(&error, method, self.max_response_bytes)),
         };
         record_json_rpc_source_outcome(method, started_at, &rpc_outcome);
@@ -1147,7 +1151,9 @@ impl ZebraJsonRpcSource {
         let JsonObject(balance): JsonObject<ZebraAddressBalance> = self
             .call_with_result_shape(
                 method,
-                positional_params([json!({ "addresses": lookup.rpc_addresses() })])?,
+                positional_params([
+                    json!({ "addresses": lookup.rpc_addresses().collect::<Vec<_>>() }),
+                ])?,
                 |error| transparent_address_call_error(method.as_str(), error),
                 "getaddressbalance returned a result without a numeric balance and received",
             )
@@ -1160,7 +1166,8 @@ impl ZebraJsonRpcSource {
     ///
     /// `Ok(true)` means the node returned a balance. `Ok(false)` means it
     /// answered anything else: a JSON-RPC error of any code, or a result that
-    /// is not a balance.
+    /// is not a balance. Both answers count as `ok` in the request metrics, so
+    /// a node without support raises no node-error alert.
     ///
     /// # Errors
     ///
@@ -1175,27 +1182,19 @@ impl ZebraJsonRpcSource {
             SUPPORT_PROBE_SCHEME,
             &SUPPORT_PROBE_COMMITMENT,
         );
-        let mut answered = false;
-        let balance = self
-            .call_decoding(
-                method,
-                positional_params([json!({ "addresses": [address] })])?,
-                |error| {
-                    answered = true;
-                    transparent_address_call_error(method.as_str(), error)
-                },
-                |raw_result: Box<RawValue>| {
-                    Ok(
-                        serde_json::from_str::<JsonObject<ZebraAddressBalance>>(raw_result.get())
-                            .is_ok(),
-                    )
-                },
-            )
-            .await;
-        match balance {
-            Err(_) if answered => Ok(false),
-            outcome => outcome,
-        }
+        let _slot = self.admit(NodeCallLane::Shared, method.as_str()).await?;
+        self.call_decoding_admitted(
+            method,
+            positional_params([json!({ "addresses": [address] })])?,
+            |_| Ok(false),
+            |raw_result: Box<RawValue>| {
+                Ok(
+                    serde_json::from_str::<JsonObject<ZebraAddressBalance>>(raw_result.get())
+                        .is_ok(),
+                )
+            },
+        )
+        .await
     }
 
     /// Fetches the ids of the transactions that pay or spend `lookup`'s
@@ -1306,7 +1305,7 @@ impl ZebraJsonRpcSource {
             .call_with_result_shape(
                 method,
                 positional_params([json!({
-                    "addresses": lookup.rpc_addresses(),
+                    "addresses": lookup.rpc_addresses().collect::<Vec<_>>(),
                     "start": start_height.value(),
                     "end": end_height.value(),
                 })])?,
@@ -1413,7 +1412,7 @@ impl ZebraJsonRpcSource {
             .call_with_result_shape(
                 method,
                 positional_params([json!({
-                    "addresses": lookup.rpc_addresses(),
+                    "addresses": lookup.rpc_addresses().collect::<Vec<_>>(),
                     "startHeight": start_height.value(),
                     "maxEntries": bound.rpc_max_entries(),
                     "chainInfo": true,
@@ -1878,7 +1877,7 @@ impl ZebraJsonRpcSource {
         self.call_decoding_admitted::<ZebraBestBlockHeightAndHash, _>(
             method,
             ArrayParams::new(),
-            map_node_unavailable,
+            |error| Err(map_node_unavailable(error)),
             Ok,
         )
         .await
@@ -1927,8 +1926,10 @@ impl ZebraJsonRpcSource {
             .call_decoding_admitted(
                 method,
                 ArrayParams::new(),
-                |error| SourceError::NodeUnavailable {
-                    reason: error.into_reason(),
+                |error| {
+                    Err(SourceError::NodeUnavailable {
+                        reason: error.into_reason(),
+                    })
                 },
                 Ok,
             )

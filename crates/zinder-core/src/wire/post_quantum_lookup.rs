@@ -24,6 +24,8 @@
 //! [ZIP 316]: https://zips.z.cash/zip-0316
 //! [zcash/zips#1530]: https://github.com/zcash/zips/pull/1530
 
+use std::sync::Arc;
+
 use bech32::Hrp;
 use bech32::primitives::decode::{
     CharError, CheckedHrpstring, CheckedHrpstringError, UncheckedHrpstringError,
@@ -73,11 +75,13 @@ const _: () = assert!(
 );
 
 /// A post-quantum transparent key named by a lookup string.
+///
+/// Clones share the canonical string.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct PostQuantumLookup {
     scheme: u8,
     commitment: [u8; 32],
-    canonical: String,
+    canonical: Arc<str>,
 }
 
 impl PostQuantumLookup {
@@ -87,7 +91,7 @@ impl PostQuantumLookup {
         Self {
             scheme,
             commitment,
-            canonical: encode_post_quantum_lookup(network, scheme, &commitment),
+            canonical: encode_post_quantum_lookup(network, scheme, &commitment).into(),
         }
     }
 
@@ -125,10 +129,11 @@ impl PostQuantumLookup {
         &self.canonical
     }
 
-    /// Consumes the lookup and returns its canonical string.
+    /// Returns the canonical string in the allocation every clone of this
+    /// lookup shares.
     #[must_use]
-    pub fn into_canonical(self) -> String {
-        self.canonical
+    pub fn shared_canonical(&self) -> Arc<str> {
+        Arc::clone(&self.canonical)
     }
 }
 
@@ -299,7 +304,7 @@ pub fn parse_post_quantum_lookup(
     Ok(PostQuantumLookup {
         scheme,
         commitment,
-        canonical,
+        canonical: canonical.into(),
     })
 }
 

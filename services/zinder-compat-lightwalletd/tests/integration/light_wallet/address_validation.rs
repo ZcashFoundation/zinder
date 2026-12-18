@@ -146,7 +146,6 @@ async fn invalid_balance_addresses_match_wallet_status_details_over_grpc() -> Re
 /// `INVALID_ARGUMENT`.
 #[tokio::test]
 async fn transparent_methods_refuse_post_quantum_without_an_index_or_schedule() -> Result<()> {
-    let chain = zinder_testkit::Nu8RegtestChain::load()?;
     let vectors = regtest_lookup_vectors()?;
     let at_length_cap = vectors
         .iter()

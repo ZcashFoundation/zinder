@@ -645,12 +645,17 @@ async fn utxo_response_pool_refusals(slots: u32) -> Result<(usize, u64)> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_512_wallet_utxo_burst_queues_at_the_response_pool_only_below_its_size() -> Result<()> {
     let burst = CONCURRENT_VIZOR_STREAMS;
-    let previous = usize::try_from(PREVIOUS_UTXO_RESPONSE_SLOTS)?;
-    let (opened, refused) = utxo_response_pool_refusals(PREVIOUS_UTXO_RESPONSE_SLOTS).await?;
-    assert_eq!(
-        (opened, refused),
-        (previous, u64::try_from(burst - previous)?)
-    );
+    for slots in [
+        PREVIOUS_UTXO_RESPONSE_SLOTS,
+        zinder_query::DEFAULT_FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT.get(),
+    ] {
+        let (opened, refused) = utxo_response_pool_refusals(slots).await?;
+        let admitted = usize::try_from(slots)?;
+        assert_eq!(
+            (opened, refused),
+            (admitted, u64::try_from(burst - admitted)?)
+        );
+    }
     let (opened, refused) = utxo_response_pool_refusals(u32::try_from(burst)?).await?;
     assert_eq!((opened, refused), (burst, 0));
     Ok(())

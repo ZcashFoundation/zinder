@@ -12,7 +12,9 @@ use zinder_query::WalletQueryApi as _;
 use zinder_testkit::{NU8_ACTIVATION_HEIGHT, Nu8AddressAnswer, Nu8ChainState, Nu8RegtestChain};
 
 use super::*;
-use crate::common::lookup_vectors::{regtest_lookup_vectors, transparent_method_failures};
+use crate::common::lookup_vectors::{
+    regtest_lookup_vectors, served_method_failures, transparent_method_failures,
+};
 
 const SPENT_ADDRESS: &str = "turegtest1tfskvad8h4e6w67rky9ftysqf20twdxntuld6cns4ak23c8ncxw823v8zvy0pe7ydm0dgdpzallq383x2qhn4scu";
 const UNSPENT_ADDRESS: &str = "turegtest1890xy3g370vg3rs4j57pawnrap46ezdz87krckvxq5gehuz0xm358nq8ms2tguc5nsphwukeyynczjkaqvawq5gf";
@@ -961,26 +963,12 @@ async fn assert_post_quantum_unsupported(adapter: &WalletServingAdapter) -> Resu
         (UNSPENT_ADDRESS.to_owned(), Code::Unimplemented),
         (format!("{UNSPENT_ADDRESS}!"), Code::InvalidArgument),
     ] {
-        let utxos = adapter
-            .get_address_utxos(Request::new(lightwalletd::GetAddressUtxosArg {
-                addresses: vec![address.clone()],
-                ..Default::default()
-            }))
-            .await
-            .err();
-        let balance = adapter
-            .get_taddress_balance(Request::new(lightwalletd::AddressList {
-                addresses: vec![address.clone()],
-            }))
-            .await
-            .err();
-        let history = adapter
-            .get_taddress_transactions(Request::new(transparent_history_filter(address, 3, 3)))
-            .await
-            .err();
-        for refused in [utxos, balance, history] {
-            let refused = refused.ok_or_else(|| eyre!("served an unsupported address"))?;
-            assert_eq!(refused.code(), expected, "{refused:?}");
+        for (method, failure) in served_method_failures(adapter.clone(), &address).await? {
+            assert_eq!(
+                failure.as_ref().map(tonic::Status::code),
+                Some(expected),
+                "{method}: {failure:?}"
+            );
         }
     }
     Ok(())

@@ -2,10 +2,16 @@
 //! they are sent to.
 
 use eyre::{Result, eyre};
-use tonic::{Status, transport::Channel};
+use tokio::net::TcpListener;
+use tokio_stream::wrappers::TcpListenerStream;
+use tonic::{
+    Status,
+    transport::{Channel, Server},
+};
 use zinder_proto::compat::lightwalletd::{
     Address, AddressList, BlockId, BlockRange, GetAddressUtxosArg, TransparentAddressBlockFilter,
     compact_tx_streamer_client::CompactTxStreamerClient,
+    compact_tx_streamer_server::{CompactTxStreamer, CompactTxStreamerServer},
 };
 
 /// A Regtest case of `test-vectors/pq_ua_lookup_vectors.json`.
@@ -90,6 +96,27 @@ pub(crate) async fn transparent_method_failures(
         ("GetTaddressTxids", txids),
         ("GetTaddressTransactions", transactions),
     ]
+}
+
+/// [`transparent_method_failures`] of `adapter`, served on a local port for
+/// the call.
+pub(crate) async fn served_method_failures(
+    adapter: impl CompactTxStreamer,
+    address: &str,
+) -> Result<[(&'static str, Option<Status>); 6]> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let server = Server::builder()
+        .add_service(CompactTxStreamerServer::new(adapter))
+        .serve_with_incoming(TcpListenerStream::new(listener));
+    let calls = async {
+        let mut client = CompactTxStreamerClient::connect(url).await?;
+        Ok(transparent_method_failures(&mut client, address).await)
+    };
+    tokio::select! {
+        stopped = server => Err(eyre!("RPC server stopped: {stopped:?}")),
+        failures = tokio::time::timeout(std::time::Duration::from_secs(20), calls) => failures?,
+    }
 }
 
 /// The failure of a stream call, whether at the call or at a later message.

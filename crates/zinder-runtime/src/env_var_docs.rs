@@ -1308,9 +1308,9 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
         sensitive: false,
         description: "Light-wallet `GetAddressUtxos` and `GetAddressUtxosStream` responses held at \
                       once. A request holds its slot from admission until its last row is sent, including through its node calls. Each decoded body \
-                      keeps at most 56 MiB, so held bodies keep at most this value times 56 MiB; \
+                      keeps at most 48 MiB, so held bodies keep at most this value times 48 MiB; \
                       node replies being decoded are bounded by the node-call budget. Accepts 1 \
-                      to 2048 and defaults to 64.",
+                      to 2048 and defaults to 48.",
     },
     EnvVarDoc {
         name: "ZINDER_COMPAT__FORWARDED_UTXO_RESPONSE_MAX_WAITERS",

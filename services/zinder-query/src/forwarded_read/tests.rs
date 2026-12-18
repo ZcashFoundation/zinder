@@ -109,7 +109,7 @@ fn response_pools_take_operator_values_within_their_bounds() -> Result<()> {
             defaults.response_max_concurrent(history).get(),
             defaults.response_max_waiters(history),
         ),
-        (64, 1_024, 32, 1_024)
+        (48, 1_024, 32, 1_024)
     );
 
     let unset = defaults

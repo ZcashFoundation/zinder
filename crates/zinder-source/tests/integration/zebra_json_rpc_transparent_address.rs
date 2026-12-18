@@ -914,6 +914,42 @@ async fn the_post_quantum_probe_reports_what_the_node_answered() -> eyre::Result
     Ok(())
 }
 
+/// Node-error alerts count `status="error"`, so a node without post-quantum
+/// support must not add to it on every probe.
+#[tokio::test]
+async fn only_an_unanswered_post_quantum_probe_counts_as_a_node_error() -> eyre::Result<()> {
+    for (reply, expected_status) in [
+        (
+            RpcReply::error_with_code(-5, NODE_UNPARSED_ADDRESS_REFUSAL),
+            "ok",
+        ),
+        (RpcReply::error_with_code(-32_601, "Method not found"), "ok"),
+        (RpcReply::HttpStatus(503), "error"),
+        (RpcReply::Close, "error"),
+    ] {
+        let exporter = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let recorded_metrics = exporter.handle();
+        let _local_recorder = metrics::set_default_local_recorder(&exporter);
+        let server = start_node([method("getaddressbalance").reply(reply)])?;
+        let _probe = regtest_source(server.url())?
+            .probe_post_quantum_address_support()
+            .await;
+
+        let rendered = recorded_metrics.render();
+        let recorded: Vec<_> = rendered
+            .lines()
+            .filter(|line| line.starts_with("zinder_node_request_total{"))
+            .filter(|line| line.contains("method=\"getaddressbalance\"") && !line.ends_with(" 0"))
+            .collect();
+        assert!(
+            matches!(recorded.as_slice(), [line]
+                if line.contains(&format!("status=\"{expected_status}\""))),
+            "expected one {expected_status} request in {recorded:?}"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn transparent_address_lookup_on_an_unreachable_node_is_node_unavailable() -> eyre::Result<()>
 {

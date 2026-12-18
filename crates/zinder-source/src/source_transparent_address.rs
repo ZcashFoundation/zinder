@@ -13,6 +13,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use zcash_transparent::{address::TransparentAddress, bundle::TxOut};
@@ -43,9 +44,9 @@ pub const MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES: usize = 10_000;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TransparentAddressLookup {
     network: Network,
-    /// Receivers by canonical text, the text the node is sent.
-    receivers: BTreeMap<String, TransparentReceiver>,
-    encoded_addresses: Vec<String>,
+    /// Receivers with their canonical text, the text the node is sent, in
+    /// text order. A post-quantum key's text is shared with its receiver.
+    receivers: Box<[(Arc<str>, TransparentReceiver)]>,
 }
 
 impl TransparentAddressLookup {
@@ -76,7 +77,11 @@ impl TransparentAddressLookup {
             if !receiver.matches_network(network) {
                 return Err(TransparentAddressLookupError::WrongNetwork { network });
             }
-            distinct.insert(receiver.canonical_text(), receiver);
+            let canonical_text = match &receiver {
+                TransparentReceiver::Script(address) => address.to_string().into(),
+                TransparentReceiver::PostQuantum(lookup) => lookup.shared_canonical(),
+            };
+            distinct.insert(canonical_text, receiver);
             if distinct.len() > MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES {
                 return Err(TransparentAddressLookupError::TooManyAddresses);
             }
@@ -86,8 +91,7 @@ impl TransparentAddressLookup {
         }
         Ok(Self {
             network,
-            encoded_addresses: distinct.keys().cloned().collect(),
-            receivers: distinct,
+            receivers: distinct.into_iter().collect(),
         })
     }
 
@@ -100,17 +104,28 @@ impl TransparentAddressLookup {
     /// Returns the number of distinct addresses.
     #[must_use]
     pub const fn address_count(&self) -> usize {
-        self.encoded_addresses.len()
+        self.receivers.len()
+    }
+
+    /// Returns whether the lookup names a post-quantum key.
+    #[must_use]
+    pub fn names_post_quantum_key(&self) -> bool {
+        self.receivers
+            .iter()
+            .any(|(_, receiver)| receiver.is_post_quantum())
     }
 
     /// Returns the request's `addresses` member.
-    pub(crate) fn rpc_addresses(&self) -> &[String] {
-        &self.encoded_addresses
+    pub(crate) fn rpc_addresses(&self) -> impl Iterator<Item = &str> {
+        self.receivers.iter().map(|(text, _)| text.as_ref())
     }
 
     /// Returns the lookup's receiver whose canonical text is `canonical_text`.
     fn receiver(&self, canonical_text: &str) -> Option<&TransparentReceiver> {
-        self.receivers.get(canonical_text)
+        self.receivers
+            .binary_search_by(|(text, _)| text.as_ref().cmp(canonical_text))
+            .ok()
+            .map(|position| &self.receivers[position].1)
     }
 }
 
@@ -363,18 +378,19 @@ fn checked_payee<'lookup>(
         hex::decode(script_hex).map_err(|_| SourceError::SourceProtocolMismatch {
             reason: "getaddressutxos returned a script that is not hex",
         })?;
-    let canonical_text = if has_post_quantum_lookup_prefix(address_text) {
+    let canonical_text: Arc<str> = if has_post_quantum_lookup_prefix(address_text) {
         parse_post_quantum_lookup(address_text, lookup.network())
             .map_err(|_| SourceError::SourceProtocolMismatch {
                 reason: "getaddressutxos returned an invalid post-quantum lookup string",
             })?
-            .into_canonical()
+            .shared_canonical()
     } else {
         parse_transparent_address(address_text)
             .map_err(|_| SourceError::SourceProtocolMismatch {
                 reason: "getaddressutxos returned an invalid transparent address",
             })?
             .to_string()
+            .into()
     };
     let receiver = lookup
         .receiver(&canonical_text)
@@ -779,6 +795,51 @@ mod tests {
         Ok(())
     }
 
+    /// A request waiting for a response slot keeps its lookup, so the
+    /// waiting places are sized from this bound.
+    #[test]
+    fn a_full_post_quantum_lookup_stays_within_its_documented_bytes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // An `Arc<str>` allocation starts with its two counts.
+        const ARC_COUNTS: usize = 2 * size_of::<usize>();
+        for network in [
+            Network::ZcashMainnet,
+            Network::ZcashTestnet,
+            Network::ZcashRegtest,
+        ] {
+            let receivers = (0..u32::try_from(MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES)?)
+                .map(|key| {
+                    let mut commitment = [0; 32];
+                    commitment[..4].copy_from_slice(&key.to_le_bytes());
+                    crate::parse_transparent_receiver(
+                        &zinder_core::wire::encode_post_quantum_lookup(
+                            network,
+                            u8::MAX,
+                            &commitment,
+                        ),
+                        network,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let lookup = TransparentAddressLookup::new(network, receivers)?;
+            let mut held = size_of_val(&*lookup.receivers);
+            for (text, receiver) in &lookup.receivers {
+                let TransparentReceiver::PostQuantum(key) = receiver else {
+                    return Err("expected a post-quantum receiver".into());
+                };
+                assert!(Arc::ptr_eq(text, &key.shared_canonical()));
+                // The allocator rounds each allocation up to 16 bytes, after
+                // an 8-byte header.
+                held += (ARC_COUNTS + text.len() + 8).next_multiple_of(16);
+            }
+            assert!(
+                held <= 9 * 1024 * 1024 / 4,
+                "{network:?} keeps {held} bytes"
+            );
+        }
+        Ok(())
+    }
+
     fn post_quantum_receiver(
         network: Network,
     ) -> Result<TransparentReceiver, Box<dyn std::error::Error>> {
@@ -804,8 +865,12 @@ mod tests {
         assert_eq!(outputs[1].receiver, receiver);
         assert_eq!(outputs[1].lock(), receiver.lock());
         assert_eq!(outputs[1].outpoint.output_index, 1);
-        assert_eq!(lookup.rpc_addresses().len(), 2);
-        assert!(lookup.rpc_addresses().contains(&receiver.canonical_text()));
+        assert_eq!(lookup.rpc_addresses().count(), 2);
+        assert!(
+            lookup
+                .rpc_addresses()
+                .any(|text| text == receiver.canonical_text())
+        );
         Ok(())
     }
 

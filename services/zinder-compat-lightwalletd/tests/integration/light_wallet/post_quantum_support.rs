@@ -221,6 +221,26 @@ async fn supported_lookups_are_forwarded_and_replies_carry_the_post_quantum_lock
     Ok(())
 }
 
+/// A transparent address the node cannot read is a node fault, so the status
+/// does not name post-quantum support.
+#[tokio::test]
+async fn a_forwarded_transparent_address_the_node_cannot_read_is_a_node_fault() -> Result<()> {
+    let fixture = Fixture::new([method("getaddressutxos")
+        .reply_with(|_| RpcReply::error_with_code(-5, "parse error: invalid address"))])?;
+    let refused = fixture
+        .adapter
+        .get_address_utxos(Request::new(lightwalletd::GetAddressUtxosArg {
+            addresses: vec![ADDRESS.to_owned()],
+            ..Default::default()
+        }))
+        .await
+        .err()
+        .ok_or_else(|| eyre!("served a lookup the node refused"))?;
+    assert_eq!(refused.code(), Code::FailedPrecondition, "{refused:?}");
+    assert!(!refused.message().contains("post-quantum"), "{refused:?}");
+    Ok(())
+}
+
 /// The node can lose support between two probes.
 #[tokio::test]
 async fn a_forwarded_lookup_the_node_cannot_read_is_unimplemented() -> Result<()> {
