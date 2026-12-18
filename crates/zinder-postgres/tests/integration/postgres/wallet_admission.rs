@@ -195,7 +195,7 @@ async fn a_pre_baseline_wallet_with_unversioned_header_tables_is_refused() -> Re
              INSERT INTO {schema}.store_header VALUES (1, 'wallet', 'zcash-regtest', 1, 1);",
         )
         .await?;
-    let opens = [
+    for (role, opened) in [
         ("projector", wallet.open_for_writer(NETWORK).await),
         (
             "reader",
@@ -203,9 +203,7 @@ async fn a_pre_baseline_wallet_with_unversioned_header_tables_is_refused() -> Re
                 .await
                 .map(drop),
         ),
-        ("build", wallet.start_build(NETWORK).await),
-    ];
-    for (role, opened) in opens {
+    ] {
         assert!(
             matches!(
                 &opened,
@@ -215,6 +213,15 @@ async fn a_pre_baseline_wallet_with_unversioned_header_tables_is_refused() -> Re
             "{role} must refuse a pre-baseline wallet with REBUILD_REQUIRED, got {opened:?}"
         );
     }
+    let build = wallet.start_build(NETWORK).await;
+    assert!(
+        matches!(
+            &build,
+            Err(PostgresStoreError::AdmissionRefused { reason })
+                if reason.contains("no longer holds a wallet this writer admits")
+        ),
+        "build must refuse a pre-baseline wallet when rechecking writer admission, got {build:?}"
+    );
     let v1_created: bool = wallet
         .client
         .query_one(
