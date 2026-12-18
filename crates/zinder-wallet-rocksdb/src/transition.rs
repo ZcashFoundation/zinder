@@ -1665,6 +1665,13 @@ fn coalesced_write_batch(
             Some((name, handle)) if name == family_name => handle,
             Some(_) | None => column_family(bounded_open, family_name)?,
         };
+        #[cfg(any(test, zinder_migration_rehearsal))]
+        crate::rehearsal_step::mirror_block_hash(
+            bounded_open,
+            &mut batch,
+            family_kind,
+            (&key, planned.as_deref()),
+        )?;
         match planned {
             Some(encoded) => batch.put_cf(&handle, key, encoded),
             None => batch.delete_cf(&handle, key),
@@ -1720,6 +1727,10 @@ type OverlayKey = (&'static str, Vec<u8>);
 
 #[cfg(test)]
 mod tests {
+    // A rehearsal build cannot build the chain store these tests follow.
+    #[cfg(not(zinder_migration_rehearsal))]
+    mod schema_step;
+
     use std::{
         collections::{BTreeMap, BTreeSet},
         num::{NonZeroU32, NonZeroU64},

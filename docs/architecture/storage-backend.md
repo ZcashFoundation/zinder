@@ -603,7 +603,7 @@ or differs in height, block hash, index, or digest.
 The wallet store holds transparent address data. Shielded data, such as
 compact blocks and tree states, stays in the canonical store. The wallet store
 is versioned by `WALLET_ROCKSDB_SCHEMA_VERSION` (`WALLET_PROJECTION_SCHEMA_VERSION = 1`) for its layout and
-`WALLET_PROJECTION_VALUE_ENCODING_VERSION` (`1`) for its row values; a store at any other schema fails closed on open and requires a fresh wallet rebuild. Its control
+`WALLET_PROJECTION_VALUE_ENCODING_VERSION` (`1`) for its row values. A store at another schema is upgraded in place when the binary declares a [schema step](#running-a-schema-step) from it, and otherwise fails closed on open and requires a fresh wallet rebuild. Its control
 record binds the store to the engine-neutral canonical contract identity
 (`REQUIRED_CANONICAL_CONTRACT_IDENTITY = "canonical"`) and replay contract
 (`REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION`,
@@ -1666,9 +1666,11 @@ RocksDB open applies it as follows, through
    open stops here, before RocksDB opens. The canonical store returns
    `CanonicalStoreError::SchemaNotAdmitted`, whose `awaits_schema_admission`
    is true only for a wait. The wallet store returns
-   `RocksDbWalletError::StoreNotReady` while its build is unfinished, and
-   `SchemaAdmission` for a refusal. The view store returns the same two
-   variants of `MaterializedViewStoreError`.
+   `RocksDbWalletError::StoreNotReady` while its build is unfinished,
+   `SchemaStepPending` for a finished wallet that a schema step has to
+   upgrade or finish upgrading, and `SchemaAdmission` for a refusal. The view
+   store returns `StoreNotReady` and `SchemaAdmission` of
+   `MaterializedViewStoreError`.
 2. Read the file again: a writer once it holds RocksDB's lock, and a
    secondary after its first catch-up and every later one. A different
    header refuses the open or the catch-up. A journal makes a secondary wait.
@@ -1678,8 +1680,10 @@ RocksDB open applies it as follows, through
    [Schema admission](#schema-admission).
 
 Step 3 refuses a column family or a `default` key that the binary does not
-know, even when a newer header admits the binary. A canonical step that adds
-either must therefore raise the floor to its own schema.
+know, even when a newer header admits the binary. A step that adds either
+must therefore raise the floor to its own schema. The wallet store requires
+the family set of the schema its header records: the baseline families and
+the family of every step up to that schema, and no other.
 
 A fresh canonical build requires an empty location and creates the store
 directory itself, so it refuses a path that exists, even an empty directory. It
@@ -1703,7 +1707,10 @@ the build finished: `RocksDbWalletSecondary::primary_is_ready` reads only that
 file, and the projector discards a wallet whose rebuild byte is set, even when
 a crash in between left a durable `READY` record. A discard removes the header
 file last, so an interrupted one can be repeated. It never removes a finished
-wallet, or a directory without a header.
+wallet, or a directory without a header. A finished wallet that awaits a
+schema step, or that stopped inside one, is a finished wallet:
+`RocksDbWalletStore::open_resumable`, which the projector calls at every
+start, returns `SchemaStepPending` for it and removes nothing.
 
 The view store's writer creates it in place, under a lock on the store
 directory. Its rebuild byte is set only until the empty container exists, so it
@@ -2238,8 +2245,13 @@ definition. Both engines record the step first and the new schema last, so a
 store that stops partway reports `MIGRATION_IN_PROGRESS` and the next run
 resumes after the last row it committed.
 
-**RocksDB.** `zinder index` and `zinder serve` run pending steps before ingest
-becomes ready, holding the database's exclusive lock:
+**RocksDB.** The canonical store and the wallet store run their steps
+through one runner, `zinder_store::family_backfill`. Each store's writer runs
+its own store's pending steps when it starts, holding the database's
+exclusive lock: ingest runs the canonical store's before it becomes ready,
+and the projector runs the wallet store's before it opens the wallet or
+waits for the canonical writer. `zinder index` and `zinder serve` start both.
+A step proceeds in this order:
 
 1. Write the journal to the [header file](#rocksdb-header-file).
 2. Create the column family.
@@ -2252,9 +2264,17 @@ answering from its last view while the step runs. It stops serving when it next
 catches up with the upgraded store, and refuses to start on it. Restart readers
 on the new release once the writer is ready.
 
-The construction manifest keeps the column families the store was built with.
-Admission accepts the family set of any schema in this binary's chain of
-steps there, and requires the current set in the database itself.
+The projector never rebuilds a wallet that has a step to run. It removes only
+a wallet whose header records an unfinished build, and a wallet with a
+pending step or a recorded journal is a finished wallet. If the projector
+stops inside a step, its next start continues after the last batch it
+synced. Until the step finishes, the wallet readiness probe of `zinder serve`
+reports the wallet as not ready, and a reader of the new release that starts
+on its own stays unready and retries the open until the step finishes.
+
+The canonical construction manifest keeps the column families the store was
+built with. Admission accepts the family set of any schema in this binary's
+chain of steps there, and requires the current set in the database itself.
 
 **PostgreSQL.** The schema owner runs `zinder migrate apply` with
 `storage.postgres.migrate_url` or `migrate_url_path`. It upgrades the
@@ -2322,8 +2342,11 @@ changes nothing and names `zinder index` as the process that upgrades the
 store.
 
 [The schema upgrade rehearsal](../runbooks/testing.md#schema-upgrade-rehearsal)
-runs a sample canonical step on both engines with the `zinder` binary, and
-the rehearsal build's tests run a sample wallet step on PostgreSQL.
+runs a sample canonical step and a sample wallet step on both engines with
+the `zinder` binary. On RocksDB the wallet step adds
+`rehearsal_block_hash_copy`, a copy of `block_hash_by_height` that the
+upgraded projector maintains on every transition and reorg. On PostgreSQL it
+adds `rehearsal_settled_block`, a copy of `settled_block_hash`.
 
 ### Inspecting with `zinder migrate`
 

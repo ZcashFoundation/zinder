@@ -24,7 +24,7 @@ use crate::{
     store::{
         WALLET_DATA_COLUMN_FAMILIES, decode_only_control, ready_evidence_from_control,
         require_exact_column_families, require_exact_open_column_families,
-        wallet_column_family_descriptors,
+        wallet_column_family_descriptors_at,
     },
 };
 
@@ -72,7 +72,8 @@ impl RocksDbWalletSecondary {
     /// Checks whether the primary's header file records a finished wallet for
     /// the expected network, without opening its database.
     ///
-    /// Returns `false` while the store is absent or its build is unfinished.
+    /// Returns `false` while the store is absent, its build is unfinished, or
+    /// the projector has a schema step to run or finish on it.
     /// Full reader admission still requires [`Self::open_ready`].
     pub fn primary_is_ready(
         primary_path: impl AsRef<Path>,
@@ -84,7 +85,10 @@ impl RocksDbWalletSecondary {
             AdmissionRole::Reader,
         ) {
             Ok(_) => Ok(true),
-            Err(RocksDbWalletError::StoreNotReady { .. }) => Ok(false),
+            Err(
+                RocksDbWalletError::StoreNotReady { .. }
+                | RocksDbWalletError::SchemaStepPending { .. },
+            ) => Ok(false),
             Err(error) => Err(error),
         }
     }
@@ -120,14 +124,15 @@ impl RocksDbWalletSecondary {
         }
         let admitted_schema =
             schema_open::admit(&primary_path, expected_network, AdmissionRole::Reader)?;
-        require_exact_column_families(&primary_path)?;
+        let schema = admitted_schema.store().schema();
+        require_exact_column_families(&primary_path, schema)?;
         let bounded_open = open_bounded_rocksdb(
             RocksDbOpenRole::Secondary {
                 primary_path: &primary_path,
                 secondary_path,
             },
             resources,
-            wallet_column_family_descriptors,
+            wallet_column_family_descriptors_at(schema),
         )
         .map_err(|source| RocksDbWalletError::rocksdb("open wallet secondary", source))?;
         bounded_open
@@ -142,7 +147,7 @@ impl RocksDbWalletSecondary {
             admitted_schema,
             OpenedSchemaCheck::OpeningReader,
         )?;
-        require_exact_open_column_families(&bounded_open.db)?;
+        require_exact_open_column_families(&bounded_open.db, schema)?;
         let control = decode_only_control(&bounded_open)?;
         let ready_evidence =
             ready_evidence_from_control(&control, &primary_path, expected_network)?;
@@ -179,7 +184,10 @@ impl RocksDbWalletSecondary {
             self.store.admitted_schema,
             OpenedSchemaCheck::ServingReader,
         )?;
-        require_exact_open_column_families(&self.store.bounded_open.db)?;
+        require_exact_open_column_families(
+            &self.store.bounded_open.db,
+            self.store.admitted_schema.store().schema(),
+        )?;
         let control = decode_only_control(&self.store.bounded_open)?;
         let ready_evidence =
             ready_evidence_from_control(&control, &self.primary_path, self.expected_network)?;

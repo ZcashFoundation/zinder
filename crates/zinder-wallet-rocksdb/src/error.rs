@@ -7,7 +7,9 @@ use zinder_core::{
     CanonicalBlockFactsSequenceLengthOverflow, Network, UtxoSetCommitmentSchemeMismatch,
 };
 use zinder_rocksdb_bulk_load::BulkLoadError;
-use zinder_store::{CanonicalStoreError, header_admission::HeaderAdmissionError};
+use zinder_store::{
+    CanonicalStoreError, header_admission::HeaderAdmissionError, schema_admission::ReasonCode,
+};
 use zinder_wallet_projection::{WalletCanonicalSourceIdentity, WalletProjectionContractError};
 
 /// Failure to create, publish, admit, or query a wallet store.
@@ -133,6 +135,30 @@ pub enum RocksDbWalletError {
     StoreNotReady {
         /// Rejected store path.
         path: PathBuf,
+    },
+    /// The wallet is finished, and a schema step has to run or finish before
+    /// anything opens it.
+    ///
+    /// The projector runs the step with
+    /// [`RocksDbWalletStore::upgrade_schema`](crate::RocksDbWalletStore::upgrade_schema).
+    /// Every other open waits and tries again. This is never an unfinished
+    /// build: the wallet keeps its rows and is not rebuilt.
+    #[error("wallet RocksDB store awaits a schema step ({code}): {path}")]
+    SchemaStepPending {
+        /// The wallet that awaits the step.
+        path: PathBuf,
+        /// `MIGRATION_REQUIRED` before the step starts, and
+        /// `MIGRATION_IN_PROGRESS` once its journal is recorded.
+        code: ReasonCode,
+    },
+    /// A schema step did not start or stopped, and the wallet is unchanged
+    /// or still records the step's journal.
+    #[error("wallet schema step refused for {path}: {reason}")]
+    SchemaStepRefused {
+        /// The wallet the step would have changed.
+        path: PathBuf,
+        /// What does not match.
+        reason: String,
     },
     /// A synchronous wallet publication may have reached disk without confirmation.
     ///
@@ -313,6 +339,14 @@ impl RocksDbWalletError {
             Self::RocksDbOperation { source, .. }
                 if zinder_store::is_missing_table_file_error(source)
         )
+    }
+
+    /// Reports whether this open found a finished wallet that awaits a schema
+    /// step. The projector runs the step, so the caller stays unready and
+    /// opens again. It never rebuilds the wallet.
+    #[must_use]
+    pub const fn awaits_schema_step(&self) -> bool {
+        matches!(self, Self::SchemaStepPending { .. })
     }
 
     pub(crate) fn rocksdb(operation: &'static str, source: rust_rocksdb::Error) -> Self {
