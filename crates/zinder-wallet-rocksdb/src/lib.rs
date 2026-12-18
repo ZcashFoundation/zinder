@@ -45,8 +45,11 @@ mod build_lock;
 mod build_progress;
 mod error;
 mod projection_load;
+#[cfg(any(test, zinder_migration_rehearsal))]
+mod rehearsal_step;
 mod schema_open;
 mod schema_probe;
+mod schema_upgrade;
 mod secondary;
 #[cfg(test)]
 mod serial_oracle;
@@ -64,7 +67,7 @@ pub use error::RocksDbWalletError;
 pub use projection_load::address_transaction_sort_memory_bytes;
 pub use secondary::{RocksDbWalletSecondary, WalletSecondaryCatchupOutcome};
 pub use store::{
-    RocksDbWalletBuildStore, RocksDbWalletFollowingStore, RocksDbWalletStore,
+    ResumableWallet, RocksDbWalletBuildStore, RocksDbWalletFollowingStore, RocksDbWalletStore,
     WALLET_ROCKSDB_SCHEMA_VERSION, WalletOwnerCheckpointAdmission, WalletOwnerCheckpointEvidence,
     WalletRecoveryAdmissionConfig,
 };

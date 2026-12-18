@@ -11,7 +11,8 @@ use zinder_core::Network;
 use zinder_store::{
     header_admission::{HeaderAdmission, HeaderAdmissionError, OpenedSchemaCheck},
     schema_admission::{
-        AdmissionRole, AdmittedSchema, Disposition, RefusalReason, SchemaWork, StoreHeader,
+        AdmissionRole, AdmittedSchema, Disposition, ReasonCode, RefusalReason, SchemaWork,
+        StoreHeader,
     },
     store_header_file::{self, Rebuild},
 };
@@ -25,7 +26,8 @@ fn admission(network: Network) -> HeaderAdmission {
 /// Admits the finished wallet at `path` without opening its database.
 ///
 /// A build that is unfinished, or that a reader has to wait for, is
-/// [`RocksDbWalletError::StoreNotReady`].
+/// [`RocksDbWalletError::StoreNotReady`]. A finished wallet that a schema
+/// step has to upgrade first is [`RocksDbWalletError::SchemaStepPending`].
 pub(crate) fn admit(
     path: &Path,
     network: Network,
@@ -84,6 +86,21 @@ fn wallet_error(error: HeaderAdmissionError, expected: Network) -> RocksDbWallet
     let HeaderAdmissionError::NotAdmitted { path, disposition } = error else {
         return error.into();
     };
+    // A finished wallet that a step upgrades is never reported as not READY,
+    // because the projector rebuilds a wallet that is not READY.
+    let step = if let Disposition::Wait(
+        code @ (ReasonCode::MigrationRequired | ReasonCode::MigrationInProgress),
+    ) = &*disposition
+    {
+        Some(*code)
+    } else if let Disposition::Perform(work @ SchemaWork::Upgrade(_)) = &*disposition {
+        Some(work.code())
+    } else {
+        None
+    };
+    if let Some(code) = step {
+        return RocksDbWalletError::SchemaStepPending { path, code };
+    }
     // A writer is asked for the canonical store before it builds, and every
     // other role waits for it to.
     if matches!(
