@@ -32,7 +32,7 @@ use zinder_testkit::{
 };
 
 const NETWORK: Network = Network::ZcashRegtest;
-const TOKEN: &str = "fixture-control-token";
+pub(super) const TOKEN: &str = "fixture-control-token";
 const WAIT: Duration = Duration::from_secs(30);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -77,25 +77,8 @@ async fn backup_receipt_verifies_and_restores_the_owner_checkpoint_offline() -> 
 
     let readiness = ComposedReadiness::new(Readiness::default(), &[]);
     let cancel = CancellationToken::new();
-    let follower = CanonicalFollower::new(
-        &source,
-        activations,
-        CanonicalFollowConfig {
-            request_timeout: WAIT,
-            poll_interval: Duration::from_millis(50),
-            lag_threshold_blocks: 1,
-            target_height: None,
-            event_retention_window: None,
-            event_retention_check_interval: WAIT,
-            max_replacement_bytes: DEFAULT_MAX_REPLACEMENT_BYTES,
-            mempool_ready_gate: None,
-            node_failover: None,
-            retained_history_check_interval: None,
-            source_tip_wake: None,
-        },
-        &readiness,
-        &cancel,
-    );
+    let follower =
+        CanonicalFollower::new(&source, activations, follow_config(), &readiness, &cancel);
     let archive = root.join("wallet-backup");
     let pin = tokio::select! {
         result = capture_with_owner(root, owner_port, &archive) => result?,
@@ -178,7 +161,23 @@ async fn assert_state_bundle_format_and_topology_are_pinned(
     Ok(())
 }
 
-fn write_projector_config(
+pub(super) fn follow_config() -> CanonicalFollowConfig {
+    CanonicalFollowConfig {
+        request_timeout: WAIT,
+        poll_interval: Duration::from_millis(50),
+        lag_threshold_blocks: 1,
+        target_height: None,
+        event_retention_window: None,
+        event_retention_check_interval: WAIT,
+        max_replacement_bytes: DEFAULT_MAX_REPLACEMENT_BYTES,
+        mempool_ready_gate: None,
+        node_failover: None,
+        retained_history_check_interval: None,
+        source_tip_wake: None,
+    }
+}
+
+pub(super) fn write_projector_config(
     root: &Path,
     primary: &Path,
     reorg_window: u32,
@@ -209,7 +208,7 @@ fn write_projector_config(
     Ok(())
 }
 
-fn projector(root: &Path) -> Command {
+pub(super) fn projector(root: &Path) -> Command {
     let mut command = crate::common::zinder_role_tokio_command("projector");
     command
         .current_dir(root)
