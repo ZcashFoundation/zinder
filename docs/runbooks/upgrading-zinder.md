@@ -1,0 +1,45 @@
+# Upgrade Zinder
+
+<!-- description: Check a Zinder upgrade before stopping a server. Find out when a restart is enough, when to migrate, and what to keep for rollback. -->
+
+Use the new binary to check your existing index before stopping a server. If you’re changing Zebra or Zakura, follow [Upgrade the node](upgrading-the-node.md) instead.
+
+## Check the upgrade plan
+
+Read the [upgrade class](../../.changes/README.md#upgrade-classes) in each release’s notes up to your target, in order. A skipped release may require an intermediate step. Keep the previous binary, configuration, and matching stores together for rollback.
+
+Run `zinder migrate plan` with the same network, paths, and preset as the writer. For example, on a Mainnet RocksDB host that uses `wallet`, replace the data directory below with your own.
+
+```bash
+export ZINDER_NETWORK__NAME=zcash-mainnet
+zinder migrate plan --preset wallet --data-dir /var/lib/zinder
+```
+
+On PostgreSQL, use the reader configuration and pass the writer’s preset. For a [shared lightwalletd service](shared-index.md), run `zinder migrate plan --preset light-wallet`.
+
+The [inspection](../architecture/storage-backend.md#inspecting-with-zinder-migrate) reads the canonical store’s schema. With `wallet` on PostgreSQL it also checks the wallet schema. It leaves the stores unchanged. A result of `schema admitted` tells you the binary accepts the schema. You still need to check the data and server readiness after startup.
+
+## Decide what to do
+
+Follow all the steps in the release notes that apply to your deployment. A migration and a projection rebuild can be part of the same upgrade.
+
+| Upgrade class | Action |
+| --- | --- |
+| `compatible` | Restart with the existing stores. You can roll back with the previous binary. |
+| `additive-schema` | Follow the engine’s instructions to add the new data. Both binaries can use the expanded schema. |
+| `store-migration` | Back up first. After the migration, the previous binary may need its original stores to run. |
+| `projection-rebuild` | [Rebuild the affected wallet store or explorer views](initial-sync.md#rebuild-a-refused-wallet-store) from the chain index. |
+| `canonical-rebuild` | [Build a fresh chain index](initial-sync.md#when-the-canonical-schema-changes) and new projections. Drain traffic before switching all roles together. |
+
+For a migration, the storage engine determines who updates the schema.
+
+- **RocksDB** writers perform supported [schema upgrades](../architecture/storage-backend.md#running-a-schema-step) at startup. [Verify your backup](private-backups.md) before restarting.
+- **PostgreSQL** requires the schema owner to run `zinder migrate apply` with the writer’s preset. Keep the [database backup and its bucket objects](shared-index.md#back-up-and-upgrade) together.
+
+## Restart and verify
+
+1. Restart with the new release. For systemd and Compose, use the [VM upgrade steps](deploying-on-a-vm.md#upgrade-restart-and-roll-back).
+2. Check [readiness](../reference/readiness.md) and confirm that the served height follows the node. Test a wallet read before routing traffic.
+3. If an upgrade invalidates event cursors, [take a new snapshot and cursor together](../architecture/chain-events.md#start-from-a-snapshot) before resuming payment tracking.
+
+If you need to roll back, stop the new processes first. Restore the previous binary with its matching stores and configuration unless the release notes confirm you can reuse the upgraded stores.

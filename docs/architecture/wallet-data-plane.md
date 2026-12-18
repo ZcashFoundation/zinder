@@ -2,9 +2,9 @@
 
 <!-- description: Learn which queries ChainIndex and WalletIndex support, how reads stay consistent, and which work belongs in the wallet. -->
 
-This page describes what the native `zinder.v1.chain.ChainIndex` and `zinder.v1.wallet.WalletIndex` gRPC services return and the rules a client can rely on: which reads agree with each other, how ranges and pages are bounded, and which errors to handle. It is for developers who build a wallet backend or SDK against `zinder-query`. Clients of the lightwalletd protocol use `zinder-compat-lightwalletd` instead, described in [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md).
+Use `ChainIndex` for blocks, events, and broadcasts. Use `WalletIndex` for transparent address history and spend tracking. The [Rust quickstart](../reference/integration-surfaces.md#quickstart) reads a snapshot. For a lightwalletd wallet, see [CompactTxStreamer](../reference/lightwalletd-compatibility.md) instead.
 
-Zinder serves public chain data. Keys, trial decryption, note and account state, and transaction building stay in the wallet, as [Overview](overview.md) explains. The reasons for this API shape are recorded in [ADR-0014](../adrs/0014-consumer-neutral-wallet-data-plane.md) and [ADR-0015](../adrs/0015-wallet-runtime-composition.md). Capability strings are listed in [Capabilities](../reference/capabilities.md), and error reasons with their retry rules in [Error vocabulary](../reference/error-vocabulary.md).
+Your wallet keeps its keys, scans for notes, and builds transactions. Check [server capabilities](../reference/capabilities.md) before requesting optional data, and use [error reasons](../reference/error-vocabulary.md) to decide when to retry.
 
 ## How reads stay consistent
 
@@ -291,6 +291,8 @@ An upgrade hold lets `FollowBlocks` continue on the last decodable chain. A reor
 A stream holds one of the process's compact-block stream places, described under [compact blocks](#compact-blocks), while it reads blocks and until the client has read every step it queued, including the failure that ends it. A caught-up stream holds none and reads again when its reader publishes a new chain epoch. A stream that opens while every place is taken fails with `RESOURCE_EXHAUSTED` and `COMPACT_BLOCK_STREAM_LIMIT_REACHED`. A later pass waits for a place and keeps sending `Idle` steps while it waits. An open stream also counts against its client's block-range quota until it closes, and an excess stream fails with `UNAVAILABLE` and `BLOCK_RANGE_ADMISSION_REFUSED`.
 
 ## Authenticate a shielded scan
+
+For a Rust example, see [how to choose a trusted block and verify a range](../reference/verified-scans.md).
 
 A server can leave a note commitment unchanged while altering the ciphertext
 a wallet needs to recognize the payment. Checking the tree state alone

@@ -2,21 +2,13 @@
 
 # Choose a client API
 
-<!-- description: Choose between the lightwalletd API, native Zinder services, and explorer queries. Match your client to the version your server runs. -->
+<!-- description: Try lightwalletd on Testnet, read a snapshot in Rust, or query a block explorer. Choose a protocol and endpoint for your application. -->
 
-If you have a lightwalletd wallet, [connect to a public server](public-endpoints.md) and try a Testnet request. If you need native wallet or explorer queries, [run your own server](../runbooks/deploying.md). The [Rust quickstart](#quickstart) shows a complete native client.
+For an existing lightwalletd client, [read the latest Testnet block](public-endpoints.md#read-the-latest-block-on-testnet) on a public server. To track deposits or query an explorer, connect to a [self-hosted server](../runbooks/deploying.md).
 
-## Match your client to the server
+<a id="choose-a-path"></a>
 
-Use `ChainIndex` for blocks, events, mempool queries, and broadcasts. Use `WalletIndex` for transparent address history and to find which transaction spent an output.
-
-[Generate bindings](#generate-bindings-from-a-pinned-release) from the release your server runs. Check `ServerInfo` for the network, contract revision, and [capabilities](capabilities.md#native-index-capabilities) your app needs.
-
-## Choose a path
-
-Pick the protocol your client speaks and the network it needs. The [use cases](../use-cases.md) cover payment tracking, faucets, explorers, and wallet tests.
-
-### Choose a protocol
+## Choose a protocol
 
 | Your client | Use | Mainnet Compose port |
 | --- | --- | --- |
@@ -27,54 +19,19 @@ Pick the protocol your client speaks and the network it needs. The [use cases](.
 
 Browsers can use [lightwalletd](#browser-wallets) and [native APIs](#browser-clients-for-the-native-apis) over gRPC-Web on the same ports. A [server-side wallet](#server-side-wallets) also needs a wallet library to scan notes and sign transactions.
 
-For [wallet privacy](wallet-privacy.md), configure the sync route and private lookups separately. A wallet can use [an OHTTP gateway](../runbooks/oblivious-http-gateway.md) for lightwalletd and [a PIR service](../runbooks/private-wallet-lookup.md) for supported lookups.
+<a id="endpoints"></a>
 
-For wallet SDK tests, [run Darkside](../runbooks/testing.md#run-darkside-in-wallet-sdk-ci) on a scripted chain with no node. It uses `127.0.0.1:9067` by default.
+The ports above are local to the [two-container Compose deployment](../runbooks/deploying.md#processes-and-canonical-ports). Add 10000 on Testnet or 20000 on Regtest. The public servers and the personal wallet server offer lightwalletd only. For a native client, [try the Rust quickstart](#quickstart) or [send two requests with grpcurl](#native-grpc-clients).
 
-### Choose a network
+<a id="choose-a-network"></a>
 
-Each endpoint serves one Zcash network, and the two networks are separate chains with separate funds.
+## Match your client to the server
 
-- **Mainnet** carries real ZEC. Use it for production chain data.
-- **Testnet** is its own chain with test coins that have no value. Use it to build and test an integration.
+Use Testnet for integration tests, Regtest for a private chain, and Mainnet for real funds. For wallet SDK tests without a node, [run Darkside](../runbooks/testing.md#run-darkside-in-wallet-sdk-ci) on a scripted chain.
 
-Regtest is a private chain for local development and exists only on a Zinder you run yourself.
+<a id="generate-bindings-from-a-pinned-release"></a>
 
-### Endpoints
-
-The [two-container Compose deployment](../runbooks/deploying.md#processes-and-canonical-ports) publishes the ports above on loopback. Add 10000 on Testnet or 20000 on Regtest. The [personal wallet server](../runbooks/deploying.md#personal-node-compose) uses `9067` on loopback. Check with your operator for other deployments.
-
-The Foundation’s [public endpoints](public-endpoints.md) serve lightwalletd only. To build your own client bindings, use the [protocol files from a pinned release](#generate-bindings-from-a-pinned-release).
-
-## What every client must handle
-
-**Transport.** The native query listener, lightwalletd compatibility, and ExplorerQuery use
-plaintext HTTP/2 (h2c) by default. Operators can enable built-in PEM TLS per
-listener or terminate TLS at a proxy with private backends. Connect to the
-public `https://` address. The native query listener can require a trusted TLS client
-certificate. ExplorerQuery can require a shared bearer token, which clients
-send as `authorization: Bearer <token>`. Use an edge proxy for lightwalletd
-client authentication, Explorer client certificates, managed certificate
-issuance, HTTP/3, and per-client request-rate limits.
-[Public gRPC TLS](configuration.md#public-grpc-tls), [Exposing over TLS](../runbooks/exposing-over-tls.md).
-
-**Readiness.** A runtime that is not ready rejects new requests with `UNAVAILABLE` and `SERVICE_NOT_READY`. Retry with backoff. A request that fails with `REORG_WINDOW_EXCEEDED` cannot succeed until an operator repairs the indexer; stop creating spends against it. [Readiness](readiness.md) lists the causes.
-
-**Native capability discovery.** When connecting to a native endpoint, call `ServerInfo` and check the following.
-
-1. `network` is exactly `zcash-mainnet`, `zcash-testnet`, or `zcash-regtest`, matching what you expect.
-2. `contract_revision` meets your client’s minimum. The Rust client accepts revision 20 or later. Check capabilities before using newer methods.
-3. Every capability string your client depends on is present. Strings match exactly. [Capabilities](capabilities.md) lists them.
-
-On `zinder-query`, a method whose capability is absent fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE`. On `zinder-explorer`, a method whose backing store or `ChainIndex` endpoint is not configured fails with `FAILED_PRECONDITION` and `DEPENDENCY_NOT_CONFIGURED`. The `node` field describes the node that broadcasts transactions and can change while the server runs, so read it from a fresh `ServerInfo` instead of caching it.
-
-**Message compression.** Native gRPC clients of `CompactTxStreamer`, `ChainIndex`, `WalletIndex`, and `ExplorerQuery` can send `gzip` or `zstd` requests. Each compressed request must fit the [request message limits](configuration.md#public-grpc-listeners). Responses are uncompressed unless the operator enables [response compression](configuration.md#response-compression) on the listener. On such a listener, a client that lists an enabled encoding in `grpc-accept-encoding` receives compressed responses. Read the `grpc-encoding` response header to see which codec the server chose.
-
-**Errors.** Most native failures carry a `google.rpc.ErrorInfo` with `domain = "zinder.dev"` and a stable reason string. Branch on the reason, not the message. Some rejections carry only a gRPC status code. Listener overload returns `UNAVAILABLE` with [retry pushback metadata](error-vocabulary.md#retry-pushback). Malformed request fields, such as a missing block selector or an oversized repeated field, return `INVALID_ARGUMENT`. Handle a status without `ErrorInfo` by its code. [Error vocabulary](error-vocabulary.md) gives each reason's status code and retry rule.
-
-**Consistent reads.** Native responses carry the chain epoch they read. Pin related reads to one epoch with its visible tip (`at_visible_tip`), and restart the workflow when a pin fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`. [Wallet data plane](../architecture/wallet-data-plane.md) explains the rules.
-
-**Network-upgrade schedule.** Zinder relays every network upgrade its node announces in `getblockchaininfo`, with the node's branch ids and activation heights, and adds none of its own. A wallet that compares the served schedule with its compiled one therefore agrees with Zinder only when the node release and the wallet release schedule the same upgrades at the same heights. Upgrade the node and the wallet together for a new network upgrade. Ingest admits the node's table when it starts, so a node that changes its table takes effect at the next ingest restart. By default `NetworkUpgradeActivations` returns the table alone. Set `include_chain_view` to also receive `chain_view`, the epoch the table was read from, and decide whether each upgrade is active from that epoch's visible tip rather than from a second request. Servers that accept the field advertise `chain.read.network_upgrade_schedule_v1`; a server without it ignores the field and returns no `chain_view`. The view's `freshness` does not check the returned tip by itself: `zinder-client`'s `ChainIndex::network_upgrade_schedule` reads both, and `NetworkUpgradeSchedule::current_tip_deadline` says whether and until when the tip counts as current. [Network-upgrade schedule](../architecture/wallet-data-plane.md#network-upgrade-schedule) describes the response and that check.
+[Generate bindings](generating-bindings.md) from the release your server runs. For native queries, check `ServerInfo` for the network, contract revision, and [capabilities](capabilities.md#native-index-capabilities) your app needs.
 
 ## Lightwalletd clients
 
@@ -85,7 +42,7 @@ grpcurl -plaintext -d '{}' 127.0.0.1:9067 \
   cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo
 ```
 
-Check that `chainName` is `main` for Mainnet or `test` for Testnet. Wallet and light-wallet endpoints answer with `"taddrSupport": true`. Light-wallet forwards selected wallet calls, so a node outage can interrupt those calls while the endpoint still serves local data. See [Lightwalletd compatibility](lightwalletd-compatibility.md) for method behavior and [During a node outage](readiness.md#during-a-node-outage) for retry conditions. A named wallet is supported once it passes end-to-end certification, as the [claim boundary](lightwalletd-compatibility.md#claim-boundary) states.
+Check that `chainName` is `main` for Mainnet or `test` for Testnet. For [post-quantum payments](post-quantum.md), check the two post-quantum flags separately. See [lightwalletd compatibility](lightwalletd-compatibility.md#methods) for method behavior and [node outages](readiness.md#during-a-node-outage) for retry conditions.
 
 ### Browser wallets
 
@@ -96,37 +53,15 @@ const wallet = new WebWallet("test", "https://testnet.lwd.zfnd.org", 1, 1);
 const tip = await wallet.get_latest_block();
 ```
 
-Use a wallet or light-wallet endpoint for sync, which needs subtree roots and tree state as well as blocks. Browser clients can call unary and server-streaming RPCs. For transparent balances, use `GetTaddressBalance`, which takes the address list in one request. Read a stream through its terminal gRPC status before treating the result as complete.
+Use a wallet or light-wallet endpoint for sync, which needs subtree roots and tree state as well as blocks. Browser clients can call unary and server-streaming RPCs. For transparent balances, use `GetTaddressBalance`, which takes the address list in one request.
 
 WebZjs requests binary gRPC-Web by default. If your SDK supports binary server streaming, use `application/grpc-web+proto` for block ranges. Text mode base64-encodes the same frames, adding about a third to the response body before HTTP compression.
 
-## Browser clients for the native APIs
-
-Generate a gRPC-Web client from the `ChainIndex`, `WalletIndex`, or `ExplorerQuery` protobuf
-definitions. Point it at the same HTTPS URL as native gRPC after the operator
-[enables your site's origin](../runbooks/exposing-over-tls.md#enable-browser-clients).
-Use binary or text gRPC-Web for unary RPCs. For server streams such as
-ChainIndex's `CompactBlocksInRange` and `ChainEvents` or ExplorerQuery's
-`RecentTransactions`, choose an encoding your client supports for streaming.
-Read through the terminal gRPC status before treating a stream as complete.
-A gRPC-Web client that sends no `Origin` header, such as a server-side client,
-needs no origin entry. The same listener also answers
-`grpc.health.v1.Health/Check` over gRPC-Web. Reflection answers only native
-HTTP/2 gRPC. See [Browser access](configuration.md#browser-access).
-
-If your gRPC-Web client supports message compression, it can advertise
-`gzip` or `zstd` in `grpc-accept-encoding`. The listener compresses only the
-encodings its operator enabled with
-[response compression](configuration.md#response-compression). Read the
-exposed `grpc-encoding` response header to identify the selected codec.
-
-On settled `ChainEvents` streams, browsers can read the
-`zinder-chain-event-family` response header. If ExplorerQuery requires a
-bearer token, send it in the RPC's `authorization` metadata.
-
 ## Native gRPC clients
 
-`zinder-query` serves `ChainIndex` and `WalletIndex` on one listener and also exposes gRPC reflection, which lists only the services that listener serves. On PostgreSQL storage the listener serves `ChainIndex` alone:
+Use `ChainIndex` for blocks, events, mempool queries, and broadcasts. Use `WalletIndex` for transparent address history and to find out which transaction spent an output. The `wallet` preset serves both APIs on either storage engine. On PostgreSQL, `light-wallet` serves only `ChainIndex` on the native port.
+
+With a local native server, check the network and request ten compact blocks.
 
 ```bash
 grpcurl -plaintext -d '{}' 127.0.0.1:9102 \
@@ -137,30 +72,11 @@ grpcurl -plaintext -d '{"start_height": 1, "end_height": 10}' 127.0.0.1:9102 \
 
 Check `info.common.network` and `info.common.contractRevision` in the first reply. The second call returns one header for the snapshot, then ten items at heights 1 through 10.
 
-The listener also serves [gRPC health](readiness.md#grpc-health). The Foundation’s [public endpoints](public-endpoints.md) serve neither reflection nor health.
-
-To generate a client, vendor the `.proto` files from `crates/zinder-proto/proto/` and keep the `zinder/v1/...` layout. The files import nothing outside this set.
-
-| If you call | Vendor |
-| --- | --- |
-| `ChainIndex` | `zinder/v1/chain/chain.proto`, `zinder/v1/ops/server_info.proto` |
-| `WalletIndex` | the chain set, plus `zinder/v1/wallet/wallet.proto` |
-| `ExplorerQuery` | the wallet set, plus `zinder/v1/explorer/explorer.proto` |
-| any service | `zinder/v1/ops/error.proto`, which defines the `ErrorReason` names that `ErrorInfo` carries |
-
-Then:
-
-1. Record the Zinder commit you copied from in a `COMMIT` file next to the protos.
-2. Generate stubs with your own toolchain. Do not edit the vendored files.
-3. Add a CI check that fetches each file at the pinned commit and diffs it against your copy, so local edits and upstream changes both fail loudly.
+The native listener also serves [gRPC health](readiness.md#grpc-health) and lists its available services through gRPC reflection.
 
 ## Rust applications
 
-`zinder-client` is the typed Rust SDK. It hides generated protobuf types and `tonic::Status` behind `ChainIndex`, `ServerInfo`, and `IndexerError`. Releases publish `zinder-core`, `zinder-proto`, and `zinder-client` to crates.io at the product version.
-
-Before a wallet read that requires an advertised extension, the SDK allows up to 10 seconds for capability discovery. A timeout returns `IndexerError::ServiceUnavailable`.
-
-Opening the TCP and TLS connection also has a 10-second limit. The client then sends an HTTP/2 PING every 20 seconds, even when idle, and drops a connection that does not answer within 10 seconds. A half-open connection therefore fails the call instead of hanging, and the next call reconnects. TCP keepalive is set to 60 seconds.
+The `zinder-client` crate gives you typed access to [native queries](#native-grpc-clients). Use the native port even if the same host also serves lightwalletd.
 
 ### Quickstart
 
@@ -168,7 +84,7 @@ This program checks the server’s network and prints the chain tip from one sna
 
 Start in the directory containing your `zinder` checkout. Use the local client so the example and server share the same protocol.
 
-1. Create the project and add the client and an async runtime:
+1. Create a project and add the client and an async runtime.
 
    ```bash
    cargo new zinder-quickstart
@@ -177,7 +93,7 @@ Start in the directory containing your `zinder` checkout. Use the local client s
    cargo add tokio --features macros,rt-multi-thread
    ```
 
-2. Replace `src/main.rs` with this program:
+2. Replace `src/main.rs` with this program.
 
    ```rust
    use std::env;
@@ -248,6 +164,13 @@ The URL scheme selects the transport. An `http://` endpoint uses plaintext HTTP/
 
 ### Remote client settings
 
+<details>
+<summary>Connection timeouts, proxies, and retries</summary>
+
+Before a wallet read that requires an advertised extension, the SDK allows up to 10 seconds for capability discovery. A timeout returns `IndexerError::ServiceUnavailable`.
+
+Opening the TCP and TLS connection also has a 10-second limit. The client then sends an HTTP/2 PING every 20 seconds, even when idle, and drops a connection that does not answer within 10 seconds. A half-open connection therefore fails the call instead of hanging, and the next call reconnects. TCP keepalive is set to 60 seconds.
+
 Use `RemoteChainIndex::connect_with_options` with `RemoteClientOptions` to
 configure transport and retries. The default uses system TLS roots for HTTPS,
 a direct connection, and one attempt per RPC.
@@ -279,13 +202,20 @@ For domain types, codecs, and `ChainIndex` without the native gRPC adapter,
 depend on `zinder-client` with `default-features = false`. This configuration
 builds for `wasm32-unknown-unknown` and leaves transport to the caller.
 
-### A native endpoint is not a lightwalletd endpoint
+</details>
 
-`zinder-client` speaks the native `zinder.v1.chain.ChainIndex` and `zinder.v1.wallet.WalletIndex` protocol, which `zinder-query` serves. It does not speak lightwalletd's `CompactTxStreamer` protocol, which `zinder-compat-lightwalletd` serves on a different address. A lightwalletd URL does not work with `zinder-client`, and a lightwalletd client does not work against a native endpoint. If you have an existing lightwalletd client, keep it and follow [Lightwalletd clients](#lightwalletd-clients).
+<a id="a-native-endpoint-is-not-a-lightwalletd-endpoint"></a>
 
 ### Beyond the quickstart
 
-To check wallet data against a later block you trust, enable the Rust SDK’s `history-proofs` feature and check the server’s [proof capabilities](capabilities.md#native-index-capabilities). Use [`verified_tree_state_at`](../architecture/wallet-data-plane.md#verify-a-historical-tree-state) for a historical tree state or [`authenticated_scan`](../architecture/wallet-data-plane.md#authenticate-a-shielded-scan) for shielded payments and spends.
+Use a snapshot when your app needs several answers from the same point in the chain. For example, look up a deposit and read its block before showing a confirmation count.
+
+- [Follow new blocks and rewind after a fork](../architecture/wallet-data-plane.md#follow-blocks) to keep a local database in sync.
+- [Verify a shielded scan](verified-scans.md) against a block hash your wallet trusts independently.
+- [Check coverage](../architecture/wallet-data-plane.md#data-coverage) before requesting a range and [confirm the tip](../architecture/wallet-data-plane.md#confirm-a-tip-before-publishing) before publishing results.
+
+<details>
+<summary>Snapshot limits, range recovery, and capability checks</summary>
 
 - Use `ChainIndex` for chain reads and live updates. `snapshot()` issues a `VisibleTipBlock` RPC to capture one chain epoch and returns a `ChainSnapshot<&I>` that pins every later read through it to that epoch. `OwnedChainSnapshot` is the same snapshot over an `Arc`, for a cloneable, `'static` view.
 - `compact_blocks_in_range` accepts any range inside retained history.
@@ -294,7 +224,6 @@ To check wallet data against a later block you trust, enable the Rust SDK’s `h
   - A range that stops after some blocks because its epoch changed or expired ends with `IndexerError::CompactRangeEpochUnavailable` (`RetryPolicy::RefreshChainEpoch`). A dropped connection ends it with `IndexerError::CompactRangeInterrupted`. Both carry the snapshot's settled tip as a settlement cutoff, not as the last block received, and `IndexerError::compact_range_settled_tip` returns it.
   - Keep the received blocks at or below the cutoff, discard the ones above it, and read every requested height you did not keep from a new snapshot, as [Resume a range on one branch](../architecture/wallet-data-plane.md#resume-a-range-on-one-branch) describes.
   - `compact_range_settled_tip` returns `None` when the range ended before its header, so it sent no blocks, and when the server broke the stream contract, including as the cause of a `CompactRangeInterrupted`. After a broken contract, discard the partial range or verify it independently.
-- Use `RemoteChainIndex::follow_blocks(start, family)` to keep local state in step with the chain. It needs `chain.follow.blocks_v1`. The server resolves every fork: a reorg arrives as `FollowStep::Rewind` naming the exact common ancestor, followed by `FollowStep::Apply` steps for the new branch. `FollowStep::Settle` marks blocks that will never be rewound, and `FollowStep::Idle` reports the writer's `ChainFreshness` when no other step was due, so a stalled index reads as `Unknown` or `Disconnected` rather than silence. Apply each step and save its `FollowCheckpoint` in the same transaction, because the SDK stores nothing for you, and resume with `FollowStart::Checkpoint(FollowCheckpoint::from_bytes(saved)?)`. The checkpoint is an opaque, versioned token that only the issuing store accepts. Another store's or network's checkpoint fails with `FOLLOW_CHECKPOINT_INVALID` and changes nothing. `FollowFamily::Settled` delivers only settled blocks and never rewinds. A stream that cannot reach your saved state fails with `IndexerError::ResnapshotRequired`: rebuild from a fresh snapshot.
 - To check every capability your program needs when it connects, use `RemoteChainIndex::connect_and_preflight(options, required)`, or `connect_and_preflight_with_options` with the [settings above](#remote-client-settings). A server that falls short fails with one `IndexerError::IncompatibleServer` listing each missing capability and an unsupported contract revision. The handle checks each replacement channel it opens later the same way, so no call runs on a server that has lost a required capability. A handle from `connect` reports only the missing capability of the call that needs it, as `FailedPrecondition`.
 - Before publishing output built through a tip, call `confirm_current(tip)`. It returns `TipConfirmation::Current`, valid until `CurrentTip::valid_until`, or `TipConfirmation::Withheld` with a `WithholdReason`. It needs `chain.read.block_id_by_selector_v1` and `chain.read.visible_tip_pin_v1`. [Confirm a tip before publishing](../architecture/wallet-data-plane.md#confirm-a-tip-before-publishing) gives each reason.
 - A snapshot also scans and batches at its epoch:
@@ -309,7 +238,12 @@ To check wallet data against a later block you trust, enable the Rust SDK’s `h
 - Use the [retry policy](error-vocabulary.md#retry-dispositions) on an `IndexerError` to decide how to recover.
 - The client checks the server's streams. A stream that breaks its contract, such as a repeated event cursor or a missing range header, fails with `IndexerError::MalformedResponse`. Reconnect from the last accepted cursor.
 
-Match on the policy to decide what to do next. `RetryPolicy` is `#[non_exhaustive]`, so keep a fallback arm:
+</details>
+
+<details>
+<summary>Handle a failed read in Rust</summary>
+
+Match the retry policy to the recovery action. Keep a fallback arm because `RetryPolicy` is `#[non_exhaustive]`.
 
 ```rust
 use zinder_client::{IndexerError, RetryPolicy};
@@ -326,6 +260,8 @@ fn next_step(error: &IndexerError) -> &'static str {
     }
 }
 ```
+
+</details>
 
 To follow the chain, open a `ChainEvents` stream, store the cursor from each event, and resume from it after a disconnect. [Chain events](../architecture/chain-events.md#resume-with-a-cursor) describes the contract. Save the cursor bytes with the state the event updated, and pass them back when you reconnect:
 
@@ -351,6 +287,23 @@ cargo run -p zinder-client --example observe_transparent_address -- \
 ```
 
 Run `observe_mempool_to_confirmed` the same way, with the same three arguments.
+
+## Browser clients for the native APIs
+
+Generate a gRPC-Web client from the `ChainIndex`, `WalletIndex`, or `ExplorerQuery` protobuf
+definitions. Point it at the same HTTPS URL as native gRPC after the operator
+[enables your site's origin](../runbooks/exposing-over-tls.md#enable-browser-clients).
+Use binary or text gRPC-Web for unary RPCs. For server streams such as
+ChainIndex's `CompactBlocksInRange` and `ChainEvents` or ExplorerQuery's
+`RecentTransactions`, choose an encoding your client supports for streaming.
+A gRPC-Web client that sends no `Origin` header, such as a server-side client,
+needs no origin entry. The same listener also answers
+`grpc.health.v1.Health/Check` over gRPC-Web. Reflection answers only native
+HTTP/2 gRPC. See [Browser access](configuration.md#browser-access).
+
+On settled `ChainEvents` streams, browsers can read the
+`zinder-chain-event-family` response header. If ExplorerQuery requires a
+bearer token, send it in the RPC's `authorization` metadata.
 
 ## Explorer and analytics backends
 
@@ -401,74 +354,36 @@ To read several answers from one chain state, call `explorer.snapshot_at(epoch)`
 
 Pair `zinder-client` with a wallet library. Zinder serves chain reads, chain events, mempool state, and broadcast. Your process keeps keys, trial decryption, note and account state, transaction building, and proving. Zinder never receives viewing or spending keys.
 
-## Generate bindings from a pinned release
+<a id="what-every-client-must-handle"></a>
 
-Pin a Zinder tag and record it, with your generator versions, in your build.
-Each release publishes `zinder-api-docs-<tag>.tar.gz`. Download the archive and
-its signed checksum manifest in an empty directory. This example uses a
-signed-in GitHub CLI, Cosign, and `sha256sum`. Set `tag` to the release you run.
+## Before you ship
 
-```bash
-read -r -p "Zinder release tag: " tag
-archive="zinder-api-docs-${tag}.tar.gz"
-gh release download "$tag" --repo ZcashFoundation/zinder \
-  --pattern "$archive" \
-  --pattern SHA256SUMS \
-  --pattern SHA256SUMS.sigstore.json
-cosign verify-blob --bundle SHA256SUMS.sigstore.json \
-  --certificate-identity "https://github.com/ZcashFoundation/zinder/.github/workflows/release.yml@refs/tags/${tag}" \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  SHA256SUMS &&
-  awk -v asset="$archive" '$2 == asset' SHA256SUMS | sha256sum --check --strict
-```
+**Transport.** The native query listener, lightwalletd compatibility, and ExplorerQuery use
+plaintext HTTP/2 (h2c) by default. Operators can enable built-in PEM TLS per
+listener or terminate TLS at a proxy with private backends. Connect to the
+public `https://` address. The native query listener can require a trusted TLS client
+certificate. ExplorerQuery can require a shared bearer token, which clients
+send as `authorization: Bearer <token>`. Use an edge proxy for lightwalletd
+client authentication, Explorer client certificates, managed certificate
+issuance, HTTP/3, and per-client request-rate limits.
+[Public gRPC TLS](configuration.md#public-grpc-tls), [Exposing over TLS](../runbooks/exposing-over-tls.md).
 
-After verification succeeds, extract the archive and run Buf from its root.
-The included generation template uses the `protoc` on your `PATH` to generate
-Python message bindings for all schemas. Zinder CI uses Buf 1.75.0 and
-protoc 36.2.
+**Readiness.** A runtime that is not ready rejects new requests with `UNAVAILABLE` and `SERVICE_NOT_READY`. Retry with backoff. A request that fails with `REORG_WINDOW_EXCEEDED` must wait until the writer confirms or replaces the stored tip. Stop creating spends against that server. [Readiness](readiness.md) lists the causes.
 
-```bash
-mkdir contract
-tar -xzf "$archive" -C contract
-cd contract
-buf build
-buf generate
-```
+**Native capability discovery.** When connecting to a native endpoint, call `ServerInfo` and check the following.
 
-For Python, install your project’s pinned `grpcio-tools` in a virtual
-environment. Generate the `ChainIndex` and `WalletIndex` clients together.
+1. `network` is exactly `zcash-mainnet`, `zcash-testnet`, or `zcash-regtest`, matching what you expect.
+2. `contract_revision` meets your client’s minimum. The Rust client accepts revision 20 or later. Check capabilities before using newer methods.
+3. Every capability string your client depends on is present. Strings match exactly. [Capabilities](capabilities.md) lists them.
 
-```bash
-mkdir -p gen/grpc-python
-python3 -m grpc_tools.protoc -I proto \
-  --python_out=gen/grpc-python --grpc_python_out=gen/grpc-python \
-  proto/zinder/v1/ops/server_info.proto proto/zinder/v1/chain/chain.proto \
-  proto/zinder/v1/wallet/wallet.proto
-```
+On `zinder-query`, a method whose capability is absent fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE`. On `zinder-explorer`, a method whose backing store or `ChainIndex` endpoint is not configured fails with `FAILED_PRECONDITION` and `DEPENDENCY_NOT_CONFIGURED`. The `node` field describes the node that broadcasts transactions and can change while the server runs, so read it from a fresh `ServerInfo` instead of caching it.
 
-For other languages, pin the Protobuf and gRPC plugins in your own template
-and pass it to `buf generate --template`. Use `--path proto/zinder` to limit
-generation to native Zinder. With `protoc`, use `-I proto` for native Zinder,
-`-I proto/compat/lightwalletd` for lightwalletd, `-I proto/compat/darkside` for
-Darkside, and `-I proto/external/zebra` for Zebra. When compiling multiple
-schema families together, list the vendored include paths before `-I proto`.
+**Message compression.** gRPC clients of `CompactTxStreamer`, `ChainIndex`, `WalletIndex`, and `ExplorerQuery` can send `gzip` or `zstd` requests. Each compressed request must fit the [request message limits](configuration.md#public-grpc-listeners). Responses are uncompressed unless the operator enables [response compression](configuration.md#response-compression) on the listener. On such a listener, a client that lists an enabled encoding in `grpc-accept-encoding` receives compressed responses. Read the `grpc-encoding` response header to see which codec the server chose.
 
-`darkside.proto` is a commit-pinned schema for wallet test drivers. It shares
-lightwalletd's `cash.z.wallet.sdk.rpc` package and imports its `service.proto`,
-so pass both compatibility include paths when generating Darkside bindings.
-Keep `LICENSE`, `UPSTREAM.md`, and `COMMIT` alongside any vendored schemas you
-redistribute, plus `VERSION` for lightwalletd and Zebra.
+**Errors.** Most native failures carry a `google.rpc.ErrorInfo` with `domain = "zinder.dev"` and a stable reason string. Branch on the reason, not the message. Some rejections carry only a gRPC status code. Listener overload returns `UNAVAILABLE` with [retry pushback metadata](error-vocabulary.md#retry-pushback). Malformed request fields, such as a missing block selector or an oversized repeated field, return `INVALID_ARGUMENT`. Handle a status without `ErrorInfo` by its code. [Error vocabulary](error-vocabulary.md) gives each reason's status code and retry rule.
 
-The archive includes `zinder.contract.descriptor.bin` for native and vendored
-schemas and `zinder.v1.descriptor.bin` for native-only tooling. For an upgrade,
-verify and extract the new tag into a separate directory. From the new
-directory, compare the full descriptors.
+**Consistent reads.** Native responses carry the chain epoch they read. Pin related reads to one epoch with its visible tip (`at_visible_tip`), and restart the workflow when a pin fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`. [Wallet data plane](../architecture/wallet-data-plane.md) explains the rules.
 
-```bash
-buf breaking zinder.contract.descriptor.bin \
-  --against ../old-contract/zinder.contract.descriptor.bin --config buf.yaml
-```
+**Streams.** Read through the terminal gRPC status before treating any stream as complete.
 
-Regenerate with your pinned tools, review the generated changes and release
-notes, and test against the server versions you support. Check `ServerInfo`
-capabilities before using newly added native behavior.
+**Network upgrades.** Compare your wallet’s activation heights with the [schedule Zinder receives from the node](../architecture/wallet-data-plane.md#network-upgrade-schedule). Use the chain view from the same response to check which upgrades are active.

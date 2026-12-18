@@ -218,18 +218,7 @@ You see `zinder_materialized_view_replay_stopped{reason}` at 1 on the materializ
 
 ## Upgrade, restart, and roll back
 
-When a release's notes declare the `store-migration` class, [back up the store](private-backups.md) first, because the previous release may not open it afterwards. On RocksDB, restart into the new release, and ingest upgrades the canonical store before it becomes ready. On PostgreSQL, the schema owner runs `zinder migrate apply`, and the new runtimes wait until it finishes ([Running a schema step](../architecture/storage-backend.md#running-a-schema-step)).
-
-When a release requires a canonical rebuild, build a fresh store and its dependent projections even if [wallet verification](deploying.md#wallet-verification) is disabled. Keep the old binaries and matching stores for rollback. On [PostgreSQL](../architecture/storage-backend.md#postgresql-engine), drain traffic and switch all readers and the writer together.
-
-If an upgrade invalidates event cursors, [take a new snapshot and cursor together](../architecture/chain-events.md#start-from-a-snapshot) before resuming payment tracking.
-
-Every release declares an `**Upgrade class:**` line at the top of its release notes. A release's class describes compatibility against the release before it. When you skip releases, read the notes of every release up to and including the target, and complete the upgrade steps of each one in release order: a skipped release can require a migration or a rebuild that a later release does not repeat. The [upgrade classes](../../.changes/README.md#upgrade-classes) define each class and its rollback contract.
-
-- **`compatible`:** Upgrade in place against the existing stores. Roll back by redeploying the previous release against the same stores.
-- **Any other class:** Follow the upgrade and rollback steps in that release's notes before you start the new runtimes. They name the affected stores or projections and any command to run. Back up or keep the previous stores until the new release is serving.
-
-Releases up to v0.38.0 use the earlier classes `projection-layout` and `canonical-layout`, which mean a rebuild from scratch of the named projection or of the canonical store in fresh empty paths ([Schema admission](../architecture/storage-backend.md#schema-admission)). Single-volume `rocksdb` hosts restart every runtime at each release, whatever the class.
+[Check the upgrade plan](upgrading-zinder.md) before restarting. Keep the previous binary, configuration, and matching stores together until you have verified the new deployment. On a single volume, all roles restart together.
 
 1. Fetch tags, check out the release, and update `DEPLOY_VERSION` in `/etc/zinder/deploy.env`:
 

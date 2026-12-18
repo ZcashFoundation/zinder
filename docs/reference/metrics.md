@@ -1,15 +1,13 @@
 # Metrics and logs
 
-This page lists the Prometheus metrics and structured log events each Zinder
-runtime emits, and the signals worth alerting on. It is for operators who build
-dashboards and alerts, and for contributors who add a metric.
+Start with [signals worth alerting on](#signals-worth-alerting-on) to track whether wallets can sync. Check [readiness](readiness.md) when a server stops receiving traffic.
 
 Each runtime serves metrics at `/metrics` on its operational endpoint,
 `ops.listen_addr`, in Prometheus text format. Keep that endpoint private, as
 [Service operations](../architecture/service-operations.md#security-boundary)
 describes.
 
-Conventions:
+When you build dashboards, keep these conventions in mind.
 
 - Labels are closed sets. A label never carries a path, address, hash,
   transaction ID, error text, or user input.

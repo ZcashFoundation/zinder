@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Zinder | Zcash indexer for wallets and explorers</title>
-  <meta name="description" content="Use the Zcash Foundation’s public lightwalletd servers or run Zinder to serve wallets, payment apps, and a block explorer from one index.">
+  <meta name="description" content="Sync a Zcash wallet with a public server or run Zinder to verify shielded scans, track deposits, and power an explorer from one index.">
   <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
   <link rel="preload" href="/assets/fonts/SpaceGrotesk-Variable.woff2" as="font" type="font/woff2" crossorigin>
@@ -40,7 +40,7 @@
     <div class="wrap hero">
       <div>
         <h1>One index for Zcash</h1>
-        <p class="lead">Sync your wallet with the Foundation’s public lightwalletd servers, or run Zinder to serve wallets, payment apps, and a block explorer from one index.</p>
+        <p class="lead">Run Zinder to serve wallets, track deposits, and power a block explorer from one index. To try it with a lightwalletd wallet, connect to a public server below.</p>
 
         <section id="connect" aria-labelledby="connect-title">
           <div class="server">
@@ -78,44 +78,43 @@
       <div class="wrap">
         <div class="split" id="features">
           <section aria-labelledby="sync-title">
-            <h2 id="sync-title">Track payments alongside wallet sync</h2>
-            <p>With Zinder’s wallet preset, your app can check a payment’s status and read its block from the same snapshot, even as new blocks arrive. Transparent address lookups stay local.</p>
-            <a class="guide" href="/docs/reference/integration-surfaces.html">Choose an API</a>
+            <h2 id="sync-title">Verify a shielded scan</h2>
+            <p>When you restore a wallet, Zinder’s Rust client can verify the shielded payment and spend data in each block. It uses a later block hash from a source you trust independently.</p>
+            <a class="guide" href="/docs/reference/verified-scans.html">Verify a range in Rust</a>
           </section>
 
-          <section aria-labelledby="history-title">
-            <h2 id="history-title">Keep serving blocks during restarts</h2>
-            <p>While your node restarts, wallets can still fetch blocks Zinder has indexed. With the wallet preset, a verified standby can supply new blocks and accept broadcasts.</p>
-            <a class="guide" href="/docs/runbooks/deploying.html#node-failover">Set up node failover</a>
+          <section aria-labelledby="payments-title">
+            <h2 id="payments-title">Keep deposits in sync</h2>
+            <p>Import past payments, then pick up the blocks that arrived during the import. If a fork replaces a block, Zinder tells your app which changes to undo.</p>
+            <a class="guide" href="/docs/use-cases.html#payment-and-deposit-tracking">Track payments</a>
           </section>
         </div>
 
-        <section id="privacy" aria-labelledby="privacy-title">
-          <div class="split">
-            <div>
-              <h2 id="privacy-title">Wallet privacy</h2>
-              <p>When you connect directly, the server sees your IP address and any transparent addresses you look up. PIR and OHTTP each need wallet support and a separate service. Changing the server address alone won’t turn them on.</p>
-              <a class="guide" href="/docs/reference/wallet-privacy.html">What the server can see</a>
-            </div>
-            <div>
-              <p><strong>Private information retrieval (PIR)</strong> lets your wallet look up a transparent address without revealing it to the lookup service.</p>
-              <p><strong>Oblivious HTTP (OHTTP)</strong> sends sync requests through a relay so the wallet server can’t see your IP address.</p>
-            </div>
-          </div>
-        </section>
+        <div class="split" id="privacy">
+          <section aria-labelledby="privacy-title">
+            <h2 id="privacy-title">Wallet privacy</h2>
+            <p><strong>Private information retrieval (PIR)</strong> hides the address you look up. <strong>Oblivious HTTP (OHTTP)</strong> hides your IP address from the wallet server. Each needs wallet support and a separate service.</p>
+            <a class="guide" href="/docs/reference/wallet-privacy.html">What the server can see</a>
+          </section>
+
+          <section aria-labelledby="pq-title">
+            <h2 id="pq-title">Post-quantum payments</h2>
+            <p>Scan compact blocks for post-quantum payments without sending an address to the server. For a direct balance lookup, your wallet can check for support before sharing the address.</p>
+            <a class="guide" href="/docs/reference/post-quantum.html">Check server support</a>
+          </section>
+        </div>
 
         <section class="split" id="deployment" aria-label="Deployment options">
           <section aria-labelledby="run-title">
-            <h2 id="run-title">RocksDB on one machine</h2>
-            <p>Run Zinder alongside Zebra or Zakura without managing a separate database server. RocksDB keeps the index on local disk, including any address history and explorer data you choose to store.</p>
-            <a class="guide" href="/docs/runbooks/deploying.html#personal-node-compose">Set up a wallet server</a>
+            <h2 id="run-title">Run on one machine</h2>
+            <p>Run Zinder beside Zebra or Zakura with RocksDB on local disk. Wallets can still fetch indexed blocks while your node restarts. With the <code>wallet</code> preset, Zinder can <a href="/docs/runbooks/deploying.html#node-failover">switch to a verified standby</a> for new blocks and broadcasts.</p>
+            <a class="guide" href="/docs/runbooks/deploying.html">Choose a server setup</a>
           </section>
 
           <section aria-labelledby="regions-title">
-            <h2 id="regions-title">PostgreSQL across regions</h2>
-            <p>Add a light wallet server closer to users without rebuilding the index in each region. The servers share one index stored in <a href="/docs/architecture/storage-backend.html#postgresql-engine">PostgreSQL and object storage</a>.</p>
-            <p>The Zcash Foundation uses this setup to <a href="https://forum.zcashcommunity.com/t/serving-zcash-wallets-globally-and-across-continents/59891">serve wallets on three continents</a>.</p>
-            <a class="guide" href="/docs/runbooks/deploying.html#stateless-readers-on-postgresql">Deploy regional wallet servers</a>
+            <h2 id="regions-title">Serve wallets across regions</h2>
+            <p>Add servers closer to your users without rebuilding the index in each region. One writer keeps recent blocks in PostgreSQL and publishes settled history to a private bucket.</p>
+            <a class="guide" href="/docs/runbooks/shared-index.html">Share an index across hosts</a>
           </section>
         </section>
 

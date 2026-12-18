@@ -191,7 +191,6 @@ noscript code { font-size: .9em; }
 }
 .rates > div:first-child::after, .scan > div::after { color: var(--zinder-chart-1); }
 #privacy { border-block: 1px solid var(--zinder-border); }
-#privacy p:first-child { margin-top: 0; }
 footer { min-height: 7rem; flex-wrap: wrap; gap: .25rem 1.8rem; }
 footer a:first-child { margin-right: auto; }
 .narrow { display: none; }
@@ -220,7 +219,7 @@ footer a:first-child { margin-right: auto; }
   #connect { margin-top: 1.25rem; max-width: none; }
   .index-art { width: min(100%, 24rem); margin: 1.75rem auto 0; }
   .split { gap: 2rem; }
-  .scenario, #privacy .split { gap: 1.4rem; }
+  .scenario { gap: 1.4rem; }
   .split p { max-width: none; }
   footer { padding-block: 1.55rem; display: grid; grid-template-columns: 1fr 1fr; gap: 0 1rem; }
   .narrow { display: inline-flex; }

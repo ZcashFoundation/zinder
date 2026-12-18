@@ -405,7 +405,8 @@ See [Features](../features.md#deployment-profiles) for what each preset stores.
 | `light-wallet` on `rocksdb` | None. It runs no `zinder-query` and no `zinder-explorer`, and `CompactTxStreamer` has no capability strings. |
 | `light-wallet` on `postgres` | The `chain.*` strings in [Native index capabilities](#native-index-capabilities), under the conditions in that table, and no `wallet.*` string. Its `zinder-query` serves `ChainIndex` without `WalletIndex`. |
 | `wallet` | The `chain.*` and `wallet.*` strings in [Native index capabilities](#native-index-capabilities), under the conditions in that table. |
-| `explorer` | The `chain.*` and `wallet.*` strings, plus the explorer strings whose conditions in [Explorer capabilities](#explorer-capabilities) hold. |
+| `explorer` on `rocksdb` | The `chain.*` and `wallet.*` strings, plus the explorer strings whose conditions in [Explorer capabilities](#explorer-capabilities) hold. |
+| `explorer` on `postgres` | Only [explorer reads from the canonical store](integration-surfaces.md#explorer-and-analytics-backends). |
 
 A `ChainIndex`-only PostgreSQL deployment has no wallet projection, so it
 advertises no `wallet.*` string. When a PostgreSQL wallet store is configured,
@@ -415,7 +416,7 @@ does. It has no ingest control, so it reads chain value pools from its own
 node. With a `[node]`, it advertises `chain.read.chain_value_pools_at_tip_v1`,
 `chain.read.standard_fee_v1`, and `chain.broadcast.transaction_v1`.
 
-On `wallet` and `explorer`, a default store retains no raw blobs, and these
+On RocksDB with `wallet` and `explorer`, a default store retains no raw blobs, and these
 presets then require a `[node]`. As a result:
 
 - `chain.read.standard_fee_v1` and `chain.broadcast.transaction_v1` are
