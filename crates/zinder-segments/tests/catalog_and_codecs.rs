@@ -944,6 +944,33 @@ fn segment_catalog_rejects_mismatched_network_schema_checkpoint_and_magic() -> R
         SegmentCatalog::from_binary_slice(&bad_magic[..bad_magic.len() - 4]),
         Err(SegmentCatalogError::InvalidFormat(_))
     ));
+    let mut legacy_magic = catalog.to_binary_vec()?;
+    legacy_magic[..8].copy_from_slice(b"ZSCAT001");
+    ensure!(matches!(
+        SegmentCatalog::from_binary_slice(&legacy_magic),
+        Err(SegmentCatalogError::InvalidFormat(_))
+    ));
+
+    let json = catalog.to_json_vec()?;
+    let mut legacy_json_missing_format: serde_json::Value = serde_json::from_slice(&json)?;
+    if let Some(map) = legacy_json_missing_format.as_object_mut() {
+        map.remove("format");
+    }
+    ensure!(matches!(
+        SegmentCatalog::from_json_slice(&serde_json::to_vec(&legacy_json_missing_format)?),
+        Err(SegmentCatalogError::InvalidFormat(_))
+    ));
+    let mut legacy_json_wrong_format: serde_json::Value = serde_json::from_slice(&json)?;
+    if let Some(map) = legacy_json_wrong_format.as_object_mut() {
+        map.insert(
+            "format".to_owned(),
+            serde_json::json!("zinder.segment-catalog.v0"),
+        );
+    }
+    ensure!(matches!(
+        SegmentCatalog::from_json_slice(&serde_json::to_vec(&legacy_json_wrong_format)?),
+        Err(SegmentCatalogError::InvalidFormat(_))
+    ));
     Ok(())
 }
 

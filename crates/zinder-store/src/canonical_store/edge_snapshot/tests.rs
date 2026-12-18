@@ -285,25 +285,27 @@ fn signature_and_paths_are_strict() -> TestResult {
     Ok(())
 }
 
-fn legacy_signed_manifest(
+fn valid_v1_signed_manifest(
     source: &RocksDbCanonicalStore,
     activations: &NetworkUpgradeActivations,
 ) -> EdgeSnapshotManifest {
-    let genesis = || BlockId::new(BlockHeight::new(0), Network::ZcashRegtest.genesis_hash()).into();
+    let network = activations.network();
+    let genesis = || BlockId::new(BlockHeight::new(0), network.genesis_hash()).into();
+    let shielded_segment = format!("{SEGMENTS_DIR_NAME}/shielded/0000000000-0000000000.zshrng01");
     let files = [
         "CURRENT",
         "MANIFEST-00001",
         CANONICAL_CONSTRUCTION_MANIFEST_FILE_NAME,
         crate::SEGMENTS_MANIFEST_FILE_NAME,
-        "store-header.bin",
-        "settled-segments/shielded/0000000000-0000000000.zshrng02",
+        STORE_HEADER_FILE_NAME,
+        shielded_segment.as_str(),
     ];
     EdgeSnapshotManifest {
         format: FORMAT.into(),
         anchors: ManifestAnchors {
             canonical_schema_version: 1,
-            network_id: Network::ZcashRegtest.id(),
-            genesis_hash: Network::ZcashRegtest.genesis_hash().as_bytes(),
+            network_id: network.id(),
+            genesis_hash: network.genesis_hash().as_bytes(),
             activation_fingerprint: activations
                 .fingerprint(NetworkUpgradeActivationsFingerprintVersion::CURRENT)
                 .as_bytes(),
@@ -345,41 +347,75 @@ fn pre_baseline_signed_manifest_is_rejected_before_staging_copies_files() -> Tes
         required_first_available_height: BlockHeight::new(u32::MAX),
         resource_budget: RocksDbResourceBudget::for_local_tests(),
     };
-    let manifest = legacy_signed_manifest(&source, &activations);
-    assert!(matches!(
-        manifest.validate_inventory(),
-        Err(EdgeSnapshotError::Refused(reason))
-            if reason.contains("unexpected") || reason.contains("incomplete")
-    ));
+    let baseline = valid_v1_signed_manifest(&source, &activations);
+    baseline.validate_inventory()?;
+    baseline.validate_store_config(&config)?;
 
-    let bundle = root.path().join("legacy-bundle");
-    fs::create_dir(&bundle)?;
-    let manifest_bytes = serde_json::to_vec(&manifest)?;
-    fs::write(bundle.join(MANIFEST_FILE), &manifest_bytes)?;
-    fs::write(
-        bundle.join(SIGNATURE_FILE),
-        publisher.sign(&signature_message(&manifest_bytes)).as_ref(),
-    )?;
+    let mut with_legacy_header = valid_v1_signed_manifest(&source, &activations);
+    with_legacy_header.files.push(SnapshotFile {
+        path: format!("{CANONICAL}/store-header.bin"),
+        bytes: 0,
+        sha256: [0; 32],
+    });
+    let mut with_legacy_segment = valid_v1_signed_manifest(&source, &activations);
+    let old_segment =
+        format!("{CANONICAL}/{SEGMENTS_DIR_NAME}/shielded/0000000000-0000000000.zshrng01");
+    let legacy_segment =
+        format!("{CANONICAL}/{SEGMENTS_DIR_NAME}/shielded/0000000000-0000000000.zshrng02");
+    for file in &mut with_legacy_segment.files {
+        if file.path == old_segment {
+            file.path.clone_from(&legacy_segment);
+        }
+    }
+    let mut missing_v1_header = baseline;
+    let v1_header = format!("{CANONICAL}/{STORE_HEADER_FILE_NAME}");
+    missing_v1_header
+        .files
+        .retain(|file| file.path != v1_header);
 
-    let target = root.path().join("restored");
-    let destination = EdgeSnapshotDestination::reserve(&target, false)?;
-    let input = EdgeSnapshotBootstrap {
-        source: &bundle,
-        trusted_keys: &keys,
-        spot_check_blocks: DEFAULT_SPOT_CHECK_BLOCKS,
-    };
-    let stage = &destination.stage.path;
-    let failure = stage_files(&input, stage, &config);
-    assert!(
-        matches!(failure, Err(EdgeSnapshotError::Refused(_))),
-        "{:?}",
-        failure.err()
-    );
-    let entries: Vec<_> = fs::read_dir(stage)?
-        .map(|entry| entry.map(|e| e.file_name()))
-        .collect::<io::Result<_>>()?;
-    assert_eq!(entries, [WORKSPACE_MARKER]);
-    assert!(!target.exists());
+    for (label, manifest, expected_reason) in [
+        ("legacy-header", with_legacy_header, "unexpected"),
+        ("legacy-segment", with_legacy_segment, "unexpected"),
+        ("missing-v1-header", missing_v1_header, "incomplete"),
+    ] {
+        manifest.validate_store_config(&config)?;
+        assert!(
+            matches!(
+                manifest.validate_inventory(),
+                Err(EdgeSnapshotError::Refused(reason)) if reason.contains(expected_reason)
+            ),
+            "{label}: expected refusal containing {expected_reason:?}"
+        );
+
+        let bundle = root.path().join(format!("bundle-{label}"));
+        fs::create_dir(&bundle)?;
+        let manifest_bytes = serde_json::to_vec(&manifest)?;
+        fs::write(bundle.join(MANIFEST_FILE), &manifest_bytes)?;
+        fs::write(
+            bundle.join(SIGNATURE_FILE),
+            publisher.sign(&signature_message(&manifest_bytes)).as_ref(),
+        )?;
+
+        let target = root.path().join(format!("restored-{label}"));
+        let destination = EdgeSnapshotDestination::reserve(&target, false)?;
+        let input = EdgeSnapshotBootstrap {
+            source: &bundle,
+            trusted_keys: &keys,
+            spot_check_blocks: DEFAULT_SPOT_CHECK_BLOCKS,
+        };
+        let stage = &destination.stage.path;
+        let failure = stage_files(&input, stage, &config);
+        assert!(
+            matches!(failure, Err(EdgeSnapshotError::Refused(_))),
+            "{label}: {:?}",
+            failure.err()
+        );
+        let entries: Vec<_> = fs::read_dir(stage)?
+            .map(|entry| entry.map(|e| e.file_name()))
+            .collect::<io::Result<_>>()?;
+        assert_eq!(entries, [WORKSPACE_MARKER], "{label}");
+        assert!(!target.exists(), "{label}");
+    }
     Ok(())
 }
 
