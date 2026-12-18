@@ -327,6 +327,53 @@ fn valid_v1_signed_manifest(
     }
 }
 
+fn assert_manifest_refused_before_staging(
+    root: &Path,
+    publisher: &Ed25519KeyPair,
+    config: &EdgeSnapshotStoreConfig<'_>,
+    (label, manifest, expected_reason): (&str, &EdgeSnapshotManifest, &str),
+) -> TestResult {
+    manifest.validate_store_config(config)?;
+    assert!(
+        matches!(
+            manifest.validate_inventory(),
+            Err(EdgeSnapshotError::Refused(reason)) if reason.contains(expected_reason)
+        ),
+        "{label}: expected refusal containing {expected_reason:?}"
+    );
+
+    let keys = [publisher.public_key().as_ref().try_into()?];
+    let bundle = root.join(format!("bundle-{label}"));
+    fs::create_dir(&bundle)?;
+    let manifest_bytes = serde_json::to_vec(manifest)?;
+    fs::write(bundle.join(MANIFEST_FILE), &manifest_bytes)?;
+    fs::write(
+        bundle.join(SIGNATURE_FILE),
+        publisher.sign(&signature_message(&manifest_bytes)).as_ref(),
+    )?;
+
+    let target = root.join(format!("restored-{label}"));
+    let destination = EdgeSnapshotDestination::reserve(&target, false)?;
+    let input = EdgeSnapshotBootstrap {
+        source: &bundle,
+        trusted_keys: &keys,
+        spot_check_blocks: DEFAULT_SPOT_CHECK_BLOCKS,
+    };
+    let stage = &destination.stage.path;
+    let failure = stage_files(&input, stage, config);
+    assert!(
+        matches!(failure, Err(EdgeSnapshotError::Refused(_))),
+        "{label}: {:?}",
+        failure.err()
+    );
+    let entries: Vec<_> = fs::read_dir(stage)?
+        .map(|entry| entry.map(|e| e.file_name()))
+        .collect::<io::Result<_>>()?;
+    assert_eq!(entries, [WORKSPACE_MARKER], "{label}");
+    assert!(!target.exists(), "{label}");
+    Ok(())
+}
+
 #[test]
 fn pre_baseline_signed_manifest_is_rejected_before_staging_copies_files() -> TestResult {
     let root = tempfile::tempdir()?;
@@ -334,7 +381,6 @@ fn pre_baseline_signed_manifest_is_rejected_before_staging_copies_files() -> Tes
     let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
         .map_err(|_| "key generation failed")?;
     let publisher = Ed25519KeyPair::from_pkcs8(key.as_ref()).map_err(|_| "key parsing failed")?;
-    let keys = [publisher.public_key().as_ref().try_into()?];
     let activations = source
         .network_upgrade_activations()
         .ok_or("missing schedule")?
@@ -378,43 +424,12 @@ fn pre_baseline_signed_manifest_is_rejected_before_staging_copies_files() -> Tes
         ("legacy-segment", with_legacy_segment, "unexpected"),
         ("missing-v1-header", missing_v1_header, "incomplete"),
     ] {
-        manifest.validate_store_config(&config)?;
-        assert!(
-            matches!(
-                manifest.validate_inventory(),
-                Err(EdgeSnapshotError::Refused(reason)) if reason.contains(expected_reason)
-            ),
-            "{label}: expected refusal containing {expected_reason:?}"
-        );
-
-        let bundle = root.path().join(format!("bundle-{label}"));
-        fs::create_dir(&bundle)?;
-        let manifest_bytes = serde_json::to_vec(&manifest)?;
-        fs::write(bundle.join(MANIFEST_FILE), &manifest_bytes)?;
-        fs::write(
-            bundle.join(SIGNATURE_FILE),
-            publisher.sign(&signature_message(&manifest_bytes)).as_ref(),
+        assert_manifest_refused_before_staging(
+            root.path(),
+            &publisher,
+            &config,
+            (label, &manifest, expected_reason),
         )?;
-
-        let target = root.path().join(format!("restored-{label}"));
-        let destination = EdgeSnapshotDestination::reserve(&target, false)?;
-        let input = EdgeSnapshotBootstrap {
-            source: &bundle,
-            trusted_keys: &keys,
-            spot_check_blocks: DEFAULT_SPOT_CHECK_BLOCKS,
-        };
-        let stage = &destination.stage.path;
-        let failure = stage_files(&input, stage, &config);
-        assert!(
-            matches!(failure, Err(EdgeSnapshotError::Refused(_))),
-            "{label}: {:?}",
-            failure.err()
-        );
-        let entries: Vec<_> = fs::read_dir(stage)?
-            .map(|entry| entry.map(|e| e.file_name()))
-            .collect::<io::Result<_>>()?;
-        assert_eq!(entries, [WORKSPACE_MARKER], "{label}");
-        assert!(!target.exists(), "{label}");
     }
     Ok(())
 }
