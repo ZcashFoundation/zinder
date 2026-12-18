@@ -968,6 +968,60 @@ pub(super) fn validate_permanent_reorg_archive(
         ));
     }
     validate_root_index_state(db, state.block_count)?;
+    reject_unknown_archive_keys(db)?;
+    Ok(())
+}
+
+fn reject_unknown_archive_keys(db: &DB) -> Result<(), CanonicalStoreError> {
+    let family = db
+        .cf_handle(DISPLACED_BLOCK_FACTS_COLUMN_FAMILY)
+        .ok_or_else(|| CanonicalStoreError::displaced_archive("archive column family is absent"))?;
+    let mut options = ReadOptions::default();
+    options.fill_cache(false);
+    let mut rows = db.raw_iterator_cf_opt(&family, options);
+    rows.seek_to_first();
+    if let Some((key, _)) = rows.item()
+        && key.is_empty()
+    {
+        return Err(CanonicalStoreError::displaced_archive(
+            "archive contains an unexpected key",
+        ));
+    }
+    rows.seek([STATE_KEY[0]]);
+    while let Some((key, _)) = rows.item() {
+        if key.first() != Some(&STATE_KEY[0]) {
+            break;
+        }
+        if key != STATE_KEY {
+            return Err(CanonicalStoreError::displaced_archive(
+                "archive contains an unexpected key",
+            ));
+        }
+        rows.next();
+    }
+    rows.seek([ROOT_UNAVAILABLE_STATE_KEY[0]]);
+    while let Some((key, _)) = rows.item() {
+        if key.first() != Some(&ROOT_UNAVAILABLE_STATE_KEY[0]) {
+            break;
+        }
+        if key != ROOT_UNAVAILABLE_STATE_KEY {
+            return Err(CanonicalStoreError::displaced_archive(
+                "archive contains an unexpected key",
+            ));
+        }
+        rows.next();
+    }
+    rows.seek([ROOT_UNAVAILABLE_STATE_KEY[0] + 1]);
+    if rows.valid() {
+        return Err(CanonicalStoreError::displaced_archive(
+            "archive contains an unexpected key",
+        ));
+    }
+    rows.status()
+        .map_err(|source| CanonicalStoreError::RocksDbOperation {
+            operation: "reorg archive unknown-key admission scan",
+            source,
+        })?;
     Ok(())
 }
 
