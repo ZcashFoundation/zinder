@@ -3,5 +3,5 @@ body: '**Breaking:** `zinder-proto` no longer exports `zinder_proto::wire::LIGHT
 time: 2026-12-18T20:43:03Z
 custom:
     Bump: minor
-    PR: "1"
+    PR: "1445"
     Upgrade: compatible
