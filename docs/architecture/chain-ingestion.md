@@ -273,7 +273,7 @@ failed read there counts as a node failure. A refusal neither table explains,
 such as a corrupt block or a node bug, stops the writer. A refused append or
 replacement leaves the store as it was, whether it holds or stops the writer.
 
-A [refused draft transaction format](node-source-boundary.md#decoding-blocks-and-transactions)
+A [refused transaction format](node-source-boundary.md#decoding-blocks-and-transactions)
 can also hold the writer under a branch it decodes. A table must show a
 branch active at the block height that admits the refused transaction
 version. NU8 admits version 7. Ingest reads the held block again every 30

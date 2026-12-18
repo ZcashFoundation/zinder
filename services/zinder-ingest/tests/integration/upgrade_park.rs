@@ -465,7 +465,7 @@ async fn a_reorganization_whose_first_replacement_block_is_undecodable_holds_wit
     Ok(())
 }
 
-/// A version 7 transaction in a draft this build does not decode holds the
+/// A version 7 transaction in a format this build does not decode holds the
 /// writer below its block instead of stopping it.
 ///
 /// The node's NU8 chain carries the transaction under a version group ID
@@ -629,14 +629,14 @@ async fn a_writer_restarted_below_a_refused_block_lets_readers_serve_below_it()
     let status = status?;
     writer_exit?;
 
-    let draft_park = UpgradeNotDecodableDetail {
+    let format_park = UpgradeNotDecodableDetail {
         height: UPGRADE_HEIGHT.value(),
         consensus_branch_id: NU8_BRANCH,
         transaction_version: Some(7),
     };
-    assert_eq!(status.upgrade_not_decodable, Some(draft_park));
+    assert_eq!(status.upgrade_not_decodable, Some(format_park));
     assert!(!status.tip_unconfirmed);
-    assert_reader_serves_below_the_hold(&status, draft_park)
+    assert_reader_serves_below_the_hold(&status, format_park)
 }
 
 /// Checks that a reader at height 2 that attests `status` serves history
@@ -802,7 +802,7 @@ async fn an_undefined_post_quantum_scheme_under_nu8_holds_the_writer_below_it()
 }
 
 /// A node that reorganizes onto a branch whose block carries a version 7
-/// draft this build does not decode replaces the writer's branch up to the
+/// format this build does not decode replaces the writer's branch up to the
 /// block below it and holds there.
 ///
 /// No upgrade table names the refused block, so the hold it teaches bounds
@@ -810,16 +810,16 @@ async fn an_undefined_post_quantum_scheme_under_nu8_holds_the_writer_below_it()
 /// once, not after the hour-long recheck interval, and until it commits, the
 /// writer reports the abandoned branch's tip as unconfirmed.
 #[tokio::test]
-async fn a_reorganization_onto_another_version_7_draft_replaces_up_to_its_block()
+async fn a_reorganization_onto_another_version_7_format_replaces_up_to_its_block()
 -> Result<(), Box<dyn std::error::Error>> {
     let activations = Arc::new(sample_regtest_upgrade_activations());
     let original = parseable_multi_block_chain()?;
-    let draft_height = BlockHeight::new(4);
+    let refused_height = BlockHeight::new(4);
     let temporary = tempdir()?;
     let source = RecordingParseableSource::new(
         original.clone(),
         checkpoints_for_parseable_chain(&original, &activations)?,
-        draft_height,
+        refused_height,
     );
     let store = publish_parseable_store(
         &source,
@@ -831,7 +831,11 @@ async fn a_reorganization_onto_another_version_7_draft_replaces_up_to_its_block(
     )
     .await?;
     let fork = forked_parseable_chain(&original, UPGRADE_HEIGHT.value(), 4, 43)?;
-    source.serve_upgrade_schedule(schedule_activating(&activations, NU8_BRANCH, draft_height)?);
+    source.serve_upgrade_schedule(schedule_activating(
+        &activations,
+        NU8_BRANCH,
+        refused_height,
+    )?);
 
     let readiness = ComposedReadiness::new(Readiness::default(), &[]);
     let cancel = CancellationToken::new();
@@ -850,14 +854,14 @@ async fn a_reorganization_onto_another_version_7_draft_replaces_up_to_its_block(
         source.replace_chain(
             with_coinbase_header(
                 &fork,
-                draft_height,
+                refused_height,
                 [VERSION_7_HEADER, 0xFFFF_FFF7, NU8_BRANCH],
             )?,
             checkpoints_for_parseable_chain(&fork, &activations)?,
-            draft_height,
+            refused_height,
         );
         let (status, held_on_abandoned_tip) =
-            status_once_replaced(&control, draft_height, UPGRADE_HEIGHT).await?;
+            status_once_replaced(&control, refused_height, UPGRADE_HEIGHT).await?;
         let held = report_once(&readiness, |cause| {
             matches!(cause, ReadinessCause::UpgradeNotDecodable { .. })
         })
@@ -876,13 +880,13 @@ async fn a_reorganization_onto_another_version_7_draft_replaces_up_to_its_block(
     let (held, status, held_on_abandoned_tip) = driven?;
     let store = writer_exit?;
 
-    let draft_park = UpgradeNotDecodableDetail {
-        height: draft_height.value(),
+    let format_park = UpgradeNotDecodableDetail {
+        height: refused_height.value(),
         consensus_branch_id: NU8_BRANCH,
         transaction_version: Some(7),
     };
-    assert_eq!(held.cause.upgrade_not_decodable_detail(), Some(draft_park));
-    assert_eq!(status.upgrade_not_decodable, Some(draft_park));
+    assert_eq!(held.cause.upgrade_not_decodable_detail(), Some(format_park));
+    assert_eq!(status.upgrade_not_decodable, Some(format_park));
     assert!(
         held_on_abandoned_tip.iter().all(|unconfirmed| *unconfirmed),
         "a hold on the abandoned branch reported its tip as confirmed: {held_on_abandoned_tip:?}"
@@ -1058,7 +1062,7 @@ fn with_coinbase_header(
     })
 }
 
-/// A version 7 transaction under NU8 in the draft this build decodes, whose
+/// A version 7 transaction under NU8 in the encoding this build decodes, whose
 /// only entry is a value pool delta of `bundle` (a bundle type and variant),
 /// with empty effecting and authorizing maps.
 fn version_7_with_delta(bundle: [u8; 2]) -> Vec<u8> {

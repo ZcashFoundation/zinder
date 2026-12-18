@@ -238,9 +238,9 @@ impl DecodeError {
     /// `0x8787A320`, the one ZIP 248 assigns, for a version 7
     /// bundle type or variant this build does not decode, and for a version 7
     /// post-quantum output whose format and scheme pair this build does not
-    /// define in a transaction that otherwise decodes. ZIP 248 has an open
-    /// bundle registry and NU8 is a draft, so another ID, another bundle, or
-    /// another post-quantum scheme belongs to a later revision. Garbage can
+    /// define in a transaction that otherwise decodes. The ZIP 248 bundle
+    /// registry is open: a later revision can add a bundle, a post-quantum
+    /// scheme, or a version group ID this build does not know. Garbage can
     /// still match, so a caller that acts on it corroborates it with an
     /// independent source, such as the node's upgrade schedule.
     #[must_use]
