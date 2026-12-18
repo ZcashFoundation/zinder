@@ -94,8 +94,10 @@ sudo systemd-analyze verify "$repo_root/deploy/systemd/zinder.service" "${units[
 echo "systemd-analyze verified the Compose wrapper and all native units"
 
 # Fail each writer's first main process before it can bind its readiness endpoint.
-for role in ingest projector; do
-  dropin="$unit_dir/zinder-native-${role/ingest/index}.service.d"
+for pair in index:ingest projector:wallet-projector; do
+  unit_suffix="${pair%%:*}"
+  role="${pair#*:}"
+  dropin="$unit_dir/zinder-native-$unit_suffix.service.d"
   sudo install -d -m 0755 "$dropin"
   sudo tee "$dropin/fail-first-start.conf" >/dev/null <<EOF
 [Service]
