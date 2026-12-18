@@ -28,7 +28,7 @@ pub fn verify_private_backup(
     expected_sha256: &[u8; 32],
     validation_budget: RecoveryValidationBudget,
 ) -> Result<(), RecoveryArchiveError> {
-    let archive = resolve_existing_directory(&absolute_path(archive)?, "private backup")?;
+    let archive = admitted_archive_path(archive)?;
     tracing::info!("verifying the private backup inventory");
     let (_, state_bundle) = admit_archive_contents(&archive, network, None, Some(expected_sha256))?;
     tracing::info!("opening the canonical and wallet checkpoints read-only");
@@ -74,7 +74,7 @@ pub fn restore_private_backup(
     expected_sha256: &[u8; 32],
     copy: RecoveryCopyOptions,
 ) -> Result<(), RecoveryArchiveError> {
-    let archive = resolve_existing_directory(&absolute_path(archive)?, "private backup")?;
+    let archive = admitted_archive_path(archive)?;
     let destination = absolute_path(destination)?;
     validate_absolute_lexical_path(&destination, "private restore destination")?;
     let (Some(parent), Some(name)) = (destination.parent(), destination.file_name()) else {
@@ -131,6 +131,20 @@ pub fn restore_private_backup(
 
 fn sync_store_tree(directory: &Path) -> Result<(), RecoveryArchiveError> {
     super::sync_canonical_directory(directory, Path::new(CANONICAL_CHECKPOINT_DIRECTORY_NAME))
+}
+
+/// Admits the archive path as [`super::inspect_private_backup`] does and
+/// returns its canonical path.
+///
+/// The archive must be a real directory, whatever separators follow its name,
+/// and its parent needs only search permission. The handle is not retained:
+/// verification and restore read the archive by this path and rely on the
+/// caller holding the archive immutable, and every payload byte is still
+/// checked against the outer manifest.
+fn admitted_archive_path(archive: &Path) -> Result<PathBuf, RecoveryArchiveError> {
+    Ok(super::inspect::open_archive_root(archive)?
+        .path()
+        .to_path_buf())
 }
 
 fn absolute_path(path: &Path) -> Result<PathBuf, RecoveryArchiveError> {
@@ -191,10 +205,15 @@ mod tests {
     use super::*;
     use crate::{
         recovery_archive::{
-            PayloadLayout, RecoveryArchiveManifest, admit_recovery_archive, collect_payload_files,
-            export_private_backup,
+            PayloadLayout, RecoveryArchiveInspection, RecoveryArchiveManifest,
+            admit_recovery_archive, collect_payload_files, export_private_backup,
+            inspect_private_backup,
         },
-        state_bundle::{StateBundleManifest, prepare_state_bundle_capture},
+        state_bundle::{
+            StateBundleInspection, StateBundleManifest,
+            inspect::tests::{positional_array, tree_contents},
+            prepare_state_bundle_capture,
+        },
     };
 
     fn capture_checkpoints(
@@ -324,6 +343,155 @@ mod tests {
         assert!(!destination.exists());
         verify_private_backup(&archive, network, &digest, sufficient)?;
         restore_private_backup(&archive, &destination, network, &digest, sufficient.into())?;
+        Ok(())
+    }
+
+    #[test]
+    fn inspection_of_an_exported_backup_agrees_with_verification() -> Result<(), Box<dyn Error>> {
+        let temporary = TempDir::new()?;
+        let root = temporary.path();
+        let network = Network::ZcashRegtest;
+        let (staging, capture_digest) = capture_fixture(root)?;
+        let archive = root.join("backup");
+        let budget = RecoveryValidationBudget::default();
+        let digest =
+            export_private_backup(&staging, &archive, network, &capture_digest, budget.into())?;
+
+        let before = tree_contents(root)?;
+        let RecoveryArchiveInspection::Decoded(facts) =
+            inspect_private_backup(&archive, network, &digest)?
+        else {
+            return Err("a current backup format was not decoded".into());
+        };
+        assert_eq!(
+            tree_contents(root)?,
+            before,
+            "inspection changed the backup"
+        );
+        assert!(facts.refusal().is_none(), "{facts:?}");
+        let payload = collect_payload_files(&archive, PayloadLayout::SealedArchive)?;
+        assert_eq!(facts.payload_file_count(), u64::try_from(payload.len())?);
+        let Some(StateBundleInspection::Decoded(inner)) = facts.state_bundle() else {
+            return Err("the inner state bundle was not decoded".into());
+        };
+        assert!(inner.refusal().is_none(), "{inner:?}");
+        assert!(inner.is_current_canonical_schema());
+        assert!(inner.is_current_canonical_construction_manifest());
+        assert!(inner.is_current_wallet_schema());
+        assert!(inner.is_current_replay_contract());
+        assert_eq!(inner.network(), Some(network));
+        let admitted = StateBundleManifest::read(staging.join("backup"), network)?;
+        assert_eq!(
+            inner.canonical_database_identity_sha256(),
+            admitted.canonical_checkpoint_database_identity_sha256()
+        );
+
+        verify_private_backup(&archive, network, &digest, budget)?;
+        Ok(())
+    }
+
+    #[test]
+    fn positional_array_manifests_are_refused_before_restore() -> Result<(), Box<dyn Error>> {
+        let temporary = TempDir::new()?;
+        let root = temporary.path();
+        let network = Network::ZcashRegtest;
+        let budget = RecoveryValidationBudget::default();
+        let (staging, capture_digest) = capture_fixture(root)?;
+        let archive = root.join("backup");
+        let digest =
+            export_private_backup(&staging, &archive, network, &capture_digest, budget.into())?;
+        let outer_path = archive.join(RECOVERY_ARCHIVE_MANIFEST_FILE_NAME);
+        let inner_path = archive.join(STATE_BUNDLE_MANIFEST_FILE_NAME);
+        let outer_object = fs::read(&outer_path)?;
+        let inner_object = fs::read(&inner_path)?;
+        let outer: RecoveryArchiveManifest = serde_json::from_slice(&outer_object)?;
+        let inner: StateBundleManifest = serde_json::from_slice(&inner_object)?;
+        let untrusted = |error: &RecoveryArchiveError| {
+            matches!(error, RecoveryArchiveError::Contract { reason }
+                if reason.contains("differs from the trusted digest"))
+        };
+
+        // The outer manifest as a complete positional array, which a derived
+        // struct decodes to the same value, under its own trusted digest.
+        let outer_array = positional_array(&outer)?;
+        assert!(outer_array.starts_with(b"[\""));
+        assert_eq!(
+            serde_json::from_slice::<RecoveryArchiveManifest>(&outer_array)?,
+            outer
+        );
+        fs::write(&outer_path, &outer_array)?;
+        let outer_array_digest: [u8; 32] = Sha256::digest(&outer_array).into();
+        refused_everywhere(root, &archive, &outer_array_digest, |error| {
+            matches!(error, RecoveryArchiveError::ManifestDecode { .. })
+        })?;
+        // The exported digest no longer matches, which is refused first.
+        refused_everywhere(root, &archive, &digest, untrusted)?;
+        fs::write(&outer_path, &outer_object)?;
+
+        // The inner manifest as a complete positional array, committed by a
+        // trusted outer object manifest.
+        let inner_array = positional_array(&inner)?;
+        assert!(inner_array.starts_with(b"[\""));
+        assert_eq!(
+            serde_json::from_slice::<StateBundleManifest>(&inner_array)?,
+            inner
+        );
+        fs::write(&inner_path, &inner_array)?;
+        let committing = serde_json::to_vec_pretty(&RecoveryArchiveManifest::from_state_bundle(
+            &inner,
+            hex::encode(Sha256::digest(&inner_array)),
+            collect_payload_files(&archive, PayloadLayout::SealedArchive)?,
+        )?)?;
+        fs::write(&outer_path, &committing)?;
+        let committing_digest: [u8; 32] = Sha256::digest(&committing).into();
+        refused_everywhere(root, &archive, &committing_digest, |error| {
+            matches!(
+                error,
+                RecoveryArchiveError::StateBundle {
+                    source: StateBundleError::ManifestDecode { .. }
+                }
+            )
+        })?;
+        refused_everywhere(root, &archive, &digest, untrusted)?;
+
+        // The exported object manifests still verify and restore.
+        fs::write(&inner_path, &inner_object)?;
+        fs::write(&outer_path, &outer_object)?;
+        verify_private_backup(&archive, network, &digest, budget)?;
+        restore_private_backup(
+            &archive,
+            &root.join("restored"),
+            network,
+            &digest,
+            budget.into(),
+        )?;
+        Ok(())
+    }
+
+    /// Checks that verification, restore, and inspection of `archive` under
+    /// `digest` each return an error `refused` accepts and change nothing.
+    fn refused_everywhere(
+        root: &Path,
+        archive: &Path,
+        digest: &[u8; 32],
+        refused: impl Fn(&RecoveryArchiveError) -> bool,
+    ) -> Result<(), Box<dyn Error>> {
+        let network = Network::ZcashRegtest;
+        let budget = RecoveryValidationBudget::default();
+        let before = tree_contents(root)?;
+        let destination = root.join("refused-restore");
+        for outcome in [
+            verify_private_backup(archive, network, digest, budget).err(),
+            restore_private_backup(archive, &destination, network, digest, budget.into()).err(),
+            inspect_private_backup(archive, network, digest).err(),
+        ] {
+            let error = outcome.ok_or("a positional array manifest was admitted")?;
+            if !refused(&error) {
+                return Err(format!("unexpected refusal: {error:?}").into());
+            }
+        }
+        assert!(!destination.exists());
+        assert_eq!(tree_contents(root)?, before);
         Ok(())
     }
 
@@ -702,6 +870,109 @@ mod tests {
         assert_eq!(fs::read_dir(&archive)?.count(), 0);
         assert_eq!(fs::read_dir(&destination)?.count(), 0);
         assert_eq!(fs::read(active.join("keep"))?, b"active lane");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn assert_refused_archive(
+        error: Option<&RecoveryArchiveError>,
+        expect_unsafe: bool,
+        case: &str,
+    ) {
+        if expect_unsafe {
+            assert!(
+                matches!(
+                    error,
+                    Some(RecoveryArchiveError::UnsafePath { reason, .. })
+                        if reason.contains("real directory")
+                ),
+                "{case}: {error:?}"
+            );
+        } else {
+            assert!(
+                matches!(error, Some(RecoveryArchiveError::Io { .. })),
+                "{case}: {error:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_and_restore_admit_the_archive_path_as_inspection_does() -> Result<(), Box<dyn Error>>
+    {
+        use crate::state_bundle::inspect::tests::{
+            NonDirectoryRoot, ROOT_SUFFIXES, SearchOnlyDirectory, with_suffix,
+        };
+
+        let budget = RecoveryValidationBudget::default();
+        let temporary = TempDir::new()?;
+        let root = temporary.path();
+        let network = Network::ZcashRegtest;
+        let (staging, capture_digest) = capture_fixture(root)?;
+        let parent = root.join("sealed");
+        fs::create_dir(&parent)?;
+        let archive = parent.join("backup");
+        let digest =
+            export_private_backup(&staging, &archive, network, &capture_digest, budget.into())?;
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&archive, &link)?;
+        let odd = root.join("odd");
+        fs::create_dir(&odd)?;
+        let mut refused = vec![(link, true), (root.join("missing"), false)];
+        for kind in NonDirectoryRoot::ALL {
+            let named = odd.join(format!("{kind:?}"));
+            kind.place(&named)?;
+            refused.push((named, true));
+        }
+        let destination = root.join("restored");
+
+        // A symlinked, missing, or non-directory archive is refused before
+        // anything is written, whatever separators follow its name.
+        let before = tree_contents(root)?;
+        for (refused, expect_unsafe) in &refused {
+            for suffix in ROOT_SUFFIXES {
+                let named = with_suffix(refused, suffix);
+                let case = named.display().to_string();
+                assert_refused_archive(
+                    verify_private_backup(&named, network, &digest, budget)
+                        .err()
+                        .as_ref(),
+                    *expect_unsafe,
+                    &format!("verify {case}"),
+                );
+                assert_refused_archive(
+                    restore_private_backup(&named, &destination, network, &digest, budget.into())
+                        .err()
+                        .as_ref(),
+                    *expect_unsafe,
+                    &format!("restore {case}"),
+                );
+            }
+        }
+        assert_eq!(tree_contents(root)?, before);
+
+        // A real archive beneath a search-only parent, named directly or
+        // through a symlinked ancestor, is verified and restored.
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&parent, &alias)?;
+        let restricted = SearchOnlyDirectory::restrict(&parent)?;
+        verify_private_backup(&with_suffix(&archive, "/."), network, &digest, budget)?;
+        verify_private_backup(
+            &with_suffix(&alias.join("backup"), "//"),
+            network,
+            &digest,
+            budget,
+        )?;
+        restore_private_backup(
+            &with_suffix(&alias.join("backup"), "/"),
+            &destination,
+            network,
+            &digest,
+            budget.into(),
+        )?;
+        drop(restricted);
+        assert!(destination.join("canonical").is_dir());
+        assert!(destination.join("wallet").is_dir());
         Ok(())
     }
 

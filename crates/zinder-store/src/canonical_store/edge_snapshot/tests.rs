@@ -221,18 +221,21 @@ fn check_corrupt_files(bundle: &Path, mut check: impl FnMut() -> TestResult) -> 
     Ok(())
 }
 
-#[test]
-fn signature_and_paths_are_strict() -> TestResult {
+fn test_publisher() -> TestResult<(Ed25519KeyPair, [u8; 32])> {
     let signing_key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
         .map_err(|_| "key generation failed")?;
     let publisher =
         Ed25519KeyPair::from_pkcs8(signing_key.as_ref()).map_err(|_| "key parsing failed")?;
     let key = publisher.public_key().as_ref().try_into()?;
+    Ok((publisher, key))
+}
+
+fn minimal_manifest(canonical_schema_version: u16) -> EdgeSnapshotManifest {
     let block = || BlockId::new(BlockHeight::new(0), Network::ZcashRegtest.genesis_hash()).into();
-    let mut manifest = EdgeSnapshotManifest {
+    EdgeSnapshotManifest {
         format: FORMAT.into(),
         anchors: ManifestAnchors {
-            canonical_schema_version: CANONICAL_STORE_SCHEMA_VERSION,
+            canonical_schema_version,
             network_id: Network::ZcashRegtest.id(),
             genesis_hash: Network::ZcashRegtest.genesis_hash().as_bytes(),
             activation_fingerprint: [0; 32],
@@ -257,7 +260,13 @@ fn signature_and_paths_are_strict() -> TestResult {
             sha256: [0; 32],
         })
         .collect(),
-    };
+    }
+}
+
+#[test]
+fn signature_and_paths_are_strict() -> TestResult {
+    let (publisher, key) = test_publisher()?;
+    let mut manifest = minimal_manifest(CANONICAL_STORE_SCHEMA_VERSION);
     let bytes = serde_json::to_vec(&manifest)?;
     let signature = publisher.sign(&signature_message(&bytes));
     EdgeSnapshotManifest::verify(&bytes, signature.as_ref(), &[key])?;
@@ -281,6 +290,297 @@ fn signature_and_paths_are_strict() -> TestResult {
         let signature = publisher.sign(&signature_message(&bytes));
         assert!(EdgeSnapshotManifest::verify(&bytes, signature.as_ref(), &[key]).is_err());
         manifest.files.pop();
+    }
+    Ok(())
+}
+
+#[test]
+fn inspection_reports_the_captured_schema_apart_from_the_snapshot_format() -> TestResult {
+    let (publisher, key) = test_publisher()?;
+    let sign = |bytes: &[u8]| publisher.sign(&signature_message(bytes));
+
+    let current = serde_json::to_vec(&minimal_manifest(CANONICAL_STORE_SCHEMA_VERSION))?;
+    let EdgeSnapshotInspection::Decoded(facts) =
+        EdgeSnapshotManifest::inspect(&current, sign(&current).as_ref(), &[key])?
+    else {
+        return Err("a current snapshot was not decoded".into());
+    };
+    assert_eq!(
+        facts.canonical_schema_version(),
+        CANONICAL_STORE_SCHEMA_VERSION
+    );
+    assert!(facts.is_current_canonical_schema());
+    assert_eq!(facts.network_id(), Network::ZcashRegtest.id());
+    assert_eq!(
+        facts.genesis_hash(),
+        Network::ZcashRegtest.genesis_hash().as_bytes()
+    );
+    assert_eq!(facts.snapshot_height(), 0);
+    assert!(facts.refusal().is_none(), "{facts:?}");
+
+    // A supported snapshot format can carry a canonical schema this release
+    // does not open, including one an earlier release numbered differently.
+    for other_schema in [
+        CANONICAL_STORE_SCHEMA_VERSION - 1,
+        CANONICAL_STORE_SCHEMA_VERSION + 1,
+        1,
+    ] {
+        let bytes = serde_json::to_vec(&minimal_manifest(other_schema))?;
+        let signature = sign(&bytes);
+        let EdgeSnapshotInspection::Decoded(facts) =
+            EdgeSnapshotManifest::inspect(&bytes, signature.as_ref(), &[key])?
+        else {
+            return Err("a supported snapshot format was not decoded".into());
+        };
+        assert_eq!(facts.canonical_schema_version(), other_schema);
+        assert!(!facts.is_current_canonical_schema());
+        let refusal = facts.refusal().ok_or("a foreign schema was admissible")?;
+        let verified = EdgeSnapshotManifest::verify(&bytes, signature.as_ref(), &[key])
+            .err()
+            .ok_or("verification admitted a foreign schema")?;
+        assert_eq!(refusal.to_string(), verified.to_string());
+    }
+
+    // Nothing unauthenticated or malformed is reported.
+    assert!(matches!(
+        EdgeSnapshotManifest::inspect(&current, sign(&current).as_ref(), &[[0; 32]]),
+        Err(EdgeSnapshotError::Refused(_))
+    ));
+    let mut tampered = minimal_manifest(CANONICAL_STORE_SCHEMA_VERSION);
+    tampered.anchors.canonical_schema_version = 1;
+    let tampered = serde_json::to_vec(&tampered)?;
+    assert!(matches!(
+        EdgeSnapshotManifest::inspect(&tampered, sign(&current).as_ref(), &[key]),
+        Err(EdgeSnapshotError::Refused(_))
+    ));
+    for malformed in [
+        b"not json".to_vec(),
+        br#"{"anchors":{}}"#.to_vec(),
+        serde_json::to_vec(&serde_json::json!({"format": FORMAT, "anchors": {}, "files": []}))?,
+    ] {
+        assert!(matches!(
+            EdgeSnapshotManifest::inspect(&malformed, sign(&malformed).as_ref(), &[key]),
+            Err(EdgeSnapshotError::Manifest(_))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn inspection_reports_the_snapshot_boundary_by_height_and_hash() -> TestResult {
+    let (publisher, key) = test_publisher()?;
+    let mut boundaries = Vec::new();
+    for hash in [Network::ZcashRegtest.genesis_hash().as_bytes(), [7; 32]] {
+        let mut manifest = minimal_manifest(CANONICAL_STORE_SCHEMA_VERSION);
+        manifest.anchors.snapshot.hash = hash;
+        let bytes = serde_json::to_vec(&manifest)?;
+        let signature = publisher.sign(&signature_message(&bytes));
+        let EdgeSnapshotInspection::Decoded(facts) =
+            EdgeSnapshotManifest::inspect(&bytes, signature.as_ref(), &[key])?
+        else {
+            return Err("a current snapshot was not decoded".into());
+        };
+        assert_eq!(facts.snapshot_hash(), hash);
+        boundaries.push((facts.snapshot_height(), facts.snapshot_hash()));
+    }
+    // Same height, different block: only the hash tells the boundaries apart.
+    assert_eq!(boundaries[0].0, boundaries[1].0);
+    assert_ne!(boundaries[0], boundaries[1]);
+    Ok(())
+}
+
+/// Signs `bytes` the way a publisher of `format` signs: the ASCII format
+/// identifier, a NUL byte, and the exact bytes.
+fn sign_under(publisher: &Ed25519KeyPair, format: &str, bytes: &[u8]) -> Vec<u8> {
+    let message = [format.as_bytes(), b"\0", bytes].concat();
+    publisher.sign(&message).as_ref().to_vec()
+}
+
+#[test]
+fn inspection_authenticates_each_format_under_its_own_signature_domain() -> TestResult {
+    let (publisher, key) = test_publisher()?;
+    let v2_format = "zinder-edge-snapshot.v2";
+    assert_eq!(
+        format_signature_domain(FORMAT).as_deref(),
+        Some(SIGNATURE_DOMAIN)
+    );
+
+    // A genuine v2 publisher signs under the v2 domain, and a later layout
+    // may differ in every field but `format`.
+    let v2 = serde_json::to_vec(&serde_json::json!({
+        "format": v2_format,
+        "header": {"schema": 1},
+    }))?;
+    let v2_signature = sign_under(&publisher, v2_format, &v2);
+    assert!(matches!(
+        EdgeSnapshotManifest::inspect(&v2, &v2_signature, &[key])?,
+        EdgeSnapshotInspection::UnsupportedFormat { format } if format == v2_format
+    ));
+    // Strict verification stays v1-only.
+    assert!(matches!(
+        EdgeSnapshotManifest::verify(&v2, &v2_signature, &[key]),
+        Err(EdgeSnapshotError::Refused(reason))
+            if reason == "manifest signature verification failed"
+    ));
+
+    // A signature made for one format authenticates no other: neither v2
+    // bytes signed under the v1 domain, nor v1 bytes signed under the v2
+    // domain, nor v2 bytes changed after signing.
+    let v1 = serde_json::to_vec(&minimal_manifest(CANONICAL_STORE_SCHEMA_VERSION))?;
+    let mut tampered_v2 = v2.clone();
+    let schema_digit = tampered_v2
+        .iter()
+        .rposition(|byte| *byte == b'1')
+        .ok_or("the v2 header has a schema digit")?;
+    tampered_v2[schema_digit] = b'2';
+    for (bytes, signature) in [
+        (&v2, sign_under(&publisher, FORMAT, &v2)),
+        (&v1, sign_under(&publisher, v2_format, &v1)),
+        (&tampered_v2, v2_signature.clone()),
+    ] {
+        assert!(matches!(
+            EdgeSnapshotManifest::inspect(bytes, &signature, &[key]),
+            Err(EdgeSnapshotError::Refused(reason))
+                if reason == "manifest signature verification failed"
+        ));
+    }
+
+    // Only `zinder-edge-snapshot.v<N>` names a domain, so a NUL byte, an
+    // unrelated artifact, or a second spelling of a version is refused, even
+    // when signed under exactly that identifier.
+    for format in [
+        "zinder-edge-snapshot.v2\0x",
+        "zinder-edge-snapshot.v1\0",
+        "zinder-edge-snapshot.v02",
+        "zinder-edge-snapshot.v",
+        "zinder-edge-snapshot.v12345678901",
+        "zinder-edge-snapshot.v\u{0662}",
+        "zinder-edge-snapshot",
+        "state-bundle",
+        "",
+    ] {
+        let bytes = serde_json::to_vec(&serde_json::json!({ "format": format }))?;
+        assert!(
+            matches!(
+                EdgeSnapshotManifest::inspect(&bytes, &sign_under(&publisher, format, &bytes), &[key]),
+                Err(EdgeSnapshotError::Refused(reason))
+                    if reason == "manifest format is not an edge snapshot format"
+            ),
+            "{format:?}"
+        );
+    }
+
+    // Lengths are enforced before the format is read.
+    let oversized = vec![b' '; usize::try_from(MAX_MANIFEST_BYTES)? + 1];
+    for (bytes, signature) in [(&oversized, v2_signature), (&v2, vec![0; 63])] {
+        assert!(matches!(
+            EdgeSnapshotManifest::inspect(bytes, &signature, &[key]),
+            Err(EdgeSnapshotError::Refused(reason))
+                if reason == "invalid manifest or signature length"
+        ));
+    }
+
+    // Bytes that name no format are authenticated as v1 before their decode
+    // error is returned.
+    let unnamed = br#"{"anchors":{}}"#;
+    assert!(matches!(
+        EdgeSnapshotManifest::inspect(unnamed, &sign_under(&publisher, v2_format, unnamed), &[key]),
+        Err(EdgeSnapshotError::Refused(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn inspection_reports_a_signed_version_zero_manifest_as_unsupported() -> TestResult {
+    let (publisher, key) = test_publisher()?;
+    let v0_format = "zinder-edge-snapshot.v0";
+    // A single zero is the canonical spelling of version zero, so a manifest
+    // signed under the v0 domain is authenticated and reported, never decoded.
+    let v0 = serde_json::to_vec(&serde_json::json!({ "format": v0_format }))?;
+    let v0_signature = sign_under(&publisher, v0_format, &v0);
+    assert!(matches!(
+        EdgeSnapshotManifest::inspect(&v0, &v0_signature, &[key])?,
+        EdgeSnapshotInspection::UnsupportedFormat { format } if format == v0_format
+    ));
+    // Strict verification stays v1-only.
+    assert!(matches!(
+        EdgeSnapshotManifest::verify(&v0, &v0_signature, &[key]),
+        Err(EdgeSnapshotError::Refused(reason))
+            if reason == "manifest signature verification failed"
+    ));
+
+    // The v0 domain authenticates only v0 bytes signed under it.
+    let mut tampered_v0 = v0.clone();
+    let version_digit = tampered_v0
+        .iter()
+        .rposition(|byte| *byte == b'0')
+        .ok_or("the v0 format has a version digit")?;
+    tampered_v0[version_digit] = b'3';
+    for (bytes, signature) in [
+        (&v0, sign_under(&publisher, FORMAT, &v0)),
+        (&v0, sign_under(&publisher, "zinder-edge-snapshot.v00", &v0)),
+        (&tampered_v0, v0_signature),
+    ] {
+        assert!(matches!(
+            EdgeSnapshotManifest::inspect(bytes, &signature, &[key]),
+            Err(EdgeSnapshotError::Refused(reason))
+                if reason == "manifest signature verification failed"
+        ));
+    }
+
+    // Any other spelling of a zero version, or a zero-padded version, names
+    // no domain.
+    for format in [
+        "zinder-edge-snapshot.v00",
+        "zinder-edge-snapshot.v01",
+        "zinder-edge-snapshot.v0000000000",
+    ] {
+        let bytes = serde_json::to_vec(&serde_json::json!({ "format": format }))?;
+        assert!(
+            matches!(
+                EdgeSnapshotManifest::inspect(&bytes, &sign_under(&publisher, format, &bytes), &[key]),
+                Err(EdgeSnapshotError::Refused(reason))
+                    if reason == "manifest format is not an edge snapshot format"
+            ),
+            "{format:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn inspection_reads_the_format_only_from_a_manifest_object() -> TestResult {
+    let (publisher, key) = test_publisher()?;
+    let v2_format = "zinder-edge-snapshot.v2";
+    // A positional array names no format, whatever version it holds, and a
+    // repeated `format` field is a decode error. Both are authenticated
+    // under this release's domain, so a signature under another format's
+    // domain fails, and a genuine signature returns the decode error.
+    for bytes in [
+        serde_json::to_vec(&serde_json::json!([v2_format]))?,
+        serde_json::to_vec(&serde_json::json!([FORMAT]))?,
+        br#"{"format":"zinder-edge-snapshot.v2","format":"zinder-edge-snapshot.v2"}"#.to_vec(),
+    ] {
+        let shown = String::from_utf8_lossy(&bytes).into_owned();
+        assert!(
+            matches!(
+                EdgeSnapshotManifest::inspect(&bytes, &sign_under(&publisher, v2_format, &bytes), &[key]),
+                Err(EdgeSnapshotError::Refused(reason))
+                    if reason == "manifest signature verification failed"
+            ),
+            "{shown}"
+        );
+        assert!(
+            matches!(
+                EdgeSnapshotManifest::inspect(
+                    &bytes,
+                    &sign_under(&publisher, FORMAT, &bytes),
+                    &[key]
+                ),
+                Err(EdgeSnapshotError::Manifest(_))
+            ),
+            "{shown}"
+        );
     }
     Ok(())
 }
@@ -341,6 +641,127 @@ fn incompatible_local_manifest_refuses_before_any_payload_is_copied() -> TestRes
     let failure = stage_files(&input, stage, &config);
     assert!(
         matches!(failure, Err(EdgeSnapshotError::Refused(reason)) if reason.contains("store identity"))
+    );
+    let entries = fs::read_dir(stage)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<io::Result<Vec<_>>>()?;
+    assert_eq!(entries, [WORKSPACE_MARKER]);
+    assert!(!target.exists());
+    Ok(())
+}
+
+/// Encodes `manifest` as the positional array of its top-level fields in
+/// declared order: the complete shape a derived struct also decodes.
+fn positional_array(manifest: &impl Serialize) -> TestResult<Vec<u8>> {
+    struct FieldValues(Vec<serde_json::Value>);
+
+    impl<'de> Deserialize<'de> for FieldValues {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct InOrder;
+
+            impl<'de> serde::de::Visitor<'de> for InOrder {
+                type Value = FieldValues;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a manifest object")
+                }
+
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut fields: A,
+                ) -> Result<FieldValues, A::Error> {
+                    let mut values = Vec::new();
+                    while let Some((_, field)) = fields.next_entry::<String, serde_json::Value>()? {
+                        values.push(field);
+                    }
+                    Ok(FieldValues(values))
+                }
+            }
+
+            deserializer.deserialize_map(InOrder)
+        }
+    }
+
+    let FieldValues(values) = serde_json::from_slice(&serde_json::to_vec(manifest)?)?;
+    Ok(serde_json::to_vec(&values)?)
+}
+
+#[test]
+fn signed_positional_array_manifest_is_refused_before_staging() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (_source_directory, mut source) = admitted_source()?;
+    let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+        .map_err(|_| "key generation failed")?;
+    let publisher = Ed25519KeyPair::from_pkcs8(key.as_ref()).map_err(|_| "key parsing failed")?;
+    let keys = [publisher.public_key().as_ref().try_into()?];
+    let key_path = root.path().join("signer.der");
+    fs::write(&key_path, key.as_ref())?;
+    let bundle = root.path().join("bundle");
+    export_edge_snapshot(&mut source, &bundle, &key_path)?;
+
+    // The exported object manifest verifies.
+    let object = fs::read(bundle.join(MANIFEST_FILE))?;
+    let exported =
+        EdgeSnapshotManifest::verify(&object, &fs::read(bundle.join(SIGNATURE_FILE))?, &keys)?;
+
+    // The same manifest as a complete positional array, which a derived
+    // struct decodes to the same value, signed by the trusted publisher.
+    let array = positional_array(&exported)?;
+    assert!(array.starts_with(b"[\""));
+    let decoded: EdgeSnapshotManifest = serde_json::from_slice(&array)?;
+    assert_eq!(serde_json::to_vec(&decoded)?, object);
+    let signature = publisher.sign(&signature_message(&array));
+    let signature = signature.as_ref();
+
+    // Verification and inspection both refuse it as a malformed manifest,
+    // and an untrusted signature still fails on the signature first.
+    assert!(matches!(
+        EdgeSnapshotManifest::verify(&array, signature, &keys),
+        Err(EdgeSnapshotError::Manifest(_))
+    ));
+    assert!(matches!(
+        EdgeSnapshotManifest::inspect(&array, signature, &keys),
+        Err(EdgeSnapshotError::Manifest(_))
+    ));
+    for untrusted in [
+        EdgeSnapshotManifest::verify(&array, signature, &[[0; 32]]).err(),
+        EdgeSnapshotManifest::inspect(&array, signature, &[[0; 32]]).err(),
+    ] {
+        assert!(matches!(
+            untrusted,
+            Some(EdgeSnapshotError::Refused(reason))
+                if reason == "manifest signature verification failed"
+        ));
+    }
+
+    // Bootstrap refuses it before copying any payload.
+    fs::write(bundle.join(MANIFEST_FILE), &array)?;
+    fs::write(bundle.join(SIGNATURE_FILE), signature)?;
+    let target = root.path().join("restored");
+    let destination = EdgeSnapshotDestination::reserve(&target, false)?;
+    let activations = source
+        .network_upgrade_activations()
+        .ok_or("missing upgrade schedule")?
+        .clone();
+    let config = EdgeSnapshotStoreConfig {
+        activations: &activations,
+        raw_blob_retention: source.raw_blob_retention(),
+        light_client_proofs: source.light_client_proofs(),
+        reorg_policy: source.reorg_policy(),
+        required_first_available_height: BlockHeight::new(u32::MAX),
+        resource_budget: RocksDbResourceBudget::for_local_tests(),
+    };
+    let input = EdgeSnapshotBootstrap {
+        source: &bundle,
+        trusted_keys: &keys,
+        spot_check_blocks: DEFAULT_SPOT_CHECK_BLOCKS,
+    };
+    let stage = &destination.stage.path;
+    let failure = stage_files(&input, stage, &config);
+    assert!(
+        matches!(failure, Err(EdgeSnapshotError::Manifest(_))),
+        "{:?}",
+        failure.err()
     );
     let entries = fs::read_dir(stage)?
         .map(|entry| entry.map(|entry| entry.file_name()))

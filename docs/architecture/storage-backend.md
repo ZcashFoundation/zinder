@@ -2638,6 +2638,124 @@ because independently timed copies can describe different chain states.
 A private recovery archive binds every payload file to that bundle.
 [Private backups](../runbooks/private-backups.md) describes how to verify and restore it.
 
+Each of these artifacts and the signed edge snapshot has a read-only
+inspection: `StateBundleManifest::inspect`, `inspect_private_backup`, and
+`EdgeSnapshotManifest::inspect`. A bare state bundle is unattested: no outer
+record authenticates its manifest bytes, so its inspection reports what those
+bytes record without proving where they came from. A backup and an edge
+snapshot are authenticated before anything is reported.
+An edge snapshot needs a trusted signature over its exact bytes. A publisher
+signs the format identifier, a NUL byte, and those bytes, so inspection checks
+the lengths, reads only the `format` field of the manifest's JSON object, and
+checks the signature under that format. The format must be
+`zinder-edge-snapshot.v` and a decimal version of one to ten ASCII digits,
+either `0` alone or with no leading zero, so every version has one spelling;
+any other identifier is refused. This release decodes only `v1`; a correctly
+signed manifest in any other format, `v0` included, is reported by its format
+string and never decoded or admitted. A backup's outer manifest
+needs its retained SHA-256, and its outer fields are checked first, as
+verification checks them. The backup inspection then reads the inner
+state-bundle manifest once, as a regular file that is neither a symlink nor a
+hard link, and checks those bytes against the SHA-256 the outer manifest
+commits before decoding them. Every inner fact and refusal comes from those
+same bytes. The inner fields and the archive's top-level entries are checked
+once, and the backup reports that one result: unless the outer manifest is
+refused first, an inner refusal is the backup's refusal, and an admitted inner
+manifest is the one bound to the outer manifest and the sidecar. An entry that
+changes after that check is not seen, so the two reports never disagree,
+though they need not match a later read. When the outer manifest is refused
+and the inner one cannot be read, authenticated, or decoded, inspection
+reports the outer refusal and no inner facts. When no earlier check refuses the backup, inspection reads the
+canonical construction-manifest sidecar once, under the same file rules and
+the sidecar's 64 MiB limit. On Unix, a backup inspection and a bare
+bundle read or inspection each open their root once and hold it open until
+they return. The root's parent is resolved first, following any symlink
+among the ancestors, such as a symlinked temporary directory, so the
+ancestors are trusted. Only the path's spelling is checked before that, and
+the root's own name is then opened beneath the resolved parent without
+following it: relative to a path-only (`O_PATH`) handle on Linux, Android,
+and FreeBSD, and through the resolved parent's path on other Unix systems.
+The parent therefore needs only search permission, so a root beneath another
+user's `0711` directory can be read, while the root itself must be readable.
+A root that is a symlink, dangling or not, or any other non-directory is
+refused as an unsafe path whatever separators end its name, as is a symlink
+that replaced the root after its parent was resolved. A missing root is an
+I/O error. Backup verification and restore admit the archive path through
+the same open before they read or write anything, then read the archive by
+its canonical path, which is why the archive must stay immutable while they
+run. Both backup manifests are checked and opened
+relative to the archive handle, the checkpoint directories and top-level
+entries are checked through it, and the checkpoint directory holding the
+sidecar is opened relative to it, so renaming or replacing the archive path
+during inspection cannot redirect a read or mix two directories into one
+report. Inspection checks the sidecar's domain-separated SHA-256 against the
+digest the inner manifest commits before decoding those
+bytes, so a sidecar other than the committed one is refused on its digest
+whatever it holds. Verification decodes the sidecar before comparing digests,
+so it can refuse the same sidecar as undecodable. Decoding refuses sidecar
+bytes past the 64 MiB limit before parsing them, wherever they came from.
+Each state-bundle report names its attestation: unattested for a bare bundle,
+or bound to the retained outer SHA-256 inside a backup. Either covers the
+manifest bytes, never the payload.
+
+Backup inspection requires exactly one link for the outer manifest, the inner
+state-bundle manifest, and the construction sidecar. On non-Unix platforms,
+the hard-link check fails before inspection can open the outer manifest.
+Verification uses a separate reader for the construction sidecar and checks
+for hard links during the payload walk.
+
+Backup inspection and the standalone state-bundle reader check for a regular
+file within the byte limit before opening it and check the opened file again
+before allocating the read buffer. On Unix they use `O_NOFOLLOW` and
+`O_NONBLOCK` to reject a swapped symlink or FIFO without waiting for a
+writer. On Unix the standalone reader also holds the bundle directory open
+from the manifest read through the checkpoint and top-level entry checks.
+`StateBundleManifest::read` and `StateBundleManifest::inspect` do not
+check link counts. On non-Unix platforms their ordinary read-only open can
+follow a symlink substituted after the first check. Keep the artifact under
+exclusive control throughout the read.
+
+Inspection then reads the artifact's format before the rest of the manifest,
+from the manifest's top-level JSON object. A manifest that is not an object,
+such as a positional array, is refused as undecodable whatever version it
+holds. Admission decodes only that object too: edge snapshot verification and
+bootstrap, backup verification and restore, and a state-bundle read refuse a
+manifest that is not an object as undecodable, even a complete array of every
+field in order, so admission and inspection agree. The signature or trusted
+SHA-256 is checked first, so bytes that fail it are refused on it, and a
+refused backup restore writes nothing. Zinder writes every manifest as an
+object, so the artifacts it emitted stay readable.
+A state bundle or backup in a format this release cannot decode is reported by
+its identifier and version number. An edge snapshot names its format with one
+string and is reported by that string. Neither report orders the format
+against the current one, because numbers from before and after a format reset
+can coincide.
+
+A decoded manifest reports three facts separately:
+
+- the artifact format;
+- the schema of each store it captured;
+- the canonical binding: network, checkpoint identity, replay contract, and
+  sequence digest. A state bundle reports its recorded network name exactly,
+  even an unknown spelling that has no typed network or a bundle refused
+  for an earlier reason. A bundle has the current replay contract only when its
+  canonical contract identity, replay format, block digest version, and
+  every sequence digest version it records (fence, canonical settled, and
+  wallet source) match this release. Inspection reports each of those
+  versions. An edge snapshot names its boundary by
+  height and block hash in canonical store byte order.
+
+An edge snapshot records no replay contract or sequence digest. Its canonical
+schema fixes both. Inspection also returns the first refusal that the
+manifest checks give: the manifest fields, the bindings between manifests,
+and the artifact's top-level entries. No refusal does not admit the artifact.
+Inspection does not check payload bytes, the receiving deployment's
+configuration, or cold admission of either database, and a bare state bundle
+has no outer attestation. Inspection never opens a checkpoint database, walks
+or copies a payload, or changes the artifact. No conversion between artifact formats
+exists, so an artifact that records another format or schema is refused,
+never converted.
+
 ## PostgreSQL engine
 
 With `storage.engine = "postgres"`, the `zinder-postgres` crate stores

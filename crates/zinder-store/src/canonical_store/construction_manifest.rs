@@ -66,6 +66,42 @@ pub struct CanonicalConstructionManifestBinding {
     pub sha256: [u8; 32],
 }
 
+impl CanonicalConstructionManifestBinding {
+    /// Fixed sidecar file name inside a canonical checkpoint directory.
+    pub const FILE_NAME: &'static str = CANONICAL_CONSTRUCTION_MANIFEST_FILE_NAME;
+    /// Largest sidecar, in bytes, this release reads.
+    pub const MAX_BYTES: u64 = MAX_CONSTRUCTION_MANIFEST_BYTES;
+
+    /// Domain-separated SHA-256 that a READY record and a state bundle
+    /// commit for these exact sidecar bytes.
+    ///
+    /// It decodes nothing, so a reader can authenticate sidecar bytes against
+    /// a committed digest before [`Self::decode`] parses them.
+    #[must_use]
+    pub fn sha256_of(bytes: &[u8]) -> [u8; 32] {
+        manifest_digest(bytes)
+    }
+
+    /// Decodes and validates exact sidecar bytes, returning their binding.
+    ///
+    /// Bytes longer than [`Self::MAX_BYTES`] are refused before any JSON is
+    /// parsed, the same bound the sidecar file reader applies, so a valid
+    /// sidecar padded past the limit is refused rather than decoded.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the bytes exceed [`Self::MAX_BYTES`], are not
+    /// this release's exact sidecar encoding, or record inconsistent
+    /// evidence.
+    pub fn decode(bytes: &[u8]) -> Result<Self, CanonicalStoreError> {
+        let manifest = decode_manifest(bytes, "construction manifest")?;
+        Ok(Self {
+            version: manifest.format_version,
+            sha256: manifest_digest(bytes),
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct ConstructionManifestDetails {
     pub(super) subtree_root_coverage: CanonicalSubtreeRootLoadCoverage,
@@ -251,15 +287,29 @@ fn read_construction_manifest(
 ) -> Result<(PersistedConstructionManifest, Vec<u8>), CanonicalStoreError> {
     let path = manifest_path(store_path);
     let bytes = read_manifest_bytes(&path)?;
+    let manifest = decode_manifest(&bytes, &format!("construction manifest {}", path.display()))?;
+    Ok((manifest, bytes))
+}
+
+/// Decodes and validates sidecar bytes; `subject` names them in an error.
+///
+/// Bytes past [`MAX_CONSTRUCTION_MANIFEST_BYTES`] are refused before parsing,
+/// so every reader, from a file or from caller-supplied bytes, shares one bound.
+fn decode_manifest(
+    bytes: &[u8],
+    subject: &str,
+) -> Result<PersistedConstructionManifest, CanonicalStoreError> {
+    if !manifest_length_is_bounded(bytes.len()) {
+        return Err(CanonicalStoreError::publication(format!(
+            "{subject} exceeds its byte limit"
+        )));
+    }
     let manifest: PersistedConstructionManifest =
-        serde_json::from_slice(&bytes).map_err(|source| {
-            CanonicalStoreError::publication(format!(
-                "construction manifest {} is invalid: {source}",
-                path.display()
-            ))
+        serde_json::from_slice(bytes).map_err(|source| {
+            CanonicalStoreError::publication(format!("{subject} is invalid: {source}"))
         })?;
     manifest.validate()?;
-    Ok((manifest, bytes))
+    Ok(manifest)
 }
 
 fn validate_manifest_control_identity(
@@ -389,9 +439,6 @@ fn read_manifest_bytes(path: &Path) -> Result<Vec<u8>, CanonicalStoreError> {
             path.display()
         )));
     }
-    let maximum_bytes = usize::try_from(MAX_CONSTRUCTION_MANIFEST_BYTES).map_err(|_| {
-        CanonicalStoreError::publication("construction manifest byte limit is invalid")
-    })?;
     let capacity = usize::try_from(metadata.len()).map_err(|_| {
         CanonicalStoreError::publication("construction manifest length exceeds usize::MAX")
     })?;
@@ -411,13 +458,18 @@ fn read_manifest_bytes(path: &Path) -> Result<Vec<u8>, CanonicalStoreError> {
             path: path.to_path_buf(),
             source,
         })?;
-    if bytes.len() > maximum_bytes {
+    if !manifest_length_is_bounded(bytes.len()) {
         return Err(CanonicalStoreError::publication(format!(
             "construction manifest {} exceeds its byte limit",
             path.display()
         )));
     }
     Ok(bytes)
+}
+
+/// Whether `length` bytes fit the sidecar limit that every reader applies.
+fn manifest_length_is_bounded(length: usize) -> bool {
+    u64::try_from(length).is_ok_and(|length| length <= MAX_CONSTRUCTION_MANIFEST_BYTES)
 }
 
 fn sync_directory(path: &Path) -> Result<(), CanonicalStoreError> {
@@ -1287,6 +1339,50 @@ mod tests {
             .ok_or("unknown sidecar field must fail closed")?;
 
         assert!(error.to_string().contains("unknown field"));
+        Ok(())
+    }
+
+    #[test]
+    fn decode_accepts_a_sidecar_at_its_byte_limit_and_refuses_one_byte_more_before_parsing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let path = temporary.path().join("canonical");
+        drop(
+            super::super::live_replacement_tests::published_store_with_retention(
+                &path,
+                2,
+                BlockHeight::new(4),
+                BlockHeight::new(2),
+                crate::RawBlobRetention::None,
+            )?,
+        );
+        let original = read_manifest_bytes(&manifest_path(&path))?;
+        let expected = CanonicalConstructionManifestBinding::decode(&original)?;
+        let limit = usize::try_from(CanonicalConstructionManifestBinding::MAX_BYTES)?;
+
+        // Trailing JSON whitespace keeps the padded sidecar valid, so only the
+        // length decides the outcome.
+        let mut padded = original;
+        padded.resize(limit, b' ');
+        let at_limit = CanonicalConstructionManifestBinding::decode(&padded)?;
+        assert_eq!(at_limit.version, expected.version);
+        assert_eq!(
+            at_limit.sha256,
+            CanonicalConstructionManifestBinding::sha256_of(&padded)
+        );
+
+        padded.push(b' ');
+        let error = CanonicalConstructionManifestBinding::decode(&padded)
+            .err()
+            .ok_or("a sidecar one byte past its limit must be refused")?;
+        assert!(error.to_string().contains("exceeds its byte limit"));
+
+        fs::remove_file(manifest_path(&path))?;
+        fs::write(manifest_path(&path), &padded)?;
+        let error = read_construction_manifest_binding(&path)
+            .err()
+            .ok_or("the file reader must refuse the same oversized sidecar")?;
+        assert!(error.to_string().contains("bounded regular file"));
         Ok(())
     }
 

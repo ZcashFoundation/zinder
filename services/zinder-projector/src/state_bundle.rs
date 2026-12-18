@@ -6,7 +6,9 @@
 //! module compares evidence from both reopened databases with that manifest.
 //! [`crate::recovery_archive`] owns backup publication and installation.
 
+pub(crate) mod inspect;
 mod recovery;
+mod root;
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -54,6 +56,12 @@ pub const WALLET_CHECKPOINT_DIRECTORY_NAME: &str = "wallet.rocksdb";
 pub const STATE_BUNDLE_MANIFEST_FILE_NAME: &str = "state-bundle.json";
 /// Maximum inner state-bundle manifest bytes decoded before allocation.
 pub const STATE_BUNDLE_MANIFEST_MAX_BYTES: u64 = 1024 * 1024;
+
+pub(crate) use inspect::{JsonObject, ManifestBytes, inspect_manifest_bytes};
+pub use inspect::{StateBundleAttestation, StateBundleFacts, StateBundleInspection};
+pub(crate) use root::BundleRoot;
+#[cfg(unix)]
+pub(crate) use root::{DIRECTORY_REFUSAL, DirectoryLeafError, open_directory_leaf_nofollow};
 
 const MANIFEST_TEMPORARY_FILE_NAME: &str = ".state-bundle.json.incomplete";
 
@@ -298,49 +306,44 @@ impl StateBundleManifest {
         expected_network: Network,
         additional_root_entries: &[&str],
     ) -> Result<(Self, [u8; 32]), StateBundleError> {
-        let root = resolve_existing_directory(root, "state-bundle root")?;
-        let manifest_path = root.join(STATE_BUNDLE_MANIFEST_FILE_NAME);
-        require_regular_file(&manifest_path, "state-bundle manifest")?;
-        let metadata = fs::metadata(&manifest_path)
-            .map_err(|source| StateBundleError::io(&manifest_path, source))?;
-        require_manifest_value(
-            metadata.len() <= STATE_BUNDLE_MANIFEST_MAX_BYTES,
-            "state-bundle manifest exceeds the fixed byte limit",
+        let (root, manifest_path, encoded) = read_manifest_bytes(root)?;
+        let manifest = Self::admit_manifest_bytes(
+            &root,
+            &manifest_path,
+            &encoded,
+            expected_network,
+            additional_root_entries,
         )?;
-        let capacity = usize::try_from(metadata.len()).map_err(|_| {
-            StateBundleError::manifest_contract("state-bundle manifest length exceeds usize")
-        })?;
-        let mut encoded = Vec::new();
-        encoded.try_reserve_exact(capacity).map_err(|_| {
-            StateBundleError::manifest_contract("state-bundle manifest allocation failed")
-        })?;
-        let file = File::open(&manifest_path)
-            .map_err(|source| StateBundleError::io(&manifest_path, source))?;
-        let opened = file
-            .metadata()
-            .map_err(|source| StateBundleError::io(&manifest_path, source))?;
-        require_manifest_value(
-            opened.is_file() && opened.len() <= STATE_BUNDLE_MANIFEST_MAX_BYTES,
-            "state-bundle manifest changed while admission opened it",
-        )?;
-        let mut bounded = file.take(STATE_BUNDLE_MANIFEST_MAX_BYTES.saturating_add(1));
-        bounded
-            .read_to_end(&mut encoded)
-            .map_err(|source| StateBundleError::io(&manifest_path, source))?;
-        require_manifest_value(
-            u64::try_from(encoded.len())
-                .is_ok_and(|length| length <= STATE_BUNDLE_MANIFEST_MAX_BYTES),
-            "state-bundle manifest exceeds the fixed byte limit",
-        )?;
-        let manifest: Self = serde_json::from_slice(&encoded).map_err(|source| {
-            StateBundleError::ManifestDecode {
-                path: manifest_path.clone(),
-                source,
-            }
-        })?;
-        manifest.validate(expected_network)?;
-        validate_complete_layout(&root, additional_root_entries)?;
         Ok((manifest, Sha256::digest(&encoded).into()))
+    }
+
+    /// Admits manifest bytes a caller already read from `manifest_path`
+    /// inside the retained `root`, without reading the manifest again.
+    pub(crate) fn admit_manifest_bytes(
+        root: &BundleRoot,
+        manifest_path: &Path,
+        encoded: &[u8],
+        expected_network: Network,
+        additional_root_entries: &[&str],
+    ) -> Result<Self, StateBundleError> {
+        let JsonObject(manifest): JsonObject<Self> =
+            serde_json::from_slice(encoded).map_err(|source| StateBundleError::ManifestDecode {
+                path: manifest_path.to_path_buf(),
+                source,
+            })?;
+        manifest.validate_admission(root, expected_network, additional_root_entries)?;
+        Ok(manifest)
+    }
+
+    /// Checks a decoded manifest and the bundle root layout, in admission order.
+    fn validate_admission(
+        &self,
+        root: &BundleRoot,
+        expected_network: Network,
+        additional_root_entries: &[&str],
+    ) -> Result<(), StateBundleError> {
+        self.validate(expected_network)?;
+        validate_complete_layout(root, additional_root_entries)
     }
 
     /// Exact shared canonical-wallet fence admitted from this manifest.
@@ -455,6 +458,86 @@ impl StateBundleManifest {
         self.canonical_checkpoint.validate(network, &self.fence)?;
         self.wallet_checkpoint.validate(network, &self.fence)?;
         Ok(())
+    }
+}
+
+/// Opens a bundle root once and reads its manifest within the fixed byte limit.
+///
+/// Both the bare reads ([`StateBundleManifest::read`] and
+/// [`StateBundleManifest::inspect`]) and the private-backup verification that
+/// admits an embedded bundle read through here. [`BundleRoot::read_manifest`]
+/// reads the manifest, and the returned root is the one admission later
+/// checks, so the manifest and the layout come from the same directory on
+/// Unix.
+fn read_manifest_bytes(root: &Path) -> Result<(BundleRoot, PathBuf, Vec<u8>), StateBundleError> {
+    let root = BundleRoot::open(root, "state-bundle root")?;
+    let (manifest_path, encoded) = root.read_manifest()?;
+    Ok((root, manifest_path, encoded))
+}
+
+/// Checks an opened manifest descriptor, then reads it within the fixed limit.
+///
+/// The descriptor must still be a regular file within the limit, so nothing
+/// is allocated or read from a FIFO, device, or file that grew after the path
+/// check.
+fn read_opened_manifest(path: &Path, file: File) -> Result<Vec<u8>, StateBundleError> {
+    let opened = file
+        .metadata()
+        .map_err(|source| StateBundleError::io(path, source))?;
+    require_manifest_value(
+        opened.is_file() && opened.len() <= STATE_BUNDLE_MANIFEST_MAX_BYTES,
+        "state-bundle manifest changed while admission opened it",
+    )?;
+    let capacity = usize::try_from(opened.len()).map_err(|_| {
+        StateBundleError::manifest_contract("state-bundle manifest length exceeds usize")
+    })?;
+    let mut encoded = Vec::new();
+    encoded.try_reserve_exact(capacity).map_err(|_| {
+        StateBundleError::manifest_contract("state-bundle manifest allocation failed")
+    })?;
+    let mut bounded = file.take(STATE_BUNDLE_MANIFEST_MAX_BYTES.saturating_add(1));
+    bounded
+        .read_to_end(&mut encoded)
+        .map_err(|source| StateBundleError::io(path, source))?;
+    require_manifest_value(
+        u64::try_from(encoded.len()).is_ok_and(|length| length <= STATE_BUNDLE_MANIFEST_MAX_BYTES),
+        "state-bundle manifest exceeds the fixed byte limit",
+    )?;
+    Ok(encoded)
+}
+
+/// Opens `path` read-only without following a final symlink and, on Unix,
+/// without blocking on a FIFO or device that has no writer.
+///
+/// Callers check the opened descriptor's type before reading it. Outside
+/// Unix this is a plain read-only open, and callers rely on their earlier
+/// path checks.
+pub(crate) fn open_read_nofollow_nonblocking(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, open};
+
+        let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        open(path, flags, Mode::empty())
+            .map(File::from)
+            .map_err(io::Error::from)
+    }
+    #[cfg(not(unix))]
+    {
+        File::open(path)
+    }
+}
+
+/// Whether an open refused a symlink that `O_NOFOLLOW` would not follow.
+pub(crate) fn is_symlink_refusal(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
     }
 }
 
@@ -1717,25 +1800,21 @@ fn require_wallet_checkpoint_schema(schema_version: u16) -> Result<(), StateBund
     )))
 }
 
+/// Checks both checkpoint directories and the top-level entries through the
+/// retained root, so every check reads the directory the manifest came from.
 fn validate_complete_layout(
-    root: &Path,
+    root: &BundleRoot,
     additional_root_entries: &[&str],
 ) -> Result<(), StateBundleError> {
-    require_directory(
-        &root.join(CANONICAL_CHECKPOINT_DIRECTORY_NAME),
-        "canonical checkpoint",
-    )?;
-    require_directory(
-        &root.join(WALLET_CHECKPOINT_DIRECTORY_NAME),
-        "wallet checkpoint",
-    )?;
+    root.require_child_directory(CANONICAL_CHECKPOINT_DIRECTORY_NAME, "canonical checkpoint")?;
+    root.require_child_directory(WALLET_CHECKPOINT_DIRECTORY_NAME, "wallet checkpoint")?;
     let mut allowed = vec![
         CANONICAL_CHECKPOINT_DIRECTORY_NAME,
         WALLET_CHECKPOINT_DIRECTORY_NAME,
         STATE_BUNDLE_MANIFEST_FILE_NAME,
     ];
     allowed.extend_from_slice(additional_root_entries);
-    validate_root_entries(root, &allowed)
+    root.require_only_entries(&allowed)
 }
 
 fn validate_root_entries(root: &Path, allowed: &[&str]) -> Result<(), StateBundleError> {
@@ -1854,6 +1933,7 @@ fn require_directory(path: &Path, purpose: &'static str) -> Result<(), StateBund
     Ok(())
 }
 
+#[cfg(not(unix))]
 fn require_regular_file(path: &Path, purpose: &'static str) -> Result<(), StateBundleError> {
     let metadata =
         fs::symlink_metadata(path).map_err(|source| StateBundleError::io(path, source))?;
@@ -2551,6 +2631,83 @@ pub(crate) mod tests {
         )?;
 
         assert!(StateBundleManifest::read(temporary.path(), Network::ZcashRegtest).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        let status = std::process::Command::new("mkfifo").arg(path).status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("mkfifo {} failed: {status}", path.display()).into())
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_reads_refuse_symlinks_and_fifos_without_waiting_for_a_writer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        fs::create_dir(temporary.path().join(CANONICAL_CHECKPOINT_DIRECTORY_NAME))?;
+        fs::create_dir(temporary.path().join(WALLET_CHECKPOINT_DIRECTORY_NAME))?;
+        let manifest = temporary.path().join(STATE_BUNDLE_MANIFEST_FILE_NAME);
+        let outside = TempDir::new()?;
+        let target = outside.path().join("manifest.json");
+        fs::write(&target, serde_json::to_vec(&sample_manifest()?)?)?;
+
+        let fifo = outside.path().join("fifo");
+        make_fifo(&fifo)?;
+        std::os::unix::fs::symlink(&target, &manifest)?;
+        for replacement in [None, Some(&fifo)] {
+            if let Some(replacement) = replacement {
+                fs::remove_file(&manifest)?;
+                fs::rename(replacement, &manifest)?;
+            }
+            // Both the bare read and the bare inspection share the reader.
+            for refused in [
+                StateBundleManifest::read(temporary.path(), Network::ZcashRegtest).err(),
+                StateBundleManifest::inspect(temporary.path(), Network::ZcashRegtest).err(),
+            ] {
+                assert!(
+                    matches!(
+                        refused,
+                        Some(StateBundleError::UnsafePath { reason, .. })
+                            if reason.contains("regular file")
+                    ),
+                    "{refused:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opened_manifest_descriptor_is_checked_before_any_read()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let fifo = temporary.path().join("manifest");
+        make_fifo(&fifo)?;
+        let symlink = temporary.path().join("link");
+        std::os::unix::fs::symlink(&fifo, &symlink)?;
+
+        // The open neither follows a final symlink nor waits for a writer.
+        let refused = open_read_nofollow_nonblocking(&symlink)
+            .err()
+            .ok_or("O_NOFOLLOW must refuse a final symlink")?;
+        assert!(is_symlink_refusal(&refused), "{refused}");
+        let opened = open_read_nofollow_nonblocking(&fifo)?;
+
+        let error = read_opened_manifest(&fifo, opened)
+            .err()
+            .ok_or("a FIFO descriptor must be refused before any read")?;
+        assert!(
+            error
+                .to_string()
+                .contains("changed while admission opened it"),
+            "{error}"
+        );
         Ok(())
     }
 

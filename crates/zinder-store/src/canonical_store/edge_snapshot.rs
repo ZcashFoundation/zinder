@@ -52,6 +52,10 @@ pub const DEFAULT_SPOT_CHECK_BLOCKS: NonZeroU32 = NonZeroU32::MIN.saturating_add
 
 const FORMAT: &str = "zinder-edge-snapshot.v1";
 const SIGNATURE_DOMAIN: &[u8] = b"zinder-edge-snapshot.v1\0";
+/// Every edge snapshot format is this prefix and a decimal version number.
+const FORMAT_PREFIX: &str = "zinder-edge-snapshot.v";
+/// Longest version number inspection accepts in a format identifier.
+const MAX_FORMAT_VERSION_DIGITS: usize = 10;
 const WORKSPACE_MARKER: &str = ".zinder-snapshot-workspace";
 const MAX_SNAPSHOT_ENTRIES: usize = 65_536;
 const CANONICAL: &str = "canonical-rocksdb";
@@ -150,28 +154,77 @@ struct ManifestSubtree {
 impl EdgeSnapshotManifest {
     /// Verifies a detached signature over the exact manifest bytes and validates the inventory.
     ///
+    /// The signature is checked first; the manifest then decodes only from a
+    /// top-level JSON object, as [`Self::inspect`] reads it.
+    ///
     /// # Errors
     ///
-    /// Refuses unsupported formats, malformed manifests, and signatures that no trusted key verifies.
+    /// Refuses unsupported formats, malformed manifests, including one that
+    /// is not a JSON object, and signatures that no trusted key verifies.
     pub fn verify(
         manifest: &[u8],
         signature: &[u8],
         trusted_keys: &[[u8; 32]],
     ) -> Result<Self, EdgeSnapshotError> {
-        if manifest.len() as u64 > MAX_MANIFEST_BYTES || signature.len() != 64 {
-            return Err(refused("invalid manifest or signature length"));
-        }
-        let message = signature_message(manifest);
-        if !trusted_keys.iter().any(|key| {
-            UnparsedPublicKey::new(&ED25519, key)
-                .verify(&message, signature)
-                .is_ok()
-        }) {
-            return Err(refused("manifest signature verification failed"));
-        }
-        let decoded: Self = serde_json::from_slice(manifest)?;
+        authenticate(SIGNATURE_DOMAIN, manifest, signature, trusted_keys)?;
+        let JsonObject(decoded): JsonObject<Self> = serde_json::from_slice(manifest)?;
         decoded.validate_inventory()?;
         Ok(decoded)
+    }
+
+    /// Reports what a signed manifest records without admitting it.
+    ///
+    /// A publisher signs the manifest's ASCII format identifier, a NUL byte,
+    /// and the exact manifest bytes, so a signature is checked under the
+    /// format the manifest names. Inspection checks the manifest and
+    /// signature lengths, then reads only the `format` field of the manifest's
+    /// top-level JSON object; a manifest that is not an object, such as a
+    /// positional array, names no format. The format must
+    /// be `zinder-edge-snapshot.v` followed by a canonical decimal version
+    /// number of one to ten ASCII digits, either `0` alone or with no leading
+    /// zero; any other identifier, including one with a NUL byte, is refused. The signature is then checked under that format's domain
+    /// before anything is reported, so a signature made for one format never
+    /// authenticates another. A signed format this release cannot decode is
+    /// reported as [`EdgeSnapshotInspection::UnsupportedFormat`] with nothing
+    /// else; this includes `zinder-edge-snapshot.v0`, whose domain exists only
+    /// so a signed manifest naming it is reported rather than refused. A decoded manifest reports the canonical store schema and
+    /// identity it was captured from separately, together with the refusal
+    /// [`Self::verify`] would return. Bytes that name no format are checked
+    /// under this release's domain, as [`Self::verify`] checks them, before
+    /// their decode error is returned. Inspection reads only the given bytes.
+    ///
+    /// # Errors
+    ///
+    /// Refuses the same lengths as [`Self::verify`], a format identifier
+    /// outside the edge snapshot formats, and a signature no trusted key
+    /// verifies under the named format. Returns a manifest error when the
+    /// authenticated bytes are not this release's exact encoding.
+    pub fn inspect(
+        manifest: &[u8],
+        signature: &[u8],
+        trusted_keys: &[[u8; 32]],
+    ) -> Result<EdgeSnapshotInspection, EdgeSnapshotError> {
+        require_lengths(manifest, signature)?;
+        let probe: ManifestFormatProbe = match serde_json::from_slice(manifest) {
+            Ok(JsonObject(probe)) => probe,
+            Err(error) => {
+                authenticate(SIGNATURE_DOMAIN, manifest, signature, trusted_keys)?;
+                return Err(error.into());
+            }
+        };
+        let domain = format_signature_domain(&probe.format)
+            .ok_or_else(|| refused("manifest format is not an edge snapshot format"))?;
+        authenticate(&domain, manifest, signature, trusted_keys)?;
+        if probe.format != FORMAT {
+            return Ok(EdgeSnapshotInspection::UnsupportedFormat {
+                format: probe.format,
+            });
+        }
+        let manifest: Self = serde_json::from_slice(manifest)?;
+        let refusal = manifest.validate_inventory().err();
+        Ok(EdgeSnapshotInspection::Decoded(Box::new(
+            EdgeSnapshotFacts { manifest, refusal },
+        )))
     }
 
     /// Returns authenticated relative paths, lengths, and SHA-256 digests.
@@ -262,6 +315,194 @@ impl EdgeSnapshotManifest {
             return Err(refused("incomplete or conflicting snapshot inventory"));
         }
         Ok(())
+    }
+}
+
+fn require_lengths(manifest: &[u8], signature: &[u8]) -> Result<(), EdgeSnapshotError> {
+    if manifest.len() as u64 > MAX_MANIFEST_BYTES || signature.len() != 64 {
+        return Err(refused("invalid manifest or signature length"));
+    }
+    Ok(())
+}
+
+/// Checks a signature over `domain` followed by the exact manifest bytes.
+fn authenticate(
+    domain: &[u8],
+    manifest: &[u8],
+    signature: &[u8],
+    trusted_keys: &[[u8; 32]],
+) -> Result<(), EdgeSnapshotError> {
+    require_lengths(manifest, signature)?;
+    let message = [domain, manifest].concat();
+    if !trusted_keys.iter().any(|key| {
+        UnparsedPublicKey::new(&ED25519, key)
+            .verify(&message, signature)
+            .is_ok()
+    }) {
+        return Err(refused("manifest signature verification failed"));
+    }
+    Ok(())
+}
+
+/// Reads only the artifact format, so it decodes before the rest of the shape.
+#[derive(Deserialize)]
+struct ManifestFormatProbe {
+    format: String,
+}
+
+/// Decodes `T` only from a JSON object.
+///
+/// A derived struct also decodes from a positional array, which no manifest
+/// format writes, so a format probe and admission both refuse an array before
+/// they read a field.
+struct JsonObject<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for JsonObject<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for ObjectVisitor<T> {
+            type Value = T;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a manifest object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+
+        deserializer
+            .deserialize_map(ObjectVisitor(std::marker::PhantomData))
+            .map(Self)
+    }
+}
+
+/// Signature domain of an edge snapshot format: its ASCII identifier and a
+/// NUL byte.
+///
+/// Returns `None` unless `format` is exactly `zinder-edge-snapshot.v`
+/// followed by a canonical decimal version number: one to ten ASCII digits,
+/// either `0` alone or starting with a nonzero digit.
+///
+/// The restriction keeps every domain unambiguous: no identifier contains a
+/// NUL byte or is a prefix of another, and none names an unrelated artifact.
+fn format_signature_domain(format: &str) -> Option<Vec<u8>> {
+    let version = format.strip_prefix(FORMAT_PREFIX)?;
+    let canonical_version = (1..=MAX_FORMAT_VERSION_DIGITS).contains(&version.len())
+        && version.bytes().all(|byte| byte.is_ascii_digit())
+        && (version == "0" || !version.starts_with('0'));
+    canonical_version.then(|| [format.as_bytes(), b"\0"].concat())
+}
+
+/// What an authenticated edge snapshot manifest records, before admission.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum EdgeSnapshotInspection {
+    /// The manifest uses this release's encoding.
+    Decoded(Box<EdgeSnapshotFacts>),
+    /// The manifest is signed under the domain of the format it names, which
+    /// this release cannot decode.
+    ///
+    /// An edge snapshot names its format with one string, so the format is
+    /// reported as that string, with no separate identity or version number.
+    UnsupportedFormat {
+        /// Format the manifest names.
+        format: String,
+    },
+}
+
+/// Facts of a decoded edge snapshot manifest, kept apart from its admission.
+///
+/// The snapshot format, the canonical store schema it captured, and the
+/// canonical identity it binds are separate facts. An edge snapshot records
+/// neither a replay contract version nor a sequence digest: the canonical
+/// schema it carries fixes both.
+pub struct EdgeSnapshotFacts {
+    manifest: EdgeSnapshotManifest,
+    refusal: Option<EdgeSnapshotError>,
+}
+
+impl std::fmt::Debug for EdgeSnapshotFacts {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EdgeSnapshotFacts")
+            .field("format", &self.manifest.format)
+            .field("anchors", &self.manifest.anchors)
+            .field("files", &self.manifest.files.len())
+            .field("refusal", &self.refusal)
+            .finish()
+    }
+}
+
+impl EdgeSnapshotFacts {
+    /// Canonical store schema the snapshot captured.
+    #[must_use]
+    pub const fn canonical_schema_version(&self) -> u16 {
+        self.manifest.anchors.canonical_schema_version
+    }
+
+    /// Whether this release opens the captured canonical schema.
+    #[must_use]
+    pub const fn is_current_canonical_schema(&self) -> bool {
+        self.manifest.anchors.canonical_schema_version == CANONICAL_STORE_SCHEMA_VERSION
+    }
+
+    /// Network identifier the snapshot binds.
+    #[must_use]
+    pub const fn network_id(&self) -> u32 {
+        self.manifest.anchors.network_id
+    }
+
+    /// Genesis block hash the snapshot binds.
+    #[must_use]
+    pub const fn genesis_hash(&self) -> [u8; 32] {
+        self.manifest.anchors.genesis_hash
+    }
+
+    /// Activation schedule fingerprint the snapshot binds.
+    #[must_use]
+    pub const fn activation_fingerprint(&self) -> [u8; 32] {
+        self.manifest.anchors.activation_fingerprint
+    }
+
+    /// Height of the settled snapshot boundary.
+    #[must_use]
+    pub const fn snapshot_height(&self) -> u32 {
+        self.manifest.anchors.snapshot.height
+    }
+
+    /// Hash of the settled snapshot boundary block, in canonical store byte
+    /// order. Together with [`Self::snapshot_height`] it names the boundary:
+    /// two snapshots at one height on different chains differ only here.
+    #[must_use]
+    pub const fn snapshot_hash(&self) -> [u8; 32] {
+        self.manifest.anchors.snapshot.hash
+    }
+
+    /// Refusal [`EdgeSnapshotManifest::verify`] returns for these bytes, if any.
+    ///
+    /// It covers the manifest's format, canonical schema, and file inventory
+    /// only. `None` does not admit the snapshot: it does not check payload
+    /// file bytes, the receiving store's configuration (see
+    /// [`Self::validate_store_config`]), or cold admission of the installed
+    /// checkpoint. The signature was already checked before inspection.
+    #[must_use]
+    pub const fn refusal(&self) -> Option<&EdgeSnapshotError> {
+        self.refusal.as_ref()
+    }
+
+    /// Refuses a snapshot whose store identity differs from the receiver's.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of [`EdgeSnapshotManifest::validate_store_config`].
+    pub fn validate_store_config(
+        &self,
+        config: &EdgeSnapshotStoreConfig<'_>,
+    ) -> Result<(), EdgeSnapshotError> {
+        self.manifest.validate_store_config(config)
     }
 }
 
