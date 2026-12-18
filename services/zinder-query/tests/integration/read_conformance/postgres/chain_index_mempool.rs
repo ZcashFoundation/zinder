@@ -413,11 +413,12 @@ fn assert_mempool_capabilities(advertised: &[String]) -> eyre::Result<()> {
         );
     }
     ensure!(
-        advertised
-            .iter()
-            .all(|capability| capability.starts_with("chain.")
-                && capability != capabilities::CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1),
-        "a PostgreSQL ChainIndex without ingest control advertised {advertised:?}"
+        advertised.iter().all(|capability| {
+            capability.starts_with("chain.")
+                && capability != capabilities::CHAIN_READ_TRANSACTION_BYTES_V1
+                && capability != capabilities::CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1
+        }),
+        "a PostgreSQL ChainIndex without transaction bodies or ingest control advertised {advertised:?}"
     );
     Ok(())
 }
