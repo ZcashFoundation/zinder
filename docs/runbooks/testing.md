@@ -1557,6 +1557,20 @@ deployment with it. The script needs Docker, `grpcurl`, `jq`, and `psql`,
 starts its own Zebra and PostgreSQL containers, and removes them at the end.
 Logs stay in `.tmp/rehearsal`. Pass `rocksdb` or `postgres` to run one engine.
 
+The same build declares a sample RocksDB wallet step,
+`rehearsal_block_hash_copy`, so the rehearsal projector upgrades the wallet in
+place when it starts. The wallet store's unit tests run that step in every
+test build. After changing a wallet schema step, the code that runs it, or
+wallet store admission, run them:
+
+```bash
+cargo nextest run --profile=ci -p zinder-wallet-rocksdb -E 'test(/schema_step/)'
+```
+
+They cover a kill at each crash point, a fresh schema 2 build with the same
+rows, readers that wait for the step, and a wallet that keeps its rows when the
+projector starts on a pending or unfinished step.
+
 ### Reorg sweep
 
 `live::reorg_sweep` starts the production canonical writer, invalidates the

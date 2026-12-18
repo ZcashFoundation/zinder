@@ -10,6 +10,7 @@ mod cgroup_memory;
 mod chain_event;
 mod event_stream;
 mod event_stream_wire;
+pub mod family_backfill;
 mod format;
 pub mod header_admission;
 mod kv;

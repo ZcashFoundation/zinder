@@ -30,7 +30,7 @@ use zinder_store::{
     RocksDbIoMode, RocksDbOpenRole, RocksDbResourceBudget, build_block_based_table_factory,
     header_admission::OpenedSchemaCheck,
     keep_blocks_of_dropped_table_files, open_bounded_rocksdb,
-    schema_admission::{AdmissionRole, AdmittedSchema},
+    schema_admission::{AdmissionRole, AdmittedSchema, SchemaVersion},
     store_header_file::{Rebuild, STORE_HEADER_FILE_NAME},
 };
 use zinder_wallet_projection::{
@@ -381,6 +381,17 @@ pub struct RocksDbWalletFollowingStore {
     store: RocksDbWalletStore,
 }
 
+/// What [`RocksDbWalletStore::open_resumable`] found at a wallet path.
+pub enum ResumableWallet {
+    /// A READY wallet, opened for following.
+    Ready(Box<RocksDbWalletFollowingStore>),
+    /// Nothing is stored there.
+    Absent,
+    /// An unfinished build was there and is removed, so nothing is stored
+    /// there now.
+    UnfinishedBuildDiscarded,
+}
+
 impl RocksDbWalletBuildStore {
     /// Creates a fresh, non-queryable BUILDING store.
     ///
@@ -410,7 +421,7 @@ impl RocksDbWalletBuildStore {
                 path: &initialization_path,
             },
             resource_budget,
-            wallet_column_family_descriptors,
+            wallet_column_family_descriptors_at(header.schema()),
         )
         .map_err(|source| RocksDbWalletError::rocksdb("fresh build-store open", source))?;
         let control = WalletStoreControlRecord {
@@ -493,11 +504,14 @@ impl RocksDbWalletBuildStore {
         &self,
         role: RocksDbOpenRole<'_>,
     ) -> Result<(BoundedRocksDbOpen, WalletStoreControlRecord), RocksDbWalletError> {
-        schema_open::unfinished_header(&self.store_path, self.network)?;
-        require_exact_column_families(&self.store_path)?;
-        let bounded_open =
-            open_bounded_rocksdb(role, self.resource_budget, wallet_column_family_descriptors)
-                .map_err(|source| RocksDbWalletError::rocksdb("building store open", source))?;
+        let schema = schema_open::unfinished_header(&self.store_path, self.network)?.schema();
+        require_exact_column_families(&self.store_path, schema)?;
+        let bounded_open = open_bounded_rocksdb(
+            role,
+            self.resource_budget,
+            wallet_column_family_descriptors_at(schema),
+        )
+        .map_err(|source| RocksDbWalletError::rocksdb("building store open", source))?;
         let control = decode_only_control(&bounded_open)?;
         require_building_control(&control, &self.store_path, self.network)?;
         Ok((bounded_open, control))
@@ -540,7 +554,10 @@ impl RocksDbWalletBuilder {
             &self.bounded_open,
             std::mem::take(&mut prepared.families),
             Some(progress),
-        )
+        )?;
+        #[cfg(any(test, zinder_migration_rehearsal))]
+        crate::rehearsal_step::fill_fresh_build(&self.bounded_open)?;
+        Ok(())
     }
 
     fn require_ingestion_plan(
@@ -581,11 +598,13 @@ impl RocksDbWalletBuilder {
         let flush_and_close = close_started.elapsed();
 
         let reopen_started = Instant::now();
-        require_exact_column_families(&store_path)?;
+        let schema =
+            schema_open::unfinished_header(&store_path, expected_control.network)?.schema();
+        require_exact_column_families(&store_path, schema)?;
         let bounded_open = open_bounded_rocksdb(
             RocksDbOpenRole::ExistingPrimary { path: &store_path },
             resource_budget,
-            wallet_column_family_descriptors,
+            wallet_column_family_descriptors_at(schema),
         )
         .map_err(|source| RocksDbWalletError::rocksdb("cold publication reopen", source))?;
         let reopened_identity = bounded_open.db.get_db_identity().map_err(|source| {
@@ -795,11 +814,12 @@ impl RocksDbWalletStore {
             })?;
         let admitted_schema =
             schema_open::admit(&store_path, expected_network, AdmissionRole::Writer)?;
-        require_exact_column_families(&store_path)?;
+        let schema = admitted_schema.store().schema();
+        require_exact_column_families(&store_path, schema)?;
         let bounded_open = open_bounded_rocksdb(
             RocksDbOpenRole::ExistingPrimary { path: &store_path },
             resource_budget,
-            wallet_column_family_descriptors,
+            wallet_column_family_descriptors_at(schema),
         )
         .map_err(|source| RocksDbWalletError::rocksdb("ready open", source))?;
         schema_open::recheck(
@@ -808,7 +828,7 @@ impl RocksDbWalletStore {
             admitted_schema,
             OpenedSchemaCheck::Writer,
         )?;
-        require_exact_open_column_families(&bounded_open.db)?;
+        require_exact_open_column_families(&bounded_open.db, schema)?;
         let control = decode_only_control(&bounded_open)?;
         let ready_evidence = ready_evidence_from_control(&control, &store_path, expected_network)?;
         let block_hash_cache = BlockHashChunkCache::for_bounded_open(&bounded_open);
@@ -824,6 +844,41 @@ impl RocksDbWalletStore {
                 admitted_schema,
             },
         })
+    }
+
+    /// Opens the wallet at `path` to resume following it, or removes the
+    /// build an earlier start left unfinished there.
+    ///
+    /// The projector calls this at every start, after
+    /// [`Self::upgrade_schema`]. Only a wallet whose header file records an
+    /// unfinished build is removed. A finished wallet that a schema step has
+    /// to upgrade, or that stopped inside one, is
+    /// [`RocksDbWalletError::SchemaStepPending`]: it keeps every row, and the
+    /// caller must not build over it.
+    ///
+    /// # Errors
+    ///
+    /// Returns every refusal of [`Self::open_ready_for_following`] other
+    /// than [`RocksDbWalletError::StoreNotReady`], and any failure to remove
+    /// the unfinished build.
+    pub fn open_resumable(
+        path: impl AsRef<Path>,
+        expected_network: Network,
+        resource_budget: RocksDbResourceBudget,
+    ) -> Result<ResumableWallet, RocksDbWalletError> {
+        let path = path.as_ref();
+        if !path.exists() {
+            return Ok(ResumableWallet::Absent);
+        }
+        match Self::open_ready_for_following(path, expected_network, resource_budget) {
+            Ok(wallet) => Ok(ResumableWallet::Ready(Box::new(wallet))),
+            Err(RocksDbWalletError::StoreNotReady { .. }) => {
+                RocksDbWalletBuildStore::open(path, expected_network, resource_budget)?
+                    .discard_unpublished()?;
+                Ok(ResumableWallet::UnfinishedBuildDiscarded)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Flushes wallet rows to SST files and synchronizes the write-ahead log.
@@ -1344,12 +1399,14 @@ impl RocksDbWalletFollowingStore {
     ) -> Result<WalletOwnerCheckpointEvidence, RocksDbWalletError> {
         validate_resource_budget(config.resource_budget)?;
         let target = target.as_ref();
-        schema_open::admit(target, expected_network, AdmissionRole::Reader)?;
-        require_exact_column_families(target)?;
+        let schema = schema_open::admit(target, expected_network, AdmissionRole::Reader)?
+            .store()
+            .schema();
+        require_exact_column_families(target, schema)?;
         let opened = open_bounded_rocksdb(
             RocksDbOpenRole::ReadOnlyProbe { path: target },
             config.resource_budget,
-            wallet_column_family_descriptors,
+            wallet_column_family_descriptors_at(schema),
         )
         .map_err(|source| RocksDbWalletError::rocksdb("recovery read-only open", source))?;
         let expected_control = decode_only_control(&opened)?;
@@ -1766,15 +1823,30 @@ fn require_absent_checkpoint_target(path: &Path) -> Result<(), RocksDbWalletErro
     }
 }
 
+/// Describes the data families of a wallet store at this binary's schema.
+#[cfg(test)]
 pub(crate) fn wallet_column_family_descriptors(
     block_cache: &Cache,
     resource_budget: RocksDbResourceBudget,
 ) -> Vec<ColumnFamilyDescriptor> {
-    let options = WalletColumnFamilyOptions::new(block_cache, resource_budget);
-    WALLET_DATA_COLUMN_FAMILIES
-        .into_iter()
-        .map(|(name, family)| ColumnFamilyDescriptor::new(name, options.for_family(family).clone()))
-        .collect()
+    wallet_column_family_descriptors_at(RocksDbWalletStore::schema_support().schema())(
+        block_cache,
+        resource_budget,
+    )
+}
+
+/// Describes the data families of a wallet store at `schema`, which is what
+/// an open of that store passes to `RocksDB`.
+pub(crate) fn wallet_column_family_descriptors_at(
+    schema: SchemaVersion,
+) -> impl Fn(&Cache, RocksDbResourceBudget) -> Vec<ColumnFamilyDescriptor> {
+    move |block_cache, resource_budget| {
+        let options = WalletColumnFamilyOptions::new(block_cache, resource_budget);
+        crate::schema_upgrade::data_families_at(schema)
+            .into_iter()
+            .map(|name| ColumnFamilyDescriptor::new(name, options.for_family_name(name).clone()))
+            .collect()
+    }
 }
 
 const ADDRESS_RANGE_BLOCK_SIZE_BYTES: usize = 16 * 1024;
@@ -1841,6 +1913,19 @@ impl WalletColumnFamilyOptions {
             | WalletProjectionRowFamily::ReorgUndo => &self.compact_unfiltered,
             WalletProjectionRowFamily::BlockHashByHeight => &self.block_hash_lookup,
         }
+    }
+
+    /// Returns the live column-family options for the family named `name`.
+    ///
+    /// A family that a schema step added holds no projection row family, and
+    /// opens with the compact options.
+    pub(crate) fn for_family_name(&self, name: &str) -> &Options {
+        WALLET_DATA_COLUMN_FAMILIES
+            .into_iter()
+            .find(|(family_name, _)| *family_name == name)
+            .map_or(&self.compact_unfiltered, |(_, family)| {
+                self.for_family(family)
+            })
     }
 
     /// Returns the bulk-build `SstFileWriter` options for `family`, writing
@@ -2004,29 +2089,41 @@ fn create_fresh_directory(path: &Path) -> Result<(), RocksDbWalletError> {
     }
 }
 
-pub(crate) fn required_column_family_names() -> Vec<String> {
+/// The column families a wallet store at `schema` holds: the default one,
+/// the baseline data families, and the family of every schema step up to
+/// `schema`.
+pub(crate) fn required_column_family_names(schema: SchemaVersion) -> Vec<String> {
     std::iter::once(DEFAULT_COLUMN_FAMILY_NAME)
-        .chain(WALLET_DATA_COLUMN_FAMILIES.map(|(name, _)| name))
+        .chain(crate::schema_upgrade::data_families_at(schema))
         .map(str::to_owned)
         .collect()
 }
 
-/// Requires the closed store at `path` to hold exactly the wallet column families.
-pub(crate) fn require_exact_column_families(path: &Path) -> Result<(), RocksDbWalletError> {
+/// Requires the closed store at `path` to hold exactly the wallet column
+/// families of `schema`, the schema its header records.
+pub(crate) fn require_exact_column_families(
+    path: &Path,
+    schema: SchemaVersion,
+) -> Result<(), RocksDbWalletError> {
     let observed = rust_rocksdb::DB::list_cf(&Options::default(), path)
         .map_err(|source| RocksDbWalletError::rocksdb("column-family admission", source))?;
-    require_exact_column_family_names(observed)
+    require_exact_column_family_names(observed, schema)
 }
 
-/// Requires an open store to hold exactly the wallet column families.
+/// Requires an open store to hold exactly the wallet column families of
+/// `schema`.
 pub(crate) fn require_exact_open_column_families(
     db: &rust_rocksdb::DB,
+    schema: SchemaVersion,
 ) -> Result<(), RocksDbWalletError> {
-    require_exact_column_family_names(db.cf_names())
+    require_exact_column_family_names(db.cf_names(), schema)
 }
 
-fn require_exact_column_family_names(mut observed: Vec<String>) -> Result<(), RocksDbWalletError> {
-    let mut expected = required_column_family_names();
+fn require_exact_column_family_names(
+    mut observed: Vec<String>,
+    schema: SchemaVersion,
+) -> Result<(), RocksDbWalletError> {
+    let mut expected = required_column_family_names(schema);
     expected.sort_unstable();
     observed.sort_unstable();
     if expected != observed {
@@ -2146,6 +2243,12 @@ fn flush_wallet_rows(bounded_open: &BoundedRocksDbOpen) -> Result<(), RocksDbWal
         .chain(WALLET_DATA_COLUMN_FAMILIES.map(|(name, _)| name))
     {
         families.push(column_family(bounded_open, family_name)?);
+    }
+    // A family that a schema step added is flushed with the rest.
+    for family_name in crate::schema_upgrade::step_families() {
+        if let Some(family) = bounded_open.db.cf_handle(family_name) {
+            families.push(family);
+        }
     }
     let family_refs = families.iter().collect::<Vec<_>>();
     let mut options = FlushOptions::default();

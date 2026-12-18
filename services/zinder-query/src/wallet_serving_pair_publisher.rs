@@ -1653,7 +1653,9 @@ impl WalletServingPairPublisher {
     /// projector trails the writer. Lag, a writer-status outage, and a table
     /// file that compaction deleted under the candidate therefore retry after
     /// the catch-up interval instead of ending bootstrap, and readiness
-    /// reports why the reader is not serving yet. A canonical admission
+    /// reports why the reader is not serving yet. A wallet that awaits a
+    /// schema step retries the same way until the projector finishes the
+    /// step. A canonical admission
     /// refusal retries only until the writer first answers writer status:
     /// the writer revises store control, such as raising the reorg window,
     /// before it serves status, so a refusal that outlasts an answer is
@@ -1715,7 +1717,7 @@ impl WalletServingPairPublisher {
             }
             return true;
         }
-        candidate_failure_is_transient(error)
+        awaits_wallet_schema_step(error) || candidate_failure_is_transient(error)
     }
 
     async fn converge_and_publish(
@@ -2481,6 +2483,17 @@ fn pair_convergence_policy(config: &WalletServingPairConfig) -> CanonicalFenceCo
     }
 }
 
+/// Returns whether the first pair's wallet is finished and awaits a schema
+/// step that the projector runs.
+///
+/// Bootstrap stays unready and opens the wallet again until the step is
+/// recorded as finished. A refresh never sees this for the wallet it serves,
+/// because no reader is admitted to a wallet before its step, so a refresh
+/// that does see it fails closed.
+fn awaits_wallet_schema_step(error: &WalletServingPairError) -> bool {
+    matches!(error, WalletServingPairError::Wallet(source) if source.awaits_schema_step())
+}
+
 /// Returns whether a failure describes only the candidate or the status RPC.
 ///
 /// A refresh then leaves the published pair exactly as the writer last
@@ -2669,7 +2682,7 @@ mod tests {
         SECONDARY_GENERATION_COUNT, SecondaryGenerationState, WalletNodeProbe,
         WalletServingConvergence, WalletServingPairConfig, WalletServingPairError,
         WalletServingPairPublisher, WalletServingPairSlot, WalletServingReadiness,
-        candidate_epoch_read_failure, candidate_failure_is_transient,
+        awaits_wallet_schema_step, candidate_epoch_read_failure, candidate_failure_is_transient,
         classify_canonical_writer_fence, classify_pair_admission, error_with_sources,
         missing_table_file_reported, pair_convergence_policy, refresh_failure_is_routine_lag,
         refresh_failure_not_ready_cause, spawn_wallet_ingest_control_readiness_probe,
@@ -4272,6 +4285,31 @@ mod tests {
                 "{not_lag} is not routine lag"
             );
         }
+    }
+
+    /// The first pair waits for a wallet whose schema step the projector has
+    /// to run or finish. A refresh that meets one fails closed, and a wallet
+    /// that is not READY is not waited for as a step.
+    #[test]
+    fn bootstrap_waits_for_a_wallet_schema_step() {
+        use zinder_store::schema_admission::ReasonCode;
+        use zinder_wallet_rocksdb::RocksDbWalletError;
+
+        for code in [
+            ReasonCode::MigrationRequired,
+            ReasonCode::MigrationInProgress,
+        ] {
+            let pending = WalletServingPairError::Wallet(RocksDbWalletError::SchemaStepPending {
+                path: PathBuf::from("/wallet"),
+                code,
+            });
+            assert!(awaits_wallet_schema_step(&pending), "{pending}");
+            assert!(!candidate_failure_is_transient(&pending), "{pending}");
+        }
+        let not_ready = WalletServingPairError::Wallet(RocksDbWalletError::StoreNotReady {
+            path: PathBuf::from("/wallet"),
+        });
+        assert!(!awaits_wallet_schema_step(&not_ready));
     }
 
     #[test]

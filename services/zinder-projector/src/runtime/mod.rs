@@ -45,8 +45,8 @@ use zinder_store::{
 };
 use zinder_wallet_projection::{WalletCanonicalSourceIdentity, WalletProjectionSourcePosition};
 use zinder_wallet_rocksdb::{
-    RocksDbWalletBuildOptions, RocksDbWalletBuildStore, RocksDbWalletError,
-    RocksDbWalletFollowingStore, RocksDbWalletStore, build_wallet_from_canonical_secondary,
+    ResumableWallet, RocksDbWalletBuildOptions, RocksDbWalletError, RocksDbWalletFollowingStore,
+    RocksDbWalletStore, build_wallet_from_canonical_secondary,
 };
 
 use crate::PROJECTOR_SERVICE_NAME;
@@ -374,7 +374,7 @@ async fn project_rocksdb_wallet(
         ))
     })?;
     *active_phase = Some(StartupPhase::OpenStorage.start());
-    let Some(canonical) = open_raised_canonical(config, reorg_policy, &cancel).await? else {
+    let Some(canonical) = open_storage(config, reorg_policy, &cancel).await? else {
         return Ok(());
     };
     complete_pending_phase(active_phase);
@@ -970,29 +970,68 @@ fn state_bundle_status(error: &StateBundleError) -> tonic::Status {
     tonic::Status::failed_precondition(error.to_string())
 }
 
+/// Brings the wallet store to this binary's schema, then opens the canonical
+/// secondary. Returns `None` when cancellation ended either.
+///
+/// The wallet's steps need only the wallet itself, so they run before the
+/// projector waits for the canonical writer.
+async fn open_storage(
+    config: &config::ProjectorConfig,
+    reorg_policy: CanonicalReorgPolicy,
+    cancel: &CancellationToken,
+) -> Result<Option<RocksDbCanonicalSecondary>, ProjectorError> {
+    if !upgrade_rocksdb_wallet(config, cancel).await? {
+        return Ok(None);
+    }
+    open_raised_canonical(config, reorg_policy, cancel).await
+}
+
+/// Runs the wallet store's pending schema steps before anything opens it.
+///
+/// The steps run on a blocking thread, so the operational endpoint keeps
+/// answering. Cancellation stops them at the next batch and returns `false`,
+/// and the next start continues from the journal. A wallet without a pending
+/// step is left as it is.
+async fn upgrade_rocksdb_wallet(
+    config: &config::ProjectorConfig,
+    cancel: &CancellationToken,
+) -> Result<bool, ProjectorError> {
+    let stop = cancel.child_token();
+    let _stop_on_drop = stop.clone().drop_guard();
+    let wallet_path = config.wallet_path.clone();
+    let (network, resource_budget) = (config.network, config.wallet_rocksdb_budget);
+    let upgrade = tokio::task::spawn_blocking(move || {
+        RocksDbWalletStore::upgrade_schema(&wallet_path, network, resource_budget, || {
+            stop.is_cancelled()
+        })
+    })
+    .await??;
+    Ok(!matches!(upgrade, zinder_store::SchemaUpgrade::Stopped))
+}
+
+/// Opens the wallet this projector left READY, or removes the build it left
+/// unfinished.
+///
+/// [`RocksDbWalletStore::open_resumable`] decides which. It removes only a
+/// wallet whose header records an unfinished build. A finished wallet that
+/// awaits a schema step ends startup with the wallet untouched.
 fn open_resumable_wallet(
     config: &config::ProjectorConfig,
     canonical_reorg_policy: CanonicalReorgPolicy,
 ) -> Result<Option<RocksDbWalletFollowingStore>, ProjectorError> {
-    if !config.wallet_path.exists() {
-        return Ok(None);
-    }
-    match RocksDbWalletStore::open_ready_for_following(
+    let resumable = RocksDbWalletStore::open_resumable(
         &config.wallet_path,
         config.network,
         config.wallet_rocksdb_budget,
-    ) {
-        Ok(mut wallet) => {
+    )?;
+    match resumable {
+        ResumableWallet::Ready(wallet) => {
+            let mut wallet = *wallet;
             raise_wallet_reorg_depth(&mut wallet, canonical_reorg_policy)?;
             Ok(Some(wallet))
         }
-        Err(zinder_wallet_rocksdb::RocksDbWalletError::StoreNotReady { .. }) => {
-            RocksDbWalletBuildStore::open(
-                &config.wallet_path,
-                config.network,
-                config.wallet_rocksdb_budget,
-            )?
-            .discard_unpublished()?;
+        ResumableWallet::Absent => Ok(None),
+        ResumableWallet::UnfinishedBuildDiscarded => {
             tracing::info!(
                 target: "zinder::projector",
                 event = "wallet_projection_unpublished_build_discarded",
@@ -1000,7 +1039,6 @@ fn open_resumable_wallet(
             );
             Ok(None)
         }
-        Err(error) => Err(error.into()),
     }
 }
 
@@ -3773,6 +3811,75 @@ mod tests {
             },
             std::iter::empty(),
         )?)
+    }
+
+    /// Every file under `directory` with its bytes.
+    fn files_under(
+        directory: &Path,
+    ) -> std::io::Result<std::collections::BTreeMap<PathBuf, Vec<u8>>> {
+        let mut files = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(directory)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                files.extend(files_under(&path)?);
+            } else {
+                let bytes = std::fs::read(&path)?;
+                files.insert(path, bytes);
+            }
+        }
+        Ok(files)
+    }
+
+    /// A finished wallet whose header records a schema step in progress is
+    /// not an unfinished build. Starting the projector on it must fail and
+    /// leave every file in place, where an unfinished build is removed.
+    #[tokio::test]
+    async fn a_wallet_inside_a_schema_step_keeps_its_files_when_the_projector_starts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use zinder_store::{
+            schema_admission::{MigrationJournal, SchemaVersion, StoreHeader, StoreIdentity},
+            store_header_file::{Rebuild, replace},
+        };
+
+        let temporary = TempDir::new()?;
+        let wallet_path = temporary.path().join("wallet");
+        std::fs::create_dir_all(&wallet_path)?;
+        std::fs::write(wallet_path.join("000001.sst"), b"wallet rows")?;
+        let next = SchemaVersion::new(2).ok_or("schema 2")?;
+        let header = StoreHeader::new(
+            StoreIdentity::Wallet,
+            test_network(),
+            SchemaVersion::BASELINE,
+            SchemaVersion::BASELINE,
+        )
+        .ok_or("wallet header")?;
+        let journal =
+            MigrationJournal::new(SchemaVersion::BASELINE, next, next, [7; 32]).ok_or("journal")?;
+        replace(&wallet_path, header, Rebuild::Finished, Some(journal))?;
+        let before = files_under(&wallet_path)?;
+        let cfg = test_projector_config(
+            temporary.path().join("canonical"),
+            temporary.path().join("canonical-secondary"),
+            wallet_path.clone(),
+        )?;
+        let reorg_policy = CanonicalReorgPolicy::new(3)?;
+
+        // This binary declares no step, so it has none to run or finish.
+        assert!(super::upgrade_rocksdb_wallet(&cfg, &CancellationToken::new()).await?);
+        let resumed = super::open_resumable_wallet(&cfg, reorg_policy);
+        assert!(
+            matches!(resumed, Err(ProjectorError::WalletStore(_))),
+            "{:?}",
+            resumed.map(|wallet| wallet.is_some())
+        );
+        assert_eq!(files_under(&wallet_path)?, before);
+
+        // The same directory recorded as an unfinished build is removed, so
+        // the comparison above would catch a discard.
+        replace(&wallet_path, header, Rebuild::Unfinished, None)?;
+        assert!(super::open_resumable_wallet(&cfg, reorg_policy)?.is_none());
+        assert!(!wallet_path.join("000001.sst").exists());
+        Ok(())
     }
 
     #[test]
