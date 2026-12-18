@@ -48,7 +48,6 @@ use std::{
 };
 
 use eyre::{Result, ensure, eyre};
-use serde_json::Value as JsonValue;
 use tonic::transport::Channel;
 use zebra_chain::{
     parameters::NetworkKind as ZebraNetworkKind, transparent::Address as ZebraTransparentAddress,
@@ -67,6 +66,7 @@ use zinder_testkit::{
 use super::parity_against_lightwalletd::{
     broadcast_parity_transparent_spend, open_parity_clients, parity_transparent_address,
 };
+use crate::common::lookup_vectors::regtest_lookup_vectors;
 use crate::common::wire_diff::{
     COMPARISON_BUDGET, CaseOutcome, CaseVerdict, ComparisonDeadline, Expectation,
     ExpectedDifference, FieldDifference, Observed, StreamEnd, judge, observe_stream, observe_unary,
@@ -226,67 +226,59 @@ const PQ_POOL_REFUSED: [ExpectedDifference; 2] = [
 /// case differs in a way its entry does not list, when an entry's cases all
 /// match the reference, or when an entry covers no case.
 const KNOWN_DIVERGENCES: &[KnownDivergence] = &[
-    // Invalid transparent addresses: the reference answers a bad checksum
-    // with UNKNOWN and serves a Mainnet address on Regtest as empty.
-    gap(
+    // Zinder refuses every invalid transparent address with
+    // INVALID_ARGUMENT. The reference checks only a t-address's shape and
+    // forwards it, so a bad checksum ends as UNKNOWN and a Mainnet address on
+    // Regtest reads as an address without coins.
+    deliberate(
         Method::GetTaddressTxids,
         MAINNET_ADDRESS_STREAM,
-        DivergenceChain::Any,
-        1376,
+        "invalid-transparent-addresses",
     ),
-    gap(
+    deliberate(
         Method::GetTaddressTransactions,
         MAINNET_ADDRESS_STREAM,
-        DivergenceChain::Any,
-        1376,
+        "invalid-transparent-addresses",
     ),
-    gap(
+    deliberate(
         Method::GetTaddressBalance,
         BAD_CHECKSUM_STATUS,
-        DivergenceChain::Any,
-        1376,
+        "invalid-transparent-addresses",
     ),
-    gap(
+    deliberate(
         Method::GetTaddressBalance,
         MAINNET_ADDRESS_BALANCE,
-        DivergenceChain::Any,
-        1376,
+        "invalid-transparent-addresses",
     ),
-    gap(
+    deliberate(
         Method::GetTaddressBalanceStream,
         BAD_CHECKSUM_STATUS,
-        DivergenceChain::Any,
-        1376,
+        "invalid-transparent-addresses",
     ),
-    gap(
+    deliberate(
         Method::GetTaddressBalanceStream,
         MAINNET_ADDRESS_BALANCE,
-        DivergenceChain::Any,
-        1376,
+        "invalid-transparent-addresses",
     ),
-    gap(
+    deliberate(
         Method::GetAddressUtxos,
         BAD_CHECKSUM_STATUS,
-        DivergenceChain::Any,
-        1376,
+        "invalid-transparent-addresses",
     ),
-    gap(
+    deliberate(
         Method::GetAddressUtxos,
         MAINNET_ADDRESS_UTXOS,
-        DivergenceChain::Any,
-        1376,
+        "invalid-transparent-addresses",
     ),
-    gap(
+    deliberate(
         Method::GetAddressUtxosStream,
         BAD_CHECKSUM_STREAM,
-        DivergenceChain::Any,
-        1376,
+        "invalid-transparent-addresses",
     ),
-    gap(
+    deliberate(
         Method::GetAddressUtxosStream,
         MAINNET_ADDRESS_STREAM,
-        DivergenceChain::Any,
-        1376,
+        "invalid-transparent-addresses",
     ),
     // Before NU8 Zinder advertises pqCompactSupport false and refuses
     // PQ_TRANSPARENT with UNIMPLEMENTED; the reference advertises true.
@@ -360,7 +352,7 @@ const KNOWN_DIVERGENCES: &[KnownDivergence] = &[
 ];
 
 /// Pool type selections every range and mempool method is compared under.
-const POOL_SELECTIONS: [(&str, &[i32]); 8] = [
+const POOL_SELECTIONS: [(&str, &[i32]); 10] = [
     ("default pools", &[]),
     ("transparent", &[PoolType::Transparent as i32]),
     (
@@ -388,6 +380,14 @@ const POOL_SELECTIONS: [(&str, &[i32]); 8] = [
     ),
     ("unknown pool 99", &[99]),
     ("invalid pool 0", &[PoolType::Invalid as i32]),
+    (
+        "unknown pool 99 after pool 5",
+        &[PoolType::PqTransparent as i32, 99],
+    ),
+    (
+        "invalid pool 0 before pool 5",
+        &[PoolType::Invalid as i32, PoolType::PqTransparent as i32],
+    ),
 ];
 
 type Client = CompactTxStreamerClient<Channel>;
@@ -479,9 +479,12 @@ impl Fence {
     }
 
     /// The multi-address requests: legacy addresses alone, whose balances and
-    /// outputs every chain serves, and every valid address, legacy and
-    /// post-quantum together.
-    fn address_sets(&self) -> [(&'static str, Vec<String>); 2] {
+    /// outputs every chain serves, every valid address, legacy and
+    /// post-quantum together, and a malformed address on either side of the
+    /// post-quantum ones, which outranks a node that does not support them.
+    fn address_sets(&self) -> [(&'static str, Vec<String>); 4] {
+        let post_quantum = self.addresses_of(&[AddressKind::PostQuantum]);
+        let malformed = vec!["not-an-address".to_owned()];
         [
             (
                 "every legacy address",
@@ -490,6 +493,14 @@ impl Fence {
             (
                 "every valid address",
                 self.addresses_of(&[AddressKind::Legacy, AddressKind::PostQuantum]),
+            ),
+            (
+                "post-quantum addresses before a malformed one",
+                [&post_quantum[..], &malformed].concat(),
+            ),
+            (
+                "post-quantum addresses after a malformed one",
+                [&malformed[..], &post_quantum].concat(),
             ),
         ]
     }
@@ -845,27 +856,21 @@ fn fixture_addresses(chain: &Nu8RegtestChain) -> Result<Vec<FenceAddress>> {
 /// Regtest post-quantum lookup vectors: eligible lookup strings, with and
 /// without metadata items, and strings a server must refuse.
 fn lookup_vector_addresses() -> Result<Vec<FenceAddress>> {
-    let vectors: JsonValue = serde_json::from_str(zinder_testkit::PQ_UA_LOOKUP_VECTORS)?;
-    let cases = vectors["cases"]
-        .as_array()
-        .ok_or_else(|| eyre!("the lookup vectors have no cases"))?;
-    let mut addresses = Vec::new();
-    for case in cases.iter().filter(|case| case["network"] == "regtest") {
-        let (Some(name), Some(address)) = (case["name"].as_str(), case["address"].as_str()) else {
-            return Err(eyre!("a lookup vector lacks its name or address"));
-        };
-        let (label, kind) = if case["lookup_eligible"].as_bool() == Some(true) {
-            ("lookup vector", AddressKind::PostQuantum)
-        } else {
-            ("malformed lookup vector", AddressKind::Malformed)
-        };
-        addresses.push(FenceAddress {
-            label: format!("{label} {name}"),
-            kind,
-            address: address.to_owned(),
-        });
-    }
-    Ok(addresses)
+    Ok(regtest_lookup_vectors()?
+        .into_iter()
+        .map(|vector| {
+            let (label, kind) = if vector.canonical.is_some() {
+                ("lookup vector", AddressKind::PostQuantum)
+            } else {
+                ("malformed lookup vector", AddressKind::Malformed)
+            };
+            FenceAddress {
+                label: format!("{label} {}", vector.name),
+                kind,
+                address: vector.address,
+            }
+        })
+        .collect())
 }
 
 fn malformed_addresses() -> Vec<FenceAddress> {

@@ -1,4 +1,4 @@
-use eyre::{Result, eyre};
+use eyre::{Result, WrapErr as _, eyre};
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{
@@ -12,7 +12,12 @@ use zinder_proto::compat::lightwalletd::{
     compact_tx_streamer_server::CompactTxStreamer as _,
 };
 
+use zinder_core::wire::POST_QUANTUM_LOOKUP_MAX_LEN;
+
 use super::{ADDRESS, Fixture};
+use crate::common::lookup_vectors::{
+    RegtestLookupVector, regtest_lookup_vectors, transparent_method_failures,
+};
 
 #[tokio::test]
 async fn a_tex_address_returns_wallet_validation_errors_before_contacting_the_node() -> Result<()> {
@@ -134,79 +139,21 @@ async fn invalid_balance_addresses_match_wallet_status_details_over_grpc() -> Re
     }
 }
 
-/// Returns the refusal of a stream call, whether it fails at the call or at
-/// its first message.
-async fn streamed_refusal<T>(
-    call: Result<tonic::Response<tonic::Streaming<T>>, Status>,
-) -> Result<Status> {
-    match call {
-        Err(status) => Ok(status),
-        Ok(response) => response
-            .into_inner()
-            .message()
-            .await
-            .err()
-            .ok_or_else(|| eyre!("a stream accepted a post-quantum address")),
-    }
-}
-
-/// Calls every lightwalletd transparent address method with `address`.
-async fn transparent_method_refusals(
-    client: &mut CompactTxStreamerClient<Channel>,
-    address: &str,
-) -> Result<Vec<Status>> {
-    let [balance, balance_stream] = rejected_balances(client, address).await?;
-    let utxos = lightwalletd::GetAddressUtxosArg {
-        addresses: vec![address.to_owned()],
-        ..Default::default()
-    };
-    let utxo_list = client
-        .get_address_utxos(utxos.clone())
-        .await
-        .err()
-        .ok_or_else(|| eyre!("GetAddressUtxos accepted a post-quantum address"))?;
-    let utxo_stream = streamed_refusal(client.get_address_utxos_stream(utxos).await).await?;
-    let filter = lightwalletd::TransparentAddressBlockFilter {
-        address: address.to_owned(),
-        range: Some(lightwalletd::BlockRange {
-            start: Some(lightwalletd::BlockId {
-                height: 1,
-                hash: Vec::new(),
-            }),
-            end: None,
-            pool_types: Vec::new(),
-        }),
-    };
-    let txids = streamed_refusal(client.get_taddress_txids(filter.clone()).await).await?;
-    let transactions = streamed_refusal(client.get_taddress_transactions(filter).await).await?;
-    Ok(vec![
-        balance,
-        balance_stream,
-        utxo_list,
-        utxo_stream,
-        txids,
-        transactions,
-    ])
-}
-
+/// Every transparent address method refuses a post-quantum address.
+///
 /// An unscheduled indexed endpoint and a scheduled forwarding endpoint both
-/// distinguish unsupported post-quantum addresses from malformed addresses.
+/// answer a valid address with `UNIMPLEMENTED` and any other with
+/// `INVALID_ARGUMENT`.
 #[tokio::test]
 async fn transparent_methods_refuse_post_quantum_without_an_index_or_schedule() -> Result<()> {
     let chain = zinder_testkit::Nu8RegtestChain::load()?;
-    let lookup = chain
-        .post_quantum_lookup_strings()
-        .first()
-        .ok_or_else(|| eyre!("the NU8 fixture names no lookup string"))?
-        .clone();
-    let receiver =
-        zinder_core::wire::parse_post_quantum_lookup(&lookup, zinder_core::Network::ZcashRegtest)?;
-    let wrong_network = zinder_core::wire::encode_post_quantum_lookup(
-        zinder_core::Network::ZcashTestnet,
-        receiver.scheme(),
-        receiver.commitment(),
-    );
-    let malformed = format!("{lookup}!");
+    let vectors = regtest_lookup_vectors()?;
+    let at_length_cap = vectors
+        .iter()
+        .find(|vector| vector.name == "pq_at_length_cap")
+        .ok_or_else(|| eyre!("no vector at the length cap"))?;
+    assert_eq!(at_length_cap.address.len(), POST_QUANTUM_LOOKUP_MAX_LEN);
+    let past_length_cap = format!("{}q", at_length_cap.address);
     let mut activations = super::one_upgrade_per_height()?.activations().to_vec();
     activations.extend(
         chain
@@ -248,17 +195,17 @@ async fn transparent_methods_refuse_post_quantum_without_an_index_or_schedule() 
                 .await?
                 .into_inner();
             assert!(!lightd_info.pq_transparent_support);
-            for (address, expected) in [
-                (lookup.as_str(), Code::Unimplemented),
-                (malformed.as_str(), Code::InvalidArgument),
-                (wrong_network.as_str(), Code::InvalidArgument),
-            ] {
-                for status in transparent_method_refusals(&mut client, address).await? {
-                    assert_eq!(status.code(), expected, "{url}: {status:?}");
-                    if expected == Code::Unimplemented {
-                        assert!(status.message().contains("post-quantum"), "{status:?}");
-                    }
-                }
+            assert_vectors_refused(&mut client, &vectors)
+                .await
+                .wrap_err_with(|| url.clone())?;
+            for (method, status) in transparent_method_failures(&mut client, &past_length_cap).await
+            {
+                let status = status.ok_or_else(|| eyre!("{url}: {method} accepted 257 bytes"))?;
+                assert_eq!(status.code(), Code::InvalidArgument, "{method}: {status:?}");
+                assert!(
+                    status.message().contains("longer than"),
+                    "{method}: {status:?}"
+                );
             }
         }
         assert!(fixture.node.requests()?.is_empty());
@@ -269,4 +216,29 @@ async fn transparent_methods_refuse_post_quantum_without_an_index_or_schedule() 
         result = light_wallet_server => Err(eyre!("light-wallet RPC server stopped: {result:?}")),
         result = tokio::time::timeout(std::time::Duration::from_secs(20), refuse) => result?,
     }
+}
+
+/// Checks that each vector is refused by every method, with `UNIMPLEMENTED`
+/// for a valid address and `INVALID_ARGUMENT` for an invalid one.
+async fn assert_vectors_refused(
+    client: &mut CompactTxStreamerClient<Channel>,
+    vectors: &[RegtestLookupVector],
+) -> Result<()> {
+    for vector in vectors {
+        let expected = if vector.canonical.is_some() {
+            Code::Unimplemented
+        } else {
+            Code::InvalidArgument
+        };
+        for (method, status) in transparent_method_failures(client, &vector.address).await {
+            let status = status.ok_or_else(|| eyre!("{method} accepted {}", vector.name))?;
+            assert_eq!(
+                status.code(),
+                expected,
+                "{method} {}: {status:?}",
+                vector.name
+            );
+        }
+    }
+    Ok(())
 }

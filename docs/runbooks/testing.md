@@ -1430,8 +1430,10 @@ profile gives these tests 180 seconds and no retries.
 The requests come from the chain the node serves: the blocks around every
 upgrade activation, the tip by height and by hash, a future height, ranges
 under every pool selection including unknown and invalid pool values, and
-post-quantum lookup strings with and without metadata, and malformed addresses
-from `test-vectors/pq_ua_lookup_vectors.json`. On the NU8
+malformed addresses. Every Regtest post-quantum lookup string in
+`test-vectors/pq_ua_lookup_vectors.json` goes to all six transparent address
+methods, including strings at and past the 256-character limit, with expiry or
+unknown metadata, and with another network's prefix. On the NU8
 chain fixture, the suite also selects blocks by transaction shape: mixed
 legacy and post-quantum transactions, post-quantum-only inputs, ZIP 233 NSM
 bundles, and lockbox deposits, and queries every fixture address.

@@ -964,8 +964,6 @@ where
             return Ok(merge);
         }
 
-        let start_height = u32::try_from(request.start_height)
-            .map_err(|_| Status::invalid_argument("startHeight exceeds u32"))?;
         let (visible_tip_block, hold) = self
             .query_api
             .hold_visible_tip_block()
@@ -990,6 +988,8 @@ where
             require_post_quantum_index(self.wallet_address_index)?;
             self.require_post_quantum_schedule().await?;
         }
+        let start_height = u32::try_from(request.start_height)
+            .map_err(|_| Status::invalid_argument("startHeight exceeds u32"))?;
         let address_count = distinct_addresses.len();
         let (first_page_size, page_size_limit) = if response_limit.is_none() {
             let share = address_utxo_page_share(address_count);

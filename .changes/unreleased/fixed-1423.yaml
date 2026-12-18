@@ -1,0 +1,7 @@
+kind: fixed
+body: GetAddressUtxos and GetAddressUtxosStream return UNIMPLEMENTED for a valid post-quantum address the server does not support, even when startHeight is also out of range, as lightwalletd v0.7.0 does.
+time: 2026-12-18T07:13:44Z
+custom:
+    Bump: patch
+    PR: "1423"
+    Upgrade: compatible

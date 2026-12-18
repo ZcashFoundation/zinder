@@ -4,9 +4,8 @@
 //! standalone `pq_ua_lookup_vectors.json` file. In the shared copy,
 //! `test-vectors/pq_ua_lookup_vectors.json`, the original
 //! 74 address strings were written by an independent encoder from the
-//! specifications (not by this crate), and the 2 added strings (`pq_and_unknown_receiver_revision_0`,
-//! `excess_padding_bits`) were generated directly from ZIP 316 / Bech32m rules
-//! using `f4jumble` and `bech32`. Each case's `ua_valid` verdict is derived per
+//! specifications (not by this crate), and the 11 added strings its
+//! description names were generated directly from ZIP 316 / Bech32m rules. Each case's `ua_valid` verdict is derived per
 //! `zcash_address::unified::Address::decode` (0.15.0) on the exact string, with
 //! the expected network (unlike `ZcashAddress::from_str`, which trims
 //! whitespace and does not enforce an expected network on decode). Each case's
@@ -18,7 +17,7 @@
 //!
 //! These tests exercise both `ua_valid` (via
 //! `zcash_address::unified::Address::decode` on `zcash_address` 0.15.0) and
-//! `lookup_eligible` across all 76 cases.
+//! `lookup_eligible` across all 85 cases.
 //!
 //! [zcash/zips#1530]: https://github.com/zcash/zips/pull/1530
 
@@ -72,7 +71,7 @@ fn lookup_matches_every_shared_vector() -> Result<()> {
     let cases = vectors["cases"]
         .as_array()
         .ok_or_else(|| eyre!("cases is not an array"))?;
-    assert_eq!(cases.len(), 76);
+    assert_eq!(cases.len(), 85);
     for case in cases {
         let name = text(case, "name")?;
         let network = network(text(case, "network")?)?;
@@ -235,5 +234,51 @@ fn refusals_name_the_rule_the_string_breaks() -> Result<()> {
         refusal("unknown_must_understand_metadata")?,
         PostQuantumLookupError::InvalidAddress { .. }
     ));
+    Ok(())
+}
+
+#[test]
+fn boundary_refusals_name_the_rule_on_each_network() -> Result<()> {
+    let vectors = vectors()?;
+    let cases = vectors["cases"]
+        .as_array()
+        .ok_or_else(|| eyre!("cases is not an array"))?;
+    let refusal = |wanted: &str, label: &str, network| -> Result<PostQuantumLookupError> {
+        let case = cases
+            .iter()
+            .find(|case| case["name"] == wanted && case["network"] == label)
+            .ok_or_else(|| eyre!("no {label} vector {wanted}"))?;
+        parse_post_quantum_lookup(text(case, "address")?, network)
+            .err()
+            .ok_or_else(|| eyre!("{label} {wanted} parsed"))
+    };
+    // Bech32m has no valid 257-character string under the Regtest prefix.
+    for (label, network, length) in [
+        ("main", Network::ZcashMainnet, 257),
+        ("test", Network::ZcashTestnet, 257),
+        ("regtest", Network::ZcashRegtest, 258),
+    ] {
+        assert_eq!(
+            refusal("pq_just_over_length_cap", label, network)?,
+            PostQuantumLookupError::TooLong { length },
+            "{label}"
+        );
+    }
+    assert_eq!(
+        refusal("pq_testnet_prefix", "regtest", Network::ZcashRegtest)?,
+        PostQuantumLookupError::WrongNetwork {
+            expected: Network::ZcashRegtest,
+            found: Network::ZcashTestnet,
+        }
+    );
+    for malformed_metadata in ["unknown_must_understand_metadata", "expiry_height_3_bytes"] {
+        assert!(
+            matches!(
+                refusal(malformed_metadata, "regtest", Network::ZcashRegtest)?,
+                PostQuantumLookupError::InvalidAddress { .. }
+            ),
+            "{malformed_metadata}"
+        );
+    }
     Ok(())
 }

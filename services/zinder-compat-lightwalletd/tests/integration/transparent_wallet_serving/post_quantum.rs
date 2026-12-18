@@ -12,6 +12,7 @@ use zinder_query::WalletQueryApi as _;
 use zinder_testkit::{NU8_ACTIVATION_HEIGHT, Nu8AddressAnswer, Nu8ChainState, Nu8RegtestChain};
 
 use super::*;
+use crate::common::lookup_vectors::{regtest_lookup_vectors, transparent_method_failures};
 
 const SPENT_ADDRESS: &str = "turegtest1tfskvad8h4e6w67rky9ftysqf20twdxntuld6cns4ak23c8ncxw823v8zvy0pe7ydm0dgdpzallq383x2qhn4scu";
 const UNSPENT_ADDRESS: &str = "turegtest1890xy3g370vg3rs4j57pawnrap46ezdz87krckvxq5gehuz0xm358nq8ms2tguc5nsphwukeyynczjkaqvawq5gf";
@@ -52,6 +53,7 @@ async fn wallet_preset_serves_captured_post_quantum_history_balances_and_outputs
         )
         .await?;
         assert_companion_receiver_refused(&mut client).await?;
+        assert_outputs_are_indexed_after_legacy_outputs(&mut client, &chain).await?;
         assert_unadmitted_index_refused(&query).await?;
         let mut reorg_store = publish_replaced_tip(&chain).await?;
         drop(updater.publish(take_pair(&mut reorg_store)?)?);
@@ -282,6 +284,57 @@ async fn assert_balances_and_utxos(
     Ok(())
 }
 
+/// Every post-quantum coin's reply index is its transaction's script output
+/// count plus the coin's position among the post-quantum outputs.
+async fn assert_outputs_are_indexed_after_legacy_outputs(
+    client: &mut CompactTxStreamerClient<Channel>,
+    chain: &Nu8RegtestChain,
+) -> Result<()> {
+    let utxos = client
+        .get_address_utxos(lightwalletd::GetAddressUtxosArg {
+            addresses: chain.post_quantum_lookup_strings().to_vec(),
+            ..Default::default()
+        })
+        .await?
+        .into_inner()
+        .address_utxos;
+    let oracles: Vec<_> = chain
+        .source_blocks()
+        .keys()
+        .flat_map(|&height| chain.oracles(height))
+        .collect();
+    let mut follows_script_outputs = false;
+    for utxo in &utxos {
+        let oracle = oracles
+            .iter()
+            .find(|oracle| utxo.txid == encode_internal_transaction_id(oracle.transaction_id))
+            .ok_or_else(|| eyre!("a reply names a transaction the chain does not hold"))?;
+        let position = usize::try_from(utxo.index)?
+            .checked_sub(oracle.script_outputs.len())
+            .ok_or_else(|| eyre!("index {} falls among the script outputs", utxo.index))?;
+        let output = oracle
+            .post_quantum_outputs
+            .get(position)
+            .ok_or_else(|| eyre!("no post-quantum output at position {position}"))?;
+        assert_eq!(utxo.value_zat, i64::try_from(output.value_zat)?);
+        assert!(utxo.script.is_empty(), "a post-quantum coin has a script");
+        assert_eq!(
+            utxo.pq,
+            Some(lightwalletd::PqOutputData {
+                format: u32::from(output.format),
+                scheme: u32::from(output.scheme),
+                commitment: output.commitment.to_vec(),
+            })
+        );
+        follows_script_outputs |= !oracle.script_outputs.is_empty();
+    }
+    assert!(
+        follows_script_outputs,
+        "the chain must hold an unspent post-quantum output after a script output"
+    );
+    Ok(())
+}
+
 async fn assert_non_canonical_single_receiver_accepted(
     client: &mut CompactTxStreamerClient<Channel>,
     chain: &Nu8RegtestChain,
@@ -434,6 +487,52 @@ async fn assert_unadmitted_index_refused(query: &WalletServingQuery<()>) -> Resu
             "balance {addresses:?}"
         );
     }
+
+    assert_utxo_refusal_precedence(&no_index).await
+}
+
+/// Both UTXO methods report an invalid address first, then an unsupported
+/// post-quantum address, and only then an out-of-range `startHeight`.
+async fn assert_utxo_refusal_precedence(
+    no_index: &LightwalletdGrpcAdapter<WalletServingQuery<()>>,
+) -> Result<()> {
+    for (addresses, expected) in [
+        (vec![UNSPENT_ADDRESS], Code::Unimplemented),
+        (
+            vec![UNSPENT_ADDRESS, "not-an-address"],
+            Code::InvalidArgument,
+        ),
+    ] {
+        let request = lightwalletd::GetAddressUtxosArg {
+            addresses: addresses.iter().map(ToString::to_string).collect(),
+            start_height: u64::MAX,
+            ..Default::default()
+        };
+        let unary = no_index
+            .get_address_utxos(Request::new(request.clone()))
+            .await
+            .err()
+            .ok_or_else(|| eyre!("GetAddressUtxos accepted {addresses:?}"))?;
+        assert_eq!(unary.code(), expected, "unary {addresses:?}: {unary:?}");
+        let streamed = no_index
+            .get_address_utxos_stream(Request::new(request))
+            .await
+            .err()
+            .ok_or_else(|| eyre!("GetAddressUtxosStream accepted {addresses:?}"))?;
+        assert_eq!(
+            streamed.code(),
+            expected,
+            "stream {addresses:?}: {streamed:?}"
+        );
+        if expected == Code::InvalidArgument {
+            for status in [unary, streamed] {
+                assert!(
+                    !status.message().contains("startHeight"),
+                    "startHeight was reported before the address: {status:?}"
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -479,6 +578,117 @@ async fn publish_replaced_tip(chain: &Nu8RegtestChain) -> Result<WalletServingSt
         activations,
     )?;
     WalletServingStoreFixture::from_published_canonical(temporary, &path, store, activations)
+}
+
+/// Every address method applies the lookup rule when post-quantum is served.
+///
+/// Every accepted spelling of one key returns that key's coins under its
+/// canonical address, another key returns none of them, and every refused
+/// string is `INVALID_ARGUMENT`.
+#[tokio::test]
+async fn lookup_vectors_follow_the_lookup_rule_on_every_address_method() -> Result<()> {
+    let vectors = regtest_lookup_vectors()?;
+    let held_address = vectors
+        .iter()
+        .find(|vector| vector.name == "pq_only")
+        .map(|vector| vector.address.clone())
+        .ok_or_else(|| eyre!("no bare lookup vector"))?;
+    let held = parse_post_quantum_lookup(&held_address, Network::ZcashRegtest)?;
+    let mut store = mixed_output_store(&held)?;
+    let adapter = build_wallet_serving_adapter(&mut store)?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let server = Server::builder()
+        .add_service(adapter.into_server())
+        .serve_with_incoming(TcpListenerStream::new(listener));
+    let exercise = async {
+        let mut client = CompactTxStreamerClient::connect(url).await?;
+        let mut held_spellings = 0;
+        for vector in &vectors {
+            let name = &vector.name;
+            for (method, failure) in transparent_method_failures(&mut client, &vector.address).await
+            {
+                let expected = vector.canonical.is_none().then_some(Code::InvalidArgument);
+                assert_eq!(
+                    failure.as_ref().map(tonic::Status::code),
+                    expected,
+                    "{method} {name}: {failure:?}"
+                );
+            }
+            let Some(canonical) = &vector.canonical else {
+                continue;
+            };
+            let replies = client
+                .get_address_utxos(lightwalletd::GetAddressUtxosArg {
+                    addresses: vec![vector.address.clone()],
+                    ..Default::default()
+                })
+                .await?
+                .into_inner()
+                .address_utxos;
+            let described: Vec<_> = replies
+                .iter()
+                .map(|reply| (reply.address.as_str(), reply.index, reply.value_zat))
+                .collect();
+            if *canonical == held_address {
+                held_spellings += 1;
+                assert_eq!(
+                    described,
+                    [
+                        (canonical.as_str(), 2, 3_000),
+                        (canonical.as_str(), 3, 4_000)
+                    ],
+                    "{name}"
+                );
+            } else {
+                assert_eq!(described, [], "{name}");
+            }
+        }
+        assert!(held_spellings > 1, "no vector respells the held key");
+        Ok(())
+    };
+    tokio::select! {
+        result = server => Err(eyre!("wallet RPC server stopped: {result:?}")),
+        result = tokio::time::timeout(Duration::from_secs(30), exercise) => result?,
+    }
+}
+
+/// A store whose one transaction pays two script outputs, then two outputs
+/// to `key`, on a schedule with NU8.
+fn mixed_output_store(
+    key: &zinder_core::wire::PostQuantumLookup,
+) -> Result<WalletServingStoreFixture> {
+    let chain = ChainFixture::new(Network::ZcashRegtest)
+        .with_raw_blob_retention(RawBlobRetention::All)
+        .extend_blocks(1);
+    let block = chain
+        .block_at(BlockHeight::new(1))
+        .ok_or_else(|| eyre!("missing fixture block 1"))?;
+    let mut rows = FixtureTransactionRows::from_raw_transaction(
+        TransactionId::from_bytes([0x64; 32]),
+        block.height,
+        block.hash,
+        0,
+        vec![0xD4],
+    );
+    rows.facts.public_facts.version = TransactionVersion::V7;
+    let to_key = |index, value_zat| {
+        TransparentOutputFact::post_quantum(
+            index,
+            value_zat,
+            key.format(),
+            key.scheme(),
+            *key.commitment(),
+        )
+    };
+    rows.facts.transparent_outputs = vec![
+        TransparentOutputFact::script(0, 1_000, vec![0x51]),
+        TransparentOutputFact::script(1, 2_000, vec![0x52]),
+        to_key(2, 3_000),
+        to_key(3, 4_000),
+    ];
+    let chain = chain.with_transaction_rows(rows);
+    WalletServingStoreFixture::from_chain(&chain, Nu8RegtestChain::load()?.activations())
 }
 
 fn pq_history_completeness_fixture() -> Result<(ChainFixture, String, [TransactionId; 3])> {
