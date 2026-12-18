@@ -52,10 +52,12 @@ pub const RAW_BLOCK_SEGMENT_EXT: &str = "zsblkb01";
 pub const SEGMENT_CATALOG_SCHEMA_VERSION: u32 = 1;
 /// Binary encoding format tag for [`SegmentCatalog::to_binary_vec`].
 pub const SEGMENT_CATALOG_BINARY_FORMAT_VERSION: u16 = 1;
+/// Format identifier emitted in JSON [`SegmentCatalog`] manifests.
+pub const SEGMENT_CATALOG_JSON_FORMAT: &str = "zinder.segment-catalog.v1";
 
 const SEGMENT_HEIGHT_DIGITS: usize = 10;
-const CATALOG_HASH_DOMAIN: &[u8] = b"zinder.segments.catalog.v1";
-const CATALOG_HMAC_DOMAIN: &[u8] = b"zinder.segments.catalog.hmac.v1";
+const CATALOG_HASH_DOMAIN: &[u8] = b"zinder.segment-catalog.hash.v1";
+const CATALOG_HMAC_DOMAIN: &[u8] = b"zinder.segment-catalog.hmac.v1";
 const MAX_CATALOG_ENTRIES: usize = 4_194_304;
 
 /// Errors returned while constructing, validating, encoding, decoding, or
