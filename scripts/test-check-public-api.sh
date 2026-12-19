@@ -13,7 +13,7 @@ fail() {
 }
 
 [[ -f "$repository_root/.changie.yaml" ]] || fail "missing .changie.yaml"
-"$changie_bin" --version >/dev/null || fail "changie is required (go install github.com/miniscruff/changie@v1.26.0)"
+"$changie_bin" --version >/dev/null || fail "changie is required (go install github.com/miniscruff/changie@v1.27.0)"
 
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 export GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.invalid

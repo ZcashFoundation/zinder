@@ -23,7 +23,7 @@ RUN --mount=type=cache,id=zinder-pir-registry,target=/usr/local/cargo/registry \
     && cd target/release-fast \
     && cp enhance-pir-cli pir-publisher quality-canary txid-quality-canary receiver-probe /out/probe/
 
-FROM python:3.13-slim-bookworm@sha256:1284ed9f6807edb3fb05db99bce501971395b964ea445bc6d19d4eb5712ffeb6
+FROM python:3.13-slim-bookworm@sha256:e7eb637a371cde6969075753238611dfda78dc9eeea4b5790708ebf4f1addee7
 WORKDIR /opt/pir
 ENV RUST_LOG=info
 RUN install -d -m 0700 -o 10001 -g 10001 /srv/wallet-pir-query

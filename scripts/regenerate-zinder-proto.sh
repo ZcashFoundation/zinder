@@ -3,8 +3,8 @@ set -euo pipefail
 
 repository_root="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 generated_dir="$repository_root/crates/zinder-proto/generated"
-buf_version="1.75.0"
-protoc_version="36.2"
+buf_version="1.76.0"
+protoc_version="37.1"
 mode="${1:---check}"
 
 case "$mode" in

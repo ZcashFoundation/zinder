@@ -36,7 +36,7 @@ jobs:
       - name: Install Changie
         uses: miniscruff/changie-action@3223cb29b92a0972dedc864ace3da01e04780ae4 # v3.0.1
         with:
-          version: v1.26.0
+          version: v1.27.0
 
       - name: Self-test check-formats.py
         run: python3 scripts/test-check-formats.py

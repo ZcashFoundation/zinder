@@ -40,7 +40,7 @@ characters. Each variant also receives a commit tag, `sha-<commit>` or
   `ZcashFoundation/zinder`, workflow `release.yml`, and environment `release`.
   Do not add a `CARGO_REGISTRY_TOKEN` secret; the workflow gets a short-lived
   token through OIDC.
-- Changie v1.26.0, GitHub CLI 2.94 or newer, and Cosign are installed.
+- Changie v1.27.0, GitHub CLI 2.94 or newer, and Cosign are installed.
 - Each user-visible change has a [release note fragment](../../.changes/README.md).
   For an urgent fix, you can [prepare a stable hotfix in one pull request](#prepare-a-stable-hotfix-in-one-pull-request).
 

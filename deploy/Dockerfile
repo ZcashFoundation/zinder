@@ -36,10 +36,10 @@
 #       --build-arg ZINDER_BINARIES_SOURCE=zinder-archived-binaries \
 #       --build-context zinder-archived-binaries=DIR .
 
-ARG RUST_VERSION=1.100.0
+ARG RUST_VERSION=1.100.1
 ARG DEBIAN_RELEASE=bookworm
-ARG RUST_IMAGE_DIGEST=sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94
-ARG DEBIAN_IMAGE_DIGEST=sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+ARG RUST_IMAGE_DIGEST=sha256:06c6f058ead65e977c85a8efe6896e543d0785db44c185831733b58ec74084cd
+ARG DEBIAN_IMAGE_DIGEST=sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 ARG DISTROLESS_IMAGE_DIGEST=sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
 ARG ZINDER_BINARIES_SOURCE=zinder-binaries
 # Pasta assembly backend. Enabled by default (`1`) so shipped images and

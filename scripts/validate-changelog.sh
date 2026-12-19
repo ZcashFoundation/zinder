@@ -386,7 +386,7 @@ validate_pending_fragments() {
   (
     cd "$repository_root"
     "$changie_bin" batch auto --dry-run --allow-no-changes=false >/dev/null
-  ) || fail "pending fragments are not valid Changie v1.26.0 changes"
+  ) || fail "pending fragments are not valid Changie v1.27.0 changes"
   derive_pending_upgrade_class "$repository_root" >/dev/null
 }
 

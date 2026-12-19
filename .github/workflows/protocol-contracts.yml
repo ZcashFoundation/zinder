@@ -53,11 +53,11 @@ concurrency:
 # Capability coverage reads ci-pr.yml's test cache, so keep the CARGO_*
 # variables identical to that workflow's.
 env:
-  BUF_VERSION: "1.75.0"
+  BUF_VERSION: "1.76.0"
   CARGO_TERM_COLOR: always
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
-  PROTOC_VERSION: "36.2"
+  PROTOC_VERSION: "37.1"
 
 jobs:
   generated-proto:

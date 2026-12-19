@@ -23,8 +23,8 @@ cosign verify-blob --bundle SHA256SUMS.sigstore.json \
 
 After verification succeeds, extract the archive and run Buf from its root.
 The included generation template uses the `protoc` on your `PATH` to generate
-Python message bindings for all schemas. Zinder CI uses Buf 1.75.0 and
-protoc 36.2.
+Python message bindings for all schemas. Zinder CI uses Buf 1.76.0 and
+protoc 37.1.
 
 ```bash
 mkdir contract

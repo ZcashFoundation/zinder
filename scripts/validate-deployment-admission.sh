@@ -886,7 +886,7 @@ EOF
     || ! grep -Fqx validate <<< "$(release_job_direct_needs sdk-packages)" \
     || ! grep -Fq 'fetch-depth: 0' <<< "$sdk_package_job" \
     || ! grep -Fq 'persist-credentials: false' <<< "$sdk_package_job" \
-    || ! grep -Fq 'toolchain: 1.100.0' <<< "$sdk_package_job" \
+    || ! grep -Fq 'toolchain: 1.100.1' <<< "$sdk_package_job" \
     || ! grep -Fq 'uses: ZcashFoundation/cargo-release@f212e2569995d569baeb6cdeb7ed99b7602303a4 # v0.1.1' \
       <<< "$sdk_package_job" \
     || ! grep -Fq 'phase: check' <<< "$sdk_package_job" \
@@ -943,7 +943,7 @@ EOF
     || [[ ! -x "$registry_verifier" ]] \
     || ! grep -Fq 'CARGO_HOME="$consumer_directory/cargo-home"' \
       "$registry_verifier" \
-    || ! grep -Fq 'cargo +1.100.0 check' "$registry_verifier" \
+    || ! grep -Fq 'cargo +1.100.1 check' "$registry_verifier" \
     || [[ "$(grep -Fc 'CARGO_REGISTRY_TOKEN:' <<< "$crate_publication_job")" -ne 1 ]] \
     || grep -Eq 'secrets\.(CARGO_REGISTRY_TOKEN|CRATES_IO_TOKEN)' <<< "$crate_publication_job" \
     || grep -Fq 'needs.validate.outputs.stable' <<< "$crate_publication_job" \
@@ -1093,7 +1093,7 @@ EOF
   )"
   if [[ "$exported_binary_catalog" != "$configured_release_images" ]] \
     || grep -Eq 'zinder-(bench|cipherscan|proto-codegen|ingest|wallet-projector|query|lightwalletd|explorer)' <<< "$binary_export_stage" \
-    || ! grep -Fq 'ARG RUST_VERSION=1.100.0' "$dockerfile" \
+    || ! grep -Fq 'ARG RUST_VERSION=1.100.1' "$dockerfile" \
     || ! grep -Eq '^ARG RUST_IMAGE_DIGEST=sha256:[0-9a-f]{64}$' "$dockerfile" \
     || ! grep -Eq '^ARG DEBIAN_IMAGE_DIGEST=sha256:[0-9a-f]{64}$' "$dockerfile" \
     || ! grep -Fq 'ENV CARGO_INCREMENTAL=0' "$dockerfile" \
