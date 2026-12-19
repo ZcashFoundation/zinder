@@ -26,8 +26,8 @@ use zinder_core::{
 use crate::RocksDbResourceBudget;
 
 use super::{
-    CANONICAL_STORE_SCHEMA_VERSION, CanonicalReorgPolicy, CanonicalStoreError, RawBlobRetention,
-    RocksDbCanonicalStore,
+    CANONICAL_STORE_SCHEMA_VERSION, CanonicalBuildLock, CanonicalReorgPolicy, CanonicalStoreError,
+    RawBlobRetention, RocksDbCanonicalStore,
     block_replay::read_persisted_replay,
     construction_manifest::CANONICAL_CONSTRUCTION_MANIFEST_FILE_NAME,
     settled_segments::layout::{
@@ -569,24 +569,31 @@ pub fn export_edge_snapshot(
 
 /// A canonical destination and its exclusively reserved private workspaces.
 ///
-/// Dropping the reservation removes the workspaces it created. Destination
-/// paths are checked again at publication.
+/// Holds the destination's [`CanonicalBuildLock`] from reservation through
+/// publication (and workspace cleanup on drop). Dropping the reservation
+/// removes the workspaces it created before releasing the build lock.
+/// Destination paths are checked again at publication.
 pub struct EdgeSnapshotDestination {
     target: PathBuf,
     stage: Workspace,
     download: Option<Workspace>,
+    _build_lock: CanonicalBuildLock,
 }
 
 impl EdgeSnapshotDestination {
-    /// Checks every destination and reserves private scratch directories.
+    /// Checks every destination, acquires its canonical build lock, and reserves
+    /// private scratch directories.
     ///
     /// Set `download` for an HTTP source that needs a private download directory.
     ///
     /// # Errors
     ///
-    /// Refuses occupied or overlapping destinations and preexisting scratch directories.
+    /// Refuses destinations whose canonical build lock is already held, occupied
+    /// or overlapping destinations, and preexisting scratch directories.
     pub fn reserve(target: &Path, download: bool) -> Result<Self, EdgeSnapshotError> {
-        let target = resolve_destination(target)?;
+        let target = resolve_destination_path(target)?;
+        let build_lock = CanonicalBuildLock::acquire(&target)?;
+        require_empty_or_absent(&target)?;
         let stage = sibling_path(&target, ".bootstrap.staging")?;
         let download = download
             .then(|| sibling_path(&target, ".bootstrap.download"))
@@ -598,6 +605,7 @@ impl EdgeSnapshotDestination {
             target,
             stage: Workspace::create(stage)?,
             download: download.map(Workspace::create).transpose()?,
+            _build_lock: build_lock,
         })
     }
 
@@ -1094,9 +1102,13 @@ struct Workspace {
     directory: File,
 }
 
-fn resolve_destination(path: &Path) -> Result<PathBuf, EdgeSnapshotError> {
+fn resolve_destination_path(path: &Path) -> Result<PathBuf, EdgeSnapshotError> {
     let name = destination_name(path)?;
-    let resolved = parent(path).canonicalize()?.join(name);
+    Ok(parent(path).canonicalize()?.join(name))
+}
+
+fn resolve_destination(path: &Path) -> Result<PathBuf, EdgeSnapshotError> {
+    let resolved = resolve_destination_path(path)?;
     require_empty_or_absent(&resolved)?;
     Ok(resolved)
 }

@@ -107,7 +107,7 @@ pub struct ValidatedRocksDbCanonicalBuild {
     sealed_segments: Vec<SettledSegmentIndexEntry>,
     segment_cache: Arc<SettledSegmentReaderCache>,
     admitted_schema: AdmittedSchema,
-    _build_lock: Option<CanonicalBuildLock>,
+    _build_lock: CanonicalBuildLock,
 }
 
 /// Baseline input checked against one specific cold-validated canonical build.
@@ -140,7 +140,7 @@ struct PublicationContext {
     trusted_fresh_subtree_family_evidence: CanonicalConstructionFamilyEvidence,
     source_tip_checkpoint: zinder_core::CommitmentTreeCheckpoint,
     admitted_schema: AdmittedSchema,
-    build_lock: Option<CanonicalBuildLock>,
+    build_lock: CanonicalBuildLock,
 }
 
 impl RocksDbCanonicalBuilder {
@@ -150,9 +150,9 @@ impl RocksDbCanonicalBuilder {
     /// and BUILDING control. It validates family boundaries and authenticated tip
     /// points without rescanning complete historical families.
     pub fn prepare_trusted_fresh_publication(
-        mut self,
+        self,
     ) -> Result<ValidatedRocksDbCanonicalBuild, CanonicalStoreError> {
-        let context = PublicationContext::from_builder(&mut self)?;
+        let context = PublicationContext::from_builder(&self)?;
         flush_complete_build(&self.bounded_open.db)?;
         let built_database_identity = self.bounded_open.db.get_db_identity().map_err(|source| {
             CanonicalStoreError::RocksDbOperation {
@@ -168,9 +168,9 @@ impl RocksDbCanonicalBuilder {
 
     /// Flushes, closes, cold-reopens, and independently certifies a complete v1 build.
     pub fn prepare_cold_certified_publication(
-        mut self,
+        self,
     ) -> Result<ValidatedRocksDbCanonicalBuild, CanonicalStoreError> {
-        let context = PublicationContext::from_builder(&mut self)?;
+        let context = PublicationContext::from_builder(&self)?;
         flush_complete_build(&self.bounded_open.db)?;
         let built_database_identity = self.bounded_open.db.get_db_identity().map_err(|source| {
             CanonicalStoreError::RocksDbOperation {
@@ -186,7 +186,7 @@ impl RocksDbCanonicalBuilder {
 }
 
 impl PublicationContext {
-    fn from_builder(builder: &mut RocksDbCanonicalBuilder) -> Result<Self, CanonicalStoreError> {
+    fn from_builder(builder: &RocksDbCanonicalBuilder) -> Result<Self, CanonicalStoreError> {
         let block_evidence = builder.canonical_block_evidence.ok_or_else(|| {
             CanonicalStoreError::publication("canonical block families were not loaded")
         })?;
@@ -247,7 +247,7 @@ impl PublicationContext {
             trusted_fresh_subtree_family_evidence,
             source_tip_checkpoint,
             admitted_schema: builder.admitted_schema,
-            build_lock: builder.build_lock.take(),
+            build_lock: builder.build_lock.clone(),
         })
     }
 

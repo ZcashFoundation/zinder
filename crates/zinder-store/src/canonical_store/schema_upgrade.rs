@@ -88,10 +88,12 @@ impl RocksDbCanonicalStore {
         path: impl AsRef<Path>,
         network: Network,
         resource_budget: RocksDbResourceBudget,
-        _build_lock: &CanonicalBuildLock,
+        build_lock: &CanonicalBuildLock,
         stop: impl Fn() -> bool,
     ) -> Result<SchemaUpgrade, CanonicalStoreError> {
-        upgrade_with(path.as_ref(), network, resource_budget, &steps(), &stop)
+        let path = path.as_ref();
+        build_lock.verify_protects(path)?;
+        upgrade_with(path, network, resource_budget, &steps(), &stop)
     }
 }
 

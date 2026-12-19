@@ -1197,3 +1197,75 @@ fn open_snapshot_secondary(
         RocksDbResourceBudget::for_local_tests(),
     )?)
 }
+
+#[tokio::test]
+async fn reservation_and_bootstrap_hold_canonical_build_lock_until_finished() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (_source_directory, mut source) = admitted_source()?;
+    let signing_key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+        .map_err(|_| "key generation failed")?;
+    let publisher =
+        Ed25519KeyPair::from_pkcs8(signing_key.as_ref()).map_err(|_| "key parsing failed")?;
+    let keys = [publisher.public_key().as_ref().try_into()?];
+    let bundle = root.path().join("bundle");
+    let key_file = root.path().join("signer.der");
+    fs::write(&key_file, signing_key.as_ref())?;
+    export_edge_snapshot(&mut source, &bundle, &key_file)?;
+    let activations = source
+        .network_upgrade_activations()
+        .ok_or("missing schedule")?
+        .clone();
+    let config = EdgeSnapshotStoreConfig {
+        activations: &activations,
+        raw_blob_retention: source.raw_blob_retention(),
+        light_client_proofs: source.light_client_proofs(),
+        reorg_policy: source.reorg_policy(),
+        required_first_available_height: BlockHeight::new(u32::MAX),
+        resource_budget: RocksDbResourceBudget::for_local_tests(),
+    };
+    let target = root.path().join("canonical");
+    let expected_lock = fs::canonicalize(root.path())?.join("canonical.build-lock");
+
+    // While another writer holds the destination lock, reserve must refuse
+    // before creating private staging or download directories.
+    let external_lock = CanonicalBuildLock::acquire(&target)?;
+    let refusal = EdgeSnapshotDestination::reserve(&target, true)
+        .err()
+        .ok_or("reserve must refuse while canonical build lock is held")?;
+    assert!(matches!(
+        &refusal,
+        EdgeSnapshotError::Store(CanonicalStoreError::BuildInProgress { lock_path, .. })
+            if lock_path == &expected_lock
+    ));
+    assert!(!root.path().join("canonical.bootstrap.staging").exists());
+    assert!(!root.path().join("canonical.bootstrap.download").exists());
+    drop(external_lock);
+
+    // Once reserve acquires the lock, it stays held through attestation and
+    // publication until prepare_bootstrapped_store drops the destination.
+    let destination = EdgeSnapshotDestination::reserve(&target, false)?;
+    let run = EdgeSnapshotBootstrap {
+        source: &bundle,
+        trusted_keys: &keys,
+        spot_check_blocks: DEFAULT_SPOT_CHECK_BLOCKS,
+    };
+    let attest_lock_path = expected_lock.clone();
+    let attest_target = target.clone();
+    prepare_bootstrapped_store(destination, run, config, move |_evidence| async move {
+        let during_attest = CanonicalBuildLock::acquire(&attest_target)
+            .err()
+            .ok_or_else(|| refused("build lock must stay held during snapshot attestation"))?;
+        assert!(matches!(
+            &during_attest,
+            CanonicalStoreError::BuildInProgress { lock_path, .. }
+                if lock_path == &attest_lock_path
+        ));
+        Ok::<_, EdgeSnapshotError>(())
+    })
+    .await?;
+
+    let reacquired = CanonicalBuildLock::acquire(&target)?;
+    assert_eq!(reacquired.lock_path(), expected_lock);
+    assert!(target.is_dir());
+    Ok(())
+}

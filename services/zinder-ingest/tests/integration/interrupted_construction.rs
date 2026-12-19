@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use zinder_core::BlockHeight;
 use zinder_ingest::{
     CanonicalWriterConfig, CanonicalWriterError, admit_canonical_store, read_ready_store_summary,
-    upgrade_store_schema,
+    run_canonical_writer, upgrade_store_schema,
 };
 use zinder_runtime::{ComposedReadiness, Readiness};
 use zinder_store::{CanonicalBuildLock, CanonicalStoreError, DEFAULT_SETTLED_SEGMENT_BLOCKS};
@@ -373,5 +373,122 @@ async fn held_build_lock_prevents_recovery_and_upgrade_from_deleting_staging()
     assert!(!staging.exists());
     assert!(!block_load_staging.exists());
     assert!(!config.storage_path.join("interrupted-marker").exists());
+    Ok(())
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "keeps admission, following contention, and shutdown release assertions in one linear scenario"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_canonical_writer_holds_build_lock_while_following_and_releases_on_shutdown()
+-> Result<(), Box<dyn std::error::Error>> {
+    let activations = regtest_activations();
+    let stride_end = DEFAULT_SETTLED_SEGMENT_BLOCKS;
+    let checkpoint_height = stride_end - 2;
+    let inner = MultiBlockConstructionSource::build(stride_end + 4, &activations)?;
+    let source = GatedConstructionSource::new(inner);
+    source.allow_through(u32::MAX);
+    let temporary = TempDir::new()?;
+    let mut config = gated_construction_writer_config(
+        temporary.path().join("canonical"),
+        Arc::clone(&activations),
+        1,
+    )?;
+    config.checkpoint_height = Some(BlockHeight::new(checkpoint_height));
+    config.follow.poll_interval = Duration::from_millis(20);
+    let expected_lock = std::fs::canonicalize(temporary.path())?.join("canonical.build-lock");
+
+    // Pre-publish a READY store so run_canonical_writer moves straight from
+    // admission into live following.
+    let initial_readiness = ComposedReadiness::new(Readiness::default(), &[]);
+    drop(
+        admit_canonical_store(
+            &source,
+            Arc::clone(&activations),
+            &config,
+            &initial_readiness,
+            &CancellationToken::new(),
+        )
+        .await?,
+    );
+
+    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+    let cancel = CancellationToken::new();
+    let writer_source = source.clone();
+    let writer_activations = Arc::clone(&activations);
+    let writer_config = config.clone();
+    let writer_readiness = readiness.clone();
+    let writer_cancel = cancel.clone();
+    let writer = tokio::spawn(async move {
+        run_canonical_writer(
+            &writer_source,
+            writer_activations,
+            writer_config,
+            &writer_readiness,
+            &writer_cancel,
+        )
+        .await
+    });
+
+    if let Err(error) = wait_for_writer_ready(&readiness).await {
+        cancel.cancel();
+        let _ = writer.await;
+        return Err(error);
+    }
+
+    let second_writer = run_canonical_writer(
+        &source,
+        Arc::clone(&activations),
+        config.clone(),
+        &ComposedReadiness::new(Readiness::default(), &[]),
+        &CancellationToken::new(),
+    )
+    .await
+    .err()
+    .ok_or("second run_canonical_writer must refuse while the first is following")?;
+    assert!(matches!(
+        &second_writer,
+        CanonicalWriterError::Store(CanonicalStoreError::BuildInProgress { lock_path, .. })
+            if lock_path == &expected_lock
+    ));
+
+    let second_admit = admit_canonical_store(
+        &source,
+        Arc::clone(&activations),
+        &config,
+        &ComposedReadiness::new(Readiness::default(), &[]),
+        &CancellationToken::new(),
+    )
+    .await
+    .err()
+    .ok_or("second admit_canonical_store must refuse while writer is following")?;
+    assert!(matches!(
+        &second_admit,
+        CanonicalWriterError::Store(CanonicalStoreError::BuildInProgress { lock_path, .. })
+            if lock_path == &expected_lock
+    ));
+
+    cancel.cancel();
+    let finished = tokio::time::timeout(CANCELLED_CONSTRUCTION_STOP_BOUND, writer)
+        .await
+        .map_err(|_| "run_canonical_writer outlived its shutdown bound")??;
+    drop(finished?);
+
+    let reacquired = CanonicalBuildLock::acquire(&config.storage_path)?;
+    assert_eq!(reacquired.lock_path(), expected_lock);
+    Ok(())
+}
+
+async fn wait_for_writer_ready(
+    readiness: &ComposedReadiness,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !readiness.runtime_readiness().report().is_ready {
+        if tokio::time::Instant::now() >= deadline {
+            return Err("run_canonical_writer did not reach ready following state".into());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     Ok(())
 }

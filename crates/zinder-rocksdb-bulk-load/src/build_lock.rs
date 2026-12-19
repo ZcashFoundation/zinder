@@ -75,6 +75,12 @@ impl BuildLock {
         }
     }
 
+    /// Resolves the lock file path for `store_path` without creating missing
+    /// parent directories or opening the lock file.
+    pub fn resolve_lock_path(store_path: &Path) -> Result<PathBuf, BuildLockError> {
+        resolve_lock_path_inner(store_path, false)
+    }
+
     /// Returns the resolved path of the held lock file.
     #[must_use]
     pub fn lock_path(&self) -> &Path {
@@ -82,14 +88,32 @@ impl BuildLock {
     }
 }
 
-/// Resolves the lock file beside `store_path` through its canonical parent,
-/// so every spelling of one store path locks the same file.
+/// Resolves the lock file beside `store_path`, canonicalizing the target path
+/// when it already exists and its parent otherwise, so every spelling or
+/// symlink alias of one store path locks the same file.
 fn build_lock_path(store_path: &Path) -> Result<PathBuf, BuildLockError> {
+    resolve_lock_path_inner(store_path, true)
+}
+
+fn resolve_lock_path_inner(
+    store_path: &Path,
+    create_missing_parent: bool,
+) -> Result<PathBuf, BuildLockError> {
+    match fs::canonicalize(store_path) {
+        Ok(canonical) => return Ok(sibling_lock_path(&canonical)),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(BuildLockError::PathUnavailable {
+                path: store_path.to_path_buf(),
+                source,
+            });
+        }
+    }
     let parent = match store_path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    if !parent.is_dir() {
+    if create_missing_parent && !parent.is_dir() {
         fs::create_dir_all(parent).map_err(|source| BuildLockError::PathUnavailable {
             path: parent.to_path_buf(),
             source,
@@ -102,6 +126,16 @@ fn build_lock_path(store_path: &Path) -> Result<PathBuf, BuildLockError> {
     let mut file_name = OsString::from(store_path.file_name().unwrap_or(store_path.as_os_str()));
     file_name.push(".build-lock");
     Ok(parent.join(file_name))
+}
+
+fn sibling_lock_path(path: &Path) -> PathBuf {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let mut file_name = OsString::from(path.file_name().unwrap_or(path.as_os_str()));
+    file_name.push(".build-lock");
+    parent.join(file_name)
 }
 
 #[cfg(test)]
@@ -177,6 +211,50 @@ mod tests {
             held.lock_path().file_name(),
             Some(std::ffi::OsStr::new("store.build-lock"))
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_held_lock_refuses_symlink_aliases_until_dropped() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let temporary = TempDir::new()?;
+        let store_path = temporary.path().join("canonical");
+        fs::create_dir(&store_path)?;
+        let alias = temporary.path().join("alias");
+        let other_dir = temporary.path().join("other");
+        fs::create_dir(&other_dir)?;
+        let nested_alias = other_dir.join("alias");
+        std::os::unix::fs::symlink(&store_path, &alias)?;
+        std::os::unix::fs::symlink(&store_path, &nested_alias)?;
+        let expected_lock = fs::canonicalize(temporary.path())?.join("canonical.build-lock");
+
+        let held = BuildLock::acquire(&store_path)?;
+        assert_eq!(held.lock_path(), expected_lock);
+        for equivalent in [alias.clone(), alias.join("."), nested_alias.clone()] {
+            let error = BuildLock::acquire(&equivalent)
+                .err()
+                .ok_or("symlink alias must contend on the held lock")?;
+            assert!(
+                matches!(
+                    &error,
+                    BuildLockError::InProgress { lock_path, .. } if lock_path == &expected_lock
+                ),
+                "unexpected error for {}: {error}",
+                equivalent.display()
+            );
+        }
+
+        drop(held);
+        let held_via_alias = BuildLock::acquire(&nested_alias)?;
+        assert_eq!(held_via_alias.lock_path(), expected_lock);
+        let error = BuildLock::acquire(&store_path)
+            .err()
+            .ok_or("canonical path must contend on lock held via symlink alias")?;
+        assert!(matches!(
+            &error,
+            BuildLockError::InProgress { lock_path, .. } if lock_path == &expected_lock
+        ));
         Ok(())
     }
 }

@@ -342,3 +342,25 @@ fn upgrade_schema_refuses_while_canonical_build_lock_is_held() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn upgrade_schema_with_lock_rejects_unrelated_canonical_build_lock() -> TestResult {
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    let other_lock = crate::CanonicalBuildLock::acquire(temporary.path().join("other"))?;
+    let error = RocksDbCanonicalStore::upgrade_schema_with_lock(
+        &path,
+        NETWORK,
+        RocksDbResourceBudget::for_local_tests(),
+        &other_lock,
+        || false,
+    )
+    .err()
+    .ok_or("upgrade_schema_with_lock must reject an unrelated lock")?;
+    assert!(matches!(
+        error,
+        CanonicalStoreError::BuildLockMismatch { .. }
+    ));
+    assert!(!path.exists());
+    Ok(())
+}

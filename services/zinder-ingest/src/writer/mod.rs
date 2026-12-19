@@ -269,9 +269,9 @@ where
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "shares admission between run_canonical_writer_with_control and admit_canonical_store under one held build lock"
+    reason = "shares admission across execute_ingest, run_canonical_writer_with_control, and admit_canonical_store under one held build lock"
 )]
-async fn admit_canonical_store_with_lock<Source>(
+pub(crate) async fn admit_canonical_store_with_lock<Source>(
     source: &Source,
     network_upgrade_activations: Arc<NetworkUpgradeActivations>,
     config: &CanonicalWriterConfig,
@@ -351,7 +351,14 @@ where
 pub fn read_ready_store_summary(
     storage_path: &std::path::Path,
 ) -> Result<Option<CanonicalReadyStoreSummary>, CanonicalWriterError> {
-    let _build_lock = CanonicalBuildLock::acquire(storage_path)?;
+    let build_lock = CanonicalBuildLock::acquire(storage_path)?;
+    read_ready_store_summary_with_lock(storage_path, &build_lock)
+}
+
+pub(crate) fn read_ready_store_summary_with_lock(
+    storage_path: &std::path::Path,
+    _build_lock: &CanonicalBuildLock,
+) -> Result<Option<CanonicalReadyStoreSummary>, CanonicalWriterError> {
     if path_exists(storage_path)? {
         return Ok(RocksDbCanonicalStore::read_ready_summary(storage_path)?);
     }
@@ -380,6 +387,16 @@ pub fn upgrade_store_schema(
     stop: impl Fn() -> bool,
 ) -> Result<(), CanonicalWriterError> {
     let build_lock = CanonicalBuildLock::acquire(storage_path)?;
+    upgrade_store_schema_with_lock(storage_path, network, resource_budget, &build_lock, stop)
+}
+
+pub(crate) fn upgrade_store_schema_with_lock(
+    storage_path: &std::path::Path,
+    network: zinder_core::Network,
+    resource_budget: zinder_store::RocksDbResourceBudget,
+    build_lock: &CanonicalBuildLock,
+    stop: impl Fn() -> bool,
+) -> Result<(), CanonicalWriterError> {
     let staging_path = construction_staging_path(storage_path);
     let staged = !path_exists(storage_path)?;
     if !staged {
@@ -390,12 +407,12 @@ pub fn upgrade_store_schema(
         path,
         network,
         resource_budget,
-        &build_lock,
+        build_lock,
         stop,
     ) {
         Ok(zinder_store::SchemaUpgrade::Stopped) => Err(CanonicalWriterError::Cancelled),
         Err(CanonicalStoreError::StoreNotReady { .. }) if staged => {
-            remove_unpublished_staging(path, &build_lock)
+            remove_unpublished_staging(path, build_lock)
         }
         Ok(_) => Ok(()),
         Err(error) => Err(error.into()),

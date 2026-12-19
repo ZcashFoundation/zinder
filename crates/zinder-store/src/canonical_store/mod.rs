@@ -855,6 +855,19 @@ pub enum CanonicalStoreError {
         lock_path: PathBuf,
     },
 
+    /// The supplied canonical build lock protects a different store path.
+    #[error(
+        "canonical build lock {held_lock_path} does not protect {path} (expected {expected_lock_path})"
+    )]
+    BuildLockMismatch {
+        /// Canonical store or staging path requested by the caller.
+        path: PathBuf,
+        /// Resolved path of the lock the caller actually holds.
+        held_lock_path: PathBuf,
+        /// Resolved lock path required for `path`.
+        expected_lock_path: PathBuf,
+    },
+
     /// A builder was pointed at a path that already exists.
     #[error("canonical store builder requires a fresh path: {path:?}")]
     PathNotFresh {
