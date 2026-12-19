@@ -1,0 +1,7 @@
+kind: fixed
+body: In light-wallet mode, GetAddressUtxos and GetTaddressBalance now shorten admission and tip waits to leave time for a retryable response before the unary deadline.
+time: 2026-12-19T23:46:53.603694326Z
+custom:
+    Bump: patch
+    PR: "1471"
+    Upgrade: compatible
