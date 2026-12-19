@@ -297,6 +297,10 @@ fn loopback_tls(
     address: &str,
 ) -> Result<(Arc<rustls::ServerConfig>, RootCertStore), Box<dyn std::error::Error>> {
     let certified = rcgen::generate_simple_self_signed(vec![address.to_owned()])?;
+    #[allow(
+        deprecated,
+        reason = "rustls 0.23.48 deprecates the ring provider for lacking post-quantum key exchange; the workspace keeps ring until a provider change is decided."
+    )]
     let mut server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))

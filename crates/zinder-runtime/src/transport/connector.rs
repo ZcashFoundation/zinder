@@ -180,6 +180,10 @@ impl ZinderGrpcTls {
             .unwrap_or(host);
         let server_name =
             ServerName::try_from(host.to_owned()).map_err(|error| tls_setup_error(&error))?;
+        #[allow(
+            deprecated,
+            reason = "rustls 0.23.48 deprecates the ring provider for lacking post-quantum key exchange; the workspace keeps ring until a provider change is decided."
+        )]
         let mut config =
             ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
                 .with_safe_default_protocol_versions()

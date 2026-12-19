@@ -329,7 +329,7 @@ mod tests {
 
         fn register_gauge(&self, key: &Key, _: &Metadata<'_>) -> Gauge {
             if key.name() == RECEIVE_SLOTS_HELD_METRIC {
-                Gauge::from_arc(Arc::clone(&self.0))
+                Gauge::from_arc(Arc::<OccupancyTrace>::clone(&self.0))
             } else {
                 Gauge::noop()
             }

@@ -682,8 +682,9 @@ async fn an_evicted_reflection_stream_whose_client_stopped_reading_ends_at_once(
 
     // Had the evicted handler survived until now, reading again would
     // deliver all three answers. It was dropped while the client was not
-    // reading, so the stream ends with UNAVAILABLE after what the transport
-    // already held.
+    // reading, truncating the in-flight response body. Since tonic 0.14.11,
+    // a response ending partway through a message decodes as INTERNAL
+    // regardless of the trailing UNAVAILABLE status, per gRPC over HTTP/2.
     let mut answers = 0;
     let ended_with = loop {
         match within_wait_limit(stalled.next()).await? {
@@ -693,10 +694,9 @@ async fn an_evicted_reflection_stream_whose_client_stopped_reading_ends_at_once(
         }
     };
     assert!(answers < 3, "the evicted handler kept answering");
-    assert_eq!(
-        ended_with.map(|status| status.code()),
-        Some(Code::Unavailable)
-    );
+    let status = ended_with.ok_or_else(|| eyre!("stalled stream ended without an error"))?;
+    assert_eq!(status.code(), Code::Internal);
+    assert_eq!(status.message(), "Unexpected EOF decoding stream.");
     drop(sender);
     Ok(())
 }

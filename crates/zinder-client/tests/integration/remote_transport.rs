@@ -59,6 +59,10 @@ fn connect(
 #[tokio::test]
 async fn private_ca_and_spki_pin_are_verified_together() -> eyre::Result<()> {
     // Workspace test dependencies enable multiple rustls providers.
+    #[allow(
+        deprecated,
+        reason = "rustls 0.23.48 deprecates the ring provider for lacking post-quantum key exchange; the workspace keeps ring until a provider change is decided."
+    )]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut ca_params = CertificateParams::default();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);

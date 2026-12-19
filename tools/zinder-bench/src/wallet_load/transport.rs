@@ -52,6 +52,10 @@ pub(super) fn wallet_endpoint(
     // A workspace build enables more than one rustls crypto backend, and rustls
     // then refuses to pick a process default, so install ring explicitly. An
     // error only means a provider is already installed.
+    #[allow(
+        deprecated,
+        reason = "rustls 0.23.48 deprecates the ring provider for lacking post-quantum key exchange; the workspace keeps ring until a provider change is decided."
+    )]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut tls = match &tls_options.ca_cert_pem {
         Some(ca_cert_pem) => {
@@ -320,6 +324,10 @@ mod tests {
     #[tokio::test]
     async fn a_domain_name_sets_the_authority_a_virtual_host_proxy_matches() -> TestResult {
         // The test server builds its TLS config before any client endpoint does.
+        #[allow(
+            deprecated,
+            reason = "rustls 0.23.48 deprecates the ring provider for lacking post-quantum key exchange; the workspace keeps ring until a provider change is decided."
+        )]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let pki = TestPki::generate()?;
         let authorities = Arc::new(Mutex::new(Vec::<String>::new()));

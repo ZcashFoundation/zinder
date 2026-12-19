@@ -364,11 +364,12 @@ mod tests {
     /// A histogram no bucket matcher names, so it renders as a summary.
     const UPKEEP_PROBE_METRIC: &str = "zinder_test_upkeep_probe";
 
-    /// Records 64 samples of 1, waits for `pause`, records one sample of 100,
+    /// Records 120 samples of 1, waits for `pause`, records one sample of 100,
     /// and returns the smallest sample the rendered summary still counts.
     ///
-    /// The recorder buffers samples in fixed-size blocks that 64 samples fill
-    /// exactly, so the sample of 100 starts a block of its own, and a drain
+    /// `metrics-util` 0.21 buffers samples per stripe in blocks that double from
+    /// 8 up to 64 slots (`8 + 16 + 32 + 64 = 120` samples fill four blocks
+    /// exactly), so the sample of 100 starts a block of its own, and a drain
     /// takes the newest block first. The summary starts its window at the
     /// first sample it takes in and drops any older one. Drained together,
     /// the samples of 1 arrive after the sample of 100 and are dropped.
@@ -380,7 +381,7 @@ mod tests {
     ) -> Option<f64> {
         metrics::with_local_recorder(recorder, || {
             let histogram = metrics::histogram!(UPKEEP_PROBE_METRIC);
-            for _ in 0..64 {
+            for _ in 0..120 {
                 histogram.record(1.0);
             }
             thread::sleep(pause);
