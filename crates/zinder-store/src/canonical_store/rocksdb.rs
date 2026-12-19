@@ -952,6 +952,7 @@ impl RocksDbCanonicalStore {
         let build_plan = opened_control.build_plan;
         let stored_set = build_plan.admitted_stored_set(manifest_details.subtree_root_coverage);
         admission.mark(AdmissionPhase::Control);
+        let is_heal_primary = matches!(mode, PrimarySegmentOpenMode::HealPrimary(_));
         let (sealed_segments, segment_cache, deferred_payload_scan) = match mode {
             PrimarySegmentOpenMode::HealPrimary(unvouched) => {
                 cleanup_primary_segments_and_build_cache(
@@ -969,6 +970,16 @@ impl RocksDbCanonicalStore {
                     build_plan.network(),
                     stored_set,
                 )?;
+                (entries, cache, None)
+            }
+            PrimarySegmentOpenMode::ReuseVerifiedCold { entries, cache } => {
+                let current_entries = read_admitted_segment_entries(&bounded_open.db, stored_set)?;
+                if current_entries != entries {
+                    return Err(CanonicalStoreError::admission(
+                        &store_path,
+                        "settled segment index changed before re-admitting restored store",
+                    ));
+                }
                 (entries, cache, None)
             }
         };
@@ -1005,7 +1016,7 @@ impl RocksDbCanonicalStore {
             sealed_segments,
             light_client_history: None,
             admitted_schema,
-            pending_admission: matches!(mode, PrimarySegmentOpenMode::HealPrimary(_)).then(|| {
+            pending_admission: is_heal_primary.then(|| {
                 Box::new(PendingAdmission {
                     timing: admission,
                     scan: deferred_payload_scan,
@@ -1237,14 +1248,43 @@ impl RocksDbCanonicalStore {
                 "private restore checkpoint changed before releasing its source leases",
             ));
         }
+        let previous_cursor_auth_key = store.cursor_auth_key;
         store.reset_restored_local_state()?;
+        let verified_segments = store.sealed_segments.clone();
+        let verified_cache = Arc::clone(&store.segment_cache);
         drop(store);
-        drop(Self::open_ready_with_mode(
+        let reopened = Self::open_ready_with_mode(
             target,
             &expectation,
             RocksDbResourceBudget::read_only_probe_defaults(),
-            PrimarySegmentOpenMode::VerifyImmutableCold,
-        )?);
+            PrimarySegmentOpenMode::ReuseVerifiedCold {
+                entries: verified_segments,
+                cache: verified_cache,
+            },
+        )?;
+        let reopened_identity = reopened
+            .bounded_open
+            .db
+            .get_db_identity()
+            .map_err(|source| CanonicalStoreError::CheckpointFailed {
+                path: target.to_path_buf(),
+                source,
+            })?;
+        if reopened_identity != checkpoint.database_identity
+            || reopened.ready_evidence != checkpoint.ready_evidence
+            || reopened.activation_schedule != checkpoint.activation_schedule
+        {
+            return Err(CanonicalStoreError::admission(
+                target,
+                "private restore checkpoint changed while re-admitting rotated local state",
+            ));
+        }
+        if reopened.cursor_auth_key == previous_cursor_auth_key {
+            return Err(CanonicalStoreError::admission(
+                target,
+                "private restore cursor key did not rotate",
+            ));
+        }
         Ok(())
     }
 
@@ -1682,10 +1722,13 @@ impl CanonicalColumnFamilyOptions {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PrimarySegmentOpenMode {
     HealPrimary(UnvouchedPayloads),
     VerifyImmutableCold,
+    ReuseVerifiedCold {
+        entries: Vec<SettledSegmentIndexEntry>,
+        cache: Arc<SettledSegmentReaderCache>,
+    },
 }
 
 fn verify_opened_primary_control(

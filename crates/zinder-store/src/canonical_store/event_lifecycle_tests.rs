@@ -1086,7 +1086,16 @@ fn private_restore_after_different_reorg_sequence_refuses_old_cursor()
     let original = follow_reorg_sequence_to_shared_tip(original, &activations, [0x51, 0x52], 1)?;
 
     RocksDbCanonicalStore::release_restored_projection_leases(&checkpoint_path, &checkpoint)?;
+    let probed_tip = RocksDbCanonicalStore::probe_ready_tip(
+        &checkpoint_path,
+        &activations,
+        checkpoint.build_plan.raw_blob_retention(),
+        checkpoint.reorg_policy,
+        RocksDbResourceBudget::for_local_tests(),
+        checkpoint.build_plan.light_client_proofs(),
+    )?;
     let restored = open_store(&checkpoint_path, &activations, REORG_WINDOW)?;
+    assert_eq!(probed_tip, restored.event_fence().visible_tip());
     let restored = follow_reorg_sequence_to_shared_tip(restored, &activations, [0x59, 0x58], 10)?;
 
     assert_lineage_replaced_at_same_event_and_tip(
