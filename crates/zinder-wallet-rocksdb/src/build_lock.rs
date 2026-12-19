@@ -51,9 +51,13 @@ fn build_lock_path(wallet_path: &Path) -> Result<PathBuf, RocksDbWalletError> {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    fs::create_dir_all(parent).map_err(|source| RocksDbWalletError::PathUnavailable {
-        path: parent.to_path_buf(),
-        source,
+    // The lock is the first thing a build creates, so the wallet's parents are
+    // created durably here rather than left to the store's own creation.
+    zinder_store::store_directory::create_directory_all_durably(parent).map_err(|error| {
+        RocksDbWalletError::PathUnavailable {
+            path: error.path,
+            source: error.source,
+        }
     })?;
     let parent =
         fs::canonicalize(parent).map_err(|source| RocksDbWalletError::PathUnavailable {
@@ -85,6 +89,19 @@ mod tests {
         drop(held);
         drop(WalletBuildLock::acquire(&wallet_path)?);
         assert!(temporary.path().join("wallet.build-lock").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn acquiring_under_a_missing_nested_parent_creates_it() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let temporary = TempDir::new()?;
+        let parent = temporary.path().join("data").join("wallets");
+        let lock = WalletBuildLock::acquire(&parent.join("wallet"))?;
+
+        assert!(parent.is_dir());
+        assert!(parent.join("wallet.build-lock").is_file());
+        drop(lock);
         Ok(())
     }
 }

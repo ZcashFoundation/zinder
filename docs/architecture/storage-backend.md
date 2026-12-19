@@ -1694,7 +1694,16 @@ admits the store, but the control checks refuse to serve it.
 
 Ingest builds in a staging directory beside the store. If it stops after the
 header and before RocksDB creates a file, the next start removes that
-directory and builds again.
+directory and builds again. It installs a published build by renaming the
+staging directory to the store path, then syncs the parent directory before it
+reopens the store. Syncing a file does not persist the entry that names it, so
+without that sync a power loss could undo an install that ingest had already
+acted on. A failed sync stops ingest. The next start either installs the
+staged build again or finds the installed store, and it syncs the parent
+directory before it upgrades, admits, or writes that store, which completes an
+install whose sync never succeeded. A canonical or wallet build that creates
+missing directories above its store syncs the parent of each one it creates,
+so a new data directory survives a power loss along with the store in it.
 
 `RocksDbCanonicalStore::read_ready_summary`, which roles call before they open
 a store, applies the same decision to the network the header names. An edge
@@ -1702,7 +1711,8 @@ snapshot without the header file is refused.
 
 A wallet build holds the wallet's build lock. It records the header, with the
 rebuild byte set, in an initialization directory before RocksDB creates a
-file, and renames that directory into place. After the `READY` control record
+file, renames that directory into place, and syncs the parent directory before
+it goes on. After the `READY` control record
 is synced, it clears the rebuild byte. The header file alone decides whether
 the build finished: `RocksDbWalletSecondary::primary_is_ready` reads only that
 file, and the projector discards a wallet whose rebuild byte is set, even when

@@ -342,6 +342,9 @@ pub fn upgrade_store_schema(
 ) -> Result<(), CanonicalWriterError> {
     let staging_path = construction_staging_path(storage_path);
     let staged = !path_exists(storage_path)?;
+    if !staged {
+        sync_installed_store(storage_path)?;
+    }
     let path = if staged { &staging_path } else { storage_path };
     match RocksDbCanonicalStore::upgrade_schema(path, network, resource_budget, stop) {
         Ok(zinder_store::SchemaUpgrade::Stopped) => Err(CanonicalWriterError::Cancelled),
@@ -408,6 +411,7 @@ fn open_existing_store(
     if !path_exists(&config.storage_path)? {
         return Ok(None);
     }
+    sync_installed_store(&config.storage_path)?;
     let mut store = open_writer_store(&config.storage_path, network_upgrade_activations, config)?;
     validate_retained_history_coverage(&store, config)?;
     store.accept_admission();
@@ -810,16 +814,33 @@ fn path_exists(path: &std::path::Path) -> Result<bool, CanonicalWriterError> {
         })
 }
 
+/// Syncs the directory that names the installed store at `storage_path`.
+///
+/// A stop between the install rename and its parent sync leaves a visible
+/// store that is not yet durable. Every path that upgrades, admits, or writes
+/// an existing store calls this first, so a restart completes that install.
+fn sync_installed_store(storage_path: &std::path::Path) -> Result<(), CanonicalWriterError> {
+    zinder_store::store_directory::sync_containing_directory(storage_path).map_err(|error| {
+        CanonicalWriterError::PathUnavailable {
+            path: error.path,
+            source: error.source,
+        }
+    })
+}
+
+/// Installs the staged READY store at `storage_path` and syncs the directory
+/// entry before the store is reopened, so a power loss cannot revert an
+/// install the writer already acted on.
 fn install_staged_store(
     staging_path: &std::path::Path,
     storage_path: &std::path::Path,
 ) -> Result<(), CanonicalWriterError> {
-    std::fs::rename(staging_path, storage_path).map_err(|source| {
-        CanonicalWriterError::PathUnavailable {
-            path: storage_path.to_path_buf(),
-            source,
-        }
-    })
+    zinder_store::store_directory::install_staged_directory(staging_path, storage_path).map_err(
+        |error| CanonicalWriterError::PathUnavailable {
+            path: error.path,
+            source: error.source,
+        },
+    )
 }
 
 /// Logical CPUs of the measured run in which every-block construction reached
@@ -900,6 +921,48 @@ mod tests {
 
     #[derive(Clone)]
     struct GenesisSource;
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_store_syncs_its_parent_before_upgrade_or_admission() -> Result<(), Box<dyn Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temporary = tempdir()?;
+        let parent = temporary.path().join("stores");
+        let store_path = parent.join("canonical");
+        std::fs::create_dir_all(&store_path)?;
+        // Without read permission the parent cannot be opened for its sync,
+        // while the store path below it still resolves. This stands in for an
+        // install whose post-rename sync failed before the restart.
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o300))?;
+        if std::fs::File::open(&parent).is_ok() {
+            // A privileged user ignores the mode, so the failure cannot be injected.
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))?;
+            return Ok(());
+        }
+        let activations = sample_regtest_upgrade_activations();
+        let admission =
+            open_existing_store(&activations, &writer_config(&store_path, &activations));
+        let upgrade = super::upgrade_store_schema(
+            &store_path,
+            Network::ZcashRegtest,
+            RocksDbResourceBudget::for_local_tests(),
+            || false,
+        );
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))?;
+
+        // Both stop on the parent sync before they read the store, which here
+        // holds no header and would otherwise fail on the store path.
+        assert!(matches!(
+            admission,
+            Err(CanonicalWriterError::PathUnavailable { ref path, .. }) if *path == parent
+        ));
+        assert!(matches!(
+            upgrade,
+            Err(CanonicalWriterError::PathUnavailable { ref path, .. }) if *path == parent
+        ));
+        Ok(())
+    }
 
     #[test]
     fn ready_store_rejects_narrower_history_than_configured() {
