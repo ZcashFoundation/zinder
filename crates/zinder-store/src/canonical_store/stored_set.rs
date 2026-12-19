@@ -48,7 +48,13 @@ pub(super) const CANONICAL_DATA_COLUMN_FAMILIES: [&str; DATA_FAMILY_COUNT] = [
     super::rehearsal_step::BLOCK_SUMMARY_COLUMN_FAMILY,
 ];
 
-pub(super) const CANONICAL_STAGED_SST_FAMILIES: [&str; 8] = [
+const STAGED_SST_FAMILY_COUNT: usize = if cfg!(zinder_migration_rehearsal) {
+    9
+} else {
+    8
+};
+
+pub(super) const CANONICAL_STAGED_SST_FAMILIES: [&str; STAGED_SST_FAMILY_COUNT] = [
     BLOCK_HASH_INDEX_COLUMN_FAMILY,
     BLOCK_HEADER_COLUMN_FAMILY,
     LIGHT_CLIENT_PROOF_COLUMN_FAMILY,
@@ -57,23 +63,17 @@ pub(super) const CANONICAL_STAGED_SST_FAMILIES: [&str; 8] = [
     SETTLED_SEGMENT_INDEX_COLUMN_FAMILY,
     TRANSACTION_LOCATION_COLUMN_FAMILY,
     TREE_STATE_CHECKPOINT_COLUMN_FAMILY,
+    #[cfg(zinder_migration_rehearsal)]
+    super::rehearsal_step::BLOCK_SUMMARY_COLUMN_FAMILY,
 ];
 
-const EMPTY_FAMILY_COUNT: usize = if cfg!(zinder_migration_rehearsal) {
-    7
-} else {
-    6
-};
-
-pub(super) const CANONICAL_PRE_PUBLICATION_EMPTY_FAMILIES: [&str; EMPTY_FAMILY_COUNT] = [
+pub(super) const CANONICAL_PRE_PUBLICATION_EMPTY_FAMILIES: [&str; 6] = [
     CHAIN_EPOCH_COLUMN_FAMILY,
     CHAIN_EVENT_COLUMN_FAMILY,
     MEMPOOL_EVENT_COLUMN_FAMILY,
     DISPLACED_BLOCK_FACTS_COLUMN_FAMILY,
     BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY,
     BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY,
-    #[cfg(zinder_migration_rehearsal)]
-    super::rehearsal_step::BLOCK_SUMMARY_COLUMN_FAMILY,
 ];
 
 /// Canonical block data a reader can require at admission.

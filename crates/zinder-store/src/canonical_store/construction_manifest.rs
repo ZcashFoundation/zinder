@@ -1119,6 +1119,27 @@ fn validate_persisted_source_evidence(
             "construction manifest light-client proof rows do not cover the retained headers",
         ));
     }
+    #[cfg(zinder_migration_rehearsal)]
+    validate_rehearsal_summary_evidence(
+        require(super::rehearsal_step::BLOCK_SUMMARY_COLUMN_FAMILY)?,
+        header,
+    )?;
+    Ok(())
+}
+
+#[cfg(zinder_migration_rehearsal)]
+fn validate_rehearsal_summary_evidence(
+    block_summary: &PersistedFamilyEvidence,
+    header: &PersistedFamilyEvidence,
+) -> Result<(), CanonicalStoreError> {
+    if block_summary.row_count != header.row_count
+        || block_summary.first_key != header.first_key
+        || block_summary.last_key != header.last_key
+    {
+        return Err(CanonicalStoreError::publication(
+            "construction manifest rehearsal summary rows do not cover the retained headers",
+        ));
+    }
     Ok(())
 }
 

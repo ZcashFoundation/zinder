@@ -280,6 +280,8 @@ struct CanonicalBlockSstStager<'options> {
     config: CanonicalBlockSstConfig<'options>,
     stored_set: CanonicalStoredSet,
     header_writer: OrderedSstWriter<'options>,
+    #[cfg(zinder_migration_rehearsal)]
+    block_summary_writer: OrderedSstWriter<'options>,
     live_tail_block_writer: OrderedSstWriter<'options>,
     live_tail_raw_block_writer: OrderedSstWriter<'options>,
     settled_segment_index_writer: OrderedSstWriter<'options>,
@@ -370,6 +372,11 @@ impl<'options> CanonicalBlockSstStager<'options> {
         Ok(Self {
             stored_set,
             header_writer: config.ordered_writer("block-header", BLOCK_HEADER_COLUMN_FAMILY)?,
+            #[cfg(zinder_migration_rehearsal)]
+            block_summary_writer: config.ordered_writer(
+                "rehearsal-block-summary",
+                super::rehearsal_step::BLOCK_SUMMARY_COLUMN_FAMILY,
+            )?,
             live_tail_block_writer: config
                 .ordered_writer("live-tail-block", LIVE_TAIL_BLOCK_COLUMN_FAMILY)?,
             live_tail_raw_block_writer: config
@@ -539,6 +546,11 @@ impl<'options> CanonicalBlockSstStager<'options> {
         let height_key = encode_block_position(height);
         let header_bytes = encode_block_header(&facts.block_header);
         self.header_writer.put(&height_key, &header_bytes)?;
+        #[cfg(zinder_migration_rehearsal)]
+        self.block_summary_writer.put(
+            &height_key,
+            &super::rehearsal_step::encode(&facts.block_header),
+        )?;
         let block_hash_record = encode_block_hash_location(facts.block_header.block_hash, height);
         self.block_hash_sorter.push(block_hash_record)?;
         for (transaction_index, transaction) in facts.transactions.iter().enumerate() {
@@ -578,6 +590,8 @@ impl<'options> CanonicalBlockSstStager<'options> {
         let Self {
             config,
             header_writer,
+            #[cfg(zinder_migration_rehearsal)]
+            block_summary_writer,
             live_tail_block_writer,
             live_tail_raw_block_writer,
             mut settled_segment_index_writer,
@@ -613,6 +627,12 @@ impl<'options> CanonicalBlockSstStager<'options> {
             header: timed_finish_step("sst_finish", BLOCK_HEADER_COLUMN_FAMILY, || {
                 header_writer.finish()
             })?,
+            #[cfg(zinder_migration_rehearsal)]
+            block_summary: timed_finish_step(
+                "sst_finish",
+                super::rehearsal_step::BLOCK_SUMMARY_COLUMN_FAMILY,
+                || block_summary_writer.finish(),
+            )?,
             block_hash: timed_finish_step("sort_merge", BLOCK_HASH_INDEX_COLUMN_FAMILY, || {
                 block_hash_sorter.finish::<32>(
                     options.for_family(BLOCK_HASH_INDEX_COLUMN_FAMILY),
@@ -696,6 +716,8 @@ impl<'options> CanonicalBlockSstConfig<'options> {
 
 struct CanonicalBlockSstArtifacts {
     header: SstFileSet,
+    #[cfg(zinder_migration_rehearsal)]
+    block_summary: SstFileSet,
     block_hash: SstFileSet,
     live_tail_block: SstFileSet,
     live_tail_raw_block: SstFileSet,
@@ -713,6 +735,8 @@ fn prepare_canonical_block_load(
 ) -> Result<PreparedCanonicalBlockLoad, CanonicalStoreError> {
     let CanonicalBlockSstArtifacts {
         header,
+        #[cfg(zinder_migration_rehearsal)]
+        block_summary,
         block_hash,
         live_tail_block,
         live_tail_raw_block,
@@ -723,6 +747,8 @@ fn prepare_canonical_block_load(
     } = artifacts;
     let sst_file_bytes = [
         header.file_bytes,
+        #[cfg(zinder_migration_rehearsal)]
+        block_summary.file_bytes,
         block_hash.file_bytes,
         live_tail_block.file_bytes,
         live_tail_raw_block.file_bytes,
@@ -736,6 +762,11 @@ fn prepare_canonical_block_load(
     let tree_state_checkpoint_sst_bytes = tree_state_checkpoint.file_bytes;
     let families = vec![
         PreparedColumnFamily::new(BLOCK_HEADER_COLUMN_FAMILY, header),
+        #[cfg(zinder_migration_rehearsal)]
+        PreparedColumnFamily::new(
+            super::rehearsal_step::BLOCK_SUMMARY_COLUMN_FAMILY,
+            block_summary,
+        ),
         PreparedColumnFamily::new(BLOCK_HASH_INDEX_COLUMN_FAMILY, block_hash),
         PreparedColumnFamily::new(LIVE_TAIL_BLOCK_COLUMN_FAMILY, live_tail_block),
         PreparedColumnFamily::new(LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY, live_tail_raw_block),
@@ -1459,6 +1490,8 @@ struct BlockSequenceRow {
 #[derive(Clone, Copy)]
 struct BlockFamilyLogicalBytes {
     block_header: u64,
+    #[cfg(zinder_migration_rehearsal)]
+    block_summary: u64,
     block_hash_index: u64,
     live_tail_block: u64,
     live_tail_raw_block: u64,
@@ -1524,6 +1557,13 @@ impl BlockSequenceRow {
             optional_height_row_bytes(encoded.tree_state_checkpoint.as_deref())?;
         let light_client_proof_logical_bytes =
             optional_height_row_bytes(encoded.light_client_proof.as_deref())?;
+        let family_logical_bytes = BlockFamilyLogicalBytes::for_row(
+            live_tail_block_logical_bytes,
+            live_tail_raw_block_logical_bytes,
+            transaction_location_logical_bytes,
+            tree_state_checkpoint_logical_bytes,
+            light_client_proof_logical_bytes,
+        )?;
         Ok(Self {
             height: block.facts.block_header.height,
             block_hash: block.facts.block_header.block_hash,
@@ -1536,15 +1576,7 @@ impl BlockSequenceRow {
             has_block_blob: block.block_blob.is_some(),
             has_tree_state_checkpoint: block.tree_state_checkpoint.is_some(),
             has_light_client_proof: encoded.light_client_proof.is_some(),
-            family_logical_bytes: BlockFamilyLogicalBytes {
-                block_header: checked_row_bytes(4, BLOCK_HEADER_VALUE_LEN)?,
-                block_hash_index: checked_row_bytes(32, 4)?,
-                live_tail_block: live_tail_block_logical_bytes,
-                live_tail_raw_block: live_tail_raw_block_logical_bytes,
-                transaction_location: transaction_location_logical_bytes,
-                tree_state_checkpoint: tree_state_checkpoint_logical_bytes,
-                light_client_proof: light_client_proof_logical_bytes,
-            },
+            family_logical_bytes,
             transaction_blob_logical_bytes,
             block_blob_logical_bytes,
             replay_value_bytes: u64::try_from(block.replay_envelope.as_bytes().len()).map_err(
@@ -1556,9 +1588,31 @@ impl BlockSequenceRow {
 }
 
 impl BlockFamilyLogicalBytes {
+    fn for_row(
+        live_tail_block: u64,
+        live_tail_raw_block: u64,
+        transaction_location: u64,
+        tree_state_checkpoint: u64,
+        light_client_proof: u64,
+    ) -> Result<Self, CanonicalStoreError> {
+        Ok(Self {
+            block_header: checked_row_bytes(4, BLOCK_HEADER_VALUE_LEN)?,
+            #[cfg(zinder_migration_rehearsal)]
+            block_summary: checked_row_bytes(4, super::rehearsal_step::BLOCK_SUMMARY_VALUE_LEN)?,
+            block_hash_index: checked_row_bytes(32, 4)?,
+            live_tail_block,
+            live_tail_raw_block,
+            transaction_location,
+            tree_state_checkpoint,
+            light_client_proof,
+        })
+    }
+
     fn checked_add(self, row: Self) -> Result<Self, CanonicalStoreError> {
         Ok(Self {
             block_header: checked_add_logical_bytes(self.block_header, row.block_header)?,
+            #[cfg(zinder_migration_rehearsal)]
+            block_summary: checked_add_logical_bytes(self.block_summary, row.block_summary)?,
             block_hash_index: checked_add_logical_bytes(
                 self.block_hash_index,
                 row.block_hash_index,
@@ -1586,6 +1640,8 @@ impl BlockFamilyLogicalBytes {
     fn checked_sum(self) -> Result<u64, CanonicalStoreError> {
         [
             self.block_header,
+            #[cfg(zinder_migration_rehearsal)]
+            self.block_summary,
             self.block_hash_index,
             self.live_tail_block,
             self.live_tail_raw_block,

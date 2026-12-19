@@ -610,4 +610,38 @@ mod cursor_continuity {
             &append_cursor,
         )
     }
+
+    #[test]
+    fn fresh_schema_2_store_populates_rehearsal_block_summary_for_every_header() -> TestResult {
+        let temporary = TempDir::new()?;
+        let store_path = temporary.path().join("canonical");
+        let store = published_store(
+            &store_path,
+            REORG_WINDOW,
+            BlockHeight::new(6),
+            BlockHeight::new(2),
+        )?;
+        assert_eq!(store.admitted_schema.store().schema(), schema(2)?);
+        drop(store);
+
+        let all_families = super::families(&store_path)?;
+        let header_rows = super::rows(
+            &all_families,
+            crate::canonical_store::rocksdb::BLOCK_HEADER_COLUMN_FAMILY,
+        )?;
+        let summary_rows = super::rows(&all_families, BLOCK_SUMMARY_COLUMN_FAMILY)?;
+        assert_ne!(header_rows.len(), 0);
+        let expected = header_rows
+            .into_iter()
+            .map(|(key, encoded)| {
+                let height = zinder_core::wire::decode_height_key_ascending(&key)?;
+                let decoded =
+                    crate::canonical_store::reader::decode_block_header(height, &encoded)?;
+                let summary = crate::canonical_store::rehearsal_step::encode(&decoded);
+                Ok::<_, Box<dyn std::error::Error>>((key, summary.into_boxed_slice()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(summary_rows, expected);
+        Ok(())
+    }
 }

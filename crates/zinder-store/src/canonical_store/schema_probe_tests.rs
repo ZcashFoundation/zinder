@@ -87,9 +87,10 @@ fn a_store_is_unrecognized_until_it_has_a_header() -> Result<(), Box<dyn Error>>
 #[test]
 fn an_unfinished_step_keeps_every_role_out_of_the_store() -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
-    let two = SchemaVersion::new(2).ok_or("schema zero")?;
-    let journal =
-        MigrationJournal::new(SchemaVersion::BASELINE, two, two, [7; 32]).ok_or("bad journal")?;
+    let support = RocksDbCanonicalStore::schema_support();
+    let from = support.schema();
+    let to = SchemaVersion::new(from.get() + 1).ok_or("schema overflow")?;
+    let journal = MigrationJournal::new(from, to, to, [7; 32]).ok_or("bad journal")?;
     replace(
         directory.path(),
         baseline_header()?,

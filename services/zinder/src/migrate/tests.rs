@@ -2295,10 +2295,16 @@ fn rocksdb_fixture() -> TestResult<(
     let wallet = directory.path().join("wallet");
     std::fs::create_dir(&canonical).map_err(|error| error.to_string())?;
     std::fs::create_dir(&wallet).map_err(|error| error.to_string())?;
-    let wallet_header = store_header(StoreIdentity::Wallet, 1, 1)?;
+    let wallet_schema = zinder_wallet_rocksdb::RocksDbWalletStore::schema_support()
+        .schema()
+        .get();
+    let canonical_schema = zinder_store::RocksDbCanonicalStore::schema_support()
+        .schema()
+        .get();
+    let wallet_header = store_header(StoreIdentity::Wallet, wallet_schema, wallet_schema)?;
     replace(
         &canonical,
-        store_header(StoreIdentity::Canonical, 1, 1)?,
+        store_header(StoreIdentity::Canonical, canonical_schema, canonical_schema)?,
         Rebuild::Finished,
         None,
     )
@@ -2355,7 +2361,9 @@ async fn rocksdb_target_reports_unfinished_wallet_step_and_rebuild() -> TestResu
 
     let (_directory, canonical, wallet, wallet_header) = rocksdb_fixture()?;
 
-    let recorded = MigrationJournal::new(schema(1)?, schema(2)?, schema(1)?, [7; 32])
+    let from = wallet_header.schema().get();
+    let to = from + 1;
+    let recorded = MigrationJournal::new(schema(from)?, schema(to)?, schema(from)?, [7; 32])
         .ok_or_else(|| "invalid journal".to_owned())?
         .with_progress(StepProgress::new(3, 8).ok_or_else(|| "invalid progress".to_owned())?);
     replace(&wallet, wallet_header, Rebuild::Finished, Some(recorded))
@@ -2375,7 +2383,9 @@ async fn rocksdb_target_reports_unfinished_wallet_step_and_rebuild() -> TestResu
     );
     require_line(
         &render_status(&documents[1]),
-        "Journal:     unfinished blocking step from schema 1 to 2 (floor 1), 3 of 8 units done",
+        &format!(
+            "Journal:     unfinished blocking step from schema {from} to {to} (floor {from}), 3 of 8 units done"
+        ),
     )?;
 
     replace(&wallet, wallet_header, Rebuild::Unfinished, None)

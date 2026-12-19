@@ -4,18 +4,25 @@ on:
   pull_request:
     paths:
       - ".github/workflows/migration-rehearsal.yml"
-      - ".github/actions/setup-rust/**"
+      - ".github/actions/**"
       - ".github/ci-tools.lock"
+      - ".config/nextest.toml"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
+      - "crates/zinder-core/**"
+      - "crates/zinder-canonical-facts/**"
+      - "crates/zinder-wallet-projection/**"
+      - "crates/zinder-runtime/**"
+      - "crates/zinder-testkit/**"
       - "crates/zinder-store/**"
       - "crates/zinder-wallet-rocksdb/**"
       - "crates/zinder-postgres/**"
       - "services/zinder-ingest/**"
       - "services/zinder-wallet-projector/**"
-      - "services/zinder/src/migrate**"
-      - "services/zinder/tests/integration/postgres/migrate.rs"
+      - "services/zinder/**"
+      - "scripts/install-ci-tool.sh"
+      - "scripts/mine-live-regtest.sh"
       - "scripts/rehearse-schema-migration.sh"
       - "deploy/zebra/regtest.toml"
   push:
@@ -30,7 +37,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Swatinem/rust-cache hashes every CARGO_* and RUST* variable into its key.
-# The test cache is shared with ci-pr.yml, so keep this block identical there.
+# Each rehearsal job keeps its own cache saved from main because
+# rehearsal-tests builds with RUSTFLAGS="--cfg zinder_migration_rehearsal" and
+# rehearsal-script populates both target and target/rehearsal.
 env:
   CARGO_TERM_COLOR: always
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -64,7 +73,8 @@ jobs:
       - name: Install Rust
         uses: ./.github/actions/setup-rust
         with:
-          cache-key: test
+          cache-key: rehearsal-tests
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
           tools: cargo-nextest
 
       - name: Run RocksDB and CLI rehearsal tests
@@ -77,6 +87,7 @@ jobs:
           ZINDER_TEST_POSTGRES_DATABASE_URL: postgresql://zinder_bench:zinder_bench_ci_only@127.0.0.1:5432/zinder_bench
         run: |
           RUSTFLAGS="--cfg zinder_migration_rehearsal" cargo nextest run --locked --profile=ci-postgres --ignore-default-filter --run-ignored=all \
+            -p zinder-postgres -p zinder-wallet-projector -p zinder \
             -E '(package(=zinder-postgres) & (test(/schema_upgrade::tests::cursor_continuity::/) | test(/schema_upgrade::tests::wallet::rehearsal::/))) | (package(=zinder-wallet-projector) & test(/runtime::rehearsal::/)) | (package(=zinder) & test(=integration::postgres::migrate::apply_upgrades_the_canonical_store_and_then_the_wallet_schema))'
 
   rehearsal-script:
@@ -90,7 +101,8 @@ jobs:
       - name: Install Rust
         uses: ./.github/actions/setup-rust
         with:
-          cache-key: test
+          cache-key: rehearsal-script
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
           tools: grpcurl
 
       - name: Run schema migration rehearsal script

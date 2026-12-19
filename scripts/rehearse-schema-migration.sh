@@ -345,7 +345,10 @@ rehearse() {
     await_running 60 wallet_at_node_tip || fail "the released projector did not follow the node"
     await_running 60 serves_node_tip || fail "the released reader did not follow the node"
     commits=$(wallet_commits)
-  else canonical=$(dirname "$(find "$data" -name store-header.v1.bin -path '*canonical*' | head -1)"); fi
+  else
+    canonical=$data/canonical
+    [[ -f "$canonical/store-header.v1.bin" ]] || fail "missing canonical store header at $canonical"
+  fi
   local tip derived_before rows total
   tip=$(served_tip)
   capture_reads "$tip" >"$work/$engine-reads-before.json"

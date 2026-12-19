@@ -838,6 +838,12 @@ fn blank_or_placeholder_data_dir_is_rejected_on_either_engine() -> Result<()> {
     Ok(())
 }
 
+fn wallet_binary_schema() -> u16 {
+    zinder_wallet_rocksdb::RocksDbWalletStore::schema_support()
+        .schema()
+        .get()
+}
+
 /// Writes a framed header file under `<data_dir>/<subdir>`.
 fn write_store_header(
     data_dir: &Path,
@@ -848,7 +854,11 @@ fn write_store_header(
 ) -> Result<()> {
     let store = data_dir.join(subdir);
     fs::create_dir_all(&store)?;
-    let mut encoded = framed_header(identity, Network::ZcashRegtest.id(), 1, 1);
+    let schema = match identity {
+        "wallet" => wallet_binary_schema(),
+        _ => binary_schema(),
+    };
+    let mut encoded = framed_header(identity, Network::ZcashRegtest.id(), schema, schema);
     encoded.push(u8::from(rebuild_unfinished));
     encoded.extend_from_slice(journal);
     let mut checksum = Sha256::new();
@@ -915,15 +925,19 @@ fn wallet_and_explorer_presets_report_clean_rocksdb_wallet() -> Result<()> {
             preset,
             data_dir.path(),
         )?)?)?;
+        let canonical_schema = binary_schema();
+        let wallet_schema = wallet_binary_schema();
         for text in [&status, &plan] {
             let sections: Vec<&str> = text.split("\n\n").collect();
             assert_eq!(sections.len(), 2, "{preset:?}:\n{text}");
             ensure!(
-                sections[0].contains("candidate 1.x canonical schema 1"),
+                sections[0].contains(&format!(
+                    "candidate 1.x canonical schema {canonical_schema}"
+                )),
                 "{preset:?}:\n{text}"
             );
             ensure!(
-                sections[1].contains("candidate 1.x wallet schema 1"),
+                sections[1].contains(&format!("candidate 1.x wallet schema {wallet_schema}")),
                 "{preset:?}:\n{text}"
             );
         }
@@ -938,13 +952,15 @@ fn wallet_and_explorer_presets_report_clean_rocksdb_wallet() -> Result<()> {
 #[test]
 fn rocksdb_wallet_unfinished_step_is_visible_without_projector_logs() -> Result<()> {
     let data_dir = tempfile::tempdir()?;
+    let from = wallet_binary_schema();
+    let to = from + 1;
     write_store_header(data_dir.path(), "canonical", "canonical", false, &[])?;
     write_store_header(
         data_dir.path(),
         "wallet",
         "wallet",
         false,
-        &journal_bytes(1, 2, 1, Some((3, 8))),
+        &journal_bytes(from, to, from, Some((3, 8))),
     )?;
     let before = fingerprint(data_dir.path())?;
 
@@ -975,9 +991,9 @@ fn rocksdb_wallet_unfinished_step_is_visible_without_projector_logs() -> Result<
     )?)?)?;
     for text in [&status, &plan] {
         ensure!(
-            text.contains(
-                "unfinished blocking step from schema 1 to 2 (floor 1), 3 of 8 units done"
-            ),
+            text.contains(&format!(
+                "unfinished blocking step from schema {from} to {to} (floor {from}), 3 of 8 units done"
+            )),
             "{text}"
         );
     }
@@ -1016,8 +1032,12 @@ fn rocksdb_wallet_unfinished_rebuild_is_visible_in_status_and_plan() -> Result<(
         Some("wallet"),
         data_dir.path(),
     )?)?)?;
+    let wallet_schema = wallet_binary_schema();
     for text in [&status, &plan] {
-        ensure!(text.contains("candidate 1.x wallet schema 1"), "{text}");
+        ensure!(
+            text.contains(&format!("candidate 1.x wallet schema {wallet_schema}")),
+            "{text}"
+        );
         ensure!(
             text.contains("Outcome:     pending (REBUILD_REQUIRED)"),
             "{text}"
@@ -1033,13 +1053,14 @@ fn rocksdb_wallet_unfinished_rebuild_is_visible_in_status_and_plan() -> Result<(
 #[test]
 fn light_wallet_preset_omits_rocksdb_wallet_even_when_unfinished() -> Result<()> {
     let data_dir = tempfile::tempdir()?;
+    let from = wallet_binary_schema();
     write_store_header(data_dir.path(), "canonical", "canonical", false, &[])?;
     write_store_header(
         data_dir.path(),
         "wallet",
         "wallet",
         true,
-        &journal_bytes(1, 2, 1, Some((1, 4))),
+        &journal_bytes(from, from + 1, from, Some((1, 4))),
     )?;
     // Invalid wallet.path must also be ignored under `light-wallet`.
     let mut command = Command::new(zinder_testkit::bin_exe!("zinder"));

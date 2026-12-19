@@ -3885,6 +3885,10 @@ mod tests {
         assert!(evidence.tree_state_checkpoint_logical_bytes > 0);
         let checked_family_logical_bytes = [
             evidence.block_header_logical_bytes,
+            #[cfg(zinder_migration_rehearsal)]
+            crate::canonical_store::rehearsal_step::summary_logical_bytes(
+                evidence.block_header_count,
+            )?,
             evidence.block_hash_index_logical_bytes,
             evidence.settled_segment_index_logical_bytes,
             evidence.live_tail_block_logical_bytes,
