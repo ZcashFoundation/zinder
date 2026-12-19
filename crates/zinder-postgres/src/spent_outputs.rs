@@ -18,10 +18,8 @@ use std::{collections::HashMap, ops::ControlFlow, time::Duration};
 
 use tokio::runtime::Handle;
 use tokio_postgres::{Transaction, types::Type};
-use zinder_core::{
-    BlockHash, BlockHeight, BlockHeightRange, CanonicalBlockFacts, TransactionId,
-    TransactionLocation,
-};
+use zinder_canonical_facts::CanonicalBlockFacts;
+use zinder_core::{BlockHash, BlockHeight, BlockHeightRange, TransactionId, TransactionLocation};
 use zinder_store::{
     CanonicalStoreError, SPENT_OUTPUT_READ_BATCH_BLOCKS, SpentOutputBlockVisitor,
     SpentOutputCommit, SpentOutputRecordRow, SpentOutputRun, SpentOutputSource,

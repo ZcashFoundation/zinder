@@ -730,12 +730,34 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The public API check compares the tested commit with its first parent.
+          fetch-depth: 2
 
       - name: Install Rust
         uses: ./.github/actions/setup-rust
         with:
+          tools: cargo-semver-checks
           cache-key: sdk
           save-cache: ${{ github.ref == 'refs/heads/main' }}
+
+      # Compare a pull request merge with its base branch, a push with its
+      # previous tip on main (even for multi-commit pushes), and anything else
+      # with its first parent.
+      - name: Check public Rust API compatibility
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_BEFORE: ${{ github.event.before }}
+        run: |
+          if [[ "$EVENT_NAME" == "push" && -n "$EVENT_BEFORE" && "$EVENT_BEFORE" != "0000000000000000000000000000000000000000" ]]; then
+            if ! git cat-file -e "${EVENT_BEFORE}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "$EVENT_BEFORE"
+            fi
+            base_rev="$EVENT_BEFORE"
+          else
+            base_rev="$(git rev-parse HEAD^1)"
+          fi
+          scripts/check-public-api.sh "$base_rev"
 
       - name: Check the domain-only SDK and offline proof verification for WebAssembly
         run: |

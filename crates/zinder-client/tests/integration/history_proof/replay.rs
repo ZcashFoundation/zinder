@@ -154,7 +154,7 @@ impl UnaryService<chain::ServerInfoRequest> for Replay {
             capabilities::CHAIN_READ_VISIBLE_TIP_PIN_V1.to_owned(),
         ];
         if !self.omit_state {
-            supported.push(capabilities::CHAIN_READ_TREE_STATE_AT_HEIGHT_V2.to_owned());
+            supported.push(capabilities::CHAIN_READ_TREE_STATE_AT_HEIGHT_V1.to_owned());
         }
         ready(Ok(Response::new(chain::ServerInfoResponse {
             info: Some(chain::IndexServerInfo {

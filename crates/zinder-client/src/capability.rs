@@ -2,25 +2,24 @@
 //! services.
 
 use zinder_proto::capabilities::{
-    CHAIN_BROADCAST_TRANSACTION_V1, CHAIN_EVENTS_CHAIN_V1, CHAIN_EVENTS_MEMPOOL_V3,
+    CHAIN_BROADCAST_TRANSACTION_V1, CHAIN_EVENTS_CHAIN_V1, CHAIN_EVENTS_MEMPOOL_V1,
     CHAIN_EVENTS_RESUME_POINT_V1, CHAIN_FOLLOW_BLOCKS_V1, CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1,
-    CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1, CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V2,
-    CHAIN_READ_COMPACT_BLOCK_RANGE_V2, CHAIN_READ_COMPACT_BLOCK_RANGE_V3,
-    CHAIN_READ_COMPACT_BLOCK_WITNESSES_V1, CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1,
-    CHAIN_READ_CONSENSUS_HEADER_V1, CHAIN_READ_DATA_COVERAGE_V1, CHAIN_READ_FULL_BLOCK_AT_V1,
-    CHAIN_READ_FULL_BLOCK_RANGE_V1, CHAIN_READ_HISTORY_PROOF_V1,
-    CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1, CHAIN_READ_NETWORK_UPGRADE_SCHEDULE_V1,
-    CHAIN_READ_SERVER_INFO_V2, CHAIN_READ_SETTLED_TIP_BLOCK_V1, CHAIN_READ_STANDARD_FEE_V1,
+    CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1, CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V1,
+    CHAIN_READ_COMPACT_BLOCK_RANGE_V1, CHAIN_READ_COMPACT_BLOCK_WITNESSES_V1,
+    CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1, CHAIN_READ_CONSENSUS_HEADER_V1,
+    CHAIN_READ_DATA_COVERAGE_V1, CHAIN_READ_FULL_BLOCK_AT_V1, CHAIN_READ_FULL_BLOCK_RANGE_V1,
+    CHAIN_READ_HISTORY_PROOF_V1, CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
+    CHAIN_READ_NETWORK_UPGRADE_SCHEDULE_V1, CHAIN_READ_SERVER_INFO_V1,
+    CHAIN_READ_SETTLED_TIP_BLOCK_V1, CHAIN_READ_STANDARD_FEE_V1,
     CHAIN_READ_SUBTREE_ROOTS_IN_RANGE_V1, CHAIN_READ_SUBTREE_ROOTS_IRONWOOD_V1,
-    CHAIN_READ_TRANSACTION_BY_ID_V3, CHAIN_READ_TRANSACTION_BYTES_V1,
-    CHAIN_READ_TRANSACTION_BYTES_V2, CHAIN_READ_TRANSACTION_STATUS_V1,
-    CHAIN_READ_TREE_STATE_AT_HEIGHT_V2, CHAIN_READ_VISIBLE_TIP_BLOCK_V1,
-    CHAIN_READ_VISIBLE_TIP_PIN_V1, CHAIN_READ_WIDE_COMPACT_BLOCK_RANGE_V1,
-    CHAIN_SNAPSHOT_MEMPOOL_V4, WALLET_ADDRESS_TRANSPARENT_BALANCES_V2,
-    WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2, WALLET_ADDRESS_TRANSPARENT_HISTORY_V2,
-    WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUT_TX_INDEX_V1,
-    WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2, WALLET_EVENTS_TRANSPARENT_ADDRESS_CHAIN_V1,
-    WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2,
+    CHAIN_READ_TRANSACTION_BY_ID_V1, CHAIN_READ_TRANSACTION_BYTES_V1,
+    CHAIN_READ_TRANSACTION_STATUS_V1, CHAIN_READ_TREE_STATE_AT_HEIGHT_V1,
+    CHAIN_READ_VISIBLE_TIP_BLOCK_V1, CHAIN_READ_VISIBLE_TIP_PIN_V1,
+    CHAIN_READ_WIDE_COMPACT_BLOCK_RANGE_V1, CHAIN_SNAPSHOT_MEMPOOL_V1,
+    WALLET_ADDRESS_TRANSPARENT_BALANCES_V1, WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V1,
+    WALLET_ADDRESS_TRANSPARENT_HISTORY_V1, WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUT_TX_INDEX_V1,
+    WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V1, WALLET_EVENTS_TRANSPARENT_ADDRESS_CHAIN_V1,
+    WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1,
 };
 
 /// A capability advertised by a Zinder `ChainIndex` or `WalletIndex` endpoint.
@@ -47,7 +46,8 @@ pub enum Capability {
     HistoryProof,
     /// Complementary transaction digests for authenticated shielded scans.
     CompactBlockWitnesses,
-    /// Stream of compact blocks over a bounded range.
+    /// Stream of compact blocks over a bounded range, ascending or
+    /// descending, with optional pool selection.
     CompactBlockRange,
     /// Ironwood fields in compact block responses.
     CompactBlockIronwood,
@@ -67,19 +67,9 @@ pub enum Capability {
     ///
     /// A store without transaction bodies advertises this only while its
     /// node is a verified archive, so it can appear or disappear while the
-    /// server runs. Require it when you read it from `ServerInfo` per
-    /// request. To check once and rely on bytes for the rest of the process,
-    /// require [`Self::TransactionBytesForProcessLifetime`] instead.
+    /// server runs. Read it from a fresh `ServerInfo` before each request
+    /// instead of caching it.
     TransactionBytes,
-    /// Raw bytes for every mined transaction on [`Self::Transaction`] for the
-    /// life of the server process.
-    ///
-    /// Only a store that retains every transaction body advertises this, and
-    /// always together with [`Self::TransactionBytes`]. Require it when the
-    /// client checks capabilities once and caches the answer for its process
-    /// lifetime, such as a wallet backend that preflights an archive store at
-    /// startup.
-    TransactionBytesForProcessLifetime,
     /// Transparent unspent outputs for one address.
     TransparentAddressUnspentOutputs,
     /// Position of the creating transaction inside its block on every
@@ -116,8 +106,6 @@ pub enum Capability {
     /// The activation table answered with the chain view of the epoch it was
     /// read from. [`crate::ChainIndex::network_upgrade_schedule`] requires it.
     NetworkUpgradeSchedule,
-    /// Descending or pool-filtered compact block ranges.
-    CompactBlockScan,
     /// Compact block ranges of any width up to the visible tip in one call.
     WideCompactBlockRange,
     /// Epoch pins by visible tip, which every reader of the network can
@@ -144,50 +132,48 @@ impl Capability {
     pub fn as_str(&self) -> &str {
         match self {
             Self::Broadcast => CHAIN_BROADCAST_TRANSACTION_V1,
-            Self::ServerInfo => CHAIN_READ_SERVER_INFO_V2,
+            Self::ServerInfo => CHAIN_READ_SERVER_INFO_V1,
             Self::VisibleTipBlock => CHAIN_READ_VISIBLE_TIP_BLOCK_V1,
             Self::SettledTipBlock => CHAIN_READ_SETTLED_TIP_BLOCK_V1,
             Self::BlockIdBySelector => CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1,
-            Self::CompactBlockRange => CHAIN_READ_COMPACT_BLOCK_RANGE_V2,
-            Self::CompactBlockIronwood => CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V2,
+            Self::CompactBlockRange => CHAIN_READ_COMPACT_BLOCK_RANGE_V1,
+            Self::CompactBlockIronwood => CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V1,
             Self::ConsensusHeader => CHAIN_READ_CONSENSUS_HEADER_V1,
             Self::HistoryProof => CHAIN_READ_HISTORY_PROOF_V1,
             Self::CompactBlockWitnesses => CHAIN_READ_COMPACT_BLOCK_WITNESSES_V1,
-            Self::TreeState => CHAIN_READ_TREE_STATE_AT_HEIGHT_V2,
+            Self::TreeState => CHAIN_READ_TREE_STATE_AT_HEIGHT_V1,
             Self::SubtreeRoots => CHAIN_READ_SUBTREE_ROOTS_IN_RANGE_V1,
             Self::SubtreeRootsIronwood => CHAIN_READ_SUBTREE_ROOTS_IRONWOOD_V1,
-            Self::Transaction => CHAIN_READ_TRANSACTION_BY_ID_V3,
+            Self::Transaction => CHAIN_READ_TRANSACTION_BY_ID_V1,
             Self::TransactionStatus => CHAIN_READ_TRANSACTION_STATUS_V1,
-            Self::TransactionBytes => CHAIN_READ_TRANSACTION_BYTES_V2,
-            Self::TransactionBytesForProcessLifetime => CHAIN_READ_TRANSACTION_BYTES_V1,
-            Self::TransparentAddressUnspentOutputs => WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2,
+            Self::TransactionBytes => CHAIN_READ_TRANSACTION_BYTES_V1,
+            Self::TransparentAddressUnspentOutputs => WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V1,
             Self::TransparentUnspentOutputTxIndex => {
                 WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUT_TX_INDEX_V1
             }
-            Self::TransparentAddressHistory => WALLET_ADDRESS_TRANSPARENT_HISTORY_V2,
+            Self::TransparentAddressHistory => WALLET_ADDRESS_TRANSPARENT_HISTORY_V1,
             Self::TransparentOutpointSpendStatus => {
-                WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2
+                WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1
             }
             Self::ChainEvents => CHAIN_EVENTS_CHAIN_V1,
             Self::ChainEventsResumePoint => CHAIN_EVENTS_RESUME_POINT_V1,
             Self::TransparentAddressChainEvents => WALLET_EVENTS_TRANSPARENT_ADDRESS_CHAIN_V1,
             Self::FollowBlocks => CHAIN_FOLLOW_BLOCKS_V1,
-            Self::MempoolSnapshot => CHAIN_SNAPSHOT_MEMPOOL_V4,
-            Self::MempoolEvents => CHAIN_EVENTS_MEMPOOL_V3,
+            Self::MempoolSnapshot => CHAIN_SNAPSHOT_MEMPOOL_V1,
+            Self::MempoolEvents => CHAIN_EVENTS_MEMPOOL_V1,
             Self::ChainValuePools => CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
             Self::FullBlock => CHAIN_READ_FULL_BLOCK_AT_V1,
             Self::FullBlockRange => CHAIN_READ_FULL_BLOCK_RANGE_V1,
             Self::NetworkUpgradeActivations => CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
             Self::NetworkUpgradeSchedule => CHAIN_READ_NETWORK_UPGRADE_SCHEDULE_V1,
-            Self::CompactBlockScan => CHAIN_READ_COMPACT_BLOCK_RANGE_V3,
             Self::WideCompactBlockRange => CHAIN_READ_WIDE_COMPACT_BLOCK_RANGE_V1,
             Self::VisibleTipPin => CHAIN_READ_VISIBLE_TIP_PIN_V1,
             Self::DataCoverage => CHAIN_READ_DATA_COVERAGE_V1,
             Self::CompactNullifierRange => CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1,
             Self::StandardFee => CHAIN_READ_STANDARD_FEE_V1,
-            Self::TransparentAddressBalances => WALLET_ADDRESS_TRANSPARENT_BALANCES_V2,
+            Self::TransparentAddressBalances => WALLET_ADDRESS_TRANSPARENT_BALANCES_V1,
             Self::TransparentAddressesUnspentOutputs => {
-                WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2
+                WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V1
             }
             Self::Unknown(capability) => capability,
         }
@@ -197,49 +183,47 @@ impl Capability {
     pub(crate) fn from_wire_name(capability: String) -> Self {
         match capability.as_str() {
             CHAIN_BROADCAST_TRANSACTION_V1 => Self::Broadcast,
-            CHAIN_READ_SERVER_INFO_V2 => Self::ServerInfo,
+            CHAIN_READ_SERVER_INFO_V1 => Self::ServerInfo,
             CHAIN_READ_VISIBLE_TIP_BLOCK_V1 => Self::VisibleTipBlock,
             CHAIN_READ_SETTLED_TIP_BLOCK_V1 => Self::SettledTipBlock,
             CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1 => Self::BlockIdBySelector,
-            CHAIN_READ_COMPACT_BLOCK_RANGE_V2 => Self::CompactBlockRange,
-            CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V2 => Self::CompactBlockIronwood,
+            CHAIN_READ_COMPACT_BLOCK_RANGE_V1 => Self::CompactBlockRange,
+            CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V1 => Self::CompactBlockIronwood,
             CHAIN_READ_CONSENSUS_HEADER_V1 => Self::ConsensusHeader,
             CHAIN_READ_HISTORY_PROOF_V1 => Self::HistoryProof,
             CHAIN_READ_COMPACT_BLOCK_WITNESSES_V1 => Self::CompactBlockWitnesses,
-            CHAIN_READ_TREE_STATE_AT_HEIGHT_V2 => Self::TreeState,
+            CHAIN_READ_TREE_STATE_AT_HEIGHT_V1 => Self::TreeState,
             CHAIN_READ_SUBTREE_ROOTS_IN_RANGE_V1 => Self::SubtreeRoots,
             CHAIN_READ_SUBTREE_ROOTS_IRONWOOD_V1 => Self::SubtreeRootsIronwood,
-            CHAIN_READ_TRANSACTION_BY_ID_V3 => Self::Transaction,
+            CHAIN_READ_TRANSACTION_BY_ID_V1 => Self::Transaction,
             CHAIN_READ_TRANSACTION_STATUS_V1 => Self::TransactionStatus,
-            CHAIN_READ_TRANSACTION_BYTES_V2 => Self::TransactionBytes,
-            CHAIN_READ_TRANSACTION_BYTES_V1 => Self::TransactionBytesForProcessLifetime,
-            WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2 => Self::TransparentAddressUnspentOutputs,
+            CHAIN_READ_TRANSACTION_BYTES_V1 => Self::TransactionBytes,
+            WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V1 => Self::TransparentAddressUnspentOutputs,
             WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUT_TX_INDEX_V1 => {
                 Self::TransparentUnspentOutputTxIndex
             }
-            WALLET_ADDRESS_TRANSPARENT_HISTORY_V2 => Self::TransparentAddressHistory,
-            WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2 => {
+            WALLET_ADDRESS_TRANSPARENT_HISTORY_V1 => Self::TransparentAddressHistory,
+            WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1 => {
                 Self::TransparentOutpointSpendStatus
             }
             CHAIN_EVENTS_CHAIN_V1 => Self::ChainEvents,
             CHAIN_EVENTS_RESUME_POINT_V1 => Self::ChainEventsResumePoint,
             WALLET_EVENTS_TRANSPARENT_ADDRESS_CHAIN_V1 => Self::TransparentAddressChainEvents,
             CHAIN_FOLLOW_BLOCKS_V1 => Self::FollowBlocks,
-            CHAIN_SNAPSHOT_MEMPOOL_V4 => Self::MempoolSnapshot,
-            CHAIN_EVENTS_MEMPOOL_V3 => Self::MempoolEvents,
+            CHAIN_SNAPSHOT_MEMPOOL_V1 => Self::MempoolSnapshot,
+            CHAIN_EVENTS_MEMPOOL_V1 => Self::MempoolEvents,
             CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1 => Self::ChainValuePools,
             CHAIN_READ_FULL_BLOCK_AT_V1 => Self::FullBlock,
             CHAIN_READ_FULL_BLOCK_RANGE_V1 => Self::FullBlockRange,
             CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1 => Self::NetworkUpgradeActivations,
             CHAIN_READ_NETWORK_UPGRADE_SCHEDULE_V1 => Self::NetworkUpgradeSchedule,
-            CHAIN_READ_COMPACT_BLOCK_RANGE_V3 => Self::CompactBlockScan,
             CHAIN_READ_WIDE_COMPACT_BLOCK_RANGE_V1 => Self::WideCompactBlockRange,
             CHAIN_READ_VISIBLE_TIP_PIN_V1 => Self::VisibleTipPin,
             CHAIN_READ_DATA_COVERAGE_V1 => Self::DataCoverage,
             CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1 => Self::CompactNullifierRange,
             CHAIN_READ_STANDARD_FEE_V1 => Self::StandardFee,
-            WALLET_ADDRESS_TRANSPARENT_BALANCES_V2 => Self::TransparentAddressBalances,
-            WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2 => {
+            WALLET_ADDRESS_TRANSPARENT_BALANCES_V1 => Self::TransparentAddressBalances,
+            WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V1 => {
                 Self::TransparentAddressesUnspentOutputs
             }
             _ => Self::Unknown(capability),
@@ -263,20 +247,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn transaction_bytes_strings_parse_to_typed_variants_and_back() {
-        for (wire_name, expected) in [
-            (
-                CHAIN_READ_TRANSACTION_BYTES_V2,
-                Capability::TransactionBytes,
-            ),
-            (
-                CHAIN_READ_TRANSACTION_BYTES_V1,
-                Capability::TransactionBytesForProcessLifetime,
-            ),
-        ] {
-            let parsed = Capability::from_wire_name(wire_name.to_owned());
-            assert_eq!(parsed, expected);
-            assert_eq!(parsed.as_str(), wire_name);
-        }
+    fn transaction_bytes_string_parses_to_its_typed_variant_and_back() {
+        let parsed = Capability::from_wire_name(CHAIN_READ_TRANSACTION_BYTES_V1.to_owned());
+        assert_eq!(parsed, Capability::TransactionBytes);
+        assert_eq!(parsed.as_str(), CHAIN_READ_TRANSACTION_BYTES_V1);
     }
 }

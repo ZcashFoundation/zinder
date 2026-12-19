@@ -11,10 +11,8 @@ use std::{
 };
 
 use rust_rocksdb::{IteratorMode, WriteBatch, WriteOptions};
-use zinder_core::{
-    BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFactsSequenceDigest, TransactionId,
-    TransparentLockHash, ValidatedCanonicalBlockReplay,
-};
+use zinder_canonical_facts::{CanonicalBlockFactsSequenceDigest, ValidatedCanonicalBlockReplay};
+use zinder_core::{BlockHeight, BlockHeightRange, BlockId, TransactionId, TransparentLockHash};
 use zinder_store::{
     BoundedRocksDbOpen, CanonicalEventFence, CanonicalEventKind, CanonicalRetainedEvent,
     CanonicalStoreError, MAX_CANONICAL_INCREMENTAL_REPLAY_BLOCKS,
@@ -1747,19 +1745,20 @@ mod tests {
         statistics::Ticker,
     };
     use tempfile::TempDir;
-    use zinder_core::{
-        BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
+    use zinder_canonical_facts::{
         CanonicalBlockFacts, CanonicalBlockFactsDigest, CanonicalBlockFactsDigestVersion,
         CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
-        CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts, ChainTipMetadata,
+        CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts, SerializedBytesDigest,
+        encode_canonical_block_replay,
+    };
+    use zinder_core::{
+        BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, ChainTipMetadata,
         CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontiers, CompactBlock,
         CompactChainMetadata, ConsensusBranchId, LockTime, Network, NetworkUpgradeActivation,
-        NetworkUpgradeActivations, PrivacyShape, SerializedBytesDigest, TransactionComponentCounts,
-        TransactionId, TransactionIntrinsicValueBalances, TransactionPublicFacts,
-        TransactionVersion, TransparentInputFact, TransparentInputKind, TransparentLock,
-        TransparentLockHash, TransparentOutPoint, TransparentOutputFact,
-        TransparentUtxoSetCommitment, UnixTimestampMillis, UnsupportedSection,
-        encode_canonical_block_replay,
+        NetworkUpgradeActivations, PrivacyShape, TransactionComponentCounts, TransactionId,
+        TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
+        TransparentInputFact, TransparentInputKind, TransparentLock, TransparentLockHash,
+        TransparentOutPoint, TransparentOutputFact, UnixTimestampMillis, UnsupportedSection,
     };
     use zinder_store::{
         CanonicalBaselinePublication, CanonicalBuildBlock, CanonicalEventFence,
@@ -1770,6 +1769,7 @@ mod tests {
         build_block_based_table_factory, open_bounded_rocksdb,
     };
     use zinder_testkit::process_crash;
+    use zinder_wallet_projection::TransparentUtxoSetCommitment;
     use zinder_wallet_projection::{
         StoredWalletSpentOutput, StoredWalletUnspentOutput, WALLET_STORE_CONTROL_KEY,
         WalletAddressUnspentOutputKey, WalletBlockHash, WalletCanonicalSourceIdentity,
@@ -2747,7 +2747,7 @@ mod tests {
         parent_hash: [u8; 32],
         block_hash: [u8; 32],
         is_tip: bool,
-    ) -> Result<CanonicalBuildBlock, zinder_core::CanonicalBlockReplayEncodeError> {
+    ) -> Result<CanonicalBuildBlock, zinder_canonical_facts::CanonicalBlockReplayEncodeError> {
         checkpointed_build_block_with_transactions(
             height,
             parent_hash,
@@ -2763,7 +2763,7 @@ mod tests {
         block_hash: [u8; 32],
         is_tip: bool,
         transactions: Vec<CanonicalTransactionFacts>,
-    ) -> Result<CanonicalBuildBlock, zinder_core::CanonicalBlockReplayEncodeError> {
+    ) -> Result<CanonicalBuildBlock, zinder_canonical_facts::CanonicalBlockReplayEncodeError> {
         let block_height = BlockHeight::new(height);
         let block_hash = BlockHash::from_bytes(block_hash);
         let facts = CanonicalBlockFacts {

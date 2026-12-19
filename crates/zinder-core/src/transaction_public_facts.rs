@@ -159,6 +159,18 @@ pub enum UnsupportedSection {
     FutureShieldedProtocol,
 }
 
+impl UnsupportedSection {
+    /// Returns the number that names this marker in Zinder's durable
+    /// encodings. A marker keeps its number for as long as it exists.
+    #[must_use]
+    pub const fn stored_code(self) -> u8 {
+        match self {
+            Self::FutureVersionHeader => 1,
+            Self::FutureShieldedProtocol => 2,
+        }
+    }
+}
+
 /// Component counts feeding [`classify_privacy_shape`] and the wire surface.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TransactionComponentCounts {

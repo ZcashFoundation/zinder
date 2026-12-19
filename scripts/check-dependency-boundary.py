@@ -54,6 +54,7 @@ PACKAGES = {
     "zinder-client": (PUBLISHED, None),
     "zinder-core": (PUBLISHED, None),
     "zinder-proto": (PUBLISHED, None),
+    "zinder-canonical-facts": (CORE, None),
     "zinder-postgres": (CORE, None),
     "zinder-rocksdb-bulk-load": (CORE, None),
     "zinder-runtime": (CORE, None),

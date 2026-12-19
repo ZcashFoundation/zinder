@@ -20,7 +20,7 @@ use zinder_core::wire::{
     decode_rpc_transaction_id_hex, encode_internal_transaction_id, encode_rpc_block_hash_hex,
 };
 use zinder_core::{BlockHash, BlockHeight, ChainEpochId, TransactionId};
-use zinder_proto::capabilities::EXPLORER_TRANSACTION_HISTORY_V2;
+use zinder_proto::capabilities::EXPLORER_TRANSACTION_HISTORY_V1;
 use zinder_proto::v1::chain::chain_index_client::ChainIndexClient;
 use zinder_proto::v1::explorer::{
     ShieldedProtocol, TransactionFeesRecord, TransactionHistoryCountScope,
@@ -62,10 +62,6 @@ pub(crate) enum TransactionHistoryMaterializedViewReadiness {
 }
 
 impl TransactionHistoryMaterializedViewReadiness {
-    pub(crate) const fn is_available(self) -> bool {
-        matches!(self, Self::Available(_))
-    }
-
     pub(crate) fn require_available(
         self,
     ) -> Result<(), TransactionHistoryMaterializedViewReadError> {
@@ -281,7 +277,7 @@ pub(crate) async fn transaction_history(
         context.upstream_observation_cache,
         build_explorer_freshness(
             context.materialized_view_store,
-            EXPLORER_TRANSACTION_HISTORY_V2,
+            EXPLORER_TRANSACTION_HISTORY_V1,
             Some(chain_epoch),
             0,
         )?,
@@ -1286,7 +1282,7 @@ mod tests {
             coverage: None,
         };
         explorer_store.put_consumer_state(TRANSACTION_HISTORY_CONSUMER_NAME, partial_state)?;
-        assert!(explorer_reader.readiness()?.is_available());
+        explorer_reader.readiness()?.require_available()?;
 
         let checkpoint_state = MaterializedViewState {
             revision: 2,
@@ -1298,7 +1294,7 @@ mod tests {
             ..partial_state
         };
         explorer_store.put_consumer_state(TRANSACTION_HISTORY_CONSUMER_NAME, checkpoint_state)?;
-        assert!(explorer_reader.readiness()?.is_available());
+        explorer_reader.readiness()?.require_available()?;
         assert!(!full_history_coverage(checkpoint_state));
 
         let complete_state = MaterializedViewState {
@@ -1311,7 +1307,7 @@ mod tests {
             ..partial_state
         };
         explorer_store.put_consumer_state(TRANSACTION_HISTORY_CONSUMER_NAME, complete_state)?;
-        assert!(explorer_reader.readiness()?.is_available());
+        explorer_reader.readiness()?.require_available()?;
         assert!(full_history_coverage(complete_state));
         Ok(())
     }

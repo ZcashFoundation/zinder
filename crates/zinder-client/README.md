@@ -184,8 +184,8 @@ async fn scan_orchard_downward<T: ChainIndex>(index: &T) -> Result<(), IndexerEr
 }
 ```
 
-A descending or pool-filtered block scan needs a server that advertises
-`chain.read.compact_block_range_v3`, and a nullifier scan needs
+A block scan needs a server that advertises
+`chain.read.compact_block_range_v1`, and a nullifier scan needs
 `chain.read.compact_nullifier_range_v1`. Without the capability, the remote
 client fails the call with `IndexerError::FailedPrecondition` before it opens
 the scan.
@@ -193,7 +193,7 @@ the scan.
 ## Verify a tree state under a trusted block
 
 Enable the `history-proofs` feature and use a native endpoint that advertises
-`chain.read.history_proof_v1`, `chain.read.tree_state_at_height_v2`, and
+`chain.read.history_proof_v1`, `chain.read.tree_state_at_height_v1`, and
 `chain.read.visible_tip_pin_v1`. Obtain a later block's height and hash from an
 independent source your wallet trusts. On Mainnet, the first provable block
 is Heartwood at height 903,000. The header at 903,001 commits to that block.
@@ -313,7 +313,7 @@ use zinder_client::{Capability, CapabilityDescriptor, ChainIndex, IndexerError, 
 
 async fn can_scan_descending(index: &RemoteChainIndex) -> Result<bool, IndexerError> {
     let server_info = index.server_info().await?;
-    Ok(server_info.supports(Capability::CompactBlockScan))
+    Ok(server_info.supports(Capability::CompactBlockRange))
 }
 ```
 

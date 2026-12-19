@@ -1,9 +1,10 @@
-use zinder_core::{ChainEpoch, ChainEpochId, TransactionId, TransparentUtxoSetCommitment};
+use zinder_core::{ChainEpoch, ChainEpochId, TransactionId};
 use zinder_postgres::{
     CANONICAL_SCHEMA_FORMAT_VERSION_U16, CANONICAL_SCHEMA_REPLAY_CONTRACT,
     PostgresCanonicalSnapshot, PostgresSnapshotInvalidation, PostgresWriterFenceStatus,
 };
 use zinder_store::{CanonicalEventFence, EncodedCompactBlockRangeRequest};
+use zinder_wallet_projection::TransparentUtxoSetCommitment;
 use zinder_wallet_projection::{
     WalletCanonicalSourceIdentity, WalletProjectionAccumulator, WalletProjectionFamilyRowCounts,
     WalletProjectionReadyEvidence, WalletProjectionSourcePosition, WalletUtxoSetSummary,
@@ -389,10 +390,10 @@ async fn a_historical_epoch_whose_events_were_pruned_is_refused() -> Result<()> 
 }
 
 fn full_digest_from_digests(
-    digests: &[zinder_core::CanonicalBlockFactsDigest],
-) -> Result<zinder_core::CanonicalBlockFactsSequenceDigest> {
-    let mut builder = zinder_core::CanonicalBlockFactsSequenceDigestBuilder::new(
-        zinder_core::CanonicalBlockFactsSequenceDigestVersion::V1,
+    digests: &[zinder_canonical_facts::CanonicalBlockFactsDigest],
+) -> Result<zinder_canonical_facts::CanonicalBlockFactsSequenceDigest> {
+    let mut builder = zinder_canonical_facts::CanonicalBlockFactsSequenceDigestBuilder::new(
+        zinder_canonical_facts::CanonicalBlockFactsSequenceDigestVersion::V1,
     );
     for &digest in digests {
         builder.try_append(digest)?;
@@ -420,7 +421,7 @@ async fn read_catalog_end_digest(
 fn wallet_source_with_digest(
     fence: CanonicalEventFence,
     epoch: ChainEpoch,
-    digest: zinder_core::CanonicalBlockFactsSequenceDigest,
+    digest: zinder_canonical_facts::CanonicalBlockFactsSequenceDigest,
 ) -> WalletCanonicalSourceIdentity {
     let mut evidence = wallet_ready_evidence_at(fence, epoch);
     evidence.source_sequence_digest = digest;
@@ -434,7 +435,7 @@ async fn build_unsealed_e1_baseline(
 ) -> Result<(
     PostgresCanonicalWriter,
     zinder_store::CanonicalEventFence,
-    Vec<zinder_core::CanonicalBlockFactsDigest>,
+    Vec<zinder_canonical_facts::CanonicalBlockFactsDigest>,
 )> {
     let mut chain = build_synthetic_chain(activations.network(), 4, 9, false)?;
     let block_digests: Vec<_> = chain

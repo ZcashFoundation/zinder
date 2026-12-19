@@ -65,7 +65,7 @@ Drafts run lightweight checks and report `draft checks`. Marking a PR ready
 selects checks from the complete merge diff, including the applicable
 archive, CPU parity, live, node parity, and macOS Darkside jobs.
 Tools such as `cargo-nextest`, `cargo-deny`, `cargo-machete`, `cargo-llvm-cov`,
-and `cargo-mutants` are never compiled from source in CI. `scripts/install-ci-tool.sh <name>`
+`cargo-mutants`, and `cargo-semver-checks` are never compiled from source in CI. `scripts/install-ci-tool.sh <name>`
 installs the prebuilt release asset pinned in `.github/ci-tools.lock` after
 verifying its sha256; change a tool's version, URL, and checksum together
 there. Every external action, including those in `.github/actions/`, is pinned

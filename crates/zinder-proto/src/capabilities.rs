@@ -10,10 +10,10 @@
 //! protocol contract is in the [capabilities
 //! reference](../../docs/reference/capabilities.md).
 //!
-//! Capability naming follows `domain.subdomain.capability_name_v{N}`.
-//! Versioned suffixes are part of the capability identity; a `_v2`
-//! capability is a separate string from its `_v1` predecessor and may
-//! coexist during a deprecation window.
+//! Capability naming follows `domain.subdomain.capability_name_v{N}`. The
+//! suffix is part of the capability identity, and every capability is at
+//! `_v1`. A later `_v2` would be a separate string that can coexist with its
+//! predecessor during a deprecation window.
 
 use crate::v1::chain::IndexServerInfo;
 use crate::v1::explorer::ExplorerServerInfo;
@@ -34,19 +34,17 @@ pub const CHAIN_READ_HISTORY_PROOF_V1: &str = "chain.read.history_proof_v1";
 /// Evidence for shielded compact scans under a caller-selected anchor.
 pub const CHAIN_READ_COMPACT_BLOCK_WITNESSES_V1: &str = "chain.read.compact_block_witnesses_v1";
 /// Capability advertised for `ChainIndex.CompactBlock`.
-pub const CHAIN_READ_COMPACT_BLOCK_AT_V2: &str = "chain.read.compact_block_at_v2";
+pub const CHAIN_READ_COMPACT_BLOCK_AT_V1: &str = "chain.read.compact_block_at_v1";
 /// Capability advertised for `ChainIndex.CompactBlocksInRange`.
 ///
-/// Since contract revision 7, the stream sends one leading `ChainView` header
-/// and then one bare compact block per requested height.
-pub const CHAIN_READ_COMPACT_BLOCK_RANGE_V2: &str = "chain.read.compact_block_range_v2";
-/// Descending ranges and pool selection on `ChainIndex.CompactBlocksInRange`.
-pub const CHAIN_READ_COMPACT_BLOCK_RANGE_V3: &str = "chain.read.compact_block_range_v3";
+/// The stream sends one leading `ChainView` header and then one bare compact
+/// block per requested height, in ascending or descending order, with the
+/// shielded pools the request selects.
+pub const CHAIN_READ_COMPACT_BLOCK_RANGE_V1: &str = "chain.read.compact_block_range_v1";
 /// Ranges of any width up to the visible tip on
 /// `ChainIndex.CompactBlocksInRange`.
 ///
-/// Since contract revision 17, one call streams every requested height of
-/// retained history. Heights at or below the header epoch's settled tip are
+/// One call streams every requested height of retained history. Heights at or below the header epoch's settled tip are
 /// immutable and are read from whichever serving view is current; heights
 /// above it must match the block hashes the header epoch served, or the
 /// stream ends with `CHAIN_EPOCH_PIN_UNAVAILABLE` after the blocks it has
@@ -83,10 +81,10 @@ pub const CHAIN_READ_STANDARD_FEE_V1: &str = "chain.read.standard_fee_v1";
 /// Capability advertised for `WalletIndex.TransparentAddressBalances`.
 ///
 /// Address text may name a script address or a post-quantum key.
-pub const WALLET_ADDRESS_TRANSPARENT_BALANCES_V2: &str = "wallet.address.transparent_balances_v2";
+pub const WALLET_ADDRESS_TRANSPARENT_BALANCES_V1: &str = "wallet.address.transparent_balances_v1";
 /// Capability advertised for `WalletIndex.TransparentAddressesUnspentOutputs`.
-pub const WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2: &str =
-    "wallet.address.transparent_batch_unspent_outputs_v2";
+pub const WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V1: &str =
+    "wallet.address.transparent_batch_unspent_outputs_v1";
 /// Field capability gating native `ironwood_actions` and
 /// `ironwood_commitment_tree_size` structured compact-block fields.
 ///
@@ -95,7 +93,7 @@ pub const WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2: &str =
 /// Ironwood actions. A server that does not advertise this capability
 /// predates Ironwood wallet-plane support, so a missing field is not
 /// authoritative and must not be read as "no Ironwood activity".
-pub const CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V2: &str = "chain.read.compact_block_ironwood_v2";
+pub const CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V1: &str = "chain.read.compact_block_ironwood_v1";
 /// Capability advertised for `ChainIndex.FullBlock`.
 ///
 /// The serialized block bytes are present only when the writer deployment
@@ -113,10 +111,10 @@ pub const CHAIN_READ_FULL_BLOCK_AT_V1: &str = "chain.read.full_block_at_v1";
 /// retains and serves block blobs.
 pub const CHAIN_READ_FULL_BLOCK_RANGE_V1: &str = "chain.read.full_block_range_v1";
 /// Capability advertised for `ChainIndex.TreeStateAtHeight`.
-pub const CHAIN_READ_TREE_STATE_AT_HEIGHT_V2: &str = "chain.read.tree_state_at_height_v2";
+pub const CHAIN_READ_TREE_STATE_AT_HEIGHT_V1: &str = "chain.read.tree_state_at_height_v1";
 /// Capability advertised for `ChainIndex.LatestTreeStateCheckpoint`.
-pub const CHAIN_READ_LATEST_TREE_STATE_CHECKPOINT_V2: &str =
-    "chain.read.latest_tree_state_checkpoint_v2";
+pub const CHAIN_READ_LATEST_TREE_STATE_CHECKPOINT_V1: &str =
+    "chain.read.latest_tree_state_checkpoint_v1";
 /// Capability advertised for `ChainIndex.SubtreeRoots`.
 pub const CHAIN_READ_SUBTREE_ROOTS_IN_RANGE_V1: &str = "chain.read.subtree_roots_in_range_v1";
 /// Field capability gating the Ironwood protocol on `ChainIndex.SubtreeRoots`
@@ -134,48 +132,31 @@ pub const CHAIN_READ_SUBTREE_ROOTS_IRONWOOD_V1: &str = "chain.read.subtree_roots
 /// advertises it only when its admitted canonical and live providers can
 /// distinguish every supported status. The optional `raw_transaction_bytes`
 /// field on the mined arm is described separately by
-/// [`CHAIN_READ_TRANSACTION_BYTES_V1`] and
-/// [`CHAIN_READ_TRANSACTION_BYTES_V2`]. Mempool entries carry tagged output
-/// lock hashes, as every lock hash is from contract revision 18.
-pub const CHAIN_READ_TRANSACTION_BY_ID_V3: &str = "chain.read.transaction_by_id_v3";
+/// [`CHAIN_READ_TRANSACTION_BYTES_V1`]. Mempool entries carry tagged output
+/// lock hashes, as every lock hash does.
+pub const CHAIN_READ_TRANSACTION_BY_ID_V1: &str = "chain.read.transaction_by_id_v1";
 /// `status_only` on `ChainIndex.Transaction`.
 ///
-/// Since contract revision 19, a request that sets `status_only` gets the
-/// mined location and chain context without `raw_transaction_bytes`, so a
+/// A request that sets `status_only` gets the mined location and chain context without `raw_transaction_bytes`, so a
 /// located transaction whose body the server cannot supply still answers
 /// instead of failing with `TRANSACTION_BODY_UNAVAILABLE`. Mempool and
 /// absence answers are unchanged. A server without this capability ignores
 /// the field, so a client checks it before setting `status_only`.
 pub const CHAIN_READ_TRANSACTION_STATUS_V1: &str = "chain.read.transaction_status_v1";
-/// Field capability promising `raw_transaction_bytes` for every mined
-/// transaction on the mined arm of `ChainIndex.Transaction`, for the life of
-/// the process.
-///
-/// A composition advertises this only together with
-/// [`CHAIN_READ_TRANSACTION_BY_ID_V3`] and only when its admitted store
-/// retains every transaction body itself, so the promise never depends on a
-/// node and never goes away while the process runs. A store that reads
-/// omitted bodies from a node advertises [`CHAIN_READ_TRANSACTION_BYTES_V2`]
-/// instead. A client that checks capabilities once and caches the answer for
-/// its process lifetime requires this version. Other clients that need bytes
-/// require [`CHAIN_READ_TRANSACTION_BYTES_V2`] and read it from `ServerInfo`
-/// per request.
-pub const CHAIN_READ_TRANSACTION_BYTES_V1: &str = "chain.read.transaction_bytes_v1";
 /// Field capability saying every mined transaction's `raw_transaction_bytes`
 /// is available now on the mined arm of `ChainIndex.Transaction`.
 ///
 /// A composition advertises this only together with
-/// [`CHAIN_READ_TRANSACTION_BY_ID_V3`], while its admitted store retains
+/// [`CHAIN_READ_TRANSACTION_BY_ID_V1`], while its admitted store retains
 /// transaction bodies or the node that supplies omitted bodies passes
 /// verification against the served chain and reports archive storage. A
 /// node-backed endpoint can gain or lose it while it runs, so read it from
 /// `ServerInfo` rather than caching it. Without it the field can still be
 /// present for a body the node returns, and a located body the node does
-/// not return fails with `TRANSACTION_BODY_UNAVAILABLE`. A store that retains
-/// every body advertises it together with [`CHAIN_READ_TRANSACTION_BYTES_V1`].
-pub const CHAIN_READ_TRANSACTION_BYTES_V2: &str = "chain.read.transaction_bytes_v2";
+/// not return fails with `TRANSACTION_BODY_UNAVAILABLE`.
+pub const CHAIN_READ_TRANSACTION_BYTES_V1: &str = "chain.read.transaction_bytes_v1";
 /// Capability advertised for `ChainIndex.ServerInfo`.
-pub const CHAIN_READ_SERVER_INFO_V2: &str = "chain.read.server_info_v2";
+pub const CHAIN_READ_SERVER_INFO_V1: &str = "chain.read.server_info_v1";
 /// Capability advertised for `ChainIndex.NetworkUpgradeActivations`.
 pub const CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1: &str =
     "chain.read.network_upgrade_activations_v1";
@@ -209,25 +190,22 @@ pub const CHAIN_FOLLOW_BLOCKS_V1: &str = "chain.follow.blocks_v1";
 ///
 /// Snapshot entries can be opaque: a `MempoolEntry` without
 /// `compact_transaction_data` for a transaction this build does not decode.
-/// Mempool entries carry tagged output lock hashes, as every lock hash is from
-/// contract revision 18.
-pub const CHAIN_SNAPSHOT_MEMPOOL_V4: &str = "chain.snapshot.mempool_v4";
+/// Mempool entries carry tagged output lock hashes, as every lock hash does.
+pub const CHAIN_SNAPSHOT_MEMPOOL_V1: &str = "chain.snapshot.mempool_v1";
 /// Capability advertised for `ChainIndex.MempoolEvents`.
 ///
 /// An `Added` event can carry an opaque `MempoolEntry`, and a later `Added`
 /// for the same transaction replaces it with the decoded entry.
-/// Mempool entries carry tagged output lock hashes, as every lock hash is from
-/// contract revision 18.
-pub const CHAIN_EVENTS_MEMPOOL_V3: &str = "chain.events.mempool_v3";
+/// Mempool entries carry tagged output lock hashes, as every lock hash does.
+pub const CHAIN_EVENTS_MEMPOOL_V1: &str = "chain.events.mempool_v1";
 /// Capability advertised for `WalletIndex.TransparentAddressUnspentOutputs`.
-pub const WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2: &str =
-    "wallet.address.transparent_unspent_outputs_v2";
+pub const WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V1: &str =
+    "wallet.address.transparent_unspent_outputs_v1";
 /// `tx_index_in_block` on every `TransparentUnspentOutput` that
 /// `WalletIndex.TransparentAddressUnspentOutputs` and
 /// `WalletIndex.TransparentAddressesUnspentOutputs` stream.
 ///
-/// Since contract revision 19, the field names the position of the creating
-/// transaction inside its block, the same position
+/// The field names the position of the creating transaction inside its block, the same position
 /// `TransparentAddressTxIdsInRange` reports for it, so position 0 marks a
 /// coinbase output. A server without this capability leaves the field absent.
 pub const WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUT_TX_INDEX_V1: &str =
@@ -236,14 +214,14 @@ pub const WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUT_TX_INDEX_V1: &str =
 ///
 /// The read is ascending only. Address text may name a script address or a
 /// post-quantum key.
-pub const WALLET_ADDRESS_TRANSPARENT_HISTORY_V2: &str = "wallet.address.transparent_history_v2";
+pub const WALLET_ADDRESS_TRANSPARENT_HISTORY_V1: &str = "wallet.address.transparent_history_v1";
 /// Capability advertised for `WalletIndex.TransparentOutpointSpendStatus`.
 ///
 /// Signals that the endpoint classifies each requested outpoint as unspent,
 /// spent by a named mined input, or not found, at one chain epoch. A spend by
 /// a post-quantum input numbers that input among the post-quantum inputs.
-pub const WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2: &str =
-    "wallet.read.transparent_outpoint_spend_status_v2";
+pub const WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1: &str =
+    "wallet.read.transparent_outpoint_spend_status_v1";
 /// Capability advertised for `WalletIndex.TransparentAddressChainEvents`.
 ///
 /// The stream carries the `ChainIndex.ChainEvents` envelopes whose committed
@@ -259,8 +237,8 @@ pub const EXPLORER_SERVER_INFO_V1: &str = "explorer.server_info_v1";
 /// transaction bytes. The explorer materialized-view store supplies projected
 /// input values, paid fees, and epoch-covered canonical output-spend state.
 /// The wallet capability for typed transaction lookup remains
-/// [`CHAIN_READ_TRANSACTION_BY_ID_V3`], while mined bytes require
-/// [`CHAIN_READ_TRANSACTION_BYTES_V2`]. A mempool location carries tagged
+/// [`CHAIN_READ_TRANSACTION_BY_ID_V1`], while mined bytes require
+/// [`CHAIN_READ_TRANSACTION_BYTES_V1`]. A mempool location carries tagged
 /// output lock hashes.
 ///
 /// The response lists a version 7 transaction's post-quantum inputs and
@@ -268,7 +246,7 @@ pub const EXPLORER_SERVER_INFO_V1: &str = "explorer.server_info_v1";
 /// fee, priced at the block height when mined and at the next block height
 /// while pending, except for a coinbase and a transaction whose logical
 /// actions Zinder cannot count.
-pub const EXPLORER_TRANSACTION_DETAIL_V5: &str = "explorer.transaction.detail_v5";
+pub const EXPLORER_TRANSACTION_DETAIL_V1: &str = "explorer.transaction.detail_v1";
 /// Capability advertised for `ExplorerQuery.BlockSummariesInRange`.
 ///
 /// Signals that the explorer plane is materializing the `BlockSummary`
@@ -283,7 +261,7 @@ pub const EXPLORER_BLOCK_SUMMARY_V1: &str = "explorer.block.summary_v1";
 /// `BlockSummary` rows to canonical block-header difficulty bits. The series is
 /// assembled at request time and reports missing coverage explicitly; it does
 /// not imply a new durable projection.
-pub const EXPLORER_BLOCK_PRODUCTION_SERIES_V2: &str = "explorer.block.production_series_v2";
+pub const EXPLORER_BLOCK_PRODUCTION_SERIES_V1: &str = "explorer.block.production_series_v1";
 /// Capability advertised for `ExplorerQuery.BlockProductionInTimeRange`.
 ///
 /// Signals that the explorer can page canonical block-production observations
@@ -306,7 +284,7 @@ pub const EXPLORER_BLOCK_DETAIL_V1: &str = "explorer.block.detail_v1";
 /// `TransactionDetail` fan-out and does not imply raw-byte retention. A
 /// version 7 transaction lists its post-quantum inputs and outputs apart from
 /// its script ones.
-pub const EXPLORER_BLOCK_TRANSACTIONS_V2: &str = "explorer.block.transactions_v2";
+pub const EXPLORER_BLOCK_TRANSACTIONS_V1: &str = "explorer.block.transactions_v1";
 /// Field capability gating `BlockTransactionsResponse.final_note_commitment_roots`.
 ///
 /// Presence means the explorer can read typed canonical root artifacts. The
@@ -332,7 +310,7 @@ pub const EXPLORER_BLOCK_ACTIVITY_DISTRIBUTION_V1: &str = "explorer.block.activi
 /// disambiguation routes through `ChainIndex`. A transparent candidate
 /// carries a tagged lock hash, and a post-quantum lookup string is a
 /// transparent candidate.
-pub const EXPLORER_SEARCH_V2: &str = "explorer.search_v2";
+pub const EXPLORER_SEARCH_V1: &str = "explorer.search_v1";
 /// Capability advertised for `ExplorerQuery.CommitmentRootSearch`.
 ///
 /// Signals that the explorer plane can search canonical post-block Sapling,
@@ -377,8 +355,8 @@ pub const EXPLORER_MEMPOOL_ACTIVITY_V1: &str = "explorer.mempool.activity_v1";
 /// transparent counterparty facts without changing the persisted activity
 /// schema. The address is named by a tagged lock hash, a script address, or a
 /// post-quantum lookup string.
-pub const EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V3: &str =
-    "explorer.transparent_address.activity_v3";
+pub const EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V1: &str =
+    "explorer.transparent_address.activity_v1";
 /// Capability advertised for `ExplorerQuery.TransparentAddressDeltas`.
 ///
 /// Signals that the explorer plane serves the per-event signed value series
@@ -387,7 +365,7 @@ pub const EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V3: &str =
 /// per-event attribution the activity surface folds into one net row per
 /// transaction. The address is named by a tagged lock hash, a script address,
 /// or a post-quantum lookup string.
-pub const EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V2: &str = "explorer.transparent_address.deltas_v2";
+pub const EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V1: &str = "explorer.transparent_address.deltas_v1";
 /// Capability advertised for `ExplorerQuery.FeeSummary`.
 ///
 /// Signals that the explorer plane aggregates per-transaction
@@ -415,15 +393,15 @@ pub const EXPLORER_PAID_FEE_DISTRIBUTION_V1: &str = "explorer.fee.paid_distribut
 /// Signals that the explorer can aggregate canonical transaction component
 /// counts and protocol-scoped predicate totals over exact half-open block-time
 /// ranges with UTC-day buckets and explicit contiguous historical coverage.
-pub const EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V2: &str =
-    "explorer.transaction.component_summary_v2";
+pub const EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V1: &str =
+    "explorer.transaction.component_summary_v1";
 /// Capability advertised for `ExplorerQuery.TransparentAddressRanking`.
 ///
 /// Signals that the explorer serves positive standard transparent scripts and
 /// post-quantum keys in deterministic balance order, each entry carrying its
 /// lock, with integer concentration totals per kind and explicit
 /// lifetime-history coverage.
-pub const EXPLORER_TRANSPARENT_ADDRESS_RANKING_V2: &str = "explorer.transparent_address.ranking_v2";
+pub const EXPLORER_TRANSPARENT_ADDRESS_RANKING_V1: &str = "explorer.transparent_address.ranking_v1";
 /// Capability advertised for `ExplorerQuery.ValuePoolSummary`.
 ///
 /// Signals that the explorer plane can surface upstream
@@ -501,13 +479,9 @@ pub const EXPLORER_TRANSACTION_RECENT_V1: &str = "explorer.transaction.recent_v1
 /// Capability advertised for `ExplorerQuery.TransactionHistory`.
 ///
 /// Signals that the explorer plane serves bounded, filter-aware,
-/// bidirectional pages over its canonical transaction-history projection.
+/// bidirectional pages over its canonical transaction-history projection,
+/// with a projection read fence, verified coverage, and count scope.
 pub const EXPLORER_TRANSACTION_HISTORY_V1: &str = "explorer.transaction.history_v1";
-/// Capability advertised for the additive read-fenced `ExplorerQuery.TransactionHistory` contract.
-///
-/// The v2 capability preserves the v1 RPC and entry fields while adding a
-/// projection read fence, verified coverage, and count scope.
-pub const EXPLORER_TRANSACTION_HISTORY_V2: &str = "explorer.transaction.history_v2";
 /// Field capability gating transaction-detail and transaction-history intrinsic balances.
 ///
 /// Advertised when the canonical secondary admits transaction-intrinsic value
@@ -584,13 +558,13 @@ pub const INGEST_CONTROL_WRITER_STATUS_V1: &str = "ingest.control.writer_status_
 pub const INGEST_CONTROL_VISIBLE_CHAIN_EVENTS_V1: &str = "ingest.control.visible_chain_events_v1";
 /// Capability advertised for `IngestControl.MempoolSnapshot`, whose entries
 /// can be opaque and carry tagged output lock hashes.
-pub const INGEST_CONTROL_MEMPOOL_SNAPSHOT_V4: &str = "ingest.control.mempool_snapshot_v4";
+pub const INGEST_CONTROL_MEMPOOL_SNAPSHOT_V1: &str = "ingest.control.mempool_snapshot_v1";
 /// Capability advertised for `IngestControl.MempoolTransaction`, whose entry
 /// can be opaque and carries tagged output lock hashes.
-pub const INGEST_CONTROL_MEMPOOL_TRANSACTION_V3: &str = "ingest.control.mempool_transaction_v3";
+pub const INGEST_CONTROL_MEMPOOL_TRANSACTION_V1: &str = "ingest.control.mempool_transaction_v1";
 /// Capability advertised for `IngestControl.MempoolEvents`, whose `Added`
 /// entries can be opaque and carry tagged output lock hashes.
-pub const INGEST_CONTROL_MEMPOOL_EVENTS_V3: &str = "ingest.control.mempool_events_v3";
+pub const INGEST_CONTROL_MEMPOOL_EVENTS_V1: &str = "ingest.control.mempool_events_v1";
 /// Capability advertised for `IngestControl.ChainValuePoolsAtTip`.
 ///
 /// The response binds the upstream pool snapshot to one source tip height and
@@ -667,9 +641,6 @@ pub enum AdvertisePolicy {
     /// Explorer: advertised when the transparent-output prevout resolution
     /// path is online (which itself requires a native `ChainIndex` endpoint).
     RequiresPrevoutResolution,
-    /// Explorer: advertised when transaction history has materialized a typed
-    /// projection position and the wallet-query dependency is online.
-    RequiresTransactionHistory,
     /// Explorer: advertised when transaction history has verified full
     /// coverage through its typed projection position and wallet-query is online.
     RequiresCompleteTransactionHistory,
@@ -680,9 +651,6 @@ pub enum AdvertisePolicy {
     RequiresLightClientProofs,
     /// Requires checked history and retained raw blocks in the same store.
     RequiresProofsAndBlockBlobs,
-    /// Wallet: requires a store that retains transaction bodies itself
-    /// (ingest `raw_blob_policy = all`).
-    RequiresTransactionBlobs,
     /// Wallet: requires a store that retains transaction bodies (ingest
     /// `raw_blob_policy = all`) or a verified archive node that supplies the
     /// bodies the store omits. The second case can change while the query
@@ -736,9 +704,6 @@ impl AdvertisePolicy {
                     && readiness.canonical_store_online
             }
             Self::RequiresPrevoutResolution => readiness.prevout_resolution_online,
-            Self::RequiresTransactionHistory => {
-                readiness.transaction_history_available && readiness.chain_index_online
-            }
             Self::RequiresCompleteTransactionHistory => {
                 readiness.transaction_history_complete && readiness.chain_index_online
             }
@@ -748,7 +713,6 @@ impl AdvertisePolicy {
             | Self::RequiresBlockBlobs
             | Self::RequiresLightClientProofs
             | Self::RequiresProofsAndBlockBlobs
-            | Self::RequiresTransactionBlobs
             | Self::RequiresTransactionBodies
             | Self::RequiresTransparentAddressHistory => false,
         }
@@ -777,10 +741,8 @@ impl AdvertisePolicy {
             | Self::RequiresBlockBlobs
             | Self::RequiresLightClientProofs
             | Self::RequiresProofsAndBlockBlobs
-            | Self::RequiresTransactionBlobs
             | Self::RequiresTransactionBodies
             | Self::RequiresTransparentAddressHistory
-            | Self::RequiresTransactionHistory
             | Self::RequiresCompleteTransactionHistory => false,
         }
     }
@@ -808,8 +770,6 @@ pub struct ExplorerReadiness {
     /// Transparent-output prevout resolution is online (implies
     /// `chain_index_online`).
     pub prevout_resolution_online: bool,
-    /// Transaction history has a typed materialized projection position.
-    pub transaction_history_available: bool,
     /// Transaction history has verified complete coverage through its position.
     pub transaction_history_complete: bool,
 }
@@ -903,19 +863,13 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         AdvertisePolicy::RequiresProofsAndBlockBlobs,
     ),
     CapabilitySpec::new(
-        CHAIN_READ_COMPACT_BLOCK_AT_V2,
+        CHAIN_READ_COMPACT_BLOCK_AT_V1,
         CapabilitySurface::Chain,
         Some("zinder.v1.chain.ChainIndex.CompactBlock"),
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        CHAIN_READ_COMPACT_BLOCK_RANGE_V2,
-        CapabilitySurface::Chain,
-        Some("zinder.v1.chain.ChainIndex.CompactBlocksInRange"),
-        AdvertisePolicy::AlwaysOn,
-    ),
-    CapabilitySpec::new(
-        CHAIN_READ_COMPACT_BLOCK_RANGE_V3,
+        CHAIN_READ_COMPACT_BLOCK_RANGE_V1,
         CapabilitySurface::Chain,
         Some("zinder.v1.chain.ChainIndex.CompactBlocksInRange"),
         AdvertisePolicy::AlwaysOn,
@@ -951,19 +905,19 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         AdvertisePolicy::RequiresBroadcaster,
     ),
     CapabilitySpec::new(
-        WALLET_ADDRESS_TRANSPARENT_BALANCES_V2,
+        WALLET_ADDRESS_TRANSPARENT_BALANCES_V1,
         CapabilitySurface::Wallet,
         Some("zinder.v1.wallet.WalletIndex.TransparentAddressBalances"),
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2,
+        WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V1,
         CapabilitySurface::Wallet,
         Some("zinder.v1.wallet.WalletIndex.TransparentAddressesUnspentOutputs"),
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V2,
+        CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V1,
         CapabilitySurface::Chain,
         None,
         AdvertisePolicy::AlwaysOn,
@@ -981,13 +935,13 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         AdvertisePolicy::RequiresBlockBlobs,
     ),
     CapabilitySpec::new(
-        CHAIN_READ_TREE_STATE_AT_HEIGHT_V2,
+        CHAIN_READ_TREE_STATE_AT_HEIGHT_V1,
         CapabilitySurface::Chain,
         Some("zinder.v1.chain.ChainIndex.TreeStateAtHeight"),
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        CHAIN_READ_LATEST_TREE_STATE_CHECKPOINT_V2,
+        CHAIN_READ_LATEST_TREE_STATE_CHECKPOINT_V1,
         CapabilitySurface::Chain,
         Some("zinder.v1.chain.ChainIndex.LatestTreeStateCheckpoint"),
         AdvertisePolicy::AlwaysOn,
@@ -1005,7 +959,7 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        CHAIN_READ_TRANSACTION_BY_ID_V3,
+        CHAIN_READ_TRANSACTION_BY_ID_V1,
         CapabilitySurface::Chain,
         Some("zinder.v1.chain.ChainIndex.Transaction"),
         AdvertisePolicy::AlwaysOn,
@@ -1020,16 +974,10 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         CHAIN_READ_TRANSACTION_BYTES_V1,
         CapabilitySurface::Chain,
         None,
-        AdvertisePolicy::RequiresTransactionBlobs,
-    ),
-    CapabilitySpec::new(
-        CHAIN_READ_TRANSACTION_BYTES_V2,
-        CapabilitySurface::Chain,
-        None,
         AdvertisePolicy::RequiresTransactionBodies,
     ),
     CapabilitySpec::new(
-        CHAIN_READ_SERVER_INFO_V2,
+        CHAIN_READ_SERVER_INFO_V1,
         CapabilitySurface::Chain,
         Some("zinder.v1.chain.ChainIndex.ServerInfo"),
         AdvertisePolicy::AlwaysOn,
@@ -1077,19 +1025,19 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        CHAIN_SNAPSHOT_MEMPOOL_V4,
+        CHAIN_SNAPSHOT_MEMPOOL_V1,
         CapabilitySurface::Chain,
         Some("zinder.v1.chain.ChainIndex.MempoolSnapshot"),
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        CHAIN_EVENTS_MEMPOOL_V3,
+        CHAIN_EVENTS_MEMPOOL_V1,
         CapabilitySurface::Chain,
         Some("zinder.v1.chain.ChainIndex.MempoolEvents"),
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2,
+        WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V1,
         CapabilitySurface::Wallet,
         Some("zinder.v1.wallet.WalletIndex.TransparentAddressUnspentOutputs"),
         AdvertisePolicy::AlwaysOn,
@@ -1101,13 +1049,13 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        WALLET_ADDRESS_TRANSPARENT_HISTORY_V2,
+        WALLET_ADDRESS_TRANSPARENT_HISTORY_V1,
         CapabilitySurface::Wallet,
         Some("zinder.v1.wallet.WalletIndex.TransparentAddressTxIdsInRange"),
         AdvertisePolicy::RequiresTransparentAddressHistory,
     ),
     CapabilitySpec::new(
-        WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2,
+        WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1,
         CapabilitySurface::Wallet,
         Some("zinder.v1.wallet.WalletIndex.TransparentOutpointSpendStatus"),
         AdvertisePolicy::AlwaysOn,
@@ -1125,7 +1073,7 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        EXPLORER_TRANSACTION_DETAIL_V5,
+        EXPLORER_TRANSACTION_DETAIL_V1,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.TransactionDetail"),
         AdvertisePolicy::RequiresMaterializedViewStoreAndChainIndex,
@@ -1137,7 +1085,7 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         AdvertisePolicy::RequiresMaterializedViewStoreAndChainIndex,
     ),
     CapabilitySpec::new(
-        EXPLORER_BLOCK_PRODUCTION_SERIES_V2,
+        EXPLORER_BLOCK_PRODUCTION_SERIES_V1,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.BlockProductionSeries"),
         AdvertisePolicy::RequiresMaterializedViewStoreAndCanonicalStore,
@@ -1155,7 +1103,7 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         AdvertisePolicy::RequiresMaterializedViewStoreAndChainIndex,
     ),
     CapabilitySpec::new(
-        EXPLORER_BLOCK_TRANSACTIONS_V2,
+        EXPLORER_BLOCK_TRANSACTIONS_V1,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.BlockTransactions"),
         AdvertisePolicy::RequiresMaterializedViewStoreChainIndexAndCanonicalStore,
@@ -1173,7 +1121,7 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         AdvertisePolicy::RequiresMaterializedViewStoreAndChainIndex,
     ),
     CapabilitySpec::new(
-        EXPLORER_SEARCH_V2,
+        EXPLORER_SEARCH_V1,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.Search"),
         AdvertisePolicy::RequiresChainIndex,
@@ -1209,13 +1157,13 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         AdvertisePolicy::RequiresChainIndex,
     ),
     CapabilitySpec::new(
-        EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V3,
+        EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V1,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.TransparentAddressActivity"),
         AdvertisePolicy::RequiresMaterializedViewStoreAndChainIndex,
     ),
     CapabilitySpec::new(
-        EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V2,
+        EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V1,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.TransparentAddressDeltas"),
         AdvertisePolicy::RequiresMaterializedViewStoreAndChainIndex,
@@ -1239,13 +1187,13 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         AdvertisePolicy::Unserved,
     ),
     CapabilitySpec::new(
-        EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V2,
+        EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V1,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.TransactionComponentSummary"),
         AdvertisePolicy::RequiresMaterializedViewStoreAndChainIndex,
     ),
     CapabilitySpec::new(
-        EXPLORER_TRANSPARENT_ADDRESS_RANKING_V2,
+        EXPLORER_TRANSPARENT_ADDRESS_RANKING_V1,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.TransparentAddressRanking"),
         AdvertisePolicy::RequiresMaterializedViewStoreAndChainIndex,
@@ -1338,12 +1286,6 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         EXPLORER_TRANSACTION_HISTORY_V1,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.TransactionHistory"),
-        AdvertisePolicy::RequiresTransactionHistory,
-    ),
-    CapabilitySpec::new(
-        EXPLORER_TRANSACTION_HISTORY_V2,
-        CapabilitySurface::Explorer,
-        Some("zinder.v1.explorer.ExplorerQuery.TransactionHistory"),
         AdvertisePolicy::RequiresCompleteTransactionHistory,
     ),
     CapabilitySpec::new(
@@ -1395,19 +1337,19 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        INGEST_CONTROL_MEMPOOL_SNAPSHOT_V4,
+        INGEST_CONTROL_MEMPOOL_SNAPSHOT_V1,
         CapabilitySurface::Ingest,
         Some("zinder.v1.ingest.IngestControl.MempoolSnapshot"),
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        INGEST_CONTROL_MEMPOOL_TRANSACTION_V3,
+        INGEST_CONTROL_MEMPOOL_TRANSACTION_V1,
         CapabilitySurface::Ingest,
         Some("zinder.v1.ingest.IngestControl.MempoolTransaction"),
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        INGEST_CONTROL_MEMPOOL_EVENTS_V3,
+        INGEST_CONTROL_MEMPOOL_EVENTS_V1,
         CapabilitySurface::Ingest,
         Some("zinder.v1.ingest.IngestControl.MempoolEvents"),
         AdvertisePolicy::AlwaysOn,
@@ -1470,9 +1412,9 @@ pub enum Capability {
     ChainEventsResumePoint,
     /// Fork-resolving block follow stream (`chain.follow.blocks_v1`).
     FollowBlocks,
-    /// Tip-certified bounded mempool snapshot (`chain.snapshot.mempool_v4`).
+    /// Tip-certified bounded mempool snapshot (`chain.snapshot.mempool_v1`).
     MempoolSnapshot,
-    /// Replayable mempool-event stream (`chain.events.mempool_v3`).
+    /// Replayable mempool-event stream (`chain.events.mempool_v1`).
     MempoolEvents,
     /// Chain value-pool totals at the upstream tip
     /// (`chain.read.chain_value_pools_at_tip_v1`).
@@ -1494,8 +1436,8 @@ impl Capability {
             Self::ChainEvents => CHAIN_EVENTS_CHAIN_V1,
             Self::ChainEventsResumePoint => CHAIN_EVENTS_RESUME_POINT_V1,
             Self::FollowBlocks => CHAIN_FOLLOW_BLOCKS_V1,
-            Self::MempoolSnapshot => CHAIN_SNAPSHOT_MEMPOOL_V4,
-            Self::MempoolEvents => CHAIN_EVENTS_MEMPOOL_V3,
+            Self::MempoolSnapshot => CHAIN_SNAPSHOT_MEMPOOL_V1,
+            Self::MempoolEvents => CHAIN_EVENTS_MEMPOOL_V1,
             Self::ChainValuePools => CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
             Self::NetworkUpgradeActivations => CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
             Self::TransparentAddressChainEvents => WALLET_EVENTS_TRANSPARENT_ADDRESS_CHAIN_V1,

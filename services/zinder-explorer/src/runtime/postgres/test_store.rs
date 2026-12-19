@@ -2,11 +2,13 @@
 
 use std::sync::Arc;
 
+use zinder_canonical_facts::{
+    CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
+    SerializedBytesDigest, encode_canonical_block_replay,
+};
 use zinder_core::{
-    BlockId, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
-    CanonicalBlockReplayFormatVersion, ChainTipMetadata, CommitmentTreeCheckpoint,
-    CommitmentTreeFrontiers, CompactBlock, Network, SerializedBytesDigest, UnixTimestampMillis,
-    encode_canonical_block_replay,
+    BlockId, ChainTipMetadata, CommitmentTreeCheckpoint, CommitmentTreeFrontiers, CompactBlock,
+    Network, UnixTimestampMillis,
 };
 use zinder_postgres::{
     PostgresCanonicalBuilder, PostgresCanonicalWriter, PostgresPoolConfig, PostgresWriterConfig,

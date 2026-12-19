@@ -2,13 +2,16 @@ use std::{num::NonZeroU32, path::Path};
 
 use rust_rocksdb::DB;
 use tempfile::TempDir;
+use zinder_canonical_facts::{
+    CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
+    CanonicalTransactionFacts, SerializedBytesDigest, encode_canonical_block_replay,
+};
 use zinder_core::{
-    BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts,
-    CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts,
-    ChainEpochId, ChainTipMetadata, CompactBlock, DisplacedBlockArchiveCoverage, LockTime, Network,
-    PrivacyShape, SerializedBytesDigest, TransactionBlobArtifact, TransactionComponentCounts,
-    TransactionId, TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
-    TransactionVersion, UnixTimestampMillis, UnsupportedSection, encode_canonical_block_replay,
+    BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, ChainEpochId,
+    ChainTipMetadata, CompactBlock, DisplacedBlockArchiveCoverage, LockTime, Network, PrivacyShape,
+    TransactionBlobArtifact, TransactionComponentCounts, TransactionId,
+    TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
+    TransactionVersion, UnixTimestampMillis, UnsupportedSection,
 };
 
 use super::note_commitment_trees_tests::NoteCommitmentTrees;
@@ -2672,7 +2675,7 @@ pub(super) fn canonical_block(
     block_hash: [u8; 32],
     parent_hash: [u8; 32],
     transaction_tag: u8,
-) -> Result<CanonicalBuildBlock, zinder_core::CanonicalBlockReplayEncodeError> {
+) -> Result<CanonicalBuildBlock, zinder_canonical_facts::CanonicalBlockReplayEncodeError> {
     let raw_transaction_bytes = vec![transaction_tag];
     let transaction_id = TransactionId::from_bytes([transaction_tag; 32]);
     let transaction = CanonicalTransactionFacts {
@@ -2756,7 +2759,7 @@ pub(super) fn canonical_block(
 fn apply_raw_blob_retention(
     block: &mut CanonicalBuildBlock,
     raw_blob_retention: RawBlobRetention,
-) -> Result<(), zinder_core::CanonicalBlockReplayEncodeError> {
+) -> Result<(), zinder_canonical_facts::CanonicalBlockReplayEncodeError> {
     match raw_blob_retention {
         RawBlobRetention::None => block.transaction_blobs.clear(),
         RawBlobRetention::All => {

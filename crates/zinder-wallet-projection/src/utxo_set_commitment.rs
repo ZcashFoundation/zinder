@@ -13,7 +13,7 @@ use blake2b_simd::Params;
 use thiserror::Error;
 
 use crate::lthash16::{LTHASH16_EXPANSION_LEN, expand_lthash16_element};
-use crate::wire::{
+use zinder_core::wire::{
     UTXO_SET_COMMITMENT_PERSONAL, UtxoSetCommitmentElement, encode_utxo_set_commitment_element,
 };
 
@@ -219,8 +219,8 @@ fn fold_lanes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::UtxoSetCommitmentLock;
-    use crate::{BlockHeight, TransactionId, TransparentOutPoint};
+    use zinder_core::wire::UtxoSetCommitmentLock;
+    use zinder_core::{BlockHeight, TransactionId, TransparentOutPoint};
 
     /// Number of `u16` lanes in the accumulator.
     const COMMITMENT_LANE_COUNT: usize = UTXO_SET_COMMITMENT_LEN / 2;

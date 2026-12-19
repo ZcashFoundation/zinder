@@ -3400,7 +3400,7 @@ pub struct OverviewSnapshotResponse {
     pub tip_block_time_unix_seconds: i64,
     /// Mempool snapshot (counts and freshness extremes) at the bundle's
     /// observation instant. Absent when the wallet query structurally lacks
-    /// `chain.snapshot.mempool_v4`; `freshness.unavailable` then contains the
+    /// `chain.snapshot.mempool_v1`; `freshness.unavailable` then contains the
     /// field path `mempool`.
     #[prost(message, optional, tag = "3")]
     pub mempool: ::core::option::Option<OverviewMempool>,
@@ -4251,7 +4251,7 @@ pub mod explorer_query_client {
             self.inner.unary(req, path, codec).await
         }
         /// Returns a typed read model for one transaction. Capability:
-        /// `explorer.transaction.detail_v5`.
+        /// `explorer.transaction.detail_v1`.
         pub async fn transaction_detail(
             &mut self,
             request: impl tonic::IntoRequest<super::TransactionDetailRequest>,
@@ -4315,7 +4315,7 @@ pub mod explorer_query_client {
         }
         /// Joins existing block-summary rows to canonical header difficulty bits over
         /// one bounded height range. Capability:
-        /// `explorer.block.production_series_v2`.
+        /// `explorer.block.production_series_v1`.
         pub async fn block_production_series(
             &mut self,
             request: impl tonic::IntoRequest<super::BlockProductionSeriesRequest>,
@@ -4410,7 +4410,7 @@ pub mod explorer_query_client {
         }
         /// Returns canonical transaction-component totals and UTC-day buckets over
         /// one half-open block-time range. Capability:
-        /// `explorer.transaction.component_summary_v2`.
+        /// `explorer.transaction.component_summary_v1`.
         pub async fn transaction_component_summary(
             &mut self,
             request: impl tonic::IntoRequest<super::TransactionComponentSummaryRequest>,
@@ -4442,7 +4442,7 @@ pub mod explorer_query_client {
         }
         /// Returns positive-balance transparent addresses, standard scripts and
         /// post-quantum keys, in deterministic balance order with optional lifetime
-        /// activity facts. Capability: `explorer.transparent_address.ranking_v2`.
+        /// activity facts. Capability: `explorer.transparent_address.ranking_v1`.
         pub async fn transparent_address_ranking(
             &mut self,
             request: impl tonic::IntoRequest<super::TransparentAddressRankingRequest>,
@@ -4501,7 +4501,7 @@ pub mod explorer_query_client {
             self.inner.unary(req, path, codec).await
         }
         /// Returns page-ready public transaction rows for one canonical block.
-        /// Capability: `explorer.block.transactions_v2`.
+        /// Capability: `explorer.block.transactions_v1`.
         pub async fn block_transactions(
             &mut self,
             request: impl tonic::IntoRequest<super::BlockDetailRequest>,
@@ -4535,7 +4535,7 @@ pub mod explorer_query_client {
         /// [ADR-0019](../../../../../docs/adrs/0019-explorer-plane.md).
         /// Shielded receivers, viewing keys, and shielded receivers inside
         /// unified addresses route to the typed `NotPubliclyIndexable` arm and
-        /// never reach a storage read. Capability: `explorer.search_v2`.
+        /// never reach a storage read. Capability: `explorer.search_v1`.
         pub async fn search(
             &mut self,
             request: impl tonic::IntoRequest<super::SearchRequest>,
@@ -4690,7 +4690,7 @@ pub mod explorer_query_client {
         /// no per-address mempool read; pending activity comes from filtering
         /// `ChainIndex.MempoolSnapshot` and `MempoolEvents` entries on their
         /// `transparent_outputs` and `transparent_spends`. Capability:
-        /// `explorer.transparent_address.activity_v3`.
+        /// `explorer.transparent_address.activity_v1`.
         pub async fn transparent_address_activity(
             &mut self,
             request: impl tonic::IntoRequest<super::TransparentAddressActivityRequest>,
@@ -4725,7 +4725,7 @@ pub mod explorer_query_client {
         /// Materialized by `TransparentAddressDeltasConsumer`. The per-transaction
         /// net folds these same events; this surface emits each received output and
         /// each resolved spend individually. Capability:
-        /// `explorer.transparent_address.deltas_v2`.
+        /// `explorer.transparent_address.deltas_v1`.
         pub async fn transparent_address_deltas(
             &mut self,
             request: impl tonic::IntoRequest<super::TransparentAddressDeltasRequest>,
@@ -5460,7 +5460,7 @@ pub mod explorer_query_server {
             tonic::Status,
         >;
         /// Returns a typed read model for one transaction. Capability:
-        /// `explorer.transaction.detail_v5`.
+        /// `explorer.transaction.detail_v1`.
         async fn transaction_detail(
             &self,
             request: tonic::Request<super::TransactionDetailRequest>,
@@ -5480,7 +5480,7 @@ pub mod explorer_query_server {
         >;
         /// Joins existing block-summary rows to canonical header difficulty bits over
         /// one bounded height range. Capability:
-        /// `explorer.block.production_series_v2`.
+        /// `explorer.block.production_series_v1`.
         async fn block_production_series(
             &self,
             request: tonic::Request<super::BlockProductionSeriesRequest>,
@@ -5509,7 +5509,7 @@ pub mod explorer_query_server {
         >;
         /// Returns canonical transaction-component totals and UTC-day buckets over
         /// one half-open block-time range. Capability:
-        /// `explorer.transaction.component_summary_v2`.
+        /// `explorer.transaction.component_summary_v1`.
         async fn transaction_component_summary(
             &self,
             request: tonic::Request<super::TransactionComponentSummaryRequest>,
@@ -5519,7 +5519,7 @@ pub mod explorer_query_server {
         >;
         /// Returns positive-balance transparent addresses, standard scripts and
         /// post-quantum keys, in deterministic balance order with optional lifetime
-        /// activity facts. Capability: `explorer.transparent_address.ranking_v2`.
+        /// activity facts. Capability: `explorer.transparent_address.ranking_v1`.
         async fn transparent_address_ranking(
             &self,
             request: tonic::Request<super::TransparentAddressRankingRequest>,
@@ -5537,7 +5537,7 @@ pub mod explorer_query_server {
             tonic::Status,
         >;
         /// Returns page-ready public transaction rows for one canonical block.
-        /// Capability: `explorer.block.transactions_v2`.
+        /// Capability: `explorer.block.transactions_v1`.
         async fn block_transactions(
             &self,
             request: tonic::Request<super::BlockDetailRequest>,
@@ -5549,7 +5549,7 @@ pub mod explorer_query_server {
         /// [ADR-0019](../../../../../docs/adrs/0019-explorer-plane.md).
         /// Shielded receivers, viewing keys, and shielded receivers inside
         /// unified addresses route to the typed `NotPubliclyIndexable` arm and
-        /// never reach a storage read. Capability: `explorer.search_v2`.
+        /// never reach a storage read. Capability: `explorer.search_v1`.
         async fn search(
             &self,
             request: tonic::Request<super::SearchRequest>,
@@ -5602,7 +5602,7 @@ pub mod explorer_query_server {
         /// no per-address mempool read; pending activity comes from filtering
         /// `ChainIndex.MempoolSnapshot` and `MempoolEvents` entries on their
         /// `transparent_outputs` and `transparent_spends`. Capability:
-        /// `explorer.transparent_address.activity_v3`.
+        /// `explorer.transparent_address.activity_v1`.
         async fn transparent_address_activity(
             &self,
             request: tonic::Request<super::TransparentAddressActivityRequest>,
@@ -5615,7 +5615,7 @@ pub mod explorer_query_server {
         /// Materialized by `TransparentAddressDeltasConsumer`. The per-transaction
         /// net folds these same events; this surface emits each received output and
         /// each resolved spend individually. Capability:
-        /// `explorer.transparent_address.deltas_v2`.
+        /// `explorer.transparent_address.deltas_v1`.
         async fn transparent_address_deltas(
             &self,
             request: tonic::Request<super::TransparentAddressDeltasRequest>,

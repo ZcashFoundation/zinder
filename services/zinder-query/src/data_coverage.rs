@@ -13,10 +13,9 @@ use crate::{CanonicalReader, NativeWalletEndpointCapabilities};
 
 /// Capabilities of the methods that serve compact blocks, which carry no
 /// post-quantum inputs or outputs.
-const COMPACT_BLOCK_METHODS: [&str; 3] = [
-    capabilities::CHAIN_READ_COMPACT_BLOCK_AT_V2,
-    capabilities::CHAIN_READ_COMPACT_BLOCK_RANGE_V2,
-    capabilities::CHAIN_READ_COMPACT_BLOCK_RANGE_V3,
+const COMPACT_BLOCK_METHODS: [&str; 2] = [
+    capabilities::CHAIN_READ_COMPACT_BLOCK_AT_V1,
+    capabilities::CHAIN_READ_COMPACT_BLOCK_RANGE_V1,
 ];
 
 /// Data coverage a deployment states in discovery.

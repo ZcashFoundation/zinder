@@ -7,10 +7,10 @@
 //! record, and [`ResolvedBlockFacts::new`] pairs a block with the value, lock
 //! hash, and creating height of each output it spends.
 
-use crate::{
-    BlockHeaderArtifact, BlockHeight, BlockId, CanonicalBlockFacts, CanonicalTransactionFacts,
-    TransactionFeeError, TransparentInputKind, TransparentLock, TransparentLockHash,
-    TransparentOutPoint, transaction_fee_zat,
+use crate::{CanonicalBlockFacts, CanonicalTransactionFacts};
+use zinder_core::{
+    BlockHeaderArtifact, BlockHeight, BlockId, TransactionFeeError, TransparentInputKind,
+    TransparentLock, TransparentLockHash, TransparentOutPoint, transaction_fee_zat,
 };
 
 /// The previous output that one transparent or post-quantum input spends.

@@ -29,8 +29,8 @@ use zinder_client::{
 use zinder_core::wire::encode_rpc_block_hash_hex;
 use zinder_proto::{
     capabilities::{
-        CHAIN_READ_COMPACT_BLOCK_RANGE_V2, CHAIN_READ_COMPACT_BLOCK_RANGE_V3,
-        CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1, CHAIN_READ_VISIBLE_TIP_PIN_V1,
+        CHAIN_READ_COMPACT_BLOCK_RANGE_V1, CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1,
+        CHAIN_READ_VISIBLE_TIP_PIN_V1,
     },
     v1::chain,
     wire::chain_epoch_message,
@@ -118,8 +118,7 @@ impl Service<http::Request<Body>> for SameTipReplica {
                             WalletRevision::WithCapabilities(
                                 zinder_proto::CONTRACT_REVISION,
                                 &[
-                                    CHAIN_READ_COMPACT_BLOCK_RANGE_V2,
-                                    CHAIN_READ_COMPACT_BLOCK_RANGE_V3,
+                                    CHAIN_READ_COMPACT_BLOCK_RANGE_V1,
                                     CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1,
                                     CHAIN_READ_VISIBLE_TIP_PIN_V1,
                                 ],

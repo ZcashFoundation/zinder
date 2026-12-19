@@ -1,19 +1,23 @@
 //! Versioned per-block tagged sections (`Tag 1` transparent supplement and
 //! `Tag 2` extensible canonical metadata) inside `ZSTSUP01` decompressed records.
 
+use zinder_canonical_facts::{
+    CanonicalBlockFacts, CanonicalTransactionFacts, SerializedBytesDigest,
+};
+use zinder_canonical_facts::{
+    STORED_UNSUPPORTED_TRANSACTION_VERSION_KIND, decode_stored_supported_transaction_version,
+    encode_stored_transaction_version_kind,
+};
 use zinder_core::{
-    BlockHeaderArtifact, BlockHeight, CanonicalBlockFacts, CanonicalTransactionFacts, CompactBlock,
-    CompactTransaction, CompactTransparentInput, CompactTransparentOutput, ConsensusBranchId,
-    LockTime, LockboxDeposit, PostQuantumOutput, PrivacyShape, SerializedBytesDigest,
-    TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
+    BlockHeaderArtifact, BlockHeight, CompactBlock, CompactTransaction, CompactTransparentInput,
+    CompactTransparentOutput, ConsensusBranchId, LockTime, LockboxDeposit, PostQuantumOutput,
+    PrivacyShape, TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
     TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentLock,
     TransparentOutPoint, TransparentOutputFact, UnsupportedSection,
     wire::{
-        STORED_UNSUPPORTED_TRANSACTION_VERSION_KIND, decode_internal_auth_digest,
-        decode_internal_block_hash, decode_internal_transaction_id, decode_internal_wtxid,
-        decode_stored_supported_transaction_version, encode_canonical_fee_facts,
-        encode_internal_auth_digest, encode_internal_transaction_id, encode_internal_wtxid,
-        encode_stored_transaction_version_kind,
+        decode_internal_auth_digest, decode_internal_block_hash, decode_internal_transaction_id,
+        decode_internal_wtxid, encode_canonical_fee_facts, encode_internal_auth_digest,
+        encode_internal_transaction_id, encode_internal_wtxid,
     },
 };
 

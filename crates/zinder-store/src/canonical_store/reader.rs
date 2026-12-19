@@ -705,7 +705,7 @@ macro_rules! impl_canonical_typed_reads {
             pub fn resolved_block_facts_in_range(
                 &self,
                 range: BlockHeightRange,
-            ) -> Result<Vec<zinder_core::ResolvedBlockFacts>, CanonicalStoreError> {
+            ) -> Result<Vec<zinder_canonical_facts::ResolvedBlockFacts>, CanonicalStoreError> {
                 super::spent_outputs::read_resolved_block_facts_in_range(self, range)
             }
 
@@ -721,7 +721,7 @@ macro_rules! impl_canonical_typed_reads {
             pub fn visit_resolved_block_facts_in_range<E: From<CanonicalStoreError>>(
                 &self,
                 range: BlockHeightRange,
-                visitor: impl FnMut(zinder_core::ResolvedBlockFacts) -> Result<(), E>,
+                visitor: impl FnMut(zinder_canonical_facts::ResolvedBlockFacts) -> Result<(), E>,
             ) -> Result<(), E> {
                 super::spent_outputs::visit_resolved_block_facts_in_range(self, range, visitor)
             }
@@ -737,7 +737,8 @@ macro_rules! impl_canonical_typed_reads {
             pub fn block_spent_outputs_at_heights(
                 &self,
                 heights: &[BlockHeight],
-            ) -> Result<Vec<Option<zinder_core::BlockSpentOutputs>>, CanonicalStoreError> {
+            ) -> Result<Vec<Option<zinder_canonical_facts::BlockSpentOutputs>>, CanonicalStoreError>
+            {
                 super::spent_outputs::read_block_spent_outputs_at_heights(self, heights)
             }
 
@@ -745,7 +746,7 @@ macro_rules! impl_canonical_typed_reads {
             /// keeping their scripts only while they fit `max_script_bytes`.
             ///
             /// The read stops at the first script that does not fit, as
-            /// [`BlockSpentOutputsWithinBudget`](zinder_core::BlockSpentOutputsWithinBudget)
+            /// [`BlockSpentOutputsWithinBudget`](zinder_canonical_facts::BlockSpentOutputsWithinBudget)
             /// describes, and reads no script past it. The height reads and
             /// fails as
             /// [`block_spent_outputs_at_heights`](Self::block_spent_outputs_at_heights)
@@ -754,8 +755,10 @@ macro_rules! impl_canonical_typed_reads {
                 &self,
                 height: BlockHeight,
                 max_script_bytes: u64,
-            ) -> Result<Option<zinder_core::BlockSpentOutputsWithinBudget>, CanonicalStoreError>
-            {
+            ) -> Result<
+                Option<zinder_canonical_facts::BlockSpentOutputsWithinBudget>,
+                CanonicalStoreError,
+            > {
                 super::spent_outputs::read_block_spent_outputs_within_budget(
                     self,
                     height,
@@ -772,7 +775,10 @@ macro_rules! impl_canonical_typed_reads {
             pub fn block_spent_output_values_at_heights(
                 &self,
                 heights: &[BlockHeight],
-            ) -> Result<Vec<Option<zinder_core::BlockSpentOutputValues>>, CanonicalStoreError> {
+            ) -> Result<
+                Vec<Option<zinder_canonical_facts::BlockSpentOutputValues>>,
+                CanonicalStoreError,
+            > {
                 super::spent_outputs::read_block_spent_output_values_at_heights(self, heights)
             }
 

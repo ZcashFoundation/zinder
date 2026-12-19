@@ -16,7 +16,8 @@ ALL = {"rust", "packaging", "nodes", "darkside", "cpu", "policy"}
 MAIN = {"rust", "cpu", "policy"}
 PREP = {"rust", "packaging", "policy"}
 ROOT = """[workspace]
-members = ["crates/zinder-core", "crates/zinder-proto", "crates/zinder-client", "crates/zinder-runtime"]
+members = ["crates/zinder-core", "crates/zinder-proto", "crates/zinder-client", "crates/zinder-runtime",
+           "crates/zinder-wallet-projection"]
 [workspace.package]
 version = "0.40.0"
 [workspace.dependencies]
@@ -45,6 +46,10 @@ dependencies = ["zinder-core"]
 name = "zinder-runtime"
 version = "0.40.0"
 dependencies = ["zinder-core"]
+[[package]]
+name = "zinder-wallet-projection"
+version = "0.40.0"
+dependencies = ["zinder-core"]
 """
 RUNTIME = """[package]
 name = "zinder-runtime"
@@ -62,6 +67,8 @@ BASE = {
     "crates/zinder-core/tests/integration/wire.rs": "fn original() {}\n",
     "crates/zinder-runtime/Cargo.toml": RUNTIME,
     "crates/zinder-runtime/src/lib.rs": "pub fn g() {}\n",
+    "crates/zinder-wallet-projection/Cargo.toml": RUNTIME.replace("zinder-runtime", "zinder-wallet-projection"),
+    "crates/zinder-wallet-projection/src/lib.rs": "pub fn h() {}\n",
 }
 for crate in ("zinder-client", "zinder-proto"):
     BASE[f"crates/{crate}/Cargo.toml"] = f"""[package]

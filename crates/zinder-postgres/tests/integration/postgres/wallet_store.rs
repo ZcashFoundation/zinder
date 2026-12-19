@@ -7,15 +7,18 @@ use secrecy::SecretString;
 use tokio::task::JoinHandle;
 use tokio_postgres::types::Type;
 use tokio_postgres::{Client, NoTls};
-use zinder_core::{
-    BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts,
-    CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigest,
+use zinder_canonical_facts::{
+    CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigest,
     CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion,
-    CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts, ChainEpochId, LockTime, Network,
-    PrivacyShape, SerializedBytesDigest, TransactionComponentCounts, TransactionId,
+    CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts, SerializedBytesDigest,
+    ValidatedCanonicalBlockReplay,
+};
+use zinder_core::{
+    BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, ChainEpochId, LockTime,
+    Network, PrivacyShape, TransactionComponentCounts, TransactionId,
     TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
     TransparentInputFact, TransparentLock, TransparentLockHash, TransparentOutPoint,
-    TransparentOutputFact, TransparentUtxoSetCommitment, ValidatedCanonicalBlockReplay,
+    TransparentOutputFact,
 };
 use zinder_postgres::{
     PostgresPoolConfig, PostgresStoreError, PostgresWalletSnapshot, PostgresWalletStore,
@@ -23,6 +26,7 @@ use zinder_postgres::{
     prune_displaced_live_blocks_sql, render_schema_ddl, render_wallet_role_grants_ddl,
     render_wallet_schema_ddl,
 };
+use zinder_wallet_projection::TransparentUtxoSetCommitment;
 use zinder_wallet_projection::{
     StoredWalletSpentOutput, StoredWalletUnspentOutput, WALLET_STORE_CONTROL_KEY,
     WalletAddressBalance, WalletAddressTransactionKey, WalletAddressUnspentOutputKey,

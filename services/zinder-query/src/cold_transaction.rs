@@ -88,7 +88,7 @@ impl ColdTransactionSource {
                     target: "zinder::query",
                     event = "forwarded_transaction_bytes_evidence_changed",
                     archive,
-                    "the node that supplies omitted transaction bodies changed its archive standing; chain.read.transaction_bytes_v2 follows it"
+                    "the node that supplies omitted transaction bodies changed its archive standing; chain.read.transaction_bytes_v1 follows it"
                 );
             }
             archive
@@ -175,9 +175,9 @@ mod tests {
     use parking_lot::{Condvar, Mutex};
     use serde_json::json;
     use tokio::{sync::mpsc, task::JoinSet, time::timeout};
+    use zinder_canonical_facts::SerializedBytesDigest;
     use zinder_core::{
-        BlockHeight, BlockId, Network, NetworkUpgradeActivations, SerializedBytesDigest,
-        TransactionId,
+        BlockHeight, BlockId, Network, NetworkUpgradeActivations, TransactionId,
         wire::{encode_branch_id_hex, encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex},
     };
     use zinder_source::NodeAuth;

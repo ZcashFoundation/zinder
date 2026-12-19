@@ -1848,9 +1848,8 @@ check_e6() {
   note E6 "reorgs of 1 and $deep blocks, each to a longer branch and back to a shorter one, with every address compared at each of the six steps; $reorganized_spend_count post-quantum coins unspent again while their spend was reorganized out and spent again on the original branch"
 }
 
-# E12: each native service advertises the capabilities whose bytes changed
-# meaning with post-quantum keys under their new names, none of the names they
-# replace, and contract revision 18 or later. Ingest advertises its mempool
+# E12: each native service advertises the capabilities that carry
+# post-quantum keys and reports a contract revision. Ingest advertises its mempool
 # names whichever mempool source it reads, and ChainIndex advertises its
 # mempool names when ingest control does, so every name is expected with or
 # without the node indexer.
@@ -1867,29 +1866,21 @@ check_capabilities() {
   # shellcheck disable=SC2016 # a jq program, not a shell expansion
   lines=$(compared ServerInfo jq -rn --slurpfile infos "$work/server-info.jsonl" '
     {ChainIndex: {
-       current: ["chain.read.transaction_by_id_v3", "wallet.read.transparent_outpoint_spend_status_v2",
-         "chain.snapshot.mempool_v4", "chain.events.mempool_v3"],
-       retired: ["wallet.read.transaction_by_id_v2", "wallet.read.transparent_outpoint_spend_status_v1",
-         "wallet.snapshot.mempool_v3", "wallet.events.mempool_v2"]},
+       current: ["chain.read.transaction_by_id_v1", "wallet.read.transparent_outpoint_spend_status_v1",
+         "chain.snapshot.mempool_v1", "chain.events.mempool_v1"]},
      ExplorerQuery: {
-       current: ["explorer.search_v2", "explorer.transparent_address.activity_v3",
-         "explorer.transparent_address.deltas_v2", "explorer.transaction.detail_v5"],
-       retired: ["explorer.search_v1", "explorer.transparent_address.activity_v2",
-         "explorer.transparent_address.deltas_v1", "explorer.transaction.detail_v4"]},
+       current: ["explorer.search_v1", "explorer.transparent_address.activity_v1",
+         "explorer.transparent_address.deltas_v1", "explorer.transaction.detail_v1"]},
      IngestControl: {
-       current: ["ingest.control.mempool_snapshot_v4", "ingest.control.mempool_transaction_v3",
-         "ingest.control.mempool_events_v3"],
-       retired: ["ingest.control.mempool_snapshot_v3", "ingest.control.mempool_transaction_v2",
-         "ingest.control.mempool_events_v2"]}} as $want
+       current: ["ingest.control.mempool_snapshot_v1", "ingest.control.mempool_transaction_v1",
+         "ingest.control.mempool_events_v1"]}} as $want
     | $infos[] | .service as $s | (.info.capabilities // []) as $has
     | (if .info == null then "\($s).ServerInfo failed"
-       elif (.info.contractRevision // 0) < 18 then
-         "\($s).ServerInfo contract_revision \(.info.contractRevision), expected 18 or later"
+       elif (.info.contractRevision // 0) < 1 then
+         "\($s).ServerInfo contract_revision \(.info.contractRevision), expected 1 or later"
        else empty end),
-      ($want[$s].current - $has | if length > 0 then "\($s) does not advertise \(.)" else empty end),
-      ([$want[$s].retired[] | select(IN($has[]))]
-        | if length > 0 then "\($s) still advertises the retired \(.)" else empty end)')
-  tally E12 9 "$lines"
+      ($want[$s].current - $has | if length > 0 then "\($s) does not advertise \(.)" else empty end)')
+  tally E12 6 "$lines"
   note E12 "$(jq -sr 'map("\(.service) revision \(.info.contractRevision // "none")") | join(", ")' \
     "$work/server-info.jsonl")"
 }

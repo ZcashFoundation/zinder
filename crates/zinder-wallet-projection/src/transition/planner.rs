@@ -7,12 +7,15 @@ use std::{
 };
 
 use thiserror::Error;
+use zinder_canonical_facts::{
+    CanonicalBlockFacts, CanonicalBlockFactsDigest, CanonicalBlockFactsDigestVersion,
+    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestBuilder,
+    CanonicalBlockFactsSequenceLengthOverflow, CanonicalTransactionFacts,
+    ValidatedCanonicalBlockReplay,
+};
 use zinder_core::{
-    BlockHash, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts,
-    CanonicalBlockFactsDigest, CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigest,
-    CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceLengthOverflow,
-    CanonicalTransactionFacts, Network, TransparentInputFact, TransparentInputKind,
-    TransparentLockHash, TransparentOutPoint, ValidatedCanonicalBlockReplay,
+    BlockHash, BlockHeight, BlockHeightRange, BlockId, Network, TransparentInputFact,
+    TransparentInputKind, TransparentLockHash, TransparentOutPoint,
     wire::encode_internal_transaction_id,
 };
 
@@ -2635,7 +2638,7 @@ mod tests {
             ),
             source_sequence_digest:
                 CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
-                    zinder_core::CanonicalBlockFactsSequenceDigestVersion::CURRENT,
+                    zinder_canonical_facts::CanonicalBlockFactsSequenceDigestVersion::CURRENT,
                     1,
                     [2; 32],
                 ),
@@ -2646,7 +2649,7 @@ mod tests {
             utxo_summary: WalletUtxoSetSummary {
                 utxo_count: 0,
                 total_value_zat: 0,
-                commitment: zinder_core::TransparentUtxoSetCommitment::empty(),
+                commitment: crate::TransparentUtxoSetCommitment::empty(),
             },
         };
         let control = WalletStoreControlRecord {
@@ -2947,7 +2950,7 @@ mod tests {
         let mut block_hashes = BTreeMap::new();
         let mut undos = BTreeMap::new();
         let mut seq = CanonicalBlockFactsSequenceDigestBuilder::new(
-            zinder_core::CanonicalBlockFactsSequenceDigestVersion::CURRENT,
+            zinder_canonical_facts::CanonicalBlockFactsSequenceDigestVersion::CURRENT,
         )
         .finish();
         seq = synth_seq_digest(seq, settled_height, 0x10)?;
@@ -3023,7 +3026,7 @@ mod tests {
             utxo_summary: WalletUtxoSetSummary {
                 utxo_count: 0,
                 total_value_zat: 0,
-                commitment: zinder_core::TransparentUtxoSetCommitment::empty(),
+                commitment: crate::TransparentUtxoSetCommitment::empty(),
             },
         };
         let control = WalletStoreControlRecord {

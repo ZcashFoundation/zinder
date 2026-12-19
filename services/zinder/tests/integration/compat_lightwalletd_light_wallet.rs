@@ -485,7 +485,8 @@ async fn spawn_binary_ingest_control(
             fence.chain_epoch_id(),
             fence.chain_event_sequence(),
             fence.visible_tip(),
-            fence.sequence_digest(),
+            fence.sequence_digest().as_bytes(),
+            fence.sequence_digest().block_count(),
         )),
         oldest_retained_event_sequence: store.canonical_event_retention_floor()?,
         network_upgrade_schedule: Some(encode_canonical_network_upgrade_schedule(

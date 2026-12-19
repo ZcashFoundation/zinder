@@ -56,7 +56,7 @@ are optional explorer aggregates. Use `canonical`, `wallet projection`, and
 | `CanonicalWriterFence` | The wire form of the writer's fence, returned by `CanonicalControl.WriterStatus`. Writer and readers both encode it with `zinder_proto::wire::canonical_writer_fence_message`. | `zinder.v1.ingest` |
 | `CanonicalActivationSchedule` | The network-upgrade activation table the writer admitted, with its revision and admission tip. | `zinder-store` |
 | `EdgeSnapshotManifest` | Signed checkpoint inventory and consensus commitments for initializing a canonical writer. [ADR-0024](../adrs/0024-verified-edge-snapshot-bootstrap.md) defines the artifact. | `zinder-store` |
-| `CanonicalBlockFacts` | Everything about one block that replay and materialized views need. | `zinder-core` |
+| `CanonicalBlockFacts` | Everything about one block that replay and materialized views need. | `zinder-canonical-facts` |
 | `TransparentLock` | What spends a transparent output: a script, or a post-quantum lock with a format, a scheme, and a 32-byte commitment. Only version 7 transactions create post-quantum locks. | `zinder-core` |
 | `TransparentLockHash` | The 32-byte key every transparent address index uses for a lock: SHA-256 of `0x00` and the script, or of `0x01`, the format, the scheme, and the commitment. The tag keeps a script and a post-quantum lock from ever sharing a key. `TransparentLockHash::of_address` parses address text into it. | `zinder-core` |
 | Post-quantum lookup string | The text that names a post-quantum lock: a ZIP 316 Revision 2 unified address (`tu1`, `tutest1`, or `turegtest1`) that holds one post-quantum receiver, typecode `0x04`, and optional valid metadata in lowercase or uppercase Bech32m. Any companion receiver (P2PKH, P2SH, Sapling, Orchard, or an unrecognized data receiver) makes the lookup string invalid. Every native surface that takes a transparent address accepts it. Indexed [lightwalletd address methods](../reference/lightwalletd-compatibility.md#post-quantum-addresses) accept valid single-receiver spellings and normalize replies to canonical lowercase. | `zinder_core::wire` |
@@ -65,11 +65,11 @@ are optional explorer aggregates. Use `canonical`, `wallet projection`, and
 | `ChainEventsResumePoint` | A snapshot, the block it reaches for one event family, and the exclusive cursor after that block, captured from one admission. | `zinder-store`, `zinder-client` |
 | `StoreLineageId` | The 16-byte identity of the store that issued a chain-event cursor. A cursor from another lineage is refused as `STORE_REPLACED`. | `zinder-store`, `zinder-client` |
 | `MempoolEvent` | A live-pool change: added, invalidated, or mined. | `zinder-store`, `zinder-client` |
-| `CanonicalTransactionFacts::fee_facts()` | [Canonical fee facts](storage-backend.md#canonical-fee-facts) for one transaction. `CanonicalFeeFacts::pool_deltas()` returns the signed change for each `TransactionValuePool`. Each unavailable value is `None`. | `zinder-core` |
+| `CanonicalTransactionFacts::fee_facts()` | [Canonical fee facts](storage-backend.md#canonical-fee-facts) for one transaction. `CanonicalFeeFacts::pool_deltas()` returns the signed change for each `TransactionValuePool`. Each unavailable value is `None`. | `zinder-canonical-facts`, `zinder-core` |
 | `transaction_fee_zat` | The paid fee: what a transaction paid, from its stated fee or its transparent values, shielded balances, and burn. The only paid-fee derivation; [Fees](explorer-plane.md#fees) describes both fees. | `zinder-core` |
 | `zip317_conventional_fee_zat` | The conventional fee: the ZIP 317 fee a wallet should attach to a transaction of that shape, priced for its network and height. The only conventional-fee derivation. | `zinder-core` |
 
-Native services advertise network contract revision 23. Store admission checks
+Native services advertise network contract revision 1. Store admission checks
 the [canonical schema](storage-backend.md#schema-admission) independently.
 Every store schema starts at 1 and only increases.
 The canonical replay format (`CanonicalBlockReplayFormatVersion`, currently 5)
@@ -182,8 +182,8 @@ above, and brevity.
 
 Three crates are published: `zinder-core` (domain values), `zinder-proto`
 (generated protocol modules), and `zinder-client` (the typed Rust client).
-Every other crate is internal: `zinder-segments`, `zinder-store`,
-`zinder-source`, `zinder-runtime`, `zinder-wallet-projection`,
+Every other crate is internal: `zinder-canonical-facts`, `zinder-segments`,
+`zinder-store`, `zinder-source`, `zinder-runtime`, `zinder-wallet-projection`,
 `zinder-wallet-rocksdb`, `zinder-materialized-views`, `zinder-rocksdb-bulk-load`,
 and `zinder-testkit`.
 

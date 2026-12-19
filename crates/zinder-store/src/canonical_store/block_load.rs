@@ -9,14 +9,15 @@ use std::{
 use metrics::Histogram;
 
 use rust_rocksdb::{DB, IngestExternalFileOptions, IteratorMode};
-use zinder_core::{
-    BlockBlobArtifact, BlockHash, BlockHeight, CanonicalBlockFacts,
-    CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigest,
+use zinder_canonical_facts::{
+    CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigest,
     CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion,
-    CanonicalBlockReplayEnvelope, CanonicalBlockReplayFormatVersion, ChainTipMetadata,
-    CommitmentTreeCheckpoint, CommitmentTreeFrontiers, CompactBlock, Network,
-    NetworkUpgradeActivations, SerializedBytesDigest, TransactionBlobArtifact, TransactionLocation,
-    history::HistoryTree,
+    CanonicalBlockReplayEnvelope, CanonicalBlockReplayFormatVersion, SerializedBytesDigest,
+};
+use zinder_core::{
+    BlockBlobArtifact, BlockHash, BlockHeight, ChainTipMetadata, CommitmentTreeCheckpoint,
+    CommitmentTreeFrontiers, CompactBlock, Network, NetworkUpgradeActivations,
+    TransactionBlobArtifact, TransactionLocation, history::HistoryTree,
 };
 use zinder_rocksdb_bulk_load::{
     FixedRecordSorter, OrderedSstWriter, SstFileEvidence, SstFileSet, fixed_record_capacity,
@@ -1452,7 +1453,7 @@ struct BlockSequenceRow {
     transaction_blob_logical_bytes: u64,
     block_blob_logical_bytes: u64,
     replay_value_bytes: u64,
-    facts_digest: zinder_core::CanonicalBlockFactsDigest,
+    facts_digest: zinder_canonical_facts::CanonicalBlockFactsDigest,
 }
 
 #[derive(Clone, Copy)]

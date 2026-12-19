@@ -33,7 +33,6 @@ commitment-tree-frontier = [
 base16ct.workspace = true
 bech32.workspace = true
 blake2b_simd.workspace = true
-chacha20.workspace = true
 equihash = { workspace = true, optional = true }
 f4jumble.workspace = true
 hex.workspace = true

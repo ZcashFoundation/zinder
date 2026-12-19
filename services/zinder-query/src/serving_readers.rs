@@ -26,14 +26,16 @@ use std::{
 
 use async_trait::async_trait;
 use thiserror::Error;
+use zinder_canonical_facts::{
+    BlockSpentOutputValues, BlockSpentOutputsWithinBudget, CanonicalBlockFacts,
+};
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
-    BlockHeightRange, BlockId, BlockSelector, BlockSpentOutputValues,
-    BlockSpentOutputsWithinBudget, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch,
-    ChainEpochId, CompactBlock, DisplacedBlock, DisplacedBlockArchiveCoverage,
-    FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations, StandardFee, SubtreeRootArtifact,
-    SubtreeRootRange, TransactionBlobArtifact, TransactionId, TransactionLocation,
-    TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus,
+    BlockHeightRange, BlockId, BlockSelector, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
+    CompactBlock, DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network,
+    NetworkUpgradeActivations, StandardFee, SubtreeRootArtifact, SubtreeRootRange,
+    TransactionBlobArtifact, TransactionId, TransactionLocation, TransparentLockHash,
+    TransparentOutPoint, TransparentOutpointSpendStatus,
 };
 use zinder_proto::compat::lightwalletd::EncodedBlock;
 use zinder_store::{

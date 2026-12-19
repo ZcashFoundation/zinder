@@ -4,9 +4,11 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use zinder_canonical_facts::{
+    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
+};
 use zinder_core::{
-    BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
-    CanonicalBlockFactsSequenceDigestVersion, ChainEpoch, ChainEpochId, ChainTipMetadata, Network,
+    BlockHash, BlockHeight, BlockId, ChainEpoch, ChainEpochId, ChainTipMetadata, Network,
     UnixTimestampMillis,
 };
 use zinder_postgres::{PostgresWriterFenceStatus, PostgresWriterReorgHalt};

@@ -741,13 +741,16 @@ mod tests {
     use sapling::Node as SaplingNode;
     use tempfile::tempdir;
     use zcash_primitives::merkle_tree::write_commitment_tree;
+    use zinder_canonical_facts::{
+        CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
+        SerializedBytesDigest, encode_canonical_block_replay,
+    };
     use zinder_core::{
-        BlockHash, BlockHeaderArtifact, BlockHeight, BlockId, CanonicalBlockFacts,
-        CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion, ChainTipMetadata,
+        BlockHash, BlockHeaderArtifact, BlockHeight, BlockId, ChainTipMetadata,
         CommitmentTreeCheckpoint, CommitmentTreeFrontier, CommitmentTreeFrontiers, CompactBlock,
         CompactChainMetadata, FinalNoteCommitmentRoot, Network, SUBTREE_LEAF_COUNT,
-        SerializedBytesDigest, ShieldedProtocol, SubtreeRootArtifact, SubtreeRootHash,
-        SubtreeRootIndex, SubtreeRootRange, UnixTimestampMillis, encode_canonical_block_replay,
+        ShieldedProtocol, SubtreeRootArtifact, SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange,
+        UnixTimestampMillis,
     };
 
     use super::{
@@ -1446,7 +1449,7 @@ mod tests {
         block_id: BlockId,
         parent_hash: BlockHash,
         tip_metadata: ChainTipMetadata,
-    ) -> Result<CanonicalBuildBlock, zinder_core::CanonicalBlockReplayEncodeError> {
+    ) -> Result<CanonicalBuildBlock, zinder_canonical_facts::CanonicalBlockReplayEncodeError> {
         let facts = CanonicalBlockFacts {
             block_header: BlockHeaderArtifact::new(
                 block_id.height,

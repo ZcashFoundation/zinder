@@ -19,14 +19,15 @@ use std::{
 use async_trait::async_trait;
 use parking_lot::RwLock;
 use tokio::sync::OnceCell;
+use zinder_canonical_facts::{
+    BlockSpentOutputValues, BlockSpentOutputsWithinBudget, CanonicalBlockFacts,
+};
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
-    BlockHeightRange, BlockId, BlockSelector, BlockSpentOutputValues,
-    BlockSpentOutputsWithinBudget, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch,
-    ChainEpochId, CompactBlock, DisplacedBlock, DisplacedBlockArchiveCoverage,
-    FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations, SubtreeRootArtifact,
-    SubtreeRootRange, TransactionId, TransactionLocation, TransparentLockHash, TransparentOutPoint,
-    TransparentOutpointSpendStatus,
+    BlockHeightRange, BlockId, BlockSelector, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
+    CompactBlock, DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network,
+    NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootRange, TransactionId,
+    TransactionLocation, TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus,
 };
 use zinder_store::{
     ArtifactFamily, BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence,
@@ -205,7 +206,7 @@ pub struct MinedTransactionDigest {
     /// The transaction's canonical location.
     pub location: zinder_core::TransactionLocation,
     /// The digest of the transaction's serialized bytes.
-    pub serialized_bytes_digest: zinder_core::SerializedBytesDigest,
+    pub serialized_bytes_digest: zinder_canonical_facts::SerializedBytesDigest,
 }
 
 impl MinedTransactionDigest {
@@ -219,7 +220,7 @@ impl MinedTransactionDigest {
     ) -> Result<Self, crate::QueryError> {
         let serialized_bytes_digest = location
             .serialized_bytes_sha256
-            .map(zinder_core::SerializedBytesDigest::from_bytes)
+            .map(zinder_canonical_facts::SerializedBytesDigest::from_bytes)
             .ok_or_else(|| crate::QueryError::ArtifactCorrupt {
                 family: ArtifactFamily::TransactionLocation,
                 reason: "canonical transaction location has no serialized byte digest".to_owned(),
@@ -251,7 +252,7 @@ impl MinedTransactionDigest {
                 },
             ));
         }
-        if zinder_core::SerializedBytesDigest::from_serialized_bytes(bytes)
+        if zinder_canonical_facts::SerializedBytesDigest::from_serialized_bytes(bytes)
             != self.serialized_bytes_digest
         {
             return Err(crate::QueryError::ArtifactCorrupt {

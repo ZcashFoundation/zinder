@@ -21,9 +21,10 @@ use rust_rocksdb::{
     IngestExternalFileOptions, IteratorMode, Options, ReadOptions, WriteBatch, WriteOptions,
     checkpoint::Checkpoint,
 };
+use zinder_canonical_facts::ValidatedCanonicalBlockReplay;
 use zinder_core::{
     BlockHash, BlockHeight, BlockHeightRange, BlockId, Network, TransparentLockHash,
-    TransparentOutPoint, TransparentUtxoSetCommitment, ValidatedCanonicalBlockReplay,
+    TransparentOutPoint,
 };
 use zinder_store::{
     BoundedRocksDbOpen, CanonicalEventFence, CanonicalRetainedEvent, CanonicalStoreError,
@@ -33,6 +34,7 @@ use zinder_store::{
     schema_admission::{AdmissionRole, AdmittedSchema, SchemaVersion},
     store_header_file::{Rebuild, STORE_HEADER_FILE_NAME},
 };
+use zinder_wallet_projection::TransparentUtxoSetCommitment;
 use zinder_wallet_projection::{
     StoredWalletSpentOutput, StoredWalletUnspentOutput, WALLET_PROJECTION_SCHEMA_VERSION,
     WALLET_PROJECTION_STORE_IDENTITY, WALLET_STORE_CONTROL_KEY, WalletAddressBalance,
@@ -3902,12 +3904,15 @@ mod tests {
 
     use rust_rocksdb::statistics::Ticker;
     use tempfile::TempDir;
+    use zinder_canonical_facts::{
+        CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
+    };
     use zinder_core::wire::UtxoSetCommitmentElement;
     use zinder_core::{
-        BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
-        CanonicalBlockFactsSequenceDigestVersion, ChainEpochId, TransactionId,
-        TransparentInputKind, TransparentLock, TransparentUtxoSetCommitment,
+        BlockHash, BlockHeight, BlockId, ChainEpochId, TransactionId, TransparentInputKind,
+        TransparentLock,
     };
+    use zinder_wallet_projection::TransparentUtxoSetCommitment;
     use zinder_wallet_projection::{
         WalletProjectionDigest, WalletProjectionFamilyRowCounts, WalletProjectionSourcePosition,
         WalletTransactionPosition,

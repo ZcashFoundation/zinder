@@ -47,19 +47,19 @@ use std::{
 
 use thiserror::Error;
 use tokio::sync::watch;
-use zinder_core::{
-    BlockHash, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts,
-    CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigest,
+use zinder_canonical_facts::{
+    CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigest,
     CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion,
-    CanonicalBlockReplayFormatVersion, ChainEpoch, TransparentUtxoSetCommitment,
-    ValidatedCanonicalBlockReplay,
+    CanonicalBlockReplayFormatVersion, ValidatedCanonicalBlockReplay,
 };
+use zinder_core::{BlockHash, BlockHeight, BlockHeightRange, BlockId, ChainEpoch};
 use zinder_postgres::{
     PostgresCanonicalReader, PostgresCanonicalSnapshot, PostgresPoolConfig, PostgresReaderConfig,
     PostgresStoreError, PostgresWalletBuildSession, PostgresWalletStore, PostgresWalletWriterFence,
     PostgresWriterFenceStatus, validate_postgres_identifier,
 };
 use zinder_store::CanonicalEventFence;
+use zinder_wallet_projection::TransparentUtxoSetCommitment;
 use zinder_wallet_projection::{
     REQUIRED_CANONICAL_REPLAY_CONTRACT, WALLET_STORE_CONTROL_KEY, WalletCanonicalSourceIdentity,
     WalletProjectionAccumulator, WalletProjectionBuildPlan, WalletProjectionBuildState,
@@ -1280,10 +1280,13 @@ mod tests {
         Ok(())
     }
 
-    use zinder_core::{
-        ArtifactSchemaVersion, BlockHash, BlockHeaderArtifact, BlockHeight, BlockId,
+    use zinder_canonical_facts::{
         CanonicalBlockFacts, CanonicalBlockFactsDigest, CanonicalBlockFactsSequenceDigest,
-        ChainEpoch, ChainEpochId, ChainTipMetadata, SerializedBytesDigest, UnixTimestampMillis,
+        SerializedBytesDigest,
+    };
+    use zinder_core::{
+        ArtifactSchemaVersion, BlockHash, BlockHeaderArtifact, BlockHeight, BlockId, ChainEpoch,
+        ChainEpochId, ChainTipMetadata, UnixTimestampMillis,
     };
     use zinder_store::CanonicalEventFence;
     use zinder_wallet_projection::WalletProjectionSourcePosition;

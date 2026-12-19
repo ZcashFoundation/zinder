@@ -35,22 +35,27 @@ pub const CANONICAL_SCHEMA_FORMAT_VERSION_U16: u16 = {
 /// physical schema admits this contract. The assertions below stop the build
 /// when a canonical contract version moves without a PostgreSQL schema
 /// decision, so a fence never reports a contract the stored rows cannot hold.
-pub const CANONICAL_SCHEMA_REPLAY_CONTRACT: zinder_core::CanonicalReplayContract =
-    zinder_core::CanonicalReplayContract::new(zinder_core::CANONICAL_CONTRACT_IDENTITY, 5, 5, 1);
+pub const CANONICAL_SCHEMA_REPLAY_CONTRACT: zinder_canonical_facts::CanonicalReplayContract =
+    zinder_canonical_facts::CanonicalReplayContract::new(
+        zinder_canonical_facts::CANONICAL_CONTRACT_IDENTITY,
+        5,
+        5,
+        1,
+    );
 
 const _: () = {
     assert!(CANONICAL_SCHEMA_FORMAT_VERSION == 1);
     assert!(
         CANONICAL_SCHEMA_REPLAY_CONTRACT.replay_format_version()
-            == zinder_core::CanonicalBlockReplayFormatVersion::CURRENT.value()
+            == zinder_canonical_facts::CanonicalBlockReplayFormatVersion::CURRENT.value()
     );
     assert!(
         CANONICAL_SCHEMA_REPLAY_CONTRACT.block_digest_version()
-            == zinder_core::CanonicalBlockFactsDigestVersion::CURRENT.value()
+            == zinder_canonical_facts::CanonicalBlockFactsDigestVersion::CURRENT.value()
     );
     assert!(
         CANONICAL_SCHEMA_REPLAY_CONTRACT.sequence_digest_version()
-            == zinder_core::CanonicalBlockFactsSequenceDigestVersion::CURRENT.value()
+            == zinder_canonical_facts::CanonicalBlockFactsSequenceDigestVersion::CURRENT.value()
     );
 };
 

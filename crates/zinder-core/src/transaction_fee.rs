@@ -6,9 +6,9 @@
 //! Every surface that reports either value goes through them.
 
 use crate::{
-    ActionCountingRule, BlockHeight, CanonicalTransactionFacts, Network, NetworkUpgradeActivations,
+    ActionCountingRule, BlockHeight, Network, NetworkUpgradeActivations,
     TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
-    TransparentOutPoint, UnsupportedSection,
+    TransparentInputFact, TransparentOutPoint, TransparentOutputFact, UnsupportedSection,
 };
 
 /// A value pool with a transaction-local balance change.
@@ -80,48 +80,53 @@ impl CanonicalFeeFacts {
     }
 }
 
-impl CanonicalTransactionFacts {
-    /// Returns the facts committed by canonical storage, without resolving
-    /// previous outputs. Views complete a pending fee with [`transaction_fee_zat`].
+impl CanonicalFeeFacts {
+    /// Returns the fee facts canonical storage commits for one transaction,
+    /// without resolving previous outputs. Views complete a pending fee with
+    /// [`transaction_fee_zat`].
+    ///
+    /// `transparent_inputs` and `transparent_outputs` are the transaction's
+    /// script inputs and outputs in transaction order, and
+    /// `has_post_quantum_inputs` says whether it spends any post-quantum
+    /// output.
     #[must_use]
-    pub fn fee_facts(&self) -> CanonicalFeeFacts {
-        let public = &self.public_facts;
-        let complete = reads_value_flow(public);
+    pub fn new(
+        public_facts: &TransactionPublicFacts,
+        intrinsic_value_balances: TransactionIntrinsicValueBalances,
+        transparent_inputs: &[TransparentInputFact],
+        has_post_quantum_inputs: bool,
+        transparent_outputs: &[TransparentOutputFact],
+    ) -> Self {
+        let complete = reads_value_flow(public_facts);
         let paid_fee_zat = match TransactionFeeBasis::new(
-            public,
-            Some(self.intrinsic_value_balances),
-            self.transparent_inputs
-                .iter()
-                .map(|input| input.spent_outpoint),
-            self.transparent_outputs
-                .iter()
-                .map(|output| output.value_zat),
+            public_facts,
+            Some(intrinsic_value_balances),
+            transparent_inputs.iter().map(|input| input.spent_outpoint),
+            transparent_outputs.iter().map(|output| output.value_zat),
         ) {
             Ok(TransactionFeeBasis::Known { fee_zat }) => Some(fee_zat),
             Ok(TransactionFeeBasis::Unknown | TransactionFeeBasis::NeedsInputValues(_))
             | Err(_) => None,
         };
         let transparent_delta_zat = if complete
-            && (public.is_coinbase
-                || (self.transparent_inputs.is_empty()
-                    && self.post_quantum_inputs.is_empty()
-                    && !public.counts.has_transparent_input()))
-            && usize::try_from(public.counts.transparent_output_count)
-                == Ok(self.transparent_outputs.len())
+            && (public_facts.is_coinbase
+                || (transparent_inputs.is_empty()
+                    && !has_post_quantum_inputs
+                    && !public_facts.counts.has_transparent_input()))
+            && usize::try_from(public_facts.counts.transparent_output_count)
+                == Ok(transparent_outputs.len())
         {
-            self.transparent_outputs
-                .iter()
-                .try_fold(0_i64, |sum, output| {
-                    sum.checked_add(i64::try_from(output.value_zat).ok()?)
-                })
+            transparent_outputs.iter().try_fold(0_i64, |sum, output| {
+                sum.checked_add(i64::try_from(output.value_zat).ok()?)
+            })
         } else {
             None
         };
-        CanonicalFeeFacts {
+        Self {
             paid_fee_zat,
-            burned_zat: complete.then_some(public.zip233_amount_zat.unwrap_or(0)),
+            burned_zat: complete.then_some(public_facts.zip233_amount_zat.unwrap_or(0)),
             transparent_delta_zat,
-            balances: self.intrinsic_value_balances,
+            balances: intrinsic_value_balances,
             complete,
         }
     }

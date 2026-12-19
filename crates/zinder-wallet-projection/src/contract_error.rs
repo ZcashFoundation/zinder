@@ -155,7 +155,7 @@ pub enum WalletProjectionContractError {
     ReorgUndoSourceSequenceLengthMismatch,
     /// The wallet projection source sequence exceeded its `u64` count domain.
     #[error(transparent)]
-    SourceSequenceLength(#[from] zinder_core::CanonicalBlockFactsSequenceLengthOverflow),
+    SourceSequenceLength(#[from] zinder_canonical_facts::CanonicalBlockFactsSequenceLengthOverflow),
     /// A canonical block does not extend the oracle's current tip.
     #[error("canonical block does not extend the wallet projection serial oracle")]
     NonContiguousBlock,

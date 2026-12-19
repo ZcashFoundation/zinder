@@ -1,11 +1,12 @@
 //! Binary encoding and PostgreSQL row-mapping helpers for [`super::PostgresWalletStore`].
 
 use tokio_postgres::Row;
+use zinder_canonical_facts::{
+    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
+};
 use zinder_core::{
-    BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
-    CanonicalBlockFactsSequenceDigestVersion, ChainEpochId, Network, TransactionId,
-    TransparentInputKind, TransparentLockHash, TransparentOutPoint, TransparentUtxoSetCommitment,
-    UTXO_SET_COMMITMENT_LEN, UtxoSetCommitmentScheme,
+    BlockHash, BlockHeight, BlockId, ChainEpochId, Network, TransactionId, TransparentInputKind,
+    TransparentLockHash, TransparentOutPoint,
 };
 use zinder_wallet_projection::{
     REQUIRED_CANONICAL_CONTRACT_IDENTITY, REQUIRED_CANONICAL_FACTS_DIGEST_VERSION,
@@ -15,6 +16,9 @@ use zinder_wallet_projection::{
     WalletProjectionBuildPlan, WalletProjectionBuildState, WalletProjectionEventCursor,
     WalletProjectionFamilyRowCounts, WalletProjectionReadyEvidence, WalletProjectionSourcePosition,
     WalletStoreControlRecord, WalletStoredTransactionPosition, WalletUtxoSetSummary,
+};
+use zinder_wallet_projection::{
+    TransparentUtxoSetCommitment, UTXO_SET_COMMITMENT_LEN, UtxoSetCommitmentScheme,
 };
 
 use crate::PostgresStoreError;

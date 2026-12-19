@@ -1,14 +1,16 @@
 //! Deterministic binary and JSON record codecs shared by `zinder-postgres` writer and reader paths.
 
 use serde::{Deserialize, Serialize};
+use zinder_canonical_facts::{
+    CanonicalBlockFacts, CanonicalBlockFactsSequenceDigest,
+    CanonicalBlockFactsSequenceDigestVersion, decode_canonical_block_replay,
+};
 use zinder_core::{
     ArtifactSchemaVersion, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact,
-    BlockHeight, BlockId, CanonicalBlockFacts, CanonicalBlockFactsSequenceDigest,
-    CanonicalBlockFactsSequenceDigestVersion, ChainEpoch, ChainEpochId, ChainTipMetadata,
-    CommitmentTreeFrontier, CommitmentTreeFrontiers, ConsensusBranchId, FinalNoteCommitmentRoot,
-    Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
-    NetworkUpgradeActivationsFingerprint, ShieldedProtocol, TransparentLock, TransparentOutputFact,
-    UnixTimestampMillis, decode_canonical_block_replay,
+    BlockHeight, BlockId, ChainEpoch, ChainEpochId, ChainTipMetadata, CommitmentTreeFrontier,
+    CommitmentTreeFrontiers, ConsensusBranchId, FinalNoteCommitmentRoot, Network,
+    NetworkUpgradeActivation, NetworkUpgradeActivations, NetworkUpgradeActivationsFingerprint,
+    ShieldedProtocol, TransparentLock, TransparentOutputFact, UnixTimestampMillis,
 };
 use zinder_segments::RawBlockTransactionSlice;
 use zinder_store::{
@@ -963,7 +965,7 @@ pub(crate) fn decode_canonical_replay_for_block(
     bytes: &[u8],
 ) -> Result<CanonicalBlockFacts, PostgresStoreError> {
     decode_canonical_block_replay(bytes)
-        .map(zinder_core::ValidatedCanonicalBlockReplay::into_facts)
+        .map(zinder_canonical_facts::ValidatedCanonicalBlockReplay::into_facts)
         .map_err(|err| PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string()))
 }
 
@@ -1153,11 +1155,12 @@ mod tests {
     }
 
     fn v7_replay_parity_fixture(height: BlockHeight) -> CanonicalBlockFacts {
+        use zinder_canonical_facts::{CanonicalTransactionFacts, SerializedBytesDigest};
         use zinder_core::{
-            BlockHeaderArtifact, CanonicalTransactionFacts, ConsensusBranchId, LockTime,
-            LockboxDeposit, PrivacyShape, SerializedBytesDigest, TransactionComponentCounts,
-            TransactionId, TransactionIntrinsicValueBalances, TransactionPublicFacts,
-            TransactionVersion, TransparentInputFact, TransparentOutPoint, TransparentOutputFact,
+            BlockHeaderArtifact, ConsensusBranchId, LockTime, LockboxDeposit, PrivacyShape,
+            TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
+            TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentOutPoint,
+            TransparentOutputFact,
         };
 
         let counts = TransactionComponentCounts {
@@ -1224,11 +1227,13 @@ mod tests {
     #[test]
     fn canonical_replay_v5_postgres_decode_preserves_disjoint_input_sizes()
     -> Result<(), PostgresStoreError> {
-        use zinder_core::{
-            ActionCountingRule, CanonicalBlockFactsDigestVersion,
-            CanonicalBlockReplayFormatVersion, ConsensusBranchId, NetworkUpgradeActivation,
-            NetworkUpgradeActivations, ZIP317_REVISION_3_UPGRADE_NAME,
+        use zinder_canonical_facts::{
+            CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
             encode_canonical_block_replay,
+        };
+        use zinder_core::{
+            ActionCountingRule, ConsensusBranchId, NetworkUpgradeActivation,
+            NetworkUpgradeActivations, ZIP317_REVISION_3_UPGRADE_NAME,
         };
 
         let height = BlockHeight::new(115);

@@ -346,9 +346,12 @@ const HTTP2_INITIAL_CONNECTION_WINDOW: u32 = 16 * 1024 * 1024;
 /// and reduces per-frame overhead over a WAN round trip.
 const HTTP2_MAX_FRAME_SIZE: u32 = 64 * 1024;
 
-/// Oldest native contract revision this client can safely consume. Revision
-/// 20 serves `ChainIndex` and `WalletIndex`, which earlier revisions do not.
-pub const MIN_SUPPORTED_CONTRACT_REVISION: u32 = 20;
+/// Oldest native contract revision this client can safely consume.
+///
+/// Revision 1 is the first native contract, so every server that reports a
+/// revision meets the floor. Raise this when a later revision becomes
+/// required.
+pub const MIN_SUPPORTED_CONTRACT_REVISION: u32 = 1;
 
 /// Builds the tonic [`Endpoint`] for a native query endpoint, with the
 /// WAN HTTP/2 flow-control and framing settings the remote index relies on.
@@ -1557,10 +1560,10 @@ impl ChainIndex for RemoteChainIndex {
         let wide = compact_range_needs_wide(query.start_height, query.end_height);
         let required: &'static [Capability] = match (scan, wide) {
             (true, true) => &[
-                Capability::CompactBlockScan,
+                Capability::CompactBlockRange,
                 Capability::WideCompactBlockRange,
             ],
-            (true, false) => &[Capability::CompactBlockScan],
+            (true, false) => &[Capability::CompactBlockRange],
             (false, true) => &[Capability::WideCompactBlockRange],
             (false, false) => &[],
         };
@@ -3464,10 +3467,9 @@ where
 /// reports.
 ///
 /// The header epoch's settled tip is the range's settlement cutoff: a server
-/// that reports another block breaks the contract. A server older than
-/// contract revision 17 reports none, and its pinned range ends only when
-/// its epoch leaves retention, after blocks of that epoch, so the same
-/// cutoff applies. Any other failure, such as a dropped connection, keeps
+/// that reports another block breaks the contract. A refusal that reports
+/// none ends a pinned range only when its epoch leaves retention, after
+/// blocks of that epoch, so the same cutoff applies. Any other failure, such as a dropped connection, keeps
 /// its cause inside [`IndexerError::CompactRangeInterrupted`]. A contract
 /// violation is left as it is, because the stream it ended is not trusted.
 pub(super) fn settled_tip_error(error: IndexerError, settled_tip: BlockId) -> IndexerError {
@@ -3656,7 +3658,7 @@ fn resolved_chain_event_family(
     match metadata.get(CHAIN_EVENT_FAMILY_HEADER) {
         None if requested == ChainEventStreamFamily::Settled => {
             Err(IndexerError::FailedPrecondition {
-                reason: "settled chain events require native contract revision 12 or later"
+                reason: "the server did not report the settled chain-event stream family"
                     .to_owned(),
             })
         }
@@ -4932,14 +4934,13 @@ mod tests {
     }
 
     #[test]
-    fn contract_revision_twenty_is_the_minimum() {
-        for revision in 0..20 {
-            assert!(matches!(
-                ensure_supported_contract_revision(revision),
-                Err(IndexerError::FailedPrecondition { .. })
-            ));
-        }
-        assert!(ensure_supported_contract_revision(20).is_ok());
+    fn contract_revision_one_is_the_minimum() {
+        assert!(matches!(
+            ensure_supported_contract_revision(MIN_SUPPORTED_CONTRACT_REVISION - 1),
+            Err(IndexerError::FailedPrecondition { .. })
+        ));
+        assert!(ensure_supported_contract_revision(MIN_SUPPORTED_CONTRACT_REVISION).is_ok());
+        assert_eq!(MIN_SUPPORTED_CONTRACT_REVISION, 1);
     }
 
     #[test]

@@ -658,30 +658,31 @@ async fn an_unmarked_stream_rejects_settled_subscriptions_and_enforces_visible_r
     Ok(())
 }
 
+/// A contract revision below the client's floor, which no server reports.
+const UNSUPPORTED_CONTRACT_REVISION: u32 = zinder_client::MIN_SUPPORTED_CONTRACT_REVISION - 1;
+
 #[tokio::test]
-async fn chain_events_rejects_pre_revision_17_or_missing_server_info_before_opening_stream()
+async fn chain_events_rejects_unsupported_or_missing_server_info_before_opening_stream()
 -> eyre::Result<()> {
     let cursor = zinder_client::ChainEventCursor::from_bytes([1]);
-    for revision in [8, 9, 16] {
-        let stream_calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let endpoint = spawn_counting_chain_event_service(
-            vec![reorg_event(2, 1, 4)?],
-            WalletRevision::Reported(revision),
-            Arc::clone(&stream_calls),
-        )
-        .await?;
-        let index = RemoteChainIndex::connect(RemoteOpenOptions {
-            endpoint,
-            network: Network::ZcashRegtest,
-        })?;
-        assert!(matches!(
-            index
-                .chain_events(EventStreamStart::AfterCursor(cursor.clone()))
-                .await,
-            Err(IndexerError::FailedPrecondition { .. })
-        ));
-        assert_eq!(stream_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-    }
+    let stream_calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let endpoint = spawn_counting_chain_event_service(
+        vec![reorg_event(2, 1, 4)?],
+        WalletRevision::Reported(UNSUPPORTED_CONTRACT_REVISION),
+        Arc::clone(&stream_calls),
+    )
+    .await?;
+    let index = RemoteChainIndex::connect(RemoteOpenOptions {
+        endpoint,
+        network: Network::ZcashRegtest,
+    })?;
+    assert!(matches!(
+        index
+            .chain_events(EventStreamStart::AfterCursor(cursor.clone()))
+            .await,
+        Err(IndexerError::FailedPrecondition { .. })
+    ));
+    assert_eq!(stream_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 
     let stream_calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let endpoint = spawn_counting_chain_event_service(
@@ -1354,7 +1355,7 @@ async fn wallet_scan_extensions_require_exact_capabilities() -> eyre::Result<()>
     let failures = [
         (
             index.scan_compact_blocks(descending.clone()).await.err(),
-            Capability::CompactBlockScan,
+            Capability::CompactBlockRange,
         ),
         (
             index.scan_compact_blocks(wide).await.err(),
@@ -1399,7 +1400,6 @@ async fn wallet_scan_extensions_require_exact_capabilities() -> eyre::Result<()>
 #[derive(Clone)]
 struct CountingServerInfo {
     calls: Arc<std::sync::atomic::AtomicU64>,
-    contract_revision: u32,
     advertise_schedule: Arc<std::sync::atomic::AtomicBool>,
     serves_chain_view: Arc<std::sync::atomic::AtomicBool>,
     advertise_standard_fee: Arc<std::sync::atomic::AtomicBool>,
@@ -1412,19 +1412,12 @@ struct CountingServerInfo {
 }
 
 impl CountingServerInfo {
+    /// A server that advertises and answers the schedule.
     fn new() -> Self {
-        Self::reporting(zinder_proto::CONTRACT_REVISION)
-    }
-
-    /// A server that reports `contract_revision` and advertises and answers
-    /// the schedule the way that revision does.
-    fn reporting(contract_revision: u32) -> Self {
-        let serves_schedule = contract_revision >= 23;
         Self {
             calls: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            contract_revision,
-            advertise_schedule: Arc::new(std::sync::atomic::AtomicBool::new(serves_schedule)),
-            serves_chain_view: Arc::new(std::sync::atomic::AtomicBool::new(serves_schedule)),
+            advertise_schedule: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            serves_chain_view: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             advertise_standard_fee: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fail_next_standard_fee_unavailable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fail_next_activations_unavailable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1433,8 +1426,16 @@ impl CountingServerInfo {
         }
     }
 
-    /// Switches the server between answering the schedule the way revision
-    /// 23 does and the way revision 22 does.
+    /// A server that serves the activations without the schedule: it neither
+    /// advertises the schedule nor sends a chain view.
+    fn without_schedule() -> Self {
+        let server = Self::new();
+        server.serve_schedule(false);
+        server
+    }
+
+    /// Switches the server between advertising and answering the schedule
+    /// and serving the activations alone.
     fn serve_schedule(&self, serves: bool) {
         self.advertise_schedule
             .store(serves, std::sync::atomic::Ordering::SeqCst);
@@ -1453,7 +1454,7 @@ impl UnaryService<chain::ServerInfoRequest> for CountingServerInfo {
 
     fn call(&mut self, _: tonic::Request<chain::ServerInfoRequest>) -> Self::Future {
         let call_number = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        let contract_revision = self.contract_revision;
+        let contract_revision = zinder_proto::CONTRACT_REVISION;
         let mut capabilities =
             vec![zinder_proto::capabilities::CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1.to_owned()];
         if self
@@ -1493,8 +1494,8 @@ impl UnaryService<chain::ServerInfoRequest> for CountingServerInfo {
     }
 }
 
-/// Answers the schedule with its chain view from contract revision 23, when
-/// the request asks for it, and without it otherwise.
+/// Answers the schedule with its chain view when the request asks for it,
+/// and without it otherwise.
 #[derive(Clone)]
 struct StubActivationsRpc {
     with_chain_view: bool,
@@ -1648,17 +1649,17 @@ where
     }
 }
 
-/// A revision-22 server serves the activations but not the schedule.
+/// A server without the schedule capability serves the activations alone.
 ///
 /// It sends no chain view and does not advertise the schedule, so the client
 /// refuses the schedule as a precondition rather than a malformed answer.
 #[tokio::test]
-async fn a_revision_22_server_serves_activations_but_not_the_schedule() -> eyre::Result<()> {
+async fn a_server_without_the_schedule_capability_serves_activations_alone() -> eyre::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     tokio::spawn(async move {
         let _server = Server::builder()
-            .add_service(CountingServerInfo::reporting(22))
+            .add_service(CountingServerInfo::without_schedule())
             .serve_with_incoming(TcpListenerStream::new(listener))
             .await;
     });
@@ -1686,8 +1687,9 @@ async fn a_revision_22_server_serves_activations_but_not_the_schedule() -> eyre:
 /// the server again when it upgrades, instead of refusing the schedule for
 /// the rest of its life.
 #[tokio::test]
-async fn a_cached_revision_22_descriptor_refreshes_when_the_server_upgrades() -> eyre::Result<()> {
-    let service = CountingServerInfo::reporting(22);
+async fn a_cached_descriptor_without_the_schedule_refreshes_when_the_server_upgrades()
+-> eyre::Result<()> {
+    let service = CountingServerInfo::without_schedule();
     let calls = Arc::clone(&service.calls);
     let upgrade = service.clone();
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -1785,9 +1787,8 @@ async fn a_held_schedule_keeps_its_freshness() -> eyre::Result<()> {
 /// A retried schedule read that reconnects to a server without the schedule
 /// fails as a precondition, not as a malformed answer.
 #[tokio::test]
-async fn a_schedule_retry_onto_a_revision_22_server_is_a_precondition_failure() -> eyre::Result<()>
-{
-    let service = CountingServerInfo::reporting(23);
+async fn a_schedule_retry_onto_a_server_without_it_is_a_precondition_failure() -> eyre::Result<()> {
+    let service = CountingServerInfo::new();
     let downgrade = service.clone();
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -1806,7 +1807,7 @@ async fn a_schedule_retry_onto_a_revision_22_server_is_a_precondition_failure() 
     )?;
     let _ = index.network_upgrade_schedule().await?;
 
-    // The admitted channel fails, and the replacement reaches revision 22.
+    // The admitted channel fails, and the replacement does not serve the schedule.
     downgrade
         .fail_next_activations_unavailable
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1827,9 +1828,9 @@ async fn a_schedule_retry_onto_a_revision_22_server_is_a_precondition_failure() 
 /// A server that advertises the schedule but omits the chain view sends a
 /// malformed answer.
 #[tokio::test]
-async fn a_schedule_without_its_chain_view_from_a_revision_23_server_is_malformed()
+async fn a_schedule_without_its_chain_view_from_an_advertising_server_is_malformed()
 -> eyre::Result<()> {
-    let service = CountingServerInfo::reporting(23);
+    let service = CountingServerInfo::new();
     service
         .serves_chain_view
         .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -2128,10 +2129,13 @@ async fn rejected_live_server_info_invalidates_cached_chain_event_admission() ->
         network: Network::ZcashRegtest,
     })?;
 
-    // Explicit rev 17 -> live rev 16 -> chain_events must fail closed without opening the stream.
+    // A supported revision followed by a live unsupported one: chain_events must fail closed without opening the stream.
     let seeded = index.server_info().await?;
     assert_eq!(seeded.contract_revision, zinder_proto::CONTRACT_REVISION);
-    contract_revision.store(16, std::sync::atomic::Ordering::SeqCst);
+    contract_revision.store(
+        UNSUPPORTED_CONTRACT_REVISION,
+        std::sync::atomic::Ordering::SeqCst,
+    );
     assert!(matches!(
         index.server_info().await,
         Err(IndexerError::FailedPrecondition { .. })
@@ -2142,13 +2146,16 @@ async fn rejected_live_server_info_invalidates_cached_chain_event_admission() ->
     ));
     assert_eq!(stream_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-    // Live refresh triggered by an unadvertised capability also invalidates prior rev 17 admission.
+    // Live refresh triggered by an unadvertised capability also invalidates prior admission.
     contract_revision.store(
         zinder_proto::CONTRACT_REVISION,
         std::sync::atomic::Ordering::SeqCst,
     );
     let _ = index.server_info().await?;
-    contract_revision.store(16, std::sync::atomic::Ordering::SeqCst);
+    contract_revision.store(
+        UNSUPPORTED_CONTRACT_REVISION,
+        std::sync::atomic::Ordering::SeqCst,
+    );
     assert!(matches!(
         index.standard_fee().await,
         Err(IndexerError::FailedPrecondition { .. })
@@ -2159,7 +2166,7 @@ async fn rejected_live_server_info_invalidates_cached_chain_event_admission() ->
     ));
     assert_eq!(stream_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-    // Live RPC failure (Unimplemented) also clears cached rev 17 admission.
+    // Live RPC failure (Unimplemented) also clears cached admission.
     contract_revision.store(
         zinder_proto::CONTRACT_REVISION,
         std::sync::atomic::Ordering::SeqCst,
@@ -2176,7 +2183,7 @@ async fn rejected_live_server_info_invalidates_cached_chain_event_admission() ->
     ));
     assert_eq!(stream_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-    // Recovery back to rev 17 admits and opens ChainEvents once.
+    // Recovery to a supported revision admits and opens ChainEvents once.
     server_info_unavailable.store(false, std::sync::atomic::Ordering::SeqCst);
     let mut stream = index
         .chain_events(EventStreamStart::EarliestRetained)
@@ -2434,7 +2441,8 @@ async fn setup_replacement_test_client(
     peer_one
         .hold_first_server_info
         .store(hold_first_server_info, std::sync::atomic::Ordering::SeqCst);
-    let (peer_two, peer2_info_calls, peer2_stream_calls) = ReplacementHoldPeer::unheld(16);
+    let (peer_two, peer2_info_calls, peer2_stream_calls) =
+        ReplacementHoldPeer::unheld(UNSUPPORTED_CONTRACT_REVISION);
     let (endpoint, shutdown) = spawn_per_connection_replacement_server(peer_one, peer_two).await?;
     let index = RemoteChainIndex::connect(RemoteOpenOptions {
         endpoint,
@@ -2454,8 +2462,8 @@ async fn setup_replacement_test_client(
 #[tokio::test]
 async fn channel_replacement_holds_old_metadata_without_admitting_unsupported_replacement()
 -> eyre::Result<()> {
-    // Subcase A: An in-flight explicit server_info() response on Peer 1 (rev 17)
-    // held across channel replacement to Peer 2 (rev 16) cannot populate the
+    // Subcase A: An in-flight explicit server_info() response on Peer 1 (supported revision)
+    // held across channel replacement to Peer 2 (unsupported revision) cannot populate the
     // replacement cache or admit ChainEvents on Peer 2.
     {
         let (index, mut arrived_rx, release_tx, peer1_streams, peer2_infos, peer2_streams, stop) =
@@ -2487,8 +2495,8 @@ async fn channel_replacement_holds_old_metadata_without_admitting_unsupported_re
         let _ = stop.send(true);
     }
 
-    // Subcase B: An in-flight chain_events() preflight whose Peer 1 (rev 17)
-    // response finishes after a concurrent clone rebuilds onto Peer 2 (rev 16)
+    // Subcase B: An in-flight chain_events() preflight whose Peer 1 (supported revision)
+    // response finishes after a concurrent clone rebuilds onto Peer 2 (unsupported revision)
     // must re-probe Peer 2 and open zero streams on either peer.
     {
         let (index, mut arrived_rx, release_tx, peer1_streams, peer2_infos, peer2_streams, stop) =
@@ -2516,8 +2524,8 @@ async fn channel_replacement_holds_old_metadata_without_admitting_unsupported_re
         let _ = stop.send(true);
     }
 
-    // Subcase C: Warm-cached rev 17 on Peer 1 is cleared when current_epoch()
-    // rebuilds onto Peer 2 (rev 16), so subsequent chain_events() fails closed
+    // Subcase C: A warm-cached supported revision on Peer 1 is cleared when current_epoch()
+    // rebuilds onto Peer 2 (unsupported revision), so subsequent chain_events() fails closed
     // without opening a stream on Peer 2.
     {
         let (index, _, _, peer1_streams, peer2_infos, peer2_streams, stop) =
@@ -2748,9 +2756,8 @@ async fn public_unspent_streams_carry_the_wire_tx_index_in_block() -> eyre::Resu
     for lock in [script_lock(vec![0x51]), post_quantum_lock] {
         let address = lock.0;
         for batch in [false, true] {
-            // `None` is a server that does not send the field. It must
-            // stay `None`, not become position 0, which would mark the output
-            // coinbase.
+            // `None` is an output without the field. It must stay `None`, not
+            // become position 0, which would mark the output coinbase.
             for tx_index_in_block in [Some(0), Some(7), None] {
                 let script = vec![
                     Ok(header.clone()),
@@ -2870,8 +2877,8 @@ async fn open_scripted_unspent_stream(
     let revision = WalletRevision::WithCapabilities(
         zinder_proto::CONTRACT_REVISION,
         &[
-            zinder_proto::capabilities::WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2,
-            zinder_proto::capabilities::WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2,
+            zinder_proto::capabilities::WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V1,
+            zinder_proto::capabilities::WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V1,
             zinder_proto::capabilities::CHAIN_READ_VISIBLE_TIP_PIN_V1,
         ],
     );

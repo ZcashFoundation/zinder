@@ -1115,8 +1115,8 @@ pub(crate) async fn read_reorg_undo_in_txn(
 struct UndoBlockHeader {
     block_hash: [u8; 32],
     parent_hash: BlockHash,
-    digest_before: zinder_core::CanonicalBlockFactsSequenceDigest,
-    digest_after: zinder_core::CanonicalBlockFactsSequenceDigest,
+    digest_before: zinder_canonical_facts::CanonicalBlockFactsSequenceDigest,
+    digest_after: zinder_canonical_facts::CanonicalBlockFactsSequenceDigest,
     same_block_created: Vec<WalletOutpointKey>,
 }
 
