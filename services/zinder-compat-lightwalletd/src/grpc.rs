@@ -25,15 +25,16 @@ use tonic::{Request, Response, Status, codec::CompressionEncoding};
 use tonic_types::{ErrorDetails, StatusExt as _};
 use zinder_core::wire::WireDecodeError;
 use zinder_core::{
-    BlockHeight, BlockSelector, BroadcastAccepted, BroadcastDuplicate, BroadcastInvalidEncoding,
-    BroadcastQueued, BroadcastRejected, BroadcastUnknown, ChainEpoch, ChainEpochId, CompactBlock,
-    CompactTransaction, MAX_SUBTREE_ROOTS_PER_REQUEST, MinedTransaction, Network,
-    NetworkUpgradeActivations, RawTransactionBytes, ShieldedProtocol, SubtreeRootIndex,
-    SubtreeRootRange, TransactionBroadcastOutcome, TransactionId,
+    BlockHeight, BlockId, BlockSelector, BroadcastAccepted, BroadcastDuplicate,
+    BroadcastInvalidEncoding, BroadcastQueued, BroadcastRejected, BroadcastUnknown, ChainEpoch,
+    ChainEpochId, CompactBlock, CompactTransaction, MAX_SUBTREE_ROOTS_PER_REQUEST,
+    MinedTransaction, Network, NetworkUpgradeActivations, RawTransactionBytes, ShieldedProtocol,
+    SubtreeRootIndex, SubtreeRootRange, TransactionBroadcastOutcome, TransactionId,
     TransparentAddressTxIndexArtifact, TransparentLockHash, TransparentUnspentOutput, TxStatus,
     wire::{
-        decode_internal_transaction_id, decode_rpc_block_hash_bytes, encode_bip70_chain_name,
-        encode_rpc_block_hash_bytes, encode_rpc_transaction_id_hex, has_post_quantum_lookup_prefix,
+        decode_internal_block_hash, decode_internal_transaction_id, decode_rpc_block_hash_bytes,
+        encode_bip70_chain_name, encode_rpc_block_hash_bytes, encode_rpc_transaction_id_hex,
+        has_post_quantum_lookup_prefix,
     },
 };
 use zinder_proto::{
@@ -48,7 +49,9 @@ use zinder_query::{
     TransparentAddressUnspentOutputs, TransparentAddressUnspentOutputsRequest, WalletQueryApi,
     WalletServingQuery, parse_transparent_lock, parse_transparent_lookup, status_from_query_error,
 };
-use zinder_runtime::{Readiness, RepeatedFieldGuard, ResponseCompression, RetryPushback};
+use zinder_runtime::{
+    CanonicalWriterStatusClient, Readiness, RepeatedFieldGuard, ResponseCompression, RetryPushback,
+};
 use zinder_source::{NodeCapability, SourceError, TransparentReceiver, parse_transparent_receiver};
 use zinder_store::{
     ArtifactFamily, CompactBlockSpliceSelection, EncodedCompactBlockRangeRequest, MempoolEvent,
@@ -189,6 +192,7 @@ pub struct LightwalletdGrpcAdapter<QueryApi> {
     donation_address: Option<Arc<str>>,
     ping: LightwalletdPing,
     response_compression: ResponseCompression,
+    canonical_writer_status: Option<CanonicalWriterStatusClient>,
 }
 
 impl<QueryApi> LightwalletdGrpcAdapter<QueryApi> {
@@ -219,6 +223,10 @@ impl<QueryApi: std::fmt::Debug> std::fmt::Debug for LightwalletdGrpcAdapter<Quer
             .field("tip_change_watcher", &self.tip_change_watcher.is_some())
             .field("ping_enabled", &self.ping.is_enabled())
             .field("response_compression", &self.response_compression)
+            .field(
+                "has_canonical_writer_status",
+                &self.canonical_writer_status.is_some(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -262,6 +270,7 @@ impl<QueryApi> LightwalletdGrpcAdapter<QueryApi> {
             donation_address: None,
             ping: LightwalletdPing::default(),
             response_compression: ResponseCompression::DISABLED,
+            canonical_writer_status: None,
         }
     }
 
@@ -391,6 +400,18 @@ impl<QueryApi> LightwalletdGrpcAdapter<QueryApi> {
         response_compression: ResponseCompression,
     ) -> Self {
         self.response_compression = response_compression;
+        self
+    }
+
+    /// Sets the canonical writer status client used to select default
+    /// post-quantum history ends and verify selected end blocks against the
+    /// live canonical writer instead of a potentially lagging wallet pair.
+    #[must_use]
+    pub fn with_canonical_writer_status(
+        mut self,
+        canonical_writer_status: CanonicalWriterStatusClient,
+    ) -> Self {
+        self.canonical_writer_status = Some(canonical_writer_status);
         self
     }
 
@@ -1052,7 +1073,7 @@ where
     async fn transparent_history(
         &self,
         filter: &lightwalletd::TransparentAddressBlockFilter,
-    ) -> Result<TransparentHistory<QueryApi>, Status>
+    ) -> Result<GrpcStream<lightwalletd::RawTransaction>, Status>
     where
         QueryApi: Clone,
     {
@@ -1068,15 +1089,27 @@ where
         if receiver.is_post_quantum() {
             self.admit_post_quantum_lookup().await?;
         }
-        let request = transparent_address_tx_history_request(
-            filter,
-            receiver.lock_hash(),
-            visible_tip_block.height,
-        )?;
+        let epoch = visible_tip_block.chain_epoch;
+        let (start, end, pq_end) = if receiver.is_post_quantum() {
+            let (start, block) = self.post_quantum_history_range(filter, &epoch).await?;
+            (start, block.height, Some(block))
+        } else {
+            let (start, end) = script_history_bounds(filter, &receiver, visible_tip_block.height)?;
+            (Some(start), end, None)
+        };
+        let request = start.map(|start_height| TransparentAddressTxIdsInRangeRequest {
+            lock_hash: receiver.lock_hash(),
+            start_height,
+            end_height: end,
+            max_entries: NonZeroU32::MIN.saturating_add(999),
+            from_cursor: None,
+        });
         TransparentHistory::start(
             self.query_api.clone(),
             request,
-            (visible_tip_block.chain_epoch.id, hold),
+            (epoch.id, hold),
+            pq_end,
+            self.canonical_writer_status.clone(),
         )
         .await
     }
@@ -1085,6 +1118,105 @@ where
     async fn admit_post_quantum_lookup(&self) -> Result<(), Status> {
         let served = admitted_network_upgrades(&self.query_api, self.wallet_address_index).await?;
         require_post_quantum_support(served.serves_post_quantum_addresses)
+    }
+
+    /// Pair admission binds the READY index to the canonical epoch. Check
+    /// its floor too: a spend can match a coin created before the start.
+    /// When a canonical writer status client is wired, default-end selection
+    /// uses the writer's current tip so a lagging wallet pair cannot truncate
+    /// the selected range.
+    async fn post_quantum_history_range(
+        &self,
+        filter: &lightwalletd::TransparentAddressBlockFilter,
+        epoch: &ChainEpoch,
+    ) -> Result<(Option<BlockHeight>, BlockId), Status> {
+        let activation = self.require_post_quantum_schedule().await?;
+        let current_writer = match &self.canonical_writer_status {
+            Some(client) => Some(canonical_writer_snapshot(&mut client.clone()).await?),
+            None => None,
+        };
+        if let Some(writer) = &current_writer
+            && !writer.store_healthy
+        {
+            return Err(Status::unavailable(
+                "canonical writer store cannot verify post-quantum history",
+            ));
+        }
+        let opening_tip_height = current_writer
+            .as_ref()
+            .map_or(epoch.visible_tip_height, |writer| writer.tip.height);
+        let (start, end) = post_quantum_history_bounds(filter, opening_tip_height)?;
+        let floor = self
+            .query_api
+            .chain_coverage_at(epoch)
+            .and_then(|coverage| {
+                coverage.first_height(zinder_core::DataClass::TransparentAddressIndex)
+            })
+            .ok_or_else(|| Status::unavailable("post-quantum history coverage unavailable"))?;
+        if floor > activation || start.is_some_and(|height| height.max(BlockHeight::new(1)) < floor)
+        {
+            return Err(status_from_query_error(
+                &QueryError::CanonicalHistoryUnavailable {
+                    first_available_height: floor,
+                },
+            ));
+        }
+        let pair_tip = BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash);
+        let block = if let Some(writer) = current_writer {
+            let defaults_to_tip = filter
+                .range
+                .as_ref()
+                .and_then(|range| range.end.as_ref())
+                .is_none_or(|block| block.height == 0);
+            if defaults_to_tip {
+                if start.is_some() && writer.tip != pair_tip {
+                    return Err(Status::unavailable(
+                        "post-quantum history index lags the current canonical chain",
+                    ));
+                }
+                writer.tip
+            } else {
+                if end > epoch.visible_tip_height {
+                    return Err(Status::unavailable(
+                        "post-quantum history index lags the selected end block",
+                    ));
+                }
+                let block = if end == epoch.visible_tip_height {
+                    pair_tip
+                } else {
+                    self.query_api
+                        .block_id_by_selector(BlockSelector::Height(end), Some(epoch.id))
+                        .await
+                        .map_err(|error| status_from_query_error(&error))?
+                        .block_id
+                };
+                if end == writer.tip.height && block != writer.tip {
+                    return Err(Status::unavailable(
+                        "post-quantum history index disagrees with the current canonical tip",
+                    ));
+                }
+                block
+            }
+        } else if end == epoch.visible_tip_height {
+            pair_tip
+        } else {
+            self.query_api
+                .block_id_by_selector(BlockSelector::Height(end), Some(epoch.id))
+                .await
+                .map_err(|error| status_from_query_error(&error))?
+                .block_id
+        };
+        Ok((start, block))
+    }
+
+    async fn require_post_quantum_schedule(&self) -> Result<BlockHeight, Status> {
+        let activations = self
+            .query_api
+            .network_upgrade_activations()
+            .await
+            .map_err(|error| status_from_query_error(&error))?;
+        zinder_source::decode::post_quantum_activation_height(&activations)
+            .ok_or_else(|| Status::unimplemented(POST_QUANTUM_ADDRESS_UNIMPLEMENTED))
     }
 
     /// Sums confirmed coins at the visible epoch after admitting the addresses.
@@ -1529,8 +1661,7 @@ where
         adapter: &LightwalletdGrpcAdapter<Self>,
         filter: lightwalletd::TransparentAddressBlockFilter,
     ) -> Result<GrpcStream<lightwalletd::RawTransaction>, Status> {
-        let history = adapter.transparent_history(&filter).await?;
-        Ok(history.into_stream())
+        adapter.transparent_history(&filter).await
     }
 
     async fn transparent_balance(
@@ -2074,6 +2205,8 @@ struct TransparentHistory<QueryApi> {
     /// Keeps `at_epoch_id` readable for the stream's pinned pages.
     _hold: ChainEpochHold,
     transactions: TransactionsInOrder,
+    /// For PQ history each body must match its pinned index entry.
+    expected: Option<std::vec::IntoIter<TransparentAddressTxIndexArtifact>>,
     has_later_pages: bool,
 }
 
@@ -2088,15 +2221,7 @@ struct HistoryPipeline {
 struct PendingHistoryRow {
     permit: Option<HistoryPermit>,
     pending: PendingTransaction,
-}
-
-impl PendingHistoryRow {
-    const fn new(permit: HistoryPermit, pending: PendingTransaction) -> Self {
-        Self {
-            permit: Some(permit),
-            pending,
-        }
-    }
+    expected: Option<(ChainEpochId, TransparentAddressTxIndexArtifact)>,
 }
 
 impl Future for PendingHistoryRow {
@@ -2112,7 +2237,20 @@ impl Future for PendingHistoryRow {
         let message = outcome
             .map_err(|error| forwarded_read_status(&error))
             .and_then(|response| {
-                raw_transaction_from_mined(mined_transaction_from_status(response.status)?)
+                let mined = mined_transaction_from_status(response.status)?;
+                let location = &mined.location;
+                if let Some((epoch, entry)) = self.expected
+                    && (response.chain_epoch.id != epoch
+                        || entry.transaction_id != location.transaction_id
+                        || entry.block_height != location.block_height
+                        || entry.block_hash != location.block_hash
+                        || entry.tx_index_in_block != location.tx_index_in_block)
+                {
+                    return Err(Status::data_loss(
+                        "mined transaction disagrees with post-quantum history",
+                    ));
+                }
+                raw_transaction_from_mined(mined)
             });
         let Some(permit) = self.permit.take() else {
             return std::task::Poll::Pending;
@@ -2121,25 +2259,142 @@ impl Future for PendingHistoryRow {
     }
 }
 
+struct CanonicalWriterSnapshot {
+    tip: BlockId,
+    store_healthy: bool,
+}
+
+async fn canonical_writer_snapshot(
+    client: &mut CanonicalWriterStatusClient,
+) -> Result<CanonicalWriterSnapshot, Status> {
+    let status = client
+        .fetch()
+        .await
+        .map_err(|_| Status::unavailable("canonical writer status unavailable"))?;
+    let fence = status
+        .fence
+        .ok_or_else(|| Status::unavailable("canonical writer status omitted its fence"))?;
+    let tip_hash = decode_internal_block_hash(&fence.visible_tip_hash)
+        .map_err(|_| Status::unavailable("canonical writer status carried an invalid tip hash"))?;
+    Ok(CanonicalWriterSnapshot {
+        tip: BlockId::new(BlockHeight::new(fence.visible_tip_height), tip_hash),
+        store_healthy: status.reorg_window_exceeded.is_none()
+            && status.canonical_store_damaged.is_none(),
+    })
+}
+
+async fn verify_post_quantum_end<QueryApi: WalletQueryApi>(
+    query: &QueryApi,
+    canonical_writer_status: Option<CanonicalWriterStatusClient>,
+    end: BlockId,
+) -> Result<(), Status> {
+    let Some(mut client) = canonical_writer_status else {
+        let current = query
+            .block_id_by_selector(BlockSelector::Height(end.height), None)
+            .await
+            .map_err(|error| status_from_query_error(&error))?;
+        if current.block_id != end {
+            return Err(Status::unavailable(
+                "post-quantum history end changed during the lookup",
+            ));
+        }
+        return Ok(());
+    };
+    let writer = canonical_writer_snapshot(&mut client).await?;
+    if !writer.store_healthy || writer.tip.height < end.height {
+        return Err(Status::unavailable(
+            "post-quantum history end changed during the lookup",
+        ));
+    }
+    if writer.tip == end {
+        return Ok(());
+    }
+    if writer.tip.height == end.height {
+        return Err(Status::unavailable(
+            "post-quantum history end changed during the lookup",
+        ));
+    }
+    let current = query
+        .block_id_by_selector(BlockSelector::Height(end.height), None)
+        .await
+        .map_err(|_| {
+            Status::unavailable(
+                "post-quantum history end cannot be verified against the current canonical chain",
+            )
+        })?;
+    let pair_tip = BlockId::new(
+        current.chain_epoch.visible_tip_height,
+        current.chain_epoch.visible_tip_hash,
+    );
+    if pair_tip == writer.tip {
+        if current.block_id != end {
+            return Err(Status::unavailable(
+                "post-quantum history end changed during the lookup",
+            ));
+        }
+        return Ok(());
+    }
+    if end.height <= current.chain_epoch.settled_tip_height && current.block_id == end {
+        return Ok(());
+    }
+    Err(Status::unavailable(
+        "post-quantum history end cannot be verified against the current canonical chain",
+    ))
+}
+
 impl<QueryApi> TransparentHistory<QueryApi>
 where
     QueryApi: WalletQueryApi + Clone + Send + Sync + 'static,
 {
     async fn start(
         query_api: QueryApi,
-        request: TransparentAddressTxIdsInRangeRequest,
+        request: Option<TransparentAddressTxIdsInRangeRequest>,
         (at_epoch_id, hold): (ChainEpochId, ChainEpochHold),
-    ) -> Result<Self, Status> {
-        let mut history = Self {
-            query_api,
-            request,
-            at_epoch_id,
-            _hold: hold,
-            transactions: TransactionsInOrder::empty(),
-            has_later_pages: true,
+        pq_end: Option<BlockId>,
+        canonical_writer_status: Option<CanonicalWriterStatusClient>,
+    ) -> Result<GrpcStream<lightwalletd::RawTransaction>, Status> {
+        let (messages, rows) =
+            tokio::sync::mpsc::channel(TRANSPARENT_HISTORY_STREAM_CHANNEL_CAPACITY);
+        let mut producer = None;
+        if let Some(request) = request {
+            let mut history = Self {
+                query_api: query_api.clone(),
+                request,
+                at_epoch_id,
+                _hold: hold,
+                transactions: TransactionsInOrder::empty(),
+                expected: pq_end.map(|_| std::vec::IntoIter::default()),
+                has_later_pages: true,
+            };
+            history.read_page().await?;
+            if history.transactions.has_remaining() || history.has_later_pages {
+                producer = Some(tokio::spawn(async move {
+                    history.stream_into(messages).await;
+                }));
+            }
+        }
+        let Some(end) = pq_end else {
+            return Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rows)));
         };
-        history.read_page().await?;
-        Ok(history)
+
+        // Recheck H only once the consumer drains the last buffered row,
+        // even for an empty index page. An extension above H is harmless when
+        // verified against the current canonical chain.
+        Ok(Box::pin(futures_util::stream::try_unfold(
+            (rows, producer, query_api, canonical_writer_status),
+            move |(mut rows, producer, query, writer_status)| async move {
+                if let Some(row) = rows.recv().await {
+                    return Ok(Some((row?, (rows, producer, query, writer_status))));
+                }
+                if let Some(task) = producer {
+                    task.await.map_err(|_| {
+                        Status::unavailable("post-quantum history read interrupted")
+                    })?;
+                }
+                verify_post_quantum_end(&query, writer_status, end).await?;
+                Ok(None)
+            },
+        )))
     }
 
     async fn read_page(&mut self) -> Result<(), Status> {
@@ -2150,33 +2405,39 @@ where
             .map_err(|error| status_from_query_error(&error))?;
         self.has_later_pages = response.next_cursor.is_some();
         self.request.from_cursor = response.next_cursor;
+        if self.expected.is_some() {
+            let heights = self.request.start_height..=self.request.end_height;
+            if response.chain_epoch.id != self.at_epoch_id
+                || response.chain_epoch.visible_tip_height < self.request.end_height
+                || response.artifacts.iter().any(|entry| {
+                    entry.lock_hash != self.request.lock_hash
+                        || entry.block_height.value() == 0
+                        || !heights.contains(&entry.block_height)
+                })
+            {
+                return Err(Status::unavailable(
+                    "post-quantum history is outside the pinned range",
+                ));
+            }
+        }
         if response.artifacts.is_empty() {
             self.transactions = TransactionsInOrder::empty();
             return Ok(());
         }
         let transaction_ids: Vec<TransactionId> = response
             .artifacts
-            .into_iter()
-            .map(|artifact: TransparentAddressTxIndexArtifact| artifact.transaction_id)
+            .iter()
+            .map(|artifact| artifact.transaction_id)
             .collect();
+        if let Some(expected) = &mut self.expected {
+            *expected = response.artifacts.into_iter();
+        }
         self.transactions = self
             .query_api
             .transactions_in_order(transaction_ids, Some(self.at_epoch_id))
             .await
             .map_err(|error| status_from_query_error(&error))?;
         Ok(())
-    }
-
-    fn into_stream(mut self) -> GrpcStream<lightwalletd::RawTransaction> {
-        if !self.transactions.has_remaining() && !self.has_later_pages {
-            return Box::pin(stream::empty());
-        }
-        let (messages, queued_messages) =
-            tokio::sync::mpsc::channel(TRANSPARENT_HISTORY_STREAM_CHANNEL_CAPACITY);
-        tokio::spawn(async move {
-            self.stream_into(messages).await;
-        });
-        Box::pin(tokio_stream::wrappers::ReceiverStream::new(queued_messages))
     }
 
     async fn stream_into(
@@ -2261,9 +2522,16 @@ where
             if !ready.is_empty() {
                 let started = ready.len();
                 for (permit, pending) in pipeline.permits.drain(..started).zip(ready) {
-                    pipeline
-                        .in_flight
-                        .push_back(PendingHistoryRow::new(permit, pending));
+                    let expected = self
+                        .expected
+                        .as_mut()
+                        .and_then(Iterator::next)
+                        .map(|entry| (self.at_epoch_id, entry));
+                    pipeline.in_flight.push_back(PendingHistoryRow {
+                        permit: Some(permit),
+                        pending,
+                        expected,
+                    });
                 }
                 continue;
             }
@@ -2823,16 +3091,9 @@ fn shielded_protocol_from_request(protocol: i32) -> Result<ShieldedProtocol, Sta
     }
 }
 
-/// Builds the native history request for a lightwalletd address filter.
-///
-/// The range resolves as lightwalletd resolves it on Zebra: an absent or zero
-/// `range.end` means the visible tip, and both bounds are clamped to the
-/// visible tip, so an end above the tip, even above `u32`, reads to the tip.
-fn transparent_address_tx_history_request(
+fn history_selectors(
     filter: &lightwalletd::TransparentAddressBlockFilter,
-    lock_hash: TransparentLockHash,
-    visible_tip_height: BlockHeight,
-) -> Result<TransparentAddressTxIdsInRangeRequest, Status> {
+) -> Result<(&lightwalletd::BlockId, Option<&lightwalletd::BlockId>), Status> {
     let range = filter
         .range
         .as_ref()
@@ -2841,8 +3102,21 @@ fn transparent_address_tx_history_request(
         .start
         .as_ref()
         .ok_or_else(|| Status::invalid_argument("range.start is required"))?;
+    Ok((start_block, range.end.as_ref()))
+}
+
+/// Only script addresses can use lightwalletd's clamped, best-effort history.
+fn script_history_bounds(
+    filter: &lightwalletd::TransparentAddressBlockFilter,
+    receiver: &TransparentReceiver,
+    visible_tip_height: BlockHeight,
+) -> Result<(BlockHeight, BlockHeight), Status> {
+    if receiver.is_post_quantum() {
+        return Err(Status::unimplemented(POST_QUANTUM_ADDRESS_UNIMPLEMENTED));
+    }
+    let (start_block, end_block) = history_selectors(filter)?;
     let start_height = height_clamped_to_tip(start_block.height, visible_tip_height);
-    let end_height = match range.end.as_ref().map(|end_block| end_block.height) {
+    let end_height = match end_block.map(|block| block.height) {
         None | Some(0) => visible_tip_height,
         Some(end_height) => height_clamped_to_tip(end_height, visible_tip_height),
     };
@@ -2851,13 +3125,42 @@ fn transparent_address_tx_history_request(
             "range.start.height must not exceed range.end.height",
         ));
     }
-    Ok(TransparentAddressTxIdsInRangeRequest {
-        lock_hash,
-        start_height,
-        end_height,
-        max_entries: NonZeroU32::MIN.saturating_add(999),
-        from_cursor: None,
-    })
+    Ok((start_height, end_height))
+}
+
+/// An absent start in the result denotes the empty range above a default end.
+fn post_quantum_history_bounds(
+    filter: &lightwalletd::TransparentAddressBlockFilter,
+    tip: BlockHeight,
+) -> Result<(Option<BlockHeight>, BlockHeight), Status> {
+    let (start, end) = history_selectors(filter)?;
+    if !start.hash.is_empty() || end.is_some_and(|block| !block.hash.is_empty()) {
+        return Err(Status::invalid_argument(
+            "post-quantum history requires heights, not hashes",
+        ));
+    }
+    let tip_height = u64::from(tip.value());
+    let end = match end.map(|block| block.height) {
+        None | Some(0) if start.height > tip_height => return Ok((None, tip)),
+        None | Some(0) => tip_height,
+        Some(height) if height < start.height => {
+            return Err(Status::invalid_argument(
+                "range.start.height must not exceed range.end.height",
+            ));
+        }
+        Some(height) => height,
+    };
+    if end > tip_height {
+        return Err(Status::out_of_range(
+            "post-quantum history end exceeds the visible tip",
+        ));
+    }
+    let height = |height| {
+        u32::try_from(height)
+            .map(BlockHeight::new)
+            .map_err(|_| Status::out_of_range("history height exceeds u32"))
+    };
+    Ok((Some(height(start.height)?), height(end)?))
 }
 
 fn height_clamped_to_tip(height: u64, visible_tip_height: BlockHeight) -> BlockHeight {
@@ -4318,6 +4621,375 @@ mod tests {
             "expected byte count in overlong error detail: {}",
             overlong_status.message()
         );
+        Ok(())
+    }
+
+    #[derive(Clone)]
+    struct PqCoverageTestQuery(WalletServingQuery<()>);
+
+    #[async_trait::async_trait]
+    impl WalletQueryApi for PqCoverageTestQuery {
+        fn chain_coverage_at(
+            &self,
+            chain_epoch: &ChainEpoch,
+        ) -> Option<zinder_core::ChainCoverage> {
+            self.0.chain_coverage_at(chain_epoch)
+        }
+
+        fn native_endpoint_capabilities(&self) -> &zinder_query::NativeWalletEndpointCapabilities {
+            self.0.native_endpoint_capabilities()
+        }
+
+        fn upstream_node_capabilities(&self) -> Option<zinder_query::UpstreamNodeCapabilities> {
+            self.0.upstream_node_capabilities()
+        }
+
+        async fn network_upgrade_schedule(
+            &self,
+        ) -> Result<zinder_query::NetworkUpgradeSchedule, QueryError> {
+            self.0.network_upgrade_schedule().await
+        }
+
+        async fn network_upgrade_activations(
+            &self,
+        ) -> Result<NetworkUpgradeActivations, QueryError> {
+            self.0.network_upgrade_activations().await
+        }
+
+        async fn served_network_upgrades(&self) -> Result<ServedNetworkUpgrades, QueryError> {
+            let mut upgrades = WalletQueryApi::served_network_upgrades(&self.0).await?;
+            upgrades.serves_post_quantum_addresses = true;
+            Ok(upgrades)
+        }
+
+        async fn visible_tip_block(
+            &self,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<zinder_query::VisibleTipBlock, QueryError> {
+            self.0.visible_tip_block(at_epoch_id).await
+        }
+
+        async fn hold_visible_tip_block(
+            &self,
+        ) -> Result<(zinder_query::VisibleTipBlock, ChainEpochHold), QueryError> {
+            self.0.hold_visible_tip_block().await
+        }
+
+        async fn settled_tip_block(
+            &self,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<zinder_query::SettledTipBlock, QueryError> {
+            self.0.settled_tip_block(at_epoch_id).await
+        }
+
+        async fn block_id_by_selector(
+            &self,
+            selector: BlockSelector,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<zinder_query::BlockIdAtEpoch, QueryError> {
+            self.0.block_id_by_selector(selector, at_epoch_id).await
+        }
+
+        async fn block_header_by_selector(
+            &self,
+            selector: BlockSelector,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<zinder_query::BlockHeaderAtEpoch, QueryError> {
+            self.0.block_header_by_selector(selector, at_epoch_id).await
+        }
+
+        async fn compact_block_at(
+            &self,
+            height: BlockHeight,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<zinder_query::CompactBlockAtEpoch, QueryError> {
+            self.0.compact_block_at(height, at_epoch_id).await
+        }
+
+        async fn compact_blocks_in_range_up_to(
+            &self,
+            block_range: zinder_core::BlockHeightRange,
+            order: zinder_store::HeightOrder,
+            max_bytes: usize,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<zinder_query::CompactBlockRange, QueryError> {
+            self.0
+                .compact_blocks_in_range_up_to(block_range, order, max_bytes, at_epoch_id)
+                .await
+        }
+
+        async fn full_block_at(
+            &self,
+            height: BlockHeight,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<zinder_query::FullBlock, QueryError> {
+            self.0.full_block_at(height, at_epoch_id).await
+        }
+
+        async fn full_blocks_in_range(
+            &self,
+            block_range: zinder_core::BlockHeightRange,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<zinder_query::FullBlockStream, QueryError> {
+            self.0.full_blocks_in_range(block_range, at_epoch_id).await
+        }
+
+        async fn transaction(
+            &self,
+            transaction_id: TransactionId,
+            at_epoch_id: Option<ChainEpochId>,
+            deadline: Option<TokioInstant>,
+        ) -> Result<TransactionStatus, QueryError> {
+            self.0
+                .transaction(transaction_id, at_epoch_id, deadline)
+                .await
+        }
+
+        async fn transparent_addresses_unspent_outputs(
+            &self,
+            addresses: Vec<TransparentLockHash>,
+            start_height: BlockHeight,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<TransparentAddressUnspentOutputs, QueryError> {
+            self.0
+                .transparent_addresses_unspent_outputs(addresses, start_height, at_epoch_id)
+                .await
+        }
+
+        async fn transparent_address_unspent_outputs_on_demand(
+            &self,
+            request: TransparentAddressUnspentOutputsRequest,
+            first_page_size: NonZeroU16,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<TransparentAddressUnspentOutputs, QueryError> {
+            self.0
+                .transparent_address_unspent_outputs_on_demand(
+                    request,
+                    first_page_size,
+                    at_epoch_id,
+                )
+                .await
+        }
+
+        async fn transparent_address_tx_ids_in_range(
+            &self,
+            request: TransparentAddressTxIdsInRangeRequest,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<zinder_query::TransparentAddressTxIds, QueryError> {
+            self.0
+                .transparent_address_tx_ids_in_range(request, at_epoch_id)
+                .await
+        }
+
+        async fn transparent_outpoint_spend_status(
+            &self,
+            outpoints: Vec<zinder_core::TransparentOutPoint>,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<zinder_query::TransparentOutpointSpendStatuses, QueryError> {
+            self.0
+                .transparent_outpoint_spend_status(outpoints, at_epoch_id)
+                .await
+        }
+
+        async fn transparent_address_balance(
+            &self,
+            addresses: Vec<TransparentLockHash>,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<zinder_core::TransparentAddressBalance, QueryError> {
+            self.0
+                .transparent_address_balance(addresses, at_epoch_id)
+                .await
+        }
+
+        async fn tree_state_at(
+            &self,
+            height: BlockHeight,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<zinder_query::TreeState, QueryError> {
+            self.0.tree_state_at(height, at_epoch_id).await
+        }
+
+        async fn tree_state_hex_at(
+            &self,
+            height: BlockHeight,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<zinder_query::ServedTreeStateHex, QueryError> {
+            self.0.tree_state_hex_at(height, at_epoch_id).await
+        }
+
+        async fn latest_tree_state_checkpoint(
+            &self,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<zinder_query::TreeState, QueryError> {
+            self.0.latest_tree_state_checkpoint(at_epoch_id).await
+        }
+
+        async fn latest_tree_state_checkpoint_hex(
+            &self,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<zinder_query::ServedTreeStateHex, QueryError> {
+            self.0.latest_tree_state_checkpoint_hex(at_epoch_id).await
+        }
+
+        async fn subtree_roots(
+            &self,
+            subtree_root_range: SubtreeRootRange,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<SubtreeRoots, QueryError> {
+            self.0.subtree_roots(subtree_root_range, at_epoch_id).await
+        }
+
+        async fn chain_events(
+            &self,
+            from_cursor: Option<zinder_store::StreamCursorTokenV1>,
+            family: zinder_store::ChainEventStreamFamily,
+        ) -> Result<zinder_query::ChainEvents, QueryError> {
+            self.0.chain_events(from_cursor, family).await
+        }
+
+        async fn resolve_chain_events_start(
+            &self,
+            start: zinder_store::EventStreamStartPosition,
+            requested_family: zinder_store::ChainEventStreamFamily,
+        ) -> Result<zinder_store::ChainEventStreamResume, QueryError> {
+            self.0
+                .resolve_chain_events_start(start, requested_family)
+                .await
+        }
+
+        async fn broadcast_transaction(
+            &self,
+            raw_transaction: RawTransactionBytes,
+        ) -> Result<TransactionBroadcastOutcome, QueryError> {
+            WalletQueryApi::broadcast_transaction(&self.0, raw_transaction).await
+        }
+
+        async fn standard_fee(&self) -> Result<zinder_core::StandardFee, QueryError> {
+            WalletQueryApi::standard_fee(&self.0).await
+        }
+    }
+
+    fn pq_coverage_filter(
+        address: &str,
+        start: u64,
+        end: u64,
+    ) -> lightwalletd::TransparentAddressBlockFilter {
+        lightwalletd::TransparentAddressBlockFilter {
+            address: address.to_owned(),
+            range: Some(lightwalletd::BlockRange {
+                start: Some(lightwalletd::BlockId {
+                    height: start,
+                    hash: Vec::new(),
+                }),
+                end: Some(lightwalletd::BlockId {
+                    height: end,
+                    hash: Vec::new(),
+                }),
+                pool_types: Vec::new(),
+            }),
+        }
+    }
+
+    fn make_pq_coverage_adapter(
+        nu8_height: u32,
+    ) -> Result<LightwalletdGrpcAdapter<PqCoverageTestQuery>, Box<dyn std::error::Error>> {
+        use zinder_query::{
+            RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot,
+            WalletServingReadPair,
+        };
+        use zinder_testkit::{
+            CanonicalBaseline, CanonicalWriterFixture, ChainFixture, Nu8RegtestChain,
+        };
+
+        let chain = ChainFixture::new(Network::ZcashRegtest)
+            .with_raw_blob_retention(RawBlobRetention::All)
+            .extend_blocks(3);
+        let upgrades = Nu8RegtestChain::load()?
+            .activations()
+            .activations()
+            .iter()
+            .cloned()
+            .map(|upgrade| {
+                let activation_height = if upgrade.name == "NU8" {
+                    BlockHeight::new(nu8_height)
+                } else {
+                    BlockHeight::new(1)
+                };
+                zinder_core::NetworkUpgradeActivation {
+                    activation_height,
+                    ..upgrade
+                }
+            })
+            .collect();
+        let activations = NetworkUpgradeActivations::new(Network::ZcashRegtest, upgrades)?;
+        let mut store = CanonicalWriterFixture::publish(
+            &CanonicalBaseline::new(&chain).with_history_floor(BlockHeight::new(1)),
+            &activations,
+        )?
+        .into_serving_store_fixture()?;
+        let (canonical, wallet) = store.take_readers()?;
+        let pair = WalletServingReadPair::new(
+            Arc::new(RocksDbCanonicalReader::new(canonical)?),
+            Arc::new(RocksDbWalletReader::new(wallet)),
+        )?;
+        let query = PqCoverageTestQuery(WalletServingQuery::from_serving_pair_slot(
+            WalletServingPairSlot::new(Arc::new(pair)),
+        ));
+        Ok(LightwalletdGrpcAdapter {
+            wallet_address_index: true,
+            ..LightwalletdGrpcAdapter::new(query)
+        })
+    }
+
+    #[tokio::test]
+    async fn post_quantum_history_rejects_nu8_below_retained_floor_and_allows_floor_at_activation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use compact_tx_streamer_server::CompactTxStreamer as _;
+        use zinder_core::wire::encode_post_quantum_lookup;
+
+        let used = encode_post_quantum_lookup(Network::ZcashRegtest, 1, &[0x5b; 32]);
+        let unused = encode_post_quantum_lookup(Network::ZcashRegtest, 1, &[0x99; 32]);
+
+        // NU8 (1) < retained floor (2) with start >= floor (2), used and unused receivers.
+        let below = make_pq_coverage_adapter(1)?;
+        for address in [&used, &unused] {
+            for status in [
+                below
+                    .get_taddress_transactions(Request::new(pq_coverage_filter(address, 2, 3)))
+                    .await
+                    .err()
+                    .ok_or("expected FAILED_PRECONDITION for transactions")?,
+                below
+                    .get_taddress_txids(Request::new(pq_coverage_filter(address, 2, 3)))
+                    .await
+                    .err()
+                    .ok_or("expected FAILED_PRECONDITION for txids")?,
+            ] {
+                assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+                assert_eq!(
+                    status
+                        .get_error_details()
+                        .error_info()
+                        .map(|info| info.reason.as_str()),
+                    Some("CANONICAL_HISTORY_UNAVAILABLE")
+                );
+            }
+        }
+
+        // floor (2) == activation (2) permits start >= floor on both RPCs.
+        let exact = make_pq_coverage_adapter(2)?;
+        for address in [&used, &unused] {
+            let mut txs = exact
+                .get_taddress_transactions(Request::new(pq_coverage_filter(address, 2, 3)))
+                .await?
+                .into_inner();
+            assert!(txs.next().await.is_none());
+            let mut txids = exact
+                .get_taddress_txids(Request::new(pq_coverage_filter(address, 2, 3)))
+                .await?
+                .into_inner();
+            assert!(txids.next().await.is_none());
+        }
         Ok(())
     }
 }

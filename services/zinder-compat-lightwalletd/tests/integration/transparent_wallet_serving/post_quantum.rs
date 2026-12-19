@@ -794,6 +794,205 @@ async fn post_quantum_history_includes_prior_spends_and_deduplicates_multi_op_tx
 }
 
 #[tokio::test]
+async fn post_quantum_history_preserves_wire_bounds_even_when_there_are_no_matches() -> Result<()> {
+    let (chain, address, _) = pq_history_completeness_fixture()?;
+    let activations = Nu8RegtestChain::load()?.activations().clone();
+    let mut store = WalletServingStoreFixture::from_chain(&chain, &activations)?;
+    let adapter = build_wallet_serving_adapter(&mut store)?;
+    let unused = encode_post_quantum_lookup(Network::ZcashRegtest, 1, &[0x99; 32]);
+    for receiver in [&address, &unused] {
+        for (start, end, code) in [
+            (1, 5, Code::OutOfRange),
+            (4, 5, Code::OutOfRange),
+            (3, u64::MAX, Code::OutOfRange),
+            (4, 3, Code::InvalidArgument),
+            (u64::MAX, u64::MAX - 1, Code::InvalidArgument),
+        ] {
+            let filter = transparent_history_filter(receiver.clone(), start, end);
+            assert_history_refused(&adapter, filter, code).await?;
+        }
+    }
+    for range in [None, Some(lightwalletd::BlockRange::default())] {
+        let filter = lightwalletd::TransparentAddressBlockFilter {
+            address: address.clone(),
+            range,
+        };
+        assert_history_refused(&adapter, filter, Code::InvalidArgument).await?;
+    }
+    for hash_at_start in [true, false] {
+        let mut filter = transparent_history_filter(address.clone(), 1, 3);
+        let range = filter
+            .range
+            .as_mut()
+            .ok_or_else(|| eyre!("missing range"))?;
+        let selector = if hash_at_start {
+            &mut range.start
+        } else {
+            &mut range.end
+        };
+        selector
+            .as_mut()
+            .ok_or_else(|| eyre!("missing selector"))?
+            .hash = vec![1; 32];
+        assert_history_refused(&adapter, filter, Code::InvalidArgument).await?;
+    }
+    for end in [None, Some(0), Some(3)] {
+        for mut rows in open_history(&adapter, &unused, 1, end).await? {
+            assert!(rows.next().await.is_none());
+        }
+        for mut rows in open_history(&adapter, &address, 3, end).await? {
+            let spend = rows
+                .next()
+                .await
+                .transpose()?
+                .ok_or_else(|| eyre!("missing spend"))?;
+            assert_eq!((spend.height, spend.data), (3, vec![0xC3]));
+            assert!(rows.next().await.is_none());
+        }
+        if end != Some(3) {
+            for start in [4, u64::MAX] {
+                for mut rows in open_history(&adapter, &address, start, end).await? {
+                    assert!(rows.next().await.is_none());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn assert_history_refused(
+    adapter: &WalletServingAdapter,
+    filter: lightwalletd::TransparentAddressBlockFilter,
+    code: Code,
+) -> Result<()> {
+    for response in [
+        adapter
+            .get_taddress_transactions(Request::new(filter.clone()))
+            .await,
+        adapter.get_taddress_txids(Request::new(filter)).await,
+    ] {
+        let status = response
+            .err()
+            .ok_or_else(|| eyre!("accepted invalid history range"))?;
+        assert_eq!(status.code(), code);
+    }
+    Ok(())
+}
+
+type HistoryStream = <WalletServingAdapter as CompactTxStreamer>::GetTaddressTransactionsStream;
+
+async fn open_history(
+    adapter: &WalletServingAdapter,
+    address: &str,
+    start: u64,
+    end: Option<u64>,
+) -> Result<[HistoryStream; 2]> {
+    let filter = history_filter_with_end(address.to_owned(), start, end);
+    Ok([
+        adapter
+            .get_taddress_transactions(Request::new(filter.clone()))
+            .await?
+            .into_inner(),
+        adapter
+            .get_taddress_txids(Request::new(filter))
+            .await?
+            .into_inner(),
+    ])
+}
+
+#[tokio::test]
+async fn post_quantum_history_pins_the_default_end_and_rechecks_even_an_empty_stream() -> Result<()>
+{
+    let (chain, address, _) = pq_history_completeness_fixture()?;
+    let activations = Nu8RegtestChain::load()?.activations().clone();
+    let mut writer = CanonicalWriterFixture::publish(
+        &CanonicalBaseline::new(&chain).through(BlockHeight::new(2)),
+        &activations,
+    )?;
+    let mut initial = writer.serving_store_fixture()?;
+    let (slot, updater) =
+        WalletServingPairSlot::with_updater(take_pair(&mut initial)?, EpochPinRetention::default());
+    let adapter = LightwalletdGrpcAdapter::from_admitted_compatibility_query(
+        WalletServingQuery::from_serving_pair_slot(slot),
+    )?;
+    let absent = open_history(&adapter, &address, 2, None).await?;
+    let zero = open_history(&adapter, &address, 2, Some(0)).await?;
+    writer.append_live_block(&chain)?;
+    let mut extended = writer.serving_store_fixture()?;
+    drop(updater.publish(take_pair(&mut extended)?)?);
+    for rows in absent.into_iter().chain(zero) {
+        let txs = rows.collect::<Result<Vec<_>, _>>().await?;
+        assert_eq!(txs.len(), 1);
+        assert_eq!(txs[0].height, 2);
+    }
+
+    let unused = encode_post_quantum_lookup(Network::ZcashRegtest, 1, &[0x99; 32]);
+    let empty = open_history(&adapter, &unused, 2, Some(3)).await?;
+    let mut partial = open_history(&adapter, &address, 2, Some(3)).await?;
+    for rows in &mut partial {
+        assert_eq!(rows.next().await.transpose()?.map(|tx| tx.height), Some(2));
+    }
+    let earlier = open_history(&adapter, &address, 2, Some(2)).await?;
+    let height = BlockHeight::new(3);
+    let fork = chain.fork_at(height)?.extend_blocks(1);
+    let hash = fork.tip_hash().ok_or_else(|| eyre!("missing fork tip"))?;
+    let fork = fork.with_transaction_rows(FixtureTransactionRows::coinbase(
+        TransactionId::from_bytes([0x74; 32]),
+        height,
+        hash,
+        vec![0x04],
+    ));
+    writer.replace_live_blocks(&fork, height)?;
+    let mut replaced = writer.serving_store_fixture()?;
+    drop(updater.publish(take_pair(&mut replaced)?)?);
+    for mut rows in empty {
+        assert_eq!(
+            first_stream_error(&mut rows).await?.code(),
+            Code::Unavailable
+        );
+        assert!(rows.next().await.is_none());
+    }
+    for rows in partial {
+        // The producer may already have queued the displaced spend.
+        let status = rows
+            .collect::<Result<Vec<_>, _>>()
+            .await
+            .err()
+            .ok_or_else(|| eyre!("reorganized history ended successfully"))?;
+        assert_eq!(status.code(), Code::Unavailable);
+    }
+    for rows in earlier {
+        let txs = rows.collect::<Result<Vec<_>, _>>().await?;
+        assert_eq!(txs.len(), 1);
+        assert_eq!(txs[0].height, 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn post_quantum_history_cannot_open_on_a_lagging_wallet_index() -> Result<()> {
+    let (chain, _, _) = pq_history_completeness_fixture()?;
+    let activations = Nu8RegtestChain::load()?.activations().clone();
+    let mut writer = CanonicalWriterFixture::publish(
+        &CanonicalBaseline::new(&chain).through(BlockHeight::new(2)),
+        &activations,
+    )?;
+    let mut lagging = writer.serving_store_fixture()?;
+    writer.append_live_block(&chain)?;
+    let mut current = writer.serving_store_fixture()?;
+    let (canonical, _) = current.take_readers()?;
+    let (_, wallet) = lagging.take_readers()?;
+    assert!(matches!(
+        WalletServingReadPair::new(
+            Arc::new(RocksDbCanonicalReader::new(canonical)?),
+            Arc::new(RocksDbWalletReader::new(wallet)),
+        ),
+        Err(zinder_query::QueryError::WalletProjectionRead { .. })
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn post_quantum_history_stream_aborts_on_read_error() -> Result<()> {
     let (chain, address, [_, tx_b, _]) = pq_history_completeness_fixture()?;
     let activations = Nu8RegtestChain::load()?.activations().clone();
@@ -807,17 +1006,7 @@ async fn post_quantum_history_stream_aborts_on_read_error() -> Result<()> {
         Arc::new(canonical_reader),
         Arc::new(RocksDbWalletReader::new(wallet_reader)),
     )?;
-    let filter = transparent_history_filter(address, 1, 3);
-    for mut stream in [
-        adapter
-            .get_taddress_transactions(Request::new(filter.clone()))
-            .await?
-            .into_inner(),
-        adapter
-            .get_taddress_txids(Request::new(filter))
-            .await?
-            .into_inner(),
-    ] {
+    for mut stream in open_history(&adapter, &address, 1, Some(3)).await? {
         let first = stream
             .next()
             .await
@@ -833,6 +1022,25 @@ async fn post_quantum_history_stream_aborts_on_read_error() -> Result<()> {
             stream.next().await.is_none(),
             "PQ history stream must abort after an error instead of returning trailing items"
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn post_quantum_history_rejects_a_body_mined_outside_the_requested_range() -> Result<()> {
+    let (chain, address, [_, _, spend]) = pq_history_completeness_fixture()?;
+    let activations = Nu8RegtestChain::load()?.activations().clone();
+    let mut store = WalletServingStoreFixture::from_chain(&chain, &activations)?;
+    let (canonical, wallet) = store.take_readers()?;
+    let adapter = build_wallet_serving_adapter_from_readers(
+        Arc::new(InstrumentedCanonicalReader {
+            misplaced_transaction_id: Some(spend),
+            ..InstrumentedCanonicalReader::new(canonical)?
+        }),
+        Arc::new(RocksDbWalletReader::new(wallet)),
+    )?;
+    for rows in open_history(&adapter, &address, 3, Some(3)).await? {
+        assert_eq!(first_stream_error(rows).await?.code(), Code::DataLoss);
     }
     Ok(())
 }
@@ -1094,5 +1302,196 @@ async fn lightd_info_takes_post_quantum_address_support_from_the_refreshed_pair(
         assert!(lightd_info.pq_compact_support);
         assert_post_quantum_admission(&adapter, UNSPENT_ADDRESS, scheduled).await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn post_quantum_history_allows_floor_at_activation() -> Result<()> {
+    let (chain, address) = checkpointed_pq_history_fixture()?;
+    let unused = encode_post_quantum_lookup(Network::ZcashRegtest, 1, &[0x99; 32]);
+    let upgrades = Nu8RegtestChain::load()?
+        .activations()
+        .activations()
+        .iter()
+        .cloned()
+        .map(|upgrade| {
+            let height = if upgrade.name == "NU8" { 2 } else { 1 };
+            zinder_core::NetworkUpgradeActivation {
+                activation_height: BlockHeight::new(height),
+                ..upgrade
+            }
+        })
+        .collect();
+    let activations = NetworkUpgradeActivations::new(Network::ZcashRegtest, upgrades)?;
+
+    // floor == activation (height 2): retained range is permitted on both RPCs.
+    let mut at_activation_store = CanonicalWriterFixture::publish(
+        &CanonicalBaseline::new(&chain).with_history_floor(BlockHeight::new(1)),
+        &activations,
+    )?
+    .into_serving_store_fixture()?;
+    let at_activation_adapter = build_wallet_serving_adapter(&mut at_activation_store)?;
+    for rows in open_history(&at_activation_adapter, &address, 2, Some(3)).await? {
+        let heights = rows
+            .collect::<Result<Vec<_>, _>>()
+            .await?
+            .into_iter()
+            .map(|tx| tx.height)
+            .collect::<Vec<_>>();
+        assert_eq!(heights, [2, 3]);
+    }
+    for mut rows in open_history(&at_activation_adapter, &unused, 2, Some(3)).await? {
+        assert!(rows.next().await.is_none());
+    }
+    // start < floor still fails with FAILED_PRECONDITION / CANONICAL_HISTORY_UNAVAILABLE.
+    let excluded_filter = transparent_history_filter(address, 1, 3);
+    for status in [
+        at_activation_adapter
+            .get_taddress_transactions(Request::new(excluded_filter.clone()))
+            .await
+            .err()
+            .ok_or_else(|| eyre!("expected FAILED_PRECONDITION for start < floor"))?,
+        at_activation_adapter
+            .get_taddress_txids(Request::new(excluded_filter))
+            .await
+            .err()
+            .ok_or_else(|| eyre!("expected FAILED_PRECONDITION for txids start < floor"))?,
+    ] {
+        assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+        assert_eq!(
+            status
+                .get_error_details()
+                .error_info()
+                .map(|info| info.reason.as_str()),
+            Some("CANONICAL_HISTORY_UNAVAILABLE"),
+            "{status:?}"
+        );
+    }
+    Ok(())
+}
+
+fn writer_status_snapshot(
+    writer: &CanonicalWriterFixture,
+) -> Result<zinder_proto::v1::ingest::CanonicalWriterStatusResponse> {
+    let primary = writer.canonical_primary()?;
+    Ok(writer_status_for_fence(
+        primary.event_fence(),
+        Network::ZcashRegtest,
+        primary.network_upgrade_schedule(),
+    ))
+}
+
+async fn spawn_canonical_control_server(
+    initial: zinder_proto::v1::ingest::CanonicalWriterStatusResponse,
+) -> Result<(
+    Arc<parking_lot::Mutex<zinder_proto::v1::ingest::CanonicalWriterStatusResponse>>,
+    zinder_runtime::CanonicalWriterStatusClient,
+    tokio::task::JoinHandle<std::result::Result<(), tonic::transport::Error>>,
+)> {
+    let status_cell = Arc::new(parking_lot::Mutex::new(initial));
+    let control = MutableCanonicalControl {
+        status: Arc::clone(&status_cell),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(
+        Server::builder()
+            .add_service(CanonicalControlServer::new(control))
+            .serve_with_incoming(TcpListenerStream::new(listener)),
+    );
+    let client =
+        zinder_runtime::CanonicalWriterStatusClient::connect(&format!("http://{addr}"), None)
+            .await?;
+    Ok((status_cell, client, server))
+}
+
+#[tokio::test]
+async fn post_quantum_history_verifies_against_live_canonical_writer_when_wallet_pair_lags()
+-> Result<()> {
+    let (chain, address, _) = pq_history_completeness_fixture()?;
+    let activations = Nu8RegtestChain::load()?.activations().clone();
+    let mut writer = CanonicalWriterFixture::publish(
+        &CanonicalBaseline::new(&chain).through(BlockHeight::new(1)),
+        &activations,
+    )?;
+    writer.append_live_block(&chain)?;
+    let (status_cell, writer_client, server) =
+        spawn_canonical_control_server(writer_status_snapshot(&writer)?).await?;
+
+    let mut initial = writer.serving_store_fixture()?;
+    let (slot, updater) =
+        WalletServingPairSlot::with_updater(take_pair(&mut initial)?, EpochPinRetention::default());
+    let adapter = LightwalletdGrpcAdapter::from_admitted_compatibility_query(
+        WalletServingQuery::from_serving_pair_slot(slot),
+    )?
+    .with_canonical_writer_status(writer_client);
+
+    // Matching writer tip: default and explicit ends succeed.
+    for end in [None, Some(0), Some(2)] {
+        for rows in open_history(&adapter, &address, 2, end).await? {
+            let txs = rows.collect::<Result<Vec<_>, _>>().await?;
+            assert_eq!(txs.len(), 1);
+            assert_eq!(txs[0].height, 2);
+        }
+    }
+
+    // Writer advances to height 3 while the wallet pair lags at height 2.
+    writer.append_live_block(&chain)?;
+    *status_cell.lock() = writer_status_snapshot(&writer)?;
+    for end in [None, Some(0)] {
+        let filter = history_filter_with_end(address.clone(), 2, end);
+        assert_history_refused(&adapter, filter, Code::Unavailable).await?;
+    }
+    for rows in open_history(&adapter, &address, 2, Some(2)).await? {
+        let status = rows
+            .collect::<Result<Vec<_>, _>>()
+            .await
+            .err()
+            .ok_or_else(|| eyre!("unsettled end succeeded on lagging wallet pair"))?;
+        assert_eq!(status.code(), Code::Unavailable);
+    }
+    for rows in open_history(&adapter, &address, 1, Some(1)).await? {
+        let txs = rows.collect::<Result<Vec<_>, _>>().await?;
+        assert_eq!(txs.len(), 1);
+        assert_eq!(txs[0].height, 1);
+    }
+
+    // Publish height 3, then replace it while the wallet pair lags on old height 3.
+    let mut extended = writer.serving_store_fixture()?;
+    drop(updater.publish(take_pair(&mut extended)?)?);
+    let unused = encode_post_quantum_lookup(Network::ZcashRegtest, 1, &[0x99; 32]);
+    let empty = open_history(&adapter, &unused, 2, Some(3)).await?;
+    let mut partial = open_history(&adapter, &address, 2, Some(3)).await?;
+    for rows in &mut partial {
+        assert_eq!(rows.next().await.transpose()?.map(|tx| tx.height), Some(2));
+    }
+
+    let height = BlockHeight::new(3);
+    let fork = chain.fork_at(height)?.extend_blocks(1);
+    let hash = fork.tip_hash().ok_or_else(|| eyre!("missing fork tip"))?;
+    let coinbase = FixtureTransactionRows::coinbase(
+        TransactionId::from_bytes([0x74; 32]),
+        height,
+        hash,
+        vec![4],
+    );
+    writer.replace_live_blocks(&fork.with_transaction_rows(coinbase), height)?;
+    *status_cell.lock() = writer_status_snapshot(&writer)?;
+    for mut rows in empty {
+        assert_eq!(
+            first_stream_error(&mut rows).await?.code(),
+            Code::Unavailable
+        );
+        assert!(rows.next().await.is_none());
+    }
+    for rows in partial {
+        let status = rows.collect::<Result<Vec<_>, _>>().await.err();
+        assert_eq!(status.map(|error| error.code()), Some(Code::Unavailable));
+    }
+
+    status_cell.lock().fence = None;
+    let filter = history_filter_with_end(address, 2, Some(3));
+    assert_history_refused(&adapter, filter, Code::Unavailable).await?;
+    server.abort();
     Ok(())
 }

@@ -2893,11 +2893,12 @@ impl WalletProjectionReader for CountingWalletReader {
 }
 
 /// A canonical reader that counts mined-transaction reads, each of which
-/// reads the transaction's bytes, can hide one transaction's bytes, and can
+/// reads the transaction's bytes, can hide or misplace one transaction, and can
 /// refresh the served pair during a header read.
 struct InstrumentedCanonicalReader {
     canonical_reader: RocksDbCanonicalReader,
     missing_transaction_id: Option<TransactionId>,
+    misplaced_transaction_id: Option<TransactionId>,
     transaction_blob_reads: Arc<AtomicUsize>,
     refresh_on_header_read: PendingRefresh,
 }
@@ -2917,6 +2918,7 @@ impl InstrumentedCanonicalReader {
         Ok(Self {
             canonical_reader: RocksDbCanonicalReader::new(canonical_reader)?,
             missing_transaction_id: None,
+            misplaced_transaction_id: None,
             transaction_blob_reads: Arc::new(AtomicUsize::new(0)),
             refresh_on_header_read: Arc::default(),
         })
@@ -3056,6 +3058,12 @@ impl CanonicalReader for InstrumentedCanonicalReader {
             return Ok(transaction.map(|transaction| IndexedTransaction {
                 transaction_blob: None,
                 ..transaction
+            }));
+        }
+        if Some(transaction_id) == self.misplaced_transaction_id {
+            return Ok(transaction.map(|mut transaction| {
+                transaction.location.block_height = BlockHeight::new(1);
+                transaction
             }));
         }
         Ok(transaction)
