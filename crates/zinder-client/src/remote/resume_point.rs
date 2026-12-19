@@ -19,10 +19,9 @@ const STORE_LINEAGE_ID_LEN: usize = 16;
 
 /// Identifies the store that issued a chain-event cursor.
 ///
-/// A store rebuilt from scratch or bootstrapped from another store's
-/// snapshot has a new lineage, and the server refuses a cursor from any other
-/// lineage with [`IndexerError::StoreReplaced`]. Restoring a private backup of
-/// the same store keeps the lineage.
+/// A store rebuilt from scratch, restored from a private backup, or
+/// bootstrapped from an edge snapshot has a new lineage, and the server
+/// refuses a cursor from any other lineage with [`IndexerError::StoreReplaced`].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct StoreLineageId([u8; STORE_LINEAGE_ID_LEN]);
 
