@@ -42,19 +42,19 @@ use zinder_core::{
     NetworkUpgradeActivations,
 };
 
-/// Zebra 7.3.0's Mainnet `getblockchaininfo` JSON-RPC response, recorded
+/// Zebra 8.0.1's Mainnet `getblockchaininfo` JSON-RPC response, recorded
 /// from the certified image before it synced a block.
 pub const ZEBRA_MAINNET_BLOCKCHAIN_INFO: &str =
-    include_str!("../fixtures/zebra-7.3.0-mainnet-getblockchaininfo.json");
+    include_str!("../fixtures/zebra-8.0.1-mainnet-getblockchaininfo.json");
 
-/// Zebra 7.3.0's Testnet `getblockchaininfo` JSON-RPC response, recorded
+/// Zebra 8.0.1's Testnet `getblockchaininfo` JSON-RPC response, recorded
 /// from the certified image before it synced a block.
 pub const ZEBRA_TESTNET_BLOCKCHAIN_INFO: &str =
-    include_str!("../fixtures/zebra-7.3.0-testnet-getblockchaininfo.json");
+    include_str!("../fixtures/zebra-8.0.1-testnet-getblockchaininfo.json");
 
 /// Upgrades every Mainnet and Testnet table must carry with the compiled
 /// branch id and activation height.
-const REQUIRED_THROUGH_NU7: [NetworkUpgrade; 11] = [
+const REQUIRED_THROUGH_NU8: [NetworkUpgrade; 12] = [
     NetworkUpgrade::Overwinter,
     NetworkUpgrade::Sapling,
     NetworkUpgrade::Blossom,
@@ -66,13 +66,14 @@ const REQUIRED_THROUGH_NU7: [NetworkUpgrade; 11] = [
     NetworkUpgrade::Nu6_2,
     NetworkUpgrade::Nu6_3,
     NetworkUpgrade::Nu7,
+    NetworkUpgrade::Nu8,
 ];
 
 /// Lists where `activations` departs from the schedule the pinned
 /// `zcash_protocol` cohort compiles in for its network.
 ///
 /// An empty list means the table agrees. Every upgrade from Overwinter
-/// through NU7 must appear with the compiled branch id and activation height,
+/// through NU8 must appear with the compiled branch id and activation height,
 /// and every entry must name a branch id the cohort knows, at the height the
 /// cohort compiles for it. A wallet built on the cohort treats each listed
 /// difference as a consensus divergence. Regtest has no compiled schedule, so
@@ -92,8 +93,8 @@ pub fn compiled_schedule_divergences(activations: &NetworkUpgradeActivations) ->
             .map(|height| CoreBlockHeight::new(u32::from(height)))
     };
     let mut divergences = Vec::new();
-    let mut required_branch_ids = Vec::with_capacity(REQUIRED_THROUGH_NU7.len());
-    for upgrade in REQUIRED_THROUGH_NU7 {
+    let mut required_branch_ids = Vec::with_capacity(REQUIRED_THROUGH_NU8.len());
+    for upgrade in REQUIRED_THROUGH_NU8 {
         let branch_id = u32::from(upgrade.branch_id());
         required_branch_ids.push(branch_id);
         let served = activations.activation_height_by_branch_id(ConsensusBranchId::new(branch_id));

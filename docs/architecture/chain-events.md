@@ -153,10 +153,10 @@ because a settled stream never carries a reorg.
 
 A cursor is valid only on the store that issued it. Each cursor carries its
 store's lineage, and the event it names must have committed the cursor's
-block in the serving store's history. A rebuilt store, or one bootstrapped
-from a snapshot, has a new lineage. A restored backup of the same store keeps
-its lineage, but once it re-ingests past a cursor on another branch, the
-cursor's event names a different block. The server refuses a cursor that
+block in the serving store's history. A rebuilt store, a private backup
+restore, or one bootstrapped from a snapshot has a new lineage. On a raw copy
+that bypassed restore, the cursor's event names a different block once the copy
+re-ingests past the cursor on another branch. The server refuses a cursor that
 fails either check with `STORE_REPLACED`, when the stream opens or as a
 later item, and never resumes it from the earliest retained event. Discard
 the state built from the stream and start again from a new resume point.

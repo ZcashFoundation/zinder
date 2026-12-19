@@ -1,0 +1,7 @@
+kind: fixed
+body: GetTaddressTransactions and GetTaddressTxids now fail if they cannot cover the exact post-quantum history range or its end block leaves the best chain. Omit the end or use zero to request the opening tip.
+time: 2026-12-18T07:14:42.39421294-06:00
+custom:
+    Bump: patch
+    PR: "1435"
+    Upgrade: compatible

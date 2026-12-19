@@ -1,0 +1,7 @@
+kind: fixed
+body: Installing a staged canonical store or a new wallet store now syncs the parent directory after the rename, syncs each data directory a build creates above the store, and ingest syncs the parent again before it reopens an installed store, so a power loss cannot undo an install that ingest or the wallet build already acted on.
+time: 2026-12-18T18:10:12.488035+05:30
+custom:
+    Bump: patch
+    PR: "1433"
+    Upgrade: compatible

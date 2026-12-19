@@ -2162,7 +2162,7 @@ async fn get_transaction_miss_answers_from_the_mempool_without_the_node() -> Res
     let control = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
     for retention in [RawBlobRetention::None, RawBlobRetention::All] {
         for node in [MissNode::Unreachable, MissNode::Behind, MissNode::Forked] {
-            assert_miss_behavior(retention, node, &control).await?;
+            Box::pin(assert_miss_behavior(retention, node, &control)).await?;
         }
     }
     control.shutdown().await?;

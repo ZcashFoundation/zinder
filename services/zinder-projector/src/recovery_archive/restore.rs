@@ -63,8 +63,10 @@ pub fn verify_private_backup(
 /// Both databases pass byte verification and cold admission before publication.
 /// A backup this release cannot restore, such as one written under an earlier
 /// wallet schema, is refused from its manifests before any payload is copied.
-/// The installed canonical store retains its cursor key and history and releases
-/// the previous projector's retention leases. The caller owns the destination
+/// The installed canonical store clears the previous projector's retention
+/// leases and mempool events and rotates its cursor key, giving it a new store
+/// lineage so pre-restore chain-event cursors are refused as `STORE_REPLACED`.
+/// The caller owns the destination
 /// parent, supplies an absent destination, and holds the source archive immutable.
 /// Starting the replacement and fencing the previous writer are separate operator actions.
 pub fn restore_private_backup(
@@ -471,49 +473,101 @@ mod tests {
         )?)
     }
 
-    fn assert_mempool_stops_at_capture(
+    fn assert_mempool_cleared_on_restore(
         source: &RocksDbCanonicalStore,
         restored: &RocksDbCanonicalStore,
-        captured: MempoolEventEnvelope,
+        captured: &MempoolEventEnvelope,
     ) -> eyre::Result<()> {
         let later = append_mempool_event(source, 2)?;
         assert_eq!(
             restored.mempool_event_history(MempoolEventHistoryRequest::with_default_limit(None))?,
-            [captured]
+            []
         );
-        assert!(
-            restored
-                .mempool_event_history(MempoolEventHistoryRequest::with_default_limit(Some(
-                    &later.cursor
-                )))
-                .is_err()
+        for cursor in [&captured.cursor, &later.cursor] {
+            assert!(
+                restored
+                    .mempool_event_history(MempoolEventHistoryRequest::with_default_limit(Some(
+                        cursor
+                    )))
+                    .is_err()
+            );
+        }
+        let replayed_first = append_mempool_event(restored, 1)?;
+        let replayed_second = append_mempool_event(restored, 2)?;
+        assert_eq!(replayed_first.event_sequence, captured.event_sequence);
+        assert_eq!(replayed_second.event_sequence, later.event_sequence);
+        for cursor in [&captured.cursor, &later.cursor] {
+            assert!(matches!(
+                restored.mempool_event_history(MempoolEventHistoryRequest::with_default_limit(
+                    Some(cursor)
+                )),
+                Err(zinder_store::CanonicalStoreError::MempoolEventCursorInvalid { .. })
+            ));
+        }
+        assert_eq!(
+            restored.mempool_event_history(MempoolEventHistoryRequest::with_default_limit(
+                Some(&replayed_first.cursor)
+            ))?,
+            vec![replayed_second]
         );
         Ok(())
     }
 
-    fn assert_restored_reader_resumes_cursor(
+    fn assert_restored_reader_rotates_lineage(
         source: &RocksDbCanonicalStore,
+        source_primary: &Path,
         restored_primary: &Path,
-        secondary: &Path,
+        root: &Path,
         captured_history: &[ChainEventEnvelope],
     ) -> eyre::Result<()> {
-        let reader = RocksDbCanonicalSecondary::open_ready_adopting_writer_schedule(
-            restored_primary,
-            secondary,
-            source.network(),
-            zinder_store::CanonicalStoreRequirements::for_blob_retention(
-                source.raw_blob_retention(),
-            ),
-            source.reorg_policy(),
-            RocksDbResourceBudget::for_local_tests(),
-        )?;
-        assert_eq!(
-            reader.wallet_chain_event_history(ChainEventHistoryRequest::new_for_family(
+        let open_reader = |primary: &Path, secondary: &Path| {
+            RocksDbCanonicalSecondary::open_ready_adopting_writer_schedule(
+                primary,
+                secondary,
+                source.network(),
+                zinder_store::CanonicalStoreRequirements::for_blob_retention(
+                    source.raw_blob_retention(),
+                ),
+                source.reorg_policy(),
+                RocksDbResourceBudget::for_local_tests(),
+            )
+        };
+        let source_reader = open_reader(source_primary, &root.join("before"))?;
+        let restored_reader = open_reader(restored_primary, &root.join("after"))?;
+        let source_point =
+            source_reader.wallet_chain_event_resume_point(ChainEventStreamFamily::Visible)?;
+        let restored_point =
+            restored_reader.wallet_chain_event_resume_point(ChainEventStreamFamily::Visible)?;
+        assert_eq!(source_point.through_block, restored_point.through_block);
+        assert_ne!(
+            source_point.store_lineage_id,
+            restored_point.store_lineage_id
+        );
+        assert!(matches!(
+            restored_reader.wallet_chain_event_history(ChainEventHistoryRequest::new_for_family(
                 Some(&captured_history[0].cursor),
                 ChainEventStreamFamily::Visible,
                 NonZeroU32::MIN,
-            ))?,
-            &captured_history[1..]
+            )),
+            Err(zinder_store::CanonicalStoreError::CanonicalEventCursorStoreReplaced { .. })
+        ));
+        let fresh = restored_reader.wallet_chain_event_history(
+            ChainEventHistoryRequest::new_for_family(
+                None,
+                ChainEventStreamFamily::Visible,
+                NonZeroU32::MAX,
+            ),
+        )?;
+        assert_eq!(fresh.len(), captured_history.len());
+        assert_eq!(
+            restored_reader.wallet_chain_event_history(
+                ChainEventHistoryRequest::new_for_family(
+                    Some(&fresh[0].cursor),
+                    ChainEventStreamFamily::Visible,
+                    NonZeroU32::MAX,
+                )
+            )?,
+            &fresh[1..]
         );
         Ok(())
     }
@@ -552,7 +606,7 @@ mod tests {
     }
 
     #[test]
-    fn private_restore_preserves_retained_cursor_history_and_releases_old_build_leases()
+    fn private_restore_rotates_lineage_clears_mempool_and_releases_old_build_leases()
     -> eyre::Result<()> {
         let validation_budget = RecoveryValidationBudget::default();
         let temporary = TempDir::new()?;
@@ -620,8 +674,8 @@ mod tests {
         let canonical = destination.join("canonical");
         let restored = open_owner(&canonical)?;
         assert_new_lease_generation(&owner, &restored, lease, now)?;
-        assert_mempool_stops_at_capture(&owner, &restored, mempool)?;
-        assert_restored_reader_resumes_cursor(&owner, &canonical, &root.join("after"), &history)?;
+        assert_mempool_cleared_on_restore(&owner, &restored, &mempool)?;
+        assert_restored_reader_rotates_lineage(&owner, &path, &canonical, root, &history)?;
         verify_private_backup(&archive, network, &digest, validation_budget)?;
         assert!(matches!(
             restore_private_backup(

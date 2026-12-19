@@ -2893,19 +2893,34 @@ impl WalletProjectionReader for CountingWalletReader {
 }
 
 /// A canonical reader that counts mined-transaction reads, each of which
-/// reads the transaction's bytes, and can hide one transaction's bytes.
+/// reads the transaction's bytes, can hide or misplace one transaction, and can
+/// refresh the served pair during a header read.
 struct InstrumentedCanonicalReader {
     canonical_reader: RocksDbCanonicalReader,
     missing_transaction_id: Option<TransactionId>,
+    misplaced_transaction_id: Option<TransactionId>,
     transaction_blob_reads: Arc<AtomicUsize>,
+    refresh_on_header_read: PendingRefresh,
 }
+
+/// A pair that replaces the served one at the next header read.
+type PendingRefresh = Arc<
+    parking_lot::Mutex<
+        Option<(
+            zinder_query::WalletServingPairUpdater,
+            Arc<WalletServingReadPair>,
+        )>,
+    >,
+>;
 
 impl InstrumentedCanonicalReader {
     fn new(canonical_reader: zinder_store::RocksDbCanonicalSecondary) -> eyre::Result<Self> {
         Ok(Self {
             canonical_reader: RocksDbCanonicalReader::new(canonical_reader)?,
             missing_transaction_id: None,
+            misplaced_transaction_id: None,
             transaction_blob_reads: Arc::new(AtomicUsize::new(0)),
+            refresh_on_header_read: Arc::default(),
         })
     }
 }
@@ -2955,6 +2970,14 @@ impl CanonicalReader for InstrumentedCanonicalReader {
         &self,
         height: BlockHeight,
     ) -> Result<Option<BlockHeaderArtifact>, StorageReadError> {
+        let refresh = self.refresh_on_header_read.lock().take();
+        if let Some((updater, next)) = refresh {
+            updater
+                .publish(next)
+                .map_err(|error| StorageReadError::ReadTaskFailed {
+                    reason: format!("injected refresh failed: {error}"),
+                })?;
+        }
         self.canonical_reader.block_header_at(height).await
     }
 
@@ -3035,6 +3058,12 @@ impl CanonicalReader for InstrumentedCanonicalReader {
             return Ok(transaction.map(|transaction| IndexedTransaction {
                 transaction_blob: None,
                 ..transaction
+            }));
+        }
+        if Some(transaction_id) == self.misplaced_transaction_id {
+            return Ok(transaction.map(|mut transaction| {
+                transaction.location.block_height = BlockHeight::new(1);
+                transaction
             }));
         }
         Ok(transaction)
