@@ -71,11 +71,16 @@ if [[ "$healthcheck_status" -ne 1 ]]; then
 fi
 
 for profile_env in deploy/profiles/*/zinder.env; do
-  docker run --rm --env-file "$profile_env" "$image_ref" config validate
+  # docker run reads Compose expressions in env files as literal text.
+  rpc_env=()
+  if grep -Fxq 'ZINDER_NODE__AUTH__METHOD=basic' "$profile_env"; then
+    rpc_env=(--env ZINDER_NODE__AUTH__PASSWORD=image-smoke-only)
+  fi
+  docker run --rm --env-file "$profile_env" "${rpc_env[@]}" "$image_ref" config validate
 done
 unknown_key_status=0
 docker run --rm --env-file deploy/profiles/mainnet/zinder.env \
-  --env ZINDER_UNKNOWN__SMOKE_KEY=1 "$image_ref" config validate \
+  --env ZINDER_NODE__AUTH__PASSWORD=image-smoke-only --env ZINDER_UNKNOWN__SMOKE_KEY=1 "$image_ref" config validate \
   >/dev/null 2>&1 || unknown_key_status=$?
 if [[ "$unknown_key_status" -ne 1 ]]; then
   echo >&2 "config validate with an unknown key exited $unknown_key_status, expected 1"

@@ -276,13 +276,18 @@ while IFS= read -r image_name; do
         exit 1
       }
       for profile_env in "${profile_envs[@]}"; do
+        # docker run reads Compose expressions in env files as literal text.
+        rpc_env=()
+        if grep -Fxq 'ZINDER_NODE__AUTH__METHOD=basic' "$profile_env"; then
+          rpc_env=(--env ZINDER_NODE__AUTH__PASSWORD=image-smoke-only)
+        fi
         docker run --rm --platform "$platform" --user 10001:10001 \
-          --env-file "$profile_env" --entrypoint "$binary_name" "$smoke_image" config validate
+          --env-file "$profile_env" "${rpc_env[@]}" --entrypoint "$binary_name" "$smoke_image" config validate
       done
       unknown_key_status=0
       docker run --rm --platform "$platform" --user 10001:10001 \
         --env-file "${repository_root}/deploy/profiles/mainnet/zinder.env" \
-        --env ZINDER_UNKNOWN__SMOKE_KEY=1 \
+        --env ZINDER_NODE__AUTH__PASSWORD=image-smoke-only --env ZINDER_UNKNOWN__SMOKE_KEY=1 \
         --entrypoint "$binary_name" "$smoke_image" config validate \
         >/dev/null 2>&1 || unknown_key_status=$?
       [[ "$unknown_key_status" -eq 1 ]] || {

@@ -565,7 +565,8 @@ if [[ -n "$build_images_workflow" ]]; then
     || ! grep -Fq 'docker run --rm "$image_ref" config validate --help >/dev/null' "$runtime_smoke" \
     || ! grep -Fq 'docker run --rm "$image_ref" dev darkside --help >/dev/null' "$runtime_smoke" \
     || ! grep -Fq 'for profile_env in deploy/profiles/*/zinder.env' "$runtime_smoke" \
-    || ! grep -Fxq '  docker run --rm --env-file "$profile_env" "$image_ref" config validate' "$runtime_smoke" \
+    || ! grep -Fxq '  docker run --rm --env-file "$profile_env" "${rpc_env[@]}" "$image_ref" config validate' "$runtime_smoke" \
+    || ! grep -Fq 'rpc_env=(--env ZINDER_NODE__AUTH__PASSWORD=image-smoke-only)' "$runtime_smoke" \
     || ! grep -Fq 'ZINDER_UNKNOWN__SMOKE_KEY=1' "$runtime_smoke" \
     || ! grep -Fq '[[ "$unknown_key_status" -ne 1 ]]' "$runtime_smoke" \
     || ! grep -Fq 'healthcheck --addr 127.0.0.1:1' "$runtime_smoke" \
@@ -1526,7 +1527,8 @@ EOF
     || ! grep -Fq '[[ "$healthcheck_status" -eq 1 ]]' "$image_packager" \
     || ! grep -Fq -- '--entrypoint "$binary_name" "$smoke_image" dev darkside --help >/dev/null' "$image_packager" \
     || ! grep -Fq 'find "${repository_root}/deploy/profiles"' "$image_packager" \
-    || ! grep -Eq '^[[:space:]]*--env-file "\$profile_env" --entrypoint "\$binary_name" "\$smoke_image" config validate$' "$image_packager" \
+    || ! grep -Eq '^[[:space:]]*--env-file "\$profile_env" "\$\{rpc_env\[@\]\}" --entrypoint "\$binary_name" "\$smoke_image" config validate$' "$image_packager" \
+    || ! grep -Fq 'rpc_env=(--env ZINDER_NODE__AUTH__PASSWORD=image-smoke-only)' "$image_packager" \
     || ! grep -Fq 'ZINDER_UNKNOWN__SMOKE_KEY=1' "$image_packager" \
     || ! grep -Fq '[[ "$unknown_key_status" -eq 1 ]]' "$image_packager" \
     || ! grep -Fq "jq -r '.[]' <<< \"\$images_json\"" "$image_packager" \
@@ -1709,7 +1711,8 @@ EOF
     || grep -Eq 'mode:[[:space:]]*save|--cache-to|cache-to:' "$edge_images_workflow" \
     || ! grep -Fq '10001:10001' "$edge_images_workflow" \
     || ! grep -Fq 'find deploy/profiles -mindepth 2 -maxdepth 2 -name zinder.env -type f | LC_ALL=C sort' "$edge_images_workflow" \
-    || ! grep -Eq '^[[:space:]]*docker run --rm --env-file "\$profile_env" "\$image_ref" config validate$' "$edge_images_workflow" \
+    || ! grep -Eq '^[[:space:]]*docker run --rm --env-file "\$profile_env" "\$\{rpc_env\[@\]\}" "\$image_ref" config validate$' "$edge_images_workflow" \
+    || ! grep -Fq 'rpc_env=(--env ZINDER_NODE__AUTH__PASSWORD=image-smoke-only)' "$edge_images_workflow" \
     || ! grep -Fq 'ZINDER_UNKNOWN__SMOKE_KEY=1' "$edge_images_workflow" \
     || ! grep -Fq '[[ "$unknown_key_status" -ne 1 ]]' "$edge_images_workflow" \
     || ! grep -Fq 'flavor: latest=false' "$edge_images_workflow" \

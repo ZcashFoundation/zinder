@@ -1180,6 +1180,14 @@ expect_rejected_because \
   --release-workflow "$repository_root/.github/workflows/release.yml" \
   --image-packager "$no_profile_validate_packager"
 
+no_password_packager="$temporary_directory/no-password-packager.sh"
+mutate_image_packager "$no_password_packager" sed '/rpc_env=(--env/d'
+expect_rejected_because \
+  "an image packager that passes a literal Compose password expression" \
+  'release admission rejected: the release image packager must' \
+  --release-workflow "$repository_root/.github/workflows/release.yml" \
+  --image-packager "$no_password_packager"
+
 no_unknown_key_packager="$temporary_directory/no-unknown-key-packager.sh"
 mutate_image_packager "$no_unknown_key_packager" \
   sed 's/ZINDER_UNKNOWN__SMOKE_KEY=1/ZINDER_NOOP=1/g'
@@ -1853,7 +1861,7 @@ done
 for pattern in 'deploy/release-images.json' 'ZINDER_BUILD_GIT_COMMIT=' '--platform "$platform"' \
   'ZINDER_BINARIES_SOURCE=' '--build-context' 'type=local,dest=' 'cmp --' '10001:10001' \
   '"$image_ref" --help' 'dev darkside --help' '--env-file "$profile_env"' \
-  'ZINDER_UNKNOWN__SMOKE_KEY=1' '[[ "$unknown_key_status" -ne 1 ]]' \
+  'rpc_env=(--env' 'ZINDER_UNKNOWN__SMOKE_KEY=1' '[[ "$unknown_key_status" -ne 1 ]]' \
   '[[ "$healthcheck_status" -ne 1 ]]' 'scripts/test-personal-compose.sh'; do
   grep -Fv -- "$pattern" "$smoke_script" > "$temporary_directory/incomplete-smoke.sh"
   expect_rejected "a runtime smoke test without $pattern" \
@@ -1985,6 +1993,12 @@ sed 's/commit_tag="exp-sha-\${ref_hash}-\${commit}"/commit_tag="exp-sha-00000000
 expect_rejected \
   "an edge-images workflow whose experimental commit tag omits the ref hash" \
   --edge-images-workflow "$shared_commit_tag_edge_workflow"
+
+no_password_edge_workflow="$temporary_directory/no-password-edge-images.yml"
+sed '/rpc_env=(--env/d' "$repository_root/.github/workflows/edge-images.yml" > "$no_password_edge_workflow"
+expect_rejected \
+  "an edge-images workflow that passes a literal Compose password expression" \
+  --edge-images-workflow "$no_password_edge_workflow"
 
 no_unknown_key_edge_workflow="$temporary_directory/no-unknown-key-edge-images.yml"
 sed 's/ZINDER_UNKNOWN__SMOKE_KEY=1/ZINDER_NOOP=1/g' \
