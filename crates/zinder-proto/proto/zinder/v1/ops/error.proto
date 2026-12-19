@@ -10,6 +10,7 @@
 //
 // See:
 // - docs/reference/error-vocabulary.md
+// - docs/reference/error-vocabulary.md
 
 syntax = "proto3";
 
