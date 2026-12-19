@@ -2411,9 +2411,10 @@ adds `rehearsal_settled_block`, a copy of `settled_block_hash`.
 ### Inspecting with `zinder migrate`
 
 `zinder migrate status` and `zinder migrate plan` print this decision in the
-inspector role: for the canonical store, and also for the wallet schema in a
-deployment that keeps a wallet on PostgreSQL. Every `zinder` binary includes them,
-and the release archive check fails one that does not.
+inspector role: for the canonical store, and also for the wallet store in a
+deployment that keeps a wallet (`wallet` or `explorer` on RocksDB; `wallet` on
+PostgreSQL). Every `zinder` binary includes them, and the release archive check
+fails one that does not.
 
 ```bash
 zinder migrate status --json --config zinder.toml
@@ -2425,17 +2426,22 @@ then `ZINDER_*` variables, then `--data-dir`. They need `network.name` and the
 store location, and nothing else.
 
 All three `zinder migrate` commands decide whether the deployment keeps a
-wallet on PostgreSQL as the supervisor does. The profile is `--preset`, else
-`deployment.preset`, else `wallet`, and on PostgreSQL only the `wallet`
-profile runs the projector and reads the wallet schema. Under `light-wallet`
-or `explorer`, no command resolves `wallet.postgres.*`, connects to the
-wallet schema, or reports it, so the canonical schema may carry any name,
-including the wallet schema's default, and the migrate role needs only the
-canonical owner role. Pass `--preset` wherever `zinder index` gets it.
+wallet as the supervisor does. The profile is `--preset`, else
+`deployment.preset`, else `wallet`: on PostgreSQL only the `wallet` profile
+runs the projector and reads the wallet schema, and on RocksDB the `wallet` and
+`explorer` profiles keep a local wallet. Under `light-wallet` (or `explorer`
+on PostgreSQL), no command resolves `wallet.path` or `wallet.postgres.*`,
+connects to the wallet schema, reads the wallet header file, or reports it, so
+on PostgreSQL the canonical schema may carry any name, including the wallet
+schema's default, and the migrate role needs only the canonical owner role.
+Pass `--preset` wherever `zinder index` gets it.
 
 - On RocksDB they inspect `storage.path`, or `<data_dir>/canonical`, through
   `RocksDbCanonicalStore::observe_schema`, which reads the
-  [header file](#rocksdb-header-file) and never opens the database.
+  [header file](#rocksdb-header-file) and never opens the database. Under
+  `wallet` and `explorer`, they then inspect `wallet.path`, or
+  `<data_dir>/wallet`, through `RocksDbWalletStore::observe_schema` the same
+  way.
 - On PostgreSQL they connect only through `storage.postgres.read_url*`, with the
   configured schema and TLS settings, and call `inspect_canonical_store`. They
   never use `storage.postgres.write_url*` or `storage.postgres.migrate_url*`. A missing
@@ -2456,8 +2462,7 @@ canonical owner role. Pass `--preset` wherever `zinder index` gets it.
   through `wallet.postgres.read_url*`, or
   `storage.postgres.read_url*` when the wallet has none. The same grant rules
   apply to that schema. A wallet schema that does not exist yet reads as
-  empty and needs no grant. Neither command inspects a RocksDB wallet
-  store.
+  empty and needs no grant.
 
 Neither command creates, repairs, or migrates a store, and neither contacts
 the node. Neither takes a RocksDB store's exclusive lock or the PostgreSQL
@@ -2482,13 +2487,13 @@ deployment runs an owner job yet, so a PostgreSQL report names the
 `owner_command` actor.
 
 `status --json` prints the status document above for the canonical store,
-unchanged and in its key order. Where the deployment keeps a wallet on
-PostgreSQL, the document has one more member, `wallet`, last: the wallet
-schema's status document, with the same keys and `"identity": "wallet"`. No
-other document has a `wallet` member.
-`status` prints a short text summary, and `plan` its plan; with a wallet on
-PostgreSQL each prints the canonical store's block, an empty line, and the
-wallet schema's block. `apply` prints `Upgraded the canonical store to schema N.` or
+unchanged and in its key order. Where the deployment keeps a wallet
+(`wallet` or `explorer` on RocksDB; `wallet` on PostgreSQL), the document has
+one more member, `wallet`, last: the wallet store's status document, with the
+same keys and `"identity": "wallet"`. No other document has a `wallet` member.
+`status` prints a short text summary, and `plan` its plan; with a wallet
+each prints the canonical store's block, an empty line, and the wallet
+store's block. `apply` prints `Upgraded the canonical store to schema N.` or
 `The canonical store needs no upgrade.`, and then, with a wallet on
 PostgreSQL, the same line for `the wallet schema`. When the canonical upgrade
 fails, `apply` exits before it touches the wallet. Both text forms describe only

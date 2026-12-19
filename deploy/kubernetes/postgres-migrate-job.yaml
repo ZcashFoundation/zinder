@@ -1,0 +1,86 @@
+# Runs `zinder migrate apply` as the PostgreSQL schema owner for existing 1.x
+# schemas. Keep the owner Secret off `zinder index` and `zinder serve` Pods.
+#
+# Empty-schema provisioning stays with `zinder index` (or out-of-band owner
+# DDL): `zinder migrate apply` returns STORE_UNINITIALIZED on an empty
+# canonical schema and exits without creating tables on an empty wallet schema.
+#
+# Because the Job name is fixed and its Pod template is immutable, delete any
+# previous completed Job before applying a new target image and wait for it to
+# finish before rolling out the writer and readers:
+#
+#   kubectl delete job zinder-postgres-migrate --ignore-not-found
+#   kubectl apply -f deploy/kubernetes/postgres-migrate-job.yaml
+#   kubectl wait --for=condition=complete job/zinder-postgres-migrate
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: zinder-postgres-migrate-config
+  labels:
+    app.kubernetes.io/name: zinder
+    app.kubernetes.io/component: postgres-migrate
+data:
+  ZINDER_STORAGE__ENGINE: postgres
+  # Match the deployment's network and preset (`light-wallet`, `wallet`, or `explorer`).
+  ZINDER_DEPLOYMENT__PRESET: light-wallet
+  ZINDER_NETWORK__NAME: zcash-mainnet
+  # Matches the default canonical schema (`zinder_canonical`). Override to match any custom writer schema.
+  ZINDER_STORAGE__POSTGRES__SCHEMA: zinder_canonical
+  ZINDER_STORAGE__POSTGRES__SSL_MODE: verify-full
+  # Set when upgrading a `wallet` preset whose wallet schema differs from its default:
+  # ZINDER_WALLET__POSTGRES__SCHEMA: zinder_wallet
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: zinder-postgres-migrate
+  labels:
+    app.kubernetes.io/name: zinder
+    app.kubernetes.io/component: postgres-migrate
+spec:
+  # Interrupted schema steps resume safely on retry.
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: zinder
+        app.kubernetes.io/component: postgres-migrate
+    spec:
+      restartPolicy: OnFailure
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: zinder-migrate
+          # Pin the exact immutable release tag or @sha256 digest matching the target writer and readers' release.
+          image: ghcr.io/zcashfoundation/zinder:v1.0.0-beta.0
+          args:
+            - migrate
+            - apply
+          envFrom:
+            - configMapRef:
+                name: zinder-postgres-migrate-config
+          env:
+            # Create the `zinder-postgres-owner` Secret with key `migrate-url`
+            # pointing to the schema-owner role.
+            - name: ZINDER_STORAGE__POSTGRES__MIGRATE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: zinder-postgres-owner
+                  key: migrate-url
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}

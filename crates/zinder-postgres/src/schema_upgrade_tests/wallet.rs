@@ -771,3 +771,110 @@ mod rehearsal {
         the_step_continues_after("rh_finish", Interrupted::BeforeFinishing).await
     }
 }
+
+async fn assert_wallet_admission_for_case(
+    env: &WalletEnv,
+    expected_header: zinder_store::schema_admission::StoreHeader,
+    label: &str,
+    valid: bool,
+) -> eyre::Result<()> {
+    use zinder_store::schema_admission::AdmissionRole;
+
+    use super::expected_progress_observation;
+    use crate::{
+        schema_inspection::inspect_canonical_store_in_txn,
+        wallet_admission::{admit_wallet_in_txn, recheck_wallet_writer_in_txn},
+    };
+
+    let schema = env.schema.clone();
+    let observed = env
+        .pool
+        .with_write_transaction("inspecting wallet ledger", move |txn| {
+            Box::pin(async move {
+                let observation = inspect_canonical_store_in_txn(&txn, &schema).await?;
+                Ok((txn, observation))
+            })
+        })
+        .await?;
+    assert_eq!(
+        observed,
+        expected_progress_observation(expected_header, valid),
+        "inspect wallet observation for {label}"
+    );
+
+    for role in [AdmissionRole::Writer, AdmissionRole::Reader] {
+        let schema = env.schema.clone();
+        let outcome = env
+            .pool
+            .with_write_transaction("checking wallet admission", move |txn| {
+                Box::pin(async move {
+                    let admitted = admit_wallet_in_txn(&txn, &schema, NETWORK, role).await;
+                    Ok((txn, admitted))
+                })
+            })
+            .await?;
+        if valid {
+            assert!(matches!(outcome, Ok(true)), "{label} {role:?}: {outcome:?}");
+        } else {
+            assert!(
+                matches!(
+                    outcome,
+                    Err(PostgresStoreError::SchemaAdmissionRefused { .. }
+                        | PostgresStoreError::SchemaAdmissionWait { .. })
+                ),
+                "{label} {role:?}: {outcome:?}"
+            );
+        }
+    }
+
+    let schema = env.schema.clone();
+    let recheck = env
+        .pool
+        .with_write_transaction("rechecking wallet writer admission", move |txn| {
+            Box::pin(async move {
+                let checked = recheck_wallet_writer_in_txn(&txn, &schema).await;
+                Ok((txn, checked))
+            })
+        })
+        .await?;
+    if valid {
+        assert!(recheck.is_ok(), "{label}: {recheck:?}");
+    } else {
+        assert!(
+            matches!(
+                recheck,
+                Err(PostgresStoreError::SchemaAdmissionRefused { .. }
+                    | PostgresStoreError::SchemaAdmissionWait { .. })
+            ),
+            "{label}: {recheck:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn finished_wallet_ledger_row_with_incomplete_progress_is_refused() -> eyre::Result<()> {
+    use zinder_store::schema_admission::StoreIdentity;
+
+    use super::{PROGRESS_CASES, prepare_header_for_finished_step, replace_finished_ledger_row};
+    use crate::schema_upgrade::wallet_schema_support;
+
+    let env = WalletEnv::setup("wallet_incomplete_progress").await?;
+    let support = wallet_schema_support();
+    let (from_schema, to_schema, compat_floor, expected_header) =
+        prepare_header_for_finished_step(&env.client, &env.schema, StoreIdentity::Wallet, &support)
+            .await?;
+
+    for (label, completed, total, valid) in PROGRESS_CASES {
+        replace_finished_ledger_row(
+            &env.client,
+            &env.schema,
+            (from_schema, to_schema, compat_floor),
+            (completed, total),
+        )
+        .await?;
+        assert_wallet_admission_for_case(&env, expected_header, label, valid).await?;
+    }
+    env.cleanup().await
+}

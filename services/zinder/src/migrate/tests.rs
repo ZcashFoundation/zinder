@@ -3,9 +3,9 @@
 //! They include outcomes that inspecting a real store cannot reach:
 //! inspection measures neither free space nor inputs, and this binary
 //! declares no migration steps, and it inspects only the canonical store and
-//! the PostgreSQL wallet schema, so no real store reaches an online step, an
-//! interrupted promotion, a rebuild trigger, staged source evidence, or a
-//! replacement request.
+//! the deployment's wallet store (on PostgreSQL or `RocksDB`), so no real
+//! store reaches an online step, an interrupted promotion, a rebuild trigger,
+//! staged source evidence, or a replacement request.
 
 use serde_json::{Value as JsonDocument, json};
 use std::num::NonZeroU64;
@@ -2279,6 +2279,124 @@ fn fresh_wallet_build_names_the_wallet_location() -> TestResult {
             ),
         )?;
     }
+    Ok(())
+}
+
+fn rocksdb_fixture() -> TestResult<(
+    tempfile::TempDir,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    StoreHeader,
+)> {
+    use zinder_store::store_header_file::{Rebuild, replace};
+
+    let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let canonical = directory.path().join("canonical");
+    let wallet = directory.path().join("wallet");
+    std::fs::create_dir(&canonical).map_err(|error| error.to_string())?;
+    std::fs::create_dir(&wallet).map_err(|error| error.to_string())?;
+    let wallet_header = store_header(StoreIdentity::Wallet, 1, 1)?;
+    replace(
+        &canonical,
+        store_header(StoreIdentity::Canonical, 1, 1)?,
+        Rebuild::Finished,
+        None,
+    )
+    .map_err(|error| error.to_string())?;
+    replace(&wallet, wallet_header, Rebuild::Finished, None).map_err(|error| error.to_string())?;
+    Ok((directory, canonical, wallet, wallet_header))
+}
+
+async fn assess_rocksdb(
+    canonical: &std::path::Path,
+    wallet_path: Option<std::path::PathBuf>,
+) -> TestResult<(JsonDocument, Vec<JsonDocument>)> {
+    let (printed, documents) = super::InspectionTarget::RocksDb {
+        path: canonical.to_path_buf(),
+        wallet_path,
+        network: NETWORK,
+    }
+    .assess()
+    .await
+    .map_err(|error| error.to_string())?;
+    let parsed: JsonDocument = serde_json::from_str(&printed).map_err(|error| error.to_string())?;
+    Ok((parsed, documents))
+}
+
+#[tokio::test]
+async fn rocksdb_target_assesses_clean_wallet_and_omits_when_disabled() -> TestResult {
+    let (_directory, canonical, wallet, _header) = rocksdb_fixture()?;
+
+    let (parsed, documents) = assess_rocksdb(&canonical, Some(wallet)).await?;
+    assert_eq!(parsed.get("outcome"), Some(&json!("open")));
+    assert_eq!(
+        parsed
+            .pointer("/wallet/identity")
+            .and_then(JsonDocument::as_str),
+        Some("wallet")
+    );
+    assert_eq!(
+        parsed
+            .pointer("/wallet/outcome")
+            .and_then(JsonDocument::as_str),
+        Some("open")
+    );
+    assert_eq!(documents.len(), 2);
+
+    let (parsed, documents) = assess_rocksdb(&canonical, None).await?;
+    assert!(parsed.get("wallet").is_none());
+    assert_eq!(documents.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rocksdb_target_reports_unfinished_wallet_step_and_rebuild() -> TestResult {
+    use zinder_store::store_header_file::{Rebuild, replace};
+
+    let (_directory, canonical, wallet, wallet_header) = rocksdb_fixture()?;
+
+    let recorded = MigrationJournal::new(schema(1)?, schema(2)?, schema(1)?, [7; 32])
+        .ok_or_else(|| "invalid journal".to_owned())?
+        .with_progress(StepProgress::new(3, 8).ok_or_else(|| "invalid progress".to_owned())?);
+    replace(&wallet, wallet_header, Rebuild::Finished, Some(recorded))
+        .map_err(|error| error.to_string())?;
+    let (parsed, documents) = assess_rocksdb(&canonical, Some(wallet.clone())).await?;
+    assert_eq!(
+        parsed
+            .pointer("/wallet/code")
+            .and_then(JsonDocument::as_str),
+        Some("MIGRATION_IN_PROGRESS")
+    );
+    assert_eq!(
+        parsed
+            .pointer("/wallet/journal/progress/completed_units")
+            .and_then(JsonDocument::as_u64),
+        Some(3)
+    );
+    require_line(
+        &render_status(&documents[1]),
+        "Journal:     unfinished blocking step from schema 1 to 2 (floor 1), 3 of 8 units done",
+    )?;
+
+    replace(&wallet, wallet_header, Rebuild::Unfinished, None)
+        .map_err(|error| error.to_string())?;
+    let (parsed, documents) = assess_rocksdb(&canonical, Some(wallet)).await?;
+    assert_eq!(
+        parsed
+            .pointer("/wallet/rebuild/state")
+            .and_then(JsonDocument::as_str),
+        Some("unfinished")
+    );
+    assert_eq!(
+        parsed
+            .pointer("/wallet/work")
+            .and_then(JsonDocument::as_str),
+        Some("rebuild_derived")
+    );
+    require_line(
+        &render_status(&documents[1]),
+        "Outcome:     pending (REBUILD_REQUIRED)",
+    )?;
     Ok(())
 }
 

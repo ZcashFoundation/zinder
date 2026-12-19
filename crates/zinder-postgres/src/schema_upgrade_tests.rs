@@ -431,5 +431,186 @@ async fn an_owner_upgrade_gives_a_table_exactly_its_source_grants() -> eyre::Res
     env.cleanup().await
 }
 
+/// Drops the ledger's null-pair CHECK constraint so malformed progress rows
+/// can be inserted into a disposable test schema to verify admission checks.
+async fn drop_ledger_progress_pair_check(
+    client: &tokio_postgres::Client,
+    schema: &str,
+) -> eyre::Result<()> {
+    client
+        .batch_execute(&format!(
+            "DO $$ DECLARE check_name text; BEGIN
+                 SELECT c.conname INTO check_name
+                 FROM pg_constraint c
+                 JOIN pg_class t ON t.oid = c.conrelid
+                 JOIN pg_namespace n ON n.oid = t.relnamespace
+                 WHERE n.nspname = '{schema}'
+                   AND t.relname = 'schema_migrations_v1'
+                   AND c.contype = 'c'
+                   AND pg_get_constraintdef(c.oid) LIKE '%completed_units%';
+                 IF check_name IS NOT NULL THEN
+                     EXECUTE format(
+                         'ALTER TABLE {schema}.schema_migrations_v1 DROP CONSTRAINT %I',
+                         check_name
+                     );
+                 END IF;
+             END $$;"
+        ))
+        .await?;
+    Ok(())
+}
+
+const PROGRESS_CASES: [(&str, &str, &str, bool); 8] = [
+    ("untracked", "NULL", "NULL", true),
+    ("complete", "5", "5", true),
+    ("partial", "3", "5", false),
+    ("completed_only", "3", "NULL", false),
+    ("total_only", "NULL", "5", false),
+    ("zero_zero", "0", "0", false),
+    ("negative_completed", "-1", "5", false),
+    ("completed_above_total", "6", "5", false),
+];
+
+/// Raises `store_header_v1` by one schema while keeping `compat_floor` at this
+/// binary's schema so a valid `from -> to` finished row matches the header and
+/// `header.admits(binary)` holds.
+async fn prepare_header_for_finished_step(
+    client: &tokio_postgres::Client,
+    schema: &str,
+    identity: zinder_store::schema_admission::StoreIdentity,
+    support: &zinder_store::schema_admission::SchemaSupport,
+) -> eyre::Result<(i32, i32, i32, zinder_store::schema_admission::StoreHeader)> {
+    drop_ledger_progress_pair_check(client, schema).await?;
+    let from_schema = i32::from(support.schema().get());
+    let to_schema = from_schema + 1;
+    let compat_floor = i32::from(support.compat_floor().get());
+    let to_version = SchemaVersion::new(u16::try_from(to_schema)?)
+        .ok_or_else(|| eyre::eyre!("invalid target schema version"))?;
+    let expected_header = zinder_store::schema_admission::StoreHeader::new(
+        identity,
+        NETWORK,
+        to_version,
+        support.compat_floor(),
+    )
+    .ok_or_else(|| eyre::eyre!("invalid test header"))?;
+    client
+        .batch_execute(&format!(
+            "UPDATE {schema}.store_header_v1
+             SET schema_version = {to_schema}, compat_floor = {compat_floor};"
+        ))
+        .await?;
+    Ok((from_schema, to_schema, compat_floor, expected_header))
+}
+
+async fn replace_finished_ledger_row(
+    client: &tokio_postgres::Client,
+    schema: &str,
+    (from_schema, to_schema, compat_floor): (i32, i32, i32),
+    (completed, total): (&str, &str),
+) -> eyre::Result<()> {
+    client
+        .batch_execute(&format!(
+            "DELETE FROM {schema}.schema_migrations_v1;
+             INSERT INTO {schema}.schema_migrations_v1
+                 (from_schema, to_schema, compat_floor, step_checksum, step_compatibility,
+                  completed_units, total_units, finished_at)
+             VALUES ({from_schema}, {to_schema}, {compat_floor},
+                     decode(repeat('5a', 32), 'hex'), 'blocking',
+                     {completed}, {total}, clock_timestamp());"
+        ))
+        .await?;
+    Ok(())
+}
+
+fn expected_progress_observation(
+    header: zinder_store::schema_admission::StoreHeader,
+    valid: bool,
+) -> zinder_store::schema_admission::StoreObservation {
+    use zinder_store::schema_admission::{
+        JournalState, RebuildState, StoreContents, StoreObservation,
+    };
+
+    StoreObservation::new(StoreContents::Header(header))
+        .with_journal(if valid {
+            JournalState::Absent
+        } else {
+            JournalState::Unreadable
+        })
+        .with_rebuild(RebuildState::Absent)
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn finished_ledger_row_with_incomplete_progress_fails_every_admission_check()
+-> eyre::Result<()> {
+    use zinder_store::schema_admission::StoreIdentity;
+
+    use crate::{
+        canonical_admission::{RetainedAdmission, store_admits_sql},
+        schema_inspection::inspect_canonical_store_with_pool,
+    };
+
+    let env = UpgradeEnv::setup("incomplete_progress").await?;
+    let support = canonical_schema_support();
+    let (from_schema, to_schema, compat_floor, expected_header) = prepare_header_for_finished_step(
+        &env.client,
+        &env.schema,
+        StoreIdentity::Canonical,
+        &support,
+    )
+    .await?;
+    let admitted = admit_writer(&env.pool, NETWORK).await?;
+    let retained = RetainedAdmission::new(&env.schema, NETWORK, admitted);
+
+    for (label, completed, total, valid) in PROGRESS_CASES {
+        replace_finished_ledger_row(
+            &env.client,
+            &env.schema,
+            (from_schema, to_schema, compat_floor),
+            (completed, total),
+        )
+        .await?;
+
+        let unchanged: bool = env
+            .client
+            .query_one(&format!("SELECT {}", retained.unchanged_sql()), &[])
+            .await?
+            .get(0);
+        assert_eq!(unchanged, valid, "unchanged_sql for {label}");
+
+        let store_admits: bool = env
+            .client
+            .query_one(
+                &format!("SELECT {}", store_admits_sql(&env.schema, NETWORK)),
+                &[],
+            )
+            .await?
+            .get(0);
+        assert_eq!(store_admits, valid, "store_admits_sql for {label}");
+
+        let observation = inspect_canonical_store_with_pool(&env.pool).await?;
+        assert_eq!(
+            observation,
+            expected_progress_observation(expected_header, valid),
+            "inspect observation for {label}"
+        );
+
+        let inspected = admit_writer(&env.pool, NETWORK).await;
+        if valid {
+            assert!(inspected.is_ok(), "admit_writer for {label}: {inspected:?}");
+        } else {
+            assert!(
+                matches!(
+                    inspected,
+                    Err(PostgresStoreError::SchemaAdmissionRefused { .. }
+                        | PostgresStoreError::SchemaAdmissionWait { .. })
+                ),
+                "admit_writer for {label}: {inspected:?}"
+            );
+        }
+    }
+    env.cleanup().await
+}
+
 #[path = "schema_upgrade_tests/wallet.rs"]
 mod wallet;

@@ -1271,6 +1271,44 @@ fn ledger_state(header: StoreHeader, steps: &[LedgerStep]) -> JournalState {
     }
 }
 
+/// Returns whether a finished ledger row's decoded progress is consistent:
+/// untracked (`None`) or complete (`completed_units == total_units`).
+pub(crate) fn finished_progress_is_consistent(progress: Option<StepProgress>) -> bool {
+    progress.is_none_or(|progress| progress.completed_units() == progress.total_units())
+}
+
+/// SQL predicate that evaluates to `true` (never `NULL`) when a finished
+/// ledger row's progress columns fail [`finished_progress_is_consistent`].
+///
+/// Untracked progress (`NULL`, `NULL`) is valid. When either column is
+/// present, both must be non-null, `total_units` must be positive,
+/// `completed_units` must be non-negative, and both must be equal.
+pub(crate) fn ledger_row_has_inconsistent_finished_progress_sql(row_prefix: &str) -> String {
+    let completed = format!("{row_prefix}completed_units");
+    let total = format!("{row_prefix}total_units");
+    format!(
+        "(({completed} IS NULL) <> ({total} IS NULL) \
+         OR ({completed} IS NOT NULL \
+             AND ({total} <= 0 OR {completed} < 0 OR {completed} <> {total})))"
+    )
+}
+
+/// SQL predicate matching ledger rows that prevent fast-path admission.
+///
+/// Matches an unfinished step, a finished step past `schema_version_expr`, or
+/// a finished step whose progress fails [`finished_progress_is_consistent`].
+pub(crate) fn ledger_blocks_fast_admission_sql(
+    row_prefix: &str,
+    schema_version_expr: &str,
+) -> String {
+    format!(
+        "({row_prefix}finished_at IS NULL \
+         OR {row_prefix}to_schema > {schema_version_expr} \
+         OR {})",
+        ledger_row_has_inconsistent_finished_progress_sql(row_prefix)
+    )
+}
+
 fn finished_history_matches(header: StoreHeader, finished: &[MigrationJournal]) -> bool {
     let Some(last) = finished.last() else {
         return true;
@@ -1292,10 +1330,7 @@ fn finished_history_matches(header: StoreHeader, finished: &[MigrationJournal]) 
     });
     let complete = finished.iter().all(|step| {
         let adjacent = step.from().get().checked_add(1) == Some(step.to().get());
-        let progressed = step
-            .progress()
-            .is_none_or(|progress| progress.completed_units() == progress.total_units());
-        adjacent && progressed
+        adjacent && finished_progress_is_consistent(step.progress())
     });
     let reaches_header =
         (last.to(), last.compat_floor()) == (header.schema(), header.compat_floor());
@@ -1564,6 +1599,56 @@ mod tests {
             Some(entry)
         });
         assert_eq!(state(header(2, 1), &[complete]), Some(JournalState::Absent));
+    }
+
+    #[test]
+    fn sql_and_rust_ledger_consistency_predicates_agree_on_progress() {
+        let inconsistent_sql = super::ledger_row_has_inconsistent_finished_progress_sql("step.");
+        assert!(
+            inconsistent_sql
+                .contains("(step.completed_units IS NULL) <> (step.total_units IS NULL)")
+        );
+        assert!(inconsistent_sql.contains("step.total_units <= 0"));
+        assert!(inconsistent_sql.contains("step.completed_units < 0"));
+        assert!(inconsistent_sql.contains("step.completed_units <> step.total_units"));
+
+        let blocks_sql = super::ledger_blocks_fast_admission_sql("step.", "store.schema_version");
+        assert!(blocks_sql.contains("step.finished_at IS NULL"));
+        assert!(blocks_sql.contains("step.to_schema > store.schema_version"));
+        assert!(blocks_sql.contains(&inconsistent_sql));
+
+        let untracked = decode_journal(
+            Some(1),
+            Some(2),
+            Some(1),
+            Some(CHECKSUM.to_vec()),
+            (None, None),
+        );
+        assert!(
+            untracked
+                .is_some_and(|journal| super::finished_progress_is_consistent(journal.progress()))
+        );
+        let partial = decode_journal(
+            Some(1),
+            Some(2),
+            Some(1),
+            Some(CHECKSUM.to_vec()),
+            (Some(3), Some(8)),
+        );
+        assert!(
+            partial
+                .is_some_and(|journal| !super::finished_progress_is_consistent(journal.progress()))
+        );
+        let equal = decode_journal(
+            Some(1),
+            Some(2),
+            Some(1),
+            Some(CHECKSUM.to_vec()),
+            (Some(8), Some(8)),
+        );
+        assert!(
+            equal.is_some_and(|journal| super::finished_progress_is_consistent(journal.progress()))
+        );
     }
 
     #[tokio::test]

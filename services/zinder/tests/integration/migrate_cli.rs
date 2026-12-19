@@ -25,11 +25,13 @@ const REGTEST: &str = "zcash-regtest";
 const CHECKSUM: [u8; 32] = [0x5a; 32];
 
 /// Runs `zinder migrate` with a cleared environment against the
-/// canonical store at `store`, selected through `storage.path`.
+/// canonical store at `store`, selected through `storage.path`, under the
+/// `light-wallet` preset so canonical-only tests never inspect a wallet path.
 fn migrate(args: &[&str], network: Option<&str>, store: &Path) -> Result<Output> {
     let mut command = Command::new(zinder_testkit::bin_exe!("zinder"));
     command
         .env_clear()
+        .env("ZINDER_DEPLOYMENT__PRESET", "light-wallet")
         .env("ZINDER_STORAGE__PATH", store)
         .arg("migrate")
         .args(args);
@@ -798,6 +800,245 @@ fn blank_or_placeholder_data_dir_is_rejected_on_either_engine() -> Result<()> {
             "[REDACTED]",
             "storage.data_dir must not be `[REDACTED]`",
         )?;
+    }
+    Ok(())
+}
+
+/// Writes a framed header file under `<data_dir>/<subdir>`.
+fn write_store_header(
+    data_dir: &Path,
+    subdir: &str,
+    identity: &str,
+    rebuild_unfinished: bool,
+    journal: &[u8],
+) -> Result<()> {
+    let store = data_dir.join(subdir);
+    fs::create_dir_all(&store)?;
+    let mut encoded = framed_header(identity, Network::ZcashRegtest.id(), 1, 1);
+    encoded.push(u8::from(rebuild_unfinished));
+    encoded.extend_from_slice(journal);
+    let mut checksum = Sha256::new();
+    checksum.update(b"zinder.store-header.file.v1\0");
+    checksum.update(&encoded);
+    encoded.extend_from_slice(&checksum.finalize());
+    fs::write(store.join("store-header.v1.bin"), encoded)?;
+    fs::write(store.join("CURRENT"), b"damaged")?;
+    Ok(())
+}
+
+fn migrate_data_dir(args: &[&str], preset: Option<&str>, data_dir: &Path) -> Result<Output> {
+    let mut command = Command::new(zinder_testkit::bin_exe!("zinder"));
+    command
+        .env_clear()
+        .env("ZINDER_NETWORK__NAME", REGTEST)
+        .arg("migrate")
+        .args(args)
+        .args(["--data-dir"])
+        .arg(data_dir);
+    if let Some(preset) = preset {
+        command.args(["--preset", preset]);
+    }
+    Ok(command.output()?)
+}
+
+#[test]
+fn wallet_and_explorer_presets_report_clean_rocksdb_wallet() -> Result<()> {
+    let data_dir = tempfile::tempdir()?;
+    write_store_header(data_dir.path(), "canonical", "canonical", false, &[])?;
+    write_store_header(data_dir.path(), "wallet", "wallet", false, &[])?;
+    let before = fingerprint(data_dir.path())?;
+
+    for preset in [None, Some("wallet"), Some("explorer")] {
+        let json_out = String::from_utf8(succeeded(migrate_data_dir(
+            &["status", "--json"],
+            preset,
+            data_dir.path(),
+        )?)?)?;
+        let document: JsonDocument = serde_json::from_str(&json_out)?;
+        assert_eq!(field(&document, "/outcome")?, "open", "{preset:?}");
+        assert_eq!(
+            field(&document, "/wallet/identity")?,
+            "wallet",
+            "{preset:?}"
+        );
+        assert_eq!(field(&document, "/wallet/engine")?, "rocksdb", "{preset:?}");
+        assert_eq!(field(&document, "/wallet/outcome")?, "open", "{preset:?}");
+        // `wallet` is appended last, matching PostgreSQL's status document shape.
+        let top_keys: Vec<&str> = json_out
+            .lines()
+            .filter_map(|line| line.strip_prefix("  \""))
+            .filter_map(|line| line.split_once("\":").map(|(key, _)| key))
+            .collect();
+        assert_eq!(top_keys.last().copied(), Some("wallet"), "{preset:?}");
+
+        let status = String::from_utf8(succeeded(migrate_data_dir(
+            &["status"],
+            preset,
+            data_dir.path(),
+        )?)?)?;
+        let plan = String::from_utf8(succeeded(migrate_data_dir(
+            &["plan"],
+            preset,
+            data_dir.path(),
+        )?)?)?;
+        for text in [&status, &plan] {
+            let sections: Vec<&str> = text.split("\n\n").collect();
+            assert_eq!(sections.len(), 2, "{preset:?}:\n{text}");
+            ensure!(
+                sections[0].contains("candidate 1.x canonical schema 1"),
+                "{preset:?}:\n{text}"
+            );
+            ensure!(
+                sections[1].contains("candidate 1.x wallet schema 1"),
+                "{preset:?}:\n{text}"
+            );
+        }
+    }
+    ensure!(
+        fingerprint(data_dir.path())? == before,
+        "inspection changed the stores"
+    );
+    Ok(())
+}
+
+#[test]
+fn rocksdb_wallet_unfinished_step_is_visible_without_projector_logs() -> Result<()> {
+    let data_dir = tempfile::tempdir()?;
+    write_store_header(data_dir.path(), "canonical", "canonical", false, &[])?;
+    write_store_header(
+        data_dir.path(),
+        "wallet",
+        "wallet",
+        false,
+        &journal_bytes(1, 2, 1, Some((3, 8))),
+    )?;
+    let before = fingerprint(data_dir.path())?;
+
+    let document: JsonDocument = serde_json::from_slice(&succeeded(migrate_data_dir(
+        &["status", "--json"],
+        Some("wallet"),
+        data_dir.path(),
+    )?)?)?;
+    assert_eq!(field(&document, "/outcome")?, "open");
+    assert_eq!(field(&document, "/wallet/outcome")?, "blocked");
+    assert_eq!(field(&document, "/wallet/code")?, "MIGRATION_IN_PROGRESS");
+    assert_eq!(field(&document, "/wallet/actor")?, "store_writer");
+    assert_eq!(field(&document, "/wallet/work")?, "finish_recorded_step");
+    assert_eq!(
+        field(&document, "/wallet/journal/progress/completed_units")?,
+        3
+    );
+
+    let status = String::from_utf8(succeeded(migrate_data_dir(
+        &["status"],
+        Some("wallet"),
+        data_dir.path(),
+    )?)?)?;
+    let plan = String::from_utf8(succeeded(migrate_data_dir(
+        &["plan"],
+        Some("wallet"),
+        data_dir.path(),
+    )?)?)?;
+    for text in [&status, &plan] {
+        ensure!(
+            text.contains(
+                "unfinished blocking step from schema 1 to 2 (floor 1), 3 of 8 units done"
+            ),
+            "{text}"
+        );
+    }
+    ensure!(
+        fingerprint(data_dir.path())? == before,
+        "inspection changed the stores"
+    );
+    Ok(())
+}
+
+#[test]
+fn rocksdb_wallet_unfinished_rebuild_is_visible_in_status_and_plan() -> Result<()> {
+    let data_dir = tempfile::tempdir()?;
+    write_store_header(data_dir.path(), "canonical", "canonical", false, &[])?;
+    write_store_header(data_dir.path(), "wallet", "wallet", true, &[])?;
+    let before = fingerprint(data_dir.path())?;
+
+    let document: JsonDocument = serde_json::from_slice(&succeeded(migrate_data_dir(
+        &["status", "--json"],
+        Some("wallet"),
+        data_dir.path(),
+    )?)?)?;
+    assert_eq!(field(&document, "/outcome")?, "open");
+    assert_eq!(field(&document, "/wallet/rebuild/state")?, "unfinished");
+    assert_eq!(field(&document, "/wallet/outcome")?, "pending");
+    assert_eq!(field(&document, "/wallet/code")?, "REBUILD_REQUIRED");
+    assert_eq!(field(&document, "/wallet/work")?, "rebuild_derived");
+
+    let status = String::from_utf8(succeeded(migrate_data_dir(
+        &["status"],
+        Some("wallet"),
+        data_dir.path(),
+    )?)?)?;
+    let plan = String::from_utf8(succeeded(migrate_data_dir(
+        &["plan"],
+        Some("wallet"),
+        data_dir.path(),
+    )?)?)?;
+    for text in [&status, &plan] {
+        ensure!(text.contains("candidate 1.x wallet schema 1"), "{text}");
+        ensure!(
+            text.contains("Outcome:     pending (REBUILD_REQUIRED)"),
+            "{text}"
+        );
+    }
+    ensure!(
+        fingerprint(data_dir.path())? == before,
+        "inspection changed the stores"
+    );
+    Ok(())
+}
+
+#[test]
+fn light_wallet_preset_omits_rocksdb_wallet_even_when_unfinished() -> Result<()> {
+    let data_dir = tempfile::tempdir()?;
+    write_store_header(data_dir.path(), "canonical", "canonical", false, &[])?;
+    write_store_header(
+        data_dir.path(),
+        "wallet",
+        "wallet",
+        true,
+        &journal_bytes(1, 2, 1, Some((1, 4))),
+    )?;
+    // Invalid wallet.path must also be ignored under `light-wallet`.
+    let mut command = Command::new(zinder_testkit::bin_exe!("zinder"));
+    command
+        .env_clear()
+        .env("ZINDER_NETWORK__NAME", REGTEST)
+        .env("ZINDER_WALLET__PATH", "[REDACTED]")
+        .args([
+            "migrate",
+            "status",
+            "--json",
+            "--preset",
+            "light-wallet",
+            "--data-dir",
+        ])
+        .arg(data_dir.path());
+    let document: JsonDocument = serde_json::from_slice(&succeeded(command.output()?)?)?;
+    assert_eq!(field(&document, "/outcome")?, "open");
+    assert!(document.get("wallet").is_none(), "{document}");
+
+    let status = String::from_utf8(succeeded(migrate_data_dir(
+        &["status"],
+        Some("light-wallet"),
+        data_dir.path(),
+    )?)?)?;
+    let plan = String::from_utf8(succeeded(migrate_data_dir(
+        &["plan"],
+        Some("light-wallet"),
+        data_dir.path(),
+    )?)?)?;
+    for text in [&status, &plan] {
+        ensure!(!text.contains("wallet schema"), "{text}");
+        ensure!(!text.contains("\n\n"), "{text}");
     }
     Ok(())
 }

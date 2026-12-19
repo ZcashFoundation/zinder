@@ -242,10 +242,13 @@ bash "$validator" \
   --prometheus-config "$repository_root/deploy/observability/prometheus.yml"
 bash "$validator" \
   --kubernetes-manifest "$repository_root/deploy/kubernetes/statefulset.yaml"
+bash "$validator" \
+  --kubernetes-migrate-job "$repository_root/deploy/kubernetes/postgres-migrate-job.yaml"
 
 if grep -Eq 'zinder[^[:space:]]*:latest' \
   "$repository_root/deploy/docker-compose.yml" \
-  "$repository_root/deploy/kubernetes/statefulset.yaml"; then
+  "$repository_root/deploy/kubernetes/statefulset.yaml" \
+  "$repository_root/deploy/kubernetes/postgres-migrate-job.yaml"; then
   fail "the deployment Compose file or Kubernetes manifest defaults Zinder to :latest"
 fi
 
@@ -1843,6 +1846,37 @@ sed 's/kind: ConfigMap/kind: RemovedConfigMap/' \
 expect_rejected \
   "a Kubernetes manifest missing the zinder-config ConfigMap" \
   --kubernetes-manifest "$configmapless_kube_manifest"
+
+migrate_job_manifest="$repository_root/deploy/kubernetes/postgres-migrate-job.yaml"
+for mutation_spec in \
+  'non-apply args:s/^            - apply$/            - plan/' \
+  'wrong schema default:s/^  ZINDER_STORAGE__POSTGRES__SCHEMA: zinder_canonical$/  ZINDER_STORAGE__POSTGRES__SCHEMA: zinder/' \
+  'latest image tag:s/ghcr\.io\/zcashfoundation\/zinder:v1\.0\.0-beta\.0/ghcr.io\/zcashfoundation\/zinder:latest/' \
+  'pre-migrate v0.37.1 tag:s/ghcr\.io\/zcashfoundation\/zinder:v1\.0\.0-beta\.0/ghcr.io\/zcashfoundation\/zinder:v0.37.1/' \
+  'root user:s/runAsUser: 10001/runAsUser: 0/' \
+  'writable root filesystem:s/readOnlyRootFilesystem: true/readOnlyRootFilesystem: false/' \
+  'retained capabilities:/- ALL/d'; do
+  desc="${mutation_spec%%:*}"
+  expr="${mutation_spec#*:}"
+  mutated="$temporary_directory/migrate-job-mutated.yaml"
+  sed "$expr" "$migrate_job_manifest" > "$mutated"
+  cmp -s "$migrate_job_manifest" "$mutated" \
+    && fail "the migrate Job mutation for $desc did not change the manifest"
+  expect_rejected_because \
+    "a Kubernetes migrate Job manifest with $desc" \
+    "Kubernetes PostgreSQL migrate Job manifest must" \
+    --kubernetes-migrate-job "$mutated"
+done
+plaintext_url_migrate_job="$temporary_directory/migrate-job-plaintext-url.yaml"
+awk '
+  /ZINDER_STORAGE__POSTGRES__MIGRATE_URL/ { print; print "              value: postgresql://owner:secret@db/zinder"; skip = 1; next }
+  skip && /^          securityContext:/ { skip = 0 }
+  !skip { print }
+' "$migrate_job_manifest" > "$plaintext_url_migrate_job"
+expect_rejected_because \
+  "a Kubernetes migrate Job manifest with a plaintext owner URL" \
+  "Kubernetes PostgreSQL migrate Job manifest must" \
+  --kubernetes-migrate-job "$plaintext_url_migrate_job"
 
 push_edge_workflow="$temporary_directory/push-edge-images.yml"
 sed '/^on:/a\  push:' \

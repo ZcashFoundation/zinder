@@ -1,0 +1,7 @@
+kind: added
+body: 'zinder migrate status and zinder migrate plan now inspect the RocksDB wallet store for the wallet and explorer presets (not light-wallet), reporting it in the wallet JSON member and text section so unfinished wallet steps and rebuilds are visible without reading projector logs. PostgreSQL canonical and wallet startup admission now share the inspection ledger-consistency rule and refuse finished schema_migrations_v1 rows with incomplete or inconsistent progress. Added deploy/kubernetes/postgres-migrate-job.yaml to run zinder migrate apply as the PostgreSQL schema owner, and documented that empty-schema provisioning stays with zinder index or out-of-band owner DDL.'
+time: 2026-12-19T06:14:00Z
+custom:
+    Bump: minor
+    PR: "1453"
+    Upgrade: compatible

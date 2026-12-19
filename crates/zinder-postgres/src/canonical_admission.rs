@@ -42,6 +42,7 @@ use crate::connection::{PostgresClientPool, PreludeFuture, ReadPrelude};
 use crate::schema::provision_schema;
 use crate::schema_inspection::{
     HEADER_TABLE, LEDGER_TABLE, inspect_canonical_store_in_txn, inspect_canonical_store_with_pool,
+    ledger_blocks_fast_admission_sql, ledger_row_has_inconsistent_finished_progress_sql,
 };
 use crate::schema_upgrade::canonical_schema_support;
 
@@ -331,11 +332,12 @@ impl RetainedAdmission {
               FROM ONLY \"{schema}\".{HEADER_TABLE})
              AND NOT EXISTS (
                  SELECT 1 FROM ONLY \"{schema}\".{LEDGER_TABLE}
-                 WHERE finished_at IS NULL OR to_schema > {version})
+                 WHERE {})
              AND {}",
             header.identity().as_str(),
             zinder_core::wire::encode_zinder_native_chain_name(*network),
             header.compat_floor().get(),
+            ledger_blocks_fast_admission_sql("", &version.to_string()),
             admission_tables_are_plain_sql(schema),
         )
     }
@@ -423,14 +425,19 @@ pub(crate) fn store_admission_lock_sql(schema: &str) -> String {
 /// locking rule is that of [`RetainedAdmission::unchanged_sql`].
 pub(crate) fn store_admits_sql(schema: &str, network: Network) -> String {
     let binary = canonical_schema_support().schema().get();
+    let inconsistent_progress = ledger_row_has_inconsistent_finished_progress_sql("step.");
     format!(
         "(SELECT pg_catalog.count(*) = 1 AND pg_catalog.bool_and(
-                     identity = '{}' AND network = '{}'
-                     AND compat_floor <= {binary} AND schema_version >= {binary})
-          FROM ONLY \"{schema}\".{HEADER_TABLE})
-         AND NOT EXISTS (
-             SELECT 1 FROM ONLY \"{schema}\".{LEDGER_TABLE}
-             WHERE finished_at IS NULL AND step_compatibility IS DISTINCT FROM 'online')
+                     store.identity = '{}' AND store.network = '{}'
+                     AND store.compat_floor <= {binary} AND store.schema_version >= {binary}
+                     AND NOT EXISTS (
+                         SELECT 1 FROM ONLY \"{schema}\".{LEDGER_TABLE} step
+                         WHERE (step.finished_at IS NULL
+                                AND step.step_compatibility IS DISTINCT FROM 'online')
+                            OR (step.finished_at IS NOT NULL
+                                AND (step.to_schema > store.schema_version
+                                     OR {inconsistent_progress}))))
+          FROM ONLY \"{schema}\".{HEADER_TABLE} store)
          AND {}",
         zinder_store::schema_admission::StoreIdentity::Canonical.as_str(),
         zinder_core::wire::encode_zinder_native_chain_name(network),
@@ -553,6 +560,27 @@ mod tests {
         assert!(!probe(false, header_on(NETWORK)?)?);
         assert!(probe(true, header_on(NETWORK)?)?);
         assert!(probe(false, header_on(Network::ZcashTestnet)?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn fast_path_admission_sql_checks_finished_ledger_progress() -> Result<(), PostgresStoreError> {
+        use zinder_store::schema_admission::{AdmissionContext, AdmissionRole, Disposition};
+
+        let assessment =
+            AdmissionContext::new(canonical_schema_support(), NETWORK).assess(header_on(NETWORK)?);
+        let Disposition::Open(admitted) = assessment.disposition(AdmissionRole::Reader) else {
+            return Err(PostgresStoreError::admission("expected open disposition"));
+        };
+        let retained = super::RetainedAdmission::new("store", NETWORK, admitted);
+        let unchanged = retained.unchanged_sql();
+        let store_admits = super::store_admits_sql("store", NETWORK);
+        for sql in [&unchanged, &store_admits] {
+            assert!(sql.contains("completed_units"), "{sql}");
+            assert!(sql.contains("total_units"), "{sql}");
+            assert!(sql.contains("to_schema >"), "{sql}");
+            assert!(sql.contains("IS NULL) <>"), "{sql}");
+        }
         Ok(())
     }
 }

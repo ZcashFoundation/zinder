@@ -11,6 +11,7 @@ Usage:
   validate-deployment-admission.sh --ci-pr-workflow PATH [--ci-pr-edits-workflow PATH]
   validate-deployment-admission.sh --prometheus-config PATH
   validate-deployment-admission.sh --kubernetes-manifest PATH
+  validate-deployment-admission.sh --kubernetes-migrate-job PATH
   validate-deployment-admission.sh --nginx-config PATH
   validate-deployment-admission.sh --compose-contract RESOLVED_COMPOSE_JSON
   validate-deployment-admission.sh --pir-compose-contract RESOLVED_COMPOSE_JSON
@@ -36,6 +37,7 @@ image_packager="$repository_root/scripts/package-release-images.sh"
 release_inputs_explicit=false
 prometheus_config=""
 kubernetes_manifest=""
+kubernetes_migrate_job=""
 nginx_config=""
 compose_contract=""
 pir_compose=false
@@ -115,6 +117,11 @@ while [[ $# -gt 0 ]]; do
       kubernetes_manifest="$2"
       shift 2
       ;;
+    --kubernetes-migrate-job)
+      [[ $# -ge 2 ]] || usage
+      kubernetes_migrate_job="$2"
+      shift 2
+      ;;
     --nginx-config)
       [[ $# -ge 2 ]] || usage
       nginx_config="$2"
@@ -180,7 +187,7 @@ validate_compose_open_file_limits() {
 nginx_ops_connection_budget=32
 
 if [[ -n "$nginx_config" ]]; then
-  [[ -z "$deployment_class" && -z "$target" && -z "$release_workflow" && -z "$build_images_workflow" && -z "$edge_images_workflow" && -z "$ci_pr_workflow" && "$release_inputs_explicit" = false && -z "$prometheus_config" && -z "$kubernetes_manifest" && -z "$compose_contract" ]] || usage
+  [[ -z "$deployment_class" && -z "$target" && -z "$release_workflow" && -z "$build_images_workflow" && -z "$edge_images_workflow" && -z "$ci_pr_workflow" && "$release_inputs_explicit" = false && -z "$prometheus_config" && -z "$kubernetes_manifest" && -z "$kubernetes_migrate_job" && -z "$compose_contract" ]] || usage
   [[ -r "$nginx_config" ]] || {
     echo "release admission rejected: cannot read NGINX config $nginx_config" >&2
     exit 1
@@ -326,7 +333,7 @@ if [[ -n "$ci_pr_workflow" ]]; then
 fi
 
 if [[ -n "$compose_contract" ]]; then
-  [[ -z "$deployment_class" && -z "$target" && -z "$release_workflow" && -z "$build_images_workflow" && -z "$edge_images_workflow" && "$release_inputs_explicit" = false && -z "$prometheus_config" && -z "$kubernetes_manifest" ]] || usage
+  [[ -z "$deployment_class" && -z "$target" && -z "$release_workflow" && -z "$build_images_workflow" && -z "$edge_images_workflow" && "$release_inputs_explicit" = false && -z "$prometheus_config" && -z "$kubernetes_manifest" && -z "$kubernetes_migrate_job" ]] || usage
   [[ -r "$compose_contract" ]] || {
     echo "release admission rejected: cannot read resolved Compose contract $compose_contract" >&2
     exit 1
@@ -501,7 +508,7 @@ EOF
 fi
 
 if [[ -n "$build_images_workflow" ]]; then
-  [[ -z "$deployment_class" && -z "$target" && -z "$release_workflow" && -z "$edge_images_workflow" && -z "$prometheus_config" && -z "$kubernetes_manifest" && -z "$compose_contract" ]] || usage
+  [[ -z "$deployment_class" && -z "$target" && -z "$release_workflow" && -z "$edge_images_workflow" && -z "$prometheus_config" && -z "$kubernetes_manifest" && -z "$kubernetes_migrate_job" && -z "$compose_contract" ]] || usage
   [[ -r "$build_images_workflow" ]] || {
     echo "release admission rejected: cannot read build image workflow $build_images_workflow" >&2
     exit 1
@@ -565,7 +572,7 @@ EOF
 fi
 
 if [[ -n "$prometheus_config" ]]; then
-  [[ -z "$deployment_class" && -z "$target" && -z "$release_workflow" && -z "$build_images_workflow" && -z "$edge_images_workflow" && "$release_inputs_explicit" = false && -z "$kubernetes_manifest" && -z "$compose_contract" ]] || usage
+  [[ -z "$deployment_class" && -z "$target" && -z "$release_workflow" && -z "$build_images_workflow" && -z "$edge_images_workflow" && "$release_inputs_explicit" = false && -z "$kubernetes_manifest" && -z "$kubernetes_migrate_job" && -z "$compose_contract" ]] || usage
   [[ -r "$prometheus_config" ]] || {
     echo "release admission rejected: cannot read Prometheus config $prometheus_config" >&2
     exit 1
@@ -601,7 +608,7 @@ EOF
 fi
 
 if [[ -n "$kubernetes_manifest" ]]; then
-  [[ -z "$deployment_class" && -z "$target" && -z "$release_workflow" && -z "$build_images_workflow" && -z "$edge_images_workflow" && "$release_inputs_explicit" = false && -z "$prometheus_config" && -z "$compose_contract" ]] || usage
+  [[ -z "$deployment_class" && -z "$target" && -z "$release_workflow" && -z "$build_images_workflow" && -z "$edge_images_workflow" && "$release_inputs_explicit" = false && -z "$prometheus_config" && -z "$kubernetes_migrate_job" && -z "$compose_contract" ]] || usage
   [[ -r "$kubernetes_manifest" ]] || {
     echo "release admission rejected: cannot read Kubernetes manifest $kubernetes_manifest" >&2
     exit 1
@@ -631,8 +638,62 @@ EOF
   exit 0
 fi
 
+if [[ -n "$kubernetes_migrate_job" ]]; then
+  [[ -z "$deployment_class" && -z "$target" && -z "$release_workflow" && -z "$build_images_workflow" && -z "$edge_images_workflow" && "$release_inputs_explicit" = false && -z "$prometheus_config" && -z "$kubernetes_manifest" && -z "$compose_contract" ]] || usage
+  [[ -r "$kubernetes_migrate_job" ]] || {
+    echo "release admission rejected: cannot read Kubernetes migrate Job manifest $kubernetes_migrate_job" >&2
+    exit 1
+  }
+
+  migrate_args_block="$(
+    awk '
+      /^          args:[[:space:]]*$/ { in_args = 1; next }
+      in_args && /^            - / { print; next }
+      in_args { exit }
+    ' "$kubernetes_migrate_job"
+  )"
+  migrate_url_block="$(
+    awk '
+      /^            - name: ZINDER_STORAGE__POSTGRES__MIGRATE_URL[[:space:]]*$/ { in_env = 1; print; next }
+      in_env && /^            - name: / { exit }
+      in_env && /^          [a-zA-Z]/ { exit }
+      in_env { print }
+    ' "$kubernetes_migrate_job"
+  )"
+  if ! grep -Fq 'kind: Job' "$kubernetes_migrate_job" \
+    || ! grep -Fq 'kind: ConfigMap' "$kubernetes_migrate_job" \
+    || ! grep -Fq 'name: zinder-postgres-migrate-config' "$kubernetes_migrate_job" \
+    || ! grep -Fq 'configMapRef:' "$kubernetes_migrate_job" \
+    || ! grep -Fxq '            - migrate' <<< "$migrate_args_block" \
+    || ! grep -Fxq '            - apply' <<< "$migrate_args_block" \
+    || ! grep -Fxq '  ZINDER_STORAGE__ENGINE: postgres' "$kubernetes_migrate_job" \
+    || ! grep -Fxq '  ZINDER_STORAGE__POSTGRES__SCHEMA: zinder_canonical' "$kubernetes_migrate_job" \
+    || [[ -z "$migrate_url_block" ]] \
+    || ! grep -Fq 'secretKeyRef:' <<< "$migrate_url_block" \
+    || grep -Eq '^[[:space:]]*value:' <<< "$migrate_url_block" \
+    || ! grep -Fq 'runAsNonRoot: true' "$kubernetes_migrate_job" \
+    || ! grep -Fq 'runAsUser: 10001' "$kubernetes_migrate_job" \
+    || ! grep -Fq 'runAsGroup: 10001' "$kubernetes_migrate_job" \
+    || ! grep -Fq 'fsGroup: 10001' "$kubernetes_migrate_job" \
+    || ! grep -Fq 'type: RuntimeDefault' "$kubernetes_migrate_job" \
+    || ! grep -Fq 'allowPrivilegeEscalation: false' "$kubernetes_migrate_job" \
+    || ! grep -Fq 'readOnlyRootFilesystem: true' "$kubernetes_migrate_job" \
+    || ! grep -Fq -- '- ALL' "$kubernetes_migrate_job" \
+    || grep -Eq ':latest\b|/etc/zinder/config\.toml|deploy/config/|--preset|v0\.37\.1' "$kubernetes_migrate_job"; then
+    cat >&2 <<'EOF'
+release admission rejected: Kubernetes PostgreSQL migrate Job manifest must
+define a ConfigMap and Job running `migrate apply` with postgres engine,
+zinder_canonical default schema, ZINDER_STORAGE__POSTGRES__MIGRATE_URL from a
+Secret (never plaintext), hardened non-root UID/GID 10001 securityContext, and
+no :latest tag, v0.37.1 tag, --preset arg, or TOML config mount.
+EOF
+    exit 1
+  fi
+  exit 0
+fi
+
 if [[ -n "$release_workflow" ]]; then
-  [[ -z "$deployment_class" && -z "$target" && -z "$build_images_workflow" && -z "$edge_images_workflow" && -z "$prometheus_config" && -z "$kubernetes_manifest" && -z "$compose_contract" ]] || usage
+  [[ -z "$deployment_class" && -z "$target" && -z "$build_images_workflow" && -z "$edge_images_workflow" && -z "$prometheus_config" && -z "$kubernetes_manifest" && -z "$kubernetes_migrate_job" && -z "$compose_contract" ]] || usage
   [[ -r "$release_workflow" ]] || {
     echo "release admission rejected: cannot read release workflow $release_workflow" >&2
     exit 1
@@ -1547,7 +1608,7 @@ EOF
 fi
 
 if [[ -n "$edge_images_workflow" ]]; then
-  [[ -z "$deployment_class" && -z "$target" && -z "$release_workflow" && -z "$build_images_workflow" && -z "$prometheus_config" && -z "$kubernetes_manifest" && -z "$compose_contract" ]] || usage
+  [[ -z "$deployment_class" && -z "$target" && -z "$release_workflow" && -z "$build_images_workflow" && -z "$prometheus_config" && -z "$kubernetes_manifest" && -z "$kubernetes_migrate_job" && -z "$compose_contract" ]] || usage
   [[ -r "$edge_images_workflow" ]] || {
     echo "release admission rejected: cannot read edge-images workflow $edge_images_workflow" >&2
     exit 1
