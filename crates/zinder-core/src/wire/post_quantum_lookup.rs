@@ -6,12 +6,12 @@
 //! [`parse_post_quantum_lookup`] states which strings name a key.
 //!
 //! The receiver and strict single-receiver lookup rule follow `zcash_address`
-//! 0.15.0 (`zcash/librustzcash`) and `lightwallet-protocol` v0.7.0 /
+//! 0.15.1 (`zcash/librustzcash`) and `lightwallet-protocol` v0.7.0 /
 //! [zcash/zips#1530]: only a single post-quantum receiver (`0x04`) plus valid
 //! metadata may be present. Companion Orchard or unrecognized data receivers are
 //! refused alongside P2PKH, P2SH, and Sapling.
 //!
-//! `zcash_address` 0.15.0 decodes the receiver, validates Bech32m padding bits
+//! `zcash_address` 0.15.1 decodes the receiver, validates Bech32m padding bits
 //! and all-uppercase strings, rejects `0x04` under a `zu` prefix, and refuses
 //! P2PKH, P2SH, or Sapling receivers beside `0x04`. It still accepts `0x04`
 //! in Revision 0 addresses beside Orchard and permits companion Orchard or
@@ -49,7 +49,7 @@ pub const POST_QUANTUM_LOOKUP_MAX_LEN: usize = 256;
 /// Unified Address typecode of a post-quantum receiver (provisional).
 ///
 /// Mirrors [`Typecode::PQ_P2SH`], whose [`Typecode::typecode_value`] is not
-/// `const` in `zcash_address` 0.15.0; unit tests verify they stay equal.
+/// `const` in `zcash_address` 0.15.1; unit tests verify they stay equal.
 pub const POST_QUANTUM_RECEIVER_TYPECODE: u32 = 0x04;
 
 /// Post-quantum output format a lookup string's receiver names.
@@ -276,7 +276,7 @@ pub fn parse_post_quantum_lookup(
     if !transparent_including {
         return Err(PostQuantumLookupError::NotTransparentRevision2);
     }
-    // `UnifiedAddress::decode` in `zcash_address` 0.15.0 validates padding bits,
+    // `UnifiedAddress::decode` in `zcash_address` 0.15.1 validates padding bits,
     // and retaining this check preserves the distinct `InvalidPadding` error
     // variant.
     checked

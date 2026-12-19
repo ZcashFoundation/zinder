@@ -115,7 +115,7 @@ No decoding-library type appears in their signatures. A failure is a
 - a repeated transaction ID
 
 Every transaction decodes through `zebra-chain` (`20.0.0`), whose transaction
-wraps the `zcash_primitives` (`0.32.0`) transaction
+wraps the `zcash_primitives` (`0.32.1`) transaction
 ([ADR-0006](../adrs/0006-node-source-boundary.md) decision 4). For version 7,
 Zinder reads the ZIP 248 format with group ID `0x8787A320`, post-quantum
 transparent input and output lists, and ZIP 233 NSM value pool deltas (bundle
