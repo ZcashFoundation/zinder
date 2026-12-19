@@ -423,14 +423,21 @@ upgrade_under_a_running_reader() {
   start_index "$new" 6-new-index
   pids[0]=$!
   canonical=$data/canonical
-  until curl -sf "$index_ops/readyz" >/dev/null; do
+  # Check reads while the canonical step is still in progress; once the new
+  # writer finishes canonical schema 2 and opens ingest-control, the released
+  # reader legitimately honors its post-reopen `canonical_tip_unconfirmed` gate.
+  until [[ $(status "$new" | jq -r '.store.schema // 0') == 2 ]]; do
     all_running || fail "a process exited during the upgrade"
-    capture_reads "$tip" >"$work/rocksdb-reads-during.json" || fail "the released reader refused a read during the upgrade"
-    cmp "$work/rocksdb-reads-before.json" "$work/rocksdb-reads-during.json" || fail "a read changed during the upgrade"
-    ! step_is_partway || partway=$((partway + 1))
+    if capture_reads "$tip" >"$work/rocksdb-reads-during.json"; then
+      cmp "$work/rocksdb-reads-before.json" "$work/rocksdb-reads-during.json" || fail "a read changed during the upgrade"
+      ! step_is_partway || partway=$((partway + 1))
+    elif [[ $(status "$new" | jq -r '.store.schema // 0') != 2 ]]; then
+      fail "the released reader refused a read during the upgrade"
+    fi
   done
   ((partway > 0)) || fail "no read landed while the step was partway"
   say "the running reader returned the same bytes during the upgrade ($partway reads partway)"
+  await_running 120 curl -sf "$index_ops/readyz" || fail "the upgraded writer did not become ready"
 
   rpc generate '[3]' >/dev/null
   await 30 reader_unready || fail "the released reader stayed ready behind the upgraded store"
