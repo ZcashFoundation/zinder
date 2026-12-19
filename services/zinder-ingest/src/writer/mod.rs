@@ -17,10 +17,10 @@ use zinder_core::{BlockHeight, BlockId, NetworkUpgradeActivations, UnixTimestamp
 use zinder_runtime::{ComposedReadiness, IngestPhase, ReadinessState};
 use zinder_source::{NodeSource, SourceError};
 use zinder_store::{
-    CanonicalActivationSchedule, CanonicalBaselinePublication, CanonicalReadyStoreSummary,
-    CanonicalReorgPolicy, CanonicalStoreBuildPlan, CanonicalStoreBuildPlanError,
-    CanonicalStoreError, RawBlobRetention, RocksDbCanonicalBuilder, RocksDbCanonicalStore,
-    RocksDbResourceBudget, TreeStateCheckpointSelection,
+    CanonicalActivationSchedule, CanonicalBaselinePublication, CanonicalBuildLock,
+    CanonicalReadyStoreSummary, CanonicalReorgPolicy, CanonicalStoreBuildPlan,
+    CanonicalStoreBuildPlanError, CanonicalStoreError, RawBlobRetention, RocksDbCanonicalBuilder,
+    RocksDbCanonicalStore, RocksDbResourceBudget, TreeStateCheckpointSelection,
     store_header_file::{self, StoreLocationError},
 };
 
@@ -213,12 +213,14 @@ pub async fn run_canonical_writer_with_control<Source>(
 where
     Source: NodeSource + Clone,
 {
-    let store = admit_canonical_store(
+    let build_lock = CanonicalBuildLock::acquire(&config.storage_path)?;
+    let store = admit_canonical_store_with_lock(
         source,
         network_upgrade_activations,
         &config,
         readiness,
         cancel,
+        &build_lock,
     )
     .await?;
     Box::pin(follow_admitted_canonical_store(
@@ -235,6 +237,10 @@ where
 /// Admits the READY canonical primary, first recovering a staged build or
 /// constructing a fresh store when none exists.
 ///
+/// Acquires the canonical [`CanonicalBuildLock`] before reading store or
+/// staging state or deleting anything, and holds it through recovery,
+/// construction, publication, installation, and cold reopen.
+///
 /// Returns [`CanonicalWriterError::Cancelled`] when `cancel` fires before
 /// admission. Construction stops at its next block boundary, except that SST
 /// finalization and publication, which cannot be interrupted, finish first.
@@ -249,13 +255,43 @@ pub async fn admit_canonical_store<Source>(
 where
     Source: NodeSource + Clone,
 {
+    let build_lock = CanonicalBuildLock::acquire(&config.storage_path)?;
+    admit_canonical_store_with_lock(
+        source,
+        network_upgrade_activations,
+        config,
+        readiness,
+        cancel,
+        &build_lock,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shares admission between run_canonical_writer_with_control and admit_canonical_store under one held build lock"
+)]
+async fn admit_canonical_store_with_lock<Source>(
+    source: &Source,
+    network_upgrade_activations: Arc<NetworkUpgradeActivations>,
+    config: &CanonicalWriterConfig,
+    readiness: &ComposedReadiness,
+    cancel: &CancellationToken,
+    build_lock: &CanonicalBuildLock,
+) -> Result<RocksDbCanonicalStore, CanonicalWriterError>
+where
+    Source: NodeSource + Clone,
+{
     if let Some(store) = open_existing_store(network_upgrade_activations.as_ref(), config)? {
         return Ok(store);
     }
     let staging_path = construction_staging_path(&config.storage_path);
-    if let Some(store) =
-        recover_staged_store(&staging_path, network_upgrade_activations.as_ref(), config)?
-    {
+    if let Some(store) = recover_staged_store(
+        &staging_path,
+        network_upgrade_activations.as_ref(),
+        config,
+        build_lock,
+    )? {
         return Ok(store);
     }
     cancel
@@ -271,6 +307,7 @@ where
         config,
         readiness,
         cancel,
+        build_lock,
     )
     .await
 }
@@ -314,6 +351,7 @@ where
 pub fn read_ready_store_summary(
     storage_path: &std::path::Path,
 ) -> Result<Option<CanonicalReadyStoreSummary>, CanonicalWriterError> {
+    let _build_lock = CanonicalBuildLock::acquire(storage_path)?;
     if path_exists(storage_path)? {
         return Ok(RocksDbCanonicalStore::read_ready_summary(storage_path)?);
     }
@@ -327,8 +365,9 @@ pub fn read_ready_store_summary(
 /// Upgrades the store [`read_ready_store_summary`] will read to this binary's
 /// schema, in place.
 ///
-/// A staged construction that never finished is removed instead, and
-/// admission constructs it again.
+/// Acquires the canonical [`CanonicalBuildLock`] before inspecting paths,
+/// upgrading, or removing unpublished staging. A staged construction that
+/// never finished is removed instead, and admission constructs it again.
 ///
 /// # Errors
 ///
@@ -340,16 +379,23 @@ pub fn upgrade_store_schema(
     resource_budget: zinder_store::RocksDbResourceBudget,
     stop: impl Fn() -> bool,
 ) -> Result<(), CanonicalWriterError> {
+    let build_lock = CanonicalBuildLock::acquire(storage_path)?;
     let staging_path = construction_staging_path(storage_path);
     let staged = !path_exists(storage_path)?;
     if !staged {
         sync_installed_store(storage_path)?;
     }
     let path = if staged { &staging_path } else { storage_path };
-    match RocksDbCanonicalStore::upgrade_schema(path, network, resource_budget, stop) {
+    match RocksDbCanonicalStore::upgrade_schema_with_lock(
+        path,
+        network,
+        resource_budget,
+        &build_lock,
+        stop,
+    ) {
         Ok(zinder_store::SchemaUpgrade::Stopped) => Err(CanonicalWriterError::Cancelled),
         Err(CanonicalStoreError::StoreNotReady { .. }) if staged => {
-            remove_unpublished_staging(path)
+            remove_unpublished_staging(path, &build_lock)
         }
         Ok(_) => Ok(()),
         Err(error) => Err(error.into()),
@@ -434,19 +480,20 @@ fn recover_staged_store(
     staging_path: &std::path::Path,
     network_upgrade_activations: &NetworkUpgradeActivations,
     config: &CanonicalWriterConfig,
+    build_lock: &CanonicalBuildLock,
 ) -> Result<Option<RocksDbCanonicalStore>, CanonicalWriterError> {
     if !path_exists(staging_path)? {
-        discard_unpublished_block_load_staging(staging_path)?;
+        discard_unpublished_block_load_staging(staging_path, build_lock)?;
         return Ok(None);
     }
-    if remove_empty_construction_staging(staging_path)? {
+    if remove_empty_construction_staging(staging_path, build_lock)? {
         return Ok(None);
     }
     match open_writer_store(staging_path, network_upgrade_activations, config) {
         Ok(staged_ready) => {
             validate_retained_history_coverage(&staged_ready, config)?;
             drop(staged_ready);
-            install_staged_store(staging_path, &config.storage_path)?;
+            install_staged_store(staging_path, &config.storage_path, build_lock)?;
             let mut store =
                 open_writer_store(&config.storage_path, network_upgrade_activations, config)?;
             validate_retained_history_coverage(&store, config)?;
@@ -454,7 +501,7 @@ fn recover_staged_store(
             Ok(Some(store))
         }
         Err(CanonicalWriterError::Store(CanonicalStoreError::StoreNotReady { .. })) => {
-            remove_unpublished_staging(staging_path)?;
+            remove_unpublished_staging(staging_path, build_lock)?;
             Ok(None)
         }
         Err(error) => Err(error),
@@ -478,11 +525,12 @@ fn open_writer_store(
 
 fn remove_empty_construction_staging(
     staging_path: &std::path::Path,
+    build_lock: &CanonicalBuildLock,
 ) -> Result<bool, CanonicalWriterError> {
     if !staging_is_empty(staging_path)? {
         return Ok(false);
     }
-    discard_unpublished_block_load_staging(staging_path)?;
+    discard_unpublished_block_load_staging(staging_path, build_lock)?;
     std::fs::remove_dir_all(staging_path).map_err(|source| {
         CanonicalWriterError::PathUnavailable {
             path: staging_path.to_path_buf(),
@@ -498,8 +546,11 @@ fn remove_empty_construction_staging(
     Ok(true)
 }
 
-fn remove_unpublished_staging(staging_path: &std::path::Path) -> Result<(), CanonicalWriterError> {
-    discard_unpublished_block_load_staging(staging_path)?;
+fn remove_unpublished_staging(
+    staging_path: &std::path::Path,
+    build_lock: &CanonicalBuildLock,
+) -> Result<(), CanonicalWriterError> {
+    discard_unpublished_block_load_staging(staging_path, build_lock)?;
     std::fs::remove_dir_all(staging_path).map_err(|source| {
         CanonicalWriterError::PathUnavailable {
             path: staging_path.to_path_buf(),
@@ -517,8 +568,12 @@ fn remove_unpublished_staging(staging_path: &std::path::Path) -> Result<(), Cano
 
 fn discard_unpublished_block_load_staging(
     staging_path: &std::path::Path,
+    build_lock: &CanonicalBuildLock,
 ) -> Result<(), CanonicalWriterError> {
-    if RocksDbCanonicalBuilder::discard_unpublished_block_load_staging(staging_path)? {
+    if RocksDbCanonicalBuilder::discard_unpublished_block_load_staging_with_lock(
+        staging_path,
+        build_lock,
+    )? {
         tracing::warn!(
             target: "zinder::ingest",
             event = "canonical_unpublished_block_load_staging_discarded",
@@ -529,12 +584,17 @@ fn discard_unpublished_block_load_staging(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fresh construction keeps the caller's held canonical build lock across build, publication, installation, and cold reopen"
+)]
 async fn construct_fresh_store<Source>(
     source: &Source,
     network_upgrade_activations: &NetworkUpgradeActivations,
     config: &CanonicalWriterConfig,
     readiness: &ComposedReadiness,
     cancel: &CancellationToken,
+    build_lock: &CanonicalBuildLock,
 ) -> Result<RocksDbCanonicalStore, CanonicalWriterError>
 where
     Source: NodeSource + Clone,
@@ -563,7 +623,7 @@ where
     } = construction_range?;
     record_construction_phase("construction_range", range_started_at);
     let progress = ConstructionProgress::start(&build_plan, Some(readiness.clone()));
-    let builder = create_fresh_canonical_builder(staging_path, build_plan, config)?;
+    let builder = create_fresh_canonical_builder(staging_path, build_plan, config, build_lock)?;
     tracing::info!(
         target: "zinder::ingest",
         event = "canonical_fresh_construction_started",
@@ -593,7 +653,7 @@ where
         }
     })?;
     let published_fence = publish_constructed_baseline(loaded, build_tip, cancel).await?;
-    install_staged_store(staging_path, &config.storage_path)?;
+    install_staged_store(staging_path, &config.storage_path, build_lock)?;
     let mut store = open_writer_store(&config.storage_path, network_upgrade_activations, config)?;
     validate_retained_history_coverage(&store, config)?;
     if store.event_fence() != published_fence {
@@ -617,9 +677,14 @@ fn create_fresh_canonical_builder(
     staging_path: &std::path::Path,
     build_plan: CanonicalStoreBuildPlan,
     config: &CanonicalWriterConfig,
+    build_lock: &CanonicalBuildLock,
 ) -> Result<RocksDbCanonicalBuilder, CanonicalStoreError> {
-    let builder =
-        RocksDbCanonicalBuilder::create_fresh(staging_path, build_plan, config.resource_budget)?;
+    let builder = RocksDbCanonicalBuilder::create_fresh_with_lock(
+        staging_path,
+        build_plan,
+        config.resource_budget,
+        build_lock,
+    )?;
     if let Some(selection) = config.tree_state_checkpoint_selection {
         builder.with_tree_state_checkpoint_selection(selection)
     } else {
@@ -834,6 +899,7 @@ fn sync_installed_store(storage_path: &std::path::Path) -> Result<(), CanonicalW
 fn install_staged_store(
     staging_path: &std::path::Path,
     storage_path: &std::path::Path,
+    _build_lock: &CanonicalBuildLock,
 ) -> Result<(), CanonicalWriterError> {
     zinder_store::store_directory::install_staged_directory(staging_path, storage_path).map_err(
         |error| CanonicalWriterError::PathUnavailable {
@@ -914,9 +980,9 @@ mod tests {
     };
     use crate::{CanonicalConstructionConfig, CanonicalFollowConfig};
     use zinder_store::{
-        CanonicalBaselinePublication, CanonicalBuildBlock, CanonicalReorgPolicy,
-        CanonicalStoreError, RawBlobRetention, RocksDbCanonicalBuilder, RocksDbCanonicalSecondary,
-        RocksDbCanonicalStore, RocksDbResourceBudget,
+        CanonicalBaselinePublication, CanonicalBuildBlock, CanonicalBuildLock,
+        CanonicalReorgPolicy, CanonicalStoreError, RawBlobRetention, RocksDbCanonicalBuilder,
+        RocksDbCanonicalSecondary, RocksDbCanonicalStore, RocksDbResourceBudget,
     };
 
     #[derive(Clone)]
@@ -2152,10 +2218,15 @@ mod tests {
     #[test]
     fn empty_construction_staging_is_removed() -> Result<(), Box<dyn Error>> {
         let tempdir = tempdir()?;
-        let staging_path = tempdir.path().join("store.building");
+        let storage_path = tempdir.path().join("store");
+        let staging_path = construction_staging_path(&storage_path);
+        let build_lock = CanonicalBuildLock::acquire(&storage_path)?;
         std::fs::create_dir(&staging_path)?;
 
-        assert!(remove_empty_construction_staging(&staging_path)?);
+        assert!(remove_empty_construction_staging(
+            &staging_path,
+            &build_lock
+        )?);
         assert!(!staging_path.exists());
         Ok(())
     }
@@ -2172,7 +2243,11 @@ mod tests {
             std::fs::write(staging_path.join(name), b"header")?;
 
             assert!(read_ready_store_summary(&storage_path)?.is_none());
-            assert!(remove_empty_construction_staging(&staging_path)?);
+            let build_lock = CanonicalBuildLock::acquire(&storage_path)?;
+            assert!(remove_empty_construction_staging(
+                &staging_path,
+                &build_lock
+            )?);
             assert!(!staging_path.exists());
         }
         Ok(())
@@ -2181,11 +2256,16 @@ mod tests {
     #[test]
     fn populated_construction_staging_is_preserved() -> Result<(), Box<dyn Error>> {
         let tempdir = tempdir()?;
-        let staging_path = tempdir.path().join("store.building");
+        let storage_path = tempdir.path().join("store");
+        let staging_path = construction_staging_path(&storage_path);
+        let build_lock = CanonicalBuildLock::acquire(&storage_path)?;
         std::fs::create_dir(&staging_path)?;
         std::fs::write(staging_path.join("CURRENT"), b"MANIFEST-000001\n")?;
 
-        assert!(!remove_empty_construction_staging(&staging_path)?);
+        assert!(!remove_empty_construction_staging(
+            &staging_path,
+            &build_lock
+        )?);
         assert!(staging_path.exists());
         Ok(())
     }
@@ -2193,13 +2273,15 @@ mod tests {
     #[test]
     fn unpublished_construction_removes_block_load_staging() -> Result<(), Box<dyn Error>> {
         let tempdir = tempdir()?;
-        let staging_path = tempdir.path().join("store.building");
+        let storage_path = tempdir.path().join("store");
+        let staging_path = construction_staging_path(&storage_path);
         let block_load_staging_path = tempdir.path().join("store.building.block-load-staging");
+        let build_lock = CanonicalBuildLock::acquire(&storage_path)?;
         std::fs::create_dir(&staging_path)?;
         std::fs::create_dir(&block_load_staging_path)?;
         std::fs::write(block_load_staging_path.join("partial.sst"), b"partial")?;
 
-        remove_unpublished_staging(&staging_path)?;
+        remove_unpublished_staging(&staging_path, &build_lock)?;
 
         assert!(!staging_path.exists());
         assert!(!block_load_staging_path.exists());
@@ -2209,12 +2291,14 @@ mod tests {
     #[test]
     fn orphaned_block_load_staging_is_discarded() -> Result<(), Box<dyn Error>> {
         let tempdir = tempdir()?;
-        let staging_path = tempdir.path().join("store.building");
+        let storage_path = tempdir.path().join("store");
+        let staging_path = construction_staging_path(&storage_path);
         let block_load_staging_path = tempdir.path().join("store.building.block-load-staging");
+        let build_lock = CanonicalBuildLock::acquire(&storage_path)?;
         std::fs::create_dir(&block_load_staging_path)?;
         std::fs::write(block_load_staging_path.join("partial.sst"), b"partial")?;
 
-        discard_unpublished_block_load_staging(&staging_path)?;
+        discard_unpublished_block_load_staging(&staging_path, &build_lock)?;
 
         assert!(!staging_path.exists());
         assert!(!block_load_staging_path.exists());
@@ -2224,8 +2308,13 @@ mod tests {
     #[test]
     fn missing_block_load_staging_is_accepted() -> Result<(), Box<dyn Error>> {
         let tempdir = tempdir()?;
+        let storage_path = tempdir.path().join("store");
+        let build_lock = CanonicalBuildLock::acquire(&storage_path)?;
 
-        discard_unpublished_block_load_staging(&tempdir.path().join("store.building"))?;
+        discard_unpublished_block_load_staging(
+            &construction_staging_path(&storage_path),
+            &build_lock,
+        )?;
 
         Ok(())
     }

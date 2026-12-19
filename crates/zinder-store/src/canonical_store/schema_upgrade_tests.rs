@@ -300,3 +300,45 @@ fn upgrade_crash_child_process() -> TestResult {
     upgrade(child.store_path(), &sample_steps()?)?;
     Err("the crash point did not abort".into())
 }
+
+#[test]
+fn upgrade_schema_refuses_while_canonical_build_lock_is_held() -> TestResult {
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    closed_store(&path)?;
+    let before = families(&path)?;
+    let header_before = std::fs::read(path.join(crate::store_header_file::STORE_HEADER_FILE_NAME))?;
+    let held = crate::CanonicalBuildLock::acquire(&path)?;
+    let expected_lock = std::fs::canonicalize(temporary.path())?.join("canonical.build-lock");
+
+    let error = RocksDbCanonicalStore::upgrade_schema(
+        &path,
+        NETWORK,
+        RocksDbResourceBudget::for_local_tests(),
+        || false,
+    )
+    .err()
+    .ok_or("upgrade_schema must refuse while the canonical build lock is held")?;
+    assert!(matches!(
+        &error,
+        CanonicalStoreError::BuildInProgress { lock_path, .. } if lock_path == &expected_lock
+    ));
+    assert!(error.to_string().contains("canonical build lock"));
+    assert_eq!(families(&path)?, before);
+    assert_eq!(
+        std::fs::read(path.join(crate::store_header_file::STORE_HEADER_FILE_NAME))?,
+        header_before
+    );
+
+    drop(held);
+    assert_eq!(
+        RocksDbCanonicalStore::upgrade_schema(
+            &path,
+            NETWORK,
+            RocksDbResourceBudget::for_local_tests(),
+            || false,
+        )?,
+        SchemaUpgrade::NotPending
+    );
+    Ok(())
+}

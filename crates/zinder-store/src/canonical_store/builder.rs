@@ -8,7 +8,7 @@ use crate::{
 };
 
 use super::{
-    CanonicalStoreBuildError, CanonicalStoreBuildPlan, CanonicalStoreError,
+    CanonicalBuildLock, CanonicalStoreBuildError, CanonicalStoreBuildPlan, CanonicalStoreError,
     TreeStateCheckpointSelection,
     activation_schedule::admits_activation_table,
     block_load::{
@@ -51,6 +51,11 @@ pub struct RocksDbCanonicalBuilder {
     pub(super) cursor_auth_key: [u8; 32],
     /// The header this build recorded, or `None` for a 0.x build.
     pub(super) admitted_schema: AdmittedSchema,
+    /// Advisory build lock held when the builder owns exclusivity itself.
+    ///
+    /// `None` when the caller already holds a [`CanonicalBuildLock`] for the
+    /// final canonical store path while building in a staging sibling.
+    pub(super) build_lock: Option<CanonicalBuildLock>,
 }
 
 impl RocksDbCanonicalBuilder {
@@ -70,6 +75,31 @@ impl RocksDbCanonicalBuilder {
         resource_budget: RocksDbResourceBudget,
     ) -> Result<Self, CanonicalStoreError> {
         let path = path.as_ref();
+        let build_lock = CanonicalBuildLock::acquire(path)?;
+        Self::create_fresh_inner(path, build_plan, resource_budget, Some(build_lock))
+    }
+
+    /// Creates an unpublished canonical store while the caller holds the
+    /// destination store's [`CanonicalBuildLock`].
+    ///
+    /// Use this when building in a staging sibling so the caller's lock on the
+    /// final canonical path guards the build without creating a second lock
+    /// file for the staging path.
+    pub fn create_fresh_with_lock(
+        path: impl AsRef<std::path::Path>,
+        build_plan: CanonicalStoreBuildPlan,
+        resource_budget: RocksDbResourceBudget,
+        _build_lock: &CanonicalBuildLock,
+    ) -> Result<Self, CanonicalStoreError> {
+        Self::create_fresh_inner(path.as_ref(), build_plan, resource_budget, None)
+    }
+
+    fn create_fresh_inner(
+        path: &std::path::Path,
+        build_plan: CanonicalStoreBuildPlan,
+        resource_budget: RocksDbResourceBudget,
+        build_lock: Option<CanonicalBuildLock>,
+    ) -> Result<Self, CanonicalStoreError> {
         let network = build_plan.network();
         validate_resource_budget(resource_budget)?;
         let mut cursor_auth_key = [0; 32];
@@ -106,17 +136,30 @@ impl RocksDbCanonicalBuilder {
             confirmed_source_tip_checkpoint: None,
             cursor_auth_key,
             admitted_schema,
+            build_lock,
         })
     }
 
     /// Discards the deterministic block-load staging sibling for a build that
     /// the caller has already proved is unpublished.
     ///
+    /// Acquires the path's [`CanonicalBuildLock`] before deleting anything.
     /// This operation must not be used to infer whether a build is safe to
     /// discard. Runtime admission owns that decision; the store owns the
     /// staging-path contract and filesystem error mapping.
     pub fn discard_unpublished_block_load_staging(
         store_path: impl AsRef<std::path::Path>,
+    ) -> Result<bool, CanonicalStoreError> {
+        let store_path = store_path.as_ref();
+        let build_lock = CanonicalBuildLock::acquire(store_path)?;
+        Self::discard_unpublished_block_load_staging_with_lock(store_path, &build_lock)
+    }
+
+    /// Discards the deterministic block-load staging sibling while the caller
+    /// holds the canonical store's [`CanonicalBuildLock`].
+    pub fn discard_unpublished_block_load_staging_with_lock(
+        store_path: impl AsRef<std::path::Path>,
+        _build_lock: &CanonicalBuildLock,
     ) -> Result<bool, CanonicalStoreError> {
         let staging_path = canonical_block_staging_path(store_path.as_ref());
         match fs::remove_dir_all(&staging_path) {
@@ -564,6 +607,49 @@ mod tests {
         assert_eq!(std::fs::read(marker_path)?, b"MANIFEST-000001\n");
         assert!(!block_load_staging_path.exists());
         assert!(!RocksDbCanonicalBuilder::discard_unpublished_block_load_staging(&store_path)?);
+        Ok(())
+    }
+
+    #[test]
+    fn held_canonical_build_lock_refuses_create_fresh_and_staging_discard()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let store_path = temporary.path().join("canonical");
+        let block_load_staging_path = canonical_block_staging_path(&store_path);
+        std::fs::create_dir(&block_load_staging_path)?;
+        let marker_path = block_load_staging_path.join("partial.sst");
+        std::fs::write(&marker_path, b"partial")?;
+
+        let held = CanonicalBuildLock::acquire(&store_path)?;
+        let expected_lock = std::fs::canonicalize(temporary.path())?.join("canonical.build-lock");
+
+        let create_error = RocksDbCanonicalBuilder::create_fresh(
+            &store_path,
+            complete_build_plan()?,
+            RocksDbResourceBudget::for_local_tests(),
+        )
+        .err()
+        .ok_or("create_fresh must refuse while the canonical build lock is held")?;
+        assert!(matches!(
+            &create_error,
+            CanonicalStoreError::BuildInProgress { lock_path, .. } if lock_path == &expected_lock
+        ));
+        assert!(create_error.to_string().contains("canonical build lock"));
+        assert!(!store_path.exists());
+
+        let discard_error =
+            RocksDbCanonicalBuilder::discard_unpublished_block_load_staging(&store_path)
+                .err()
+                .ok_or("staging discard must refuse while the canonical build lock is held")?;
+        assert!(matches!(
+            &discard_error,
+            CanonicalStoreError::BuildInProgress { lock_path, .. } if lock_path == &expected_lock
+        ));
+        assert!(marker_path.is_file());
+
+        drop(held);
+        assert!(RocksDbCanonicalBuilder::discard_unpublished_block_load_staging(&store_path)?);
+        assert!(!block_load_staging_path.exists());
         Ok(())
     }
 
@@ -3896,6 +3982,7 @@ mod tests {
         assert!(matches!(error, CanonicalStoreBuildError::Source { .. }));
         assert!(canonical_block_families_are_empty(&store.bounded_open.db)?);
         assert!(canonical_block_staging_path(&store.store_path).exists());
+        drop(store);
         assert!(RocksDbCanonicalBuilder::discard_unpublished_block_load_staging(&store_path)?);
         Ok(())
     }
