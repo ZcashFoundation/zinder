@@ -5,7 +5,7 @@
 # with BASE_REV as a minor release, so any breaking change fails. A break
 # passes only when the change declares it: a `.changes/unreleased/*.yaml`
 # fragment added or changed since BASE_REV sets `custom.Bump` to `major`,
-# parsed with Changie (pinned at v1.26.0, overridable via CHANGIE_BIN).
+# parsed with Changie (pinned at v1.27.0, overridable via CHANGIE_BIN).
 #
 # Install the pinned tool with `scripts/install-ci-tool.sh cargo-semver-checks`.
 set -euo pipefail
@@ -42,7 +42,7 @@ env -u CARGO_TARGET_DIR cargo semver-checks --baseline-rev "$base_rev" --release
 [[ "$status" -eq "$breaking_change_status" ]] || exit "$status"
 
 if [[ -z "$changie_resolved" ]]; then
-  echo >&2 "check-public-api: changie is required to parse .changes/unreleased/*.yaml fragments (go install github.com/miniscruff/changie@v1.26.0, or set CHANGIE_BIN)."
+  echo >&2 "check-public-api: changie is required to parse .changes/unreleased/*.yaml fragments (go install github.com/miniscruff/changie@v1.27.0, or set CHANGIE_BIN)."
   exit 2
 fi
 

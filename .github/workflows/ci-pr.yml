@@ -70,7 +70,7 @@ jobs:
       - name: Install Changie
         uses: miniscruff/changie-action@3223cb29b92a0972dedc864ace3da01e04780ae4 # v3.0.1
         with:
-          version: v1.26.0
+          version: v1.27.0
 
       - name: Read the current release note declaration
         id: read
@@ -524,7 +524,7 @@ jobs:
       - name: Install Changie
         uses: miniscruff/changie-action@3223cb29b92a0972dedc864ace3da01e04780ae4 # v3.0.1
         with:
-          version: v1.26.0
+          version: v1.27.0
 
       - name: Test changelog policy
         run: scripts/test-changelog.sh
@@ -747,7 +747,7 @@ jobs:
       - name: Install Changie
         uses: miniscruff/changie-action@3223cb29b92a0972dedc864ace3da01e04780ae4 # v3.0.1
         with:
-          version: v1.26.0
+          version: v1.27.0
 
       # Compare a pull request merge with its base branch, a push with its
       # previous tip on main (even for multi-commit pushes), and anything else

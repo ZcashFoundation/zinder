@@ -26,8 +26,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  BUF_VERSION: "1.75.0"
-  PROTOC_VERSION: "36.2"
+  BUF_VERSION: "1.76.0"
+  PROTOC_VERSION: "37.1"
   RELEASE_IMAGES_FILE: deploy/release-images.json
 
 jobs:
@@ -50,7 +50,7 @@ jobs:
       - name: Install Changie
         uses: miniscruff/changie-action@3223cb29b92a0972dedc864ace3da01e04780ae4 # v3.0.1
         with:
-          version: v1.26.0
+          version: v1.27.0
 
       - name: Verify tag, version, and main ancestry
         id: identity
@@ -186,9 +186,9 @@ jobs:
           ref: ${{ needs.validate.outputs.commit }}
 
       - name: Install Rust 1.100
-        uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
 
       - name: Check desired SDK release state
         id: cargo-release
@@ -607,9 +607,9 @@ jobs:
           ref: ${{ needs.validate.outputs.commit }}
 
       - name: Install Rust 1.100
-        uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
 
       - name: Authenticate to crates.io
         id: crates-io-auth
