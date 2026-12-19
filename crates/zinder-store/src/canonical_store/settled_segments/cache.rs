@@ -131,7 +131,7 @@ impl SharedSettledSegmentReaders {
 #[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct CachedSettledSegmentReaders {
-    /// Authenticated `ZSHRNG02` shielded segment reader.
+    /// Authenticated `ZSHRNG01` shielded segment reader.
     pub(crate) shielded: Arc<SettledShieldedSegmentReader>,
     /// Authenticated `ZSTSUP01` supplement reader when enabled for this segment.
     pub(crate) supplement: Option<Arc<SettledSupplementSegmentReader>>,
@@ -908,7 +908,7 @@ impl SettledSegmentReaderCache {
         guard.clear_resident_readers(&self.metrics);
     }
 
-    /// Lazily opens (or returns cached) ONLY the `ZSHRNG02` shielded segment reader.
+    /// Lazily opens (or returns cached) ONLY the `ZSHRNG01` shielded segment reader.
     ///
     /// Never opens or hashes `ZSTSUP01` supplement or `ZSBLKB01` raw-block files.
     pub(crate) fn get_or_open_shielded(

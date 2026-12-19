@@ -34,15 +34,15 @@ type HmacSha256 = Hmac<Sha256>;
 pub const SEGMENTS_DIR_NAME: &str = "segments";
 /// Filename of the canonical JSON manifest enumerating settled segments.
 pub const SEGMENTS_MANIFEST_FILE_NAME: &str = "segments-manifest.json";
-/// Subdirectory storing `ZSHRNG02` settled shielded segments.
+/// Subdirectory storing `ZSHRNG01` settled shielded segments.
 pub const SHIELDED_SEGMENT_DIR: &str = "shielded";
 /// Subdirectory storing `ZSTSUP01` settled supplement segments.
 pub const SUPPLEMENT_SEGMENT_DIR: &str = "supplement";
 /// Subdirectory storing `ZSBLKB01` settled raw-block segments.
 pub const RAW_BLOCK_SEGMENT_DIR: &str = "raw_block";
 
-/// Canonical lowercase filename extension for `ZSHRNG02` segments.
-pub const SHIELDED_SEGMENT_EXT: &str = "zshrng02";
+/// Canonical lowercase filename extension for `ZSHRNG01` segments.
+pub const SHIELDED_SEGMENT_EXT: &str = "zshrng01";
 /// Canonical lowercase filename extension for `ZSTSUP01` segments.
 pub const SUPPLEMENT_SEGMENT_EXT: &str = "zstsup01";
 /// Canonical lowercase filename extension for `ZSBLKB01` segments.
@@ -52,10 +52,12 @@ pub const RAW_BLOCK_SEGMENT_EXT: &str = "zsblkb01";
 pub const SEGMENT_CATALOG_SCHEMA_VERSION: u32 = 1;
 /// Binary encoding format tag for [`SegmentCatalog::to_binary_vec`].
 pub const SEGMENT_CATALOG_BINARY_FORMAT_VERSION: u16 = 1;
+/// Format identifier emitted in JSON [`SegmentCatalog`] manifests.
+pub const SEGMENT_CATALOG_JSON_FORMAT: &str = "zinder.segment-catalog.v1";
 
 const SEGMENT_HEIGHT_DIGITS: usize = 10;
-const CATALOG_HASH_DOMAIN: &[u8] = b"zinder.segments.catalog.v1";
-const CATALOG_HMAC_DOMAIN: &[u8] = b"zinder.segments.catalog.hmac.v1";
+const CATALOG_HASH_DOMAIN: &[u8] = b"zinder.segment-catalog.hash.v1";
+const CATALOG_HMAC_DOMAIN: &[u8] = b"zinder.segment-catalog.hmac.v1";
 const MAX_CATALOG_ENTRIES: usize = 4_194_304;
 
 /// Errors returned while constructing, validating, encoding, decoding, or
@@ -74,7 +76,7 @@ pub enum SegmentCatalogError {
     /// Empty HMAC key or cryptographic MAC verification failure.
     #[error("segment catalog authentication failed: {0}")]
     Authentication(String),
-    /// Underlying `ZSHRNG02` format or validation error.
+    /// Underlying `ZSHRNG01` format or validation error.
     #[error("shielded segment descriptor error: {0}")]
     Shielded(#[from] SettledShieldedSegmentError),
     /// Underlying `ZSTSUP01` format or validation error.
@@ -88,7 +90,7 @@ pub enum SegmentCatalogError {
 /// Kind of settled segment artifact governed by [`SegmentCatalog`].
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum SegmentKind {
-    /// Always-present `ZSHRNG02` settled shielded segment.
+    /// Always-present `ZSHRNG01` settled shielded segment.
     #[default]
     Shielded,
     /// Optional `ZSTSUP01` transparent and canonical-metadata supplement segment.
@@ -478,7 +480,7 @@ pub struct SegmentFormatMetadata {
     pub artifact_schema_version: u16,
     /// Raw segment flag bits from the header.
     pub segment_flags: u16,
-    /// Compression codec (`None` for `ZSHRNG02`, `Some(...)` otherwise).
+    /// Compression codec (`None` for `ZSHRNG01`, `Some(...)` otherwise).
     pub codec: Option<SegmentCodec>,
     /// Blocks per compressed chunk (`Some(...)` for `ZSTSUP01`).
     pub chunk_blocks: Option<u16>,
@@ -583,7 +585,7 @@ pub struct SegmentFileDescriptor {
     pub network: Network,
     /// Compact artifact schema revision (`0` for `ZSBLKB01`).
     pub artifact_schema_version: u16,
-    /// Compression codec (`None` for `ZSHRNG02`, `Some(...)` for `ZSTSUP01`/`ZSBLKB01`).
+    /// Compression codec (`None` for `ZSHRNG01`, `Some(...)` for `ZSTSUP01`/`ZSBLKB01`).
     pub codec: Option<SegmentCodec>,
     /// Blocks per compressed chunk (`Some(...)` for `ZSTSUP01`, `None` otherwise).
     pub chunk_blocks: Option<u16>,
@@ -902,7 +904,7 @@ impl CatalogSequenceCheckpoint {
     }
 }
 
-/// Unified catalog entry binding aligned `ZSHRNG02`, optional `ZSTSUP01`, and
+/// Unified catalog entry binding aligned `ZSHRNG01`, optional `ZSTSUP01`, and
 /// optional `ZSBLKB01` descriptors together with their cumulative checkpoint.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SegmentCatalogEntry {

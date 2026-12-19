@@ -27,10 +27,10 @@ const CHECKSUM_HEX: &str = "0707070707070707070707070707070707070707070707070707
 
 /// The owner's header table and ledger in `@schema@`.
 const OWNER_TABLES: &str = "CREATE SCHEMA @schema@;
-    CREATE TABLE @schema@.store_header (
+    CREATE TABLE @schema@.store_header_v1 (
         id SMALLINT, identity TEXT, network TEXT, schema_version INT4, compat_floor INT4
     );
-    CREATE TABLE @schema@.schema_migrations (
+    CREATE TABLE @schema@.schema_migrations_v1 (
         from_schema INT4, to_schema INT4, compat_floor INT4, step_checksum BYTEA,
         step_compatibility TEXT DEFAULT 'blocking',
         completed_units INT8, total_units INT8, finished_at TIMESTAMPTZ
@@ -38,9 +38,9 @@ const OWNER_TABLES: &str = "CREATE SCHEMA @schema@;
 
 /// A canonical Regtest store at schema 1 whose ledger holds the unfinished
 /// step from 1 to 2, which fences every open.
-const FENCED_STORE: &str = "INSERT INTO @schema@.store_header
+const FENCED_STORE: &str = "INSERT INTO @schema@.store_header_v1
         VALUES (1, 'canonical', '@regtest@', 1, 1);
-    INSERT INTO @schema@.schema_migrations (from_schema, to_schema, compat_floor, step_checksum)
+    INSERT INTO @schema@.schema_migrations_v1 (from_schema, to_schema, compat_floor, step_checksum)
         VALUES (1, 2, 1, decode('@checksum@', 'hex'));";
 
 /// Moves the store aside as `@schema@_held` and gives its name to
@@ -237,22 +237,22 @@ async fn a_column_swapped_after_the_snapshot_is_never_read_in_its_place() -> eyr
     static HEADER_SWAP: [Change; 1] = [Change {
         checkpoint: "snapshot",
         occurrence: 1,
-        sql: "ALTER TABLE @schema@.store_header RENAME identity TO identity_old;
-              ALTER TABLE @schema@.store_header RENAME identity_spare TO identity;
-              UPDATE @schema@.store_header SET identity = 'canonical';",
+        sql: "ALTER TABLE @schema@.store_header_v1 RENAME identity TO identity_old;
+              ALTER TABLE @schema@.store_header_v1 RENAME identity_spare TO identity;
+              UPDATE @schema@.store_header_v1 SET identity = 'canonical';",
     }];
     static LEDGER_SWAP: [Change; 1] = [Change {
         checkpoint: "snapshot",
         occurrence: 1,
-        sql: "ALTER TABLE @schema@.schema_migrations RENAME finished_at TO finished_old;
-              ALTER TABLE @schema@.schema_migrations RENAME finished_spare TO finished_at;
-              UPDATE @schema@.schema_migrations SET finished_at = NULL;",
+        sql: "ALTER TABLE @schema@.schema_migrations_v1 RENAME finished_at TO finished_old;
+              ALTER TABLE @schema@.schema_migrations_v1 RENAME finished_spare TO finished_at;
+              UPDATE @schema@.schema_migrations_v1 SET finished_at = NULL;",
     }];
     static TYPE_SWAP: [Change; 1] = [Change {
         checkpoint: "snapshot",
         occurrence: 1,
         sql: "CREATE DOMAIN @schema@.label AS TEXT;
-              ALTER TABLE @schema@.store_header ALTER COLUMN identity TYPE @schema@.label;",
+              ALTER TABLE @schema@.store_header_v1 ALTER COLUMN identity TYPE @schema@.label;",
     }];
     let cases: [(&str, &str, &'static [Change], StoreObservation); 3] = [
         (
@@ -260,8 +260,8 @@ async fn a_column_swapped_after_the_snapshot_is_never_read_in_its_place() -> eyr
             // column; the swap names it `identity` and the update, which the
             // snapshot cannot see, makes it canonical.
             "header column swap",
-            "ALTER TABLE @schema@.store_header ADD COLUMN identity_spare TEXT;
-             INSERT INTO @schema@.store_header
+            "ALTER TABLE @schema@.store_header_v1 ADD COLUMN identity_spare TEXT;
+             INSERT INTO @schema@.store_header_v1
                  VALUES (1, 'canonical', '@regtest@', 1, 1, 'unknown');",
             &HEADER_SWAP,
             header_with(canonical(1, 1)?, JournalState::Absent),
@@ -270,9 +270,9 @@ async fn a_column_swapped_after_the_snapshot_is_never_read_in_its_place() -> eyr
             // The snapshot's unfinished step has a finish time in the spare
             // column, which would end the history past the header's schema.
             "ledger column swap",
-            "ALTER TABLE @schema@.schema_migrations ADD COLUMN finished_spare TIMESTAMPTZ;
-             INSERT INTO @schema@.store_header VALUES (1, 'canonical', '@regtest@', 1, 1);
-             INSERT INTO @schema@.schema_migrations
+            "ALTER TABLE @schema@.schema_migrations_v1 ADD COLUMN finished_spare TIMESTAMPTZ;
+             INSERT INTO @schema@.store_header_v1 VALUES (1, 'canonical', '@regtest@', 1, 1);
+             INSERT INTO @schema@.schema_migrations_v1
                  (from_schema, to_schema, compat_floor, step_checksum, finished_spare)
                  VALUES (1, 2, 1, decode('@checksum@', 'hex'), now());",
             &LEDGER_SWAP,
@@ -282,7 +282,7 @@ async fn a_column_swapped_after_the_snapshot_is_never_read_in_its_place() -> eyr
             // A domain without constraints needs no rewrite, so the table
             // keeps its storage while `identity` stops being `text`.
             "header column type change",
-            "INSERT INTO @schema@.store_header VALUES (1, 'canonical', '@regtest@', 1, 1);",
+            "INSERT INTO @schema@.store_header_v1 VALUES (1, 'canonical', '@regtest@', 1, 1);",
             &TYPE_SWAP,
             StoreObservation::new(StoreContents::Unrecognized),
         ),
@@ -319,12 +319,12 @@ async fn an_index_created_after_the_snapshot_is_read_again() -> eyre::Result<()>
     static HEADER_INDEX: [Change; 1] = [Change {
         checkpoint: "snapshot",
         occurrence: 1,
-        sql: "CREATE INDEX store_header_late ON @schema@.store_header (id);",
+        sql: "CREATE INDEX store_header_late ON @schema@.store_header_v1 (id);",
     }];
     static LEDGER_INDEX: [Change; 1] = [Change {
         checkpoint: "snapshot",
         occurrence: 1,
-        sql: "CREATE INDEX schema_migrations_late ON @schema@.schema_migrations (to_schema);",
+        sql: "CREATE INDEX schema_migrations_late ON @schema@.schema_migrations_v1 (to_schema);",
     }];
     let cases: [(&str, &'static [Change]); 2] = [
         ("header index", &HEADER_INDEX),
@@ -359,11 +359,11 @@ async fn an_index_created_after_the_snapshot_is_read_again() -> eyre::Result<()>
 async fn a_schema_replaced_before_a_read_is_never_read_in_its_place() -> eyre::Result<()> {
     static EMPTY_HEADER: [Change; 2] = [
         Change {
-            checkpoint: "store_header",
+            checkpoint: "store_header_v1",
             occurrence: 1,
             sql: "ALTER SCHEMA @schema@ RENAME TO @schema@_held;
                   CREATE SCHEMA @schema@;
-                  CREATE TABLE @schema@.store_header (
+                  CREATE TABLE @schema@.store_header_v1 (
                       id SMALLINT, identity TEXT, network TEXT,
                       schema_version INT4, compat_floor INT4
                   );",
@@ -376,10 +376,10 @@ async fn a_schema_replaced_before_a_read_is_never_read_in_its_place() -> eyre::R
     ];
     static EMPTY_LEDGER: [Change; 2] = [
         Change {
-            checkpoint: "schema_migrations",
+            checkpoint: "schema_migrations_v1",
             occurrence: 1,
             sql: "ALTER SCHEMA @schema@ RENAME TO @schema@_held; @owner@
-                  INSERT INTO @schema@.store_header
+                  INSERT INTO @schema@.store_header_v1
                       VALUES (1, 'canonical', '@regtest@', 1, 1);",
         },
         Change {
@@ -389,10 +389,10 @@ async fn a_schema_replaced_before_a_read_is_never_read_in_its_place() -> eyre::R
         },
     ];
     static NEWER_STORE: [Change; 1] = [Change {
-        checkpoint: "schema_migrations",
+        checkpoint: "schema_migrations_v1",
         occurrence: 1,
         sql: "ALTER SCHEMA @schema@ RENAME TO @schema@_held; @owner@
-              INSERT INTO @schema@.store_header VALUES (1, 'canonical', '@regtest@', 2, 1);",
+              INSERT INTO @schema@.store_header_v1 VALUES (1, 'canonical', '@regtest@', 2, 1);",
     }];
     let cases: [(&str, &'static [Change], StoreObservation); 3] = [
         // An empty header table read in place of the header would report a
@@ -530,12 +530,12 @@ async fn a_virtual_column_whose_expression_changes_is_never_read() -> eyre::Resu
     static HEADER_EXPRESSION: [Change; 1] = [Change {
         checkpoint: "snapshot",
         occurrence: 1,
-        sql: "ALTER TABLE @schema@.store_header ALTER COLUMN identity SET EXPRESSION AS ('canonical');",
+        sql: "ALTER TABLE @schema@.store_header_v1 ALTER COLUMN identity SET EXPRESSION AS ('canonical');",
     }];
     static LEDGER_EXPRESSION: [Change; 1] = [Change {
         checkpoint: "snapshot",
         occurrence: 1,
-        sql: "ALTER TABLE @schema@.schema_migrations
+        sql: "ALTER TABLE @schema@.schema_migrations_v1
                   ALTER COLUMN finished_at SET EXPRESSION AS (to_timestamp(0));",
     }];
     let admin = database_url()?;
@@ -548,9 +548,9 @@ async fn a_virtual_column_whose_expression_changes_is_never_read() -> eyre::Resu
             // The snapshot's header is unknown; the new expression would
             // make the same row canonical.
             "header identity",
-            "ALTER TABLE @schema@.store_header DROP COLUMN identity,
+            "ALTER TABLE @schema@.store_header_v1 DROP COLUMN identity,
                  ADD COLUMN identity TEXT GENERATED ALWAYS AS ('unknown') VIRTUAL;
-             INSERT INTO @schema@.store_header (id, network, schema_version, compat_floor)
+             INSERT INTO @schema@.store_header_v1 (id, network, schema_version, compat_floor)
                  VALUES (1, '@regtest@', 2, 1);",
             &HEADER_EXPRESSION,
             StoreObservation::new(StoreContents::Unrecognized),
@@ -559,11 +559,11 @@ async fn a_virtual_column_whose_expression_changes_is_never_read() -> eyre::Resu
             // The snapshot's step to the header's schema is unfinished; the
             // new expression would finish it and open the store.
             "ledger finish time",
-            "ALTER TABLE @schema@.schema_migrations DROP COLUMN finished_at,
+            "ALTER TABLE @schema@.schema_migrations_v1 DROP COLUMN finished_at,
                  ADD COLUMN finished_at TIMESTAMPTZ
                      GENERATED ALWAYS AS (NULL::timestamptz) VIRTUAL;
-             INSERT INTO @schema@.store_header VALUES (1, 'canonical', '@regtest@', 2, 1);
-             INSERT INTO @schema@.schema_migrations
+             INSERT INTO @schema@.store_header_v1 VALUES (1, 'canonical', '@regtest@', 2, 1);
+             INSERT INTO @schema@.schema_migrations_v1
                  (from_schema, to_schema, compat_floor, step_checksum)
                  VALUES (1, 2, 1, decode('@checksum@', 'hex'));",
             &LEDGER_EXPRESSION,
@@ -604,7 +604,7 @@ struct FailingRead {
 /// store for the retry.
 static HEADER_DECOY_RESTORED: [Change; 2] = [
     Change {
-        checkpoint: "store_header",
+        checkpoint: "store_header_v1",
         occurrence: 1,
         sql: SWAP_IN_DECOY,
     },
@@ -619,7 +619,7 @@ static HEADER_DECOY_RESTORED: [Change; 2] = [
 /// store for the retry.
 static LEDGER_DECOY_RESTORED: [Change; 2] = [
     Change {
-        checkpoint: "schema_migrations",
+        checkpoint: "schema_migrations_v1",
         occurrence: 1,
         sql: SWAP_IN_DECOY,
     },
@@ -630,9 +630,9 @@ static LEDGER_DECOY_RESTORED: [Change; 2] = [
     },
 ];
 
-const HEADER_PROBE: &str = "SELECT schema_version::int4 FROM ONLY @schema@_decoy.store_header";
+const HEADER_PROBE: &str = "SELECT schema_version::int4 FROM ONLY @schema@_decoy.store_header_v1";
 
-const LEDGER_PROBE: &str = "SELECT from_schema::int4 FROM ONLY @schema@_decoy.schema_migrations";
+const LEDGER_PROBE: &str = "SELECT from_schema::int4 FROM ONLY @schema@_decoy.schema_migrations_v1";
 
 fn failing_reads() -> [FailingRead; 5] {
     [
@@ -640,11 +640,11 @@ fn failing_reads() -> [FailingRead; 5] {
         // never scanned.
         FailingRead {
             case: "nonnumeric header",
-            decoy: "CREATE TABLE @schema@_decoy.store_header (
+            decoy: "CREATE TABLE @schema@_decoy.store_header_v1 (
                  id SMALLINT, identity TEXT, network TEXT,
                  schema_version TEXT, compat_floor INT4
              );
-             INSERT INTO @schema@_decoy.store_header
+             INSERT INTO @schema@_decoy.store_header_v1
                  VALUES (1, 'canonical', '@regtest@', 'two', 1);",
             changes: &HEADER_DECOY_RESTORED,
             probe: HEADER_PROBE,
@@ -653,7 +653,7 @@ fn failing_reads() -> [FailingRead; 5] {
         // `42846` while parsing: no cast from the decoy's type to `int4`.
         FailingRead {
             case: "incompatible header",
-            decoy: "CREATE TABLE @schema@_decoy.store_header (
+            decoy: "CREATE TABLE @schema@_decoy.store_header_v1 (
                  id SMALLINT, identity TEXT, network TEXT,
                  schema_version UUID, compat_floor INT4
              );",
@@ -665,7 +665,7 @@ fn failing_reads() -> [FailingRead; 5] {
         // `int4` conversion of the view's text constant.
         FailingRead {
             case: "planned header view",
-            decoy: "CREATE VIEW @schema@_decoy.store_header AS
+            decoy: "CREATE VIEW @schema@_decoy.store_header_v1 AS
                  SELECT 1::int2 AS id, 'canonical'::text AS identity,
                         '@regtest@'::text AS network, 'two'::text AS schema_version,
                         1::int4 AS compat_floor;",
@@ -675,12 +675,12 @@ fn failing_reads() -> [FailingRead; 5] {
         },
         FailingRead {
             case: "nonnumeric ledger",
-            decoy: "CREATE TABLE @schema@_decoy.schema_migrations (
+            decoy: "CREATE TABLE @schema@_decoy.schema_migrations_v1 (
                  from_schema TEXT, to_schema INT4, compat_floor INT4, step_checksum BYTEA,
                  step_compatibility TEXT DEFAULT 'blocking',
                  completed_units INT8, total_units INT8, finished_at TIMESTAMPTZ
              );
-             INSERT INTO @schema@_decoy.schema_migrations
+             INSERT INTO @schema@_decoy.schema_migrations_v1
                  (from_schema, to_schema, compat_floor, step_checksum, finished_at)
                  VALUES ('one', 2, 1, decode('@checksum@', 'hex'), now());",
             changes: &LEDGER_DECOY_RESTORED,
@@ -689,7 +689,7 @@ fn failing_reads() -> [FailingRead; 5] {
         },
         FailingRead {
             case: "planned ledger view",
-            decoy: "CREATE VIEW @schema@_decoy.schema_migrations AS
+            decoy: "CREATE VIEW @schema@_decoy.schema_migrations_v1 AS
                  SELECT 'one'::text AS from_schema, 2::int4 AS to_schema,
                         1::int4 AS compat_floor, decode('@checksum@', 'hex') AS step_checksum,
                         'blocking'::text AS step_compatibility, NULL::int8 AS completed_units,
@@ -786,7 +786,7 @@ async fn a_replacement_named_before_a_read_is_never_scanned() -> eyre::Result<()
         ALTER SCHEMA @schema@_held RENAME TO @schema@;";
     static HEADER_DECOY: [Change; 2] = [
         Change {
-            checkpoint: "store_header",
+            checkpoint: "store_header_v1",
             occurrence: 1,
             sql: SWAP_IN_DECOY,
         },
@@ -798,7 +798,7 @@ async fn a_replacement_named_before_a_read_is_never_scanned() -> eyre::Result<()
     ];
     static LEDGER_DECOY: [Change; 2] = [
         Change {
-            checkpoint: "schema_migrations",
+            checkpoint: "schema_migrations_v1",
             occurrence: 1,
             sql: SWAP_IN_DECOY,
         },
@@ -809,16 +809,16 @@ async fn a_replacement_named_before_a_read_is_never_scanned() -> eyre::Result<()
         },
     ];
     const DECOY: &str = "CREATE SCHEMA @schema@_decoy;
-        CREATE TABLE @schema@_decoy.store_header (
+        CREATE TABLE @schema@_decoy.store_header_v1 (
             id SMALLINT, identity TEXT, network TEXT, schema_version TEXT, compat_floor INT4
         );
-        INSERT INTO @schema@_decoy.store_header VALUES (1, 'canonical', '@regtest@', 'two', 1);
-        CREATE TABLE @schema@_decoy.schema_migrations (
+        INSERT INTO @schema@_decoy.store_header_v1 VALUES (1, 'canonical', '@regtest@', 'two', 1);
+        CREATE TABLE @schema@_decoy.schema_migrations_v1 (
             from_schema TEXT, to_schema INT4, compat_floor INT4, step_checksum BYTEA,
             step_compatibility TEXT DEFAULT 'blocking',
             completed_units INT8, total_units INT8, finished_at TIMESTAMPTZ
         );
-        INSERT INTO @schema@_decoy.schema_migrations
+        INSERT INTO @schema@_decoy.schema_migrations_v1
             (from_schema, to_schema, compat_floor, step_checksum, finished_at)
             VALUES ('one', 2, 1, decode('@checksum@', 'hex'), now());";
     let cases: [(&str, &'static [Change]); 2] =
@@ -884,13 +884,13 @@ async fn decoy_scans(admin: &str, schema: &str) -> eyre::Result<Vec<i64>> {
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_denied_read_is_an_error_unless_the_name_led_elsewhere() -> eyre::Result<()> {
     static REVOKED: [Change; 1] = [Change {
-        checkpoint: "store_header",
+        checkpoint: "store_header_v1",
         occurrence: 1,
-        sql: "REVOKE SELECT ON @schema@.store_header FROM @role@;",
+        sql: "REVOKE SELECT ON @schema@.store_header_v1 FROM @role@;",
     }];
     static UNGRANTED_REPLACEMENT: [Change; 2] = [
         Change {
-            checkpoint: "store_header",
+            checkpoint: "store_header_v1",
             occurrence: 1,
             sql: "ALTER SCHEMA @schema@ RENAME TO @schema@_held; @owner@",
         },
@@ -962,7 +962,7 @@ async fn a_timeout_or_deadlock_is_returned_not_read_as_a_change() -> eyre::Resul
             let driver = tokio::spawn(connection);
             holder
                 .batch_execute(&render(
-                    "BEGIN; LOCK @schema@.store_header IN ACCESS EXCLUSIVE MODE;",
+                    "BEGIN; LOCK @schema@.store_header_v1 IN ACCESS EXCLUSIVE MODE;",
                     &schema,
                 ))
                 .await?;
@@ -1012,7 +1012,7 @@ fn deadlock_hook(admin: &str, schema: &str) -> CheckpointHook {
     Arc::new(move |label| {
         let (admin, schema) = (admin.clone(), schema.clone());
         Box::pin(async move {
-            if label != "store_header" {
+            if label != "store_header_v1" {
                 return;
             }
             let waiting = async {
@@ -1021,7 +1021,7 @@ fn deadlock_hook(admin: &str, schema: &str) -> CheckpointHook {
                 holder
                     .batch_execute(&render(
                         "SET deadlock_timeout = '60s'; BEGIN;
-                         LOCK @schema@.schema_migrations IN ACCESS EXCLUSIVE MODE;",
+                         LOCK @schema@.schema_migrations_v1 IN ACCESS EXCLUSIVE MODE;",
                         &schema,
                     ))
                     .await?;
@@ -1030,7 +1030,7 @@ fn deadlock_hook(admin: &str, schema: &str) -> CheckpointHook {
                     .await?
                     .try_get(0)?;
                 let header = render(
-                    "LOCK @schema@.store_header IN ACCESS EXCLUSIVE MODE",
+                    "LOCK @schema@.store_header_v1 IN ACCESS EXCLUSIVE MODE",
                     &schema,
                 );
                 // Ends with the holder's connection once inspection is gone.
@@ -1044,7 +1044,7 @@ fn deadlock_hook(admin: &str, schema: &str) -> CheckpointHook {
                              WHERE NOT granted AND locktype = 'relation' \
                              AND mode = 'AccessExclusiveLock' AND pid = $1 \
                              AND relation = to_regclass($2)",
-                            &[&holder_pid, &format!("{schema}.store_header")],
+                            &[&holder_pid, &format!("{schema}.store_header_v1")],
                         )
                         .await?;
                     if row.try_get::<_, i64>(0)? > 0 {

@@ -235,7 +235,7 @@ impl PostgresReaderHarness {
             .iter()
             .copied()
             .filter(|table| *table != "wallet_writer_fence")
-            .chain(["store_header", "schema_migrations"])
+            .chain(["store_header_v1", "schema_migrations_v1"])
             .map(|table| format!("{wallet_schema}.{table}"))
             .collect::<Vec<_>>()
             .join(", ");

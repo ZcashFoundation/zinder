@@ -210,7 +210,7 @@ The header epoch fixes the chain the stream sends, without the stream holding th
 
 Set `start_height` above `end_height` to scan from newest to oldest. With `pool_types`, each block carries only the selected Sapling, Orchard, Ironwood, or transparent scan fields and transactions that contribute those fields. The chain metadata still gives the full block's commitment-tree sizes. An empty selection includes every pool. Check the [range capability](../reference/capabilities.md) before sending descending endpoints or a pool selection.
 
-Use `CompactNullifiersInRange` for spend detection without downloading note commitments, ciphertexts, or transparent fields. Each block carries its identity and the selected shielded nullifiers in transaction order. The server reads those nullifiers from canonical `ZSHRNG02` settled segments and the live tail. A nullifier range covers at most 1,000 blocks and reads every page from the epoch it opened on, so a scan pinned to an epoch finishes on that epoch's branch after a reorg while the epoch stays retained. Both range methods share the same stream admission limit.
+Use `CompactNullifiersInRange` for spend detection without downloading note commitments, ciphertexts, or transparent fields. Each block carries its identity and the selected shielded nullifiers in transaction order. The server reads those nullifiers from canonical `ZSHRNG01` settled segments and the live tail. A nullifier range covers at most 1,000 blocks and reads every page from the epoch it opened on, so a scan pinned to an epoch finishes on that epoch's branch after a reorg while the epoch stays retained. Both range methods share the same stream admission limit.
 
 | Condition | Status and reason |
 | --- | --- |

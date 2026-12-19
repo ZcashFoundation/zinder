@@ -289,7 +289,7 @@ mod tests {
             b"inner",
         )?;
         fs::write(archive.join(RECOVERY_ARCHIVE_MANIFEST_FILE_NAME), b"outer")?;
-        let segment = shielded.join("0000000001-0000004096.zshrng02");
+        let segment = shielded.join("0000000001-0000004096.zshrng01");
         fs::write(&segment, b"segment")?;
         let payload = collect_payload_files(&archive, PayloadLayout::SealedArchive)?;
         let outer =

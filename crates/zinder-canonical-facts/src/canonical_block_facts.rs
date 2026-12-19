@@ -34,18 +34,18 @@ pub enum CanonicalBlockFactsDigestVersion {
     /// Tagged fact encoding that commits each transaction's schedule-independent
     /// canonical fee facts, disjoint legacy and post-quantum transparent input
     /// sizes, transparent output size, and any ZIP 233 burn.
-    V5,
+    V1,
 }
 
 impl CanonicalBlockFactsDigestVersion {
     /// Version emitted by new reference-digest computations.
-    pub const CURRENT: Self = Self::V5;
+    pub const CURRENT: Self = Self::V1;
 
     /// Returns the stable numeric version written into digest preimages.
     #[must_use]
     pub const fn value(self) -> u16 {
         match self {
-            Self::V5 => 5,
+            Self::V1 => 1,
         }
     }
 }
@@ -62,7 +62,7 @@ impl TryFrom<u16> for CanonicalBlockFactsDigestVersion {
 
     fn try_from(encoded_version: u16) -> Result<Self, Self::Error> {
         match encoded_version {
-            5 => Ok(Self::V5),
+            1 => Ok(Self::V1),
             _ => Err(UnsupportedCanonicalBlockFactsDigestVersion { encoded_version }),
         }
     }
@@ -166,7 +166,7 @@ impl CanonicalBlockFactsDigest {
         reference_encoding: &[u8],
     ) -> Self {
         let bytes = match version {
-            CanonicalBlockFactsDigestVersion::V5 => {
+            CanonicalBlockFactsDigestVersion::V1 => {
                 sha256_domain_and_bytes(BLOCK_DIGEST_DOMAIN, reference_encoding)
             }
         };
@@ -429,7 +429,7 @@ impl CanonicalBlockFacts {
         version: CanonicalBlockFactsDigestVersion,
     ) -> CanonicalBlockFactsReferenceEncoding {
         let bytes = match version {
-            CanonicalBlockFactsDigestVersion::V5 => tagged_reference_encoding(self, version),
+            CanonicalBlockFactsDigestVersion::V1 => tagged_reference_encoding(self, version),
         };
         CanonicalBlockFactsReferenceEncoding { version, bytes }
     }
@@ -877,15 +877,11 @@ mod tests {
     #[test]
     fn persisted_digest_versions_fail_closed_when_unknown() {
         assert_eq!(
-            CanonicalBlockFactsDigestVersion::try_from(5),
-            Ok(CanonicalBlockFactsDigestVersion::V5)
+            CanonicalBlockFactsDigestVersion::try_from(1),
+            Ok(CanonicalBlockFactsDigestVersion::V1)
         );
         assert!(CanonicalBlockFactsDigestVersion::try_from(0).is_err());
-        assert!(CanonicalBlockFactsDigestVersion::try_from(1).is_err());
         assert!(CanonicalBlockFactsDigestVersion::try_from(2).is_err());
-        assert!(CanonicalBlockFactsDigestVersion::try_from(3).is_err());
-        assert!(CanonicalBlockFactsDigestVersion::try_from(4).is_err());
-        assert!(CanonicalBlockFactsDigestVersion::try_from(6).is_err());
         assert_eq!(
             CanonicalBlockFactsSequenceDigestVersion::try_from(1),
             Ok(CanonicalBlockFactsSequenceDigestVersion::V1)
@@ -919,11 +915,11 @@ mod tests {
     fn sequence_digest_v1_matches_known_answers_and_resumes_at_every_split() {
         let version = CanonicalBlockFactsSequenceDigestVersion::V1;
         let first = CanonicalBlockFactsDigest::from_reference_encoding(
-            CanonicalBlockFactsDigestVersion::V5,
+            CanonicalBlockFactsDigestVersion::V1,
             b"first",
         );
         let second = CanonicalBlockFactsDigest::from_reference_encoding(
-            CanonicalBlockFactsDigestVersion::V5,
+            CanonicalBlockFactsDigestVersion::V1,
             b"second",
         );
         let digests = [first, second];
@@ -935,13 +931,13 @@ mod tests {
         assert!(known_answer_builder.try_append(first).is_ok());
         assert_eq!(
             hex::encode(known_answer_builder.clone().finish().as_bytes()),
-            "8c0af42a3715cdc0f93b69865d7114b10a86cee3c201374bb99c1dfdf0bc6d03"
+            "7c6ba3c2a4c9742dfcd137cd0f4f67aada0595b59d53b366e34c3089e4845d92"
         );
         assert!(known_answer_builder.try_append(second).is_ok());
         let complete_digest = known_answer_builder.finish();
         assert_eq!(
             hex::encode(complete_digest.as_bytes()),
-            "8e9c94ed639b9bba0f9e1e26139cc2c1ef9c97bd5d0a6df83c141dc3ea449bf5"
+            "617127199fc8e94e21802af628b3680834442e4d9ad269bd3c0391851e4aac04"
         );
 
         for split in 0..=digests.len() {

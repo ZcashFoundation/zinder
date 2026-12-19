@@ -394,7 +394,7 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     ) -> Result<CompactBlockAtEpoch, QueryError>;
 
     /// Reads one pre-encoded lightwalletd compact-block wire payload at `height`
-    /// directly from canonical `ZSHRNG02` + `ZSTSUP01` or `live_tail_block`, or
+    /// directly from canonical `ZSHRNG01` + `ZSTSUP01` or `live_tail_block`, or
     /// returns `Ok(None)` when the implementation does not expose segment framing.
     async fn encoded_compact_block_at(
         &self,
@@ -480,7 +480,7 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     }
 
     /// Reads pre-encoded lightwalletd compact-block wire payloads or batched frames
-    /// directly from canonical `ZSHRNG02` settled segments and `live_tail_block`,
+    /// directly from canonical `ZSHRNG01` settled segments and `live_tail_block`,
     /// bounded by `request.max_bytes` while always keeping at least one block.
     ///
     /// The read and its reach check run at one chain epoch, which the answer

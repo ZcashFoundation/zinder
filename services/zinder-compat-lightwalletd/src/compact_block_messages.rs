@@ -47,7 +47,7 @@ pub(crate) struct CompactBlockShape {
     payload: Payload,
 }
 
-/// Range selection derived from [`CompactBlockShape`] for canonical `ZSHRNG02` + `ZSTSUP01` reads.
+/// Range selection derived from [`CompactBlockShape`] for canonical `ZSHRNG01` + `ZSTSUP01` reads.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct EncodedRangeSelection {
     pub(crate) shielded: ShieldedProjectionSelection,
@@ -267,7 +267,7 @@ impl CompactBlockShape {
                 && (!scan.post_quantum_inputs.is_empty() || !scan.post_quantum_outputs.is_empty()))
     }
 
-    /// Classifies how canonical `ZSHRNG02` + `ZSTSUP01` settled segments and
+    /// Classifies how canonical `ZSHRNG01` + `ZSTSUP01` settled segments and
     /// `live_tail_block` stream a range shape directly, or returns `None` for
     /// unary shapes and mempool filtering.
     pub(crate) const fn encoded_range_selection(self) -> Option<EncodedRangeSelection> {
@@ -299,14 +299,14 @@ impl CompactBlockShape {
         }
     }
 
-    /// Returns whether canonical `ZSHRNG02` / `live_tail_block` wire streaming
+    /// Returns whether canonical `ZSHRNG01` / `live_tail_block` wire streaming
     /// serves this shape.
     pub(crate) const fn uses_canonical_encoded_range(self) -> bool {
         self.encoded_range_selection().is_some()
     }
 
     /// Returns whether this shape is one of the two default all-pool
-    /// projections that `ZSHRNG02` serves as zero-copy wire slices.
+    /// projections that `ZSHRNG01` serves as zero-copy wire slices.
     pub(crate) const fn is_default_shielded_shape(self) -> bool {
         matches!(self, Self::DEFAULT_RANGE | Self::DEFAULT_NULLIFIER_RANGE)
     }

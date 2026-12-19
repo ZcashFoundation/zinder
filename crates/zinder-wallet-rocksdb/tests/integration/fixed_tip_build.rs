@@ -1303,7 +1303,8 @@ fn a_wallet_store_recording_another_canonical_facts_digest_is_refused()
     let expected_source = outcome.report.canonical_source_identity();
     drop(outcome.store);
 
-    // Record facts digest 1, as a wallet built before version 2 would.
+    // Record an unsupported facts digest version to prove admission refuses it.
+    let unsupported_facts_digest = REQUIRED_CANONICAL_FACTS_DIGEST_VERSION + 1;
     {
         let families = rust_rocksdb::DB::list_cf(&rust_rocksdb::Options::default(), &wallet_path)?;
         let wallet =
@@ -1325,7 +1326,7 @@ fn a_wallet_store_recording_another_canonical_facts_digest_is_refused()
             facts_digest,
             REQUIRED_CANONICAL_FACTS_DIGEST_VERSION.to_be_bytes()
         );
-        facts_digest.copy_from_slice(&1_u16.to_be_bytes());
+        facts_digest.copy_from_slice(&unsupported_facts_digest.to_be_bytes());
         wallet.put(WALLET_STORE_CONTROL_KEY, control)?;
     }
 
@@ -1343,10 +1344,10 @@ fn a_wallet_store_recording_another_canonical_facts_digest_is_refused()
         Err(RocksDbWalletError::Contract(
             WalletProjectionContractError::CanonicalContractMismatch {
                 contract: "facts digest",
-                recorded: 1,
+                recorded,
                 canonical,
             }
-        )) if canonical == u64::from(canonical_facts_digest)
+        )) if recorded == u64::from(unsupported_facts_digest) && canonical == u64::from(canonical_facts_digest)
     ));
     Ok(())
 }

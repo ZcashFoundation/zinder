@@ -33,8 +33,8 @@ const STANDBY_URL: &str = "ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL";
 /// storage's rows, so reading the new storage under the old snapshot would
 /// show an empty ledger.
 const LEDGER_REWRITE: &str = "BEGIN;
-    TRUNCATE @schema@.schema_migrations;
-    INSERT INTO @schema@.schema_migrations (from_schema, to_schema, compat_floor, step_checksum)
+    TRUNCATE @schema@.schema_migrations_v1;
+    INSERT INTO @schema@.schema_migrations_v1 (from_schema, to_schema, compat_floor, step_checksum)
         VALUES (1, 2, 1, decode('@checksum@', 'hex'));
     COMMIT;";
 
@@ -359,7 +359,7 @@ impl Moment {
     const fn checkpoint(self) -> &'static str {
         match self {
             Self::BeforeTheLock => "snapshot",
-            Self::UnderTheLock => "schema_migrations",
+            Self::UnderTheLock => "schema_migrations_v1",
         }
     }
 
@@ -493,7 +493,7 @@ async fn wait_for_lock_conflict(
     lsn: &str,
     bound: Duration,
 ) -> eyre::Result<bool> {
-    let ledger = format!("{schema}.schema_migrations");
+    let ledger = format!("{schema}.schema_migrations_v1");
     tokio::time::timeout(bound, async {
         loop {
             let row = standby

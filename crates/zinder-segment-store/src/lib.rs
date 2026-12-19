@@ -1,6 +1,6 @@
 //! Content-addressed, immutable storage for sealed Zinder settled segment blobs.
 //!
-//! Each sealed `ZSHRNG02`, `ZSTSUP01`, or `ZSBLKB01` segment blob is stored
+//! Each sealed `ZSHRNG01`, `ZSTSUP01`, or `ZSBLKB01` segment blob is stored
 //! under `<hex[..2]>/<hex>.zseg` (optionally beneath an object prefix), where
 //! `<hex>` is the lowercase SHA-256 digest of its exact bytes.
 //!

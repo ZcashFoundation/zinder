@@ -1,4 +1,4 @@
-//! Performance gate for `ZSHRNG02` range projection over `#554`-shaped Mainnet ranges.
+//! Performance gate for `ZSHRNG01` range projection over `#554`-shaped Mainnet ranges.
 
 use std::{error::Error, path::PathBuf, time::Instant};
 
@@ -65,7 +65,7 @@ fn sapling_output(seed: u8) -> CompactSaplingOutput {
 }
 
 fn segment_path(dir: &TempDir, seg_idx: usize) -> PathBuf {
-    dir.path().join(format!("seg-{seg_idx:03}.zshrng02"))
+    dir.path().join(format!("seg-{seg_idx:03}.zshrng01"))
 }
 
 fn build_corpus_templates() -> (
@@ -251,7 +251,7 @@ fn z554_nullifier_projection_across_165k_blocks_stays_under_budget() -> TestOutc
     )]
     {
         eprintln!(
-            "zshrng02_perf blocks={} segments={} default_nf_ms={} orchard_nf_ms={} default_range_ms={} nf_all_bytes={} nf_orchard_bytes={} default_bytes={}",
+            "zshrng01_perf blocks={} segments={} default_nf_ms={} orchard_nf_ms={} default_range_ms={} nf_all_bytes={} nf_orchard_bytes={} default_bytes={}",
             TOTAL_BLOCKS,
             readers.len(),
             default_nf_ms,
@@ -333,7 +333,7 @@ fn unbounded_warm_cache_range_scan_preserves_residency_and_throughput() -> TestO
     )]
     {
         eprintln!(
-            "zshrng02_warm_cache segments={} blocks={} payload_bytes={} {first_pass_label}={first_pass_ms} warm_ms={warm_ms} calibrated={calibrated} {residency}",
+            "zshrng01_warm_cache segments={} blocks={} payload_bytes={} {first_pass_label}={first_pass_ms} warm_ms={warm_ms} calibrated={calibrated} {residency}",
             readers.len(),
             warm.0,
             warm.1,

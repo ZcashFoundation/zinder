@@ -1240,8 +1240,8 @@ mod tests {
         let facts = v7_replay_parity_fixture(height);
         let envelope = encode_canonical_block_replay(
             &facts,
-            CanonicalBlockReplayFormatVersion::V5,
-            CanonicalBlockFactsDigestVersion::V5,
+            CanonicalBlockReplayFormatVersion::V1,
+            CanonicalBlockFactsDigestVersion::V1,
         )
         .map_err(|err| {
             PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())

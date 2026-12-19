@@ -209,12 +209,12 @@ restrict_postgres_roles() {
   stop_zinder TERM
   sql "GRANT USAGE ON SCHEMA zinder_canonical TO zinder_writer, zinder_reader;
        GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA zinder_canonical TO zinder_writer;
-       REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON zinder_canonical.store_header, zinder_canonical.schema_migrations FROM zinder_writer;
+       REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON zinder_canonical.store_header_v1, zinder_canonical.schema_migrations_v1 FROM zinder_writer;
        GRANT SELECT ON ALL TABLES IN SCHEMA zinder_canonical TO zinder_reader;
        GRANT USAGE ON SCHEMA wallet TO zinder_writer, zinder_reader;
        GRANT SELECT ON ALL TABLES IN SCHEMA wallet TO zinder_reader;
        GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA wallet TO zinder_writer;
-       REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON wallet.store_header, wallet.schema_migrations FROM zinder_writer;"
+       REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON wallet.store_header_v1, wallet.schema_migrations_v1 FROM zinder_writer;"
   write_url=postgres://zinder_writer@127.0.0.1:26432/postgres
   export ZINDER_STORAGE__POSTGRES__READ_URL=postgres://zinder_reader@127.0.0.1:26432/postgres
   start_zinder "$old" 1-old-restricted
@@ -344,7 +344,7 @@ rehearse() {
     await_running 60 wallet_at_node_tip || fail "the released projector did not follow the node"
     await_running 60 serves_node_tip || fail "the released reader did not follow the node"
     commits=$(wallet_commits)
-  else canonical=$(dirname "$(find "$data" -name store-header.bin -path '*canonical*' | head -1)"); fi
+  else canonical=$(dirname "$(find "$data" -name store-header.v1.bin -path '*canonical*' | head -1)"); fi
   local tip derived_before rows total
   tip=$(served_tip)
   capture_reads "$tip" >"$work/$engine-reads-before.json"
@@ -385,7 +385,7 @@ rehearse() {
   if [[ "$engine" == postgres ]]; then
     await_running 60 wallet_at_node_tip || fail "the new projector did not follow the reorg"
     (($(wallet_commits) > commits && commits > 0)) || fail "the wallet was rebuilt"
-    [[ $(sql "SELECT identity, schema_version FROM wallet.store_header") == "wallet|2" ]] || fail "the wallet header does not record schema 2"
+    [[ $(sql "SELECT identity, schema_version FROM wallet.store_header_v1") == "wallet|2" ]] || fail "the wallet header does not record schema 2"
     say "the upgraded wallet followed the upgraded store without a rebuild"
   fi
   stop_zinder TERM
@@ -445,7 +445,7 @@ reader_unready() { ! curl -sf "$ops/readyz"; }
 # with a new identity, and a step in place keeps the one it has.
 derived_stores() {
   local header
-  find "$data" -name store-header.bin -not -path "$data/canonical/store-header.bin" | sort |
+  find "$data" -name store-header.v1.bin -not -path "$data/canonical/store-header.v1.bin" | sort |
     while read -r header; do
       printf '%s %s\n' "$(dirname "$header")" "$(cat "$(dirname "$header")/IDENTITY")"
     done

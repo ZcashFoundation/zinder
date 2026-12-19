@@ -899,7 +899,7 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         Ok(())
     }
 
-    /// Splices one `ZSHRNG02` `Slab 0` `CompactBlock` payload at `height` with this
+    /// Splices one `ZSHRNG01` `Slab 0` `CompactBlock` payload at `height` with this
     /// segment's Tag-1 transparent supplement into one gRPC-framed [`EncodedBlock`].
     ///
     /// # Errors
@@ -918,7 +918,7 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         })
     }
 
-    /// Splices a contiguous `ZSHRNG02` `Slab 0` payload slice starting at `start_height`
+    /// Splices a contiguous `ZSHRNG01` `Slab 0` payload slice starting at `start_height`
     /// into gRPC-framed [`EncodedBlock`] entries, decoding each touched chunk once.
     ///
     /// # Errors
@@ -957,7 +957,7 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
     }
 
     /// Convenience wrapper around [`Self::splice_range_wire`] accepting gRPC-framed
-    /// `ZSHRNG02` [`EncodedBlock`] slices directly.
+    /// `ZSHRNG01` [`EncodedBlock`] slices directly.
     ///
     /// # Errors
     ///
@@ -1145,7 +1145,7 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
     }
 
     /// Losslessly reconstructs one [`CompactBlock`] at `height` by combining
-    /// its `ZSHRNG02` `Slab 0` payload with this block's decoded supplement record.
+    /// its `ZSHRNG01` `Slab 0` payload with this block's decoded supplement record.
     ///
     /// # Errors
     ///

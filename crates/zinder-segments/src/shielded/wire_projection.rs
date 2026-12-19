@@ -1,4 +1,4 @@
-//! Zero-allocation protobuf wire projection and validation for `ZSHRNG02`.
+//! Zero-allocation protobuf wire projection and validation for `ZSHRNG01`.
 
 use prost::{
     Message,

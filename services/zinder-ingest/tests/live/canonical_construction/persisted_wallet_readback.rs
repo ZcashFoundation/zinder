@@ -18,7 +18,7 @@ const TRANSACTION_LOCATION_COLUMN_FAMILY: &str = "transaction_location";
 
 const BLOCK_HEADER_VALUE_LEN: usize = 184;
 const LIVE_TAIL_MAGIC: &[u8; 8] = b"ZSLVTL01";
-const LIVE_TAIL_FORMAT_VERSION_V1: u16 = 1;
+const LIVE_TAIL_FORMAT_VERSION: u16 = 1;
 const LIVE_TAIL_HEADER_MIN_LEN: usize = 123;
 const LIVE_TAIL_TRAILER_LEN: usize = 32;
 
@@ -243,7 +243,7 @@ fn load_segments_manifest_if_needed(
     let parsed: Value = serde_json::from_slice(&manifest_bytes)?;
     assert_eq!(
         parsed.get("schema_version").and_then(Value::as_u64),
-        Some(2)
+        Some(1)
     );
     Ok(Some(parsed))
 }
@@ -315,10 +315,7 @@ fn validate_sampled_live_tail_bytes(
         .get(8..10)
         .and_then(|slice| slice.try_into().ok())
         .ok_or_else(|| eyre!("missing live-tail version"))?;
-    assert_eq!(
-        u16::from_be_bytes(version_bytes),
-        LIVE_TAIL_FORMAT_VERSION_V1
-    );
+    assert_eq!(u16::from_be_bytes(version_bytes), LIVE_TAIL_FORMAT_VERSION);
     let row_height_bytes: [u8; 4] = live_tail_bytes
         .get(12..16)
         .and_then(|slice| slice.try_into().ok())
@@ -396,7 +393,7 @@ fn validate_sampled_settled_segment(
     let shielded_file = store_path
         .join("segments")
         .join("shielded")
-        .join(format!("{start_height:010}-{end_height:010}.zshrng02"));
+        .join(format!("{start_height:010}-{end_height:010}.zshrng01"));
     if !shielded_file.is_file() {
         return Err(eyre!(
             "missing settled shielded segment {}",

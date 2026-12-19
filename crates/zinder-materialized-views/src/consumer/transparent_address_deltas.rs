@@ -75,7 +75,7 @@ pub const TRANSPARENT_ADDRESS_DELTAS_CONSUMER_NAME: MaterializedViewConsumerName
 pub const TRANSPARENT_ADDRESS_DELTAS_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         TRANSPARENT_ADDRESS_DELTAS_CONSUMER_NAME,
-        2,
+        1,
         TRANSPARENT_ADDRESS_DELTAS_COLUMN_FAMILIES,
     )
     .with_height_undo_index(TRANSPARENT_ADDRESS_DELTAS_INDEX_COLUMN_FAMILY);

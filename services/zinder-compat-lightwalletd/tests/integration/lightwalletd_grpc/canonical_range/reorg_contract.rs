@@ -567,7 +567,7 @@ async fn assert_interleaved_reorg(settled: u32) -> Result<()> {
     )?;
     let segment = writer
         .canonical_primary_path()
-        .join("segments/shielded/0000000001-0000004096.zshrng02");
+        .join("segments/shielded/0000000001-0000004096.zshrng01");
     assert_eq!(segment.is_file(), settled == 4_096);
     let before = ReaderFixture::new(writer.serving_store_fixture()?)?;
     let mut endpoint = ReorgEndpoint::start(before.query.clone()).await?;

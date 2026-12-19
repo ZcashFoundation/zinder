@@ -134,7 +134,7 @@ the wallet's.
 | `zinder-client` | Remote-first Rust SDK for `zinder-query`. Published. |
 | `zinder-canonical-facts` | Canonical block facts, their digests, and the replay encoding that carries them between stores. |
 | `zinder-source` | Node adapters (`NodeSource`), node auth, and broadcast. The only path for node data. |
-| `zinder-segments` | Sans-I/O settled segment codecs (`ZSHRNG02`, `ZSTSUP01`, `ZSBLKB01`), byte-interval planners, SHA-256 authenticators, and portable `SegmentCatalog` (`wasm32`-compatible under `--no-default-features`). |
+| `zinder-segments` | Sans-I/O settled segment codecs (`ZSHRNG01`, `ZSTSUP01`, `ZSBLKB01`), byte-interval planners, SHA-256 authenticators, and portable `SegmentCatalog` (`wasm32`-compatible under `--no-default-features`). |
 | `zinder-store` | Canonical RocksDB store, epoch-bound readers, chain events, segment file and `fs-verity` I/O, and resource budgets. |
 | `zinder-wallet-projection` | Wallet store keys, values, projection rules, and the `LtHash16` commitment to the unspent set, independent of the storage engine. |
 | `zinder-wallet-rocksdb` | Wallet store construction, following, and secondaries on RocksDB. |

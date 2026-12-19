@@ -297,6 +297,155 @@ fn signature_and_paths_are_strict() -> TestResult {
     Ok(())
 }
 
+fn valid_v1_signed_manifest(
+    source: &RocksDbCanonicalStore,
+    activations: &NetworkUpgradeActivations,
+) -> EdgeSnapshotManifest {
+    let network = activations.network();
+    let genesis = || BlockId::new(BlockHeight::new(0), network.genesis_hash()).into();
+    let shielded_segment = format!("{SEGMENTS_DIR_NAME}/shielded/0000000000-0000000000.zshrng01");
+    let files = [
+        "CURRENT",
+        "MANIFEST-00001",
+        CANONICAL_CONSTRUCTION_MANIFEST_FILE_NAME,
+        crate::SEGMENTS_MANIFEST_FILE_NAME,
+        STORE_HEADER_FILE_NAME,
+        shielded_segment.as_str(),
+    ];
+    EdgeSnapshotManifest {
+        format: FORMAT.into(),
+        anchors: ManifestAnchors {
+            canonical_schema_version: 1,
+            network_id: network.id(),
+            genesis_hash: network.genesis_hash().as_bytes(),
+            activation_fingerprint: activations
+                .fingerprint(NetworkUpgradeActivationsFingerprintVersion::CURRENT)
+                .as_bytes(),
+            raw_blob_retention: source.raw_blob_retention(),
+            light_client_proofs: source.light_client_proofs(),
+            reorg_window_blocks: source.reorg_policy().reorg_window_blocks(),
+            history_floor: genesis(),
+            snapshot: genesis(),
+            trees: [None, None, None],
+        },
+        files: files
+            .into_iter()
+            .map(|name| SnapshotFile {
+                path: format!("{CANONICAL}/{name}"),
+                bytes: 0,
+                sha256: [0; 32],
+            })
+            .collect(),
+    }
+}
+
+fn assert_manifest_refused_before_staging(
+    root: &Path,
+    publisher: &Ed25519KeyPair,
+    config: &EdgeSnapshotStoreConfig<'_>,
+    (label, manifest, expected_reason): (&str, &EdgeSnapshotManifest, &str),
+) -> TestResult {
+    manifest.validate_store_config(config)?;
+    assert!(
+        matches!(
+            manifest.validate_inventory(),
+            Err(EdgeSnapshotError::Refused(reason)) if reason.contains(expected_reason)
+        ),
+        "{label}: expected refusal containing {expected_reason:?}"
+    );
+
+    let keys = [publisher.public_key().as_ref().try_into()?];
+    let bundle = root.join(format!("bundle-{label}"));
+    fs::create_dir(&bundle)?;
+    let manifest_bytes = serde_json::to_vec(manifest)?;
+    fs::write(bundle.join(MANIFEST_FILE), &manifest_bytes)?;
+    fs::write(
+        bundle.join(SIGNATURE_FILE),
+        publisher.sign(&signature_message(&manifest_bytes)).as_ref(),
+    )?;
+
+    let target = root.join(format!("restored-{label}"));
+    let destination = EdgeSnapshotDestination::reserve(&target, false)?;
+    let input = EdgeSnapshotBootstrap {
+        source: &bundle,
+        trusted_keys: &keys,
+        spot_check_blocks: DEFAULT_SPOT_CHECK_BLOCKS,
+    };
+    let stage = &destination.stage.path;
+    let failure = stage_files(&input, stage, config);
+    assert!(
+        matches!(failure, Err(EdgeSnapshotError::Refused(_))),
+        "{label}: {:?}",
+        failure.err()
+    );
+    let entries: Vec<_> = fs::read_dir(stage)?
+        .map(|entry| entry.map(|e| e.file_name()))
+        .collect::<io::Result<_>>()?;
+    assert_eq!(entries, [WORKSPACE_MARKER], "{label}");
+    assert!(!target.exists(), "{label}");
+    Ok(())
+}
+
+#[test]
+fn pre_baseline_signed_manifest_is_rejected_before_staging_copies_files() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (_source_directory, source) = admitted_source()?;
+    let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+        .map_err(|_| "key generation failed")?;
+    let publisher = Ed25519KeyPair::from_pkcs8(key.as_ref()).map_err(|_| "key parsing failed")?;
+    let activations = source
+        .network_upgrade_activations()
+        .ok_or("missing schedule")?
+        .clone();
+    let config = EdgeSnapshotStoreConfig {
+        activations: &activations,
+        raw_blob_retention: source.raw_blob_retention(),
+        light_client_proofs: source.light_client_proofs(),
+        reorg_policy: source.reorg_policy(),
+        required_first_available_height: BlockHeight::new(u32::MAX),
+        resource_budget: RocksDbResourceBudget::for_local_tests(),
+    };
+    let baseline = valid_v1_signed_manifest(&source, &activations);
+    baseline.validate_inventory()?;
+    baseline.validate_store_config(&config)?;
+
+    let mut with_legacy_header = valid_v1_signed_manifest(&source, &activations);
+    with_legacy_header.files.push(SnapshotFile {
+        path: format!("{CANONICAL}/store-header.bin"),
+        bytes: 0,
+        sha256: [0; 32],
+    });
+    let mut with_legacy_segment = valid_v1_signed_manifest(&source, &activations);
+    let old_segment =
+        format!("{CANONICAL}/{SEGMENTS_DIR_NAME}/shielded/0000000000-0000000000.zshrng01");
+    let legacy_segment =
+        format!("{CANONICAL}/{SEGMENTS_DIR_NAME}/shielded/0000000000-0000000000.zshrng02");
+    for file in &mut with_legacy_segment.files {
+        if file.path == old_segment {
+            file.path.clone_from(&legacy_segment);
+        }
+    }
+    let mut missing_v1_header = baseline;
+    let v1_header = format!("{CANONICAL}/{STORE_HEADER_FILE_NAME}");
+    missing_v1_header
+        .files
+        .retain(|file| file.path != v1_header);
+
+    for (label, manifest, expected_reason) in [
+        ("legacy-header", with_legacy_header, "unexpected"),
+        ("legacy-segment", with_legacy_segment, "unexpected"),
+        ("missing-v1-header", missing_v1_header, "incomplete"),
+    ] {
+        assert_manifest_refused_before_staging(
+            root.path(),
+            &publisher,
+            &config,
+            (label, &manifest, expected_reason),
+        )?;
+    }
+    Ok(())
+}
+
 #[test]
 fn reservation_refuses_occupied_target_or_staging_workspace() -> TestResult {
     let root = tempfile::tempdir()?;
@@ -897,7 +1046,7 @@ fn export_refuses_a_kernel_verified_stride_whose_payload_disagrees_with_its_inde
     }
     let shielded = segments
         .iter()
-        .find(|segment| fs::read(segment).is_ok_and(|bytes| bytes.starts_with(b"ZSHRNG02")))
+        .find(|segment| fs::read(segment).is_ok_and(|bytes| bytes.starts_with(b"ZSHRNG01")))
         .ok_or("the source sealed no shielded segment")?;
     // An interior block's payload, between the header's slab and row index
     // offsets, which admission reads only when it streams the stride.

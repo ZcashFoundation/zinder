@@ -71,12 +71,10 @@ are optional explorer aggregates. Use `canonical`, `wallet projection`, and
 
 Native services advertise network contract revision 1. Store admission checks
 the [canonical schema](storage-backend.md#schema-admission) independently.
-Every store schema starts at 1 and only increases.
-The canonical replay format (`CanonicalBlockReplayFormatVersion`, currently 5)
-and the facts digest (`CanonicalBlockFactsDigestVersion`, currently 5) have
-their own versions.
-They keep their numbers when store schemas reset, because digests and exported
-artifacts carry them and a retired number is never reused.
+Every store schema and every stored or exported format version starts at 1
+and only increases. The canonical replay format
+(`CanonicalBlockReplayFormatVersion`, currently 1) and the facts digest
+(`CanonicalBlockFactsDigestVersion`, currently 1) have their own versions.
 
 ### Serving
 

@@ -31,10 +31,10 @@ const STEP_CHECKSUM_HEX: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
 /// The owner's header table and ledger, without constraints so fixtures can
 /// record values a correct owner never writes.
 const OWNER_TABLES: &str = "CREATE SCHEMA {schema};
-    CREATE TABLE {schema}.store_header (
+    CREATE TABLE {schema}.store_header_v1 (
         id SMALLINT, identity TEXT, network TEXT, schema_version INT4, compat_floor INT4
     );
-    CREATE TABLE {schema}.schema_migrations (
+    CREATE TABLE {schema}.schema_migrations_v1 (
         from_schema INT4, to_schema INT4, compat_floor INT4, step_checksum BYTEA,
         step_compatibility TEXT, completed_units INT8, total_units INT8,
         started_at TIMESTAMPTZ DEFAULT now(), finished_at TIMESTAMPTZ
@@ -108,7 +108,7 @@ impl Inspection {
     async fn provision_header(&self, network: &str, schema: i32, floor: i32) -> Result<()> {
         self.owner_sql(OWNER_TABLES).await?;
         self.owner_sql(&format!(
-            "INSERT INTO {{schema}}.store_header VALUES (1, 'canonical', '{network}', {schema}, {floor})"
+            "INSERT INTO {{schema}}.store_header_v1 VALUES (1, 'canonical', '{network}', {schema}, {floor})"
         ))
         .await?;
         self.grant_reader().await
@@ -371,7 +371,7 @@ async fn store_without_a_header_is_refused_and_names_no_command() -> Result<()> 
     let inspection = Inspection::setup().await?;
     seed_canonical_store(&inspection.harness, &WalletFixture::build()?).await?;
     inspection
-        .owner_sql("DROP TABLE {schema}.store_header, {schema}.schema_migrations")
+        .owner_sql("DROP TABLE {schema}.store_header_v1, {schema}.schema_migrations_v1")
         .await?;
     inspection.grant_reader().await?;
     let inspected = inspection.inspect_unchanged().await?;
@@ -406,7 +406,7 @@ async fn recorded_step_routes_to_the_owner_and_names_no_command() -> Result<()> 
     inspection.provision_header(REGTEST, 1, 1).await?;
     inspection
         .owner_sql(&format!(
-            "INSERT INTO {{schema}}.schema_migrations \
+            "INSERT INTO {{schema}}.schema_migrations_v1 \
              (from_schema, to_schema, compat_floor, step_checksum, step_compatibility) \
              VALUES (1, 2, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'), 'blocking')"
         ))
@@ -438,7 +438,7 @@ async fn recorded_step_routes_to_the_owner_and_names_no_command() -> Result<()> 
     // The same step recorded as online lets readers admitted at its source
     // keep serving.
     inspection
-        .owner_sql("UPDATE {schema}.schema_migrations SET step_compatibility = 'online'")
+        .owner_sql("UPDATE {schema}.schema_migrations_v1 SET step_compatibility = 'online'")
         .await?;
     let inspected = inspection.inspect_unchanged().await?;
     let (status, plan) = (&inspected.json, &inspected.plan);
@@ -457,7 +457,7 @@ async fn recorded_step_routes_to_the_owner_and_names_no_command() -> Result<()> 
     for class in ["NULL", "'Online'"] {
         inspection
             .owner_sql(&format!(
-                "UPDATE {{schema}}.schema_migrations SET step_compatibility = {class}"
+                "UPDATE {{schema}}.schema_migrations_v1 SET step_compatibility = {class}"
             ))
             .await?;
         let inspected = inspection.inspect_unchanged().await?;
@@ -481,7 +481,7 @@ async fn baseline_header_opens_and_other_networks_are_refused() -> Result<()> {
     assert_eq!(field(status, "/outcome")?, "open");
 
     inspection
-        .owner_sql("UPDATE {schema}.store_header SET network = 'zcash-testnet'")
+        .owner_sql("UPDATE {schema}.store_header_v1 SET network = 'zcash-testnet'")
         .await?;
     let inspected = inspection.inspect_unchanged().await?;
     let status = &inspected.json;
@@ -491,13 +491,13 @@ async fn baseline_header_opens_and_other_networks_are_refused() -> Result<()> {
 
     inspection
         .owner_sql(&format!(
-            "UPDATE {{schema}}.store_header SET network = '{REGTEST}', \
+            "UPDATE {{schema}}.store_header_v1 SET network = '{REGTEST}', \
              schema_version = 3, compat_floor = 2"
         ))
         .await?;
     inspection
         .owner_sql(&format!(
-            "INSERT INTO {{schema}}.schema_migrations \
+            "INSERT INTO {{schema}}.schema_migrations_v1 \
              (from_schema, to_schema, compat_floor, step_checksum, step_compatibility, \
               finished_at) VALUES \
              (1, 2, 2, decode('{STEP_CHECKSUM_HEX}', 'hex'), 'blocking', now()), \
@@ -601,7 +601,7 @@ async fn recorded_step_that_skips_a_schema_is_refused_with_journal_recovery() ->
     inspection.provision_header(REGTEST, 1, 1).await?;
     inspection
         .owner_sql(&format!(
-            "INSERT INTO {{schema}}.schema_migrations \
+            "INSERT INTO {{schema}}.schema_migrations_v1 \
              (from_schema, to_schema, compat_floor, step_checksum, step_compatibility) \
              VALUES (1, 3, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'), 'blocking')"
         ))
@@ -633,20 +633,20 @@ async fn defective_header_naming_another_lineage_or_network_is_refused_as_foreig
     // An unfinished step: the foreign refusal comes before the journal.
     inspection
         .owner_sql(&format!(
-            "INSERT INTO {{schema}}.schema_migrations \
+            "INSERT INTO {{schema}}.schema_migrations_v1 \
              (from_schema, to_schema, compat_floor, step_checksum, step_compatibility) \
              VALUES (1, 2, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'), 'blocking')"
         ))
         .await?;
     let cases = [
         (
-            "UPDATE {schema}.store_header SET identity = 'wallet', schema_version = 0",
+            "UPDATE {schema}.store_header_v1 SET identity = 'wallet', schema_version = 0",
             "STORE_IDENTITY_MISMATCH",
             json!({ "found": "wallet" }),
             "Reason:      the store is a wallet store",
         ),
         (
-            "UPDATE {schema}.store_header SET identity = 'canonical', schema_version = 1, \
+            "UPDATE {schema}.store_header_v1 SET identity = 'canonical', schema_version = 1, \
              network = 'zcash-testnet', compat_floor = 2",
             "CHAIN_EPOCH_NETWORK_MISMATCH",
             json!({ "found": "zcash-testnet" }),
@@ -697,7 +697,7 @@ async fn one_x_schema_without_its_header_row_is_missing_its_header() -> Result<(
     inspection.owner_sql(OWNER_TABLES).await?;
     inspection
         .owner_sql(&format!(
-            "INSERT INTO {{schema}}.schema_migrations \
+            "INSERT INTO {{schema}}.schema_migrations_v1 \
              (from_schema, to_schema, compat_floor, step_checksum, step_compatibility) \
              VALUES (1, 2, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'), 'blocking')"
         ))
@@ -756,7 +756,7 @@ async fn existing_schema_without_usage_fails_closed() -> Result<()> {
     inspection.owner_sql(OWNER_TABLES).await?;
     inspection
         .owner_sql(&format!(
-            "INSERT INTO {{schema}}.store_header VALUES (1, 'canonical', '{REGTEST}', 1, 1); \
+            "INSERT INTO {{schema}}.store_header_v1 VALUES (1, 'canonical', '{REGTEST}', 1, 1); \
              GRANT SELECT ON ALL TABLES IN SCHEMA {{schema}} TO {role}",
             role = inspection.reader_role
         ))
@@ -776,11 +776,11 @@ async fn row_level_security_on_the_reader_fails_closed() -> Result<()> {
     inspection.provision_header(REGTEST, 1, 1).await?;
     inspection
         .owner_sql(&format!(
-            "INSERT INTO {{schema}}.schema_migrations \
+            "INSERT INTO {{schema}}.schema_migrations_v1 \
              (from_schema, to_schema, compat_floor, step_checksum, step_compatibility) \
              VALUES (1, 2, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'), 'blocking'); \
-             ALTER TABLE {{schema}}.schema_migrations ENABLE ROW LEVEL SECURITY; \
-             CREATE POLICY finished_only ON {{schema}}.schema_migrations \
+             ALTER TABLE {{schema}}.schema_migrations_v1 ENABLE ROW LEVEL SECURITY; \
+             CREATE POLICY finished_only ON {{schema}}.schema_migrations_v1 \
              FOR SELECT TO {role} USING (finished_at IS NOT NULL)",
             role = inspection.reader_role
         ))
@@ -788,7 +788,7 @@ async fn row_level_security_on_the_reader_fails_closed() -> Result<()> {
     // The policy would hide the unfinished step and report the store open.
     fails_closed(&inspection).await?;
     inspection
-        .owner_sql("ALTER TABLE {schema}.schema_migrations DISABLE ROW LEVEL SECURITY")
+        .owner_sql("ALTER TABLE {schema}.schema_migrations_v1 DISABLE ROW LEVEL SECURITY")
         .await?;
     let inspected = inspection.inspect_unchanged().await?;
     assert_eq!(field(&inspected.json, "/code")?, "MIGRATION_IN_PROGRESS");
@@ -940,7 +940,7 @@ async fn apply_upgrades_the_canonical_store_and_then_the_wallet_schema() -> Resu
     let applied = |output: Output| -> Result<String> { Ok(String::from_utf8(succeeded(output)?)?) };
     let unchanged = "The canonical store needs no upgrade.\nThe wallet schema needs no upgrade.\n";
     let schemas = "SELECT c.schema_version::int8 * 10 + w.schema_version \
-                   FROM {schema}.store_header c, {wallet}.store_header w";
+                   FROM {schema}.store_header_v1 c, {wallet}.store_header_v1 w";
 
     if cfg!(zinder_migration_rehearsal) {
         // Both stores as the released binary builds them: without the
@@ -948,8 +948,8 @@ async fn apply_upgrades_the_canonical_store_and_then_the_wallet_schema() -> Resu
         inspection
             .owner_sql(&format!(
                 "DROP TABLE {{schema}}.rehearsal_block_summary, {wallet}.rehearsal_settled_block;
-                 UPDATE {{schema}}.store_header SET schema_version = 1, compat_floor = 1;
-                 UPDATE {wallet}.store_header SET schema_version = 1, compat_floor = 1;",
+                 UPDATE {{schema}}.store_header_v1 SET schema_version = 1, compat_floor = 1;
+                 UPDATE {wallet}.store_header_v1 SET schema_version = 1, compat_floor = 1;",
                 wallet = inspection.harness.wallet_schema
             ))
             .await?;
@@ -973,9 +973,9 @@ async fn apply_upgrades_the_canonical_store_and_then_the_wallet_schema() -> Resu
         assert_eq!(
             inspection
                 .owner_number(
-                    "SELECT (SELECT count(*) FROM {schema}.schema_migrations \
+                    "SELECT (SELECT count(*) FROM {schema}.schema_migrations_v1 \
                              WHERE finished_at IS NOT NULL) * 10 \
-                          + (SELECT count(*) FROM {wallet}.schema_migrations \
+                          + (SELECT count(*) FROM {wallet}.schema_migrations_v1 \
                              WHERE finished_at IS NOT NULL)"
                 )
                 .await?,

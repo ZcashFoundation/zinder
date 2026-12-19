@@ -277,7 +277,7 @@ pub trait CanonicalReader: Send + Sync + 'static {
     ) -> Result<Option<CompactBlock>, StorageReadError>;
 
     /// Reads one wire-encoded unary compact block at `height` directly from canonical
-    /// `ZSHRNG02` + `ZSTSUP01` or `live_tail_block` when supported.
+    /// `ZSHRNG01` + `ZSTSUP01` or `live_tail_block` when supported.
     async fn encoded_compact_block_at(
         &self,
         _height: BlockHeight,
@@ -330,7 +330,7 @@ pub trait CanonicalReader: Send + Sync + 'static {
     ) -> Result<Vec<CompactBlock>, StorageReadError>;
 
     /// Reads encoded compact-block wire payloads or pre-batched frames directly from canonical
-    /// `ZSHRNG02` settled segments and `live_tail_block` up to `request.max_bytes`, keeping at
+    /// `ZSHRNG01` settled segments and `live_tail_block` up to `request.max_bytes`, keeping at
     /// least one block.
     ///
     /// Readers without segment wire framing return `Ok(None)` so adapters can fall back to

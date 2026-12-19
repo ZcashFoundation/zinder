@@ -1,5 +1,5 @@
 //! Lifecycle, manifest, snapshot, and lazy shared reader cache for
-//! canonical store settled segments (`ZSHRNG02`, `ZSTSUP01`, and `ZSBLKB01`).
+//! canonical store settled segments (`ZSHRNG01`, `ZSTSUP01`, and `ZSBLKB01`).
 
 pub(crate) mod cache;
 pub(crate) mod deferred_payload_scan;

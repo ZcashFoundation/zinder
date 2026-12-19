@@ -47,16 +47,15 @@ use crate::{
 use super::settled_segments::{ByteReader, SettledSegmentsError, push_len_prefixed_bytes};
 
 /// Binary format version for encoded [`LiveTailBlockRecord`] (`ZSLVTL01`) blobs.
-pub(crate) const LIVE_TAIL_RECORD_VERSION: u16 = 3;
+pub(crate) const LIVE_TAIL_RECORD_VERSION: u16 = 1;
 /// Binary format version for encoded [`LiveTailRawBlock`] (`ZSLVRB01`) blobs.
-pub(crate) const LIVE_TAIL_RAW_BLOCK_VERSION_V1: u16 = 1;
+pub(crate) const LIVE_TAIL_RAW_BLOCK_VERSION: u16 = 1;
 
 const LIVE_TAIL_MAGIC: &[u8; 8] = b"ZSLVTL01";
 const LIVE_TAIL_FLAG_SUPPLEMENT: u8 = 1 << 0;
 const LIVE_TAIL_FLAG_CANONICAL_FACTS: u8 = 1 << 1;
-// Bit 2 is reserved.
-const LIVE_TAIL_FLAG_HAS_PQ_TRANSPARENT: u8 = 1 << 3;
-const LIVE_TAIL_FLAG_HAS_WIDE_FEE: u8 = 1 << 4;
+const LIVE_TAIL_FLAG_HAS_PQ_TRANSPARENT: u8 = 1 << 2;
+const LIVE_TAIL_FLAG_HAS_WIDE_FEE: u8 = 1 << 3;
 const LIVE_TAIL_KNOWN_FLAGS: u8 = LIVE_TAIL_FLAG_SUPPLEMENT
     | LIVE_TAIL_FLAG_CANONICAL_FACTS
     | LIVE_TAIL_FLAG_HAS_PQ_TRANSPARENT
@@ -298,7 +297,7 @@ impl LiveTailRawBlock {
         }
         let mut out = Vec::with_capacity(capacity);
         out.extend_from_slice(LIVE_TAIL_RAW_BLOCK_MAGIC);
-        out.extend_from_slice(&LIVE_TAIL_RAW_BLOCK_VERSION_V1.to_be_bytes());
+        out.extend_from_slice(&LIVE_TAIL_RAW_BLOCK_VERSION.to_be_bytes());
         out.extend_from_slice(&0_u16.to_be_bytes());
         encode_raw_block_body(&mut out, self)?;
         let digest: [u8; 32] = Sha256::digest(&out).into();
@@ -333,7 +332,7 @@ impl LiveTailRawBlock {
             ));
         }
         let version = cursor.read_u16_be("live_tail_raw.version")?;
-        if version != LIVE_TAIL_RAW_BLOCK_VERSION_V1 {
+        if version != LIVE_TAIL_RAW_BLOCK_VERSION {
             return Err(SettledSegmentsError::InvalidFormat(format!(
                 "unsupported live-tail raw block version {version}"
             )));
@@ -2976,7 +2975,7 @@ mod tests {
             sup_meta.transactions[0].explicit_transparent_facts.as_ref(),
         )?;
         assert_eq!(raw_explicit[0], 1);
-        assert_eq!(raw_explicit[1], 2);
+        assert_eq!(raw_explicit[1], 1);
         let mut cursor = ByteReader::new(&raw_explicit);
         let roundtrip: Option<ExplicitTransparentFacts> =
             decode_explicit_transparent_facts(&mut cursor, false)?;
@@ -2984,7 +2983,7 @@ mod tests {
             roundtrip,
             sup_meta.transactions[0].explicit_transparent_facts
         );
-        raw_explicit[1] = 1;
+        raw_explicit[1] = 2;
         let mut bad_cursor = ByteReader::new(&raw_explicit);
         assert!(decode_explicit_transparent_facts(&mut bad_cursor, false).is_err());
 
@@ -3074,7 +3073,7 @@ mod tests {
             &mut raw_explicit,
             transaction.explicit_transparent_facts.as_ref(),
         )?;
-        assert_eq!(raw_explicit.get(1), Some(&2));
+        assert_eq!(raw_explicit.get(1), Some(&1));
         let mut cursor = ByteReader::new(&raw_explicit);
         assert_eq!(
             decode_explicit_transparent_facts(&mut cursor, true)?,
@@ -3421,7 +3420,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_shielded_and_pq_coinbase_with_unknown_fee_survives_tag1_and_live_tail_v3()
+    fn mixed_shielded_and_pq_coinbase_with_unknown_fee_survives_tag1_and_live_tail_v1()
     -> Result<(), Box<dyn std::error::Error>> {
         use zinder_core::{CompactSaplingOutput, PostQuantumOutput};
 

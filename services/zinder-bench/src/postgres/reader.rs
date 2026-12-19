@@ -192,7 +192,7 @@ pub struct ValidationExpectations {
 pub struct PersistedValidationSummary {
     /// Confirmed canonical sequence digest hex matching `schema_meta`.
     pub observed_sequence_digest_hex: String,
-    /// Number of settled blocks reconstructed from `ZSHRNG02` + `ZSTSUP01`.
+    /// Number of settled blocks reconstructed from `ZSHRNG01` + `ZSTSUP01`.
     pub settled_blocks_verified: u64,
     /// Number of live-tail blocks verified from `canonical_live_tail`.
     pub live_tail_blocks_verified: u64,
@@ -1069,7 +1069,7 @@ pub(super) fn parse_segment_descriptor(
     parse_segment_catalog_row(row)?.load_descriptor(store)
 }
 
-/// Validates persisted metadata, bounded live tail, settled segments (`ZSHRNG02`,
+/// Validates persisted metadata, bounded live tail, settled segments (`ZSHRNG01`,
 /// `ZSTSUP01`, optional `ZSBLKB01`), and the full `CanonicalBlockFactsSequenceDigest`
 /// oracle over a fresh read-only connection.
 ///

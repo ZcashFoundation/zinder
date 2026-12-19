@@ -1,4 +1,4 @@
-//! Sans-I/O range planner, verifier, and decoder for `ZSHRNG02` segments.
+//! Sans-I/O range planner, verifier, and decoder for `ZSHRNG01` segments.
 
 use std::{ops::Range, sync::Arc, time::Duration};
 
@@ -25,14 +25,14 @@ use super::{
     },
 };
 
-/// Reusable scratch buffers for sans-I/O and buffered `ZSHRNG02` projection.
+/// Reusable scratch buffers for sans-I/O and buffered `ZSHRNG01` projection.
 #[derive(Debug, Default)]
 pub struct ShieldedReadScratch {
     projected_frame: Vec<u8>,
     tx_scratch: Vec<u8>,
 }
 
-/// On-disk slice of raw `80`-byte `ZSHRNG02` row index entries paired with its
+/// On-disk slice of raw `80`-byte `ZSHRNG01` row index entries paired with its
 /// byte offset inside the segment.
 #[derive(Clone, Copy, Debug)]
 pub struct ShieldedIndexSlice<'a> {
@@ -50,7 +50,7 @@ impl<'a> ShieldedIndexSlice<'a> {
     }
 }
 
-/// Authenticated view over raw on-disk `ZSHRNG02` row index entries.
+/// Authenticated view over raw on-disk `ZSHRNG01` row index entries.
 ///
 /// Under [`IndexPageIntegrity::PortablePageDigests`], constructing this value
 /// verifies every covered `64`-row page once against the segment's in-memory
@@ -185,7 +185,7 @@ impl ShieldedBlocksAccumulator {
     }
 }
 
-/// Byte budget and oversized-first-block policy for bounded `ZSHRNG02` plans.
+/// Byte budget and oversized-first-block policy for bounded `ZSHRNG01` plans.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ShieldedRangeByteBudget {
     /// Maximum cumulative `native_bytes` across selected blocks.
@@ -196,7 +196,7 @@ pub struct ShieldedRangeByteBudget {
     pub enforce_wire_fee_limit: bool,
 }
 
-/// Request parameters for streaming a `ZSHRNG02` height range into [`EncodedBlockBatcher`].
+/// Request parameters for streaming a `ZSHRNG01` height range into [`EncodedBlockBatcher`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ShieldedBatchReadRequest {
     /// Inclusive height range inside the segment.
@@ -209,7 +209,7 @@ pub struct ShieldedBatchReadRequest {
     pub enforce_wire_fee_limit: bool,
 }
 
-/// Request parameters for bounded `ZSHRNG02` streaming into [`EncodedBlockBatcher`].
+/// Request parameters for bounded `ZSHRNG01` streaming into [`EncodedBlockBatcher`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ShieldedBoundedBatchReadRequest {
     /// Inclusive candidate height range inside the segment.
@@ -290,7 +290,7 @@ impl ShieldedReadStep {
     }
 }
 
-/// Ordered sequence of sans-I/O read steps for one `ZSHRNG02` range query.
+/// Ordered sequence of sans-I/O read steps for one `ZSHRNG01` range query.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ShieldedRangePlan {
     steps: Vec<ShieldedReadStep>,
@@ -349,7 +349,7 @@ enum PayloadVerificationState {
     Deferred,
 }
 
-/// Compact in-memory `ZSHRNG02` index (`12 B/block` externally authenticated,
+/// Compact in-memory `ZSHRNG01` index (`12 B/block` externally authenticated,
 /// `12.5 B/block` portable) supporting sans-I/O range planning and verification.
 pub struct SettledShieldedSegmentIndex {
     identity: ShieldedSegmentIdentity,
@@ -391,7 +391,7 @@ impl SettledShieldedSegmentIndex {
         Ok(index)
     }
 
-    /// Authenticates and decodes a `ZSHRNG02` header, raw `80`-byte row index, and
+    /// Authenticates and decodes a `ZSHRNG01` header, raw `80`-byte row index, and
     /// trailing `32`-byte SHA-256 trailer in `O(index)` without reading `Slab 0`,
     /// pinning every `64`-row page with portable SHA-256 digests.
     ///
@@ -414,7 +414,7 @@ impl SettledShieldedSegmentIndex {
         )
     }
 
-    /// Authenticates and decodes a `ZSHRNG02` header, raw `80`-byte row index, and
+    /// Authenticates and decodes a `ZSHRNG01` header, raw `80`-byte row index, and
     /// trailing `32`-byte SHA-256 trailer with an explicit [`IndexPageIntegrity`] policy.
     ///
     /// # Errors

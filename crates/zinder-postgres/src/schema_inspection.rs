@@ -107,11 +107,16 @@ const PIN_INSPECTION_SETTINGS: &str = "SET LOCAL search_path = pg_catalog, pg_te
 
 /// The owner-provisioned single-row table holding a 1.x store's frozen
 /// header, separate from the writer's control records.
-pub(crate) const HEADER_TABLE: &str = "store_header";
+///
+/// This name and [`LEDGER_TABLE`] identify a 1.x store: their `v1` is the
+/// version of each table's frozen shape, which every 1.x release reads. A
+/// schema with neither relation holds no 1.x store, so one written before
+/// the 1.x baseline is unrecognized.
+pub(crate) const HEADER_TABLE: &str = "store_header_v1";
 
 /// The owner's ledger of schema steps; a row with no `finished_at` is the
 /// unfinished step that fences every normal open.
-pub(crate) const LEDGER_TABLE: &str = "schema_migrations";
+pub(crate) const LEDGER_TABLE: &str = "schema_migrations_v1";
 
 /// Columns the frozen header table must have, by name and catalog type.
 /// Further columns are a newer release's compatible additions and are kept.
@@ -1673,16 +1678,16 @@ mod tests {
             &format!(
                 "DROP SCHEMA IF EXISTS {schema} CASCADE;
                  CREATE SCHEMA {schema};
-                 CREATE TABLE {schema}.store_header (
+                 CREATE TABLE {schema}.store_header_v1 (
                      id SMALLINT, identity TEXT, network TEXT,
                      schema_version INT4, compat_floor INT4
                  );
-                 CREATE TABLE {schema}.schema_migrations (
+                 CREATE TABLE {schema}.schema_migrations_v1 (
                      from_schema INT4, to_schema INT4, step_compatibility TEXT,
                      finished_at TIMESTAMPTZ, compat_floor INT4,
                      step_checksum BYTEA, completed_units INT8, total_units INT8
                  );
-                 INSERT INTO {schema}.store_header VALUES (1, 'canonical', '{network}', 1, 1);
+                 INSERT INTO {schema}.store_header_v1 VALUES (1, 'canonical', '{network}', 1, 1);
                  SET quote_all_identifiers = on;"
             ),
         )
@@ -1798,16 +1803,16 @@ mod tests {
         multibyte: i32,
     ) -> eyre::Result<Result<StoreObservation, PostgresStoreError>> {
         let tables = format!(
-            "CREATE TABLE {schema}.store_header (
+            "CREATE TABLE {schema}.store_header_v1 (
                  id SMALLINT, identity TEXT, network TEXT,
                  schema_version INT4 DEFAULT 1, compat_floor INT4 DEFAULT 1
              );
-             INSERT INTO {schema}.store_header (identity, network) VALUES {rows};"
+             INSERT INTO {schema}.store_header_v1 (identity, network) VALUES {rows};"
         );
         let check = format!(
             "SELECT coalesce(sum(octet_length(identity) - length(identity) \
                                  + octet_length(network) - length(network)), 0)::int4 \
-             FROM {schema}.store_header"
+             FROM {schema}.store_header_v1"
         );
         inspect_in_latin1(pool, schema, &tables, (&check, multibyte)).await
     }
@@ -1907,25 +1912,25 @@ mod tests {
     ) -> eyre::Result<Result<StoreObservation, PostgresStoreError>> {
         let network = zinder_core::wire::encode_zinder_native_chain_name(Network::ZcashRegtest);
         let tables = format!(
-            "CREATE TABLE {schema}.store_header (
+            "CREATE TABLE {schema}.store_header_v1 (
                  id SMALLINT, identity TEXT, network TEXT,
                  schema_version INT4, compat_floor INT4
              );
-             CREATE TABLE {schema}.schema_migrations (
+             CREATE TABLE {schema}.schema_migrations_v1 (
                  from_schema INT4, to_schema INT4, step_compatibility TEXT,
                  finished_at TIMESTAMPTZ, compat_floor INT4 DEFAULT 1,
                  step_checksum BYTEA DEFAULT decode(repeat('07', 32), 'hex'),
                  completed_units INT8, total_units INT8
              );
-             INSERT INTO {schema}.store_header VALUES (1, 'canonical', '{network}', 2, 1);
-             INSERT INTO {schema}.schema_migrations
+             INSERT INTO {schema}.store_header_v1 VALUES (1, 'canonical', '{network}', 2, 1);
+             INSERT INTO {schema}.schema_migrations_v1
                  (from_schema, to_schema, step_compatibility, finished_at)
                  VALUES ({first}), ({second});"
         );
         let check = format!(
             "SELECT coalesce(sum(octet_length(step_compatibility) \
                                  - length(step_compatibility)), 0)::int4 \
-             FROM {schema}.schema_migrations"
+             FROM {schema}.schema_migrations_v1"
         );
         inspect_in_latin1(pool, schema, &tables, (&check, multibyte)).await
     }

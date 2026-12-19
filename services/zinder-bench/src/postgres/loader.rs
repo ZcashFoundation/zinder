@@ -61,7 +61,7 @@ pub struct WriterFenceHandle {
 /// it only inserts their catalog rows and retires the sealed live-tail rows.
 #[derive(Clone, Debug)]
 pub struct PendingSealTransition {
-    /// Sealed `ZSHRNG02`, `ZSTSUP01`, and optional `ZSBLKB01` segments.
+    /// Sealed `ZSHRNG01`, `ZSTSUP01`, and optional `ZSBLKB01` segments.
     pub bundles: Vec<SealedSegmentBundle>,
     /// Lowest block height covered by `bundles`, the oldest live-tail block.
     pub first_sealed_height: BlockHeight,
@@ -151,7 +151,7 @@ pub struct BulkLoadTimings {
     pub schema_create_duration: Duration,
     /// Provisional wallet projection construction and final UTXO sort duration.
     pub wallet_projection_duration: Duration,
-    /// Blocking `ZSHRNG02`, `ZSTSUP01`, and optional `ZSBLKB01` segment sealing
+    /// Blocking `ZSHRNG01`, `ZSTSUP01`, and optional `ZSBLKB01` segment sealing
     /// and durable blob persistence duration.
     pub seal_duration: Duration,
     /// Binary `COPY` stream time into unindexed bulk tables, canonical and wallet.
@@ -829,7 +829,7 @@ INSERT INTO {schema}.canonical_writer_fence (
     Ok(())
 }
 
-/// Inserts the catalog rows of settled bundles (`ZSHRNG02`, `ZSTSUP01`,
+/// Inserts the catalog rows of settled bundles (`ZSHRNG01`, `ZSTSUP01`,
 /// optional `ZSBLKB01`), whose blobs are already durable, into
 /// `{schema}.canonical_settled_segment` via binary `COPY`.
 pub async fn copy_settled_bundles(

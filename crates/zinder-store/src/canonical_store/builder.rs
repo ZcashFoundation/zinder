@@ -1079,7 +1079,7 @@ mod tests {
             );
 
             let manifest: serde_json::Value = serde_json::from_slice(&fs::read(
-                path.join("canonical-construction-manifest.v2.json"),
+                path.join("canonical-construction-manifest.v1.json"),
             )?)?;
             assert_eq!(manifest["tree_state_checkpoint_policy"], expected_json);
             let secondary = RocksDbCanonicalSecondary::open_ready(
@@ -1396,7 +1396,7 @@ mod tests {
 
         assert_ready_construction_manifest_binding(&store_path, &published)?;
         let manifest =
-            fs::read_to_string(store_path.join("canonical-construction-manifest.v2.json"))?;
+            fs::read_to_string(store_path.join("canonical-construction-manifest.v1.json"))?;
         assert!(manifest.contains("\"evidence_provenance\":\"cold-certification\""));
 
         assert_eq!(published.ready_evidence().visible_epoch.value(), 1);
@@ -1983,7 +1983,7 @@ mod tests {
                 .contains("zinder_store_canonical_publication_family_scan")
         );
         let manifest =
-            fs::read_to_string(store_path.join("canonical-construction-manifest.v2.json"))?;
+            fs::read_to_string(store_path.join("canonical-construction-manifest.v1.json"))?;
         assert!(manifest.contains("\"evidence_provenance\":\"trusted-fresh-writer\""));
         assert_eq!(published.ready_evidence().visible_block_count, 2);
         assert_eq!(
@@ -2014,10 +2014,10 @@ mod tests {
         let binding = published.ready_evidence().construction_manifest_sha256;
         drop(published);
 
-        let manifest_path = store_path.join("canonical-construction-manifest.v2.json");
+        let manifest_path = store_path.join("canonical-construction-manifest.v1.json");
         std::fs::remove_file(&manifest_path)?;
         std::fs::write(
-            store_path.join("canonical-construction-manifest.v4.json"),
+            store_path.join("canonical-construction-manifest.v2.json"),
             b"{}",
         )?;
         let activations =
@@ -2034,7 +2034,7 @@ mod tests {
         assert!(
             missing
                 .to_string()
-                .contains("canonical-construction-manifest.v2.json")
+                .contains("canonical-construction-manifest.v1.json")
         );
 
         std::fs::write(&manifest_path, b"{}")?;
@@ -2095,7 +2095,7 @@ mod tests {
         fs::create_dir_all(&cp_staging)?;
         fs::create_dir_all(&cp_shielded)?;
         let cp_staging_file = cp_staging.join("orphan.tmp");
-        let cp_orphan_file = cp_shielded.join("0000000001-0000004096.zshrng02");
+        let cp_orphan_file = cp_shielded.join("0000000001-0000004096.zshrng01");
         fs::write(&cp_staging_file, b"partial")?;
         fs::write(&cp_orphan_file, b"orphan")?;
         assert!(
@@ -2126,7 +2126,7 @@ mod tests {
         fs::create_dir_all(&primary_staging)?;
         fs::create_dir_all(&primary_shielded)?;
         let primary_staging_file = primary_staging.join("orphan.tmp");
-        let primary_orphan_file = primary_shielded.join("0000000001-0000004096.zshrng02");
+        let primary_orphan_file = primary_shielded.join("0000000001-0000004096.zshrng01");
         fs::write(&primary_staging_file, b"partial")?;
         fs::write(&primary_orphan_file, b"orphan")?;
 
@@ -4494,7 +4494,7 @@ mod tests {
         );
         assert!(
             store_path
-                .join("canonical-construction-manifest.v2.json")
+                .join("canonical-construction-manifest.v1.json")
                 .is_file()
         );
         let manifest_binding =

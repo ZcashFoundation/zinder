@@ -27,15 +27,16 @@ const STEP_CHECKSUM_HEX: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
 /// Replaces the store's header table and ledger with ones without
 /// constraints, so a fixture can also record what a correct owner never
 /// writes.
-const OWNER_TABLES: &str = "DROP TABLE IF EXISTS {schema}.store_header, {schema}.schema_migrations;
-    CREATE TABLE {schema}.store_header (
+const OWNER_TABLES: &str =
+    "DROP TABLE IF EXISTS {schema}.store_header_v1, {schema}.schema_migrations_v1;
+    CREATE TABLE {schema}.store_header_v1 (
         id SMALLINT,
         identity TEXT,
         network TEXT,
         schema_version INT4,
         compat_floor INT4
     );
-    CREATE TABLE {schema}.schema_migrations (
+    CREATE TABLE {schema}.schema_migrations_v1 (
         from_schema INT4,
         to_schema INT4,
         compat_floor INT4,
@@ -74,7 +75,7 @@ impl PostgresTestEnv {
         self.execute_sql(OWNER_TABLES).await?;
         if let Some((identity, network, schema, floor)) = header {
             self.execute_sql(&format!(
-                "INSERT INTO {{schema}}.store_header \
+                "INSERT INTO {{schema}}.store_header_v1 \
                  VALUES (1, '{identity}', '{network}', {schema}, {floor})"
             ))
             .await?;
@@ -90,7 +91,7 @@ impl PostgresTestEnv {
     ) -> Result<()> {
         let finished_at = if finished { "now()" } else { "NULL" };
         self.execute_sql(&format!(
-            "INSERT INTO {{schema}}.schema_migrations \
+            "INSERT INTO {{schema}}.schema_migrations_v1 \
              (from_schema, to_schema, compat_floor, step_checksum, step_compatibility, \
               finished_at) \
              VALUES ({from}, {to}, {floor}, decode('{STEP_CHECKSUM_HEX}', 'hex'), '{class}', \
@@ -223,7 +224,7 @@ async fn a_compatible_store_opens_its_writer_and_reader() -> Result<()> {
 
     // A compatible newer store, one finished step past this binary with the
     // floor unchanged, opens both roles and keeps its header.
-    env.execute_sql("UPDATE {schema}.store_header SET schema_version = 2")
+    env.execute_sql("UPDATE {schema}.store_header_v1 SET schema_version = 2")
         .await?;
     env.record_ledger_step((1, 2, 1), "blocking", true).await?;
     let writer = env.open_writer("admitted").await?;
@@ -232,7 +233,7 @@ async fn a_compatible_store_opens_its_writer_and_reader() -> Result<()> {
     writer.release_lease().await?;
     assert_eq!(
         env.count_query(
-            "SELECT count(*) FROM {schema}.store_header \
+            "SELECT count(*) FROM {schema}.store_header_v1 \
              WHERE schema_version = 2 AND compat_floor = 1"
         )
         .await?,
@@ -251,10 +252,10 @@ async fn a_built_store_has_its_header_and_one_without_it_is_refused() -> Result<
     env.build_released().await?;
     assert_eq!(
         env.count_query(
-            "SELECT count(*) FROM {schema}.store_header \
+            "SELECT count(*) FROM {schema}.store_header_v1 \
              WHERE identity = 'canonical' AND network = 'zcash-regtest' \
                AND schema_version = 1 AND compat_floor = 1 \
-               AND NOT EXISTS (SELECT 1 FROM {schema}.schema_migrations)"
+               AND NOT EXISTS (SELECT 1 FROM {schema}.schema_migrations_v1)"
         )
         .await?,
         1
@@ -263,7 +264,7 @@ async fn a_built_store_has_its_header_and_one_without_it_is_refused() -> Result<
     env.open_writer("writer").await?.release_lease().await?;
     env.open_reader().await?;
 
-    env.execute_sql("DROP TABLE {schema}.store_header, {schema}.schema_migrations")
+    env.execute_sql("DROP TABLE {schema}.store_header_v1, {schema}.schema_migrations_v1")
         .await?;
     let refused = Expected::Refused(ReasonCode::RebuildRequired);
     assert_opens_fail_unchanged(&env, refused, "no header").await?;
@@ -327,13 +328,13 @@ async fn opens_refuse_or_wait_without_mutation() -> Result<()> {
         (
             "unreadable journal",
             Some(("canonical", "zcash-regtest", 1, 1)),
-            &["INSERT INTO {schema}.schema_migrations (from_schema) VALUES (NULL)"],
+            &["INSERT INTO {schema}.schema_migrations_v1 (from_schema) VALUES (NULL)"],
             Expected::Refused(ReasonCode::MigrationInProgress),
         ),
         (
             "unfinished step",
             Some(("canonical", "zcash-regtest", 1, 1)),
-            &["INSERT INTO {schema}.schema_migrations \
+            &["INSERT INTO {schema}.schema_migrations_v1 \
                (from_schema, to_schema, compat_floor, step_checksum) \
                VALUES (1, 2, 1, decode(repeat('5a', 32), 'hex'))"],
             Expected::Waits(ReasonCode::MigrationInProgress),
@@ -347,8 +348,10 @@ async fn opens_refuse_or_wait_without_mutation() -> Result<()> {
             env.execute_sql(statement).await?;
         }
         assert_opens_fail_unchanged(&env, expected, case).await?;
-        env.execute_sql("DROP TABLE {schema}.store_header; DROP TABLE {schema}.schema_migrations")
-            .await?;
+        env.execute_sql(
+            "DROP TABLE {schema}.store_header_v1; DROP TABLE {schema}.schema_migrations_v1",
+        )
+        .await?;
     }
     env.cleanup().await
 }
@@ -373,7 +376,7 @@ async fn a_serving_reader_waits_on_a_blocking_step_and_is_readmitted() -> Result
 
     // An online step lets it keep serving the unchanged source, while a
     // new reader still waits.
-    env.execute_sql("UPDATE {schema}.schema_migrations SET step_compatibility = 'online'")
+    env.execute_sql("UPDATE {schema}.schema_migrations_v1 SET step_compatibility = 'online'")
         .await?;
     reader.refresh_snapshot().await?;
     let new_reader = PostgresCanonicalReader::open(env.reader_config(NETWORK, false))
@@ -387,18 +390,18 @@ async fn a_serving_reader_waits_on_a_blocking_step_and_is_readmitted() -> Result
 
     // The finished step still admits the reader.
     env.execute_sql(
-        "UPDATE {schema}.schema_migrations SET finished_at = now(); \
-         UPDATE {schema}.store_header SET schema_version = 2",
+        "UPDATE {schema}.schema_migrations_v1 SET finished_at = now(); \
+         UPDATE {schema}.store_header_v1 SET schema_version = 2",
     )
     .await?;
     reader.refresh_snapshot().await?;
 
     // A raised floor refuses it, and the refusal stays.
     env.execute_sql(
-        "INSERT INTO {schema}.schema_migrations \
+        "INSERT INTO {schema}.schema_migrations_v1 \
          (from_schema, to_schema, compat_floor, step_checksum, step_compatibility, finished_at) \
          VALUES (2, 3, 2, decode(repeat('5a', 32), 'hex'), 'blocking', now()); \
-         UPDATE {schema}.store_header SET schema_version = 3, compat_floor = 2",
+         UPDATE {schema}.store_header_v1 SET schema_version = 3, compat_floor = 2",
     )
     .await?;
     let refused = reader.refresh_snapshot().await.map(drop);
@@ -408,8 +411,8 @@ async fn a_serving_reader_waits_on_a_blocking_step_and_is_readmitted() -> Result
         "raised floor",
     )?;
     env.execute_sql(
-        "DELETE FROM {schema}.schema_migrations WHERE to_schema = 3; \
-         UPDATE {schema}.store_header SET schema_version = 2, compat_floor = 1",
+        "DELETE FROM {schema}.schema_migrations_v1 WHERE to_schema = 3; \
+         UPDATE {schema}.store_header_v1 SET schema_version = 2, compat_floor = 1",
     )
     .await?;
     assert!(matches!(
@@ -457,7 +460,7 @@ async fn a_step_recorded_under_the_fence_after_preflight_rolls_back_the_claim() 
     wait_for_lock_waiter(&owner, owner_pid).await?;
     owner
         .batch_execute(&format!(
-            "INSERT INTO {0}.schema_migrations \
+            "INSERT INTO {0}.schema_migrations_v1 \
              (from_schema, to_schema, compat_floor, step_checksum) \
              VALUES (1, 2, 1, decode(repeat('5a', 32), 'hex'))",
             env.schema_name
@@ -609,7 +612,7 @@ async fn an_owner_ending_the_lease_term_during_preflight_leaves_the_claim_retrya
     wait_for_lock_waiter(&txn, pid).await?;
     txn.batch_execute(&schema_sql(
         &env,
-        "INSERT INTO {schema}.schema_migrations \
+        "INSERT INTO {schema}.schema_migrations_v1 \
          (from_schema, to_schema, compat_floor, step_checksum) \
          VALUES (1, 2, 1, decode(repeat('5a', 32), 'hex'))",
     ))
@@ -631,8 +634,8 @@ async fn an_owner_ending_the_lease_term_during_preflight_leaves_the_claim_retrya
     let (txn, _) = owner
         .begin(&format!(
             "{END_LEASE_TERM}; \
-             UPDATE {{schema}}.schema_migrations SET finished_at = now(); \
-             UPDATE {{schema}}.store_header SET schema_version = 2"
+             UPDATE {{schema}}.schema_migrations_v1 SET finished_at = now(); \
+             UPDATE {{schema}}.store_header_v1 SET schema_version = 2"
         ))
         .await?;
     txn.commit().await?;
@@ -664,11 +667,11 @@ async fn a_ledger_replaced_under_the_fence_rolls_back_the_claim() -> Result<()> 
     wait_for_lock_waiter(&txn, pid).await?;
     txn.batch_execute(&schema_sql(
         &env,
-        "INSERT INTO {schema}.schema_migrations \
+        "INSERT INTO {schema}.schema_migrations_v1 \
          (from_schema, to_schema, compat_floor, step_checksum) \
          VALUES (1, 2, 1, decode(repeat('5a', 32), 'hex')); \
-         ALTER TABLE {schema}.schema_migrations RENAME TO schema_migrations_hidden; \
-         CREATE VIEW {schema}.schema_migrations AS \
+         ALTER TABLE {schema}.schema_migrations_v1 RENAME TO schema_migrations_hidden; \
+         CREATE VIEW {schema}.schema_migrations_v1 AS \
            SELECT * FROM {schema}.schema_migrations_hidden WHERE false",
     ))
     .await?;
@@ -697,13 +700,13 @@ async fn a_serving_reader_never_returns_to_an_older_header() -> Result<()> {
         .await?;
     let reader = env.open_reader().await?;
     env.record_ledger_step((1, 2, 1), "blocking", true).await?;
-    env.execute_sql("UPDATE {schema}.store_header SET schema_version = 2")
+    env.execute_sql("UPDATE {schema}.store_header_v1 SET schema_version = 2")
         .await?;
     reader.refresh_snapshot().await?;
 
     env.execute_sql(
-        "DELETE FROM {schema}.schema_migrations; \
-         UPDATE {schema}.store_header SET schema_version = 1",
+        "DELETE FROM {schema}.schema_migrations_v1; \
+         UPDATE {schema}.store_header_v1 SET schema_version = 1",
     )
     .await?;
     assert!(
@@ -715,7 +718,7 @@ async fn a_serving_reader_never_returns_to_an_older_header() -> Result<()> {
     );
 
     env.record_ledger_step((1, 2, 1), "blocking", true).await?;
-    env.execute_sql("UPDATE {schema}.store_header SET schema_version = 2")
+    env.execute_sql("UPDATE {schema}.store_header_v1 SET schema_version = 2")
         .await?;
     reader.refresh_snapshot().await?;
     // An online step on the held header keeps the reader serving, which
@@ -741,7 +744,7 @@ async fn concurrent_refreshes_keep_the_newest_admission() -> Result<()> {
     let mut owner = OwnerSession::connect(&env).await?;
     let (txn, pid) = owner
         .begin(&format!(
-            "{END_LEASE_TERM}; LOCK TABLE {{schema}}.store_header IN ACCESS EXCLUSIVE MODE"
+            "{END_LEASE_TERM}; LOCK TABLE {{schema}}.store_header_v1 IN ACCESS EXCLUSIVE MODE"
         ))
         .await?;
     let refresh = |reader: std::sync::Arc<PostgresCanonicalReader>| {
@@ -752,8 +755,8 @@ async fn concurrent_refreshes_keep_the_newest_admission() -> Result<()> {
     let second = refresh(std::sync::Arc::clone(&reader));
     txn.batch_execute(&schema_sql(
         &env,
-        "UPDATE {schema}.store_header SET schema_version = 2; \
-         INSERT INTO {schema}.schema_migrations \
+        "UPDATE {schema}.store_header_v1 SET schema_version = 2; \
+         INSERT INTO {schema}.schema_migrations_v1 \
          (from_schema, to_schema, compat_floor, step_checksum, finished_at) \
          VALUES (1, 2, 1, decode(repeat('5a', 32), 'hex'), now())",
     ))

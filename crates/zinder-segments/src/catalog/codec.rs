@@ -12,11 +12,11 @@ use zinder_core::{
 
 use super::{
     CatalogSequenceCheckpoint, MAX_CATALOG_ENTRIES, SEGMENT_CATALOG_BINARY_FORMAT_VERSION,
-    SegmentByteSpan, SegmentCatalog, SegmentCatalogEntry, SegmentCatalogError, SegmentCodec,
-    SegmentFileDescriptor, SegmentKind, SegmentOffsets,
+    SEGMENT_CATALOG_JSON_FORMAT, SegmentByteSpan, SegmentCatalog, SegmentCatalogEntry,
+    SegmentCatalogError, SegmentCodec, SegmentFileDescriptor, SegmentKind, SegmentOffsets,
 };
 
-const CATALOG_BINARY_MAGIC: &[u8; 8] = b"ZSCAT001";
+const CATALOG_BINARY_MAGIC: &[u8; 8] = b"ZNDRCAT1";
 const MAX_JSON_CATALOG_BYTES: usize = 64 * 1024 * 1024;
 
 pub(super) fn encode_catalog_binary(
@@ -337,6 +337,7 @@ fn decode_block_id(
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct CatalogJson {
+    format: String,
     schema_version: u32,
     network: String,
     sealed_tip: Option<BlockIdJson>,
@@ -423,6 +424,7 @@ fn encode_catalog_json_with_limit(
         .map(entry_to_json)
         .collect::<Vec<_>>();
     let dto = CatalogJson {
+        format: SEGMENT_CATALOG_JSON_FORMAT.to_owned(),
         schema_version: catalog.schema_version,
         network: encode_zinder_native_chain_name(catalog.network).to_owned(),
         sealed_tip: catalog.sealed_tip.map(block_id_to_json),
@@ -451,6 +453,12 @@ pub(super) fn decode_catalog_json(bytes: &[u8]) -> Result<SegmentCatalog, Segmen
     let dto: CatalogJson = serde_json::from_slice(bytes).map_err(|err| {
         SegmentCatalogError::InvalidFormat(format!("invalid catalog JSON: {err}"))
     })?;
+    if dto.format != SEGMENT_CATALOG_JSON_FORMAT {
+        return Err(SegmentCatalogError::InvalidFormat(format!(
+            "unsupported segment catalog JSON format {:?}",
+            dto.format
+        )));
+    }
     let network = decode_zinder_native_chain_name(&dto.network).map_err(|err| {
         SegmentCatalogError::InvalidFormat(format!("invalid catalog JSON network: {err}"))
     })?;

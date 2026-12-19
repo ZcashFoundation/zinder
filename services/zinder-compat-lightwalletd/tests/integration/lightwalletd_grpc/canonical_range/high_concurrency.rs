@@ -133,9 +133,9 @@ async fn tonic_client_decodes_2000_plus_mixed_blocks_identically_across_segments
     ensure!(
         writer
             .canonical_primary_path()
-            .join("segments/shielded/0000000001-0000004096.zshrng02")
+            .join("segments/shielded/0000000001-0000004096.zshrng01")
             .exists(),
-        "expected sealed ZSHRNG02 segment covering 1..=4096"
+        "expected sealed ZSHRNG01 segment covering 1..=4096"
     );
     let store = ReaderFixture::new(writer.into_serving_store_fixture()?)?;
 

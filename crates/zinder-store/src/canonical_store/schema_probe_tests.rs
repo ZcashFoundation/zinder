@@ -138,7 +138,7 @@ fn the_database_files_never_affect_an_observation() -> Result<(), Box<dyn Error>
 fn a_damaged_or_foreign_header_is_refused() -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
     let path = directory.path();
-    fs::write(path.join(STORE_HEADER_FILE_NAME), b"ZNDRSTHD")?;
+    fs::write(path.join(STORE_HEADER_FILE_NAME), b"ZNDRSH01")?;
     assert_refused(path, ReasonCode::RebuildRequired)?;
 
     let wallet = StoreHeader::new(

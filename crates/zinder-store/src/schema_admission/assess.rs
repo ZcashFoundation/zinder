@@ -117,7 +117,7 @@ impl StoreContents {
 /// The engine, not the decision, validates the persisted journal: it reads
 /// the whole record and checks it against the header before it reports one
 /// of these states. On a store that keeps a ledger of applied steps, the
-/// PostgreSQL canonical store's `schema_migrations`, the ledger is the
+/// PostgreSQL canonical store's `schema_migrations_v1`, the ledger is the
 /// journal, and it must prove its state: a missing ledger, an undecodable
 /// row, a finished history that contradicts the header, or more than one
 /// unfinished step is [`Self::Unreadable`], never [`Self::Absent`]. A store

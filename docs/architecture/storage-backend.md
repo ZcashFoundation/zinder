@@ -43,7 +43,7 @@ changes its default.
 encodings of existing rows, which a [schema step](#running-a-schema-step)
 never changes. Callers use domain operations; column family names and
 keys stay internal to `zinder-store`, while the pure sans-I/O segment codecs
-(`ZSHRNG02`, `ZSTSUP01`, `ZSBLKB01`), byte-interval planners, SHA-256
+(`ZSHRNG01`, `ZSTSUP01`, `ZSBLKB01`), byte-interval planners, SHA-256
 authenticators, and portable `SegmentCatalog` live in `zinder-segments`.
 
 The store separates compact hot indexes and unsealed recent blocks (in RocksDB)
@@ -52,14 +52,14 @@ under `<store_root>/segments/`:
 
 | Column family | Contents |
 | --- | --- |
-| `default` | Store control (`store_control`: identity, schema `v9`, network, activation binding, retention, reorg window, manifest binding, READY evidence, cursor auth key) |
+| `default` | Store control (`store_control`: identity, schema `v1`, network, activation binding, retention, reorg window, manifest binding, READY evidence, cursor auth key) |
 | `block_header` | Fixed `184`-byte header (including `32`-byte `commitment_bytes`) keyed by height BE |
 | `light_client_proof` | One row per height when enabled. Stores the history leaf, internal nodes completed at that height, authorization root from NU5, and the solution if full blocks are absent. Before Heartwood only header material is needed. |
 | `block_hash_index` | `4`-byte height BE keyed by `32`-byte block hash |
 | `transaction_location` | `72`-byte location and serialized-transaction SHA-256 digest keyed by `32`-byte txid |
-| `live_tail_block` | Versioned `ZSLVTL01` (`V3`) record for unsealed heights `> sealed_tip`: pre-encoded `DEFAULT_RANGE` shielded wire payload, `PoolPresenceMask`, optional Tag-1/Tag-2 supplement, and optional `CanonicalBlockFacts` |
+| `live_tail_block` | Versioned `ZSLVTL01` (`V1`) record for unsealed heights `> sealed_tip`: pre-encoded `DEFAULT_RANGE` shielded wire payload, `PoolPresenceMask`, optional Tag-1/Tag-2 supplement, and optional `CanonicalBlockFacts` |
 | `live_tail_raw_block` | Split versioned `ZSLVRB01` (`V1`) full block bytes and per-tx slice descriptors/SHA-256 digests for unsealed heights `> sealed_tip` when `storage.raw_blob_policy = "all"` (`0` rows when `none`) |
-| `settled_segment_index` | `SettledSegmentIndexEntry` (`V1`) keyed by segment start height BE, pinning module flags (`supplement`, `raw_bodies`), external `ZSHRNG02`/`ZSTSUP01`/`ZSBLKB01` digests (`sha256`, `index_sha256`, optional `fs_verity_sha256`), and cumulative `end_sequence_checkpoint` |
+| `settled_segment_index` | `SettledSegmentIndexEntry` (`V1`) keyed by segment start height BE, pinning module flags (`supplement`, `raw_bodies`), external `ZSHRNG01`/`ZSTSUP01`/`ZSBLKB01` digests (`sha256`, `index_sha256`, optional `fs_verity_sha256`), and cumulative `end_sequence_checkpoint` |
 | `tree_state_checkpoint` | Commitment tree frontier checkpoints (`V1`) stored at least every `100` blocks (`TREE_STATE_CHECKPOINT_STRIDE`) |
 | `subtree_root` | Completed shielded subtree roots per pool (`Sapling`, `Orchard`, `Ironwood`) |
 | `chain_epoch` | Retained chain epochs |
@@ -126,8 +126,8 @@ full verification. Up to four header decoders run at once per reader cache.
 A cancelled request retains its decoder slot until the worker finishes.
 
 `ZSLVTL01` records in the header whether the supplement has a fee wider
-than the lightwalletd `u32` field (`1 << 4`) and whether Tag 1 carries
-post-quantum transparent inputs or outputs (`1 << 3`). A shielded read
+than the lightwalletd `u32` field (`1 << 3`) and whether Tag 1 carries
+post-quantum transparent inputs or outputs (`1 << 2`). A shielded read
 verifies the whole row digest and skips parsing the supplement and facts when
 the flag permits.
 
@@ -141,8 +141,8 @@ facts on them and refuses a present but empty list pair.
 At `READY` publication, fresh construction stages SSTs for the eight bulk
 families (`block_hash_index`, `block_header`, `light_client_proof`, `live_tail_block`,
 `live_tail_raw_block`, `settled_segment_index`, `transaction_location`,
-`tree_state_checkpoint`), verifies `canonical-construction-manifest.v2.json`
-(`CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION = 2`), and verifies zero
+`tree_state_checkpoint`), verifies `canonical-construction-manifest.v1.json`
+(`CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION = 1`), and verifies zero
 initial rows across the six post-publication families (`chain_epoch`,
 `chain_event`, `mempool_event`, `displaced_block_facts`,
 `block_spent_outputs`, `block_spent_output_scripts`).
@@ -153,7 +153,7 @@ hash, `4`-byte big-endian transaction index, and the `32`-byte SHA-256 digest of
 the exact serialized transaction bytes. A location lookup returns this digest
 even when `storage.raw_blob_policy = "none"`.
 
-Replay format 5 carries each block's `CanonicalBlockFacts`, including
+Replay format 1 carries each block's `CanonicalBlockFacts`, including
 schedule-independent [canonical fee facts](#canonical-fee-facts) and the
 disjoint serialized sizes of legacy and post-quantum transparent inputs and
 transparent outputs used to [count logical actions](explorer-plane.md#fees). It
@@ -165,9 +165,9 @@ corresponding count is zero. Otherwise, pre-v7 legacy inputs require at least 41
 bytes per counted input, version 7 legacy or PQ inputs require at least 43 bytes
 per counted input, and outputs require at least 9 bytes per counted output, with
 mixed legacy and PQ input bytes fitting within `transparent_input_count`. Replay
-readers require format 5.
+readers require format 1.
 
-Facts digest version 5 hashes the fee facts and disjoint transparent sizes. It
+Facts digest version 1 hashes the fee facts and disjoint transparent sizes. It
 encodes each version 7 field, including any ZIP 233 NSM removal amount, under
 its own tag when present. For each output it hashes the value, index, and lock.
 A script lock contributes the script bytes directly. Readers reject other
@@ -238,7 +238,7 @@ RocksDB applies these codecs per data column family:
 
 A control record binds the store to its network, raw-blob retention
 (`none` or `all`), reorg window,
-network-upgrade activation schedule, `canonical-construction-manifest.v2.json`
+network-upgrade activation schedule, `canonical-construction-manifest.v1.json`
 digest, and current chain event. Admission checks all of them, as described under
 [schema admission](#schema-admission).
 
@@ -275,7 +275,7 @@ renamed into `segments/{shielded,supplement,raw_block}/`, with parent directorie
 synced), and one RocksDB `WriteBatch` then inserts `settled_segment_index`,
 deletes the newly sealed `live_tail_block` and `live_tail_raw_block` rows, and
 advances indexes, chain epoch, chain event, and sequence digest together before
-updating `segments-manifest.json` (`CANONICAL_SEGMENTS_MANIFEST_SCHEMA_VERSION = 2`).
+updating `segments-manifest.json` (`CANONICAL_SEGMENTS_MANIFEST_SCHEMA_VERSION = 1`).
 Because `live_tail_block` holds only unsealed heights above `sealed_tip` — at most
 `4,095` settled-but-unsealed blocks (up to `settled_tip`) plus the live reorg
 suffix through the visible tip (at most `reorg_window_blocks + 4,095` physical rows
@@ -334,7 +334,7 @@ provide the pool roots, or answer for a different block at that height.
 
 Pure sans-I/O segment codecs, `ByteRange` interval planners, page-level
 SHA-256 authenticators, and the portable `SegmentCatalog` reside in
-`zinder-segments` (with `zstd` gated behind a host feature so `ZSHRNG02`,
+`zinder-segments` (with `zstd` gated behind a host feature so `ZSHRNG01`,
 `ZSBLKB01`, `SegmentCatalog`, and `ZSTSUP01` index planning compile on
 `wasm32-unknown-unknown` without C dependencies or `fs-verity`). `zinder-store`
 owns the RocksDB `settled_segment_index`, file descriptor management, `pread`
@@ -347,7 +347,7 @@ per segment across all three formats so each segment also fits single-object
 PostgreSQL `BYTEA STORAGE EXTERNAL` and object-storage bounds (oversized strides
 presplit deterministically):
 
-- **`ZSHRNG02` (`segments/shielded/<start:010>-<end:010>.zshrng02`, always present):**
+- **`ZSHRNG01` (`segments/shielded/<start:010>-<end:010>.zshrng01`, always present):**
   128-byte fixed big-endian header, `Slab 0` containing 5-byte gRPC-framed
   pre-encoded `DEFAULT_RANGE` lightwalletd `CompactBlock` payloads, an `80`-byte
   per-block row index (block hash, `payload_sha256`, `block_time`, slab offset,
@@ -363,14 +363,14 @@ presplit deterministically):
   full blocks.
 - **`ZSTSUP01` (`segments/supplement/<start:010>-<end:010>.zstsup01`, supplement module):**
   `16`-block `Zstd` level-3 (or uncompressed) compressed chunks of per-block
-  tagged sections: Tag `1` (version 2) compact transparent supplement (`tx.index`, `txid`,
-  `fee_zat`, legacy `vin`/`vout`, and v7 post-quantum `pq_vin`/`pq_vout`, with `ROW_FLAG_HAS_PQ_TRANSPARENT = 0x08` tracked separately from script `ROW_FLAG_HAS_TRANSPARENT = 0x01`) and Tag `2` (version 2) extensible canonical block/tx metadata
+  tagged sections: Tag `1` (version 1) compact transparent supplement (`tx.index`, `txid`,
+  `fee_zat`, legacy `vin`/`vout`, and v7 post-quantum `pq_vin`/`pq_vout`, with `ROW_FLAG_HAS_PQ_TRANSPARENT = 0x08` tracked separately from script `ROW_FLAG_HAS_TRANSPARENT = 0x01`) and Tag `2` (version 1) extensible canonical block/tx metadata
   (ZIP 229/258/248/226/270/272 fields, transparent serialized sizes,
   explicit anchors, `paid_fee`, and `burn_zat`), with `O(index)`
   `index_sha256` reader opening and sans-I/O `ByteRange` planning. Tag `2`
   stores a version 7 transaction's explicit fee, and its per-transaction
   extension `0x0002` holds that transaction's post-quantum inputs and lockbox
-  deposits. The supplement and live tail use version 2 for explicit
+  deposits. The supplement and live tail use version 1 for explicit
   transparent facts. The shared transaction-version kind uses 7 for version 7
   and 8 for unsupported versions. Each explicit transparent output starts with a 4-byte
   output index and an 8-byte value, both big-endian. The lock encoding starts with a
@@ -378,7 +378,7 @@ presplit deterministically):
   post-quantum lock's format, scheme, and 32-byte commitment. A reader rejects
   a post-quantum output or these version 7 facts on an earlier transaction
   version. Together with
-  `ZSHRNG02` `Slab 0`, `splice_compact_block_wire` yields byte-identical
+  `ZSHRNG01` `Slab 0`, `splice_compact_block_wire` yields byte-identical
   transparent-inclusive `CompactBlock` frames. The supplement also provides
   the transaction facts for canonical replay.
 - **`ZSBLKB01` (`segments/raw_block/<start:010>-<end:010>.zsblkb01`, when `raw_blob_policy = "all"`):**
@@ -393,10 +393,10 @@ presplit deterministically):
 
 `SettledSegmentReaderCache` holds a thread-safe bounded-LRU lazy cache (default
 `1,024` segments per cache) keyed by `(start_height, SettledSegmentKind)` with miss
-singleflight deduplication. Opening `ZSHRNG02` never touches `ZSTSUP01` or
+singleflight deduplication. Opening `ZSHRNG01` never touches `ZSTSUP01` or
 `ZSBLKB01`, and opening `ZSTSUP01` never touches `ZSBLKB01`.
 
-Every `ZSHRNG02` read checks the frame length against the row index. The
+Every `ZSHRNG01` read checks the frame length against the row index. The
 first read of a row also checks the `CompactBlock` height, block hash,
 previous block hash, time, and pool presence against the index. PostgreSQL
 readers and file readers without kernel `fs-verity` check the payload's
@@ -442,7 +442,7 @@ changes can reuse it. A changed pin or file stamp invalidates that stride.
 A missing, unreadable, foreign, older-format, or inconsistent record
 invalidates all entries.
 
-The primary decides when to scan the shielded payloads (`ZSHRNG02`) for
+The primary decides when to scan the shielded payloads (`ZSHRNG01`) for
 each stride.
 
 - On every reopen it scans the oldest 1/32 of recorded strides, rounded up.
@@ -542,7 +542,7 @@ Heights are routed in memory via `O(log N)` binary search over the contiguous
 unsealed heights `> sealed_tip`):
 
 - Direct lightwalletd shielded and nullifier streaming
-  (`encoded_compact_block_range_up_to`) reads `ZSHRNG02` `Slab 0` through
+  (`encoded_compact_block_range_up_to`) reads `ZSHRNG01` `Slab 0` through
   `SettledSegmentReaderCache` (using sans-I/O `ByteRange` plans) and
   `live_tail_block`, verifying frame lengths, digests, and `(height, block_hash,
   previous_block_hash)` linkage across segment and tail boundaries. Each
@@ -562,7 +562,7 @@ unsealed heights `> sealed_tip`):
   event, a failed catch-up, or a reopen, starts with an empty cache. Before
   row sizes are known, encoded range reads request up to 16 rows in their
   first batch.
-- Settled `zinder_core::CompactBlock` reads combine `ZSHRNG02` and `ZSTSUP01`.
+- Settled `zinder_core::CompactBlock` reads combine `ZSHRNG01` and `ZSTSUP01`.
   When a single-block read finds its shielded reader uncached and claims
   the cache's open of its supplement reader, it opens the supplement reader
   on a scoped thread while the calling thread opens the shielded reader.
@@ -866,7 +866,7 @@ one read where it needs several lookups:
   `mined_transaction_without_body` answers the same without reading the
   bytes, so a status-only lookup never fails on a body read.
 - `block_header_by_hash` and `compact_block_by_hash` resolve a block hash
-  through `block_hash_index` and read the block (`ZSHRNG02` + `ZSTSUP01` or
+  through `block_hash_index` and read the block (`ZSHRNG01` + `ZSTSUP01` or
   `live_tail_block`) it names. A resolved hash whose compact block the store
   lacks fails `compact_block_by_hash` as that block's unavailable artifact, so
   it never reads as an unknown hash.
@@ -1007,8 +1007,8 @@ differ from what the process expects:
 
 - the store identity or layout version (`CANONICAL_STORE_SCHEMA_VERSION = 1`);
 - the canonical replay contract (`REQUIRED_CANONICAL_REPLAY_CONTRACT`:
-  `REQUIRED_CANONICAL_CONTRACT_IDENTITY = "canonical"`, replay format `5`,
-  facts digest `5`, and sequence digest `1`), which canonical READY evidence
+  `REQUIRED_CANONICAL_CONTRACT_IDENTITY = "canonical"`, replay format `1`,
+  facts digest `1`, and sequence digest `1`), which canonical READY evidence
   records on RocksDB, the admitted PostgreSQL schema implies, and
   `CanonicalEventFence::replay_contract()` reports, and which the wallet
   store's control record pins;
@@ -1020,9 +1020,9 @@ differ from what the process expects:
 - for the wallet store, the canonical source it was built from.
 
 Schema 1 requires all 15 data column families plus `default` listed
-above, `canonical-construction-manifest.v2.json`, and `segments-manifest.json`
+above, `canonical-construction-manifest.v1.json`, and `segments-manifest.json`
 together with every `settled_segment_index`-referenced external segment file
-(`ZSHRNG02`, plus `ZSTSUP01` and `ZSBLKB01` according to the admitted
+(`ZSHRNG01`, plus `ZSTSUP01` and `ZSBLKB01` according to the admitted
 modules). The construction manifest must bind the same raw-blob and proof retention and
 build plan as the control record and carry evidence for the full family
 inventory, including zero-row checks on post-publication families (`chain_epoch`,
@@ -1030,7 +1030,7 @@ inventory, including zero-row checks on post-publication families (`chain_epoch`
 `block_spent_output_scripts`) and on
 `live_tail_raw_block` when `raw_blob_policy = "none"`.
 
-The v2 manifest records the construction `tree_state_checkpoint_policy` as
+The manifest records the construction `tree_state_checkpoint_policy` as
 `cadence-and-tip`, `every-block`, or `commitment-budget` with its resolved
 budget. Admission requires this field and authenticates the original
 manifest bytes. Background densification can add checkpoint rows without
@@ -1066,8 +1066,16 @@ records future revisions. See [ADR-0008](../adrs/0008-consensus-parameters-from-
 The recorded reorg window can grow but never shrink; see
 [Chain ingestion](chain-ingestion.md#reorgs-and-the-reorg-window).
 
-Each format has its own version constant. Compare a version only with earlier
-values of the same constant.
+Each format has its own version constant, and every one starts at 1 in the
+1.x baseline: the store schemas, the replay format and facts digest, the live
+tail and settled-segment records, the construction and segments manifests,
+stream cursors, each view's rows, and the state bundle. Compare a version only
+with earlier values of the same constant.
+
+A version says nothing about an earlier store, which can record the same number
+over different bytes. What separates the two is the
+name of the store's header, as [Header admission](#header-admission)
+describes, so no version is read from a store that lacks it.
 
 Both engines enforce ZIP 317 Revision 3 input-size splits and
 schedule-independent [canonical fee facts](#canonical-fee-facts) in live and
@@ -1103,7 +1111,7 @@ observation.
 
 The header has a fixed shape. It records the identity (`canonical`, `wallet`,
 or `materialized-views`), the network, the store's schema S, and the
-compatibility floor F. The byte form is the magic `ZNDRSTHD`, a one-byte
+compatibility floor F. The byte form is the magic `ZNDRSH01`, a one-byte
 identity length, the identity, the network identifier as a big-endian u32,
 then S and F as big-endian u16s. On PostgreSQL every 1.x store, canonical
 or derived, keeps the same four fields in its own single-row header table,
@@ -1113,9 +1121,26 @@ writes that row, and the schema owner changes S and F only in an upgrade step;
 it is immutable to every runtime role and separate from the writer's
 control records.
 
+The header's name identifies a 1.x store. On RocksDB it is the file
+`store-header.v1.bin`, whose record starts with `ZNDRSH01`. On PostgreSQL it is
+the table `store_header_v1`, beside the ledger `schema_migrations_v1`. The `v1`
+in each name is the version of that record's frozen shape, which every 1.x
+release reads.
+
 A non-empty location without any of this 1.x metadata is `Unrecognized` and is
-refused with `REBUILD_REQUIRED`. Admission does not look for other layouts,
-and no release converts one.
+refused with `REBUILD_REQUIRED`, unchanged. Admission looks only for these
+names: it does not look for other layouts or earlier names, and no release
+converts one. Rebuild the canonical store, the wallet projection, and any
+Explorer materialized views on fresh storage, then capture new state bundles,
+backups, and edge snapshots.
+
+An exported artifact carries stores, so the same names refuse an earlier one.
+An edge snapshot's manifest must list `store-header.v1.bin` and may list only
+the files a 1.x checkpoint holds, so `zinder snapshot` refuses an earlier
+manifest before it fetches a file. A state bundle and a backup are refused at
+their manifest when it records another bundle or construction manifest format.
+Any that passes still opens both checkpoints through header admission before
+it reads a row.
 A canonical store whose active header is missing, although the store
 holds metadata only a 1.x store writes, such as a migration journal, is
 missing a required record. It is neither unrecognized nor empty. The
@@ -1184,7 +1209,7 @@ admitted schema is not a step and records no journal here.
 The engine validates the journal before it reports it, and the decision
 trusts that report. `absent` means the engine verified that no step is
 unfinished. On the PostgreSQL canonical store and the PostgreSQL wallet
-schema the `schema_migrations`
+schema the `schema_migrations_v1`
 ledger is the journal, so `absent` also means that the ledger exists and
 its finished history is consistent with the header. That history is empty
 for a store the owner provisioned directly at its header, and otherwise
@@ -1258,7 +1283,7 @@ pick the actor:
 | Finish an interrupted promotion (`promote_derived`) | The store's writer built for exactly the staged schema, on current source evidence only. | Never: promotion is one transaction, so a READY staged generation is refused. |
 
 On PostgreSQL every schema change, including provisioning, DDL, grants, S
-and F, and the `schema_migrations` ledger, belongs to the schema owner. The
+and F, and the `schema_migrations_v1` ledger, belongs to the schema owner. The
 ingest, projector, materializer, and serving roles hold no schema
 privileges, run no DDL, and never perform schema work.
 
@@ -1632,7 +1657,7 @@ rebuilt in its place.
 
 #### RocksDB header file
 
-A 1.x RocksDB store keeps its header in `store-header.bin`, a file beside
+A 1.x RocksDB store keeps its header in `store-header.v1.bin`, a file beside
 the database files. Admission decides whether a process may open a store, so
 it reads this file and never opens the database to decide.
 `RocksDbCanonicalStore`, `RocksDbWalletStore`, and `MaterializedViewStore`
@@ -1643,7 +1668,7 @@ affect it.
 
 | Part | Bytes |
 | --- | --- |
-| Header | The encoded `StoreHeader`, `ZNDRSTHD` first. |
+| Header | The encoded `StoreHeader`, `ZNDRSH01` first. |
 | Rebuild | One byte: `1` while a wallet's data is still being built or a view store is still being created, otherwise `0`. A canonical store always records `0`. |
 | Journal, only while a step is unfinished | The magic `ZNDRMJNL`; the step's source, target, and floor as big-endian u16s; its 32-byte checksum; its class, `0` for `blocking` or `1` for `online`; and a progress tag, `0` for unknown progress or `1` followed by the completed and total units as big-endian u64s. |
 | Checksum | SHA-256 of `zinder.store-header.file.v1\0` followed by the parts above. |
@@ -2313,7 +2338,7 @@ chain of steps there, and requires the current set in the database itself.
 canonical store first and then, in a deployment that
 [keeps a wallet on PostgreSQL](#inspecting-with-zinder-migrate), the wallet
 schema, and prints one line for each. Every transaction assumes the role
-that owns that schema's `store_header`, so the migrate role is a member of
+that owns that schema's `store_header_v1`, so the migrate role is a member of
 the canonical owner role and, in such a deployment, of the wallet's
 `SchemaOwner`. Every transaction also turns `row_security` off for itself. A
 row-level security policy that would filter the owner's rows, as under
@@ -2323,7 +2348,7 @@ forcing it on the owner, and run the command again. The canonical store's
 step runs this way:
 
 1. In one transaction, end the canonical and mempool writer leases, lock
-   `store_header`, insert the step's `schema_migrations` row, create the
+   `store_header_v1`, insert the step's `schema_migrations_v1` row, create the
    table, and make its grants equal the source table's: it revokes whatever
    the owner's default privileges granted on the new table, then repeats
    each of the source table's grants, with its grant option. From that
@@ -2332,13 +2357,13 @@ step runs this way:
 2. Copy the rows in batches. Each batch commits with its progress in the
    ledger.
 3. In one transaction, check the row count, finish the ledger row, and record
-   the new schema in `store_header`.
+   the new schema in `store_header_v1`.
 
 A wallet step runs in `wallet.postgres.schema` with the wallet's own header,
 ledger, and writer fence, and the same three transactions:
 
 1. In one transaction, end the projector's term in `wallet_writer_fence`,
-   lock `store_header`, insert the step's `schema_migrations` row, create the
+   lock `store_header_v1`, insert the step's `schema_migrations_v1` row, create the
    table, and make its grants equal the source table's. The owner writes the fence
    row whether or not a projector ever claimed it, so it waits for a first
    claim in progress. Every wallet write locks that row and checks its term
@@ -2349,7 +2374,7 @@ ledger, and writer fence, and the same three transactions:
    ledger.
 3. In one transaction, check the row count, finish the ledger row, record
    the new schema in `wallet_control.schema_version`, and record it in
-   `store_header` last.
+   `store_header_v1` last.
 
 `wallet_control.schema_version` always equals the header's schema. Every
 pinned read and every writer commit requires the schema of its own binary
@@ -2413,9 +2438,9 @@ canonical owner role. Pass `--preset` wherever `zinder index` gets it.
   never use `storage.postgres.write_url*` or `storage.postgres.migrate_url*`. A missing
   schema needs no grant. An existing schema, even an empty one, needs
   `USAGE` for the reader role. Beyond that, the role needs `SELECT` only on
-  the metadata tables inspection reads: `store_header` when it is an ordinary
+  the metadata tables inspection reads: `store_header_v1` when it is an ordinary
   table with the header columns and no inheriting or partition child, and
-  `schema_migrations` when that header is canonical and the ledger is such a
+  `schema_migrations_v1` when that header is canonical and the ledger is such a
   table with the ledger columns. The catalogs and `pg_locks`, which
   inspection also reads, need no grant. No row-level security policy on a
   table it reads may apply to the role, as
@@ -2646,8 +2671,8 @@ such a `storage.path` before RocksDB is read. Connection URLs and passwords
 never appear in either output.
 
 This build's support is the 1.x baseline: schema 1 with no steps. A
-PostgreSQL schema, and a RocksDB store built before the header file existed,
-report `unrecognized` with `REBUILD_REQUIRED` and name no command.
+PostgreSQL schema and a RocksDB store that a 0.x release built report
+`unrecognized` with `REBUILD_REQUIRED` and name no command.
 
 For `rebuild_on_fresh_path`, the `Remedy` line of both text forms names the
 empty location that this candidate binary needs:
@@ -2868,8 +2893,8 @@ Only `ReadDeadlineElapsed` counts as a connection failure
 (`is_connection_failure`); the caller decides whether to retry any of them
 with a fresh inspection.
 
-The header table `store_header` holds one row. The ledger
-`schema_migrations` holds one row per schema step. Inspection matches each
+The header table `store_header_v1` holds one row. The ledger
+`schema_migrations_v1` holds one row per schema step. Inspection matches each
 column by name and catalog type and ignores added columns. Each column it
 reads must be stored: a PostgreSQL 18 virtual generated column is computed
 on every read, and `ALTER COLUMN ... SET EXPRESSION` changes its values
@@ -2879,16 +2904,16 @@ expression rewrites the table. An added column may be virtual.
 
 | Table | Column | Type | Meaning |
 | --- | --- | --- | --- |
-| `store_header` | `identity` | `text` | Store lineage, such as `canonical`. |
-| `store_header` | `network` | `text` | Zinder-native chain name. |
-| `store_header` | `schema_version` | `integer` | The store's schema, S. |
-| `store_header` | `compat_floor` | `integer` | The compatibility floor, F. |
-| `schema_migrations` | `from_schema`, `to_schema` | `integer` | The step's source and target schema. |
-| `schema_migrations` | `compat_floor` | `integer` | The floor the store records when the step finishes. |
-| `schema_migrations` | `step_checksum` | `bytea` | The step definition's 32-byte checksum. |
-| `schema_migrations` | `step_compatibility` | `text` | The step's declared class, `blocking` or `online`, which the step's runner copies from its declaration. |
-| `schema_migrations` | `completed_units`, `total_units` | `bigint` | Progress in work units. Both are null when the step does not track progress, including a step with no work units. Otherwise `total_units` is above 0 and `completed_units` is from 0 to `total_units` inclusive, equal to it once the step finishes. |
-| `schema_migrations` | `finished_at` | `timestamp with time zone` | Null while the step is unfinished. |
+| `store_header_v1` | `identity` | `text` | Store lineage, such as `canonical`. |
+| `store_header_v1` | `network` | `text` | Zinder-native chain name. |
+| `store_header_v1` | `schema_version` | `integer` | The store's schema, S. |
+| `store_header_v1` | `compat_floor` | `integer` | The compatibility floor, F. |
+| `schema_migrations_v1` | `from_schema`, `to_schema` | `integer` | The step's source and target schema. |
+| `schema_migrations_v1` | `compat_floor` | `integer` | The floor the store records when the step finishes. |
+| `schema_migrations_v1` | `step_checksum` | `bytea` | The step definition's 32-byte checksum. |
+| `schema_migrations_v1` | `step_compatibility` | `text` | The step's declared class, `blocking` or `online`, which the step's runner copies from its declaration. |
+| `schema_migrations_v1` | `completed_units`, `total_units` | `bigint` | Progress in work units. Both are null when the step does not track progress, including a step with no work units. Otherwise `total_units` is above 0 and `completed_units` is from 0 to `total_units` inclusive, equal to it once the step finishes. |
+| `schema_migrations_v1` | `finished_at` | `timestamp with time zone` | Null while the step is unfinished. |
 
 Inspection classifies the schema in this order:
 
@@ -2903,7 +2928,7 @@ Inspection classifies the schema in this order:
    counts, and so does any other object that records a dependency on the
    schema. Default privileges and a publication of the schema's tables only
    refer to it, so they leave it empty.
-3. A schema with no relation named `store_header` or `schema_migrations` is
+3. A schema with no relation named `store_header_v1` or `schema_migrations_v1` is
    `Unrecognized`. The names alone do not prove a 1.x store.
 4. Only a table with the owner's frozen shape proves a 1.x store. That
    shape is a permanent ordinary table, with `pg_class.relpersistence`
@@ -2913,21 +2938,21 @@ Inspection classifies the schema in this order:
    remains. The table has every required column from the table above at
    its catalog type, and each of those columns is stored, not virtual.
    Inspection ignores additional columns. A schema is `Unrecognized` when any of these holds:
-   - Its `store_header` relation lacks the header shape, whatever else the
+   - Its `store_header_v1` relation lacks the header shape, whatever else the
      schema holds.
-   - It has no `store_header` relation, and its `schema_migrations`
+   - It has no `store_header_v1` relation, and its `schema_migrations_v1`
      relation lacks the ledger shape.
    - Its header table holds more than one row.
 5. A store whose 1.x metadata proves it requires a header it lacks is
    `InvalidHeader` with the `missing_header` defect. Either of these proves
    it:
-   - A `store_header` table with the header shape holds zero rows.
-   - The schema has no relation named `store_header`, and its
-     `schema_migrations` relation has the ledger shape.
+   - A `store_header_v1` table with the header shape holds zero rows.
+   - The schema has no relation named `store_header_v1`, and its
+     `schema_migrations_v1` relation has the ledger shape.
 
    A missing header names no lineage, so inspection never locks or reads
    the ledger behind it. The journal is unreadable when a relation named
-   `schema_migrations` exists, whatever its shape, and absent otherwise.
+   `schema_migrations_v1` exists, whatever its shape, and absent otherwise.
    The writer, the reader, and the schema owner each refuse the store with
    `REBUILD_REQUIRED` and `rebuild_on_fresh_path`. Inspection reports that
    refusal.
@@ -2939,7 +2964,7 @@ Inspection classifies the schema in this order:
    header, like a missing one, names no lineage the decision can trust, so
    inspection never locks or reads the ledger behind it and needs no grant
    on it. The journal is unreadable when a relation named
-   `schema_migrations` exists, whatever its shape, and absent otherwise.
+   `schema_migrations_v1` exists, whatever its shape, and absent otherwise.
    The decision refuses a defective header that names another lineage or
    network with `check_store_path` before it looks at the journal or the
    defect.
@@ -2948,7 +2973,7 @@ Inspection classifies the schema in this order:
    `check_store_path` before it reads any journal. A materialized-view
    header reports no journal. If a ledger relation exists beside it, the
    journal is unreadable. Inspection never locks or reads that ledger.
-8. A canonical or wallet header without a permanent `schema_migrations` ordinary
+8. A canonical or wallet header without a permanent `schema_migrations_v1` ordinary
    table that has the ledger columns, none of them virtual, and no
    inheriting or partition child has an unreadable journal, even when an
    unlogged ledger is empty. The store refuses with `MIGRATION_IN_PROGRESS` and
@@ -2993,7 +3018,7 @@ leads to another table cannot make the client look up a custom type, which
 would prepare a named statement that outlives the transaction.
 
 The inspecting role needs `USAGE` on the schema and `SELECT` on
-`store_header`. It needs `SELECT` on `schema_migrations` only when the
+`store_header_v1`. It needs `SELECT` on `schema_migrations_v1` only when the
 header is canonical or wallet, because only then is the ledger locked and
 read; a materialized-view, malformed, missing, or duplicated header is
 classified without it. The `SELECT` grant also covers the `ACCESS SHARE` locks, which a
@@ -3065,7 +3090,7 @@ writer terms in that transaction, and takes its locks in this order:
    lease.
 2. The mempool writer row. The owner advances the mempool `writer_term`,
    expires its heartbeat, and withdraws its tip certification.
-3. When it records a blocking step, `store_header` `ACCESS EXCLUSIVE`, as
+3. When it records a blocking step, `store_header_v1` `ACCESS EXCLUSIVE`, as
    the reader below requires. Only then does it record the step.
 
 Mempool writes and heartbeats check only the mempool term, so ending the
@@ -3073,7 +3098,7 @@ canonical term alone leaves the active mempool writer writing and certified.
 The order matches every writer's: a mempool lease acquisition takes the
 fence row before the mempool row, a mempool write or heartbeat takes only
 the mempool row, and a claim holds the fence row while its recheck
-locks `store_header` `ACCESS SHARE`. An owner that took the header before
+locks `store_header_v1` `ACCESS SHARE`. An owner that took the header before
 the fence row would deadlock with such a claim.
 
 The owner's transaction thereby orders every writer against its blocking
@@ -3096,7 +3121,7 @@ finishes.
 A reader decides admission as the first statements of the repeatable-read
 transaction of an open or a refresh. The steps run in this order:
 
-1. The transaction locks `store_header` `ACCESS SHARE` with `LOCK TABLE`,
+1. The transaction locks `store_header_v1` `ACCESS SHARE` with `LOCK TABLE`,
    which takes no snapshot. The lock is held until the transaction ends.
 2. Inspection takes the snapshot and the decision assesses it. Nothing
    reads a canonical relation before this point.
@@ -3144,7 +3169,7 @@ recorded, and after a refresh has already waited.
 
 The lock binds a reader's transaction to the owner only when the owner
 keeps the rule above. A transaction that records a blocking step takes
-`store_header` `ACCESS EXCLUSIVE` after the fence and mempool writer rows,
+`store_header_v1` `ACCESS EXCLUSIVE` after the fence and mempool writer rows,
 in the transaction that ends both writer terms, and before it records the
 step. That lock conflicts with every reader's `ACCESS SHARE`, which gives
 two guarantees:
@@ -3462,8 +3487,8 @@ startup reject matching schema names). It defines three least-privilege roles in
 no DDL authority), and `Reader` (`SELECT`-only across wallet tables and
 canonical admission metadata).
 
-The schema's `store_header` row records the `wallet` identity, the network, and
-the schema, and its `schema_migrations` ledger records every schema step, in
+The schema's `store_header_v1` row records the `wallet` identity, the network, and
+the schema, and its `schema_migrations_v1` ledger records every schema step, in
 the [canonical ledger's shape](#postgresql-schema-admission-inspection).
 `render_wallet_schema_ddl` writes both with the tables, and only
 `SchemaOwner` may change them. Both runtime roles hold `SELECT` on them and

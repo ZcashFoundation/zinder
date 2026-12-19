@@ -1,5 +1,5 @@
 //! Throughput and speedup benchmark for `[PoolType::Orchard]` `GetBlockRangeNullifiers`
-//! directly over canonical `ZSHRNG02` segments plus live tail vs canonical compact-block fallback.
+//! directly over canonical `ZSHRNG01` segments plus live tail vs canonical compact-block fallback.
 
 use std::{
     num::NonZeroU16,

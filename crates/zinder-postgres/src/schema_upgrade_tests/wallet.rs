@@ -109,7 +109,7 @@ impl WalletEnv {
                  GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE
                      ON ALL TABLES IN SCHEMA {schema} TO {schema}_writer;
                  REVOKE INSERT, UPDATE, DELETE, TRUNCATE
-                     ON {schema}.store_header, {schema}.schema_migrations FROM {schema}_writer;"
+                     ON {schema}.store_header_v1, {schema}.schema_migrations_v1 FROM {schema}_writer;"
             ))
             .await?;
         let (protocol, rest) = admin
@@ -182,7 +182,7 @@ impl WalletEnv {
                 SETTLED,
             ),
             (
-                "SELECT schema_version::int8 * 10 + compat_floor FROM {schema}.store_header",
+                "SELECT schema_version::int8 * 10 + compat_floor FROM {schema}.store_header_v1",
                 33,
             ),
             (
@@ -190,7 +190,7 @@ impl WalletEnv {
                 3,
             ),
             (
-                "SELECT count(*) FROM {schema}.schema_migrations \
+                "SELECT count(*) FROM {schema}.schema_migrations_v1 \
                  WHERE finished_at IS NOT NULL AND completed_units = 5 AND total_units = 5",
                 2,
             ),
@@ -297,7 +297,7 @@ async fn a_wallet_upgrade_fences_the_projector_and_continues() -> eyre::Result<(
         .await?;
     assert_eq!(copied, i64::from(BATCH_ROWS));
     assert_eq!(
-        env.number("SELECT completed_units FROM {schema}.schema_migrations")
+        env.number("SELECT completed_units FROM {schema}.schema_migrations_v1")
             .await?,
         copied
     );
@@ -384,14 +384,14 @@ async fn a_wallet_upgrade_interrupted_before_it_finishes_continues() -> eyre::Re
     while run.copy_batch().await? {}
     assert_eq!(
         env.number(
-            "SELECT count(*) FROM {schema}.schema_migrations \
+            "SELECT count(*) FROM {schema}.schema_migrations_v1 \
              WHERE finished_at IS NULL AND completed_units = total_units"
         )
         .await?,
         1
     );
     assert_eq!(
-        env.number("SELECT schema_version::int8 FROM {schema}.store_header")
+        env.number("SELECT schema_version::int8 FROM {schema}.store_header_v1")
             .await?,
         1,
         "the header changes only in the finishing transaction"
@@ -484,8 +484,8 @@ async fn a_policy_cannot_hide_an_unfinished_step_from_the_projector() -> eyre::R
     let projector = env.projector_role().await?;
     env.client
         .batch_execute(&format!(
-            "ALTER TABLE {schema}.schema_migrations ENABLE ROW LEVEL SECURITY;
-             CREATE POLICY finished_steps ON {schema}.schema_migrations
+            "ALTER TABLE {schema}.schema_migrations_v1 ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY finished_steps ON {schema}.schema_migrations_v1
                  FOR SELECT TO {schema}_writer USING (finished_at IS NOT NULL);",
             schema = env.schema
         ))
@@ -552,8 +552,11 @@ async fn a_wallet_upgrade_fails_when_a_policy_hides_source_rows() -> eyre::Resul
     let hidden = upgrade_with(WALLET, &env.config, NETWORK, &steps).await;
     assert!(is_row_security_refusal(&hidden), "{hidden:?}");
     for (sql, expected) in [
-        ("SELECT count(*) FROM {schema}.schema_migrations", 0),
-        ("SELECT schema_version::int8 FROM {schema}.store_header", 1),
+        ("SELECT count(*) FROM {schema}.schema_migrations_v1", 0),
+        (
+            "SELECT schema_version::int8 FROM {schema}.store_header_v1",
+            1,
+        ),
         (
             "SELECT schema_version::int8 FROM {schema}.wallet_control",
             1,
@@ -642,7 +645,7 @@ mod rehearsal {
             self.client
                 .batch_execute(&format!(
                     "DROP TABLE {schema}.rehearsal_settled_block;
-                     UPDATE {schema}.store_header SET schema_version = 1, compat_floor = 1;
+                     UPDATE {schema}.store_header_v1 SET schema_version = 1, compat_floor = 1;
                      UPDATE {schema}.wallet_control SET schema_version = 1;",
                     schema = self.schema
                 ))
@@ -680,7 +683,7 @@ mod rehearsal {
     }
 
     const HEADER: &str =
-        "SELECT schema_version::int8 * 10 + compat_floor FROM {schema}.store_header";
+        "SELECT schema_version::int8 * 10 + compat_floor FROM {schema}.store_header_v1";
     const CONTROL: &str = "SELECT schema_version::int8 FROM {schema}.wallet_control";
     const COPIED: &str = "SELECT count(*) FROM {schema}.rehearsal_settled_block";
 
@@ -705,7 +708,7 @@ mod rehearsal {
             }
         };
         let unfinished =
-            "SELECT completed_units FROM {schema}.schema_migrations WHERE finished_at IS NULL";
+            "SELECT completed_units FROM {schema}.schema_migrations_v1 WHERE finished_at IS NULL";
         assert_numbers(
             &env,
             &[
@@ -736,7 +739,7 @@ mod rehearsal {
         let equal_rows = "SELECT count(*) FROM {schema}.settled_block_hash s \
                           JOIN {schema}.rehearsal_settled_block r \
                           ON r.height = s.height AND r.block_hash = s.block_hash";
-        let finished = "SELECT count(*) FROM {schema}.schema_migrations \
+        let finished = "SELECT count(*) FROM {schema}.schema_migrations_v1 \
                         WHERE finished_at IS NOT NULL AND completed_units = total_units";
         assert_numbers(
             &env,

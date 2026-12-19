@@ -227,7 +227,7 @@ pub struct PostgresBuildTimings {
     pub schema_create_seconds: f64,
     /// Provisional wallet projection construction and final UTXO sort duration.
     pub wallet_projection_seconds: f64,
-    /// Settled segment sealing duration (`ZSHRNG02`, `ZSTSUP01`, optional `ZSBLKB01`).
+    /// Settled segment sealing duration (`ZSHRNG01`, `ZSTSUP01`, optional `ZSBLKB01`).
     pub seal_seconds: f64,
     /// Binary `COPY` persistence duration for bulk tables.
     pub bulk_copy_seconds: f64,
@@ -298,7 +298,7 @@ pub struct PostgresRunReport {
     pub tip_hash: BlockHash,
     /// Validated backend-neutral sequence digest hex over all committed blocks.
     pub persisted_sequence_digest_hex: String,
-    /// Reconstructed and verified settled blocks from `ZSHRNG02` + `ZSTSUP01`.
+    /// Reconstructed and verified settled blocks from `ZSHRNG01` + `ZSTSUP01`.
     pub settled_blocks_verified: u64,
     /// Verified live-tail blocks from `canonical_live_tail`.
     pub live_tail_blocks_verified: u64,

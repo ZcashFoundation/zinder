@@ -652,10 +652,10 @@ async fn damaged_settled_shielded_segment_fails_closed_with_data_loss_in_both_or
     let primary = writer.canonical_primary_path().to_path_buf();
     let paths = writer.into_serving_store_fixture()?;
     let shielded_dir = primary.join("segments").join("shielded");
-    let segment_path = shielded_dir.join("0000000001-0000004096.zshrng02");
+    let segment_path = shielded_dir.join("0000000001-0000004096.zshrng01");
     eyre::ensure!(
         segment_path.exists(),
-        "missing settled ZSHRNG02 segment file"
+        "missing settled ZSHRNG01 segment file"
     );
     let mut file = std::fs::OpenOptions::new()
         .write(true)

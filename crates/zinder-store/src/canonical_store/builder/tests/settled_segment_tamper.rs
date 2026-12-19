@@ -1,6 +1,6 @@
 //! Store-level tamper checks for every settled segment file format.
 //!
-//! One byte of a sealed `ZSHRNG02`, `ZSTSUP01`, or `ZSBLKB01` file is flipped in a
+//! One byte of a sealed `ZSHRNG01`, `ZSTSUP01`, or `ZSBLKB01` file is flipped in a
 //! built store. Cold certification, READY admission, and cold checkpoint
 //! admission must each refuse the store with a typed settled-segment error, and
 //! must admit it again once the original bytes are restored. A secondary reading
@@ -455,8 +455,12 @@ fn a_secondary_skips_the_payload_digest_only_for_files_the_record_vouches_for() 
     // primary's last admission.
     for (label, replacement) in [
         (
-            "version-1",
-            Some(edited_record(&record, "version", 1.into())?),
+            "version-0",
+            Some(edited_record(&record, "version", 0.into())?),
+        ),
+        (
+            "version-2",
+            Some(edited_record(&record, "version", 2.into())?),
         ),
         (
             "stride-less",

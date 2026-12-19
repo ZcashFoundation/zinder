@@ -81,7 +81,7 @@ use crate::wallet_admission::admit_wallet_in_txn;
 /// The PostgreSQL wallet schema this binary builds and reads, recorded in
 /// `wallet_control` and required by every pinned read and writer commit.
 ///
-/// It equals the schema in `store_header`. A build records it, and a schema
+/// It equals the schema in `store_header_v1`. A build records it, and a schema
 /// step's finishing transaction updates `wallet_control` with the header. A
 /// read pinned before a step finished, or before its schema was dropped and
 /// rebuilt at another version, therefore fails instead of decoding rows of
@@ -158,17 +158,17 @@ const _: () = {
         REQUIRED_CANONICAL_CONTRACT_IDENTITY.as_bytes(),
         b"canonical",
     ));
-    assert!(REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION == 5);
-    assert!(REQUIRED_CANONICAL_FACTS_DIGEST_VERSION == 5);
+    assert!(REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION == 1);
+    assert!(REQUIRED_CANONICAL_FACTS_DIGEST_VERSION == 1);
     assert!(REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION == 1);
     assert!(WALLET_ACCUMULATOR_VERSION == 1);
     assert!(WALLET_ACCUMULATOR_LEN == 2048);
     assert!(UTXO_SET_COMMITMENT_LEN == 2048);
-    assert!(WALLET_UTXO_COMMITMENT_SCHEME_ID == 2);
+    assert!(WALLET_UTXO_COMMITMENT_SCHEME_ID == 1);
 };
 
 /// Data and control tables of a PostgreSQL wallet projection schema, which its
-/// writer mutates. The owner's `store_header` and `schema_migrations` are
+/// writer mutates. The owner's `store_header_v1` and `schema_migrations_v1` are
 /// separate.
 ///
 /// Includes `wallet_writer_fence` because both projection commits and
@@ -218,8 +218,8 @@ const _: () = {
 
 /// Canonical tables that the least-privilege `wallet_writer` role reads.
 pub const WALLET_WRITER_CANONICAL_READ_TABLES: &[&str] = &[
-    "store_header",
-    "schema_migrations",
+    "store_header_v1",
+    "schema_migrations_v1",
     "store_metadata",
     "canonical_writer_fence",
     "canonical_writer_park",
@@ -237,8 +237,8 @@ pub const WALLET_WRITER_CANONICAL_READ_TABLES: &[&str] = &[
 /// Canonical tables that the least-privilege `reader` role may read alongside
 /// wallet tables for admission and epoch verification.
 pub const WALLET_READER_CANONICAL_READ_TABLES: &[&str] = &[
-    "store_header",
-    "schema_migrations",
+    "store_header_v1",
+    "schema_migrations_v1",
     "store_metadata",
     "canonical_writer_fence",
     "canonical_writer_park",
@@ -268,8 +268,8 @@ pub struct WalletRolePrivilegeSpec {
     /// Privileges granted on the wallet schema namespace.
     pub wallet_schema_privileges: &'static str,
     /// Privileges granted on all tables in [`WALLET_REQUIRED_TABLES`]. Every
-    /// runtime role only reads the owner's `store_header` and
-    /// `schema_migrations`.
+    /// runtime role only reads the owner's `store_header_v1` and
+    /// `schema_migrations_v1`.
     pub wallet_table_privileges: &'static str,
     /// Privileges granted on the canonical schema namespace.
     pub canonical_schema_privileges: &'static str,
@@ -507,7 +507,7 @@ pub(crate) async fn ensure_wallet_schema_initialized(
     verify_required_wallet_tables_present(pool, wallet).await
 }
 
-async fn admit_wallet_writer(
+pub(crate) async fn admit_wallet_writer(
     pool: &PostgresClientPool,
     network: Network,
 ) -> Result<bool, PostgresStoreError> {
@@ -1660,10 +1660,10 @@ mod tests {
             "value_encoding_version = 1",
             "store_identity = 'wallet'",
             "canonical_contract_identity = 'canonical'",
-            "required_canonical_replay_format_version = 5",
-            "required_canonical_facts_digest_version = 5",
+            "required_canonical_replay_format_version = 1",
+            "required_canonical_facts_digest_version = 1",
             "required_canonical_sequence_digest_version = 1",
-            "utxo_commitment_scheme_id = 2",
+            "utxo_commitment_scheme_id = 1",
             "settled_tip_height <= source_tip_height",
             "reorg_undo_count = (source_tip_height - settled_tip_height)",
             "block_hash_by_height_count = source_sequence_block_count",

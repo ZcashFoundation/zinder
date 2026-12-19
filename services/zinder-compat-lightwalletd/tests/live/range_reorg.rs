@@ -39,7 +39,7 @@ use crate::integration::lightwalletd_grpc::canonical_range::reorg_contract::{
 };
 
 const SEGMENT_END: u32 = 4_096;
-const FIRST_SHIELDED_SEGMENT: &str = "segments/shielded/0000000001-0000004096.zshrng02";
+const FIRST_SHIELDED_SEGMENT: &str = "segments/shielded/0000000001-0000004096.zshrng01";
 const NETWORK: Network = Network::ZcashRegtest;
 
 const SHIELDED_MINER: &str = "uregtest1efxggx6lduhm2fx5lnrhxv7h7kpztlpa3ahf3n4w0q0zj5epj4av9xjq6ljsja3xk8z7rzd067kc7mgpy9448rdfzpfjz5gq389zdmpgnk6rp4ykk0xk6cmqw6zqcrnmsuaxv3yzsvcwsd4gagtalh0uzrdvy03nhmltjz2eu0232qlcs0zvxuqyut73yucd9gy5jaudnyt7yqhgpqv";

@@ -46,7 +46,7 @@ use zinder_wallet_rocksdb::{
 /// Exact bundle identity admitted by this release.
 pub const STATE_BUNDLE_IDENTITY: &str = "state-bundle";
 /// Exact state-bundle manifest format admitted by this release.
-pub const STATE_BUNDLE_FORMAT_VERSION: u16 = 2;
+pub const STATE_BUNDLE_FORMAT_VERSION: u16 = 1;
 /// Only certified physical topology represented by a state bundle.
 pub const STATE_BUNDLE_TOPOLOGY: &str = "rocksdb";
 /// Fixed canonical checkpoint directory within a bundle.
@@ -438,7 +438,7 @@ impl StateBundleManifest {
         )?;
         require_manifest_value(
             self.format_version == STATE_BUNDLE_FORMAT_VERSION,
-            "state bundle format version must be 2",
+            "state bundle format version must be 1",
         )?;
         require_manifest_value(
             self.topology == STATE_BUNDLE_TOPOLOGY,
@@ -2232,7 +2232,7 @@ pub(crate) mod tests {
         assert_eq!(admitted, manifest);
         assert_eq!(admitted.identity, STATE_BUNDLE_IDENTITY);
         assert_eq!(admitted.format_version, STATE_BUNDLE_FORMAT_VERSION);
-        assert_eq!(admitted.format_version, 2);
+        assert_eq!(admitted.format_version, 1);
         assert_eq!(admitted.topology, STATE_BUNDLE_TOPOLOGY);
         assert_eq!(admitted.topology, "rocksdb");
         assert_eq!(admitted.fence.chain_epoch_id(), 7);
@@ -2312,8 +2312,8 @@ pub(crate) mod tests {
             ),
             (
                 "/wallet_checkpoint/utxo_commitment_scheme",
-                1_u16,
-                "UTXO commitment scheme 1".to_owned(),
+                2_u16,
+                "UTXO commitment scheme 2".to_owned(),
             ),
         ] {
             let mut stale = valid.clone();
@@ -2420,7 +2420,7 @@ pub(crate) mod tests {
         let mutations: [(&str, Value); 24] = [
             ("/identity", Value::String("state_bundle".to_owned())),
             ("/format_version", Value::from(0)),
-            ("/format_version", Value::from(1)),
+            ("/format_version", Value::from(2)),
             ("/format_version", Value::from(3)),
             ("/topology", Value::String("mixed-runtime".to_owned())),
             ("/topology", Value::String("rocksdb-single-host".to_owned())),
@@ -2466,7 +2466,7 @@ pub(crate) mod tests {
                 "/wallet_checkpoint/schema_version",
                 Value::from(WALLET_ROCKSDB_SCHEMA_VERSION + 1),
             ),
-            ("/wallet_checkpoint/utxo_commitment_scheme", Value::from(1)),
+            ("/wallet_checkpoint/utxo_commitment_scheme", Value::from(2)),
             (
                 "/wallet_checkpoint/database_identity_sha256",
                 Value::String("not-a-sha256".to_owned()),

@@ -49,8 +49,8 @@ use crate::{
 
 use super::super::CanonicalSequenceCheckpoint;
 use super::super::live_tail::{
-    LIVE_TAIL_RAW_BLOCK_VERSION_V1, LIVE_TAIL_RECORD_VERSION, LiveTailBlockRecord,
-    LiveTailRawBlock, LiveTailRawTxSlice, encode_default_shielded_payload,
+    LIVE_TAIL_RAW_BLOCK_VERSION, LIVE_TAIL_RECORD_VERSION, LiveTailBlockRecord, LiveTailRawBlock,
+    LiveTailRawTxSlice, encode_default_shielded_payload,
     encode_default_shielded_payload_with_options,
 };
 use super::{
@@ -114,13 +114,13 @@ fn layout_paths_filenames_and_aligned_strides_validate_strictly() -> TestResult 
         shielded_path,
         root.join("segments")
             .join("shielded")
-            .join("0000000001-0000004096.zshrng02")
+            .join("0000000001-0000004096.zshrng01")
     );
 
     assert_eq!(
         parse_segment_filename(
             SettledSegmentKind::Shielded,
-            "0000000001-0000004096.zshrng02",
+            "0000000001-0000004096.zshrng01",
         )?,
         (BlockHeight::new(1), BlockHeight::new(4096))
     );
@@ -146,18 +146,18 @@ fn layout_paths_filenames_and_aligned_strides_validate_strictly() -> TestResult 
 
 fn check_invalid_filenames() {
     let bad_cases = [
-        (SettledSegmentKind::Shielded, "1-4.zshrng02"),
+        (SettledSegmentKind::Shielded, "1-4.zshrng01"),
         (
             SettledSegmentKind::Shielded,
-            "00000000001-0000000004.zshrng02",
+            "00000000001-0000000004.zshrng01",
         ),
         (
             SettledSegmentKind::Shielded,
-            "0000000005-0000000004.zshrng02",
+            "0000000005-0000000004.zshrng01",
         ),
         (
             SettledSegmentKind::Shielded,
-            "0000000001-0000000004.ZSHRNG02",
+            "0000000001-0000000004.ZSHRNG01",
         ),
         (
             SettledSegmentKind::Shielded,
@@ -334,8 +334,8 @@ fn assert_manifest_rejections(
     write_segments_manifest_atomic(bad_dir.path(), manifest)?;
     let json_text = fs::read_to_string(&manifest_path)?;
     let with_unknown = json_text.replacen(
-        "\"schema_version\": 2,",
-        "\"schema_version\": 2,\n  \"extra_unknown\": true,",
+        "\"schema_version\": 1,",
+        "\"schema_version\": 1,\n  \"extra_unknown\": true,",
         1,
     );
     fs::write(&manifest_path, with_unknown)?;
@@ -359,7 +359,7 @@ fn assert_manifest_rejections(
 
 #[test]
 fn live_tail_v1_round_trip_and_tamper_fail_closed() -> TestResult {
-    assert_eq!(LIVE_TAIL_RECORD_VERSION, 3);
+    assert_eq!(LIVE_TAIL_RECORD_VERSION, 1);
     let fixture = build_block_fixture(9);
     let (expected_payload, expected_mask) =
         encode_default_shielded_payload(&fixture.compact_block)?;
@@ -438,7 +438,7 @@ fn assert_live_tail_rejections(
 }
 
 fn assert_live_tail_header_field_rejections(encoded: &[u8]) {
-    for bad_version in [1_u16, 2_u16, 4_u16] {
+    for bad_version in [0_u16, 2_u16, 3_u16] {
         let mut bad_ver = encoded.to_vec();
         bad_ver[8..10].copy_from_slice(&bad_version.to_be_bytes());
         recompute_live_tail_trailer(&mut bad_ver);
@@ -2850,7 +2850,7 @@ fn live_tail_predicted_encoded_len_matches_actual_with_and_without_transparent_i
 
 #[test]
 fn live_tail_raw_block_split_codec_round_trip_and_unknown_flag_rejection() -> TestResult {
-    assert_eq!(LIVE_TAIL_RAW_BLOCK_VERSION_V1, 1);
+    assert_eq!(LIVE_TAIL_RAW_BLOCK_VERSION, 1);
     let fixture = build_block_fixture(19);
     let encoded_raw = fixture.raw_block.encode_v1()?;
     let decoded_raw = LiveTailRawBlock::decode_v1(&encoded_raw)?;
@@ -2872,7 +2872,7 @@ fn live_tail_raw_block_split_codec_round_trip_and_unknown_flag_rejection() -> Te
         Some(fixture.canonical_facts),
     )?;
     let mut unknown_flagged = record.encode_v1()?;
-    unknown_flagged[10] |= 0x04;
+    unknown_flagged[10] |= 0x10;
     recompute_live_tail_trailer(&mut unknown_flagged);
     assert!(matches!(
         LiveTailBlockRecord::decode_v1(&unknown_flagged),
@@ -4112,11 +4112,6 @@ fn manifest_uses_standardized_segments_manifest_json_filename() -> TestResult {
 
     snapshot_pinned_segments(&src_dir, &snap_dir, std::slice::from_ref(&entry))?;
     assert!(snap_dir.join("segments-manifest.json").exists());
-    assert!(
-        !snap_dir
-            .join("canonical-segments-manifest.v2.json")
-            .exists()
-    );
     verify_pinned_manifest_and_segments(&snap_dir, false)?;
     Ok(())
 }
@@ -5170,7 +5165,7 @@ fn a_successful_admission_clears_the_failure_marker() -> TestResult {
 /// release verified keeps its vouchers.
 #[cfg(target_os = "linux")]
 #[test]
-fn the_record_keeps_the_v0_40_layout() -> TestResult {
+fn the_record_keeps_the_v1_layout() -> TestResult {
     use std::collections::BTreeSet;
 
     let keys = |value: &serde_json::Value| -> Result<BTreeSet<String>, Box<dyn std::error::Error>> {
@@ -5197,7 +5192,7 @@ fn the_record_keeps_the_v0_40_layout() -> TestResult {
             .map(String::from)
         )
     );
-    assert_eq!(record["version"], 2);
+    assert_eq!(record["version"], 1);
     for stride in record["strides"]
         .as_array()
         .ok_or("strides is not an array")?

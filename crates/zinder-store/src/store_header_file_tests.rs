@@ -71,7 +71,7 @@ fn a_replaced_record_reads_back_with_and_without_a_journal() -> Result<(), Box<d
 #[test]
 fn the_file_layout_is_frozen() -> Result<(), Box<dyn Error>> {
     let encoded = encode(header(2)?, Rebuild::Finished, Some(journal(Some((3, 9)))?));
-    let mut expected = b"ZNDRSTHD\x09canonical".to_vec();
+    let mut expected = b"ZNDRSH01\x09canonical".to_vec();
     expected.extend_from_slice(&Network::ZcashRegtest.id().to_be_bytes());
     expected.extend_from_slice(&[0, 2, 0, 1]);
     expected.push(0);
@@ -122,7 +122,7 @@ fn no_damaged_byte_or_length_yields_a_header() -> Result<(), Box<dyn Error>> {
 #[test]
 fn the_longest_possible_record_is_read_and_one_byte_more_is_not() {
     let contents = |length: usize| {
-        let mut recorded = b"ZNDRSTHD\xff".to_vec();
+        let mut recorded = b"ZNDRSH01\xff".to_vec();
         recorded.resize(length - CHECKSUM_LENGTH, b'x');
         decode(&[&recorded[..], &checksum(&recorded)].concat())
             .active()
@@ -475,5 +475,48 @@ fn a_header_that_is_not_a_regular_file_fails_without_blocking() -> Result<(), Bo
     }
     // Past the first check, the open itself must not block on the FIFO.
     assert!(!open_without_blocking(&fifo)?.metadata()?.is_file());
+    Ok(())
+}
+
+/// Pre-baseline v0.44.0 header files and magic bytes are refused unchanged.
+#[test]
+fn pre_baseline_header_file_and_magic_are_refused() -> Result<(), Box<dyn Error>> {
+    let legacy_store = tempfile::tempdir()?;
+    let mut legacy_bytes = b"ZNDRSTHD".to_vec();
+    legacy_bytes.extend_from_slice(&[9, b'c', b'a', b'n', b'o', b'n', b'i', b'c', b'a', b'l']);
+    legacy_bytes.extend_from_slice(&Network::ZcashRegtest.id().to_be_bytes());
+    legacy_bytes.extend_from_slice(&1_u16.to_be_bytes());
+    legacy_bytes.extend_from_slice(&1_u16.to_be_bytes());
+    let legacy_path = legacy_store.path().join("store-header.bin");
+    fs::write(&legacy_path, &legacy_bytes)?;
+    fs::write(legacy_store.path().join("CURRENT"), b"MANIFEST-000001\n")?;
+
+    assert_eq!(
+        observed(legacy_store.path())?,
+        StoreObservation::new(StoreContents::Unrecognized)
+    );
+    assert_eq!(fs::read(&legacy_path)?, legacy_bytes);
+    assert!(!legacy_store.path().join(STORE_HEADER_FILE_NAME).exists());
+
+    let wrong_magic_store = tempfile::tempdir()?;
+    let wrong_magic_path = wrong_magic_store.path().join(STORE_HEADER_FILE_NAME);
+    let mut payload = legacy_bytes;
+    payload.push(REBUILD_FINISHED);
+    let digest = Sha256::new()
+        .chain_update(CHECKSUM_DOMAIN)
+        .chain_update(&payload)
+        .finalize();
+    payload.extend_from_slice(&digest);
+    fs::write(&wrong_magic_path, &payload)?;
+
+    assert_eq!(
+        observed(wrong_magic_store.path())?,
+        StoreObservation::new(StoreContents::InvalidHeader {
+            defect: HeaderDefect::MissingMagic,
+        })
+        .with_journal(JournalState::Unreadable)
+        .with_rebuild(RebuildState::Unreadable)
+    );
+    assert_eq!(fs::read(&wrong_magic_path)?, payload);
     Ok(())
 }

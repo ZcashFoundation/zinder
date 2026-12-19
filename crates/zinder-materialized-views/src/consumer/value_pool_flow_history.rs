@@ -49,13 +49,13 @@ pub const VALUE_POOL_FLOW_HISTORY_CONSUMER_NAME: MaterializedViewConsumerName =
     MaterializedViewConsumerName::from_static("value_pool_flow_history");
 /// Consumer-local schema.
 ///
-/// Schema v3 ends each event value with the transaction's signed net
-/// transparent credit, so deshielding amounts exclude the fee as well as any
-/// ZIP 233 NSM removal.
+/// Each event value ends with the transaction's signed net transparent
+/// credit, so deshielding amounts exclude the fee as well as any ZIP 233 NSM
+/// removal.
 pub const VALUE_POOL_FLOW_HISTORY_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         VALUE_POOL_FLOW_HISTORY_CONSUMER_NAME,
-        3,
+        1,
         VALUE_POOL_FLOW_HISTORY_COLUMN_FAMILIES,
     );
 
@@ -910,7 +910,7 @@ pub enum ValuePoolFlowHistoryConsumerError {
         /// Observed byte length.
         bytes: usize,
     },
-    /// Primary value bytes do not match schema v3.
+    /// Primary value bytes do not match schema v1.
     #[error("value-pool flow event value has invalid length {bytes}")]
     MalformedEventValue {
         /// Observed byte length.

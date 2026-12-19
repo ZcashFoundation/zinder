@@ -1,5 +1,5 @@
 //! Canonical encoded compact-block range sources backed directly by
-//! `ZSHRNG02` settled segments and `live_tail_block`, with canonical fallback
+//! `ZSHRNG01` settled segments and `live_tail_block`, with canonical fallback
 //! for transparent or custom views.
 
 use std::{

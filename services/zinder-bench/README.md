@@ -1218,7 +1218,7 @@ reports from the same fixture and host. A campaign builds each database once
 and attaches every tip-following run to a copy of it; the last subsection gives
 the whole procedure. The report is format 6.
 
-Sealed settled segments (`ZSHRNG02`, `ZSTSUP01`, and with `--full-blocks`
+Sealed settled segments (`ZSHRNG01`, `ZSTSUP01`, and with `--full-blocks`
 `ZSBLKB01`) live outside PostgreSQL, in the content-addressed segment blob
 store at `--segment-blob-dir`, which every run requires. Each blob is stored
 once under the SHA-256 of its bytes. A seal writes and syncs its blobs first,
@@ -1313,7 +1313,7 @@ RocksDB limits.
 Each PostgreSQL reader opens its own connection, to `--reader-database-url-env`
 when set (the `PgBouncer` endpoint) and otherwise to the writer URL, and reads
 each chunk in one short `REPEATABLE READ READ ONLY` transaction. Settled
-heights are rebuilt from the `ZSHRNG02` and `ZSTSUP01` segment blobs with
+heights are rebuilt from the `ZSHRNG01` and `ZSTSUP01` segment blobs with
 positioned reads, one per segment section; heights above the settled tip
 come from `canonical_live_tail`. Both engines return structured
 compact blocks, not the wire-splice fast path.

@@ -1,4 +1,4 @@
-//! Local regular-file container shared by the `ZSHRNG02`, `ZSTSUP01`, and
+//! Local regular-file container shared by the `ZSHRNG01`, `ZSTSUP01`, and
 //! `ZSBLKB01` settled segment adapters.
 //!
 //! Every settled segment kind frames its body the same way on the host: a

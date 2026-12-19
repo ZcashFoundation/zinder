@@ -53,7 +53,7 @@ async fn leave_wallet_at_schema_1(env: &PgBuildTestEnv) -> Result<()> {
     env.client
         .batch_execute(&format!(
             "DROP TABLE {wallet}.rehearsal_settled_block;
-             UPDATE {wallet}.store_header SET schema_version = 1, compat_floor = 1;
+             UPDATE {wallet}.store_header_v1 SET schema_version = 1, compat_floor = 1;
              UPDATE {wallet}.wallet_control SET schema_version = 1;",
             wallet = env.wallet_schema
         ))

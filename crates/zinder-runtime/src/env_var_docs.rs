@@ -2317,7 +2317,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
         sensitive: true,
         description: "PostgreSQL connection URL (`postgres://...`) of the schema owner. Its \
                       role is a member of the role that owns the canonical schema's \
-                      `store_header`. Under the `wallet` profile it is also a member of the \
+                      `store_header_v1`. Under the `wallet` profile it is also a member of the \
                       one that owns the wallet schema's, because `zinder migrate apply` then \
                       upgrades both. Only \
                       `zinder migrate apply` reads it, and `zinder index` and `zinder serve` pass \

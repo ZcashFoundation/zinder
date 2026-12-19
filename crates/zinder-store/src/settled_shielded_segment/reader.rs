@@ -1,4 +1,4 @@
-//! Admission, host `fs-verity` wrapping, and streaming reader for `ZSHRNG02`.
+//! Admission, host `fs-verity` wrapping, and streaming reader for `ZSHRNG01`.
 
 use std::{
     fs::File,
@@ -72,7 +72,7 @@ impl Deref for SettledShieldedSegmentIndex {
 }
 
 impl SettledShieldedSegmentIndex {
-    /// Authenticates and decodes a `ZSHRNG02` header, raw `80`-byte row index, and
+    /// Authenticates and decodes a `ZSHRNG01` header, raw `80`-byte row index, and
     /// trailing `32`-byte SHA-256 trailer in `O(index)` without reading `Slab 0`.
     ///
     /// # Errors
@@ -246,7 +246,7 @@ impl SettledShieldedSegmentIndex {
     }
 }
 
-/// Authenticated streaming reader for one settled `ZSHRNG02` segment backed by
+/// Authenticated streaming reader for one settled `ZSHRNG01` segment backed by
 /// a [`PositionalByteSource`] (default [`File`]).
 pub struct SettledShieldedSegmentReader<S = File> {
     source: SegmentSource<S>,
@@ -254,7 +254,7 @@ pub struct SettledShieldedSegmentReader<S = File> {
 }
 
 impl SettledShieldedSegmentReader<File> {
-    /// Opens and authenticates a regular `ZSHRNG02` segment file against `expected`.
+    /// Opens and authenticates a regular `ZSHRNG01` segment file against `expected`.
     ///
     /// # Errors
     ///
@@ -273,7 +273,7 @@ impl SettledShieldedSegmentReader<File> {
         Self::from_admitted(admitted, expected, options)
     }
 
-    /// Authenticates an already-opened regular `ZSHRNG02` segment file against `expected`.
+    /// Authenticates an already-opened regular `ZSHRNG01` segment file against `expected`.
     ///
     /// # Errors
     ///

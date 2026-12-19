@@ -188,8 +188,8 @@ pub const CANONICAL_STORE_SCHEMA_VERSION: u16 = 1;
 // to the canonical replay contract versions it can hold.
 const _: () = {
     assert!(CANONICAL_STORE_SCHEMA_VERSION == 1);
-    assert!(CanonicalBlockReplayFormatVersion::CURRENT.value() == 5);
-    assert!(CanonicalBlockFactsDigestVersion::CURRENT.value() == 5);
+    assert!(CanonicalBlockReplayFormatVersion::CURRENT.value() == 1);
+    assert!(CanonicalBlockFactsDigestVersion::CURRENT.value() == 1);
     assert!(CanonicalBlockFactsSequenceDigestVersion::CURRENT.value() == 1);
 };
 /// Durable artifact schema version written by this binary.

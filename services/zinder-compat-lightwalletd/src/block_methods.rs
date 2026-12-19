@@ -236,7 +236,7 @@ pub(crate) trait CompactBlockReads: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<CompactBlock, Status>> + Send;
 
     /// Reads one pre-encoded unary compact block directly from canonical
-    /// `ZSHRNG02` + `ZSTSUP01` or `live_tail_block` when supported, or returns
+    /// `ZSHRNG01` + `ZSTSUP01` or `live_tail_block` when supported, or returns
     /// `Ok(None)` so [`compact_block`] falls back to [`Self::read_compact_block`].
     fn read_encoded_compact_block(
         &self,
@@ -247,7 +247,7 @@ pub(crate) trait CompactBlockReads: Clone + Send + Sync + 'static {
         std::future::ready(Ok(None))
     }
 
-    /// Streams encoded compact-block wire payloads directly from `ZSHRNG02`
+    /// Streams encoded compact-block wire payloads directly from `ZSHRNG01`
     /// settled segments and `live_tail_block`, or defers to
     /// [`Self::read_compact_block_chunk`] when falling back.
     fn read_encoded_compact_block_chunk(
@@ -700,7 +700,7 @@ async fn encoded_range_read_permit(
 /// while a view below the end can still lack an activation the writer admits
 /// before a later chunk's view sees the end. When Ironwood is active at or
 /// below `end`, or when the view or schedule cannot prove equivalence, the
-/// explicit selection stays in place so canonical `ZSHRNG02` streaming
+/// explicit selection stays in place so canonical `ZSHRNG01` streaming
 /// wire-projects the selected pools instead of slicing default frames.
 async fn resolve_shielded_shape<Reads: CompactBlockReads>(
     reads: &Reads,
@@ -1051,7 +1051,7 @@ pub(crate) trait RangeSource<Reads: CompactBlockReads>:
     type Message: Send + 'static;
 
     /// Returns the encoded-range read limit if the offered chunk or its possible
-    /// retry uses canonical `ZSHRNG02` / `live_tail_block` streaming.
+    /// retry uses canonical `ZSHRNG01` / `live_tail_block` streaming.
     fn encoded_range_read_limit(
         &self,
         _chunk: BlockHeightRange,

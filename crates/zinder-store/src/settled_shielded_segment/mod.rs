@@ -1,4 +1,4 @@
-//! Store-owned settled shielded history segment adapter (`ZSHRNG02`).
+//! Store-owned settled shielded history segment adapter (`ZSHRNG01`).
 //!
 //! Portable codecs, byte-interval planning, and wire projections live in
 //! [`zinder_segments::shielded`]; this module binds local regular files, Linux
@@ -83,7 +83,7 @@ pub use reader::{
 };
 pub use writer::SettledShieldedSegmentWriter;
 
-/// Fixed 128-byte header of one `ZSHRNG02` settled shielded segment.
+/// Fixed 128-byte header of one `ZSHRNG01` settled shielded segment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]
 pub(crate) struct ShieldedSegmentHeader(pub(crate) zinder_segments::ShieldedSegmentHeader);
@@ -125,7 +125,7 @@ impl Deref for ShieldedSegmentHeader {
     }
 }
 
-/// Errors returned while writing, admitting, or reading a `ZSHRNG02` segment.
+/// Errors returned while writing, admitting, or reading a `ZSHRNG01` segment.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum SettledShieldedSegmentError {
@@ -223,7 +223,7 @@ impl From<crate::segment_verity::SegmentVerityError> for SettledShieldedSegmentE
     }
 }
 
-/// Authenticated interval and integrity pins for one settled `ZSHRNG02` segment.
+/// Authenticated interval and integrity pins for one settled `ZSHRNG01` segment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ShieldedSegmentIdentity {
     /// Network the segment belongs to.
@@ -336,7 +336,7 @@ impl SegmentContainerIdentity for ShieldedSegmentIdentity {
     }
 }
 
-/// Host file container binding for `ZSHRNG02` segments.
+/// Host file container binding for `ZSHRNG01` segments.
 pub(crate) struct ShieldedSegmentContainer;
 
 impl SegmentContainerSpec for ShieldedSegmentContainer {

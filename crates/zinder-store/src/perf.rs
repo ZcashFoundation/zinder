@@ -122,7 +122,7 @@ fn constrained_reader_rereads_a_hot_range_from_the_page_cache() -> TestOutcome {
     )]
     {
         eprintln!(
-            "zshrng02_constrained_reread segments={SEGMENTS} blocks={} payload_bytes={} corpus_bytes={} cold_ms={cold_ms} cold_read_bytes={cold_read:?} reread_ms={reread_ms:?} reread_read_bytes={reread_bytes:?} storage_accounted={storage_accounted} {residency}",
+            "zshrng01_constrained_reread segments={SEGMENTS} blocks={} payload_bytes={} corpus_bytes={} cold_ms={cold_ms} cold_read_bytes={cold_read:?} reread_ms={reread_ms:?} reread_read_bytes={reread_bytes:?} storage_accounted={storage_accounted} {residency}",
             first_pass.0, first_pass.1, corpus.bytes,
         );
     }
@@ -210,7 +210,7 @@ fn measured_scan(
 fn write_segment(dir: &Path, segment: u32) -> TestOutcome<(PathBuf, ShieldedSegmentIdentity)> {
     let first = 1 + segment * SEGMENT_BLOCKS;
     let end_height = BlockHeight::new(first + SEGMENT_BLOCKS - 1);
-    let path = dir.join(format!("seg-{segment:03}.zshrng02"));
+    let path = dir.join(format!("seg-{segment:03}.zshrng01"));
     let mut writer = SettledShieldedSegmentWriter::create(
         &path,
         NamedTempFile::new_in(dir)?,

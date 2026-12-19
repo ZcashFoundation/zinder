@@ -48,7 +48,7 @@ impl UtxoSetCommitmentScheme {
     pub const fn id(self) -> u32 {
         match self {
             Self::Unspecified => 0,
-            Self::LtHash16ChaCha12Locks => 2,
+            Self::LtHash16ChaCha12Locks => 1,
         }
     }
 
@@ -57,7 +57,7 @@ impl UtxoSetCommitmentScheme {
     pub const fn from_id(scheme_id: u32) -> Option<Self> {
         match scheme_id {
             0 => Some(Self::Unspecified),
-            2 => Some(Self::LtHash16ChaCha12Locks),
+            1 => Some(Self::LtHash16ChaCha12Locks),
             _ => None,
         }
     }
@@ -435,7 +435,7 @@ mod tests {
         });
         assert_eq!(
             hex::encode(script_commitment.display_digest()),
-            "c8028657b8d439fa068314aecf766247560cebd81bb939d0a8d42deec815a251"
+            "18226ceb10c889953d3284291bd673d24931a5fda7052db465c67053d8cfbac1"
         );
         let mut post_quantum_commitment = TransparentUtxoSetCommitment::empty();
         post_quantum_commitment.insert(&UtxoSetCommitmentElement {
@@ -451,7 +451,7 @@ mod tests {
         });
         assert_eq!(
             hex::encode(post_quantum_commitment.display_digest()),
-            "d37a40fbffec4045703239181940ad4b5c3ddbfdb401a7f6ef548dd610cdf87f"
+            "86de1e3374ab144f7c0e8728e2aba7b041b7763d54b3d8cba1cd190ff6679821"
         );
     }
 
@@ -461,12 +461,11 @@ mod tests {
             UtxoSetCommitmentScheme::from_id(0),
             Some(UtxoSetCommitmentScheme::Unspecified)
         );
-        assert_eq!(UtxoSetCommitmentScheme::from_id(1), None);
         assert_eq!(
-            UtxoSetCommitmentScheme::from_id(2),
+            UtxoSetCommitmentScheme::from_id(1),
             Some(UtxoSetCommitmentScheme::LtHash16ChaCha12Locks)
         );
-        assert_eq!(UtxoSetCommitmentScheme::from_id(3), None);
-        assert_eq!(UtxoSetCommitmentScheme::LtHash16ChaCha12Locks.id(), 2);
+        assert_eq!(UtxoSetCommitmentScheme::from_id(2), None);
+        assert_eq!(UtxoSetCommitmentScheme::LtHash16ChaCha12Locks.id(), 1);
     }
 }

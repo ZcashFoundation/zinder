@@ -1,4 +1,4 @@
-//! Settled segment builder (`ZSHRNG02`, `ZSTSUP01`, `ZSBLKB01`) and blob-store uploader.
+//! Settled segment builder (`ZSHRNG01`, `ZSTSUP01`, `ZSBLKB01`) and blob-store uploader.
 
 use std::fs;
 use std::path::Path;
@@ -277,7 +277,7 @@ fn seal_shielded(
     slice: &[SettledSegmentBlock],
 ) -> Result<SealedBlobArtifact, PostgresStoreError> {
     let target_path = scratch_root.join(format!(
-        "shielded-{}-{}.zshrng02",
+        "shielded-{}-{}.zshrng01",
         start_height.value(),
         end_block.height.value()
     ));

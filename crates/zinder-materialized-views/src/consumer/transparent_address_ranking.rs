@@ -51,12 +51,12 @@ pub const TRANSPARENT_ADDRESS_RANKING_CONSUMER_NAME: MaterializedViewConsumerNam
 
 /// On-disk contract for transparent-address ranking.
 ///
-/// Version 3 ranks post-quantum keys beside P2PKH and P2SH scripts and keeps
-/// an aggregate total for each of the three kinds.
+/// It ranks post-quantum keys beside P2PKH and P2SH scripts and keeps an
+/// aggregate total for each of the three kinds.
 pub const TRANSPARENT_ADDRESS_RANKING_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         TRANSPARENT_ADDRESS_RANKING_CONSUMER_NAME,
-        3,
+        1,
         TRANSPARENT_ADDRESS_RANKING_COLUMN_FAMILIES,
     );
 

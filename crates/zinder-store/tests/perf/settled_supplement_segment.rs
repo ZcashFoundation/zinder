@@ -240,7 +240,7 @@ fn write_perf_pair(
     let start = BlockHeight::new(FIRST_HEIGHT + offset);
     let end_height = BlockHeight::new(FIRST_HEIGHT + offset + count - 1);
     let end_block = BlockId::new(end_height, det_hash(end_height.value()));
-    let shielded_path = dir.path().join(format!("seg-{seg_idx:03}.zshrng02"));
+    let shielded_path = dir.path().join(format!("seg-{seg_idx:03}.zshrng01"));
     let sup_path = dir.path().join(format!("seg-{seg_idx:03}.zstsup01"));
 
     let mut shielded_writer = SettledShieldedSegmentWriter::create(

@@ -69,14 +69,14 @@ different sets can share both.
    output, including unspendable scripts and post-quantum outputs. It is
    admission evidence and is not served on the wire.
 
-   Commitment scheme 2 is `LtHash16ChaCha12Locks`. Its element holds the
-   network, the encoding version 2, the outpoint, the value, the lock, and
+   Commitment scheme 1 is `LtHash16ChaCha12Locks`. Its element holds the
+   network, the encoding version 1, the outpoint, the value, the lock, and
    the creation height. The lock starts with a tag byte: `0x00` and the
    length-prefixed script for a script output, or `0x01`, the format, the
    scheme, and the 32-byte commitment for a post-quantum output, so no script
    encodes like a post-quantum lock. `zinder_core::wire::utxo_set_commitment`
    owns the exact byte layout. The root is an unkeyed 44-byte BLAKE2b hash of
-   the element with the personalization `ZinderUtxoRoot_2`. Its first 32
+   the element with the personalization `ZinderUtxoRoot_1`. Its first 32
    bytes are the key and its last 12 bytes the nonce of ChaCha12 in the
    RFC 8439 state layout. The 32 keystream blocks at counters 0 through 31
    are the lanes. The wallet row digest uses the same expansion with its own

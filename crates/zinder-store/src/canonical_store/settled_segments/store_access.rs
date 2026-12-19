@@ -54,7 +54,7 @@ use super::{
 /// Shared shielded and optional supplement readers for compact-block reconstruction.
 #[derive(Clone)]
 pub(in crate::canonical_store) struct SegmentReplayReaders {
-    /// Authenticated `ZSHRNG02` shielded segment reader.
+    /// Authenticated `ZSHRNG01` shielded segment reader.
     pub(in crate::canonical_store) shielded: Arc<SettledShieldedSegmentReader>,
     /// Authenticated `ZSTSUP01` supplement reader when enabled for this segment.
     pub(in crate::canonical_store) supplement: Option<Arc<SettledSupplementSegmentReader>>,
@@ -470,7 +470,7 @@ fn read_block_header_from_db(
     decode_block_header_record(height, &encoded).map(Some)
 }
 
-/// Opens ONLY `ZSHRNG02`, never opening `ZSTSUP01` or `ZSBLKB01`.
+/// Opens ONLY `ZSHRNG01`, never opening `ZSTSUP01` or `ZSBLKB01`.
 pub(in crate::canonical_store) fn open_shielded_segment_reader(
     ctx: SegmentStoreContext<'_>,
     entry: &SettledSegmentIndexEntry,
@@ -595,7 +595,7 @@ pub(in crate::canonical_store) fn map_settled_segments_read_error(
     }
 }
 
-/// Opens ONLY `ZSHRNG02` and (when enabled by `entry.modules.supplement`) `ZSTSUP01`,
+/// Opens ONLY `ZSHRNG01` and (when enabled by `entry.modules.supplement`) `ZSTSUP01`,
 /// never opening `ZSBLKB01`.
 pub(in crate::canonical_store) fn open_replay_segment_readers(
     db: &DB,
@@ -3039,7 +3039,7 @@ mod tests {
                 .map(|_| ());
         let (path, start, end, indexed_through) = refused_stride(refusal)?;
         assert!(
-            path.ends_with("segments/shielded/0000000003-0000000004.zshrng02"),
+            path.ends_with("segments/shielded/0000000003-0000000004.zshrng01"),
             "{path:?}"
         );
         assert_eq!((start, end, indexed_through), (3, 4, Some(2)));

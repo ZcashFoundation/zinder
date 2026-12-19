@@ -275,7 +275,7 @@ fn prepare_root_unavailable_count(
     }
     read_root_unavailable_count_optional(store)?.ok_or_else(|| {
         CanonicalStoreError::displaced_archive(
-            "archive has no root-unavailable state; the root index is written with the archive",
+            "archive has no root-unavailable state; every archive event records the root index",
         )
     })
 }
@@ -768,7 +768,7 @@ fn search_displaced_roots_page(
     };
     let unavailable_count = read_root_unavailable_count_optional(store)?.ok_or_else(|| {
         CanonicalStoreError::displaced_archive(
-            "archive has no root-unavailable state; the root index is written with the archive",
+            "archive has no root-unavailable state; every archive event records the root index",
         )
     })?;
     search_displaced_roots(store, state, unavailable_count, query)
@@ -1036,7 +1036,7 @@ fn validate_root_index_state(
     )?;
     let encoded = encoded_unavailable.ok_or_else(|| {
         CanonicalStoreError::displaced_archive(
-            "archive has no root-unavailable state; the root index is written with the archive",
+            "archive has no root-unavailable state; every archive event records the root index",
         )
     })?;
     let unavailable_count = decode_root_unavailable_state(&encoded)?;

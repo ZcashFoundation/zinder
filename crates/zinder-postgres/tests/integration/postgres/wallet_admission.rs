@@ -44,6 +44,7 @@ impl WalletSchema {
     }
 
     async fn start_build(&self, network: Network) -> Result<(), PostgresStoreError> {
+        PostgresWalletStore::admit_writer(&self.pool, network).await?;
         let fence = PostgresWalletStore::claim_writer_fence(
             &self.pool,
             "projector",
@@ -107,7 +108,7 @@ async fn a_new_wallet_records_its_header_and_opens_again() -> Result<()> {
         .query_one(
             &format!(
                 "SELECT format('%s %s %s %s', identity, network, schema_version, compat_floor)
-                 FROM {}.store_header",
+                 FROM {}.store_header_v1",
                 wallet.pool.schema_name
             ),
             &[],
@@ -143,7 +144,7 @@ async fn projectors_that_start_together_create_one_wallet() -> Result<()> {
 async fn a_wallet_from_a_newer_release_is_refused() -> Result<()> {
     let wallet = WalletSchema::created("newer").await?;
     wallet
-        .execute("UPDATE {schema}.store_header SET schema_version = 2, compat_floor = 2")
+        .execute("UPDATE {schema}.store_header_v1 SET schema_version = 2, compat_floor = 2")
         .await?;
     for refusal in wallet.refusals(NETWORK).await? {
         assert!(
@@ -160,16 +161,71 @@ async fn a_wallet_without_a_header_or_on_another_network_is_refused() -> Result<
     let wallet = WalletSchema::created("foreign").await?;
     wallet.refusals(Network::ZcashTestnet).await?;
 
-    wallet.execute("DROP TABLE {schema}.store_header").await?;
+    wallet
+        .execute("DROP TABLE {schema}.store_header_v1")
+        .await?;
     wallet.refusals(NETWORK).await?;
     let restored: bool = wallet
         .client
         .query_one(
             "SELECT to_regclass($1) IS NOT NULL",
-            &[&format!("{}.store_header", wallet.pool.schema_name)],
+            &[&format!("{}.store_header_v1", wallet.pool.schema_name)],
         )
         .await?
         .get(0);
     assert!(!restored, "a refused wallet never gains a header");
+    wallet.drop().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_pre_baseline_wallet_with_unversioned_header_tables_is_refused() -> Result<()> {
+    let wallet = WalletSchema::created("pre_baseline").await?;
+    wallet
+        .execute(
+            "DROP TABLE {schema}.store_header_v1, {schema}.schema_migrations_v1;
+             CREATE TABLE {schema}.store_header (
+                 id SMALLINT, identity TEXT, network TEXT,
+                 schema_version INT4, compat_floor INT4
+             );
+             CREATE TABLE {schema}.schema_migrations (
+                 from_schema INT4, to_schema INT4, step_compatibility TEXT,
+                 finished_at TIMESTAMPTZ, compat_floor INT4,
+                 step_checksum BYTEA, completed_units INT8, total_units INT8
+             );
+             INSERT INTO {schema}.store_header VALUES (1, 'wallet', 'zcash-regtest', 1, 1);",
+        )
+        .await?;
+    for (role, opened) in [
+        ("projector", wallet.open_for_writer(NETWORK).await),
+        (
+            "reader",
+            PostgresWalletStore::inspect_control_state(&wallet.pool, NETWORK)
+                .await
+                .map(drop),
+        ),
+        ("build", wallet.start_build(NETWORK).await),
+    ] {
+        assert!(
+            matches!(
+                &opened,
+                Err(PostgresStoreError::SchemaAdmissionRefused { reason })
+                    if reason.code() == zinder_store::schema_admission::ReasonCode::RebuildRequired
+            ),
+            "{role} must refuse a pre-baseline wallet with REBUILD_REQUIRED, got {opened:?}"
+        );
+    }
+    let v1_created: bool = wallet
+        .client
+        .query_one(
+            "SELECT to_regclass($1) IS NOT NULL",
+            &[&format!("{}.store_header_v1", wallet.pool.schema_name)],
+        )
+        .await?
+        .get(0);
+    assert!(
+        !v1_created,
+        "a refused pre-baseline wallet never gains a v1 header"
+    );
     wallet.drop().await
 }

@@ -1,4 +1,4 @@
-//! Direct canonical compact-block wire-frame streaming across `ZSHRNG02`
+//! Direct canonical compact-block wire-frame streaming across `ZSHRNG01`
 //! settled shielded segments and `live_tail_block` (`ZSLVTL01`).
 
 use std::{
@@ -95,7 +95,7 @@ pub struct EncodedCompactBlockRange {
 }
 
 /// Parameters for reading bounded canonical compact-block wire frames directly from
-/// `ZSHRNG02` settled segments and `live_tail_block` (with optional `ZSTSUP01` splicing).
+/// `ZSHRNG01` settled segments and `live_tail_block` (with optional `ZSTSUP01` splicing).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EncodedCompactBlockRangeRequest {
     /// Inclusive canonical height range to read.

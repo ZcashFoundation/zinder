@@ -152,7 +152,7 @@ jq -e \
     and (.hash_hex | hex_bytes(32));
   def sequence_digest:
     exact_keys(["block_count", "block_digest_version", "sequence_digest_version", "sha256"])
-    and .block_digest_version == 5
+    and .block_digest_version == 1
     and .sequence_digest_version == 1
     and (.block_count | positive_integer)
     and (.sha256 | hex_bytes(32));
@@ -628,7 +628,7 @@ jq -e \
           )
       )
       and (.subtree_root_count | nonnegative_integer)
-      and .replay_format_version == 5
+      and .replay_format_version == 1
       and (.sequence_digest | sequence_digest)
       and .sequence_digest.block_count == .block_count
       and (.logical_replay_bytes | positive_integer)

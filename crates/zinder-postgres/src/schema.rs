@@ -13,7 +13,7 @@ use crate::schema_upgrade::canonical_schema_support;
 
 /// Version of the PostgreSQL canonical row encodings, as event fences report it.
 ///
-/// The store's schema is the one in `store_header`. A schema step never changes
+/// The store's schema is the one in `store_header_v1`. A schema step never changes
 /// an existing row, so it leaves this version alone.
 pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 1;
 
@@ -38,8 +38,8 @@ pub const CANONICAL_SCHEMA_FORMAT_VERSION_U16: u16 = {
 pub const CANONICAL_SCHEMA_REPLAY_CONTRACT: zinder_canonical_facts::CanonicalReplayContract =
     zinder_canonical_facts::CanonicalReplayContract::new(
         zinder_canonical_facts::CANONICAL_CONTRACT_IDENTITY,
-        5,
-        5,
+        1,
+        1,
         1,
     );
 
@@ -239,7 +239,7 @@ fn require_listed_tables(rows: Vec<Row>, schema: &str) -> Result<(), PostgresSto
 ///
 /// A schema owner that keeps `CREATE` from the writer role runs it in one
 /// transaction before the first build, and grants the writer and reader roles
-/// `SELECT` on `store_header` and `schema_migrations`. It fails on a schema
+/// `SELECT` on `store_header_v1` and `schema_migrations_v1`. It fails on a schema
 /// that already holds any canonical table, so it never gives an older store a
 /// header.
 #[must_use]

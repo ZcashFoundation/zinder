@@ -77,7 +77,7 @@ rebuild it before rebuilding the wallet.
 | --- | --- |
 | A projector or reader opens a wallet at another schema | `wallet store uses projection schema version 2, and this release reads only version 1` |
 | A projector or reader opens a PostgreSQL wallet at a schema this release does not read | `this release does not read the wallet in schema 'wallet'` |
-| A projector or reader opens a wallet built with facts digest version 2 | `wallet store was built against canonical facts digest version 2, and canonical stores carry version 5` |
+| A projector or reader opens a wallet built with facts digest version 2 | `wallet store was built against canonical facts digest version 2, and canonical stores carry version 1` |
 | `zinder backup verify` or `zinder backup restore` checks a wallet at another schema | `wallet checkpoint uses wallet schema version 6, and this release reads only version 1` |
 
 To keep serving during the rebuild, follow the [side-by-side cutover procedure](deploying-on-a-vm.md#side-by-side-wallet-rebuild-and-cutover).
@@ -95,7 +95,8 @@ These steps apply to RocksDB. On PostgreSQL, follow the [wallet schema and rebui
 
 [Check the upgrade plan](upgrading-zinder.md) before rebuilding. If the new binary can upgrade the chain index in place, keep the index and follow the steps for your storage engine.
 
-A store without a header requires a rebuild. Build fresh canonical, wallet, and materialized-view
+A store without a 1.x store header cannot be upgraded: every open refuses it
+with `REBUILD_REQUIRED`. Build fresh canonical, wallet, and materialized-view
 stores on empty paths, or in separate empty PostgreSQL schemas. Choose
 [`storage.light_client_proofs`](../reference/configuration.md) before the
 build. Keep the previous stores together for rollback, and capture a new
