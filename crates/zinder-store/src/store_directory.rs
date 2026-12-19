@@ -44,7 +44,11 @@ pub fn sync_containing_directory(path: &Path) -> Result<(), StoreLocationError> 
 /// created, which is now the deepest existing component of `path`. Every call
 /// first syncs the parent of that component, so a retry completes the sync the
 /// failed call missed, and a call on an existing tree is idempotent at the
-/// cost of one sync. Ancestors above that component are not synced. A
+/// cost of one sync. If the parent of that already-existing component denies
+/// open (`PermissionDenied`, for example a search-only `0111` or root-owned
+/// `0711` directory above a pre-provisioned data directory), that outer sync is
+/// skipped; every directory created by this call still fails closed on any
+/// parent sync error. Ancestors above that component are not synced. A
 /// directory that another process creates first is accepted, and its parent is
 /// still synced, because this call cannot know whether that process synced it.
 pub fn create_directory_all_durably(path: &Path) -> Result<(), StoreLocationError> {
@@ -90,7 +94,14 @@ fn create_all_with(
         && existing.file_name().is_some()
     {
         let parent = containing_directory(existing);
-        sync(&parent).map_err(|source| location_error(&parent, source))?;
+        match sync(&parent) {
+            Ok(()) => {}
+            // A pre-provisioned base directory can sit under a search-only
+            // ancestor that allows traversal but denies opening for fsync.
+            // Directories created below still fail closed on any sync error.
+            Err(source) if source.kind() == io::ErrorKind::PermissionDenied => {}
+            Err(source) => return Err(location_error(&parent, source)),
+        }
     }
     for directory in missing.into_iter().rev() {
         match std::fs::create_dir(directory) {

@@ -235,3 +235,57 @@ fn durable_creation_and_reopen_sync_succeed_on_a_real_directory() -> Result<(), 
     assert!(store.is_dir());
     Ok(())
 }
+
+#[test]
+fn permission_denied_sync_for_a_created_directory_fails_closed() -> Result<(), Box<dyn Error>> {
+    let root = tempfile::tempdir()?;
+    let a = root.path().join("a");
+    let b = a.join("b");
+
+    let error = create_all_with(&b, |directory| {
+        if directory == root.path() {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        } else {
+            Ok(())
+        }
+    })
+    .err()
+    .ok_or("created ancestors although syncing the new entry's parent returned PermissionDenied")?;
+
+    assert_eq!(error.path, root.path());
+    assert_eq!(error.source.kind(), io::ErrorKind::PermissionDenied);
+    assert!(a.is_dir());
+    assert!(!b.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn search_only_parent_of_existing_base_directory_is_allowed() -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestorePermissions(PathBuf);
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let root = tempfile::tempdir()?;
+    let restricted = root.path().join("restricted");
+    let data = restricted.join("data");
+    fs::create_dir_all(&data)?;
+    let _restore = RestorePermissions(restricted.clone());
+    fs::set_permissions(&restricted, fs::Permissions::from_mode(0o111))?;
+    if File::open(&restricted).is_ok() {
+        // A privileged user ignores the mode, so EACCES cannot be triggered.
+        return Ok(());
+    }
+
+    create_directory_all_durably(&data)?;
+    let nested = data.join("nested").join("canonical");
+    create_directory_all_durably(&nested)?;
+
+    assert!(nested.is_dir());
+    Ok(())
+}
