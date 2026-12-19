@@ -913,8 +913,9 @@ pub enum CanonicalStoreError {
         source: io::Error,
     },
 
-    /// Secure cursor-authentication material could not be generated.
-    #[error("canonical store cursor authentication key generation failed")]
+    /// Operating-system entropy for canonical store identity or cursor
+    /// authentication could not be generated.
+    #[error("canonical store entropy generation failed")]
     EntropyUnavailable {
         /// Operating-system entropy failure.
         #[source]
