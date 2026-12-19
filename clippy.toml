@@ -32,6 +32,10 @@ disallowed-types = [
   { path = "std::sync::RwLock", reason = "Zinder uses parking_lot for synchronous shared state; use tokio::sync only when the guard must cross an await point." },
 ]
 
+disallowed-methods = [
+  { path = "tokio::runtime::Handle::block_on", reason = "Nested Handle::block_on on Tokio workers or blocking threads causes double thread hops and deadlocks; keep async I/O on workers and offload only synchronous CPU work with spawn_blocking." },
+]
+
 disallowed-names = [
   "data",
   "info",

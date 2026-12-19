@@ -249,3 +249,119 @@ fn tip_metadata(chain: &ChainFixture) -> eyre::Result<CompactChainMetadata> {
         .map(CompactBlock::chain_metadata)
         .ok_or_else(|| eyre!("missing compact tip"))
 }
+
+/// Proves warm `GetSubtreeRoots` cache hits incur `0` `spawn_blocking` hops
+/// while the only blocking thread is occupied, and invalidate when the epoch
+/// advances or reorgs.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "verifies inline warm GetSubtreeRoots hits under an occupied blocking pool plus append and reorg invalidation"
+)]
+fn warm_subtree_roots_cache_serves_inline_without_blocking_and_invalidates_on_reorg()
+-> eyre::Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(async {
+            let initial_roots = 4_u32;
+            let (mut writer, chain) =
+                writer_with_sapling_tree_size((initial_roots + 1) * SUBTREE_LEAF_COUNT - 1)?;
+            let (_initial_store, initial_pair) = serving_pair(&mut writer)?;
+            let (slot, updater) =
+                WalletServingPairSlot::with_updater(initial_pair, EpochPinRetention::default());
+            let query = WalletServingQuery::from_serving_pair_slot(slot);
+            let adapter = LightwalletdGrpcAdapter::new(query);
+
+            // Cold call populates the cache for the opening epoch.
+            let (warmed, status) = drain_subtree_roots(
+                adapter
+                    .get_subtree_roots(Request::new(sapling_subtree_roots_request(0, 0)))
+                    .await?
+                    .into_inner(),
+            )
+            .await;
+            assert!(status.is_none(), "cold call ended with {status:?}");
+            assert_eq!(warmed.len(), usize::try_from(initial_roots)?);
+
+            // Occupy the only blocking thread: warm hits must complete inline.
+            let (occupied, entered_blocking_pool) = tokio::sync::oneshot::channel();
+            let (release, blocked) = tokio::sync::oneshot::channel();
+            let blocking_slot = tokio::task::spawn_blocking(move || {
+                let _ = occupied.send(());
+                let _ = blocked.blocking_recv();
+            });
+            entered_blocking_pool.await?;
+
+            for (start_index, max_entries, expected_len) in [(0, 0, 4), (1, 2, 2), (99, 0, 0)] {
+                let stream = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    adapter.get_subtree_roots(Request::new(sapling_subtree_roots_request(
+                        start_index,
+                        max_entries,
+                    ))),
+                )
+                .await??
+                .into_inner();
+                let (roots, status) = drain_subtree_roots(stream).await;
+                assert!(status.is_none(), "warm hit ended with {status:?}");
+                assert_eq!(roots.len(), expected_len);
+                for (offset, root) in roots.iter().enumerate() {
+                    let expected_index = start_index + u32::try_from(offset)?;
+                    assert_eq!(
+                        root.root_hash,
+                        fixture_subtree_root_hash(expected_index).as_bytes()
+                    );
+                }
+            }
+
+            release
+                .send(())
+                .map_err(|()| eyre!("blocking pool gate closed early"))?;
+            blocking_slot.await?;
+
+            // Append a block that completes a new subtree root: cache must
+            // invalidate for the new epoch and return 5 roots.
+            let chain = extend_with_sapling_commitment(chain)?;
+            writer.append_live_block(&chain)?;
+            let (_appended_store, appended_pair) = serving_pair(&mut writer)?;
+            let _released = updater.publish(appended_pair)?;
+
+            let (after_append, status) = drain_subtree_roots(
+                adapter
+                    .get_subtree_roots(Request::new(sapling_subtree_roots_request(0, 0)))
+                    .await?
+                    .into_inner(),
+            )
+            .await;
+            assert!(status.is_none(), "post-append call ended with {status:?}");
+            assert_eq!(after_append.len(), usize::try_from(initial_roots + 1)?);
+
+            // Reorg the tip back to a fork without the extra commitment: cache
+            // must invalidate on reorg and return 4 roots again.
+            let fork_height = chain
+                .blocks()
+                .last()
+                .ok_or_else(|| eyre!("missing tip"))?
+                .height;
+            let mut prev_metadata = tip_metadata(&chain)?;
+            prev_metadata.sapling_commitment_tree_size -= 1;
+            let replacement =
+                extend_without_commitments(chain.fork_at(fork_height)?, prev_metadata)?;
+            writer.replace_live_blocks(&replacement, fork_height)?;
+            let (_reorg_store, reorg_pair) = serving_pair(&mut writer)?;
+            let _released = updater.publish(reorg_pair)?;
+
+            let (after_reorg, status) = drain_subtree_roots(
+                adapter
+                    .get_subtree_roots(Request::new(sapling_subtree_roots_request(0, 0)))
+                    .await?
+                    .into_inner(),
+            )
+            .await;
+            assert!(status.is_none(), "post-reorg call ended with {status:?}");
+            assert_eq!(after_reorg.len(), usize::try_from(initial_roots)?);
+            Ok(())
+        })
+}

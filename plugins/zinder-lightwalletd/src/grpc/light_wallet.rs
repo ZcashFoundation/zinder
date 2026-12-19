@@ -1,7 +1,7 @@
 //! gRPC routes for canonical and node-backed light-wallet serving.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     convert::Infallible,
     num::NonZeroU32,
     pin::Pin,
@@ -29,9 +29,9 @@ use tonic::{Request, Response, Status, body::Body, server::NamedService, service
 use tower::{Service, util::MapResponseLayer};
 use tracing::Instrument as _;
 use zinder_core::{
-    BlockHeight, BlockHeightRange, BlockId, ChainEpoch, RawTransactionBytes, SubtreeRootRange,
-    TransactionBroadcastOutcome, TransactionId, TransactionLocation, TransparentOutPoint,
-    wire::decode_internal_transaction_id,
+    BlockHeight, BlockHeightRange, BlockId, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
+    Network, RawTransactionBytes, SubtreeRootRange, TransactionBroadcastOutcome, TransactionId,
+    TransactionLocation, TransparentOutPoint, wire::decode_internal_transaction_id,
 };
 use zinder_proto::{
     compat::lightwalletd, status_for_reason, v1::ops::ErrorReason,
@@ -73,12 +73,159 @@ pub struct NodeBackedLightWallet {
     slot: CanonicalReaderSlot,
     query: LightWalletNodeQuery,
     reads: ForwardedReadLimit,
+    settled_transactions: SettledTransactionCache,
     fees: FeeReads,
     /// The node the post-quantum support probe asks.
     node: ZebraJsonRpcSource,
     /// Whether the node answered the last conclusive support probe with a
     /// balance. False until one does.
     node_serves_post_quantum: Arc<AtomicBool>,
+}
+
+/// Lineage watermark for [`SettledTransactionCache`].
+///
+/// Any regression in epoch id or settled tip height, any settled tip hash
+/// mismatch at the same height, or any change in network or history bounds
+/// invalidates the cache.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct SettledCacheLineage {
+    network: Network,
+    history_bounds: CanonicalHistoryBounds,
+    last_epoch_id: ChainEpochId,
+    settled_tip: BlockId,
+}
+
+#[derive(Default)]
+struct SettledTransactionCacheState {
+    lineage: Option<SettledCacheLineage>,
+    entries: HashMap<TransactionId, (u64, BlockHeight, Arc<[u8]>)>,
+    lru: BTreeMap<u64, TransactionId>,
+    clock: u64,
+    bytes: usize,
+}
+
+impl SettledTransactionCacheState {
+    fn reconcile_lineage(&mut self, epoch: &ChainEpoch, history_bounds: CanonicalHistoryBounds) {
+        let settled_tip = BlockId::new(epoch.settled_tip_height, epoch.settled_tip_hash);
+        let compatible = self.lineage.is_some_and(|lineage| {
+            lineage.network == epoch.network
+                && lineage.history_bounds == history_bounds
+                && epoch.id >= lineage.last_epoch_id
+                && settled_tip.height >= lineage.settled_tip.height
+                && (settled_tip.height > lineage.settled_tip.height
+                    || settled_tip.hash == lineage.settled_tip.hash)
+        });
+        if !compatible {
+            self.entries.clear();
+            self.lru.clear();
+            self.bytes = 0;
+        }
+        self.lineage = Some(SettledCacheLineage {
+            network: epoch.network,
+            history_bounds,
+            last_epoch_id: epoch.id,
+            settled_tip,
+        });
+    }
+}
+
+/// Byte-bounded LRU cache mapping settled `TransactionId`s to `(BlockHeight, Bytes)`.
+///
+/// Only transactions at or below `epoch.settled_tip_height` and within the
+/// store's retained history bounds are cached, so unsettled heights remain
+/// strictly validated against `RocksDB` on every request.
+#[derive(Clone)]
+struct SettledTransactionCache {
+    state: Arc<parking_lot::Mutex<SettledTransactionCacheState>>,
+    capacity: usize,
+}
+
+impl SettledTransactionCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            state: Arc::default(),
+            capacity,
+        }
+    }
+
+    fn get(
+        &self,
+        id: TransactionId,
+        epoch: &ChainEpoch,
+        history_bounds: CanonicalHistoryBounds,
+    ) -> Option<(BlockHeight, Arc<[u8]>)> {
+        if self.capacity == 0 {
+            return None;
+        }
+        let mut state = self.state.lock();
+        state.reconcile_lineage(epoch, history_bounds);
+        let (old_tick, height, bytes) = {
+            let (tick, height, bytes) = state.entries.get(&id)?;
+            if *height > epoch.settled_tip_height || history_bounds.intentionally_excludes(*height)
+            {
+                return None;
+            }
+            (*tick, *height, Arc::clone(bytes))
+        };
+        state.lru.remove(&old_tick);
+        state.clock += 1;
+        let new_tick = state.clock;
+        if let Some((tick, _, _)) = state.entries.get_mut(&id) {
+            *tick = new_tick;
+        }
+        state.lru.insert(new_tick, id);
+        drop(state);
+        Some((height, bytes))
+    }
+
+    fn insert(
+        &self,
+        id: TransactionId,
+        height: BlockHeight,
+        bytes: Arc<[u8]>,
+        lineage: (&ChainEpoch, CanonicalHistoryBounds),
+    ) {
+        let (epoch, history_bounds) = lineage;
+        if self.capacity == 0
+            || bytes.is_empty()
+            || bytes.len() > self.capacity
+            || height > epoch.settled_tip_height
+            || history_bounds.intentionally_excludes(height)
+        {
+            return;
+        }
+        let mut state = self.state.lock();
+        state.reconcile_lineage(epoch, history_bounds);
+        let new_len = bytes.len();
+        if let Some((tick, existing_height, existing_bytes)) = state.entries.get_mut(&id) {
+            let old_tick = *tick;
+            *existing_height = height;
+            let old_len = existing_bytes.len();
+            *existing_bytes = bytes;
+            state.bytes = state.bytes.saturating_sub(old_len).saturating_add(new_len);
+            state.lru.remove(&old_tick);
+            state.clock += 1;
+            let new_tick = state.clock;
+            if let Some((tick, _, _)) = state.entries.get_mut(&id) {
+                *tick = new_tick;
+            }
+            state.lru.insert(new_tick, id);
+            return;
+        }
+        while state.bytes.saturating_add(bytes.len()) > self.capacity {
+            let Some((_, oldest)) = state.lru.pop_first() else {
+                break;
+            };
+            if let Some((_, _, removed)) = state.entries.remove(&oldest) {
+                state.bytes = state.bytes.saturating_sub(removed.len());
+            }
+        }
+        state.clock += 1;
+        let tick = state.clock;
+        state.bytes = state.bytes.saturating_add(bytes.len());
+        state.lru.insert(tick, id);
+        state.entries.insert(id, (tick, height, bytes));
+    }
 }
 
 /// How often light-wallet serving asks its node whether it answers
@@ -149,10 +296,14 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
             replay_waiters_per_slot,
         )
         .with_current_reader_check(move |reader| current_check.is_current(reader));
+        let settled_transactions = SettledTransactionCache::new(
+            usize::try_from(reads.config().transaction_cache_bytes()).unwrap_or(usize::MAX),
+        );
         Self::new(NodeBackedLightWallet {
             slot,
             query,
             reads,
+            settled_transactions,
             fees: FeeReads::default(),
             node,
             node_serves_post_quantum: Arc::default(),
@@ -317,6 +468,25 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
         deadline: Instant,
     ) -> Result<Option<CanonicalTransactionRead>, Status> {
         let view = served_view(&reader)?;
+        let epoch = reader.chain_epoch();
+        let history_bounds = reader.history_bounds();
+        if let Some((height, bytes)) =
+            self.query_api
+                .settled_transactions
+                .get(id, &epoch, history_bounds)
+        {
+            metrics::counter!(
+                "zinder_forwarded_transaction_cache_lookups_total",
+                "outcome" => "hit"
+            )
+            .increment(1);
+            return Ok(Some(CanonicalTransactionRead::Found(
+                lightwalletd::RawTransaction {
+                    data: bytes.to_vec(),
+                    height: u64::from(height.value()),
+                },
+            )));
+        }
         let span = tracing::Span::current();
         let evidence_outcome = if reader.is_postgres() {
             timeout_at(deadline, forwarded_transaction_evidence(&reader, id))
@@ -339,7 +509,8 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
         let reads = &self.query_api.reads;
         let resolved = match evidence {
             ForwardedTransactionEvidence::Mined(mined) => {
-                let height = u64::from(mined.location.block_height.value());
+                let block_height = mined.location.block_height;
+                let height = u64::from(block_height.value());
                 let bytes = timeout_at(deadline, async {
                     if let Some(bytes) = reads.cached_transaction(&mined) {
                         return Ok(bytes);
@@ -359,6 +530,12 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
                 .map_err(|_| {
                     super::forwarded_read_status(&QueryError::TransactionBodyReadTimedOut)
                 })??;
+                self.query_api.settled_transactions.insert(
+                    id,
+                    block_height,
+                    Arc::clone(&bytes),
+                    (&epoch, history_bounds),
+                );
                 CanonicalTransactionRead::Found(lightwalletd::RawTransaction {
                     data: bytes.to_vec(),
                     height,
@@ -577,14 +754,8 @@ impl NodeBackedLightWallet {
                 Ok((rows, response_permit))
             })
             .await?;
-        let replies = run_holding_permit(Some(&response_permit), move || {
-            utxo_page_replies(
-                rows,
-                request.max_entries,
-                u32_to_usize(response_limit.get()),
-            )
-        })
-        .await??;
+        let replies =
+            build_utxo_replies(&response_permit, rows, request.max_entries, response_limit).await?;
         if replies.is_empty() {
             return Ok(None);
         }
@@ -871,28 +1042,30 @@ impl NodeReads<'_> {
 
     /// Reads one `getaddressutxos` page, complete when `limit` is unset.
     ///
-    /// A reply can hold 100,000 rows, so it is parsed and checked on a
-    /// blocking thread. A cancelled request does not stop that work, which
-    /// keeps the node-call slot and the response slot until it ends.
+    /// HTTP transport runs asynchronously on Tokio workers, and
+    /// `ZebraJsonRpcSource` offloads JSON deserialization to the blocking pool
+    /// only when the raw reply reaches 64 KiB.
     async fn utxo_page(
         &self,
         height: BlockHeight,
         limit: Option<TransparentAddressRowLimit>,
     ) -> Result<SourceTransparentUtxoPage, Status> {
-        let response_permit = self.response_permit.cloned();
-        let (node, lookup) = (self.node.clone(), self.lookup.clone());
-        let read = async move {
-            let _response_permit = response_permit;
+        let read = async {
             match limit {
-                None => node.fetch_transparent_address_utxos(&lookup, height).await,
+                None => {
+                    self.node
+                        .fetch_transparent_address_utxos(self.lookup, height)
+                        .await
+                }
                 Some(limit) => {
-                    node.fetch_transparent_address_utxo_page(&lookup, height, limit)
+                    self.node
+                        .fetch_transparent_address_utxo_page(self.lookup, height, limit)
                         .await
                 }
             }
         };
         self.limit
-            .node_call_on_blocking_thread(ForwardedReadKind::Utxo, self.deadline, read)
+            .node_call(ForwardedReadKind::Utxo, self.deadline, read)
             .await
             .map_err(forwarded_read_refused)?
             .map_err(|error| address_lookup_status(error, self.lookup))
@@ -1081,6 +1254,40 @@ impl CutoffOutputs {
         self.at_cutoff = reread;
         Ok((self, passed_cutoff))
     }
+}
+
+/// Approximate encoded-byte threshold below which `utxo_page_replies` runs
+/// inline on the async worker without a blocking-pool hop.
+const INLINE_UTXO_REPLY_BYTES_THRESHOLD: usize = 64 * 1024;
+
+async fn build_utxo_replies(
+    response_permit: &Arc<ForwardedResponsePermit>,
+    rows: Vec<SourceTransparentUnspentOutput>,
+    max_entries: u32,
+    response_limit: NonZeroU32,
+) -> Result<Vec<lightwalletd::GetAddressUtxosReply>, Status> {
+    let limit = u32_to_usize(response_limit.get());
+    if utxo_rows_exceed_inline_budget(&rows) {
+        run_holding_permit(Some(response_permit), move || {
+            utxo_page_replies(rows, max_entries, limit)
+        })
+        .await?
+    } else {
+        utxo_page_replies(rows, max_entries, limit)
+    }
+}
+
+fn utxo_rows_exceed_inline_budget(rows: &[SourceTransparentUnspentOutput]) -> bool {
+    let mut estimated_bytes = 0_usize;
+    for row in rows {
+        estimated_bytes = estimated_bytes
+            .saturating_add(160)
+            .saturating_add(row.receiver.canonical_text().len());
+        if estimated_bytes >= INLINE_UTXO_REPLY_BYTES_THRESHOLD {
+            return true;
+        }
+    }
+    false
 }
 
 fn utxo_page_replies(

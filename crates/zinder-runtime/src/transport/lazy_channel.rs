@@ -334,6 +334,10 @@ mod tests {
         let lazy = LazyZinderGrpcChannel::new("http://127.0.0.1:9", None);
 
         // The shut-down runtime drops every task spawned on it unpolled.
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "test runs on a dedicated OS thread to drive a shut-down runtime handle"
+        )]
         let outcome = returned_within_five_seconds(move || handle.block_on(lazy.channel()))?;
 
         assert!(is_dial_abandoned(&outcome), "got {outcome:?}");

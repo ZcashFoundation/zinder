@@ -409,7 +409,15 @@ impl PostgresRuns {
         reader: &PostgresCanonicalReader,
         resolver: &mut SpentOutputResolver,
     ) -> Result<NextRun, PostgresStoreError> {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "spent-output recording runs on a dedicated OS thread outside Tokio workers"
+        )]
         let (snapshot, _) = self.runtime.block_on(reader.refresh_snapshot())?;
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "spent-output recording runs on a dedicated OS thread outside Tokio workers"
+        )]
         let recorded_through = self
             .runtime
             .block_on(snapshot.spent_outputs_recorded_through())?;
@@ -440,6 +448,10 @@ impl RunSource for PostgresRuns {
         let reader = if let Some(reader) = self.reader.take() {
             reader
         } else {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "spent-output recording runs on a dedicated OS thread outside Tokio workers"
+            )]
             let (reader, _, _) = self
                 .runtime
                 .block_on(PostgresCanonicalReader::open(self.config.clone()))

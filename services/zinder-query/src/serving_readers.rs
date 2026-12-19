@@ -875,6 +875,10 @@ thread_local! {
 /// tasks, as [`tokio::runtime::Handle::block_on`] does.
 pub fn read_on_blocking_thread<Read: Future>(read: Read) -> Read::Output {
     let _driving = DrivingBlockingRead::enter();
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "drives an already-scheduled blocking-thread storage read with DRIVING_BLOCKING_READ set so it runs inline without a second hop"
+    )]
     tokio::runtime::Handle::current().block_on(read)
 }
 

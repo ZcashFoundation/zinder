@@ -270,6 +270,10 @@ impl Drop for TestSchema {
         };
         if runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
             let _ = tokio::task::block_in_place(|| {
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "synchronous Drop test cleanup uses block_in_place on a multi-thread runtime"
+                )]
                 runtime.block_on(tokio::time::timeout(
                     Duration::from_secs(10),
                     self.drop_schema(),
