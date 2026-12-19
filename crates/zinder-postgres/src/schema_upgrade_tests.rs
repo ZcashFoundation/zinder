@@ -440,14 +440,15 @@ async fn drop_ledger_progress_pair_check(
     client
         .batch_execute(&format!(
             "DO $$ DECLARE check_name text; BEGIN
-                 SELECT c.conname INTO check_name
-                 FROM pg_constraint c
-                 JOIN pg_class t ON t.oid = c.conrelid
-                 JOIN pg_namespace n ON n.oid = t.relnamespace
-                 WHERE n.nspname = '{schema}'
-                   AND t.relname = 'schema_migrations_v1'
-                   AND c.contype = 'c'
-                   AND pg_get_constraintdef(c.oid) LIKE '%completed_units%';
+                 WITH target_constraints AS MATERIALIZED (
+                     SELECT c.oid, c.conname
+                     FROM pg_constraint c
+                     WHERE c.conrelid = '{schema}.schema_migrations_v1'::regclass
+                       AND c.contype = 'c'
+                 )
+                 SELECT conname INTO check_name
+                 FROM target_constraints
+                 WHERE pg_get_constraintdef(oid) LIKE '%completed_units%';
                  IF check_name IS NOT NULL THEN
                      EXECUTE format(
                          'ALTER TABLE {schema}.schema_migrations_v1 DROP CONSTRAINT %I',
