@@ -82,6 +82,7 @@ async fn four_block_store(
         RawBlobRetention::All,
         CanonicalReorgPolicy::new(10)?,
     )?;
+    zinder_postgres::upgrade_canonical_schema(&config.pool, activations.network()).await?;
     let mut builder =
         PostgresCanonicalBuilder::begin_construction(config, plan, CURSOR_AUTH_KEY).await?;
     builder.bulk_load_blocks(initial, Vec::new()).await?;

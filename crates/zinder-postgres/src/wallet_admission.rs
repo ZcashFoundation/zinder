@@ -35,7 +35,7 @@ use zinder_store::schema_admission::{
 use crate::PostgresStoreError;
 use crate::canonical_admission::admission_tables_are_plain_sql;
 use crate::schema_inspection::{
-    HEADER_TABLE, LEDGER_TABLE, inspect_canonical_store_in_txn, ledger_blocks_fast_admission_sql,
+    HEADER_TABLE, LEDGER_TABLE, inspect_canonical_store_in_txn, ledger_is_absent_sql,
 };
 use crate::schema_upgrade::wallet_schema_support;
 
@@ -92,6 +92,8 @@ fn open_or_refuse(schema: &str, disposition: Disposition) -> Result<(), Postgres
     }
 }
 
+const HEADER_FAST_PATH_SAVEPOINT: &str = "zinder_wallet_admission_check";
+
 /// Whether the header is a wallet's on `network` that this binary reads, and
 /// its ledger records no unfinished step and none past the header.
 ///
@@ -118,18 +120,21 @@ async fn header_admits(
         return Ok(false);
     }
     let binary = i32::from(wallet_schema_support().schema().get());
-    let blocks = ledger_blocks_fast_admission_sql("step.", "store.schema_version");
-    let admitted: Option<bool> = txn
+    txn.batch_execute(&format!("SAVEPOINT {HEADER_FAST_PATH_SAVEPOINT}"))
+        .await
+        .map_err(sql_error)?;
+    let row = txn
         .query_typed_one(
             &format!(
-                "SELECT pg_catalog.count(*) = 1 AND pg_catalog.bool_and( \
-                     identity = $1 AND network = $2 \
-                     AND compat_floor <= $3 AND schema_version >= $3 \
-                     AND NOT EXISTS ( \
-                         SELECT 1 FROM ONLY {ledger} step \
-                         WHERE {blocks})) \
+                "SELECT pg_catalog.count(*) = 1 AND COALESCE(pg_catalog.bool_and(COALESCE( \
+                     store.identity = $1 AND store.network = $2 \
+                     AND store.compat_floor >= 1 AND store.compat_floor <= $3 \
+                     AND store.schema_version >= $3 AND store.schema_version <= 65535 \
+                     AND {ledger_absent}, FALSE)), FALSE) \
                         AND {plain} \
                  FROM ONLY {header} store",
+                ledger_absent =
+                    ledger_is_absent_sql(schema, "store.schema_version", "store.compat_floor"),
                 plain = admission_tables_are_plain_sql(schema),
             ),
             &[
@@ -141,10 +146,33 @@ async fn header_admits(
                 (&binary, Type::INT4),
             ],
         )
+        .await;
+    let admitted = match row.map_err(sql_error) {
+        Ok(row) => Ok(row.get::<_, Option<bool>>(0) == Some(true)),
+        Err(error) if error.is_unresolved_name() => {
+            txn.batch_execute(&format!(
+                "ROLLBACK TO SAVEPOINT {HEADER_FAST_PATH_SAVEPOINT}"
+            ))
+            .await
+            .map_err(sql_error)?;
+            Ok(false)
+        }
+        Err(error) => {
+            let _ = txn
+                .batch_execute(&format!(
+                    "ROLLBACK TO SAVEPOINT {HEADER_FAST_PATH_SAVEPOINT}"
+                ))
+                .await;
+            let _ = txn
+                .batch_execute(&format!("RELEASE SAVEPOINT {HEADER_FAST_PATH_SAVEPOINT}"))
+                .await;
+            return Err(error);
+        }
+    };
+    txn.batch_execute(&format!("RELEASE SAVEPOINT {HEADER_FAST_PATH_SAVEPOINT}"))
         .await
-        .map_err(sql_error)?
-        .get(0);
-    Ok(admitted == Some(true))
+        .map_err(sql_error)?;
+    admitted
 }
 
 /// Requires, inside the transaction that just took the wallet's fence row,
@@ -162,9 +190,10 @@ async fn header_admits(
 ///
 /// # Errors
 ///
-/// Returns [`PostgresStoreError::SchemaAdmissionWait`] while a step is
-/// unfinished, and the admission's refusal for a header that no longer
-/// admits this binary.
+/// Returns [`PostgresStoreError::SchemaAdmissionWait`] when a recorded step
+/// still admits this binary once finished, and
+/// [`PostgresStoreError::SchemaAdmissionRefused`] when the header or recorded
+/// step excludes this binary or contradicts the ledger.
 pub(crate) async fn recheck_wallet_writer_in_txn(
     txn: &Transaction<'_>,
     schema: &str,
@@ -190,19 +219,22 @@ pub(crate) async fn recheck_wallet_writer_in_txn(
         return Err(no_wallet());
     }
     let binary = i32::from(wallet_schema_support().schema().get());
-    let blocks = ledger_blocks_fast_admission_sql("step.", "store.schema_version");
+    txn.batch_execute(&format!("SAVEPOINT {HEADER_FAST_PATH_SAVEPOINT}"))
+        .await
+        .map_err(sql_error)?;
     let row = txn
         .query_typed_one(
             &format!(
-                "SELECT (SELECT pg_catalog.count(*) = 1 AND pg_catalog.bool_and( \
-                             identity = $1 AND compat_floor <= $2 AND schema_version >= $2 \
-                             AND NOT EXISTS ( \
-                                 SELECT 1 FROM ONLY {ledger} step \
-                                 WHERE {blocks})) \
+                "SELECT (SELECT pg_catalog.count(*) = 1 AND COALESCE(pg_catalog.bool_and(COALESCE( \
+                             store.identity = $1 AND store.compat_floor >= 1 \
+                             AND store.compat_floor <= $2 \
+                             AND store.schema_version >= $2 AND store.schema_version <= 65535 \
+                             AND {ledger_absent}, FALSE)), FALSE) \
                          FROM ONLY {header} store), \
-                        EXISTS (SELECT 1 FROM ONLY {ledger} WHERE finished_at IS NULL), \
                         (SELECT pg_catalog.min(network) FROM ONLY {header}), \
                         {plain}",
+                ledger_absent =
+                    ledger_is_absent_sql(schema, "store.schema_version", "store.compat_floor"),
                 plain = admission_tables_are_plain_sql(schema),
             ),
             &[
@@ -210,27 +242,79 @@ pub(crate) async fn recheck_wallet_writer_in_txn(
                 (&binary, Type::INT4),
             ],
         )
+        .await;
+    let fast_path: Option<(Option<bool>, Option<String>, bool)> = match row.map_err(sql_error) {
+        Ok(row) => Some((row.get(0), row.get(1), row.get(2))),
+        Err(error) if error.is_unresolved_name() => {
+            txn.batch_execute(&format!(
+                "ROLLBACK TO SAVEPOINT {HEADER_FAST_PATH_SAVEPOINT}"
+            ))
+            .await
+            .map_err(sql_error)?;
+            None
+        }
+        Err(error) => return Err(error),
+    };
+    txn.batch_execute(&format!("RELEASE SAVEPOINT {HEADER_FAST_PATH_SAVEPOINT}"))
         .await
         .map_err(sql_error)?;
-    let (admitted, unfinished): (Option<bool>, bool) = (row.get(0), row.get(1));
+    let Some((admitted, recorded, plain)) = fast_path else {
+        // Fall through to full inspection, which reports the missing column.
+        return inspect_wallet_writer_in_txn(txn, schema, None, true).await;
+    };
     // A row-level security policy can hide an unfinished step or a header
     // row from this query, so its answers count only for plain tables.
-    let plain: bool = row.get(3);
-    if plain && unfinished {
-        return Err(PostgresStoreError::SchemaAdmissionWait {
-            code: ReasonCode::MigrationInProgress,
-        });
-    }
     if plain && admitted == Some(true) {
         return Ok(());
     }
-    // The full inspection names what changed, on the network the header
-    // records. It reads with `row_security` off, so it fails for a role a
-    // policy filters and decides for every other role.
-    let recorded: Option<&str> = row.get(2);
-    let Some(network) =
-        recorded.and_then(|name| zinder_core::wire::decode_zinder_native_chain_name(name).ok())
-    else {
+    inspect_wallet_writer_in_txn(txn, schema, recorded.as_deref(), plain).await
+}
+
+async fn inspect_wallet_writer_in_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+    recorded_network: Option<&str>,
+    plain: bool,
+) -> Result<(), PostgresStoreError> {
+    let no_wallet = || {
+        PostgresStoreError::admission(format!(
+            "wallet schema '{schema}' no longer holds a wallet this writer admits"
+        ))
+    };
+    let network = if let Some(name) = recorded_network {
+        zinder_core::wire::decode_zinder_native_chain_name(name).ok()
+    } else {
+        txn.batch_execute(&format!("SAVEPOINT {HEADER_FAST_PATH_SAVEPOINT}"))
+            .await
+            .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
+        let row = txn
+            .query_typed_opt(
+                &format!("SELECT pg_catalog.min(network) FROM ONLY \"{schema}\".{HEADER_TABLE}"),
+                &[],
+            )
+            .await
+            .map_err(|error| PostgresStoreError::sql(OPERATION, &error));
+        let recorded = match row {
+            Ok(row) => row.and_then(|row| row.get::<_, Option<String>>(0)),
+            Err(error) if error.is_unresolved_name() => {
+                txn.batch_execute(&format!(
+                    "ROLLBACK TO SAVEPOINT {HEADER_FAST_PATH_SAVEPOINT}"
+                ))
+                .await
+                .map_err(|rollback| PostgresStoreError::sql(OPERATION, &rollback))?;
+                txn.batch_execute(&format!("RELEASE SAVEPOINT {HEADER_FAST_PATH_SAVEPOINT}"))
+                    .await
+                    .map_err(|release| PostgresStoreError::sql(OPERATION, &release))?;
+                return Err(no_wallet());
+            }
+            Err(error) => return Err(error),
+        };
+        txn.batch_execute(&format!("RELEASE SAVEPOINT {HEADER_FAST_PATH_SAVEPOINT}"))
+            .await
+            .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
+        recorded.and_then(|name| zinder_core::wire::decode_zinder_native_chain_name(&name).ok())
+    };
+    let Some(network) = network else {
         return Err(no_wallet());
     };
     let observation = inspect_canonical_store_in_txn(txn, schema).await?;

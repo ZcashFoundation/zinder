@@ -25,8 +25,7 @@ use tokio_postgres::{Transaction, types::Type};
 use zinder_core::Network;
 use zinder_store::schema_admission::{
     AdmissionContext, AdmissionRole, Disposition, MigrationStep, SchemaSupport, SchemaVersion,
-    SchemaWork, StepCompatibility, StoreContents, StoreEngine, StoreIdentity, StoreObservation,
-    UpgradePlan,
+    SchemaWork, StepCompatibility, StoreEngine, StoreIdentity, StoreObservation,
 };
 
 use crate::{
@@ -180,6 +179,8 @@ impl TableBackfill {
 pub enum SchemaUpgrade {
     /// The store already opens with this binary.
     NotNeeded,
+    /// An empty schema was provisioned at this schema.
+    Initialized(SchemaVersion),
     /// Every pending step finished, and the store records this schema.
     Finished(SchemaVersion),
 }
@@ -259,12 +260,14 @@ fn schema_support(store: UpgradedStore) -> SchemaSupport {
 }
 
 /// Upgrades the canonical schema `pool_config` names to this binary's schema,
-/// in place, and continues a step an earlier run left unfinished.
+/// in place, initializes it when absent or empty, and continues a step an
+/// earlier run left unfinished.
 ///
-/// The role must be a member of the role that owns the store's tables. Every
-/// statement runs as that owner with `row_security` off, so a row-level
-/// security policy that would filter the owner's rows fails the step. A new
-/// table gets exactly the grants its source table has.
+/// The role must be a member of the role that owns the store's tables (or hold
+/// `CREATE` on the database/schema when initializing an empty schema). Every
+/// upgrade statement runs as that owner with `row_security` off, so a
+/// row-level security policy that would filter the owner's rows fails the
+/// step. A new table gets exactly the grants its source table has.
 ///
 /// # Errors
 ///
@@ -277,42 +280,81 @@ pub async fn upgrade_canonical_schema(
     network: Network,
 ) -> Result<SchemaUpgrade, PostgresStoreError> {
     let store = UpgradedStore::Canonical;
-    upgrade_with(store, pool_config, network, &store.steps()).await
+    upgrade_with(store, pool_config, None, network, &store.steps()).await
 }
 
 /// Upgrades the wallet schema `pool_config` names to this binary's schema, in
-/// place, and continues a step an earlier run left unfinished.
+/// place, initializes it when absent or empty, and continues a step an earlier
+/// run left unfinished.
 ///
-/// The role must be a member of the role that owns the wallet's tables, as
-/// for [`upgrade_canonical_schema`]. A schema that is missing or holds
-/// nothing needs no upgrade: the projector creates the wallet at this
-/// binary's schema.
+/// The role must be a member of the role that owns the wallet's tables (or hold
+/// `CREATE` when initializing an empty schema), as for
+/// [`upgrade_canonical_schema`]. `canonical_schema` must differ from the
+/// wallet schema name and is recorded in the schema comment on initialization.
 ///
 /// # Errors
 ///
 /// As [`upgrade_canonical_schema`].
 pub async fn upgrade_wallet_schema(
     pool_config: &PostgresPoolConfig,
+    canonical_schema: &str,
     network: Network,
 ) -> Result<SchemaUpgrade, PostgresStoreError> {
     let store = UpgradedStore::Wallet;
-    upgrade_with(store, pool_config, network, &store.steps()).await
+    upgrade_with(
+        store,
+        pool_config,
+        Some(canonical_schema),
+        network,
+        &store.steps(),
+    )
+    .await
 }
 
 async fn upgrade_with(
     store: UpgradedStore,
     pool_config: &PostgresPoolConfig,
+    canonical_schema: Option<&str>,
     network: Network,
     steps: &[TableBackfill],
 ) -> Result<SchemaUpgrade, PostgresStoreError> {
     let pool = PostgresClientPool::new_async(pool_config.clone()).await?;
-    let observation = inspect_canonical_store_with_pool(&pool).await?;
-    if store == UpgradedStore::Wallet && observation == StoreObservation::new(StoreContents::Empty)
-    {
-        return Ok(SchemaUpgrade::NotNeeded);
+    if store == UpgradedStore::Wallet {
+        let wallet = validate_schema_name(pool.schema_name())?;
+        let canonical = canonical_schema
+            .map(validate_schema_name)
+            .transpose()?
+            .ok_or_else(|| {
+                PostgresStoreError::config("wallet initialization requires a canonical schema name")
+            })?;
+        if wallet == canonical {
+            return Err(PostgresStoreError::config(format!(
+                "wallet schema '{wallet}' must not match canonical schema '{canonical}'"
+            )));
+        }
     }
-    let Some(plan) = pending_plan(store, &observation, network, steps)? else {
+    let observation = inspect_canonical_store_with_pool(&pool).await?;
+    let Some(work) = pending_owner_work(store, &observation, network, steps)? else {
         return Ok(SchemaUpgrade::NotNeeded);
+    };
+    let plan = match work {
+        SchemaWork::Initialize(target) => {
+            return initialize_store(&pool, store, canonical_schema, network, target.schema())
+                .await;
+        }
+        SchemaWork::Upgrade(plan) => plan,
+        SchemaWork::RequestReplacement(_)
+        | SchemaWork::PrepareRebuild(_)
+        | SchemaWork::RebuildDerived(_)
+        | SchemaWork::ReplaceDerived(_)
+        | SchemaWork::CheckStagedSource(_)
+        | SchemaWork::CatchUpDerived(_)
+        | SchemaWork::PromoteDerived(_)
+        | _ => {
+            return Err(PostgresStoreError::InvalidRequest {
+                reason: "the planned owner work is not supported by this runner".to_owned(),
+            });
+        }
     };
     let mut resumes = plan.resumes().is_some();
     for step in plan.steps() {
@@ -342,13 +384,44 @@ async fn upgrade_with(
     Ok(SchemaUpgrade::Finished(plan.target_schema()))
 }
 
-/// The upgrade the owner performs now, or `None` for a store that opens.
-fn pending_plan(
+/// Provisions an empty canonical or wallet schema at the compiled initializer's version.
+async fn initialize_store(
+    pool: &PostgresClientPool,
+    store: UpgradedStore,
+    canonical_schema: Option<&str>,
+    network: Network,
+    target: SchemaVersion,
+) -> Result<SchemaUpgrade, PostgresStoreError> {
+    let initialized = schema_support(store).schema();
+    if target != initialized {
+        return Err(PostgresStoreError::InvalidRequest {
+            reason: format!(
+                "schema initializer produces schema {initialized}, not planned target {target}"
+            ),
+        });
+    }
+    match store {
+        UpgradedStore::Canonical => {
+            crate::schema::provision_schema(pool, network).await?;
+        }
+        UpgradedStore::Wallet => {
+            let wallet = validate_schema_name(pool.schema_name())?;
+            let canonical = canonical_schema.ok_or_else(|| {
+                PostgresStoreError::config("wallet initialization requires a canonical schema name")
+            })?;
+            crate::wallet_schema::create_wallet_schema(pool, (wallet, canonical), network).await?;
+        }
+    }
+    Ok(SchemaUpgrade::Initialized(target))
+}
+
+/// The owner work to perform now, or `None` for a store that opens.
+fn pending_owner_work(
     store: UpgradedStore,
     observation: &StoreObservation,
     network: Network,
     steps: &[TableBackfill],
-) -> Result<Option<UpgradePlan>, PostgresStoreError> {
+) -> Result<Option<SchemaWork>, PostgresStoreError> {
     let support = support_with(store, steps).ok_or_else(|| PostgresStoreError::InvalidRequest {
         reason: "this binary's upgrade steps do not form one chain".to_owned(),
     })?;
@@ -356,8 +429,10 @@ fn pending_plan(
         .with_owner_job()
         .assess(*observation);
     let disposition = assessment.disposition(AdmissionRole::SchemaOwner);
-    if let Disposition::Perform(SchemaWork::Upgrade(plan)) = disposition {
-        return Ok(Some(plan));
+    if let Disposition::Perform(work @ (SchemaWork::Initialize(_) | SchemaWork::Upgrade(_))) =
+        disposition
+    {
+        return Ok(Some(work));
     }
     require_open(&assessment, disposition).map(|_| None)
 }
@@ -387,10 +462,13 @@ impl StepRun<'_> {
                 Box::pin(async move {
                     scope.fence_in_txn(&txn).await?;
                     let observed = inspect_canonical_store_in_txn(&txn, &scope.schema).await?;
-                    let next = pending_plan(scope.store, &observed, network, &steps)?;
-                    let still_first = next.is_some_and(|plan| {
-                        plan.resumes().is_none() && plan.steps().first() == Some(&backfill.step)
-                    });
+                    let next = pending_owner_work(scope.store, &observed, network, &steps)?;
+                    let still_first = matches!(
+                        next,
+                        Some(SchemaWork::Upgrade(plan))
+                            if plan.resumes().is_none()
+                                && plan.steps().first() == Some(&backfill.step)
+                    );
                     if !still_first {
                         return Err(scope
                             .store

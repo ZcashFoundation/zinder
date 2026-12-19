@@ -155,10 +155,7 @@ impl PostgresWriterConfig {
         purpose: WriterPurpose,
     ) -> Result<(PostgresClientPool, u64), PostgresStoreError> {
         let pool = PostgresClientPool::new_async(self.pool.clone()).await?;
-        let admitted = match purpose {
-            WriterPurpose::Construct => canonical_admission::admit_builder(&pool, network).await?,
-            WriterPurpose::Follow => canonical_admission::admit_writer(&pool, network).await?,
-        };
+        let admitted = canonical_admission::admit_writer(&pool, network).await?;
         let term = acquire_writer_fence(
             &pool,
             &self.owner_id,
@@ -174,7 +171,7 @@ impl PostgresWriterConfig {
 /// What a writer opens the store for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WriterPurpose {
-    /// Builds the baseline, and creates the schema when it is empty.
+    /// Builds the baseline in a schema initialized by `zinder migrate apply`.
     Construct,
     /// Follows a READY store.
     Follow,
@@ -1227,6 +1224,22 @@ pub struct PostgresCanonicalWriter {
 }
 
 impl PostgresCanonicalWriter {
+    /// Admits an initialized PostgreSQL canonical schema for its writer on
+    /// `network` without taking a lease or running DDL.
+    ///
+    /// An absent or empty schema waits with
+    /// [`PostgresStoreError::SchemaAdmissionWait`] carrying
+    /// [`zinder_store::schema_admission::ReasonCode::StoreUninitialized`].
+    pub async fn admit_writer(
+        pool_config: &PostgresPoolConfig,
+        network: Network,
+    ) -> Result<(), PostgresStoreError> {
+        let pool = PostgresClientPool::new_async(pool_config.clone()).await?;
+        canonical_admission::admit_writer(&pool, network)
+            .await
+            .map(drop)
+    }
+
     /// Opens an already READY PostgreSQL canonical store as its fenced active writer.
     pub async fn open_ready(
         config: PostgresWriterConfig,
@@ -4371,7 +4384,8 @@ mod tests {
             let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
             let driver = tokio::spawn(connection);
             let network = Network::ZcashRegtest;
-            let admitted = canonical_admission::admit_builder(&pool, network).await?;
+            crate::schema::provision_schema(&pool, network).await?;
+            let admitted = canonical_admission::admit_writer(&pool, network).await?;
             let term = acquire_writer_fence(
                 &pool,
                 "pruner",

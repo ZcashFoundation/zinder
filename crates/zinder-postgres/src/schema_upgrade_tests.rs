@@ -234,17 +234,17 @@ async fn an_owner_upgrade_runs_every_step() -> eyre::Result<()> {
     let env = UpgradeEnv::setup("all").await?;
     let steps = sample_steps()?;
     assert_eq!(
-        upgrade_with(CANONICAL, &env.config, NETWORK, &[]).await?,
+        upgrade_with(CANONICAL, &env.config, None, NETWORK, &[]).await?,
         SchemaUpgrade::NotNeeded
     );
     let target = SchemaVersion::new(3).ok_or_else(|| eyre::eyre!("schema zero"))?;
     assert_eq!(
-        upgrade_with(CANONICAL, &env.config, NETWORK, &steps).await?,
+        upgrade_with(CANONICAL, &env.config, None, NETWORK, &steps).await?,
         SchemaUpgrade::Finished(target)
     );
     env.assert_upgraded().await?;
     assert_eq!(
-        upgrade_with(CANONICAL, &env.config, NETWORK, &steps).await?,
+        upgrade_with(CANONICAL, &env.config, None, NETWORK, &steps).await?,
         SchemaUpgrade::NotNeeded
     );
     // The floor now refuses this binary, which knows only schema 1.
@@ -315,7 +315,7 @@ async fn an_owner_upgrade_fences_both_writers_and_continues() -> eyre::Result<()
     )
     .ok_or_else(|| eyre::eyre!("invalid step"))?;
     assert!(
-        upgrade_with(CANONICAL, &env.config, NETWORK, &[other])
+        upgrade_with(CANONICAL, &env.config, None, NETWORK, &[other])
             .await
             .is_err()
     );
@@ -330,9 +330,45 @@ async fn an_owner_upgrade_fences_both_writers_and_continues() -> eyre::Result<()
         Err(PostgresStoreError::SerializationFailure { .. })
     ));
 
-    upgrade_with(CANONICAL, &env.config, NETWORK, &steps).await?;
+    upgrade_with(CANONICAL, &env.config, None, NETWORK, &steps).await?;
     env.assert_upgraded().await?;
     env.cleanup().await
+}
+
+/// An owner run initializes an empty canonical schema once, while the writer
+/// waits until it exists.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn upgrade_canonical_schema_initializes_an_empty_schema() -> eyre::Result<()> {
+    let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+    let schema = format!("zpg_upgrade_init_{}", std::process::id());
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+    tokio::spawn(connection);
+    zinder_testkit::postgres::drop_test_schema(&client, &schema).await?;
+    let config = PostgresPoolConfig::new(SecretString::from(url), &schema);
+    let pool = PostgresClientPool::new(config.clone())?;
+    assert!(matches!(
+        admit_writer(&pool, NETWORK).await,
+        Err(PostgresStoreError::SchemaAdmissionWait {
+            code: ReasonCode::StoreUninitialized
+        })
+    ));
+    let expected = if cfg!(zinder_migration_rehearsal) {
+        SchemaVersion::new(2).ok_or_else(|| eyre::eyre!("schema 2"))?
+    } else {
+        SchemaVersion::BASELINE
+    };
+    assert_eq!(
+        crate::upgrade_canonical_schema(&config, NETWORK).await?,
+        SchemaUpgrade::Initialized(expected)
+    );
+    assert_eq!(
+        crate::upgrade_canonical_schema(&config, NETWORK).await?,
+        SchemaUpgrade::NotNeeded
+    );
+    assert!(admit_writer(&pool, NETWORK).await.is_ok());
+    zinder_testkit::postgres::drop_test_schema(&client, &schema).await?;
+    Ok(())
 }
 
 /// `FORCE ROW LEVEL SECURITY` applies a policy to the table's owner. A step
@@ -347,7 +383,7 @@ async fn an_owner_upgrade_fails_when_a_policy_hides_source_rows() -> eyre::Resul
         .await?;
     let steps = sample_steps()?;
 
-    let hidden = upgrade_with(CANONICAL, &env.config, NETWORK, &steps).await;
+    let hidden = upgrade_with(CANONICAL, &env.config, None, NETWORK, &steps).await;
     assert!(is_row_security_refusal(&hidden), "{hidden:?}");
     for (sql, expected) in [
         ("SELECT count(*) FROM {schema}.schema_migrations_v1", 0),
@@ -395,7 +431,7 @@ async fn an_owner_upgrade_fails_when_a_policy_hides_source_rows() -> eyre::Resul
     );
 
     env.client.batch_execute(&unforce).await?;
-    upgrade_with(CANONICAL, &env.config, NETWORK, &steps).await?;
+    upgrade_with(CANONICAL, &env.config, None, NETWORK, &steps).await?;
     env.assert_upgraded().await?;
     env.cleanup().await
 }
@@ -414,7 +450,7 @@ async fn an_owner_upgrade_gives_a_table_exactly_its_source_grants() -> eyre::Res
             schema = env.schema
         ))
         .await?;
-    upgrade_with(CANONICAL, &env.config, NETWORK, &sample_steps()?).await?;
+    upgrade_with(CANONICAL, &env.config, None, NETWORK, &sample_steps()?).await?;
 
     let source = grants(&env.client, &env.schema, "block_header").await?;
     assert_eq!(

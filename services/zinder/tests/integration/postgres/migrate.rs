@@ -117,12 +117,13 @@ impl Inspection {
     /// Creates the wallet schema as its projector does, and lets the reader
     /// inspect it.
     async fn provision_wallet(&self) -> Result<()> {
-        zinder_postgres::PostgresWalletStore::ensure_schema_initialized(
+        let wallet = zinder_postgres::upgrade_wallet_schema(
             &self.harness.wallet_pool(),
             self.schema(),
             zinder_core::Network::ZcashRegtest,
         )
         .await?;
+        let _ = wallet;
         self.owner_sql(&format!(
             "GRANT USAGE ON SCHEMA {wallet} TO {role}; \
              GRANT SELECT ON ALL TABLES IN SCHEMA {wallet} TO {role};",
@@ -295,6 +296,11 @@ struct Inspected {
 }
 
 impl Inspected {
+    /// The canonical store's section of the rendered plan.
+    fn canonical_plan(&self) -> &str {
+        self.plan.split("\n\n").next().unwrap_or("")
+    }
+
     /// Both text renderings carry `line` exactly.
     fn texts_contain_line(&self, line: &str) -> Result<()> {
         for text in [&self.status, &self.plan] {
@@ -347,9 +353,7 @@ async fn missing_schema_routes_initialization_to_the_schema_owner() -> Result<()
     }
     ensure!(!plan.contains("Handoff:"), "{plan}");
     ensure!(
-        plan.contains(
-            "Owner runs:  nothing yet, because `zinder index` still initializes an empty schema"
-        ),
+        plan.contains("Owner runs:  `zinder migrate apply`"),
         "{plan}"
     );
     ensure!(
@@ -362,6 +366,36 @@ async fn missing_schema_routes_initialization_to_the_schema_owner() -> Result<()
         ),
         "{plan}"
     );
+    let expected_schema = if cfg!(zinder_migration_rehearsal) {
+        2
+    } else {
+        1
+    };
+    let initialized = String::from_utf8(succeeded(inspection.apply()?)?)?;
+    assert_eq!(
+        initialized,
+        format!(
+            "Initialized the canonical store at schema {expected_schema}.\n\
+             Initialized the wallet schema at schema {expected_schema}.\n"
+        )
+    );
+    let unchanged = String::from_utf8(succeeded(inspection.apply()?)?)?;
+    assert_eq!(
+        unchanged,
+        "The canonical store needs no upgrade.\nThe wallet schema needs no upgrade.\n"
+    );
+    inspection.grant_reader().await?;
+    inspection
+        .owner_sql(&format!(
+            "GRANT USAGE ON SCHEMA {wallet} TO {role}; \
+             GRANT SELECT ON ALL TABLES IN SCHEMA {wallet} TO {role};",
+            wallet = inspection.harness.wallet_schema,
+            role = inspection.reader_role
+        ))
+        .await?;
+    let open = inspection.inspect_unchanged().await?;
+    assert_eq!(field(&open.json, "/outcome")?, "open");
+    assert_eq!(field(&open.json, "/wallet/outcome")?, "open");
     inspection.cleanup().await
 }
 
@@ -395,7 +429,10 @@ async fn store_without_a_header_is_refused_and_names_no_command() -> Result<()> 
     inspected.texts_contain_line(
         "Remedy:      to run this candidate binary, build the store again in an empty PostgreSQL schema: set `storage.postgres.schema` to a schema that is absent or empty; the existing store stays untouched",
     )?;
-    ensure!(!plan.contains("zinder migrate"), "{plan}");
+    ensure!(
+        !inspected.canonical_plan().contains("zinder migrate"),
+        "{plan}"
+    );
     inspection.cleanup().await
 }
 
@@ -433,7 +470,10 @@ async fn recorded_step_routes_to_the_owner_and_names_no_command() -> Result<()> 
     );
     assert_eq!(field(status, "/command")?, &JsonDocument::Null);
     assert_eq!(field(status, "/remedy")?, "resolve_recorded_step");
-    ensure!(!plan.contains("zinder migrate"), "{plan}");
+    ensure!(
+        !inspected.canonical_plan().contains("zinder migrate"),
+        "{plan}"
+    );
 
     // The same step recorded as online lets readers admitted at its source
     // keep serving.
@@ -618,7 +658,7 @@ async fn recorded_step_that_skips_a_schema_is_refused_with_journal_recovery() ->
         "Reason:      the recorded step skips a schema, so no release can finish it; unfinished blocking step from schema 1 to 3 (floor 1), progress unknown",
     )?;
     ensure!(
-        !inspected.plan.contains("zinder migrate"),
+        !inspected.canonical_plan().contains("zinder migrate"),
         "{}",
         inspected.plan
     );
@@ -920,20 +960,6 @@ async fn a_deployment_without_a_wallet_store_leaves_the_wallet_schema_alone() ->
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn apply_upgrades_the_canonical_store_and_then_the_wallet_schema() -> Result<()> {
     let inspection = Inspection::setup().await?;
-    // The rehearsal build's canonical writer fills a table that only its
-    // schema step creates, so the store is provisioned as that step leaves it.
-    if cfg!(zinder_migration_rehearsal) {
-        inspection
-            .owner_sql(&format!(
-                "{}CREATE TABLE {{schema}}.rehearsal_block_summary (
-                     height INT8 PRIMARY KEY,
-                     block_hash BYTEA NOT NULL,
-                     parent_hash BYTEA NOT NULL
-                 );",
-                zinder_postgres::render_schema_ddl("{schema}", zinder_core::Network::ZcashRegtest)
-            ))
-            .await?;
-    }
     seed_canonical_store(&inspection.harness, &WalletFixture::build()?).await?;
     inspection.grant_reader().await?;
     inspection.provision_wallet().await?;

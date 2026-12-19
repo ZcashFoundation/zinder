@@ -58,7 +58,7 @@
 
 use tokio_postgres::{Transaction, types::Type};
 use zinder_core::Network;
-use zinder_store::schema_admission::{AdmissionRole, StoreIdentity};
+use zinder_store::schema_admission::{AdmissionRole, ReasonCode, StoreIdentity};
 use zinder_wallet_projection::{
     REQUIRED_CANONICAL_CONTRACT_IDENTITY, REQUIRED_CANONICAL_FACTS_DIGEST_VERSION,
     REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION, REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION,
@@ -475,12 +475,13 @@ $zinder$;"
     )
 }
 
-/// Admits the wallet schema for its writer, and creates its tables and header
-/// when the schema is missing or holds nothing.
+/// Admits the wallet schema for its writer without running DDL.
 ///
-/// A schema its owner created with [`render_wallet_schema_ddl`] already has
-/// its header, so the writer role then needs no `CREATE` privilege.
-pub(crate) async fn ensure_wallet_schema_initialized(
+/// An absent or empty schema waits with
+/// [`PostgresStoreError::SchemaAdmissionWait`] carrying
+/// [`ReasonCode::StoreUninitialized`] until the schema owner initializes it
+/// via `zinder migrate apply`.
+pub(crate) async fn admit_wallet_writer_schema(
     pool: &PostgresClientPool,
     canonical_schema: &str,
     network: Network,
@@ -493,16 +494,9 @@ pub(crate) async fn ensure_wallet_schema_initialized(
         )));
     }
     if !admit_wallet_writer(pool, network).await? {
-        let created = create_wallet_schema(pool, (wallet, canonical), network).await;
-        // Another projector can create the schema first; admission then
-        // decides, and the creation's own error explains a schema that is
-        // still empty.
-        if !admit_wallet_writer(pool, network).await? {
-            created?;
-            return Err(PostgresStoreError::StoreNotReady {
-                schema: wallet.to_owned(),
-            });
-        }
+        return Err(PostgresStoreError::SchemaAdmissionWait {
+            code: ReasonCode::StoreUninitialized,
+        });
     }
     verify_required_wallet_tables_present(pool, wallet).await
 }
@@ -522,7 +516,7 @@ pub(crate) async fn admit_wallet_writer(
     .await
 }
 
-async fn create_wallet_schema(
+pub(crate) async fn create_wallet_schema(
     pool: &PostgresClientPool,
     (wallet, canonical): (&str, &str),
     network: Network,

@@ -173,6 +173,7 @@ async fn build_store(
         .ok_or_else(|| eyre!("missing fixture block"))?;
     let tip = BlockId::new(block.height, block.hash);
     let plan = CanonicalStoreBuildPlan::complete(schedule, 0, tip, RawBlobRetention::None, policy)?;
+    zinder_postgres::upgrade_canonical_schema(&config.pool, network).await?;
     let mut builder =
         PostgresCanonicalBuilder::begin_construction(config, plan, [0x42; 32]).await?;
     builder

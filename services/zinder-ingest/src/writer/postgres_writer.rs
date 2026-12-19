@@ -754,6 +754,13 @@ async fn admit_or_construct_postgres_writer(
         .await
         .ok_or(CanonicalWriterError::Cancelled)??;
     if !is_ready {
+        cancel
+            .run_until_cancelled(PostgresCanonicalWriter::admit_writer(
+                &pg_writer_cfg.pool,
+                network,
+            ))
+            .await
+            .ok_or(CanonicalWriterError::Cancelled)??;
         let constructed = construct_postgres_baseline(
             nodes,
             activations,

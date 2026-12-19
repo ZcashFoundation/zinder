@@ -50,6 +50,7 @@ async fn postgres_records_the_spent_outputs_rocksdb_records() -> eyre::Result<()
     fixture.command_config.runtime_config.reorg_window_blocks =
         tip.height.value() - (NU8_ACTIVATION_HEIGHT.value() - 1);
     let config = fixture_writer_config(&fixture)?;
+    zinder_postgres::upgrade_canonical_schema(&config.pool, activations.network()).await?;
     let readiness = ComposedReadiness::new(Readiness::default(), &[]);
     run_until(&fixture, &fixture.nodes, &activations, &readiness, || {
         recorded_through_is(&config, tip.height)

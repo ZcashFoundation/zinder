@@ -59,6 +59,7 @@ async fn postgres_ingest_reopens_a_store_published_after_its_startup_probe() -> 
         postgres_ingest_fixture(Some(1), "stale_probe", CancellationToken::new(), server)?;
     let activations = Arc::new(zinder_testkit::sample_regtest_upgrade_activations());
     let config = fixture_writer_config(&fixture)?;
+    zinder_postgres::upgrade_canonical_schema(&config.pool, activations.network()).await?;
     let reorg = zinder_store::CanonicalReorgPolicy::new(
         fixture.command_config.runtime_config.reorg_window_blocks,
     )?;
@@ -73,6 +74,116 @@ async fn postgres_ingest_reopens_a_store_published_after_its_startup_probe() -> 
     })
     .await??;
     assert_successor_can_acquire(config, reorg, &activations, 1).await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_ingest_waits_for_owner_initialization_before_constructing() -> eyre::Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let (server, rpc_count) = counting_baseline_node()?;
+    let fixture =
+        postgres_ingest_fixture(None, "wait_owner_init", CancellationToken::new(), server)?;
+    let activations = Arc::new(zinder_testkit::sample_regtest_upgrade_activations());
+    let config = fixture_writer_config(&fixture)?;
+    let reorg = zinder_store::CanonicalReorgPolicy::new(
+        fixture.command_config.runtime_config.reorg_window_blocks,
+    )?;
+    let readiness =
+        zinder_runtime::ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
+    let cancel = fixture.cancel.clone();
+    let wait_and_initialize = async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let report = readiness.runtime_readiness().report();
+                if !report.is_ready
+                    && report.cause == zinder_runtime::ReadinessCause::StorageUnavailable
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await?;
+        eyre::ensure!(
+            rpc_count.load(Ordering::Relaxed) == 0,
+            "contacted node before init"
+        );
+        let obs = zinder_postgres::inspect_canonical_store(&config.pool).await?;
+        let assessment = zinder_store::schema_admission::AdmissionContext::new(
+            zinder_postgres::canonical_schema_support(),
+            activations.network(),
+        )
+        .assess(obs);
+        eyre::ensure!(
+            assessment.code()
+                == Some(zinder_store::schema_admission::ReasonCode::StoreUninitialized),
+            "unexpected code: {:?}",
+            assessment.code()
+        );
+        publish_postgres_ingest_test_baseline(config.clone(), reorg, &activations).await?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let report = readiness.runtime_readiness().report();
+                if report.phase == Some(zinder_runtime::IngestPhase::FollowingTip)
+                    && report.current_height == Some(1)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            eyre::eyre!(
+                "timed out waiting for following at height 1; last report: {:?}",
+                readiness.runtime_readiness().report()
+            )
+        })?;
+        cancel.cancel();
+        Ok::<(), eyre::Report>(())
+    };
+    Box::pin(tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::try_join!(
+            Box::pin(fixture.run_with(
+                &fixture.nodes,
+                Arc::clone(&activations),
+                (&readiness, &fixture.cancel),
+            )),
+            wait_and_initialize,
+        )
+    }))
+    .await??;
+    drop_fixture_schema(&config.pool).await
+}
+
+fn counting_baseline_node() -> eyre::Result<(
+    zinder_testkit::JsonRpcTestServer,
+    Arc<std::sync::atomic::AtomicUsize>,
+)> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
+
+    let genesis = zinder_testkit::regtest_genesis_block_bytes()?;
+    let rpc_count = Arc::new(AtomicUsize::new(0));
+    let tip_counter = Arc::clone(&rpc_count);
+    let info_counter = Arc::clone(&rpc_count);
+    let block_counter = Arc::clone(&rpc_count);
+    let server = JsonRpcTestServer::start([
+        method("getblockchaininfo").reply_with(move |_| {
+            info_counter.fetch_add(1, Ordering::Relaxed);
+            RpcReply::result(serde_json::json!({"blocks": 1, "pruned": false}))
+        }),
+        method("getbestblockheightandhash").reply_with(move |_| {
+            tip_counter.fetch_add(1, Ordering::Relaxed);
+            RpcReply::result(serde_json::json!({"height": 1, "hash": vec![1_u8; 32]}))
+        }),
+        method("getblock").reply_with(move |_| {
+            block_counter.fetch_add(1, Ordering::Relaxed);
+            RpcReply::result(serde_json::Value::String(hex::encode(&genesis)))
+        }),
+    ])?;
+    Ok((server, rpc_count))
 }
 
 #[tokio::test]
@@ -2745,6 +2856,7 @@ async fn publish_postgres_ingest_test_chain_with(
     }
     let plan =
         CanonicalStoreBuildPlan::complete(activations, 0, tip, RawBlobRetention::None, reorg)?;
+    zinder_postgres::upgrade_canonical_schema(&config.pool, activations.network()).await?;
     let mut builder =
         zinder_postgres::PostgresCanonicalBuilder::begin_construction(config, plan, [42; 32])
             .await?;

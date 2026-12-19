@@ -36,7 +36,7 @@ If the chain index has no store header, Zinder returns `REBUILD_REQUIRED`. An in
 For a migration, the storage engine determines who updates the schema.
 
 - **RocksDB** writers perform supported [schema upgrades](../architecture/storage-backend.md#running-a-schema-step) at startup. [Verify your backup](private-backups.md) before restarting.
-- **PostgreSQL** requires the schema owner to run `zinder migrate apply` with the writer’s preset (on Kubernetes, use [`deploy/kubernetes/postgres-migrate-job.yaml`](../../deploy/kubernetes/postgres-migrate-job.yaml)). `zinder migrate apply` upgrades existing 1.x schemas only; empty-schema provisioning stays with `zinder index` or out-of-band owner DDL. Keep the [database backup and its bucket objects](shared-index.md#back-up-and-upgrade) together.
+- **PostgreSQL** requires the schema owner to run `zinder migrate apply` with the writer’s preset (on Kubernetes, use [`deploy/kubernetes/postgres-migrate-job.yaml`](../../deploy/kubernetes/postgres-migrate-job.yaml)). `zinder migrate apply` initializes empty 1.x canonical and wallet schemas as well as upgrading existing 1.x schemas; runtime writers execute no DDL and wait on `STORE_UNINITIALIZED`. Keep the [database backup and its bucket objects](shared-index.md#back-up-and-upgrade) together.
 
   On Kubernetes, pin the Job image to the target release’s exact immutable tag or `@sha256` digest and match any custom `ZINDER_STORAGE__POSTGRES__SCHEMA` (the default is `zinder_canonical`). Because the Job name is fixed and its Pod template is immutable, delete any previous completed Job before recreating it and wait for completion before rolling out the writer and readers:
 

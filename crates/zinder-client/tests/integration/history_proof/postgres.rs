@@ -92,6 +92,7 @@ impl HistoryStore for PostgresHistoryStore {
                 Ok(block)
             })
             .collect::<eyre::Result<Vec<_>>>()?;
+        zinder_postgres::upgrade_canonical_schema(&config.pool, activations.network()).await?;
         let mut builder =
             PostgresCanonicalBuilder::begin_construction(config, build_plan, CURSOR_AUTH_KEY)
                 .await?;

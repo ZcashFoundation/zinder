@@ -439,6 +439,12 @@ async fn run_postgres_wallet_e2e() -> Result<()> {
     let harness = PgE2eHarness::setup().await?;
     let fixture = WalletFixture::build()?;
     seed_canonical_store(&harness, &fixture).await?;
+    zinder_postgres::upgrade_wallet_schema(
+        &harness.wallet_pool(),
+        &harness.canonical_schema,
+        Network::ZcashRegtest,
+    )
+    .await?;
     let node = start_mock_node(fixture.tip)?;
 
     let index_ops_addr = allocate_free_port()?;
@@ -499,6 +505,8 @@ async fn seed_canonical_store(harness: &PgE2eHarness, fixture: &WalletFixture) -
         .with_settled_tip(BlockHeight::new(SETTLED_HEIGHT))
         .with_reorg_policy(CanonicalReorgPolicy::new(REORG_WINDOW)?);
     let inputs = baseline.writer_inputs(&activations)?;
+    zinder_postgres::upgrade_canonical_schema(&harness.canonical_pool(), activations.network())
+        .await?;
     let writer_cfg = PostgresWriterConfig::new(
         harness.canonical_pool(),
         Arc::clone(&harness.blob_store),

@@ -91,6 +91,7 @@ async fn postgres_and_rocksdb_serve_identical_nu8_height_133_pq_compact_blocks()
             RawBlobRetention::All,
             policy,
         )?;
+        zinder_postgres::upgrade_canonical_schema(&writer_cfg.pool, activations.network()).await?;
         let mut pg_builder =
             PostgresCanonicalBuilder::begin_construction(writer_cfg, plan, [0x42; 32]).await?;
 

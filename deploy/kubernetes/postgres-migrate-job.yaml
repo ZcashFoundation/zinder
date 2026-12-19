@@ -1,9 +1,10 @@
-# Runs `zinder migrate apply` as the PostgreSQL schema owner for existing 1.x
-# schemas. Keep the owner Secret off `zinder index` and `zinder serve` Pods.
+# Runs `zinder migrate apply` as the PostgreSQL schema owner to initialize
+# empty 1.x canonical and wallet schemas and upgrade existing 1.x schemas.
+# Keep the owner Secret off `zinder index` and `zinder serve` Pods.
 #
-# Empty-schema provisioning stays with `zinder index` (or out-of-band owner
-# DDL): `zinder migrate apply` returns STORE_UNINITIALIZED on an empty
-# canonical schema and exits without creating tables on an empty wallet schema.
+# Runtime writers (`zinder-ingest` and `zinder-wallet-projector`) execute no
+# DDL and wait on STORE_UNINITIALIZED until this Job (or `zinder migrate apply`
+# run directly by the schema owner) completes.
 #
 # Because the Job name is fixed and its Pod template is immutable, delete any
 # previous completed Job before applying a new target image and wait for it to

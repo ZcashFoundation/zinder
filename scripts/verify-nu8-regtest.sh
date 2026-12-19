@@ -551,8 +551,9 @@ postgres_did_not_start() {
   mismatch E5 "the PostgreSQL light-wallet composition did not start: $1"
 }
 
-# Starts a throwaway PostgreSQL container, the light-wallet writer
-# (`zinder index`), and its stateless reader (`zinder serve --readers-only`).
+# Starts a throwaway PostgreSQL container, initializes its canonical schema
+# with `zinder migrate apply`, and starts the light-wallet writer
+# (`zinder index`) and its stateless reader (`zinder serve --readers-only`).
 # Sets `postgres_problem` to the reason when it does not.
 start_postgres_composition() {
   local url attempt
@@ -581,6 +582,12 @@ start_postgres_composition() {
     ZINDER_STORAGE__SEGMENT_STORE__PATH="$work/pg-segments"
   )
   mkdir -p "$work/pg-segments"
+  if ! env "${common[@]}" ZINDER_STORAGE__POSTGRES__MIGRATE_URL="$url" \
+    "$zinder_bin" migrate apply --preset light-wallet --data-dir "$work/pg-index" \
+    >"$work/pg-migrate.log" 2>&1; then
+    postgres_did_not_start "zinder migrate apply failed: $(tr '\n' ' ' <"$work/pg-migrate.log")"
+    return
+  fi
   env "${common[@]}" ZINDER_STORAGE__POSTGRES__WRITE_URL="$url" \
     ZINDER_OPS__LISTEN_ADDR="127.0.0.1:$pg_writer_ops_port" \
     "$zinder_bin" index --preset light-wallet --data-dir "$work/pg-index" >"$work/pg-index.log" 2>&1 &

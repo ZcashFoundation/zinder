@@ -70,6 +70,7 @@ pub(super) async fn one_block_store(
         RawBlobRetention::None,
         CanonicalReorgPolicy::new(1)?,
     )?;
+    zinder_postgres::upgrade_canonical_schema(&pool, network).await?;
     let config = PostgresWriterConfig::new(pool, blobs, "writer");
     let mut builder = PostgresCanonicalBuilder::begin_construction(config, plan, [42; 32]).await?;
     builder.bulk_load_blocks(vec![prepared], Vec::new()).await?;

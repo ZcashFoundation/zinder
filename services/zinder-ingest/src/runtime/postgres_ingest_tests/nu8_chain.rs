@@ -52,6 +52,7 @@ async fn postgres_ingest_follows_the_nu8_chain_and_stores_its_post_quantum_coins
     fixture.command_config.runtime_config.reorg_window_blocks =
         tip.height.value() - (NU8_ACTIVATION_HEIGHT.value() - 1);
     let config = fixture_writer_config(&fixture)?;
+    zinder_postgres::upgrade_canonical_schema(&config.pool, activations.network()).await?;
     let readiness = ComposedReadiness::new(Readiness::default(), &[]);
     run_until(&fixture, &fixture.nodes, &activations, &readiness, || {
         visible_tip_is(&config, tip)
@@ -126,6 +127,7 @@ async fn postgres_ingest_keeps_light_client_proofs_through_construction_and_foll
         tip.height.value() - CONSTRUCTED_TIP;
     fixture.command_config.runtime_config.light_client_proofs = true;
     let config = fixture_writer_config(&fixture)?;
+    zinder_postgres::upgrade_canonical_schema(&config.pool, activations.network()).await?;
     let readiness = ComposedReadiness::new(Readiness::default(), &[]);
     run_until(&fixture, &fixture.nodes, &activations, &readiness, || {
         visible_tip_is(&config, tip)
@@ -212,6 +214,7 @@ async fn postgres_ingest_refuses_a_bad_light_client_commitment_before_publicatio
     fixture.command_config.runtime_config.reorg_window_blocks = 11;
     fixture.command_config.runtime_config.light_client_proofs = true;
     let config = fixture_writer_config(&fixture)?;
+    zinder_postgres::upgrade_canonical_schema(&config.pool, chain.activations().network()).await?;
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(15),
         Box::pin(fixture.run(Arc::new(chain.activations().clone()))),
@@ -414,6 +417,7 @@ async fn ingest_resumes_after_losing_a_durable_append_acknowledgement() -> eyre:
     )?;
     fixture.command_config.runtime_config.reorg_window_blocks = 2;
     let config = fixture_writer_config(&fixture)?;
+    zinder_postgres::upgrade_canonical_schema(&config.pool, activations.network()).await?;
     let deadline = Duration::from_secs(15);
     timeout(deadline, Box::pin(fixture.run(Arc::clone(&activations)))).await??;
     mark_height_three_append(&config).await?;

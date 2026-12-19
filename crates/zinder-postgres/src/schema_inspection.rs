@@ -1277,38 +1277,6 @@ pub(crate) fn finished_progress_is_consistent(progress: Option<StepProgress>) ->
     progress.is_none_or(|progress| progress.completed_units() == progress.total_units())
 }
 
-/// SQL predicate that evaluates to `true` (never `NULL`) when a finished
-/// ledger row's progress columns fail [`finished_progress_is_consistent`].
-///
-/// Untracked progress (`NULL`, `NULL`) is valid. When either column is
-/// present, both must be non-null, `total_units` must be positive,
-/// `completed_units` must be non-negative, and both must be equal.
-pub(crate) fn ledger_row_has_inconsistent_finished_progress_sql(row_prefix: &str) -> String {
-    let completed = format!("{row_prefix}completed_units");
-    let total = format!("{row_prefix}total_units");
-    format!(
-        "(({completed} IS NULL) <> ({total} IS NULL) \
-         OR ({completed} IS NOT NULL \
-             AND ({total} <= 0 OR {completed} < 0 OR {completed} <> {total})))"
-    )
-}
-
-/// SQL predicate matching ledger rows that prevent fast-path admission.
-///
-/// Matches an unfinished step, a finished step past `schema_version_expr`, or
-/// a finished step whose progress fails [`finished_progress_is_consistent`].
-pub(crate) fn ledger_blocks_fast_admission_sql(
-    row_prefix: &str,
-    schema_version_expr: &str,
-) -> String {
-    format!(
-        "({row_prefix}finished_at IS NULL \
-         OR {row_prefix}to_schema > {schema_version_expr} \
-         OR {})",
-        ledger_row_has_inconsistent_finished_progress_sql(row_prefix)
-    )
-}
-
 fn finished_history_matches(header: StoreHeader, finished: &[MigrationJournal]) -> bool {
     let Some(last) = finished.last() else {
         return true;
@@ -1335,6 +1303,117 @@ fn finished_history_matches(header: StoreHeader, finished: &[MigrationJournal]) 
     let reaches_header =
         (last.to(), last.compat_floor()) == (header.schema(), header.compat_floor());
     chained && first_floor_holds && complete && reaches_header
+}
+
+/// SQL boolean asserting that finished ledger rows match
+/// [`finished_history_matches`].
+///
+/// Checks the rows of `{schema}.schema_migrations_v1` against a store header
+/// at `(header_schema_expr, header_floor_expr)` using the same invariants as
+/// [`read_ledger`].
+fn finished_history_consistent_sql(
+    schema: &str,
+    header_schema_expr: &str,
+    header_floor_expr: &str,
+) -> String {
+    format!(
+        "(NOT EXISTS ( \
+              SELECT 1 FROM ONLY \"{schema}\".{LEDGER_TABLE} \
+              WHERE finished_at IS NOT NULL) \
+          OR (SELECT COALESCE(pg_catalog.bool_and(COALESCE( \
+                  step.from_schema IS NOT NULL \
+                  AND step.from_schema BETWEEN 1 AND 65534 \
+                  AND step.to_schema IS NOT NULL \
+                  AND step.to_schema = step.from_schema + 1 \
+                  AND step.compat_floor IS NOT NULL \
+                  AND step.compat_floor BETWEEN 1 AND step.to_schema \
+                  AND step.step_checksum IS NOT NULL \
+                  AND pg_catalog.octet_length(step.step_checksum) = 32 \
+                  AND step.step_compatibility IN ('blocking', 'online') \
+                  AND ((step.completed_units IS NULL AND step.total_units IS NULL) \
+                       OR (step.completed_units IS NOT NULL \
+                           AND step.total_units IS NOT NULL \
+                           AND step.completed_units > 0 \
+                           AND step.completed_units = step.total_units)) \
+                  AND (step.rn > 1 \
+                       OR step.step_compatibility <> 'online' \
+                       OR step.compat_floor <= step.from_schema) \
+                  AND (step.rn = 1 \
+                       OR (step.prev_to = step.from_schema \
+                           AND CASE WHEN step.step_compatibility = 'online' \
+                               THEN step.prev_floor = step.compat_floor \
+                               ELSE step.prev_floor <= step.compat_floor END)) \
+                  AND (step.rn < step.total_rows \
+                       OR (step.to_schema = {header_schema_expr} \
+                           AND step.compat_floor = {header_floor_expr})), \
+                  FALSE)), FALSE) \
+              FROM ( \
+                  SELECT from_schema, to_schema, compat_floor, step_checksum, \
+                         step_compatibility, completed_units, total_units, \
+                         pg_catalog.row_number() OVER w AS rn, \
+                         pg_catalog.count(*) OVER () AS total_rows, \
+                         pg_catalog.lag(to_schema) OVER w AS prev_to, \
+                         pg_catalog.lag(compat_floor) OVER w AS prev_floor \
+                  FROM ONLY \"{schema}\".{LEDGER_TABLE} \
+                  WHERE finished_at IS NOT NULL \
+                  WINDOW w AS (ORDER BY from_schema ASC NULLS LAST, to_schema ASC NULLS LAST) \
+              ) step))"
+    )
+}
+
+/// SQL boolean matching [`JournalState::Absent`] for a plain ledger.
+///
+/// Holds when `{schema}.schema_migrations_v1` has no unfinished row and its
+/// finished history leads to `(header_schema_expr, header_floor_expr)`.
+pub(crate) fn ledger_is_absent_sql(
+    schema: &str,
+    header_schema_expr: &str,
+    header_floor_expr: &str,
+) -> String {
+    format!(
+        "(NOT EXISTS ( \
+              SELECT 1 FROM ONLY \"{schema}\".{LEDGER_TABLE} \
+              WHERE finished_at IS NULL) \
+          AND {})",
+        finished_history_consistent_sql(schema, header_schema_expr, header_floor_expr),
+    )
+}
+
+/// SQL boolean matching a ledger that keeps a serving reader open.
+///
+/// Requires a consistent finished history leading to
+/// `(header_schema_expr, header_floor_expr)`, plus either no unfinished row or
+/// exactly one well-formed unfinished `online` step from that header.
+pub(crate) fn ledger_admits_serving_reader_sql(
+    schema: &str,
+    header_schema_expr: &str,
+    header_floor_expr: &str,
+) -> String {
+    format!(
+        "({} \
+          AND (NOT EXISTS ( \
+                   SELECT 1 FROM ONLY \"{schema}\".{LEDGER_TABLE} \
+                   WHERE finished_at IS NULL) \
+               OR (SELECT pg_catalog.count(*) = 1 \
+                      AND COALESCE(pg_catalog.bool_and(COALESCE( \
+                              step.from_schema = {header_schema_expr} \
+                              AND step.to_schema = step.from_schema + 1 \
+                              AND step.to_schema <= 65535 \
+                              AND step.compat_floor = {header_floor_expr} \
+                              AND step.step_checksum IS NOT NULL \
+                              AND pg_catalog.octet_length(step.step_checksum) = 32 \
+                              AND step.step_compatibility = 'online' \
+                              AND ((step.completed_units IS NULL AND step.total_units IS NULL) \
+                                   OR (step.completed_units IS NOT NULL \
+                                       AND step.total_units IS NOT NULL \
+                                       AND step.completed_units >= 0 \
+                                       AND step.total_units > 0 \
+                                       AND step.completed_units <= step.total_units)), \
+                              FALSE)), FALSE) \
+                   FROM ONLY \"{schema}\".{LEDGER_TABLE} step \
+                   WHERE step.finished_at IS NULL)))",
+        finished_history_consistent_sql(schema, header_schema_expr, header_floor_expr),
+    )
 }
 
 fn decode_journal(
@@ -1603,19 +1682,41 @@ mod tests {
 
     #[test]
     fn sql_and_rust_ledger_consistency_predicates_agree_on_progress() {
-        let inconsistent_sql = super::ledger_row_has_inconsistent_finished_progress_sql("step.");
-        assert!(
-            inconsistent_sql
-                .contains("(step.completed_units IS NULL) <> (step.total_units IS NULL)")
+        let absent_sql =
+            super::ledger_is_absent_sql("store", "store.schema_version", "store.compat_floor");
+        let serving_sql = super::ledger_admits_serving_reader_sql(
+            "store",
+            "store.schema_version",
+            "store.compat_floor",
         );
-        assert!(inconsistent_sql.contains("step.total_units <= 0"));
-        assert!(inconsistent_sql.contains("step.completed_units < 0"));
-        assert!(inconsistent_sql.contains("step.completed_units <> step.total_units"));
-
-        let blocks_sql = super::ledger_blocks_fast_admission_sql("step.", "store.schema_version");
-        assert!(blocks_sql.contains("step.finished_at IS NULL"));
-        assert!(blocks_sql.contains("step.to_schema > store.schema_version"));
-        assert!(blocks_sql.contains(&inconsistent_sql));
+        for sql in [&absent_sql, &serving_sql] {
+            assert!(sql.contains("step.completed_units > 0"), "{sql}");
+            assert!(
+                sql.contains("step.completed_units = step.total_units"),
+                "{sql}"
+            );
+            assert!(
+                sql.contains("step.to_schema = step.from_schema + 1"),
+                "{sql}"
+            );
+            assert!(sql.contains("pg_catalog.lag(to_schema)"), "{sql}");
+            assert!(
+                sql.contains("pg_catalog.octet_length(step.step_checksum) = 32"),
+                "{sql}"
+            );
+            assert!(
+                sql.contains("step.step_compatibility IN ('blocking', 'online')"),
+                "{sql}"
+            );
+        }
+        assert!(
+            serving_sql.contains("step.step_compatibility = 'online'"),
+            "{serving_sql}"
+        );
+        assert!(
+            serving_sql.contains("step.total_units > 0"),
+            "{serving_sql}"
+        );
 
         let untracked = decode_journal(
             Some(1),

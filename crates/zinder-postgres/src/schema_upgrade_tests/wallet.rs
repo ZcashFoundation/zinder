@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use secrecy::SecretString;
 use zinder_core::{BlockHash, BlockHeight, BlockId};
-use zinder_store::schema_admission::{ReasonCode, RefusalReason, SchemaVersion};
+use zinder_store::schema_admission::{JournalConflict, ReasonCode, RefusalReason, SchemaVersion};
 
 use super::{
     NETWORK, give_to_plain_owner, grants, hide_rows_from_owner_sql, is_row_security_refusal,
@@ -57,8 +57,7 @@ impl WalletEnv {
         tokio::spawn(connection);
         let config = PostgresPoolConfig::new(SecretString::from(url), &schema);
         let pool = PostgresClientPool::new(config.clone())?;
-        PostgresWalletStore::ensure_schema_initialized(&config, "zpg_wstep_canonical", NETWORK)
-            .await?;
+        crate::upgrade_wallet_schema(&config, "zpg_wstep_canonical", NETWORK).await?;
         client
             .batch_execute(&format!(
                 "DROP ROLE IF EXISTS {schema}_reader;
@@ -210,8 +209,7 @@ impl WalletEnv {
     /// as its projector and as a reader.
     async fn assert_newer_than_this_binary(&self) {
         let opens = [
-            PostgresWalletStore::ensure_schema_initialized(&self.config, "canonical", NETWORK)
-                .await,
+            PostgresWalletStore::admit_writer_schema(&self.config, "canonical", NETWORK).await,
             PostgresWalletStore::inspect_control_state(&self.config, NETWORK)
                 .await
                 .map(drop),
@@ -238,17 +236,38 @@ async fn a_wallet_upgrade_runs_every_step() -> eyre::Result<()> {
     env.settle_blocks().await?;
     let steps = sample_steps()?;
     assert_eq!(
-        upgrade_with(WALLET, &env.config, NETWORK, &[]).await?,
+        upgrade_with(
+            WALLET,
+            &env.config,
+            Some("zpg_wstep_canonical"),
+            NETWORK,
+            &[]
+        )
+        .await?,
         SchemaUpgrade::NotNeeded
     );
     let target = SchemaVersion::new(3).ok_or_else(|| eyre::eyre!("schema zero"))?;
     assert_eq!(
-        upgrade_with(WALLET, &env.config, NETWORK, &steps).await?,
+        upgrade_with(
+            WALLET,
+            &env.config,
+            Some("zpg_wstep_canonical"),
+            NETWORK,
+            &steps
+        )
+        .await?,
         SchemaUpgrade::Finished(target)
     );
     env.assert_upgraded().await?;
     assert_eq!(
-        upgrade_with(WALLET, &env.config, NETWORK, &steps).await?,
+        upgrade_with(
+            WALLET,
+            &env.config,
+            Some("zpg_wstep_canonical"),
+            NETWORK,
+            &steps
+        )
+        .await?,
         SchemaUpgrade::NotNeeded
     );
     env.assert_newer_than_this_binary().await;
@@ -269,15 +288,54 @@ async fn a_wallet_upgrade_runs_every_step() -> eyre::Result<()> {
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
-async fn a_schema_with_no_wallet_needs_no_upgrade() -> eyre::Result<()> {
+async fn upgrade_wallet_schema_initializes_an_empty_schema() -> eyre::Result<()> {
     let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
     let schema = format!("zpg_wstep_absent_{}", std::process::id());
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+    tokio::spawn(connection);
+    zinder_testkit::postgres::drop_test_schema(&client, &schema).await?;
     let config = PostgresPoolConfig::new(SecretString::from(url), &schema);
+    let target = crate::wallet_schema_support().schema();
     assert_eq!(
-        upgrade_with(WALLET, &config, NETWORK, &sample_steps()?).await?,
+        crate::upgrade_wallet_schema(&config, "zpg_wstep_canonical", NETWORK).await?,
+        SchemaUpgrade::Initialized(target)
+    );
+    assert_eq!(
+        crate::upgrade_wallet_schema(&config, "zpg_wstep_canonical", NETWORK).await?,
         SchemaUpgrade::NotNeeded
     );
+    PostgresWalletStore::admit_writer(&config, NETWORK).await?;
+    zinder_testkit::postgres::drop_test_schema(&client, &schema).await?;
     Ok(())
+}
+
+fn assert_sample_step_refuses_claim(
+    claimed: &Result<PostgresWalletWriterFence, PostgresStoreError>,
+) {
+    if cfg!(zinder_migration_rehearsal) {
+        assert!(
+            matches!(
+                claimed,
+                Err(PostgresStoreError::SchemaAdmissionRefused {
+                    reason: RefusalReason::MigrationInProgress {
+                        cause: JournalConflict::StepMismatch,
+                        ..
+                    }
+                })
+            ),
+            "{claimed:?}"
+        );
+    } else {
+        assert!(
+            matches!(
+                claimed,
+                Err(PostgresStoreError::SchemaAdmissionRefused {
+                    reason: RefusalReason::StoreNewerThanBinary { minimum_schema }
+                }) if minimum_schema.get() == 2
+            ),
+            "{claimed:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -319,16 +377,7 @@ async fn a_wallet_upgrade_fences_the_projector_and_continues() -> eyre::Result<(
         PostgresWalletStore::renew_writer_fence(&env.config, &fence, LEASE).await,
         Err(PostgresStoreError::WriterFenceLost { .. })
     ));
-    let claimed = env.claim().await;
-    assert!(
-        matches!(
-            claimed,
-            Err(PostgresStoreError::SchemaAdmissionWait {
-                code: ReasonCode::MigrationInProgress
-            })
-        ),
-        "{claimed:?}"
-    );
+    assert_sample_step_refuses_claim(&env.claim().await);
     assert_eq!(
         env.number("SELECT lease_term FROM {schema}.wallet_writer_fence")
             .await?,
@@ -336,6 +385,24 @@ async fn a_wallet_upgrade_fences_the_projector_and_continues() -> eyre::Result<(
         "a refused claim leaves the fence as the owner set it"
     );
     // A step with the same versions but other rows must not continue this one.
+    assert_wallet_step_guards(&env, &run, &steps).await?;
+    upgrade_with(
+        WALLET,
+        &env.config,
+        Some("zpg_wstep_canonical"),
+        NETWORK,
+        &steps,
+    )
+    .await?;
+    env.assert_upgraded().await?;
+    env.cleanup().await
+}
+
+async fn assert_wallet_step_guards(
+    env: &WalletEnv,
+    run: &StepRun<'_>,
+    steps: &[TableBackfill],
+) -> eyre::Result<()> {
     let other = TableBackfill::new(
         SchemaVersion::BASELINE,
         ("settled_block_hash", "test_settled"),
@@ -344,13 +411,19 @@ async fn a_wallet_upgrade_fences_the_projector_and_continues() -> eyre::Result<(
     )
     .ok_or_else(|| eyre::eyre!("invalid step"))?;
     assert!(
-        upgrade_with(WALLET, &env.config, NETWORK, &[other])
-            .await
-            .is_err()
+        upgrade_with(
+            WALLET,
+            &env.config,
+            Some("zpg_wstep_canonical"),
+            NETWORK,
+            &[other],
+        )
+        .await
+        .is_err()
     );
     // A second owner that planned the same step before it was recorded.
     assert!(matches!(
-        run.begin(&steps).await,
+        run.begin(steps).await,
         Err(PostgresStoreError::SerializationFailure { .. })
     ));
     // A missing row keeps the step unfinished, and the control row unchanged.
@@ -363,10 +436,7 @@ async fn a_wallet_upgrade_fences_the_projector_and_continues() -> eyre::Result<(
             .await?,
         1
     );
-
-    upgrade_with(WALLET, &env.config, NETWORK, &steps).await?;
-    env.assert_upgraded().await?;
-    env.cleanup().await
+    Ok(())
 }
 
 /// The step is interrupted after every row is copied and before its
@@ -397,7 +467,14 @@ async fn a_wallet_upgrade_interrupted_before_it_finishes_continues() -> eyre::Re
         "the header changes only in the finishing transaction"
     );
 
-    upgrade_with(WALLET, &env.config, NETWORK, &steps).await?;
+    upgrade_with(
+        WALLET,
+        &env.config,
+        Some("zpg_wstep_canonical"),
+        NETWORK,
+        &steps,
+    )
+    .await?;
     env.assert_upgraded().await?;
     env.cleanup().await
 }
@@ -461,13 +538,15 @@ async fn a_wallet_upgrade_fences_a_wallet_no_projector_claimed() -> eyre::Result
         .await?,
         1
     );
-    assert!(matches!(
-        env.claim().await,
-        Err(PostgresStoreError::SchemaAdmissionWait {
-            code: ReasonCode::MigrationInProgress
-        })
-    ));
-    upgrade_with(WALLET, &env.config, NETWORK, &steps).await?;
+    assert_sample_step_refuses_claim(&env.claim().await);
+    upgrade_with(
+        WALLET,
+        &env.config,
+        Some("zpg_wstep_canonical"),
+        NETWORK,
+        &steps,
+    )
+    .await?;
     env.assert_newer_than_this_binary().await;
     env.cleanup().await
 }
@@ -498,7 +577,7 @@ async fn a_policy_cannot_hide_an_unfinished_step_from_the_projector() -> eyre::R
     env.run(backfill).begin(&steps).await?;
 
     let opens = [
-        PostgresWalletStore::ensure_schema_initialized(&projector, "canonical", NETWORK).await,
+        PostgresWalletStore::admit_writer_schema(&projector, "canonical", NETWORK).await,
         PostgresWalletStore::claim_writer_fence(&projector, "projector", LEASE)
             .await
             .map(drop),
@@ -549,7 +628,14 @@ async fn a_wallet_upgrade_fails_when_a_policy_hides_source_rows() -> eyre::Resul
         .await?;
     let steps = sample_steps()?;
 
-    let hidden = upgrade_with(WALLET, &env.config, NETWORK, &steps).await;
+    let hidden = upgrade_with(
+        WALLET,
+        &env.config,
+        Some("zpg_wstep_canonical"),
+        NETWORK,
+        &steps,
+    )
+    .await;
     assert!(is_row_security_refusal(&hidden), "{hidden:?}");
     for (sql, expected) in [
         ("SELECT count(*) FROM {schema}.schema_migrations_v1", 0),
@@ -587,7 +673,14 @@ async fn a_wallet_upgrade_fails_when_a_policy_hides_source_rows() -> eyre::Resul
     );
 
     env.client.batch_execute(&unforce).await?;
-    upgrade_with(WALLET, &env.config, NETWORK, &steps).await?;
+    upgrade_with(
+        WALLET,
+        &env.config,
+        Some("zpg_wstep_canonical"),
+        NETWORK,
+        &steps,
+    )
+    .await?;
     env.assert_upgraded().await?;
     env.cleanup().await
 }
@@ -607,7 +700,14 @@ async fn a_wallet_upgrade_gives_a_table_exactly_its_source_grants() -> eyre::Res
             schema = env.schema
         ))
         .await?;
-    upgrade_with(WALLET, &env.config, NETWORK, &sample_steps()?).await?;
+    upgrade_with(
+        WALLET,
+        &env.config,
+        Some("zpg_wstep_canonical"),
+        NETWORK,
+        &sample_steps()?,
+    )
+    .await?;
 
     let source = grants(&env.client, &env.schema, "settled_block_hash").await?;
     assert_eq!(source, format!("{}_reader:SELECT:false", env.schema));
@@ -729,11 +829,11 @@ mod rehearsal {
 
         // The owner's next run continues the step and finishes it.
         assert_eq!(
-            upgrade_wallet_schema(&env.config, NETWORK).await?,
+            upgrade_wallet_schema(&env.config, "zpg_wstep_canonical", NETWORK).await?,
             SchemaUpgrade::Finished(SchemaVersion::new(2).ok_or_else(|| eyre::eyre!("schema 2"))?)
         );
         assert_eq!(
-            upgrade_wallet_schema(&env.config, NETWORK).await?,
+            upgrade_wallet_schema(&env.config, "zpg_wstep_canonical", NETWORK).await?,
             SchemaUpgrade::NotNeeded
         );
         let equal_rows = "SELECT count(*) FROM {schema}.settled_block_hash s \

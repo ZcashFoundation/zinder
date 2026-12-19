@@ -86,7 +86,7 @@ pub(super) async fn project_postgres_wallet(
     let mut schema_wait = WalletSchemaWait::default();
     loop {
         match wallet_probe
-            .ensure_wallet_schema_initialized(&canonical_pool.schema_name, config.network)
+            .admit_wallet_writer_schema(&canonical_pool.schema_name, config.network)
             .await
         {
             Ok(()) => break,

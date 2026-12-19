@@ -1486,15 +1486,19 @@ pub struct PostgresWalletStore {
 impl PostgresWalletStore {
     /// Admits an existing PostgreSQL wallet schema for its writer on
     /// `network` before claiming `wallet_writer_fence`.
+    ///
+    /// An absent or empty schema waits with
+    /// [`PostgresStoreError::SchemaAdmissionWait`] carrying
+    /// [`zinder_store::schema_admission::ReasonCode::StoreUninitialized`].
     pub async fn admit_writer(
         pool_config: &PostgresPoolConfig,
         network: Network,
     ) -> Result<(), PostgresStoreError> {
-        let wallet = validate_postgres_identifier(&pool_config.schema_name, "wallet schema name")?;
+        let _ = validate_postgres_identifier(&pool_config.schema_name, "wallet schema name")?;
         let pool = PostgresClientPool::new_async(pool_config.clone()).await?;
         if !crate::wallet_schema::admit_wallet_writer(&pool, network).await? {
-            return Err(PostgresStoreError::StoreNotReady {
-                schema: wallet.to_owned(),
+            return Err(PostgresStoreError::SchemaAdmissionWait {
+                code: zinder_store::schema_admission::ReasonCode::StoreUninitialized,
             });
         }
         Ok(())
@@ -1526,17 +1530,20 @@ impl PostgresWalletStore {
         write::renew_wallet_writer_fence(&pool, fence, lease_ttl).await
     }
 
-    /// Ensures the PostgreSQL wallet schema and required tables exist, creating
-    /// them when absent and verifying schema compatibility without DDL when
-    /// pre-provisioned.
-    pub async fn ensure_schema_initialized(
+    /// Admits an initialized PostgreSQL wallet schema and verifies required
+    /// tables exist without running DDL.
+    ///
+    /// An absent or empty schema waits with
+    /// [`PostgresStoreError::SchemaAdmissionWait`] carrying
+    /// [`zinder_store::schema_admission::ReasonCode::StoreUninitialized`].
+    pub async fn admit_writer_schema(
         pool_config: &PostgresPoolConfig,
         canonical_schema: &str,
         network: Network,
     ) -> Result<(), PostgresStoreError> {
         let probe = PostgresProbePool::new_async(pool_config.clone()).await?;
         probe
-            .ensure_wallet_schema_initialized(canonical_schema, network)
+            .admit_wallet_writer_schema(canonical_schema, network)
             .await
     }
 
@@ -2046,20 +2053,16 @@ async fn read_encoded_in_txn(
 }
 
 impl PostgresProbePool {
-    /// Ensures the PostgreSQL wallet schema and required tables exist using
-    /// this reusable probe pool.
-    pub async fn ensure_wallet_schema_initialized(
+    /// Admits an initialized PostgreSQL wallet schema and verifies required
+    /// tables exist using this reusable probe pool, without running DDL.
+    pub async fn admit_wallet_writer_schema(
         &self,
         canonical_schema: &str,
         network: Network,
     ) -> Result<(), PostgresStoreError> {
         let _ = validate_postgres_identifier(self.schema_name(), "wallet schema name")?;
-        crate::wallet_schema::ensure_wallet_schema_initialized(
-            self.inner(),
-            canonical_schema,
-            network,
-        )
-        .await
+        crate::wallet_schema::admit_wallet_writer_schema(self.inner(), canonical_schema, network)
+            .await
     }
 
     /// Inspects `wallet_control` row 1 without requiring `BUILD_STATE_READY`,
