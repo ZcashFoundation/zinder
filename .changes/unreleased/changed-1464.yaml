@@ -1,0 +1,7 @@
+kind: changed
+body: The handbook shows operators how to initialize PostgreSQL, check both indexes before an upgrade, and help wallet clients resume after a restore.
+time: 2026-12-19T12:44:09.991053265Z
+custom:
+    Bump: patch
+    PR: "1464"
+    Upgrade: compatible
