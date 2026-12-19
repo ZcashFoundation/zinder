@@ -1834,7 +1834,9 @@ mod tests {
     use crate::{
         RocksDbWalletBuildOptions, RocksDbWalletBuildOutcome, RocksDbWalletBuildStore,
         RocksDbWalletError, RocksDbWalletFollowingStore, RocksDbWalletStore,
+        build::{build_wallet_with_mounts, canonical_source_identity},
         build_wallet_from_canonical,
+        mount_root::{SimulatedMount, SystemMounts, entry_names},
         store::{
             BLOCK_HASH_BY_HEIGHT_COLUMN_FAMILY, REORG_UNDO_COLUMN_FAMILY, RocksDbWalletBuilder,
             TRANSPARENT_ADDRESS_TRANSACTION_COLUMN_FAMILY, TRANSPARENT_SPENT_OUTPUT_COLUMN_FAMILY,
@@ -1843,6 +1845,57 @@ mod tests {
             WalletColdValidationConfig, column_family, decode_only_control,
         },
     };
+
+    #[test]
+    fn a_rebuild_at_a_mounted_wallet_path_stages_nothing_and_keeps_the_wallet()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let sandbox = TempDir::new()?;
+        let PublishedCheckpointedWallet {
+            canonical_store, ..
+        } = publish_checkpointed_wallet(sandbox.path())?;
+        let root = std::fs::canonicalize(sandbox.path())?;
+        let wallet_path = root.join("wallet");
+        let budget = RocksDbResourceBudget::for_local_tests();
+        let entries_before = entry_names(&root)?;
+
+        for mount in [
+            SimulatedMount::Separate(wallet_path.clone()),
+            SimulatedMount::Bind(wallet_path.clone()),
+        ] {
+            assert!(matches!(
+                build_wallet_with_mounts(
+                    &canonical_store,
+                    &wallet_path,
+                    RocksDbWalletBuildOptions::for_local_tests(),
+                    &mount,
+                ),
+                Err(RocksDbWalletError::WalletPathIsMountPoint { .. })
+            ));
+            assert_eq!(entry_names(&root)?, entries_before);
+            assert!(matches!(
+                RocksDbWalletStore::open_resumable_with(
+                    &wallet_path,
+                    Network::ZcashRegtest,
+                    budget,
+                    &mount,
+                )?,
+                crate::ResumableWallet::Ready(_)
+            ));
+        }
+
+        // A wallet in a subdirectory of the mount still builds.
+        let rebuilt = build_wallet_with_mounts(
+            &canonical_store,
+            &root.join("wallet-rebuilt"),
+            RocksDbWalletBuildOptions::for_local_tests(),
+            &SimulatedMount::Separate(root.clone()),
+        )?;
+        assert_eq!(
+            rebuilt.store.ready_evidence().source_position,
+            canonical_source_identity(&canonical_store.ready_evidence()).source_position()
+        );
+        Ok(())
+    }
 
     #[test]
     fn an_unconfirmed_publication_leaves_a_build_that_is_discarded()
@@ -6671,6 +6724,44 @@ mod tests {
     }
 
     #[test]
+    fn a_primary_share_build_at_a_mounted_wallet_path_stages_nothing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut harness = start_seam_equivalence_harness()?;
+        let share = harness
+            .canonical_store
+            .enable_primary_publication_with_retention(
+                std::time::Duration::from_secs(30),
+                std::time::Duration::from_millis(100),
+                64,
+            )?;
+        let ready = share.current_snapshot().ready_evidence();
+        let source = crate::build::PrimaryShareReplaySource {
+            share: &share,
+            checkpoint: ready.sequence_checkpoint,
+            ready,
+        };
+        let sandbox = TempDir::new()?;
+        let root = std::fs::canonicalize(sandbox.path())?;
+        let wallet_path = root.join("wallet");
+        std::fs::create_dir(&wallet_path)?;
+        let entries_before = entry_names(&root)?;
+
+        assert!(matches!(
+            crate::build::prepare_settled_build(
+                &source,
+                &wallet_path,
+                RocksDbWalletBuildOptions::for_local_tests(),
+                &|| false,
+                &SimulatedMount::Separate(wallet_path.clone()),
+            ),
+            Err(RocksDbWalletError::WalletPathIsMountPoint { .. })
+        ));
+        assert_eq!(entry_names(&root)?, entries_before);
+        assert!(entry_names(&wallet_path)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn build_wallet_from_canonical_primary_survives_mid_build_append_and_reorg()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut harness = start_seam_equivalence_harness()?;
@@ -6693,6 +6784,7 @@ mod tests {
             &dir.path().join("wallet-mid-build"),
             crate::RocksDbWalletBuildOptions::for_local_tests(),
             &|| false,
+            &SystemMounts,
         )?;
 
         // Mid-build append followed by sleeping past the 100ms retention window.
