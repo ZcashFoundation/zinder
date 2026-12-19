@@ -24,7 +24,7 @@ use zinder_runtime::{
 
 use super::{
     QueryConfig, QueryConfigError, SERVICE, build_node_broadcast, endpoint_metadata,
-    listener::{QueryListener, serve_listener},
+    listener::{QueryListener, bind_before_traffic, serve_listener},
     node_poll_interval, take_first_byte_sample,
 };
 use crate::{
@@ -83,17 +83,21 @@ pub(super) async fn serve_postgres_query(
             .advertise_capabilities(query.native_endpoint_capabilities().shared_identifiers());
     }
     let cancel = runtime.stopping();
-    let node_readiness_handle = query.spawn_node_readiness_probe(
-        serving_readiness.clone(),
-        node_poll_interval(&query_config),
-        cancel.clone(),
-    );
+    let (incoming, node_readiness_handle) =
+        bind_before_traffic(listener, query_config.listen_addr, || {
+            query.spawn_node_readiness_probe(
+                serving_readiness.clone(),
+                node_poll_interval(&query_config),
+                cancel.clone(),
+            )
+        })
+        .await?;
     let server = build_postgres_grpc_server(
         query,
         &query_config,
         &runtime,
         (&readiness, has_wallet),
-        listener,
+        incoming,
     )?;
     let (forwarded_read_warnings, _stop_forwarded_read_warnings) = forwarded_reads
         .spawn_refusal_warnings(
@@ -159,7 +163,7 @@ fn build_postgres_grpc_server(
     query_config: &QueryConfig,
     runtime: &SupervisedRuntime,
     (readiness, has_wallet): (&Readiness, bool),
-    listener: Option<TcpListener>,
+    incoming: TcpListener,
 ) -> Result<
     std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>,
     QueryConfigError,
@@ -172,7 +176,7 @@ fn build_postgres_grpc_server(
     serve_listener(
         runtime,
         (servers.chain, has_wallet.then_some(servers.wallet)),
-        listener,
+        incoming,
         &QueryListener::new(query_config),
         readiness,
     )

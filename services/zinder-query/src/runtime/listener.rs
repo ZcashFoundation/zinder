@@ -13,7 +13,7 @@ use tonic::{
 };
 use zinder_runtime::{
     ClientAddressSource, CorsOrigins, GrpcProxyProtocol, PublicGrpcTls, RangeAdmissionPolicy,
-    Readiness, SupervisedRuntime, WalletRpcMetricsLayer,
+    Readiness, RuntimeSupervisionError, SupervisedRuntime, WalletRpcMetricsLayer,
 };
 
 use super::QueryConfig;
@@ -22,7 +22,6 @@ type GrpcServer = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
 /// The settings of the native index listener that its transport reads.
 pub(crate) struct QueryListener<'a> {
-    pub(crate) listen_addr: SocketAddr,
     pub(crate) grpc_web: bool,
     pub(crate) cors_origins: &'a CorsOrigins,
     pub(crate) client_address: ClientAddressSource,
@@ -34,7 +33,6 @@ pub(crate) struct QueryListener<'a> {
 impl<'a> QueryListener<'a> {
     pub(super) fn new(config: &'a QueryConfig) -> Self {
         Self {
-            listen_addr: config.listen_addr,
             grpc_web: config.grpc_web,
             cors_origins: &config.cors_origins,
             client_address: config.client_address_source,
@@ -45,13 +43,34 @@ impl<'a> QueryListener<'a> {
     }
 }
 
+/// Binds `listen_addr`, unless the caller supplied a bound `incoming`
+/// listener, and only then runs `release_traffic`.
+///
+/// `release_traffic` starts the node probe, whose first observation is the
+/// last hold on readiness. Binding first keeps `/readyz` from answering 200
+/// while the gRPC port still refuses connections, and a bind failure stops
+/// the role before it can report ready.
+pub(super) async fn bind_before_traffic<T>(
+    incoming: Option<TcpListener>,
+    listen_addr: SocketAddr,
+    release_traffic: impl FnOnce() -> T,
+) -> Result<(TcpListener, T), RuntimeSupervisionError> {
+    let incoming = match incoming {
+        Some(incoming) => incoming,
+        None => TcpListener::bind(listen_addr)
+            .await
+            .map_err(|source| RuntimeSupervisionError::GrpcServer { source })?,
+    };
+    Ok((incoming, release_traffic()))
+}
+
 /// Builds the listener around `chain_service` and, when present,
-/// `wallet_service`, and returns the server. The server binds `listen_addr`
-/// when it starts unless `incoming` is supplied.
+/// `wallet_service`, and returns the server for the bound `incoming`
+/// listener.
 pub(crate) fn serve_listener<S, W>(
     runtime: &SupervisedRuntime,
     (chain_service, wallet_service): (S, Option<W>),
-    incoming: Option<TcpListener>,
+    incoming: TcpListener,
     listener: &QueryListener<'_>,
     readiness: &Readiness,
 ) -> Result<GrpcServer, tonic_reflection::server::Error>
@@ -99,18 +118,13 @@ where
                 ))
         },
     )?;
-    let listen_addr = listener.listen_addr;
     let shutdown = runtime.grpc_server_shutdown();
-    Ok(Box::pin(async move {
-        let incoming = match incoming {
-            Some(incoming) => incoming,
-            None => TcpListener::bind(listen_addr).await?,
-        };
-        router
-            .serve_with_incoming_shutdown(incoming, shutdown)
-            .await
-    }))
+    Ok(Box::pin(
+        router.serve_with_incoming_shutdown(incoming, shutdown),
+    ))
 }
 
+#[cfg(test)]
+mod bind_order_tests;
 #[cfg(test)]
 mod client_privacy_tests;
