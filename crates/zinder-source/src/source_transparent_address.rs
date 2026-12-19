@@ -11,8 +11,9 @@
 //! post-quantum coin with that string as `address` and an empty `script`.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, btree_map};
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use zcash_transparent::{address::TransparentAddress, bundle::TxOut};
@@ -40,12 +41,14 @@ pub const MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES: usize = 10_000;
 /// of one [`Network`]. A ZIP 320 TEX address is refused: a node indexes the
 /// P2PKH address a TEX address is derived from, so Zebra refuses a TEX
 /// address and Zakura matches nothing for it.
+///
+/// Clones share the receivers.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TransparentAddressLookup {
     network: Network,
-    /// Receivers by canonical text, the text the node is sent.
-    receivers: BTreeMap<String, TransparentReceiver>,
-    encoded_addresses: Vec<String>,
+    /// Receivers with their canonical text, the text the node is sent, in
+    /// text order. A post-quantum key's text is shared with its receiver.
+    receivers: Arc<[(Arc<str>, TransparentReceiver)]>,
 }
 
 impl TransparentAddressLookup {
@@ -64,31 +67,11 @@ impl TransparentAddressLookup {
         network: Network,
         receivers: impl IntoIterator<Item = impl Into<TransparentReceiver>>,
     ) -> Result<Self, TransparentAddressLookupError> {
-        let mut distinct = BTreeMap::new();
+        let mut lookup = TransparentAddressLookupBuilder::new(network);
         for receiver in receivers {
-            let receiver = receiver.into();
-            if matches!(
-                receiver,
-                TransparentReceiver::Script(ZebraTransparentAddress::Tex { .. })
-            ) {
-                return Err(TransparentAddressLookupError::TexAddress);
-            }
-            if !receiver.matches_network(network) {
-                return Err(TransparentAddressLookupError::WrongNetwork { network });
-            }
-            distinct.insert(receiver.canonical_text(), receiver);
-            if distinct.len() > MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES {
-                return Err(TransparentAddressLookupError::TooManyAddresses);
-            }
+            lookup.insert(receiver)?;
         }
-        if distinct.is_empty() {
-            return Err(TransparentAddressLookupError::NoAddresses);
-        }
-        Ok(Self {
-            network,
-            encoded_addresses: distinct.keys().cloned().collect(),
-            receivers: distinct,
-        })
+        lookup.build()
     }
 
     /// Returns the network the addresses belong to.
@@ -99,18 +82,126 @@ impl TransparentAddressLookup {
 
     /// Returns the number of distinct addresses.
     #[must_use]
-    pub const fn address_count(&self) -> usize {
-        self.encoded_addresses.len()
+    pub fn address_count(&self) -> usize {
+        self.receivers.len()
+    }
+
+    /// Returns whether the lookup names a post-quantum key.
+    #[must_use]
+    pub fn names_post_quantum_key(&self) -> bool {
+        self.receivers
+            .iter()
+            .any(|(_, receiver)| receiver.is_post_quantum())
+    }
+
+    /// Returns whether every address in the lookup names a post-quantum key.
+    #[must_use]
+    pub fn names_only_post_quantum_keys(&self) -> bool {
+        self.receivers
+            .iter()
+            .all(|(_, receiver)| receiver.is_post_quantum())
     }
 
     /// Returns the request's `addresses` member.
-    pub(crate) fn rpc_addresses(&self) -> &[String] {
-        &self.encoded_addresses
+    pub(crate) fn rpc_addresses(&self) -> impl Iterator<Item = &str> {
+        self.receivers.iter().map(|(text, _)| text.as_ref())
     }
 
     /// Returns the lookup's receiver whose canonical text is `canonical_text`.
     fn receiver(&self, canonical_text: &str) -> Option<&TransparentReceiver> {
-        self.receivers.get(canonical_text)
+        self.receivers
+            .binary_search_by(|(text, _)| text.as_ref().cmp(canonical_text))
+            .ok()
+            .map(|position| &self.receivers[position].1)
+    }
+}
+
+/// Collects the receivers of a [`TransparentAddressLookup`] one at a time.
+///
+/// Ordering 10,000 receivers takes milliseconds, so a caller on an async
+/// worker inserts them between yields instead of calling
+/// [`TransparentAddressLookup::new`].
+#[derive(Debug)]
+pub struct TransparentAddressLookupBuilder {
+    network: Network,
+    receivers: BTreeMap<Arc<str>, TransparentReceiver>,
+}
+
+impl TransparentAddressLookupBuilder {
+    /// Starts an empty lookup on `network`.
+    #[must_use]
+    pub const fn new(network: Network) -> Self {
+        Self {
+            network,
+            receivers: BTreeMap::new(),
+        }
+    }
+
+    /// Returns the number of distinct receivers inserted.
+    #[must_use]
+    pub fn address_count(&self) -> usize {
+        self.receivers.len()
+    }
+
+    /// Adds `receiver`. A receiver the lookup already holds changes nothing,
+    /// and neither does one this refuses.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`TransparentAddressLookup::new`], except
+    /// [`TransparentAddressLookupError::NoAddresses`].
+    pub fn insert(
+        &mut self,
+        receiver: impl Into<TransparentReceiver>,
+    ) -> Result<(), TransparentAddressLookupError> {
+        let receiver = receiver.into();
+        if matches!(
+            receiver,
+            TransparentReceiver::Script(ZebraTransparentAddress::Tex { .. })
+        ) {
+            return Err(TransparentAddressLookupError::TexAddress);
+        }
+        if !receiver.matches_network(self.network) {
+            return Err(TransparentAddressLookupError::WrongNetwork {
+                network: self.network,
+            });
+        }
+        let canonical_text = match &receiver {
+            TransparentReceiver::Script(address) => address.to_string().into(),
+            TransparentReceiver::PostQuantum(lookup) => lookup.shared_canonical(),
+        };
+        let full = self.receivers.len() >= MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES;
+        match self.receivers.entry(canonical_text) {
+            // The first receiver stays, because the key shares its text.
+            btree_map::Entry::Occupied(_) => Ok(()),
+            btree_map::Entry::Vacant(_) if full => {
+                Err(TransparentAddressLookupError::TooManyAddresses)
+            }
+            btree_map::Entry::Vacant(unused) => {
+                unused.insert(receiver);
+                Ok(())
+            }
+        }
+    }
+
+    /// Returns the lookup of the inserted receivers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransparentAddressLookupError::NoAddresses`] when none was
+    /// inserted, and [`TransparentAddressLookupError::TooManyAddresses`] above
+    /// [`MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES`].
+    pub fn build(self) -> Result<TransparentAddressLookup, TransparentAddressLookupError> {
+        if self.receivers.is_empty() {
+            return Err(TransparentAddressLookupError::NoAddresses);
+        }
+        if self.receivers.len() > MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES {
+            return Err(TransparentAddressLookupError::TooManyAddresses);
+        }
+        Ok(TransparentAddressLookup {
+            network: self.network,
+            receivers: self.receivers.into_iter().collect(),
+        })
     }
 }
 
@@ -363,21 +454,25 @@ fn checked_payee<'lookup>(
         hex::decode(script_hex).map_err(|_| SourceError::SourceProtocolMismatch {
             reason: "getaddressutxos returned a script that is not hex",
         })?;
+    let post_quantum;
+    let script_address;
     let canonical_text = if has_post_quantum_lookup_prefix(address_text) {
-        parse_post_quantum_lookup(address_text, lookup.network())
-            .map_err(|_| SourceError::SourceProtocolMismatch {
+        post_quantum = parse_post_quantum_lookup(address_text, lookup.network()).map_err(|_| {
+            SourceError::SourceProtocolMismatch {
                 reason: "getaddressutxos returned an invalid post-quantum lookup string",
-            })?
-            .into_canonical()
+            }
+        })?;
+        post_quantum.canonical()
     } else {
-        parse_transparent_address(address_text)
+        script_address = parse_transparent_address(address_text)
             .map_err(|_| SourceError::SourceProtocolMismatch {
                 reason: "getaddressutxos returned an invalid transparent address",
             })?
-            .to_string()
+            .to_string();
+        &script_address
     };
     let receiver = lookup
-        .receiver(&canonical_text)
+        .receiver(canonical_text)
         .ok_or(SourceError::SourceProtocolMismatch {
             reason: "getaddressutxos returned an output of an address the lookup does not hold",
         })?;
@@ -779,6 +874,93 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_full_lookup_refuses_a_new_address_and_still_builds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let network = Network::ZcashRegtest;
+        let address = |key: u32| {
+            let mut commitment = [0; 32];
+            commitment[..4].copy_from_slice(&key.to_le_bytes());
+            let text = zinder_core::wire::encode_post_quantum_lookup(network, 1, &commitment);
+            crate::parse_transparent_receiver(&text, network)
+        };
+        let cap = u32::try_from(MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES)?;
+        let mut lookup = TransparentAddressLookupBuilder::new(network);
+        for key in 0..cap {
+            lookup.insert(address(key)?)?;
+        }
+
+        assert_eq!(
+            lookup.insert(address(cap)?),
+            Err(TransparentAddressLookupError::TooManyAddresses)
+        );
+        lookup.insert(address(0)?)?;
+        assert_eq!(
+            lookup.address_count(),
+            MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES
+        );
+        let lookup = lookup.build()?;
+        assert_eq!(
+            lookup.address_count(),
+            MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES
+        );
+        assert!(lookup.receiver(&address(cap)?.canonical_text()).is_none());
+        Ok(())
+    }
+
+    /// A request waiting for a response slot keeps its lookup, so the
+    /// waiting places are sized from this bound.
+    #[test]
+    fn a_full_post_quantum_lookup_stays_within_its_documented_bytes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // An `Arc<str>` allocation starts with its two counts.
+        const ARC_COUNTS: usize = 2 * size_of::<usize>();
+        for network in [
+            Network::ZcashMainnet,
+            Network::ZcashTestnet,
+            Network::ZcashRegtest,
+        ] {
+            // Every address is parsed twice, so each key has a duplicate with
+            // its own string.
+            let keys = u32::try_from(MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES)?;
+            let receivers = (0..keys)
+                .chain(0..keys)
+                .map(|key| {
+                    let mut commitment = [0; 32];
+                    commitment[..4].copy_from_slice(&key.to_le_bytes());
+                    crate::parse_transparent_receiver(
+                        &zinder_core::wire::encode_post_quantum_lookup(
+                            network,
+                            u8::MAX,
+                            &commitment,
+                        ),
+                        network,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let lookup = TransparentAddressLookup::new(network, receivers)?;
+            assert_eq!(
+                lookup.address_count(),
+                MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES
+            );
+            let mut held = size_of_val(&*lookup.receivers);
+            for (text, receiver) in lookup.receivers.iter() {
+                let TransparentReceiver::PostQuantum(key) = receiver else {
+                    return Err("expected a post-quantum receiver".into());
+                };
+                assert!(Arc::ptr_eq(text, &key.shared_canonical()));
+                // The allocator rounds each allocation up to 16 bytes, after
+                // an 8-byte header.
+                held += (ARC_COUNTS + text.len() + 8).next_multiple_of(16);
+            }
+            assert!(
+                held <= 9 * 1024 * 1024 / 4,
+                "{network:?} keeps {held} bytes"
+            );
+        }
+        Ok(())
+    }
+
     fn post_quantum_receiver(
         network: Network,
     ) -> Result<TransparentReceiver, Box<dyn std::error::Error>> {
@@ -804,8 +986,12 @@ mod tests {
         assert_eq!(outputs[1].receiver, receiver);
         assert_eq!(outputs[1].lock(), receiver.lock());
         assert_eq!(outputs[1].outpoint.output_index, 1);
-        assert_eq!(lookup.rpc_addresses().len(), 2);
-        assert!(lookup.rpc_addresses().contains(&receiver.canonical_text()));
+        assert_eq!(lookup.rpc_addresses().count(), 2);
+        assert!(
+            lookup
+                .rpc_addresses()
+                .any(|text| text == receiver.canonical_text())
+        );
         Ok(())
     }
 

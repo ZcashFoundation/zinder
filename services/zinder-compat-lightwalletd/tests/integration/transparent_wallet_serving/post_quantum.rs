@@ -12,7 +12,9 @@ use zinder_query::WalletQueryApi as _;
 use zinder_testkit::{NU8_ACTIVATION_HEIGHT, Nu8AddressAnswer, Nu8ChainState, Nu8RegtestChain};
 
 use super::*;
-use crate::common::lookup_vectors::{regtest_lookup_vectors, transparent_method_failures};
+use crate::common::lookup_vectors::{
+    assert_post_quantum_admission, regtest_lookup_vectors, transparent_method_failures,
+};
 
 const SPENT_ADDRESS: &str = "turegtest1tfskvad8h4e6w67rky9ftysqf20twdxntuld6cns4ak23c8ncxw823v8zvy0pe7ydm0dgdpzallq383x2qhn4scu";
 const UNSPENT_ADDRESS: &str = "turegtest1890xy3g370vg3rs4j57pawnrap46ezdz87krckvxq5gehuz0xm358nq8ms2tguc5nsphwukeyynczjkaqvawq5gf";
@@ -944,5 +946,153 @@ async fn post_quantum_history_on_checkpointed_store_returns_failed_precondition_
             },
         ]
     );
+    Ok(())
+}
+
+/// A wallet reader that does not declare the post-quantum lookups, as the
+/// PostgreSQL one does not, withholds support although its index is READY.
+#[tokio::test]
+async fn a_wallet_reader_without_post_quantum_lookups_withholds_support() -> Result<()> {
+    let (chain, _, _) = pq_history_completeness_fixture()?;
+    let activations = Nu8RegtestChain::load()?.activations().clone();
+    let mut store = WalletServingStoreFixture::from_chain(&chain, &activations)?;
+    let (adapter, _) = counting_utxo_adapter(&mut store, None)?;
+    assert_post_quantum_admission(&adapter, UNSPENT_ADDRESS, false).await
+}
+
+/// A query wrapper advertises and admits lookups by one answer.
+///
+/// A generic adapter is not admitted with a wallet address index, so it
+/// withholds support although the wrapped pair serves the lookups.
+#[tokio::test]
+async fn a_wrapped_query_refuses_the_lookups_it_does_not_advertise() -> Result<()> {
+    let (chain, _, _) = pq_history_completeness_fixture()?;
+    let activations = Nu8RegtestChain::load()?.activations().clone();
+    let mut store = WalletServingStoreFixture::from_chain(&chain, &activations)?;
+    let slot = WalletServingPairSlot::new(take_pair(&mut store)?);
+    let query = WalletServingQuery::from_serving_pair_slot(slot);
+    let admitted = LightwalletdGrpcAdapter::from_admitted_compatibility_query(query.clone())?;
+    assert_post_quantum_admission(&admitted, UNSPENT_ADDRESS, true).await?;
+
+    let wrapper = DelegatingQuery(query);
+    let upgrades = wrapper.served_network_upgrades().await?;
+    assert!(upgrades.serves_post_quantum_addresses);
+    let generic = LightwalletdGrpcAdapter::new(wrapper);
+    assert_post_quantum_admission(&generic, UNSPENT_ADDRESS, false).await
+}
+
+#[derive(Clone)]
+struct DelegatingQuery(WalletServingQuery<()>);
+
+crate::common::delegate_wallet_query_api!(DelegatingQuery, 0);
+
+/// Support starts at the history floor that keeps the whole NU8 block.
+///
+/// The stored history starts at height 2, and the first post-quantum coin is
+/// in that block. An index that starts one block above NU8 can miss a coin.
+/// One that starts at NU8, or one block below it, holds every coin.
+#[tokio::test]
+async fn post_quantum_support_needs_history_from_the_nu8_block_on() -> Result<()> {
+    let (chain, address) = checkpointed_pq_history_fixture()?;
+    for (nu8_height, supported) in [(1, false), (2, true), (3, true)] {
+        let upgrades = Nu8RegtestChain::load()?
+            .activations()
+            .activations()
+            .iter()
+            .cloned()
+            .map(|upgrade| {
+                let height = if upgrade.name == "NU8" { nu8_height } else { 1 };
+                zinder_core::NetworkUpgradeActivation {
+                    activation_height: BlockHeight::new(height),
+                    ..upgrade
+                }
+            })
+            .collect();
+        let activations = NetworkUpgradeActivations::new(Network::ZcashRegtest, upgrades)?;
+        let mut store = CanonicalWriterFixture::publish(
+            &CanonicalBaseline::new(&chain).with_history_floor(BlockHeight::new(1)),
+            &activations,
+        )?
+        .into_serving_store_fixture()?;
+        let adapter = build_wallet_serving_adapter(&mut store)?;
+        if !supported {
+            assert_post_quantum_admission(&adapter, UNSPENT_ADDRESS, false).await?;
+            continue;
+        }
+        let lightd_info = adapter
+            .get_lightd_info(Request::new(lightwalletd::Empty {}))
+            .await?
+            .into_inner();
+        assert!(lightd_info.pq_transparent_support, "NU8 at {nu8_height}");
+        // The coin is created in the first stored block and spent in the next.
+        let history = adapter
+            .get_taddress_transactions(Request::new(transparent_history_filter(
+                address.clone(),
+                2,
+                3,
+            )))
+            .await?
+            .into_inner()
+            .map(|row| row.map(|transaction| transaction.height))
+            .collect::<Result<Vec<_>, _>>()
+            .await?;
+        assert_eq!(history, [2, 3], "NU8 at {nu8_height}");
+    }
+    Ok(())
+}
+
+/// A refresh that adds or removes NU8 while `GetLightdInfo` runs gives
+/// `pqTransparentSupport` the new schedule, as the next lookup sees it.
+/// `pqCompactSupport` is true on both schedules.
+#[tokio::test]
+async fn lightd_info_takes_post_quantum_address_support_from_the_refreshed_pair() -> Result<()> {
+    let with_nu8 = Nu8RegtestChain::load()?.activations().clone();
+    let without_nu8 = NetworkUpgradeActivations::new(
+        Network::ZcashRegtest,
+        with_nu8
+            .activations()
+            .iter()
+            .filter(|upgrade| upgrade.name != "NU8")
+            .cloned()
+            .collect(),
+    )?;
+    let chain = ChainFixture::new(Network::ZcashRegtest)
+        .with_raw_blob_retention(RawBlobRetention::All)
+        .extend_blocks(1);
+    for (before, after, scheduled) in [
+        (&with_nu8, &without_nu8, false),
+        (&without_nu8, &with_nu8, true),
+    ] {
+        let mut initial = WalletServingStoreFixture::from_chain(&chain, before)?;
+        let mut next = WalletServingStoreFixture::from_chain_after_admitted_live_append(
+            &chain.clone().extend_blocks(1),
+            before,
+            after,
+        )?;
+        let (canonical, wallet) = initial.take_readers()?;
+        let canonical = InstrumentedCanonicalReader::new(canonical)?;
+        let refresh = Arc::clone(&canonical.refresh_on_header_read);
+        let pair = WalletServingReadPair::new(
+            Arc::new(canonical),
+            Arc::new(RocksDbWalletReader::new(wallet)),
+        )?;
+        let (slot, updater) =
+            WalletServingPairSlot::with_updater(Arc::new(pair), EpochPinRetention::default());
+        let query = WalletServingQuery::from_serving_pair_slot(slot);
+        *refresh.lock() = Some((updater, take_pair(&mut next)?));
+        let before_refresh = query.served_network_upgrades().await?;
+        assert_eq!(before_refresh.serves_post_quantum_addresses, !scheduled);
+        let adapter = LightwalletdGrpcAdapter::from_admitted_compatibility_query(query)?;
+
+        let lightd_info = adapter
+            .get_lightd_info(Request::new(lightwalletd::Empty {}))
+            .await?
+            .into_inner();
+
+        assert!(refresh.lock().is_none(), "the refresh did not run");
+        assert_eq!(lightd_info.pq_transparent_support, scheduled);
+        assert!(lightd_info.pq_compact_support);
+        assert_post_quantum_admission(&adapter, UNSPENT_ADDRESS, scheduled).await?;
+    }
     Ok(())
 }

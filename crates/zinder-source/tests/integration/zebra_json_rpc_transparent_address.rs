@@ -14,9 +14,9 @@ use zinder_core::{
     wire::{decode_rpc_block_hash_hex, encode_post_quantum_lookup, encode_rpc_block_hash_hex},
 };
 use zinder_source::{
-    CookieSource, NodeAuth, SourceError, SourceFailureClass, SourceTransparentAddressBalance,
-    TransparentAddressLookup, TransparentAddressRowLimit, TransparentReceiver, ZebraJsonRpcSource,
-    parse_transparent_receiver,
+    CookieSource, NodeAuth, PostQuantumSupportAnswer, SourceError, SourceFailureClass,
+    SourceTransparentAddressBalance, TransparentAddressLookup, TransparentAddressRowLimit,
+    TransparentReceiver, ZebraJsonRpcSource, parse_transparent_receiver,
 };
 use zinder_testkit::{JsonRpcStub, JsonRpcTestServer, RpcReply, method};
 
@@ -873,6 +873,89 @@ async fn a_post_quantum_lookup_on_a_node_that_cannot_read_it_is_capability_missi
             "unexpected error {error:?}"
         );
         assert!(error.is_node_capability_missing());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_post_quantum_probe_reports_what_the_node_answered() -> eyre::Result<()> {
+    let refused = |code, reason: &str| PostQuantumSupportAnswer::Refused {
+        code: Some(code),
+        reason: reason.to_owned(),
+    };
+    for (reply, expected) in [
+        (
+            RpcReply::result(json!({ "balance": 0, "received": 0 })),
+            PostQuantumSupportAnswer::Balance,
+        ),
+        (
+            RpcReply::error_with_code(-5, NODE_UNPARSED_ADDRESS_REFUSAL),
+            refused(-5, NODE_UNPARSED_ADDRESS_REFUSAL),
+        ),
+        (
+            RpcReply::error_with_code(-32_601, "Method not found"),
+            refused(-32_601, "Method not found"),
+        ),
+        (
+            RpcReply::error_with_code(-1, "bad password=hunter2"),
+            refused(-1, zinder_source::REDACTED_UNTRUSTED_TEXT),
+        ),
+        (
+            RpcReply::result(json!([5, 10])),
+            PostQuantumSupportAnswer::UnexpectedReply,
+        ),
+    ] {
+        let server = start_node([method("getaddressbalance").reply(reply)])?;
+        assert_eq!(
+            regtest_source(server.url())?
+                .probe_post_quantum_address_support()
+                .await?,
+            expected
+        );
+    }
+    let server = start_node([method("getaddressbalance").reply(RpcReply::RateLimited)])?;
+    let unanswered = regtest_source(server.url())?
+        .probe_post_quantum_address_support()
+        .await;
+    assert!(
+        matches!(unanswered, Err(SourceError::NodeRateLimited { .. })),
+        "unexpected outcome {unanswered:?}"
+    );
+    Ok(())
+}
+
+/// Node-error alerts count `status="error"`, so a node without post-quantum
+/// support must not add to it on every probe.
+#[tokio::test]
+async fn only_an_unanswered_post_quantum_probe_counts_as_a_node_error() -> eyre::Result<()> {
+    for (reply, expected_status) in [
+        (
+            RpcReply::error_with_code(-5, NODE_UNPARSED_ADDRESS_REFUSAL),
+            "ok",
+        ),
+        (RpcReply::error_with_code(-32_601, "Method not found"), "ok"),
+        (RpcReply::HttpStatus(503), "error"),
+        (RpcReply::Close, "error"),
+    ] {
+        let exporter = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let recorded_metrics = exporter.handle();
+        let _local_recorder = metrics::set_default_local_recorder(&exporter);
+        let server = start_node([method("getaddressbalance").reply(reply)])?;
+        let _probe = regtest_source(server.url())?
+            .probe_post_quantum_address_support()
+            .await;
+
+        let rendered = recorded_metrics.render();
+        let recorded: Vec<_> = rendered
+            .lines()
+            .filter(|line| line.starts_with("zinder_node_request_total{"))
+            .filter(|line| line.contains("method=\"getaddressbalance\"") && !line.ends_with(" 0"))
+            .collect();
+        assert!(
+            matches!(recorded.as_slice(), [line]
+                if line.contains(&format!("status=\"{expected_status}\""))),
+            "expected one {expected_status} request in {recorded:?}"
+        );
     }
     Ok(())
 }

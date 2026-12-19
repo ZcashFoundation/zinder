@@ -32,6 +32,7 @@ use zinder_store::{
     HeightOrder, StreamCursorTokenV1,
 };
 
+mod abandonable_work;
 mod broadcast_byte_budget;
 mod byte_cache;
 mod cold_transaction;
@@ -65,6 +66,7 @@ mod wallet_serving_pair_publisher;
 mod wallet_serving_query;
 mod writer_attestation;
 
+pub use abandonable_work::run_abandonable_on_blocking_thread;
 pub use broadcast_byte_budget::BROADCAST_BYTE_BUDGET;
 pub use data_coverage::{
     DataCoveragePolicy, MethodOmission, canonical_chain_coverage_at, canonical_coverage_part,
@@ -274,6 +276,17 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     /// [`Self::network_upgrade_schedule`]. There is no default: a wrapper
     /// delegates both methods, so it keeps the wrapped query's retention.
     async fn network_upgrade_activations(&self) -> Result<NetworkUpgradeActivations, QueryError>;
+
+    /// Returns the current serving pair's activation table and whether that
+    /// same pair serves post-quantum address lookups.
+    ///
+    /// This is the only source of that support: a server advertises it and
+    /// admits each lookup from this answer, so a wrapper cannot advertise
+    /// lookups it refuses. Both fields come from one pair, because a pair
+    /// published between two reads could answer one of them. Like
+    /// [`Self::network_upgrade_activations`], this does not keep the pair
+    /// readable for pins.
+    async fn served_network_upgrades(&self) -> Result<ServedNetworkUpgrades, QueryError>;
 
     /// Reads the visible-tip block identity.
     async fn visible_tip_block(
@@ -1074,6 +1087,17 @@ pub struct NetworkUpgradeSchedule {
     pub chain_epoch: ChainEpoch,
     /// Activation table the canonical writer admitted with that pair.
     pub activations: NetworkUpgradeActivations,
+}
+
+/// What one serving pair serves across network upgrades.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServedNetworkUpgrades {
+    /// Activation table the canonical writer admitted with the pair.
+    pub activations: NetworkUpgradeActivations,
+    /// Whether the pair answers balance, history, and unspent-output lookups
+    /// for post-quantum keys from a wallet index that covers every block that
+    /// can hold a post-quantum coin.
+    pub serves_post_quantum_addresses: bool,
 }
 
 /// The visible tip and the Unix time in its header, read from one pair for a

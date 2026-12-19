@@ -2,10 +2,17 @@
 //! they are sent to.
 
 use eyre::{Result, eyre};
-use tonic::{Status, transport::Channel};
+use tokio::net::TcpListener;
+use tokio_stream::wrappers::TcpListenerStream;
+use tonic::{
+    Code, Status,
+    transport::{Channel, Server},
+};
 use zinder_proto::compat::lightwalletd::{
-    Address, AddressList, BlockId, BlockRange, GetAddressUtxosArg, TransparentAddressBlockFilter,
+    Address, AddressList, BlockId, BlockRange, Empty, GetAddressUtxosArg,
+    TransparentAddressBlockFilter,
     compact_tx_streamer_client::CompactTxStreamerClient,
+    compact_tx_streamer_server::{CompactTxStreamer, CompactTxStreamerServer},
 };
 
 /// A Regtest case of `test-vectors/pq_ua_lookup_vectors.json`.
@@ -90,6 +97,58 @@ pub(crate) async fn transparent_method_failures(
         ("GetTaddressTxids", txids),
         ("GetTaddressTransactions", transactions),
     ]
+}
+
+/// [`transparent_method_failures`] of `adapter`, served on a local port for
+/// the call.
+pub(crate) async fn served_method_failures(
+    adapter: impl CompactTxStreamer,
+    address: &str,
+) -> Result<[(&'static str, Option<Status>); 6]> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let server = Server::builder()
+        .add_service(CompactTxStreamerServer::new(adapter))
+        .serve_with_incoming(TcpListenerStream::new(listener));
+    let calls = async {
+        let mut client = CompactTxStreamerClient::connect(url).await?;
+        Ok(transparent_method_failures(&mut client, address).await)
+    };
+    tokio::select! {
+        stopped = server => Err(eyre!("RPC server stopped: {stopped:?}")),
+        failures = tokio::time::timeout(std::time::Duration::from_secs(20), calls) => failures?,
+    }
+}
+
+/// Checks that `adapter` advertises `pqTransparentSupport` as `supported`
+/// and that each transparent address method agrees.
+///
+/// Each method answers the valid post-quantum `lookup`, or refuses it with
+/// `UNIMPLEMENTED`. A malformed lookup is `INVALID_ARGUMENT` either way.
+pub(crate) async fn assert_post_quantum_admission(
+    adapter: &(impl CompactTxStreamer + Clone),
+    lookup: &str,
+    supported: bool,
+) -> Result<()> {
+    let lightd_info = adapter
+        .get_lightd_info(tonic::Request::new(Empty {}))
+        .await?
+        .into_inner();
+    assert_eq!(lightd_info.pq_transparent_support, supported);
+    let refusal = (!supported).then_some(Code::Unimplemented);
+    for (address, expected) in [
+        (lookup.to_owned(), refusal),
+        (format!("{lookup}!"), Some(Code::InvalidArgument)),
+    ] {
+        for (method, failure) in served_method_failures(adapter.clone(), &address).await? {
+            assert_eq!(
+                failure.as_ref().map(Status::code),
+                expected,
+                "{method} {address}: {failure:?}"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The failure of a stream call, whether at the call or at a later message.

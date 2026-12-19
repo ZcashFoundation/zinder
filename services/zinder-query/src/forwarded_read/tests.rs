@@ -109,7 +109,7 @@ fn response_pools_take_operator_values_within_their_bounds() -> Result<()> {
             defaults.response_max_concurrent(history).get(),
             defaults.response_max_waiters(history),
         ),
-        (64, 1_024, 32, 1_024)
+        (48, 1_024, 32, 1_024)
     );
 
     let unset = defaults
@@ -854,6 +854,157 @@ async fn a_rate_limited_node_call_is_counted_and_keeps_its_class() -> Result<()>
         limit.node_call_counts(ForwardedReadKind::Transaction),
         (0, 0)
     );
+    Ok(())
+}
+
+/// Work on the async worker would stop this single-threaded test too, so
+/// reaching the assertions while the call works shows that it runs elsewhere.
+#[tokio::test]
+async fn a_cancelled_blocking_call_leaves_the_worker_free_and_keeps_its_admission() -> Result<()> {
+    let limit = ForwardedReadLimit::new(config(3, 0, 1)?.with_response_limit(
+        ForwardedResponseKind::UtxoResponse,
+        NonZeroU32::MIN,
+        0,
+    ));
+    let response_permit = limit
+        .admit_response(ForwardedResponseKind::UtxoResponse, limit.deadline())
+        .await?;
+    let (entered, working) = tokio::sync::oneshot::channel();
+    let (finish, finished) = std::sync::mpsc::channel::<()>();
+    let request = tokio::spawn({
+        let limit = limit.clone();
+        async move {
+            limit
+                .node_call_on_blocking_thread(
+                    ForwardedReadKind::Utxo,
+                    limit.deadline(),
+                    async move {
+                        let _response_permit = response_permit;
+                        let _ = entered.send(());
+                        let _ = finished.recv_timeout(Duration::from_secs(10));
+                        Ok(())
+                    },
+                )
+                .await
+        }
+    });
+    working.await?;
+    request.abort();
+    assert!(request.await.is_err_and(|error| error.is_cancelled()));
+
+    assert_eq!(limit.node_call_counts(ForwardedReadKind::Utxo), (1, 0));
+    assert!(
+        limit
+            .admit_response(ForwardedResponseKind::UtxoResponse, limit.deadline())
+            .await
+            .is_err(),
+        "a response was admitted while the cancelled request still worked"
+    );
+
+    finish.send(())?;
+    wait_for_free_utxo_call(&limit).await?;
+    // The call drops what it owns before it returns the node-call slot.
+    limit
+        .admit_response(ForwardedResponseKind::UtxoResponse, limit.deadline())
+        .await?;
+    Ok(())
+}
+
+/// The only blocking thread stays busy throughout, so the cancelled call can
+/// return its admission only without being picked up.
+#[test]
+fn a_blocking_call_cancelled_before_it_starts_returns_its_admission_at_once() -> Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(async {
+            let kind = ForwardedResponseKind::UtxoResponse;
+            let limit = ForwardedReadLimit::new(config(3, 0, 1)?.with_response_limit(
+                kind,
+                NonZeroU32::MIN,
+                0,
+            ));
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
+            let busy_thread = tokio::task::spawn_blocking(move || blocked.recv());
+            let response_permit = limit.admit_response(kind, limit.deadline()).await?;
+            let payload = Arc::new(());
+            let owned = Arc::clone(&payload);
+            let mut call = Box::pin(limit.node_call_on_blocking_thread(
+                ForwardedReadKind::Utxo,
+                limit.deadline(),
+                async move {
+                    let _owned = (response_permit, owned);
+                    Ok(())
+                },
+            ));
+            assert!(futures_util::poll!(&mut call).is_pending());
+            assert_eq!(limit.node_call_counts(ForwardedReadKind::Utxo), (1, 0));
+            assert!(limit.admit_response(kind, limit.deadline()).await.is_err());
+
+            drop(call);
+            assert_eq!(limit.node_call_counts(ForwardedReadKind::Utxo), (0, 0));
+            assert_eq!(Arc::strong_count(&payload), 1);
+            limit.admit_response(kind, limit.deadline()).await?;
+            assert!(!busy_thread.is_finished());
+
+            release.send(())?;
+            busy_thread.await??;
+            Ok(())
+        })
+}
+
+/// A request that leaves while the node has not answered stops the call, so
+/// its slot does not stay taken until the node's timeout.
+#[tokio::test]
+async fn cancelling_a_blocking_call_stops_its_wait_for_the_node() -> Result<()> {
+    let limit = ForwardedReadLimit::default();
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let request = tokio::spawn({
+        let limit = limit.clone();
+        async move {
+            limit
+                .node_call_on_blocking_thread(
+                    ForwardedReadKind::Utxo,
+                    limit.deadline(),
+                    async move {
+                        let _ = entered.send(());
+                        std::future::pending::<Result<(), SourceError>>().await
+                    },
+                )
+                .await
+        }
+    });
+    waiting.await?;
+    assert_eq!(limit.node_call_counts(ForwardedReadKind::Utxo), (1, 0));
+    request.abort();
+    wait_for_free_utxo_call(&limit).await
+}
+
+async fn wait_for_free_utxo_call(limit: &ForwardedReadLimit) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while limit.node_call_counts(ForwardedReadKind::Utxo) != (0, 0) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_blocking_call_keeps_its_error_and_returns_its_slot() -> Result<()> {
+    let limit = ForwardedReadLimit::default();
+    let kind = ForwardedReadKind::Utxo;
+    let refused = limit
+        .node_call_on_blocking_thread(kind, limit.deadline(), async {
+            Err::<(), _>(SourceError::SourceProtocolMismatch { reason: "bad row" })
+        })
+        .await?;
+    assert!(matches!(
+        refused,
+        Err(SourceError::SourceProtocolMismatch { reason: "bad row" })
+    ));
+    assert_eq!(limit.node_call_counts(kind), (0, 0));
     Ok(())
 }
 

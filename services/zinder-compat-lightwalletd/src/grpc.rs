@@ -17,6 +17,7 @@ use std::{
 
 use prost::Message as _;
 use thiserror::Error;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant as TokioInstant, timeout_at};
 use tokio_stream as stream;
 use tokio_stream::StreamExt as _;
@@ -41,11 +42,11 @@ use zinder_proto::{
 };
 use zinder_query::{
     ArtifactKey, ChainEpochHold, CompactBlockRangeRead, EncodedCompactBlockRangeRead,
-    MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES, PendingTransaction, QueryError, StorageReadError,
-    SubtreeRoots, TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE, TransactionStatus, TransactionsInOrder,
-    TransparentAddressTxIdsInRangeRequest, TransparentAddressUnspentOutputs,
-    TransparentAddressUnspentOutputsRequest, WalletQueryApi, WalletServingQuery,
-    parse_transparent_lock, parse_transparent_lookup, status_from_query_error,
+    MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES, PendingTransaction, QueryError,
+    ServedNetworkUpgrades, StorageReadError, SubtreeRoots, TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE,
+    TransactionStatus, TransactionsInOrder, TransparentAddressTxIdsInRangeRequest,
+    TransparentAddressUnspentOutputs, TransparentAddressUnspentOutputsRequest, WalletQueryApi,
+    WalletServingQuery, parse_transparent_lock, parse_transparent_lookup, status_from_query_error,
 };
 use zinder_runtime::{Readiness, RepeatedFieldGuard, ResponseCompression, RetryPushback};
 use zinder_source::{NodeCapability, SourceError, TransparentReceiver, parse_transparent_receiver};
@@ -178,6 +179,8 @@ pub enum LightwalletdAdmissionError {
 pub struct LightwalletdGrpcAdapter<QueryApi> {
     query_api: QueryApi,
     response_limits: LightwalletdResponseLimits,
+    /// One permit for each long address list kept outside the response slots.
+    address_list_slots: Arc<Semaphore>,
     block_methods: BlockMethods,
     // Set only by admission of a local wallet projection and its raw transaction source.
     wallet_address_index: bool,
@@ -186,6 +189,22 @@ pub struct LightwalletdGrpcAdapter<QueryApi> {
     donation_address: Option<Arc<str>>,
     ping: LightwalletdPing,
     response_compression: ResponseCompression,
+}
+
+impl<QueryApi> LightwalletdGrpcAdapter<QueryApi> {
+    /// Admits an unspent-output request before it decodes its addresses.
+    fn admit_utxo_request(
+        &self,
+        request: lightwalletd::GetAddressUtxosArg,
+    ) -> Result<AdmittedUtxoRequest, Status> {
+        let decoding =
+            AddressListDecoding::admit(&self.address_list_slots, request.addresses.len())?;
+        Ok(AdmittedUtxoRequest {
+            request,
+            decoding,
+            list_slots: Arc::clone(&self.address_list_slots),
+        })
+    }
 }
 
 impl<QueryApi: std::fmt::Debug> std::fmt::Debug for LightwalletdGrpcAdapter<QueryApi> {
@@ -235,6 +254,7 @@ impl<QueryApi> LightwalletdGrpcAdapter<QueryApi> {
         Self {
             query_api,
             response_limits,
+            address_list_slots: Arc::new(Semaphore::new(MAX_LONG_ADDRESS_LISTS)),
             block_methods: BlockMethods::default(),
             wallet_address_index: false,
             mempool_surface: None,
@@ -414,7 +434,8 @@ where
     /// serving pair with retained transaction bytes or a verified node byte source.
     ///
     /// The resulting `taddrSupport` claim is fixed for this process.
-    /// `pqTransparentSupport` also requires the admitted NU8 schedule.
+    /// `pqTransparentSupport` follows
+    /// [`WalletQueryApi::served_network_upgrades`] on each request.
     /// The runtime readiness gate handles serving-pair lag and node outages.
     pub fn from_admitted_compatibility_query(
         query_api: WalletServingQuery<Broadcaster>,
@@ -532,8 +553,6 @@ impl<QueryApi: Sync> LightwalletdGrpcAdapter<QueryApi> {
         let exclusions = MempoolExclusions::from_suffixes(request.exclude_txid_suffixes)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let shape = CompactBlockShape::for_mempool(&request.pool_types)?;
-        crate::block_methods::require_pq_compact_support(self.query_api.block_reads(), shape)
-            .await?;
         let mempool_surface = self
             .mempool_surface
             .as_ref()
@@ -953,9 +972,14 @@ where
     /// before it queries the node.
     async fn address_utxo_merge(
         &self,
-        request: lightwalletd::GetAddressUtxosArg,
+        admitted: AdmittedUtxoRequest,
         response_limit: Option<NonZeroU32>,
     ) -> Result<AddressUtxoMerge, Status> {
+        let AdmittedUtxoRequest {
+            request,
+            mut decoding,
+            list_slots: _,
+        } = admitted;
         let response_limit = response_limit.map(|limit| u32_to_usize(limit.get()));
         let max_entries =
             NonZeroU32::new(request.max_entries).map(|max_entries| u32_to_usize(max_entries.get()));
@@ -974,6 +998,7 @@ where
         let mut distinct_addresses = Vec::new();
         let mut post_quantum = false;
         for address in request.addresses {
+            decoding.next_address().await;
             let receiver =
                 parse_transparent_receiver(&address, visible_tip_block.chain_epoch.network)
                     .map_err(|error| Status::invalid_argument(error.to_string()))?;
@@ -984,9 +1009,9 @@ where
             post_quantum |= receiver.is_post_quantum();
             distinct_addresses.push((receiver.canonical_text(), lock_hash));
         }
+        drop(decoding);
         if post_quantum {
-            require_post_quantum_index(self.wallet_address_index)?;
-            self.require_post_quantum_schedule().await?;
+            self.admit_post_quantum_lookup().await?;
         }
         let start_height = u32::try_from(request.start_height)
             .map_err(|_| Status::invalid_argument("startHeight exceeds u32"))?;
@@ -1039,10 +1064,9 @@ where
         let receiver = parse_compat_receivable_address(
             &filter.address,
             visible_tip_block.chain_epoch.network,
-            self.wallet_address_index,
         )?;
         if receiver.is_post_quantum() {
-            self.require_post_quantum_schedule().await?;
+            self.admit_post_quantum_lookup().await?;
         }
         let request = transparent_address_tx_history_request(
             filter,
@@ -1057,17 +1081,10 @@ where
         .await
     }
 
-    async fn require_post_quantum_schedule(&self) -> Result<(), Status> {
-        let activations = self
-            .query_api
-            .network_upgrade_activations()
-            .await
-            .map_err(|error| status_from_query_error(&error))?;
-        if crate::block_methods::schedules_post_quantum_transparent(&activations) {
-            Ok(())
-        } else {
-            Err(Status::unimplemented(POST_QUANTUM_ADDRESS_UNIMPLEMENTED))
-        }
+    /// Admits a post-quantum lookup by the answer `GetLightdInfo` advertises.
+    async fn admit_post_quantum_lookup(&self) -> Result<(), Status> {
+        let served = admitted_network_upgrades(&self.query_api, self.wallet_address_index).await?;
+        require_post_quantum_support(served.serves_post_quantum_addresses)
     }
 
     /// Sums confirmed coins at the visible epoch after admitting the addresses.
@@ -1103,8 +1120,7 @@ where
             .await
             .map_err(|error| status_from_query_error(&error))?;
         if post_quantum {
-            require_post_quantum_index(self.wallet_address_index)?;
-            self.require_post_quantum_schedule().await?;
+            self.admit_post_quantum_lookup().await?;
         }
         let balance = self
             .query_api
@@ -1164,36 +1180,136 @@ where
 
 const EMPTY_BALANCE_ADDRESSES: &str = "addresses list must not be empty";
 
-const POST_QUANTUM_ADDRESS_UNIMPLEMENTED: &str = "this lightwalletd endpoint does not serve \
-     this post-quantum transparent address; use the native WalletIndex API";
+const POST_QUANTUM_ADDRESS_UNIMPLEMENTED: &str = "this server does not answer lookups for \
+     post-quantum transparent addresses; check pqTransparentSupport in GetLightdInfo";
+
+/// Addresses decoded before other tasks get a turn on the async worker.
+///
+/// Decoding and ordering this many post-quantum addresses takes about 0.75 ms.
+const ADDRESSES_PER_DECODING_TURN: usize = 256;
+
+/// Address lists longer than one decoding turn that one adapter keeps at once
+/// outside the response slots and their waiting places: while they decode,
+/// and while their request waits for the served tip.
+///
+/// A list keeps at most 5 MiB while it decodes: its request text and the
+/// lookup built from it. Only the lookup is left when it waits for the tip.
+/// Together they keep at most 320 MiB.
+const MAX_LONG_ADDRESS_LISTS: usize = 64;
+
+/// Takes a slot for a list of `address_count` addresses, or refuses it at
+/// once, because a queue would keep the lists that wait in it. A list that
+/// decodes in one turn needs no slot.
+fn long_address_list_slot(
+    slots: &Arc<Semaphore>,
+    address_count: usize,
+) -> Result<Option<OwnedSemaphorePermit>, Status> {
+    (address_count > ADDRESSES_PER_DECODING_TURN)
+        .then(|| Arc::clone(slots).try_acquire_owned())
+        .transpose()
+        .map_err(|_| {
+            RetryPushback::Backoff.apply(Status::unavailable(format!(
+                "{MAX_LONG_ADDRESS_LISTS} long address lists are already being decoded or \
+                 waiting for the served tip; retry with backoff"
+            )))
+        })
+}
+
+/// Lets other tasks run while one request decodes a long address list.
+///
+/// The request keeps its whole list between turns, so a list longer than one
+/// turn holds one of [`MAX_LONG_ADDRESS_LISTS`] slots until this
+/// is dropped. A shorter list decodes in one turn and needs none.
+struct AddressListDecoding {
+    _slot: Option<OwnedSemaphorePermit>,
+    decoded_this_turn: usize,
+}
+
+impl AddressListDecoding {
+    /// Admits a list of `address_count` addresses, or refuses it at once.
+    fn admit(slots: &Arc<Semaphore>, address_count: usize) -> Result<Self, Status> {
+        Ok(Self {
+            _slot: long_address_list_slot(slots, address_count)?,
+            decoded_this_turn: 0,
+        })
+    }
+
+    /// Takes no slot, for addresses whose whole list the caller never holds.
+    const fn unlisted() -> Self {
+        Self {
+            _slot: None,
+            decoded_this_turn: 0,
+        }
+    }
+
+    /// Call before decoding each address.
+    async fn next_address(&mut self) {
+        if self.decoded_this_turn == ADDRESSES_PER_DECODING_TURN {
+            self.decoded_this_turn = 0;
+            tokio::task::yield_now().await;
+        }
+        self.decoded_this_turn += 1;
+    }
+}
+
+/// An unspent-output request admitted to decode its address list.
+struct AdmittedUtxoRequest {
+    request: lightwalletd::GetAddressUtxosArg,
+    decoding: AddressListDecoding,
+    /// The slots a long list takes again if it waits for the served tip.
+    list_slots: Arc<Semaphore>,
+}
+
+/// Returns the addresses of a client's input stream, letting other tasks run
+/// between turns, because buffered messages can arrive without a wait.
+///
+/// The limit on open client streams bounds what these calls keep. A unary
+/// balance request needs no turns: its field limit is two turns long.
+fn streamed_addresses(
+    received: impl stream::Stream<Item = Result<lightwalletd::Address, Status>> + Send + Unpin,
+) -> impl stream::Stream<Item = Result<String, Status>> + Send + Unpin {
+    let decoding = AddressListDecoding::unlisted();
+    Box::pin(futures_util::stream::unfold(
+        (received, decoding),
+        |(mut received, mut decoding)| async move {
+            decoding.next_address().await;
+            let address = received.next().await?;
+            Some((address.map(|address| address.address), (received, decoding)))
+        },
+    ))
+}
 
 /// Parses a receivable address with the lightwalletd validation messages.
 fn parse_compat_receivable_address(
     text: &str,
     network: Network,
-    wallet_address_index: bool,
 ) -> Result<TransparentReceiver, Status> {
-    let receiver = parse_transparent_receiver(text, network)
-        .map_err(|error| Status::invalid_argument(error.to_string()))?;
-    admit_compat_receiver(receiver, wallet_address_index)
+    parse_transparent_receiver(text, network)
+        .map_err(|error| Status::invalid_argument(error.to_string()))
 }
 
-fn require_post_quantum_index(wallet_address_index: bool) -> Result<(), Status> {
-    if wallet_address_index {
+/// What `query_api` serves, without post-quantum lookups unless the adapter
+/// was admitted with a wallet address index.
+async fn admitted_network_upgrades(
+    query_api: &impl WalletQueryApi,
+    wallet_address_index: bool,
+) -> Result<ServedNetworkUpgrades, Status> {
+    let mut served = query_api
+        .served_network_upgrades()
+        .await
+        .map_err(|error| status_from_query_error(&error))?;
+    served.serves_post_quantum_addresses &= wallet_address_index;
+    Ok(served)
+}
+
+/// Refuses a valid post-quantum address with `UNIMPLEMENTED` on a backend
+/// that does not advertise `pqTransparentSupport`.
+fn require_post_quantum_support(supported: bool) -> Result<(), Status> {
+    if supported {
         Ok(())
     } else {
         Err(Status::unimplemented(POST_QUANTUM_ADDRESS_UNIMPLEMENTED))
     }
-}
-
-fn admit_compat_receiver(
-    receiver: TransparentReceiver,
-    wallet_address_index: bool,
-) -> Result<TransparentReceiver, Status> {
-    if receiver.is_post_quantum() {
-        require_post_quantum_index(wallet_address_index)?;
-    }
-    Ok(receiver)
 }
 
 /// The distinct lock hashes of one balance request, in request order.
@@ -1247,6 +1363,15 @@ trait CompatBackend: SubtreeRootReads + Clone + Send + Sync + 'static {
     fn upstream_node_identity(&self) -> Option<zinder_source::NodeBuildIdentity>;
 
     fn advertises_transparent_address_support(&self, adapter_support: bool) -> bool;
+
+    /// The schedule and post-quantum address support of one served state, for
+    /// the `GetLightdInfo` flags. The state is `view`'s or a newer one, and
+    /// support follows the rule that admits each lookup.
+    fn served_network_upgrades(
+        &self,
+        adapter_support: bool,
+        view: <Self::BlockReads as CompactBlockReads>::View,
+    ) -> impl Future<Output = Result<ServedNetworkUpgrades, Status>> + Send;
 
     fn get_transaction(
         adapter: &LightwalletdGrpcAdapter<Self>,
@@ -1315,6 +1440,14 @@ where
 
     fn advertises_transparent_address_support(&self, adapter_support: bool) -> bool {
         adapter_support
+    }
+
+    async fn served_network_upgrades(
+        &self,
+        adapter_support: bool,
+        _view: WalletView,
+    ) -> Result<ServedNetworkUpgrades, Status> {
+        admitted_network_upgrades(self, adapter_support).await
     }
 
     async fn get_transaction(
@@ -1413,9 +1546,7 @@ where
         adapter: &LightwalletdGrpcAdapter<Self>,
         stream: tonic::Streaming<lightwalletd::Address>,
     ) -> Result<lightwalletd::Balance, Status> {
-        adapter
-            .compat_balance(stream.map(|received| received.map(|address| address.address)))
-            .await
+        adapter.compat_balance(streamed_addresses(stream)).await
     }
 
     async fn tree_state(
@@ -1458,7 +1589,10 @@ where
         request: lightwalletd::GetAddressUtxosArg,
     ) -> Result<Response<lightwalletd::GetAddressUtxosReplyList>, Status> {
         let mut merge = adapter
-            .address_utxo_merge(request, Some(adapter.response_limits.max_address_utxos))
+            .address_utxo_merge(
+                adapter.admit_utxo_request(request)?,
+                Some(adapter.response_limits.max_address_utxos),
+            )
             .await?;
         let mut replies = Vec::new();
         while let Some(reply) = merge.next().await {
@@ -1475,7 +1609,9 @@ where
     ) -> Result<GrpcStream<lightwalletd::GetAddressUtxosReply>, Status> {
         let response_limit =
             (request.max_entries != 0).then_some(adapter.response_limits.max_address_utxos);
-        let merge = adapter.address_utxo_merge(request, response_limit).await?;
+        let merge = adapter
+            .address_utxo_merge(adapter.admit_utxo_request(request)?, response_limit)
+            .await?;
         Ok(spawn_response_stream(
             merge,
             ADDRESS_UTXO_STREAM_CHANNEL_CAPACITY,
@@ -1848,11 +1984,10 @@ where
             .advertises_transparent_address_support(self.wallet_address_index);
         let mut lightd_info = self
             .block_methods
-            .lightd_info(
-                self.query_api.block_reads(),
-                taddr_support,
-                self.wallet_address_index,
-            )
+            .lightd_info(self.query_api.block_reads(), taddr_support, |view| {
+                self.query_api
+                    .served_network_upgrades(self.wallet_address_index, view)
+            })
             .await?;
         if let Some(node) = self.query_api.upstream_node_identity() {
             lightd_info.zcashd_build = node.build;
@@ -2735,12 +2870,23 @@ fn lightwalletd_address_utxo(
     address: &str,
     utxo: TransparentUnspentOutput,
 ) -> Result<lightwalletd::GetAddressUtxosReply, Status> {
-    lightwalletd_address_utxo_message(address, utxo).map_err(|error| match error {
+    lightwalletd_address_utxo_message(
+        address.to_owned(),
+        utxo.lock,
+        utxo.outpoint,
+        utxo.value_zat,
+        utxo.block_height,
+    )
+    .map_err(address_utxo_status)
+}
+
+fn address_utxo_status(error: LightwalletdAddressUtxoError) -> Status {
+    match error {
         LightwalletdAddressUtxoError::Index | LightwalletdAddressUtxoError::Value => {
             Status::data_loss(error.to_string())
         }
         LightwalletdAddressUtxoError::LockKind => Status::internal(error.to_string()),
-    })
+    }
 }
 
 fn standard_fee_response(
@@ -4110,6 +4256,37 @@ mod tests {
         Ok(())
     }
 
+    /// Buffered messages of a client stream arrive without a wait, so only the
+    /// turns let another task run.
+    #[tokio::test]
+    async fn buffered_streamed_addresses_let_other_tasks_run() {
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let other_task = tokio::spawn({
+            let runs = Arc::clone(&runs);
+            async move {
+                loop {
+                    runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+        let turns = 8;
+        let buffered = tokio_stream::iter(
+            (0..=turns * super::ADDRESSES_PER_DECODING_TURN)
+                .map(|_| Ok(lightwalletd::Address::default())),
+        );
+        let received = super::streamed_addresses(buffered)
+            .collect::<Vec<_>>()
+            .await;
+        let runs = runs.load(std::sync::atomic::Ordering::Relaxed);
+        other_task.abort();
+        assert_eq!(
+            received.len(),
+            turns * super::ADDRESSES_PER_DECODING_TURN + 1
+        );
+        assert!(runs >= turns, "another task ran {runs} times");
+    }
+
     #[test]
     fn parse_compat_receivable_address_preserves_malformed_and_length_error_details()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -4119,7 +4296,7 @@ mod tests {
             .ok_or("malformed address must fail")?
             .to_string();
         let malformed_status =
-            super::parse_compat_receivable_address(malformed, Network::ZcashMainnet, false)
+            super::parse_compat_receivable_address(malformed, Network::ZcashMainnet)
                 .err()
                 .ok_or("malformed address must be rejected")?;
         assert_eq!(malformed_status.code(), tonic::Code::InvalidArgument);
@@ -4131,7 +4308,7 @@ mod tests {
             .ok_or("overlong address must fail")?
             .to_string();
         let overlong_status =
-            super::parse_compat_receivable_address(&overlong, Network::ZcashMainnet, false)
+            super::parse_compat_receivable_address(&overlong, Network::ZcashMainnet)
                 .err()
                 .ok_or("overlong address must be rejected")?;
         assert_eq!(overlong_status.code(), tonic::Code::InvalidArgument);

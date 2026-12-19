@@ -55,7 +55,7 @@ to name a post-quantum lock. Address indexes use the lock hash as the key.
 | Explorer | Address activity, deltas, and ranking include post-quantum keys. Transaction and block detail use separate post-quantum fields. The canonical store keeps one ordered coinbase output list for each displaced block. Explorer puts its post-quantum outputs in the response’s `post_quantum_coinbase_outputs` field. |
 | Cipherscan | Address reads and ranking use lookup strings. Transaction arrays list post-quantum inputs and outputs after their script counterparts. [Cipherscan fields](../architecture/cipherscan-adapter.md#post-quantum-transparent-coins) describes the response fields. |
 | Compact transactions | Leave the pool filter empty for [native compact ranges](../architecture/wallet-data-plane.md#compact-blocks). For lightwalletd `GetBlockRange` and `GetMempoolTx`, check [`pqCompactSupport`](lightwalletd-compatibility.md#post-quantum-addresses) and request `PQ_TRANSPARENT`. |
-| lightwalletd address methods | RocksDB wallet serving with NU8 scheduled serves single-receiver post-quantum addresses for balance, mined history, and UTXOs. [lightwalletd compatibility](lightwalletd-compatibility.md#post-quantum-addresses). |
+| lightwalletd address methods | RocksDB serving with NU8 scheduled serves single-receiver post-quantum addresses for balance, mined history, and UTXOs: `wallet` from its index, and `light-wallet` through a node that supports them. [lightwalletd compatibility](lightwalletd-compatibility.md#post-quantum-addresses). |
 
 Coinbase rewards and transparent value totals include post-quantum values.
 The wallet projection and materializer reject a spend when the input kind

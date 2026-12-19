@@ -35,6 +35,7 @@ use zinder_core::{
     },
 };
 use zinder_proto::compat::lightwalletd::{self, EncodedBlock, LIGHTWALLETD_PROTOCOL_VERSION};
+use zinder_query::ServedNetworkUpgrades;
 use zinder_runtime::{Readiness, WalletRpcMetricsLayer};
 use zinder_store::{
     CompactBlockSpliceSelection, EncodedCompactBlockRange, EncodedCompactBlockRangeRequest,
@@ -491,12 +492,22 @@ impl BlockMethods {
     /// stale-tip limit does not refuse it: `estimatedHeight` reaches at least
     /// the undecodable block instead, which reports the served tip as behind
     /// the chain rather than as its tip.
-    pub(crate) async fn lightd_info<Reads: CompactBlockReads>(
+    ///
+    /// `served_upgrades` reads the schedule and post-quantum address support
+    /// from one served state, so the reply's flags never describe two. It
+    /// runs after the tip read: a later state can only carry the same or a
+    /// newer admitted schedule, and revisions never change activations at or
+    /// below the tip they were admitted at.
+    pub(crate) async fn lightd_info<Reads, Served>(
         &self,
         reads: &Reads,
         transparent_address_support: bool,
-        wallet_address_index: bool,
-    ) -> Result<lightwalletd::LightdInfo, Status> {
+        served_upgrades: impl FnOnce(Reads::View) -> Served + Send,
+    ) -> Result<lightwalletd::LightdInfo, Status>
+    where
+        Reads: CompactBlockReads,
+        Served: Future<Output = Result<ServedNetworkUpgrades, Status>> + Send,
+    {
         let upgrade_park = self
             .serving_readiness
             .as_ref()
@@ -505,10 +516,10 @@ impl BlockMethods {
             Some(_) => self.capture_served_tip(reads).await?,
             None => self.served_tip(reads, "get_lightd_info").await?,
         };
-        // Read after the tip: a later view can only carry the same or a newer
-        // admitted schedule, and revisions never change activations at or
-        // below the tip they were admitted at.
-        let activations = reads.view_activations(&served_tip.view).await?;
+        let ServedNetworkUpgrades {
+            activations,
+            serves_post_quantum_addresses,
+        } = served_upgrades(served_tip.view).await?;
         if served_tip.chain_epoch.network != activations.network() {
             return Err(Status::failed_precondition(
                 "network upgrade activations do not match the chain epoch network",
@@ -529,7 +540,7 @@ impl BlockMethods {
             tip_height,
             estimated_height,
             transparent_address_support,
-            wallet_address_index,
+            serves_post_quantum_addresses,
         ))
     }
 
@@ -573,7 +584,6 @@ impl BlockMethods {
         let (range, is_descending) = block_range_from_request(request)?;
         let slot = self.block_range_streams.open().await?;
         let shape = select(&request.pool_types)?;
-        require_pq_compact_support(reads, shape).await?;
         let conversion = ChunkConversion {
             shape,
             is_descending,
@@ -589,7 +599,6 @@ impl BlockMethods {
     ) -> Result<lightwalletd::EncodedBlockRangeStream, Status> {
         let (range, is_descending) = block_range_from_request(request)?;
         let shape = select(&request.pool_types)?;
-        require_pq_compact_support(reads, shape).await?;
         let slot = self.block_range_streams.open().await?;
         let shape = resolve_shielded_shape(reads, shape, range.end).await;
         let source = EncodedRangeRead::new(shape, is_descending, self.block_range_streams.clone());
@@ -604,7 +613,6 @@ impl BlockMethods {
     ) -> Result<lightwalletd::EncodedBlockFrameStream, Status> {
         let (range, is_descending) = block_range_from_request(request)?;
         let shape = select(&request.pool_types)?;
-        require_pq_compact_support(reads, shape).await?;
         let slot = self.block_range_streams.open().await?;
         let shape = resolve_shielded_shape(reads, shape, range.end).await;
         let source =
@@ -855,13 +863,6 @@ async fn compact_block<Reads: CompactBlockReads>(
     if let RequestedBlock::Height(height) = block {
         reject_future_block_height(height, Reads::view_chain_epoch(&view).visible_tip_height)?;
     }
-    let mut shape = shape;
-    if shape.includes_pq_transparent() {
-        let activations = reads.view_activations(&view).await?;
-        if !schedules_post_quantum_transparent(&activations) {
-            shape = shape.without_pq_transparent();
-        }
-    }
     let compact_block = if let Some(selection) = shape.unary_splice_selection()
         && let Some(encoded) = reads
             .read_encoded_compact_block(&view, block, selection)
@@ -958,26 +959,7 @@ fn block_range_height_from_id(block_id: &lightwalletd::BlockId) -> Result<BlockH
 }
 
 pub(crate) fn schedules_post_quantum_transparent(activations: &NetworkUpgradeActivations) -> bool {
-    activations.activations().iter().any(|activation| {
-        zinder_source::decode::admits_transaction_version(activation.branch_id.value(), 7)
-    })
-}
-
-pub(crate) async fn require_pq_compact_support<Reads: CompactBlockReads>(
-    reads: &Reads,
-    shape: CompactBlockShape,
-) -> Result<(), Status> {
-    if !shape.includes_pq_transparent() {
-        return Ok(());
-    }
-    let view = reads.capture_ephemeral_view().await?;
-    let activations = reads.view_activations(&view).await?;
-    if !schedules_post_quantum_transparent(&activations) {
-        return Err(Status::unimplemented(
-            "post-quantum compact block projection is not supported",
-        ));
-    }
-    Ok(())
+    zinder_source::decode::post_quantum_activation_height(activations).is_some()
 }
 
 /// Builds `LightdInfo` for a served tip at `tip_height` while the network is
@@ -987,7 +969,7 @@ fn lightd_info(
     tip_height: BlockHeight,
     estimated_height: BlockHeight,
     transparent_address_support: bool,
-    wallet_address_index: bool,
+    post_quantum_address_support: bool,
 ) -> lightwalletd::LightdInfo {
     let consensus_branch_id = activations.active_at(tip_height).map_or_else(
         || "00000000".to_owned(),
@@ -1011,9 +993,11 @@ fn lightd_info(
         version: env!("CARGO_PKG_VERSION").to_owned(),
         vendor: "Zinder".to_owned(),
         taddr_support: transparent_address_support,
-        pq_transparent_support: wallet_address_index
-            && schedules_post_quantum_transparent(activations),
-        pq_compact_support: schedules_post_quantum_transparent(activations),
+        pq_transparent_support: post_quantum_address_support,
+        // Every store this build admits holds the post-quantum compact data
+        // of each block it serves. A chain without NU8 has none, so its
+        // empty answer is complete.
+        pq_compact_support: true,
         chain_name: encode_bip70_chain_name(activations.network()).to_owned(),
         sapling_activation_height,
         consensus_branch_id,
@@ -1548,7 +1532,12 @@ mod tests {
         let lightd_info_reads = SlowTipHeaderReads::new();
         let lightd_info_response = lightd_info_reads
             .methods()
-            .lightd_info(&lightd_info_reads, true, false)
+            .lightd_info(&lightd_info_reads, true, |_view| {
+                std::future::ready(Ok(zinder_query::ServedNetworkUpgrades {
+                    activations: zinder_testkit::sample_regtest_upgrade_activations(),
+                    serves_post_quantum_addresses: false,
+                }))
+            })
             .await;
         assert_eq!(
             lightd_info_response.err().map(|status| status.code()),

@@ -31,7 +31,7 @@ use zinder_core::{
     CommitmentTreeFrontiersError, ConsensusBranchId, FinalNoteCommitmentRoot, Network,
     NetworkUpgradeActivation, NetworkUpgradeActivations, RawTransactionBytes, ShieldedProtocol,
     StandardFee, SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange, TransactionBroadcastOutcome,
-    TransactionId, ValuePoolBalance,
+    TransactionId, ValuePoolBalance, wire::encode_post_quantum_lookup,
 };
 
 use crate::diagnostic_redaction::redact_untrusted_text;
@@ -369,7 +369,8 @@ pub struct ZebraJsonRpcSourceOptions {
     ///
     /// A call waits for a free slot for at most its own timeout, then fails
     /// with [`SourceError::NodeUnavailable`] without contacting the node.
-    /// Upstream-health probes use a separate slot.
+    /// Upstream-health probes and the post-quantum support probe each use a
+    /// separate slot.
     pub max_concurrent_requests: NonZeroU32,
 }
 
@@ -762,16 +763,20 @@ impl ZebraJsonRpcSource {
         WireResponse: for<'de> Deserialize<'de>,
     {
         let _slot = self.admit(NodeCallLane::Shared, method.as_str()).await?;
-        self.call_decoding_admitted(method, params, map_call_error, decode)
+        self.call_decoding_admitted(method, params, |error| Err(map_call_error(error)), decode)
             .await
     }
 
     /// Calls `method` on a call slot the caller holds.
+    ///
+    /// `resolve_call_error` decides what a JSON-RPC error reply means. The
+    /// request metrics record its outcome, so a caller that expects the reply
+    /// returns `Ok` and the call counts as answered.
     async fn call_decoding_admitted<WireResponse, Response>(
         &self,
         method: JsonRpcMethod,
         params: ArrayParams,
-        map_call_error: impl FnOnce(JsonRpcCallError) -> SourceError,
+        resolve_call_error: impl FnOnce(JsonRpcCallError) -> Result<Response, SourceError>,
         decode: impl FnOnce(WireResponse) -> Result<Response, SourceError>,
     ) -> Result<Response, SourceError>
     where
@@ -790,7 +795,7 @@ impl ZebraJsonRpcSource {
         ));
         let rpc_outcome = match client_result {
             Ok(response) => decode(response),
-            Err(ClientError::Call(error)) => Err(map_call_error(JsonRpcCallError::from(error))),
+            Err(ClientError::Call(error)) => resolve_call_error(JsonRpcCallError::from(error)),
             Err(error) => Err(map_transport_error(&error, method, self.max_response_bytes)),
         };
         record_json_rpc_source_outcome(method, started_at, &rpc_outcome);
@@ -1147,12 +1152,63 @@ impl ZebraJsonRpcSource {
         let JsonObject(balance): JsonObject<ZebraAddressBalance> = self
             .call_with_result_shape(
                 method,
-                positional_params([json!({ "addresses": lookup.rpc_addresses() })])?,
+                positional_params([
+                    json!({ "addresses": lookup.rpc_addresses().collect::<Vec<_>>() }),
+                ])?,
                 |error| transparent_address_call_error(method.as_str(), error),
                 "getaddressbalance returned a result without a numeric balance and received",
             )
             .await?;
         Ok(balance.into())
+    }
+
+    /// Asks the node whether its address index answers post-quantum lookup
+    /// strings, with a `getaddressbalance` for a key no wallet holds.
+    ///
+    /// Every answer, a refusal included, counts as `ok` in the request
+    /// metrics, so a node without support raises no node-error alert. The
+    /// returned [`PostQuantumSupportAnswer`] carries the refusal instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`SourceError`] of a request the node did not answer, such
+    /// as [`SourceError::NodeUnavailable`] or
+    /// [`SourceError::NodeRateLimited`]. It says nothing about the node's
+    /// support.
+    pub async fn probe_post_quantum_address_support(
+        &self,
+    ) -> Result<PostQuantumSupportAnswer, SourceError> {
+        let method = JsonRpcMethod::GetAddressBalance;
+        let address = encode_post_quantum_lookup(
+            self.network,
+            SUPPORT_PROBE_SCHEME,
+            &SUPPORT_PROBE_COMMITMENT,
+        );
+        // A probe the node never answers runs for a whole request timeout, so
+        // it holds neither a wallet call's slot nor the readiness probe's.
+        let _slot = self
+            .admit(NodeCallLane::SupportProbe, method.as_str())
+            .await?;
+        self.call_decoding_admitted(
+            method,
+            positional_params([json!({ "addresses": [address] })])?,
+            |error| {
+                Ok(PostQuantumSupportAnswer::Refused {
+                    code: error.code,
+                    reason: error.into_reason(),
+                })
+            },
+            |raw_result: Box<RawValue>| {
+                let balance =
+                    serde_json::from_str::<JsonObject<ZebraAddressBalance>>(raw_result.get());
+                Ok(if balance.is_ok() {
+                    PostQuantumSupportAnswer::Balance
+                } else {
+                    PostQuantumSupportAnswer::UnexpectedReply
+                })
+            },
+        )
+        .await
     }
 
     /// Fetches the ids of the transactions that pay or spend `lookup`'s
@@ -1263,7 +1319,7 @@ impl ZebraJsonRpcSource {
             .call_with_result_shape(
                 method,
                 positional_params([json!({
-                    "addresses": lookup.rpc_addresses(),
+                    "addresses": lookup.rpc_addresses().collect::<Vec<_>>(),
                     "start": start_height.value(),
                     "end": end_height.value(),
                 })])?,
@@ -1370,7 +1426,7 @@ impl ZebraJsonRpcSource {
             .call_with_result_shape(
                 method,
                 positional_params([json!({
-                    "addresses": lookup.rpc_addresses(),
+                    "addresses": lookup.rpc_addresses().collect::<Vec<_>>(),
                     "startHeight": start_height.value(),
                     "maxEntries": bound.rpc_max_entries(),
                     "chainInfo": true,
@@ -1835,7 +1891,7 @@ impl ZebraJsonRpcSource {
         self.call_decoding_admitted::<ZebraBestBlockHeightAndHash, _>(
             method,
             ArrayParams::new(),
-            map_node_unavailable,
+            |error| Err(map_node_unavailable(error)),
             Ok,
         )
         .await
@@ -1884,8 +1940,10 @@ impl ZebraJsonRpcSource {
             .call_decoding_admitted(
                 method,
                 ArrayParams::new(),
-                |error| SourceError::NodeUnavailable {
-                    reason: error.into_reason(),
+                |error| {
+                    Err(SourceError::NodeUnavailable {
+                        reason: error.into_reason(),
+                    })
                 },
                 Ok,
             )
@@ -2239,6 +2297,15 @@ const TRANSPARENT_INDEXES_UNAVAILABLE_REFUSAL: &str =
 /// committing a block` (`read::address` in their state crates). Their
 /// transaction-id and unspent-output refusals continue the same phrase.
 const BLOCK_COMMITTED_DURING_READ_REFUSAL: &str = "state was committing a block";
+
+/// Witness scheme of the key
+/// [`ZebraJsonRpcSource::probe_post_quantum_address_support`] looks up.
+const SUPPORT_PROBE_SCHEME: u8 = 1;
+
+/// Commitment of the key
+/// [`ZebraJsonRpcSource::probe_post_quantum_address_support`] looks up: the
+/// one lightwalletd v0.7.0 probes with, which no script hashes to.
+const SUPPORT_PROBE_COMMITMENT: [u8; 32] = [0; 32];
 
 /// JSON-RPC code both nodes answer for a failed state read (`LegacyCode::Misc`).
 const JSON_RPC_MISC_ERROR_CODE: i64 = -1;
@@ -3369,6 +3436,23 @@ struct ZebraStandardFee {
     /// A node that omits the estimator version runs the static ZIP 317 fee.
     #[serde(default)]
     version: u32,
+}
+
+/// What a node answered
+/// [`ZebraJsonRpcSource::probe_post_quantum_address_support`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PostQuantumSupportAnswer {
+    /// The node returned a balance, so it reads post-quantum lookup strings.
+    Balance,
+    /// The node refused the request with a JSON-RPC error.
+    Refused {
+        /// JSON-RPC error code, when the node sent one.
+        code: Option<i64>,
+        /// The node's message, redacted as untrusted text.
+        reason: String,
+    },
+    /// The node returned a result that is not a balance.
+    UnexpectedReply,
 }
 
 /// Domain-shaped JSON-RPC `error` object after we strip jsonrpsee internals.

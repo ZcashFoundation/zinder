@@ -88,11 +88,13 @@ Some methods read data the store does not hold from the configured `[node]`. Whi
 
 A `light-wallet` store that retains transaction bodies serves mined `GetTransaction` locally and forwards only the address methods.
 
+Post-quantum addresses follow the same table on RocksDB: `wallet` answers them locally, and `light-wallet` forwards them while its node supports them. PostgreSQL `light-wallet` serving forwards script addresses only. See [Post-quantum addresses](#post-quantum-addresses).
+
 ### Admission
 
 Each process bounds its forwarded reads in two layers.
 
-The first layer is a budget of node calls, `compat.forwarded_read_max_concurrent` (32 by default). A forwarded read holds a slot only while one node call runs. It never holds a slot while a client reads its response. Each kind of read has a reserved floor and a cap, and the remaining slots are shared:
+The first layer is a budget of node calls, `compat.forwarded_read_max_concurrent` (32 by default). A forwarded read holds a slot only while one node call runs, which includes reading its reply. It never holds a slot while a client reads its response. Each kind of read has a reserved floor and a cap, and the remaining slots are shared:
 
 | Kind | Reserved at 32 slots | Cap at 32 slots |
 | --- | --- | --- |
@@ -114,19 +116,22 @@ Light-wallet serving has two response pools, sized separately from the node-call
 
 | Pool | Methods | Held at once | Waiting places |
 | --- | --- | --- | --- |
-| Unspent-output responses | `GetAddressUtxos`, `GetAddressUtxosStream` | `compat.forwarded_utxo_response_max_concurrent`: 64 by default, 1 to 2,048 | `compat.forwarded_utxo_response_max_waiters`: 1,024 by default, 0 to 2,048 |
+| Unspent-output responses | `GetAddressUtxos`, `GetAddressUtxosStream` | `compat.forwarded_utxo_response_max_concurrent`: 48 by default, 1 to 2,048 | `compat.forwarded_utxo_response_max_waiters`: 1,024 by default, 0 to 2,048 |
 | Address-history streams | `GetTaddressTxids`, `GetTaddressTransactions` | `compat.forwarded_history_stream_max_concurrent`: 32 by default, 1 to 1,024 | `compat.forwarded_history_stream_max_waiters`: 1,024 by default, 0 to 2,048 |
 
 A request waits for a response slot in arrival order for up to `compat.forwarded_read_wait_ms`. With 0 waiting places, a request that finds every slot taken fails at once with `UNAVAILABLE`.
 
 Both pools default to 1,024 waiting places. When 512 wallets start together and each open two requests of a kind against an idle pool, every request finds a waiting place instead of being refused at once with `waiters_full`. Wallets open address history this way at startup. A waiting request can still fail with `UNAVAILABLE` (`wait_timeout`) when the open requests hold their slots past `compat.forwarded_read_wait_ms`. How fast such a burst drains depends on the node and the node-call budget. Address history keeps 32 streams open at once by default, because its node calls bind first: history pages run at most 16 node calls at the default budget, so more open streams only move the queue from the stream pool to the node-call budget.
 
-The unspent-output pool bounds memory in two parts:
+The unspent-output pool bounds memory in three parts:
 
-- **Decoded bodies.** One decoded body keeps at most 40 MiB. A response at the 100,000-row cap of mainnet P2PKH outputs peaks at about 34 MB: 12.1 MB of node rows with 21.8 MB of replies while the replies are built, then the replies with 12.1 MB of encoded message. The rest of the 40 MiB covers allocator rounding. A wallet with a few outputs keeps about a kilobyte. Held bodies therefore keep at most `forwarded_utxo_response_max_concurrent` times 40 MiB, which is 2.5 GiB at the default of 64. A waiting request keeps no body, but it keeps its parsed request: up to 10,000 addresses, about 0.7 MiB, or about 0.7 GiB for the default 1,024 waiting places.
-- **Node replies being decoded.** Before its rows are decoded, a request holds the node's JSON reply, up to `node.max_response_bytes` (64 MiB by default), together with the rows parsed from it. The parse can use more heap than the reply's wire size, and this phase has no measured byte bound. It runs under a UTXO node-call slot, so at most the kind's node-call cap of replies decode at once: 8 at the default budget. Lower `node.max_response_bytes` to shrink this phase.
+- **Decoded bodies.** One decoded body keeps at most 52 MiB. Post-quantum outputs with small values make the largest one, about 50 MB at its peak with allocator rounding: 33.4 MB of replies with the 16.8 MB encoded message, whose 16 MiB limit ends the reply just short of the 100,000-row cap. A response at that cap of mainnet P2PKH outputs peaks at about 39 MB. A wallet with a few outputs keeps about a kilobyte. Held bodies therefore keep at most `forwarded_utxo_response_max_concurrent` times 52 MiB, which is 2.44 GiB at the default of 48.
+- **Waiting requests.** A waiting request keeps no body, but it keeps its parsed request of up to 10,000 addresses: at most 2.25 MiB with post-quantum addresses. The default 1,024 waiting places therefore keep at most 2.25 GiB, and 2,048 places 4.5 GiB.
+- **Node replies being decoded.** Until its rows are decoded, a request holds the node's JSON reply, up to `node.max_response_bytes` (64 MiB by default), together with the rows parsed from it. The parse can use more heap than the reply's wire size, and this phase has no measured byte bound. The reply is parsed and its rows decoded on a blocking thread, so a large reply does not delay other calls. The UTXO node-call slot covers the phase until it ends, even when the client cancels the request meanwhile, so at most the kind's node-call cap of replies decode at once: 8 at the default budget. Lower `node.max_response_bytes` to shrink this phase. A request cancelled while its work still waits for a blocking thread returns its slots at once.
 
-A response slot is held through the request's node calls too, so in a burst every request past the pool's size waits for a slot. A burst of 512 wallets that each open two `GetAddressUtxosStream` calls sends 1,024 requests at once. In an in-process run of that burst against a node stub, 1,008 requests waited more than 1 ms at 16 slots, 960 at the default 64, and none at 1,024.
+A `GetAddressUtxos` or `GetAddressUtxosStream` request decodes its addresses before it waits for a response slot. A list of more than 256 addresses decodes in several turns so that other calls can run in between, and each such list holds one of 64 list slots while it decodes. In light-wallet serving, a request that [waits for the served tip](#waiting-for-a-height-just-past-the-tip) after its node answered ahead of it gives its response slot back, so a list of more than 256 addresses holds a list slot again during that wait. A request that finds no list slot free fails at once with `UNAVAILABLE`. A list keeps at most 5 MiB while it decodes and 2.25 MiB while it waits for the tip, so these lists add at most 320 MiB. A shorter list waiting for the tip keeps at most 64 KiB, or 16 MiB at the default `compat.tip_wait_max_waiters` of 256. `wallet` serving has the same 64 slots for decoding.
+
+A response slot is held through the request's node calls too, so in a burst every request past the pool's size waits for a slot. A burst of 512 wallets that each open two `GetAddressUtxosStream` calls sends 1,024 requests at once. Against a node that has not answered yet, 976 of them find no free slot at the default 48, and none at 1,024.
 
 At 1,024 slots, the wait moves to the node-call budget, whose waiting places must hold the burst too. At the default budget of 32, UTXO lookups run 8 node calls with 512 waiting places, so the rest of a 1,024-request burst would fail with `UNAVAILABLE`. To serve such a burst without waiting at the response pool, set `forwarded_utxo_response_max_concurrent` to the peak number of concurrent UTXO requests and raise `forwarded_read_waiters_per_slot` (or `forwarded_read_max_concurrent`) until the UTXO cap times its waiting places covers the burst: 128 waiters per slot covers 1,024. Size memory for the bound above at the new value. A server that cannot cover it should keep a smaller pool, and its queueing is the intended memory bound. `zinder_forwarded_read_queued{kind="utxo_response"}` and `zinder_forwarded_read_wait_duration_seconds{kind="utxo_response"}` show when the pool binds.
 
@@ -175,7 +180,7 @@ Both methods describe the serving process and its current tip. Whole messages re
 | `branch`, `buildDate`, `buildUser` | Always empty. Never compare. |
 | `estimatedHeight` | The network height estimated from the served tip, as [Stale tip](#stale-tip) describes. Never below `blockHeight`, and at most a few blocks above it while the tip advances. Never compare. |
 | `taddrSupport` | `true` in wallet and light-wallet serving. Fixed when the process starts. |
-| `pqTransparentSupport` | `true` when RocksDB wallet serving has an admitted wallet projection, access to transaction bodies, and an admitted schedule that includes NU8, as the Mainnet and public Testnet schedules do. A schedule can list NU8 before its activation height, so `true` does not mean the tip has reached NU8. |
+| `pqTransparentSupport` | Follows the backend, as [Post-quantum addresses](#post-quantum-addresses) describes. It can change while the process runs. A schedule can list NU8 before its activation height, so `true` does not mean the tip has reached NU8. |
 
 Wallet serving uses the first verified node in broadcast preference order. Light-wallet serving uses its verified forwarding node. A wallet request reads the cached identity without calling the node.
 
@@ -277,7 +282,7 @@ stated value.
 
 Go lightwalletd v0.6.3 leaves `CompactTx.fee` unset for every transaction. A client that reads the field from it always sees zero, so a nonzero fee from Zinder is extra information, not a conflict.
 
-`CompactTx.vout` lists only a transaction's script outputs, and `CompactTx.vin` only its script inputs. When `LightdInfo.pqCompactSupport` is true, version 7 post-quantum inputs and outputs appear in `CompactTx.pqVin` and `CompactTx.pqVout`, with `CompactPqTxOut.index` continuing at `n + j` after the transaction's `n` script outputs even when `vout` is filtered out.
+`CompactTx.vout` lists only a transaction's script outputs, and `CompactTx.vin` only its script inputs. Version 7 post-quantum inputs and outputs appear in `CompactTx.pqVin` and `CompactTx.pqVout`, with `CompactPqTxOut.index` continuing at `n + j` after the transaction's `n` script outputs even when `vout` is filtered out.
 
 ### `CompactTx` field 10
 
@@ -287,11 +292,11 @@ Go lightwalletd v0.6.3 leaves `CompactTx.fee` unset for every transaction. A cli
 
 `GetBlockRange` applies the requested `poolTypes` to every transaction and omits any transaction left with no spends, outputs, actions, script inputs/outputs, or post-quantum inputs/outputs, as `lightwallet-protocol` v0.7.0 specifies. With no `poolTypes`, it returns the shielded pools, so a transparent-only or post-quantum-only transaction is absent unless the request names the matching transparent pool. Each remaining transaction keeps its block position in `CompactTx.index`, so a gap marks an omitted transaction. A range with start above end is sent in descending order.
 
-`GetBlockRangeNullifiers` returns nullifiers for the shielded pools listed in `poolTypes`. It removes `TRANSPARENT` and `PQ_TRANSPARENT` first (even when `pqCompactSupport` is false). If the list is then empty, it selects all shielded pools.
+`GetBlockRangeNullifiers` returns nullifiers for the shielded pools listed in `poolTypes`. It removes `TRANSPARENT` and `PQ_TRANSPARENT` first. If the list is then empty, it selects all shielded pools.
 
 Both serving modes answer every non-transparent `GetBlockRange` pool selection and every `GetBlockRangeNullifiers` pool selection directly from `zinder-store`'s canonical `ZSHRNG02` settled segments and `live_tail_block` (`ZSLVTL01`) column family via `encoded_compact_block_range_up_to`. Default shielded and nullifier selections, and `SAPLING`-and-`ORCHARD` selections whose highest requested height is proven below Ironwood activation on the admitted schedule, serve the stored frames directly without protobuf decoding or re-encoding; all other non-transparent pool subsets project protobuf wire fields from the authenticated stored frame (`Slab 1` for Sapling-omitting nullifier subsets, `Slab 0` otherwise) while sharing the same 16-read encoded-range concurrency limit, chunk sizing, 512 KiB slab allocation cap, and uncompressed 8 KiB / 32 KiB gRPC batching. `GetBlockRange` requests that include `TRANSPARENT` or `PQ_TRANSPARENT` splice Tag-1 supplements from `ZSTSUP01` or `ZSLVTL01` onto the shielded wire frames under the same chunk budget, emitting only the selected transparent fields (omitting script bytes when only `PQ_TRANSPARENT` is requested) while preserving shared `n + j` outpoint indices.
 
-For both range methods, repeated pool values select a pool once. As `lightwallet-protocol` v0.7.0 specifies and lightwalletd v0.7.0 does, every entry in `poolTypes` is validated first and any value outside `{1, 2, 3, 4, 5}` (including `POOL_TYPE_INVALID` (0) and unrecognized numeric values) fails with `INVALID_ARGUMENT` before checking support. When `LightdInfo.pqCompactSupport` is false, `GetBlockRange` rejects `PoolType::PQ_TRANSPARENT` (5) with `UNIMPLEMENTED` while `GetBlockRangeNullifiers` still ignores it; when `pqCompactSupport` is true, `GetBlockRange` serves `pqVin`, `pqVout`, and post-quantum-only transactions. `GetBlock` omits `pqVin` and `pqVout` when `pqCompactSupport` is false and populates them when true.
+For both range methods, repeated pool values select a pool once. As `lightwallet-protocol` v0.7.0 specifies and lightwalletd v0.7.0 does, every entry in `poolTypes` is validated first and any value outside `{1, 2, 3, 4, 5}` (including `POOL_TYPE_INVALID` (0) and unrecognized numeric values) fails with `INVALID_ARGUMENT`. With `PoolType::PQ_TRANSPARENT` (5), `GetBlockRange` serves `pqVin`, `pqVout`, and post-quantum-only transactions, while `GetBlockRangeNullifiers` ignores the value. `GetBlock` always includes `pqVin` and `pqVout`. These fields are empty on a chain without NU8.
 
 A Sapling-only request includes transactions with Sapling outputs even when they have no Sapling spends. For those transactions, the response contains only the transaction’s position in the block, its ID, and its fee.
 
@@ -522,7 +527,7 @@ Light-wallet serving bounds forwarded history to the captured tip and releases t
 
 Forwarded history waits for a stream slot and then for node-call slots as [Admission](#admission) describes. Each admitted request has 60 seconds from its arrival, including time spent waiting for a slot or for the client to read. At that deadline the stream ends with `DEADLINE_EXCEEDED` after any rows it has already sent. Treat those rows as an incomplete result and request the range again. When a stream is dropped while it prepares a row, the stream slot stays taken until that row's work ends. A stream dropped while it waits for the client frees its slot at once.
 
-`GetTaddressTxids` and `GetTaddressTransactions` do not return mempool transactions. A caller that needs pending transactions, or a status filter that includes them, reads them from the mempool methods instead. `GetMempoolTx` discovers pending transactions by their shielded outputs/spends, script inputs (`vin`) and outputs (`vout`, aligned with [lightwalletd#646](https://github.com/zcash/lightwalletd/pull/646) so transparent-input-only transactions are retained when `TRANSPARENT` is requested), and (when `LightdInfo.pqCompactSupport` is true and `PQ_TRANSPARENT` is requested) post-quantum inputs (`pqVin`) and outputs (`pqVout`, including post-quantum-input-only transactions). `GetMempoolStream` returns the full `RawTransaction` bytes that the history methods return, and a caller can also fetch the full transaction by ID after discovery. The protocol states the exclusion for `GetTaddressTransactions`. librustzcash (`84ce70bd`, `zcash_client_backend/src/data_api.rs:1375-1394`) names `GetTaddressTxids` as a way to answer its address-transaction requests, so a caller that does so discovers mined transactions only.
+`GetTaddressTxids` and `GetTaddressTransactions` do not return mempool transactions. A caller that needs pending transactions, or a status filter that includes them, reads them from the mempool methods instead. `GetMempoolTx` discovers pending transactions by their shielded outputs/spends, script inputs (`vin`) and outputs (`vout`, aligned with [lightwalletd#646](https://github.com/zcash/lightwalletd/pull/646) so transparent-input-only transactions are retained when `TRANSPARENT` is requested), and (when `PQ_TRANSPARENT` is requested) post-quantum inputs (`pqVin`) and outputs (`pqVout`, including post-quantum-input-only transactions). `GetMempoolStream` returns the full `RawTransaction` bytes that the history methods return, and a caller can also fetch the full transaction by ID after discovery. The protocol states the exclusion for `GetTaddressTransactions`. librustzcash (`84ce70bd`, `zcash_client_backend/src/data_api.rs:1375-1394`) names `GetTaddressTxids` as a way to answer its address-transaction requests, so a caller that does so discovers mined transactions only.
 
 A failure can end either kind of stream after it has delivered rows. For forwarded history, a lost tip or unreachable node can return `UNAVAILABLE`, and a digest mismatch returns `DATA_LOSS`. Treat any stream that ends with an error as incomplete and request the range again.
 
@@ -658,25 +663,62 @@ lightwalletd v0.7.0 applies the same rules to post-quantum addresses. It checks 
 To scan without sharing an address, see [Post-quantum payments](post-quantum.md).
 
 Before sending a post-quantum address, check `GetLightdInfo.pqTransparentSupport`.
-When it is true, the RocksDB `wallet` preset serves that address through
+When it is true, the server answers that address through
 `GetTaddressTransactions`, `GetTaddressTxids`, `GetTaddressBalance`,
 `GetTaddressBalanceStream`, `GetAddressUtxos`, and `GetAddressUtxosStream`.
+The same decision sets the flag and admits each lookup:
+
+| Serving | `pqTransparentSupport` is true when |
+| --- | --- |
+| RocksDB `wallet` and `explorer` | The admitted schedule includes NU8, the wallet projection is READY at the served tip, and history starts at or below the NU8 activation height. The index then covers every post-quantum coin. |
+| RocksDB `light-wallet` | The admitted schedule includes NU8 and the node answered the last support probe with a balance. Zinder forwards the lookups to that node. |
+| PostgreSQL | Never. Zinder does not forward these lookups from a PostgreSQL deployment, whatever its node supports. |
+
+One `GetLightdInfo` reply takes the schedule and the wallet index behind
+`pqTransparentSupport` from the same served state, so a change during the call
+cannot give a reply that mixes the two.
+
+The support probe sends the node a `getaddressbalance` for a post-quantum
+address no wallet holds, when the server starts and then every 60 seconds.
+Support starts false, and only a balance turns it on. Any JSON-RPC error, or a
+result that is not a balance, turns it off. A probe the node does not answer,
+such as one that times out or is refused with HTTP 429, keeps the last value.
+
+A refused probe counts as `status="ok"` in `zinder_node_request_total`, so a node
+without post-quantum support does not fire `ZinderNodeRpcErrors`. To see why
+support is off, read `zinder_compat_post_quantum_support_probes_total` and the
+`post_quantum_support_answer_changed` log event. Zinder logs it for the first
+answer and whenever the outcome or error code changes, with the node's JSON-RPC
+`code` and `reason`. See [Metrics](metrics.md#zinder-compat-lightwalletd).
+
+The probe sends the request lightwalletd v0.7.0 sends, at the same interval, and
+differs in two ways. lightwalletd turns support off only for the JSON-RPC codes
+`-5` and `-32601` and keeps its last answer for every other error. It also
+advertises whatever the node answers, without regard to the NU8 schedule.
+[lightwalletd probe](https://github.com/zcash/lightwalletd/blob/b29ac5601d822012cbabff05ad0bb7e337187a6d/common/pqsupport.go).
+
 The address must be a valid ZIP 316 Revision 2 string (`tu1`, `tutest1`, or
 `turegtest1` for the served network) holding a single post-quantum receiver
 (typecode `0x04`, a scheme byte, and a 32-byte commitment) and optional valid
-metadata, in all-lowercase or all-uppercase Bech32m. Indexed UTXO replies return
+metadata, in all-lowercase or all-uppercase Bech32m. UTXO replies return
 the canonical lowercase lookup string in `GetAddressUtxosReply.address`, and
 UTXO merges deduplicate addresses by lock hash.
 
-RocksDB and PostgreSQL `light-wallet` serving validate all requested addresses
-first (rejecting multi-receiver unified addresses, companion Orchard or
-unrecognized data receivers, wrong-network addresses, and malformed encodings
-with `INVALID_ARGUMENT`), and return `UNIMPLEMENTED` for valid post-quantum
-addresses when NU8 is absent from the admitted schedule or when wallet address
-indexing is unavailable. PostgreSQL supports only `light-wallet` on this
-service.
+Every server validates all requested addresses first. It rejects multi-receiver
+unified addresses, companion Orchard or unrecognized data receivers,
+wrong-network addresses, and malformed encodings with `INVALID_ARGUMENT`.
 
-The vendored `v0.7.0` schema (`refs/tags/v0.7.0`) incorporates `LightdInfo.pqTransparentSupport` (tag 19), `PqOutputData`, and `GetAddressUtxosReply.pq` (tag 7), as well as compact post-quantum fields (`CompactTx.pqVin` tag 10, `CompactTx.pqVout` tag 11, `CompactPqTxOut`, `PoolType.PQ_TRANSPARENT = 5`, and `LightdInfo.pqCompactSupport` tag 20). `LightdInfo.pqCompactSupport` is true when the admitted schedule includes NU8, as the Mainnet and public Testnet schedules do, in both `light-wallet` and `wallet` presets, independently of `pqTransparentSupport`. [Schema provenance](../../crates/zinder-proto/proto/compat/lightwalletd/UPSTREAM.md).
+While `pqTransparentSupport` is false, a lookup naming a valid post-quantum
+address returns `UNIMPLEMENTED`, whatever other addresses it names. While it is
+true, light-wallet serving forwards the lookup, and the node can still refuse an
+address it cannot read. The node does not say which address it refused, so the
+status depends on what the lookup names:
+
+- Only post-quantum addresses: `UNIMPLEMENTED`.
+- Script and post-quantum addresses: `FAILED_PRECONDITION` with
+  [`NODE_CAPABILITY_MISSING`](error-vocabulary.md#failed_precondition).
+
+The vendored `v0.7.0` schema (`refs/tags/v0.7.0`) incorporates `LightdInfo.pqTransparentSupport` (tag 19), `PqOutputData`, and `GetAddressUtxosReply.pq` (tag 7), as well as compact post-quantum fields (`CompactTx.pqVin` tag 10, `CompactTx.pqVout` tag 11, `CompactPqTxOut`, `PoolType.PQ_TRANSPARENT = 5`, and `LightdInfo.pqCompactSupport` tag 20). `LightdInfo.pqCompactSupport` is always true, as in lightwalletd v0.7.0, in every preset and on both storage engines, independently of `pqTransparentSupport`. Every store this release opens holds the post-quantum compact data of each block it serves. A chain without NU8 has no post-quantum data, so a `PQ_TRANSPARENT` selection succeeds there with empty post-quantum fields. [Schema provenance](../../crates/zinder-proto/proto/compat/lightwalletd/UPSTREAM.md).
 
 The output fields follow the ztreamer and wallet-libraries schemas.
 [ztreamer output contract](https://github.com/zcashlabs/ztreamer/blob/f15229d509e9a436b6502b8dc4e0f748c1c53924/crates/protocol/proto/lightwalletd/service.proto#L234-L258)
@@ -687,7 +729,7 @@ with explicit start and end heights and empty `poolTypes`, and rechecks the
 tip hash. Its transaction decoder and the server must support the same
 NU8 wire format. [Bonsai history client](https://github.com/zakura-core/wallet-libraries/blob/e2c304b41257a7b01c84ec1d4ee73d2fe9dd0c63/librustzcash/zcash_client_backend/src/pq_transparent/history.rs#L141-L248).
 
-Post-quantum inputs and outputs remain absent from `CompactTx.vin` and `CompactTx.vout` and appear only in `CompactTx.pqVin` and `CompactTx.pqVout` when selected (`PoolType.PQ_TRANSPARENT` in `GetBlockRange`/`GetMempoolTx`, or `GetBlock` with `pqCompactSupport = true`). `GetBlockRange` omits a transaction with nothing else left after the requested `poolTypes` apply, so a transaction that only moves post-quantum coins is absent from a `[TRANSPARENT]` or empty-`poolTypes` selection. Zinder never synthesizes a script for a post-quantum coin.
+Post-quantum inputs and outputs remain absent from `CompactTx.vin` and `CompactTx.vout` and appear only in `CompactTx.pqVin` and `CompactTx.pqVout` when selected (`PoolType.PQ_TRANSPARENT` in `GetBlockRange`/`GetMempoolTx`, and always in `GetBlock`). `GetBlockRange` omits a transaction with nothing else left after the requested `poolTypes` apply, so a transaction that only moves post-quantum coins is absent from a `[TRANSPARENT]` or empty-`poolTypes` selection. Zinder never synthesizes a script for a post-quantum coin.
 
 ### Wallet mempool timing
 
@@ -718,7 +760,7 @@ When suffixes overlap, the shortest matching suffix takes precedence, as in Go l
 
 Zinder omits an [opaque mempool entry](../architecture/wallet-data-plane.md#opaque-mempool-entries) because it carries no compact form. Its suffix still counts toward exclusion matching. `GetMempoolStream` and `GetTransaction` still return its raw bytes.
 
-As `lightwallet-protocol` v0.7.0 specifies and lightwalletd v0.7.0 does, a request containing `POOL_TYPE_INVALID` (0) or any unrecognized numeric value outside `{1, 2, 3, 4, 5}` anywhere in `poolTypes` fails with `INVALID_ARGUMENT` before checking `PoolType` 5 or sending any transaction; otherwise `PoolType` 5 returns `UNIMPLEMENTED` when `LightdInfo.pqCompactSupport` is false and emits `pqVin` and `pqVout` for pending post-quantum entries when true. See [native mempool paging](../architecture/wallet-data-plane.md#mempool) for the snapshot limits.
+As `lightwallet-protocol` v0.7.0 specifies and lightwalletd v0.7.0 does, a request containing `POOL_TYPE_INVALID` (0) or any unrecognized numeric value outside `{1, 2, 3, 4, 5}` anywhere in `poolTypes` fails with `INVALID_ARGUMENT` before sending any transaction; otherwise `PoolType` 5 emits `pqVin` and `pqVout` for pending post-quantum entries. See [native mempool paging](../architecture/wallet-data-plane.md#mempool) for the snapshot limits.
 
 ### `GetMempoolStream`
 

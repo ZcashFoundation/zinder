@@ -1301,13 +1301,11 @@ async fn grpc_pool_subset_ranges_and_nullifiers_match_stock_wire_bytes_with_zero
 async fn assert_pool_type_5_range_behavior(wallet: &mut Endpoint) -> eyre::Result<()> {
     let mut pq_range = block_range_request(1, 8);
     pq_range.pool_types = vec![PoolType::PqTransparent as i32];
-    let range_status = wallet
-        .client
-        .get_block_range(pq_range.clone())
-        .await
-        .err()
-        .ok_or_else(|| eyre::eyre!("expected PoolType 5 GetBlockRange to return UNIMPLEMENTED"))?;
-    assert_eq!(range_status.code(), tonic::Code::Unimplemented);
+    let pq_blocks = wallet.blocks(pq_range.clone()).await?;
+    assert_eq!(pq_blocks.len(), 8);
+    for block in &pq_blocks {
+        assert_eq!(block.vtx, Vec::new(), "height {}", block.height);
+    }
 
     for mixed in [
         vec![99],

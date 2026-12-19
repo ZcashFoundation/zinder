@@ -363,6 +363,62 @@ async fn metadata_leaves_the_wallet_slot_free_and_yields_to_health_probes() -> e
     Ok(())
 }
 
+/// A node that never answers the support probe holds neither the only
+/// wallet-call slot nor the readiness slot.
+#[tokio::test]
+async fn a_hung_support_probe_delays_neither_wallet_calls_nor_health_probes() -> eyre::Result<()> {
+    let probe_started = Arc::new(Notify::new());
+    let signal = Arc::clone(&probe_started);
+    let server = JsonRpcTestServer::start([
+        method("getaddressbalance").reply_with(move |_| {
+            signal.notify_one();
+            RpcReply::delayed(Duration::from_mins(1), RpcReply::result(json!({})))
+        }),
+        method("getbestblockheightandhash").reply_with(|_| tip_reply()),
+    ])?;
+    let source = source_with_budget(&server, 1)?;
+    let support_probe = source.probe_post_quantum_address_support();
+    let other_calls = async {
+        probe_started.notified().await;
+        Ok::<_, SourceError>((source.tip_id().await?, source.probe_tip_id().await?))
+    };
+    tokio::select! {
+        outcome = support_probe => Err(eyre!("the probe ended before the other calls: {outcome:?}")),
+        tips = other_calls => {
+            let (wallet_tip, health_tip) = tips?;
+            assert_eq!((wallet_tip.height.value(), health_tip.height.value()), (7, 7));
+            Ok(())
+        }
+    }
+}
+
+/// Calls that hold every wallet-call slot do not keep the support probe from
+/// the node.
+#[tokio::test]
+async fn a_saturated_budget_does_not_delay_the_support_probe() -> eyre::Result<()> {
+    let wallet_call_started = Arc::new(Notify::new());
+    let signal = Arc::clone(&wallet_call_started);
+    let server = JsonRpcTestServer::start([
+        method("getbestblockheightandhash").reply_with(move |_| {
+            signal.notify_one();
+            RpcReply::delayed(Duration::from_mins(1), tip_reply())
+        }),
+        method("getaddressbalance").reply(RpcReply::result(json!({ "balance": 0, "received": 0 }))),
+    ])?;
+    let source = source_with_budget(&server, 1)?;
+    let support_probe = async {
+        wallet_call_started.notified().await;
+        source.probe_post_quantum_address_support().await
+    };
+    tokio::select! {
+        outcome = source.tip_id() => Err(eyre!("the wallet call ended before the probe: {outcome:?}")),
+        answer = support_probe => {
+            assert_eq!(answer?, zinder_source::PostQuantumSupportAnswer::Balance);
+            Ok(())
+        }
+    }
+}
+
 /// Without `broadcast_timeout`, a broadcast that queued for a call slot still
 /// ends within one `request_timeout`, counted from when it started waiting.
 #[tokio::test]
