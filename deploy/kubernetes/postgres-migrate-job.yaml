@@ -4,6 +4,14 @@
 # Empty-schema provisioning stays with `zinder index` (or out-of-band owner
 # DDL): `zinder migrate apply` returns STORE_UNINITIALIZED on an empty
 # canonical schema and exits without creating tables on an empty wallet schema.
+#
+# Because the Job name is fixed and its Pod template is immutable, delete any
+# previous completed Job before applying a new target image and wait for it to
+# finish before rolling out the writer and readers:
+#
+#   kubectl delete job zinder-postgres-migrate --ignore-not-found
+#   kubectl apply -f deploy/kubernetes/postgres-migrate-job.yaml
+#   kubectl wait --for=condition=complete job/zinder-postgres-migrate
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -16,7 +24,8 @@ data:
   # Match the deployment's network and preset (`light-wallet`, `wallet`, or `explorer`).
   ZINDER_DEPLOYMENT__PRESET: light-wallet
   ZINDER_NETWORK__NAME: zcash-mainnet
-  ZINDER_STORAGE__POSTGRES__SCHEMA: zinder
+  # Matches the default canonical schema (`zinder_canonical`). Override to match any custom writer schema.
+  ZINDER_STORAGE__POSTGRES__SCHEMA: zinder_canonical
   ZINDER_STORAGE__POSTGRES__SSL_MODE: verify-full
   # Set when upgrading a `wallet` preset whose wallet schema differs from its default:
   # ZINDER_WALLET__POSTGRES__SCHEMA: zinder_wallet
@@ -47,8 +56,8 @@ spec:
           type: RuntimeDefault
       containers:
         - name: zinder-migrate
-          # Replace v0.37.1 with an immutable release tag or @sha256 digest.
-          image: ghcr.io/zcashfoundation/zinder:v0.37.1
+          # Pin the exact immutable release tag or @sha256 digest matching the target writer and readers' release.
+          image: ghcr.io/zcashfoundation/zinder:v1.0.0-beta.0
           args:
             - migrate
             - apply

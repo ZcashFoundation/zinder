@@ -38,6 +38,14 @@ For a migration, the storage engine determines who updates the schema.
 - **RocksDB** writers perform supported [schema upgrades](../architecture/storage-backend.md#running-a-schema-step) at startup. [Verify your backup](private-backups.md) before restarting.
 - **PostgreSQL** requires the schema owner to run `zinder migrate apply` with the writer’s preset (on Kubernetes, use [`deploy/kubernetes/postgres-migrate-job.yaml`](../../deploy/kubernetes/postgres-migrate-job.yaml)). `zinder migrate apply` upgrades existing 1.x schemas only; empty-schema provisioning stays with `zinder index` or out-of-band owner DDL. Keep the [database backup and its bucket objects](shared-index.md#back-up-and-upgrade) together.
 
+  On Kubernetes, pin the Job image to the target release’s exact immutable tag or `@sha256` digest and match any custom `ZINDER_STORAGE__POSTGRES__SCHEMA` (the default is `zinder_canonical`). Because the Job name is fixed and its Pod template is immutable, delete any previous completed Job before recreating it and wait for completion before rolling out the writer and readers:
+
+  ```bash
+  kubectl delete job zinder-postgres-migrate --ignore-not-found
+  kubectl apply -f deploy/kubernetes/postgres-migrate-job.yaml
+  kubectl wait --for=condition=complete job/zinder-postgres-migrate
+  ```
+
 ## Restart and verify
 
 1. Restart with the new release. For systemd and Compose, use the [VM upgrade steps](deploying-on-a-vm.md#upgrade-restart-and-roll-back).
