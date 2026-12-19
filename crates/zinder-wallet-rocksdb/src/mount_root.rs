@@ -8,9 +8,16 @@
 //! never replace the mount. A build therefore refuses such a path before it
 //! creates anything, and the operator mounts the parent directory instead.
 
-use std::{fs, io, os::unix::fs::MetadataExt as _, path::Path};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 use crate::RocksDbWalletError;
+
+/// The Linux mount table of the running process.
+#[cfg(target_os = "linux")]
+const MOUNTINFO_PATH: &str = "/proc/self/mountinfo";
 
 /// Mount facts about a path, read from the running system or a test fixture.
 pub(crate) trait MountTable {
@@ -21,32 +28,57 @@ pub(crate) trait MountTable {
     ///
     /// This also finds a bind mount of a directory from the parent's own
     /// filesystem, which has the parent's device number.
-    fn names_mount_point(&self, path: &Path) -> io::Result<bool>;
+    fn names_mount_point(&self, path: &Path) -> Result<bool, MountTableError>;
+}
+
+/// A mount table that could not be read.
+#[derive(Debug)]
+pub(crate) struct MountTableError {
+    /// The mount table file, such as `/proc/self/mountinfo`.
+    pub(crate) table: PathBuf,
+    /// Filesystem failure.
+    pub(crate) source: io::Error,
 }
 
 /// The mounts of the running process.
 ///
-/// Linux reads `/proc/self/mountinfo`. Other systems compare device numbers
-/// only, so a same-filesystem bind mount there goes unnoticed.
+/// Linux reads `/proc/self/mountinfo` and refuses the wallet path when it
+/// cannot. Other Unix systems compare device numbers only, so a
+/// same-filesystem bind mount there goes unnoticed. Non-Unix systems have no
+/// stable device number in `std`, so no wallet path is refused there.
 pub(crate) struct SystemMounts;
 
+#[cfg(unix)]
 impl MountTable for SystemMounts {
     fn device(&self, path: &Path) -> io::Result<u64> {
+        use std::os::unix::fs::MetadataExt as _;
+
         Ok(fs::metadata(path)?.dev())
     }
 
     #[cfg(target_os = "linux")]
-    fn names_mount_point(&self, path: &Path) -> io::Result<bool> {
-        match fs::read("/proc/self/mountinfo") {
-            Ok(mountinfo) => Ok(mountinfo_names_mount_point(&mountinfo, path)),
-            // Without procfs, the device comparison is the only evidence.
-            Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(source) => Err(source),
-        }
+    fn names_mount_point(&self, path: &Path) -> Result<bool, MountTableError> {
+        // Without the mount table a bind mount looks like a plain directory,
+        // and resuming would delete an unfinished build at the mount point.
+        // An unreadable table is therefore a refusal, never a pass.
+        read_mount_table(Path::new(MOUNTINFO_PATH), path)
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn names_mount_point(&self, _path: &Path) -> io::Result<bool> {
+    fn names_mount_point(&self, _path: &Path) -> Result<bool, MountTableError> {
+        Ok(false)
+    }
+}
+
+#[cfg(not(unix))]
+impl MountTable for SystemMounts {
+    fn device(&self, path: &Path) -> io::Result<u64> {
+        // `std` exposes no stable volume identifier here. Every existing path
+        // reports the same device, so the comparison never refuses.
+        fs::metadata(path).map(|_| 0)
+    }
+
+    fn names_mount_point(&self, _path: &Path) -> Result<bool, MountTableError> {
         Ok(false)
     }
 }
@@ -58,16 +90,28 @@ pub(crate) fn refuse_mount_root(
     wallet_path: &Path,
     mounts: &dyn MountTable,
 ) -> Result<(), RocksDbWalletError> {
-    let unavailable = |source| RocksDbWalletError::PathUnavailable {
-        path: wallet_path.to_path_buf(),
-        source,
-    };
     let resolved = match fs::canonicalize(wallet_path) {
         Ok(resolved) => resolved,
         Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(source) => return Err(unavailable(source)),
+        Err(source) => {
+            return Err(RocksDbWalletError::PathUnavailable {
+                path: wallet_path.to_path_buf(),
+                source,
+            });
+        }
     };
-    if is_mount_point(&resolved, mounts).map_err(unavailable)? {
+    if is_mount_point(&resolved, mounts).map_err(|error| match error {
+        MountProbeError::Path { path, source } => {
+            RocksDbWalletError::PathUnavailable { path, source }
+        }
+        MountProbeError::Table(MountTableError { table, source }) => {
+            RocksDbWalletError::MountTableUnavailable {
+                path: wallet_path.to_path_buf(),
+                table,
+                source,
+            }
+        }
+    })? {
         return Err(RocksDbWalletError::WalletPathIsMountPoint {
             path: wallet_path.to_path_buf(),
         });
@@ -75,13 +119,55 @@ pub(crate) fn refuse_mount_root(
     Ok(())
 }
 
+/// Why [`is_mount_point`] could not decide.
+#[derive(Debug)]
+enum MountProbeError {
+    /// The device of this path could not be read.
+    Path { path: PathBuf, source: io::Error },
+    /// The mount table could not be read.
+    Table(MountTableError),
+}
+
+impl std::fmt::Display for MountProbeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Path { path, source } => write!(formatter, "{}: {source}", path.display()),
+            Self::Table(MountTableError { table, source }) => {
+                write!(formatter, "{}: {source}", table.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for MountProbeError {}
+
 /// Returns whether the resolved path `resolved` is a mount point.
-fn is_mount_point(resolved: &Path, mounts: &dyn MountTable) -> io::Result<bool> {
+fn is_mount_point(resolved: &Path, mounts: &dyn MountTable) -> Result<bool, MountProbeError> {
     let Some(parent) = resolved.parent() else {
         // The filesystem root is always a mount point.
         return Ok(true);
     };
-    Ok(mounts.device(resolved)? != mounts.device(parent)? || mounts.names_mount_point(resolved)?)
+    let device = |path: &Path| {
+        mounts.device(path).map_err(|source| MountProbeError::Path {
+            path: path.to_path_buf(),
+            source,
+        })
+    };
+    Ok(device(resolved)? != device(parent)?
+        || mounts
+            .names_mount_point(resolved)
+            .map_err(MountProbeError::Table)?)
+}
+
+/// Reads the mount table at `table` and returns whether it lists `path`.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn read_mount_table(table: &Path, path: &Path) -> Result<bool, MountTableError> {
+    fs::read(table)
+        .map(|mountinfo| mountinfo_names_mount_point(&mountinfo, path))
+        .map_err(|source| MountTableError {
+            table: table.to_path_buf(),
+            source,
+        })
 }
 
 /// Returns whether a `/proc/self/mountinfo` table lists `path` as a mount
@@ -89,7 +175,7 @@ fn is_mount_point(resolved: &Path, mounts: &dyn MountTable) -> io::Result<bool> 
 ///
 /// The fifth space-separated field of each line is the mount point, with
 /// space, tab, newline, and backslash written as three-digit octal escapes.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 fn mountinfo_names_mount_point(mountinfo: &[u8], path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt as _;
 
@@ -100,7 +186,7 @@ fn mountinfo_names_mount_point(mountinfo: &[u8], path: &Path) -> bool {
         .any(|mount_point| unescape_mount_point(mount_point) == path)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 fn unescape_mount_point(field: &[u8]) -> Vec<u8> {
     let mut unescaped = Vec::with_capacity(field.len());
     let mut rest = field;
@@ -119,7 +205,7 @@ fn unescape_mount_point(field: &[u8]) -> Vec<u8> {
     unescaped
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 fn octal_byte(digits: [u8; 3]) -> Option<u8> {
     digits.iter().try_fold(0_u8, |byte, &digit| {
         if (b'0'..=b'7').contains(&digit) {
@@ -156,7 +242,7 @@ impl MountTable for SimulatedMount {
         Ok(u64::from(on_separate_device))
     }
 
-    fn names_mount_point(&self, path: &Path) -> io::Result<bool> {
+    fn names_mount_point(&self, path: &Path) -> Result<bool, MountTableError> {
         Ok(path == self.mount_point())
     }
 }
@@ -195,7 +281,7 @@ mod tests {
             })
         }
 
-        fn names_mount_point(&self, _path: &Path) -> io::Result<bool> {
+        fn names_mount_point(&self, _path: &Path) -> Result<bool, MountTableError> {
             Ok(false)
         }
     }
@@ -255,6 +341,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn refusal_follows_a_symlink_to_the_mount_point() -> Result<(), Box<dyn std::error::Error>> {
         let (temporary, wallet) = wallet_directory()?;
@@ -268,6 +355,39 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_mount_table_refuses_and_names_the_table()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct MissingTable;
+
+        impl MountTable for MissingTable {
+            fn device(&self, _path: &Path) -> io::Result<u64> {
+                Ok(0)
+            }
+
+            fn names_mount_point(&self, path: &Path) -> Result<bool, MountTableError> {
+                read_mount_table(Path::new("/nonexistent/proc/self/mountinfo"), path)
+            }
+        }
+
+        let (_temporary, wallet) = wallet_directory()?;
+        let refusal = refuse_mount_root(&wallet, &MissingTable);
+
+        assert!(
+            matches!(
+                &refusal,
+                Err(RocksDbWalletError::MountTableUnavailable { path, table, source })
+                    if *path == wallet
+                        && table == Path::new("/nonexistent/proc/self/mountinfo")
+                        && source.kind() == io::ErrorKind::NotFound
+            ),
+            "{refusal:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
     #[test]
     fn mountinfo_lists_escaped_and_bind_mount_points() {
         let mountinfo = b"\
@@ -300,6 +420,7 @@ malformed line
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_invalid_escape_is_kept_as_written() {
         assert_eq!(unescape_mount_point(b"/a\\040b"), b"/a b");

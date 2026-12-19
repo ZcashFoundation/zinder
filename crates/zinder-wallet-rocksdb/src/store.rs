@@ -862,9 +862,12 @@ impl RocksDbWalletStore {
     ///
     /// Returns every refusal of [`Self::open_ready_for_following`] other
     /// than [`RocksDbWalletError::StoreNotReady`], and any failure to remove
-    /// the unfinished build. A wallet path that is a mount point and holds no
-    /// READY wallet is [`RocksDbWalletError::WalletPathIsMountPoint`], and is
-    /// left unchanged.
+    /// the unfinished build. A wallet path that is a mount point and holds
+    /// an unfinished build, or no wallet header at all (such as a fresh volume
+    /// with only `lost+found`), is
+    /// [`RocksDbWalletError::WalletPathIsMountPoint`], and is left unchanged.
+    /// On Linux, such a path is [`RocksDbWalletError::MountTableUnavailable`]
+    /// when `/proc/self/mountinfo` cannot be read.
     pub fn open_resumable(
         path: impl AsRef<Path>,
         expected_network: Network,
@@ -881,8 +884,9 @@ impl RocksDbWalletStore {
     /// Opens as [`Self::open_resumable`] does, reading mount points from
     /// `mounts`.
     ///
-    /// A READY wallet at a mount point still opens. Anything else there is
-    /// refused unchanged, because no build could replace it.
+    /// A READY wallet at a mount point still opens. An unfinished build or a
+    /// location with no wallet header there is refused unchanged, because no
+    /// build could replace it.
     pub(crate) fn open_resumable_with(
         path: &Path,
         expected_network: Network,
@@ -899,6 +903,12 @@ impl RocksDbWalletStore {
                 RocksDbWalletBuildStore::open(path, expected_network, resource_budget)?
                     .discard_unpublished()?;
                 Ok(ResumableWallet::UnfinishedBuildDiscarded)
+            }
+            // A fresh volume holds `lost+found` and no wallet header. No build
+            // can replace its mount point either, so that is the refusal.
+            Err(error) if schema_open::is_unrecognized_location(&error) => {
+                refuse_mount_root(path, mounts)?;
+                Err(error)
             }
             Err(error) => Err(error),
         }
@@ -4828,6 +4838,45 @@ mod tests {
             Network::ZcashRegtest,
             RocksDbResourceBudget::for_local_tests(),
         )?);
+        Ok(())
+    }
+
+    #[test]
+    fn resuming_a_fresh_mounted_volume_with_lost_and_found_is_refused_unchanged()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let root = fs::canonicalize(temporary.path())?;
+        let fresh_volume = root.join("fresh-volume");
+        fs::create_dir_all(fresh_volume.join("lost+found"))?;
+        let open = |mounts: &crate::mount_root::SimulatedMount| {
+            RocksDbWalletStore::open_resumable_with(
+                &fresh_volume,
+                Network::ZcashRegtest,
+                RocksDbResourceBudget::for_local_tests(),
+                mounts,
+            )
+        };
+
+        let refusal = open(&crate::mount_root::SimulatedMount::Separate(
+            fresh_volume.clone(),
+        ));
+        assert!(
+            matches!(
+                refusal,
+                Err(RocksDbWalletError::WalletPathIsMountPoint { .. })
+            ),
+            "{:?}",
+            refusal.err()
+        );
+        assert_eq!(
+            crate::mount_root::entry_names(&fresh_volume)?,
+            [std::ffi::OsString::from("lost+found")].into()
+        );
+        // The same directory under a mounted parent keeps its own refusal.
+        assert!(matches!(
+            open(&crate::mount_root::SimulatedMount::Separate(root)),
+            Err(RocksDbWalletError::SchemaAdmission(_))
+        ));
         Ok(())
     }
 
