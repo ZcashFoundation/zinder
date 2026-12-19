@@ -11,8 +11,8 @@ use zinder_core::Network;
 use zinder_store::{
     header_admission::{HeaderAdmission, HeaderAdmissionError, OpenedSchemaCheck},
     schema_admission::{
-        AdmissionRole, AdmittedSchema, Disposition, ReasonCode, RefusalReason, SchemaWork,
-        StoreHeader,
+        AdmissionRole, AdmittedSchema, Disposition, ReasonCode, RebuildCause, RefusalReason,
+        SchemaWork, StoreHeader,
     },
     store_header_file::{self, Rebuild},
 };
@@ -80,6 +80,23 @@ pub(crate) fn record_header(
 ) -> Result<(), RocksDbWalletError> {
     store_header_file::replace(path, header, rebuild, None)
         .map_err(|error| HeaderAdmissionError::from(error).into())
+}
+
+/// Returns whether `error` refuses a non-empty location that holds no store
+/// header, such as a freshly formatted volume with only `lost+found`.
+pub(crate) fn is_unrecognized_location(error: &RocksDbWalletError) -> bool {
+    let RocksDbWalletError::SchemaAdmission(HeaderAdmissionError::NotAdmitted {
+        disposition, ..
+    }) = error
+    else {
+        return false;
+    };
+    matches!(
+        **disposition,
+        Disposition::Refuse(RefusalReason::RebuildRequired {
+            cause: RebuildCause::Unrecognized,
+        })
+    )
 }
 
 fn wallet_error(error: HeaderAdmissionError, expected: Network) -> RocksDbWalletError {

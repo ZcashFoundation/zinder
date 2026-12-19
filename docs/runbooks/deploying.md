@@ -150,6 +150,17 @@ The [Zebra](https://perf.zinder.zfnd.org/data/build.csv) and [Zakura](https://pe
 
 For `wallet` on separate volumes, allow at least 79 GB for the wallet store and its temporary files. The projector creates `<wallet path>.projection-load-staging` beside the wallet store and removes it when construction completes.
 
+Mount the wallet volume at a parent directory and set `wallet.path` to a subdirectory of it, such as a volume at `/var/lib/zinder-wallet` with `wallet.path = "/var/lib/zinder-wallet/wallet"`. A build creates its lock and staging beside `wallet.path` and then renames the new wallet onto it, so all of them must be on the same volume. The projector refuses a `wallet.path` that is itself a mount point with `WalletPathIsMountPoint` and leaves it unchanged. On Linux it also refuses with `MountTableUnavailable` when it cannot read `/proc/self/mountinfo`.
+
+For a new or empty volume, mount it at the parent directory and set `wallet.path` to a subdirectory that does not exist yet. Don’t create that subdirectory. The build creates it, and refuses an existing directory with `PathNotFresh`.
+
+A READY wallet already at the mount point still opens, but it can’t be rebuilt in place. To move it into a subdirectory of the same volume:
+
+1. Stop the wallet projector and the wallet readers, `zinder-query` and `zinder-lightwalletd`. With Compose, stop `zinder-serve` and `zinder-index`.
+2. Unmount the volume from `wallet.path` and mount it at an empty directory that will be its parent, such as `/var/lib/zinder-wallet`.
+3. On the volume, create a `wallet` directory and move every other entry into it, except `lost+found`. The move stays on one volume, so it renames files rather than copying them.
+4. Set `wallet.path` to the subdirectory, such as `/var/lib/zinder-wallet/wallet`, then start the projector and the readers.
+
 Sample disk use throughout the build. The [`wallet_projection_construction_complete`](../reference/metrics.md#structured-logs) event sums each sorter’s peak in `peak_temporary_file_bytes`. These peaks may occur at different times and exclude the stores and staged SST files. The `wallet_projector.build.max_temporary_file_bytes_per_sorter` limit applies to one sorter, and several can run at once.
 
 </details>
