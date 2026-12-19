@@ -20,16 +20,21 @@ appends the newest window of blocks and those mined during construction.
 
 ## Startup sequence
 
-1. Check every configured node endpoint. See
+1. Acquire the canonical build lock (`<parent>/<name>.build-lock`) for
+   `storage.path` before inspecting store or staging state, upgrading the
+   schema, or deleting anything. A second writer targeting the same canonical
+   path refuses with `CanonicalStoreError::BuildInProgress` naming the lock and
+   path. See [Storage backend](storage-backend.md#build-lock).
+2. Check every configured node endpoint. See
    [What ingest checks before it writes](#what-ingest-checks-before-it-writes).
-2. Admit the canonical store: open the published store at `storage.path`, or
+3. Admit the canonical store: open the published store at `storage.path`, or
    install a published build left in staging, or discard unpublished staging
    and construct a fresh store.
-3. Record the node's activation table and the configured reorg window in the
+4. Record the node's activation table and the configured reorg window in the
    store when they extend what it already holds.
-4. Start the mempool owner, when the private control listener is configured,
+5. Start the mempool owner, when the private control listener is configured,
    and, with fallback endpoints, the standby monitor.
-5. Follow the chain and serve the private control API to the projector and
+6. Follow the chain and serve the private control API to the projector and
    readers.
 
 An existing store whose network, raw-blob retention, build plan, or schema
@@ -119,6 +124,13 @@ the memory held by blocks in flight. See
 [ADR-0009](../adrs/0009-ingest-lifecycle-and-construction.md).
 
 ### Restart during construction
+
+Ingest holds the canonical build lock before it inspects `storage.path`,
+inspects staging, removes unpublished staging or block-load staging, runs a
+RocksDB schema upgrade, constructs a fresh store, publishes the baseline, or
+installs a staged build. Two starts targeting the same canonical path cannot
+race cleanup or publication; the second refuses with
+`CanonicalStoreError::BuildInProgress` naming the contended lock file.
 
 A restart during construction starts the build over. Any stop before
 publication discards staging, and the next start rebuilds from genesis.

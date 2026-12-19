@@ -8,6 +8,7 @@ mod activation_schedule;
 mod admission_timing;
 mod block_load;
 mod block_replay;
+mod build_lock;
 mod builder;
 mod construction_manifest;
 mod control;
@@ -109,6 +110,7 @@ pub use block_replay::{
     CanonicalReplaySliceSource, MAX_CANONICAL_INCREMENTAL_REPLAY_BLOCKS,
     ObservedCanonicalReplaySequence,
 };
+pub use build_lock::CanonicalBuildLock;
 pub use builder::RocksDbCanonicalBuilder;
 pub use construction_manifest::{
     CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION, CanonicalConstructionManifestBinding,
@@ -840,6 +842,30 @@ pub enum CanonicalStoreError {
     InvalidResourceBudget {
         /// Stable validation reason.
         reason: &'static str,
+    },
+
+    /// Another running process holds the canonical build lock for this path.
+    #[error(
+        "canonical build lock for {path} (lock file {lock_path}) is held by another running process"
+    )]
+    BuildInProgress {
+        /// Canonical store path whose build lock another process holds.
+        path: PathBuf,
+        /// Resolved path of the contended build lock file.
+        lock_path: PathBuf,
+    },
+
+    /// The supplied canonical build lock protects a different store path.
+    #[error(
+        "canonical build lock {held_lock_path} does not protect {path} (expected {expected_lock_path})"
+    )]
+    BuildLockMismatch {
+        /// Canonical store or staging path requested by the caller.
+        path: PathBuf,
+        /// Resolved path of the lock the caller actually holds.
+        held_lock_path: PathBuf,
+        /// Resolved lock path required for `path`.
+        expected_lock_path: PathBuf,
     },
 
     /// A builder was pointed at a path that already exists.

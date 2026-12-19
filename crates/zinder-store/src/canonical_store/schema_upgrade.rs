@@ -10,7 +10,7 @@ use rust_rocksdb::{Cache, Options};
 use zinder_core::Network;
 
 use super::{
-    CanonicalStoreBuildState, CanonicalStoreError, RocksDbCanonicalStore,
+    CanonicalBuildLock, CanonicalStoreBuildState, CanonicalStoreError, RocksDbCanonicalStore,
     control::decode_store_control,
     rocksdb::{CanonicalColumnFamilyOptions, STORE_CONTROL_KEY},
     stored_set::CANONICAL_DATA_COLUMN_FAMILIES,
@@ -59,14 +59,16 @@ impl RocksDbCanonicalStore {
     /// Upgrades the store at `path` to this binary's schema, in place.
     ///
     /// Only the canonical writer calls this, before it opens the store. The
-    /// upgrade holds `RocksDB`'s exclusive lock throughout, and readers wait
-    /// until it finishes. It resumes a step an earlier call left unfinished.
-    /// `stop` is asked between batches.
+    /// upgrade acquires the path's [`CanonicalBuildLock`] before reading the
+    /// header or opening the database, and holds `RocksDB`'s exclusive lock
+    /// throughout so readers wait until it finishes. It resumes a step an
+    /// earlier call left unfinished. `stop` is asked between batches.
     ///
     /// # Errors
     ///
-    /// Returns [`CanonicalStoreError::StoreNotReady`] for a store whose
-    /// construction never finished, which is rebuilt rather than upgraded,
+    /// Returns [`CanonicalStoreError::BuildInProgress`] when another process
+    /// holds the build lock, [`CanonicalStoreError::StoreNotReady`] for a store
+    /// whose construction never finished, which is rebuilt rather than upgraded,
     /// and any failure to read, lock, or write the store. A journal that was
     /// already recorded stays, so a later call continues.
     pub fn upgrade_schema(
@@ -75,7 +77,23 @@ impl RocksDbCanonicalStore {
         resource_budget: RocksDbResourceBudget,
         stop: impl Fn() -> bool,
     ) -> Result<SchemaUpgrade, CanonicalStoreError> {
-        upgrade_with(path.as_ref(), network, resource_budget, &steps(), &stop)
+        let path = path.as_ref();
+        let build_lock = CanonicalBuildLock::acquire(path)?;
+        Self::upgrade_schema_with_lock(path, network, resource_budget, &build_lock, stop)
+    }
+
+    /// Upgrades the store at `path` while the caller holds the canonical
+    /// store's [`CanonicalBuildLock`].
+    pub fn upgrade_schema_with_lock(
+        path: impl AsRef<Path>,
+        network: Network,
+        resource_budget: RocksDbResourceBudget,
+        build_lock: &CanonicalBuildLock,
+        stop: impl Fn() -> bool,
+    ) -> Result<SchemaUpgrade, CanonicalStoreError> {
+        let path = path.as_ref();
+        build_lock.verify_protects(path)?;
+        upgrade_with(path, network, resource_budget, &steps(), &stop)
     }
 }
 
