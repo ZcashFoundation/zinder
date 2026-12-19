@@ -529,6 +529,9 @@ jobs:
       - name: Test changelog policy
         run: scripts/test-changelog.sh
 
+      - name: Test public API policy
+        run: scripts/test-check-public-api.sh
+
       - name: Test CI tool installer
         run: scripts/test-install-ci-tool.sh
 

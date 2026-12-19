@@ -621,7 +621,7 @@ pub enum ErrorReason {
     ExplorerMethodDisabled = 39,
     /// FAILED_PRECONDITION family (operator must reconfigure the deployment).
     /// A federated dependency the request needs (the canonical store, a
-    /// materialized view, or a wallet-query endpoint) is not wired on this deployment.
+    /// materialized view, or a native query endpoint) is not wired on this deployment.
     /// Waiting never clears it; the operator must configure the dependency.
     DependencyNotConfigured = 41,
     /// UNAVAILABLE family.
