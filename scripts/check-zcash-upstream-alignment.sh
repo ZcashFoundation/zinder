@@ -117,7 +117,7 @@ done
 
 # `zebra-chain` does not depend on `zcash_keys`, so the testkit signer pins the
 # release that shares the stack above.
-expected_zcash_keys_version='0.18.0'
+expected_zcash_keys_version='0.18.1'
 mapfile -t zcash_keys_versions < <(resolved_versions zcash_keys "$workspace_tree")
 if [[
   "${#zcash_keys_versions[@]}" -ne 1 ||
