@@ -311,8 +311,11 @@ fn store_without_a_header_is_refused_and_names_no_command() -> Result<()> {
         plan.contains("Installed:   unrecognized: no 1.x store header"),
         "{plan}"
     );
+    let current = binary_schema();
     ensure!(
-        plan.contains("This binary: candidate 1.x canonical schema 1"),
+        plan.contains(&format!(
+            "This binary: candidate 1.x canonical schema {current}"
+        )),
         "{plan}"
     );
     ensure!(plan.contains("Readiness:   not admitted:"), "{plan}");
@@ -342,14 +345,21 @@ fn unrecognized_directory_is_refused_without_mutation() -> Result<()> {
     Ok(())
 }
 
+fn binary_schema() -> u16 {
+    zinder_store::RocksDbCanonicalStore::schema_support()
+        .schema()
+        .get()
+}
+
 #[test]
 fn baseline_header_opens() -> Result<()> {
-    let data_dir = rocksdb_store(&header_bytes(Network::ZcashRegtest, 1, 1), &[])?;
+    let schema = binary_schema();
+    let data_dir = rocksdb_store(&header_bytes(Network::ZcashRegtest, schema, schema), &[])?;
     let inspected = inspect_unchanged(REGTEST, &data_dir.path().join("canonical"))?;
     let (status, plan) = (&inspected.json, &inspected.plan);
     assert_eq!(field(status, "/outcome")?, "open");
     assert_eq!(field(status, "/code")?, &JsonDocument::Null);
-    assert_eq!(field(status, "/store/schema")?, 1);
+    assert_eq!(field(status, "/store/schema")?, schema);
     ensure!(plan.contains("Readiness:   schema admitted:"), "{plan}");
     inspected.texts_contain_line(
         "Scope:       schema admission of this candidate binary only; the store's inventory and runtime readiness are not checked",
@@ -371,7 +381,8 @@ fn baseline_header_opens() -> Result<()> {
 
 #[test]
 fn header_for_another_network_is_refused() -> Result<()> {
-    let data_dir = rocksdb_store(&header_bytes(Network::ZcashTestnet, 1, 1), &[])?;
+    let schema = binary_schema();
+    let data_dir = rocksdb_store(&header_bytes(Network::ZcashTestnet, schema, schema), &[])?;
     let inspected = inspect_unchanged(REGTEST, &data_dir.path().join("canonical"))?;
     let status = &inspected.json;
     assert_eq!(field(status, "/code")?, "CHAIN_EPOCH_NETWORK_MISMATCH");
@@ -389,31 +400,45 @@ fn header_for_another_network_is_refused() -> Result<()> {
 
 #[test]
 fn store_newer_than_binary_is_refused() -> Result<()> {
-    let data_dir = rocksdb_store(&header_bytes(Network::ZcashRegtest, 3, 2), &[])?;
+    let current = binary_schema();
+    let floor = current + 1;
+    let data_dir = rocksdb_store(
+        &header_bytes(Network::ZcashRegtest, current + 2, floor),
+        &[],
+    )?;
     let inspected = inspect_unchanged(REGTEST, &data_dir.path().join("canonical"))?;
     let status = &inspected.json;
     assert_eq!(field(status, "/code")?, "STORE_NEWER_THAN_BINARY");
     assert_eq!(field(status, "/remedy")?, "use_compatible_binary");
-    assert_eq!(field(status, "/refusal")?, &json!({ "minimum_schema": 2 }));
-    inspected.texts_contain_line("Reason:      the store requires binary schema 2 or newer")?;
+    assert_eq!(
+        field(status, "/refusal")?,
+        &json!({ "minimum_schema": floor })
+    );
+    inspected.texts_contain_line(&format!(
+        "Reason:      the store requires binary schema {floor} or newer"
+    ))?;
     Ok(())
 }
 
 #[test]
 fn newer_schema_within_the_floor_opens() -> Result<()> {
-    let data_dir = rocksdb_store(&header_bytes(Network::ZcashRegtest, 2, 1), &[])?;
+    let current = binary_schema();
+    let newer = current + 1;
+    let data_dir = rocksdb_store(&header_bytes(Network::ZcashRegtest, newer, current), &[])?;
     let inspected = inspect_unchanged(REGTEST, &data_dir.path().join("canonical"))?;
     let status = &inspected.json;
     assert_eq!(field(status, "/outcome")?, "open");
-    assert_eq!(field(status, "/store/schema")?, 2);
+    assert_eq!(field(status, "/store/schema")?, newer);
     Ok(())
 }
 
 #[test]
 fn recorded_step_routes_to_the_writer_and_names_no_command() -> Result<()> {
+    let from = binary_schema();
+    let to = from + 1;
     let data_dir = rocksdb_store(
-        &header_bytes(Network::ZcashRegtest, 1, 1),
-        &journal_bytes(1, 2, 1, Some((3, 8))),
+        &header_bytes(Network::ZcashRegtest, from, from),
+        &journal_bytes(from, to, from, Some((3, 8))),
     )?;
     let inspected = inspect_unchanged(REGTEST, &data_dir.path().join("canonical"))?;
     let (status, plan) = (&inspected.json, &inspected.plan);
@@ -425,22 +450,26 @@ fn recorded_step_routes_to_the_writer_and_names_no_command() -> Result<()> {
     assert_eq!(field(status, "/remedy")?, "resolve_recorded_step");
     assert_eq!(
         field(status, "/target")?,
-        &json!({ "schema": 2, "compat_floor": 1 })
+        &json!({ "schema": to, "compat_floor": from })
     );
     assert_eq!(field(status, "/journal/progress/completed_units")?, 3);
     ensure!(
-        plan.contains("unfinished blocking step from schema 1 to 2 (floor 1), 3 of 8 units done"),
+        plan.contains(&format!(
+            "unfinished blocking step from schema {from} to {to} (floor {from}), 3 of 8 units done"
+        )),
         "{plan}"
     );
     ensure!(plan.contains("Recovery:    no down-migrations"), "{plan}");
     ensure!(
         plan.lines().any(|line| line
-            == "Downtime:    for the recorded blocking step only: unknown (not measured); readers built for schema 1 or later wait while it runs; new opens built for schema 1 or later wait at least until it finishes; later steps, if any, are unknown to this binary"),
+            == format!(
+                "Downtime:    for the recorded blocking step only: unknown (not measured); readers built for schema {from} or later wait while it runs; new opens built for schema {from} or later wait at least until it finishes; later steps, if any, are unknown to this binary"
+            )),
         "{plan}"
     );
-    inspected.texts_contain_line(
-        "Reason:      this binary has no step from the recorded schema; unfinished blocking step from schema 1 to 2 (floor 1), 3 of 8 units done",
-    )?;
+    inspected.texts_contain_line(&format!(
+        "Reason:      this binary has no step from the recorded schema; unfinished blocking step from schema {from} to {to} (floor {from}), 3 of 8 units done"
+    ))?;
     ensure!(
         plan.contains(
             "Node:        not contacted by inspection; unknown, only the release that recorded the step declares its inputs"
@@ -452,20 +481,24 @@ fn recorded_step_routes_to_the_writer_and_names_no_command() -> Result<()> {
 
 #[test]
 fn recorded_step_that_raises_the_floor_refuses_this_binary() -> Result<()> {
+    let from = binary_schema();
+    let to = from + 1;
     let data_dir = rocksdb_store(
-        &header_bytes(Network::ZcashRegtest, 1, 1),
-        &journal_bytes(1, 2, 2, None),
+        &header_bytes(Network::ZcashRegtest, from, from),
+        &journal_bytes(from, to, to, None),
     )?;
     let inspected = inspect_unchanged(REGTEST, &data_dir.path().join("canonical"))?;
     let status = &inspected.json;
     assert_eq!(field(status, "/outcome")?, "refused");
     assert_eq!(field(status, "/code")?, "STORE_NEWER_THAN_BINARY");
     assert_eq!(field(status, "/remedy")?, "use_compatible_binary");
-    assert_eq!(field(status, "/journal/compat_floor")?, 2);
-    inspected.texts_contain_line(
-        "Journal:     unfinished blocking step from schema 1 to 2 (floor 2), progress unknown",
-    )?;
-    inspected.texts_contain_line("Reason:      the store requires binary schema 2 or newer")?;
+    assert_eq!(field(status, "/journal/compat_floor")?, to);
+    inspected.texts_contain_line(&format!(
+        "Journal:     unfinished blocking step from schema {from} to {to} (floor {to}), progress unknown"
+    ))?;
+    inspected.texts_contain_line(&format!(
+        "Reason:      the store requires binary schema {to} or newer"
+    ))?;
     ensure!(
         inspected
             .plan
@@ -657,7 +690,8 @@ fn unknown_network_is_rejected_by_the_normal_config_loader() -> Result<()> {
 
 #[test]
 fn data_dir_flag_derives_the_canonical_path() -> Result<()> {
-    let data_dir = rocksdb_store(&header_bytes(Network::ZcashRegtest, 1, 1), &[])?;
+    let schema = binary_schema();
+    let data_dir = rocksdb_store(&header_bytes(Network::ZcashRegtest, schema, schema), &[])?;
     let output = Command::new(zinder_testkit::bin_exe!("zinder"))
         .env_clear()
         .env("ZINDER_NETWORK__NAME", REGTEST)

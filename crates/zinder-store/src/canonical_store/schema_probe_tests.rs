@@ -15,13 +15,14 @@ use crate::{
 const ROLES: [AdmissionRole; 2] = [AdmissionRole::Writer, AdmissionRole::Reader];
 
 fn baseline_header() -> Result<StoreHeader, Box<dyn Error>> {
+    let support = RocksDbCanonicalStore::schema_support();
     StoreHeader::new(
         StoreIdentity::Canonical,
         Network::ZcashRegtest,
-        SchemaVersion::BASELINE,
-        SchemaVersion::BASELINE,
+        support.schema(),
+        support.compat_floor(),
     )
-    .ok_or_else(|| "invalid baseline header".into())
+    .ok_or_else(|| "invalid supported header".into())
 }
 
 fn disposition(path: &Path, role: AdmissionRole) -> Result<Disposition, Box<dyn Error>> {

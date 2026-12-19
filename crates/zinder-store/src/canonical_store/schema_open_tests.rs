@@ -53,8 +53,24 @@ pub(super) fn header(network: Network, written: u16, floor: u16) -> TestResult<S
     .ok_or_else(|| "floor above schema".into())
 }
 
+fn binary_schema() -> u16 {
+    RocksDbCanonicalStore::schema_support().schema().get()
+}
+
+fn binary_header(network: Network) -> TestResult<StoreHeader> {
+    let support = RocksDbCanonicalStore::schema_support();
+    StoreHeader::new(
+        StoreIdentity::Canonical,
+        network,
+        support.schema(),
+        support.compat_floor(),
+    )
+    .ok_or_else(|| "floor above schema".into())
+}
+
 fn journal() -> TestResult<MigrationJournal> {
-    MigrationJournal::new(schema(1)?, schema(2)?, schema(1)?, [7; 32])
+    let from = binary_schema();
+    MigrationJournal::new(schema(from)?, schema(from + 1)?, schema(from)?, [7; 32])
         .ok_or_else(|| "invalid journal".into())
 }
 
@@ -163,7 +179,7 @@ fn a_fresh_build_opens_for_both_roles_and_keeps_its_header() -> TestResult {
     let path = temporary.path().join("canonical");
     let store = publish(load(&path)?)?;
     let admitted = store.admitted_schema;
-    assert_eq!(admitted.store(), header(NETWORK, 1, 1)?);
+    assert_eq!(admitted.store(), binary_header(NETWORK)?);
     drop(store);
     let recorded = header_bytes(&path)?;
 
@@ -232,7 +248,7 @@ fn opening_an_empty_location_creates_nothing() -> TestResult {
         assert_eq!(RocksDbCanonicalStore::read_ready_summary(&path)?, None);
         assert_eq!(
             disposition(open_writer(&path)?)?,
-            Disposition::Perform(SchemaWork::Initialize(header(NETWORK, 1, 1)?))
+            Disposition::Perform(SchemaWork::Initialize(binary_header(NETWORK)?))
         );
         let waiting = open_reader(&path, &secondary)?;
         assert!(
@@ -261,7 +277,7 @@ fn the_header_file_alone_decides_before_the_database_opens() -> TestResult {
         Ok(path)
     };
 
-    let unfinished = store("unfinished", header(NETWORK, 1, 1)?, Some(journal()?))?;
+    let unfinished = store("unfinished", binary_header(NETWORK)?, Some(journal()?))?;
     assert_eq!(
         disposition(open_writer(&unfinished)?)?,
         Disposition::Refuse(RefusalReason::MigrationInProgress {
@@ -274,9 +290,10 @@ fn the_header_file_alone_decides_before_the_database_opens() -> TestResult {
         Disposition::Wait(ReasonCode::MigrationInProgress)
     );
 
-    let newer = store("newer", header(NETWORK, 2, 2)?, None)?;
-    let foreign = store("foreign", header(Network::ZcashMainnet, 1, 1)?, None)?;
-    let damaged = store("damaged", header(NETWORK, 1, 1)?, None)?;
+    let next = binary_schema() + 1;
+    let newer = store("newer", header(NETWORK, next, next)?, None)?;
+    let foreign = store("foreign", binary_header(Network::ZcashMainnet)?, None)?;
+    let damaged = store("damaged", binary_header(NETWORK)?, None)?;
     fs::write(damaged.join(STORE_HEADER_FILE_NAME), b"not a header")?;
     for path in [newer, foreign, damaged] {
         for outcome in [
@@ -294,7 +311,8 @@ fn a_newer_header_that_admits_this_binary_is_kept() -> TestResult {
     let temporary = TempDir::new()?;
     let path = temporary.path().join("canonical");
     closed_store(&path)?;
-    let newer = header(NETWORK, 2, 1)?;
+    let current = binary_schema();
+    let newer = header(NETWORK, current + 1, current)?;
     replace(&path, newer, Rebuild::Finished, None)?;
     let recorded = header_bytes(&path)?;
     let writer = open_writer(&path)??;
@@ -312,7 +330,7 @@ fn a_change_between_the_preflight_and_the_open_is_refused() -> TestResult {
     let path = temporary.path().join("canonical");
     closed_store(&path)?;
     let secondary = temporary.path().join("secondary");
-    let recorded = header(NETWORK, 1, 1)?;
+    let recorded = binary_header(NETWORK)?;
     let unfinished = journal()?;
     let begin_step = move |path: &Path| {
         let replaced = replace(path, recorded, Rebuild::Finished, Some(unfinished));
@@ -332,7 +350,8 @@ fn a_change_between_the_preflight_and_the_open_is_refused() -> TestResult {
     );
 
     // Another header refuses the open even when it admits this binary.
-    let newer = header(NETWORK, 2, 1)?;
+    let current = binary_schema();
+    let newer = header(NETWORK, current + 1, current)?;
     let upgrade = move |path: &Path| {
         let replaced = replace(path, newer, Rebuild::Finished, None);
         assert!(replaced.is_ok(), "{replaced:?}");
@@ -354,7 +373,7 @@ fn a_serving_reader_reads_the_header_again_at_every_catch_up() -> TestResult {
     let mut reader = open_reader(&path, &temporary.path().join("secondary"))??;
     let fence = reader.event_fence();
     let admitted = reader.admitted_schema;
-    let recorded = header(NETWORK, 1, 1)?;
+    let recorded = binary_header(NETWORK)?;
 
     // The reader waits while a step is unfinished, then continues.
     replace(&path, recorded, Rebuild::Finished, Some(journal()?))?;
@@ -371,7 +390,13 @@ fn a_serving_reader_reads_the_header_again_at_every_catch_up() -> TestResult {
     assert_eq!(reader.admitted_schema, admitted);
 
     // Another header is another admission, so neither path adopts it.
-    replace(&path, header(NETWORK, 2, 1)?, Rebuild::Finished, None)?;
+    let current = binary_schema();
+    replace(
+        &path,
+        header(NETWORK, current + 1, current)?,
+        Rebuild::Finished,
+        None,
+    )?;
     assert_refused(reader.try_catch_up(), "store header changed");
     assert_refused(
         reader.reopen_after_missing_live_tail(fence.visible_tip().height),
@@ -420,7 +445,13 @@ fn publication_refuses_a_header_that_changed_during_the_build() -> TestResult {
     let temporary = TempDir::new()?;
     let path = temporary.path().join("canonical");
     let builder = load(&path)?;
-    replace(&path, header(NETWORK, 2, 1)?, Rebuild::Finished, None)?;
+    let current = binary_schema();
+    replace(
+        &path,
+        header(NETWORK, current + 1, current)?,
+        Rebuild::Finished,
+        None,
+    )?;
     let error = publish(builder).err().ok_or("publication must refuse")?;
     assert_refused::<()>(
         Err(*error.downcast::<CanonicalStoreError>()?),

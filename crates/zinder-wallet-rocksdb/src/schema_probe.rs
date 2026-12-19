@@ -35,8 +35,8 @@ mod tests {
         RocksDbResourceBudget,
         header_admission::HeaderAdmissionError,
         schema_admission::{
-            AdmissionContext, AdmissionRole, Disposition, ReasonCode, RebuildState, SchemaVersion,
-            StoreContents, StoreHeader, StoreIdentity, StoreObservation,
+            AdmissionContext, AdmissionRole, Disposition, ReasonCode, RebuildState, StoreContents,
+            StoreHeader, StoreIdentity, StoreObservation,
         },
         store_header_file::{Rebuild, STORE_HEADER_FILE_NAME, replace},
     };
@@ -49,9 +49,14 @@ mod tests {
     const ROLES: [AdmissionRole; 2] = [AdmissionRole::Writer, AdmissionRole::Reader];
 
     fn header(identity: StoreIdentity) -> Result<StoreHeader, Box<dyn Error>> {
-        let schema = SchemaVersion::BASELINE;
-        StoreHeader::new(identity, Network::ZcashRegtest, schema, schema)
-            .ok_or_else(|| "invalid baseline header".into())
+        let support = RocksDbWalletStore::schema_support();
+        StoreHeader::new(
+            identity,
+            Network::ZcashRegtest,
+            support.schema(),
+            support.compat_floor(),
+        )
+        .ok_or_else(|| "invalid supported header".into())
     }
 
     fn disposition(path: &Path, role: AdmissionRole) -> Result<Disposition, Box<dyn Error>> {

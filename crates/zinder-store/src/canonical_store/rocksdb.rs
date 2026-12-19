@@ -2358,6 +2358,8 @@ mod tests {
             "subtree_root",
             "transaction_location",
             "tree_state_checkpoint",
+            #[cfg(zinder_migration_rehearsal)]
+            crate::canonical_store::rehearsal_step::BLOCK_SUMMARY_COLUMN_FAMILY,
         ];
         expected.sort_unstable();
         for (retention, light_client_proofs) in STORED_SET_COMPOSITIONS

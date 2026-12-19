@@ -40,7 +40,7 @@ use zinder_wallet_projection::{
     WalletProjectionFamilyRowCounts, WalletProjectionReadyEvidence,
 };
 use zinder_wallet_rocksdb::{
-    RocksDbWalletFollowingStore, WALLET_ROCKSDB_SCHEMA_VERSION, WalletOwnerCheckpointEvidence,
+    RocksDbWalletFollowingStore, RocksDbWalletStore, WalletOwnerCheckpointEvidence,
 };
 
 /// Exact bundle identity admitted by this release.
@@ -508,7 +508,7 @@ pub fn complete_state_bundle_capture(
         wallet.network(),
         wallet.ready_evidence(),
         WALLET_PROJECTION_STORE_IDENTITY,
-        WALLET_ROCKSDB_SCHEMA_VERSION,
+        supported_wallet_schema_version(),
         None,
     )?;
     validate_exact_fence(canonical, &live_wallet)?;
@@ -1708,15 +1708,21 @@ fn validate_capture_candidate(
     validate_root_entries(&root, &[CANONICAL_CHECKPOINT_DIRECTORY_NAME])
 }
 
+/// Returns the wallet `RocksDB` schema version supported by this binary.
+fn supported_wallet_schema_version() -> u16 {
+    RocksDbWalletStore::schema_support().schema().get()
+}
+
 /// Refuses a wallet checkpoint written under a wallet schema this release does
 /// not read, naming the observed and supported versions and the rebuild.
 fn require_wallet_checkpoint_schema(schema_version: u16) -> Result<(), StateBundleError> {
-    if schema_version == WALLET_ROCKSDB_SCHEMA_VERSION {
+    let supported = supported_wallet_schema_version();
+    if schema_version == supported {
         return Ok(());
     }
     Err(StateBundleError::manifest_contract(format!(
         "wallet checkpoint uses wallet schema version {schema_version}, and this release reads \
-         only version {WALLET_ROCKSDB_SCHEMA_VERSION}; rebuild the wallet store from the \
+         only version {supported}; rebuild the wallet store from the \
          canonical store and capture a new state bundle"
     )))
 }
@@ -2293,22 +2299,17 @@ pub(crate) mod tests {
             &sample_wallet_admission(7)?,
         )?;
         let valid = serde_json::to_value(manifest)?;
+        let supported = supported_wallet_schema_version();
         for (pointer, unsupported, observed) in [
             (
                 "/wallet_checkpoint/schema_version",
-                WALLET_ROCKSDB_SCHEMA_VERSION - 1,
-                format!(
-                    "wallet schema version {}",
-                    WALLET_ROCKSDB_SCHEMA_VERSION - 1
-                ),
+                supported - 1,
+                format!("wallet schema version {}", supported - 1),
             ),
             (
                 "/wallet_checkpoint/schema_version",
-                WALLET_ROCKSDB_SCHEMA_VERSION + 1,
-                format!(
-                    "wallet schema version {}",
-                    WALLET_ROCKSDB_SCHEMA_VERSION + 1
-                ),
+                supported + 1,
+                format!("wallet schema version {}", supported + 1),
             ),
             (
                 "/wallet_checkpoint/utxo_commitment_scheme",
@@ -2372,10 +2373,8 @@ pub(crate) mod tests {
     fn checkpoint_evidence_names_the_unsupported_wallet_schema_and_the_rebuild()
     -> Result<(), Box<dyn std::error::Error>> {
         let admitted = sample_wallet_admission(7)?;
-        for unsupported_schema in [
-            WALLET_ROCKSDB_SCHEMA_VERSION - 1,
-            WALLET_ROCKSDB_SCHEMA_VERSION + 1,
-        ] {
+        let supported = supported_wallet_schema_version();
+        for unsupported_schema in [supported - 1, supported + 1] {
             let message = WalletAdmission::from_ready(
                 Network::ZcashRegtest,
                 &admitted.ready,
@@ -2391,9 +2390,7 @@ pub(crate) mod tests {
                 "{message}"
             );
             assert!(
-                message.contains(&format!(
-                    "this release reads only version {WALLET_ROCKSDB_SCHEMA_VERSION}"
-                )),
+                message.contains(&format!("this release reads only version {supported}")),
                 "{message}"
             );
             assert!(message.contains("rebuild the wallet store"), "{message}");
@@ -2460,11 +2457,11 @@ pub(crate) mod tests {
             ),
             (
                 "/wallet_checkpoint/schema_version",
-                Value::from(WALLET_ROCKSDB_SCHEMA_VERSION - 1),
+                Value::from(supported_wallet_schema_version() - 1),
             ),
             (
                 "/wallet_checkpoint/schema_version",
-                Value::from(WALLET_ROCKSDB_SCHEMA_VERSION + 1),
+                Value::from(supported_wallet_schema_version() + 1),
             ),
             ("/wallet_checkpoint/utxo_commitment_scheme", Value::from(2)),
             (
@@ -2530,7 +2527,7 @@ pub(crate) mod tests {
         let evidence = WalletOwnerCheckpointEvidence {
             database_identity: vec![0x42; 16],
             store_identity: WALLET_PROJECTION_STORE_IDENTITY,
-            schema_version: WALLET_ROCKSDB_SCHEMA_VERSION,
+            schema_version: supported_wallet_schema_version(),
             network: sample.network,
             ready_evidence: sample.ready,
         };
@@ -2949,7 +2946,7 @@ pub(crate) mod tests {
         };
         Ok(WalletAdmission {
             store_identity: "wallet".to_owned(),
-            schema_version: WALLET_ROCKSDB_SCHEMA_VERSION,
+            schema_version: supported_wallet_schema_version(),
             network: Network::ZcashRegtest,
             source,
             ready,

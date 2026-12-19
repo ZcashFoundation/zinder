@@ -1,0 +1,108 @@
+name: migration-rehearsal
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/migration-rehearsal.yml"
+      - ".github/actions/setup-rust/**"
+      - ".github/ci-tools.lock"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "crates/zinder-store/**"
+      - "crates/zinder-wallet-rocksdb/**"
+      - "crates/zinder-postgres/**"
+      - "services/zinder-ingest/**"
+      - "services/zinder-wallet-projector/**"
+      - "services/zinder/src/migrate**"
+      - "services/zinder/tests/integration/postgres/migrate.rs"
+      - "scripts/rehearse-schema-migration.sh"
+      - "deploy/zebra/regtest.toml"
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: migration-rehearsal-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Swatinem/rust-cache hashes every CARGO_* and RUST* variable into its key.
+# The test cache is shared with ci-pr.yml, so keep this block identical there.
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  PROTOC: /does/not/exist
+
+jobs:
+  rehearsal-tests:
+    name: migration rehearsal tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:18.7-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35
+        env:
+          POSTGRES_DB: zinder_bench
+          POSTGRES_USER: zinder_bench
+          POSTGRES_PASSWORD: zinder_bench_ci_only
+          POSTGRES_INITDB_ARGS: --data-checksums --encoding=UTF8 --locale=C --auth-host=scram-sha-256
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready --username zinder_bench --dbname zinder_bench"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          cache-key: test
+          tools: cargo-nextest
+
+      - name: Run RocksDB and CLI rehearsal tests
+        run: |
+          RUSTFLAGS="--cfg zinder_migration_rehearsal" cargo nextest run --locked --profile=ci \
+            -p zinder-store -p zinder-wallet-rocksdb -p zinder-ingest -p zinder-wallet-projector -p zinder
+
+      - name: Run PostgreSQL rehearsal tests
+        env:
+          ZINDER_TEST_POSTGRES_DATABASE_URL: postgresql://zinder_bench:zinder_bench_ci_only@127.0.0.1:5432/zinder_bench
+        run: |
+          RUSTFLAGS="--cfg zinder_migration_rehearsal" cargo nextest run --locked --profile=ci-postgres --ignore-default-filter --run-ignored=all \
+            -E '(package(=zinder-postgres) & (test(/schema_upgrade::tests::cursor_continuity::/) | test(/schema_upgrade::tests::wallet::rehearsal::/))) | (package(=zinder-wallet-projector) & test(/runtime::rehearsal::/)) | (package(=zinder) & test(=integration::postgres::migrate::apply_upgrades_the_canonical_store_and_then_the_wallet_schema))'
+
+  rehearsal-script:
+    name: schema migration rehearsal script
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          cache-key: test
+          tools: grpcurl
+
+      - name: Run schema migration rehearsal script
+        env:
+          REHEARSAL_POSTGRES_IMAGE: postgres:17.6-alpine@sha256:ef257d85f76e48da1c64832459b59fcaba1a4dac97bf5d7450c77753542eee94
+        run: scripts/rehearse-schema-migration.sh
+
+      - name: Upload rehearsal logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: migration-rehearsal-logs
+          path: .tmp/rehearsal/
+          if-no-files-found: ignore
+          retention-days: 7

@@ -3910,9 +3910,13 @@ mod tests {
         block_cache: &Cache,
         resource_budget: RocksDbResourceBudget,
     ) -> Vec<ColumnFamilyDescriptor> {
+        let rehearsal_family = crate::rehearsal_step::is_declared()
+            .then_some(crate::rehearsal_step::BLOCK_HASH_COPY_COLUMN_FAMILY);
         WALLET_DATA_COLUMN_FAMILIES
             .into_iter()
-            .map(|(name, _)| {
+            .map(|(name, _)| name)
+            .chain(rehearsal_family)
+            .map(|name| {
                 let mut options = Options::default();
                 options.set_compression_type(DBCompressionType::Snappy);
                 options
@@ -4973,9 +4977,17 @@ mod tests {
             let keys_written_before = wallet_keys_written(&fixture.wallet);
             let keys_read_before = wallet_keys_read(&fixture.wallet);
             fixture.apply_reorg(required)??;
+            let mirrored_writes = if crate::rehearsal_step::is_declared() {
+                touched
+                    .iter()
+                    .filter(|(family, _)| *family == BLOCK_HASH_BY_HEIGHT_COLUMN_FAMILY)
+                    .count()
+            } else {
+                0
+            };
             assert_eq!(
                 wallet_keys_written(&fixture.wallet) - keys_written_before,
-                u64::try_from(touched.len() + 1)?,
+                u64::try_from(touched.len() + 1 + mirrored_writes)?,
                 "{replacement:?}"
             );
             let footprint = fixture
@@ -4984,7 +4996,10 @@ mod tests {
                 .ok_or("a published reorg records its footprint")?;
             assert_eq!(footprint.accounted_logical_bytes, required);
             assert_eq!(footprint.planned_rows, u64::try_from(touched.len())?);
-            assert_eq!(footprint.batch_records, footprint.planned_rows + 1);
+            assert_eq!(
+                footprint.batch_records,
+                footprint.planned_rows + 1 + u64::try_from(mirrored_writes)?
+            );
             assert!(footprint.batch_bytes > u64::try_from(final_entry_bytes)?);
             assert_eq!(
                 footprint.durable_point_reads,

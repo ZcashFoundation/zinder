@@ -43,8 +43,8 @@ use zinder_wallet_projection::{
 use zinder_wallet_rocksdb::{
     RocksDbWalletBuildOptions, RocksDbWalletBuildOutcome, RocksDbWalletBuildReport,
     RocksDbWalletBuildStore, RocksDbWalletError, RocksDbWalletFollowingStore,
-    RocksDbWalletSecondary, RocksDbWalletStore, WALLET_ROCKSDB_SCHEMA_VERSION,
-    WalletProjectionReplaySource, WalletRecoveryAdmissionConfig, build_wallet_from_canonical,
+    RocksDbWalletSecondary, RocksDbWalletStore, WalletProjectionReplaySource,
+    WalletRecoveryAdmissionConfig, build_wallet_from_canonical,
     build_wallet_from_canonical_secondary,
 };
 
@@ -256,7 +256,7 @@ fn owner_checkpoints_are_cold_admitted_and_remain_exact_after_sources_advance()
     );
     assert_eq!(
         wallet_checkpoint.schema_version,
-        WALLET_ROCKSDB_SCHEMA_VERSION
+        RocksDbWalletStore::schema_support().schema().get()
     );
     assert_eq!(wallet_checkpoint.network, Network::ZcashRegtest);
     assert_eq!(wallet_checkpoint.ready_evidence, wallet_before);

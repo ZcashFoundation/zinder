@@ -323,8 +323,9 @@ check_wallet_rows() {
   fi
   # PostgreSQL keeps settled blocks only, so its rows stop below the tip.
   cut -d' ' -f1,2 "$work/$engine-node-final.txt" | head -n "$(wc -l <"$work/wallet-rows.txt")" >"$work/wallet-node.txt"
-  [[ -s "$work/wallet-rows.txt" ]] && cmp "$work/wallet-rows.txt" "$work/wallet-node.txt" ||
+  if ! { [[ -s "$work/wallet-rows.txt" ]] && cmp "$work/wallet-rows.txt" "$work/wallet-node.txt"; }; then
     fail "the wallet's new rows differ from the node"
+  fi
   say "every new wallet row matches the node: $(wc -l <"$work/wallet-rows.txt") rows"
 }
 
@@ -468,7 +469,10 @@ docker run -d --name "$zebra" -p 127.0.0.1:26232:39232 -p 127.0.0.1:26155:8155 \
   -e ZEBRA_RPC__ENABLE_COOKIE_AUTH=false -e ZEBRA_MINING__MINER_ADDRESS="$miner" \
   docker.io/zfnd/zebra:8.0.1@sha256:1b8419d93d1457eb21696d58d615ac1113ecab26c10208ce1768530408b609ad >/dev/null
 docker run -d --name "$postgres" -p 127.0.0.1:26432:5432 \
-  -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17-alpine >/dev/null
+  -e POSTGRES_HOST_AUTH_METHOD=trust \
+  "${REHEARSAL_POSTGRES_IMAGE:-postgres:17.6-alpine@sha256:ef257d85f76e48da1c64832459b59fcaba1a4dac97bf5d7450c77753542eee94}" >/dev/null
+await 60 psql -X -q -v ON_ERROR_STOP=1 postgres://postgres@127.0.0.1:26432/postgres -c 'SELECT 1' ||
+  fail "postgres did not accept connections"
 scripts/mine-live-regtest.sh "$node" 1500
 
 for engine in "${engines[@]}"; do
