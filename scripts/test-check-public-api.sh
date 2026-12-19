@@ -393,4 +393,64 @@ custom:
 }
 run_case tool-error-propagated 2 2 ""
 
+# 11a. Relative CHANGIE_BIN path from repo root passes.
+run_relative_changie_from_root() {
+  local repo="$scratch/relative-changie-root"
+  local changie_abs
+  changie_abs="$(command -v -- "$changie_bin")"
+  init_repo "$repo"
+  git -C "$repo" commit -q -m "base"
+  local base_rev
+  base_rev="$(git -C "$repo" rev-parse HEAD)"
+  commit_fragment "$repo" "changed-11a.yaml" 'kind: changed
+body: Breaking change.
+time: 2026-12-19T00:00:00Z
+custom:
+  Bump: major
+  PR: "11"
+  Upgrade: compatible
+'
+  mkdir -p "$repo/bin"
+  ln -s "$changie_abs" "$repo/bin/changie"
+  assert_check relative-changie-root "$repo" "$base_rev" 100 "./bin/changie" \
+    0 "declared by the major release note .changes/unreleased/changed-11a.yaml"
+}
+run_relative_changie_from_root
+
+# 11b. Relative CHANGIE_BIN path from a subdirectory passes.
+run_relative_changie_from_subdir() {
+  local repo="$scratch/relative-changie-subdir"
+  local changie_abs
+  changie_abs="$(command -v -- "$changie_bin")"
+  init_repo "$repo"
+  git -C "$repo" commit -q -m "base"
+  local base_rev
+  base_rev="$(git -C "$repo" rev-parse HEAD)"
+  commit_fragment "$repo" "changed-11b.yaml" 'kind: changed
+body: Breaking change.
+time: 2026-12-19T00:00:00Z
+custom:
+  Bump: major
+  PR: "11"
+  Upgrade: compatible
+'
+  mkdir -p "$repo/sub"
+  ln -s "$changie_abs" "$repo/sub/local-changie"
+  local output_file="$scratch/relative-changie-subdir.out"
+  local status=0
+  (
+    cd "$repo/sub"
+    PATH="$scratch/bin:$PATH" FAKE_CARGO_STATUS=100 \
+      CHANGIE_BIN="./local-changie" \
+      ../scripts/check-public-api.sh "$base_rev"
+  ) >"$output_file" 2>&1 || status=$?
+  if [[ "$status" -ne 0 ]]; then
+    cat >&2 "$output_file"
+    fail "relative-changie-subdir: expected exit 0, got $status"
+  fi
+  grep -Eq "declared by the major release note .changes/unreleased/changed-11b.yaml" "$output_file" \
+    || fail "relative-changie-subdir: unexpected output"
+}
+run_relative_changie_from_subdir
+
 echo "public API policy tests passed"

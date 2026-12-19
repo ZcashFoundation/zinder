@@ -16,6 +16,17 @@ set -euo pipefail
 }
 base_rev="$1"
 
+changie_bin="${CHANGIE_BIN:-changie}"
+changie_resolved=""
+if [[ -n "$changie_bin" ]] && resolved="$(command -v -- "$changie_bin" 2>/dev/null)" && [[ -f "$resolved" && -x "$resolved" ]]; then
+  if [[ "$resolved" == /* ]]; then
+    changie_resolved="$resolved"
+  else
+    resolved_dir="$(CDPATH='' cd -- "$(dirname -- "$resolved")" && pwd -P)"
+    changie_resolved="${resolved_dir}/$(basename -- "$resolved")"
+  fi
+fi
+
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
@@ -30,14 +41,13 @@ env -u CARGO_TARGET_DIR cargo semver-checks --baseline-rev "$base_rev" --release
   -p zinder-core -p zinder-proto -p zinder-client || status=$?
 [[ "$status" -eq "$breaking_change_status" ]] || exit "$status"
 
-changie_bin="${CHANGIE_BIN:-changie}"
-if [[ -z "$changie_bin" ]] || ! command -v "$changie_bin" >/dev/null 2>&1; then
+if [[ -z "$changie_resolved" ]]; then
   echo >&2 "check-public-api: changie is required to parse .changes/unreleased/*.yaml fragments (go install github.com/miniscruff/changie@v1.26.0, or set CHANGIE_BIN)."
   exit 2
 fi
 
 declared="$(
-  python3 - "$base_rev" "$repo_root" "$changie_bin" <<'PY'
+  python3 - "$base_rev" "$repo_root" "$changie_resolved" <<'PY'
 import os
 import subprocess
 import sys
