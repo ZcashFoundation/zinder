@@ -641,8 +641,13 @@ that is a mount point with `WalletPathIsMountPoint`, because the lock and
 staging would sit outside the mounted volume and a rename cannot replace a
 mount. A mount point is a path on a different device from its parent or, on
 Linux, a mount point listed in `/proc/self/mountinfo`, which also finds a
-same-filesystem bind mount. `RocksDbWalletStore::open_resumable` still opens a
-READY wallet at a mount point and refuses anything else there unchanged.
+same-filesystem bind mount. On Linux an unreadable mount table refuses the
+path with `MountTableUnavailable` rather than passing it. Other Unix systems
+compare devices only, and non-Unix systems refuse nothing.
+`RocksDbWalletStore::open_resumable` still opens a READY wallet at a mount
+point. It refuses an unfinished build there, or a location with no wallet
+header such as a fresh volume holding only `lost+found`, and leaves it
+unchanged.
 Construction pins the canonical `settled_tip`
 sequence checkpoint (`1..=settled_tip`), bulk-loads the settled rows into
 external SSTs with zero `reorg_undo` rows, reopens the store cold, and reads
