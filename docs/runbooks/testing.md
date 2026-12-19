@@ -491,7 +491,7 @@ and their `ci gate` result alone.
 | --- | --- | --- |
 | `ci-pr` | Every pull request, pushes to `main`, and weekly | The selected Rust jobs below, dependency policy, and vendored protocol checks. On a ready PR, a missing release note or waiver stops the run before compilation. Coverage and mutation run weekly and by default on manual runs. Set `extended=false` for core CI alone. |
 | [`docs-site`](../../.github/workflows/docs-site.yml) | Every pull request, site changes on `main`, and manual runs | Builds the site, checks navigation and local links, and tests which files can be published. Only enrolled builds on `main` can request publication. |
-| `protocol-contracts` | Pull requests and `main` pushes that touch the protocol | Checked-in generated code, standalone API archive verification, capability coverage, and the protobuf compatibility checks that [Protobuf breaking changes](#protobuf-breaking-changes) describes |
+| `protocol-contracts` | Pull requests that touch the protocol (including label changes), every push to `main`, and manual runs | On protocol pull requests and manual runs: checked-in generated code, standalone API archive verification, capability coverage, and the protobuf compatibility checks that [Protobuf breaking changes](#protobuf-breaking-changes) describes. On every push to `main`: only the fast `proto-break-audit` job. |
 | `live-tests` | Ready node-facing PRs, pushes to `main` changing `CHANGELOG.md`, nightly Regtest, weekly Testnet, and manual runs | Tests Zebra and Zakura on Regtest, including native systemd on Zebra, and runs the [NU8 Regtest verification](#nu8-regtest-verification) on Zebra |
 | `parity-compat` | The same PRs and changelog pushes, nightly, and manual runs | Builds Zinder and the benchmark tool, the nextest client archive, and the pinned CBB client in parallel. Four Regtest scenarios share the outputs, including the [differential parity suite](#differential-parity-suite) on the NU8 chain fixture. |
 | `darkside-macos` | Changes to the Darkside CLI, gRPC-Web fixtures, protocol crate, lockfile, or build tools, and manual runs | Exercises the CLI with native gRPC and gRPC-Web on Apple Silicon |
@@ -629,9 +629,13 @@ stops being listed once a published release contains it.
 
 A maintainer approves a break by labeling the pull request that introduces it
 `allow-proto-breaking`. The label accepts every break the pull request
-contains, not one finding. With the label, the base comparison still lists the
-breaks but does not fail, and the published comparison does not run. Before
-you approve, read that list and confirm that every entry is intended.
+contains, not one finding. Adding or removing the label triggers a fresh
+`protocol-contracts` run through the `labeled` and `unlabeled` pull request
+events, so the check reads the updated label set. A plain workflow rerun replays
+the original webhook payload and does not pick up later label changes. With the
+label, the base comparison still lists the breaks but does not fail, and the
+published comparison does not run. Before you approve, read that list and
+confirm that every entry is intended.
 
 The published comparison matches a finding on three parts: Buf's rule, the
 directory of the finding's file, and Buf's finding text. It ignores the file
@@ -668,10 +672,14 @@ The base comparison misses the break only when the rules of both the base and
 the pull request allow it. Relaxing the rules takes a labeled change to
 `buf.release.yaml`, and that label accepts the breaks the relaxed rules allow.
 
-On a push to `main`, `scripts/check-proto-break-approvals.sh` checks each
-first-parent commit of the push. A commit that breaks its parent's contract, or
-changes `buf.release.yaml`, must come from a merged pull request labeled
-`allow-proto-breaking`. The check also fails in these cases:
+On every push to `main`, the `proto-break-audit` job runs
+`scripts/check-proto-break-approvals.sh` without a `paths` filter, checking
+each first-parent commit of the push even when a later commit restores a
+deleted field and leaves no net protocol diff. Pushes to `main` skip
+`generated-proto`, `proto-breaking`, and `capability-coverage`, which run on
+protocol pull requests and manual dispatches. A commit that breaks its
+parent's contract, or changes `buf.release.yaml`, must come from a merged pull
+request labeled `allow-proto-breaking`. The check also fails in these cases:
 
 - It cannot resolve the previous `main` commit.
 - `main` was force-pushed.
@@ -697,7 +705,8 @@ If a break reaches `main` without the label:
   break is on their base.
 
 Revert the commit. If a maintainer approves the break instead, label its pull
-request `allow-proto-breaking` and re-run the failed job.
+request `allow-proto-breaking` and re-run the failed `proto-break-audit` job.
+That job reads pull request labels live through the GitHub API.
 
 ## Live tests
 

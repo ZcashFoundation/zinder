@@ -2,6 +2,13 @@ name: protocol-contracts
 
 on:
   pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+      - labeled
+      - unlabeled
     paths:
       - "Cargo.lock"
       - "Cargo.toml"
@@ -33,34 +40,6 @@ on:
   push:
     branches:
       - main
-    paths:
-      - "Cargo.lock"
-      - "Cargo.toml"
-      - "LICENSE"
-      - "buf.gen.yaml"
-      - "buf.yaml"
-      - "scripts/generate-api-artifacts.sh"
-      - "scripts/check-api-artifact.sh"
-      - "scripts/check-native-proto-closure.sh"
-      - "scripts/build-proto-contract.sh"
-      - "scripts/check-base-proto-compatibility.sh"
-      - "scripts/check-proto-break-approvals.sh"
-      - "scripts/check-proto-breaking.sh"
-      - "scripts/check-published-proto-compatibility.sh"
-      - "scripts/test-base-proto-compatibility.sh"
-      - "scripts/test-proto-break-approvals.sh"
-      - "scripts/test-published-proto-compatibility.sh"
-      - "scripts/regenerate-zinder-proto.sh"
-      - "crates/zinder-client/src/**"
-      - "crates/zinder-client/tests/integration/capability_coverage.rs"
-      - "crates/zinder-proto/generated/**"
-      - "crates/zinder-proto/buf.release*.yaml"
-      - "crates/zinder-proto/proto/**"
-      - "crates/zinder-proto/src/capabilities.rs"
-      - "tools/zinder-proto-codegen/**"
-      - ".github/workflows/protocol-contracts.yml"
-      - ".github/workflows/release.yml"
-      - ".github/actions/setup-rust/**"
   workflow_dispatch:
 
 permissions:
@@ -83,6 +62,7 @@ env:
 jobs:
   generated-proto:
     name: checked-in generated proto
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -113,8 +93,38 @@ jobs:
       - name: Verify checked-in Rust and descriptors
         run: PROTOC="$(command -v protoc)" scripts/regenerate-zinder-proto.sh --check
 
+  proto-break-audit:
+    name: proto break audit
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Install Buf
+        uses: bufbuild/buf-setup-action@a47c93e0b1648d5651a065437926377d060baa99 # v1.50.0
+        with:
+          version: ${{ env.BUF_VERSION }}
+          github_token: ${{ github.token }}
+
+      # Later pull requests treat a break on main as accepted, so each pushed
+      # commit that breaks its parent's contract must come from a pull request
+      # carrying the label.
+      - name: Check that protobuf breaks merged to main were approved
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/check-proto-break-approvals.sh "$GITHUB_REPOSITORY" "$BEFORE_SHA" "$GITHUB_SHA"
+
   proto-breaking:
     name: proto breaking
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -185,19 +195,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: scripts/check-published-proto-compatibility.sh "$GITHUB_REPOSITORY" dist "$RUNNER_TEMP/base"
 
-      # Later pull requests treat a break on main as accepted, so each pushed
-      # commit that breaks its parent's contract must come from a pull request
-      # carrying the label.
-      - name: Check that protobuf breaks merged to main were approved
-        if: ${{ !cancelled() && github.event_name == 'push' }}
-        env:
-          BEFORE_SHA: ${{ github.event.before }}
-          GH_TOKEN: ${{ github.token }}
-        run: scripts/check-proto-break-approvals.sh "$GITHUB_REPOSITORY" "$BEFORE_SHA" "$GITHUB_SHA"
-
   capability-coverage:
     name: capability coverage
-    if: github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'allow-capability-drift')
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'allow-capability-drift'))
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

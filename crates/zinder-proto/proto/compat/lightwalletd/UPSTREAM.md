@@ -60,7 +60,11 @@ The `compact_formats.proto` files in `librustzcash@9a3ffd33` and
     overflowing fees, and earlier-version fee calculation.
   - Revised `vout` (field 8) comment to specify legacy outputs (`0` to `n - 1`)
     and point PQ outputs to `pqVout`.
-  - Added `repeated CompactTxIn pqVin = 10;`.
+  - Added `repeated CompactTxIn pqVin = 10;`. Upstream `lightwallet-protocol`
+    `v0.7.0` assigned field 10 to `pqVin`, superseding the earlier pre-`v0.7.0`
+    request to reserve field 10. See
+    [`CompactTx` field 10](../../../../../docs/reference/lightwalletd-compatibility.md#compacttx-field-10)
+    for the Zkool ZSA conflict and the `v6.40.0` fix.
   - Added `repeated CompactPqTxOut pqVout = 11;`.
 - `CompactTxIn`:
   - Revised `prevoutIndex` (field 2) comment to cover `vout` indices for `vin`

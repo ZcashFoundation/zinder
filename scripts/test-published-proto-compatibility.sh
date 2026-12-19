@@ -5,7 +5,6 @@ repository_root="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 check="$repository_root/scripts/check-published-proto-compatibility.sh"
 base_check="$repository_root/scripts/check-base-proto-compatibility.sh"
 workflow="$repository_root/.github/workflows/protocol-contracts.yml"
-release_rules="$repository_root/crates/zinder-proto/buf.release.yaml"
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/zinder-published-proto.XXXXXX")"
 trap 'rm -rf -- "$scratch"' EXIT
 
@@ -48,7 +47,7 @@ esac
 EOF
 chmod +x "$scratch/bin/gh"
 
-# The release rules with the fixture file ignored.
+# The fixed PACKAGE rules with the fixture file ignored.
 relaxed_rules="$scratch/relaxed.buf.yaml"
 cat > "$relaxed_rules" <<'EOF'
 version: v2
@@ -59,8 +58,16 @@ breaking:
     - zinder/v1/fixture/fixture.proto
 EOF
 
+package_rules="$scratch/package.buf.yaml"
+cat > "$package_rules" <<'EOF'
+version: v2
+breaking:
+  use:
+    - PACKAGE
+EOF
+
 # Builds contract directory $scratch/NAME, laid out like the published archive
-# with the release rules, from the fixture.proto read on stdin and any other
+# with fixed PACKAGE rules, from the fixture.proto read on stdin and any other
 # files already in $scratch/modules/NAME.
 build_variant() {
   local name="$1"
@@ -70,7 +77,7 @@ build_variant() {
   cat > "$module/zinder/v1/fixture/fixture.proto"
   buf build "$module" --as-file-descriptor-set \
     --output "$scratch/$name/zinder.contract.descriptor.bin"
-  cp "$release_rules" "$scratch/$name/buf.yaml"
+  cp "$package_rules" "$scratch/$name/buf.yaml"
 }
 
 # Copies contract directory FROM to NAME with the breaking rules in RULES.
@@ -283,7 +290,7 @@ with_rules release release_relaxed "$relaxed_rules"
 
 mkdir -p "$scratch/corrupt"
 printf 'not a descriptor' > "$scratch/corrupt/zinder.contract.descriptor.bin"
-cp "$release_rules" "$scratch/corrupt/buf.yaml"
+cp "$package_rules" "$scratch/corrupt/buf.yaml"
 
 # Packs a published contract archive for TAG into directory DIR. KIND is
 # "contract" (buf.yaml and the contract descriptor from contract directory

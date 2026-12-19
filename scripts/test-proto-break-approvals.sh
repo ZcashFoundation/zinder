@@ -181,6 +181,29 @@ stricter="$(commit_schema "restore the strict rules and delete note" <<'EOF'
 EOF
 )"
 
+# A multi-commit push that deletes a field in commit 1 and restores it in
+# commit 2 so the net contract diff is empty.
+git -C "$repo" checkout -q --detach "$c3"
+break_commit="$(commit_schema "temporarily delete limit" <<'EOF'
+  reserved 1;
+  reserved "at_epoch_id";
+  string cursor = 2;
+  string note = 4;
+EOF
+)"
+printf 'unrelated change\n' > "$repo/unrelated.txt"
+restore_commit="$(commit_schema "restore limit alongside unrelated change" <<'EOF'
+  reserved 1;
+  reserved "at_epoch_id";
+  string cursor = 2;
+  int32 limit = 3;
+  string note = 4;
+EOF
+)"
+git -C "$repo" diff --quiet "$c3" "$restore_commit" -- \
+  crates/zinder-proto/proto crates/zinder-proto/buf.release.yaml \
+  || fail "break-and-restore fixture should have no net contract diff"
+
 # Starts a fresh set of pull request associations for the next audit.
 reset_pulls() {
   pulls_dir="$scratch/pulls/$1"
@@ -316,6 +339,16 @@ run_audit "$c1" "$c3"
 expect_status 0 "labeled break before an unlabeled change in one push"
 expect_output "approved in pull request #1" "labeled break before an unlabeled change in one push"
 expect_no_output "does not carry" "labeled break before an unlabeled change in one push"
+
+reset_pulls break-and-restore
+pull "$break_commit" 12 unlabeled
+pull "$restore_commit" 13 unlabeled
+run_audit "$c3" "$restore_commit"
+expect_status 1 "break and restore in one push"
+expect_output "Pushed commits: 2. Commits that change the protobuf contract: 2." \
+  "break and restore in one push"
+expect_output "Commit $break_commit breaks the protobuf contract of its parent, and pull request #12 does not carry allow-proto-breaking" \
+  "break and restore in one push"
 
 reset_pulls relaxed
 pull "$c5" 4 unlabeled
