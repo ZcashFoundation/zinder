@@ -2,7 +2,7 @@
 //!
 //! [`BlockCommitContext`] is hydrated from the canonical store:
 //! block-header facts, ordered transaction facts, and resolved transparent
-//! outputs for the block's transparent inputs. Materialized-view replay no longer depends
+//! outputs for the block's transparent inputs. Materialized-view replay does not depend
 //! on raw block blobs or `zebra-chain` parsing, so startup replay and
 //! steady-state tailing use the same typed input shape.
 

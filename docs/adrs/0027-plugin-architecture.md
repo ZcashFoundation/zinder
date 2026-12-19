@@ -288,8 +288,8 @@ native contract, although it holds every fact they read.
     - The presets are `light-wallet`, `wallet`, and `explorer`, chosen with
       `deployment.preset` or `--preset`
       ([ADR-0023](0023-deployment-profiles.md) decision 1).
-    - No alias keeps an old name. Removed configuration keys are reported as
-      removed.
+    - No alias keeps an old name. A removed configuration key is rejected as
+      an unknown field.
     - The packages are `zinder`, `zinder-ingest`,
       `zinder-wallet-projector`, and `zinder-query` under `services/`; `zinder-lightwalletd`,
       `zinder-cipherscan`, `zinder-explorer-query`, and
@@ -583,9 +583,3 @@ async fn publish_pir_dataset(options: Options, out: &mut Dataset) -> Result<(), 
   from 1, so the cursor would name no event.
 - **Resume silently from the earliest retained event after a replacement.**
   The plugin's state would then mix two stores' histories without any sign.
-
-## Revision history
-
-- 2026-12-17. Decision 1 makes an external plugin the starting point for a
-  future position-keyed shielded sync artifact
-  ([ADR-0014](0014-consumer-neutral-wallet-data-plane.md) decision 13).

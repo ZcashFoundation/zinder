@@ -196,7 +196,7 @@ fn a_transaction_whose_bytes_are_not_retained_keeps_its_location() -> TestResult
 }
 
 #[test]
-fn transaction_location_rejects_legacy_and_other_non_exact_value_lengths() -> TestResult {
+fn transaction_location_rejects_non_exact_value_lengths() -> TestResult {
     let temporary = TempDir::new()?;
     let store = store_at(&temporary.path().join("canonical"), RawBlobRetention::None)?;
     let transaction_id = mined_at(3);

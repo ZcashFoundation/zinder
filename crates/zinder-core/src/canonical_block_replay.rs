@@ -1646,7 +1646,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_rejects_retired_format_and_digest_versions() -> Result<()> {
+    fn decode_rejects_unsupported_format_and_digest_versions() -> Result<()> {
         for version in [2, 3, 4] {
             let mut envelope = encoded_envelope()?;
             envelope.format_version = version;

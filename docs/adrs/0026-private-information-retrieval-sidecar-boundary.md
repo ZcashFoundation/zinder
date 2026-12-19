@@ -196,20 +196,3 @@ inner request. Private queries need their own transport protection.
 - **Limit coverage to `sealed_tip`.** It gives no stronger guarantee than
   the settled tip, and a dataset could trail the chain by a whole sealed
   segment.
-
-## Revision history
-
-- 2026-12-17. Decision 3 keeps position-keyed records in the sidecar and
-  limits a private spend lookup to whole-set distribution or a separately
-  reviewed PIR protocol
-  ([ADR-0014](0014-consumer-neutral-wallet-data-plane.md) decision 13).
-- 2026-12-14. Recorded the five wallet operations, their disclosure and
-  coverage limits, and the evidence for keeping the exporter deferred
-  ([#881](https://github.com/ZcashFoundation/zinder/issues/881)).
-- 2026-12-13. Decision 4 separates checking a wallet-selected server from
-  exporting Zinder data. Decisions 2 and 3 clarify coverage and discovery.
-- 2026-12-13. Decision 2 extends dataset coverage from `sealed_tip` to
-  `settled_tip`, read through `BlockFactsInRange` and published only after
-  `confirm_current` ([ADR-0027](0027-plugin-architecture.md)). Sealed
-  segments become an optional bulk bootstrap source. Decision 1 names the
-  exporter an external plugin.

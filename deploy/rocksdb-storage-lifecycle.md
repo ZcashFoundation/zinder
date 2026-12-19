@@ -191,9 +191,8 @@ For canonical phases, use
 `zinder_ingest_canonical_tree_checkpoint_duration_seconds_sum` for pool
 attribution. Parallel pool work and SST writes can overlap. Compare
 contributions within each stage and use the start and end timestamps for
-elapsed time. Schema v2 derives Explorer final roots from canonical history
-outside the loader, so this revision emits no `tree_hashing_final_roots`
-loader samples.
+elapsed time. Explorer final roots derive from canonical history outside the
+loader, so the loader emits no `tree_hashing_final_roots` samples.
 
 ### Run the wallet probe
 

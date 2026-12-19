@@ -31,7 +31,7 @@ Pass `--preset` to `zinder serve` or `zinder index`, or set `deployment.profile`
 
 | Preset | Roles on RocksDB |
 | --- | --- |
-| `light-wallet` (alias `lightwalletd`) | Ingest and lightwalletd with node-backed address lookups |
+| `light-wallet` | Ingest and lightwalletd with node-backed address lookups |
 | `wallet` (default) | Ingest, wallet projector, native queries, and lightwalletd |
 | `explorer` | All `wallet` roles plus the materializer, Explorer, and Cipherscan adapter |
 
@@ -105,14 +105,6 @@ The loader enforces these rules:
 - `ZINDER_TEST_*` variables never reach the loader. They are test-only knobs.
 - `RUST_LOG` sets the log filter and has no TOML field. Unset or blank means `info`. A value that does not parse fails startup.
 - Every binary directly accepts both `*_path` and inline (`*_pem`, `bearer_token`) credentials natively, and derives unset canonical/wallet/explorer storage paths from `storage.data_dir` (defaulting to `/var/lib/zinder` when neither `storage.data_dir` nor explicit storage paths are overridden). See [single-volume deployment](../runbooks/deploying-single-volume.md).
-
-### Renamed keys
-
-Every runtime, the projector included, reads its stores from `storage.path` and `storage.secondary_path`. The strict loader rejects `storage.canonical_path` and `storage.canonical_secondary_path`, and their `ZINDER_STORAGE__CANONICAL_PATH` and `ZINDER_STORAGE__CANONICAL_SECONDARY_PATH` variables, with `unknown field`, and the error names the replacement. Rename the key and keep the path. On `zinder-projector`, the matching command-line flags are `--canonical-path` and `--canonical-secondary-path`.
-
-The loader also rejects `query.browser_origins`, `compat.browser_origins`, and `explorer.browser_origins`, and their `ZINDER_QUERY__BROWSER_ORIGINS`, `ZINDER_COMPAT__BROWSER_ORIGINS`, and `ZINDER_EXPLORER__BROWSER_ORIGINS` variables, and the error names `grpc_web` and `cors_origins` in the same section. Move the origin list to `cors_origins`. gRPC-Web framing is controlled by `grpc_web`, which defaults to `true`; set it to `false` to keep a listener on native HTTP/2 gRPC. See [Browser access](#browser-access).
-
-The loader also rejects removed build-lease keys `projector.build_owner_hex` (`ZINDER_PROJECTOR__BUILD_OWNER_HEX`) and `projector.lease_duration_seconds` (`ZINDER_PROJECTOR__LEASE_DURATION_SECONDS`) without replacement because settled-tip cold wallet builds no longer acquire canonical build leases. Remove both keys from existing configurations.
 
 [ADR-0021](../adrs/0021-shared-configuration-sections.md) records why sections such as `[node]`, `[ops]`, and `[security]` are shared by every runtime.
 

@@ -1071,10 +1071,7 @@ values of the same constant.
 
 Both engines enforce ZIP 317 Revision 3 input-size splits and
 schedule-independent [canonical fee facts](#canonical-fee-facts) in live and
-settled history. RocksDB refuses schemas below 7 and PostgreSQL refuses schemas
-below 9 at open, before reading those records. Rebuild the canonical store, the
-wallet projection, and any Explorer materialized views on fresh storage. Capture
-new state bundles and edge snapshots after the rebuild.
+settled history.
 
 ### Header admission
 
@@ -1117,9 +1114,8 @@ it is immutable to every runtime role and separate from the writer's
 control records.
 
 A non-empty location without any of this 1.x metadata is `Unrecognized` and is
-refused with `REBUILD_REQUIRED`. That includes every 0.x store, which on this
-page means one built by v0.43.0 or earlier: admission does not look for
-earlier layouts, and no release converts one.
+refused with `REBUILD_REQUIRED`. Admission does not look for other layouts,
+and no release converts one.
 A canonical store whose active header is missing, although the store
 holds metadata only a 1.x store writes, such as a migration journal, is
 missing a required record. It is neither unrecognized nor empty. The
@@ -1454,7 +1450,7 @@ otherwise.
 
 When any check fails, the writer switches nothing and assesses again, and
 the active generation keeps serving. These are the engine's guards; the
-decision itself only names the work. No 0.x engine implements them.
+decision itself only names the work. No engine implements them yet.
 
 The pair decides the work. After both generations' identity and network
 and the active generation's journal and readiness record are checked, a
@@ -1677,8 +1673,8 @@ A location without the file is classified by what is there:
 
 - A missing path or an empty directory is empty. So is a directory that
   holds only the regular temporary file of an interrupted first header.
-- Anything else is unrecognized, including any 0.x store and a 1.x store that
-  lost its header file.
+- Anything else is unrecognized, including a 1.x store that lost its header
+  file.
 
 Unrecognized stores are refused with `REBUILD_REQUIRED` and
 never changed. A symbolic link whose target is missing is a read error, never
@@ -1833,9 +1829,8 @@ staged generation may have the active generation's schema.
   for the active S, and the status document reports the work the active
   S's writer or owner would perform next.
 
-In every case, readers keep serving the active generation. Like the rest
-of header admission, this is planned 1.x behavior: no 0.x engine reports a
-trigger or source evidence, and no 0.x runtime performs the work.
+In every case, readers keep serving the active generation. No engine
+reports a trigger or source evidence yet, and no runtime performs the work.
 
 A staged generation's source evidence (`SourceEvidence`) is what the
 derived writer validated against the canonical store in the same snapshot
@@ -2209,8 +2204,7 @@ or promotes a generation, and grants the owner no access to the source. A
 request beside a canonical store or an empty location is refused with
 `REBUILD_REQUIRED` and `rebuild_on_fresh_path`. RocksDB writers stage their
 own replacements, so a RocksDB engine never records one and the decision
-ignores one there. Like the rest of header admission, this is planned 1.x
-behavior: no 0.x engine records or reports a request.
+ignores one there. No engine records or reports a request yet.
 
 #### Reason codes and the status document
 
@@ -2910,8 +2904,7 @@ Inspection classifies the schema in this order:
    schema. Default privileges and a publication of the schema's tables only
    refer to it, so they leave it empty.
 3. A schema with no relation named `store_header` or `schema_migrations` is
-   `Unrecognized`, a 0.x schema included. The names alone do not prove a 1.x
-   store.
+   `Unrecognized`. The names alone do not prove a 1.x store.
 4. Only a table with the owner's frozen shape proves a 1.x store. That
    shape is a permanent ordinary table, with `pg_class.relpersistence`
    `p`, and no inheriting or partition child. PostgreSQL empties an

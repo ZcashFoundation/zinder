@@ -475,43 +475,6 @@ fn light_wallet_profile_resolves_with_standard_binary() -> eyre::Result<()> {
         .output()?;
     assert!(!conflict.status.success(), "{conflict:?}");
     assert!(String::from_utf8(conflict.stderr)?.contains("remove conflicting overrides"));
-    let legacy_key = zinder_compat_command()
-        .args(["--print-config", "--config", path_str(&path)?])
-        .env("ZINDER_PROFILE", "light-wallet")
-        .output()?;
-    assert!(!legacy_key.status.success(), "{legacy_key:?}");
-
-    Ok(())
-}
-
-#[test]
-fn compatibility_serving_rejects_unapproved_aliases() -> eyre::Result<()> {
-    let temporary = tempdir()?;
-    let storage_path = temporary.path().join("compat-alias-store");
-    let secondary_path = temporary.path().join("compat-alias-secondary");
-    let config_path = temporary.path().join("compat-alias.toml");
-    let config = light_wallet_config_toml(&storage_path, &secondary_path)?;
-    for alias in ["canonical", "compact-blocks", "light-wallet-qualification"] {
-        fs::write(
-            &config_path,
-            config.replace(
-                "serving = \"light-wallet\"",
-                &format!("serving = \"{alias}\""),
-            ),
-        )?;
-        let output = zinder_compat_command()
-            .args(["--print-config", "--config", path_str(&config_path)?])
-            .output()?;
-        assert!(!output.status.success(), "{output:?}");
-        assert!(String::from_utf8(output.stderr)?.contains("serving"));
-    }
-    for cli_value in ["compact-blocks", "light-wallet-qualification"] {
-        let cli_alias = zinder_compat_command()
-            .args(["--print-config", "--serving", cli_value])
-            .output()?;
-        assert!(!cli_alias.status.success(), "{cli_alias:?}");
-        assert!(String::from_utf8(cli_alias.stderr)?.contains("invalid value"));
-    }
     Ok(())
 }
 

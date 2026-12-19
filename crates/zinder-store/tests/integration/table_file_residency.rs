@@ -17,8 +17,8 @@ use zinder_testkit::{
 };
 
 const MAINNET_SCALE_BLOCKS: u32 = 243;
-const PREVIOUS_READER_MAX_OPEN_FILES: i32 = 128;
-const PREVIOUS_TABLE_CACHE_CAPACITY: usize = 118;
+const EVICTING_READER_MAX_OPEN_FILES: i32 = 128;
+const EVICTING_TABLE_CACHE_CAPACITY: usize = 118;
 const CGROUP_FLOOR_MAX_OPEN_FILES: i32 = 1024;
 const TEST_REORG_WINDOW: u32 = 100;
 
@@ -87,14 +87,14 @@ fn parse_metric_sample(rendered: &str, name: &str, required_labels: &[&str]) -> 
     })
 }
 
-fn measure_legacy_128_open_file_churn(
+fn measure_128_open_file_churn(
     primary_path: &Path,
     secondary_path: &Path,
     chain: &ChainFixture,
 ) -> Result<u64, Box<dyn Error>> {
-    let mut legacy_budget = RocksDbResourceBudget::canonical_reader_defaults();
-    legacy_budget.max_open_files = PREVIOUS_READER_MAX_OPEN_FILES;
-    let shared = SharedSecondaryResources::new(legacy_budget);
+    let mut evicting_budget = RocksDbResourceBudget::canonical_reader_defaults();
+    evicting_budget.max_open_files = EVICTING_READER_MAX_OPEN_FILES;
+    let shared = SharedSecondaryResources::new(evicting_budget);
     let secondary = RocksDbCanonicalSecondary::open_ready_adopting_writer_schedule(
         primary_path,
         secondary_path,
@@ -134,7 +134,7 @@ fn assert_zero_steady_state_file_opens(
     )?;
     let live_sst_count = secondary.rocksdb_live_files()?.len();
     assert!(
-        live_sst_count > PREVIOUS_TABLE_CACHE_CAPACITY
+        live_sst_count > EVICTING_TABLE_CACHE_CAPACITY
             && live_sst_count >= MAINNET_SCALE_BLOCKS as usize,
         "store must hold more live SSTs than the previous 118-slot table cache, got {live_sst_count}"
     );
@@ -206,9 +206,9 @@ fn canonical_secondary_retains_table_readers_without_reopening_files_across_pass
     split_family_into_bottom_level_ssts(&primary_path, "block_header")?;
 
     let secondary_dirs = TempDir::new()?;
-    let legacy_reader_bytes = measure_legacy_128_open_file_churn(
+    let evicting_reader_bytes = measure_128_open_file_churn(
         &primary_path,
-        &secondary_dirs.path().join("legacy"),
+        &secondary_dirs.path().join("evicting"),
         &chain,
     )?;
 
@@ -228,8 +228,8 @@ fn canonical_secondary_retains_table_readers_without_reopening_files_across_pass
             budget,
         )?;
         assert!(
-            reader_bytes > legacy_reader_bytes,
-            "{label}: retaining all table readers ({reader_bytes}) must exceed evicted legacy residency ({legacy_reader_bytes})"
+            reader_bytes > evicting_reader_bytes,
+            "{label}: retaining all table readers ({reader_bytes}) must exceed evicting residency ({evicting_reader_bytes})"
         );
         assert!(
             reader_bytes < 2 * 1024 * 1024,

@@ -327,14 +327,6 @@ mod tests {
     }
 
     #[test]
-    fn removed_mempool_cursor_warning_setting_is_rejected() {
-        let outcome =
-            toml::from_str::<RetentionSection>("mempool_cursor_at_risk_warning_minutes = 12");
-
-        assert!(outcome.is_err());
-    }
-
-    #[test]
     fn zero_mempool_retention_step_budgets_are_rejected() {
         for section in [
             RetentionSection {

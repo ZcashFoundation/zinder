@@ -241,13 +241,3 @@ its validator. Run `zinder-ingest bootstrap-from-snapshot --source BUNDLE
   indefinite signature can outlive withdrawal. An expiring record and
   explicit trust rotation provide withdrawal and rollback protection
   without a separate revocation system.
-
-## Revision history
-
-- 2026-12-17. The shared pool's settled segments are the only static bulk artifact for shielded history ([ADR-0014](0014-consumer-neutral-wallet-data-plane.md) decision 13).
-- 2026-12-12. Snapshot anchors and catalog tracks use the 1.x canonical replay binding.
-
-- 2026-11-28. Added the ratified shared HTTPS segment pool, resumable transfers, and signed availability for regional bootstrap and wallet downloads.
-- 2026-11-27. Removed `canonical workload` from `ManifestAnchors` and documented `segments-manifest.json` / `segments/` within `canonical-rocksdb/` for Canonical Schema v2.
-- 2026-11-27. Retired the optional `sealed-history/` snapshot sidecar (`--include-sealed-history` / `--sealed-history-output`) after cutting lightwalletd streaming over directly to canonical `ZSHRNG02` segments inside the canonical store.
-- 2026-11-24. Renamed topology identifier `rocksdb-single-host` to `rocksdb` to match ADR-0004.

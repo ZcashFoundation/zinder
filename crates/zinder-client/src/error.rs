@@ -1070,21 +1070,6 @@ mod tests {
     }
 
     #[test]
-    fn retired_broadcast_reason_from_older_servers_preserves_its_name() {
-        let status = tonic::Status::with_error_details(
-            Code::FailedPrecondition,
-            "broadcast disabled",
-            ErrorDetails::with_error_info("BROADCAST_DISABLED", ZINDER_ERROR_DOMAIN, []),
-        );
-        let error = IndexerError::from_status(status);
-        assert_eq!(
-            error.reason(),
-            Some(ErrorReason::Unknown("BROADCAST_DISABLED".to_owned()))
-        );
-        assert_eq!(error.retry_policy(), RetryPolicy::OperatorActionRequired);
-    }
-
-    #[test]
     fn unknown_remote_reason_is_preserved_with_status_retry_policy() {
         let status = tonic::Status::with_error_details(
             Code::Unavailable,
@@ -1149,8 +1134,8 @@ mod tests {
         }
     }
 
-    /// A status without Zinder error details, such as one a proxy or an
-    /// older server sends, keeps the pushback mark's meaning.
+    /// A status without Zinder error details, such as one a proxy sends,
+    /// keeps the pushback mark's meaning.
     #[test]
     fn a_bare_unavailable_status_marked_not_retryable_requires_an_operator() {
         let with_pushback = |pushback: &'static str| {

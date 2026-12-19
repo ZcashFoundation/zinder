@@ -1,0 +1,7 @@
+kind: removed
+body: 'Each command, role, and preset now has one spelling, and the removed spellings are rejected. Use `--preset light-wallet` for `--preset lightwalletd`. Use `zinder run projector`, `query`, `compat-lightwalletd`, and `compat-cipherscan` for `zinder run wallet-index`, `wallet-grpc`, `lightwalletd`, and `cipherscan`. Use `zinder snapshot export-edge-snapshot` and `bootstrap-from-snapshot` for `zinder snapshot export` and `import`. Use `zinder backup create` for `zinder backup backup`. The configuration loader rejects `storage.canonical_path`, `storage.canonical_secondary_path`, `projector.build_owner_hex`, `projector.lease_duration_seconds`, and `browser_origins` under `[query]`, `[compat]`, and `[explorer]`, and their `ZINDER_*` variables, as unknown fields. No stored data changes.'
+time: 2026-12-18T12:00:00Z
+custom:
+    Bump: minor
+    PR: "1439"
+    Upgrade: compatible

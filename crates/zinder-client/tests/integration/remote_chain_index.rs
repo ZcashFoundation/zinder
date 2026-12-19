@@ -2748,7 +2748,7 @@ async fn public_unspent_streams_carry_the_wire_tx_index_in_block() -> eyre::Resu
     for lock in [script_lock(vec![0x51]), post_quantum_lock] {
         let address = lock.0;
         for batch in [false, true] {
-            // `None` is an older server that never sends the field. It must
+            // `None` is a server that does not send the field. It must
             // stay `None`, not become position 0, which would mark the output
             // coinbase.
             for tx_index_in_block in [Some(0), Some(7), None] {

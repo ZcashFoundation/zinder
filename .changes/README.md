@@ -51,8 +51,7 @@ measurements and distinguish time to readiness from background work. For
 
 If the previous release cannot read the new data, neither `compatible` nor
 `additive-schema` applies. The [1.x upgrade policy](../docs/adrs/0004-storage-and-deployment-topologies.md#decision)
-reserves `canonical-rebuild` for the move from 0.x to `1.0.0-beta.0` and
-major versions without a migration path.
+reserves `canonical-rebuild` for major versions without a migration path.
 
 The waiver counts as `compatible`. Every storage change needs a fragment,
 even when both releases can use the same store.

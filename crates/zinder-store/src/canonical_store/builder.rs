@@ -49,7 +49,7 @@ pub struct RocksDbCanonicalBuilder {
         Option<super::construction_manifest::CanonicalConstructionFamilyEvidence>,
     pub(super) confirmed_source_tip_checkpoint: Option<zinder_core::CommitmentTreeCheckpoint>,
     pub(super) cursor_auth_key: [u8; 32],
-    /// The header this build recorded, or `None` for a 0.x build.
+    /// The header this build recorded.
     pub(super) admitted_schema: AdmittedSchema,
     /// Shared handle to the advisory build lock guarding this build through
     /// construction, reopen, and publication even if the caller drops its own handle.

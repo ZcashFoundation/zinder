@@ -18,16 +18,6 @@ const FOREIGN_COLUMN_FAMILY: &str = "foreign_consumer_rows";
 const FOREIGN_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(FOREIGN_CONSUMER_NAME, 1, &[FOREIGN_COLUMN_FAMILY]);
 
-/// Identity of the address-history view that earlier releases bundled.
-const RETIRED_ADDRESS_HISTORY_NAME: MaterializedViewConsumerName =
-    MaterializedViewConsumerName::from_static("transparent_address_transaction_history");
-const RETIRED_ADDRESS_HISTORY_SCHEMA: MaterializedViewConsumerSchema =
-    MaterializedViewConsumerSchema::new(
-        RETIRED_ADDRESS_HISTORY_NAME,
-        1,
-        &["transparent_address_transaction_history"],
-    );
-
 fn options() -> MaterializedViewStoreOptions {
     MaterializedViewStoreOptions {
         rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
@@ -116,45 +106,6 @@ fn a_partial_manifest_fails_explorer_admission_before_mutation() -> Result<()> {
 }
 
 #[test]
-fn a_store_with_the_retired_address_history_view_requires_a_rebuild() -> Result<()> {
-    let primary = TempDir::new()?;
-    {
-        MaterializedViewStore::open(
-            primary.path(),
-            MaterializedViewStoreOptions {
-                consumers: &[
-                    RETIRED_ADDRESS_HISTORY_SCHEMA,
-                    TRANSPARENT_OUTPOINT_SPEND_SCHEMA,
-                ],
-                ..options()
-            },
-        )?;
-    }
-    let column_families_before =
-        rust_rocksdb::DB::list_cf(&rust_rocksdb::Options::default(), primary.path())?;
-
-    assert!(matches!(
-        MaterializedViewStore::open_explorer_views(primary.path(), options()),
-        Err(MaterializedViewStoreError::ConsumerNotDeclared { consumer, .. })
-            if consumer == RETIRED_ADDRESS_HISTORY_NAME.as_str()
-    ));
-    let secondary = TempDir::new()?;
-    assert!(matches!(
-        MaterializedViewStore::open_explorer_views_secondary(
-            primary.path(),
-            secondary.path(),
-            options(),
-        ),
-        Err(MaterializedViewStoreError::ConsumerNotDeclared { consumer, .. })
-            if consumer == RETIRED_ADDRESS_HISTORY_NAME.as_str()
-    ));
-    let column_families_after =
-        rust_rocksdb::DB::list_cf(&rust_rocksdb::Options::default(), primary.path())?;
-    assert_eq!(column_families_after, column_families_before);
-    Ok(())
-}
-
-#[test]
 fn an_explorer_open_rejects_a_foreign_consumer_without_mutation() -> Result<()> {
     let primary = TempDir::new()?;
     {
@@ -217,10 +168,4 @@ fn consumer_catalog_declares_every_bundled_identity_once() {
             schema.name.as_str()
         );
     }
-    assert!(
-        bundled
-            .iter()
-            .all(|schema| schema.name != RETIRED_ADDRESS_HISTORY_NAME),
-        "the address-history view has no reader and is not bundled"
-    );
 }

@@ -8,7 +8,7 @@ Zebra 8.0.1 and Zakura 1.10.2 finalize a block once their best chain grows 1000 
 
 Zinder's reorg window bounds how far below the visible tip a replacement may start. A deeper replacement parks ingest with `reorg_window_exceeded`. Any window below the node's bound parks on reorgs the node itself produces: a 114-block Testnet reorg exceeded a 100-block window.
 
-The window is part of store identity. The canonical store and the wallet projection both record it, so changing it used to mean rebuilding both stores. Two invariants constrain any change in place:
+The window is part of store identity. The canonical store and the wallet projection both record it. Two invariants constrain any change in place:
 
 - The settled tip never moves backward. Chain-event consumers may discard undo state at or below it.
 - Wallet undo rows cover exactly the blocks above the settled tip, and that suffix never exceeds the wallet's supported depth.
@@ -46,7 +46,3 @@ When a replacement commits, the best-chain indexes no longer hold the displaced 
 - **A smaller default, such as 300 blocks.** Any value below the node's bound still parks on reorgs the node can produce.
 - **Restart the container after a park.** The restarted writer parks on the same reorg, and clients get refused connections instead of a typed refusal.
 - **Capture displaced blocks later in the Explorer.** It races the atomic replacement and can mix epochs.
-
-## Revision history
-
-- 2026-12-13. Decision 6 extends the sticky halt to PostgreSQL, which keeps it in the store, and decision 8 parks a fork below settlement that exhausts the replacement budget during discovery.
