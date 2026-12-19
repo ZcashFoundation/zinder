@@ -3,5 +3,5 @@ body: 'Upgraded workspace Rust dependencies to their latest Rust 1.100-compatibl
 time: 2026-12-19T11:25:00Z
 custom:
     Bump: minor
-    PR: "1"
+    PR: "1462"
     Upgrade: compatible
