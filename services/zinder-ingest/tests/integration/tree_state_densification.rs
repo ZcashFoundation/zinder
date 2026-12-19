@@ -524,7 +524,7 @@ impl metrics::Recorder for CoverageRecorder {
 
     fn register_gauge(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
         if key.name() == "zinder_ingest_tree_state_densification_complete" {
-            metrics::Gauge::from_arc(Arc::clone(&self.0))
+            metrics::Gauge::from_arc(Arc::<CoverageGauge>::clone(&self.0))
         } else {
             metrics::Gauge::noop()
         }

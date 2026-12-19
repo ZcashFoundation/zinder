@@ -213,6 +213,10 @@ impl MakeRustlsConnect {
         ssl_mode: PostgresSslMode,
         ca_cert_pem: Option<&SecretString>,
     ) -> Result<Self, PostgresStoreError> {
+        #[allow(
+            deprecated,
+            reason = "rustls 0.23.48 deprecates the ring provider for lacking post-quantum key exchange; the workspace keeps ring until a provider change is decided."
+        )]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let client_config = match ssl_mode {
             PostgresSslMode::Disable | PostgresSslMode::Prefer => {
@@ -562,6 +566,10 @@ mod tests {
         let leaf_key = rcgen::KeyPair::generate()?;
         let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_issuer)?;
 
+        #[allow(
+            deprecated,
+            reason = "rustls 0.23.48 deprecates the ring provider for lacking post-quantum key exchange; the workspace keeps ring until a provider change is decided."
+        )]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let key_der = PrivateKeyDer::try_from(leaf_key.serialize_der())
             .map_err(|err| eyre::eyre!("private key der: {err}"))?;

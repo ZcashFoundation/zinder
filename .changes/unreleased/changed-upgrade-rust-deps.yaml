@@ -1,0 +1,7 @@
+kind: changed
+body: 'Upgraded workspace Rust dependencies to their latest Rust 1.100-compatible versions, including bundled RocksDB from 11.12.0 to 11.14.0 (`rust-rocksdb 0.55.0`), `metrics 0.25.1`, `metrics-exporter-prometheus 0.19.0`, `tikv-jemallocator 0.8.0`, `lru 0.19.2`, `tonic 0.14.11`, `rustls 0.23.49`, `tokio 1.54.2`, `tokio-postgres 0.7.19`, and patch updates across the `zebra-chain 20.0.0`-compatible Zcash crate cohort. Stored v1 formats and defaults remain unchanged, and deployments can roll back by redeploying the previous binary. With `tonic 0.14.11`, gRPC clients receiving a response truncated partway through a message report `INTERNAL` instead of the trailing status, per the gRPC over HTTP/2 specification.'
+time: 2026-12-19T11:25:00Z
+custom:
+    Bump: minor
+    PR: "1"
+    Upgrade: compatible

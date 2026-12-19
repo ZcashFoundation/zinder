@@ -217,6 +217,10 @@ async fn start_mutual_tls_indexer(pki: &TestPki) -> Result<RunningIndexer> {
 async fn start_mutual_tls_indexer_on(pki: &TestPki, bind: &str) -> Result<RunningIndexer> {
     // The workspace builds rustls with two crypto providers, so the server
     // side needs a process default; the client brings its own provider.
+    #[allow(
+        deprecated,
+        reason = "rustls 0.23.48 deprecates the ring provider for lacking post-quantum key exchange; the workspace keeps ring until a provider change is decided."
+    )]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let service = ChainTipService::default();
     let served_calls = Arc::clone(&service.served_calls);

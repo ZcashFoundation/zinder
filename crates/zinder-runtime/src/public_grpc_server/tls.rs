@@ -288,6 +288,10 @@ fn build_server_config(role: &str, section: &QueryTlsSection) -> Result<ServerCo
             format!("or {role}.tls.key_pem is required"),
         )
     })?;
+    #[allow(
+        deprecated,
+        reason = "rustls 0.23.48 deprecates the ring provider for lacking post-quantum key exchange; the workspace keeps ring until a provider change is decided."
+    )]
     let provider = Arc::new(ring::default_provider());
     let chain = parse_certificates(&cert.bytes).map_err(|error| cert.error(role, error))?;
     for certificate in &chain {
