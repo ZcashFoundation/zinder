@@ -926,4 +926,4 @@ The following revisions identify the schemas consumers use. They do not establis
 | [librustzcash `84ce70bd`](https://github.com/zcash/librustzcash/blob/84ce70bda7502efb09d978f95c0da007d168efa6/zcash_client_backend/lightwallet-protocol/CHANGELOG.md#L8-L12) | `lightwallet-protocol` `v0.5.0` |
 | Zkool `4ec0b5c` | ZSA schema with [`CompactTx` field 10](#compacttx-field-10) |
 
-The `v0.5.0` schemas lack `GetStandardFee`. None of these copies includes the `v0.7.0` [post-quantum](#post-quantum-addresses) fields, such as `CompactTx.pqVin` and `CompactTx.pqVout`.
+The `v0.5.0` schema checked in `librustzcash@9a3ffd33` lacks `StandardFee` and `GetStandardFee`. Both byte-compared cuts (`librustzcash@9a3ffd33` and `zodl-ohttp@ecf9134`) lack the `v0.7.0` [post-quantum](#post-quantum-addresses) additions: `CompactTx.pqVin`, `CompactTx.pqVout`, `CompactPqTxOut`, `PoolType.PQ_TRANSPARENT`, `LightdInfo.pqTransparentSupport`, `LightdInfo.pqCompactSupport`, `PqOutputData`, and `GetAddressUtxosReply.pq`. See the full byte comparison in [`UPSTREAM.md`](../../crates/zinder-proto/proto/compat/lightwalletd/UPSTREAM.md#consumer-schema-differences).
