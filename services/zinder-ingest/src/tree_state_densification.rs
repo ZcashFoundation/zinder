@@ -1,9 +1,8 @@
 //! Background densification of settled tree-state checkpoints.
 //!
-//! Fresh construction checkpoints the commitment trees every 100 blocks and at
-//! the build tip by default. Operators can apply the selected densification policy during construction.
-//! This background pass fills settled strides with the selected checkpoints. For fully covered strides,
-//! the pass checks checkpoint heights and advances the watermark. A canonical secondary replays
+//! Fresh construction can write the selected checkpoints and record the
+//! settled strides it covered. The background pass checks coverage beyond
+//! that watermark and fills gaps. A canonical secondary replays
 //! incomplete strides on a bounded number of blocking threads, and the writer
 //! commits the rows through its command queue between live commits. The pass
 //! runs only while historical work may run. It records its progress as a
@@ -31,8 +30,8 @@ use zinder_core::{BlockHeight, NetworkUpgradeActivations};
 use zinder_store::{
     CanonicalReorgPolicy, CanonicalStoreError, DensifiedTreeStateStride,
     MAX_TREE_STATE_STRIDE_SCAN_READS, RawBlobRetention, RocksDbCanonicalSecondary,
-    RocksDbResourceBudget, TREE_STATE_CHECKPOINT_STRIDE, TreeStateCheckpointSelection,
-    TreeStateStride, TreeStateStrideCommit,
+    RocksDbCanonicalStore, RocksDbResourceBudget, TREE_STATE_CHECKPOINT_STRIDE,
+    TreeStateCheckpointSelection, TreeStateStride, TreeStateStrideCommit,
 };
 
 use crate::{
@@ -683,6 +682,34 @@ fn settled_strides_covered(
     damaged_floor.is_none()
         && (scanned_through == predecessor
             || watermark.is_some_and(|height| height >= scanned_through))
+}
+
+/// Only a freshly published build proves that the loader just validated the
+/// selected checkpoints. A reopened store still needs its own progress record.
+pub(crate) fn record_construction_coverage(
+    staging_path: &std::path::Path,
+    store: &RocksDbCanonicalStore,
+    selection: TreeStateCheckpointSelection,
+) {
+    let ready = store.ready_evidence();
+    let settled = ready.sequence_checkpoint.through().height.value();
+    let through = BlockHeight::new(settled - settled % TREE_STATE_CHECKPOINT_STRIDE);
+    if through <= store.build_plan().history_predecessor().block_id.height {
+        return;
+    }
+
+    let file = WatermarkFile::new(staging_path, ready.construction_manifest_sha256, selection);
+    if let Err(reason) = file.write(DensificationWatermark {
+        through,
+        complete: true,
+    }) {
+        tracing::warn!(
+            target: "zinder::ingest",
+            event = "tree_state_densification_watermark_write_failed",
+            reason = %reason,
+            "could not record construction coverage, so densification will scan the settled strides"
+        );
+    }
 }
 
 /// The pass's progress file inside the canonical store directory.

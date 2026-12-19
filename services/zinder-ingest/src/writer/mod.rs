@@ -669,7 +669,8 @@ where
             CanonicalWriterError::Construction(error)
         }
     })?;
-    let published_fence = publish_constructed_baseline(loaded, build_tip, cancel).await?;
+    let published_fence =
+        publish_constructed_baseline(loaded, build_tip, staging_path.to_owned(), cancel).await?;
     install_staged_store(staging_path, &config.storage_path, build_lock)?;
     let mut store = open_writer_store(&config.storage_path, network_upgrade_activations, config)?;
     validate_retained_history_coverage(&store, config)?;
@@ -718,16 +719,25 @@ fn create_fresh_canonical_builder(
 async fn publish_constructed_baseline(
     loaded: crate::CanonicalSourceLoadOutcome,
     settled_tip: BlockId,
+    staging_path: PathBuf,
     cancel: &CancellationToken,
 ) -> Result<zinder_store::CanonicalEventFence, CanonicalWriterError> {
     let publication = tokio::task::spawn_blocking(move || {
         let started_at = std::time::Instant::now();
+        let selection = loaded.builder.tree_state_checkpoint_selection();
         let validated = loaded.builder.prepare_trusted_fresh_publication()?;
         let publication = validated.prepare_baseline(CanonicalBaselinePublication::new(
             settled_tip,
             UnixTimestampMillis::now(),
         ))?;
         let staged_ready = validated.publish_baseline(publication)?;
+        if let Some(selection) = selection {
+            crate::tree_state_densification::record_construction_coverage(
+                &staging_path,
+                &staged_ready,
+                selection,
+            );
+        }
         record_construction_phase("publication", started_at);
         Ok::<_, CanonicalStoreError>(staged_ready.event_fence())
     });
