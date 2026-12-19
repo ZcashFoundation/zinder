@@ -48,6 +48,7 @@ pub struct RocksDbCanonicalBuilder {
     pub(super) trusted_fresh_subtree_family_evidence:
         Option<super::construction_manifest::CanonicalConstructionFamilyEvidence>,
     pub(super) confirmed_source_tip_checkpoint: Option<zinder_core::CommitmentTreeCheckpoint>,
+    pub(super) construction_id: [u8; 16],
     pub(super) cursor_auth_key: [u8; 32],
     /// The header this build recorded.
     pub(super) admitted_schema: AdmittedSchema,
@@ -102,6 +103,9 @@ impl RocksDbCanonicalBuilder {
     ) -> Result<Self, CanonicalStoreError> {
         let network = build_plan.network();
         validate_resource_budget(resource_budget)?;
+        let mut construction_id = [0; 16];
+        getrandom::fill(&mut construction_id)
+            .map_err(|source| CanonicalStoreError::EntropyUnavailable { source })?;
         let mut cursor_auth_key = [0; 32];
         getrandom::fill(&mut cursor_auth_key)
             .map_err(|source| CanonicalStoreError::EntropyUnavailable { source })?;
@@ -134,6 +138,7 @@ impl RocksDbCanonicalBuilder {
             subtree_root_evidence: None,
             trusted_fresh_subtree_family_evidence: None,
             confirmed_source_tip_checkpoint: None,
+            construction_id,
             cursor_auth_key,
             admitted_schema,
             build_lock,
@@ -1082,6 +1087,14 @@ mod tests {
                 path.join("canonical-construction-manifest.v1.json"),
             )?)?;
             assert_eq!(manifest["tree_state_checkpoint_policy"], expected_json);
+            let expected_id = manifest["construction_id"]
+                .as_str()
+                .ok_or("manifest must record construction_id as a string")?;
+            assert_eq!(expected_id.len(), 32);
+            assert_eq!(
+                format!("{:032x}", u128::from_be_bytes(published.construction_id())),
+                expected_id,
+            );
             let secondary = RocksDbCanonicalSecondary::open_ready(
                 &path,
                 temporary.path().join("secondary"),
@@ -1094,6 +1107,7 @@ mod tests {
                 secondary.construction_tree_state_checkpoint_policy(),
                 policy
             );
+            assert_eq!(secondary.construction_id(), published.construction_id());
         }
         Ok(())
     }
