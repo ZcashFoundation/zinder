@@ -1,0 +1,7 @@
+kind: fixed
+body: Private backup restores (`zinder backup restore`) now rotate `cursor_auth_key` and clear projection build leases and mempool events, sharing the same sanitization path as edge snapshot bootstrap. Every restored canonical store receives a new store lineage so pre-restore `ChainEvents` cursors are refused with `STORE_REPLACED` and pre-restore `MempoolEvents` cursors fail validation, preventing consumers from resuming stale event history after divergent reorgs.
+time: 2026-12-19T00:05:00Z
+custom:
+    Bump: patch
+    PR: "1449"
+    Upgrade: compatible
