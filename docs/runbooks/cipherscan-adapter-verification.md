@@ -1,10 +1,10 @@
 # Verify the Cipherscan adapter
 
-Use this procedure to confirm that an unchanged Cipherscan frontend works against `zinder-compat-cipherscan`, after you deploy the adapter or change it or the Explorer. The [coverage matrix](../architecture/cipherscan-adapter.md) says what each route should return.
+Use this procedure to confirm that an unchanged Cipherscan frontend works against `zinder-cipherscan`, after you deploy the adapter or change it or the Explorer. The [coverage matrix](../architecture/cipherscan-adapter.md) says what each route should return.
 
 ## Prerequisites
 
-- Run `zinder serve --preset explorer` (which starts `zinder-materializer`, `zinder-explorer`, `zinder-query`, and `zinder-compat-cipherscan` together), or run `zinder-compat-cipherscan` (`zinder run compat-cipherscan`) pointing at running `zinder-explorer` and `zinder-query` instances ([Explorer plane](../architecture/explorer-plane.md)).
+- Run `zinder serve --preset explorer` (which starts `zinder-explorer-views`, `zinder-explorer-query`, `zinder-query`, and `zinder-cipherscan` together), or run `zinder-cipherscan` (`zinder run cipherscan`) pointing at running `zinder-explorer-query` and `zinder-query` instances ([Explorer plane](../architecture/explorer-plane.md)).
 - The adapter listens for REST on `127.0.0.1:9070` and exposes `/healthz` and `/readyz` on `127.0.0.1:9108` (`zinder serve` aggregates `/healthz` and `/readyz` across all roles on `:9108`). Adjust the commands below if you changed them.
 - A Cipherscan checkout whose API base URL points at the adapter.
 
@@ -40,7 +40,7 @@ The adapter passes when every check matches the matrix. Panels the matrix marks 
 
 ## If a check fails
 
-- **The adapter exits at startup.** It connects to both gRPC endpoints before it binds its listener, and a refused connection ends startup. Start `zinder-explorer` and `zinder-query` first, then restart the adapter.
+- **The adapter exits at startup.** It connects to both gRPC endpoints before it binds its listener, and a refused connection ends startup. Start `zinder-explorer-query` and `zinder-query` first, then restart the adapter.
 - **The adapter stays in startup without exiting.** A dial that times out is retried every second until the peer answers, and `/readyz` stays not ready meanwhile. Check that the Explorer and `zinder-query` endpoints are reachable from the adapter.
 - **503 with `upstream_unavailable`.** The Explorer or `zinder-query` is down or unreachable. Check their `/readyz`.
 - **503 with `upstream_field_unavailable` on a route the matrix lists as working.** The Explorer does not advertise the capability yet, usually because its views are still building. Wait for view replay to reach the tip, then retry.

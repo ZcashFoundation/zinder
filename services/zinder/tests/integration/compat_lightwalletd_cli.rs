@@ -14,7 +14,7 @@ fn version_reports_the_product_version() -> eyre::Result<()> {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         String::from_utf8(output.stdout)?,
-        format!("zinder-compat-lightwalletd {}\n", env!("CARGO_PKG_VERSION"))
+        format!("zinder-lightwalletd {}\n", env!("CARGO_PKG_VERSION"))
     );
 
     Ok(())
@@ -42,7 +42,7 @@ fn print_config_renders_resolved_toml_to_stdout() -> eyre::Result<()> {
     let stderr = String::from_utf8(output.stderr)?;
     assert!(stdout.contains("[network]"), "{stdout}");
     assert!(stdout.contains("name = \"zcash-regtest\""), "{stdout}");
-    assert!(stdout.contains("[compat]"), "{stdout}");
+    assert!(stdout.contains("[lightwalletd]"), "{stdout}");
     assert!(stdout.contains("serving = \"wallet\""), "{stdout}");
     assert!(stdout.contains("grpc_web = true"), "{stdout}");
     assert!(stdout.contains("cors_origins = []"), "{stdout}");
@@ -146,13 +146,13 @@ fn cors_origins_read_the_file_and_honor_environment_overrides() -> eyre::Result<
             .args(["--print-config", "--config"])
             .arg(&config_path);
         if let Some(environment) = environment {
-            command.env("ZINDER_COMPAT__CORS_ORIGINS", environment);
+            command.env("ZINDER_LIGHTWALLETD__CORS_ORIGINS", environment);
         }
         let output = command.output()?;
         assert!(output.status.success(), "{output:?}");
         let printed: toml::Table = toml::from_str(&String::from_utf8(output.stdout)?)?;
         assert_eq!(
-            printed["compat"]["cors_origins"],
+            printed["lightwalletd"]["cors_origins"],
             toml::Value::try_from(expected)?
         );
     }
@@ -188,11 +188,11 @@ fn cors_origins_reject_invalid_or_ambiguous_configuration_without_echoing_creden
         let output = zinder_compat_command()
             .args(["--print-config", "--config"])
             .arg(&config_path)
-            .env("ZINDER_COMPAT__CORS_ORIGINS", invalid)
+            .env("ZINDER_LIGHTWALLETD__CORS_ORIGINS", invalid)
             .output()?;
         assert!(!output.status.success(), "{output:?}");
         let stderr = String::from_utf8(output.stderr)?;
-        assert!(stderr.contains("compat.cors_origins"), "{stderr}");
+        assert!(stderr.contains("lightwalletd.cors_origins"), "{stderr}");
         assert!(!stderr.contains("private-password"), "{stderr}");
     }
     Ok(())
@@ -229,13 +229,13 @@ fn response_compression_defaults_off_and_honors_file_and_environment() -> eyre::
             .args(["--print-config", "--config"])
             .arg(config_path);
         if let Some(environment) = environment {
-            command.env("ZINDER_COMPAT__RESPONSE_COMPRESSION", environment);
+            command.env("ZINDER_LIGHTWALLETD__RESPONSE_COMPRESSION", environment);
         }
         let output = command.output()?;
         assert!(output.status.success(), "{output:?}");
         let printed: toml::Table = toml::from_str(&String::from_utf8(output.stdout)?)?;
         assert_eq!(
-            printed["compat"].get("response_compression"),
+            printed["lightwalletd"].get("response_compression"),
             expected.map(toml::Value::try_from).transpose()?.as_ref(),
             "{environment:?}"
         );
@@ -244,11 +244,14 @@ fn response_compression_defaults_off_and_honors_file_and_environment() -> eyre::
         let output = zinder_compat_command()
             .args(["--print-config", "--config"])
             .arg(&default_path)
-            .env("ZINDER_COMPAT__RESPONSE_COMPRESSION", invalid)
+            .env("ZINDER_LIGHTWALLETD__RESPONSE_COMPRESSION", invalid)
             .output()?;
         assert!(!output.status.success(), "{output:?}");
         let stderr = String::from_utf8(output.stderr)?;
-        assert!(stderr.contains("compat.response_compression"), "{stderr}");
+        assert!(
+            stderr.contains("lightwalletd.response_compression"),
+            "{stderr}"
+        );
     }
     Ok(())
 }
@@ -305,7 +308,7 @@ fn wallet_serving_image_config_resolves() -> eyre::Result<()> {
 
     let output = zinder_compat_command()
         .args(["--print-config"])
-        .env("ZINDER_DEPLOYMENT__PROFILE", "wallet")
+        .env("ZINDER_DEPLOYMENT__PRESET", "wallet")
         .env("ZINDER_NETWORK__NAME", "zcash-testnet")
         .env("ZINDER_NODE__JSON_RPC_ADDR", "http://127.0.0.1:18232")
         .env("ZINDER_STORAGE__PATH", "/var/lib/zinder/canonical")
@@ -328,8 +331,8 @@ fn wallet_serving_image_config_resolves() -> eyre::Result<()> {
             "ZINDER_INGEST_CONTROL__BEARER_TOKEN_PATH",
             path_str(&token_path)?,
         )
-        .env("ZINDER_COMPAT__LISTEN_ADDR", "[::]:9067")
-        .env("ZINDER_COMPAT__REORG_WINDOW_BLOCKS", "1000")
+        .env("ZINDER_LIGHTWALLETD__LISTEN_ADDR", "[::]:9067")
+        .env("ZINDER_LIGHTWALLETD__REORG_WINDOW_BLOCKS", "1000")
         .env("ZINDER_OPS__LISTEN_ADDR", "[::]:9107")
         .env("ZINDER_SECURITY__ALLOW_PUBLIC_BIND", "true")
         .output()?;
@@ -345,7 +348,7 @@ fn wallet_serving_image_config_resolves() -> eyre::Result<()> {
         "secondary_path = \"/var/lib/zinder/compat/wallet-secondary\"",
         "addr = \"http://127.0.0.1:9100\"",
         "listen_addr = \"[::]:9067\"",
-        "profile = \"wallet\"",
+        "preset = \"wallet\"",
         "listen_addr = \"[::]:9107\"",
         "allow_public_bind = true",
     ] {
@@ -380,7 +383,7 @@ fn light_wallet_serving_can_be_selected_by_cli_and_environment() -> eyre::Result
 
     let env_output = zinder_compat_command()
         .args(["--print-config", "--config", path_str(&config_path)?])
-        .env("ZINDER_COMPAT__SERVING", "light-wallet")
+        .env("ZINDER_LIGHTWALLETD__SERVING", "light-wallet")
         .output()?;
     assert!(env_output.status.success(), "{env_output:?}");
     assert!(String::from_utf8(env_output.stdout)?.contains("serving = \"light-wallet\""));
@@ -458,20 +461,20 @@ fn light_wallet_profile_resolves_with_standard_binary() -> eyre::Result<()> {
     fs::write(&path, config)?;
     let output = zinder_compat_command()
         .args(["--print-config", "--config", path_str(&path)?])
-        .env("ZINDER_DEPLOYMENT__PROFILE", "light-wallet")
+        .env("ZINDER_DEPLOYMENT__PRESET", "light-wallet")
         .output()?;
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8(output.stdout)?;
     assert!(stdout.contains("[deployment]"), "{stdout}");
-    assert!(stdout.contains("profile = \"light-wallet\""), "{stdout}");
+    assert!(stdout.contains("preset = \"light-wallet\""), "{stdout}");
     assert!(!stdout.contains("serving ="), "{stdout}");
     assert!(!stdout.contains("raw_blob_policy ="), "{stdout}");
     assert!(!stdout.contains("[wallet]"), "{stdout}");
 
     let conflict = zinder_compat_command()
         .args(["--print-config", "--config", path_str(&path)?])
-        .env("ZINDER_DEPLOYMENT__PROFILE", "light-wallet")
-        .env("ZINDER_COMPAT__SERVING", "wallet")
+        .env("ZINDER_DEPLOYMENT__PRESET", "light-wallet")
+        .env("ZINDER_LIGHTWALLETD__SERVING", "wallet")
         .output()?;
     assert!(!conflict.status.success(), "{conflict:?}");
     assert!(String::from_utf8(conflict.stderr)?.contains("remove conflicting overrides"));
@@ -491,9 +494,8 @@ fn omitted_paths_default_from_data_dir_and_partial_explicit_paths_require_storag
         "{default_stdout}"
     );
     assert!(
-        default_stdout.contains(
-            "secondary_path = \"/var/lib/zinder/canonical-secondary/compat-lightwalletd\""
-        ),
+        default_stdout
+            .contains("secondary_path = \"/var/lib/zinder/canonical-secondary/lightwalletd\""),
         "{default_stdout}"
     );
     assert!(
@@ -502,7 +504,7 @@ fn omitted_paths_default_from_data_dir_and_partial_explicit_paths_require_storag
     );
     assert!(
         default_stdout
-            .contains("secondary_path = \"/var/lib/zinder/wallet-secondary/compat-lightwalletd\""),
+            .contains("secondary_path = \"/var/lib/zinder/wallet-secondary/lightwalletd\""),
         "{default_stdout}"
     );
 
@@ -525,7 +527,7 @@ fn omitted_paths_default_from_data_dir_and_partial_explicit_paths_require_storag
         derived_stdout.contains(&format!(
             "secondary_path = \"{}\"",
             derived_root
-                .join("canonical-secondary/compat-lightwalletd")
+                .join("canonical-secondary/lightwalletd")
                 .display()
         )),
         "{derived_stdout}"
@@ -597,7 +599,7 @@ fn donation_address_honors_file_env_flag_and_empty_override() -> eyre::Result<()
             .args(["--print-config", "--config"])
             .arg(&config_path);
         if let Some(environment) = environment {
-            command.env("ZINDER_COMPAT__DONATION_ADDRESS", environment);
+            command.env("ZINDER_LIGHTWALLETD__DONATION_ADDRESS", environment);
         }
         if let Some(flag) = flag {
             command.args(["--donation-address", flag]);
@@ -606,7 +608,7 @@ fn donation_address_honors_file_env_flag_and_empty_override() -> eyre::Result<()
         assert!(output.status.success(), "{output:?}");
         let printed: toml::Table = toml::from_str(&String::from_utf8(output.stdout)?)?;
         assert_eq!(
-            printed["compat"]
+            printed["lightwalletd"]
                 .get("donation_address")
                 .and_then(toml::Value::as_str),
             expected,
@@ -651,20 +653,20 @@ fn donation_address_rejects_malformed_oversized_and_wrong_network_inputs() -> ey
         let output = zinder_compat_command()
             .args(["--print-config", "--config"])
             .arg(&config_path)
-            .env("ZINDER_COMPAT__DONATION_ADDRESS", input)
+            .env("ZINDER_LIGHTWALLETD__DONATION_ADDRESS", input)
             .env("ZINDER_NETWORK__NAME", network)
             .output()?;
         assert!(!output.status.success(), "{output:?}");
         let stderr = String::from_utf8(output.stderr)?;
         assert!(
-            stderr.contains("compat.donation_address") && stderr.contains(message),
+            stderr.contains("lightwalletd.donation_address") && stderr.contains(message),
             "{stderr}"
         );
     }
     Ok(())
 }
 
-/// `--ping-very-insecure` and `ZINDER_COMPAT__PING_VERY_INSECURE` turn on
+/// `--ping-very-insecure` and `ZINDER_LIGHTWALLETD__PING_VERY_INSECURE` turn on
 /// `Ping`, matching the lightwalletd flag name.
 #[test]
 fn ping_very_insecure_is_enabled_by_flag_or_environment() -> eyre::Result<()> {
@@ -689,7 +691,7 @@ fn ping_very_insecure_is_enabled_by_flag_or_environment() -> eyre::Result<()> {
         .output()?;
     let by_environment = zinder_compat_command()
         .args(["--print-config", "--config", path_str(&config_path)?])
-        .env("ZINDER_COMPAT__PING_VERY_INSECURE", "true")
+        .env("ZINDER_LIGHTWALLETD__PING_VERY_INSECURE", "true")
         .output()?;
 
     for output in [by_flag, by_environment] {
@@ -718,9 +720,9 @@ fn tree_state_replay_wait_defaults_to_two_seconds_and_is_bounded() -> eyre::Resu
     let rendered = |wait_ms: Option<&str>| -> eyre::Result<std::process::Output> {
         let mut command = zinder_compat_command();
         command.args(["--print-config", "--config", path_str(&config_path)?]);
-        command.env_remove("ZINDER_COMPAT__TREE_STATE_REPLAY_WAIT_MS");
+        command.env_remove("ZINDER_LIGHTWALLETD__TREE_STATE_REPLAY_WAIT_MS");
         if let Some(wait_ms) = wait_ms {
-            command.env("ZINDER_COMPAT__TREE_STATE_REPLAY_WAIT_MS", wait_ms);
+            command.env("ZINDER_LIGHTWALLETD__TREE_STATE_REPLAY_WAIT_MS", wait_ms);
         }
         Ok(command.output()?)
     };
@@ -738,7 +740,7 @@ fn tree_state_replay_wait_defaults_to_two_seconds_and_is_bounded() -> eyre::Resu
     assert!(!too_long.status.success(), "{too_long:?}");
     let stderr = String::from_utf8(too_long.stderr)?;
     assert!(
-        stderr.contains("compat.tree_state_replay_wait_ms must not exceed 5000"),
+        stderr.contains("lightwalletd.tree_state_replay_wait_ms must not exceed 5000"),
         "{stderr}"
     );
     Ok(())
@@ -761,9 +763,12 @@ fn tree_state_replay_waiters_per_slot_default_to_64_and_are_bounded() -> eyre::R
     let rendered = |waiters: Option<&str>| -> eyre::Result<std::process::Output> {
         let mut command = zinder_compat_command();
         command.args(["--print-config", "--config", path_str(&config_path)?]);
-        command.env_remove("ZINDER_COMPAT__TREE_STATE_REPLAY_WAITERS_PER_SLOT");
+        command.env_remove("ZINDER_LIGHTWALLETD__TREE_STATE_REPLAY_WAITERS_PER_SLOT");
         if let Some(waiters) = waiters {
-            command.env("ZINDER_COMPAT__TREE_STATE_REPLAY_WAITERS_PER_SLOT", waiters);
+            command.env(
+                "ZINDER_LIGHTWALLETD__TREE_STATE_REPLAY_WAITERS_PER_SLOT",
+                waiters,
+            );
         }
         Ok(command.output()?)
     };
@@ -782,7 +787,7 @@ fn tree_state_replay_waiters_per_slot_default_to_64_and_are_bounded() -> eyre::R
         assert!(!output.status.success(), "{output:?}");
         let stderr = String::from_utf8(output.stderr)?;
         assert!(
-            stderr.contains("compat.tree_state_replay_waiters_per_slot must be in 1..=256"),
+            stderr.contains("lightwalletd.tree_state_replay_waiters_per_slot must be in 1..=256"),
             "{stderr}"
         );
     }
@@ -867,10 +872,10 @@ fn forwarded_read_settings_default_and_are_bounded() -> eyre::Result<()> {
         let mut command = zinder_compat_command();
         command.args(["--print-config", "--config", path_str(&config_path)?]);
         for (suffix, ..) in FORWARDED_READ_SETTINGS {
-            command.env_remove(format!("ZINDER_COMPAT__{suffix}"));
+            command.env_remove(format!("ZINDER_LIGHTWALLETD__{suffix}"));
         }
         if let Some(value) = value {
-            command.env(format!("ZINDER_COMPAT__{variable}"), value);
+            command.env(format!("ZINDER_LIGHTWALLETD__{variable}"), value);
         }
         Ok(command.output()?)
     };
@@ -885,7 +890,7 @@ fn forwarded_read_settings_default_and_are_bounded() -> eyre::Result<()> {
         assert!(!output.status.success(), "{output:?}");
         let stderr = String::from_utf8(output.stderr)?;
         assert!(
-            stderr.contains(&format!("compat.{key} must be in")),
+            stderr.contains(&format!("lightwalletd.{key} must be in")),
             "{stderr}"
         );
     }
@@ -913,9 +918,9 @@ fn stale_tip_limit_defaults_to_25_minutes_and_is_bounded() -> eyre::Result<()> {
         let mut command = zinder_compat_command();
         command.args(["--print-config", "--config", path_str(&config_path)?]);
         command.args(["--network", network]);
-        command.env_remove("ZINDER_COMPAT__STALE_TIP_LIMIT_MS");
+        command.env_remove("ZINDER_LIGHTWALLETD__STALE_TIP_LIMIT_MS");
         if let Some(limit_ms) = limit_ms {
-            command.env("ZINDER_COMPAT__STALE_TIP_LIMIT_MS", limit_ms);
+            command.env("ZINDER_LIGHTWALLETD__STALE_TIP_LIMIT_MS", limit_ms);
         }
         Ok(command.output()?)
     };
@@ -939,7 +944,7 @@ fn stale_tip_limit_defaults_to_25_minutes_and_is_bounded() -> eyre::Result<()> {
     assert!(!too_short.status.success(), "{too_short:?}");
     let stderr = String::from_utf8(too_short.stderr)?;
     assert!(
-        stderr.contains("compat.stale_tip_limit_ms must be 0 or at least 300000"),
+        stderr.contains("lightwalletd.stale_tip_limit_ms must be 0 or at least 300000"),
         "{stderr}"
     );
     Ok(())
@@ -978,7 +983,8 @@ fn tip_wait_defaults_to_three_seconds_two_blocks_and_256_waiters() -> eyre::Resu
     assert!(stdout.contains("tip_wait_max_blocks = 2"), "{stdout}");
     assert!(stdout.contains("tip_wait_max_waiters = 256"), "{stdout}");
 
-    let disabled = print_config_with_env(&config_path, &[("ZINDER_COMPAT__TIP_WAIT_MS", "0")])?;
+    let disabled =
+        print_config_with_env(&config_path, &[("ZINDER_LIGHTWALLETD__TIP_WAIT_MS", "0")])?;
     assert!(disabled.status.success(), "{disabled:?}");
     let stdout = String::from_utf8(disabled.stdout)?;
     assert!(stdout.contains("tip_wait_ms = 0"), "{stdout}");
@@ -986,9 +992,9 @@ fn tip_wait_defaults_to_three_seconds_two_blocks_and_256_waiters() -> eyre::Resu
     let raised = print_config_with_env(
         &config_path,
         &[
-            ("ZINDER_COMPAT__TIP_WAIT_MS", "60000"),
-            ("ZINDER_COMPAT__TIP_WAIT_MAX_BLOCKS", "1000"),
-            ("ZINDER_COMPAT__TIP_WAIT_MAX_WAITERS", "4096"),
+            ("ZINDER_LIGHTWALLETD__TIP_WAIT_MS", "60000"),
+            ("ZINDER_LIGHTWALLETD__TIP_WAIT_MAX_BLOCKS", "1000"),
+            ("ZINDER_LIGHTWALLETD__TIP_WAIT_MAX_WAITERS", "4096"),
         ],
     )?;
     assert!(raised.status.success(), "{raised:?}");
@@ -1018,13 +1024,13 @@ fn tip_wait_shorter_than_two_catchup_intervals_is_rejected() -> eyre::Result<()>
         &config_path,
         &[
             ("ZINDER_STORAGE__SECONDARY_CATCHUP_INTERVAL_MS", "1000"),
-            ("ZINDER_COMPAT__TIP_WAIT_MS", "1999"),
+            ("ZINDER_LIGHTWALLETD__TIP_WAIT_MS", "1999"),
         ],
     )?;
     assert!(!too_short.status.success(), "{too_short:?}");
     let stderr = String::from_utf8(too_short.stderr)?;
     assert!(
-        stderr.contains("compat.tip_wait_ms must be 0 or at least twice")
+        stderr.contains("lightwalletd.tip_wait_ms must be 0 or at least twice")
             && stderr.contains("storage.secondary_catchup_interval_ms (2000)"),
         "{stderr}"
     );
@@ -1033,7 +1039,7 @@ fn tip_wait_shorter_than_two_catchup_intervals_is_rejected() -> eyre::Result<()>
         &config_path,
         &[
             ("ZINDER_STORAGE__SECONDARY_CATCHUP_INTERVAL_MS", "1000"),
-            ("ZINDER_COMPAT__TIP_WAIT_MS", "2000"),
+            ("ZINDER_LIGHTWALLETD__TIP_WAIT_MS", "2000"),
         ],
     )?;
     assert!(boundary.status.success(), "{boundary:?}");
@@ -1053,7 +1059,7 @@ fn tip_wait_shorter_than_two_catchup_intervals_is_rejected() -> eyre::Result<()>
         &config_path,
         &[
             ("ZINDER_STORAGE__SECONDARY_CATCHUP_INTERVAL_MS", "2000"),
-            ("ZINDER_COMPAT__TIP_WAIT_MS", "0"),
+            ("ZINDER_LIGHTWALLETD__TIP_WAIT_MS", "0"),
         ],
     )?;
     assert!(
@@ -1078,12 +1084,12 @@ fn tip_wait_blocks_and_waiters_of_zero_are_rejected() -> eyre::Result<()> {
 
     for (variable, message) in [
         (
-            "ZINDER_COMPAT__TIP_WAIT_MAX_BLOCKS",
-            "compat.tip_wait_max_blocks must be at least 1",
+            "ZINDER_LIGHTWALLETD__TIP_WAIT_MAX_BLOCKS",
+            "lightwalletd.tip_wait_max_blocks must be at least 1",
         ),
         (
-            "ZINDER_COMPAT__TIP_WAIT_MAX_WAITERS",
-            "compat.tip_wait_max_waiters must be at least 1",
+            "ZINDER_LIGHTWALLETD__TIP_WAIT_MAX_WAITERS",
+            "lightwalletd.tip_wait_max_waiters must be at least 1",
         ),
     ] {
         let output = print_config_with_env(&config_path, &[(variable, "0")])?;
@@ -1116,9 +1122,9 @@ fn light_wallet_accepts_the_tip_wait() -> eyre::Result<()> {
     let configured = print_config_with_env(
         &config_path,
         &[
-            ("ZINDER_COMPAT__TIP_WAIT_MS", "5000"),
-            ("ZINDER_COMPAT__TIP_WAIT_MAX_BLOCKS", "3"),
-            ("ZINDER_COMPAT__TIP_WAIT_MAX_WAITERS", "8"),
+            ("ZINDER_LIGHTWALLETD__TIP_WAIT_MS", "5000"),
+            ("ZINDER_LIGHTWALLETD__TIP_WAIT_MAX_BLOCKS", "3"),
+            ("ZINDER_LIGHTWALLETD__TIP_WAIT_MAX_WAITERS", "8"),
         ],
     )?;
     assert!(configured.status.success(), "{configured:?}");
@@ -1144,7 +1150,7 @@ fn block_range_stream_limit_outside_its_range_is_rejected() -> eyre::Result<()> 
                 ))
             },
             &[],
-            "compat.max_concurrent_block_range_streams must be between 1 and 65536",
+            "lightwalletd.max_concurrent_block_range_streams must be between 1 and 65536",
         )?;
     }
     Ok(())
@@ -1174,7 +1180,7 @@ secondary_path = "{}"
 [wallet]
 path = "{}"
 
-[compat]
+[lightwalletd]
 listen_addr = "127.0.0.1:9067"
 "#,
                 path_str(&root.join("compat-missing-wallet-secondary-store"))?,
@@ -1335,7 +1341,7 @@ secondary_path = "{}"
 path = "{}"
 secondary_path = "{}"
 
-[compat]
+[lightwalletd]
 listen_addr = "127.0.0.1:9067"
 "#,
         path_str(storage_path)?,
@@ -1357,7 +1363,7 @@ secondary_path = "{}"
 [node]
 json_rpc_addr = "http://127.0.0.1:1"
 
-[compat]
+[lightwalletd]
 serving = "light-wallet"
 listen_addr = "127.0.0.1:9067"
 "#,
@@ -1387,7 +1393,7 @@ secondary_path = "{}"
 [wallet.rocksdb]
 block_cache_bytes = 134217728
 
-[compat]
+[lightwalletd]
 listen_addr = "127.0.0.1:9067"
 "#,
         path_str(storage_path)?,
@@ -1415,7 +1421,7 @@ secondary_path = "{}"
 path = "{}"
 secondary_path = "{}"
 
-[compat]
+[lightwalletd]
 listen_addr = "127.0.0.1:9067"
 
 [node]
@@ -1445,7 +1451,7 @@ path = "{}"
 path = "{}"
 secondary_path = "{}"
 
-[compat]
+[lightwalletd]
 listen_addr = "127.0.0.1:9067"
 "#,
         path_str(storage_path)?,
@@ -1455,7 +1461,7 @@ listen_addr = "127.0.0.1:9067"
 }
 
 fn zinder_compat_command() -> Command {
-    crate::common::zinder_role_command("compat-lightwalletd")
+    crate::common::zinder_role_command("lightwalletd")
 }
 
 fn path_str(path: &Path) -> eyre::Result<&str> {
@@ -1492,9 +1498,9 @@ async fn wallet_profiles_refuse_checkpointed_canonical_history() -> eyre::Result
             .reorg_policy()
             .reorg_window_blocks();
         let directory = tempfile::tempdir()?;
-        let mut command = crate::common::zinder_role_tokio_command("compat-lightwalletd");
+        let mut command = crate::common::zinder_role_tokio_command("lightwalletd");
         command
-            .env("ZINDER_DEPLOYMENT__PROFILE", profile)
+            .env("ZINDER_DEPLOYMENT__PRESET", profile)
             .env("ZINDER_NETWORK__NAME", "zcash-regtest")
             .env("ZINDER_STORAGE__PATH", writer.canonical_primary_path())
             .env(
@@ -1509,7 +1515,7 @@ async fn wallet_profiles_refuse_checkpointed_canonical_history() -> eyre::Result
             .env("ZINDER_INGEST_CONTROL__ADDR", control.endpoint())
             .env("ZINDER_NODE__JSON_RPC_ADDR", "http://127.0.0.1:1")
             .env(
-                "ZINDER_COMPAT__REORG_WINDOW_BLOCKS",
+                "ZINDER_LIGHTWALLETD__REORG_WINDOW_BLOCKS",
                 reorg_window.to_string(),
             )
             .kill_on_drop(true);
@@ -1536,7 +1542,7 @@ fn inline_ingest_control_bearer_token_is_accepted_and_redacted() -> eyre::Result
             "ZINDER_INGEST_CONTROL__BEARER_TOKEN",
             "compat-inline-secret",
         )
-        .env("ZINDER_PROJECTOR__REORG_WINDOW_BLOCKS", "100")
+        .env("ZINDER_WALLET_PROJECTOR__REORG_WINDOW_BLOCKS", "100")
         .output()?;
     assert!(default_output.status.success(), "{default_output:?}");
     let stdout = String::from_utf8(default_output.stdout)?;
@@ -1580,7 +1586,7 @@ fn the_ohttp_gateway_profile_resolves_and_redacts_its_trusted_aggregators() -> e
     let stdout = String::from_utf8(output.stdout)?;
     assert!(!stdout.contains("10.0.0.20"), "{stdout}");
     let printed: toml::Table = toml::from_str(&stdout)?;
-    let compat = &printed["compat"];
+    let compat = &printed["lightwalletd"];
     assert_eq!(compat["listen_addr"].as_str(), Some("10.0.0.10:9067"));
     assert!(compat.get("tls").is_none(), "{stdout}");
     assert!(compat.get("response_compression").is_none(), "{stdout}");
@@ -1635,23 +1641,23 @@ fn trusted_aggregators_refuse_forwarded_client_addresses_and_built_in_tls() -> e
     let key = certified.signing_key.serialize_pem();
     for (settings, expected) in [
         (
-            vec![("ZINDER_COMPAT__TRUST_PROXY_CLIENT_ADDRESS", "true")],
-            "compat.range_admission.trusted_aggregator_cidrs cannot be combined with \
-             compat.trust_proxy_client_address",
+            vec![("ZINDER_LIGHTWALLETD__TRUST_PROXY_CLIENT_ADDRESS", "true")],
+            "lightwalletd.range_admission.trusted_aggregator_cidrs cannot be combined with \
+             lightwalletd.trust_proxy_client_address",
         ),
         (
             vec![
-                ("ZINDER_COMPAT__TLS__CERT_PEM", certificate.as_str()),
-                ("ZINDER_COMPAT__TLS__KEY_PEM", key.as_str()),
+                ("ZINDER_LIGHTWALLETD__TLS__CERT_PEM", certificate.as_str()),
+                ("ZINDER_LIGHTWALLETD__TLS__KEY_PEM", key.as_str()),
             ],
-            "compat.range_admission.trusted_aggregator_cidrs cannot be combined with compat.tls",
+            "lightwalletd.range_admission.trusted_aggregator_cidrs cannot be combined with lightwalletd.tls",
         ),
     ] {
         let output = zinder_compat_command()
             .args(["--print-config", "--config"])
             .arg(&config_path)
             .env(
-                "ZINDER_COMPAT__RANGE_ADMISSION__TRUSTED_AGGREGATOR_CIDRS",
+                "ZINDER_LIGHTWALLETD__RANGE_ADMISSION__TRUSTED_AGGREGATOR_CIDRS",
                 "10.0.0.20/32",
             )
             .envs(settings)

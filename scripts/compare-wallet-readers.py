@@ -87,23 +87,6 @@ def reader_ports():
         return grpc.getsockname()[1], ops.getsockname()[1]
 
 
-_UNIFIED_READER_CAPABLE = {}
-
-
-def reader_command(binary, environment):
-    key = str(binary)
-    if key not in _UNIFIED_READER_CAPABLE:
-        probe = subprocess.run(
-            [key, "run", "compat-lightwalletd", "--help"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=environment,
-            check=False,
-        )
-        _UNIFIED_READER_CAPABLE[key] = probe.returncode == 0
-    return [binary, "run", "compat-lightwalletd"] if _UNIFIED_READER_CAPABLE[key] else [binary]
-
-
 def start_reader(stack, name, binary, scratch, evidence, ready, environment, cpu_list):
     grpc, ops = reader_ports()
     config = scratch / f"{name}.toml"
@@ -115,7 +98,7 @@ secondary_path = {json.dumps(str(scratch / (name + '-secondary')))}
 raw_blob_policy = {json.dumps(ready['raw_blob_retention'])}
 [ingest_control]
 addr = {json.dumps(ready['control_endpoint'])}
-[compat]
+[lightwalletd]
 listen_addr = "127.0.0.1:{grpc}"
 reorg_window_blocks = {int(ready['reorg_window'])}
 stale_tip_limit_ms = 0
@@ -127,8 +110,7 @@ listen_addr = "127.0.0.1:{ops}"
 [security]
 allow_public_bind = false
 """, encoding="utf-8")
-    reader_cmd = reader_command(binary, environment)
-    process = start(stack, ["taskset", "-c", cpu_list, *reader_cmd, "--config", config],
+    process = start(stack, ["taskset", "-c", cpu_list, binary, "run", "lightwalletd", "--config", config],
                     evidence / f"{name}.log", environment)
     wait_ready(lambda: ready_url(f"http://127.0.0.1:{ops}/readyz"), process, name)
     return {"endpoint": f"http://127.0.0.1:{grpc}", "pid": str(process.pid),
@@ -234,8 +216,8 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", required=True, help="baseline zinder (or legacy zinder-compat-lightwalletd) binary")
-    parser.add_argument("--candidate", required=True, help="candidate zinder (or legacy zinder-compat-lightwalletd) binary")
+    parser.add_argument("--baseline", required=True, help="baseline zinder binary")
+    parser.add_argument("--candidate", required=True, help="candidate zinder binary")
     parser.add_argument("--bench", default="zinder-bench", help="benchmark client")
     parser.add_argument("--writer", default="wallet-reader-fixture", help="fixture writer example")
     parser.add_argument("--output", required=True, type=Path, help="new directory for reports and raw observations")

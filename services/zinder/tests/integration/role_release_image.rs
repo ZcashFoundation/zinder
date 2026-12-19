@@ -9,11 +9,11 @@ struct RoleReleaseConfigCase {
 
 const HEALTHCHECK_ROLES: &[&str] = &[
     "ingest",
-    "projector",
-    "materializer",
+    "wallet-projector",
+    "explorer-materializer",
     "query",
-    "compat-lightwalletd",
-    "explorer",
+    "lightwalletd",
+    "explorer-query",
 ];
 
 const RELEASE_CONFIG_CASES: &[RoleReleaseConfigCase] = &[
@@ -26,12 +26,12 @@ const RELEASE_CONFIG_CASES: &[RoleReleaseConfigCase] = &[
         ],
     },
     RoleReleaseConfigCase {
-        role: "projector",
+        role: "wallet-projector",
         listeners: &[("ops", "[::]:9110")],
         required_env: &[("ZINDER_NETWORK__NAME", "zcash-regtest")],
     },
     RoleReleaseConfigCase {
-        role: "materializer",
+        role: "explorer-materializer",
         listeners: &[("ops", "[::]:9111")],
         required_env: &[("ZINDER_NETWORK__NAME", "zcash-regtest")],
     },
@@ -53,8 +53,8 @@ const RELEASE_CONFIG_CASES: &[RoleReleaseConfigCase] = &[
         ],
     },
     RoleReleaseConfigCase {
-        role: "compat-lightwalletd",
-        listeners: &[("ops", "[::]:9107"), ("compat", "[::]:9067")],
+        role: "lightwalletd",
+        listeners: &[("ops", "[::]:9107"), ("lightwalletd", "[::]:9067")],
         required_env: &[
             ("ZINDER_NETWORK__NAME", "zcash-regtest"),
             ("ZINDER_STORAGE__PATH", "/var/lib/zinder/canonical"),
@@ -70,12 +70,12 @@ const RELEASE_CONFIG_CASES: &[RoleReleaseConfigCase] = &[
         ],
     },
     RoleReleaseConfigCase {
-        role: "explorer",
-        listeners: &[("ops", "[::]:9069"), ("explorer", "[::]:9068")],
+        role: "explorer-query",
+        listeners: &[("ops", "[::]:9069"), ("explorer_query", "[::]:9068")],
         required_env: &[("ZINDER_NETWORK__NAME", "zcash-regtest")],
     },
     RoleReleaseConfigCase {
-        role: "compat-cipherscan",
+        role: "cipherscan",
         listeners: &[("ops", "[::]:9108"), ("cipherscan", "[::]:9070")],
         required_env: &[("ZINDER_NETWORK__NAME", "zcash-regtest")],
     },

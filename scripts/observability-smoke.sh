@@ -554,7 +554,7 @@ secondary_path = "${projector_canonical_secondary_path}"
 [wallet]
 path = "${wallet_path}"
 
-[projector]
+[wallet_projector]
 reorg_window_blocks = 100
 
 [ingest_control]
@@ -620,7 +620,7 @@ secondary_path = "${compat_wallet_secondary_path}"
 [ingest_control]
 addr = "http://${INGEST_CONTROL_ADDR}"
 
-[compat]
+[lightwalletd]
 listen_addr = "${COMPAT_GRPC_ADDR}"
 
 [ops]
@@ -644,9 +644,9 @@ EOF
 service_executable() {
   case "$1" in
     zinder-ingest) printf '%s' "${ROOT_DIR}/target/debug/zinder run ingest" ;;
-    zinder-projector) printf '%s' "${ROOT_DIR}/target/debug/zinder run projector" ;;
+    zinder-projector) printf '%s' "${ROOT_DIR}/target/debug/zinder run wallet-projector" ;;
     zinder-query) printf '%s' "${ROOT_DIR}/target/debug/zinder run query" ;;
-    zinder-compat-lightwalletd) printf '%s' "${ROOT_DIR}/target/debug/zinder run compat-lightwalletd" ;;
+    zinder-compat-lightwalletd) printf '%s' "${ROOT_DIR}/target/debug/zinder run lightwalletd" ;;
     *) return 1 ;;
   esac
 }
@@ -797,7 +797,7 @@ start_service() {
       ;;
     zinder-projector)
       start_process zinder-projector \
-        "${ROOT_DIR}/target/debug/zinder" run projector \
+        "${ROOT_DIR}/target/debug/zinder" run wallet-projector \
         --config "$PROJECTOR_CONFIG" \
         --ops-listen-addr "$PROJECTOR_OPS_ADDR"
       ;;
@@ -809,7 +809,7 @@ start_service() {
       ;;
     zinder-compat-lightwalletd)
       start_process zinder-compat-lightwalletd \
-        "${ROOT_DIR}/target/debug/zinder" run compat-lightwalletd \
+        "${ROOT_DIR}/target/debug/zinder" run lightwalletd \
         --config "$COMPAT_CONFIG" \
         --ops-listen-addr "$COMPAT_OPS_ADDR"
       ;;
@@ -1387,11 +1387,11 @@ snapshot() {
   print_query_summary "materialized-view replay effective batch" 'zinder_materialized_view_replay_effective_batch_blocks'
   print_query_summary "ingest live appends" 'sum by (service) (zinder_ingest_canonical_live_appends_total)'
   print_query_summary "ingest writer progress" 'zinder_ingest_canonical_chain_epoch'
-  print_query_summary "compat wallet-serving pair publications" 'zinder_wallet_serving_pair_publisher_publications_total{service="zinder-compat-lightwalletd"}'
-  print_query_summary "compat wallet-serving pair convergence" 'sum by (outcome) (zinder_wallet_serving_pair_publisher_convergence_total{service="zinder-compat-lightwalletd"})'
-  print_query_summary "compat wallet-serving pair replica lag" 'zinder_wallet_serving_pair_publisher_replica_lag_chain_epochs{service="zinder-compat-lightwalletd"}'
-  print_query_summary "compat writer-status requests" 'sum by (status) (zinder_wallet_serving_writer_status_total{service="zinder-compat-lightwalletd"})'
-  print_query_summary "compat writer-status available" 'zinder_wallet_serving_writer_status_available{service="zinder-compat-lightwalletd"}'
+  print_query_summary "compat wallet-serving pair publications" 'zinder_wallet_serving_pair_publisher_publications_total{service="lightwalletd"}'
+  print_query_summary "compat wallet-serving pair convergence" 'sum by (outcome) (zinder_wallet_serving_pair_publisher_convergence_total{service="lightwalletd"})'
+  print_query_summary "compat wallet-serving pair replica lag" 'zinder_wallet_serving_pair_publisher_replica_lag_chain_epochs{service="lightwalletd"}'
+  print_query_summary "compat writer-status requests" 'sum by (status) (zinder_wallet_serving_writer_status_total{service="lightwalletd"})'
+  print_query_summary "compat writer-status available" 'zinder_wallet_serving_writer_status_available{service="lightwalletd"}'
   print_query_summary "node rpc p95" 'histogram_quantile(0.95, sum by (le, method) (rate(zinder_node_request_duration_seconds_bucket[15m])))'
   print_query_summary "rocksdb properties" 'zinder_store_rocksdb_property'
 }
@@ -1541,8 +1541,8 @@ write_readiness_report() {
   report_materialized_view_replay_caught_up="$(prometheus_max_value 'max(zinder_materialized_view_replay_caught_up)')"
   report_memory_pressure_ratio="$(prometheus_max_value 'max(zinder_ingest_memory_pressure_ratio)')"
   report_node_rpc_p95_seconds="$(prometheus_max_value 'max(histogram_quantile(0.95, sum by (le, method) (rate(zinder_node_request_duration_seconds_bucket[15m]))))')"
-  report_compat_wallet_serving_pair_publisher_publication_count="$(prometheus_max_value 'sum(zinder_wallet_serving_pair_publisher_publications_total{service="zinder-compat-lightwalletd"})')"
-  report_compat_wallet_serving_pair_publisher_replica_lag_chain_epochs="$(prometheus_max_value 'max(zinder_wallet_serving_pair_publisher_replica_lag_chain_epochs{service="zinder-compat-lightwalletd"})')"
+  report_compat_wallet_serving_pair_publisher_publication_count="$(prometheus_max_value 'sum(zinder_wallet_serving_pair_publisher_publications_total{service="lightwalletd"})')"
+  report_compat_wallet_serving_pair_publisher_replica_lag_chain_epochs="$(prometheus_max_value 'max(zinder_wallet_serving_pair_publisher_replica_lag_chain_epochs{service="lightwalletd"})')"
   report_rocksdb_pending_compaction_bytes="$(prometheus_max_value 'max(zinder_store_rocksdb_property{property="rocksdb.estimate-pending-compaction-bytes"})')"
   report_rocksdb_running_compactions="$(prometheus_max_value 'max(zinder_store_rocksdb_property{property="rocksdb.num-running-compactions"})')"
   report_rocksdb_property_samples="$(prometheus_sample_count 'zinder_store_rocksdb_property')"
@@ -1887,8 +1887,8 @@ run_stack() {
 
   wait_prometheus_samples "target scrape status" "zinder:target_scrape_status{stack=\"${PROMETHEUS_STACK_LABEL}\"}" 45 || true
   wait_prometheus_samples "readiness metric" 'zinder_readiness_state' 45 || true
-  wait_prometheus_samples "compat wallet-serving-pair publication metric" 'zinder_wallet_serving_pair_publisher_publications_total{service="zinder-compat-lightwalletd"}' 45 || true
-  wait_prometheus_samples "compat wallet-serving-pair convergence metric" 'zinder_wallet_serving_pair_publisher_convergence_total{service="zinder-compat-lightwalletd"}' 45 || true
+  wait_prometheus_samples "compat wallet-serving-pair publication metric" 'zinder_wallet_serving_pair_publisher_publications_total{service="lightwalletd"}' 45 || true
+  wait_prometheus_samples "compat wallet-serving-pair convergence metric" 'zinder_wallet_serving_pair_publisher_convergence_total{service="lightwalletd"}' 45 || true
   wait_prometheus_samples "rocksdb property metric" 'zinder_store_rocksdb_property' 45 || true
   wait_prometheus_samples "ingest commit metric" 'zinder_ingest_canonical_live_appends_total' 45 || true
   wait_prometheus_samples "ingest writer progress metric" 'zinder_ingest_canonical_chain_epoch' 45 || true

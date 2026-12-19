@@ -1,6 +1,6 @@
 //! The gRPC server that every public Zinder listener serves with.
 //!
-//! `zinder-query`, `zinder-compat-lightwalletd`, and `zinder-explorer` accept
+//! `zinder-query`, `zinder-lightwalletd`, and `zinder-explorer-query` accept
 //! connections from clients Zinder does not control. [`public_grpc_server`]
 //! gives them one transport policy:
 //!

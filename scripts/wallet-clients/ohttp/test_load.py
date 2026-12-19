@@ -260,7 +260,7 @@ class CounterDeltas(unittest.TestCase):
             self.assertNotIn(hidden, text)
 
     def test_stale_tip_refusals_keep_reader_method_labels(self):
-        metric = 'zinder_compat_stale_tip_refusals_total'
+        metric = 'zinder_lightwalletd_stale_tip_refusals_total'
         route = Route([done(i) for i in range(32)], bumps=(
             (OPS[0], sample(metric, 3, method='get_latest_block')),
             (OPS[0], sample(metric, 2, method='get_lightd_info')),

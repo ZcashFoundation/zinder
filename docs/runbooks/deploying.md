@@ -45,14 +45,14 @@ Both ports listen on this computer only. To serve another device, [set up TLS](e
 
 ### Connect a browser wallet
 
-Set `ZINDER_COMPAT__CORS_ORIGINS` to the wallet’s exact origin, including the port if it uses one, before starting Zinder. For example, run `export ZINDER_COMPAT__CORS_ORIGINS=https://wallet.example.org` in the first terminal. Then [configure TLS and check the browser request](exposing-over-tls.md#enable-browser-clients).
+Set `ZINDER_LIGHTWALLETD__CORS_ORIGINS` to the wallet’s exact origin, including the port if it uses one, before starting Zinder. For example, run `export ZINDER_LIGHTWALLETD__CORS_ORIGINS=https://wallet.example.org` in the first terminal. Then [configure TLS and check the browser request](exposing-over-tls.md#enable-browser-clients).
 
 <a id="choose-a-profile"></a>
 <a id="step-1-choose-a-preset"></a>
 
 ## Choose a preset
 
-Set `--preset` on the command line or `ZINDER_DEPLOYMENT__PROFILE` in the environment. Check [your wallet’s requirements](#which-wallets-an-endpoint-can-serve) before the first sync.
+Set `--preset` on the command line or `ZINDER_DEPLOYMENT__PRESET` in the environment. Check [your wallet’s requirements](#which-wallets-an-endpoint-can-serve) before the first sync.
 
 | On one host with RocksDB | What you get |
 | --- | --- |
@@ -150,7 +150,7 @@ The [Zebra](https://perf.zinder.zfnd.org/data/build.csv) and [Zakura](https://pe
 
 For `wallet` on separate volumes, allow at least 79 GB for the wallet store and its temporary files. The projector creates `<wallet path>.projection-load-staging` beside the wallet store and removes it when construction completes.
 
-Sample disk use throughout the build. The [`wallet_projection_construction_complete`](../reference/metrics.md#structured-logs) event sums each sorter’s peak in `peak_temporary_file_bytes`. These peaks may occur at different times and exclude the stores and staged SST files. The `projector.build.max_temporary_file_bytes_per_sorter` limit applies to one sorter, and several can run at once.
+Sample disk use throughout the build. The [`wallet_projection_construction_complete`](../reference/metrics.md#structured-logs) event sums each sorter’s peak in `peak_temporary_file_bytes`. These peaks may occur at different times and exclude the stores and staged SST files. The `wallet_projector.build.max_temporary_file_bytes_per_sorter` limit applies to one sorter, and several can run at once.
 
 </details>
 
@@ -171,12 +171,12 @@ In `deploy/docker-compose.yml`, `zinder-index` (`zinder index`) writes the canon
 | --- | --- | --- | --- |
 | `zinder serve` ops | Supervisor `/healthz`, `/readyz`, `/metrics` | `9108` | Default ops listener for `zinder serve` |
 | `zinder index` ops | Writer supervisor `/healthz`, `/readyz`, `/metrics` | `9105` | Default ops listener for `zinder index` (and standalone `zinder-ingest`) |
-| `zinder-compat-lightwalletd` | lightwalletd `CompactTxStreamer` gRPC + gRPC-Web | `9067` | All presets |
+| `zinder-lightwalletd` | lightwalletd `CompactTxStreamer` gRPC + gRPC-Web | `9067` | All presets |
 | `zinder-query` | [Native gRPC](../reference/integration-surfaces.md#match-your-client-to-the-server) | `9102` | `wallet` and `explorer` presets |
-| `zinder-explorer` | `ExplorerQuery` gRPC | `9068` | `explorer` preset |
-| `zinder-compat-cipherscan` | Cipherscan-compatible REST & WebSocket | `9070` | `explorer` preset |
+| `zinder-explorer-query` | `ExplorerQuery` gRPC | `9068` | `explorer` preset |
+| `zinder-cipherscan` | Cipherscan-compatible REST & WebSocket | `9070` | `explorer` preset |
 
-When running individual roles directly via `zinder run <role>`, per-role standalone ops defaults remain `9105` (`ingest`), `9110` (`projector`), `9106` (`query`), `9107` (`compat-lightwalletd`), `9069` (`explorer`), `9108` (`compat-cipherscan`), and `9111` (`materializer`). The serving gRPC ports also serve `grpc.health.v1.Health` ([gRPC health](../reference/readiness.md#grpc-health)).
+When running individual roles directly via `zinder run <role>`, per-role standalone ops defaults remain `9105` (`ingest`), `9110` (`wallet-projector`), `9106` (`query`), `9107` (`lightwalletd`), `9069` (`explorer-query`), `9108` (`cipherscan`), and `9111` (`explorer-materializer`). The serving gRPC ports also serve `grpc.health.v1.Health` ([gRPC health](../reference/readiness.md#grpc-health)).
 
 These are the **Mainnet** ports. The shipped Compose env files add `+10000` on Testnet (for example, `19067`, `19068`, `19070`, `19102`, `19105`, and `19108`) and `+20000` on Regtest, and bind all six published ports to host loopback (`127.0.0.1`) only.
 
@@ -222,7 +222,7 @@ Use this path to connect Zinder to an **existing, synced Testnet node**. You nee
    head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' | sudo install -o root -g 10001 -m 0440 /dev/stdin /etc/zinder/control-secrets/checkpoint.token
    ```
 
-4. **Pull the signed image and start Zinder.** Add `-portable` to the tag for baseline x86-64. Keep `--no-build` to use the published image. The default profile is `wallet`. To change it, set `ZINDER_DEPLOYMENT__PROFILE` in the matching `zinder.env`. The optional `--profile observability` adds Prometheus on `19095` and Grafana on `13002`.
+4. **Pull the signed image and start Zinder.** Add `-portable` to the tag for baseline x86-64. Keep `--no-build` to use the published image. The default profile is `wallet`. To change it, set `ZINDER_DEPLOYMENT__PRESET` in the matching `zinder.env`. The optional `--profile observability` adds Prometheus on `19095` and Grafana on `13002`.
 
    ```bash
    export DEPLOY_VERSION=vX.Y.Z
@@ -302,7 +302,7 @@ A wallet-facing endpoint keeps all history from block 1, never a checkpoint star
 Check the start of the history before serving wallets.
 
 - Ingest rejects `ingest.run_overrides.checkpoint_height` and refuses an existing store whose history starts after block 1.
-- The wallet-facing readers, `zinder-query` and `zinder-compat-lightwalletd`, refuse to serve a store that starts later.
+- The wallet-facing readers, `zinder-query` and `zinder-lightwalletd`, refuse to serve a store that starts later.
 - Edge-snapshot bootstrap refuses a snapshot whose first retained block is above block 1. Bootstrap only from a snapshot whose history starts at block 1.
 
 Following the chain cannot repair omitted history, so rebuild the store. [ADR-0014](../adrs/0014-consumer-neutral-wallet-data-plane.md) decision 3 records this contract. Only a hand-configured deployment with no preset can open a checkpointed store, and it is not wallet-facing.

@@ -875,7 +875,7 @@ async fn a_deployment_without_a_wallet_store_leaves_the_wallet_schema_alone() ->
             let mut zinder = inspection.command(&inspection.reader_url);
             zinder.env("ZINDER_WALLET__POSTGRES__SCHEMA", inspection.schema());
             if let Some(profile) = profile {
-                zinder.env("ZINDER_DEPLOYMENT__PROFILE", profile);
+                zinder.env("ZINDER_DEPLOYMENT__PRESET", profile);
             }
             if let Some(migrate_url) = migrate_url {
                 zinder.env("ZINDER_STORAGE__POSTGRES__MIGRATE_URL", migrate_url);

@@ -9,7 +9,7 @@ use std::panic::catch_unwind;
 use clap::{Arg, CommandFactory, Parser, error::ErrorKind};
 use zinder::cli::{Cli, Command, PirCommand};
 use zinder_core::Network;
-use zinder_projector::runtime::recovery::RecoveryCommand;
+use zinder_wallet_projector::runtime::recovery::RecoveryCommand;
 
 const ARCHIVE: &str = "/var/lib/zinder-backups/nightly";
 const MANIFEST_SHA256: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
@@ -264,12 +264,12 @@ fn global_arguments_keep_one_value_type_in_every_subcommand() {
     for command in [
         Cli::command(),
         zinder_ingest::runtime::Cli::command(),
-        zinder_projector::runtime::Cli::command(),
-        zinder_materializer::runtime::Cli::command(),
+        zinder_wallet_projector::runtime::Cli::command(),
+        zinder_explorer_views::runtime::Cli::command(),
         zinder_query::runtime::Cli::command(),
-        zinder_compat_lightwalletd::runtime::Cli::command(),
-        zinder_explorer::runtime::Cli::command(),
-        zinder_compat_cipherscan::runtime::Cli::command(),
+        zinder_lightwalletd::runtime::Cli::command(),
+        zinder_explorer_query::runtime::Cli::command(),
+        zinder_cipherscan::runtime::Cli::command(),
     ] {
         let conflicts = global_argument_type_conflicts(&command);
         assert!(conflicts.is_empty(), "{conflicts:#?}");

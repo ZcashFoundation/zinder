@@ -1,6 +1,6 @@
 name: parity-compat
 
-# T3 (live) fixed-fence parity diff between Zinder's `zinder-compat-lightwalletd`
+# T3 (live) fixed-fence parity diff between Zinder's `zinder-lightwalletd`
 # and the pinned upstream `electriccoinco/lightwalletd` v0.7.0 Go reference,
 # both pointed at the same pinned regtest node. One leg runs against Zebra 8.0.1
 # and one against Zakura 1.10.2; both legs must pass on a release commit. Each
@@ -10,8 +10,8 @@ name: parity-compat
 # a Zebra leg loads the NU8 chain fixture and runs the differential suite
 # over its post-quantum, NSM, and lockbox blocks and addresses.
 #
-# Test sources: services/zinder-compat-lightwalletd/tests/live/parity_against_lightwalletd.rs
-# and services/zinder-compat-lightwalletd/tests/live/lightwalletd_differential.rs
+# Test sources: plugins/zinder-lightwalletd/tests/live/parity_against_lightwalletd.rs
+# and plugins/zinder-lightwalletd/tests/live/lightwalletd_differential.rs
 
 on:
   schedule:
@@ -103,7 +103,7 @@ jobs:
 
       - name: Archive the live test client
         run: |
-          cargo nextest archive --locked -p zinder-compat-lightwalletd --test acceptance \
+          cargo nextest archive --locked -p zinder-lightwalletd --test acceptance \
             --archive-file "$RUNNER_TEMP/compat-acceptance.tar.zst" --zstd-level 1
 
       - name: Upload parity test archive

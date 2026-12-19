@@ -88,7 +88,7 @@ async fn verify_server_info(
     let common = server_info
         .common
         .ok_or_else(|| eyre!("ChainIndex ServerInfo response omitted common identity"))?;
-    assert_eq!(common.service_name, "zinder-query");
+    assert_eq!(common.service_name, "query");
     assert_eq!(common.network, expected_network);
     assert_eq!(
         common.contract_revision,

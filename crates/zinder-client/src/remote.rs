@@ -2774,7 +2774,7 @@ mod server_info_conversion_tests {
         chain::IndexServerInfo {
             common: Some(ops::ServerInfo {
                 network: "zcash-regtest".to_owned(),
-                service_name: "zinder-query".to_owned(),
+                service_name: "query".to_owned(),
                 service_version: "0.5.0".to_owned(),
                 contract_revision: MIN_SUPPORTED_CONTRACT_REVISION,
                 ..ops::ServerInfo::default()

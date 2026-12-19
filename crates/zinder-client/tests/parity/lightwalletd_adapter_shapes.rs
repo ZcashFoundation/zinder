@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use tokio_stream::StreamExt as _;
 use tonic::Request;
-use zinder_compat_lightwalletd::LightwalletdGrpcAdapter;
+use zinder_lightwalletd::LightwalletdGrpcAdapter;
 use zinder_proto::compat::lightwalletd::{self, compact_tx_streamer_server::CompactTxStreamer};
 use zinder_query::{
     CanonicalReader, RocksDbCanonicalReader, RocksDbWalletReader, WalletProjectionReader,

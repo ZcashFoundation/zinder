@@ -38,13 +38,13 @@ class CanonicalStorageDefaults(unittest.TestCase):
             "--node-source", "zebra-json-rpc",
             "--json-rpc-addr", "http://127.0.0.1:18232",
         )
-        explorer = run_role_storage_config("explorer")
-        projector = run_role_storage_config("projector")
+        explorer = run_role_storage_config("explorer-query")
+        projector = run_role_storage_config("wallet-projector")
 
         canonical = projector["path"]
         self.assertEqual(canonical, "/var/lib/zinder/canonical")
         for role, path in (
-            ("ingest", ingest["path"]), ("explorer", explorer["path"]),
+            ("ingest", ingest["path"]), ("explorer-query", explorer["path"]),
         ):
             with self.subTest(role=role):
                 self.assertEqual(path, canonical)

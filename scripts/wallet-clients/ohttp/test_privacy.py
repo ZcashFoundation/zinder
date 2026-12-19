@@ -48,9 +48,9 @@ def exposition(counts, extra):
     rows += [f'zinder_wallet_rpc_requests_total{{surface="lightwalletd",method="{m}",grpc_code="{c}",'
              f'error_class="none"}} {n}' for (m, c), n in sorted(counts.items())]
     rows += ['# TYPE zinder_build_info gauge',
-             f'zinder_build_info{{service="zinder-query",version="0.40.1",git_commit="{ZINDER_COMMIT}",'
+             f'zinder_build_info{{service="query",version="0.40.1",git_commit="{ZINDER_COMMIT}",'
              'network="zcash-regtest"} 1',
-             '# TYPE zinder_compat_visible_height gauge', f'zinder_compat_visible_height {TIP}',
+             '# TYPE zinder_lightwalletd_visible_height gauge', f'zinder_lightwalletd_visible_height {TIP}',
              '# TYPE zinder_node_request_duration_seconds histogram',
              'zinder_node_request_duration_seconds_bucket{method="getblock",le="0.000001"} 0',
              'zinder_node_request_duration_seconds_bucket{method="getblock",le="0.000003"} 0',
@@ -86,7 +86,7 @@ class Sim:
         prior = Counter({privacy._label(pair): 1 for pair in privacy.PAIRS})
         self.counts = [Counter({tuple(k.split()): n for k, n in prior.items()}) for _ in READERS]
         self.labels = [list(labels), list(labels)]
-        self.env = ['PATH=/usr/bin', 'ZINDER_COMPAT__LISTEN_ADDR=10.0.0.1:9067']
+        self.env = ['PATH=/usr/bin', 'ZINDER_LIGHTWALLETD__LISTEN_ADDR=10.0.0.1:9067']
         if 'debug filter' in self.faults:
             self.env.append('RUST_LOG=debug')
         if 'explicit info' in self.faults:
@@ -166,13 +166,13 @@ class Sim:
                 logs.append(line('INFO', 'block served', height=height))
             if 'height label' in faults:
                 self.labels[READERS.index(name)].append(
-                    f'zinder_compat_tip_wait_total{{method="get_block",blocks_ahead="{height}"}} 1')
+                    f'zinder_lightwalletd_tip_wait_total{{method="get_block",blocks_ahead="{height}"}} 1')
             if 'address log' in faults:
                 logs.append(line('WARN', f'forwarded read refused from {GATEWAY}:53412'))
             if 'forwarded address' in faults:
                 logs.append(line('INFO', 'request from 192.0.2.77'))
             if 'forwarded label' in faults:
-                self.labels[READERS.index(name)].append('zinder_compat_calls{source="192.0.2.77"} 1')
+                self.labels[READERS.index(name)].append('zinder_lightwalletd_calls{source="192.0.2.77"} 1')
             if 'gateway id' in faults:
                 logs.append(line('INFO', 'grpc-request-id=7'))
             if 'request id' in faults:
@@ -182,9 +182,9 @@ class Sim:
             if 'debug lines' in faults:
                 logs.append(line('DEBUG', 'reading block', height=height))
             if 'peer label' in faults:
-                self.labels[READERS.index(name)].append('zinder_compat_calls{peer="gateway"} 1')
+                self.labels[READERS.index(name)].append('zinder_lightwalletd_calls{peer="gateway"} 1')
             if 'ident label' in faults:
-                self.labels[READERS.index(name)].append('zinder_compat_calls{call="a1b2c3d4e5f60718"} 1')
+                self.labels[READERS.index(name)].append('zinder_lightwalletd_calls{call="a1b2c3d4e5f60718"} 1')
         if method == 'GetTaddressBalance' and 'transparent log' in faults:
             logs.append(line('WARN', 'balance read slow', address=decode('AddressList', body).addresses[0]))
         if method == 'GetTransaction' and 'txid log' in faults:
@@ -194,7 +194,7 @@ class Sim:
             logs.append(line('INFO', f'request=TxFilter {{ block: None, index: 0, hash: {wire} }}'))
         if method == 'GetTransaction' and 'txid array label' in faults:
             self.labels[READERS.index(name)].append(
-                f'zinder_compat_calls{{detail="{list(decode("TxFilter", body).hash[::-1])}"}} 1')
+                f'zinder_lightwalletd_calls{{detail="{list(decode("TxFilter", body).hash[::-1])}"}} 1')
         if self.turn >= 5 and 'earlier txid' in faults:
             logs.append(line('WARN', 'slow lookup', hash=list(self.txids[0])))
 
@@ -320,15 +320,15 @@ class FaultTests(unittest.TestCase):
         cases = {'height log': 'INFO log line names a requested height',
                  'address log': 'WARN log line names the gateway address',
                  'forwarded address': 'INFO log line names the synthetic client address',
-                 'forwarded label': 'zinder_compat_calls label names the synthetic client address',
+                 'forwarded label': 'zinder_lightwalletd_calls label names the synthetic client address',
                  'gateway id': 'INFO log line carries a per-call identifier',
                  'request id': 'INFO log line carries a per-call identifier',
                  'uuid': 'ERROR log line carries a per-call identifier',
                  'transparent log': 'WARN log line names a requested transparent address',
                  'txid log': 'INFO log line names a requested transaction ID',
                  'txid array log': 'INFO log line names a requested transaction ID',
-                 'txid array label': 'zinder_compat_calls label names a requested transaction ID',
-                 'height label': 'zinder_compat_tip_wait_total label names a requested height',
+                 'txid array label': 'zinder_lightwalletd_calls label names a requested transaction ID',
+                 'height label': 'zinder_lightwalletd_tip_wait_total label names a requested height',
                  'peer label': 'has a per-call identifier label',
                  'ident label': 'label value looks like a per-call identifier'}
         for fault, reason in cases.items():
@@ -389,24 +389,24 @@ class SnapshotTests(unittest.TestCase):
         rotated = failure(Sim('rotated uuid'))
         self.assertIn('reader2 initial: INFO log line carries a per-call identifier', rotated)
         self.assertNotIn('final: INFO log line', rotated)
-        label = f'zinder_compat_calls{{call="{OPAQUE}"}} 1'
+        label = f'zinder_lightwalletd_calls{{call="{OPAQUE}"}} 1'
         kept = failure(Sim(labels=[label]))
-        self.assertIn('reader1 final: a zinder_compat_calls label value looks like a per-call identifier', kept)
+        self.assertIn('reader1 final: a zinder_lightwalletd_calls label value looks like a per-call identifier', kept)
         vanished = failure(Sim('vanishing', labels=[label]))
-        self.assertIn('reader1 initial: a zinder_compat_calls label value looks like a per-call identifier',
+        self.assertIn('reader1 initial: a zinder_lightwalletd_calls label value looks like a per-call identifier',
                       vanished)
         self.assertNotIn('final:', vanished)
 
     def test_build_hash_and_bucket_bounds_pass_only_on_their_own_metric_and_key(self):
         near_misses = {
-            'commit on another metric': f'zinder_compat_calls{{git_commit="{ZINDER_COMMIT}"}} 1',
+            'commit on another metric': f'zinder_lightwalletd_calls{{git_commit="{ZINDER_COMMIT}"}} 1',
             'commit under another key': f'zinder_build_info{{version="0.40.1",source="{ZINDER_COMMIT}"}} 1',
             'commit on a near metric name': f'zinder_build_info_extra{{git_commit="{ZINDER_COMMIT}"}} 1',
             'upper-case commit': f'zinder_build_info{{git_commit="{ZINDER_COMMIT.upper()}"}} 1',
             'altered commit': f'zinder_build_info{{git_commit="{ZINDER_COMMIT[:-1]}7"}} 1',
-            'commit in a longer value': f'zinder_compat_calls{{build="v0.40.1-{ZINDER_COMMIT}"}} 1',
-            'uuid under a plain key': f'zinder_compat_calls{{stage="{UUID}"}} 1',
-            'uuid without digits': 'zinder_compat_calls{stage="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"} 1',
+            'commit in a longer value': f'zinder_lightwalletd_calls{{build="v0.40.1-{ZINDER_COMMIT}"}} 1',
+            'uuid under a plain key': f'zinder_lightwalletd_calls{{stage="{UUID}"}} 1',
+            'uuid without digits': 'zinder_lightwalletd_calls{stage="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"} 1',
             'pread bound on another histogram': 'zinder_node_request_duration_seconds_bucket{le="0.000005"} 1',
             'duration bound on the blocks histogram': 'zinder_wallet_rpc_block_range_blocks_bucket{le="0.000001"} 1',
             'blocks bound on a duration histogram': 'zinder_node_request_duration_seconds_bucket{le="100000"} 1',

@@ -1,6 +1,6 @@
 # Cloudflare Containers Stateless Lightwalletd
 
-Deploys `zinder run compat-lightwalletd` (`light-wallet` preset) inside a
+Deploys `zinder run lightwalletd` (`light-wallet` preset) inside a
 Cloudflare Durable Object Container backed by shared PostgreSQL (`PgBouncer`
 transaction pool, `ssl_mode = verify-full`), external S3/R2 settled `.zseg`
 segments, and an upstream HTTPS NGINX reverse proxy to Zebra JSON-RPC.
@@ -15,9 +15,9 @@ segments, and an upstream HTTPS NGINX reverse proxy to Zebra JSON-RPC.
 ## Transport and Gateway Contract
 
 Cloudflare Durable Object Container HTTP ingress (`getTcpPort(port).fetch(...)`)
-forwards HTTP/1.1 requests cleanly, so `zinder-compat-lightwalletd` is exposed
-with `ZINDER_COMPAT__GRPC_WEB=true`, `ZINDER_COMPAT__CORS_ORIGINS=*`, and
-`ZINDER_COMPAT__TRUST_PROXY_CLIENT_ADDRESS=true`, matching the
+forwards HTTP/1.1 requests cleanly, so `zinder-lightwalletd` is exposed
+with `ZINDER_LIGHTWALLETD__GRPC_WEB=true`, `ZINDER_LIGHTWALLETD__CORS_ORIGINS=*`, and
+`ZINDER_LIGHTWALLETD__TRUST_PROXY_CLIENT_ADDRESS=true`, matching the
 [public endpoint](../../docs/reference/public-endpoints.md) contract:
 
 - **Public status route (`GET`/`HEAD /status`)** -> container TCP `9108` (`[ops]`).
@@ -25,7 +25,7 @@ with `ZINDER_COMPAT__GRPC_WEB=true`, `ZINDER_COMPAT__CORS_ORIGINS=*`, and
   public ingress).
 - **Explicit method allowlist (`OPTIONS` and `POST`)** -> checked first against
   internal `HEAD http://container/readyz` (`:9108`), then forwarded to container
-  TCP `9067` (`[compat]`, gRPC-Web) with spoofed proxy headers stripped and
+  TCP `9067` (`[lightwalletd]`, gRPC-Web) with spoofed proxy headers stripped and
   `X-Zinder-Client-Address` set from `CF-Connecting-IP`:
   - `/grpc.health.v1.Health/Check`
   - `/cash.z.wallet.sdk.rpc.CompactTxStreamer/{GetLatestBlock,GetBlock,GetBlockNullifiers,GetBlockRange,GetBlockRangeNullifiers,GetTransaction,SendTransaction,GetTaddressTxids,GetTaddressTransactions,GetTaddressBalance,GetTaddressBalanceStream,GetMempoolTx,GetMempoolStream,GetTreeState,GetLatestTreeState,GetSubtreeRoots,GetAddressUtxos,GetAddressUtxosStream,GetLightdInfo,GetStandardFee}`
@@ -41,7 +41,7 @@ with `ZINDER_COMPAT__GRPC_WEB=true`, `ZINDER_COMPAT__CORS_ORIGINS=*`, and
 Non-secret configuration lives under `vars` in [wrangler.jsonc](wrangler.jsonc).
 `CONTAINER_LOCATION_HINT` (`enam` by default) and `CONTAINER_INSTANCE_NAME`
 control Durable Object placement and rotation at the Worker layer without being
-injected into `zinder run compat-lightwalletd`. `env.mainnet` (`enam`),
+injected into `zinder run lightwalletd`. `env.mainnet` (`enam`),
 `env.mainnet_eu` (`weur`), and `env.mainnet_apac` (`apac-se`) deploy regional
 Mainnet Workers against regional PostgreSQL read replicas.
 All credentials and private endpoints are injected at runtime via `wrangler secret put`:

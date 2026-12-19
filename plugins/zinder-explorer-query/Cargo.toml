@@ -1,0 +1,60 @@
+[package]
+name = "zinder-explorer-query"
+version.workspace = true
+description = "Zinder explorer-plane runtime serving block-explorer, dashboard, and analytics reads"
+edition.workspace = true
+readme = "../../README.md"
+keywords = ["zcash", "indexer", "explorer"]
+categories = ["api-bindings"]
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+clap = { workspace = true, features = ["derive"] }
+parking_lot.workspace = true
+prost.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync"] }
+tokio-stream.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tonic = { workspace = true, features = ["server", "transport"] }
+tonic-reflection.workspace = true
+tonic-types.workspace = true
+tracing.workspace = true
+zinder-canonical-facts.workspace = true
+zinder-core.workspace = true
+zinder-explorer-views.workspace = true
+zinder-postgres.workspace = true
+zinder-proto.workspace = true
+zinder-query.workspace = true
+zinder-runtime.workspace = true
+zinder-segment-store.workspace = true
+zinder-source.workspace = true
+zinder-store.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+eyre.workspace = true
+hex.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "process", "rt", "rt-multi-thread", "test-util", "time"] }
+tokio-postgres.workspace = true
+tokio-stream.workspace = true
+tonic = { workspace = true, features = ["transport"] }
+tonic-health.workspace = true
+tracing.workspace = true
+zebra-chain.workspace = true
+zinder-client.workspace = true
+zinder-ingest.workspace = true
+zinder-testkit = { workspace = true, features = ["nu8-serving-store"] }
+zinder-wallet-rocksdb.workspace = true

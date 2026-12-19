@@ -186,7 +186,7 @@ pub type ExplorerPages<M> = IndexStream<ExplorerResponse<M>>;
 pub struct ExplorerServerInfo {
     /// Network served by the endpoint.
     pub network: Network,
-    /// Stable service identifier, such as `zinder-explorer`.
+    /// Stable service identifier, such as `zinder-explorer-query`.
     pub service_name: String,
     /// Service semantic version.
     pub service_version: String,
@@ -1449,7 +1449,7 @@ mod tests {
     fn descriptor(capabilities: &[&str]) -> ExplorerServerInfo {
         ExplorerServerInfo {
             network: Network::ZcashRegtest,
-            service_name: "zinder-explorer".to_owned(),
+            service_name: "explorer-query".to_owned(),
             service_version: "0.0.0".to_owned(),
             capabilities: capabilities.iter().map(|&name| name.to_owned()).collect(),
             contract_revision: zinder_proto::CONTRACT_REVISION,

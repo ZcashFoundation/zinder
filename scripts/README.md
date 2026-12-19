@@ -35,7 +35,7 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | [test-changelog.sh](test-changelog.sh) | Self-tests changelog fragment validation and release prep scripts |
 | [test-deployment-admission.sh](test-deployment-admission.sh) | Self-tests deployment admission checks against passing and failing deployment fixtures |
 | [test-pir-replica.py](test-pir-replica.py) | Checks replica resource limits, shard assignment, readiness, and encrypted probe selection offline |
-| [test-compat-lightwalletd-nginx.mjs](test-compat-lightwalletd-nginx.mjs) | Tests the NGINX wallet edge over HTTP/2 with Node.js and Docker |
+| [test-lightwalletd-nginx.mjs](test-lightwalletd-nginx.mjs) | Tests the NGINX wallet edge over HTTP/2 with Node.js and Docker |
 | [test-native-systemd-config.sh](test-native-systemd-config.sh) | Checks that the shipped native systemd configuration uses distinct loopback listeners |
 | [test-native-systemd-regtest.sh](test-native-systemd-regtest.sh) | Installs a GNU/Linux archive on a disposable systemd host and probes its services against the CI Regtest chain |
 | [test-crate-file-boundary.py](test-crate-file-boundary.py) | Builds a scratch workspace under `.tmp/` that includes another crate's files and checks that `check-crate-file-boundary.py` rejects each read |

@@ -105,7 +105,7 @@ async fn remote_chain_index_round_trips_chain_index_calls_over_grpc() -> eyre::R
         .ok_or_else(|| eyre!("chain-events stream closed before first event"))??;
 
     assert_eq!(server_info.network, Network::ZcashRegtest);
-    assert_eq!(server_info.service_name, "zinder-query");
+    assert_eq!(server_info.service_name, "query");
     assert_eq!(current_epoch.visible_tip_height, BlockHeight::new(2));
     assert_eq!(compact_block.height(), BlockHeight::new(1));
     assert_eq!(compact_block_count, 2);

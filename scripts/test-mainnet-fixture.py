@@ -860,7 +860,7 @@ def tearDownModule():
 class StackConfig(Workspace):
     """stack.sh, with its system paths redirected into the test directory."""
 
-    def stack(self, history_dir, history_key='/srv/fixture data/publisher.pub'):
+    def stack(self, history_dir, history_key='/srv/fixture data/publisher.pub', bin_dir=None):
         script = STACK.read_text()
         for old, new in (('/etc/zfx/', f'{self.tmp}/etc/zfx/'), ('/etc/systemd/system/', f'{self.tmp}/units/'),
                          ('/var/log/zfx', f'{self.tmp}/log'), ('install -d -o zinder -g zinder -m 0700', 'install -d -m 0700'),
@@ -870,6 +870,8 @@ class StackConfig(Workspace):
         copy = self.tmp / 'stack.sh'
         copy.write_text(script)
         env = dict(os.environ, HISTORY_DIRECTORY=history_dir, HISTORY_PUBLISHER_KEY=history_key, HISTORY_REQUIRE_FS_VERITY='true')
+        if bin_dir is not None:
+            env['ZFX_BIN'] = str(bin_dir)
         return run(['bash', copy, 'fixture', self.tmp / 'root', '00', '0', '/run/cookie'], env=env)
 
     def test_paths_with_spaces_round_trip(self):
@@ -877,9 +879,38 @@ class StackConfig(Workspace):
         done = self.stack('/srv/fixture data/catalog')
         self.assertEqual(done.returncode, 0, done.stderr)
         config = tomllib.loads((self.tmp / 'etc/zfx/fixture/compat.toml').read_text())
-        self.assertEqual(config['compat']['shielded_history'],
+        self.assertEqual(config['lightwalletd']['shielded_history'],
                          {'directory': '/srv/fixture data/catalog', 'publisher_key': '/srv/fixture data/publisher.pub',
                           'require_fs_verity': True})
+
+    def test_binary_layouts_select_matching_sections_and_exec_start(self):
+        cases = (
+            ('unified_v1', 'wallet_projector', 'lightwalletd', 'run wallet-projector', 'run lightwalletd',
+             {'zinder': '#!/bin/sh\n[ "$1" = run ] && [ "$2" = lightwalletd ]\n'}),
+            ('unified_legacy', 'projector', 'compat', 'run projector', 'run compat-lightwalletd',
+             {'zinder': '#!/bin/sh\n[ "$1" = run ] && [ "$2" = compat-lightwalletd ]\n'}),
+            ('standalone_legacy', 'projector', 'compat', 'zinder-projector --config', 'zinder-compat-lightwalletd --config',
+             {'zinder-projector': '#!/bin/sh\nexit 0\n', 'zinder-compat-lightwalletd': '#!/bin/sh\nexit 0\n'}),
+        )
+        for name, proj_sec, compat_sec, proj_exec, compat_exec, executables in cases:
+            with self.subTest(layout=name):
+                bin_dir = self.tmp / f'bin-{name}'
+                bin_dir.mkdir()
+                for exe_name, body in executables.items():
+                    exe_path = bin_dir / exe_name
+                    exe_path.write_text(body)
+                    exe_path.chmod(0o755)
+                done = self.stack('/srv/fixture data/catalog', bin_dir=bin_dir)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                projector_cfg = tomllib.loads((self.tmp / 'etc/zfx/fixture/projector.toml').read_text())
+                compat_cfg = tomllib.loads((self.tmp / 'etc/zfx/fixture/compat.toml').read_text())
+                self.assertIn(proj_sec, projector_cfg)
+                self.assertIn(compat_sec, compat_cfg)
+                self.assertIn('shielded_history', compat_cfg[compat_sec])
+                projector_unit = (self.tmp / 'units/zfx-fixture-projector.service').read_text()
+                compat_unit = (self.tmp / 'units/zfx-fixture-compat.service').read_text()
+                self.assertIn(f'ExecStart={bin_dir}/' + ('zinder ' if 'zinder' in executables else '') + proj_exec, projector_unit)
+                self.assertIn(f'ExecStart={bin_dir}/' + ('zinder ' if 'zinder' in executables else '') + compat_exec, compat_unit)
 
     def test_paths_that_need_escaping_are_refused(self):
         """Finding 8: a quote or backslash would break the TOML string."""

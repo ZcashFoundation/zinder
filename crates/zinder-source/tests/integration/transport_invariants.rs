@@ -20,7 +20,7 @@ const CORE_TRANSPORT_OWNERSHIP: &[&str] = &[
 
 /// Service-owned transports that call external product dependencies.
 const EXTERNAL_PRODUCT_HTTP_TRANSPORT_OWNERSHIP: &[&str] = &[
-    "services/zinder-compat-cipherscan/src/market_price.rs",
+    "plugins/zinder-cipherscan/src/market_price.rs",
     "services/zinder/src/http_origin.rs",
 ];
 
@@ -29,14 +29,15 @@ const EXTERNAL_PRODUCT_HTTP_TRANSPORT_OWNERSHIP: &[&str] = &[
 const GRPC_ENDPOINT_OWNERSHIP: &[&str] = &[
     "crates/zinder-runtime/src/transport.rs",
     "crates/zinder-source/src/transport.rs",
-    "services/zinder-bench/src/wallet_load/transport.rs",
+    "tools/zinder-bench/src/wallet_load/transport.rs",
 ];
 
-const SCANNED_DIRECTORIES: &[&str] = &["crates", "services"];
-
-/// Floor for the Rust sources one scan root must yield. The tree holds several
-/// times this many, so only a missing or emptied tree falls below it.
-const MINIMUM_SCANNED_FILES_PER_DIRECTORY: usize = 50;
+const SCANNED_DIRECTORIES: &[(&str, usize)] = &[
+    ("crates", 50),
+    ("services", 50),
+    ("plugins", 20),
+    ("tools", 20),
+];
 
 /// Patterns that may only appear inside the transport modules.
 ///
@@ -81,10 +82,10 @@ const BANNED_TRANSPORT_PATTERNS: &[BannedPattern] = &[
 /// the transport module would obscure the test intent without preventing the
 /// regression the invariant exists to prevent: production code drifting
 /// off the canonical seam.
-fn production_source_files(directory: &Path) -> Result<Vec<PathBuf>> {
+fn production_source_files(directory: &Path, minimum_files: usize) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     collect_production_source_files(directory, &mut paths)?;
-    ensure_scan_saw_source_tree(directory, paths.len())?;
+    ensure_scan_saw_source_tree(directory, paths.len(), minimum_files)?;
     paths.sort();
     Ok(paths)
 }
@@ -124,8 +125,8 @@ fn code_lines(source: &str) -> impl Iterator<Item = &str> {
 fn transport_construction_lives_only_in_transport_modules() -> Result<()> {
     let root = workspace_root()?;
     let mut offenders: Vec<(PathBuf, String, &'static BannedPattern)> = Vec::new();
-    for directory in SCANNED_DIRECTORIES {
-        for source_path in production_source_files(&root.join(directory))? {
+    for &(directory, minimum_files) in SCANNED_DIRECTORIES {
+        for source_path in production_source_files(&root.join(directory), minimum_files)? {
             let contents = fs::read_to_string(&source_path)?;
             for line in code_lines(&contents) {
                 for pattern in BANNED_TRANSPORT_PATTERNS {
@@ -184,11 +185,15 @@ fn workspace_root() -> Result<PathBuf> {
 ///
 /// A scan that finds nothing would pass every invariant vacuously, for
 /// example when archived tests run without the checkout beside them.
-fn ensure_scan_saw_source_tree(directory: &Path, scanned_file_count: usize) -> Result<()> {
+fn ensure_scan_saw_source_tree(
+    directory: &Path,
+    scanned_file_count: usize,
+    minimum_files: usize,
+) -> Result<()> {
     ensure!(
-        scanned_file_count >= MINIMUM_SCANNED_FILES_PER_DIRECTORY,
+        scanned_file_count >= minimum_files,
         "scanned {scanned_file_count} Rust sources under {}, expected at least \
-         {MINIMUM_SCANNED_FILES_PER_DIRECTORY}; the invariant tests need the workspace source tree \
+         {minimum_files}; the invariant tests need the workspace source tree \
          at the path nextest reports in CARGO_MANIFEST_DIR",
         directory.display(),
     );

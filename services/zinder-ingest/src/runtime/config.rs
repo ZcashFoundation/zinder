@@ -631,7 +631,7 @@ pub fn resolve_ingest_config_from_raw(
     let coverage = config.ingest.run_overrides.coverage.unwrap_or_default();
     let tree_state_densification = resolve_densification_for_storage(
         storage_engine,
-        config.deployment.profile,
+        config.deployment.preset,
         coverage,
         config.ingest.tree_state_densification,
     )?;
@@ -799,7 +799,7 @@ pub fn resolve_ingest_config_from_raw(
     })?;
 
     let raw_blob_policy = resolve_raw_blob_policy(
-        config.deployment.profile,
+        config.deployment.preset,
         storage_full_blocks,
         configured_raw_blob_policy,
     )?;
@@ -943,7 +943,7 @@ pub fn resolve_ingest_config_from_raw(
     };
 
     Ok(IngestCommandConfig {
-        profile: config.deployment.profile,
+        profile: config.deployment.preset,
         storage_data_dir,
         storage_full_blocks,
         storage_postgres,
@@ -1079,7 +1079,7 @@ fn guard_ingest_control_bearer_token(
 }
 
 fn apply_deployment_profile(config: &mut ZinderConfig) -> Result<(), ConfigError> {
-    let Some(profile) = config.deployment.profile else {
+    let Some(profile) = config.deployment.preset else {
         return Ok(());
     };
     let retention = profile
@@ -1099,7 +1099,7 @@ fn apply_deployment_profile(config: &mut ZinderConfig) -> Result<(), ConfigError
         .is_some_and(|coverage| coverage != IngestCoverage::WalletServing);
     if conflicting_coverage {
         return Err(ConfigError::invalid(format!(
-            "deployment.profile = \"{}\" requires wallet-serving coverage. To select this profile, remove conflicting ingest.run_overrides.coverage",
+            "deployment.preset = \"{}\" requires wallet-serving coverage. To select this preset, remove conflicting ingest.run_overrides.coverage",
             profile.as_str(),
         )));
     }
@@ -1416,7 +1416,7 @@ mod tests {
     fn postgres_storage_resolves_light_wallet_redacts_secrets_and_rejects_unsupported()
     -> Result<(), Box<dyn std::error::Error>> {
         let env = postgres_ingest_env().into_iter().chain([(
-            "ZINDER_DEPLOYMENT__PROFILE".to_owned(),
+            "ZINDER_DEPLOYMENT__PRESET".to_owned(),
             "light-wallet".to_owned(),
         )]);
         let loaded = load_ingest_config_with_env(None, IngestConfigOverrides::default(), env)?;
@@ -1457,7 +1457,7 @@ mod tests {
         let load = |id: &str| {
             let env = postgres_ingest_env().into_iter().chain([
                 (
-                    "ZINDER_DEPLOYMENT__PROFILE".to_owned(),
+                    "ZINDER_DEPLOYMENT__PRESET".to_owned(),
                     "light-wallet".to_owned(),
                 ),
                 (
@@ -1494,11 +1494,11 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         for (key, configured, expected) in [
             (
-                "ZINDER_DEPLOYMENT__PROFILE",
+                "ZINDER_DEPLOYMENT__PRESET",
                 "light-wallet",
                 Some(TreeStateCheckpointSelection::EveryBlock),
             ),
-            ("ZINDER_DEPLOYMENT__PROFILE", "explorer", None),
+            ("ZINDER_DEPLOYMENT__PRESET", "explorer", None),
             ("ZINDER_INGEST__RUN_OVERRIDES__COVERAGE", "explicit", None),
             (
                 "ZINDER_INGEST__RUN_OVERRIDES__COVERAGE",
@@ -1525,7 +1525,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let light_wallet = || {
             postgres_ingest_env().into_iter().chain([(
-                "ZINDER_DEPLOYMENT__PROFILE".to_owned(),
+                "ZINDER_DEPLOYMENT__PRESET".to_owned(),
                 "light-wallet".to_owned(),
             )])
         };
@@ -1566,7 +1566,7 @@ mod tests {
     #[test]
     fn postgres_storage_serves_wallet_profile() {
         let wallet_env = [
-            ("ZINDER_DEPLOYMENT__PROFILE".to_owned(), "wallet".to_owned()),
+            ("ZINDER_DEPLOYMENT__PRESET".to_owned(), "wallet".to_owned()),
             (
                 "ZINDER_NETWORK__NAME".to_owned(),
                 "zcash-testnet".to_owned(),

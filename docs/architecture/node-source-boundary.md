@@ -456,7 +456,7 @@ the consumer rebuilds its snapshot from the new endpoint.
   and, in compatibility, to read the recommended fee with `getstandardfee`.
   They try the active endpoint first and move to the next verified one. They
   read only the JSON-RPC and `[node.health]` fields.
-- `zinder-explorer` validates the list but reads only `[node]`.
+- `zinder-explorer-query` validates the list but reads only `[node]`.
 
 ## Indexer gRPC and TLS
 

@@ -65,10 +65,10 @@ class ModelTests(unittest.TestCase):
 
     def test_profile_refuses_missing_or_repeated_settings(self):
         path = self.root / 'profile.env'
-        path.write_text('ZINDER_COMPAT__LISTEN_ADDR=10.0.0.10:9067\n')
+        path.write_text('ZINDER_LIGHTWALLETD__LISTEN_ADDR=10.0.0.10:9067\n')
         with self.assertRaises(ValueError):
             fleet.read_profile(path)
-        path.write_text('ZINDER_COMPAT__LISTEN_ADDR=a\nZINDER_COMPAT__LISTEN_ADDR=b\n')
+        path.write_text('ZINDER_LIGHTWALLETD__LISTEN_ADDR=a\nZINDER_LIGHTWALLETD__LISTEN_ADDR=b\n')
         with self.assertRaises(ValueError):
             fleet.read_profile(path)
 

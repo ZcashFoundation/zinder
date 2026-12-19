@@ -46,7 +46,7 @@ async fn wallet_readers_waiting_for_their_first_pair_stop_on_sigterm() -> Result
     );
     let control = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
 
-    for (role, section) in [("query", "QUERY"), ("compat-lightwalletd", "COMPAT")] {
+    for (role, section) in [("query", "QUERY"), ("lightwalletd", "LIGHTWALLETD")] {
         let log_path = files.path().join(format!("{role}.stderr"));
         let reservation = TcpListener::bind("127.0.0.1:0")?;
         let listen_addr = reservation.local_addr()?;
@@ -62,7 +62,7 @@ async fn wallet_readers_waiting_for_their_first_pair_stop_on_sigterm() -> Result
                 format!("ZINDER_{section}__LISTEN_ADDR"),
                 listen_addr.to_string(),
             )
-            .env("ZINDER_COMPAT__SERVING", "wallet")
+            .env("ZINDER_LIGHTWALLETD__SERVING", "wallet")
             .env("ZINDER_OPS__LISTEN_ADDR", "127.0.0.1:0")
             .env("ZINDER_STORAGE__PATH", writer.canonical_primary_path())
             .env(
@@ -178,7 +178,7 @@ async fn a_light_wallet_reader_the_store_refuses_exits_without_waiting() -> Resu
     control.shutdown().await
 }
 
-/// Builds `zinder run compat-lightwalletd` in the light-wallet profile over
+/// Builds `zinder run lightwalletd` in the light-wallet profile over
 /// `writer`'s store, admitted by `control`.
 fn light_wallet_reader(
     writer: &CanonicalWriterFixture,
@@ -189,22 +189,22 @@ fn light_wallet_reader(
     let reservation = TcpListener::bind("127.0.0.1:0")?;
     let listen_addr = reservation.local_addr()?;
     drop(reservation);
-    let mut command = zinder_role_tokio_command("compat-lightwalletd");
+    let mut command = zinder_role_tokio_command("lightwalletd");
     command
         .env("ZINDER_NETWORK__NAME", "zcash-regtest")
         .env("ZINDER_INGEST_CONTROL__ADDR", control.endpoint())
         .env("ZINDER_NODE__JSON_RPC_ADDR", "http://127.0.0.1:1")
-        .env("ZINDER_COMPAT__SERVING", "light-wallet")
+        .env("ZINDER_LIGHTWALLETD__SERVING", "light-wallet")
         .env(
-            "ZINDER_COMPAT__REORG_WINDOW_BLOCKS",
+            "ZINDER_LIGHTWALLETD__REORG_WINDOW_BLOCKS",
             reorg_window.to_string(),
         )
-        .env("ZINDER_COMPAT__LISTEN_ADDR", listen_addr.to_string())
+        .env("ZINDER_LIGHTWALLETD__LISTEN_ADDR", listen_addr.to_string())
         .env("ZINDER_OPS__LISTEN_ADDR", "127.0.0.1:0")
         .env("ZINDER_STORAGE__PATH", writer.canonical_primary_path())
         .env(
             "ZINDER_STORAGE__SECONDARY_PATH",
-            files.join("compat-lightwalletd-canonical-secondary"),
+            files.join("lightwalletd-canonical-secondary"),
         )
         .kill_on_drop(true);
     Ok(command)

@@ -64,21 +64,21 @@ pub struct ZinderConfig {
     /// Canonical ingest writer settings (`[ingest]`).
     #[serde(default, skip_serializing_if = "IngestSection::is_empty")]
     pub ingest: IngestSection,
-    /// Wallet projection builder/follower settings (`[projector]`).
+    /// Wallet projection builder/follower settings (`[wallet_projector]`).
     #[serde(default, skip_serializing_if = "ProjectorSection::is_empty")]
-    pub projector: ProjectorSection,
+    pub wallet_projector: ProjectorSection,
     /// `ChainIndex` and `WalletIndex` server settings (`[query]`).
     #[serde(default, skip_serializing_if = "QuerySection::is_empty")]
     pub query: QuerySection,
-    /// `lightwalletd`-compatible gRPC/gRPC-Web server settings (`[compat]`).
+    /// `lightwalletd`-compatible gRPC/gRPC-Web server settings (`[lightwalletd]`).
     #[serde(default, skip_serializing_if = "CompatSection::is_empty")]
-    pub compat: CompatSection,
-    /// `ExplorerQuery` server settings (`[explorer]`).
+    pub lightwalletd: CompatSection,
+    /// `ExplorerQuery` server settings (`[explorer_query]`).
     #[serde(default, skip_serializing_if = "ExplorerSection::is_empty")]
-    pub explorer: ExplorerSection,
-    /// `[materializer]` materialized-view writer settings.
+    pub explorer_query: ExplorerSection,
+    /// `[explorer_materializer]` materialized-view writer settings.
     #[serde(default, skip_serializing_if = "MaterializerSection::is_empty")]
-    pub materializer: MaterializerSection,
+    pub explorer_materializer: MaterializerSection,
     /// Cipherscan HTTP REST / WebSocket adapter settings (`[cipherscan]`).
     #[serde(default, skip_serializing_if = "CipherscanSection::is_empty")]
     pub cipherscan: CipherscanSection,
@@ -312,8 +312,11 @@ fn extract_listener_tls_secrets(
         );
     }
     for (tls, prefix) in [
-        (&mut config.compat.tls, "ZINDER_COMPAT__TLS__"),
-        (&mut config.explorer.tls, "ZINDER_EXPLORER__TLS__"),
+        (&mut config.lightwalletd.tls, "ZINDER_LIGHTWALLETD__TLS__"),
+        (
+            &mut config.explorer_query.tls,
+            "ZINDER_EXPLORER_QUERY__TLS__",
+        ),
     ] {
         if let Some(PublicGrpcTlsSection {
             cert_pem, key_pem, ..
@@ -335,29 +338,32 @@ fn extract_role_secrets(
         secret_env,
     );
     extract_cidrs(
-        &mut non_secret.compat.proxy_protocol_trusted_cidrs,
-        "ZINDER_COMPAT__PROXY_PROTOCOL_TRUSTED_CIDRS",
+        &mut non_secret.lightwalletd.proxy_protocol_trusted_cidrs,
+        "ZINDER_LIGHTWALLETD__PROXY_PROTOCOL_TRUSTED_CIDRS",
         secret_env,
     );
     extract_cidrs(
-        &mut non_secret.compat.range_admission.trusted_aggregator_cidrs,
-        "ZINDER_COMPAT__RANGE_ADMISSION__TRUSTED_AGGREGATOR_CIDRS",
+        &mut non_secret
+            .lightwalletd
+            .range_admission
+            .trusted_aggregator_cidrs,
+        "ZINDER_LIGHTWALLETD__RANGE_ADMISSION__TRUSTED_AGGREGATOR_CIDRS",
         secret_env,
     );
     extract_secret_input(
-        &mut non_secret.explorer.bearer_token,
-        "ZINDER_EXPLORER__BEARER_TOKEN",
+        &mut non_secret.explorer_query.bearer_token,
+        "ZINDER_EXPLORER_QUERY__BEARER_TOKEN",
         secret_env,
     );
     if matches!(
-        non_secret.explorer.wallet_query_endpoint,
+        non_secret.explorer_query.wallet_query_endpoint,
         Toggle::Enabled(_)
     ) && let Toggle::Enabled(url) =
-        std::mem::take(&mut non_secret.explorer.wallet_query_endpoint)
+        std::mem::take(&mut non_secret.explorer_query.wallet_query_endpoint)
     {
         record_secret(
             secret_env,
-            "ZINDER_EXPLORER__WALLET_QUERY_ENDPOINT",
+            "ZINDER_EXPLORER_QUERY__WALLET_QUERY_ENDPOINT",
             url.into_inner(),
         );
     }
@@ -719,13 +725,13 @@ mod tests {
         cfg.query.proxy_protocol_trusted_cidrs =
             toml::from_str::<QuerySection>("proxy_protocol_trusted_cidrs = \"10.0.0.0/8\"")?
                 .proxy_protocol_trusted_cidrs;
-        cfg.compat.cors_origins = crate::CorsOrigins::default();
-        cfg.compat.proxy_protocol_trusted_cidrs =
+        cfg.lightwalletd.cors_origins = crate::CorsOrigins::default();
+        cfg.lightwalletd.proxy_protocol_trusted_cidrs =
             toml::from_str::<CompatSection>("proxy_protocol_trusted_cidrs = \"192.168.0.0/16\"")?
                 .proxy_protocol_trusted_cidrs;
-        cfg.compat.range_admission.trusted_aggregator_cidrs = aggregators("192.168.0.0/16")?;
-        cfg.explorer.bearer_token = Some(SecretInput::new("exp-bearer-secret")?);
-        cfg.explorer.wallet_query_endpoint =
+        cfg.lightwalletd.range_admission.trusted_aggregator_cidrs = aggregators("192.168.0.0/16")?;
+        cfg.explorer_query.bearer_token = Some(SecretInput::new("exp-bearer-secret")?);
+        cfg.explorer_query.wallet_query_endpoint =
             Toggle::Enabled(RedactedUrl::new("https://wq:secret@127.0.0.1:9052")?);
         cfg.cipherscan.bearer_token = Some(SecretInput::new("cs-bearer-secret")?);
         cfg.cipherscan.explorer_query_endpoint =
@@ -857,7 +863,11 @@ mod tests {
     fn range_admission_defaults_follow_the_listener_with_partial_overrides() -> eyre::Result<()> {
         let omitted = ZinderConfig::default();
         assert_eq!(
-            omitted.compat.range_admission.max_streams_per_client.get(),
+            omitted
+                .lightwalletd
+                .range_admission
+                .max_streams_per_client
+                .get(),
             16
         );
         assert_eq!(
@@ -868,14 +878,14 @@ mod tests {
         let configured: ZinderConfig = ConfigLoader::new()
             .with_zinder_env_from_map(
                 [
-                    ("ZINDER_COMPAT__RANGE_ADMISSION__CLIENT_KEY", "subnet"),
+                    ("ZINDER_LIGHTWALLETD__RANGE_ADMISSION__CLIENT_KEY", "subnet"),
                     ("ZINDER_QUERY__RANGE_ADMISSION__CLIENT_KEY", "subnet"),
                 ]
                 .map(|(key, setting)| (key.to_owned(), setting.to_owned())),
             )?
             .load()?;
         for (admission, limit) in [
-            (configured.compat.range_admission, 16),
+            (configured.lightwalletd.range_admission, 16),
             (configured.query.range_admission, 4),
         ] {
             assert_eq!(admission.client_key, crate::RangeClientKey::Subnet);
@@ -896,7 +906,7 @@ mod tests {
     #[test]
     fn discover_schema_leaf_paths_covers_nested_and_fallback_paths() {
         let paths = discover_schema_leaf_paths();
-        assert!(paths.contains("deployment.profile"), "{paths:?}");
+        assert!(paths.contains("deployment.preset"), "{paths:?}");
         assert!(paths.contains("observability.otlp_endpoint"), "{paths:?}");
         assert!(paths.contains("observability.sampling_rate"), "{paths:?}");
         assert!(paths.contains("storage.path"), "{paths:?}");
@@ -913,7 +923,7 @@ mod tests {
             "{paths:?}"
         );
         assert!(
-            paths.contains("compat.range_admission.max_streams_per_client"),
+            paths.contains("lightwalletd.range_admission.max_streams_per_client"),
             "{paths:?}"
         );
     }

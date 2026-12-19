@@ -43,7 +43,7 @@ slow-timeout = { period = "30s", terminate-after = 3 }
 # The slot-cap test holds 100 paused range streams, then drains 100 more. Each
 # release wait allows 20s on loaded hosted runners, so the kill window must
 # exceed the two waits together.
-filter = "package(=zinder-compat-lightwalletd) & test(paused_and_dropped_concurrent_streams_respect_slot_cap_and_release_cleanly)"
+filter = "package(=zinder-lightwalletd) & test(paused_and_dropped_concurrent_streams_respect_slot_cap_and_release_cleanly)"
 slow-timeout = { period = "20s", terminate-after = 3 }
 
 [[profile.default.overrides]]
@@ -124,7 +124,7 @@ slow-timeout = { period = "60s", terminate-after = 2 }
 # sealing a 4,096-block settled segment). It takes ~10-11s alone in a debug
 # build and crosses the 20s default kill window under 4-vCPU CI shard
 # parallelism.
-filter = "package(=zinder-compat-lightwalletd) & test(=integration::lightwalletd_grpc::canonical_range::descending_gap_retry_delivers_every_previously_checked_retained_block)"
+filter = "package(=zinder-lightwalletd) & test(=integration::lightwalletd_grpc::canonical_range::descending_gap_retry_delivers_every_previously_checked_retained_block)"
 slow-timeout = { period = "60s", terminate-after = 2 }
 
 [[profile.default.overrides]]
@@ -132,7 +132,7 @@ slow-timeout = { period = "60s", terminate-after = 2 }
 # and replays it into two view stores. It takes 3-6s on a fast host in a debug
 # build, but 8-20s in a 4-vCPU CI shard, where it has crossed the 20s default
 # kill window.
-filter = "package(=zinder-materializer) & test(=integration::canonical_block_context::transaction_fee_rows_match_after_sealing_and_rebuilding)"
+filter = "package(=zinder-explorer-views) & test(=integration::canonical_block_context::transaction_fee_rows_match_after_sealing_and_rebuilding)"
 slow-timeout = { period = "60s", terminate-after = 2 }
 
 [[profile.ci.overrides]]
@@ -140,7 +140,7 @@ slow-timeout = { period = "60s", terminate-after = 2 }
 # the node's actual page limit. The cutoff proof can read a full page more
 # than once for each node. Each RPC has its own 30s timeout.
 filter = """
-package(=zinder-compat-lightwalletd) & (
+package(=zinder-lightwalletd) & (
   test(cap_sized_first_height_reports_the_count_and_accepts_an_exact_retry)
   | test(cap_sized_multi_height_prefix_stays_bounded_and_ordered)
   | test(later_outputs_can_prevent_proving_a_full_cutoff_height)

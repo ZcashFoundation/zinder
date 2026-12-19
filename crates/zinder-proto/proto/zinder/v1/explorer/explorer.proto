@@ -2010,7 +2010,7 @@ message TransparentAddressRankingResponse {
   repeated TransparentAddressScriptTypeSummary script_type_summaries = 8;
 }
 
-// Explorer-shaped read surface served by zinder-explorer.
+// Explorer-shaped read surface served by zinder-explorer-query.
 service ExplorerQuery {
   // Returns the consumer-side capability descriptor.
   rpc ServerInfo(ServerInfoRequest) returns (ServerInfoResponse);

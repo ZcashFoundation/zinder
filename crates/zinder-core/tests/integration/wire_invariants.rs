@@ -14,11 +14,12 @@ const WIRE_TRANSACTION_ID_PATH: &str = "crates/zinder-core/src/wire/transaction_
 
 const BANNED_BRANCH_ID_FORMAT_FRAGMENT: &str = "format!(\"{:08x}\"";
 
-const SCANNED_DIRECTORIES: &[&str] = &["crates", "services"];
-
-/// Floor for the Rust sources one scan root must yield. The tree holds several
-/// times this many, so only a missing or emptied tree falls below it.
-const MINIMUM_SCANNED_FILES_PER_DIRECTORY: usize = 50;
+const SCANNED_DIRECTORIES: &[(&str, usize)] = &[
+    ("crates", 50),
+    ("services", 50),
+    ("plugins", 20),
+    ("tools", 20),
+];
 
 /// Files allowed to contain a `format!("{:08x}", ...)` call.
 ///
@@ -74,8 +75,8 @@ fn branch_id_hex_format_lives_only_in_wire_module() -> Result<()> {
         .collect();
 
     let mut offenders: Vec<PathBuf> = Vec::new();
-    for directory in SCANNED_DIRECTORIES {
-        for source_path in rust_source_files(&root.join(directory))? {
+    for &(directory, minimum_files) in SCANNED_DIRECTORIES {
+        for source_path in rust_source_files(&root.join(directory), minimum_files)? {
             if allowlist.iter().any(|allowed| allowed == &source_path) {
                 continue;
             }
@@ -128,10 +129,10 @@ fn code_lines(source: &str) -> impl Iterator<Item = &str> {
 /// round-trip equality, and forcing those through the encoders adds churn
 /// without preventing the regression the guard exists to prevent (drift
 /// between production call sites and the canonical convention).
-fn production_source_files(directory: &Path) -> Result<Vec<PathBuf>> {
+fn production_source_files(directory: &Path, minimum_files: usize) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     collect_production_source_files(directory, &mut paths)?;
-    ensure_scan_saw_source_tree(directory, paths.len())?;
+    ensure_scan_saw_source_tree(directory, paths.len(), minimum_files)?;
     paths.sort();
     Ok(paths)
 }
@@ -166,8 +167,8 @@ fn wire_hash_fields_use_canonical_encoders() -> Result<()> {
         .collect();
 
     let mut offenders: Vec<(PathBuf, String)> = Vec::new();
-    for directory in SCANNED_DIRECTORIES {
-        for source_path in production_source_files(&root.join(directory))? {
+    for &(directory, minimum_files) in SCANNED_DIRECTORIES {
+        for source_path in production_source_files(&root.join(directory), minimum_files)? {
             if allowlist.iter().any(|allowed| allowed == &source_path) {
                 continue;
             }
@@ -218,8 +219,8 @@ fn network_to_wire_string_match_lives_only_in_wire_module() -> Result<()> {
         .collect();
 
     let mut offenders: Vec<(PathBuf, String)> = Vec::new();
-    for directory in SCANNED_DIRECTORIES {
-        for source_path in production_source_files(&root.join(directory))? {
+    for &(directory, minimum_files) in SCANNED_DIRECTORIES {
+        for source_path in production_source_files(&root.join(directory), minimum_files)? {
             if allowlist.iter().any(|allowed| allowed == &source_path) {
                 continue;
             }
@@ -272,8 +273,8 @@ fn utxo_set_commitment_personal_lives_only_in_wire_module() -> Result<()> {
         .collect();
 
     let mut offenders: Vec<PathBuf> = Vec::new();
-    for directory in SCANNED_DIRECTORIES {
-        for source_path in production_source_files(&root.join(directory))? {
+    for &(directory, minimum_files) in SCANNED_DIRECTORIES {
+        for source_path in production_source_files(&root.join(directory), minimum_files)? {
             if allowlist.iter().any(|allowed| allowed == &source_path) {
                 continue;
             }
@@ -319,21 +320,25 @@ fn workspace_root() -> Result<PathBuf> {
 ///
 /// A scan that finds nothing would pass every invariant vacuously, for
 /// example when archived tests run without the checkout beside them.
-fn ensure_scan_saw_source_tree(directory: &Path, scanned_file_count: usize) -> Result<()> {
+fn ensure_scan_saw_source_tree(
+    directory: &Path,
+    scanned_file_count: usize,
+    minimum_files: usize,
+) -> Result<()> {
     ensure!(
-        scanned_file_count >= MINIMUM_SCANNED_FILES_PER_DIRECTORY,
+        scanned_file_count >= minimum_files,
         "scanned {scanned_file_count} Rust sources under {}, expected at least \
-         {MINIMUM_SCANNED_FILES_PER_DIRECTORY}; the invariant tests need the workspace source tree \
+         {minimum_files}; the invariant tests need the workspace source tree \
          at the path nextest reports in CARGO_MANIFEST_DIR",
         directory.display(),
     );
     Ok(())
 }
 
-fn rust_source_files(directory: &Path) -> Result<Vec<PathBuf>> {
+fn rust_source_files(directory: &Path, minimum_files: usize) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     collect_rust_source_files(directory, &mut paths)?;
-    ensure_scan_saw_source_tree(directory, paths.len())?;
+    ensure_scan_saw_source_tree(directory, paths.len(), minimum_files)?;
     paths.sort();
     Ok(paths)
 }

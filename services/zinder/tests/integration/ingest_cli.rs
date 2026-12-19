@@ -385,7 +385,7 @@ fn startup_fails_before_opening_storage_when_rust_log_is_invalid() -> Result<(),
     assert!(!output.status.success(), "{output:?}");
     let stderr = String::from_utf8(output.stderr)?;
     assert!(
-        stderr.contains("zinder-ingest: RUST_LOG=\"zinder=bogus\" is not a valid log filter"),
+        stderr.contains("ingest: RUST_LOG=\"zinder=bogus\" is not a valid log filter"),
         "{stderr}"
     );
     assert!(
@@ -824,7 +824,7 @@ fn packaged_wallet_configs_select_dense_construction_unless_overridden_or_servin
     for (label, config_path) in [("json-rpc", &json_rpc_toml), ("indexer-grpc", &grpc_toml)] {
         for (setting, dense) in [
             (None, true),
-            (Some(("ZINDER_DEPLOYMENT__PROFILE", "explorer")), false),
+            (Some(("ZINDER_DEPLOYMENT__PRESET", "explorer")), false),
             (
                 Some((
                     "ZINDER_INGEST__TREE_STATE_DENSIFICATION__DURING_CONSTRUCTION",
@@ -875,7 +875,7 @@ fn assert_profile_print_and_conflict(
     let mut command = zinder_ingest_command();
     command
         .args(["--print-config", "--config", path_str(config_path)?])
-        .env("ZINDER_DEPLOYMENT__PROFILE", profile);
+        .env("ZINDER_DEPLOYMENT__PRESET", profile);
     if let Some(full_blocks) = full_blocks {
         command.env("ZINDER_STORAGE__FULL_BLOCKS", full_blocks);
     }
@@ -885,7 +885,7 @@ fn assert_profile_print_and_conflict(
     let stdout = String::from_utf8(output.stdout)?;
     assert!(stdout.contains("[deployment]"), "{stdout}");
     assert!(
-        stdout.contains(&format!("profile = \"{profile}\"")),
+        stdout.contains(&format!("preset = \"{profile}\"")),
         "{stdout}"
     );
     if full_blocks == Some("true") {
@@ -902,7 +902,7 @@ fn assert_profile_print_and_conflict(
     let mut conflict_command = zinder_ingest_command();
     conflict_command
         .args(["--print-config", "--config", path_str(config_path)?])
-        .env("ZINDER_DEPLOYMENT__PROFILE", profile)
+        .env("ZINDER_DEPLOYMENT__PRESET", profile)
         .env("ZINDER_STORAGE__RAW_BLOB_POLICY", conflicting_policy);
     if let Some(full_blocks) = full_blocks {
         conflict_command.env("ZINDER_STORAGE__FULL_BLOCKS", full_blocks);
@@ -942,7 +942,7 @@ fn shared_env_tolerates_sibling_sections_derives_data_dir_and_redacts_control_to
     let stripped_config_path = tempdir.path().join("ingest-data-dir.toml");
     fs::write(
         &stripped_config_path,
-        "[network]\nname = \"zcash-regtest\"\n\n[node]\njson_rpc_addr = \"http://127.0.0.1:39232\"\n\n[ingest]\nsource = \"zebra-json-rpc\"\n\n[explorer]\nlisten_addr = \"127.0.0.1:9068\"\n\n[projector]\nreorg_window_blocks = 100\n",
+        "[network]\nname = \"zcash-regtest\"\n\n[node]\njson_rpc_addr = \"http://127.0.0.1:39232\"\n\n[ingest]\nsource = \"zebra-json-rpc\"\n\n[explorer_query]\nlisten_addr = \"127.0.0.1:9068\"\n\n[wallet_projector]\nreorg_window_blocks = 100\n",
     )?;
     let shared_env_output = zinder_ingest_command()
         .args([
@@ -1416,10 +1416,10 @@ fn run_wallet_serving_ingest_print_config(
     }
     match profile {
         Some(profile_name) => {
-            command.env("ZINDER_DEPLOYMENT__PROFILE", profile_name);
+            command.env("ZINDER_DEPLOYMENT__PRESET", profile_name);
         }
         None => {
-            command.env_remove("ZINDER_DEPLOYMENT__PROFILE");
+            command.env_remove("ZINDER_DEPLOYMENT__PRESET");
         }
     }
     Ok(command.output()?)
@@ -1433,7 +1433,7 @@ fn mounted_toml_wallet_profile_with_full_blocks_preserves_full_blocks_config()
     fs::write(
         &custom_ingest_toml,
         concat!(
-            "[deployment]\nprofile = \"wallet\"\n\n",
+            "[deployment]\npreset = \"wallet\"\n\n",
             "[storage]\nfull_blocks = true\npath = \"/var/lib/zinder/canonical\"\n\n",
             "[ingest]\nsource = \"zebra-indexer-grpc\"\nreorg_window_blocks = 1000\n\n",
             "[ingest_control]\nlisten_addr = \"127.0.0.1:9100\"\n",
@@ -1444,7 +1444,7 @@ fn mounted_toml_wallet_profile_with_full_blocks_preserves_full_blocks_config()
     )?;
 
     let store_path = directory.path().join("canonical");
-    // When deployment.profile = "wallet" is paired with storage.full_blocks = true,
+    // When deployment.preset = "wallet" is paired with storage.full_blocks = true,
     // ingest keeps full blocks (`all` retention) rather than transaction-only blobs.
     let printed = run_wallet_serving_ingest_print_config(
         directory.path(),
@@ -1455,7 +1455,7 @@ fn mounted_toml_wallet_profile_with_full_blocks_preserves_full_blocks_config()
     )?;
     assert!(printed.status.success(), "{printed:?}");
     let stdout = String::from_utf8(printed.stdout)?;
-    assert!(stdout.contains("profile = \"wallet\""), "{stdout}");
+    assert!(stdout.contains("preset = \"wallet\""), "{stdout}");
     assert!(stdout.contains("full_blocks = true"), "{stdout}");
     assert!(!stdout.contains("raw_blob_policy ="), "{stdout}");
     Ok(())
@@ -1470,7 +1470,7 @@ fn data_dir_derives_checkpoint_staging_root_and_rejects_sibling_typo() -> Result
     fs::write(
         &shared_toml,
         concat!(
-            "[deployment]\nprofile = \"wallet\"\n",
+            "[deployment]\npreset = \"wallet\"\n",
             "[storage]\n",
             "secondary_path = \"/unused/by/ingest/secondary\"\n",
             "[wallet]\n",
@@ -1494,7 +1494,7 @@ fn data_dir_derives_checkpoint_staging_root_and_rejects_sibling_typo() -> Result
         .output()?;
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8(output.stdout)?;
-    assert!(stdout.contains("profile = \"wallet\""), "{stdout}");
+    assert!(stdout.contains("preset = \"wallet\""), "{stdout}");
     assert!(
         stdout.contains(&format!(
             "checkpoint_staging_root = \"{}\"",

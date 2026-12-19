@@ -41,7 +41,7 @@ fn rejection(extra: &[(&str, &str)]) -> eyre::Result<String> {
 #[test]
 fn a_postgres_light_wallet_query_reads_postgres_without_wallet_or_ingest_control()
 -> eyre::Result<()> {
-    let config = load_postgres(&[("ZINDER_DEPLOYMENT__PROFILE", "light-wallet")])?;
+    let config = load_postgres(&[("ZINDER_DEPLOYMENT__PRESET", "light-wallet")])?;
 
     assert_eq!(config.storage_engine(), StorageEngine::Postgres);
     assert!(config.postgres.is_some());
@@ -80,10 +80,10 @@ fn a_postgres_query_reads_wallet_postgres_settings_and_refuses_rocksdb_wallet_an
 #[test]
 fn a_postgres_query_serves_the_wallet_profile_but_not_explorer() -> eyre::Result<()> {
     let _wallet = load_postgres(&[
-        ("ZINDER_DEPLOYMENT__PROFILE", "wallet"),
+        ("ZINDER_DEPLOYMENT__PRESET", "wallet"),
         ("ZINDER_NODE__JSON_RPC_ADDR", "http://127.0.0.1:18232"),
     ])?;
-    let refused = rejection(&[("ZINDER_DEPLOYMENT__PROFILE", "explorer")])?;
+    let refused = rejection(&[("ZINDER_DEPLOYMENT__PRESET", "explorer")])?;
     assert!(
         refused.contains("does not serve the query role"),
         "{refused}"
@@ -93,7 +93,7 @@ fn a_postgres_query_serves_the_wallet_profile_but_not_explorer() -> eyre::Result
         QueryConfigOverrides::default(),
         [
             ("ZINDER_NETWORK__NAME", "zcash-regtest"),
-            ("ZINDER_DEPLOYMENT__PROFILE", "light-wallet"),
+            ("ZINDER_DEPLOYMENT__PRESET", "light-wallet"),
         ]
         .map(|(key, setting)| (key.to_owned(), setting.to_owned())),
     )

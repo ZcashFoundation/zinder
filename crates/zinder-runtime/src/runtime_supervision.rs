@@ -980,7 +980,7 @@ mod tests {
     #[tokio::test]
     async fn a_task_that_ended_before_a_requested_shutdown_is_reported_by_name() {
         let capture = LogCapture::install_for_target("zinder::runtime");
-        let runtime = SupervisedRuntime::new("zinder-compat-lightwalletd");
+        let runtime = SupervisedRuntime::new("lightwalletd");
         let ended = ended_task().await;
         runtime.shutdown_request().request();
 
@@ -1010,7 +1010,7 @@ mod tests {
     /// and so look like the server stopping on its own.
     #[tokio::test]
     async fn a_shutdown_request_seen_while_the_server_runs_exits_cleanly() {
-        let runtime = SupervisedRuntime::new("zinder-compat-lightwalletd");
+        let runtime = SupervisedRuntime::new("lightwalletd");
         let shutdown = runtime.grpc_server_shutdown();
         let request = runtime.shutdown_request();
         let server = async move {
@@ -1177,7 +1177,7 @@ mod tests {
     /// released.
     #[tokio::test(start_paused = true)]
     async fn requested_shutdown_gives_up_on_a_server_that_does_not_drain() {
-        let runtime = SupervisedRuntime::new("zinder-compat-lightwalletd");
+        let runtime = SupervisedRuntime::new("lightwalletd");
         let serving_drained: CancellationToken = runtime.serving_drained();
         runtime.shutdown_request().request();
         let started_at = tokio::time::Instant::now();
@@ -1195,7 +1195,7 @@ mod tests {
     }
     #[tokio::test(start_paused = true)]
     async fn shutdown_obeys_configured_drain_and_close_timeouts() {
-        let runtime = SupervisedRuntime::new("zinder-compat-lightwalletd")
+        let runtime = SupervisedRuntime::new("lightwalletd")
             .with_grpc_drain_timeout(Duration::from_secs(6))
             .with_grpc_close_timeout(Duration::from_secs(1));
         let serving_drained = runtime.serving_drained();

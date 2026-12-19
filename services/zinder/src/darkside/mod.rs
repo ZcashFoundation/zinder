@@ -25,8 +25,8 @@ use tonic::{
 };
 use tower::ServiceBuilder;
 use tower_http::cors::CorsLayer;
-use zinder_compat_lightwalletd::LightwalletdPing;
 use zinder_core::{BlockHash, TransactionId};
+use zinder_lightwalletd::LightwalletdPing;
 use zinder_proto::{
     DARKSIDE_FILE_DESCRIPTOR_SET,
     compat::lightwalletd::{

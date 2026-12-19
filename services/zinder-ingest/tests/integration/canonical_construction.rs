@@ -804,7 +804,7 @@ async fn shutdown_before_publication_finishes_publishing_and_the_next_start_inst
 async fn construction_times_each_phase_and_serial_loader_stage()
 -> Result<(), Box<dyn std::error::Error>> {
     let recorded_metrics = install_metrics_recorder(&OpsServer {
-        service_name: "zinder-ingest",
+        service_name: "ingest",
         service_version: "0.0.0",
         network_name: "zcash-regtest",
         advertised_capabilities: Arc::from([]),
@@ -2469,7 +2469,7 @@ fn staggered_all_pool_activations()
 async fn every_block_multi_batch_construction_matches_serial_across_workers()
 -> Result<(), Box<dyn std::error::Error>> {
     let recorded_metrics = install_metrics_recorder(&OpsServer {
-        service_name: "zinder-ingest",
+        service_name: "ingest",
         service_version: "0.0.0",
         network_name: "zcash-regtest",
         advertised_capabilities: Arc::from([]),

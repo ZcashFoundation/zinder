@@ -119,7 +119,7 @@ fn typed_detail_for(error: &QueryError) -> ErrorDetails {
         QueryError::ArtifactUnavailable { family, key } => ErrorDetails::with_resource_info(
             family.wire_label(),
             key.to_string(),
-            "zinder-query",
+            "query",
             "artifact is not available in the selected chain epoch",
         ),
         _ => ErrorDetails::new(),

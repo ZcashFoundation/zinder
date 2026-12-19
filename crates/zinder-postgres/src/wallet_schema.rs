@@ -307,7 +307,7 @@ pub const WALLET_ROLE_INVENTORY: &[WalletRolePrivilegeSpec] = &[
 pub struct WalletSchemaRoles<'a> {
     /// Role that owns `{wallet_schema}` and its relations.
     pub schema_owner: &'a str,
-    /// Role used by the wallet projector (`zinder-projector`).
+    /// Role used by the wallet projector (`zinder-wallet-projector`).
     pub wallet_writer: &'a str,
     /// Role used by stateless wallet readers (`zinder-query`).
     pub reader: &'a str,

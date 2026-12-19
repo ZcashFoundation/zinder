@@ -1,7 +1,7 @@
 [Unit]
 Description=Zinder ChainIndex and WalletIndex
-Requires=zinder-native-projector.service
-After=zinder-native-projector.service
+Requires=zinder-native-wallet-projector.service
+After=zinder-native-wallet-projector.service
 PartOf=zinder-native.target
 
 [Service]

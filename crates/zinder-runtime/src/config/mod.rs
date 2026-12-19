@@ -946,7 +946,7 @@ mod tests {
             concat!(
                 "[network]\nname = \"zcash-regtest\"\n",
                 "[ingest]\nsource = \"zebra-json-rpc\"\n",
-                "[explorer]\nlisten_addr = \"127.0.0.1:9068\"\nwallet_query_endpoint = \"none\"\n",
+                "[explorer_query]\nlisten_addr = \"127.0.0.1:9068\"\nwallet_query_endpoint = \"none\"\n",
             ),
         )
         .map_err(|err| ConfigError::invalid(err.to_string()))?;
@@ -975,7 +975,7 @@ mod tests {
                     .map_err(|err| ConfigError::invalid(err.to_string()))?
             )
         );
-        assert!(loaded.explorer.wallet_query_endpoint.is_disabled());
+        assert!(loaded.explorer_query.wallet_query_endpoint.is_disabled());
 
         let disabled_ops: ZinderConfig = ConfigLoader::new()
             .with_ops_section(crate::service_identity::TEST_SERVICE)?

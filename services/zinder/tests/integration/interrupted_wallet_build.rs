@@ -1,4 +1,4 @@
-//! Kills a running `zinder-projector` during its first wallet build and
+//! Kills a running `zinder-wallet-projector` during its first wallet build and
 //! restarts the deployment over what the kill left on disk.
 
 use std::{

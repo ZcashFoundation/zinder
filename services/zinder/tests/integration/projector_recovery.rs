@@ -17,18 +17,18 @@ use zinder_ingest::{
     CanonicalFollower, CanonicalStoreDamageSignal, DEFAULT_MAX_REPLACEMENT_BYTES,
     canonical_control_channel, follow_canonical_tip_with_control,
 };
-use zinder_projector::{
-    recovery_archive::RECOVERY_ARCHIVE_MANIFEST_FILE_NAME,
-    state_bundle::{
-        STATE_BUNDLE_FORMAT_VERSION, STATE_BUNDLE_MANIFEST_FILE_NAME, STATE_BUNDLE_TOPOLOGY,
-    },
-};
 use zinder_runtime::{BearerToken, ComposedReadiness, Readiness};
 use zinder_source::{NodeAuth, ZebraJsonRpcSource};
 use zinder_store::{RawBlobRetention, RocksDbResourceBudget};
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, JsonRpcTestServer, RpcReply, method,
     sample_regtest_upgrade_activations,
+};
+use zinder_wallet_projector::{
+    recovery_archive::RECOVERY_ARCHIVE_MANIFEST_FILE_NAME,
+    state_bundle::{
+        STATE_BUNDLE_FORMAT_VERSION, STATE_BUNDLE_MANIFEST_FILE_NAME, STATE_BUNDLE_TOPOLOGY,
+    },
 };
 
 const NETWORK: Network = Network::ZcashRegtest;
@@ -193,7 +193,7 @@ pub(super) fn write_projector_config(
             "secondary_path": root.join("secondary"),
         },
         "wallet": { "path": root.join("wallet") },
-        "projector": {
+        "wallet_projector": {
             "reorg_window_blocks": reorg_window,
         },
         "ingest_control": { "addr": format!("http://{ingest}"), "bearer_token_path": token },
@@ -209,7 +209,7 @@ pub(super) fn write_projector_config(
 }
 
 pub(super) fn projector(root: &Path) -> Command {
-    let mut command = crate::common::zinder_role_tokio_command("projector");
+    let mut command = crate::common::zinder_role_tokio_command("wallet-projector");
     command
         .current_dir(root)
         .env("TOKIO_WORKER_THREADS", "2")

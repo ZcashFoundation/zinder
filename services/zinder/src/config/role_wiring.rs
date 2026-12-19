@@ -42,7 +42,7 @@ pub(crate) struct RoleWiring {
     pub(super) ingest_control_url: Option<String>,
     pub(super) query_listen_addr: Option<SocketAddr>,
     pub(super) query_tls: bool,
-    /// `compat.reorg_window_blocks`, which a `light-wallet` query shares
+    /// `lightwalletd.reorg_window_blocks`, which a `light-wallet` query shares
     /// because both readers open the same store.
     pub(super) compat_reorg_window_blocks: Option<u32>,
     pub(super) explorer_tls: bool,
@@ -65,14 +65,16 @@ pub(super) fn clear_unread_role_sections(config: &mut ZinderConfig, read: &[Role
                 config.storage.light_client_proofs = None;
             }
             RoleSection::Retention => config.retention = RetentionSection::default(),
-            RoleSection::Materializer => config.materializer = MaterializerSection::default(),
-            RoleSection::Projector => config.projector = ProjectorSection::default(),
+            RoleSection::Materializer => {
+                config.explorer_materializer = MaterializerSection::default();
+            }
+            RoleSection::Projector => config.wallet_projector = ProjectorSection::default(),
             RoleSection::ProjectorControl => {
                 config.projector_control = ProjectorControlSection::default();
             }
             RoleSection::Query => config.query = QuerySection::default(),
-            RoleSection::Compat => config.compat = CompatSection::default(),
-            RoleSection::Explorer => config.explorer = ExplorerSection::default(),
+            RoleSection::Compat => config.lightwalletd = CompatSection::default(),
+            RoleSection::Explorer => config.explorer_query = ExplorerSection::default(),
             RoleSection::Cipherscan => config.cipherscan = CipherscanSection::default(),
         }
     }
@@ -85,7 +87,7 @@ pub(crate) fn ingest(
     wiring: &RoleWiring,
 ) -> Result<(), UnifiedConfigError> {
     config.wallet = WalletSection::default();
-    config.deployment.profile = Some(wiring.profile);
+    config.deployment.preset = Some(wiring.profile);
     let storage = &mut config.storage;
     storage.secondary_path = None;
     storage.postgres.read_url = None;
@@ -115,7 +117,7 @@ pub(crate) fn projector(
     config.wallet.secondary_path = None;
     config.wallet.postgres.read_url = None;
     config.wallet.postgres.read_url_path = None;
-    config.deployment.profile = Some(wiring.profile);
+    config.deployment.preset = Some(wiring.profile);
     let storage = &mut config.storage;
     storage.materialized_views = StorageRoleSection::default();
     storage.postgres.writer_id = None;
@@ -225,14 +227,17 @@ pub(crate) fn explorer(
     }
 
     if let Some(query_addr) = wiring.query_listen_addr
-        && matches!(config.explorer.wallet_query_endpoint, Toggle::Defaulted)
+        && matches!(
+            config.explorer_query.wallet_query_endpoint,
+            Toggle::Defaulted
+        )
     {
         require_explicit_tls_upstream(
             wiring.query_tls,
             "query.tls",
-            "explorer.wallet_query_endpoint",
+            "explorer_query.wallet_query_endpoint",
         )?;
-        config.explorer.wallet_query_endpoint = Toggle::Enabled(loopback_url(query_addr)?);
+        config.explorer_query.wallet_query_endpoint = Toggle::Enabled(loopback_url(query_addr)?);
     }
     Ok(())
 }
@@ -255,7 +260,7 @@ pub(crate) fn compat_cipherscan(
     {
         require_explicit_tls_upstream(
             wiring.explorer_tls,
-            "explorer.tls",
+            "explorer_query.tls",
             "cipherscan.explorer_query_endpoint",
         )?;
         cipherscan.explorer_query_endpoint = Some(loopback_url(explorer_addr)?);
@@ -281,7 +286,7 @@ fn fit_wallet_reader(
     slug: &str,
 ) -> Result<(), UnifiedConfigError> {
     keep_node_json_rpc_only(config);
-    config.deployment.profile = Some(wiring.profile);
+    config.deployment.preset = Some(wiring.profile);
     config.wallet.postgres.write_url = None;
     config.wallet.postgres.write_url_path = None;
     config.wallet.postgres.writer_id = None;

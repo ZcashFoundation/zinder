@@ -1,0 +1,2009 @@
+//! The block methods of `CompactTxStreamer` that both serving modes answer:
+//! `GetLightdInfo`, `GetLatestBlock`, `GetBlock`, `GetBlockRange`, and their
+//! nullifier variants.
+//!
+//! Each mode supplies only its canonical reads, through
+//! [`CompactBlockReads`]: wallet serving reads through `WalletQueryApi` at its
+//! serving pair, and light-wallet serving through the
+//! `RocksDbCanonicalReader` of its published generation. A request captures
+//! one chain view and makes every read at it, so one response never mixes two
+//! chain epochs. A block-range stream reads its first chunk at that view and
+//! each later chunk at the view current when it is read, while the chunk
+//! before it is sent, as the `block_range` module describes.
+//!
+//! A chunk's lightwalletd messages are built on the blocking pool, and a
+//! chunk whose blocks cannot all be converted sends none of them. Tonic
+//! encodes the messages to protobuf on the async runtime as it sends them.
+
+use std::{
+    num::NonZeroU32,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use prost::Message as _;
+use tokio::sync::OwnedSemaphorePermit;
+use tonic::{Code, Status};
+use zinder_core::{
+    BlockHash, BlockHeight, BlockHeightRange, ChainEpoch, CompactBlock, NetworkUpgradeActivations,
+    wire::{
+        WireDecodeError, decode_internal_block_hash, encode_bip70_chain_name, encode_branch_id_hex,
+        encode_internal_block_hash,
+    },
+};
+use zinder_proto::compat::lightwalletd::{self, EncodedBlock, LIGHTWALLETD_PROTOCOL_VERSION};
+use zinder_query::ServedNetworkUpgrades;
+use zinder_runtime::{Readiness, WalletRpcMetricsLayer};
+use zinder_store::{
+    CompactBlockSpliceSelection, EncodedCompactBlockRange, EncodedCompactBlockRangeRequest,
+    HeightOrder,
+};
+
+use crate::block_range::{
+    BLOCK_RANGE_CHUNK_MAX_BYTES, BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES, BlockRangeChunks,
+    BlockRangeContinuity, BlockRangeResponse, BlockRangeSink, BlockRangeStage,
+    BlockRangeStreamLimit, DEFAULT_MAX_CONCURRENT_BLOCK_RANGE_STREAMS, RangeBlock,
+};
+use crate::compact_block_messages::{CompactBlockShape, ironwood_active_at_or_below};
+use crate::encoded_range::{EncodedFrameRangeRead, EncodedRangeRead};
+use crate::network_tip_estimate::estimated_network_height;
+use crate::node_tip_witness::NodeTipWitness;
+use crate::stale_tip::{StaleTipLimit, TipBlockTime, TipBlockTimeCache, unix_now_seconds};
+use crate::tip_wait::TipWait;
+
+/// The chain view a chunk read answers at.
+pub(crate) enum ChunkView<View> {
+    /// The view the request captured, which a stream's first chunk reads so
+    /// it answers the bounds the request was checked against.
+    Captured(View),
+    /// The view current when the read runs, which each later chunk reads:
+    /// the hash link, not a pin, proves that it continues the stream.
+    Current,
+}
+
+/// One chunk read of a block-range stream.
+pub(crate) struct ChunkRead<View> {
+    /// Heights the read may cover.
+    pub(crate) chunk: BlockHeightRange,
+    /// The end of `chunk` the read starts from.
+    pub(crate) order: HeightOrder,
+    /// Stored compact-block bytes the read keeps, except that it always
+    /// keeps its first block. Every height of `chunk` is checked against
+    /// retained history, however few blocks this keeps.
+    pub(crate) max_bytes: usize,
+    /// The view the read answers at.
+    pub(crate) view: ChunkView<View>,
+    /// Cooperative cancellation signal triggered when the caller drops the response.
+    pub(crate) cancel: Arc<AtomicBool>,
+}
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Returns whether `read_at` still serves every height of `chunk`.
+///
+/// A chunk read checks it before it reads, so a reorg that lowered the
+/// visible tip ends a stream with lightwalletd's `OUT_OF_RANGE` rather than
+/// the `NOT_FOUND` of a read above the tip.
+pub(crate) const fn view_reaches(read_at: &ChainEpoch, chunk: BlockHeightRange) -> bool {
+    chunk.end.value() <= read_at.visible_tip_height.value()
+}
+
+/// What a chunk read hands back to the stream's task, which records it.
+pub(crate) struct ChunkReadOutcome<Output> {
+    /// How long the chunk's storage read took, or `None` when none ran.
+    pub(crate) read_duration: Option<Duration>,
+    /// What the conversion returned, or why no conversion ran.
+    pub(crate) converted: Result<Output, ChunkReadFailure>,
+}
+
+/// Outcome of a canonical encoded-range chunk read.
+pub(crate) enum EncodedChunkReadOutcome<View> {
+    /// The canonical reader returned an encoded slice at `read_at` in `read_duration`.
+    Direct {
+        read_at: ChainEpoch,
+        range: EncodedCompactBlockRange,
+        read_duration: Duration,
+    },
+    /// The canonical reader deferred to [`CompactBlockReads::read_compact_block_chunk`].
+    Fallback(ChunkView<View>),
+    /// The read failed or stopped before reading a slice.
+    Failed {
+        read_duration: Option<Duration>,
+        failure: ChunkReadFailure,
+    },
+}
+
+impl<Output> ChunkReadOutcome<Output> {
+    /// A read that ended before its storage read ran.
+    pub(crate) const fn unread(failure: ChunkReadFailure) -> Self {
+        Self {
+            read_duration: None,
+            converted: Err(failure),
+        }
+    }
+}
+
+/// Why a chunk read converted no block.
+pub(crate) enum ChunkReadFailure {
+    /// The view the read would answer at no longer serves every height of
+    /// the chunk, so nothing was read.
+    TipBelowChunk(ChainEpoch),
+    /// The read, or the task that ran it, failed with this status.
+    Failed(Status),
+}
+
+/// The block a lightwalletd `BlockId` names.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RequestedBlock {
+    /// The best-chain block at this height.
+    Height(BlockHeight),
+    /// The best-chain block with this hash.
+    Hash(BlockHash),
+}
+
+/// The canonical reads the block methods make, as one serving mode answers
+/// them.
+///
+/// Each read fails with the status its request fails with. A read that
+/// touches storage keeps that work off the async runtime.
+pub(crate) trait CompactBlockReads: Clone + Send + Sync + 'static {
+    /// One captured chain view, which every read of one request answers at.
+    type View: Send + Sync + 'static;
+
+    /// Captures the chain view current now, without a storage read.
+    fn capture_view(&self) -> impl Future<Output = Result<Self::View, Status>> + Send;
+
+    /// Captures the chain view current now for a probe that exposes no epoch
+    /// and reads nothing again by it, such as a tip check or a staleness
+    /// check.
+    ///
+    /// A mode that serves epoch-bound pairs captures it without keeping the
+    /// pair readable for pins, so a probe never retains a replaced
+    /// generation. A caller must not read by the returned view. The default
+    /// captures the current view.
+    fn capture_ephemeral_view(&self) -> impl Future<Output = Result<Self::View, Status>> + Send {
+        self.capture_view()
+    }
+
+    /// Subscribes to publications of newer views, so a request can wait for
+    /// the visible tip to advance without polling.
+    ///
+    /// The receiver reports a change for every view published after this
+    /// call, so a caller subscribes before it captures the view it compares.
+    /// `None` means the mode publishes no newer views, and no request waits.
+    fn subscribe_publications(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        None
+    }
+
+    /// Reads the visible tip height current now, for a caller that compares
+    /// heights and reads nothing else.
+    ///
+    /// A mode that serves epoch-bound pairs reads it without keeping the pair
+    /// readable for pins. The default captures a view and drops it at once.
+    fn peek_visible_tip_height(&self) -> impl Future<Output = Result<BlockHeight, Status>> + Send {
+        async {
+            let view = self.capture_view().await?;
+            Ok(Self::view_chain_epoch(&view).visible_tip_height)
+        }
+    }
+
+    /// Captures the chain view for one single-shot tip call, such as
+    /// `GetLatestBlock` or `GetLightdInfo`, which expose no epoch and read
+    /// nothing again by it.
+    ///
+    /// A mode that serves epoch-bound pairs captures it without keeping the
+    /// pair readable for pins, and reads the tip's block time with it. The
+    /// default captures the current view and leaves the time to
+    /// [`Self::tip_block_time`].
+    fn capture_tip(&self) -> impl Future<Output = Result<TipCapture<Self::View>, Status>> + Send {
+        async {
+            Ok(TipCapture {
+                view: self.capture_view().await?,
+                block_time_unix_seconds: None,
+            })
+        }
+    }
+
+    /// Returns the chain epoch `view` reads.
+    fn view_chain_epoch(view: &Self::View) -> ChainEpoch;
+
+    /// Returns the network-upgrade activations the canonical writer admitted
+    /// with `view` or with a newer view.
+    fn view_activations(
+        &self,
+        view: &Self::View,
+    ) -> impl Future<Output = Result<NetworkUpgradeActivations, Status>> + Send;
+
+    /// Reads the block time in the header of `view`'s visible tip.
+    fn tip_block_time(&self, view: &Self::View)
+    -> impl Future<Output = Result<i64, Status>> + Send;
+
+    /// Reads the compact block `block` names in `view`'s best chain, at or
+    /// below its visible tip.
+    fn read_compact_block(
+        &self,
+        view: &Self::View,
+        block: RequestedBlock,
+    ) -> impl Future<Output = Result<CompactBlock, Status>> + Send;
+
+    /// Reads one pre-encoded unary compact block directly from canonical
+    /// `ZSHRNG01` + `ZSTSUP01` or `live_tail_block` when supported, or returns
+    /// `Ok(None)` so [`compact_block`] falls back to [`Self::read_compact_block`].
+    fn read_encoded_compact_block(
+        &self,
+        _view: &Self::View,
+        _block: RequestedBlock,
+        _selection: CompactBlockSpliceSelection,
+    ) -> impl Future<Output = Result<Option<EncodedBlock>, Status>> + Send {
+        std::future::ready(Ok(None))
+    }
+
+    /// Streams encoded compact-block wire payloads directly from `ZSHRNG01`
+    /// settled segments and `live_tail_block`, or defers to
+    /// [`Self::read_compact_block_chunk`] when falling back.
+    fn read_encoded_compact_block_chunk(
+        &self,
+        view: ChunkView<Self::View>,
+        request: EncodedCompactBlockRangeRequest,
+        cancel: Arc<AtomicBool>,
+    ) -> impl Future<Output = EncodedChunkReadOutcome<Self::View>> + Send {
+        let _ = (request, cancel);
+        std::future::ready(EncodedChunkReadOutcome::Fallback(view))
+    }
+
+    /// Reads the blocks of `read.chunk` that fit `read.max_bytes`, from the
+    /// end `read.order` visits first, and runs `convert` on the blocking pool
+    /// with the chain epoch they were read at and the blocks in ascending
+    /// height order.
+    ///
+    /// The read first checks [`view_reaches`] at the view it answers at, and
+    /// reads nothing when that view does not reach the chunk.
+    /// It drops the view it captured before `convert` runs.
+    fn read_compact_block_chunk<Output, Convert>(
+        &self,
+        read: ChunkRead<Self::View>,
+        convert: Convert,
+    ) -> impl Future<Output = ChunkReadOutcome<Output>> + Send
+    where
+        Output: Send + 'static,
+        Convert: FnOnce(ChainEpoch, Vec<CompactBlock>) -> Output + Send + 'static;
+}
+
+/// The Unix time in seconds that tip calls judge a tip's age at.
+type UnixClock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+/// What the block methods of one adapter and its clones share.
+#[derive(Clone)]
+pub(crate) struct BlockMethods {
+    block_range_streams: BlockRangeStreamLimit,
+    /// How old the served tip may be before the tip calls refuse it.
+    pub(crate) stale_tip_limit: StaleTipLimit,
+    tip_block_times: TipBlockTimeCache,
+    node_tip_witness: NodeTipWitness,
+    unix_clock: UnixClock,
+    tip_wait: TipWait,
+    /// The readiness the adapter's listener admits traffic by, whose cause
+    /// reports a canonical writer held at an undecodable upgrade.
+    serving_readiness: Option<Readiness>,
+}
+
+impl std::fmt::Debug for BlockMethods {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("BlockMethods")
+            .field(
+                "max_concurrent_block_range_streams",
+                &self.block_range_streams.max_streams(),
+            )
+            .field("stale_tip_limit", &self.stale_tip_limit.limit())
+            .field("tip_block_times", &self.tip_block_times)
+            .field("node_tip_witness", &self.node_tip_witness)
+            .field("tip_wait", &self.tip_wait)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for BlockMethods {
+    fn default() -> Self {
+        Self {
+            block_range_streams: BlockRangeStreamLimit::new(
+                DEFAULT_MAX_CONCURRENT_BLOCK_RANGE_STREAMS,
+            ),
+            stale_tip_limit: StaleTipLimit::DISABLED,
+            tip_block_times: TipBlockTimeCache::default(),
+            node_tip_witness: NodeTipWitness::default(),
+            unix_clock: Arc::new(unix_now_seconds),
+            tip_wait: TipWait::disabled(),
+            serving_readiness: None,
+        }
+    }
+}
+
+/// The served tip a tip call answers with, the view it was read at, the times
+/// of its block, and when it was read.
+/// A view captured for one single-shot tip call.
+pub(crate) struct TipCapture<View> {
+    /// The captured view.
+    pub(crate) view: View,
+    /// The Unix time in the tip's header when the capture already read it.
+    pub(crate) block_time_unix_seconds: Option<i64>,
+}
+
+struct ServedTip<View> {
+    view: View,
+    chain_epoch: ChainEpoch,
+    times: TipBlockTime,
+    now_unix_seconds: i64,
+}
+
+impl BlockMethods {
+    /// Returns the stream and published-read limit these methods admit with.
+    #[cfg(test)]
+    pub(crate) const fn block_range_streams(&self) -> &BlockRangeStreamLimit {
+        &self.block_range_streams
+    }
+
+    /// Limits how many block-range streams these methods serve at once,
+    /// keeping the admission wait.
+    pub(crate) fn with_max_concurrent_block_range_streams(
+        mut self,
+        max_streams: NonZeroU32,
+    ) -> Self {
+        self.block_range_streams = BlockRangeStreamLimit::new(max_streams)
+            .with_max_wait(self.block_range_streams.max_wait());
+        self
+    }
+
+    /// Sets how long a block-range request past the limit waits for a slot.
+    pub(crate) fn with_block_range_admission_wait(mut self, max_wait: Duration) -> Self {
+        self.block_range_streams = self.block_range_streams.with_max_wait(max_wait);
+        self
+    }
+
+    /// Sets the witness whose report of the writer's node decides whether an
+    /// old served tip is the chain tip or a stale one.
+    pub(crate) fn with_node_tip_witness(mut self, node_tip_witness: NodeTipWitness) -> Self {
+        self.node_tip_witness = node_tip_witness;
+        self
+    }
+
+    /// Sets the readiness whose cause tells `GetLightdInfo` and the requests
+    /// that depend on the chain tip that the canonical writer holds at a block
+    /// this build cannot decode.
+    pub(crate) fn with_serving_readiness(mut self, serving_readiness: Readiness) -> Self {
+        self.serving_readiness = Some(serving_readiness);
+        self
+    }
+
+    /// Refuses a `method` request whose answer depends on the chain tip
+    /// while the canonical writer holds below a block it cannot decode.
+    pub(crate) fn admit_chain_tip_answer(&self, method: &'static str) -> Result<(), Status> {
+        self.serving_readiness.as_ref().map_or(Ok(()), |readiness| {
+            readiness.admit_chain_tip_answer(WalletRpcMetricsLayer::Lightwalletd, method)
+        })
+    }
+
+    pub(crate) fn watch_writer_park(
+        &self,
+        method: &'static str,
+    ) -> zinder_runtime::WriterParkWatch {
+        zinder_runtime::WriterParkWatch::new(
+            self.serving_readiness.as_ref(),
+            WalletRpcMetricsLayer::Lightwalletd,
+            method,
+        )
+    }
+
+    /// Sets how long and how far past the visible tip a height-selected read
+    /// waits for its height.
+    pub(crate) fn with_tip_wait(mut self, tip_wait: TipWait) -> Self {
+        self.tip_wait = tip_wait;
+        self
+    }
+
+    /// Returns the configured bounded tip wait.
+    pub(crate) const fn tip_wait(&self) -> &TipWait {
+        &self.tip_wait
+    }
+
+    /// Waits, within the configured tip wait, for the visible tip to reach
+    /// `requested` before the method `method` reads it.
+    ///
+    /// Call it after the request is parsed and before any slot, permit, or
+    /// view is taken. It fails only with the status a tip capture failed with.
+    pub(crate) async fn await_tip<Reads: CompactBlockReads>(
+        &self,
+        reads: &Reads,
+        method: &'static str,
+        requested: BlockHeight,
+    ) -> Result<(), Status> {
+        self.tip_wait.await_height(reads, method, requested).await
+    }
+
+    /// Runs [`Self::await_tip`] for a `GetBlock` or `GetBlockNullifiers`
+    /// request that selects its block by height, with or without a hash.
+    ///
+    /// A hash-only or malformed selector never waits, so the method answers
+    /// it at once with its own status.
+    pub(crate) async fn await_block_tip<Reads: CompactBlockReads>(
+        &self,
+        reads: &Reads,
+        method: &'static str,
+        block_id: &lightwalletd::BlockId,
+    ) -> Result<(), Status> {
+        match requested_block(block_id, decode_internal_block_hash) {
+            Ok(RequestedBlock::Height(height)) => self.await_tip(reads, method, height).await,
+            Ok(RequestedBlock::Hash(_)) | Err(_) => Ok(()),
+        }
+    }
+
+    pub(crate) async fn unary_block<Reads: CompactBlockReads>(
+        &self,
+        reads: &Reads,
+        method: &'static str,
+        block_id: &lightwalletd::BlockId,
+        shape: CompactBlockShape,
+    ) -> Result<UnaryCompactBlock, Status> {
+        self.await_block_tip(reads, method, block_id).await?;
+        compact_block(reads, block_id, shape).await
+    }
+
+    /// Runs [`Self::await_tip`] for a block-range request at the highest
+    /// height it names, in either order.
+    ///
+    /// A malformed range never waits, so the method answers it at once with
+    /// its own status. The wait runs before the method takes a range-stream
+    /// slot, so waiting requests never hold one.
+    pub(crate) async fn await_range_tip<Reads: CompactBlockReads>(
+        &self,
+        reads: &Reads,
+        method: &'static str,
+        request: &lightwalletd::BlockRange,
+    ) -> Result<(), Status> {
+        match block_range_from_request(request) {
+            Ok((range, _is_descending)) => self.await_tip(reads, method, range.end).await,
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// Judges tip ages at the Unix time `unix_clock` reports.
+    #[cfg(test)]
+    pub(crate) fn with_unix_clock(
+        mut self,
+        unix_clock: impl Fn() -> i64 + Send + Sync + 'static,
+    ) -> Self {
+        self.unix_clock = Arc::new(unix_clock);
+        self
+    }
+
+    /// Answers `GetLightdInfo` from the served tip.
+    ///
+    /// While the canonical writer holds at a block this build cannot decode,
+    /// the served tip is the last block below it and only grows older, so the
+    /// stale-tip limit does not refuse it: `estimatedHeight` reaches at least
+    /// the undecodable block instead, which reports the served tip as behind
+    /// the chain rather than as its tip.
+    ///
+    /// `served_upgrades` reads the schedule and post-quantum address support
+    /// from one served state, so the reply's flags never describe two. It
+    /// runs after the tip read: a later state can only carry the same or a
+    /// newer admitted schedule, and revisions never change activations at or
+    /// below the tip they were admitted at.
+    pub(crate) async fn lightd_info<Reads, Served>(
+        &self,
+        reads: &Reads,
+        transparent_address_support: bool,
+        served_upgrades: impl FnOnce(Reads::View) -> Served + Send,
+    ) -> Result<lightwalletd::LightdInfo, Status>
+    where
+        Reads: CompactBlockReads,
+        Served: Future<Output = Result<ServedNetworkUpgrades, Status>> + Send,
+    {
+        let upgrade_park = self
+            .serving_readiness
+            .as_ref()
+            .and_then(Readiness::upgrade_not_decodable);
+        let served_tip = match upgrade_park {
+            Some(_) => self.capture_served_tip(reads).await?,
+            None => self.served_tip(reads, "get_lightd_info").await?,
+        };
+        let ServedNetworkUpgrades {
+            activations,
+            serves_post_quantum_addresses,
+        } = served_upgrades(served_tip.view).await?;
+        if served_tip.chain_epoch.network != activations.network() {
+            return Err(Status::failed_precondition(
+                "network upgrade activations do not match the chain epoch network",
+            ));
+        }
+        let tip_height = served_tip.chain_epoch.visible_tip_height;
+        let estimated_height = estimated_network_height(
+            &activations,
+            tip_height,
+            served_tip.times.block_time_unix_seconds,
+            served_tip.now_unix_seconds,
+        );
+        let estimated_height = upgrade_park.map_or(estimated_height, |park| {
+            estimated_height.max(BlockHeight::new(park.height))
+        });
+        Ok(lightd_info(
+            &activations,
+            tip_height,
+            estimated_height,
+            transparent_address_support,
+            serves_post_quantum_addresses,
+        ))
+    }
+
+    /// Answers `GetLatestBlock` with the served tip, its hash in internal
+    /// byte order.
+    pub(crate) async fn latest_block<Reads: CompactBlockReads>(
+        &self,
+        reads: &Reads,
+    ) -> Result<lightwalletd::BlockId, Status> {
+        let tip = self
+            .served_tip(reads, "get_latest_block")
+            .await?
+            .chain_epoch;
+        Ok(lightwalletd::BlockId {
+            height: u64::from(tip.visible_tip_height.value()),
+            hash: encode_internal_block_hash(tip.visible_tip_hash).to_vec(),
+        })
+    }
+
+    /// Streams the compact blocks `request` names, shaped by `shape`.
+    ///
+    /// lightwalletd puts no width bound on `BlockRange`, so
+    /// [`BlockRangeChunks`] splits the range into chunks read in wire order,
+    /// and at most two bounded chunks are materialized at a time: the one
+    /// the response sends and the one read next. The first chunk is read at
+    /// the view the request's bounds were checked against, before the
+    /// response, so a range whose first 1,000 heights are not all retained,
+    /// or whose first chunk cannot be read, fails the call rather than a
+    /// stream the client has already opened. Later chunks follow
+    /// [`BlockRangeContinuity`].
+    ///
+    /// The stream holds a slot of the block-range limit from admission until
+    /// the stream ends, fails, or the response is dropped, and no chunk read
+    /// of the stream runs, even when the client cancels the call.
+    pub(crate) async fn block_range<Reads: CompactBlockReads>(
+        &self,
+        reads: &Reads,
+        request: &lightwalletd::BlockRange,
+        select: fn(&[i32]) -> Result<CompactBlockShape, Status>,
+    ) -> Result<BlockRangeResponse<Result<lightwalletd::CompactBlock, Status>>, Status> {
+        let (range, is_descending) = block_range_from_request(request)?;
+        let slot = self.block_range_streams.open().await?;
+        let shape = select(&request.pool_types)?;
+        let conversion = ChunkConversion {
+            shape,
+            is_descending,
+        };
+        stream_range(reads, range, is_descending, slot, conversion).await
+    }
+
+    pub(crate) async fn encoded_block_range<Reads: CompactBlockReads>(
+        &self,
+        reads: &Reads,
+        request: &lightwalletd::BlockRange,
+        select: fn(&[i32]) -> Result<CompactBlockShape, Status>,
+    ) -> Result<lightwalletd::EncodedBlockRangeStream, Status> {
+        let (range, is_descending) = block_range_from_request(request)?;
+        let shape = select(&request.pool_types)?;
+        let slot = self.block_range_streams.open().await?;
+        let shape = resolve_shielded_shape(reads, shape, range.end).await;
+        let source = EncodedRangeRead::new(shape, is_descending, self.block_range_streams.clone());
+        stream_range(reads, range, is_descending, slot, source).await
+    }
+
+    pub(crate) async fn encoded_block_range_frames<Reads: CompactBlockReads>(
+        &self,
+        reads: &Reads,
+        request: &lightwalletd::BlockRange,
+        select: fn(&[i32]) -> Result<CompactBlockShape, Status>,
+    ) -> Result<lightwalletd::EncodedBlockFrameStream, Status> {
+        let (range, is_descending) = block_range_from_request(request)?;
+        let shape = select(&request.pool_types)?;
+        let slot = self.block_range_streams.open().await?;
+        let shape = resolve_shielded_shape(reads, shape, range.end).await;
+        let source =
+            EncodedFrameRangeRead::new(shape, is_descending, self.block_range_streams.clone());
+        stream_range(reads, range, is_descending, slot, source).await
+    }
+
+    /// Captures the current view, reads the times of its tip for the tip call
+    /// `method`, and refuses the tip when it is older than the stale-tip
+    /// limit and the writer's node does not vouch for it.
+    async fn served_tip<Reads: CompactBlockReads>(
+        &self,
+        reads: &Reads,
+        method: &'static str,
+    ) -> Result<ServedTip<Reads::View>, Status> {
+        let served_tip = self.capture_served_tip(reads).await?;
+        self.stale_tip_limit.check(
+            method,
+            served_tip.times.aged_from_unix_seconds,
+            served_tip.now_unix_seconds,
+            self.node_tip_witness
+                .vouches_for(served_tip.chain_epoch.visible_tip_height),
+        )?;
+        Ok(served_tip)
+    }
+
+    /// Captures the current view and reads the times of its tip.
+    async fn capture_served_tip<Reads: CompactBlockReads>(
+        &self,
+        reads: &Reads,
+    ) -> Result<ServedTip<Reads::View>, Status> {
+        let TipCapture {
+            view,
+            block_time_unix_seconds,
+        } = reads.capture_tip().await?;
+        let chain_epoch = Reads::view_chain_epoch(&view);
+        let tip_height = chain_epoch.visible_tip_height;
+        let times = self
+            .tip_block_times
+            .block_time(chain_epoch.id, tip_height, || async {
+                match block_time_unix_seconds {
+                    Some(block_time) => Ok(block_time),
+                    None => reads.tip_block_time(&view).await,
+                }
+            })
+            .await?;
+        // Sampled after the header read, which can wait for a blocking
+        // thread, so the tip's age is the one it has when the call answers.
+        let now_unix_seconds = (self.unix_clock)();
+        Ok(ServedTip {
+            view,
+            chain_epoch,
+            times,
+            now_unix_seconds,
+        })
+    }
+}
+
+fn chunk_budget(limit: Option<&BlockRangeStreamLimit>, max_bytes: usize) -> usize {
+    limit.map_or(max_bytes, |limit| {
+        limit.encoded_range_chunk_budget(max_bytes)
+    })
+}
+
+async fn encoded_range_read_permit(
+    limit: Option<&BlockRangeStreamLimit>,
+) -> Result<Option<OwnedSemaphorePermit>, Status> {
+    match limit {
+        Some(limit) => limit.encoded_range_read_permit().await.map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Upgrades a pool selection that omits only Ironwood to its default all-pool
+/// zero-copy shape when the current chain schedule proves Ironwood has not
+/// activated at or below `end`.
+///
+/// The caller holds its ordinary stream slot first, so a saturated listener
+/// refuses a request before this reads anything.
+///
+/// Every chunk's highest height is at or below the request's highest height,
+/// so one captured view settles the whole request, but only when that view
+/// reaches the request's highest height: an admitted activation schedule
+/// revision never changes activations at or below the tip it was admitted at,
+/// while a view below the end can still lack an activation the writer admits
+/// before a later chunk's view sees the end. When Ironwood is active at or
+/// below `end`, or when the view or schedule cannot prove equivalence, the
+/// explicit selection stays in place so canonical `ZSHRNG01` streaming
+/// wire-projects the selected pools instead of slicing default frames.
+async fn resolve_shielded_shape<Reads: CompactBlockReads>(
+    reads: &Reads,
+    shape: CompactBlockShape,
+    end: BlockHeight,
+) -> CompactBlockShape {
+    if shape.is_default_shielded_shape() {
+        return shape;
+    }
+    let Some(equivalent) = shape.default_shielded_equivalent() else {
+        return shape;
+    };
+    let Ok(view) = reads.capture_ephemeral_view().await else {
+        return shape;
+    };
+    if Reads::view_chain_epoch(&view).visible_tip_height < end {
+        return shape;
+    }
+    let Ok(activations) = reads.view_activations(&view).await else {
+        return shape;
+    };
+    if ironwood_active_at_or_below(&activations, end) {
+        return shape;
+    }
+    equivalent
+}
+
+async fn first_chunk_view<Reads: CompactBlockReads>(
+    reads: &Reads,
+    end: BlockHeight,
+    encoded_limit: Option<&BlockRangeStreamLimit>,
+) -> Result<(Reads::View, Option<OwnedSemaphorePermit>), Status> {
+    let Some(limit) = encoded_limit else {
+        return Ok((checked_first_view(reads, end).await?, None));
+    };
+    // A request that waits for a permit holds no view, so an unadmitted
+    // request never keeps a generation readable for pins. Its tip check is
+    // ephemeral, and the observed capture happens once the permit is held.
+    let tip_view = reads.capture_ephemeral_view().await?;
+    reject_future_block_height(end, Reads::view_chain_epoch(&tip_view).visible_tip_height)?;
+    drop(tip_view);
+    let permit = match limit.try_encoded_range_read_permit() {
+        Some(permit) => permit,
+        None => limit.encoded_range_read_permit().await?,
+    };
+    Ok((checked_first_view(reads, end).await?, Some(permit)))
+}
+
+async fn checked_first_view<Reads: CompactBlockReads>(
+    reads: &Reads,
+    end: BlockHeight,
+) -> Result<Reads::View, Status> {
+    let view = reads.capture_view().await?;
+    reject_future_block_height(end, Reads::view_chain_epoch(&view).visible_tip_height)?;
+    Ok(view)
+}
+
+async fn stream_range<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
+    reads: &Reads,
+    block_range: BlockHeightRange,
+    is_descending: bool,
+    stream_slot: crate::block_range::BlockRangeStreamSlot,
+    conversion: Source,
+) -> Result<BlockRangeResponse<Result<Source::Message, Status>>, Status> {
+    let chunks = BlockRangeChunks::new(block_range, is_descending);
+    let encoded_limit = chunks
+        .next_chunk()
+        .and_then(|chunk| conversion.encoded_range_read_limit(chunk, None));
+    let (view, read_permit) = first_chunk_view(reads, block_range.end, encoded_limit).await?;
+    let max_bytes = chunk_budget(encoded_limit, BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES);
+    let first_cancel = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelOnDrop(Arc::clone(&first_cancel));
+    let first_read = read_first_chunk(
+        reads.clone(),
+        view,
+        chunks,
+        (conversion.clone(), max_bytes, first_cancel),
+    );
+    let (first_messages, later_chunks) = stream_slot
+        .hold_during(async move {
+            let outcome = first_read.await;
+            drop(read_permit);
+            outcome
+        })
+        .await?;
+    let Some((chunks, continuity)) = later_chunks else {
+        return Ok(stream_slot.hold_for(first_messages));
+    };
+    let reads = reads.clone();
+    Ok(stream_slot.hold_with_reader(first_messages, |sink| {
+        stream_later_chunks(reads, chunks, continuity, conversion, sink)
+    }))
+}
+
+pub(crate) enum UnaryCompactBlock {
+    Encoded(EncodedBlock),
+    Message(lightwalletd::CompactBlock),
+}
+
+impl UnaryCompactBlock {
+    pub(crate) fn into_message(self) -> Result<lightwalletd::CompactBlock, Status> {
+        match self {
+            Self::Encoded(encoded) => lightwalletd::CompactBlock::decode(encoded.payload())
+                .map_err(|error| compact_block_decode_status(&error)),
+            Self::Message(message) => Ok(message),
+        }
+    }
+
+    pub(crate) fn into_encoded(self) -> Result<EncodedBlock, Status> {
+        match self {
+            Self::Encoded(encoded) => Ok(encoded),
+            Self::Message(message) => {
+                EncodedBlock::encode(&message).map_err(|error| Status::internal(error.to_string()))
+            }
+        }
+    }
+
+    fn check_hash(&self, requested_hash: &[u8]) -> Result<(), Status> {
+        if requested_hash.is_empty() {
+            return Ok(());
+        }
+        let matches = match self {
+            Self::Encoded(encoded) => {
+                CompactBlockHash::decode(encoded.payload())
+                    .map_err(|error| compact_block_decode_status(&error))?
+                    .hash
+                    == requested_hash
+            }
+            Self::Message(message) => message.hash == requested_hash,
+        };
+        if !matches {
+            return Err(Status::not_found(
+                "requested block hash does not match indexed block",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(prost::Message)]
+struct CompactBlockHash {
+    #[prost(bytes = "bytes", tag = "3")]
+    hash: prost::bytes::Bytes,
+}
+
+fn compact_block_decode_status(error: &prost::DecodeError) -> Status {
+    Status::data_loss(format!(
+        "failed to decode encoded compact block protobuf: {error}"
+    ))
+}
+
+/// Reads one block at a captured view and keeps its existing representation.
+async fn compact_block<Reads: CompactBlockReads>(
+    reads: &Reads,
+    block_id: &lightwalletd::BlockId,
+    shape: CompactBlockShape,
+) -> Result<UnaryCompactBlock, Status> {
+    let block = requested_block(block_id, decode_internal_block_hash)?;
+    let view = reads.capture_view().await?;
+    if let RequestedBlock::Height(height) = block {
+        reject_future_block_height(height, Reads::view_chain_epoch(&view).visible_tip_height)?;
+    }
+    let compact_block = if let Some(selection) = shape.unary_splice_selection()
+        && let Some(encoded) = reads
+            .read_encoded_compact_block(&view, block, selection)
+            .await?
+    {
+        UnaryCompactBlock::Encoded(encoded)
+    } else {
+        let compact_block = reads.read_compact_block(&view, block).await?;
+        UnaryCompactBlock::Message(shape.message(compact_block)?)
+    };
+    compact_block.check_hash(&block_id.hash)?;
+    Ok(compact_block)
+}
+
+/// Returns the block a lightwalletd `BlockId` names.
+///
+/// `BlockId { height, hash }` takes three shapes: height-only (`hash` empty),
+/// hash-only (`height = 0` with a 32-byte `hash`), and height-with-hash, whose
+/// hash the caller checks after its read when its contract requires that.
+/// Height 0 with an empty hash is an unspecified identifier and returns
+/// `INVALID_ARGUMENT`, as reference lightwalletd does for unary block lookups.
+///
+/// Callers pass the hash decoder matching their wire dialect:
+/// [`decode_internal_block_hash`] for `GetBlock` / `GetBlockNullifiers` and
+/// [`zinder_core::wire::decode_rpc_block_hash_bytes`] for `GetTreeState`.
+pub(crate) fn requested_block(
+    block_id: &lightwalletd::BlockId,
+    decode_hash: fn(&[u8]) -> Result<BlockHash, WireDecodeError>,
+) -> Result<RequestedBlock, Status> {
+    if block_id.height != 0 {
+        return block_range_height_from_id(block_id).map(RequestedBlock::Height);
+    }
+    if block_id.hash.is_empty() {
+        return Err(Status::invalid_argument("block identifier is unspecified"));
+    }
+    decode_hash(&block_id.hash)
+        .map(RequestedBlock::Hash)
+        .map_err(|_| Status::invalid_argument("block hash must be 32 bytes"))
+}
+
+/// Refuses a height above the visible tip with lightwalletd's
+/// `OUT_OF_RANGE`.
+pub(crate) fn reject_future_block_height(
+    requested_height: BlockHeight,
+    visible_tip_height: BlockHeight,
+) -> Result<(), Status> {
+    if requested_height > visible_tip_height {
+        return Err(newer_than_latest_block(
+            requested_height,
+            visible_tip_height,
+        ));
+    }
+    Ok(())
+}
+
+fn newer_than_latest_block(
+    requested_height: BlockHeight,
+    visible_tip_height: BlockHeight,
+) -> Status {
+    Status::out_of_range(format!(
+        "block {} is newer than latest block {}",
+        requested_height.value(),
+        visible_tip_height.value(),
+    ))
+}
+
+fn block_range_from_request(
+    request: &lightwalletd::BlockRange,
+) -> Result<(BlockHeightRange, bool), Status> {
+    let start = request
+        .start
+        .as_ref()
+        .ok_or_else(|| Status::invalid_argument("range.start is required"))
+        .and_then(block_range_height_from_id)?;
+    let end = request
+        .end
+        .as_ref()
+        .ok_or_else(|| Status::invalid_argument("range.end is required"))
+        .and_then(block_range_height_from_id)?;
+    let is_descending = start > end;
+    let block_range = if is_descending {
+        BlockHeightRange::inclusive(end, start)
+    } else {
+        BlockHeightRange::inclusive(start, end)
+    };
+
+    Ok((block_range, is_descending))
+}
+
+fn block_range_height_from_id(block_id: &lightwalletd::BlockId) -> Result<BlockHeight, Status> {
+    let height = u32::try_from(block_id.height)
+        .map_err(|_| Status::invalid_argument("block height exceeds u32"))?;
+    Ok(BlockHeight::new(height))
+}
+
+pub(crate) fn schedules_post_quantum_transparent(activations: &NetworkUpgradeActivations) -> bool {
+    zinder_source::decode::post_quantum_activation_height(activations).is_some()
+}
+
+/// Builds `LightdInfo` for a served tip at `tip_height` while the network is
+/// estimated to be at `estimated_height`.
+fn lightd_info(
+    activations: &NetworkUpgradeActivations,
+    tip_height: BlockHeight,
+    estimated_height: BlockHeight,
+    transparent_address_support: bool,
+    post_quantum_address_support: bool,
+) -> lightwalletd::LightdInfo {
+    let consensus_branch_id = activations.active_at(tip_height).map_or_else(
+        || "00000000".to_owned(),
+        |activation| encode_branch_id_hex(activation.branch_id),
+    );
+    // The protocol defines `upgradeName` and `upgradeHeight` as the next
+    // pending upgrade, not the active one.
+    let next_pending = activations
+        .activations()
+        .iter()
+        .find(|activation| activation.activation_height > tip_height);
+    let upgrade_name = next_pending.map_or_default(|activation| activation.name.clone());
+    let upgrade_height = next_pending.map_or(0, |activation| {
+        u64::from(activation.activation_height.value())
+    });
+    let sapling_activation_height = activations
+        .activation_height_by_name("Sapling")
+        .map_or(0, |height| u64::from(height.value()));
+
+    lightwalletd::LightdInfo {
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        vendor: "Zinder".to_owned(),
+        taddr_support: transparent_address_support,
+        pq_transparent_support: post_quantum_address_support,
+        // Every store this build admits holds the post-quantum compact data
+        // of each block it serves. A chain without NU8 has none, so its
+        // empty answer is complete.
+        pq_compact_support: true,
+        chain_name: encode_bip70_chain_name(activations.network()).to_owned(),
+        sapling_activation_height,
+        consensus_branch_id,
+        block_height: u64::from(tip_height.value()),
+        git_commit: zinder_runtime::BUILD_GIT_COMMIT.to_owned(),
+        branch: String::new(),
+        build_date: String::new(),
+        build_user: String::new(),
+        estimated_height: u64::from(estimated_height.max(tip_height).value()),
+        upgrade_name,
+        upgrade_height,
+        lightwallet_protocol_version: LIGHTWALLETD_PROTOCOL_VERSION.to_owned(),
+        ..Default::default()
+    }
+}
+
+/// How a block-range stream shapes and orders the blocks it sends.
+#[derive(Clone, Copy)]
+struct ChunkConversion {
+    shape: CompactBlockShape,
+    is_descending: bool,
+}
+
+/// The messages of one chunk, as the response stream yields them. Each is
+/// `Ok`, because a chunk that cannot be converted fails whole.
+pub(crate) type ChunkMessages<Message> = Vec<Result<Message, Status>>;
+
+pub(crate) trait RangeChunk: Send + 'static {
+    type Block: RangeBlock;
+
+    fn kept_blocks(&self) -> usize;
+    fn endpoints(&self) -> &[Self::Block];
+}
+
+impl<Block: RangeBlock + Send + 'static> RangeChunk for Vec<Block> {
+    type Block = Block;
+
+    fn kept_blocks(&self) -> usize {
+        self.len()
+    }
+
+    fn endpoints(&self) -> &[Block] {
+        self.as_slice()
+    }
+}
+
+pub(crate) trait RangeSource<Reads: CompactBlockReads>:
+    Clone + Send + Sync + 'static
+{
+    type Chunk: RangeChunk;
+    type Message: Send + 'static;
+
+    /// Returns the encoded-range read limit if the offered chunk or its possible
+    /// retry uses canonical `ZSHRNG01` / `live_tail_block` streaming.
+    fn encoded_range_read_limit(
+        &self,
+        _chunk: BlockHeightRange,
+        _retry: Option<BlockHeightRange>,
+    ) -> Option<&BlockRangeStreamLimit> {
+        None
+    }
+
+    fn messages(&self, blocks: Self::Chunk) -> Result<ChunkMessages<Self::Message>, Status>;
+
+    fn read<Output, Convert>(
+        &self,
+        reads: &Reads,
+        read: ChunkRead<Reads::View>,
+        convert: Convert,
+    ) -> impl Future<Output = ChunkReadOutcome<Output>> + Send
+    where
+        Output: Send + 'static,
+        Convert: FnOnce(ChainEpoch, Self::Chunk) -> Output + Send + 'static;
+}
+
+/// The chunks after the first, and the continuity the next must follow.
+type LaterChunks = Option<(BlockRangeChunks, BlockRangeContinuity)>;
+
+impl<Reads: CompactBlockReads> RangeSource<Reads> for ChunkConversion {
+    type Chunk = Vec<CompactBlock>;
+    type Message = lightwalletd::CompactBlock;
+
+    fn read<Output, Convert>(
+        &self,
+        reads: &Reads,
+        read: ChunkRead<Reads::View>,
+        convert: Convert,
+    ) -> impl Future<Output = ChunkReadOutcome<Output>> + Send
+    where
+        Output: Send + 'static,
+        Convert: FnOnce(ChainEpoch, Self::Chunk) -> Output + Send + 'static,
+    {
+        reads.read_compact_block_chunk(read, convert)
+    }
+
+    /// Converts a chunk's blocks, in ascending height order, to the messages
+    /// the stream sends, in its order.
+    ///
+    /// # Errors
+    ///
+    /// Returns the status of the first block that cannot be converted, and
+    /// no message, so a stream never sends part of a chunk.
+    fn messages(
+        &self,
+        mut blocks: Vec<CompactBlock>,
+    ) -> Result<ChunkMessages<Self::Message>, Status> {
+        if self.is_descending {
+            blocks.reverse();
+        }
+        blocks
+            .into_iter()
+            .map(|block| self.shape.message(block).map(Ok))
+            .collect()
+    }
+}
+
+/// How long one chunk spent reading and converting, for the stages that
+/// ran.
+///
+/// The read and the conversion measure their stages where they run, and the
+/// stream's task records them, so the samples reach the recorder of the task
+/// that serves the stream.
+#[derive(Clone, Copy, Debug, Default)]
+struct ChunkTimings {
+    read: Option<Duration>,
+    convert: Option<Duration>,
+}
+
+impl ChunkTimings {
+    /// Runs `convert` and keeps how long it took as the convert stage.
+    fn time_convert<Output>(&mut self, convert: impl FnOnce() -> Output) -> Output {
+        let started_at = Instant::now();
+        let output = convert();
+        self.convert = Some(started_at.elapsed());
+        output
+    }
+
+    fn record(self) {
+        if let Some(read) = self.read {
+            BlockRangeStage::Read.record(read);
+        }
+        if let Some(convert) = self.convert {
+            BlockRangeStage::Convert.record(convert);
+        }
+    }
+}
+
+/// Reads and converts the first chunk of a range at `view`, the view the
+/// request's bounds were checked against.
+///
+/// The read keeps at most [`BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES`], so the
+/// response opens after a small read, and checks every height it is offered,
+/// up to 1,000, against retained history.
+///
+/// When heights remain after the blocks the read kept, also returns the plan
+/// and the continuity that later chunks must follow. The caller runs this
+/// under [`crate::block_range::BlockRangeStreamSlot::hold_during`], because
+/// the read and its conversion finish on the blocking pool even when the
+/// client cancels the request.
+async fn read_first_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
+    reads: Reads,
+    view: Reads::View,
+    mut chunks: BlockRangeChunks,
+    (conversion, max_bytes, cancel): (Source, usize, Arc<AtomicBool>),
+) -> Result<(ChunkMessages<Source::Message>, LaterChunks), Status> {
+    let Some(chunk) = chunks.next_chunk() else {
+        return Ok((Vec::new(), None));
+    };
+    let read = ChunkRead {
+        chunk,
+        order: chunks.order(),
+        max_bytes,
+        view: ChunkView::Captured(view),
+        cancel,
+    };
+    read_chunk(
+        &reads,
+        conversion.clone(),
+        read,
+        move |read_at, blocks, timings| {
+            chunks.advance(blocks.kept_blocks());
+            let later_chunks = chunks
+                .has_remaining()
+                .then(|| {
+                    BlockRangeContinuity::after_first_chunk(
+                        blocks.endpoints(),
+                        read_at.id,
+                        matches!(chunks.order(), HeightOrder::Descending),
+                    )
+                    .map(|continuity| (chunks, continuity))
+                })
+                .transpose()?;
+            let messages = timings.time_convert(|| conversion.messages(blocks))?;
+            Ok((messages, later_chunks))
+        },
+    )
+    .await
+    .map_err(|failure| match failure {
+        ChunkReadFailure::TipBelowChunk(read_at) => {
+            newer_than_latest_block(chunk.end, read_at.visible_tip_height)
+        }
+        ChunkReadFailure::Failed(status) => status,
+    })
+}
+
+/// Reads every chunk after the first, each at the view current when it is
+/// read, and hands each to the response.
+///
+/// Before each read the task waits for room in the response, which it has
+/// once the client has taken every block of the chunk two before, so the
+/// task reads the next chunk while the client takes the one before it and
+/// the stream holds at most those two. The task holds no view while it
+/// waits, so a slow client cannot keep a serving pair or a generation from
+/// being replaced. A read failure, a reorg ending, or a chunk that cannot be
+/// converted ends the stream with that status after the blocks before it.
+/// A read that finds a height outside retained history, which fails with
+/// `NOT_FOUND`, or that sees the tip lowered under it, which fails with
+/// `OUT_OF_RANGE`, is followed by a read of the heights an earlier read checked
+/// and the stream has not sent, when there are any and the client still
+/// holds the response, so the stream sends them before it ends. Once the
+/// client has dropped the response, the task
+/// finishes the read in flight and starts no other, so it holds the stream's
+/// slot only while that read runs.
+async fn stream_later_chunks<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
+    reads: Reads,
+    mut chunks: BlockRangeChunks,
+    mut continuity: BlockRangeContinuity,
+    conversion: Source,
+    sink: BlockRangeSink<Result<Source::Message, Status>>,
+) {
+    let cancel = sink.cancellation();
+    while let Some(chunk) = chunks.next_chunk() {
+        let Some(room) = BlockRangeStage::Send
+            .time_async(sink.room_for_chunk())
+            .await
+        else {
+            return;
+        };
+        let checked = chunks.checked_heights();
+        let limit = conversion.encoded_range_read_limit(chunk, checked.map(|(range, _)| range));
+        let read_permit = tokio::select! {
+            biased;
+            () = sink.closed() => return,
+            admission = encoded_range_read_permit(limit) => match admission {
+                Ok(permit) => permit,
+                Err(status) => { room.fill(vec![Err(status)]); return; }
+            }
+        };
+        if sink.is_closed() {
+            drop(read_permit);
+            return;
+        }
+        let max_bytes = chunk_budget(limit, BLOCK_RANGE_CHUNK_MAX_BYTES);
+        let mut outcome = read_later_chunk(
+            &reads,
+            chunk,
+            chunks,
+            continuity,
+            (
+                conversion.clone(),
+                max_bytes,
+                Arc::clone(&cancel),
+                checked.is_none() || sink.is_closed(),
+            ),
+        )
+        .await;
+        if let Err(status) = &outcome
+            && matches!(status.code(), Code::NotFound | Code::OutOfRange)
+            && !sink.is_closed()
+            && let Some((checked, only_checked)) = checked
+        {
+            outcome = read_later_chunk(
+                &reads,
+                checked,
+                only_checked,
+                continuity,
+                (conversion.clone(), max_bytes, Arc::clone(&cancel), true),
+            )
+            .await;
+        }
+        drop(read_permit);
+        match outcome {
+            Ok((next_chunks, next_continuity, messages)) => {
+                chunks = next_chunks;
+                continuity = next_continuity;
+                room.fill(messages);
+            }
+            Err(status) => {
+                room.fill(vec![Err(status)]);
+                return;
+            }
+        }
+    }
+}
+
+/// Reads `chunk`, the next chunk of `chunks`, at the view current when the
+/// read runs.
+///
+/// The chunk is accepted only when it continues the chain the stream has
+/// sent, and is converted only then. The tip check and the hash link run
+/// where the chunk is read, and their outcome is recorded here, on the
+/// stream's task. Returns the plan and the continuity moved past the chunk,
+/// with its messages.
+async fn read_later_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
+    reads: &Reads,
+    chunk: BlockHeightRange,
+    mut chunks: BlockRangeChunks,
+    mut continuity: BlockRangeContinuity,
+    (conversion, max_bytes, cancel, record_ending): (Source, usize, Arc<AtomicBool>, bool),
+) -> Result<
+    (
+        BlockRangeChunks,
+        BlockRangeContinuity,
+        ChunkMessages<Source::Message>,
+    ),
+    Status,
+> {
+    let read = ChunkRead {
+        chunk,
+        order: chunks.order(),
+        max_bytes,
+        view: ChunkView::Current,
+        cancel,
+    };
+    let sent = continuity;
+    let (link, kept_blocks, messages) = read_chunk(
+        reads,
+        conversion.clone(),
+        read,
+        move |read_at, blocks, timings| {
+            let link = sent.link(chunk, read_at.id, blocks.endpoints());
+            let kept_blocks = blocks.kept_blocks();
+            let messages = if link.continues() {
+                timings.time_convert(|| conversion.messages(blocks))?
+            } else {
+                Vec::new()
+            };
+            Ok((link, kept_blocks, messages))
+        },
+    )
+    .await
+    .map_err(|failure| match failure {
+        ChunkReadFailure::TipBelowChunk(read_at) => {
+            if record_ending {
+                continuity.end_below_tip(chunk, &read_at)
+            } else {
+                BlockRangeContinuity::below_tip(chunk, &read_at)
+            }
+        }
+        ChunkReadFailure::Failed(status) => status,
+    })?;
+    continuity.accept(link)?;
+    chunks.advance(kept_blocks);
+    Ok((chunks, continuity, messages))
+}
+
+/// Reads one chunk and hands its blocks to `convert` on the blocking pool,
+/// then records how long each stage that ran took.
+///
+/// The read stage is the storage read the serving mode reports, and is
+/// recorded for a read that fails too.
+async fn read_chunk<Reads, Source, Output>(
+    reads: &Reads,
+    source: Source,
+    read: ChunkRead<Reads::View>,
+    convert: impl FnOnce(ChainEpoch, Source::Chunk, &mut ChunkTimings) -> Result<Output, Status>
+    + Send
+    + 'static,
+) -> Result<Output, ChunkReadFailure>
+where
+    Reads: CompactBlockReads,
+    Source: RangeSource<Reads>,
+    Output: Send + 'static,
+{
+    let outcome = source
+        .read(reads, read, move |read_at, blocks| {
+            let mut timings = ChunkTimings::default();
+            let output = convert(read_at, blocks, &mut timings);
+            (output, timings.convert)
+        })
+        .await;
+    let mut timings = ChunkTimings {
+        read: outcome.read_duration,
+        convert: None,
+    };
+    let converted = outcome.converted.map(|(output, convert)| {
+        timings.convert = convert;
+        output
+    });
+    timings.record();
+    converted?.map_err(ChunkReadFailure::Failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        future::Future,
+        num::NonZeroU32,
+        sync::{
+            Arc,
+            atomic::{AtomicI64, AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+    use tonic::{Code, Status};
+    use zinder_core::{
+        ArtifactSchemaVersion, BlockHash, BlockHeight, ChainEpoch, ChainEpochId, ChainTipMetadata,
+        CompactBlock, Network, NetworkUpgradeActivations, UnixTimestampMillis,
+        wire::encode_branch_id_hex,
+    };
+    use zinder_proto::compat::lightwalletd;
+
+    use super::{
+        BlockMethods, ChunkRead, ChunkReadFailure, ChunkReadOutcome, CompactBlockReads,
+        RequestedBlock, lightd_info, resolve_shielded_shape,
+    };
+    use crate::{compact_block_messages::CompactBlockShape, stale_tip::StaleTipLimit};
+
+    /// The block time in the header of the served tip in the slow-header
+    /// test.
+    const TIP_BLOCK_TIME: i64 = 1_700_000_000;
+
+    /// Reads whose tip header read lasts while `clock` advances from one
+    /// minute after [`TIP_BLOCK_TIME`] to 30 minutes after it.
+    #[derive(Clone)]
+    struct SlowTipHeaderReads {
+        clock: Arc<AtomicI64>,
+    }
+
+    impl SlowTipHeaderReads {
+        fn new() -> Self {
+            Self {
+                clock: Arc::new(AtomicI64::new(TIP_BLOCK_TIME + 60)),
+            }
+        }
+
+        /// Block methods that refuse a tip older than 25 minutes, judged at
+        /// this reads' clock.
+        fn methods(&self) -> BlockMethods {
+            let clock = Arc::clone(&self.clock);
+            BlockMethods {
+                stale_tip_limit: StaleTipLimit::after(Duration::from_mins(25)),
+                ..BlockMethods::default()
+            }
+            .with_unix_clock(move || clock.load(Ordering::SeqCst))
+        }
+    }
+
+    impl CompactBlockReads for SlowTipHeaderReads {
+        type View = ChainEpoch;
+
+        fn capture_view(&self) -> impl Future<Output = Result<ChainEpoch, Status>> + Send {
+            std::future::ready(Ok(ChainEpoch {
+                id: ChainEpochId::new(1),
+                network: Network::ZcashRegtest,
+                visible_tip_height: BlockHeight::new(1),
+                visible_tip_hash: BlockHash::from_bytes([1; 32]),
+                settled_tip_height: BlockHeight::new(1),
+                settled_tip_hash: BlockHash::from_bytes([1; 32]),
+                artifact_schema_version: ArtifactSchemaVersion::new(1),
+                tip_metadata: ChainTipMetadata::new(0, 0, 0),
+                created_at: UnixTimestampMillis::new(0),
+            }))
+        }
+
+        fn view_chain_epoch(view: &ChainEpoch) -> ChainEpoch {
+            *view
+        }
+
+        fn view_activations(
+            &self,
+            _view: &ChainEpoch,
+        ) -> impl Future<Output = Result<NetworkUpgradeActivations, Status>> + Send {
+            std::future::ready(Ok(zinder_testkit::sample_regtest_upgrade_activations()))
+        }
+
+        fn tip_block_time(
+            &self,
+            _view: &ChainEpoch,
+        ) -> impl Future<Output = Result<i64, Status>> + Send {
+            let clock = Arc::clone(&self.clock);
+            async move {
+                clock.store(TIP_BLOCK_TIME + 30 * 60, Ordering::SeqCst);
+                Ok(TIP_BLOCK_TIME)
+            }
+        }
+
+        fn read_compact_block(
+            &self,
+            _view: &ChainEpoch,
+            _block: RequestedBlock,
+        ) -> impl Future<Output = Result<CompactBlock, Status>> + Send {
+            std::future::ready(Err(Status::unimplemented("the test serves no block")))
+        }
+
+        fn read_compact_block_chunk<Output, Convert>(
+            &self,
+            _read: ChunkRead<ChainEpoch>,
+            _convert: Convert,
+        ) -> impl Future<Output = ChunkReadOutcome<Output>> + Send
+        where
+            Output: Send + 'static,
+            Convert: FnOnce(ChainEpoch, Vec<CompactBlock>) -> Output + Send + 'static,
+        {
+            std::future::ready(ChunkReadOutcome::unread(ChunkReadFailure::Failed(
+                Status::unimplemented("the test serves no block range"),
+            )))
+        }
+    }
+
+    /// A tip call judges the tip's age when its header read ends, not when
+    /// the call starts.
+    ///
+    /// The clock shows the tip one minute old when each call starts and
+    /// advances past the 25-minute stale-tip limit while the call reads the
+    /// tip's header.
+    #[tokio::test]
+    async fn a_tip_call_judges_the_tip_age_after_its_header_read() {
+        let latest_block_reads = SlowTipHeaderReads::new();
+        let latest_block = latest_block_reads
+            .methods()
+            .latest_block(&latest_block_reads)
+            .await;
+        assert_eq!(
+            latest_block.err().map(|status| status.code()),
+            Some(Code::Unavailable),
+            "GetLatestBlock must see the tip 30 minutes old when its header read ends"
+        );
+
+        let lightd_info_reads = SlowTipHeaderReads::new();
+        let lightd_info_response = lightd_info_reads
+            .methods()
+            .lightd_info(&lightd_info_reads, true, |_view| {
+                std::future::ready(Ok(zinder_query::ServedNetworkUpgrades {
+                    activations: zinder_testkit::sample_regtest_upgrade_activations(),
+                    serves_post_quantum_addresses: false,
+                }))
+            })
+            .await;
+        assert_eq!(
+            lightd_info_response.err().map(|status| status.code()),
+            Some(Code::Unavailable),
+            "GetLightdInfo must see the tip 30 minutes old when its header read ends"
+        );
+    }
+
+    /// One scripted chain view: its epoch and the activation schedule the
+    /// writer had admitted with it.
+    struct ScriptedView {
+        epoch: ChainEpoch,
+        activations: NetworkUpgradeActivations,
+    }
+
+    /// Reads that hand out `views` in order, repeating the last one, and
+    /// count the views captured.
+    #[derive(Clone)]
+    struct ScriptedViews {
+        views: Arc<parking_lot::Mutex<std::collections::VecDeque<Arc<ScriptedView>>>>,
+        captures: Arc<AtomicUsize>,
+        ephemeral_captures: Arc<AtomicUsize>,
+    }
+
+    impl ScriptedViews {
+        fn new(views: impl IntoIterator<Item = (u32, NetworkUpgradeActivations)>) -> Self {
+            let views = views
+                .into_iter()
+                .map(|(tip, activations)| {
+                    Arc::new(ScriptedView {
+                        epoch: ChainEpoch {
+                            id: ChainEpochId::new(u64::from(tip)),
+                            network: Network::ZcashRegtest,
+                            visible_tip_height: BlockHeight::new(tip),
+                            visible_tip_hash: BlockHash::from_bytes([1; 32]),
+                            settled_tip_height: BlockHeight::new(tip),
+                            settled_tip_hash: BlockHash::from_bytes([1; 32]),
+                            artifact_schema_version: ArtifactSchemaVersion::new(1),
+                            tip_metadata: ChainTipMetadata::new(0, 0, 0),
+                            created_at: UnixTimestampMillis::new(0),
+                        },
+                        activations,
+                    })
+                })
+                .collect();
+            Self {
+                views: Arc::new(parking_lot::Mutex::new(views)),
+                captures: Arc::new(AtomicUsize::new(0)),
+                ephemeral_captures: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+
+        /// The views captured as observed, which a serving pair retains.
+        fn captures(&self) -> usize {
+            self.captures.load(Ordering::SeqCst)
+        }
+
+        /// The views captured by probes, which retain nothing.
+        fn ephemeral_captures(&self) -> usize {
+            self.ephemeral_captures.load(Ordering::SeqCst)
+        }
+
+        fn next_view(&self) -> Result<Arc<ScriptedView>, Status> {
+            let mut views = self.views.lock();
+            let view = if views.len() > 1 {
+                views.pop_front()
+            } else {
+                views.front().cloned()
+            };
+            view.ok_or_else(|| Status::unavailable("no scripted view"))
+        }
+    }
+
+    impl CompactBlockReads for ScriptedViews {
+        type View = Arc<ScriptedView>;
+
+        fn capture_view(&self) -> impl Future<Output = Result<Self::View, Status>> + Send {
+            self.captures.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(self.next_view())
+        }
+
+        fn capture_ephemeral_view(
+            &self,
+        ) -> impl Future<Output = Result<Self::View, Status>> + Send {
+            self.ephemeral_captures.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(self.next_view())
+        }
+
+        fn view_chain_epoch(view: &Self::View) -> ChainEpoch {
+            view.epoch
+        }
+
+        fn view_activations(
+            &self,
+            view: &Self::View,
+        ) -> impl Future<Output = Result<NetworkUpgradeActivations, Status>> + Send {
+            std::future::ready(Ok(view.activations.clone()))
+        }
+
+        fn tip_block_time(
+            &self,
+            _view: &Self::View,
+        ) -> impl Future<Output = Result<i64, Status>> + Send {
+            std::future::ready(Err(Status::unimplemented("the test serves no tip time")))
+        }
+
+        fn read_compact_block(
+            &self,
+            _view: &Self::View,
+            _block: RequestedBlock,
+        ) -> impl Future<Output = Result<CompactBlock, Status>> + Send {
+            std::future::ready(Err(Status::unimplemented("the test serves no block")))
+        }
+
+        fn read_compact_block_chunk<Output, Convert>(
+            &self,
+            _read: ChunkRead<Self::View>,
+            _convert: Convert,
+        ) -> impl Future<Output = ChunkReadOutcome<Output>> + Send
+        where
+            Output: Send + 'static,
+            Convert: FnOnce(ChainEpoch, Vec<CompactBlock>) -> Output + Send + 'static,
+        {
+            std::future::ready(ChunkReadOutcome::unread(ChunkReadFailure::Failed(
+                Status::unimplemented("the test serves no block range"),
+            )))
+        }
+    }
+
+    fn sapling_orchard() -> Result<CompactBlockShape, Status> {
+        CompactBlockShape::for_range(&[
+            lightwalletd::PoolType::Sapling as i32,
+            lightwalletd::PoolType::Orchard as i32,
+        ])
+    }
+
+    /// Equivalence needs a view that reaches the request's end and an
+    /// Ironwood activation above it.
+    #[tokio::test]
+    async fn two_pool_equivalence_needs_a_view_that_reaches_the_request_end() -> Result<(), Status>
+    {
+        let explicit = sapling_orchard()?;
+        let default_shape = explicit
+            .default_shielded_equivalent()
+            .ok_or_else(|| Status::internal("the selection omits only Ironwood"))?;
+        let scheduled = zinder_testkit::sample_regtest_upgrade_activations();
+        let unscheduled = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
+        let end = BlockHeight::new(700);
+
+        // A view that reaches the end and carries no activation at or below
+        // it proves equivalence.
+        let covering = ScriptedViews::new([(700, unscheduled.clone())]);
+        assert_eq!(
+            resolve_shielded_shape(&covering, explicit, end).await,
+            default_shape
+        );
+        // An activation at or below the end disproves it.
+        let activated = ScriptedViews::new([(700, scheduled.clone())]);
+        assert_eq!(
+            resolve_shielded_shape(&activated, explicit, end).await,
+            explicit
+        );
+        let below_activation = ScriptedViews::new([(700, scheduled.clone())]);
+        assert_eq!(
+            resolve_shielded_shape(&below_activation, explicit, BlockHeight::new(602)).await,
+            default_shape
+        );
+
+        // The first view stops short of the end and has no activation yet; the
+        // writer admits one before the next view, which sees the end. The
+        // short view proves nothing, so the explicit pools stay.
+        let successive = ScriptedViews::new([(100, unscheduled), (700, scheduled)]);
+        assert_eq!(
+            resolve_shielded_shape(&successive, explicit, end).await,
+            explicit
+        );
+        assert_eq!(successive.ephemeral_captures(), 1);
+        assert_eq!(successive.captures(), 0, "the probe observed a view");
+        Ok(())
+    }
+
+    /// A request that waits for an encoded-range permit holds no observed
+    /// view while it waits, and captures one only once it is admitted.
+    #[tokio::test]
+    async fn a_queued_first_chunk_captures_an_observed_view_only_once_admitted()
+    -> Result<(), Status> {
+        let one_stream = NonZeroU32::new(1).ok_or_else(|| Status::internal("zero streams"))?;
+        let limit = crate::block_range::BlockRangeStreamLimit::new(one_stream);
+        let mut held = limit.hold_free_encoded_range_read_permits();
+        let reads =
+            ScriptedViews::new([(700, NetworkUpgradeActivations::empty(Network::ZcashRegtest))]);
+        let waiting = tokio::spawn({
+            let (reads, limit) = (reads.clone(), limit.clone());
+            async move { super::first_chunk_view(&reads, BlockHeight::new(10), Some(&limit)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished(), "the request did not queue");
+        assert_eq!(reads.ephemeral_captures(), 1);
+        assert_eq!(reads.captures(), 0, "a queued request observed a view");
+
+        drop(held.pop());
+        let (_view, permit) = waiting
+            .await
+            .map_err(|error| Status::internal(error.to_string()))??;
+        assert!(permit.is_some());
+        assert_eq!(reads.captures(), 1);
+        drop(held);
+        Ok(())
+    }
+
+    fn reader_wait_stage(handle: &PrometheusHandle, suffix: &str) -> Option<f64> {
+        let series = format!(
+            "zinder_lightwalletd_block_range_stage_duration_seconds_{suffix}{{stage=\"reader_wait\"}} "
+        );
+        handle.render().lines().find_map(|line| {
+            line.strip_prefix(series.as_str())?
+                .trim()
+                .parse::<f64>()
+                .ok()
+        })
+    }
+
+    /// A first chunk that queues behind the 16 encoded range readers records
+    /// its wait as the `reader_wait` stage, in the histogram its limit bound
+    /// when it was created rather than one looked up per wait.
+    #[tokio::test]
+    async fn a_queued_first_chunk_records_its_reader_wait_in_the_bound_histogram()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const HOLD: Duration = Duration::from_millis(50);
+        let bound = PrometheusBuilder::new().build_recorder();
+        let one_stream = NonZeroU32::new(1).ok_or("zero streams")?;
+        let limit = metrics::with_local_recorder(&bound, || {
+            crate::block_range::BlockRangeStreamLimit::new(one_stream)
+        });
+        let later = PrometheusBuilder::new().build_recorder();
+        let _later_guard = metrics::set_default_local_recorder(&later);
+        let mut held = limit.hold_free_encoded_range_read_permits();
+        let reads =
+            ScriptedViews::new([(700, NetworkUpgradeActivations::empty(Network::ZcashRegtest))]);
+        let waiting = tokio::spawn({
+            let (reads, limit) = (reads.clone(), limit.clone());
+            async move { super::first_chunk_view(&reads, BlockHeight::new(10), Some(&limit)).await }
+        });
+        // On this current-thread runtime, the tip probe's capture shows the
+        // task has started timing its wait, so the hold below lies inside it.
+        while reads.ephemeral_captures() == 0 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(HOLD).await;
+        assert_eq!(
+            reader_wait_stage(&bound.handle(), "count"),
+            Some(0.0),
+            "the queued chunk has not taken a permit"
+        );
+        drop(held.pop());
+        let (_view, permit) = waiting.await??;
+        drop(permit);
+        assert_eq!(reader_wait_stage(&bound.handle(), "count"), Some(1.0));
+        assert!(
+            reader_wait_stage(&bound.handle(), "sum")
+                .is_some_and(|waited| waited >= HOLD.as_secs_f64()),
+            "the queued chunk must record at least the time the permits were held"
+        );
+        assert_eq!(
+            reader_wait_stage(&later.handle(), "count"),
+            None,
+            "the wait must use the histogram bound with the limit"
+        );
+        drop(held);
+        Ok(())
+    }
+
+    /// A first chunk that finds an encoded range reader permit free takes it
+    /// without yielding, even when its task's cooperative budget is spent,
+    /// and records a zero `reader_wait`.
+    #[tokio::test]
+    async fn a_first_chunk_with_a_free_permit_takes_it_without_yielding()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+        let one_stream = NonZeroU32::new(1).ok_or("zero streams")?;
+        let limit = crate::block_range::BlockRangeStreamLimit::new(one_stream);
+        let reads =
+            ScriptedViews::new([(700, NetworkUpgradeActivations::empty(Network::ZcashRegtest))]);
+        let mut first = std::pin::pin!(super::first_chunk_view(
+            &reads,
+            BlockHeight::new(10),
+            Some(&limit)
+        ));
+        let polled = std::future::poll_fn(|context| {
+            while let std::task::Poll::Ready(progress) = tokio::task::coop::poll_proceed(context) {
+                progress.made_progress();
+            }
+            std::task::Poll::Ready(first.as_mut().poll(context))
+        })
+        .await;
+        let std::task::Poll::Ready(admitted) = polled else {
+            return Err("a first chunk with a free permit must not yield".into());
+        };
+        let (_view, permit) = admitted?;
+        assert!(permit.is_some());
+        assert_eq!(reader_wait_stage(&recorder.handle(), "count"), Some(1.0));
+        assert_eq!(reader_wait_stage(&recorder.handle(), "sum"), Some(0.0));
+        Ok(())
+    }
+
+    /// A listener at its stream limit refuses a two-pool request before it
+    /// captures a view or reads an activation schedule.
+    #[tokio::test]
+    async fn a_saturated_listener_refuses_a_two_pool_request_before_any_view_read()
+    -> Result<(), Status> {
+        let one_stream = NonZeroU32::new(1).ok_or_else(|| Status::internal("zero streams"))?;
+        let methods = BlockMethods::default()
+            .with_max_concurrent_block_range_streams(one_stream)
+            .with_block_range_admission_wait(Duration::ZERO);
+        let reads =
+            ScriptedViews::new([(700, NetworkUpgradeActivations::empty(Network::ZcashRegtest))]);
+        let _held = methods.block_range_streams().open().await?;
+        let request = lightwalletd::BlockRange {
+            start: Some(lightwalletd::BlockId {
+                height: 1,
+                hash: Vec::new(),
+            }),
+            end: Some(lightwalletd::BlockId {
+                height: 700,
+                hash: Vec::new(),
+            }),
+            pool_types: vec![
+                lightwalletd::PoolType::Sapling as i32,
+                lightwalletd::PoolType::Orchard as i32,
+            ],
+        };
+        let refused = methods
+            .encoded_block_range(&reads, &request, CompactBlockShape::for_range)
+            .await;
+        assert_eq!(
+            refused.err().map(|status| status.code()),
+            Some(Code::Unavailable)
+        );
+        assert_eq!(reads.captures(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn lightd_info_reports_the_active_branch_and_the_next_pending_upgrade() {
+        let activations = zinder_testkit::sample_regtest_upgrade_activations();
+        let branch_hex = |name: &str| {
+            activations
+                .activations()
+                .iter()
+                .find(|activation| activation.name == name)
+                .map(|activation| encode_branch_id_hex(activation.branch_id))
+        };
+
+        let before_nu5 = lightd_info(
+            &activations,
+            BlockHeight::new(1),
+            BlockHeight::new(1),
+            true,
+            false,
+        );
+        assert_eq!(Some(before_nu5.consensus_branch_id), branch_hex("Canopy"));
+        assert_eq!(before_nu5.upgrade_name, "NU5");
+        assert_eq!(before_nu5.upgrade_height, 2);
+
+        let before_nu6_3 = lightd_info(
+            &activations,
+            BlockHeight::new(602),
+            BlockHeight::new(602),
+            true,
+            false,
+        );
+        assert_eq!(Some(before_nu6_3.consensus_branch_id), branch_hex("NU6.2"));
+        assert_eq!(before_nu6_3.upgrade_name, "NU6.3");
+        assert_eq!(before_nu6_3.upgrade_height, 603);
+
+        let before_nu7 = lightd_info(
+            &activations,
+            BlockHeight::new(603),
+            BlockHeight::new(603),
+            true,
+            false,
+        );
+        assert_eq!(Some(before_nu7.consensus_branch_id), branch_hex("NU6.3"));
+        assert_eq!(before_nu7.upgrade_name, "NU7");
+        assert_eq!(before_nu7.upgrade_height, 703);
+
+        let none_pending = lightd_info(
+            &activations,
+            BlockHeight::new(703),
+            BlockHeight::new(703),
+            true,
+            false,
+        );
+        assert_eq!(Some(none_pending.consensus_branch_id), branch_hex("NU7"));
+        assert_eq!(none_pending.upgrade_name, "");
+        assert_eq!(none_pending.upgrade_height, 0);
+    }
+
+    #[test]
+    fn lightd_info_reports_the_shared_build_identity() {
+        let activations = zinder_testkit::sample_regtest_upgrade_activations();
+        let lightd_info_response = lightd_info(
+            &activations,
+            BlockHeight::new(1),
+            BlockHeight::new(1),
+            true,
+            false,
+        );
+
+        assert_eq!(lightd_info_response.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            lightd_info_response.git_commit,
+            zinder_runtime::BUILD_GIT_COMMIT
+        );
+    }
+
+    #[test]
+    fn requested_block_decodes_each_hash_dialect_and_validates_selectors() {
+        use super::{lightwalletd, requested_block};
+        use zinder_core::wire::{decode_internal_block_hash, decode_rpc_block_hash_bytes};
+
+        // Testnet block 4031230 (non-palindromic): internal vs RPC byte order.
+        let internal_bytes: [u8; 32] = [
+            0xee, 0xce, 0xfc, 0x22, 0xf4, 0xa0, 0x9f, 0xe4, 0x30, 0x6f, 0x40, 0xaf, 0xa3, 0xa6,
+            0xf3, 0xdb, 0x17, 0x3f, 0x1a, 0x5e, 0x3a, 0x0c, 0xcc, 0x3d, 0x8f, 0xeb, 0x22, 0xc6,
+            0xba, 0xf1, 0x33, 0x00,
+        ];
+        let mut rpc_bytes = internal_bytes;
+        rpc_bytes.reverse();
+        let expected_hash = BlockHash::from_bytes(internal_bytes);
+
+        let by_hash = |hash| lightwalletd::BlockId { height: 0, hash };
+        assert_eq!(
+            requested_block(
+                &by_hash(internal_bytes.to_vec()),
+                decode_internal_block_hash
+            )
+            .ok(),
+            Some(RequestedBlock::Hash(expected_hash))
+        );
+        assert_eq!(
+            requested_block(&by_hash(rpc_bytes.to_vec()), decode_rpc_block_hash_bytes).ok(),
+            Some(RequestedBlock::Hash(expected_hash))
+        );
+
+        // Positive height takes precedence over hash length in requested_block.
+        let height_with_short_hash = requested_block(
+            &lightwalletd::BlockId {
+                height: 42,
+                hash: vec![0xaa],
+            },
+            decode_rpc_block_hash_bytes,
+        );
+        assert_eq!(
+            height_with_short_hash.ok(),
+            Some(RequestedBlock::Height(BlockHeight::new(42)))
+        );
+
+        for length in [0, 31, 33] {
+            let outcome =
+                requested_block(&by_hash(vec![0xaa; length]), decode_rpc_block_hash_bytes);
+            assert_eq!(
+                outcome.err().map(|status| status.code()),
+                Some(Code::InvalidArgument)
+            );
+        }
+    }
+}

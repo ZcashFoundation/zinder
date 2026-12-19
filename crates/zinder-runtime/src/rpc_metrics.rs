@@ -1,6 +1,6 @@
 //! Shared per-RPC duration and outcome metric helpers.
 //!
-//! Every Zinder service that serves gRPC (`zinder-query`, `zinder-explorer`,
+//! Every Zinder service that serves gRPC (`zinder-query`, `zinder-explorer-query`,
 //! `zinder-ingest`, `zinder-query`) emits the same metric shape
 //! per request: a duration histogram and a total counter, each labelled with
 //! `operation`, `status` (`ok|error`), and `error_class`. The two metric
@@ -96,7 +96,7 @@ pub struct RpcMetricNames {
 impl RpcMetricNames {
     /// Builds the metric pair for the named service.
     ///
-    /// Pass the canonical prefix (for example `"zinder_explorer"` or
+    /// Pass the canonical prefix (for example `"zinder_explorer_query"` or
     /// `"zinder_query"`); the helper appends `_request_duration_seconds`
     /// and `_request_total` to produce the two metric names. The prefix is
     /// fixed at construction time so the metric registry deduplicates

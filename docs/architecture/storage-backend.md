@@ -25,10 +25,10 @@ epoch-bound read and secondary model.
 | Store | Writer | Location | Holds | Rebuildable from |
 | --- | --- | --- | --- | --- |
 | Canonical | `zinder-ingest` | `storage.path` | Chain truth and chain event history | The node |
-| Wallet | `zinder-projector` | `wallet.path` | Transparent address indexes | The canonical store |
-| Materialized views | `zinder-materializer` | `materialized-views` under `storage.path` | Explorer aggregates | The canonical store |
+| Wallet | `zinder-wallet-projector` | `wallet.path` | Transparent address indexes | The canonical store |
+| Materialized views | `zinder-explorer-views` | `materialized-views` under `storage.path` | Explorer aggregates | The canonical store |
 
-The canonical and wallet paths must be separate directories. When running through the unified `zinder` CLI (`zinder serve` or `zinder index`), setting `storage.data_dir` (`ZINDER_STORAGE__DATA_DIR`, defaulting to `/var/lib/zinder`) automatically derives isolated subdirectories (`canonical`, `canonical-secondary/<role>`, `wallet`, `wallet-secondary/<role>`, `checkpoints`, and `materialized-views` under `canonical`). When configuring standalone binaries explicitly, each reader (including `zinder-projector` and `zinder-materializer`) needs its own `storage.secondary_path` metadata directory and shares `storage.path`, with `wallet.secondary_path` added for wallet-serving readers. The [configuration reference](../reference/configuration.md) lists every key.
+The canonical and wallet paths must be separate directories. When running through the unified `zinder` CLI (`zinder serve` or `zinder index`), setting `storage.data_dir` (`ZINDER_STORAGE__DATA_DIR`, defaulting to `/var/lib/zinder`) automatically derives isolated subdirectories (`canonical`, `canonical-secondary/<role>`, `wallet`, `wallet-secondary/<role>`, `checkpoints`, and `materialized-views` under `canonical`). When configuring standalone binaries explicitly, each reader (including `zinder-wallet-projector` and `zinder-explorer-views`) needs its own `storage.secondary_path` metadata directory and shares `storage.path`, with `wallet.secondary_path` added for wallet-serving readers. The [configuration reference](../reference/configuration.md) lists every key.
 
 New RocksDB SSTs use block-based table format 7, the bundled engine's current
 default. The explicit setting keeps SST output at format 7 if a future engine
@@ -697,13 +697,13 @@ The row digest and the UTXO set commitment are sums of per-row hashes, so they
 do not depend on the order rows are hashed in. Construction also scans the
 settled canonical replay prefix in `4,096`-block
 height chunks across
-`projector.build.accumulator_hashing_workers` threads into sharded outpoint
-sorters that split `projector.build.max_outpoint_sort_memory_bytes` evenly
-while sharing `projector.build.max_temporary_file_bytes_per_sorter`, bounding
+`wallet_projector.build.accumulator_hashing_workers` threads into sharded outpoint
+sorters that split `wallet_projector.build.max_outpoint_sort_memory_bytes` evenly
+while sharing `wallet_projector.build.max_temporary_file_bytes_per_sorter`, bounding
 in-flight chunk digests to at most `min(4W, 64)` chunks while verifying every
 chunk boundary and the ordered sequence digest against the pinned settled
 checkpoint. Construction hashes
-rows on `projector.build.accumulator_hashing_workers` threads, in batches,
+rows on `wallet_projector.build.accumulator_hashing_workers` threads, in batches,
 while the build thread drains its sorters and writes SST files (and, above 1 worker,
 overlaps the secondary address-index/balance and address-transaction sort-and-drain
 branches, sharing the build's hashing worker pool and global batch budget between them, while offloading `SstFileWriter`
@@ -741,7 +741,7 @@ column families and the `READY` control record, advancing the wallet's source
 position atomically. `RocksDB` exposes `WalletTransitionStore` only as a
 `cfg(test)` adapter, which syncs every write; the production `WriteBatch`
 path does not use `WalletTransitionStore`. A transition that would hold more
-than `projector.follow.max_transition_logical_bytes` is refused before it writes
+than `wallet_projector.follow.max_transition_logical_bytes` is refused before it writes
 anything, and the wallet stays unchanged. Production writes the batch without
 waiting for its write-ahead log to reach the disk, so wallet readers can see it
 at once; the projector syncs the log right after it records the transition, and
@@ -765,7 +765,7 @@ failed write, on every rollback, and on every reconciliation.
 and schema metadata, separate from the canonical and wallet stores.
 The schema in its [header file](#rocksdb-header-file) versions the container,
 and each consumer versions its own rows through `MaterializedViewConsumerSchema`.
-`zinder-explorer` reads it as a secondary. See the
+`zinder-explorer-query` reads it as a secondary. See the
 [materialized-view plane](materialized-view-plane.md).
 
 ## Primary and secondary roles
@@ -783,7 +783,7 @@ by catching up. A secondary:
 
 ### How readers pin a consistent view
 
-`zinder-query` and `zinder-compat-lightwalletd` in wallet mode each keep
+`zinder-query` and `zinder-lightwalletd` in wallet mode each keep
 canonical and wallet secondaries in pairs. To publish a new pair, the reader
 catches both up, then checks that they share the network and reorg window,
 that the wallet was built from this canonical store, and that both have reached
@@ -791,7 +791,7 @@ the same canonical chain event. Only then do new requests switch to the pair. A
 request keeps the pair it started on until it finishes.
 
 A reader tries to publish every `storage.secondary_catchup_interval_ms`.
-`zinder-compat-lightwalletd`, in both serving modes, also tries as soon as its
+`zinder-lightwalletd`, in both serving modes, also tries as soon as its
 `IngestControl.VisibleChainEvents` subscription receives a newer chain event,
 and the interval remains its fallback. The event only starts the catch-up; the
 same checks admit the new view
@@ -850,7 +850,7 @@ publishing the transition.
 
 ## Read interfaces
 
-`zinder-query` and `zinder-compat-lightwalletd` read stored data only through
+`zinder-query` and `zinder-lightwalletd` read stored data only through
 two asynchronous interfaces in `zinder-query`: `CanonicalReader` for canonical
 data and `WalletProjectionReader` for the wallet projection. Each reader holds
 one admitted fence and never moves it. Its accessors return what it admitted,
@@ -2423,7 +2423,7 @@ store location, and nothing else.
 
 All three `zinder migrate` commands decide whether the deployment keeps a
 wallet on PostgreSQL as the supervisor does. The profile is `--preset`, else
-`deployment.profile`, else `wallet`, and on PostgreSQL only the `wallet`
+`deployment.preset`, else `wallet`, and on PostgreSQL only the `wallet`
 profile runs the projector and reads the wallet schema. Under `light-wallet`
 or `explorer`, no command resolves `wallet.postgres.*`, connects to the
 wallet schema, or reports it, so the canonical schema may carry any name,
@@ -3483,7 +3483,7 @@ in `[wallet.postgres].schema` (defaulting to `wallet`) and must stay distinct
 from `[storage.postgres].schema` (both configuration resolution and runtime
 startup reject matching schema names). It defines three least-privilege roles in
 `WALLET_ROLE_INVENTORY`: `SchemaOwner` (DDL ownership), `WalletWriter`
-(`zinder-projector`, DML on wallet tables and `SELECT` on canonical read tables,
+(`zinder-wallet-projector`, DML on wallet tables and `SELECT` on canonical read tables,
 no DDL authority), and `Reader` (`SELECT`-only across wallet tables and
 canonical admission metadata).
 
@@ -3562,16 +3562,16 @@ admitted at the current tip and refuses historical pins with
 all wallet writes (`begin_cold_build`, `apply_transition_batch_async`,
 `initialize_checkpointed`, and `prune_displaced_live_blocks`). Each row tracks
 `owner_id`, `instance_id` UUID, monotonic `lease_term`, and database-clock
-`lease_expires_at`. `zinder-projector` takes `owner_id` from
+`lease_expires_at`. `zinder-wallet-projector` takes `owner_id` from
 `wallet.postgres.writer_id` when configured, or generates a random per-process
-`zinder-projector-<hex>` ID.
+`zinder-wallet-projector-<hex>` ID.
 
 Both cold build and continuous following claim a 30-second lease and renew it on
 a background heartbeat every 10 seconds (`lease_ttl / 3`, minimum 250 ms). A new
 process sharing the same `wallet.postgres.writer_id` reclaims the slot
 immediately and advances `lease_term`, fencing out the previous process. When
 another active owner holds a non-expired lease (for example, after an ungraceful
-restart with a random or different `writer_id`), `zinder-projector` waits with
+restart with a random or different `writer_id`), `zinder-wallet-projector` waits with
 exponential backoff (100 ms up to 1 second), reports `Syncing` readiness, and
 honors cancellation instead of exiting. Once a process holds the fence, losing
 that lease to expiration or preemption mid-build or mid-follow is fatal: the
@@ -3579,7 +3579,7 @@ projector marks readiness `StorageUnavailable` and exits with `WriterFenceLost`.
 
 #### Build-then-follow lifecycle
 
-Under `storage.engine = "postgres"`, `zinder-projector` reuses two
+Under `storage.engine = "postgres"`, `zinder-wallet-projector` reuses two
 `PostgresProbePool` instances (for `[storage.postgres]` and `[wallet.postgres]`)
 through the following lifecycle:
 

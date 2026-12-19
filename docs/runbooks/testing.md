@@ -15,7 +15,7 @@ Tests are split into tiers by where they live. Each tier has a
 | --- | --- | --- | --- | --- |
 | T0 unit | `#[cfg(test)]` modules in `src/` | `ci` | Nothing | Every pull request |
 | T1 integration | `tests/integration/` | `ci` | Nothing | Every pull request |
-| T1 PostgreSQL | Selected tests in `zinder-bench`, `zinder-postgres`, `zinder-compat-lightwalletd`, `zinder-ingest`, `zinder-explorer`, `zinder-query`, and `zinder-client` | `ci-postgres` | A disposable PostgreSQL database | Every pull request |
+| T1 PostgreSQL | Selected tests in `zinder-bench`, `zinder-postgres`, `zinder-lightwalletd`, `zinder-ingest`, `zinder-explorer-query`, `zinder-query`, and `zinder-client` | `ci-postgres` | A disposable PostgreSQL database | Every pull request |
 | T2 perf | `tests/perf/`, or a crate's `#[cfg(test)] mod perf` when the code it measures is private to the crate | `ci-perf` | Nothing | Every pull request |
 | T3 live | `tests/live/` | `ci-live` | A running node, and for some tests more endpoints | Nightly, on node-facing pull requests, and weekly on Testnet |
 | T4 parity | `tests/parity/` in `zinder-client` | `ci-parity` | Nothing; it uses fixtures | Every pull request |
@@ -198,7 +198,7 @@ shows how to start and remove that database.
 ```bash
 ZINDER_TEST_POSTGRES_DATABASE_URL='postgresql://zinder_bench:zinder_bench_local_only@127.0.0.1:55432/zinder_bench' \
   cargo nextest run --locked --workspace --all-features --profile=ci-postgres --run-ignored=all \
-    -E 'package(=zinder-bench) | package(=zinder-postgres) | package(=zinder-compat-lightwalletd) | package(=zinder-ingest) | package(=zinder-explorer) | package(=zinder-query) | package(=zinder-client) | (package(=zinder) & test(/^integration::postgres::migrate::/))'
+    -E 'package(=zinder-bench) | package(=zinder-postgres) | package(=zinder-lightwalletd) | package(=zinder-ingest) | package(=zinder-explorer-query) | package(=zinder-query) | package(=zinder-client) | (package(=zinder) & test(/^integration::postgres::migrate::/))'
 ```
 
 The `transaction_work` cases compare two PostgreSQL batch reads with RocksDB
@@ -401,7 +401,7 @@ Run the workspace h2 client with identity, gzip, zstd, and both
 DATA frame budgets over a 10,000-block loopback fixture:
 
 ```bash
-cargo nextest run --profile=ci-perf -p zinder-compat-lightwalletd \
+cargo nextest run --profile=ci-perf -p zinder-lightwalletd \
   -E 'test(sparse_range_completes_for_slow_h2_clients)' --success-output=final
 ```
 
@@ -901,7 +901,7 @@ Run this gate immediately after the activation test on Zebra 8.0.1 or
 Zakura 1.10.2, with the same environment:
 
 ```bash
-cargo nextest run -p zinder-compat-lightwalletd --profile=ci-live --run-ignored=all \
+cargo nextest run -p zinder-lightwalletd --profile=ci-live --run-ignored=all \
   -E 'test(/^live::wallet_handshake::/)'
 ```
 
@@ -977,7 +977,7 @@ transparent miner address. Mine to height 120 with `scripts/mine-live-regtest.sh
 Use the live environment from step 3 with the separate node's JSON-RPC address.
 
 ```bash
-ZINDER_TEST_NU7_BURST=1 cargo nextest run -p zinder-compat-lightwalletd \
+ZINDER_TEST_NU7_BURST=1 cargo nextest run -p zinder-lightwalletd \
   --profile=ci-live --run-ignored=all --no-capture -E 'test(/^live::nu7_burst::/)'
 ```
 
@@ -1126,7 +1126,7 @@ polling run. Set `ZINDER_TEST_MEMPOOL_TIMING_ADDR` to the deployment's
 lightwalletd endpoint and use the corresponding Regtest node settings above.
 
 ```bash
-cargo nextest run -p zinder-compat-lightwalletd --profile=ci-live \
+cargo nextest run -p zinder-lightwalletd --profile=ci-live \
   --run-ignored=all --no-capture \
   -E 'test(accepted_send_transaction_visibility_timings)'
 ```
@@ -1197,7 +1197,7 @@ listener on port 9100.
 ```bash
 unset ZINDER_NETWORK
 export ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:39232
-export ZINDER_DEPLOYMENT__PROFILE=light-wallet
+export ZINDER_DEPLOYMENT__PRESET=light-wallet
 mkdir -p .tmp
 target/debug/zinder run ingest --network zcash-regtest \
   --storage-path .tmp/light-wallet-canonical >.tmp/light-wallet-ingest.log 2>&1 &
@@ -1207,7 +1207,7 @@ Once ingest reaches the mined tip and its `/readyz` on port 9105 returns 200,
 start compatibility from the same shell:
 
 ```bash
-target/debug/zinder run compat-lightwalletd --network zcash-regtest \
+target/debug/zinder run lightwalletd --network zcash-regtest \
   --listen-addr 127.0.0.1:9089 \
   --canonical-primary-path .tmp/light-wallet-canonical \
   --canonical-secondary-root .tmp/light-wallet-secondary
@@ -1235,7 +1235,7 @@ transaction, which every blob-retention policy keeps. Other bytes return
 `DATA_LOSS`. A transaction the served chain does not mine is looked up in the
 ingest mempool, as wallet serving does, even when the node has mined it in a
 later block. To exercise local mined-transaction reads, repeat with fresh store
-paths. Unset `ZINDER_DEPLOYMENT__PROFILE`, set `ZINDER_STORAGE__RAW_BLOB_POLICY=all`
+paths. Unset `ZINDER_DEPLOYMENT__PRESET`, set `ZINDER_STORAGE__RAW_BLOB_POLICY=all`
 for both binaries, set `ZINDER_INGEST__RUN_OVERRIDES__COVERAGE=wallet-serving`
 for ingest, and pass `--serving light-wallet` to compatibility.
 
@@ -1251,9 +1251,9 @@ node's own reply and to the Revision 2 fee. To repeat it, use the workflow's dis
 and its wallet-serving process on port 9087. The harness calls
 `getblockchaininfo` without credentials at the host's loopback endpoint and at
 `127.0.0.1:39232` inside the node container. Both compatibility processes use
-`ZINDER_COMPAT__STALE_TIP_LIMIT_MS=0` because the fixture has historical
+`ZINDER_LIGHTWALLETD__STALE_TIP_LIMIT_MS=0` because the fixture has historical
 block timestamps and the outage removes the node witness for its tip.
-With the Regtest node authentication exported and `ZINDER_DEPLOYMENT__PROFILE` unset, run
+With the Regtest node authentication exported and `ZINDER_DEPLOYMENT__PRESET` unset, run
 the following in place of the two manual processes
 above. The harness creates fresh stores for both policies. It submits one
 signed spend and compares pending `GetTransaction`, `GetMempoolTx`, and
@@ -1340,7 +1340,7 @@ The Mainnet-only tests are
 
 ### Parity against a reference lightwalletd
 
-These tests compare `zinder-compat-lightwalletd` with the pinned
+These tests compare `zinder-lightwalletd` with the pinned
 `electriccoinco/lightwalletd` v0.7.0, both reading the same Regtest node. CI
 mines the [Regtest through NU7](#regtest-through-nu7) chain to height 150, so
 the compared range crosses NU7. The tests compare only the fields that the
@@ -1392,7 +1392,7 @@ wait "$ingest_pid" || true
   --canonical-store .tmp/parity-store \
   --wallet-store .tmp/parity-wallet-store > .tmp/wallet-rebuild.json
 start_ingest
-ZINDER_STORAGE__RAW_BLOB_POLICY=all ./target/release/zinder run compat-lightwalletd --network zcash-regtest \
+ZINDER_STORAGE__RAW_BLOB_POLICY=all ./target/release/zinder run lightwalletd --network zcash-regtest \
   --canonical-primary-path .tmp/parity-store \
   --canonical-secondary-root .tmp/parity-secondary-compat-canonical \
   --wallet-primary-path .tmp/parity-wallet-store \
@@ -1410,7 +1410,7 @@ ZINDER_TEST_LIVE=1 \
   ZINDER_TEST_PARITY_ZINDER_ADDR=http://127.0.0.1:9087 \
   ZINDER_TEST_PARITY_LIGHTWALLETD_ADDR=http://127.0.0.1:9088 \
   ZINDER_TEST_PARITY_TRANSPARENT_ADDRESS=tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx \
-  cargo nextest run -p zinder-compat-lightwalletd --profile=ci-live --run-ignored=all \
+  cargo nextest run -p zinder-lightwalletd --profile=ci-live --run-ignored=all \
     -E 'test(/^live::parity_against_lightwalletd::/) and not test(/mempool/) and not test(tree_state_matches_reference_before_sapling_activation)'
 ```
 
@@ -1484,7 +1484,7 @@ ZINDER_TEST_LIVE=1 \
   ZINDER_TEST_PARITY_ZINDER_ADDR=http://127.0.0.1:9087 \
   ZINDER_TEST_PARITY_LIGHTWALLETD_ADDR=http://127.0.0.1:9088 \
   ZINDER_TEST_PARITY_TRANSPARENT_ADDRESS=tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx \
-  cargo nextest run -p zinder-compat-lightwalletd --profile=ci-live --run-ignored=all \
+  cargo nextest run -p zinder-lightwalletd --profile=ci-live --run-ignored=all \
     --success-output final -E 'test(/^live::lightwalletd_differential::/)'
 ```
 
@@ -1512,7 +1512,7 @@ ZINDER_TEST_LIVE=1 \
   ZINDER_TEST_PARITY_ZINDER_ADDR=http://127.0.0.1:9087 \
   ZINDER_TEST_PARITY_LIGHTWALLETD_ADDR=http://127.0.0.1:9088 \
   ZINDER_TEST_PARITY_TRANSPARENT_ADDRESS=tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx \
-  cargo nextest run -p zinder-compat-lightwalletd --profile=ci-live --run-ignored=all \
+  cargo nextest run -p zinder-lightwalletd --profile=ci-live --run-ignored=all \
     --success-output final -E 'test(get_mempool_tx_matches_reference)'
 ```
 
@@ -1607,7 +1607,7 @@ rest of the suite builds its stores at schema 1 and fails under the cfg.
 ```bash
 RUSTFLAGS='--cfg zinder_migration_rehearsal' CARGO_TARGET_DIR=target/rehearsal \
   cargo nextest run --all-features --run-ignored=all \
-  -p zinder-postgres -p zinder-projector -p zinder \
+  -p zinder-postgres -p zinder-wallet-projector -p zinder \
   -E 'test(/rehearsal|apply_upgrades/)'
 ```
 
@@ -1726,9 +1726,9 @@ after the others finish.
 | Did a read path get slower? | `cargo nextest run --profile=ci-perf` | Fails when `services/zinder-query/tests/perf/perf_smoke.rs` exceeds its budgets: 250 ms for the visible tip, 2 s for a compact block range, and 5 s for a full block range of 1,000 blocks. |
 | Does a reader with less memory than the settled corpus serve repeated ranges from memory? | `cargo nextest run --profile=ci-perf -E 'test(/^perf::constrained/)'` | Fails when `crates/zinder-store/src/perf.rs` fetches more than 5% of its corpus from storage on a reread, when reread pages leave the page cache, or when a one-pass verification leaves them cached. |
 | How fast are reads against a real node? | `read_endpoint_latency_baseline` on Regtest, with `--no-capture` | Prints one `live_latency_baseline` line with microsecond timings. Nothing is asserted; compare the line across changes. |
-| What does each block cost the writer and projector at the tip? | `zinder-bench rocksdb-tip-replay` | Follow [section 4 of the zinder-bench README](../../services/zinder-bench/README.md#4-measure-per-block-cost-at-the-tip). |
-| Does a deep reorg fit the wallet transition limit? | `zinder-bench rocksdb-tip-reorg` | Follow [section 5 of the zinder-bench README](../../services/zinder-bench/README.md#5-measure-a-deep-reorg-at-the-tip). |
-| How does a wallet endpoint hold up while many wallets sync? | `zinder-bench lightwalletd-wallet-load` | Follow [section 7 of the zinder-bench README](../../services/zinder-bench/README.md#7-drive-wallet-shaped-load-at-an-endpoint). |
+| What does each block cost the writer and projector at the tip? | `zinder-bench rocksdb-tip-replay` | Follow [section 4 of the zinder-bench README](../../tools/zinder-bench/README.md#4-measure-per-block-cost-at-the-tip). |
+| Does a deep reorg fit the wallet transition limit? | `zinder-bench rocksdb-tip-reorg` | Follow [section 5 of the zinder-bench README](../../tools/zinder-bench/README.md#5-measure-a-deep-reorg-at-the-tip). |
+| How does a wallet endpoint hold up while many wallets sync? | `zinder-bench lightwalletd-wallet-load` | Follow [section 7 of the zinder-bench README](../../tools/zinder-bench/README.md#7-drive-wallet-shaped-load-at-an-endpoint). |
 | How long, and how much memory and disk, does a full build take? | `scripts/run-rocksdb-storage-lifecycle.sh` | Follow [RocksDB storage lifecycle](../../deploy/rocksdb-storage-lifecycle.md). |
 
 #### Run a paired benchmark campaign
@@ -1892,7 +1892,7 @@ supports are defined in
 This section holds the commands; other pages link here instead of
 restating them.
 
-`services/zinder-compat-lightwalletd/tests/integration/lightwalletd_scan_contract.rs`
+`plugins/zinder-lightwalletd/tests/integration/lightwalletd_scan_contract.rs`
 runs in the `ci` profile. It scans a populated store through the generated
 `CompactTxStreamer` client and checks transaction alignment, tree sizes, and
 that no key material reaches the server. It supports `protocol-compatible`

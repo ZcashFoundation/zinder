@@ -32,7 +32,7 @@ clients must use the public APIs.
 
 Zinder keeps three kinds of state apart. Canonical state is the chain as
 Zinder indexed it from the node. The wallet projection is query state that
-`zinder-projector` derives from canonical state for wallets. Materialized views
+`zinder-wallet-projector` derives from canonical state for wallets. Materialized views
 are optional explorer aggregates. Use `canonical`, `wallet projection`, and
 `materialized view` for these three things and for nothing else.
 
@@ -91,8 +91,8 @@ and only increases. The canonical replay format
 | `WalletServingQuery` | The `WalletQueryApi` implementation over a replaceable serving pair. The native and lightwalletd-compatible runtimes share it. | `zinder-query` |
 | `TreeState` | A tree-state read bound to one chain epoch. It carries typed per-pool `finalState` frontier bytes, `None` for a pool not active at that height. Native gRPC encodes them as the `z_gettreestate`-shaped JSON payload. The lightwalletd adapter hex-encodes each pool and rejects `GetTreeState` before Sapling activation with `INVALID_ARGUMENT`, matching Go lightwalletd. Native `ChainIndex` reads still return inactive pools as `None`. | `zinder-query` |
 | `NativeWalletEndpointCapabilities` | The immutable capability set a native query derives once storage and providers are admitted. | `zinder-query` |
-| `MaterializedViewConsumer` | An explorer view builder that applies retained chain events. | `zinder-materialized-views` |
-| `MaterializedViewStore` | The separate store for materialized-view rows, cursors, coverage, and schemas. | `zinder-materialized-views` |
+| `MaterializedViewConsumer` | An explorer view builder that applies retained chain events. | `zinder-explorer-views` |
+| `MaterializedViewStore` | The separate store for materialized-view rows, cursors, coverage, and schemas. | `zinder-explorer-views` |
 
 ### Node
 
@@ -169,12 +169,12 @@ above, and brevity.
 | --- | --- |
 | `zinder` (`services/zinder`) | Unified CLI (`serve`, `index`, `run`, `snapshot`, `backup`, `config`, `healthcheck`) and preset supervisor shipped as the single release binary and OCI image |
 | `zinder-ingest` | Only canonical writer and owner of the live mempool |
-| `zinder-projector` | Only wallet projection writer |
-| `zinder-materializer` | Only materialized-view writer |
+| `zinder-wallet-projector` | Only wallet projection writer |
+| `zinder-explorer-views` | Only materialized-view writer |
 | `zinder-query` | Native `ChainIndex` and `WalletIndex` gRPC server |
-| `zinder-compat-lightwalletd` | Lightwalletd-compatible `CompactTxStreamer` server |
-| `zinder-explorer` | Optional `ExplorerQuery` server |
-| `zinder-compat-cipherscan` | Optional Cipherscan-compatible REST and WebSocket adapter |
+| `zinder-lightwalletd` | Lightwalletd-compatible `CompactTxStreamer` server |
+| `zinder-explorer-query` | Optional `ExplorerQuery` server |
+| `zinder-cipherscan` | Optional Cipherscan-compatible REST and WebSocket adapter |
 
 [Architecture overview](overview.md) explains how they fit together and which roles each `--preset` (`light-wallet`, `wallet`, `explorer`) activates.
 
@@ -182,7 +182,7 @@ Three crates are published: `zinder-core` (domain values), `zinder-proto`
 (generated protocol modules), and `zinder-client` (the typed Rust client).
 Every other crate is internal: `zinder-canonical-facts`, `zinder-segments`,
 `zinder-store`, `zinder-source`, `zinder-runtime`, `zinder-wallet-projection`,
-`zinder-wallet-rocksdb`, `zinder-materialized-views`, `zinder-rocksdb-bulk-load`,
+`zinder-wallet-rocksdb`, `zinder-explorer-views`, `zinder-rocksdb-bulk-load`,
 and `zinder-testkit`.
 
 ## Rust API shape
@@ -285,10 +285,10 @@ crates use their own types and convert at the service adapter.
 | --- | --- | --- | --- |
 | Native chain API | `zinder_proto::v1::chain` | `ChainIndex` | `zinder-query` |
 | Native wallet API | `zinder_proto::v1::wallet` | `WalletIndex` | `zinder-query` |
-| Native explorer API | `zinder_proto::v1::explorer` | `ExplorerQuery` | `zinder-explorer` |
-| Private control APIs | `zinder_proto::v1::ingest` | `CanonicalControl`, `ProjectorControl`, `IngestControl` | `zinder-ingest`, `zinder-projector` |
+| Native explorer API | `zinder_proto::v1::explorer` | `ExplorerQuery` | `zinder-explorer-query` |
+| Private control APIs | `zinder_proto::v1::ingest` | `CanonicalControl`, `ProjectorControl`, `IngestControl` | `zinder-ingest`, `zinder-wallet-projector` |
 | Shared operations messages | `zinder_proto::v1::ops` | `ServerInfo`, `ErrorReason`, readiness messages | Embedded in the surfaces above |
-| Lightwalletd compatibility | `zinder_proto::compat::lightwalletd` | `CompactTxStreamer` | `zinder-compat-lightwalletd` |
+| Lightwalletd compatibility | `zinder_proto::compat::lightwalletd` | `CompactTxStreamer` | `zinder-lightwalletd` |
 | Darkside test control | `zinder_proto::compat::lightwalletd` | `DarksideStreamer` | Standalone test servers |
 | Zebra indexer client | `zinder_proto::external::zebra_indexer_rpc` | `Indexer` (client only) | Called by `zinder-source` |
 

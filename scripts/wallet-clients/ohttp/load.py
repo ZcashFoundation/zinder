@@ -55,7 +55,7 @@ GATEWAY_COUNTERS = (
     ('send_results', 'ohttp_send_tx_results_total', ('result',), (SEND_RESULTS,), {}),
     ('replay_write_waits', 'ohttp_replay_write_wait_total', ('result',), ({'ok', 'failed'},), {}),
 )
-# Zinder reader counters (crates/zinder-runtime, services/zinder-compat-lightwalletd).
+# Zinder reader counters (crates/zinder-runtime, plugins/zinder-lightwalletd).
 READER_COUNTERS = (
     ('requests', 'zinder_wallet_rpc_requests_total', ('method', 'grpc_code'),
      (METHODS, GRPC_CODES), {'surface': 'lightwalletd'}),
@@ -63,13 +63,13 @@ READER_COUNTERS = (
      {'surface': 'lightwalletd'}),
     ('range_admission_refusals', 'zinder_grpc_block_range_admission_refusals_total', ('reason',),
      ({'client_quota', 'client_capacity', 'scheduling_delay'},), {}),
-    ('range_stream_refusals', 'zinder_compat_block_range_stream_refusals_total', ('reason',),
+    ('range_stream_refusals', 'zinder_lightwalletd_block_range_stream_refusals_total', ('reason',),
      ({'waiters_full', 'wait_timeout'},), {}),
     ('receive_refusals', 'zinder_grpc_request_receive_refusals_total', ('pool',),
      ({'request', 'client_stream'},), {}),
     ('receive_timeouts', 'zinder_grpc_request_receive_timeouts_total', ('pool',),
      ({'request', 'client_stream'},), {}),
-    ('stale_tip_refusals', 'zinder_compat_stale_tip_refusals_total', ('method',),
+    ('stale_tip_refusals', 'zinder_lightwalletd_stale_tip_refusals_total', ('method',),
      ({'get_latest_block', 'get_lightd_info'},), {}),
     ('send_stalls', 'zinder_grpc_response_send_stalls_total', (), (), {}),
 )

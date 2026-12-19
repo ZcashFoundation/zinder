@@ -7,11 +7,11 @@ pub const DEFAULT_DATA_DIR: &str = "/var/lib/zinder";
 /// Default canonical store directory for ingest, Explorer, and the projector.
 pub const DEFAULT_CANONICAL_PATH: &str = "/var/lib/zinder/canonical";
 
-/// Default for `query.grpc_web`, `compat.grpc_web`, and `explorer.grpc_web`:
+/// Default for `query.grpc_web`, `lightwalletd.grpc_web`, and `explorer_query.grpc_web`:
 /// public gRPC listeners accept gRPC-Web framing unless an operator opts out.
 pub const DEFAULT_GRPC_WEB: bool = true;
 
-/// Default for `compat.grpc_reflection`: the listener serves gRPC reflection,
+/// Default for `lightwalletd.grpc_reflection`: the listener serves gRPC reflection,
 /// as reference lightwalletd does, unless an operator turns it off.
 pub const DEFAULT_GRPC_REFLECTION: bool = true;
 

@@ -17,17 +17,17 @@ const ROLE_CASES: &[RoleEnvCase] = &[
             ("ZINDER_NETWORK__NAME", "zcash-regtest"),
             ("ZINDER_NODE__JSON_RPC_ADDR", "http://127.0.0.1:18232"),
         ],
-        valid_shared_env: &[("ZINDER_EXPLORER__LISTEN_ADDR", "127.0.0.1:9068")],
+        valid_shared_env: &[("ZINDER_EXPLORER_QUERY__LISTEN_ADDR", "127.0.0.1:9068")],
         nested_ops_port: "9105",
     },
     RoleEnvCase {
-        role: "projector",
+        role: "wallet-projector",
         required_env: &[("ZINDER_NETWORK__NAME", "zcash-regtest")],
         valid_shared_env: &[("ZINDER_INGEST__SOURCE", "zebra-json-rpc")],
         nested_ops_port: "9110",
     },
     RoleEnvCase {
-        role: "materializer",
+        role: "explorer-materializer",
         required_env: &[("ZINDER_NETWORK__NAME", "zcash-regtest")],
         valid_shared_env: &[("ZINDER_INGEST__SOURCE", "zebra-json-rpc")],
         nested_ops_port: "9111",
@@ -39,23 +39,23 @@ const ROLE_CASES: &[RoleEnvCase] = &[
         nested_ops_port: "9106",
     },
     RoleEnvCase {
-        role: "compat-lightwalletd",
+        role: "lightwalletd",
         required_env: &[("ZINDER_NETWORK__NAME", "zcash-regtest")],
         valid_shared_env: &[("ZINDER_INGEST__SOURCE", "zebra-json-rpc")],
         nested_ops_port: "9107",
     },
     RoleEnvCase {
-        role: "explorer",
+        role: "explorer-query",
         required_env: &[("ZINDER_NETWORK__NAME", "zcash-regtest")],
         valid_shared_env: &[("ZINDER_INGEST__SOURCE", "zebra-json-rpc")],
         nested_ops_port: "9069",
     },
     RoleEnvCase {
-        role: "compat-cipherscan",
+        role: "cipherscan",
         required_env: &[("ZINDER_NETWORK__NAME", "zcash-regtest")],
         valid_shared_env: &[
             ("ZINDER_INGEST__SOURCE", "zebra-json-rpc"),
-            ("ZINDER_DEPLOYMENT__PROFILE", "explorer"),
+            ("ZINDER_DEPLOYMENT__PRESET", "explorer"),
         ],
         nested_ops_port: "9108",
     },
@@ -88,7 +88,7 @@ fn all_roles_accept_shared_schema_env_vars_and_reject_empty_or_unknown_keys() ->
 
     for case in ROLE_CASES {
         let mut valid_env: Vec<(&str, &str)> = case.valid_shared_env.to_vec();
-        if case.role == "compat-cipherscan" {
+        if case.role == "cipherscan" {
             valid_env.push(("ZINDER_STORAGE__DATA_DIR", &shared_data));
             valid_env.push(("ZINDER_STORAGE__PATH", &shared_canonical));
         }

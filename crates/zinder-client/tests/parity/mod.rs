@@ -16,7 +16,7 @@ use zinder_client::{
     BlockHeight, Network, RemoteChainIndex, RemoteOpenOptions, TransactionId, TransparentOutPoint,
     TransparentUnspentOutput,
 };
-use zinder_compat_lightwalletd::LightwalletdGrpcAdapter;
+use zinder_lightwalletd::LightwalletdGrpcAdapter;
 use zinder_proto::compat::lightwalletd;
 use zinder_query::{
     AdmittedIngestControl, CanonicalReader, NativeIndexGrpcAdapter, RocksDbCanonicalReader,

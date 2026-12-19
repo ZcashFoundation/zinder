@@ -366,7 +366,7 @@ where
                 ErrorDetails::with_resource_info(
                     zinder_core::artifact_family::CHAIN_EPOCH,
                     format!("chain_epoch:{}", chain_epoch_id.value()),
-                    "zinder-query",
+                    "query",
                     "the live mempool's epoch is not retained by this reader",
                 ),
             )

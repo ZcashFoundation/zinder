@@ -11,14 +11,14 @@ use zinder_ingest::runtime::{
     IngestConfigOverrides,
     edge_snapshot::{BootstrapArgs, ExportArgs, SnapshotCommand},
 };
-use zinder_projector::{
+use zinder_runtime::DeploymentProfile;
+use zinder_wallet_projector::{
     recovery_archive::RecoveryCopyWorkers,
     runtime::{
         config::ProjectorConfigOverrides,
         recovery::{ArchiveArgs, RecoveryCommand, ValidationArgs},
     },
 };
-use zinder_runtime::DeploymentProfile;
 
 use crate::roles::ServiceRole;
 
@@ -95,7 +95,7 @@ pub enum MigrateCommand {
 #[derive(Clone, Debug, Args)]
 pub struct MigrateScopeArgs {
     /// Deployment preset (`light-wallet`, `wallet`, `explorer`), as passed
-    /// to `zinder index`. Without it, `deployment.profile` decides.
+    /// to `zinder index`. Without it, `deployment.preset` decides.
     #[arg(long)]
     pub preset: Option<Preset>,
     /// Base data directory from which the canonical store path derives.

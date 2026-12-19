@@ -40,8 +40,8 @@ IDENT = re.compile(r'(?<![0-9a-z])(?=[0-9a-f-]*\d)[0-9a-f-]{16,}(?![0-9a-z])|\d{
 # Only the pinned reader's histogram bounds that match IDENT need an exception.
 DURATION_BOUNDS = ('0.000001', '0.000003')
 BUCKET_BOUNDS = {
-    'zinder_compat_block_range_slot_wait_duration_seconds_bucket': DURATION_BOUNDS,
-    'zinder_compat_block_range_stage_duration_seconds_bucket': DURATION_BOUNDS,
+    'zinder_lightwalletd_block_range_slot_wait_duration_seconds_bucket': DURATION_BOUNDS,
+    'zinder_lightwalletd_block_range_stage_duration_seconds_bucket': DURATION_BOUNDS,
     'zinder_forwarded_read_wait_duration_seconds_bucket': DURATION_BOUNDS,
     'zinder_node_request_duration_seconds_bucket': DURATION_BOUNDS,
     'zinder_store_settled_segment_frame_check_duration_seconds_bucket': DURATION_BOUNDS,

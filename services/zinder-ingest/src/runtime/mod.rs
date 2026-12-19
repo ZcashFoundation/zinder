@@ -1483,7 +1483,7 @@ async fn admit_node_endpoints(
             publish_endpoint_refusal(&refusal, readiness);
             return Err(refusal.into());
         }
-        zinder_source::record_network_upgrade_activations_discovered(&activations, "zinder-ingest");
+        zinder_source::record_network_upgrade_activations_discovered(&activations, "ingest");
         return Ok((Arc::new(activations), None));
     }
     let admissions = match NodeEndpointAdmissions::admit(&nodes, node.network, store.as_ref()).await
@@ -1496,7 +1496,7 @@ async fn admit_node_endpoints(
     };
     log_endpoint_admissions(&admissions);
     let activations = admissions.active_activations();
-    zinder_source::record_network_upgrade_activations_discovered(&activations, "zinder-ingest");
+    zinder_source::record_network_upgrade_activations_discovered(&activations, "ingest");
     let policy = NodeFailoverPolicy {
         standby_evaluation_interval: node.health.as_ref().map_or_else(
             || NodeFailoverPolicy::default().standby_evaluation_interval,

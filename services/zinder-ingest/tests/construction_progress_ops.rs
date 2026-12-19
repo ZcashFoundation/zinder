@@ -31,7 +31,7 @@ mod integration {
         let handle = spawn_ops_endpoint(
             "127.0.0.1:0".parse()?,
             OpsServer {
-                service_name: "zinder-ingest",
+                service_name: "ingest",
                 service_version: "0.0.0",
                 network_name: "zcash-regtest",
                 advertised_capabilities: Arc::from([]),

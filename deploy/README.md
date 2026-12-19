@@ -4,15 +4,15 @@ Zinder ships as a single non-root distroless OCI image (`ghcr.io/zcashfoundation
 
 ## Presets and modes
 
-Pass `--preset <preset>` (`light-wallet`, `wallet` default, or `explorer`) or set `ZINDER_DEPLOYMENT__PROFILE`:
+Pass `--preset <preset>` (`light-wallet`, `wallet` default, or `explorer`) or set `ZINDER_DEPLOYMENT__PRESET`:
 
 | Preset | Roles started | Ports |
 | --- | --- | --- |
-| `light-wallet` | `ingest`, `compat-lightwalletd`, and `query` on PostgreSQL storage | `9067` (compat), `9102` (query, PostgreSQL), `9105`/`9108` (ops) |
-| `wallet` | `ingest`, `projector`, `query`, `compat-lightwalletd` | `9067` (compat), `9102` (query), `9105`/`9108` (ops) |
-| `explorer` | `wallet` roles + `materializer`, `explorer`, `compat-cipherscan` | `9067`, `9068` (explorer), `9070` (cipherscan), `9102`, `9105`/`9108` |
+| `light-wallet` | `ingest`, `lightwalletd`, and `query` on PostgreSQL storage | `9067` (lightwalletd), `9102` (query, PostgreSQL), `9105`/`9108` (ops) |
+| `wallet` | `ingest`, `wallet-projector`, `query`, `lightwalletd` | `9067` (lightwalletd), `9102` (query), `9105`/`9108` (ops) |
+| `explorer` | `wallet` roles + `explorer-materializer`, `explorer-query`, `cipherscan` | `9067`, `9068` (explorer-query), `9070` (cipherscan), `9102`, `9105`/`9108` |
 
-Single-container deployments run `zinder serve --preset <preset>` (writer + readers supervised together). Two-container Compose deployments split writer lock ownership (`zinder index`) from readers (`zinder serve --readers-only`) over one shared `data` volume. `--readers-only` skips the writer roles: `ingest`, `projector`, and, under `explorer`, `materializer`.
+Single-container deployments run `zinder serve --preset <preset>` (writer + readers supervised together). Two-container Compose deployments split writer lock ownership (`zinder index`) from readers (`zinder serve --readers-only`) over one shared `data` volume. `--readers-only` skips the writer roles: `ingest`, `wallet-projector`, and, under `explorer`, `explorer-materializer`.
 
 With `storage.engine = "postgres"`, one `zinder index` writer and any number of stateless `zinder serve --readers-only` readers share managed PostgreSQL and an S3-compatible segment store instead of a volume. That topology serves the `light-wallet` preset; [Stateless readers on PostgreSQL](../docs/runbooks/deploying.md#stateless-readers-on-postgresql) describes it.
 
@@ -59,7 +59,7 @@ The [Mainnet PIR replica](pir/README.md) serves private queries from published d
 
 ## Kubernetes
 
-Create the `zinder-node-cookie` `Secret` before you apply [kubernetes/statefulset.yaml](kubernetes/statefulset.yaml) ([Deploy on Kubernetes](../docs/runbooks/deploying-single-volume.md#deploy-on-kubernetes-statefulset)). The manifest includes a `zinder-config` `ConfigMap` (`ZINDER_DEPLOYMENT__PROFILE=wallet`) and runs `zinder serve` in a single non-root `StatefulSet` (`UID 10001`, `fsGroup: 10001`, read-only root filesystem, ReadWriteOnce PVC at `/var/lib/zinder`, `startupProbe` and `livenessProbe` on `/healthz`, `readinessProbe` on `/readyz`).
+Create the `zinder-node-cookie` `Secret` before you apply [kubernetes/statefulset.yaml](kubernetes/statefulset.yaml) ([Deploy on Kubernetes](../docs/runbooks/deploying-single-volume.md#deploy-on-kubernetes-statefulset)). The manifest includes a `zinder-config` `ConfigMap` (`ZINDER_DEPLOYMENT__PRESET=wallet`) and runs `zinder serve` in a single non-root `StatefulSet` (`UID 10001`, `fsGroup: 10001`, read-only root filesystem, ReadWriteOnce PVC at `/var/lib/zinder`, `startupProbe` and `livenessProbe` on `/healthz`, `readinessProbe` on `/readyz`).
 
 ## Systemd
 
@@ -79,7 +79,7 @@ Prometheus and Grafana.
 ## TLS reverse proxy
 
 NGINX is the production and reference proxy for public wallet endpoints.
-The [single-reader configuration](compat-lightwalletd.nginx.conf) terminates
+The [single-reader configuration](lightwalletd.nginx.conf) terminates
 TLS, limits calls and streams per IP, checks private readiness, and exposes
 only listed wallet methods and `GET /status`. Follow [Exposing over TLS](../docs/runbooks/exposing-over-tls.md#production-proxy-setup)
 before enabling trust in forwarded client addresses.

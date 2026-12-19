@@ -16,9 +16,9 @@ use eyre::{Result, eyre};
 use parking_lot::RwLock;
 use tempfile::TempDir;
 use zinder_core::{BlockId, NetworkUpgradeActivations, UnixTimestampMillis};
+use zinder_explorer_views::MaterializedViewStore;
+use zinder_explorer_views::{MaterializedViewReplayConfig, MaterializedViewTailer};
 use zinder_ingest::{CanonicalConstructionConfig, load_fresh_canonical};
-use zinder_materialized_views::MaterializedViewStore;
-use zinder_materializer::{MaterializedViewReplayConfig, MaterializedViewTailer};
 use zinder_store::{
     CanonicalBaselinePublication, CanonicalReorgPolicy, CanonicalStoreBuildPlan,
     CanonicalStoreRequirements, RawBlobRetention, RocksDbCanonicalBuilder,
