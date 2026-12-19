@@ -43,7 +43,7 @@ scripts/test-install-ci-tool.sh
 git diff --check
 ```
 
-`cargo nextest run` is the canonical workspace runner; the test tiers and live configuration are documented in the [Testing Runbook](docs/runbooks/testing.md). Profiles in `.config/nextest.toml`: `default`, `ci`, `ci-postgres`, `ci-perf`, `ci-live`, `ci-parity`. `cargo test --workspace --all-features` works as a libtest fallback (and is what `cargo mutants` shells), but is not the documented gate.
+`cargo nextest run` is the canonical workspace runner. The [Testing Runbook](docs/runbooks/testing.md) covers the test tiers and live configuration. Use the [wallet-regressions profile](docs/runbooks/testing.md#check-wallet-regressions-locally) for quick feedback on checkpoint and forwarded wallet changes. `cargo test --workspace --all-features` works as a libtest fallback (and is what `cargo mutants` shells), but is not the documented gate.
 
 Heavier probes for trust-sensitive storage/parser changes (also run by scheduled CI):
 

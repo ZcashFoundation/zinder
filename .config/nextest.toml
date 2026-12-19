@@ -149,6 +149,25 @@ package(=zinder-lightwalletd) & (
 """
 slow-timeout = { period = "30s", terminate-after = 2 }
 
+# Focused T0/T1 fixtures for local iteration. CI already runs them in full.
+[profile.wallet-regressions]
+default-filter = """
+  (package(=zinder-ingest) & (
+    test(/^integration::canonical_construction::/)
+    | test(/^(integration::)?tree_state_densification::/)
+    | test(/^(integration::)?tree_state_verification::/)
+  ))
+  | (package(=zinder-store) & (
+    test(/^canonical_store::tree_state_densification_tests::/)
+    | test(/^canonical_store::tree_state_verification_tests::/)
+  ))
+  | (package(=zinder-lightwalletd) & (
+    test(/^integration::light_wallet::utxo_burst::/)
+    | test(/^integration::light_wallet::served_view::/)
+    | test(/^runtime::listener::.*unary_deadline/)
+  ))
+"""
+
 [profile.ci-perf]
 default-filter = "test(/^perf::/)"
 slow-timeout = { period = "5m", terminate-after = 1 }
