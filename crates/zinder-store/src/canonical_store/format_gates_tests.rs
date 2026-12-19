@@ -1,27 +1,33 @@
 //! Golden format and pinned v1 store upgrade gates for the canonical `RocksDB` store.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    path::Path,
-};
+use std::{collections::BTreeMap, path::Path};
+#[cfg(not(zinder_migration_rehearsal))]
+use std::{collections::BTreeSet, fs};
 
 use rust_rocksdb::{DB, IteratorMode, Options};
 use tempfile::TempDir;
 use zinder_core::Network;
-use zinder_testkit::{formats, sample_regtest_upgrade_activations};
+use zinder_testkit::formats;
+#[cfg(not(zinder_migration_rehearsal))]
+use zinder_testkit::sample_regtest_upgrade_activations;
 
+#[cfg(not(zinder_migration_rehearsal))]
 use super::{
-    CANONICAL_STORE_SCHEMA_VERSION, CanonicalReorgPolicy, RawBlobRetention, RocksDbCanonicalStore,
+    CANONICAL_STORE_SCHEMA_VERSION, CanonicalReorgPolicy, RawBlobRetention,
     construction_manifest::{
         CANONICAL_CONSTRUCTION_MANIFEST_FILE_NAME, CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION,
     },
-    rocksdb::{BLOCK_HASH_INDEX_COLUMN_FAMILY, BLOCK_HEADER_COLUMN_FAMILY},
-    schema_upgrade::{FamilyBackfill, SchemaUpgrade, upgrade_with},
+    rocksdb::BLOCK_HASH_INDEX_COLUMN_FAMILY,
+    schema_upgrade::{FamilyBackfill, upgrade_with},
 };
+use super::{
+    RocksDbCanonicalStore, rocksdb::BLOCK_HEADER_COLUMN_FAMILY, schema_upgrade::SchemaUpgrade,
+};
+#[cfg(not(zinder_migration_rehearsal))]
+use crate::schema_admission::JournalState;
 use crate::{
     RocksDbResourceBudget,
-    schema_admission::{JournalState, SchemaVersion, StoreContents, StoreHeader, StoreIdentity},
+    schema_admission::{SchemaVersion, StoreContents, StoreHeader, StoreIdentity},
     store_header_file::observe,
 };
 
@@ -29,7 +35,9 @@ type Rows = Vec<(Box<[u8]>, Box<[u8]>)>;
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const NETWORK: Network = Network::ZcashRegtest;
+#[cfg(not(zinder_migration_rehearsal))]
 const HASHES_CF: &str = "pinned_header_hash";
+#[cfg(not(zinder_migration_rehearsal))]
 const COPIES_CF: &str = "pinned_hash_copy";
 
 fn decode_hex(encoded: &str) -> TestResult<Vec<u8>> {
@@ -76,6 +84,7 @@ fn find_rows<'a>(families: &'a [(String, Rows)], name: &str) -> TestResult<&'a R
         .ok_or_else(|| format!("missing family {name}").into())
 }
 
+#[cfg(not(zinder_migration_rehearsal))]
 fn multi_step_chain() -> TestResult<Vec<FamilyBackfill>> {
     let v1 = SchemaVersion::new(1).ok_or("invalid schema 1")?;
     let v2 = SchemaVersion::new(2).ok_or("invalid schema 2")?;
@@ -121,6 +130,7 @@ fn golden_format_store_headers() -> TestResult {
     Ok(())
 }
 
+#[cfg(not(zinder_migration_rehearsal))]
 #[test]
 fn golden_format_canonical_store_and_manifest() -> TestResult {
     let temporary = TempDir::new()?;
@@ -197,6 +207,7 @@ fn golden_format_canonical_store_and_manifest() -> TestResult {
     Ok(())
 }
 
+#[cfg(not(zinder_migration_rehearsal))]
 #[test]
 fn pinned_canonical_v1_upgrade_skips_version_chain() -> TestResult {
     formats::verify_fixture_sha256("canonical", 1, "canonical.zst")?;

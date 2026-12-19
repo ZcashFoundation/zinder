@@ -921,6 +921,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(zinder_migration_rehearsal))]
     fn verify_post_quantum_rows(wallet_path: &Path) -> eyre::Result<()> {
         use std::num::NonZeroU16;
         use zinder_core::{BlockHeight, TransparentOutPoint};
@@ -970,6 +971,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(zinder_migration_rehearsal))]
     #[test]
     fn golden_format_wallet_state_bundle_and_recovery_archive() -> eyre::Result<()> {
         use crate::recovery_archive::RECOVERY_ARCHIVE_FORMAT_VERSION;

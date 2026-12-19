@@ -1419,6 +1419,7 @@ async fn reservation_and_bootstrap_hold_canonical_build_lock_until_finished() ->
     Ok(())
 }
 
+#[cfg(not(zinder_migration_rehearsal))]
 fn seal_golden_bundle(
     source: &mut RocksDbCanonicalStore,
     fresh: &Path,
@@ -1466,6 +1467,7 @@ fn seal_golden_bundle(
     Ok(())
 }
 
+#[cfg(not(zinder_migration_rehearsal))]
 #[test]
 fn golden_format_edge_snapshot_manifest_and_bootstrap() -> TestResult {
     let temp = tempfile::tempdir()?;
