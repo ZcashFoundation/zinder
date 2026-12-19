@@ -146,6 +146,8 @@ upstream connections. This assumes NGINX sees the client directly.
   - every container on the Compose `node` network (`DEPLOY_NODE_NETWORK`, including the node and any external fallback node networks you attach); and
   - every container on the Compose `observability` network (including Prometheus and Grafana).
 
+When using the Zebra Mainnet profile below, export `ZINDER_NODE__AUTH__PASSWORD` from your secret manager.
+
 Before enabling `TRUST_PROXY_CLIENT_ADDRESS`, confirm the host runs no untrusted workloads and inspect every attached container with the exact `deploy.env` file and `-f` files your deployment runs:
 
 ```bash

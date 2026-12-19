@@ -13,8 +13,8 @@
 # this checkout and tags `:local`.
 #
 # The Zcash node is external to this project. Select one of the
-# `deploy/profiles/<name>/deploy.env` files for its Docker network, cookie
-# volume, host ports, and paired `zinder.env` (`DEPLOY_ZINDER_ENV`).
+# `deploy/profiles/<name>/deploy.env` files for its Docker network, host
+# ports, and paired `zinder.env` (`DEPLOY_ZINDER_ENV`).
 name: zinder-${DEPLOY_NETWORK:?set DEPLOY_NETWORK to mainnet, testnet, or regtest}
 
 networks:
@@ -25,6 +25,9 @@ networks:
     name: ${DEPLOY_OBSERVABILITY_NETWORK:-zinder-${DEPLOY_NETWORK}-observability}
 
 x-zinder-image: &zinder-image
+  extends:
+    file: ./profiles/node-mounts.yml
+    service: node${DEPLOY_NODE_COOKIE_VOLUME:+-cookie}
   image: ${DEPLOY_IMAGE:-ghcr.io/zcashfoundation/zinder:${DEPLOY_VERSION:-local}}
   stop_grace_period: 30s
   build:
@@ -79,7 +82,6 @@ services:
     volumes:
       - data:/var/lib/zinder
       - checkpoint-staging:/var/lib/zinder/checkpoints
-      - node-cookie:/var/run/auth:ro
       - ${DEPLOY_CONTROL_SECRETS_DIR:?set a directory containing ingest.token and checkpoint.token}/ingest.token:/var/run/zinder-control/ingest.token:ro
       - ${DEPLOY_CONTROL_SECRETS_DIR:?set a directory containing ingest.token and checkpoint.token}/checkpoint.token:/var/run/zinder-checkpoint/checkpoint.token:ro
     command: ["index"]
@@ -128,7 +130,6 @@ services:
         condition: service_healthy
     volumes:
       - data:/var/lib/zinder
-      - node-cookie:/var/run/auth:ro
       - ${DEPLOY_CONTROL_SECRETS_DIR:?set a directory containing ingest.token and checkpoint.token}/ingest.token:/var/run/zinder-control/ingest.token:ro
     command: ["serve", "--readers-only"]
     env_file:
@@ -213,4 +214,4 @@ volumes:
     name: ${DEPLOY_GRAFANA_VOLUME:-zinder-${DEPLOY_NETWORK}-grafana}
   node-cookie:
     external: true
-    name: ${DEPLOY_NODE_COOKIE_VOLUME:?set the node's external cookie volume name}
+    name: ${DEPLOY_NODE_COOKIE_VOLUME:-node-cookie}

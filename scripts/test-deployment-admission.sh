@@ -277,8 +277,14 @@ personal_compose_env=(
   env -u DEPLOY_IMAGE -u DEPLOY_VERSION -u DEPLOY_SERVE_MEMORY_LIMIT
   -u ZINDER_DEPLOYMENT__PRESET -u ZINDER_NETWORK__NAME
   -u ZEBRA_NETWORK__NETWORK -u ZINDER_NODE__JSON_RPC_ADDR
+  -u ZINDER_NODE__AUTH__PASSWORD
 )
-"${personal_compose_env[@]}" DEPLOY_VERSION=v0.27.0 \
+if "${personal_compose_env[@]}" DEPLOY_VERSION=v0.27.0 \
+  docker compose --env-file /dev/null -f "$personal_compose" config --quiet >/dev/null 2>&1; then
+  fail "personal Compose accepted a missing node authentication password"
+fi
+
+"${personal_compose_env[@]}" DEPLOY_VERSION=v0.27.0 ZINDER_NODE__AUTH__PASSWORD=personal-compose-test-password \
   docker compose --env-file /dev/null -f "$personal_compose" config --format json \
   | jq -e '
     .services.zinder.command == ["serve"]
@@ -291,17 +297,23 @@ personal_compose_env=(
     and .services.zinder.environment.ZINDER_NETWORK__NAME == "zcash-mainnet"
     and .services.zinder.environment.ZINDER_NODE__JSON_RPC_ADDR == "http://zebra:8232"
     and .services.zebra.environment.ZEBRA_NETWORK__NETWORK == "Mainnet"
-    and .services.zinder.environment.ZINDER_NODE__AUTH__METHOD == "cookie"
-    and .services.zebra.environment.ZEBRA_RPC__ENABLE_COOKIE_AUTH == "true"
+    and .services.zinder.environment.ZINDER_NODE__AUTH__METHOD == "basic"
+    and .services.zinder.environment.ZINDER_NODE__AUTH__USERNAME == "zinder"
+    and .services.zinder.environment.ZINDER_NODE__AUTH__PASSWORD == "personal-compose-test-password"
+    and .services.zebra.environment.ZEBRA_RPC__RPC_USER == "zinder"
+    and .services.zebra.environment.ZEBRA_RPC__RPC_PASSWORD_FILE == "/run/secrets/zebra-rpc-password"
+    and (.services.zebra.secrets | map(.source)) == ["zebra-rpc-password"]
+    and (.services.zebra.environment | has("ZEBRA_RPC__RPC_PASSWORD") | not)
+    and (.services.zinder.environment | has("ZINDER_NODE__AUTH__PATH") | not)
+    and .secrets["zebra-rpc-password"].environment == "ZINDER_NODE__AUTH__PASSWORD"
     and (.services.zebra.ports // []) == []
     and (.services.zinder.ports | map([.host_ip, .target]) | sort) == [
       ["127.0.0.1", 9067], ["127.0.0.1", 9108]
     ]
     and ([.services.zinder.volumes[] | select(.read_only != true) | .target] == ["/var/lib/zinder"])
-    and any(.services.zinder.volumes[]; .source == "zebra-auth" and .read_only == true)
   ' >/dev/null || fail "personal Compose changed its default configuration"
 
-"${personal_compose_env[@]}" DEPLOY_SERVE_MEMORY_LIMIT=4g DEPLOY_IMAGE=zinder:local DEPLOY_VERSION=local \
+"${personal_compose_env[@]}" DEPLOY_SERVE_MEMORY_LIMIT=4g DEPLOY_IMAGE=zinder:local DEPLOY_VERSION=local ZINDER_NODE__AUTH__PASSWORD=personal-compose-test-password \
   ZINDER_DEPLOYMENT__PRESET=wallet \
   ZINDER_NETWORK__NAME=zcash-testnet ZEBRA_NETWORK__NETWORK=Testnet \
   ZINDER_NODE__JSON_RPC_ADDR=http://zebra:18232 \
@@ -319,17 +331,30 @@ zinder_image_digest="sha256:$(printf '%064d' 1)"
 release_compose="$temporary_directory/zinder-personal-compose.yaml"
 "${personal_compose_env[@]}" "$repository_root/scripts/render-personal-compose.sh" \
   "$zinder_image_digest" > "$release_compose"
-"${personal_compose_env[@]}" DEPLOY_IMAGE=zinder:local \
+if "${personal_compose_env[@]}" docker compose --env-file /dev/null -f "$release_compose" config --quiet >/dev/null 2>&1; then
+  fail "personal Compose release accepted a missing node authentication password"
+fi
+"${personal_compose_env[@]}" DEPLOY_IMAGE=zinder:local ZINDER_NODE__AUTH__PASSWORD=personal-compose-test-password \
   docker compose --env-file /dev/null -f "$release_compose" config --format json \
   | jq -e --arg digest "$zinder_image_digest" '
     .services.zinder.image == ("ghcr.io/zcashfoundation/zinder@" + $digest)
+    and .services.zinder.environment.ZINDER_NODE__AUTH__PASSWORD == "personal-compose-test-password"
     and (.services.zebra.image | test("@sha256:[0-9a-f]{64}$"))
-  ' >/dev/null || fail "personal Compose release did not pin both image digests"
+  ' >/dev/null || fail "personal Compose release must pin both images and read the operator password"
 if "$repository_root/scripts/render-personal-compose.sh" latest >/dev/null 2>&1; then
   fail "personal Compose release accepted an image tag"
 fi
 
 deployment_profile_names=(mainnet testnet regtest zakura-mainnet zakura-testnet)
+export ZINDER_NODE__AUTH__PASSWORD=compose-validation-only
+unset DEPLOY_NODE_COOKIE_VOLUME
+for network in mainnet testnet; do
+  if env -u ZINDER_NODE__AUTH__PASSWORD docker compose \
+    --env-file "$repository_root/deploy/profiles/$network/deploy.env" \
+    -f "$repository_root/deploy/docker-compose.yml" config --quiet >/dev/null 2>&1; then
+    fail "the $network Zebra profile accepted a missing RPC password"
+  fi
+done
 
 profile_deploy_value() {
   sed -n "s/^$2=//p" "$repository_root/deploy/profiles/$1/deploy.env"
@@ -613,6 +638,16 @@ jq '.services["zinder-serve"].volumes += [{type:"bind",source:"/srv/zinder-histo
 expect_rejected "a zinder-serve contract mounting retired /run/zinder-history/publisher.pub" \
   --compose-contract "$invalid_compose"
 
+for mutation in \
+  'del(.services["zinder-index","zinder-serve"].environment.ZINDER_NODE__AUTH__PASSWORD)' \
+  '.services["zinder-serve"].environment.ZINDER_NODE__AUTH__PASSWORD = "different"' \
+  '.services["zinder-index","zinder-serve"].environment.ZINDER_NODE__AUTH__USERNAME = ""' \
+  '.services["zinder-index","zinder-serve"].environment.ZINDER_NODE__AUTH__PATH = "/var/run/auth/.cookie"' \
+  '.services["zinder-serve"].volumes += [{target:"/var/run/auth",source:"node-cookie",type:"volume",read_only:true}]'; do
+  jq "$mutation" "$resolved_compose" > "$invalid_compose"
+  expect_rejected "invalid Compose RPC credentials: $mutation" --compose-contract "$invalid_compose"
+done
+
 jq 'del(.services["zinder-serve"].ulimits.nofile)' "$resolved_compose" > "$invalid_compose"
 expect_rejected "zinder-serve inheriting open-file limits" --compose-contract "$invalid_compose"
 jq '.services["zinder-serve"].ulimits.nofile = {"soft":1024,"hard":524288}' \
@@ -636,6 +671,7 @@ for profile_name in "${deployment_profile_names[@]}"; do
   jq -e \
     --arg deploy_network "$(profile_deploy_value "$profile_name" DEPLOY_NETWORK)" \
     --arg source_network "$(profile_deploy_value "$profile_name" DEPLOY_NODE_NETWORK)" \
+    --arg profile "$profile_name" \
     --arg cookie_volume "$(profile_deploy_value "$profile_name" DEPLOY_NODE_COOKIE_VOLUME)" \
     --arg json_rpc_addr "$(profile_zinder_value "$profile_name" ZINDER_NODE__JSON_RPC_ADDR)" \
     --arg network_name "$(profile_zinder_value "$profile_name" ZINDER_NETWORK__NAME)" '
@@ -643,8 +679,25 @@ for profile_name in "${deployment_profile_names[@]}"; do
     | .name == "zinder-\($deploy_network)"
     and .networks.node.external == true
     and .networks.node.name == $source_network
-    and .volumes["node-cookie"].external == true
-    and .volumes["node-cookie"].name == $cookie_volume
+    and (if ($profile | startswith("zakura-")) then
+      .volumes["node-cookie"].external == true and .volumes["node-cookie"].name == $cookie_volume
+    else .volumes["node-cookie"] == null end)
+    and all($services["zinder-index","zinder-serve"];
+      .environment as $env
+      | if ($profile | startswith("zakura-")) then
+          $env.ZINDER_NODE__AUTH__METHOD == "cookie"
+          and $env.ZINDER_NODE__AUTH__PATH == "/var/run/auth/.cookie"
+          and $env.ZINDER_NODE__AUTH__PASSWORD == null
+          and any(.volumes[]; .source == "node-cookie" and .target == "/var/run/auth" and .read_only)
+        else
+          all(.volumes[]; .target != "/var/run/auth")
+          and $env.ZINDER_NODE__AUTH__PATH == null
+          and $env.ZINDER_NODE__AUTH__COOKIE == null
+          and (if $deploy_network == "regtest" then $env.ZINDER_NODE__AUTH__METHOD == "none"
+               else $env.ZINDER_NODE__AUTH__METHOD == "basic"
+                 and $env.ZINDER_NODE__AUTH__USERNAME == "zinder"
+                 and $env.ZINDER_NODE__AUTH__PASSWORD == "compose-validation-only" end)
+        end)
     and .volumes.data.name == "zinder-\($deploy_network)-data"
     and (($services["zinder-index"].environment // {}) | has("ZINDER_NODE__INDEXER_GRPC_ADDR") | not)
     and (($services["zinder-index"].environment // {}) | keys | all(startswith("ZINDER_NODE__INDEXER_TLS__") | not))
@@ -658,7 +711,7 @@ for profile_name in "${deployment_profile_names[@]}"; do
     and ($services["zinder-index"].ulimits.nofile == {"soft":65536,"hard":65536})
     and ($services["zinder-serve"].ulimits.nofile == {"soft":65536,"hard":65536})
   ' "$resolved_env_compose" >/dev/null \
-    || fail "the $profile_name profile does not resolve to its expected network, cookie volume, endpoints, and ulimits"
+    || fail "the $profile_name profile does not resolve to its expected network, authentication, endpoints, and ulimits"
 done
 
 missing_zinder_env="$temporary_directory/missing-zinder-env.deploy.env"
@@ -1846,6 +1899,18 @@ sed 's/kind: ConfigMap/kind: RemovedConfigMap/' \
 expect_rejected \
   "a Kubernetes manifest missing the zinder-config ConfigMap" \
   --kubernetes-manifest "$configmapless_kube_manifest"
+
+for mutation_spec in \
+  'cookie method:s/ZINDER_NODE__AUTH__METHOD: basic/ZINDER_NODE__AUTH__METHOD: cookie/' \
+  'stale cookie path:/ZINDER_NODE__AUTH__METHOD:/a\  ZINDER_NODE__AUTH__PATH: /var/run/auth/.cookie' \
+  'password in ConfigMap:/ZINDER_NODE__AUTH__METHOD:/a\  ZINDER_NODE__AUTH__PASSWORD: example' \
+  'missing username:s/key: username/key: password/' \
+  'wrong password source:/- name: ZINDER_NODE__AUTH__PASSWORD/,/key: password/s/secretKeyRef:/configMapKeyRef:/'; do
+  invalid_rpc_manifest="$temporary_directory/invalid-rpc-statefulset.yaml"
+  sed "${mutation_spec#*:}" "$repository_root/deploy/kubernetes/statefulset.yaml" > "$invalid_rpc_manifest"
+  expect_rejected "a Kubernetes StatefulSet with ${mutation_spec%%:*}" \
+    --kubernetes-manifest "$invalid_rpc_manifest"
+done
 
 migrate_job_manifest="$repository_root/deploy/kubernetes/postgres-migrate-job.yaml"
 for mutation_spec in \

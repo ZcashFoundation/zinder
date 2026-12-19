@@ -22,7 +22,7 @@ To test the shipped Prometheus configs, rules, and Scrape Targets panel with iso
 
 ## Prerequisites
 
-- A Zebra node with JSON-RPC enabled. The default is Regtest at `http://127.0.0.1:39232` with basic auth `zebra`/`zebra`.
+- A Zebra node with JSON-RPC enabled. The default Regtest node at `http://127.0.0.1:39232` ignores the test credentials (`zebra`/`zebra`).
 - These commands: `cargo`, `curl`, `docker` with Compose, `grpcurl`, `jq`, `python3`, and `ps`.
 - Free host ports: 9095 and 3002 for Prometheus and Grafana, 9190, 9192, 9193, and 9194 for the operational endpoints, and 9067, 9100, and 9102 on loopback for gRPC and ingest control.
 
@@ -62,20 +62,22 @@ If the run fails, it prints the error and copies the logs into the evidence dire
 
 ## Run against Testnet or Mainnet
 
-Point the smoke at a synced node and disable mining, because public networks cannot mine on demand. With a Z3 stack, read the node's cookie from its volume:
+Point the smoke at a synced Zebra node configured for HTTP Basic authentication
+and disable mining, because public networks cannot mine on demand. Set the node
+password in your shell before running the smoke. The username defaults to
+`zinder`.
 
 ```bash
-cookie=$(docker run --rm -v z3-testnet-cookie:/auth:ro alpine cat /auth/.cookie)
+: "${ZINDER_OBSERVABILITY_NODE_AUTH_PASSWORD:?set ZINDER_OBSERVABILITY_NODE_AUTH_PASSWORD}"
 ZINDER_OBSERVABILITY_NETWORK=zcash-testnet \
 ZINDER_OBSERVABILITY_NODE_ADDR=http://127.0.0.1:18232 \
-ZINDER_OBSERVABILITY_NODE_AUTH_USERNAME="${cookie%%:*}" \
-ZINDER_OBSERVABILITY_NODE_AUTH_PASSWORD="${cookie#*:}" \
+ZINDER_OBSERVABILITY_NODE_AUTH_PASSWORD="$ZINDER_OBSERVABILITY_NODE_AUTH_PASSWORD" \
 ZINDER_OBSERVABILITY_GENERATE_BLOCKS=0 \
 ZINDER_OBSERVABILITY_BULK_CATCHUP_BLOCKS=100 \
 scripts/observability-smoke.sh run
 ```
 
-For Mainnet, use `zcash-mainnet`, the `z3-mainnet-cookie` volume, your node's Mainnet RPC address, and a larger `ZINDER_OBSERVABILITY_BULK_CATCHUP_BLOCKS`, such as 1000.
+For Mainnet, use `zcash-mainnet`, your node's Mainnet RPC address, and a larger `ZINDER_OBSERVABILITY_BULK_CATCHUP_BLOCKS`, such as 1000. Use the same Basic authentication environment variables.
 
 ## Certify lag, restarts, and a reorg on Regtest
 
@@ -109,7 +111,7 @@ Set the node variables as in the Testnet example to calibrate against a public n
 | --- | --- | --- |
 | `ZINDER_OBSERVABILITY_NETWORK` | `zcash-regtest` | Network written to the generated configs. |
 | `ZINDER_OBSERVABILITY_NODE_ADDR` | `http://127.0.0.1:39232` | Node JSON-RPC address. |
-| `ZINDER_OBSERVABILITY_NODE_AUTH_USERNAME`, `ZINDER_OBSERVABILITY_NODE_AUTH_PASSWORD` | `zebra`, `zebra` | Node basic-auth credentials. |
+| `ZINDER_OBSERVABILITY_NODE_AUTH_USERNAME`, `ZINDER_OBSERVABILITY_NODE_AUTH_PASSWORD` | Regtest only, `zebra`/`zebra` | For Mainnet and Testnet, the username defaults to `zinder` and the password is required. |
 | `ZINDER_OBSERVABILITY_BULK_CATCHUP_BLOCKS` | `50` | Blocks built after the checkpoint. |
 | `ZINDER_OBSERVABILITY_GENERATE_BLOCKS` | `0` | Regtest blocks to mine after ingest follows the tip. |
 | `ZINDER_OBSERVABILITY_CERTIFY_TOPOLOGY` | `0` | `1` runs the Regtest certification. |

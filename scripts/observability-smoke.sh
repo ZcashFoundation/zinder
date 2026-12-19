@@ -2,17 +2,16 @@
 # observability-smoke: runs Zinder binaries against a local Zebra to exercise
 # the observability stack (Prometheus + Grafana + scrape pipeline).
 #
-# Defaults assume a regtest Zebra at 127.0.0.1:39232 with basic auth disabled.
-# To run against a Z3 testnet stack instead:
+# Defaults assume a Regtest Zebra at 127.0.0.1:39232 with basic auth disabled.
+# For Testnet or Mainnet, set the node's HTTP Basic password in
+# ZINDER_OBSERVABILITY_NODE_AUTH_PASSWORD first, then set the matching
+# username, network, and address and turn off mining.
 #
 #   export ZINDER_OBSERVABILITY_NETWORK=zcash-testnet
 #   export ZINDER_OBSERVABILITY_NODE_ADDR=http://127.0.0.1:18232
-#   # Extract the cookie from Z3's shared volume into a host file:
-#   docker run --rm -v z3-testnet-cookie:/auth:ro alpine cat /auth/.cookie \
-#     > "${ZINDER_OBSERVABILITY_WORK_DIR:-/tmp}/z3-testnet.cookie"
-#   export ZINDER_NODE__AUTH__METHOD=cookie
-#   export ZINDER_NODE__AUTH__PATH="${ZINDER_OBSERVABILITY_WORK_DIR:-/tmp}/z3-testnet.cookie"
-#   ./scripts/observability-smoke.sh
+#   export ZINDER_OBSERVABILITY_NODE_AUTH_USERNAME=zinder
+#   export ZINDER_OBSERVABILITY_GENERATE_BLOCKS=0
+#   ./scripts/observability-smoke.sh run
 
 set -euo pipefail
 
@@ -28,8 +27,14 @@ WORK_DIR_MARKER="${WORK_DIR}/.zinder-observability-smoke-workdir"
 
 NETWORK="${ZINDER_OBSERVABILITY_NETWORK:-${ZINDER_NETWORK:-zcash-regtest}}"
 NODE_ADDR="${ZINDER_OBSERVABILITY_NODE_ADDR:-${ZINDER_NODE__JSON_RPC_ADDR:-http://127.0.0.1:39232}}"
-NODE_AUTH_USERNAME="${ZINDER_OBSERVABILITY_NODE_AUTH_USERNAME:-${ZINDER_NODE__AUTH__USERNAME:-zebra}}"
-NODE_AUTH_PASSWORD="${ZINDER_OBSERVABILITY_NODE_AUTH_PASSWORD:-${ZINDER_NODE__AUTH__PASSWORD:-zebra}}"
+NODE_AUTH_USERNAME="${ZINDER_OBSERVABILITY_NODE_AUTH_USERNAME:-${ZINDER_NODE__AUTH__USERNAME:-}}"
+NODE_AUTH_PASSWORD="${ZINDER_OBSERVABILITY_NODE_AUTH_PASSWORD:-${ZINDER_NODE__AUTH__PASSWORD:-}}"
+if [[ "$NETWORK" == "zcash-regtest" ]]; then
+  NODE_AUTH_USERNAME="${NODE_AUTH_USERNAME:-zebra}"
+  NODE_AUTH_PASSWORD="${NODE_AUTH_PASSWORD:-zebra}"
+else
+  NODE_AUTH_USERNAME="${NODE_AUTH_USERNAME:-zinder}"
+fi
 
 PROMETHEUS_PORT="${ZINDER_PROMETHEUS_PORT:-9095}"
 PROMETHEUS_STACK_LABEL="${ZINDER_OBSERVABILITY_PROMETHEUS_STACK_LABEL:-zinder-local}"
@@ -136,6 +141,7 @@ require_command() {
 }
 
 require_commands() {
+  require_command base64
   require_command cargo
   require_command curl
   require_command docker
@@ -164,6 +170,9 @@ validate_harness_configuration() {
   if (( GENERATE_BLOCKS > 0 )) && [[ "$NETWORK" != "zcash-regtest" ]]; then
     die "block generation is allowed only with ZINDER_OBSERVABILITY_NETWORK=zcash-regtest"
   fi
+  if [[ -z "$NODE_AUTH_PASSWORD" ]]; then
+    die "set ZINDER_OBSERVABILITY_NODE_AUTH_PASSWORD to the Zebra RPC password"
+  fi
 }
 
 docker_compose() {
@@ -186,11 +195,13 @@ json_rpc() {
   local method="$1"
   local params="${2:-[]}"
 
-  curl -fsS \
-    -u "${NODE_AUTH_USERNAME}:${NODE_AUTH_PASSWORD}" \
-    -H 'content-type: application/json' \
-    --data "{\"jsonrpc\":\"2.0\",\"id\":\"zinder-observability\",\"method\":\"${method}\",\"params\":${params}}" \
-    "$NODE_ADDR"
+  local authorization
+  authorization="$(printf '%s:%s' "$NODE_AUTH_USERNAME" "$NODE_AUTH_PASSWORD" | base64 | tr -d '\n')"
+  printf 'header = "Authorization: Basic %s"\n' "$authorization" |
+    curl --config - -fsS \
+      -H 'content-type: application/json' \
+      --data "{\"jsonrpc\":\"2.0\",\"id\":\"zinder-observability\",\"method\":\"${method}\",\"params\":${params}}" \
+      "$NODE_ADDR"
 }
 
 node_tip_height() {
@@ -478,10 +489,12 @@ prepare_work_dir() {
       "$LOG_DIR"
   fi
   mkdir -p "$CONFIG_DIR" "$LOG_DIR" "$REPORT_DIR"
+  chmod 0700 "$CONFIG_DIR"
   : >"$PIDS_FILE"
 }
 
-write_configs() {
+write_configs() (
+  umask 077
   local storage_path wallet_path projector_canonical_secondary_path
   local query_canonical_secondary_path query_wallet_secondary_path
   local compat_canonical_secondary_path compat_wallet_secondary_path
@@ -639,7 +652,7 @@ password = "${node_password}"
 [security]
 allow_public_bind = true
 EOF
-}
+)
 
 service_executable() {
   case "$1" in

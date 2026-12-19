@@ -9,17 +9,22 @@ services:
       ZEBRA_NETWORK__NETWORK: ${ZEBRA_NETWORK__NETWORK:-Mainnet}
       ZEBRA_STATE__CACHE_DIR: /var/lib/zebra
       ZEBRA_RPC__LISTEN_ADDR: "0.0.0.0:8232"
-      ZEBRA_RPC__ENABLE_COOKIE_AUTH: "true"
-      ZEBRA_RPC__COOKIE_DIR: /var/run/zebra-auth
+      ZEBRA_RPC__RPC_USER: zinder
+      ZEBRA_RPC__RPC_PASSWORD_FILE: /run/secrets/zebra-rpc-password
     volumes:
       - zebra-data:/var/lib/zebra
-      - zebra-auth:/var/run/zebra-auth
+    secrets:
+      - source: zebra-rpc-password
+        uid: "10001"
+        gid: "10001"
+        mode: 0400
     healthcheck:
       test:
         - CMD-SHELL
         - >-
-          test -s /var/run/zebra-auth/.cookie &&
-          printf 'user = "%s"\n' "$$(cat /var/run/zebra-auth/.cookie)" |
+          password="$$(cat "$$ZEBRA_RPC__RPC_PASSWORD_FILE")" &&
+          authorization="$$(printf '%s:%s' "$$ZEBRA_RPC__RPC_USER" "$$password" | base64 | tr -d '\n')" &&
+          printf 'header = "Authorization: Basic %s"\n' "$$authorization" |
           curl --config - --silent --fail --header 'Content-Type: application/json'
           --data '{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}'
           http://127.0.0.1:8232 |
@@ -45,15 +50,15 @@ services:
       ZINDER_DEPLOYMENT__PRESET: ${ZINDER_DEPLOYMENT__PRESET:-light-wallet}
       ZINDER_NETWORK__NAME: ${ZINDER_NETWORK__NAME:-zcash-mainnet}
       ZINDER_NODE__JSON_RPC_ADDR: ${ZINDER_NODE__JSON_RPC_ADDR:-http://zebra:8232}
-      ZINDER_NODE__AUTH__METHOD: cookie
-      ZINDER_NODE__AUTH__PATH: /var/run/zebra-auth/.cookie
+      ZINDER_NODE__AUTH__METHOD: basic
+      ZINDER_NODE__AUTH__USERNAME: zinder
+      ZINDER_NODE__AUTH__PASSWORD: ${ZINDER_NODE__AUTH__PASSWORD:?set ZINDER_NODE__AUTH__PASSWORD}
       ZINDER_STORAGE__DATA_DIR: /var/lib/zinder
       ZINDER_SECURITY__ALLOW_PUBLIC_BIND: "true"
       ZINDER_LIGHTWALLETD__LISTEN_ADDR: "[::]:9067"
       ZINDER_OPS__LISTEN_ADDR: "[::]:9108"
     volumes:
       - zinder-data:/var/lib/zinder
-      - zebra-auth:/var/run/zebra-auth:ro
     ports:
       - "127.0.0.1:9067:9067"
       - "127.0.0.1:9108:9108"
@@ -66,5 +71,8 @@ services:
 
 volumes:
   zebra-data:
-  zebra-auth:
   zinder-data:
+
+secrets:
+  zebra-rpc-password:
+    environment: ZINDER_NODE__AUTH__PASSWORD

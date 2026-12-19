@@ -1,16 +1,16 @@
-# Deploying the single-volume container & Kubernetes
+<a id="deploying-the-single-volume-container--kubernetes"></a>
 
-Use this runbook when your platform attaches one persistent volume to one container or pod, such as Railway or a single-replica Kubernetes `StatefulSet`. The unified distroless image `ghcr.io/zcashfoundation/zinder` (`zinder serve`) supervises the role processes for the selected `--preset` (`light-wallet`, `wallet` default, or `explorer`), binds its operational HTTP endpoint at **T=0** on `:9108`, derives storage paths beneath `/var/lib/zinder`, and auto-generates private loopback control tokens. Read [Deploying Zinder](deploying.md) first for host sizing and preset tradeoffs.
+# Run Zinder in one container
 
-> [!NOTE]
-> **Key tradeoffs vs. the two-container VM Compose topology:**
-> - **Shared cgroup memory:** Supervised child processes share one container/pod memory ceiling (minimum 8 GB for `wallet`; size 16+ GB if enabling `explorer` views or serving concurrent range clients).
-> - **Restarts.** Restarting the container before the first index is published discards the unfinished build. On `main`, the supervisor can [restart some roles](../reference/readiness.md#supervisor-endpoint-zinder-serve--zinder-index) without interrupting the others.
-> Zero-TOML configuration works identically inside `zinder serve` — configure `[node]` and `[network]` via `ZINDER_*` environment variables rather than editing a config file.
+Run `zinder serve` in one container on Railway or in a Kubernetes pod. All roles share one memory limit and one persistent volume. [Choose a preset and size your host](deploying.md#choose-a-preset) before the first sync.
+
+**Let the first sync finish.** Restarting Zinder before it publishes the index [discards the unfinished build](initial-sync.md#restarts-during-the-first-sync). Once published, the index survives container restarts on the same volume.
+
+To serve transaction bodies locally, set `ZINDER_STORAGE__FULL_BLOCKS=true` before the first sync. [Changing this setting](../reference/configuration.md#retain-full-blocks) requires a rebuild.
 
 ## Get the image
 
-Public multi-arch (`amd64`, `arm64`) release images are published without credentials required. Pin an exact tag or digest:
+Pin the public `amd64` or `arm64` image to a release tag or digest. The image runs `zinder` directly and has no shell.
 
 ```text
 ghcr.io/zcashfoundation/zinder:vX.Y.Z
@@ -19,27 +19,55 @@ ghcr.io/zcashfoundation/zinder:vX.Y.Z
 On AMD64 hosts that lack the [optimized CPU features](deploying.md#private-or-standard-mainnet-vm),
 use `ghcr.io/zcashfoundation/zinder:vX.Y.Z-portable`.
 
-To build an unreleased commit:
+To build an unreleased commit, run this from the repository root.
 
 ```bash
 docker build -f deploy/Dockerfile --target zinder \
   -t "<registry>/zinder:$(git rev-parse --short HEAD)" .
 ```
 
-This image runs as non-root UID/GID `10001:10001` on `gcr.io/distroless/cc-debian12:nonroot` with no shell or `curl`. Its `ENTRYPOINT` is `/usr/local/bin/zinder` (default `CMD ["serve"]`), and its image `HEALTHCHECK` invokes `/usr/local/bin/zinder healthcheck`. Give mounted volumes ownership `10001:10001` (or Kubernetes `fsGroup: 10001`).
-
 ## Configure the container
 
-Attach one persistent volume at `/var/lib/zinder`, sized per [Size your host](deploying.md#step-3-size-your-host), with at least 8 GB of RAM (covering page cache charged for settled-segment reads plus headroom for all roles sharing the container).
+Mount a persistent volume at `/var/lib/zinder` and give the container user (`10001:10001`) write access. Allow at least 8 GB of RAM for `wallet` and 16 GB for `explorer` or concurrent block downloads. On smaller hosts, check [first sync on fewer than 8 logical CPUs](bulk-catchup-resource-tuning.md#first-sync-on-fewer-than-8-logical-cpus).
 
-See [Environment variables](../reference/configuration.md#environment-variables) for the complete `ZINDER_*` reference. For a single-volume container, set:
+### Connect to Zebra
 
-- **Required:** `ZINDER_NETWORK__NAME`, `ZINDER_NODE__JSON_RPC_ADDR`, `ZINDER_NODE__AUTH__METHOD` (`cookie`, `basic`, or `none`), and `ZINDER_NODE__AUTH__COOKIE` (or `ZINDER_NODE__AUTH__PATH`).
-- **Off-loopback binding:** `ZINDER_OPS__LISTEN_ADDR=[::]:9108`, `ZINDER_QUERY__LISTEN_ADDR=[::]:9102`, `ZINDER_LIGHTWALLETD__LISTEN_ADDR=[::]:9067`, and `ZINDER_SECURITY__ALLOW_PUBLIC_BIND=true` (plus `ZINDER_EXPLORER_QUERY__LISTEN_ADDR=[::]:9068` and `ZINDER_CIPHERSCAN__LISTEN_ADDR=[::]:9070` for `--preset explorer`).
-- **Common optional overrides:** `ZINDER_DEPLOYMENT__PRESET` (`light-wallet`, default `wallet`, or `explorer`), `ZINDER_STORAGE__FULL_BLOCKS=true` (fresh stores only), `ZINDER_STORAGE__DATA_DIR` (default `/var/lib/zinder`), `ZINDER_NODE__INDEXER_GRPC_ADDR`, `ZINDER_INGEST__SOURCE`, and `RUST_LOG` (default `info`).
-- **Indexer mTLS and fallbacks:** Use `ZINDER_NODE__INDEXER_TLS__*_PATH` or inline `*_PEM` variables for `https://` indexer gRPC endpoints, and configure fallbacks starting at `ZINDER_NODE_FALLBACKS__1__*` (remember `BROADCAST_TIMEOUT_SECS` is not inherited from `[node]`; see [node endpoint failover](../architecture/chain-ingestion.md#node-endpoint-failover)).
+Use **HTTP Basic authentication** for independently managed Zebra and Zinder containers. A fixed username and password let either service restart without requiring other clients to pick up a new cookie.
 
-On hosts with fewer than 8 logical CPUs, also check [First sync on fewer than 8 logical CPUs](bulk-catchup-resource-tuning.md#first-sync-on-fewer-than-8-logical-cpus).
+Keep Zebra’s JSON-RPC port private. Basic authentication sends the password with each request. Use a TLS proxy or an encrypted tunnel between hosts.
+
+1. Store a generated password in your platform’s secret manager. Mount it read-only in Zebra at `/run/secrets/rpc_password`, without a trailing newline.
+2. Set these [Zebra container variables](https://github.com/ZcashFoundation/zebra/blob/v8.0.1/book/src/user/docker.md#static-credentials) on the private network.
+
+   ```text
+   ZEBRA_RPC__LISTEN_ADDR=0.0.0.0:8232
+   ZEBRA_RPC__RPC_USER=zinder
+   ZEBRA_RPC__RPC_PASSWORD_FILE=/run/secrets/rpc_password
+   ```
+
+3. Inject the same password into Zinder as `ZINDER_NODE__AUTH__PASSWORD`. Set the following variables for Mainnet, replacing `zcash-node` with your node’s private service name.
+
+   ```text
+   ZINDER_NETWORK__NAME=zcash-mainnet
+   ZINDER_NODE__JSON_RPC_ADDR=http://zcash-node:8232
+   ZINDER_NODE__AUTH__METHOD=basic
+   ZINDER_NODE__AUTH__USERNAME=zinder
+   ```
+
+If you switch an existing Zebra node to Basic authentication, update every client that uses its cookie. Zebra stops writing the cookie when you configure a fixed password. Remove `ZINDER_NODE__AUTH__PATH` and `ZINDER_NODE__AUTH__COOKIE` from Zinder before starting it.
+
+### Configure listeners
+
+For private network access from other containers or platform probes, set these variables on Zinder.
+
+```text
+ZINDER_SECURITY__ALLOW_PUBLIC_BIND=true
+ZINDER_OPS__LISTEN_ADDR=[::]:9108
+ZINDER_QUERY__LISTEN_ADDR=[::]:9102
+ZINDER_LIGHTWALLETD__LISTEN_ADDR=[::]:9067
+```
+
+For `explorer`, also set `ZINDER_EXPLORER_QUERY__LISTEN_ADDR=[::]:9068` and `ZINDER_CIPHERSCAN__LISTEN_ADDR=[::]:9070`. See [environment variables](../reference/configuration.md#environment-variables) for other settings, including [indexer TLS and fallback nodes](../reference/configuration.md#the-node-sections).
 
 ## Ports
 
@@ -49,18 +77,17 @@ On hosts with fewer than 8 logical CPUs, also check [First sync on fewer than 8 
 | `9102` | [Native gRPC](../reference/integration-surfaces.md#match-your-client-to-the-server) (plaintext) | Platform/cluster private network |
 | `9068` | `ExplorerQuery` gRPC (plaintext, `explorer` preset) | Platform/cluster private network |
 | `9070` | Cipherscan REST adapter (`explorer` preset) | Platform/cluster private network |
-| `9108` | Supervisor T=0 `/healthz`, `/readyz`, and aggregated `/metrics` | Private network + platform/cluster probes |
+| `9108` | Supervisor `/healthz`, `/readyz`, and aggregated `/metrics` | Private network + platform/cluster probes |
 | `9100`, `9101` | Ingest and projector control | Container loopback only |
 
-Never expose `9067`, `9102`, `9068`, `9070`, or `9108` directly to the public internet without TLS, limits, and auth in front ([Before you expose it](deploying.md#before-you-expose-it)).
+Keep the operations port private. Before exposing client ports, [set up TLS, access controls, and rate limits](deploying.md#before-you-expose-it).
 
 ## Deploy on Railway
 
 1. Create a service from `ghcr.io/zcashfoundation/zinder:vX.Y.Z` (or a custom Dockerfile target `--target zinder`).
-2. Attach a volume at `/var/lib/zinder` (ensure UID/GID `10001` ownership if Railway mounts as root, e.g. via volume permissions/init or `RAILWAY_RUN_UID=0` disabled where platform supports non-root volumes; check platform mount permissions).
-3. Set `PORT=9108` and `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=30` (`zinder serve` waits up to 20 seconds for graceful child drain on `SIGTERM`).
-4. Set restart policy to **Always**.
-5. Set health-check path to `/healthz`: `zinder serve` binds `:9108/healthz` at **T=0** (HTTP 200 immediately while stores build), so container startup succeeds even during multi-hour Mainnet syncs. Monitor `/readyz` on `:9108` separately before routing client traffic.
+2. Attach the volume and [configure the container](#configure-the-container). Use a sealed variable for `ZINDER_NODE__AUTH__PASSWORD`.
+3. Set `PORT=9108` and `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=30` to allow time for a graceful shutdown.
+4. Set the restart policy to **Always** and the health check path to `/healthz`. Wait for `/readyz` to return HTTP 200 before routing client traffic.
 
 Clients reach `<service>.railway.internal:9067` and `:9102` over Railway private IPv6. Scrape aggregated Prometheus metrics from `127.0.0.1:9108/metrics` (or `<service>.railway.internal:9108/metrics`); see [Measure a wallet-serving deployment](serving-census.md).
 
@@ -72,11 +99,11 @@ The StatefulSet keeps RocksDB on one volume. For a shared PostgreSQL index, star
 
 Check the image before applying the example. Replace its tag with a [release](https://github.com/ZcashFoundation/zinder/releases) that understands the active network upgrade, and [check the node](upgrading-the-node.md).
 
-[deploy/kubernetes/statefulset.yaml](../../deploy/kubernetes/statefulset.yaml) packages the single-volume `zinder serve` pattern as a single-replica Kubernetes `StatefulSet` (`replicas: 1`) with a `zinder-config` `ConfigMap` and one headless `Service`. Create the `zinder-node-cookie` `Secret` before you apply it. The pod mounts it at `/var/run/auth`, so it needs a `.cookie` key that holds your node's cookie. The manifest also sets:
+1. [Configure Zebra](#connect-to-zebra). In Zinder’s namespace, create a Secret named `zinder-node-rpc` with the same `username` and `password`. The pod reads both keys as environment variables.
+2. In [the StatefulSet example](../../deploy/kubernetes/statefulset.yaml), set `ZINDER_NODE__JSON_RPC_ADDR` in `zinder-config` to your private RPC endpoint. Keep `replicas: 1` because all RocksDB roles share the pod’s volume.
+3. Apply the manifest. The startup and liveness probes check `/healthz` during the initial sync. The readiness probe waits for `/readyz` before the Service sends client traffic to the pod.
 
-- **Storage & permissions:** `volumeClaimTemplates` requests a `ReadWriteOnce` `PersistentVolumeClaim` mounted at `/var/lib/zinder`, with pod `securityContext.fsGroup: 10001`, `runAsNonRoot: true`, `runAsUser: 10001`, and `runAsGroup: 10001` so the distroless non-root container owns its RocksDB stores cleanly.
-- **T=0 probes:** `startupProbe` (`periodSeconds: 5`, `failureThreshold: 12`, up to 60 s to bind) and `livenessProbe` (`initialDelaySeconds: 10`, `periodSeconds: 30`, `failureThreshold: 3`) run `zinder healthcheck` against `/healthz` on `:9108`, while `readinessProbe` runs `zinder healthcheck --ready` against `/readyz` on `:9108` so Kubernetes `Service` endpoints admit wallet traffic only after `ingest`, `projector`, and serving listeners reach `ready`.
-- **Single-replica constraint:** Keep `replicas: 1`. Because RocksDB secondaries share one local filesystem with their writers, you cannot scale `StatefulSet` replicas or convert to a stateless `Deployment` on `rocksdb`. For stateless readers, use the `postgres` topology ([Stateless readers on PostgreSQL](shared-index.md)).
+When you rotate the password, update the Secret and restart Zebra and the Zinder pod to load the new value.
 
 ## What a fresh sync looks like
 

@@ -47,6 +47,30 @@ if prepare_fixture / >/dev/null 2>&1; then
   fail "the filesystem root was accepted as a work directory"
 fi
 
+testnet_env=(
+  env -u ZINDER_NODE__AUTH__PASSWORD -u ZINDER_OBSERVABILITY_NODE_AUTH_PASSWORD
+  -u ZINDER_NODE__AUTH__USERNAME -u ZINDER_OBSERVABILITY_NODE_AUTH_USERNAME
+  ZINDER_OBSERVABILITY_NETWORK=zcash-testnet ZINDER_OBSERVABILITY_GENERATE_BLOCKS=0
+  ZINDER_OBSERVABILITY_WORK_DIR="$fixture_root/testnet"
+)
+if "${testnet_env[@]}" bash -c 'source "$1"; validate_harness_configuration' _ "$smoke_script" >/dev/null 2>&1; then
+  fail "Testnet accepted the Regtest password default"
+fi
+"${testnet_env[@]}" ZINDER_OBSERVABILITY_NODE_AUTH_PASSWORD=test-only \
+  bash -c 'source "$1"; validate_harness_configuration; prepare_work_dir; CHECKPOINT_HEIGHT=100; write_configs' _ "$smoke_script"
+python3 - "$fixture_root/testnet/config" <<'PYTHON'
+from pathlib import Path
+import sys
+import tomllib
+
+for role in ("ingest", "query", "compat-lightwalletd"):
+    path = Path(sys.argv[1]) / f"zinder-{role}.toml"
+    if path.stat().st_mode & 0o077:
+        sys.exit(f"{path.name} exposes node credentials to other users")
+    if tomllib.loads(path.read_text())["node"]["auth"] != {"method": "basic", "username": "zinder", "password": "test-only"}:
+        sys.exit(f"{path.name} must use the Zebra Basic credentials")
+PYTHON
+
 for required_query_contract in \
   'start_service zinder-query' \
   'wait_service_ready zinder-query' \

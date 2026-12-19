@@ -5,9 +5,17 @@ Read [Deploying Zinder](deploying.md) first for presets, host sizing, and ports.
 
 ## Before you start
 
-- A Linux VM with Docker Engine and the Docker Compose v2 plugin, sized per [Size your host](deploying.md#what-you-need).
-- An archive node for your network on the same Docker host ([check Mainnet support](upgrading-the-node.md#check-mainnet-support) or [check NU8 for Testnet](upgrading-the-node.md#public-testnet-after-nu8)), running as UID 10001 (image default) so Zinder containers can read its mode-0600 RPC `.cookie` volume. Do not override `user:` on the node or Zinder containers ([Runtime image](../architecture/service-operations.md#runtime-image)).
-- A reverse proxy for TLS termination, client limits, and authentication ([Exposing over TLS](exposing-over-tls.md)).
+- A Linux VM with Docker Compose, sized for [your workload](deploying.md#what-you-need).
+- A synced archive node on the same Docker network. Check [Mainnet support](upgrading-the-node.md#check-mainnet-support) or [Testnet compatibility](upgrading-the-node.md#public-testnet-after-nu8).
+- A reverse proxy for [TLS, client limits, and access control](exposing-over-tls.md) if you serve public traffic.
+
+### Connect to an existing Zebra node
+
+The Mainnet and Testnet profiles use HTTP Basic authentication. Set the RPC username to `zinder` and [mount a password file in Zebra](deploying-single-volume.md#connect-to-zebra). Use port `8232` on Mainnet or `18232` on Testnet. Keep that port on the private network.
+
+**If you already run Z3**, check which services read Zebra’s cookie before switching. Stock Z3 uses the cookie for other clients. Once Zebra uses a fixed password, it stops issuing cookies. Update those clients together or use a separate Zebra instance. Remove `DEPLOY_NODE_COOKIE_VOLUME` from the Zebra deployment and replace the old cookie settings in Zinder with the matching Basic credentials.
+
+For [Zakura](#attach-a-zakura-node), use the dedicated Zakura profile. It still needs its own read-only cookie volume.
 
 ## Install
 
@@ -30,22 +38,26 @@ existing tokens on upgrades).
 
 ### 3. Write the environment files
 
-Copy the `deploy.env` (host/Compose orchestration) and `zinder.env` (Zinder runtime configuration) pair matching your node and network to `/etc/zinder/`:
+On a new host, copy the matching pair of files to `/etc/zinder/`. Compose reads `deploy.env` and both Zinder containers read `zinder.env`. On upgrades, edit your installed copies to preserve credentials and local settings.
 
 | Node | Mainnet | Testnet | Regtest |
 | --- | --- | --- | --- |
-| Zebra through Z3 | `deploy/profiles/mainnet/` | `deploy/profiles/testnet/` | `deploy/profiles/regtest/` |
+| Zebra | `deploy/profiles/mainnet/` | `deploy/profiles/testnet/` | `deploy/profiles/regtest/` |
 | Zakura | `deploy/profiles/zakura-mainnet/` | `deploy/profiles/zakura-testnet/` | not provided |
 
 ```bash
 sudo install -d -o root -g root -m 0755 /etc/zinder
 sudo cp /opt/zinder/deploy/profiles/mainnet/deploy.env /etc/zinder/deploy.env
-sudo cp /opt/zinder/deploy/profiles/mainnet/zinder.env /etc/zinder/zinder.env
+sudo install -m 0600 /opt/zinder/deploy/profiles/mainnet/zinder.env /etc/zinder/zinder.env
 sudo sed -i 's|^DEPLOY_ZINDER_ENV=.*|DEPLOY_ZINDER_ENV=/etc/zinder/zinder.env|' /etc/zinder/deploy.env
 echo 'DEPLOY_VERSION=vX.Y.Z' | sudo tee -a /etc/zinder/deploy.env >/dev/null
 ```
 
-Check these core variables in `/etc/zinder/deploy.env`:
+For Zebra Mainnet or Testnet, run `sudoedit /etc/zinder/zinder.env` and replace the password expression on the `ZINDER_NODE__AUTH__PASSWORD` line with the password you mounted in Zebra. Keep this copy readable only by root. The writer and readers both use it when systemd restarts the stack. For password rotation, update the file and Zebra’s secret, then recreate the containers.
+
+Use `docker compose config -q` for validation. The full rendered configuration contains credentials.
+
+Check these variables in `/etc/zinder/deploy.env`.
 
 | Variable | Meaning |
 | --- | --- |
@@ -54,15 +66,16 @@ Check these core variables in `/etc/zinder/deploy.env`:
 | `DEPLOY_INDEX_ENV` | Optional path to a writer-only env file loaded only into `zinder-index` (for `ZINDER_NODE__INDEXER_TLS__*`, `ZINDER_NODE_FALLBACKS__*__INDEXER_TLS__*`, or `ZINDER_INGEST__SOURCE`). |
 | `COMPOSE_PROFILES` | Optional Compose profiles (set `observability` for Prometheus + Grafana). |
 | `DEPLOY_NODE_NETWORK` | Node's external Docker network. |
-| `DEPLOY_NODE_COOKIE_VOLUME` | Node's external `.cookie` volume. |
+| `DEPLOY_NODE_COOKIE_VOLUME` | Zakura only. The dedicated external cookie volume. |
 
-Check these core variables in `/etc/zinder/zinder.env` (never put `DEPLOY_*` variables or empty `ZINDER_*=` placeholders in `zinder.env`, and never put writer-only `ZINDER_NODE__INDEXER_TLS__*` or `ZINDER_INGEST__SOURCE` keys in shared `zinder.env`):
+Use `/etc/zinder/zinder.env` for settings shared by the writer and readers. Omit empty values and keep writer-only settings in `index.env`.
 
 | Variable | Meaning |
 | --- | --- |
 | `ZINDER_DEPLOYMENT__PRESET` | Choose `light-wallet`, `wallet` (default), or `explorer`. |
 | `ZINDER_NETWORK__NAME` | `zcash-mainnet`, `zcash-testnet`, or `zcash-regtest`. |
-| `ZINDER_NODE__JSON_RPC_ADDR` | Node's JSON-RPC URL on that network. |
+| `ZINDER_NODE__JSON_RPC_ADDR` | Node’s JSON-RPC URL on that network. |
+| `ZINDER_NODE__AUTH__METHOD` | `basic` for Zebra Mainnet and Testnet, `cookie` for Zakura, and `none` for the isolated Z3 Regtest profile. |
 | `ZINDER_NODE__INDEXER_GRPC_ADDR` | Optional node indexer gRPC URL (omit or set `none` to poll mempool over JSON-RPC; empty `ZINDER_NODE__INDEXER_GRPC_ADDR=` is rejected). |
 
 - **Preset and storage.** The supplied profiles use `wallet`. Choose `light-wallet` to forward transparent lookups to the node, or `explorer` to add explorer queries, views, and Cipherscan. To keep full blocks and transaction bodies, set `ZINDER_STORAGE__FULL_BLOCKS=true` before the first sync. Changing retention requires fresh volumes.
@@ -72,6 +85,8 @@ Check these core variables in `/etc/zinder/zinder.env` (never put `DEPLOY_*` var
 - Leave `DEPLOY_VERSION` unset to build `:local` from the checkout instead of pulling the release image, or pin `ghcr.io/zcashfoundation/zinder@sha256:...` via `DEPLOY_IMAGE`.
 
 ### 4. Start the runtimes
+
+Run the Compose commands below as root so Compose can read the protected environment file.
 
 ```bash
 cd /opt/zinder
@@ -124,15 +139,16 @@ Zakura refuses plaintext indexer listeners off loopback; see [Stream mempool eve
 
 ## Fail over to a second node
 
-Ingest switches to a fallback node when `[node]` fails, and readers fail over broadcasts ([Node endpoint failover](../architecture/chain-ingestion.md#node-endpoint-failover)). Because `deploy/docker-compose.yml` loads `/etc/zinder/zinder.env` via `env_file:`, non-secret `ZINDER_NODE_FALLBACKS__*` settings added to `/etc/zinder/zinder.env` reach both `zinder-index` and `zinder-serve` automatically without editing Compose YAML:
+Ingest switches to a fallback node when `[node]` fails, and readers fail over broadcasts ([Node endpoint failover](../architecture/chain-ingestion.md#node-endpoint-failover)). Because `deploy/docker-compose.yml` loads `/etc/zinder/zinder.env` via `env_file:`, `ZINDER_NODE_FALLBACKS__*` settings added to `/etc/zinder/zinder.env` reach both `zinder-index` and `zinder-serve` automatically without editing Compose YAML:
 
 ```env
 ZINDER_NODE_FALLBACKS__1__JSON_RPC_ADDR=http://zebra-backup:8232
 ZINDER_NODE_FALLBACKS__1__AUTH__METHOD=basic
-ZINDER_NODE_FALLBACKS__1__AUTH__USERNAME=rpcuser
-ZINDER_NODE_FALLBACKS__1__AUTH__PASSWORD=rpcpass
+ZINDER_NODE_FALLBACKS__1__AUTH__USERNAME=zinder
 ZINDER_NODE_FALLBACKS__1__BROADCAST_TIMEOUT_SECS=7
 ```
+
+Set `ZINDER_NODE_FALLBACKS__1__AUTH__PASSWORD` in the same protected file to match the standby node.
 
 Put writer-only `ZINDER_NODE_FALLBACKS__1__INDEXER_TLS__*` secrets (and optionally `ZINDER_NODE_FALLBACKS__1__INDEXER_GRPC_ADDR`) in writer-only `/etc/zinder/index.env` referenced by `DEPLOY_INDEX_ENV=/etc/zinder/index.env` in `/etc/zinder/deploy.env` so `zinder-serve` never sees `INDEXER_TLS__*`. If the fallback node uses its own external Docker network or `.cookie` volume, attach that network or volume in `/etc/zinder/docker-compose.override.yml`, then recreate with both Compose files (omit `-f /etc/zinder/docker-compose.override.yml` if you do not use an override file):
 
@@ -276,7 +292,7 @@ schema, retention, and reorg-halt errors. For VM-specific checks:
 | Symptom | Cause | Action |
 | --- | --- | --- |
 | `node_endpoints_unavailable` (`block 0 is not the configured network's genesis block`) | Node network mismatches `ZINDER_NETWORK__NAME`. | Point `ZINDER_NODE__JSON_RPC_ADDR` at the right network. |
-| `node_unavailable` while the node answers | Node cookie not readable by UID 10001. | Run the node as UID 10001; do not set `user:` on Zinder containers. |
+| `node_unavailable` while the node answers | RPC credentials differ. | Check the username and password on both Zebra and Zinder. For Zakura, check that UID 10001 can read the shared cookie. |
 | `wallet_transition_limit_exceeded` | Wallet update exceeds `max_transition_logical_bytes`. | Raise `ZINDER_WALLET_PROJECTOR__FOLLOW__MAX_TRANSITION_LOGICAL_BYTES` and restart ([guide](deploying-single-volume.md#wallet-transition-exceeds-its-logical-byte-limit)). |
 | `REORG_WINDOW_EXCEEDED` | Reorg deeper than `1000` blocks parked ingest. | Verify chain health, then rebuild on empty paths (a restart parks again). |
 
@@ -344,16 +360,7 @@ for token in ingest checkpoint; do
 done
 ```
 
-Run `sudoedit /etc/zinder/native/zinder.env`. Keep only `ZINDER_*` runtime
-settings in this file. Set `ZINDER_NETWORK__NAME` and
-`ZINDER_NODE__JSON_RPC_ADDR` for your node. The sample selects Mainnet and
-reads its RPC cookie from `/etc/zinder/native/node.cookie`. Set
-`ZINDER_NODE__AUTH__PATH` to a current cookie file readable by `zinder`
-after every node restart. Keep it outside home directories and `/tmp` so
-the service sandbox can access it. Alternatively, set
-`ZINDER_NODE__AUTH__METHOD=basic`, remove the cookie path, and set
-`ZINDER_NODE__AUTH__USERNAME` and `ZINDER_NODE__AUTH__PASSWORD` in the
-root-only env file. See the [node configuration reference](../reference/configuration.md#environment-variables).
+Run `sudoedit /etc/zinder/native/zinder.env` and set `ZINDER_NETWORK__NAME` and `ZINDER_NODE__JSON_RPC_ADDR` for your node. The sample uses Basic authentication with username `zinder`. Add `ZINDER_NODE__AUTH__PASSWORD` with the same password as Zebra in this root-only file. For a different node, see [node authentication](../reference/configuration.md#primary-node).
 
 The services run as `zinder:zinder`. Systemd creates and grants write access
 to `/var/lib/zinder`. Each reader derives a distinct RocksDB secondary path

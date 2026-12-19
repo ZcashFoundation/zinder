@@ -16,6 +16,10 @@ env = native / "zinder.env"
 if "ZINDER_SECURITY__ALLOW_PUBLIC_BIND=false" not in env.read_text().splitlines():
     sys.exit("Native defaults must explicitly disable public binds")
 
+auth = {line for line in env.read_text().splitlines() if line.startswith("ZINDER_NODE__AUTH__")}
+if auth != {"ZINDER_NODE__AUTH__METHOD=basic", "ZINDER_NODE__AUTH__USERNAME=zinder"}:
+    sys.exit("Native Zebra defaults must use Basic authentication without a bundled password")
+
 ports = set()
 for path in [env, *sorted(native.glob("*.service"))]:
     listeners = 0

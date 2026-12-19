@@ -638,6 +638,7 @@ jobs:
 
       - name: Test deployment Compose contract
         env:
+          ZINDER_NODE__AUTH__PASSWORD: compose-validation-only
           DEPLOY_IMAGE: zinder:ci-proof
           DEPLOY_DATA_VOLUME: zinder-ci-proof-data
           DEPLOY_PROMETHEUS_VOLUME: zinder-ci-proof-prometheus

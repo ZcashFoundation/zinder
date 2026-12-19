@@ -138,21 +138,7 @@ The same schema runs the suite against Zakura. Start Zebra or Zakura on the CI
 Regtest schedule as in the Testing Runbook's
 [Regtest through NU7](docs/runbooks/testing.md#regtest-through-nu7) section.
 
-Testnet (Z3 stack with cookie auth):
-
-```bash
-# Pull the cookie out of the Z3 shared cookie volume; works regardless of
-# Z3's container name and matches the pattern in z3/docs/integrations/.
-cookie=$(docker run --rm -v z3-testnet-cookie:/auth:ro alpine cat /auth/.cookie)
-ZINDER_TEST_LIVE=1 \
-  ZINDER_NETWORK=zcash-testnet \
-  ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:18232 \
-  ZINDER_NODE__INDEXER_GRPC_ADDR=http://127.0.0.1:18155 \
-  ZINDER_NODE__AUTH__METHOD=basic \
-  ZINDER_NODE__AUTH__USERNAME=${cookie%%:*} \
-  ZINDER_NODE__AUTH__PASSWORD=${cookie#*:} \
-  cargo nextest run --profile=ci-live --run-ignored=all
-```
+For [Testnet](docs/runbooks/testing.md#testnet), use the live test command with the Basic credentials configured on your Zebra node.
 
 The parity-against-lightwalletd suite needs two more endpoints
 (a running Zinder compat shim and a reference `lightwalletd-go`,
@@ -170,18 +156,7 @@ uses a separate Regtest fixture.
 
 `require_live()` rejects mainnet by default. Tests that target mainnet must opt in via `require_live_for(&[Network::ZcashMainnet])` or `require_live_mainnet()`. Local mainnet runs are supported against an operator-hosted Zebra.
 
-Mainnet (Z3 stack):
-
-```bash
-cookie=$(docker run --rm -v z3-mainnet-cookie:/auth:ro alpine cat /auth/.cookie)
-ZINDER_TEST_LIVE=1 \
-  ZINDER_NETWORK=zcash-mainnet \
-  ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:8232 \
-  ZINDER_NODE__AUTH__METHOD=basic \
-  ZINDER_NODE__AUTH__USERNAME=${cookie%%:*} \
-  ZINDER_NODE__AUTH__PASSWORD=${cookie#*:} \
-  cargo nextest run --profile=ci-live --run-ignored=all
-```
+For [Mainnet](docs/runbooks/testing.md#mainnet), use the live test command with the Basic credentials configured on your Zebra node.
 
 Tests that did not opt in via `require_live_for(&[Network::ZcashMainnet])` still skip on mainnet; opt-in is per-test, not per-invocation.
 

@@ -398,6 +398,17 @@ if [[ -n "$compose_contract" ]]; then
       (($index_env.ZINDER_DEPLOYMENT__PRESET // null) as $ip
        | ($serve_env.ZINDER_DEPLOYMENT__PRESET // null) as $sp
        | ($ip == $sp) and ($ip == null or allowed_profile($ip)));
+    def rpc_auth($env):
+      $env | with_entries(select(.key | startswith("ZINDER_NODE__AUTH__")));
+    def node_auth_matches:
+      rpc_auth($services["zinder-index"].environment) as $auth
+      | $auth == rpc_auth($services["zinder-serve"].environment)
+        and (if $auth.ZINDER_NODE__AUTH__METHOD == "basic" then
+          ($auth.ZINDER_NODE__AUTH__USERNAME | type == "string" and length > 0)
+          and ($auth.ZINDER_NODE__AUTH__PASSWORD | type == "string" and length > 0)
+          and ($auth | has("ZINDER_NODE__AUTH__COOKIE") or has("ZINDER_NODE__AUTH__PATH") | not)
+          and all($services["zinder-index","zinder-serve"].volumes[]?; .target != "/var/run/auth")
+        else true end);
     def clean_runtime_env($env):
       (($env // {}) | keys | all((startswith("DEPLOY_") | not) and . != "ZINDER_PRESET"));
     volume_mounts_at("state-init"; "/var/lib/zinder") as $state_data
@@ -465,6 +476,7 @@ if [[ -n "$compose_contract" ]]; then
     and ($services["zinder-serve"].command == ["serve", "--readers-only"])
     and clean_runtime_env($services["zinder-index"].environment)
     and clean_runtime_env($services["zinder-serve"].environment)
+    and node_auth_matches
     and profile_matches($services["zinder-index"].environment; $services["zinder-serve"].environment)
     and ($services["zinder-index"].environment.ZINDER_STORAGE__DATA_DIR == "/var/lib/zinder")
     and ($services["zinder-index"].environment.ZINDER_INGEST_CONTROL__LISTEN_ADDR == "127.0.0.1:9100")
@@ -607,12 +619,37 @@ EOF
   exit 0
 fi
 
+kubernetes_env_block() {
+  awk -v variable="$2" '
+    $0 ~ ("^            - name: " variable "[[:space:]]*$") { in_env = 1; print; next }
+    in_env && /^            - name: / { exit }
+    in_env && /^          [a-zA-Z]/ { exit }
+    in_env { print }
+  ' "$1"
+}
+
 if [[ -n "$kubernetes_manifest" ]]; then
   [[ -z "$deployment_class" && -z "$target" && -z "$release_workflow" && -z "$build_images_workflow" && -z "$edge_images_workflow" && "$release_inputs_explicit" = false && -z "$prometheus_config" && -z "$kubernetes_migrate_job" && -z "$compose_contract" ]] || usage
   [[ -r "$kubernetes_manifest" ]] || {
     echo "release admission rejected: cannot read Kubernetes manifest $kubernetes_manifest" >&2
     exit 1
   }
+
+  if ! grep -Fxq '  ZINDER_NODE__AUTH__METHOD: basic' "$kubernetes_manifest" \
+    || grep -Eq 'ZINDER_NODE__AUTH__(PATH|COOKIE)|^  ZINDER_NODE__AUTH__(USERNAME|PASSWORD):' "$kubernetes_manifest"; then
+    echo "release admission rejected: the example StatefulSet must use Basic auth and keep credentials out of the ConfigMap" >&2
+    exit 1
+  fi
+  for key in username password; do
+    rpc_env="$(kubernetes_env_block "$kubernetes_manifest" "ZINDER_NODE__AUTH__${key^^}")"
+    if ! grep -Fq 'secretKeyRef:' <<< "$rpc_env" \
+      || ! grep -Fxq '                  name: zinder-node-rpc' <<< "$rpc_env" \
+      || ! grep -Fxq "                  key: $key" <<< "$rpc_env" \
+      || grep -Eq '^[[:space:]]*value:' <<< "$rpc_env"; then
+      echo "release admission rejected: the StatefulSet must read the RPC $key from the zinder-node-rpc Secret" >&2
+      exit 1
+    fi
+  done
 
   if ! grep -Fq 'kind: StatefulSet' "$kubernetes_manifest" \
     || ! grep -Fq 'kind: ConfigMap' "$kubernetes_manifest" \
@@ -652,14 +689,7 @@ if [[ -n "$kubernetes_migrate_job" ]]; then
       in_args { exit }
     ' "$kubernetes_migrate_job"
   )"
-  migrate_url_block="$(
-    awk '
-      /^            - name: ZINDER_STORAGE__POSTGRES__MIGRATE_URL[[:space:]]*$/ { in_env = 1; print; next }
-      in_env && /^            - name: / { exit }
-      in_env && /^          [a-zA-Z]/ { exit }
-      in_env { print }
-    ' "$kubernetes_migrate_job"
-  )"
+  migrate_url_block="$(kubernetes_env_block "$kubernetes_migrate_job" ZINDER_STORAGE__POSTGRES__MIGRATE_URL)"
   if ! grep -Fq 'kind: Job' "$kubernetes_migrate_job" \
     || ! grep -Fq 'kind: ConfigMap' "$kubernetes_migrate_job" \
     || ! grep -Fq 'name: zinder-postgres-migrate-config' "$kubernetes_migrate_job" \

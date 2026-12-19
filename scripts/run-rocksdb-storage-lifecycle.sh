@@ -8,7 +8,6 @@ evidence_path="${ZINDER_STORAGE_LIFECYCLE_EVIDENCE_PATH:-$repository_root/.tmp/r
 project_name="${ZINDER_STORAGE_LIFECYCLE_PROJECT_NAME:-zinder-storage-lifecycle-test}"
 requested_image="${ZINDER_STORAGE_LIFECYCLE_IMAGE:-zinder-bench:local}"
 source_network="${ZINDER_SOURCE_NETWORK_NAME:-z3-testnet}"
-source_cookie_volume="${ZINDER_SOURCE_COOKIE_VOLUME_NAME:-z3-testnet-cookie}"
 source_chain_volume="${ZINDER_SOURCE_CHAIN_VOLUME_NAME:-z3-testnet-chain}"
 network="${ZINDER_NETWORK:-zcash-testnet}"
 tip_height="${ZINDER_STORAGE_LIFECYCLE_TIP_HEIGHT:-}"
@@ -26,12 +25,13 @@ fail() {
 [[ "$#" -eq 0 ]] || fail "this command accepts configuration through ZINDER_* environment variables"
 [[ "$project_name" =~ ^zinder-storage-lifecycle-[a-z0-9][a-z0-9_-]*$ ]] || fail \
   "project name must be a lowercase zinder-storage-lifecycle-* identifier so cleanup cannot target Zebra or a deployment"
-[[ "$source_cookie_volume" != "$source_chain_volume" ]] || fail \
-  "source cookie volume must not be Zebra's chain volume: $source_chain_volume"
 [[ "$network" == "zcash-testnet" ]] || fail \
   "this local certification runner is testnet-only; ZINDER_NETWORK was $network"
 
-for required_command in docker jq; do
+[[ -n "${ZINDER_NODE__AUTH__PASSWORD:-}" ]] || fail "set ZINDER_NODE__AUTH__PASSWORD to the Zebra RPC password"
+export ZINDER_BENCH_RPC_CREDENTIALS="${ZINDER_NODE__AUTH__USERNAME:-zinder}:$ZINDER_NODE__AUTH__PASSWORD"
+
+for required_command in docker jq base64; do
   command -v "$required_command" >/dev/null 2>&1 || fail "$required_command is required"
 done
 docker compose version >/dev/null 2>&1 || fail "Docker Compose is required"
@@ -64,20 +64,18 @@ jq -en \
   "memory limit $memory_limit_bytes exceeds Docker's $docker_memory_capacity_bytes available bytes"
 docker network inspect "$source_network" >/dev/null 2>&1 || fail \
   "source network does not exist: $source_network"
-docker volume inspect "$source_cookie_volume" >/dev/null 2>&1 || fail \
-  "source cookie volume does not exist: $source_cookie_volume"
 
 if [[ -z "$tip_height" ]]; then
   source_container="${ZINDER_SOURCE_CONTAINER_NAME:-z3-testnet-zebra-1}"
   [[ "$(docker inspect --format '{{.State.Running}}' "$source_container" 2>/dev/null)" == true ]] || fail \
     "source container is not running: $source_container"
-  tip_height="$(docker exec "$source_container" sh -c '
-    auth=$(cat /var/run/auth/.cookie)
-    curl --fail --silent --show-error --user "$auth" \
-      --header "content-type: application/json" \
-      --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getblockchaininfo\",\"params\":[]}" \
-      http://127.0.0.1:18232
-  ' | jq -er '.result.blocks')" || fail "could not capture the synchronized Zebra tip"
+  tip_height="$(
+    printf 'header = "Authorization: Basic %s"\n' "$(printf %s "$ZINDER_BENCH_RPC_CREDENTIALS" | base64 | tr -d '\n')" |
+      docker exec -i "$source_container" curl --config - --fail --silent --show-error \
+        --header 'content-type: application/json' \
+        --data '{"jsonrpc":"2.0","id":1,"method":"getblockchaininfo","params":[]}' \
+        http://127.0.0.1:18232 | jq -er '.result.blocks'
+  )" || fail "could not capture the synchronized Zebra tip"
 fi
 [[ "$tip_height" =~ ^[1-9][0-9]*$ && "$tip_height" -le 4294967295 ]] || fail \
   "ZINDER_STORAGE_LIFECYCLE_TIP_HEIGHT must be a nonzero u32"
@@ -127,14 +125,12 @@ export ZINDER_NODE_MAX_RESPONSE_BYTES="$node_max_response_bytes"
 export ZINDER_STORAGE_LIFECYCLE_CANONICAL_PUBLICATION_MODE="$canonical_publication_mode"
 export ZINDER_STORAGE_LIFECYCLE_TREE_STATE_CHECKPOINT_COVERAGE="$tree_state_checkpoint_coverage"
 export ZINDER_SOURCE_NETWORK_NAME="$source_network"
-export ZINDER_SOURCE_COOKIE_VOLUME_NAME="$source_cookie_volume"
 
 compose=(docker compose --project-name "$project_name" --file "$compose_file")
 compose_config="$("${compose[@]}" config --format json)"
 
 jq -e \
   --arg source_network "$source_network" \
-  --arg source_cookie "$source_cookie_volume" \
   --arg evidence_path "$evidence_path" \
   --arg image "$resolved_image_id" \
   --arg tip_height "$tip_height" \
@@ -151,12 +147,12 @@ jq -e \
     | if $argument_index == null then null else .command[$argument_index + 1] end;
 
   (.services | keys) == ["rocksdb-storage-lifecycle", "state-init"]
-  and (.volumes | keys) == ["canonical_state", "source_cookie", "wallet_state"]
+  and (.volumes | keys) == ["canonical_state", "wallet_state"]
   and (.networks | keys) == ["source"]
   and .networks.source.external == true
   and .networks.source.name == $source_network
-  and .volumes.source_cookie.external == true
-  and .volumes.source_cookie.name == $source_cookie
+  and .secrets["rpc-credentials"].environment == "ZINDER_BENCH_RPC_CREDENTIALS"
+  and (.services["state-init"].secrets // []) == []
   and (.volumes.canonical_state.external // false) == false
   and (.volumes.wallet_state.external // false) == false
   and (.services."state-init"
@@ -178,19 +174,16 @@ jq -e \
       and .init == true
       and .restart == "no"
       and (.networks | keys) == ["source"]
-      and (.volumes | length) == 4
+      and (.volumes | length) == 3
       and ([.volumes[] | select(
         .type == "bind"
         and .source == $evidence_path
         and .target == "/var/lib/zinder-evidence"
         and .bind.create_host_path == false
       )] | length) == 1
-      and ([.volumes[] | select(
-        .type == "volume"
-        and .source == "source_cookie"
-        and .target == "/var/run/zebra-auth"
-        and .read_only == true
-      )] | length) == 1
+      and (.secrets | map(.source)) == ["rpc-credentials"]
+      and (.secrets[0].mode == "0400" or .secrets[0].mode == 256)
+      and command_argument("--node-auth-cookie") == "/run/secrets/rpc-credentials"
       and ([.volumes[] | select(
         .type == "volume"
         and .source == "canonical_state"
