@@ -1,0 +1,7 @@
+kind: changed
+body: The Zebra deployment examples use HTTP Basic authentication so Zebra and Zinder can restart independently. Before switching, set `ZINDER_NODE__AUTH__PASSWORD` for personal or split Compose, or create the `zinder-node-rpc` Secret for Kubernetes. Update all clients that use the same Zebra node because a fixed password disables cookie issuance.
+time: 2026-12-19T18:35:38.394280411Z
+custom:
+    Bump: minor
+    PR: "1468"
+    Upgrade: compatible
