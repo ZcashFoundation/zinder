@@ -22,7 +22,7 @@ use tokio::{
 use tonic::transport::{Channel, Endpoint};
 use tonic_health::pb::health_check_response::ServingStatus;
 use zinder_core::{BlockHeight, Network, wire::encode_rpc_block_hash_hex};
-use zinder_materialized_views::{BLOCK_SUMMARY_COLUMN_FAMILY, BlockSummaryConsumer};
+use zinder_explorer_views::{BLOCK_SUMMARY_COLUMN_FAMILY, BlockSummaryConsumer};
 use zinder_proto::{
     capabilities::{
         EXPLORER_BLOCK_SUMMARY_V1, EXPLORER_OVERVIEW_SNAPSHOT_V1, EXPLORER_TRANSACTION_DETAIL_V1,
@@ -225,7 +225,7 @@ async fn runtime_starts_without_materialized_view_store_and_omits_materialized_v
     fs::create_dir(&storage_path)?;
     let secondary_path = tempdir.path().join("explorer-secondary");
     fs::write(&secondary_path, "not a directory")?;
-    let config_path = tempdir.path().join("zinder-explorer.toml");
+    let config_path = tempdir.path().join("zinder-explorer-query.toml");
     let listen_addr = unused_loopback_addr()?;
     fs::write(
         &config_path,
@@ -490,7 +490,7 @@ async fn await_explorer_subprocess_ready(
     timeout(PROBE_WAIT_LIMIT, async {
         loop {
             if let Some(status) = child.0.try_wait()? {
-                eyre::bail!("zinder-explorer exited before readiness: {status}");
+                eyre::bail!("zinder-explorer-query exited before readiness: {status}");
             }
             match PublicListenerProbe::connect(grpc, ops).await {
                 Ok(probe) => match probe.agreed_status().await {
@@ -854,7 +854,7 @@ async fn a_stalled_view_catch_up_blocks_neither_rpcs_nor_shutdown() -> eyre::Res
             ])
             .spawn()?,
     );
-    let current = zinder_materialized_views::MaterializedViewStore::path_for_canonical(
+    let current = zinder_explorer_views::MaterializedViewStore::path_for_canonical(
         seeded.canonical_primary_path(),
     )
     .join("CURRENT");

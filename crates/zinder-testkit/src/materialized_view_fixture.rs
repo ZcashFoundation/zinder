@@ -7,7 +7,7 @@ use zinder_core::{
     BlockHeight, Network, TransparentSpendFact,
     wire::{encode_height_key_ascending, encode_outpoint_key},
 };
-use zinder_materialized_views::{
+use zinder_explorer_views::{
     MaterializedViewStore, MaterializedViewStoreOptions, TRANSPARENT_OUTPOINT_SPEND_COLUMN_FAMILY,
     TRANSPARENT_OUTPOINT_SPEND_INDEX_COLUMN_FAMILY, encode_transparent_spend_row_value,
 };
@@ -18,7 +18,7 @@ use zinder_materialized_views::{
 pub enum MaterializedViewFixtureError {
     /// Materialized-view store could not be opened or written.
     #[error(transparent)]
-    Store(#[from] zinder_materialized_views::MaterializedViewStoreError),
+    Store(#[from] zinder_explorer_views::MaterializedViewStoreError),
 }
 
 /// Opens the Regtest materialized-view primary paired with `canonical_path` for tests.

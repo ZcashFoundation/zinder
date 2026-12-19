@@ -21,9 +21,9 @@ state=/var/lib/zinder
 binary=/usr/local/bin/zinder
 unit_dir=/run/systemd/system
 target=zinder-native.target
-retry_units=(zinder-native-{index,projector}.service)
-optional_units=(zinder-native-{materializer,explorer,compat-cipherscan}.service)
-units=("${retry_units[@]}" zinder-native-{query,compat-lightwalletd}.service "${optional_units[@]}" "$target")
+retry_units=(zinder-native-{ingest,wallet-projector}.service)
+optional_units=(zinder-native-{explorer-materializer,explorer-query,cipherscan}.service)
+units=("${retry_units[@]}" zinder-native-{query,lightwalletd}.service "${optional_units[@]}" "$target")
 retry_dropins=("${retry_units[@]/#/$unit_dir/}")
 retry_dropins=("${retry_dropins[@]/%/.d}")
 target_wants="$unit_dir/$target.wants"
@@ -94,10 +94,8 @@ sudo systemd-analyze verify "$repo_root/deploy/systemd/zinder.service" "${units[
 echo "systemd-analyze verified the Compose wrapper and all native units"
 
 # Fail each writer's first main process before it can bind its readiness endpoint.
-for pair in index:ingest projector:wallet-projector; do
-  unit_suffix="${pair%%:*}"
-  role="${pair#*:}"
-  dropin="$unit_dir/zinder-native-$unit_suffix.service.d"
+for role in ingest wallet-projector; do
+  dropin="$unit_dir/zinder-native-$role.service.d"
   sudo install -d -m 0755 "$dropin"
   sudo tee "$dropin/fail-first-start.conf" >/dev/null <<EOF
 [Service]

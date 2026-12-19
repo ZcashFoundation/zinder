@@ -129,7 +129,7 @@ See [Backups and Edge Snapshots](private-backups.md) for coherent `zinder backup
 
 `zinder serve` binds `/healthz` at T=0, monitors child processes and `/readyz`, and drains children for up to 20 seconds on `SIGTERM`. When a core role or the deployment's only reader exits unexpectedly, the supervisor **fails fast**: it drains the other roles and exits non-zero, so Railway or Kubernetes restarts the container cleanly.
 
-Beside `zinder-query`, `zinder-lightwalletd`, `zinder-explorer`, `zinder-cipherscan`, and `zinder-materializer` fail alone ([Core and bundled roles](../architecture/overview.md#core-and-bundled-roles)). When one exits, the other roles keep serving and the supervisor restarts it, waiting 1 second and doubling the wait for each further failure in a row. A stopped role closes its listener until it restarts; a stopped materializer stops updating the views. `/readyz` returns HTTP 503 while lightwalletd compatibility restarts, because the platform routes `:9067` behind it, and stays ready while the other roles restart. After 5 restarts in a row, a role stays down and reports why in `/readyz`; lightwalletd compatibility instead drains every role so the platform restarts the container. Alert on `zinder_supervisor_role_ready` and `zinder_supervisor_role_restarts_total` for each role whose port the platform routes to.
+Beside `zinder-query`, `zinder-lightwalletd`, `zinder-explorer-query`, `zinder-cipherscan`, and `zinder-explorer-views` fail alone ([Core and bundled roles](../architecture/overview.md#core-and-bundled-roles)). When one exits, the other roles keep serving and the supervisor restarts it, waiting 1 second and doubling the wait for each further failure in a row. A stopped role closes its listener until it restarts; a stopped materializer stops updating the views. `/readyz` returns HTTP 503 while lightwalletd compatibility restarts, because the platform routes `:9067` behind it, and stays ready while the other roles restart. After 5 restarts in a row, a role stays down and reports why in `/readyz`; lightwalletd compatibility instead drains every role so the platform restarts the container. Alert on `zinder_supervisor_role_ready` and `zinder_supervisor_role_restarts_total` for each role whose port the platform routes to.
 
 | Symptom | Cause | Container behavior | Action |
 | --- | --- | --- | --- |
@@ -163,7 +163,7 @@ Recover by setting `ZINDER_WALLET_PROJECTOR__FOLLOW__MAX_TRANSITION_LOGICAL_BYTE
 
 ## Serve the Explorer from the same volume
 
-Pass `--preset explorer` (or set `ZINDER_DEPLOYMENT__PRESET=explorer`) on `zinder serve` to add `zinder-materializer` (Explorer views), `zinder-explorer` (`ExplorerQuery` on `:9068`), and `zinder-cipherscan` (`:9070`). Add RAM and disk beyond the 8 GB `wallet` minimum. To rebuild materialized views after a schema change, move `/var/lib/zinder/canonical/materialized-views` out of the canonical directory on the same volume and restart (`zinder-index` / `zinder serve`).
+Pass `--preset explorer` (or set `ZINDER_DEPLOYMENT__PRESET=explorer`) on `zinder serve` to add `zinder-explorer-views` (Explorer views), `zinder-explorer-query` (`ExplorerQuery` on `:9068`), and `zinder-cipherscan` (`:9070`). Add RAM and disk beyond the 8 GB `wallet` minimum. To rebuild materialized views after a schema change, move `/var/lib/zinder/canonical/materialized-views` out of the canonical directory on the same volume and restart (`zinder-index` / `zinder serve`).
 
 ## Standalone canonical writer (`zinder index`)
 

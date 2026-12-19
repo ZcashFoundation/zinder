@@ -356,7 +356,7 @@ This series appears with or without fallbacks.
 
 ### Explorer view replay
 
-`zinder-materializer` builds the Explorer views and exports these metrics. `consumer` names a view.
+`zinder-explorer-views` builds the Explorer views and exports these metrics. `consumer` names a view.
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
@@ -608,7 +608,7 @@ it as the writer commits.
 
 ### Public gRPC listeners
 
-`zinder-explorer` exports these series too. `pool` is `request` for unary and
+`zinder-explorer-query` exports these series too. `pool` is `request` for unary and
 server-streaming calls, and `client_stream` for client-streaming and
 bidirectional calls. A unary or server-streaming request whose message is
 16 KiB or smaller takes no slot while the slot-free budget covers it, so the
@@ -648,7 +648,7 @@ every request.
 | `zinder_lightwalletd_light_wallet_refresh_failures_total` | counter | `cause` | Light-wallet mode: failed canonical-secondary refreshes, by readiness cause. |
 | `zinder_lightwalletd_light_wallet_candidate_prepared_total` | counter | `kind` | Light-wallet mode: candidate preparation attempts, `cold` for a newly opened canonical secondary, `recycled` for catching the drained retired generation's secondary up in place. Requests holding the retired generation delay refresh until they drain rather than incrementing `cold`; more than two `cold` means refreshes keep failing and discarding the retired secondary. |
 
-## zinder-explorer
+## zinder-explorer-query
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
@@ -695,8 +695,8 @@ within each process.
 | --- | --- |
 | `zinder-ingest` | `canonical_primary` (including wallet-only ingest), `canonical_secondary` (background passes such as tree-state densification), and `tree_state_verification_secondary` |
 | `zinder-wallet-projector` | `wallet_primary` and `canonical_secondary` |
-| `zinder-materializer` | `canonical_secondary` (materialized-view replay) and `materialized_view_primary` |
-| `zinder-explorer` | `materialized_view_secondary` and `canonical_secondary` |
+| `zinder-explorer-views` | `canonical_secondary` (materialized-view replay) and `materialized_view_primary` |
+| `zinder-explorer-query` | `materialized_view_secondary` and `canonical_secondary` |
 | `zinder-query`, wallet-mode `zinder-lightwalletd` | `canonical_secondary` and `wallet_secondary` |
 | Light-wallet-mode `zinder-lightwalletd` | `canonical_secondary` |
 

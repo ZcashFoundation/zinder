@@ -12,7 +12,7 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity, Server};
 use zinder_core::{Network, wire::encode_zinder_native_chain_name};
-use zinder_explorer::runtime::{ExplorerConfigOverrides, load_explorer_config_with_env};
+use zinder_explorer_query::runtime::{ExplorerConfigOverrides, load_explorer_config_with_env};
 use zinder_ingest::{
     CanonicalCheckpointStagingRoot, CanonicalControlCommand, CanonicalControlGrpcAdapter,
     CanonicalStoreDamageSignal, canonical_control_channel,
@@ -778,7 +778,7 @@ async fn explorer_query_serves_authenticated_browser_calls_when_configured() -> 
         let task = start_native_listener(
             &listener,
             &readiness,
-            zinder_explorer::runtime::serve_supervised(
+            zinder_explorer_query::runtime::serve_supervised(
                 config,
                 readiness.clone(),
                 cancel.clone(),
@@ -918,7 +918,7 @@ async fn explorer_query_serves_server_info_over_tls() -> Result<()> {
     let task = start_native_listener(
         &listener,
         &readiness,
-        zinder_explorer::runtime::serve_supervised(
+        zinder_explorer_query::runtime::serve_supervised(
             config,
             readiness.clone(),
             cancel.clone(),

@@ -46,12 +46,12 @@ python3 - "$native" <<'PY'
 import pathlib
 import sys
 
-explorer = pathlib.Path(sys.argv[1]) / "zinder-native-explorer.service"
+explorer = pathlib.Path(sys.argv[1]) / "zinder-native-explorer-query.service"
 for line in explorer.read_text().splitlines():
     key, _, setting = line.partition("=")
     if key == "ExecStartPre":
         sys.exit(f"{explorer.name}: ExecStartPre must not hold the Explorer back")
-    if key in ("After", "Requires", "BindsTo") and "zinder-native-materializer" in setting:
+    if key in ("After", "Requires", "BindsTo") and "zinder-native-explorer-materializer" in setting:
         sys.exit(f"{explorer.name}: {key}= must not tie the Explorer to the materializer")
 print("Native Explorer starts without waiting for the materializer")
 PY

@@ -560,7 +560,10 @@ fn random_postgres_writer_id() -> Result<String, PostgresStoreError> {
     getrandom::fill(&mut random_suffix).map_err(|source| PostgresStoreError::Config {
         reason: format!("failed to generate postgres wallet writer owner_id: {source}"),
     })?;
-    Ok(format!("zinder-projector-{}", hex::encode(random_suffix)))
+    Ok(format!(
+        "zinder-wallet-projector-{}",
+        hex::encode(random_suffix)
+    ))
 }
 
 /// Logical-byte budget one cold-build transition may plan.

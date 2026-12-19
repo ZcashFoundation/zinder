@@ -173,7 +173,7 @@ In `deploy/docker-compose.yml`, `zinder-index` (`zinder index`) writes the canon
 | `zinder index` ops | Writer supervisor `/healthz`, `/readyz`, `/metrics` | `9105` | Default ops listener for `zinder index` (and standalone `zinder-ingest`) |
 | `zinder-lightwalletd` | lightwalletd `CompactTxStreamer` gRPC + gRPC-Web | `9067` | All presets |
 | `zinder-query` | [Native gRPC](../reference/integration-surfaces.md#match-your-client-to-the-server) | `9102` | `wallet` and `explorer` presets |
-| `zinder-explorer` | `ExplorerQuery` gRPC | `9068` | `explorer` preset |
+| `zinder-explorer-query` | `ExplorerQuery` gRPC | `9068` | `explorer` preset |
 | `zinder-cipherscan` | Cipherscan-compatible REST & WebSocket | `9070` | `explorer` preset |
 
 When running individual roles directly via `zinder run <role>`, per-role standalone ops defaults remain `9105` (`ingest`), `9110` (`wallet-projector`), `9106` (`query`), `9107` (`lightwalletd`), `9069` (`explorer-query`), `9108` (`cipherscan`), and `9111` (`explorer-materializer`). The serving gRPC ports also serve `grpc.health.v1.Health` ([gRPC health](../reference/readiness.md#grpc-health)).

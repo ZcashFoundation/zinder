@@ -18,7 +18,7 @@ use std::{fs, path::PathBuf};
 use eyre::{Result, ensure, eyre};
 use zinder_runtime::{ENVIRONMENT_VARIABLES, PROXY_CLIENT_ADDRESS_HEADER};
 
-const NGINX_CONFIG: &str = include_str!("../../../../deploy/compat-lightwalletd.nginx.conf");
+const NGINX_CONFIG: &str = include_str!("../../../../deploy/lightwalletd.nginx.conf");
 const TLS_RUNBOOK: &str = include_str!("../../../../docs/runbooks/exposing-over-tls.md");
 const BASE_COMPOSE_FILE: &str = "docker-compose.yml";
 

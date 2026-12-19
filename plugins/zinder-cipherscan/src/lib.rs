@@ -151,7 +151,7 @@ const ORCHARD_CANDIDATE_SCAN_VIEWING_KEY_FIELDS: [&str; 6] = [
 ];
 const REORG_HISTORY_PAGE_SIZE: u32 = 1_024;
 const MAX_REORG_HISTORY_PAGES: usize = 16;
-const CIPHERSCAN_ADAPTER_SOURCE: &str = "zinder-compat-cipherscan";
+const CIPHERSCAN_ADAPTER_SOURCE: &str = "zinder-cipherscan";
 const FEE_SUMMARY_WINDOW_BLOCKS: u32 = 256;
 /// Logical actions in Cipherscan's low, standard, and high fee tiers: a
 /// simple transparent transfer, a typical shielded transfer, and a complex

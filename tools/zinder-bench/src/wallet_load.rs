@@ -1078,7 +1078,7 @@ mod tests {
             gateway_metrics_url: None,
             node_metrics_url: None,
             restore_fixture: None,
-            target_label: Some("zinder-compat-lightwalletd test server".to_owned()),
+            target_label: Some("zinder-lightwalletd test server".to_owned()),
             report: None,
         }
     }

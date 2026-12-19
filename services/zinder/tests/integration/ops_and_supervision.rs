@@ -15,7 +15,7 @@ use zinder::{
     roles::ServiceRole,
 };
 use zinder_core::Network;
-use zinder_materialized_views::{
+use zinder_explorer_views::{
     BLOCK_SUMMARY_SCHEMA, MaterializedViewStore, MaterializedViewStoreOptions,
 };
 use zinder_store::RocksDbResourceBudget;

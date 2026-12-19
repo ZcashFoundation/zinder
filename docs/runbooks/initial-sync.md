@@ -86,7 +86,7 @@ To keep serving during the rebuild, follow the [side-by-side cutover procedure](
 
 These steps apply to RocksDB. On PostgreSQL, follow the [wallet schema and rebuild instructions](../architecture/storage-backend.md#postgresql-wallet-projection).
 
-1. Verify a [backup](private-backups.md) with the old release. Drain traffic and stop every Zinder process in the deployment, including standalone `zinder-ingest` and `zinder-materializer` roles that do not open the wallet store. The new release restarts them, and a writer left running holds the RocksDB primary locks.
+1. Verify a [backup](private-backups.md) with the old release. Drain traffic and stop every Zinder process in the deployment, including standalone `zinder-ingest` and `zinder-explorer-views` roles that do not open the wallet store. The new release restarts them, and a writer left running holds the RocksDB primary locks.
 2. Move `wallet.path` aside for rollback. With `--data-dir`, the default path is `<data-dir>/wallet`. Leave the path absent. The projector treats even an empty directory as an existing store.
 3. Start the new release with the same preset and storage settings. Use `zinder serve` for a single process. For split deployments, start `zinder index` before `zinder serve --readers-only`. The projector builds the wallet from the canonical store.
 4. Before routing traffic, check that the readers return `200` on `/readyz`, confirm the expected block hash, and test a wallet read. Capture a new backup.

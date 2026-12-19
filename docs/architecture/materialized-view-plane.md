@@ -19,11 +19,11 @@ Immutable, reusable source fact?
 
 A consumer never imports `zinder-source` or calls a node. If a view needs a fact that canonical storage lacks, the canonical artifact is extended first.
 
-Views are optional and rebuildable. A view failure never changes canonical or wallet state. The wallet projection is a different system, owned by `zinder-wallet-projector` and `zinder-wallet-rocksdb`, and does not depend on `zinder-materialized-views`.
+Views are optional and rebuildable. A view failure never changes canonical or wallet state. The wallet projection is a different system, owned by `zinder-wallet-projector` and `zinder-wallet-rocksdb`, and does not depend on `zinder-explorer-views`.
 
 ## Who writes the views and when
 
-`zinder-materializer` (`zinder run explorer-materializer`) is the only writer of the views. It runs as its own process, and the `explorer` preset starts it beside `zinder-ingest` and `zinder-wallet-projector`. `zinder-ingest` never opens the view store and never waits on it, so view work cannot block a canonical commit, and the projector and wallet readers never wait for the materializer. How far a materializer fault reaches depends on the deployment layout:
+`zinder-explorer-views` (`zinder run explorer-materializer`) is the only writer of the views. It runs as its own process, and the `explorer` preset starts it beside `zinder-ingest` and `zinder-wallet-projector`. `zinder-ingest` never opens the view store and never waits on it, so view work cannot block a canonical commit, and the projector and wallet readers never wait for the materializer. How far a materializer fault reaches depends on the deployment layout:
 
 - **Separate services**, such as the native systemd units or one container per role: the materializer has its own crash, restart, and cgroup. Its crash leaves canonical ingest and wallet serving running, and a canonical writer restart does not restart it; view work pauses until `IngestControl.WriterStatus` answers again. Its out-of-memory kill stays its own only when its service has a memory limit, which the shipped native units do not set; with `MemoryHigh` set, its memory governor also takes that value as its budget and pauses replay before the limit.
 - **A unified supervisor** (`zinder index` or `zinder serve`, as the Compose and single-volume presets run them): the roles share one process group and one container memory limit. The supervisor restarts an exited materializer with backoff without stopping the other roles, and its `/readyz` never requires the materializer. The materializer raises its own `oom_score_adj` to 1000, so the kernel's out-of-memory killer picks it before any other role in the container (where the host forbids that write it logs `materializer_oom_score_unchanged` and keeps the default), and its memory governor pauses replay as the container's non-reclaimable memory approaches the limit. Neither caps the materializer's memory. An exit of ingest, the projector, or `zinder-query`, or lightwalletd compatibility that stops restarting, still drains the whole group with the materializer: the shared exit boundary is a limit of the single-process-group presets. [Core and bundled roles](overview.md#core-and-bundled-roles) gives the exit rule for every role.
@@ -38,7 +38,7 @@ The materializer works in this order:
 
 The view store is a separate RocksDB instance at `<storage.path>/materialized-views`, on the canonical volume. The materializer pauses while that volume has less free space than `explorer_materializer.min_free_bytes`, as [What it needs](explorer-plane.md#what-it-needs) describes, and also slows or pauses under memory pressure.
 
-`zinder-explorer` reads the store as a RocksDB secondary. A secondary validates the store after every catch-up and never writes. The Explorer never waits for view work to serve and attaches the store once the materializer has recorded its manifest. Its view catch-up runs apart from its canonical one, and a failed view catch-up withdraws the views until the next one succeeds without making the Explorer unready.
+`zinder-explorer-query` reads the store as a RocksDB secondary. A secondary validates the store after every catch-up and never writes. The Explorer never waits for view work to serve and attaches the store once the materializer has recorded its manifest. Its view catch-up runs apart from its canonical one, and a failed view catch-up withdraws the views until the next one succeeds without making the Explorer unready.
 
 ## Consumer contract
 

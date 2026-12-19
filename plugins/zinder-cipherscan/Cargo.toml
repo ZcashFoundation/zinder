@@ -39,8 +39,8 @@ parking_lot.workspace = true
 tempfile.workspace = true
 tower.workspace = true
 zinder-canonical-facts.workspace = true
-zinder-explorer.workspace = true
-zinder-materialized-views.workspace = true
+zinder-explorer-query.workspace = true
+zinder-explorer-views.workspace = true
 zinder-query.workspace = true
 zinder-store.workspace = true
 zinder-testkit = { workspace = true, features = ["nu8-serving-store"] }

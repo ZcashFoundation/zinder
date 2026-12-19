@@ -43,7 +43,7 @@ When shutdown interrupts an initial wallet build, the projector asks ingest to r
 
 `zinder-query` ends open server streams, such as `ChainEvents` and `MempoolEvents`, with `UNAVAILABLE` and `SERVICE_NOT_READY`, because event streams never end on their own.
 
-`zinder-query`, `zinder-lightwalletd`, and `zinder-explorer` share the following shutdown order.
+`zinder-query`, `zinder-lightwalletd`, and `zinder-explorer-query` share the following shutdown order.
 
 1. They report `shutting_down`, so `/readyz`, their [gRPC health service](../reference/readiness.md#grpc-health), and new requests see it before anything stops. gRPC load balancers and Kubernetes `grpc` probes then stop routing to them while the drain runs.
 2. They stop their background tasks and their operational endpoint, and start the gRPC server's graceful drain at the same time. Open health `Watch` streams end as the drain starts, so they do not hold it open.
@@ -71,7 +71,7 @@ Each runtime therefore watches its tasks next to its gRPC server. When one exits
 | `zinder-query`, PostgreSQL | Canonical publisher, node-readiness probe, forwarded-read refusal warnings, and operational endpoint |
 | `zinder-lightwalletd`, wallet serving | Serving-pair publisher, node-readiness probe, forwarded-read refusal warnings, ingest-control readiness probe, tip-change publisher, node-tip witness, and operational endpoint |
 | `zinder-lightwalletd`, light-wallet serving | Canonical publisher, forwarding-node readiness probe, forwarded-read refusal warnings, ingest-control readiness probe, tip-change publisher, node-tip witness, and operational endpoint |
-| `zinder-explorer` | Materialized-view catch-up when a view store is open, upstream-observation probe when a node is configured, and operational endpoint when enabled |
+| `zinder-explorer-query` | Materialized-view catch-up when a view store is open, upstream-observation probe when a node is configured, and operational endpoint when enabled |
 
 The light-wallet probe can report a failed dependency while the publisher continues serving local data. See [During a node outage](../reference/readiness.md#during-a-node-outage).
 
@@ -114,7 +114,7 @@ Error text can repeat what a node, a proxy, or a configuration file supplied, an
 
 ### Client addresses and request parameters
 
-The `zinder-query`, `zinder-lightwalletd`, and `zinder-explorer` listeners keep what they record about a client apart from what the client asked for, as [ADR-0025](../adrs/0025-oblivious-http-gateway-boundary.md) decision 7 requires:
+The `zinder-query`, `zinder-lightwalletd`, and `zinder-explorer-query` listeners keep what they record about a client apart from what the client asked for, as [ADR-0025](../adrs/0025-oblivious-http-gateway-boundary.md) decision 7 requires:
 
 - **No client address in any record.** A client address is the TCP peer, the address a [PROXY preface](../reference/configuration.md#public-grpc-listeners) names, or the `x-zinder-client-address` header. No log event at any level, span attribute, or metric label carries one. The listener resolves the address once, for receive-slot fairness and block-range admission, into a key whose `Debug` output omits it, and holds per-client admission entries in memory only until the client's last call ends. The TCP peer or PROXY-preface address also stays in the connection's transport metadata, which no record reads, until the connection closes, so an idle keep-alive connection holds it after its last call.
 - **No request parameter at `info` or above or in a metric label.** Heights, ranges, transaction IDs, transparent addresses and scripts, subtree indexes, and resume cursors may appear only in `debug` and `trace` events, which carry no connection identifier. The `wallet.request` span carries only the service and method, the sampled [`wallet_rpc_completed`](../reference/metrics.md#wallet-rpc-completion-events) event carries only the surface, method, outcome, transport, and duration, and per-RPC metrics are labelled by surface, method, and outcome. A label may sort requests into a small fixed set that names no height, such as `blocks_ahead` on `zinder_lightwalletd_tip_wait_total`, which is `1` to `4`, or `over_4`, blocks past the visible tip. A label that rounds the requested height, such as a band of absolute heights, still names it, so the tree-state metrics carry none.

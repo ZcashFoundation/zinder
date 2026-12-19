@@ -70,9 +70,8 @@ PACKAGES = {
     "zinder-query": (CORE_SERVICE, None),
     "zinder-cipherscan": (INTEGRATION, "cipherscan"),
     "zinder-lightwalletd": (INTEGRATION, "lightwalletd"),
-    "zinder-explorer": (INTEGRATION, "explorer"),
-    "zinder-materialized-views": (INTEGRATION, "explorer"),
-    "zinder-materializer": (INTEGRATION, "explorer"),
+    "zinder-explorer-query": (INTEGRATION, "explorer"),
+    "zinder-explorer-views": (INTEGRATION, "explorer"),
     "zinder": (COMPOSITION, None),
     "zinder-bench": (TOOL, None),
     "zinder-proto-codegen": (TOOL, None),
@@ -85,9 +84,9 @@ PACKAGES = {
 ROLE_CRATES = {
     "zinder-cipherscan",
     "zinder-lightwalletd",
-    "zinder-explorer",
+    "zinder-explorer-query",
+    "zinder-explorer-views",
     "zinder-ingest",
-    "zinder-materializer",
     "zinder-wallet-projector",
     "zinder-query",
 }
@@ -96,10 +95,6 @@ ROLE_CRATES = {
 PATH_EXCEPTIONS = {
     # Tools that predate `tools/`.
     "zinder-testkit": "crates/zinder-testkit",
-    # Explorer crates whose moves into `plugins/` are deferred.
-    "zinder-explorer": "services/zinder-explorer",
-    "zinder-materialized-views": "crates/zinder-materialized-views",
-    "zinder-materializer": "services/zinder-materializer",
 }
 
 # The serving API every integration may use (rules 3 and 4).

@@ -1,5 +1,5 @@
 //! `/api/supply` reads the value pools the writer's node reports through
-//! `zinder-explorer` and `zinder-query`, which forwards `ChainValuePoolsAtTip`
+//! `zinder-explorer-query` and `zinder-query`, which forwards `ChainValuePoolsAtTip`
 //! to ingest control.
 
 use std::{net::SocketAddr, sync::Arc};
@@ -16,7 +16,7 @@ use tonic::{
 use tower::ServiceExt as _;
 use zinder_cipherscan::{CipherscanMarketPriceEndpoints, CipherscanRestAdapter};
 use zinder_core::{Network, wire::encode_zinder_native_chain_name};
-use zinder_explorer::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
+use zinder_explorer_query::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
 use zinder_proto::{
     capabilities::{
         CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1, EXPLORER_VALUE_POOL_SUMMARY_V1,

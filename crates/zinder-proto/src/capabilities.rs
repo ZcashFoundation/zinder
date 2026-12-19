@@ -591,7 +591,7 @@ pub enum CapabilitySurface {
     Chain,
     /// Served by `zinder-query` on `WalletIndex`, over the wallet projection.
     Wallet,
-    /// Served by `zinder-explorer` on `ExplorerQuery`.
+    /// Served by `zinder-explorer-query` on `ExplorerQuery`.
     Explorer,
     /// Served by `zinder-ingest` on `IngestControl`.
     Ingest,

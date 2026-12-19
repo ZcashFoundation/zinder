@@ -321,42 +321,44 @@ impl ServiceRole {
                     },
                 }
             }
-            Self::Materializer => RoleDefinition {
-                name: "explorer-materializer",
-                summary: "Materialized-view writer for the Explorer",
-                service: zinder_materializer::runtime::SERVICE,
-                tier: RoleTier::Bundled,
-                kind: RoleKind::Writer,
-                entry_point: |args| {
-                    Box::pin(zinder_materializer::runtime::run_process_from_args(
-                        zinder_materializer::runtime::SERVICE.name,
-                        args,
-                    ))
-                },
-                // Nothing waits for the materializer: the Explorer attaches
-                // its views once they exist.
-                startup_gate: StartupGateRule::None,
-                startup_stage: None,
-                // The views are optional: the Explorer serves its canonical
-                // methods without them.
-                exit_policy: ExitPolicy::Restart,
-                readiness: ReadinessRule::FollowsFailureScope,
-                reports_served_chain: false,
-                advertises_capabilities: false,
-                config: RoleConfig {
-                    sections: &[RoleSection::Materializer, RoleSection::Retention],
-                    serves: None,
-                    calls: &[InternalEndpoint::IngestControl],
-                    fit: role_wiring::materializer,
-                    validate: |raw| {
-                        let loaded =
-                            zinder_materializer::runtime::resolve_materializer_config_from_raw(raw)
-                                .map_err(|error| error.to_string())?;
-                        zinder_materializer::runtime::materializer_config_toml(&loaded)
-                            .map_err(|error| error.to_string())
+            Self::Materializer => {
+                RoleDefinition {
+                    name: "explorer-materializer",
+                    summary: "Materialized-view writer for the Explorer",
+                    service: zinder_explorer_views::runtime::SERVICE,
+                    tier: RoleTier::Bundled,
+                    kind: RoleKind::Writer,
+                    entry_point: |args| {
+                        Box::pin(zinder_explorer_views::runtime::run_process_from_args(
+                            zinder_explorer_views::runtime::SERVICE.name,
+                            args,
+                        ))
                     },
-                },
-            },
+                    // Nothing waits for the materializer: the Explorer attaches
+                    // its views once they exist.
+                    startup_gate: StartupGateRule::None,
+                    startup_stage: None,
+                    // The views are optional: the Explorer serves its canonical
+                    // methods without them.
+                    exit_policy: ExitPolicy::Restart,
+                    readiness: ReadinessRule::FollowsFailureScope,
+                    reports_served_chain: false,
+                    advertises_capabilities: false,
+                    config: RoleConfig {
+                        sections: &[RoleSection::Materializer, RoleSection::Retention],
+                        serves: None,
+                        calls: &[InternalEndpoint::IngestControl],
+                        fit: role_wiring::materializer,
+                        validate: |raw| {
+                            let loaded =
+                            zinder_explorer_views::runtime::resolve_materializer_config_from_raw(raw)
+                                .map_err(|error| error.to_string())?;
+                            zinder_explorer_views::runtime::materializer_config_toml(&loaded)
+                                .map_err(|error| error.to_string())
+                        },
+                    },
+                }
+            }
             Self::Query => RoleDefinition {
                 name: "query",
                 summary: "Native `ChainIndex` and `WalletIndex` gRPC reader",
@@ -427,12 +429,12 @@ impl ServiceRole {
             Self::Explorer => RoleDefinition {
                 name: "explorer-query",
                 summary: "Explorer materialized-view gRPC reader",
-                service: zinder_explorer::runtime::SERVICE,
+                service: zinder_explorer_query::runtime::SERVICE,
                 tier: RoleTier::Bundled,
                 kind: RoleKind::Reader,
                 entry_point: |args| {
-                    Box::pin(zinder_explorer::runtime::run_process_from_args(
-                        zinder_explorer::runtime::SERVICE.name,
+                    Box::pin(zinder_explorer_query::runtime::run_process_from_args(
+                        zinder_explorer_query::runtime::SERVICE.name,
                         args,
                     ))
                 },
@@ -449,9 +451,9 @@ impl ServiceRole {
                     fit: role_wiring::explorer,
                     validate: |raw| {
                         let loaded =
-                            zinder_explorer::runtime::resolve_explorer_config_from_raw(raw)
+                            zinder_explorer_query::runtime::resolve_explorer_config_from_raw(raw)
                                 .map_err(|error| error.to_string())?;
-                        zinder_explorer::runtime::explorer_config_toml(&loaded)
+                        zinder_explorer_query::runtime::explorer_config_toml(&loaded)
                             .map_err(|error| error.to_string())
                     },
                 },

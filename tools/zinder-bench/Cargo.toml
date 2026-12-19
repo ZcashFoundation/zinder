@@ -60,5 +60,5 @@ http.workspace = true
 rcgen.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "rt-multi-thread", "test-util", "time"] }
 tower.workspace = true
-zinder-materialized-views.workspace = true
+zinder-explorer-views.workspace = true
 zinder-testkit.workspace = true

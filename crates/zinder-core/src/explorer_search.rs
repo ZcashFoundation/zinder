@@ -7,11 +7,11 @@
 //! ([`SearchClassification::ShieldedAddress`],
 //! [`SearchClassification::ViewingKey`], shielded receivers inside
 //! [`SearchClassification::UnifiedAddress`]) short-circuit before the
-//! handler in `zinder-explorer` issues any `ChainIndex` lookup, which is
+//! handler in `zinder-explorer-query` issues any `ChainIndex` lookup, which is
 //! the structural invariant required by
 //! [ADR-0019](../../../docs/adrs/0019-explorer-plane.md).
 //!
-//! The handler in `services/zinder-explorer/src/grpc/search.rs` composes
+//! The handler in `plugins/zinder-explorer-query/src/grpc/search.rs` composes
 //! the classifier output with optional `ChainIndex` confirmations:
 //! [`SearchClassification::Block`] and
 //! [`SearchClassification::HashCandidate`] route to existence probes;

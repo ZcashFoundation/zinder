@@ -304,14 +304,14 @@ shielded activity and a version 7 transaction](verified-scans.md#which-blocks-ca
 
 ## Explorer capabilities
 
-`zinder-explorer` computes its set from what it has open, each time it
+`zinder-explorer-query` computes its set from what it has open, each time it
 answers `ServerInfo`. For `ValuePoolSummary`, it also checks the wallet
 endpoint's advertised capabilities. It caches a successful probe for 60
 seconds. A probe has two seconds to connect and read the descriptor. When a
 probe fails, the Explorer omits the capability and can retry after five seconds. In the table, "wallet query" means
 `explorer_query.wallet_query_endpoint` is set, "views" means the Explorer
 materialized-view store is open (which requires a running
-`zinder-materializer`), and "canonical store" means the read-only canonical secondary
+`zinder-explorer-views`), and "canonical store" means the read-only canonical secondary
 for `storage.path` is open.
 
 | Capability | Gates | Advertised when |
@@ -346,7 +346,7 @@ for `storage.path` is open.
 | `explorer.transparent_address.deltas_v1` | `TransparentAddressDeltas` | Views and wallet query |
 | `explorer.fee.summary_v1` | `FeeSummary` | Views and wallet query |
 | `explorer.fee.conventional_distribution_v1` | `ConventionalFeeDistribution` | Views and wallet query, and the distribution covers the chain |
-| `explorer.fee.paid_distribution_v1` | `PaidFeeDistribution` | Unadvertised. The materializer builds the `paid_fee_distribution` view, but `zinder-explorer` does not serve it |
+| `explorer.fee.paid_distribution_v1` | `PaidFeeDistribution` | Unadvertised. The materializer builds the `paid_fee_distribution` view, but `zinder-explorer-query` does not serve it |
 | `explorer.value_pool.flow_history_v1` | `ValuePoolFlowHistory` | Views and wallet query |
 | `explorer.value_pool.flow_events_in_range_v1` | `ValuePoolFlowEventsInRange` | Views and wallet query |
 | `explorer.value_pool.flow_summary_v1` | `ValuePoolFlowSummary` | Views and wallet query |
@@ -381,7 +381,7 @@ See [Features](../features.md#deployment-profiles) for what each preset stores.
 
 | Preset | Advertised strings |
 | --- | --- |
-| `light-wallet` on `rocksdb` | None. It runs no `zinder-query` and no `zinder-explorer`, and `CompactTxStreamer` has no capability strings. |
+| `light-wallet` on `rocksdb` | None. It runs no `zinder-query` and no `zinder-explorer-query`, and `CompactTxStreamer` has no capability strings. |
 | `light-wallet` on `postgres` | The `chain.*` strings in [Native index capabilities](#native-index-capabilities), under the conditions in that table, and no `wallet.*` string. Its `zinder-query` serves `ChainIndex` without `WalletIndex`. |
 | `wallet` | The `chain.*` and `wallet.*` strings in [Native index capabilities](#native-index-capabilities), under the conditions in that table. |
 | `explorer` on `rocksdb` | The `chain.*` and `wallet.*` strings, plus the explorer strings whose conditions in [Explorer capabilities](#explorer-capabilities) hold. |

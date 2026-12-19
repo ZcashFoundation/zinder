@@ -52,14 +52,14 @@ class WorkspaceGraph(unittest.TestCase):
 
     def test_command_fails_on_a_planted_edge(self):
         with tempfile.NamedTemporaryFile("w", suffix=".json") as planted:
-            json.dump(with_edge("zinder-store", "zinder-explorer"), planted)
+            json.dump(with_edge("zinder-store", "zinder-explorer-query"), planted)
             planted.flush()
             result = subprocess.run(
                 ["python3", "-B", str(SCRIPT), "--metadata", planted.name],
                 capture_output=True, text=True, check=False,
             )
         self.assertEqual(result.returncode, 1)
-        self.assertIn("rule 2: zinder-store -> zinder-explorer", result.stderr)
+        self.assertIn("rule 2: zinder-store -> zinder-explorer-query", result.stderr)
 
     def test_published_crate_rejects_a_private_dependency(self):
         self.assert_rejected(
@@ -70,12 +70,12 @@ class WorkspaceGraph(unittest.TestCase):
 
     def test_core_rejects_an_integration_through_optional_target_edges(self):
         self.assert_rejected(
-            with_edge("zinder-source", "zinder-materialized-views", optional=True,
+            with_edge("zinder-source", "zinder-explorer-views", optional=True,
                       platform="cfg(unix)"),
-            "rule 2: zinder-source -> zinder-materialized-views",
-            "rule 2: zinder-runtime -> zinder-materialized-views",
-            "rule 2: zinder-ingest -> zinder-materialized-views",
-            "rule 3: zinder-cipherscan -> zinder-materialized-views",
+            "rule 2: zinder-source -> zinder-explorer-views",
+            "rule 2: zinder-runtime -> zinder-explorer-views",
+            "rule 2: zinder-ingest -> zinder-explorer-views",
+            "rule 3: zinder-cipherscan -> zinder-explorer-views",
         )
 
     def test_integration_rejects_another_integration(self):
@@ -86,12 +86,12 @@ class WorkspaceGraph(unittest.TestCase):
 
     def test_integration_rejects_a_service_other_than_the_serving_api(self):
         self.assert_rejected(
-            with_edge("zinder-explorer", "zinder-ingest"),
-            "rule 3: zinder-explorer -> zinder-ingest",
+            with_edge("zinder-explorer-query", "zinder-ingest"),
+            "rule 3: zinder-explorer-query -> zinder-ingest",
         )
 
     def test_integration_accepts_its_own_product_and_the_serving_api(self):
-        metadata = with_edge("zinder-explorer", "zinder-materializer")
+        metadata = with_edge("zinder-explorer-query", "zinder-explorer-views")
         package(metadata, "zinder-cipherscan")["dependencies"].append(
             {"name": "zinder-query", "kind": None}
         )
@@ -109,8 +109,8 @@ class WorkspaceGraph(unittest.TestCase):
             "rule 4: zinder-runtime -> zinder",
         )
         self.assert_rejected(
-            with_edge("zinder-explorer", "zinder"),
-            "rule 3: zinder-explorer -> zinder",
+            with_edge("zinder-explorer-query", "zinder"),
+            "rule 3: zinder-explorer-query -> zinder",
         )
 
     def test_every_core_service_is_a_role_crate(self):
@@ -157,9 +157,9 @@ class WorkspaceGraph(unittest.TestCase):
         )
 
     def test_renamed_dependency_is_checked_by_package_name(self):
-        metadata = with_edge("zinder-store", "zinder-explorer")
+        metadata = with_edge("zinder-store", "zinder-explorer-query")
         package(metadata, "zinder-store")["dependencies"][-1]["rename"] = "views"
-        self.assert_rejected(metadata, "rule 2: zinder-store -> zinder-explorer")
+        self.assert_rejected(metadata, "rule 2: zinder-store -> zinder-explorer-query")
 
     def test_path_exception_needs_a_tier(self):
         original = boundary.PATH_EXCEPTIONS.copy()
@@ -206,10 +206,10 @@ class WorkspaceGraph(unittest.TestCase):
 
     def test_role_crate_must_be_a_service(self):
         tiers = dict(boundary.PACKAGES)
-        boundary.PACKAGES["zinder-explorer"] = (boundary.TOOL, None)
+        boundary.PACKAGES["zinder-explorer-query"] = (boundary.TOOL, None)
         try:
             self.assert_rejected(
-                METADATA, "role crate zinder-explorer must be a core-service or integration package"
+                METADATA, "role crate zinder-explorer-query must be a core-service or integration package"
             )
         finally:
             boundary.PACKAGES.clear()

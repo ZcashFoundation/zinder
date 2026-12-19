@@ -15,7 +15,7 @@ publish.workspace = true
 # Block fixtures whose note commitments come from the ingest artifact builder.
 construction-fixture = ["dep:zinder-ingest"]
 # The NU8 Regtest canonical store and the bundled views replayed from it.
-nu8-serving-store = ["dep:zinder-ingest", "dep:zinder-materializer"]
+nu8-serving-store = ["dep:zinder-ingest"]
 
 [dependencies]
 async-trait.workspace = true
@@ -61,9 +61,8 @@ zcash_transparent = { workspace = true, features = ["transparent-inputs", "std"]
 zebra-chain.workspace = true
 zinder-canonical-facts.workspace = true
 zinder-core.workspace = true
+zinder-explorer-views.workspace = true
 zinder-ingest = { workspace = true, optional = true }
-zinder-materialized-views.workspace = true
-zinder-materializer = { workspace = true, optional = true }
 zinder-proto.workspace = true
 zinder-source.workspace = true
 zinder-store.workspace = true

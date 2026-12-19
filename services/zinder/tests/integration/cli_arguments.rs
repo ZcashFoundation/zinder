@@ -265,10 +265,10 @@ fn global_arguments_keep_one_value_type_in_every_subcommand() {
         Cli::command(),
         zinder_ingest::runtime::Cli::command(),
         zinder_wallet_projector::runtime::Cli::command(),
-        zinder_materializer::runtime::Cli::command(),
+        zinder_explorer_views::runtime::Cli::command(),
         zinder_query::runtime::Cli::command(),
         zinder_lightwalletd::runtime::Cli::command(),
-        zinder_explorer::runtime::Cli::command(),
+        zinder_explorer_query::runtime::Cli::command(),
         zinder_cipherscan::runtime::Cli::command(),
     ] {
         let conflicts = global_argument_type_conflicts(&command);

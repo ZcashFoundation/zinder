@@ -137,7 +137,7 @@ pub mod v1 {
         ));
     }
 
-    /// Explorer-shaped read protocol messages served by zinder-explorer.
+    /// Explorer-shaped read protocol messages served by zinder-explorer-query.
     pub mod explorer {
         #![allow(
             clippy::allow_attributes_without_reason,

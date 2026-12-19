@@ -3,7 +3,6 @@ members = [
     "crates/zinder-canonical-facts",
     "crates/zinder-core",
     "crates/zinder-client",
-    "crates/zinder-materialized-views",
     "crates/zinder-postgres",
     "crates/zinder-proto",
     "crates/zinder-rocksdb-bulk-load",
@@ -16,11 +15,11 @@ members = [
     "crates/zinder-wallet-projection",
     "crates/zinder-wallet-rocksdb",
     "plugins/zinder-cipherscan",
+    "plugins/zinder-explorer-query",
+    "plugins/zinder-explorer-views",
     "plugins/zinder-lightwalletd",
     "services/zinder",
-    "services/zinder-explorer",
     "services/zinder-ingest",
-    "services/zinder-materializer",
     "services/zinder-query",
     "services/zinder-wallet-projector",
     "tools/zinder-bench",
@@ -154,10 +153,9 @@ zinder-rocksdb-bulk-load = { path = "crates/zinder-rocksdb-bulk-load" }
 zinder-client = { version = "0.44.0", path = "crates/zinder-client" }
 zinder-cipherscan = { path = "plugins/zinder-cipherscan" }
 zinder-lightwalletd = { path = "plugins/zinder-lightwalletd" }
-zinder-explorer = { path = "services/zinder-explorer" }
-zinder-materialized-views = { path = "crates/zinder-materialized-views" }
+zinder-explorer-query = { path = "plugins/zinder-explorer-query" }
+zinder-explorer-views = { path = "plugins/zinder-explorer-views" }
 zinder-ingest = { path = "services/zinder-ingest" }
-zinder-materializer = { path = "services/zinder-materializer" }
 zinder-postgres = { path = "crates/zinder-postgres" }
 zinder-wallet-projector = { path = "services/zinder-wallet-projector" }
 zinder-proto = { version = "0.44.0", path = "crates/zinder-proto" }

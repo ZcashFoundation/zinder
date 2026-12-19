@@ -17,7 +17,7 @@ root = Path(__file__).resolve().parent.parent
 output = args.output.resolve()
 subprocess.run([str(root / 'scripts/generate-live-indexer-tls.sh'), str(output)], check=True)
 # Keep the production route and readiness behavior; isolate only its listeners.
-config = (root / 'deploy/compat-lightwalletd.nginx.conf').read_text()
+config = (root / 'deploy/lightwalletd.nginx.conf').read_text()
 replacements = {
     'worker_processes 4;': 'worker_processes 4;\npid nginx.pid;\nerror_log stderr;',
     'http {': '''http {

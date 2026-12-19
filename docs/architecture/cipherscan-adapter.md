@@ -9,7 +9,7 @@ Cipherscan is a Zcash block explorer with its own REST and WebSocket API. `zinde
 ```text
 Cipherscan UI
     -> zinder-cipherscan     REST and WebSocket routes, Cipherscan JSON
-        -> ExplorerQuery            zinder-explorer
+        -> ExplorerQuery            zinder-explorer-query
         -> ChainIndex               zinder-query
         -> market-price provider    CoinGecko by default
 ```
@@ -26,7 +26,7 @@ When a page needs a reusable chain fact that the native APIs cannot supply, the 
 
 ## How failures reach Cipherscan
 
-`zinder-explorer` serves the canonical-backed explorer methods (`BlockProductionSeries`, `BlockProductionInTimeRange`, `BlockTransactions`, `CommitmentRootSearch`, `DisplacedBlockHistory`, and `DisplacedBlockDetail`), plus `intrinsic_value_balances` and `explorer.transaction.history_v1` once its canonical secondary and view coverage match the canonical tip ([Explorer plane](explorer-plane.md)). `PaidFeeDistribution`, `ValuePoolBalanceHistory`, and `MempoolEventCounts` are not advertised. Routes that call `ValuePoolSummary` without checking a capability first, such as `/api/supply`, `/api/supply/transparent-breakdown`, `/api/network/stats`, and `/api/migration/overview`, answer 502 `upstream_error` when the wallet query does not serve chain value pools, which happens when the writer's node does not report them ([Explorer capabilities](../reference/capabilities.md#explorer-capabilities)). When a route's required capability is unadvertised or the canonical/view coverage is not ready yet, it responds in one of three ways:
+`zinder-explorer-query` serves the canonical-backed explorer methods (`BlockProductionSeries`, `BlockProductionInTimeRange`, `BlockTransactions`, `CommitmentRootSearch`, `DisplacedBlockHistory`, and `DisplacedBlockDetail`), plus `intrinsic_value_balances` and `explorer.transaction.history_v1` once its canonical secondary and view coverage match the canonical tip ([Explorer plane](explorer-plane.md)). `PaidFeeDistribution`, `ValuePoolBalanceHistory`, and `MempoolEventCounts` are not advertised. Routes that call `ValuePoolSummary` without checking a capability first, such as `/api/supply`, `/api/supply/transparent-breakdown`, `/api/network/stats`, and `/api/migration/overview`, answer 502 `upstream_error` when the wallet query does not serve chain value pools, which happens when the writer's node does not report them ([Explorer capabilities](../reference/capabilities.md#explorer-capabilities)). When a route's required capability is unadvertised or the canonical/view coverage is not ready yet, it responds in one of three ways:
 
 - If the adapter calls the method directly, a native `FAILED_PRECONDITION` becomes HTTP 502 with code `upstream_error`. The one exception is a pending transaction whose format this Zinder build cannot decode, described under [Pending transactions](#pending-transactions).
 - If the adapter checks the capability first, it returns HTTP 503 with code `upstream_field_unavailable`.

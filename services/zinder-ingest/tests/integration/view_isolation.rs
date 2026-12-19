@@ -3,7 +3,7 @@
 
 use std::error::Error;
 
-const VIEW_CRATES: [&str; 2] = ["zinder-materialized-views", "zinder-materializer"];
+const VIEW_CRATES: [&str; 2] = ["zinder-explorer-views", "zinder-explorer-query"];
 
 #[test]
 fn ingest_links_no_materialized_view_crate_outside_its_tests() -> Result<(), Box<dyn Error>> {
@@ -26,7 +26,7 @@ fn ingest_links_no_materialized_view_crate_outside_its_tests() -> Result<(), Box
     }
     assert!(
         linked.is_empty(),
-        "zinder-ingest must not depend on {linked:?}; views belong to zinder-materializer"
+        "zinder-ingest must not depend on {linked:?}; views belong to zinder-explorer-views"
     );
     Ok(())
 }

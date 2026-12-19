@@ -15,7 +15,7 @@ Tests are split into tiers by where they live. Each tier has a
 | --- | --- | --- | --- | --- |
 | T0 unit | `#[cfg(test)]` modules in `src/` | `ci` | Nothing | Every pull request |
 | T1 integration | `tests/integration/` | `ci` | Nothing | Every pull request |
-| T1 PostgreSQL | Selected tests in `zinder-bench`, `zinder-postgres`, `zinder-lightwalletd`, `zinder-ingest`, `zinder-explorer`, `zinder-query`, and `zinder-client` | `ci-postgres` | A disposable PostgreSQL database | Every pull request |
+| T1 PostgreSQL | Selected tests in `zinder-bench`, `zinder-postgres`, `zinder-lightwalletd`, `zinder-ingest`, `zinder-explorer-query`, `zinder-query`, and `zinder-client` | `ci-postgres` | A disposable PostgreSQL database | Every pull request |
 | T2 perf | `tests/perf/`, or a crate's `#[cfg(test)] mod perf` when the code it measures is private to the crate | `ci-perf` | Nothing | Every pull request |
 | T3 live | `tests/live/` | `ci-live` | A running node, and for some tests more endpoints | Nightly, on node-facing pull requests, and weekly on Testnet |
 | T4 parity | `tests/parity/` in `zinder-client` | `ci-parity` | Nothing; it uses fixtures | Every pull request |
@@ -198,7 +198,7 @@ shows how to start and remove that database.
 ```bash
 ZINDER_TEST_POSTGRES_DATABASE_URL='postgresql://zinder_bench:zinder_bench_local_only@127.0.0.1:55432/zinder_bench' \
   cargo nextest run --locked --workspace --all-features --profile=ci-postgres --run-ignored=all \
-    -E 'package(=zinder-bench) | package(=zinder-postgres) | package(=zinder-lightwalletd) | package(=zinder-ingest) | package(=zinder-explorer) | package(=zinder-query) | package(=zinder-client) | (package(=zinder) & test(/^integration::postgres::migrate::/))'
+    -E 'package(=zinder-bench) | package(=zinder-postgres) | package(=zinder-lightwalletd) | package(=zinder-ingest) | package(=zinder-explorer-query) | package(=zinder-query) | package(=zinder-client) | (package(=zinder) & test(/^integration::postgres::migrate::/))'
 ```
 
 The `transaction_work` cases compare two PostgreSQL batch reads with RocksDB

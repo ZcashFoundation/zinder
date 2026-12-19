@@ -86,7 +86,7 @@ previous valid material while you correct the files.
 
 ## Production proxy setup
 
-Use [the standalone NGINX configuration](../../deploy/compat-lightwalletd.nginx.conf)
+Use [the standalone NGINX configuration](../../deploy/lightwalletd.nginx.conf)
 for one lightwalletd-compatible reader. It terminates TLS on TCP port 443,
 checks readiness for each wallet call, and forwards HTTP/2 without TLS (h2c)
 to loopback. It allows the wallet methods except `Ping`, browser preflights

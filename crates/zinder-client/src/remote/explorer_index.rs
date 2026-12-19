@@ -186,7 +186,7 @@ pub type ExplorerPages<M> = IndexStream<ExplorerResponse<M>>;
 pub struct ExplorerServerInfo {
     /// Network served by the endpoint.
     pub network: Network,
-    /// Stable service identifier, such as `zinder-explorer`.
+    /// Stable service identifier, such as `zinder-explorer-query`.
     pub service_name: String,
     /// Service semantic version.
     pub service_version: String,

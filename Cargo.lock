@@ -6425,11 +6425,10 @@ dependencies = [
  "zebra-chain",
  "zinder-cipherscan",
  "zinder-core",
- "zinder-explorer",
+ "zinder-explorer-query",
+ "zinder-explorer-views",
  "zinder-ingest",
  "zinder-lightwalletd",
- "zinder-materialized-views",
- "zinder-materializer",
  "zinder-postgres",
  "zinder-proto",
  "zinder-query",
@@ -6477,9 +6476,9 @@ dependencies = [
  "zebra-chain",
  "zinder-canonical-facts",
  "zinder-core",
+ "zinder-explorer-views",
  "zinder-ingest",
  "zinder-lightwalletd",
- "zinder-materialized-views",
  "zinder-proto",
  "zinder-query",
  "zinder-rocksdb-bulk-load",
@@ -6531,8 +6530,8 @@ dependencies = [
  "zebra-chain",
  "zinder-canonical-facts",
  "zinder-core",
- "zinder-explorer",
- "zinder-materialized-views",
+ "zinder-explorer-query",
+ "zinder-explorer-views",
  "zinder-proto",
  "zinder-query",
  "zinder-runtime",
@@ -6619,7 +6618,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "zinder-explorer"
+name = "zinder-explorer-query"
 version = "0.44.0"
 dependencies = [
  "arc-swap",
@@ -6648,9 +6647,8 @@ dependencies = [
  "zinder-canonical-facts",
  "zinder-client",
  "zinder-core",
+ "zinder-explorer-views",
  "zinder-ingest",
- "zinder-materialized-views",
- "zinder-materializer",
  "zinder-postgres",
  "zinder-proto",
  "zinder-query",
@@ -6660,6 +6658,37 @@ dependencies = [
  "zinder-store",
  "zinder-testkit",
  "zinder-wallet-rocksdb",
+]
+
+[[package]]
+name = "zinder-explorer-views"
+version = "0.44.0"
+dependencies = [
+ "clap",
+ "eyre",
+ "metrics",
+ "parking_lot 0.13.0",
+ "proptest",
+ "prost",
+ "rust-rocksdb",
+ "rustix",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tonic",
+ "tracing",
+ "zebra-chain",
+ "zinder-canonical-facts",
+ "zinder-core",
+ "zinder-ingest",
+ "zinder-proto",
+ "zinder-runtime",
+ "zinder-source",
+ "zinder-store",
+ "zinder-testkit",
 ]
 
 [[package]]
@@ -6773,57 +6802,6 @@ dependencies = [
  "zinder-testkit",
  "zinder-wallet-projection",
  "zinder-wallet-rocksdb",
-]
-
-[[package]]
-name = "zinder-materialized-views"
-version = "0.44.0"
-dependencies = [
- "eyre",
- "metrics",
- "parking_lot 0.13.0",
- "proptest",
- "prost",
- "rust-rocksdb",
- "tempfile",
- "thiserror 2.0.21",
- "tracing",
- "zinder-canonical-facts",
- "zinder-core",
- "zinder-proto",
- "zinder-store",
- "zinder-testkit",
-]
-
-[[package]]
-name = "zinder-materializer"
-version = "0.44.0"
-dependencies = [
- "clap",
- "eyre",
- "metrics",
- "parking_lot 0.13.0",
- "prost",
- "rust-rocksdb",
- "rustix",
- "sha2 0.11.3",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "toml",
- "tonic",
- "tracing",
- "zebra-chain",
- "zinder-canonical-facts",
- "zinder-core",
- "zinder-ingest",
- "zinder-materialized-views",
- "zinder-proto",
- "zinder-runtime",
- "zinder-source",
- "zinder-store",
- "zinder-testkit",
 ]
 
 [[package]]
@@ -7196,9 +7174,8 @@ dependencies = [
  "zebra-chain",
  "zinder-canonical-facts",
  "zinder-core",
+ "zinder-explorer-views",
  "zinder-ingest",
- "zinder-materialized-views",
- "zinder-materializer",
  "zinder-proto",
  "zinder-source",
  "zinder-store",

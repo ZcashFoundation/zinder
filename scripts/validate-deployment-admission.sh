@@ -237,7 +237,7 @@ if [[ -n "$ci_pr_workflow" ]]; then
   done
   if ! grep -Fxq '        run: scripts/verify-sdk-packages.sh' "$ci_pr_workflow" \
     || ! grep -Fxq '        run: scripts/test-deployment-admission.sh' "$ci_pr_workflow" \
-    || ! grep -Fxq '        run: node scripts/test-compat-lightwalletd-nginx.mjs' "$ci_pr_workflow" \
+    || ! grep -Fxq '        run: node scripts/test-lightwalletd-nginx.mjs' "$ci_pr_workflow" \
     || ! grep -Fq 'scripts/ci-pr-scope.py' "$ci_pr_workflow" \
     || ! grep -Fq 'uses: ./.github/workflows/binary-archives.yml' "$ci_pr_workflow" \
     || ! grep -Fq 'uses: ./.github/workflows/live-tests.yml' "$ci_pr_workflow" \
@@ -406,6 +406,8 @@ if [[ -n "$compose_contract" ]]; then
         "zinder-query",
         "zinder-lightwalletd",
         "zinder-explorer",
+        "zinder-explorer-query",
+        "zinder-explorer-views",
         "zinder-history-publisher"
       ] | all(. as $legacy | ($services | has($legacy) | not)))
     and all($services[];
@@ -521,7 +523,7 @@ if [[ -n "$build_images_workflow" ]]; then
   # These literals are workflow expressions and shell variables being inspected.
   # shellcheck disable=SC2016
   if [[ "$configured_build_platforms" != "$required_build_platforms" ]] \
-    || ! grep -Fxq '      - "deploy/compat-lightwalletd.nginx.conf"' "$build_images_workflow" \
+    || ! grep -Fxq '      - "deploy/lightwalletd.nginx.conf"' "$build_images_workflow" \
     || ! grep -Fq 'runner: ubuntu-24.04-arm' "$build_images_workflow" \
     || ! grep -Fq 'needs: verify' "$build_images_workflow" \
     || ! grep -Fq 'run: bash scripts/test-deployment-admission.sh' "$build_images_workflow" \

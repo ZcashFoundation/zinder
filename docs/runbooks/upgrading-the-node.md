@@ -46,7 +46,7 @@ The [NU8 Regtest checks](testing.md#nu8-regtest-verification) use stable Zebra 8
 2. Upgrade the node and wait until JSON-RPC responds.
 3. Verify `upgrades` in the node's `getblockchaininfo`: entries at or below the store's tip must keep the exact same name, branch ID, height, and order; entries above the tip may be added, moved, or removed.
 4. Start `zinder-index` (or `zinder-ingest`) so ingest admits the updated schedule on reopen.
-5. Start `zinder-serve --readers-only` (or `zinder-wallet-projector`, `zinder-query`, `zinder-lightwalletd`, and `zinder-explorer` in order; they read the admitted schedule from the store).
+5. Start `zinder-serve --readers-only` (or `zinder-wallet-projector`, `zinder-query`, `zinder-lightwalletd`, and `zinder-explorer-query` in order; they read the admitted schedule from the store).
 
 ## Verify the upgrade
 

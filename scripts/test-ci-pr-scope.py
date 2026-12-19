@@ -222,7 +222,7 @@ class Selection(unittest.TestCase):
             (".github/pull_request_template.md", {"policy"}),
             ("clippy.toml", code),
             # Ordinary Rust leaves the platform archives to the nightly run.
-            ("services/zinder-materializer/src/lib.rs", code | {"nodes"}),
+            ("plugins/zinder-explorer-views/src/lib.rs", code | {"nodes"}),
             ("plugins/zinder-lightwalletd/src/lib.rs", code | {"nodes"}),
             ("crates/zinder-client/src/lib.rs", code | {"nodes"}),
             ("crates/zinder-core/src/lib.rs", code | {"nodes", "cpu"}),

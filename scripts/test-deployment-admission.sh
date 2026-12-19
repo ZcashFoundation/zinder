@@ -77,7 +77,7 @@ ci_pr_workflow="$repository_root/.github/workflows/ci-pr.yml"
 bash "$validator" --ci-pr-workflow "$ci_pr_workflow"
 for pattern in '      - sdk-packages' '      - dependencies' '      - binary-archives' \
   '      - live-tests' '      - parity-compat' '      - darkside-macos' 'scripts/verify-sdk-packages.sh' 'scripts/test-deployment-admission.sh' \
-  'node scripts/test-compat-lightwalletd-nginx.mjs' 'scripts/ci-pr-scope.py' 'uses: ./.github/workflows/binary-archives.yml' \
+  'node scripts/test-lightwalletd-nginx.mjs' 'scripts/ci-pr-scope.py' 'uses: ./.github/workflows/binary-archives.yml' \
   'uses: ./.github/workflows/live-tests.yml' 'uses: ./.github/workflows/parity-compat.yml' \
   'uses: ./.github/workflows/darkside-macos.yml'; do
   grep -Fv "$pattern" "$ci_pr_workflow" > "$temporary_directory/incomplete-ci.yml"
@@ -85,7 +85,7 @@ for pattern in '      - sdk-packages' '      - dependencies' '      - binary-arc
     --ci-pr-workflow "$temporary_directory/incomplete-ci.yml"
 done
 
-nginx_config="$repository_root/deploy/compat-lightwalletd.nginx.conf"
+nginx_config="$repository_root/deploy/lightwalletd.nginx.conf"
 bash "$validator" --nginx-config "$nginx_config"
 for budget_case in \
   '16 worker_processes:s/^worker_processes [0-9]*;/worker_processes 16;/' \
@@ -1780,7 +1780,7 @@ sed 's/ZINDER_BUILD_GIT_COMMIT=/SOURCE_DATE_EPOCH=/' "$archive_workflow" > "$tem
 expect_rejected_because "a commit-dependent build timestamp in cached CI" \
   "CI admission rejected: cached Linux builds must use a stable source date epoch" \
   --build-images-workflow "$build_workflow" --archive-workflow "$temporary_directory/variable-epoch.yml"
-for pattern in 'ready_for_review' 'needs: verify' 'scripts/test-runtime-images.sh' 'deploy/compat-lightwalletd.nginx.conf' 'runner: ubuntu-24.04-arm'; do
+for pattern in 'ready_for_review' 'needs: verify' 'scripts/test-runtime-images.sh' 'deploy/lightwalletd.nginx.conf' 'runner: ubuntu-24.04-arm'; do
   grep -Fv "$pattern" "$build_workflow" > "$temporary_directory/incomplete-build.yml"
   expect_rejected "an image workflow without $pattern" \
     --build-images-workflow "$temporary_directory/incomplete-build.yml"

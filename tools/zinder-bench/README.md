@@ -612,7 +612,7 @@ usable CA certificate. When the endpoint is a loopback address or an IP, pass
 endpoint's address and sends that name both as the TLS server name and as the
 HTTP/2 `:authority`, with the endpoint's port when it is not 443, so a proxy
 that routes by host, such as the NGINX virtual host in
-[`deploy/compat-lightwalletd.nginx.conf`](../../deploy/compat-lightwalletd.nginx.conf),
+[`deploy/lightwalletd.nginx.conf`](../../deploy/lightwalletd.nginx.conf),
 matches the requests. Both flags need an `https://` endpoint. With
 `--tls-ca-cert`, the connection trusts only that CA, not the host's roots, so
 it also works on a host whose platform trust store is empty. Run the same command against each

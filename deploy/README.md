@@ -79,7 +79,7 @@ Prometheus and Grafana.
 ## TLS reverse proxy
 
 NGINX is the production and reference proxy for public wallet endpoints.
-The [single-reader configuration](compat-lightwalletd.nginx.conf) terminates
+The [single-reader configuration](lightwalletd.nginx.conf) terminates
 TLS, limits calls and streams per IP, checks private readiness, and exposes
 only listed wallet methods and `GET /status`. Follow [Exposing over TLS](../docs/runbooks/exposing-over-tls.md#production-proxy-setup)
 before enabling trust in forwarded client addresses.

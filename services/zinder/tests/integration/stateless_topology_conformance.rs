@@ -25,10 +25,10 @@ use zinder_cipherscan::{
     runtime::{CipherscanConfig, serve_supervised},
 };
 use zinder_core::{BlockHeight, Network, TransactionId, wire::encode_zinder_native_chain_name};
-use zinder_explorer::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
+use zinder_explorer_query::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
+use zinder_explorer_views::{MaterializedViewReplayConfig, MaterializedViewTailer};
+use zinder_explorer_views::{MaterializedViewStore, MaterializedViewStoreOptions};
 use zinder_lightwalletd::LightwalletdGrpcAdapter;
-use zinder_materialized_views::{MaterializedViewStore, MaterializedViewStoreOptions};
-use zinder_materializer::{MaterializedViewReplayConfig, MaterializedViewTailer};
 use zinder_proto::{
     compat::lightwalletd::{self, compact_tx_streamer_client::CompactTxStreamerClient},
     v1::{

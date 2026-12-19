@@ -128,8 +128,8 @@ async fn open_reflection_stream(
 #[tokio::test]
 async fn a_call_open_at_the_drain_deadline_ends_before_serving_generations_are_released()
 -> Result<()> {
-    let runtime = SupervisedRuntime::new("zinder-compat-lightwalletd")
-        .with_grpc_drain_timeout(SHORT_DRAIN_TIMEOUT);
+    let runtime =
+        SupervisedRuntime::new("lightwalletd").with_grpc_drain_timeout(SHORT_DRAIN_TIMEOUT);
     let serving_drained = runtime.serving_drained();
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
@@ -266,8 +266,8 @@ fn supervised_reflection_server_child() -> Result<()> {
 }
 
 async fn serve_reflection_until_terminated() -> Result<()> {
-    let runtime = SupervisedRuntime::new("zinder-compat-lightwalletd")
-        .with_grpc_drain_timeout(SHORT_DRAIN_TIMEOUT);
+    let runtime =
+        SupervisedRuntime::new("lightwalletd").with_grpc_drain_timeout(SHORT_DRAIN_TIMEOUT);
     let _signal = runtime.request_shutdown_on_terminating_signal();
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;

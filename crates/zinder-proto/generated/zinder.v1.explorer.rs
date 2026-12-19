@@ -4142,7 +4142,7 @@ pub mod explorer_query_client {
     )]
     use tonic::codegen::*;
     use tonic::codegen::http::Uri;
-    /// Explorer-shaped read surface served by zinder-explorer.
+    /// Explorer-shaped read surface served by zinder-explorer-query.
     #[derive(Debug, Clone)]
     pub struct ExplorerQueryClient<T> {
         inner: tonic::client::Grpc<T>,
@@ -5847,7 +5847,7 @@ pub mod explorer_query_server {
             tonic::Status,
         >;
     }
-    /// Explorer-shaped read surface served by zinder-explorer.
+    /// Explorer-shaped read surface served by zinder-explorer-query.
     #[derive(Debug)]
     pub struct ExplorerQueryServer<T> {
         inner: Arc<T>,

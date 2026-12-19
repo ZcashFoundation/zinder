@@ -14,7 +14,7 @@ on:
       - "scripts/test-runtime-images.sh"
       - "deploy/docker-compose.tor.yml"
       - "deploy/systemd/**"
-      - "deploy/compat-lightwalletd.nginx.conf"
+      - "deploy/lightwalletd.nginx.conf"
       - "deploy/release-images.json"
       - "deploy/kubernetes/**"
       - "scripts/validate-deployment-admission.sh"

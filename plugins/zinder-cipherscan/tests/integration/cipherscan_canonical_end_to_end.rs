@@ -42,9 +42,9 @@ use zinder_core::{
     TransactionVersion, TransparentInputFact, TransparentOutPoint, TransparentOutputFact,
     UnixTimestampMillis,
 };
-use zinder_explorer::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
-use zinder_materialized_views::MaterializedViewRead;
-use zinder_materialized_views::{
+use zinder_explorer_query::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
+use zinder_explorer_views::MaterializedViewRead;
+use zinder_explorer_views::{
     BlockCommitContext, BlockCommitInput, BlockProductionTimeBackfillCoverage,
     BlockProductionTimeConsumer, BlockProductionTimeRow, CommitmentRootBackfillCoverage,
     CommitmentRootSearchConsumer, ConventionalFeeDistributionBackfillCoverage,
