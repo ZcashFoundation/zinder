@@ -5,9 +5,7 @@ use std::{collections::BTreeMap, process::Command};
 use eyre::{WrapErr as _, ensure};
 use tokio_postgres::{Client, config::Host};
 use zinder_core::{ChainEpoch, SubtreeRootHash, SubtreeRootIndex, TransactionId};
-use zinder_postgres::{
-    CANONICAL_SCHEMA_FORMAT_VERSION_U16, PostgresWalletStore, WALLET_SCHEMA_FORMAT_VERSION_U16,
-};
+use zinder_postgres::{CANONICAL_SCHEMA_FORMAT_VERSION_U16, WALLET_SCHEMA_FORMAT_VERSION_U16};
 use zinder_store::{CanonicalBuildSubtreeRoot, MempoolEvent};
 use zinder_testkit::formats;
 
@@ -176,6 +174,8 @@ async fn seed_chain(env: &PostgresTestEnv) -> Result<PostgresCanonicalWriter> {
         RawBlobRetention::All,
         CanonicalReorgPolicy::new(1)?,
     )?;
+    zinder_postgres::upgrade_canonical_schema(&env.write_pool_config(), activations.network())
+        .await?;
     let mut builder = PostgresCanonicalBuilder::begin_construction(
         env.writer_config("golden", 4, Duration::from_secs(30)),
         plan,
@@ -266,12 +266,8 @@ async fn seed_wallet_schema(
     wallet_schema: &str,
 ) -> Result<()> {
     let wallet_pool = PostgresPoolConfig::new(url.clone(), wallet_schema);
-    PostgresWalletStore::ensure_schema_initialized(
-        &wallet_pool,
-        canonical_schema,
-        Network::ZcashRegtest,
-    )
-    .await?;
+    zinder_postgres::upgrade_wallet_schema(&wallet_pool, canonical_schema, Network::ZcashRegtest)
+        .await?;
     let pq_lock_hash = formats::POST_QUANTUM_LOCK.lock_hash().as_bytes();
     let pq_encoded = match &formats::POST_QUANTUM_LOCK {
         zinder_core::TransparentLock::PostQuantum {

@@ -66,6 +66,38 @@ fn wallet_chain() -> eyre::Result<Vec<TableBackfill>> {
     Ok(vec![step_1, step_2])
 }
 
+async fn assert_upgrade_chain(
+    client: &tokio_postgres::Client,
+    pool: &crate::PostgresPoolConfig,
+    canonical_schema: Option<&str>,
+    steps: &[TableBackfill],
+    target: SchemaVersion,
+) -> eyre::Result<()> {
+    let store = if canonical_schema.is_some() {
+        UpgradedStore::Wallet
+    } else {
+        UpgradedStore::Canonical
+    };
+    assert_eq!(
+        upgrade_with(store, pool, canonical_schema, NETWORK, steps).await?,
+        SchemaUpgrade::Finished(target)
+    );
+    assert_eq!(
+        upgrade_with(store, pool, canonical_schema, NETWORK, steps).await?,
+        SchemaUpgrade::NotNeeded
+    );
+    let schema = &pool.schema_name;
+    let header: i32 = client
+        .query_one(
+            &format!("SELECT schema_version FROM {schema}.store_header_v1 WHERE id = 1"),
+            &[],
+        )
+        .await?
+        .get(0);
+    assert_eq!(header, i32::from(target.get()));
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn pinned_postgres_v1_upgrade_skips_version_chain() -> eyre::Result<()> {
@@ -92,22 +124,7 @@ async fn pinned_postgres_v1_upgrade_skips_version_chain() -> eyre::Result<()> {
     let canonical_cfg =
         crate::PostgresPoolConfig::new(SecretString::from(url.clone()), &canonical_schema);
     let c_steps = canonical_chain()?;
-    assert_eq!(
-        upgrade_with(UpgradedStore::Canonical, &canonical_cfg, NETWORK, &c_steps).await?,
-        SchemaUpgrade::Finished(target)
-    );
-    assert_eq!(
-        upgrade_with(UpgradedStore::Canonical, &canonical_cfg, NETWORK, &c_steps).await?,
-        SchemaUpgrade::NotNeeded
-    );
-    let header: i32 = client
-        .query_one(
-            &format!("SELECT schema_version FROM {canonical_schema}.store_header_v1 WHERE id = 1"),
-            &[],
-        )
-        .await?
-        .get(0);
-    assert_eq!(header, 3);
+    assert_upgrade_chain(&client, &canonical_cfg, None, &c_steps, target).await?;
     let ledger_count: i64 = client
         .query_one(
             &format!(
@@ -122,22 +139,14 @@ async fn pinned_postgres_v1_upgrade_skips_version_chain() -> eyre::Result<()> {
 
     let wallet_cfg = crate::PostgresPoolConfig::new(SecretString::from(url), &wallet_schema);
     let w_steps = wallet_chain()?;
-    assert_eq!(
-        upgrade_with(UpgradedStore::Wallet, &wallet_cfg, NETWORK, &w_steps).await?,
-        SchemaUpgrade::Finished(target)
-    );
-    assert_eq!(
-        upgrade_with(UpgradedStore::Wallet, &wallet_cfg, NETWORK, &w_steps).await?,
-        SchemaUpgrade::NotNeeded
-    );
-    let w_header: i32 = client
-        .query_one(
-            &format!("SELECT schema_version FROM {wallet_schema}.store_header_v1 WHERE id = 1"),
-            &[],
-        )
-        .await?
-        .get(0);
-    assert_eq!(w_header, 3);
+    assert_upgrade_chain(
+        &client,
+        &wallet_cfg,
+        Some(&canonical_schema),
+        &w_steps,
+        target,
+    )
+    .await?;
     let w_copied: i64 = client
         .query_one(
             &format!("SELECT count(*) FROM {wallet_schema}.pinned_settled_copy_again"),
@@ -191,11 +200,11 @@ async fn pinned_postgres_v1_rehearsal_upgrade() -> eyre::Result<()> {
 
     let wallet_cfg = crate::PostgresPoolConfig::new(SecretString::from(url), &wallet_schema);
     assert_eq!(
-        upgrade_wallet_schema(&wallet_cfg, NETWORK).await?,
+        upgrade_wallet_schema(&wallet_cfg, &canonical_schema, NETWORK).await?,
         SchemaUpgrade::Finished(schema_2)
     );
     assert_eq!(
-        upgrade_wallet_schema(&wallet_cfg, NETWORK).await?,
+        upgrade_wallet_schema(&wallet_cfg, &canonical_schema, NETWORK).await?,
         SchemaUpgrade::NotNeeded
     );
 
