@@ -1522,7 +1522,7 @@ trait CompatBackend: SubtreeRootReads + Clone + Send + Sync + 'static {
 
     fn transparent_balance(
         adapter: &LightwalletdGrpcAdapter<Self>,
-        addresses: Vec<String>,
+        request: Request<lightwalletd::AddressList>,
     ) -> impl Future<Output = Result<lightwalletd::Balance, Status>> + Send;
 
     fn transparent_balance_stream(
@@ -1543,7 +1543,7 @@ trait CompatBackend: SubtreeRootReads + Clone + Send + Sync + 'static {
 
     fn address_utxos(
         adapter: &LightwalletdGrpcAdapter<Self>,
-        request: lightwalletd::GetAddressUtxosArg,
+        request: Request<lightwalletd::GetAddressUtxosArg>,
     ) -> impl Future<Output = Result<Response<lightwalletd::GetAddressUtxosReplyList>, Status>> + Send;
 
     fn address_utxos_stream(
@@ -1666,8 +1666,9 @@ where
 
     async fn transparent_balance(
         adapter: &LightwalletdGrpcAdapter<Self>,
-        addresses: Vec<String>,
+        request: Request<lightwalletd::AddressList>,
     ) -> Result<lightwalletd::Balance, Status> {
+        let addresses = request.into_inner().addresses;
         adapter
             .compat_balance(stream::iter(addresses.into_iter().map(Ok)))
             .await
@@ -1717,11 +1718,11 @@ where
 
     async fn address_utxos(
         adapter: &LightwalletdGrpcAdapter<Self>,
-        request: lightwalletd::GetAddressUtxosArg,
+        request: Request<lightwalletd::GetAddressUtxosArg>,
     ) -> Result<Response<lightwalletd::GetAddressUtxosReplyList>, Status> {
         let mut merge = adapter
             .address_utxo_merge(
-                adapter.admit_utxo_request(request)?,
+                adapter.admit_utxo_request(request.into_inner())?,
                 Some(adapter.response_limits.max_address_utxos),
             )
             .await?;
@@ -2017,7 +2018,7 @@ where
         &self,
         request: Request<lightwalletd::AddressList>,
     ) -> Result<Response<lightwalletd::Balance>, Status> {
-        Backend::transparent_balance(self, request.into_inner().addresses)
+        Backend::transparent_balance(self, request)
             .await
             .map(Response::new)
     }
@@ -2092,7 +2093,7 @@ where
         &self,
         request: Request<lightwalletd::GetAddressUtxosArg>,
     ) -> Result<Response<lightwalletd::GetAddressUtxosReplyList>, Status> {
-        Backend::address_utxos(self, request.into_inner()).await
+        Backend::address_utxos(self, request).await
     }
 
     type GetAddressUtxosStreamStream = GrpcStream<lightwalletd::GetAddressUtxosReply>;

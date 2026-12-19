@@ -775,6 +775,12 @@ The public compatibility listener gives each unary method up to 9 seconds to sta
 
 A timed-out `SendTransaction` may already have reached the node. Check transaction status before submitting again. Server-streaming methods and the client-streaming balance method keep their existing deadlines. Their client `grpc-timeout` bounds response start when present.
 
+For forwarded `GetTaddressBalance` and `GetAddressUtxos` calls, admission
+and tip catch-up share the earlier of the configured wait deadline and the
+remaining unary work deadline. This leaves time to return retry guidance
+when slots stay full or the served tip does not catch up. A retry after tip
+catch-up uses the same deadline.
+
 | Method | Server-side wait with default configuration | Client budget |
 | --- | --- | --- |
 | `GetLatestBlock`, `GetLightdInfo`, `GetLatestTreeState` | 9 s unary limit for local reads | 10 s unary in Zingo, Edge, legacy ZODL Android, and the OHTTP gateway. 30 s in Slipstream |

@@ -933,6 +933,57 @@ async fn utxo_and_balance_refuse_immediately_when_forwarded_read_wait_is_zero() 
 }
 
 #[tokio::test]
+async fn unary_utxo_and_balance_report_tip_mismatch_before_the_client_deadline() -> Result<()> {
+    let fixture = CatchUpFixture::new(
+        default_tip_wait(Duration::from_secs(10)),
+        ForwardedReadLimit::default(),
+    )?;
+    with_served_view_client(fixture.adapter.clone(), async |mut client| {
+        let mut utxos = utxo_request();
+        utxos.set_timeout(Duration::from_secs(1));
+        served_tip_mismatch(client.get_address_utxos(utxos).await)?;
+
+        let mut balance = balance_request();
+        balance.set_timeout(Duration::from_secs(1));
+        served_tip_mismatch(client.get_taddress_balance(balance).await)?;
+        Ok(())
+    })
+    .await?;
+    assert_eq!(fixture.utxo_calls()?, 2);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn unary_utxo_response_wait_uses_the_earlier_admission_or_request_deadline() -> Result<()> {
+    let kind = ForwardedResponseKind::UtxoResponse;
+    let config = ForwardedReadConfig::resolve(None, Some(2_000), None, None)?.with_response_limit(
+        kind,
+        NonZeroU32::MIN,
+        1,
+    );
+    let reads = ForwardedReadLimit::new(config);
+    let fixture = CatchUpFixture::new(default_tip_wait(Duration::ZERO), reads.clone())?;
+    let _occupied = reads.admit_response(kind, reads.deadline()).await?;
+
+    for (timeout, expected) in [(1, Duration::from_millis(700)), (5, Duration::from_secs(2))] {
+        let mut request = utxo_request();
+        request.set_timeout(Duration::from_secs(timeout));
+        let start = tokio::time::Instant::now();
+        let status = fixture
+            .adapter
+            .get_address_utxos(request)
+            .await
+            .err()
+            .ok_or_else(|| eyre!("a lookup bypassed the occupied slot"))?;
+        refused_for_admission(&status);
+        assert!(status.metadata().contains_key("grpc-retry-pushback-ms"));
+        assert_eq!(start.elapsed(), expected);
+    }
+    assert_eq!(fixture.utxo_calls()?, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn utxo_and_balance_catch_up_within_tip_wait_and_retry_once() -> Result<()> {
     let fixture = CatchUpFixture::new(
         default_tip_wait(Duration::from_secs(3)),
