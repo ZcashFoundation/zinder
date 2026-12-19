@@ -30,57 +30,16 @@ This image runs as non-root UID/GID `10001:10001` on `gcr.io/distroless/cc-debia
 
 ## Configure the container
 
-Attach one persistent volume at `/var/lib/zinder`, sized per [Size your host](deploying.md#step-3-size-your-host), with at least 8 GB of RAM. The platform memory limit also covers the page cache charged for settled-segment reads. Allow headroom for the other roles sharing the container.
+Attach one persistent volume at `/var/lib/zinder`, sized per [Size your host](deploying.md#step-3-size-your-host), with at least 8 GB of RAM (covering page cache charged for settled-segment reads plus headroom for all roles sharing the container).
 
-### Required variables
+See [Environment variables](../reference/configuration.md#environment-variables) for the complete `ZINDER_*` reference. For a single-volume container, set:
 
-| Variable | Value |
-| --- | --- |
-| `ZINDER_NETWORK__NAME` | `zcash-mainnet` or `zcash-testnet` |
-| `ZINDER_NODE__JSON_RPC_ADDR` | Node JSON-RPC URL, e.g. `http://zebra.railway.internal:18232` |
-| `ZINDER_NODE__AUTH__METHOD` | `cookie` (or `basic` / `none`) |
-| `ZINDER_NODE__AUTH__COOKIE` | Inline `user:password` cookie string (or `ZINDER_NODE__AUTH__PATH` for mounted files) |
+- **Required:** `ZINDER_NETWORK__NAME`, `ZINDER_NODE__JSON_RPC_ADDR`, `ZINDER_NODE__AUTH__METHOD` (`cookie`, `basic`, or `none`), and `ZINDER_NODE__AUTH__COOKIE` (or `ZINDER_NODE__AUTH__PATH`).
+- **Off-loopback binding:** `ZINDER_OPS__LISTEN_ADDR=[::]:9108`, `ZINDER_QUERY__LISTEN_ADDR=[::]:9102`, `ZINDER_LIGHTWALLETD__LISTEN_ADDR=[::]:9067`, and `ZINDER_SECURITY__ALLOW_PUBLIC_BIND=true` (plus `ZINDER_EXPLORER_QUERY__LISTEN_ADDR=[::]:9068` and `ZINDER_CIPHERSCAN__LISTEN_ADDR=[::]:9070` for `--preset explorer`).
+- **Common optional overrides:** `ZINDER_DEPLOYMENT__PRESET` (`light-wallet`, default `wallet`, or `explorer`), `ZINDER_STORAGE__FULL_BLOCKS=true` (fresh stores only), `ZINDER_STORAGE__DATA_DIR` (default `/var/lib/zinder`), `ZINDER_NODE__INDEXER_GRPC_ADDR`, `ZINDER_INGEST__SOURCE`, and `RUST_LOG` (default `info`).
+- **Indexer mTLS and fallbacks:** Use `ZINDER_NODE__INDEXER_TLS__*_PATH` or inline `*_PEM` variables for `https://` indexer gRPC endpoints, and configure fallbacks starting at `ZINDER_NODE_FALLBACKS__1__*` (remember `BROADCAST_TIMEOUT_SECS` is not inherited from `[node]`; see [node endpoint failover](../architecture/chain-ingestion.md#node-endpoint-failover)).
 
-Set `ZINDER_OPS__LISTEN_ADDR=[::]:9108`, `ZINDER_QUERY__LISTEN_ADDR=[::]:9102`, `ZINDER_LIGHTWALLETD__LISTEN_ADDR=[::]:9067`, and `ZINDER_SECURITY__ALLOW_PUBLIC_BIND=true` (plus `ZINDER_EXPLORER_QUERY__LISTEN_ADDR=[::]:9068` and `ZINDER_CIPHERSCAN__LISTEN_ADDR=[::]:9070` for `--preset explorer`) when platform health probes or private networking reach listeners off container loopback.
-
-### Optional variables
-
-| Variable | Effect |
-| --- | --- |
-| `ZINDER_DEPLOYMENT__PRESET` | Preset (`light-wallet`, `wallet` default, or `explorer`; also selectable via `--preset`). |
-| `ZINDER_STORAGE__FULL_BLOCKS` | Set `true` (or pass `--full-blocks`) to retain all raw blocks and transactions locally (`raw_blob_policy = "all"`). |
-| `ZINDER_STORAGE__DATA_DIR` | Root persistent storage directory (defaults to `/var/lib/zinder`), from which canonical, wallet, secondary, checkpoint, and explorer paths derive. |
-| `ZINDER_NODE__INDEXER_GRPC_ADDR` | Optional node indexer gRPC URL (`http://...` or `https://...` for mTLS); falls back to JSON-RPC mempool polling when unset. |
-| `ZINDER_INGEST__SOURCE` | `zebra-json-rpc` (default) or `zebra-indexer-grpc`. |
-| `RUST_LOG` | Log filter (default `info`; unparseable values stop startup). |
-
-On hosts with fewer than 8 logical CPUs, also check [First sync on fewer than 8 logical CPUs](bulk-catchup-resource-tuning.md#first-sync-on-fewer-than-8-logical-cpus). To retain local raw block and transaction bytes, pass `--full-blocks` (`ZINDER_STORAGE__FULL_BLOCKS=true`, which sets `raw_blob_policy = "all"`) on fresh storage.
-
-### Indexer TLS
-
-For mTLS (such as Zakura off loopback), set `ZINDER_NODE__INDEXER_GRPC_ADDR` to `https://...` and either mount PEM files (`*_PATH`) or pass multi-line inline PEM env vars (`*_PEM`) natively supported by Zinder:
-
-| Item | Path variable | Inline PEM variable |
-| --- | --- | --- |
-| CA verifying node (omit for system roots) | `ZINDER_NODE__INDEXER_TLS__CA_CERT_PATH` | `ZINDER_NODE__INDEXER_TLS__CA_CERT_PEM` |
-| Client certificate chain | `ZINDER_NODE__INDEXER_TLS__CLIENT_CERT_PATH` | `ZINDER_NODE__INDEXER_TLS__CLIENT_CERT_PEM` |
-| Client private key | `ZINDER_NODE__INDEXER_TLS__CLIENT_KEY_PATH` | `ZINDER_NODE__INDEXER_TLS__CLIENT_KEY_PEM` |
-
-Set `ZINDER_NODE__INDEXER_TLS__SERVER_NAME` if the node certificate names another host. Rotate inline PEM secrets by updating variables and redeploying.
-
-### Fallback node endpoints
-
-Configure fallbacks starting at position `1` ([node endpoint failover](../architecture/chain-ingestion.md#node-endpoint-failover)):
-
-| Variable | Value |
-| --- | --- |
-| `ZINDER_NODE_FALLBACKS__1__JSON_RPC_ADDR` | `http://zakura.railway.internal:18232` |
-| `ZINDER_NODE_FALLBACKS__1__AUTH__METHOD` | `cookie` |
-| `ZINDER_NODE_FALLBACKS__1__AUTH__COOKIE` | Fallback node cookie |
-| `ZINDER_NODE_FALLBACKS__1__INDEXER_GRPC_ADDR` | Fallback indexer gRPC URL |
-| `ZINDER_NODE_FALLBACKS__1__BROADCAST_TIMEOUT_SECS` | `7` (not inherited from `[node]`) |
-
-Indexer TLS variables follow the same prefix (for example, `ZINDER_NODE_FALLBACKS__1__INDEXER_TLS__CLIENT_KEY_PEM`).
+On hosts with fewer than 8 logical CPUs, also check [First sync on fewer than 8 logical CPUs](bulk-catchup-resource-tuning.md#first-sync-on-fewer-than-8-logical-cpus).
 
 ## Ports
 

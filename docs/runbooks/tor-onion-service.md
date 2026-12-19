@@ -231,63 +231,13 @@ fetching only interesting full transactions leaks information.
 [ZIP 315](https://zips.z.cash/zip-0315) covers wallet practices for transparent
 addresses.
 
-With the default `wallet` preset, Zinder stores chain history without raw
-transaction bodies. On a cache miss, it forwards transaction IDs to the
-configured upstream node to fetch mined bodies for `GetTransaction`, the
-compatibility transparent history calls, and native `Transaction` when it
-fetches mined bytes. Compatibility history selects matching IDs locally from
-the requested address and range. See [Node-forwarded reads](../reference/lightwalletd-compatibility.md#node-forwarded-reads).
+With the default `wallet` preset, Zinder omits raw transaction bodies and forwards mined body lookups to the upstream node on a miss ([Node-forwarded reads](../reference/lightwalletd-compatibility.md#node-forwarded-reads)). To keep those lookups inside your infrastructure, run your own upstream nodes (including fallbacks) or enable `ZINDER_STORAGE__FULL_BLOCKS=true` on a fresh store ([Deployment profiles](../reference/configuration.md#deployment-profiles)).
 
-To keep those lookups within your own infrastructure, use upstream nodes you
-operate, including any fallbacks. If you use a third-party node, set
-`ZINDER_STORAGE__FULL_BLOCKS=true` in your Compose runtime `zinder.env` file and build a store
-that retains the transaction bodies. Zinder can then serve those mined reads
-locally. Changing retention requires a new store. See [Configuration](../reference/configuration.md#deployment-profiles).
-
-### CompactTxStreamer
-
-Availability depends on the [compatibility serving mode](../reference/lightwalletd-compatibility.md).
-
-| RPC | What the operator learns and how to reduce disclosure |
-| --- | --- |
-| `GetLightdInfo`, `GetLatestBlock`, `GetLatestTreeState`, `GetStandardFee`, `GetMempoolStream` | General reads with no wallet-specific selector. Polling cadence and stream duration can identify usage patterns. |
-| `GetBlock`, `GetBlockNullifiers`, `GetTreeState` | Selected block height or hash, which can indicate a birthday, checkpoint, or block of interest. Prefer shared checkpoints and scan wider ranges locally. |
-| `GetBlockRange`, `GetBlockRangeNullifiers` | Inclusive height range, direction, and pool selection. Nullifier ranges request shielded data by block, without naming wallet nullifiers. Use contiguous shared scan ranges and match locally. |
-| `GetSubtreeRoots` | Shielded protocol, start index, and entry limit. The starting index can reveal sync progress. |
-| `GetMempoolTx` | Transaction-ID suffix exclusions and pool selection. Exclusions disclose what the client is filtering out and can help link polls. Omit exclusions when feasible and filter locally. |
-| `GetTransaction` | One transaction ID, including during pending checks. Download all transactions in the relevant block where feasible or use a local indexer with local transaction bodies or an upstream node you operate. |
-| `GetTaddressTxids`, `GetTaddressTransactions` | Transparent address and height range. Both aliases stream raw transactions and can forward matching IDs for the bodies. Scan chain data locally or use a local indexer that keeps body lookups within your infrastructure. |
-| `GetTaddressBalance`, `GetTaddressBalanceStream`, `GetAddressUtxos`, `GetAddressUtxosStream` | Transparent addresses grouped within one request or stream. UTXO requests also reveal a height floor and result limit. Use your own indexer or scan locally. |
-| `SendTransaction` | Full serialized transaction and submission time. Zinder forwards it to the configured node. Broadcast via your own node to avoid disclosing origination to a third-party wallet indexer. Node peers can still correlate propagation. |
-| `Ping` | Requested test delay. Refused by default. Keep it disabled on wallet deployments. |
-
-### ChainIndex and WalletIndex
-
-See the [native method availability](../reference/capabilities.md#native-index-capabilities).
-
-| RPC | What the operator learns and how to reduce disclosure |
-| --- | --- |
-| `ServerInfo`, `NetworkUpgradeActivations` | General reads with no wallet-specific selector. |
-| `VisibleTipBlock`, `SettledTipBlock`, `LatestTreeStateCheckpoint` | General reads, with an optional epoch pin that can link related calls. |
-| `BlockIdBySelector`, `BlockHeaderBySelector` | Selected block height or hash and any epoch pin. A targeted read can reveal a block of interest. |
-| `CompactBlock`, `CompactBlocksInRange`, `FullBlock`, `FullBlocksInRange`, `TreeStateAtHeight` | Block height or range and any epoch pin. Prefer shared checkpoints and contiguous ranges, and match locally. Full blocks require retained block blobs. |
-| `SubtreeRoots` | Shielded protocol, starting index, entry limit, and any epoch pin. |
-| `MempoolSnapshot`, `MempoolEvents` | A page limit or start position, including cursors that link pages or resumed streams. These methods carry no address or transaction-ID filter. |
-| `ChainEvents` | Stream family and start or resume position. |
-| `TransparentAddressChainEvents` | Stream family, start or resume position, and every selected transparent address and their grouping. Use unfiltered `ChainEvents` and match locally. |
-| `Transaction` | One transaction ID and any epoch pin, even when the response carries only status. If you need mined bytes, keep the body lookup within your infrastructure. |
-| `TransparentAddressUnspentOutputs` | One transparent address, post-quantum lookup string, or lock hash, a minimum mined height, and an optional epoch pin (`at_visible_tip`). A lock hash can be matched against public scripts and post-quantum keys. Use your own indexer or scan locally. |
-| `TransparentAddressTxIdsInRange` | One transparent address, post-quantum lookup string, or lock hash, inclusive height bounds, a page limit, and an optional cursor. The cursor can link resumed calls, and the request has no explicit epoch field. Use your own indexer or scan locally. |
-| `TransparentOutpointSpendStatus` | Exact transaction IDs and output indices, co-queried outpoints, and any epoch pin. Use your own indexer or track spends locally. |
-| `BroadcastTransaction` | Full serialized transaction and submission time, as with `SendTransaction`. Use your own node to avoid third-party origination disclosure. |
-| `ChainValuePoolsAtTip` | General read with no wallet-specific selector. |
+For per-method surfaces and selectors, see [lightwalletd compatibility](../reference/lightwalletd-compatibility.md) and [Native index capabilities](../reference/capabilities.md#native-index-capabilities). High-disclosure calls are transparent address lookups, single-transaction lookups (`GetTransaction`, `Transaction`), mempool suffix exclusions (`GetMempoolTx`), and broadcasts (`SendTransaction`, `BroadcastTransaction`).
 
 [Oblivious HTTP (OHTTP)](https://www.rfc-editor.org/rfc/rfc9458.html#section-6)
 can separate client addressing at a relay from request contents at a gateway
 when they do not collude. The gateway still sees selectors. Private
 information retrieval (PIR) can hide a selected record from a
 [separate private query server](private-wallet-lookup.md). Configure
-that connection independently of this onion service. Self-hosting gives
-you control over the indexer.
-Third-party nodes can still see the requests Zinder forwards to them, and
-public chain data and network broadcast observations remain visible.
+that connection independently of this onion service. See [What the server can see](../reference/wallet-privacy.md) for the full comparison.

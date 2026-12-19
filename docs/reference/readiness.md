@@ -144,28 +144,17 @@ For a role started with `zinder run`, pass its [operations port](../runbooks/dep
 
 If you use `zinder run query healthcheck` or another role’s built-in probe, it defaults to that role’s port and `/readyz`. Pass `--path /healthz` for liveness.
 
-- The probe reads only `[ops] listen_addr` from the config file. It skips a
-  file that is missing, unreadable, or not TOML.
-- It ignores `--ops-listen-addr`. Pass a non-default address with `--addr`.
-- An unspecified host probes loopback. `0.0.0.0` probes `127.0.0.1`, and
-  `[::]` probes `[::1]`, then `127.0.0.1`.
-- An empty address disables the endpoint, so the probe fails without
-  connecting.
-- The whole probe takes at most 3 seconds, below the 5-second timeout of the
-  image and Compose healthchecks.
+- Only `[ops] listen_addr` is read from `--config` (missing, unreadable, or
+  non-TOML files are skipped); `--ops-listen-addr` is ignored, so pass a
+  non-default address with `--addr`.
+- Unspecified hosts probe loopback (`0.0.0.0` -> `127.0.0.1`; `[::]` ->
+  `[::1]`, then `127.0.0.1`). Empty addresses fail without connecting.
+- The probe times out after 3 seconds.
 
-In `deploy/docker-compose.yml`, `zinder-index` probes `/readyz` on port
-`9105`. `docker compose up -d` waits for the index to report ready before
-starting `zinder-serve`. `DEPLOY_INDEX_HEALTH_START_PERIOD` sets how long
-Docker ignores failed probes during first startup. It defaults to 24 hours
-to allow for store construction. See [Deploying Zinder](../runbooks/deploying.md#quickstart-with-docker-compose).
-
-`zinder-serve` probes `/healthz` on port `9108`. Before routing client
-traffic, check the reader's `/readyz` with
-`zinder healthcheck --ready --addr 127.0.0.1:9108` or use
-`grpc.health.v1.Health`. The OCI image's default health check probes
-`/healthz`. Kubernetes readiness probes query `/readyz` on port `9108`.
-See [Deploying the single-volume container](../runbooks/deploying-single-volume.md).
+In `deploy/docker-compose.yml`, `zinder-index` probes `/readyz` on `9105`
+(with `DEPLOY_INDEX_HEALTH_START_PERIOD` defaulting to 24 h) and `zinder-serve`
+probes `/healthz` on `9108`. Kubernetes probes `/readyz` on `9108`; see
+[single-volume deployment](../runbooks/deploying-single-volume.md).
 
 ## gRPC health
 
@@ -226,10 +215,9 @@ without another message.
 
 ### Probe a lightwalletd Pod
 
-For a standalone `zinder run lightwalletd` process on Mainnet, probe the
-plaintext gRPC listener on `9067` for readiness and the HTTP operations
-listener on `9107` for liveness. Both listeners must be reachable from the
-kubelet at the Pod IP. Keep the operations port private.
+Probe standalone `zinder run lightwalletd` readiness via gRPC on `9067` (leave
+`service` empty to check the whole listener) and liveness via HTTP `/healthz`
+on `9107` (keep `9107` private):
 
 ```yaml
 readinessProbe:
@@ -242,18 +230,10 @@ livenessProbe:
     port: 9107
 ```
 
-Leaving `service` empty checks the whole listener. A failed readiness check
-takes the Pod out of rotation while the process catches up. Keep liveness
-on `/healthz` so a long sync won’t restart the Pod.
-
-With reflection enabled, forward port `9067` to your machine and run the same check with `grpcurl`.
-
-```bash
-grpcurl -plaintext -d '{}' 127.0.0.1:9067 grpc.health.v1.Health/Check
-```
-
-For `zinder serve`, use the [StatefulSet probes](../runbooks/deploying-single-volume.md#kubernetes-statefulset).
-They check the supervisor on `9108` for the combined status of all required roles.
+With reflection enabled, test locally with
+`grpcurl -plaintext -d '{}' 127.0.0.1:9067 grpc.health.v1.Health/Check`. For
+`zinder serve`, use the
+[StatefulSet probes](../runbooks/deploying-single-volume.md#kubernetes-statefulset).
 
 ## Readiness causes
 
@@ -319,365 +299,181 @@ refusal outranks the damage, which ingest still logs and reports to readers.
 
 ## Per-runtime readiness
 
+Cause definitions and remedies live in [Readiness causes](#readiness-causes);
+the sections below note only runtime-specific triggers and transitions.
+
 ### Ingest
 
-Ingest is ready when its store is within `ingest.follow.lag_threshold_blocks`
-of the node's tip and its mempool owner has loaded a snapshot at that tip. A
-new block does not withdraw readiness: the mempool owner keeps the previous
-snapshot for up to 30 seconds while it loads the next one.
+Ingest is ready within `ingest.follow.lag_threshold_blocks` of the node's tip
+with a mempool snapshot at that tip (a new block retains the previous snapshot
+for up to 30 seconds).
 
-| Cause | When |
-| --- | --- |
-| `starting` | Until startup finishes. With `node.health.addr` set, also until the first successful health probe. |
-| `storage_unavailable` | Ingest retries while PostgreSQL is unreachable, the schema awaits initialization or migration, or a concurrent change interrupts the check. [Check the writer log](../runbooks/shared-index.md#recover-a-stopped-writer). |
-| `syncing` | During fresh construction, while trailing the node, when the certified mempool snapshot trails the tip for 30 seconds, or when a replacement has waited 30 seconds for certification. |
-| `node_unavailable` | The active node fails. During following, ingest keeps its state and retries. During construction, see the failover conditions below. |
-| `upstream_not_ready` | The `[node.health]` probe reports the node not synchronized. |
-| `node_capability_missing` | At startup, the node lacks a required method, or it prunes and no READY store exists to follow. Ingest exits. |
-| `node_retained_history_insufficient` | At startup, the only configured node prunes past the store's recovery floor or reports no verifiable horizon, and ingest exits. While following, the active node's horizon passes the floor, becomes unverifiable, or stops being reported. Ingest checks it once `[node.health].poll_interval` (30 seconds by default) has passed and work in flight finishes, after every endpoint switch and failed read, and right before every commit of a pruned node; a commit from an archive node reuses an answer sent less than one interval ago. During the hold it commits no chain updates, keeps applying control-plane commands, mempool and maintenance writes included, and resumes when a sample finds the floor covered, as [ADR-0007](../adrs/0007-node-failure-recovery-and-transport-policy.md) decision 11 records. Its readers keep serving the frozen view; after a restart they refuse traffic with `canonical_tip_unconfirmed` until the follower confirms the fence on a qualifying node. |
-| `reorg_window_exceeded` | A reorg was deeper than the window. Only shutdown replaces it. PostgreSQL keeps the record across writer restarts and lease terms until a writer confirms the stored tip or commits a valid replacement within the window. See [Chain ingestion](../architecture/chain-ingestion.md#reorgs-and-the-reorg-window). |
-| `upgrade_not_decodable` | Ingest holds below the first block of a network upgrade this release cannot decode. `/readyz` stays 200 while this is the cause. The held block stays in writer status during a node outage or sync wait. PostgreSQL keeps the record across writer restarts and lease terms. See [Chain ingestion](../architecture/chain-ingestion.md#blocks-this-release-cannot-decode) for when the writer clears it. |
-| `canonical_store_damaged` | The tree-state verification pass found a damaged checkpoint row, logged as `tree_state_verification_mismatch`. Ingest keeps following but stays not ready until it stops. Every `CanonicalControl.WriterStatus` answer reports the damage, so readers refuse traffic on their next refresh. After a restart, writer status reports the recorded damage from its first answer, and ingest reports this cause again once the verification pass confirms it, which it checks as soon as the store is published. A verification record ingest cannot read is damage without a height until a full verification cycle passes. On PostgreSQL, readers learn the damage from the store's verification record instead of writer status. Rebuild the canonical store. See [Chain ingestion](../architecture/chain-ingestion.md#tree-state-verification). |
-
-During fresh construction, `/readyz` stays `not_ready` (`503`) with
-`phase: "bulk_catchup"` and `cause: { "syncing": { "lag_blocks": ... } }`:
-
-- While resolving the construction range from the node, `current_height`,
-  `target_height`, and `cause.syncing.lag_blocks` are absent or `null`.
-- Once the fixed build tip is resolved, `target_height` holds that build tip,
-  `current_height` starts at the build predecessor height (`0` for a genesis
-  build, or the configured checkpoint height), and `lag_blocks` starts at
-  `target_height - current_height`.
-- As block loading stages blocks into the builder, ingest updates
-  `current_height`, `lag_blocks`, and `zinder_readiness_sync_lag_blocks` at a
-  bounded cadence until `current_height` reaches `target_height` and
-  `lag_blocks` reaches `0`.
-- If construction switches endpoints, `active_node.position` changes and
-  `target_height` retains the fixed build tip. Check `node_endpoint_skipped`
-  for refusals such as `build_tip_mismatch` and `pruned`. See
-  [Node endpoint failover](../architecture/chain-ingestion.md#node-endpoint-failover).
-- Ingest stays `not_ready` in `bulk_catchup` through subtree verification,
-  baseline publication, and store installation, then transitions to
-  `following_tip`. See [Fresh construction](metrics.md#fresh-construction) for
-  the matching Prometheus gauges.
-
-While ingest follows the node, its `/readyz` can include the optional field
-`cause.syncing.wait_reason`. It has two values.
-
-- `mempool_hydration_at_tip` means canonical ingest has reached the node's
-  tip and is waiting for a mempool snapshot there.
-- `canonical_progress` means the current iteration is checking or advancing
-  the canonical chain, including preparing the next block. The last reported
-  heights can still match during preparation.
-
-`IngestControl.WriterStatus` reports `upstream_not_ready` when the latest
-health probe says the node is syncing, even while ingest's own `/readyz`
-shows `syncing`. If a later probe fails to obtain a health response, its
-input becomes `node_unavailable` and writer status clears `upstream_not_ready`.
-While following, ingest keeps retrying until a node synchronizes.
-With fallback nodes, a switch resets the probe's input to `starting` until
-the first successful observation of the new endpoint. See
-[Chain ingestion](../architecture/chain-ingestion.md#node-endpoint-failover).
+- **Startup & construction:** `starting` holds until startup and any first
+  `node.health.addr` probe finish; `node_capability_missing` exits at startup
+  if a required method is absent or a pruned node backs a fresh store.
+  Fresh construction stays `not_ready` (`phase: "bulk_catchup"`,
+  `cause.syncing.lag_blocks`) until publication and installation, switching
+  `active_node.position` on failover while keeping the fixed build tip.
+- **Following waits:** `cause.syncing.wait_reason` distinguishes
+  `mempool_hydration_at_tip` from `canonical_progress`. `storage_unavailable`
+  retries while PostgreSQL awaits schema initialization or migration
+  ([recover a stopped writer](../runbooks/shared-index.md#recover-a-stopped-writer)).
+- **Node history & halts:** On pruned followers, `node_retained_history_insufficient`
+  holds without committing chain updates (re-checked every
+  `[node.health].poll_interval`, default 30 s, and before pruned-node commits;
+  [ADR-0007](../adrs/0007-node-failure-recovery-and-transport-policy.md)
+  decision 11). `reorg_window_exceeded`, `upgrade_not_decodable`, and
+  `canonical_store_damaged` behave as in [Readiness causes](#readiness-causes)
+  and [Chain ingestion](../architecture/chain-ingestion.md#reorgs-and-the-reorg-window);
+  on PostgreSQL, halts and holds persist across restarts and lease terms, and
+  readers learn damage from the store record rather than writer status.
+- **Writer status:** `IngestControl.WriterStatus` reports `upstream_not_ready`
+  while the health probe reports syncing (even when ingest `/readyz` shows
+  `syncing`); an endpoint switch resets the probe to `starting`.
 
 ### Projector
 
-The projector is ready after it has opened or built the wallet store and is
-following the canonical store at a position the writer attests.
-
-| Cause | When |
-| --- | --- |
-| `ready` | Also while the wallet trails the writer, as long as it applies a block at least every 30 seconds and has trailed for less than 2 minutes. |
-| `syncing` | Building the wallet, or trailing past either bound above. |
-| `storage_unavailable` | On PostgreSQL, `postgres_wallet_schema_waiting` means the projector is waiting for the owner to [initialize or upgrade the wallet schema](../runbooks/shared-index.md#initialize-postgresql-as-the-schema-owner) with `--preset wallet`. |
-| `replica_lagging` | Its canonical copy could not reach the writer's state within `wallet_projector.fence_convergence_timeout_seconds`. It keeps retrying and does not exit. |
-| `writer_status_unavailable` | The writer did not answer during that attempt, or refused every status read as busy (`RESOURCE_EXHAUSTED`), as it can while it admits its store. It keeps retrying and does not exit. |
-| `wallet_transition_limit_exceeded` | Parked on an oversized update, until a restart with a larger limit or a later reorg that changes the update. |
-
-The heights the projector reports are the wallet's, not the canonical
-store's. A parked projector stops wallet updates, so wallet-serving readers
-fall behind and stop serving once their staleness ceiling passes. The
-projector keeps following a writer that reports damage in its store, as it
-follows a parked writer's fence; only the wallet-serving readers refuse
-traffic over it.
+The projector reports its own wallet heights and stays `ready` while trailing
+if it applies a block at least every 30 seconds and has trailed for under
+2 minutes; otherwise it reports `syncing`. On PostgreSQL,
+`postgres_wallet_schema_waiting` under `storage_unavailable` waits for owner
+provisioning with `--preset wallet`. `replica_lagging` and
+`writer_status_unavailable` retry without exiting.
+`wallet_transition_limit_exceeded` parks the projector until restart with a
+higher limit (or a reorg that changes the update); it still follows a damaged
+canonical store so only readers withdraw.
 
 ### Materializer
 
-`explorer-materializer` is ready once it holds the view store primary and has
-admitted the store's view manifest. View lag is reported in the view status
-record and in metrics, not as a readiness cause.
-
-| Cause | When |
-| --- | --- |
-| `storage_unavailable` | Waiting for the canonical writer to publish a ready store. |
-| `ready` | Also while the views trail the canonical tip, and while view work pauses because the writer is not following the tip, memory is short, or the volume is below `explorer_materializer.min_free_bytes`. |
-| `cursor_at_risk` | Ready, with a warning: a view cursor has not advanced for `retention.cursor_at_risk_warning_hours`. |
-
-A materializer that cannot open the view store, or that finds a canonical store
-whose history does not start at height 1, exits with an error. A unified
-supervisor (`zinder index` or `zinder serve`) restarts the exited
-materializer without stopping the other roles, and its `/readyz` never
-requires the materializer. A materializer that keeps failing stays down after
-5 restarts in a row. A materializer whose block replay stopped on an interrupted
-transition stays `ready` and reports the stop in
-`zinder_materialized_view_replay_stopped`.
+`explorer-materializer` reports `ready` once it holds the view primary and
+admits its manifest (view lag and stopped replay appear in
+`zinder_materialized_view_replay_stopped`, not `/readyz`); `storage_unavailable`
+waits for a ready canonical store, and `cursor_at_risk` warns without blocking.
+If it cannot open the view store or the canonical store does not start at
+height 1, it exits; the supervisor restarts it independently up to 5 times in
+a row and never gates `/readyz` on it.
 
 ### Wallet-serving readers
 
-`query` and `lightwalletd` in wallet mode serve from a
-published pair of read-only store copies: one canonical and one wallet.
-Before publishing a pair, the reader checks it against the writer's private
-status RPC. The pair decides readiness once the reader has observed its node
-at startup, as [Warming the node at startup](#warming-the-node-at-startup)
-describes. The reasons are recorded in
-[ADR-0016](../adrs/0016-wallet-serving-readiness.md).
+`query` and wallet-mode `lightwalletd` serve from a writer-attested pair of
+canonical and wallet copies ([ADR-0016](../adrs/0016-wallet-serving-readiness.md));
+checkpoint coverage is reported separately in
+`zinder_ingest_tree_state_densification_complete`
+([Ingest metrics](metrics.md#following-the-chain)).
 
-Checkpoint coverage is independent of READY and is reported by
-`zinder_ingest_tree_state_densification_complete` on the `/metrics` endpoint
-of `zinder serve` in single-volume deployments or `zinder index` in split
-deployments. [Ingest metrics](metrics.md#following-the-chain)
-
-| Cause | When |
-| --- | --- |
-| `starting` | Before the first pair is published, and until the node probe's first observation ends. |
-| `ready` | The published pair matches what the writer attests. |
-| `serving_pair_stale` | A refresh fails for a transient reason, such as lag, a status-RPC outage, or a store file compacted away. Traffic continues until `storage.serving_pair_staleness_ceiling_ms` (5 minutes by default) passes since the last attestation. The reader refreshes at least every half ceiling, even if `storage.secondary_catchup_interval_ms` is longer, so a writer that answers attests it again first. Traffic stops when the ceiling passes, even while a status read is still waiting for the writer. |
-| `writer_status_unavailable`, `replica_lagging` | The ceiling passed. A stale view that trailed the writer reports `replica_lagging`; otherwise `writer_status_unavailable` holds until a refresh's own cause takes over. Traffic stops. |
-| `canonical_store_damaged` | Ingest reports damage in the canonical store. Traffic stops at the first writer status that reports it, including one read while a replacement pair converges, with no staleness allowance, and stays stopped through a writer-status outage until ingest reports no damage. New requests fail with `SERVICE_NOT_READY`. |
-| `canonical_tip_unconfirmed` | Ingest restarted and has not confirmed its tip. |
-| `reorg_window_exceeded` | Ingest is parked. New requests fail with `REORG_WINDOW_EXCEEDED` and open event streams end. |
-| `upgrade_not_decodable` | Ingest holds below a block it cannot decode. Traffic continues on the held chain view, except the [calls that answer with the chain tip](#upgrade-not-decodable). The reader keeps the hold through a writer-status outage. When the node reorganized away from ingest's tip onto a branch whose first replacement block ingest cannot decode, ingest still reports `upgrade_not_decodable`, but its writer status marks the tip unconfirmed, so readers report `canonical_tip_unconfirmed` and refuse traffic. |
-| `storage_unavailable`, `schema_mismatch` | Fail closed at once, as does a writer fence that disagrees with the pair. |
-
-`storage.secondary_replica_lag_threshold_chain_epochs` (4 by default) decides
-when lag becomes a reported warning; there is no hard block-lag readiness
-withdrawal bound. Withdrawing readiness once a reader trails the writer by a
-block count would pull every reader sharing that store out of rotation at once
-when the projector lags briefly, causing cluster-wide `503`/`NOT_SERVING`
-flaps. Skew between readers does not affect readiness, because `TipWait`
-answers a request for a height just past a reader's tip. It does affect
-wallets that compare answers across calls, so route wallet traffic to readers
-by connection, as
-[Route each wallet connection to one reader](../architecture/service-operations.md#route-each-wallet-connection-to-one-reader)
-describes. The staleness ceiling (`storage.serving_pair_staleness_ceiling_ms`)
-alone decides when traffic stops. When the reader refuses traffic, new gRPC
-calls fail with `UNAVAILABLE`, `SERVICE_NOT_READY`, and the cause in
-`ErrorInfo.metadata["readiness_cause"]`.
+- **Pair freshness:** `serving_pair_stale` keeps serving until
+  `storage.serving_pair_staleness_ceiling_ms` (default 5 min; readers refresh
+  at least every half ceiling), then transitions to `replica_lagging` or
+  `writer_status_unavailable` and stops traffic. There is no hard block-lag
+  withdrawal bound (`storage.secondary_replica_lag_threshold_chain_epochs`,
+  default 4, only warns); route wallets by connection to avoid skew
+  ([service operations](../architecture/service-operations.md#route-each-wallet-connection-to-one-reader)).
+- **Immediate withdrawal:** `canonical_store_damaged` withdraws on the first
+  writer status reporting damage (no staleness allowance) and stays stopped
+  through status outages; `canonical_tip_unconfirmed`, `reorg_window_exceeded`,
+  `storage_unavailable`, and `schema_mismatch` fail closed immediately (new
+  calls return `UNAVAILABLE`/`SERVICE_NOT_READY` with `readiness_cause`).
+  `upgrade_not_decodable` keeps serving the held view except for tip calls
+  ([Upgrade not decodable](#upgrade-not-decodable)); if the node reorganized
+  onto an undecodable branch, `canonical_tip_unconfirmed` takes over.
 
 ### Reader dependency health
 
-The readiness report lists reader dependency failures under `degraded`.
-The `node_source` input also holds a starting reader out of traffic, as
-[Warming the node at startup](#warming-the-node-at-startup) describes.
+Refusing dependency causes appear under `degraded` without withdrawing traffic
+(except `node_source` during [startup warmup](#warming-the-node-at-startup)).
 
 | Input | Used by | When degraded |
 | --- | --- | --- |
-| `node_source` | Transaction broadcast, `GetStandardFee` in wallet-mode compatibility, and cold transaction bytes in lean wallet serving | No verified node endpoint answers (`node_unavailable`), the node reports it is not synchronized (`upstream_not_ready`), or it lacks a required method (`node_capability_missing`). Lean wallet readiness checks the primary node because it supplies cold bytes. A healthy broadcast fallback can still accept broadcasts during a primary outage. |
-| `node_source` in light-wallet serving | [Forwarded wallet calls](lightwalletd-compatibility.md#runtime-serving-selection) | The configured node fails the dependency probe. The report carries its cause under `degraded`. |
-| `ingest_control` in RocksDB serving | Mempool snapshots and events, unmined transaction lookups | Ingest control fails (`ingest_control_unavailable`), the writer's mempool waits on its node (`node_unavailable`), or the writer reports `upstream_not_ready`. |
-| `ingest_control` in PostgreSQL light-wallet serving | Mempool snapshots and events, transaction lookups that need the mempool | The writer's PostgreSQL lease is missing or has been expired for at least the staleness ceiling (`writer_status_unavailable`), or, for lightwalletd compatibility, the mempool heartbeat is unavailable (`ingest_control_unavailable`). The native `ChainIndex` query follows the lease alone. |
-| `wallet_query_tip` | Cipherscan adapter routes, which `ChainIndex` and the Explorer then refuse | The `ChainIndex` the adapter calls refuses with `canonical_tip_unconfirmed`. Listed once the adapter has asked it, and cleared when it answers or reports a hold with a confirmed tip. |
-| `materialized_view_catchup` | Explorer view-backed methods and capabilities | The latest catch-up of the Explorer's view copy failed, or has run for more than 100 milliseconds: `schema_mismatch` when the store's format or consumer schemas no longer match the binary, otherwise `storage_unavailable`. Listed only once a view store is attached, and cleared when a catch-up succeeds. |
-
-A PostgreSQL writer can renew its mempool heartbeat while it certifies a new
-snapshot. The listener can stay ready while a canonical miss from
-[`GetTransaction`](lightwalletd-compatibility.md#gettransaction) waits for
-certification.
+| `node_source` | Broadcast, `GetStandardFee` (wallet mode), cold tx bytes, and light-wallet forwarded reads | `node_unavailable`, `upstream_not_ready`, or `node_capability_missing`. |
+| `ingest_control` | Mempool reads and unmined tx lookups | RocksDB: control failure, node outage, or `upstream_not_ready`. PostgreSQL: missing/expired writer lease past staleness ceiling (`writer_status_unavailable`) or unavailable mempool heartbeat (`ingest_control_unavailable`; native `ChainIndex` checks the lease alone). |
+| `wallet_query_tip` | Cipherscan adapter routes | `ChainIndex` refuses with `canonical_tip_unconfirmed`. |
+| `materialized_view_catchup` | Explorer view-backed methods | View catch-up failed or exceeded 100 ms (`schema_mismatch` or `storage_unavailable`). |
 
 See [Node source boundary](../architecture/node-source-boundary.md#capabilities)
 for endpoint verification.
 
 #### Warming the node at startup
 
-A wallet-serving or light-wallet reader with a node configured reports
-`starting` until its node probe's first observation ends, even after its
-store is admitted. The observation opens the node connection and runs the
-node verification that node-backed calls reuse, so the first
-`GetTransaction`, `SendTransaction`, and other forwarded calls after the
-reader reports ready do not wait for that setup. Without the wait, those calls
-can run out of their budget on a new instance and fail with `UNAVAILABLE`.
-A lightwalletd unary call gets at most 9 seconds.
-
-- A first observation that succeeds admits traffic with the node warm.
-- A first observation that fails also admits traffic, with `node_source`
-  under `degraded`, because stored reads do not need the node. The wait then
-  lasts at most one probe round, which `node.request_timeout_secs` bounds for
-  each node call.
-- A reader without a configured node does not wait.
-- A light-wallet probe that cannot finish because the served chain view keeps
-  changing retries within 2 seconds instead of waiting a full poll interval.
-
-The wait applies only at startup. Later probe results change `degraded`, not
-the traffic gate.
+With `[node]` configured, a wallet-serving or light-wallet reader reports
+`starting` until its first node probe finishes (succeeding warm, or failing
+into `degraded` so stored reads proceed after at most one
+`node.request_timeout_secs` round; light-wallet probes retry within 2 s if the
+served view keeps changing). Readers without `[node]` do not wait.
 
 ### Light-wallet compatibility readers
 
-With `storage.engine = "rocksdb"`, light-wallet readiness follows the
-published canonical generation and its writer attestation. At admission, the
-reader checks the writer's canonical fence and admitted upgrade schedule.
+Both engines wait for [startup warmup](#warming-the-node-at-startup). On
+RocksDB, readiness follows the attested canonical generation and upgrade
+schedule. On PostgreSQL, an expired lease reports `serving_pair_stale` until
+the staleness ceiling, then `writer_status_unavailable` under `degraded` while
+committed reads keep serving; observing a lower epoch than previously
+published reports `replica_lagging` and withdraws traffic. Both engines learn
+`upgrade_not_decodable` (or `canonical_tip_unconfirmed`) from writer status or
+the store.
 
-Both storage engines also wait for the node probe's first observation, as
-[Warming the node at startup](#warming-the-node-at-startup) describes.
-
-With `storage.engine = "postgres"`, the light-wallet reader serves an admitted
-committed canonical snapshot. After a known writer lease expires, it reports
-`serving_pair_stale` until `storage.serving_pair_staleness_ceiling_ms` passes
-(5 minutes by default). At the ceiling, or if there is no writer lease, it
-reports `writer_status_unavailable` under `degraded` for `ingest_control`.
-It also reports that dependency cause if a refresh reaches the deadline
-measured from the last observation of an active lease. With a healthy
-canonical store, `/readyz` stays 200 and committed reads remain available.
-Mempool calls and transaction lookups that need the mempool require a live
-mempool heartbeat. If a refresh observes a lower epoch than the one the
-process already published, it reports `replica_lagging` and refuses traffic
-until the canonical view catches up.
-
-A RocksDB light-wallet reader learns that ingest holds below an undecodable
-block from writer status, and a PostgreSQL light-wallet reader learns it from
-the store at its next refresh. Both report `upgrade_not_decodable` as
-wallet-serving readers do. A PostgreSQL reader whose writer recorded the hold
-with an unconfirmed tip reports `canonical_tip_unconfirmed` and refuses
-traffic, as a RocksDB reader does.
-
-PostgreSQL light-wallet and native `ChainIndex` readers check for a recorded
-reorg halt when they open the store and at each refresh. During a halt, new
-requests fail with `FAILED_PRECONDITION` and `REORG_WINDOW_EXCEEDED`.
-Open `ChainEvents`, `TransparentAddressChainEvents`, `FollowBlocks`,
-`MempoolEvents`, and `GetMempoolStream` calls end with that reason, even
-if the halt clears during the opening read or between two polls.
-A failed refresh, an expired lease, or a switch to an older replica leaves
-the refusal in place. A reader opening for the first time on a standby can
-only see a halt once the standby has replayed it.
-
-A writer clears the halt after its node confirms the stored tip or the writer
-commits a valid replacement within the reorg window. Readers can resume
-serving on the first accepted refresh that observes the cleared record.
-See [Chain ingestion](../architecture/chain-ingestion.md#reorgs-and-the-reorg-window).
-
-See [During a node outage](#during-a-node-outage) for how the `node_source`
-dependency affects calls.
+PostgreSQL light-wallet and `ChainIndex` readers check for a recorded reorg
+halt at open and every refresh, failing new calls and ending open event
+streams with `FAILED_PRECONDITION`/`REORG_WINDOW_EXCEEDED` until a writer
+clears the halt and a refresh observes it
+([Chain ingestion](../architecture/chain-ingestion.md#reorgs-and-the-reorg-window)).
 
 ### Upgrade not decodable
 
-While a reader reports `upgrade_not_decodable`, its chain view ends at the
-block below the first block ingest cannot decode, so that view's tip is not
-the chain's tip. The reader keeps serving that view, but it refuses a request
-whose answer depends on the chain tip, with `UNAVAILABLE`,
-`SERVICE_NOT_READY`, the `undecodable_height` and `consensus_branch_id`
-metadata, and `grpc-retry-pushback-ms: -1`, as
-[Error vocabulary](error-vocabulary.md#unavailable) lists. When ingest refused
-a transaction format or bundle, the metadata adds `transaction_version`, and
-the message names that version instead of an unsupported branch. A request pinned to
-a chain epoch with `at_visible_tip` or `at_epoch_id` names its own view, so it keeps serving. A
-native `MempoolEvents` or lightwalletd `GetMempoolStream` stream that is
-already open when the hold begins ends with the same refusal.
-
-A lightwalletd block, block-range, or tree-state read at or above the
-undecodable block waits the bounded
+While held, the chain view stops below the first undecodable block and tip
+calls fail with `UNAVAILABLE`/`SERVICE_NOT_READY`, `undecodable_height`,
+`consensus_branch_id` (plus `transaction_version` when a transaction format or
+bundle failed), and `grpc-retry-pushback-ms: -1`
+([Error vocabulary](error-vocabulary.md#unavailable)); epoch-pinned reads keep
+serving. Open `MempoolEvents` and `GetMempoolStream` streams end with the same
+refusal, and lightwalletd reads at or above the held block wait the
 [tip wait](lightwalletd-compatibility.md#waiting-for-a-height-just-past-the-tip)
-and then returns the usual above-tip status, such as `OUT_OF_RANGE` with
-`block N is newer than latest block M`, because the held view never reaches
-that height.
-
-The runtime records the hold apart from its cause and reports it as
-`upgrade_hold` on `/readyz`. A refusing cause, such as
-`canonical_tip_unconfirmed` when the node leaves the held tip, replaces
-`upgrade_not_decodable` and refuses every call, but the hold stays recorded.
-An open stream therefore still ends with the hold's refusal, and the gauge and
-alert keep reporting the hold. See [Upgrading the node](../runbooks/upgrading-the-node.md#when-zinder-cannot-decode-a-new-upgrade)
-for what to check on `/readyz` after a restart.
+and then return `OUT_OF_RANGE`. `upgrade_hold` and
+`zinder_readiness_upgrade_not_decodable_height` stay populated even if a
+refusing cause such as `canonical_tip_unconfirmed` replaces
+`upgrade_not_decodable` (see
+[Upgrading the node](../runbooks/upgrading-the-node.md#when-zinder-cannot-decode-a-new-upgrade)).
 
 | Surface | Refused while held | Served from the held chain view |
 | --- | --- | --- |
-| Native `ChainIndex` and `WalletIndex` | `VisibleTipBlock` and `LatestTreeStateCheckpoint` without an epoch pin, `ChainValuePoolsAtTip`, `MempoolSnapshot`, `MempoolEvents`, and a `Transaction` lookup without an epoch pin for a transaction the view does not hold | Every other call, including `SettledTipBlock`, block, tree-state, and subtree-root reads, address reads, a mined `Transaction`, `ChainEvents`, and `ServerInfo` |
-| lightwalletd compatibility | `GetLatestBlock`, `GetLatestTreeState`, `GetMempoolTx`, `GetMempoolStream`, a `GetTransaction` for a transaction the view does not hold, and, on light-wallet readers, `GetTaddressBalance`, `GetTaddressBalanceStream`, `GetAddressUtxos`, and `GetAddressUtxosStream`, which the node answers at its own tip | Every other call, including block ranges, tree states and subtree roots by height, a mined `GetTransaction`, address history, and `GetLightdInfo` |
-| Explorer | The methods [Explorer plane](../architecture/explorer-plane.md#while-the-writer-holds-at-an-upgrade) lists | Every other method |
-| Cipherscan adapter | The routes [Cipherscan adapter](../architecture/cipherscan-adapter.md#while-the-writer-holds-at-an-upgrade) lists, with HTTP 503 and `upgrade_not_decodable` | Every other route |
+| Native `ChainIndex` and `WalletIndex` | `VisibleTipBlock` and `LatestTreeStateCheckpoint` without an epoch pin, `ChainValuePoolsAtTip`, `MempoolSnapshot`, `MempoolEvents`, and unpinned `Transaction` misses | Every other call, including `SettledTipBlock`, block, tree-state, subtree-root, address, mined `Transaction`, `ChainEvents`, and `ServerInfo` |
+| lightwalletd compatibility | `GetLatestBlock`, `GetLatestTreeState`, `GetMempoolTx`, `GetMempoolStream`, unpinned `GetTransaction` misses, and (light-wallet mode) node-answered `GetTaddressBalance*` / `GetAddressUtxos*` | Every other call, including block ranges, tree states and subtree roots by height, mined `GetTransaction`, address history, and `GetLightdInfo` |
+| Explorer | Methods listed in [Explorer plane](../architecture/explorer-plane.md#while-the-writer-holds-at-an-upgrade) | Every other method |
+| Cipherscan adapter | Routes listed in [Cipherscan adapter](../architecture/cipherscan-adapter.md#while-the-writer-holds-at-an-upgrade) (HTTP 503, `upgrade_not_decodable`) | Every other route |
 
-Native responses carry their chain epoch, whose age tells a native client how
-old the view is. lightwalletd `GetLightdInfo` answers with the held tip as
-`blockHeight` and an `estimatedHeight` of at least the undecodable block,
-which reports the server as behind the chain, as
-[Lightwalletd compatibility](lightwalletd-compatibility.md#stale-tip)
-describes. `zinder_readiness_upgrade_not_decodable_height` reports the
-undecodable block's height from `upgrade_hold` on ingest and on every reader,
-Explorer and the Cipherscan adapter included, whatever the cause.
+`GetLightdInfo` returns the held tip as `blockHeight` and at least the
+undecodable block as `estimatedHeight`
+([Lightwalletd compatibility](lightwalletd-compatibility.md#stale-tip)).
 
 ### Canonical store replacement
 
-Readers pin the canonical stored set they admit at startup. A replacement
-with a different workload, raw-blob retention, first retained block height,
-subtree-root coverage mode, or first retained subtree-root index for any
-shielded pool (Sapling, Orchard, or Ironwood) cannot take over while the
-reader is running. Light-wallet compatibility reports `schema_mismatch` when a
-replacement passes normal admission and then fails the pin. Native query and
-wallet-mode compatibility report `storage_unavailable` for that refusal.
-
-After a stored-set refusal, the reader keeps checking writer status on its
-normal cadence and waits at least 30 seconds before trying another cold open.
-Restart the reader to adopt the new stored set. The replacement still has to
-meet the reader's configured minimum, writer attestation, and, for paired
-readers, wallet projection admission.
+Readers pin the canonical stored set admitted at startup (workload, raw-blob
+retention, first retained block height, and subtree-root coverage/first
+index per pool). A replacement that differs fails with `schema_mismatch` on
+light-wallet compatibility or `storage_unavailable` on paired readers, backs
+off at least 30 s between cold-open attempts, and requires a reader restart.
 
 ### Explorer
 
-With a canonical store, Explorer readiness requires a successful catch-up of
-its canonical copy. It catches up once per second. A RocksDB Explorer with a
-canonical copy and a configured `ChainIndex` also waits for its first tip
-probe.
+With a canonical store, Explorer requires a successful 1-second canonical
+catch-up (`canonical_catchup`); a RocksDB Explorer with `ChainIndex` also waits
+up to 5 s for its initial `wallet_query_tip` probe (serving locally if the
+probe is inconclusive, but refusing every call with `canonical_tip_unconfirmed`
+once observed). `upgrade_not_decodable` (polled every 5 s on RocksDB or read
+at catch-up on PostgreSQL) admits traffic; `schema_mismatch`,
+`storage_unavailable`, and PostgreSQL `reorg_window_exceeded` refuse calls.
 
-| Cause | When |
-| --- | --- |
-| `starting` | Before the first successful canonical catch-up or while the initial `ChainIndex` tip probe is pending. |
-| `schema_mismatch` | The canonical store refuses this reader's admission. |
-| `storage_unavailable` | Any other canonical catch-up failure. |
-| `upgrade_not_decodable` | The canonical writer holds below a block this release cannot decode. A RocksDB Explorer learns it from the `ChainIndex` it calls, which it asks every five seconds; a PostgreSQL Explorer reads it from the store at each catch-up. Traffic stays admitted. |
-| `canonical_tip_unconfirmed` | A PostgreSQL writer recorded its hold with an unconfirmed tip, or the `ChainIndex` a RocksDB Explorer calls refuses with `canonical_tip_unconfirmed`. The hold stays recorded. |
-| `reorg_window_exceeded` | PostgreSQL Explorer checks for a recorded reorg halt at each catch-up. Every `ExplorerQuery` call fails with `REORG_WINDOW_EXCEEDED` until a successful catch-up observes that the writer cleared the halt. |
-
-With a canonical store, the canonical catch-up is a required readiness input
-of the Explorer, named `canonical_catchup`. On a canonical catch-up failure,
-`/readyz` returns 503, gRPC health reports `NOT_SERVING`, and new
-`ExplorerQuery` calls fail with `UNAVAILABLE` and the readiness cause. The next
-successful catch-up reopens the gate.
-
-For a RocksDB Explorer with a canonical copy and a configured `ChainIndex`,
-`wallet_query_tip` is a second required input. Explorer waits up to five
-seconds for the first probe before admitting local reads. If the probe fails
-without a recognized writer status or times out, Explorer can serve its local
-copy once canonical catch-up succeeds. It records no tip confirmation and
-continues polling. While `ChainIndex` refuses with `canonical_tip_unconfirmed`,
-every `ExplorerQuery` call fails with that cause, including reads from
-Explorer's own copy. A successful answer or an `upgrade_not_decodable`
-refusal reopens the gate. Inconclusive probes leave an observed refusal and
-any recorded hold in place.
-
-The views never make the Explorer unready. It never waits for view work to
-serve, and without an admitted store it serves its canonical methods and tries
-to attach one every five seconds, so views the materializer builds later attach
-without a restart. View catch-ups run on their own worker thread, apart from
-canonical ones, so a slow view store never delays the canonical catch-up that
-decides readiness, and a catch-up that stalls neither blocks a request nor
-keeps the Explorer from exiting on `SIGTERM`: after 100 milliseconds the views
-are withdrawn and listed under `degraded` until it returns, and shutdown waits
-at most one second for it. A canonical catch-up has no such bound; while one
-runs, canonical reads wait for it. While the
-latest view catch-up failed or block replay is stopped, view-backed methods
-fail with `UNAVAILABLE`, view capabilities are withdrawn, and a failed
-catch-up lists `materialized_view_catchup` under `degraded`.
-`ExplorerFreshness` reports how far the views trail the chain in each response.
+Views never make Explorer unready: view catch-up runs on its own thread,
+withdraws views under `degraded` (`materialized_view_catchup`) after 100 ms,
+waits at most 1 s at shutdown, and retries attaching missing views every 5 s.
+Canonical catch-up has no such bound, and canonical reads wait for it.
 
 ### Cipherscan adapter
 
-`cipherscan` stores nothing. It fails startup if it cannot
-connect to Explorer and wallet query, and then stays `ready` until shutdown,
-except that it reports `upgrade_not_decodable` while the canonical writer
-holds below a block this release cannot decode. It learns the hold from the
-`ChainIndex` it calls, which it asks every five seconds, and keeps admitting
-traffic. While that `ChainIndex` refuses with `canonical_tip_unconfirmed`, the
-adapter stays ready and lists `wallet_query_tip` under `degraded`, because it
-stores nothing and its upstreams refuse those calls themselves. A request that reaches an unavailable upstream returns HTTP 503 with
-`upstream_unavailable`, and one that the hold refuses returns HTTP 503 with
-`upgrade_not_decodable`. Check the upstream runtimes' own `/readyz`.
+`cipherscan` stores nothing, exits at startup if Explorer or wallet query is
+unreachable, and otherwise stays `ready` (reporting `upgrade_not_decodable` if
+`ChainIndex` holds, polled every 5 s, or `wallet_query_tip` under `degraded`
+on `canonical_tip_unconfirmed`). Upstream failures return HTTP 503 with
+`upstream_unavailable`; holds return HTTP 503 with `upgrade_not_decodable`.
 
 ## During a node outage
 
@@ -692,48 +488,18 @@ unreachable.
 | Light-wallet compatibility | Ready while the canonical view is admitted, with `node_source` under `degraded` after the node probe fails. A reader that starts during the outage waits for its first failed probe before it reports ready. | Local block ranges, tree states, subtree roots, retained transaction bodies, cached verified transaction bodies, and `GetTransaction` answers for pending and absent transactions. | Calls that need the forwarding node fail with `UNAVAILABLE`, including broadcast. A history stream can fail after delivering rows. See the [method contracts](lightwalletd-compatibility.md#method-behavior). |
 | `explorer-query` | `ready` | Canonical methods and stored views. | Observing the node's tip for `ExplorerFreshness`. |
 
-An all-in-one `zinder serve` without `--readers-only` supervises ingest as a
-required role. While ingest reports `node_unavailable`, the supervisor's
-[`/readyz`](#supervisor-endpoint-zinder-serve--zinder-index) returns 503 with
-`phase: "bootstrapping_canonical"`, although the reader roles it supervises
-keep serving.
+All-in-one `zinder serve` (without `--readers-only`) reports 503
+(`phase: "bootstrapping_canonical"`) while ingest is `node_unavailable` or
+`upgrade_not_decodable`, even though readers keep serving. Losing only a
+reader's forwarding node keeps ingest's mempool live; PostgreSQL writers keep
+renewing their mempool heartbeat while refusing mempool calls until a fresh
+snapshot certifies. `GetLatestBlock` and `GetLightdInfo` can still return
+`UNAVAILABLE` under the [stale-tip rule](lightwalletd-compatibility.md#stale-tip)
+while `/readyz` returns 200.
 
-When ingest loses its live mempool because its node is unavailable, wallet
-and light-wallet compatibility refuse new mempool calls. Losing only the
-forwarding node does not withdraw ingest's mempool.
-
-With `storage.engine = "postgres"`, ingest keeps renewing its mempool
-heartbeat while it waits for the node, and resumes when the node returns.
-PostgreSQL light-wallet readers keep reporting `ingest_control` as ready,
-because the heartbeat stays live. They refuse mempool calls until ingest
-certifies a new mempool snapshot.
-
-When ingest already holds below a block it cannot decode, `node_unavailable`
-replaces [`upgrade_not_decodable`](#upgrade-not-decodable) as its cause for
-the outage, and the supervisor answers 503 as above. Ingest keeps the hold in
-`upgrade_hold` and in `zinder_readiness_upgrade_not_decodable_height`, a
-PostgreSQL writer keeps renewing its leases, and readers keep serving the held
-chain view and refusing calls that answer with the chain tip. When the node
-returns, ingest reports `upgrade_not_decodable` again.
-
-In both compatibility modes, `GetLatestBlock` and `GetLightdInfo`
-can fail with `UNAVAILABLE` while `/readyz` returns 200. The
-[stale-tip rule](lightwalletd-compatibility.md#stale-tip) applies when the tip
-is too old and the writer's node cannot vouch for it. Watch
-`served_epoch_age_seconds` while the chain stands still.
-
-RocksDB readers stop serving in these cases:
-
-- **Ingest stops.** Readers lose the writer's status RPC and keep serving for
-  `storage.serving_pair_staleness_ceiling_ms`, 5 minutes by default. Then
-  they report `writer_status_unavailable` and refuse traffic (and under
-  `zinder serve`, an unexpected ingest exit drains every role so the
-  orchestrator restarts cleanly).
-- **Ingest restarts while the node is down.** Ingest needs a node to start and
-  to confirm its tip. Readers report `canonical_tip_unconfirmed` until it
-  does.
-
-A RocksDB reader that restarts during a node outage serves local data once its
-pair or canonical generation converges, the writer attests it, and, with a node
-configured, its first node probe fails. Readers can
-open their local stores without contacting their configured node.
+RocksDB readers stop serving if ingest stops for longer than
+`storage.serving_pair_staleness_ceiling_ms` (default 5 min; under `zinder serve`
+an unexpected ingest exit drains all roles) or if ingest restarts while the
+node is unreachable (`canonical_tip_unconfirmed`). Readers can open local
+stores and serve stored data during an outage once their first node probe
+fails.

@@ -111,26 +111,13 @@ and transaction IDs.** Do not automate that change.
 
 ## Qualify a wallet release
 
-Use an unmodified wallet, a dedicated sync listener, a private query
-endpoint you can interrupt for this device alone, and an independent
-reference node. Record the network, wallet package hash or store build,
-device, Zinder version and deployment profile, PIR build and protocol,
-and who operates each endpoint. Keep a private ledger of the test
-account's birthday, receipts, and spends.
-
-### Check for identifying requests
-
-Isolate the device's traffic before import. Count attempts at the client
-or its network boundary, including retries, rejected requests, and
-alternate endpoints. At the private service, count encrypted query POSTs
-by product separately from setup and map reads. Record aggregate counts
-and byte totals only. Keep request bodies, addresses, transaction IDs,
-wallet files, and seeds out of logs and reports.
-
-On the `zinder serve` ops listener, take a snapshot before and after each
-stage. Wait for in-flight calls to finish. Compare each series, then sum
-the changes by method across all outcomes on the `lightwalletd` surface of
-[`zinder_wallet_rpc_requests_total`](../reference/metrics.md).
+Use an unmodified wallet, a dedicated sync listener, an interruptible private
+query endpoint, and an independent reference node. Verify zero calls to
+identifying RPCs (`GetTransaction`, `GetTaddressTxids`,
+`GetTaddressTransactions`, `GetTaddressBalance`, `GetTaddressBalanceStream`,
+`GetAddressUtxos`, and `GetAddressUtxosStream`) using client traffic traces and
+deltas on `zinder_wallet_rpc_requests_total{surface="lightwalletd"}` (after
+priming `GetTransaction` once to establish the series baseline):
 
 ```bash
 set -o pipefail
@@ -139,76 +126,20 @@ curl -fsS http://127.0.0.1:9108/metrics |
   grep 'surface="lightwalletd"'
 ```
 
-The listener creates each request counter on first completion.
-Before the wallet run, issue a `GetTransaction` for a public test
-transaction to create a sample. Take a snapshot, repeat the call, and
-confirm that the total increased by one. Use the second snapshot as the
-baseline. Count a series absent from that baseline as starting at zero.
-An unused method can remain absent throughout a successful run. A failed
-scrape, a disappearing series, a counter reset, or an unobserved endpoint
-leaves the disclosure check incomplete.
-
-During private recovery and display, require zero calls to
-`GetTransaction`, `GetTaddressTxids`, `GetTaddressTransactions`,
-`GetTaddressBalance`, `GetTaddressBalanceStream`, `GetAddressUtxos`,
-and `GetAddressUtxosStream`. Check the wallet attempts as well as the
-listener counts. A zero delta alone cannot prove private retrieval.
-
-### Exercise recovery and failures
-
-First import an empty test account. Verify that compact sync advances,
-interrupt the private connection, and restore it. Record how the wallet
-shows the interruption and whether it resumes without changing settings.
-If it sends no encrypted queries, leave retrieval unqualified.
-
-Repeat with an approved account that received and spent transparent
-funds after its birthday and still has an unspent output. Build the
-expected history from the reference node's blocks and previous outputs.
-Compare at a height where the wallet, the public maps, and the reference
-node's `getblockhash` agree. Check each operation independently against
-the [record limits in ADR-0026](../adrs/0026-private-information-retrieval-sidecar-boundary.md#wallet-operations).
-
-| Stage | Required observation |
-| --- | --- |
-| Restore, follow a block, and reopen | Receipts, spends, unspent outputs, and balance match the reference at each anchor. Encrypted queries reached the test service. |
-| Open transaction details | Fee, counts, supported outputs, and omission flags agree with the reference. Missing details leave confirmed history intact. |
-| Let history lag behind a payment | The wallet shows pending or last-known data until coverage catches up. The payment appears exactly once. |
-| Interrupt private queries, then reconnect | Record the visible state. Ordinary compact reads remain available. No identifying retry occurs and recovery does not double count. |
-| Select a Testnet sync endpoint | The Mainnet wallet refuses it and keeps the previous endpoint. |
-
-For each stage, report a pass, a specific limitation, or an untested
-operation. A wrong balance at a matching anchor or an identifying lookup
-fails the run. Include restore and catch-up times, transferred bytes,
-query counts, failures, and the distance from each publication to the
-wallet target. Raw transaction bytes, private mempool status, memo
-recovery, and IP protection need separate tests.
-
-Use the [empty-account test](https://github.com/ZcashFoundation/zinder/pull/1280)
-to check setup, interruption, recovery, and network selection.
-[Release qualification](https://github.com/ZcashFoundation/zinder/issues/1190)
-also requires funded activity, an independent ledger comparison, and
-request counts across retries. An empty account cannot establish how the
-wallet handles missing transaction details.
-
-### Investigate a stalled restore
-
-Check the wallet's requested start height with its maintainer. With
-`zakura-pir-client` 0.0.1-rc7, an unresolved spend before that height
-can produce `Stalled` if its shard overlaps the requested range.
-Conversely, a `Complete` export can include a spend without its receipt
-when the receipt predates the start height. Check both sides of the
-spend in the wallet's ledger before treating the balance as current.
-Share only versions, heights, and counts when reporting a discrepancy.
+Exercise both an empty account and a funded account with transparent receipts,
+spends, and an unspent output, verifying balances, transaction details (against
+[ADR-0026](../adrs/0026-private-information-retrieval-sidecar-boundary.md#wallet-operations)),
+history lag recovery, outage/reconnect without identifying retries, and wrong-network
+rejection. See [PR #1280](https://github.com/ZcashFoundation/zinder/pull/1280)
+and [issue #1190](https://github.com/ZcashFoundation/zinder/issues/1190). With
+`zakura-pir-client` 0.0.1-rc7, an unresolved spend before the wallet's start
+height can stall recovery if its shard overlaps the requested range, and a
+`Complete` export can omit a receipt that predates the start height.
 
 ## What each service can observe
 
-Direct connections reveal the client's network address, request timing,
-and sizes. The sync service sees block ranges. The PIR service sees the
-selected product and dataset, while a compatible encrypted query hides
-the selected record. A common operator may correlate both streams.
-
-[OHTTP for lightwalletd](oblivious-http-gateway.md) only covers the sync
-route. Use a wallet transport that also protects the PIR connection when
-the query server must not see the client's IP address. See the
-[privacy boundary matrix](tor-onion-service.md#privacy-boundary-matrix)
-and [ADR-0026](../adrs/0026-private-information-retrieval-sidecar-boundary.md).
+[OHTTP for lightwalletd](oblivious-http-gateway.md) covers only the sync route,
+not PIR connections. See the
+[privacy boundary matrix](tor-onion-service.md#privacy-boundary-matrix) and
+[ADR-0026](../adrs/0026-private-information-retrieval-sidecar-boundary.md) for
+what each service observes.

@@ -4,7 +4,7 @@ Status: Accepted
 
 ## Context
 
-Zinder needs each network's upgrade activations: the height where each network upgrade activates, the consensus branch id active at a height, and the upgrade's name. Ingest needs them to parse blocks. `WalletQuery` reports the branch id of a mined transaction, and `GetLightdInfo` reports the active branch and the next upgrade to every lightwalletd client.
+Zinder needs each network's upgrade activations: the height where each network upgrade activates, the consensus branch id active at a height, and the upgrade's name. Ingest needs them to parse blocks. `ChainIndex` reports the branch id of a mined transaction, and `GetLightdInfo` reports the active branch and the next upgrade to every lightwalletd client.
 
 Mainnet and Testnet activations are compiled into `zebra-chain`, but Regtest and custom test networks take theirs from the node operator's configuration. A library default can disagree silently with the node, and every consumer that keeps its own copy can drift from the others.
 
@@ -29,7 +29,7 @@ The table also changes over time. A node release can announce a future upgrade, 
 
 ## Evidence
 
-- Decision 2: judgment. One admitting writer gives every reader one schedule identity, as the alternatives explain. A reader uses a node's own table only to refuse an endpoint that disagrees with the admitted schedule. The revision corrects the order of ingest's startup checks to match the code.
+- Decision 2: judgment. One admitting writer gives every reader one schedule identity, as the alternatives explain. A reader uses a node's own table only to refuse an endpoint that disagrees with the admitted schedule.
 - Decision 8: the decoder's refusal alone cannot tell a new upgrade from a damaged block, because a damaged header or transaction can name an unknown branch or version too. The node has validated the block under the upgrade its table activates, so a table that activates an undecodable branch at that height explains the refusal. The node can announce an upgrade after ingest admitted its table, as a node release did for NU7, so the admitted table alone would miss it. Holding on the tables before any fetch keeps the writer from depending on how a decoder fails on a format it does not know.
 
 ## Consequences

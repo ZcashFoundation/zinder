@@ -35,7 +35,7 @@ matched substrings of node messages broke whenever the wording changed.
    and never calls the node to fill one. Read-time context such as
    confirmations, block time, and branch ID is computed from the same chain
    epoch as the response, so it cannot race the tip.
-3. **"Not found" is a proof.** `WalletQuery.Transaction` answers `NOT_FOUND`
+3. **"Not found" is a proof.** `ChainIndex.Transaction` answers `NOT_FOUND`
    with the reason `TRANSACTION_NOT_FOUND` only when all of these hold:
    - the canonical read at the answering epoch missed;
    - the store holds canonical history from height 1;
@@ -88,7 +88,7 @@ matched substrings of node messages broke whenever the wording changed.
    `getrawtransaction` for that body with the same `-5` error as for an
    unknown transaction, so a forwarded body the validator does not return
    fails with `UNAVAILABLE` and the `TRANSACTION_BODY_UNAVAILABLE` reason,
-   on `WalletQuery.Transaction` and on `CompactTxStreamer.GetTransaction`
+   on `ChainIndex.Transaction` and on `CompactTxStreamer.GetTransaction`
    alike. A native lookup that asks for the body fails whole rather than
    answering a mined status without bytes, because a client built against
    an older contract accepts an absent `raw_transaction_bytes` and would not
@@ -112,7 +112,7 @@ matched substrings of node messages broke whenever the wording changed.
     boundary in [ADR-0006](0006-node-source-boundary.md) applies to both.
 
 11. **A pending transaction without decoded facts is still pending.**
-    `WalletQuery.Transaction` reports an [opaque entry](../architecture/wallet-data-plane.md#opaque-mempool-entries)
+    `ChainIndex.Transaction` reports an [opaque entry](../architecture/wallet-data-plane.md#opaque-mempool-entries)
     as `in_mempool`, satisfying decision 3. Readers that need public facts
     apply decision 2. Explorer `TransactionDetail` reports
     `EXPLORER_PRECONDITION_UNSATISFIED` when the entry has no decoded facts.

@@ -152,46 +152,7 @@ mutable tail objects, as ADR-0014 decision 13 records.
 
 ## Publication and recovery
 
-Bootstrap prepares the store beneath `<target>.bootstrap.staging`, with the
-stage accessible only to the current operator. The canonical destination must
-be absent or empty, and its resolved path must be separate from the private
-workspaces. Reservation checks device and inode identity as well as paths,
-including aliases through bind mounts. Each workspace holds a private marker.
-Recursive cleanup starts only after the workspace creates its marker
-exclusively. Before that, a reservation failure can remove only an empty
-directory with the reserved identity. Cleanup traverses open directory
-descriptors and verifies ownership before unlinking the directory. Bootstrap
-reserves workspaces before starting an HTTP transfer. Before publication it
-clears inherited projection build leases and mempool events, generates a fresh
-`cursor_auth_key` using the OS CSPRNG, and runs normal READY admission on the
-resulting store. Bootstrap pins the admitted canonical directory before
-attestation. It rechecks workspace and staged directory identities before
-descriptor-relative publication. The receiver syncs files and directories,
-publishes the canonical directory by atomic no-replace rename, and syncs the
-destination parent directory. Normal ingest resumes ownership and follows from
-the snapshot tip.
-
-An ordinary failure before canonical publication cleans up the stage. An
-interrupted process can leave private staging or download directories. After
-confirming no snapshot process is active, the operator can remove these
-directories and retry. If the parent directory sync fails after canonical
-rename, inspect the visible target and rerun normal store admission before
-following. An existing canonical primary must be preserved.
-
-A bundle initializes a separate `rocksdb` writer with its own
-storage ownership. Capacity, recovery times, and shared storage topologies
-require separate qualification.
-
-## Operator commands
-
-With the normal ingest config and the source writer stopped, run
-`zinder-ingest export-edge-snapshot --output-dir BUNDLE --signing-key KEY.der`.
-
-Point the receiving configuration at the empty canonical destination and
-its validator. Run `zinder-ingest bootstrap-from-snapshot --source BUNDLE
---public-key HEX`, using a local directory or an HTTP(S) base URL for
-`BUNDLE`. Repeat `--public-key` during a publisher key transition.
-`--spot-check-blocks` sets a positive sample count.
+Bootstrap stages beneath `<target>.bootstrap.staging` (verified by device/inode identity and exclusive cleanup marker), validates READY admission, clears inherited projection leases and mempool events, generates a fresh `cursor_auth_key`, publishes by atomic no-replace rename, and syncs the destination parent directory. Existing canonical primaries are never overwritten. See [Private backups](../runbooks/private-backups.md) for the operator export, bootstrap, and recovery commands (`zinder snapshot export-edge-snapshot` and `zinder snapshot bootstrap-from-snapshot`).
 
 ## Evidence
 

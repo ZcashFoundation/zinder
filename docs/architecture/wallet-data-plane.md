@@ -38,82 +38,7 @@ A server that has not yet published the pinned epoch, or no longer retains it, r
 
 ### Reads at one height during a reorg
 
-Reads pinned to one epoch describe one chain. `BlockHeaderBySelector`, `CompactBlock`, and `TreeStateAtHeight` at the same height and epoch return the same block hash, and the tree state is the one after that block. The example below follows one client through a reorg that replaces height 6. The responses come from the test `a_pinned_epoch_keeps_one_snapshot_through_a_reorg_until_its_pin_is_released`, which uses a synthetic Regtest chain, so the hashes repeat a pattern. Protobuf messages are shown as JSON, `payload_bytes` is shown decoded, and `finalState` values are shortened.
-
-The client first reads the tree state at height 6 without a pin:
-
-```json
-{
-  "chain_view": {
-    "chain_epoch": {
-      "chain_epoch_id": 1,
-      "network_name": "zcash-regtest",
-      "artifact_schema_version": 1,
-      "created_at_millis": 1774668408000,
-      "visible_tip": { "height": 8, "hash": "c8cdbbf1c8cdbbf1c8cdbbf1c8cdbbf1c8cdbbf1c8cdbbf1c8cdbbf1c8cdbbf1" },
-      "settled_tip": { "height": 4, "hash": "e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78" },
-      "sapling_commitment_tree_size": 9,
-      "orchard_commitment_tree_size": 6,
-      "ironwood_commitment_tree_size": 3
-    }
-  },
-  "height": 6,
-  "block_hash": "56da4cb556da4cb556da4cb556da4cb556da4cb556da4cb556da4cb556da4cb5",
-  "payload_bytes": {
-    "sapling": { "commitments": { "finalState": "011715609d0001…" } },
-    "orchard": { "commitments": { "finalState": "0178dde6e40102…" } },
-    "ironwood": { "commitments": { "finalState": "01daa66d2b0003…" } }
-  },
-  "block_time_seconds": 1774668406
-}
-```
-
-It then sends `at_epoch_id: 1` to `BlockHeaderBySelector` and `CompactBlock` for height 6. Both responses carry the same `chain_view`. The header's `block_id` and the compact block name height 6 with hash `56da4cb5…`, the same hash as the tree state.
-
-Ingest now replaces heights 6 through 8 and publishes epoch 2. An unpinned read at height 6 answers from the new chain. This excerpt shows only the epoch, tips, and block identity:
-
-```json
-{
-  "chain_view": {
-    "chain_epoch": {
-      "chain_epoch_id": 2,
-      "visible_tip": { "height": 8, "hash": "c9cdbbf1c9cdbbf1c9cdbbf1c9cdbbf1c9cdbbf1c9cdbbf1c9cdbbf1c9cdbbf1" },
-      "settled_tip": { "height": 4, "hash": "e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78" }
-    }
-  },
-  "height": 6,
-  "block_hash": "57da4cb557da4cb557da4cb557da4cb557da4cb557da4cb557da4cb557da4cb5"
-}
-```
-
-The same three reads with `at_epoch_id: 1` still return exactly the responses they returned before the reorg, while epoch 1 is retained. After the retention window, the pinned read fails:
-
-```json
-{
-  "code": "FAILED_PRECONDITION",
-  "message": "chain-epoch pin is unavailable: ChainEpochId(1)",
-  "details": [
-    {
-      "@type": "type.googleapis.com/google.rpc.ErrorInfo",
-      "reason": "CHAIN_EPOCH_PIN_UNAVAILABLE",
-      "domain": "zinder.dev",
-      "metadata": {}
-    },
-    {
-      "@type": "type.googleapis.com/google.rpc.PreconditionFailure",
-      "violations": [
-        {
-          "type": "CHAIN_EPOCH_PIN_UNAVAILABLE",
-          "subject": "chain_epoch:1",
-          "description": "requested chain epoch is not retained"
-        }
-      ]
-    }
-  ]
-}
-```
-
-An id the server never served fails the same way. A `CompactBlocksInRange` stream that ends with this reason also carries the settled tip in its metadata, as [Error vocabulary](../reference/error-vocabulary.md) describes.
+Reads pinned to one epoch describe one chain. Passing the `chain_epoch_id` returned by `TreeStateAtHeight` as `at_epoch_id` on `BlockHeaderBySelector` and `CompactBlock` pins all three reads to the same block hash and tree state, even after a reorg publishes a new epoch. Unpinned calls observe the new epoch; pinned calls keep returning the old epoch while it stays retained, and fail afterwards with `FAILED_PRECONDITION` and `CHAIN_EPOCH_PIN_UNAVAILABLE` (see [Error vocabulary](../reference/error-vocabulary.md) for the exact protobuf `ErrorInfo` and `PreconditionFailure` payload). An epoch id the server never served fails the same way.
 
 An epoch pin makes the server answer related reads from the same view. The client can compare the returned heights and block hashes and follow each parent link. To [verify a historical tree state](#verify-a-historical-tree-state) independently, use a proof under a later block whose hash you trust. Lightwalletd clients have no epoch pin or proof call. [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md#gettreestate-and-getlatesttreestate) describes the checks they can make.
 
@@ -155,54 +80,45 @@ snapshot
 
 ## Wallet projection construction
 
-The projector bulk-loads the retained canonical block facts through the settled tip and validates the loaded rows after a cold reopen. It refreshes its canonical secondary and applies the remaining replay tail with the shared wallet transition planner (`WalletTransitionPlanner` and `plan_wallet_transition` in `zinder-wallet-projection`). `zinder-wallet-projection` owns the engine-independent transition planning, rollback reversal, `reorg_undo` construction and retention/pruning, settlement fold, `LtHash16` accumulator updates, and accounted byte budgeting behind the `WalletTransitionRead` and `WalletTransitionStore` seam. Storage engines implement synchronous, single-snapshot `WalletTransitionRead` point and batched reads (with default loop implementations on the batched methods, plus optional `read_encoded` and `inspect_reorg_undo` overrides to avoid decode/re-encode copies) and either commit `PlannedWalletTransition` directly (as `zinder-wallet-rocksdb` does in production to assemble its `WriteBatch` with deferred WAL sync) or implement `WalletTransitionStore` to commit each compare-and-swap `WalletTransitionPublication` (`expected_previous_writer_generation`, domain-typed `WalletTransitionBatch`, and updated `READY` control record) atomically. Following starts at the authenticated canonical cursor in that record.
-
-A spent-output row stores the spending transaction ID, block height, transaction index, and input index. The outpoint is the row key. The reader resolves the spending block hash from the wallet's height index. Above the settled tip, undo records carry the source sequence digests before and after the block, created outpoints, unspent outputs displaced by spends of prior blocks' outputs, and inserted address-transaction keys. A rollback restores displaced outputs and their address indexes directly from the undo record. Settlement prunes the undo records at and below the new settled tip.
+The projector bulk-loads retained canonical block facts through the settled tip,
+validates the loaded rows after a cold reopen, and follows the replay tail via
+the engine-independent transition planner in `zinder-wallet-projection` (see
+`crates/zinder-wallet-projection/src/lib.rs` for the `WalletTransitionRead` /
+`WalletTransitionStore` contract). Spent-output rows store spending txid,
+height, transaction index, and input index (keyed by outpoint). Above the
+settled tip, undo records store sequence digests, created outpoints, displaced
+unspent outputs, and inserted address-transaction keys so rollbacks restore
+directly; settlement prunes undo records at and below the new settled tip.
 
 ## Methods
 
-One `zinder-query` listener serves two services. `ChainIndex` serves canonical chain reads, the mempool, broadcast, and discovery, and runs on every deployment that serves the native protocol. `WalletIndex` serves transparent-address reads from the wallet projection, and runs only where a wallet projection is served. Both share one listener, one `ChainIndex.ServerInfo` capability list, and one set of chain epochs, so a visible-tip pin taken from a `ChainIndex` response pins a `WalletIndex` read to the same chain, and the other way around. A pin that a reader cannot honor fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`, whichever service received it. `zinder-client` reaches both through one `RemoteChainIndex` handle.
+One `zinder-query` listener serves `ChainIndex` and, where a wallet projection
+is configured, `WalletIndex` under one shared `ServerInfo` capability list and
+epoch space (`zinder-client` reaches both through `RemoteChainIndex`). On
+PostgreSQL without a wallet store, only `ChainIndex` runs; with one, both run
+and converge at the wallet's ready source position `E_w`, reading mempool from
+tables and chain value pools from `[node]` (without cross-reorg pin retention).
+Calling an unadvertised method fails with `FAILED_PRECONDITION` and
+`ENDPOINT_CAPABILITY_UNAVAILABLE`. See
+[Capabilities](../reference/capabilities.md#native-index-capabilities) for the
+complete capability and advertisement matrix.
 
-A `postgres` deployment can hold an optional PostgreSQL wallet projection alongside its canonical store. When no wallet store is configured, `zinder-query` serves `ChainIndex` alone; when a wallet store is configured, `zinder-query` converges canonical snapshots at the wallet's ready source position `E_w` and mounts both `ChainIndex` and `WalletIndex`. It has no ingest control, so it reads the live mempool from the writer's mempool tables, as [Mempool](#mempool) describes, and reads chain value pools from its own `[node]`. Its reader keeps only the best chain, so after a reorg a request pinned to the replaced epoch fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`, where a `rocksdb` reader can still answer it during the pin retention window. Both answers come from the pinned chain or not at all.
+- **`ChainIndex`:** `VisibleTipBlock`, `SettledTipBlock`, `BlockIdBySelector`,
+  `BlockHeaderBySelector`, `CompactBlockWitnesses`, `HistoryProof`,
+  `CompactBlock`, `CompactBlocksInRange`, `CompactNullifiersInRange`,
+  `FollowBlocks`, `FullBlock`, `FullBlocksInRange`, `TreeStateAtHeight`,
+  `LatestTreeStateCheckpoint`, `SubtreeRoots`, `NetworkUpgradeActivations`,
+  `Transaction`, `ChainEvents`, `ChainEventsResumePoint`, `MempoolSnapshot`,
+  `MempoolEvents`, `ChainValuePoolsAtTip`, `StandardFee`,
+  `BroadcastTransaction`, and `ServerInfo`.
+- **`WalletIndex`:** `TransparentAddressUnspentOutputs`,
+  `TransparentAddressesUnspentOutputs`, `TransparentAddressBalances`,
+  `TransparentAddressTxIdsInRange`, `TransparentOutpointSpendStatus`, and
+  `TransparentAddressChainEvents`.
 
-The listener advertises a method's capability string only when this deployment can answer it. Call `ServerInfo` and check the capability before you rely on a method. A method that is not advertised fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE` before it reads anything.
-
-`ChainIndex` methods:
-
-| Method | Returns | Advertised when |
-| --- | --- | --- |
-| `VisibleTipBlock`, `SettledTipBlock` | Block identity at the visible or settled tip | Always |
-| `BlockIdBySelector` | Height and hash for a height or hash selector | Always |
-| `BlockHeaderBySelector` | Typed header at a height or hash | Always. Consensus bytes require `chain.read.consensus_header_v1`. |
-| `CompactBlockWitnesses` | Pinned evidence for an ascending shielded compact range | `chain.read.compact_block_witnesses_v1` |
-| `HistoryProof` | History paths for one to eight blocks below a trusted anchor | `chain.read.history_proof_v1` |
-| `CompactBlock`, `CompactBlocksInRange` | Compact blocks | Always |
-| `CompactNullifiersInRange` | Shielded nullifiers per block | Always |
-| `FollowBlocks` | Compact blocks, rewinds, and settlement from a height or checkpoint | Always |
-| `FullBlock`, `FullBlocksInRange` | Consensus-serialized blocks | Ingest retains block blobs (`storage.raw_blob_policy = "all"`) |
-| `TreeStateAtHeight`, `LatestTreeStateCheckpoint` | Sapling, Orchard, and Ironwood tree states | Always |
-| `SubtreeRoots` | Completed shielded subtree roots | Always |
-| `NetworkUpgradeActivations` | Network-upgrade schedule | Always |
-| `Transaction` | Mined or mempool status of one transaction | Always; mined bytes need retained full blocks or a `[node]` endpoint |
-| `ChainEvents` | Replayable chain events | Always |
-| `ChainEventsResumePoint` | A snapshot and the chain-event cursor that resumes exactly after it | Always |
-| `MempoolSnapshot`, `MempoolEvents` | Live mempool contents and changes | Always |
-| `ChainValuePoolsAtTip` | Chain value-pool totals at the node tip | Ingest control serves them, or, on PostgreSQL storage, a `[node]` endpoint is configured |
-| `StandardFee` | Recommended marginal fee and estimator version | A `[node]` endpoint is configured |
-| `BroadcastTransaction` | Typed broadcast outcome | A `[node]` endpoint is configured |
-| `ServerInfo` | Network, contract revision, capabilities of both services, broadcast node | Always, not gated |
-
-`WalletIndex` methods:
-
-| Method | Returns | Advertised when |
-| --- | --- | --- |
-| `TransparentAddressUnspentOutputs`, `TransparentAddressesUnspentOutputs` | Unspent outputs of one or more transparent addresses | Always |
-| `TransparentAddressBalances` | Confirmed balance across transparent addresses | Always |
-| `TransparentAddressTxIdsInRange` | Transaction ids that touch one transparent address | Always |
-| `TransparentOutpointSpendStatus` | Spend status of up to 1,024 outpoints | Always |
-| `TransparentAddressChainEvents` | Chain events filtered to blocks that touch 1 to 256 transparent addresses | Always |
-
-"Always" means in the release `zinder-query` binary, for every service it serves. Over RocksDB storage it requires ingest control and a wallet-serving store and serves both services; over PostgreSQL storage it serves `ChainIndex` alone unless a wallet store is configured, in which case it serves both `ChainIndex` and `WalletIndex`. `Transaction`, `MempoolSnapshot`, and `MempoolEvents` also need the writer's live mempool, which a release `zinder-ingest` always serves; [Capabilities](../reference/capabilities.md) lists each condition. Hashes in native messages are 64-character hex strings in RPC byte order. Compact transaction ids are 32 bytes in protocol byte order. [Public interfaces](public-interfaces.md#wire-conventions) owns these conventions.
+Hashes in native messages are 64-character hex strings in RPC byte order;
+compact txids are 32 bytes in protocol byte order
+([Public interfaces](public-interfaces.md#wire-conventions)).
 
 ## Compact blocks
 
@@ -477,73 +393,19 @@ epoch's coverage on proof and header responses. `BLOCK_HEADERS` and
 prove a historical block. Neither the sealed tip nor the visible tip serves
 as a trusted anchor by itself.
 
-### Read both responses in the same view
+### Fixtures and examples
 
-For example, the [Mainnet birthday proof](../../crates/zinder-client/tests/fixtures/history-proof/mainnet-birthday.bin)
-authenticates block 1,687,103 under block 1,687,120. Pass the proof response's
-`chainView.chainEpoch.visibleTip` to `TreeStateAtHeight` as `atVisibleTip`.
-The following excerpt shows the tree-state response in the
-[SDK replay](../../crates/zinder-client/tests/integration/history_proof/replay.rs).
-The visible tip happens to equal the anchor in this example. In a newer view,
-the tip can be later than the anchor.
-
-```json
-{
-  "chainView": {
-    "chainEpoch": {
-      "visibleTip": {
-        "height": 1687120,
-        "hash": "0000000000cfe1f0e40f455a959238fa0d067f0105abe278fb6c6fe69edf0576"
-      }
-    }
-  },
-  "height": 1687103,
-  "blockHash": "000000000162bdf56998ca7703adad22cdce21252f6354c077e82ccf434e761f",
-  "blockTimeSeconds": 1654019287
-}
-```
-
-The excerpt omits `payloadBytes` and unrelated view metadata. The
-[decoded payload](../../crates/zinder-client/tests/fixtures/history-proof/mainnet-birthday.json)
-contains the Sapling frontier. To verify it, derive its root and compare it
-with the root proven for 1,687,103. Checking the visible tip alone only
-establishes which view answered.
-
-### Example across NU7
-
-A Mainnet wallet with an anchor at 3,593,347 can request two blocks together.
-The hash uses RPC display order. A caller that also reads tree states should
-include the same `at_visible_tip` pin on each call.
-
-```json
-{
-  "anchor": {
-    "height": 3593347,
-    "blockHash": "00000000012407f887b96d34c09ec5982db59a81d5a527de3c27bea41496ed70"
-  },
-  "leafHeights": [3543404, 3593346]
-}
-```
-
-The response contains the serving `chain_view` and two `epochs`, oldest
-first. The [complete Mainnet fixture](../../crates/zinder-core/tests/fixtures/history-proof/mainnet-nu7-crossing.json)
-encodes proof bytes in hex for offline verification. Its hash fields are in
-consensus byte order.
-
-| Tree | Committing header | Paths | Shared peaks |
-| --- | --- | --- | --- |
-| NU6.3 | 3,543,405 | 3,543,404 | 9 |
-| NU7 | 3,593,347 | 3,543,405 and 3,593,346 | 7 |
-
-Header 3,543,405 closes the NU6.3 tree. The first path in the NU7 tree proves
-that activation block under the trusted anchor. A verifier uses the trusted
-network schedule to derive the branch IDs, node versions, spans, and left or
-right positions. It checks each leaf and sibling path against the shared
-peaks and the resulting root against the committing header. From NU5 the
-header commitment also covers that block's authorization root and the fixed
-zero terminator. The SDK checks each committing header's declared target,
-network limit, and Equihash solution. This does not establish contextual
-difficulty, most-work chain selection, or the completeness of compact blocks.
+See the
+[Mainnet birthday proof fixture](../../crates/zinder-client/tests/fixtures/history-proof/mainnet-birthday.bin),
+its [decoded payload](../../crates/zinder-client/tests/fixtures/history-proof/mainnet-birthday.json),
+and the [NU7-crossing Mainnet fixture](../../crates/zinder-core/tests/fixtures/history-proof/mainnet-nu7-crossing.json)
+(proving 3,543,404 in NU6.3 and 3,593,346 in NU7 under anchor 3,593,347) for
+wire examples, and [Verified scans](../reference/verified-scans.md) for the
+canonical Rust call flow. A verifier uses the trusted network schedule to check
+each leaf and sibling path against the shared peaks, header commitment
+(including authorization root from NU5), declared target, network limit, and
+Equihash solution. This does not establish contextual difficulty, most-work
+chain selection, or compact-block completeness.
 
 ### Reorgs and limits
 
@@ -604,25 +466,17 @@ The query hands each tree state to its adapters as typed per-pool frontier bytes
 | A request needs reconstruction and its admission deadline expires, or every waiting place is taken | `RESOURCE_EXHAUSTED`, `TREE_STATE_REPLAY_LIMIT_REACHED` |
 | A required seed checkpoint or retained header is missing, or replayed history does not link or reach the recorded tree sizes | `UNAVAILABLE`, `STORAGE_UNAVAILABLE` (store damage) |
 
-Stored checkpoints and settled cache hits bypass rebuild admission. Each process has one rebuild slot per available CPU. The default wait for a slot is 2 seconds, with a maximum setting of 5 seconds. The same deadline applies across reader replacements. Set `query.tree_state_replay_wait_ms` for native query or `lightwalletd.tree_state_replay_wait_ms` for wallet-serving lightwalletd.
-
-On PostgreSQL light-wallet deployments, preparation admits one replay per
-available CPU, with a minimum of two slots to overlap reads with hashing.
-Preparation reads the target header and projects shielded commitments without
-reading transparent supplements. A prepared replay gets a fresh wait of
-`lightwalletd.tree_state_replay_wait_ms` for a hashing slot. It releases its
-preparation slot when the hashing worker starts or when its last caller
-disconnects while it waits for hashing.
-
-A reorg can replace the pinned tip between seed selection and the PostgreSQL
-replay-plan read. The plan checks the pin again before reading the replay
-inputs. A missing pinned header at or below the published tip is storage damage.
-See [lightwalletd tree-state statuses](../reference/lightwalletd-compatibility.md#gettreestate-and-getlatesttreestate)
-for the retry response when a reorg invalidates the pin.
-
-The default waiting capacity is 64 requests per hashing slot. A request joining an existing rebuild uses one waiting place, including while the rebuild is running. Set `query.tree_state_replay_waiters_per_slot` or `lightwalletd.tree_state_replay_waiters_per_slot` to a value from 1 to 256. A disconnect releases the caller's place. Other callers keep their place in the queue and can still receive the answer. When the last caller leaves, the worker can stop at its next cancellation check. The slot becomes available when the worker exits.
-
-A single rebuild in dense history can exceed the default 2-second wait. Retry a refused request after a short delay. `zinder_query_tree_state_replay_refusals_total` counts refusals by reason.
+Stored checkpoints and settled cache hits bypass rebuild admission. Rebuild
+slots (one per CPU, default 2 s wait, max 5 s) and waiting queues (64 per
+slot, 1 to 256) are configured via `query.tree_state_replay_*` or
+`lightwalletd.tree_state_replay_*` (see
+[Per-request caps](../reference/configuration.md#per-request-caps)). On
+PostgreSQL light-wallet deployments, preparation admits one replay per CPU
+(minimum 2) without reading transparent supplements, and re-checks the pinned
+tip before reading replay inputs (see
+[lightwalletd tree-state statuses](../reference/lightwalletd-compatibility.md#gettreestate-and-getlatesttreestate)).
+Disconnects release the caller's queue slot immediately; workers stop at the
+next cancellation check when the last caller leaves.
 
 `LatestTreeStateCheckpoint(at_epoch_id)` returns the newest stored checkpoint at or below the visible tip.
 
@@ -655,18 +509,13 @@ A caller that needs only where a transaction is, such as a wallet asking whether
 
 `ErrorInfo.metadata` carries `chain_epoch_id`, `first_covered_height` (always `1`), `visible_tip_height`, `visible_tip_hash`, and `covers_mempool`. The genesis coinbase at height 0 is never indexed and reads as absent. The mempool half of an unpinned absence is best effort around block boundaries; the canonical half is exact. [ADR-0018](../adrs/0018-transaction-facts-status-and-broadcast.md) records why.
 
-Every other miss is an error. Treat none of these as "the transaction does not exist":
-
-| Condition | Status and reason |
-| --- | --- |
-| Store history starts after a checkpoint; unpinned lookups reach this only after a mempool miss | `FAILED_PRECONDITION`, `CANONICAL_HISTORY_UNAVAILABLE`, `metadata["first_available_height"]` |
-| Pinned epoch no longer served, or the writer's mempool is not yet coherent with its epoch | `FAILED_PRECONDITION`, `CHAIN_EPOCH_PIN_UNAVAILABLE` |
-| The mempool answered at a different epoch than the canonical read | `NOT_FOUND`, `CHAIN_EPOCH_MISSING`; retry |
-| The writer answered the mempool miss without a typed absence | `NOT_FOUND`, `ARTIFACT_UNAVAILABLE` without `ResourceInfo` |
-| Storage fault on a visible transaction | `NOT_FOUND`, `ARTIFACT_UNAVAILABLE` with `ResourceInfo`, or another storage reason |
-| Mempool view hydrating, rebuilding, or unreachable | `UNAVAILABLE` |
-
-On a store whose history starts after a checkpoint, an unpinned lookup still reports a pending transaction as `in_mempool`. Only a mempool miss there becomes `CANONICAL_HISTORY_UNAVAILABLE`.
+Every other miss is an error, never a proven absence (see
+[Error vocabulary](../reference/error-vocabulary.md#not_found) and
+[`FAILED_PRECONDITION`](../reference/error-vocabulary.md#failed_precondition) for
+`CANONICAL_HISTORY_UNAVAILABLE`, `CHAIN_EPOCH_PIN_UNAVAILABLE`,
+`CHAIN_EPOCH_MISSING`, `ARTIFACT_UNAVAILABLE`, and `UNAVAILABLE`). On a
+checkpointed store, an unpinned lookup still returns `in_mempool` for pending
+transactions; only a mempool miss returns `CANONICAL_HISTORY_UNAVAILABLE`.
 
 ## Chain events
 
@@ -683,8 +532,8 @@ The writer, `zinder-ingest`, owns the live mempool view, and `zinder-query` keep
 - Every admitted entry fits an otherwise empty page, so a walk always reaches the end of the snapshot. Ingest reserves 4 KiB of each page for the chain view, cursors, source tip, and age. See [opaque mempool entries](#opaque-mempool-entries) for how ingest enforces the entry budget.
 - `source_tip` equals `chain_view.chain_epoch.visible_tip` by height and hash. When the chain tip moves, the writer waits up to five seconds for the mempool to catch up. A view still not coherent then fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`. A view with no certified generation yet, or one being rebuilt, fails with `UNAVAILABLE`. The server never returns a stale or falsely empty page.
 - `snapshot_age_millis` is the time since the current mempool view was certified.
-- `events_resume_cursor` is the same on every page of one walk. Pass it as `after_cursor` to `MempoolEvents` to follow changes after the walk. Replay from it is at-least-once, so apply events idempotently. It is empty when the writer has applied no event yet; then subscribe with `earliest_retained`.
-- A tampered page cursor fails with `SNAPSHOT_PAGE_CURSOR_INVALID`. A cursor ahead of the writer's applied events, or one whose pinned multi-page snapshot is no longer retained after the writer's applied events moved on, fails with `SNAPSHOT_PAGE_CURSOR_EXPIRED`.
+- `events_resume_cursor` is constant across a walk; pass it as `after_cursor` to `MempoolEvents` (at-least-once; empty means subscribe with `earliest_retained`).
+- Tampered or expired page cursors fail with `SNAPSHOT_PAGE_CURSOR_INVALID` or `SNAPSHOT_PAGE_CURSOR_EXPIRED` ([Error vocabulary](../reference/error-vocabulary.md)).
 
 `MempoolEvents(start)` streams `Added`, `Invalidated`, and `Mined` envelopes with cursors. `start` works as in `ChainEvents`. `Mined` carries the mined height and block hash as the node reported them. A new block keeps the live stream open while the replacement mempool certifies, for up to 30 seconds. If the replacement misses that bound, or its node endpoint becomes inactive, snapshot and transaction reads return `NODE_UNAVAILABLE`. While the writer awaits a certified view, the stream replays retained events and then ends with `UNAVAILABLE` and `NODE_UNAVAILABLE`, so silence never looks like an unchanged mempool. Resubscribe from the last delivered cursor with backoff. Follow `ChainEvents` for tip changes.
 
@@ -818,26 +667,16 @@ Call `TransparentAddressBalances` with 1 to 256 selectors to sum confirmed unspe
 - A transaction larger than 2,000,000 bytes fails with `INVALID_ARGUMENT` and `BROADCAST_TRANSACTION_TOO_LARGE`.
 - The process forwards at most 16 MiB of transactions at once. A broadcast that does not fit fails at once with `UNAVAILABLE` and `BROADCAST_BUDGET_EXHAUSTED` and reaches no node. `zinder_query_broadcast_budget_refusals_total` counts refusals.
 
-A node verdict is a successful response, not a gRPC error:
-
-| Outcome | Meaning | Send the same bytes again? |
-| --- | --- | --- |
-| `accepted` | The node accepted the transaction. `transaction_id` names it. | No |
-| `duplicate` | The node already has the transaction in its mempool or chain. | No |
-| `invalid_encoding` | The node could not decode the bytes. | No. Fix the encoding. |
-| `queued` | An earlier submission of the same bytes is still queued for download or verification. The node accepts or rejects it later. | No. Watch `Transaction` or the mempool for it. |
-| `rejected` | The node refused the transaction for the `kind` below. | Only for `MEMPOOL_FULL` |
-| `unknown` | The node returned an error without an error code, so Zinder could not classify it. `message` carries the node's text. | Not determined. Look the transaction up before you submit it again. |
-
-| `BroadcastRejectionReason` | Meaning |
-| --- | --- |
-| `INVALID_SIGNATURE` | The node rejected one or more signatures. |
-| `BAD_EXPIRY_HEIGHT` | `nExpiryHeight` is at or below the visible tip. |
-| `BAD_CONSENSUS_BRANCH` | The consensus branch ID does not match the current network upgrade. The query tries the next verified endpoint before it reports this. |
-| `MEMPOOL_FULL` | The node's mempool is full. The only reason to retry with the same bytes. |
-| `UNSUPPORTED_TRANSACTION_VERSION` | The next block's network upgrade does not allow this transaction version. Rebuild the transaction; re-signing cannot fix it. |
-| `EXCEEDS_BLOCK_ACTION_LIMIT` | The transaction alone exceeds a ZIP 218 per-block shielded action limit, so no block can include it. Split the payment. |
-| `UNKNOWN` | The node's message matched no known reason. A client that decodes an unrecognized value treats it the same way. |
+A node verdict is a successful response, not a gRPC error. Do not resubmit
+`accepted`, `duplicate`, `invalid_encoding`, or `queued` (watch `Transaction`
+or mempool). Retry `unknown` only after looking up the transaction, and
+`rejected` only for `MEMPOOL_FULL` (not `INVALID_SIGNATURE`,
+`BAD_EXPIRY_HEIGHT`, `BAD_CONSENSUS_BRANCH`,
+`UNSUPPORTED_TRANSACTION_VERSION`, `EXCEEDS_BLOCK_ACTION_LIMIT`, or `UNKNOWN`;
+see `BroadcastRejectionReason` in
+`crates/zinder-proto/proto/zinder/v1/chain/chain_index.proto` and
+[ADR-0018](../adrs/0018-transaction-facts-status-and-broadcast.md)).
+`BAD_CONSENSUS_BRANCH` tries the next verified endpoint before returning.
 
 Without `[node]`, `chain.broadcast.transaction_v1` is not advertised, and a broadcast fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE`.
 

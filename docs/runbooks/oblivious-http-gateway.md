@@ -6,7 +6,7 @@
 
 Run Zinder as the lightwalletd backend for a separate Oblivious HTTP (OHTTP) gateway such as `zodl-ohttp`. The wallet sends encrypted requests through a relay. The gateway opens them and asks Zinder for data it needs. [Wallet privacy](../reference/wallet-privacy.md#sync-with-ohttp) explains what each service sees.
 
-**Test your route before offering it to wallets.** Zinder served a [Testnet payment](../reference/lightwalletd-compatibility.md#live-testnet-payment-with-the-vizor-wallet-engine) through a simulated relay. Some [dense Mainnet ranges](../reference/lightwalletd-compatibility.md#mainnet-range-results) exceeded the client’s size limit. [Qualify your own route](#qualify-a-route) with independent operators and a released wallet.
+**Test your route before offering it to wallets.** [Dense Mainnet ranges](../reference/lightwalletd-compatibility.md#behind-an-oblivious-http-gateway) can exceed the gateway client’s size limit unless split by the wallet. [Qualify your own route](#qualify-a-route) with independent operators and a released wallet.
 
 ## Before you start
 
@@ -189,22 +189,7 @@ over several readers, follow
 | Reads Zinder forwards to the node: transaction bodies the store omits and, in light-wallet serving, transparent-address lookups | `lightwalletd.forwarded_read_max_concurrent`: 32 node calls, at most 24 for transaction bodies, 8 for UTXO and balance lookups, and 16 for history | A read past its kind's cap waits up to the profile's 8 seconds, then gets `UNAVAILABLE`. Raise the limit within the node's capacity when refusals rise |
 | All of `max_inflight_lwd` | 32 receive slots per process for requests whose message is over 16 KiB and still arriving; smaller requests share a 32 MiB decode budget instead | Gateway reads are far smaller and take no slot, and the budget covers well over 1,000 of them at once. Only broadcasts of transactions over 16 KiB share the 32 slots |
 
-The `perf::ohttp_gateway_capacity` test in `zinder-lightwalletd`
-backs the table. It fills 32 and then 128 in-flight slots at once, a quarter
-of them streaming 1,000-block ranges and the rest calling unary wallet
-methods. It runs with one connection per call and with four pooled
-connections, on one reader with four runtime workers, and fails on any
-refusal, the receive limit's included. Run
-`ZINDER_TEST_BENCH_REPORT_PATH=<file> cargo nextest run --profile=ci-perf -p zinder-lightwalletd -E 'test(/ohttp_gateway_capacity/)'`
-to record the numbers on your own hardware.
-
-Compare refusals for the same workload and limit. With the earlier receive
-limit, the pooled mix saw up to 65 refusals in 832 calls (7.8%). A burst
-of 128 small duplicate sends over separate connections saw none. Neither
-test used an external gateway. In the
-[development range tests](../reference/lightwalletd-compatibility.md#refusals-under-concurrency)
-each client requested one dense range. The gateway refused some disjoint
-reads before they reached a reader.
+The `perf::ohttp_gateway_capacity` test in `zinder-lightwalletd` backs the table (32 and 128 concurrent calls, a quarter streaming 1,000-block ranges, run unpooled and over four pooled connections). Run `ZINDER_TEST_BENCH_REPORT_PATH=<file> cargo nextest run --profile=ci-perf -p zinder-lightwalletd -E 'test(/ohttp_gateway_capacity/)'` to record numbers on your own hardware.
 
 ## Tune gateway admission for dense ranges
 
@@ -224,9 +209,7 @@ the remaining 32. Keep the two-second permit wait. Run the gateway with
 its usual `--config` and `--host-config` files, first with `--check-config`,
 then with `--print-effective-config`. Confirm both limits before restarting.
 
-In the [two-reader comparison](../reference/lightwalletd-compatibility.md#refusals-under-concurrency),
-these limits eliminated the observed gateway refusals but increased tail
-latency. Repeat the workload alongside ordinary wallet calls. Check each
+Raising these limits can reduce gateway-side heavy refusals at the cost of higher tail latency. Repeat the workload alongside ordinary wallet calls. Check each
 reader's stream waits and refusals, especially if traffic is uneven or a
 reader goes offline. If calls miss their deadlines or refusals shift to
 the readers, restore the previous settings and restart the gateway.

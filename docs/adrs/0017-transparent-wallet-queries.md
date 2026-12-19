@@ -4,7 +4,7 @@ Status: Accepted
 
 ## Context
 
-The native `WalletQuery` protocol once carried transparent methods that no
+The native `WalletIndex` protocol once carried transparent methods that no
 packaged consumer called, some served only by stubs. Each still cost a
 capability, a client method, tests, and documentation, and clients could not
 tell a supported method from a placeholder.
@@ -23,19 +23,20 @@ different sets can share both.
 
 1. **A transparent method exists only when a named consumer calls it.**
    Ownership comes from the consumer's code, not from the protocol or a
-   planned feature. The native surface keeps
-   `TransparentAddressUnspentOutputs`, `TransparentAddressTxIdsInRange`
-   (oldest first only), and `TransparentOutpointSpendStatus`. Adding a method
-   requires a consumer call site, a serving reader, and contract tests.
-2. **No native balance, mempool-by-address, or UTXO-set summary reads.**
-   Wallets sum the unspent outputs they already read to spend. Mempool
+   planned feature. The native `WalletIndex` surface keeps
+   `TransparentAddressUnspentOutputs`, `TransparentAddressBalances`,
+   `TransparentAddressesUnspentOutputs`, `TransparentAddressTxIdsInRange`
+   (oldest first only), `TransparentOutpointSpendStatus`, and
+   `TransparentAddressChainEvents`. Adding a method requires a consumer call
+   site, a serving reader, and contract tests.
+2. **No native mempool-by-address or UTXO-set summary reads.** Mempool
    watchers filter `MempoolSnapshot` and `MempoolEvents`, whose entries carry
    transparent outputs and spends. In wallet serving, the lightwalletd
    compatibility runtime still answers `GetTaddressBalance` from the same
    wallet projection rows. Light-wallet serving sums the unspent outputs the
    node reports at the served tip
    ([ADR-0003](0003-epoch-bound-reads-and-storage-roles.md) decision 7).
-   Newest-first history and balance totals belong to the Explorer.
+   Newest-first history belongs to the Explorer.
 3. **Wallet spend status comes from the wallet projection.** Its unspent rows
    decide whether an output is spent, and its spent rows name the spender.
    Both are read from one serving pair at one chain epoch, so a response never

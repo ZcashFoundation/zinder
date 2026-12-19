@@ -8,7 +8,7 @@ Zinder turns data into bytes at several boundaries, and each one fails in a diff
 
 - RocksDB keys must sort in the same order as network and height, or range reads return the wrong blocks.
 - Stored chain values must decode within explicit bounds and refuse truncated, oversized, or unknown-version bytes.
-- Compact blocks must serve both the native `WalletQuery` protocol and lightwalletd compatibility without making either wire schema the storage format.
+- Compact blocks must serve both the native `ChainIndex` protocol and lightwalletd compatibility without making either wire schema the storage format.
 - Some storage records change shape over time and need a schema-evolution story.
 - Stream cursors must be small, opaque to clients, and refuse tampering or reuse against another store.
 

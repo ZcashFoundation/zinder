@@ -26,7 +26,7 @@ own refusal messages.
 | `ZebraIndexerBlockSource` | Binary unary `GetBlock` raw-block reads paired with the JSON-RPC control plane | `ingest.source = "zebra-indexer-grpc"` with `node.indexer_grpc_addr` set |
 | `ZebraIndexerMempoolSource` | Streaming mempool events | `node.indexer_grpc_addr` is set |
 | `JsonRpcMempoolSource` | Polling mempool | No indexer endpoint is set |
-| `ZebraIndexerChainTipSource` | Tip notifications over indexer gRPC | Library only; no runtime selects it |
+| `ZebraIndexerChainTipSource` | Tip notifications over indexer gRPC | Enabled on RocksDB when `node.indexer_grpc_addr` is set (PostgreSQL and unconfigured endpoints fall back to polling) |
 
 JSON-RPC is always required. Setting `node.indexer_grpc_addr` switches mempool
 updates to streaming and allows `ingest.source = "zebra-indexer-grpc"` to fetch
@@ -169,20 +169,7 @@ A version 7 transaction adds facts that earlier versions lack:
 - A coinbase states its height and its lockbox deposits in its coinbase
   bundle.
 
-The `decoder_containment` integration test in `zinder-source` reads each
-workspace member's production code: its `src/` tree and `build.rs`, less the
-items compiled only for tests. It fails in three cases:
-
-- Production code outside `zinder_source::decode` and the portable wallet
-  check below names a decode type or function from a parsing library: `zebra-chain`, `zcash_primitives`,
-  `zcash_transparent`, `orchard`, or `sapling-crypto`.
-- Production code names another item from a parsing library that the test's
-  allowlist does not list for that file with its reason, such as deriving a
-  transparent address from a script or encoding a commitment tree. An
-  allowlist entry that no file still needs also fails.
-- A crate lists `zinder-testkit` or `zinder-bench` as a normal dependency.
-  They build test blocks and benchmark forks, so they are the only crates that
-  decode blocks and arbitrary transactions outside the decode module.
+The `decoder_containment` integration test in `zinder-source` ensures production code outside `zinder_source::decode` (and `scan/legacy.rs` for portable version-4 scan verification) does not call parsing-library decoders or depend on `zinder-testkit`/`zinder-bench`; see `crates/zinder-source/tests/integration/decoder_containment.rs` for the allowlist.
 
 ### Compact scan transaction bytes
 
