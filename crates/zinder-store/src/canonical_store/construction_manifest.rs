@@ -1076,13 +1076,19 @@ fn validate_persisted_source_evidence(
         canonical_staged_sst_families()
             .into_iter()
             .try_fold(0_u64, |total, name| {
-                total
-                    .checked_add(require(name)?.logical_bytes)
-                    .ok_or_else(|| {
-                        CanonicalStoreError::publication(
-                            "construction manifest staged logical bytes exceed u64::MAX",
-                        )
-                    })
+                #[cfg(zinder_migration_rehearsal)]
+                let family_bytes = if name == super::rehearsal_step::BLOCK_SUMMARY_COLUMN_FAMILY {
+                    by_name.get(name).map_or(0, |family| family.logical_bytes)
+                } else {
+                    require(name)?.logical_bytes
+                };
+                #[cfg(not(zinder_migration_rehearsal))]
+                let family_bytes = require(name)?.logical_bytes;
+                total.checked_add(family_bytes).ok_or_else(|| {
+                    CanonicalStoreError::publication(
+                        "construction manifest staged logical bytes exceed u64::MAX",
+                    )
+                })
             })?;
     let expected_live_tail_raw_count =
         if stored_set.contains(super::CanonicalStoredData::BlockBodies) {
@@ -1120,10 +1126,9 @@ fn validate_persisted_source_evidence(
         ));
     }
     #[cfg(zinder_migration_rehearsal)]
-    validate_rehearsal_summary_evidence(
-        require(super::rehearsal_step::BLOCK_SUMMARY_COLUMN_FAMILY)?,
-        header,
-    )?;
+    if let Some(block_summary) = by_name.get(super::rehearsal_step::BLOCK_SUMMARY_COLUMN_FAMILY) {
+        validate_rehearsal_summary_evidence(block_summary, header)?;
+    }
     Ok(())
 }
 
@@ -1785,6 +1790,68 @@ mod tests {
                 .ok_or("validate must reject malformed construction_id")?;
             assert!(error.to_string().contains("construction_id"), "{error}");
         }
+        Ok(())
+    }
+
+    #[cfg(zinder_migration_rehearsal)]
+    #[test]
+    fn upgraded_schema_1_manifest_without_rehearsal_summary_validates_while_mismatched_schema_2_fails()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::super::CanonicalReorgPolicy;
+        use crate::RawBlobRetention;
+
+        let temporary = TempDir::new()?;
+        let path = temporary.path().join("canonical");
+        let reorg_policy = CanonicalReorgPolicy::new(2)?;
+        let _store = super::super::live_replacement_tests::published_store_with_retention(
+            &path,
+            reorg_policy.reorg_window_blocks(),
+            BlockHeight::new(4),
+            BlockHeight::new(2),
+            RawBlobRetention::None,
+        )?;
+        let (schema_2_manifest, _) = read_construction_manifest(&path)?;
+        schema_2_manifest.validate()?;
+
+        let summary_cf = super::super::rehearsal_step::BLOCK_SUMMARY_COLUMN_FAMILY;
+        let summary_bytes = schema_2_manifest
+            .family_evidence
+            .iter()
+            .find(|family| family.family == summary_cf)
+            .ok_or("schema-2 manifest must include rehearsal_block_summary")?
+            .logical_bytes;
+        let mut schema_1_manifest = serde_json::from_value::<PersistedConstructionManifest>(
+            serde_json::to_value(&schema_2_manifest)?,
+        )?;
+        schema_1_manifest
+            .family_evidence
+            .retain(|family| family.family != summary_cf);
+        schema_1_manifest
+            .staged_ssts
+            .retain(|staged| staged.family != summary_cf);
+        schema_1_manifest.block_evidence.logical_bytes = schema_1_manifest
+            .block_evidence
+            .logical_bytes
+            .checked_sub(summary_bytes)
+            .ok_or("block_evidence logical_bytes underflow")?;
+        schema_1_manifest.validate()?;
+
+        let mut mismatched = schema_2_manifest;
+        let summary_entry = mismatched
+            .family_evidence
+            .iter_mut()
+            .find(|family| family.family == summary_cf)
+            .ok_or("schema-2 manifest must include rehearsal_block_summary")?;
+        summary_entry.row_count = summary_entry.row_count.saturating_sub(1);
+        let error = mismatched
+            .validate()
+            .err()
+            .ok_or("mismatched rehearsal_block_summary row_count must fail validation")?;
+        assert!(
+            error.to_string().contains("rehearsal summary")
+                || error.to_string().contains("staged SST"),
+            "{error}"
+        );
         Ok(())
     }
 
