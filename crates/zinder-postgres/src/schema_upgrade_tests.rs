@@ -833,17 +833,7 @@ mod cursor_continuity {
             RawBlobRetention::None,
             CanonicalReorgPolicy::new(10)?,
         )?;
-        // Under rehearsal cfg, `begin_construction` expects the table that the
-        // rehearsal schema step creates.
-        let ddl = format!(
-            "{}CREATE TABLE {schema}.{REHEARSAL_TABLE} (
-                 height INT8 PRIMARY KEY,
-                 block_hash BYTEA NOT NULL,
-                 parent_hash BYTEA NOT NULL
-             );",
-            crate::render_schema_ddl(&env.schema, NETWORK),
-            schema = env.schema
-        );
+        let ddl = crate::render_schema_ddl(&env.schema, NETWORK);
         env.client.batch_execute(&ddl).await?;
         let mut builder = PostgresCanonicalBuilder::begin_construction(
             env.writer_config(),
