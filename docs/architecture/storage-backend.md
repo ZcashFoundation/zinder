@@ -1030,11 +1030,14 @@ inventory, including zero-row checks on post-publication families (`chain_epoch`
 `block_spent_output_scripts`) and on
 `live_tail_raw_block` when `raw_blob_policy = "none"`.
 
-The manifest records the construction `tree_state_checkpoint_policy` as
-`cadence-and-tip`, `every-block`, or `commitment-budget` with its resolved
-budget. Admission requires this field and authenticates the original
-manifest bytes. Background densification can add checkpoint rows without
-rewriting the manifest.
+The manifest records a random 16-byte `construction_id` encoded as 32
+lowercase hexadecimal characters naming the build, and the construction
+`tree_state_checkpoint_policy` as `cadence-and-tip`, `every-block`, or
+`commitment-budget` with its resolved budget. Admission requires both fields,
+validates `construction_id` strictly, and authenticates the original manifest
+bytes (so READY's `construction_manifest_sha256` binds `construction_id`).
+Background densification can add checkpoint rows without rewriting the
+manifest.
 
 `CanonicalStoredSet` derives retained block data and its history floor from
 the build plan. Readers specify minimum data and a starting height with

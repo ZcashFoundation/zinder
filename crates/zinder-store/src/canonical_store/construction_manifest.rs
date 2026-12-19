@@ -68,6 +68,7 @@ pub struct CanonicalConstructionManifestBinding {
 
 #[derive(Clone, Copy)]
 pub(super) struct ConstructionManifestDetails {
+    pub(super) construction_id: [u8; 16],
     pub(super) subtree_root_coverage: CanonicalSubtreeRootLoadCoverage,
     pub(super) tree_state_checkpoint_policy: ConstructionTreeStateCheckpointPolicy,
 }
@@ -137,6 +138,7 @@ impl CanonicalConstructionFamilyEvidenceAccumulator {
 }
 
 pub(super) struct CanonicalConstructionManifestDraft {
+    construction_id: [u8; 16],
     evidence_provenance: CanonicalConstructionProofProvenance,
     build_plan: CanonicalStoreBuildPlan,
     tree_state_checkpoint_policy: ConstructionTreeStateCheckpointPolicy,
@@ -148,6 +150,7 @@ pub(super) struct CanonicalConstructionManifestDraft {
 }
 
 pub(super) struct CanonicalConstructionManifestInputs {
+    pub(super) construction_id: [u8; 16],
     pub(super) build_plan: CanonicalStoreBuildPlan,
     pub(super) tree_state_checkpoint_policy: ConstructionTreeStateCheckpointPolicy,
     pub(super) source_checkpoint: CommitmentTreeCheckpoint,
@@ -183,6 +186,7 @@ impl CanonicalConstructionManifestDraft {
         validate_complete_family_coverage(&inputs.family_evidence)?;
         validate_staged_sst_coverage(&inputs.family_evidence, &inputs.staged_ssts)?;
         Ok(Self {
+            construction_id: inputs.construction_id,
             evidence_provenance,
             build_plan: inputs.build_plan,
             tree_state_checkpoint_policy: inputs.tree_state_checkpoint_policy,
@@ -196,6 +200,7 @@ impl CanonicalConstructionManifestDraft {
 
     pub(super) const fn details(&self) -> ConstructionManifestDetails {
         ConstructionManifestDetails {
+            construction_id: self.construction_id,
             subtree_root_coverage: self.subtree_evidence.coverage,
             tree_state_checkpoint_policy: self.tree_state_checkpoint_policy,
         }
@@ -240,7 +245,9 @@ pub(super) fn validate_ready_construction_manifest(
         ));
     }
     validate_manifest_control_identity(store_path, &manifest, build_plan)?;
+    let construction_id = decode_construction_id(&manifest.construction_id)?;
     Ok(ConstructionManifestDetails {
+        construction_id,
         subtree_root_coverage: manifest.subtree_evidence.coverage,
         tree_state_checkpoint_policy: manifest.tree_state_checkpoint_policy,
     })
@@ -440,10 +447,47 @@ fn manifest_digest(bytes: &[u8]) -> [u8; 32] {
     digest.finalize().into()
 }
 
+fn encode_construction_id(bytes: [u8; 16]) -> String {
+    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(32);
+    for byte in bytes {
+        encoded.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
+        encoded.push(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
+    }
+    encoded
+}
+
+fn decode_construction_id(encoded: &str) -> Result<[u8; 16], CanonicalStoreError> {
+    let bytes = encoded.as_bytes();
+    if bytes.len() != 32 {
+        return Err(CanonicalStoreError::publication(
+            "construction manifest construction_id must be exactly 32 lowercase hex characters",
+        ));
+    }
+    let mut decoded = [0_u8; 16];
+    for (idx, slot) in decoded.iter_mut().enumerate() {
+        let hi = decode_lower_nibble(bytes[idx * 2])?;
+        let lo = decode_lower_nibble(bytes[idx * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Ok(decoded)
+}
+
+fn decode_lower_nibble(byte: u8) -> Result<u8, CanonicalStoreError> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        _ => Err(CanonicalStoreError::publication(
+            "construction manifest construction_id must contain only lowercase hex characters",
+        )),
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PersistedConstructionManifest {
     format_version: u16,
+    construction_id: String,
     evidence_provenance: String,
     build_plan: PersistedBuildPlan,
     tree_state_checkpoint_policy: ConstructionTreeStateCheckpointPolicy,
@@ -465,6 +509,7 @@ impl PersistedConstructionManifest {
             PersistedCheckpoint::from_checkpoint(&draft.source_checkpoint).digest_sha256;
         let manifest = Self {
             format_version: CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION,
+            construction_id: encode_construction_id(draft.construction_id),
             evidence_provenance: draft.evidence_provenance.as_str().to_owned(),
             build_plan: PersistedBuildPlan::from_plan(&draft.build_plan),
             tree_state_checkpoint_policy: draft.tree_state_checkpoint_policy,
@@ -494,6 +539,7 @@ impl PersistedConstructionManifest {
                 self.format_version
             )));
         }
+        let _ = decode_construction_id(&self.construction_id)?;
         if self.evidence_provenance
             != CanonicalConstructionProofProvenance::TrustedFreshWriter.as_str()
             && self.evidence_provenance
@@ -1458,6 +1504,10 @@ mod tests {
             manifest.tree_state_checkpoint_policy,
         );
         assert_eq!(
+            encode_construction_id(reopened.construction_id()),
+            manifest.construction_id,
+        );
+        assert_eq!(
             reopened.ready_evidence().construction_manifest_sha256,
             original_digest
         );
@@ -1529,6 +1579,190 @@ mod tests {
                 error.to_string().contains(&format!("has rows in {name}")),
                 "{error}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn construction_id_round_trips_differs_across_builds_and_survives_copy()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::super::{RocksDbCanonicalSecondary, RocksDbCanonicalStore};
+        use crate::{CanonicalStoreRequirements, RawBlobRetention, RocksDbResourceBudget};
+        use zinder_core::Network;
+
+        let temporary = TempDir::new()?;
+        let path_a = temporary.path().join("canonical-a");
+        let path_b = temporary.path().join("canonical-b");
+        let mut store_a = super::super::live_replacement_tests::published_store_with_retention(
+            &path_a,
+            2,
+            BlockHeight::new(4),
+            BlockHeight::new(2),
+            RawBlobRetention::None,
+        )?;
+        let store_b = super::super::live_replacement_tests::published_store_with_retention(
+            &path_b,
+            2,
+            BlockHeight::new(4),
+            BlockHeight::new(2),
+            RawBlobRetention::None,
+        )?;
+        let id_a = store_a.construction_id();
+        let id_b = store_b.construction_id();
+        assert_ne!(id_a, id_b);
+
+        let (manifest_a, _) = read_construction_manifest(&path_a)?;
+        assert_eq!(manifest_a.construction_id, encode_construction_id(id_a));
+        assert_eq!(manifest_a.construction_id.len(), 32);
+        assert!(
+            manifest_a
+                .construction_id
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+        );
+
+        let reorg_policy = super::super::CanonicalReorgPolicy::new(2)?;
+        let activations = super::super::test_network_upgrade_activations(Network::ZcashTestnet)?;
+        let open = |target| {
+            RocksDbCanonicalStore::open_ready(
+                target,
+                &activations,
+                RawBlobRetention::None,
+                reorg_policy,
+                RocksDbResourceBudget::for_local_tests(),
+            )
+        };
+        let secondary = RocksDbCanonicalSecondary::open_ready(
+            &path_a,
+            temporary.path().join("secondary-a"),
+            &activations,
+            CanonicalStoreRequirements::for_blob_retention(RawBlobRetention::None),
+            reorg_policy,
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+        assert_eq!(secondary.construction_id(), id_a);
+        drop(secondary);
+
+        let copied_dir = temporary.path().join("copied");
+        fs::create_dir(&copied_dir)?;
+        copy_construction_manifest(&path_a, &copied_dir)?;
+        let (copied_manifest, _) = read_construction_manifest(&copied_dir)?;
+        assert_eq!(
+            copied_manifest.construction_id,
+            encode_construction_id(id_a)
+        );
+        assert_eq!(
+            read_construction_manifest_binding(&copied_dir)?,
+            read_construction_manifest_binding(&path_a)?,
+        );
+
+        let checkpoint_path = temporary.path().join("checkpoint");
+        let _evidence = store_a
+            .create_owner_checkpoint(&checkpoint_path, RocksDbResourceBudget::for_local_tests())?;
+        assert_eq!(open(&checkpoint_path)?.construction_id(), id_a);
+        drop(store_a);
+        drop(store_b);
+        assert_eq!(open(&path_a)?.construction_id(), id_a);
+        Ok(())
+    }
+
+    #[test]
+    fn construction_id_decoder_rejects_malformed_strings() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let valid = "0123456789abcdef0011223344556677";
+        assert_eq!(
+            encode_construction_id(decode_construction_id(valid)?),
+            valid
+        );
+
+        for invalid in [
+            "",
+            "0123456789abcdef001122334455667",
+            "0123456789abcdef00112233445566770",
+            "0123456789ABCDEF0011223344556677",
+            "0123456789abcdeg0011223344556677",
+            "0123456789abcdef-011223344556677",
+            "0123456789abcdef00112233445566é",
+            "0123456789abcdef001122334455667é",
+        ] {
+            assert!(
+                decode_construction_id(invalid).is_err(),
+                "expected invalid construction_id to be rejected: {invalid:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn construction_id_validation_rejects_missing_and_tampered_manifests()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::super::{CanonicalReorgPolicy, RocksDbCanonicalStore};
+        use crate::{RawBlobRetention, RocksDbResourceBudget};
+        use zinder_core::Network;
+
+        let temporary = TempDir::new()?;
+        let path = temporary.path().join("canonical");
+        let reorg_policy = CanonicalReorgPolicy::new(2)?;
+        let store = super::super::live_replacement_tests::published_store_with_retention(
+            &path,
+            reorg_policy.reorg_window_blocks(),
+            BlockHeight::new(4),
+            BlockHeight::new(2),
+            RawBlobRetention::None,
+        )?;
+        let original_id = encode_construction_id(store.construction_id());
+        drop(store);
+
+        let (original_manifest, _) = read_construction_manifest(&path)?;
+        let activations = super::super::test_network_upgrade_activations(Network::ZcashTestnet)?;
+        let open = || {
+            RocksDbCanonicalStore::open_ready(
+                &path,
+                &activations,
+                RawBlobRetention::None,
+                reorg_policy,
+                RocksDbResourceBudget::for_local_tests(),
+            )
+        };
+
+        let mut missing = serde_json::to_value(&original_manifest)?;
+        let fields = missing
+            .as_object_mut()
+            .ok_or("manifest must be an object")?;
+        assert!(fields.remove("construction_id").is_some());
+        fs::write(manifest_path(&path), serde_json::to_vec(&missing)?)?;
+        let error = open()
+            .err()
+            .ok_or("READY must reject missing construction_id")?;
+        assert!(
+            error
+                .to_string()
+                .contains("missing field `construction_id`")
+        );
+
+        let mut tampered = original_manifest;
+        tampered.construction_id = if original_id == "0123456789abcdef0011223344556677" {
+            "fedcba98765432100011223344556677".to_owned()
+        } else {
+            "0123456789abcdef0011223344556677".to_owned()
+        };
+        fs::write(manifest_path(&path), serde_json::to_vec(&tampered)?)?;
+        let error = open()
+            .err()
+            .ok_or("READY must reject tampered construction_id")?;
+        assert!(error.to_string().contains("digest differs from READY"));
+
+        for bad_id in [
+            "0123456789ABCDEF0011223344556677",
+            "0123456789abcdef",
+            "0123456789abcdeg0011223344556677",
+        ] {
+            tampered.construction_id = bad_id.to_owned();
+            let error = tampered
+                .validate()
+                .err()
+                .ok_or("validate must reject malformed construction_id")?;
+            assert!(error.to_string().contains("construction_id"), "{error}");
         }
         Ok(())
     }

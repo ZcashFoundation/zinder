@@ -1,0 +1,7 @@
+kind: added
+body: Canonical RocksDB construction manifests (`canonical-construction-manifest.v1.json`) now record a random 16-byte `construction_id` as 32 lowercase hexadecimal characters, exposed on `RocksDbCanonicalStore::construction_id()` and `RocksDbCanonicalSecondary::construction_id()`. Admission requires the field, validates its encoding strictly, and binds it through READY's `construction_manifest_sha256` digest; earlier pre-1.0.0-beta.0 RocksDB canonical stores without `construction_id` fail closed and require rebuilding the canonical store and dependent projections, keeping the previous stores or backup for rollback.
+time: 2026-12-19T06:12:00Z
+custom:
+    Bump: minor
+    PR: "1452"
+    Upgrade: canonical-rebuild

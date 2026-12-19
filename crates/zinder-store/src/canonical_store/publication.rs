@@ -130,6 +130,7 @@ struct PublicationContext {
     resource_budget: crate::RocksDbResourceBudget,
     network: zinder_core::Network,
     build_plan: super::CanonicalStoreBuildPlan,
+    construction_id: [u8; 16],
     cursor_auth_key: [u8; 32],
     activation_schedule: CanonicalActivationSchedule,
     tree_state_checkpoint_policy: ConstructionTreeStateCheckpointPolicy,
@@ -238,6 +239,7 @@ impl PublicationContext {
             resource_budget: builder.resource_budget,
             network: builder.network,
             build_plan: builder.build_plan.clone(),
+            construction_id: builder.construction_id,
             cursor_auth_key: builder.cursor_auth_key,
             tree_state_checkpoint_policy: builder.tree_state_checkpoint_policy,
             block_evidence,
@@ -298,6 +300,7 @@ impl PublicationContext {
 
         let construction_manifest = CanonicalConstructionManifestDraft::new_trusted_fresh(
             CanonicalConstructionManifestInputs {
+                construction_id: self.construction_id,
                 build_plan: self.build_plan.clone(),
                 tree_state_checkpoint_policy: self.tree_state_checkpoint_policy,
                 source_checkpoint: self.source_tip_checkpoint,
@@ -385,6 +388,7 @@ impl PublicationContext {
         family_evidence.push(persisted_subtree_validation.family_evidence);
         let construction_manifest = CanonicalConstructionManifestDraft::new_cold_certified(
             CanonicalConstructionManifestInputs {
+                construction_id: self.construction_id,
                 build_plan: self.build_plan.clone(),
                 tree_state_checkpoint_policy: self.tree_state_checkpoint_policy,
                 source_checkpoint: self.source_tip_checkpoint,

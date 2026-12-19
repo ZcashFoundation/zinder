@@ -380,6 +380,7 @@ pub struct RocksDbCanonicalStore {
     pub(super) build_plan: super::CanonicalStoreBuildPlan,
     pub(super) cursor_auth_key: [u8; 32],
     pub(super) ready_evidence: CanonicalStoreReadyEvidence,
+    construction_id: [u8; 16],
     construction_tree_state_checkpoint_policy: ConstructionTreeStateCheckpointPolicy,
     pub(super) stored_set: super::CanonicalStoredSet,
     /// Serializes retained-event, projection-lease, and mempool-log lifecycle changes.
@@ -470,6 +471,7 @@ impl RocksDbCanonicalStore {
             build_plan,
             cursor_auth_key,
             ready_evidence: *ready_evidence,
+            construction_id: manifest_details.construction_id,
             construction_tree_state_checkpoint_policy: manifest_details
                 .tree_state_checkpoint_policy,
             stored_set,
@@ -999,6 +1001,7 @@ impl RocksDbCanonicalStore {
             build_plan,
             cursor_auth_key: opened_control.cursor_auth_key,
             ready_evidence: opened_ready_evidence,
+            construction_id: manifest_details.construction_id,
             construction_tree_state_checkpoint_policy: manifest_details
                 .tree_state_checkpoint_policy,
             stored_set,
@@ -1538,6 +1541,13 @@ impl RocksDbCanonicalStore {
     #[must_use]
     pub const fn ready_evidence(&self) -> CanonicalStoreReadyEvidence {
         self.ready_evidence
+    }
+
+    /// Returns the random 16-byte build identifier recorded in the
+    /// authenticated construction manifest.
+    #[must_use]
+    pub const fn construction_id(&self) -> [u8; 16] {
+        self.construction_id
     }
 
     /// Returns the policy recorded in the authenticated construction manifest.

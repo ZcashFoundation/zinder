@@ -99,6 +99,7 @@ pub struct RocksDbCanonicalSecondary {
     pub(super) build_plan: super::CanonicalStoreBuildPlan,
     history_predecessor_digest: [u8; 32],
     pub(super) ready_evidence: CanonicalStoreReadyEvidence,
+    construction_id: [u8; 16],
     construction_tree_state_checkpoint_policy: ConstructionTreeStateCheckpointPolicy,
     pub(super) stored_set: super::CanonicalStoredSet,
     pub(super) cursor_auth_key: [u8; 32],
@@ -341,6 +342,7 @@ impl RocksDbCanonicalSecondary {
             history_predecessor_digest: opened_control.build_plan.history_predecessor_digest(),
             build_plan: opened_control.build_plan,
             ready_evidence,
+            construction_id: manifest_details.construction_id,
             construction_tree_state_checkpoint_policy: manifest_details
                 .tree_state_checkpoint_policy,
             stored_set,
@@ -1134,6 +1136,13 @@ impl RocksDbCanonicalSecondary {
     #[must_use]
     pub const fn ready_evidence(&self) -> CanonicalStoreReadyEvidence {
         self.ready_evidence
+    }
+
+    /// Returns the random 16-byte build identifier recorded in the
+    /// authenticated construction manifest.
+    #[must_use]
+    pub const fn construction_id(&self) -> [u8; 16] {
+        self.construction_id
     }
 
     /// Returns the policy recorded in the authenticated construction manifest.
