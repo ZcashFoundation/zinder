@@ -753,3 +753,56 @@ fn prebatched_server_streaming_routes_when_enabled_and_marks_only_ok_streams() -
     );
     Ok(())
 }
+
+#[test]
+fn push_preframed_batch_is_zero_copy_within_retention_and_copies_when_slack_exceeds_bound()
+-> eyre::Result<()> {
+    let mut slab = Vec::new();
+    for tag in 0..8_u8 {
+        let block = framed(&payload(4_096, tag))?;
+        slab.extend_from_slice(block.as_length_prefixed());
+    }
+    let alloc_len = slab.capacity();
+    let slab_bytes = Bytes::from(slab);
+    let slab_ptr = slab_bytes.as_ptr();
+
+    // Whole slab satisfies `allocation_len <= 512 KiB` and `allocation_len <= 2 * len`.
+    let mut batcher = EncodedBlockBatcher::new(false);
+    batcher.push_preframed_batch(slab_bytes.clone(), alloc_len, 4_096)?;
+    let frames = batcher.finish();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].as_bytes().as_ptr(), slab_ptr);
+    assert_eq!(frames[0].as_bytes().len(), slab_bytes.len());
+
+    // A short slice (< half of `alloc_len`) must copy to uphold `BoundedChunkRetention`.
+    let short_slice = slab_bytes.slice(0..EncodedBlock::PREFIX_LEN + 4_096);
+    let mut copying = EncodedBlockBatcher::new(false);
+    copying.push_preframed_batch(short_slice.clone(), alloc_len, 4_096)?;
+    let copied_frames = copying.finish();
+    assert_eq!(copied_frames.len(), 1);
+    assert_ne!(copied_frames[0].as_bytes().as_ptr(), short_slice.as_ptr());
+    assert_eq!(copied_frames[0].as_bytes(), &short_slice);
+
+    // Invalid bounds are rejected.
+    let mut invalid = EncodedBlockBatcher::new(false);
+    assert_eq!(
+        invalid.push_preframed_batch(slab_bytes.clone(), slab_bytes.len() - 1, 4_096),
+        Err(InvalidEncodedBlock)
+    );
+    let oversized = Bytes::from(vec![0_u8; BoundedChunkRetention::MAX_ALLOCATION_BYTES + 1]);
+    assert_eq!(
+        invalid.push_preframed_batch(oversized.clone(), oversized.len(), 1),
+        Err(InvalidEncodedBlock)
+    );
+
+    // `max_message_size` is still enforced on preframed batches.
+    let mut limited = EncodedBlockBatcher::new(false);
+    limited.push_preframed_batch(slab_bytes, alloc_len, 4_096)?;
+    let refused = drain_frames(limited.finish(), Some(4_095))?;
+    assert_eq!(refused.frames, Vec::<Bytes>::new());
+    assert_eq!(
+        grpc_status(&refused).map(|status| status.code()),
+        Some(tonic::Code::OutOfRange)
+    );
+    Ok(())
+}

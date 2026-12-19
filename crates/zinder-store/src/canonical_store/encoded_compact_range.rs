@@ -3,6 +3,7 @@
 
 use std::{
     borrow::Cow,
+    ops::ControlFlow,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -546,10 +547,22 @@ fn read_settled_segment_step(
     else {
         return Ok(false);
     };
-    let (step_first, step_last) =
-        read_segment_boundary_links(&reader, &bounded, params.request.order)?;
     if let Some(prev) = acc.last_link {
-        verify_step_linkage(params.request.order, prev, step_first)?;
+        let first_height = match params.request.order {
+            HeightOrder::Ascending => bounded.lowest_height,
+            HeightOrder::Descending => bounded.highest_height,
+        };
+        let first_pair = match reader
+            .index()
+            .cached_endpoint_link(first_height)
+            .map_err(map_shielded_read_error)?
+        {
+            Some(pair) => pair,
+            None => reader
+                .block_link_at(first_height)
+                .map_err(map_shielded_read_error)?,
+        };
+        verify_step_linkage(params.request.order, prev, link_from_pair(first_pair))?;
     }
     let sup_plan =
         if params.request.includes_any_transparent() && !params.request.selection.nullifiers_only {
@@ -562,11 +575,15 @@ fn read_settled_segment_step(
         } else {
             None
         };
-    if let Some(resolved_sup) = sup_plan {
-        emit_settled_spliced_step(&reader, &resolved_sup, &bounded, params, acc)?;
+    let (low_link, high_link) = if let Some(resolved_sup) = sup_plan {
+        emit_settled_spliced_step(&reader, &resolved_sup, &bounded, params, acc)?
     } else {
-        emit_settled_shielded_step(&reader, &bounded, params, acc)?;
-    }
+        emit_settled_shielded_step(&reader, &bounded, params, acc)?
+    };
+    let (step_first, step_last) = match params.request.order {
+        HeightOrder::Ascending => (low_link, high_link),
+        HeightOrder::Descending => (high_link, low_link),
+    };
     acc.record_settled_span(
         step_first,
         step_last,
@@ -608,31 +625,34 @@ fn emit_settled_shielded_step(
     bounded: &BoundedShieldedRangePlan,
     params: SegmentStepParams<'_>,
     acc: &mut RangeAccumulator<'_>,
-) -> Result<(), CanonicalStoreError> {
+) -> Result<(EncodedCompactBlockLink, EncodedCompactBlockLink), CanonicalStoreError> {
     let execution = ShieldedPlanExecution {
         order: params.request.order,
         selection: params.request.selection,
         cancel: params.cancel,
     };
-    match &mut acc.output {
+    let (low, high) = match &mut acc.output {
         AccumulatorOutput::Blocks(out) => {
-            let blocks = reader
-                .read_bounded_projected_blocks_for_plan(bounded, execution, &mut acc.scratch)
-                .map_err(map_shielded_read_error)?;
-            out.extend(blocks);
-        }
-        AccumulatorOutput::Batcher(batcher) => {
-            reader
-                .append_bounded_projected_frames_for_plan(
+            let (blocks, links) = reader
+                .read_bounded_projected_blocks_for_plan_with_links(
                     bounded,
                     execution,
                     &mut acc.scratch,
-                    batcher,
                 )
                 .map_err(map_shielded_read_error)?;
+            out.extend(blocks);
+            links
         }
-    }
-    Ok(())
+        AccumulatorOutput::Batcher(batcher) => reader
+            .append_bounded_projected_frames_for_plan_with_links(
+                bounded,
+                execution,
+                &mut acc.scratch,
+                batcher,
+            )
+            .map_err(map_shielded_read_error)?,
+    };
+    Ok((link_from_pair(low), link_from_pair(high)))
 }
 
 fn emit_settled_spliced_step(
@@ -641,14 +661,14 @@ fn emit_settled_spliced_step(
     bounded: &BoundedShieldedRangePlan,
     params: SegmentStepParams<'_>,
     acc: &mut RangeAccumulator<'_>,
-) -> Result<(), CanonicalStoreError> {
+) -> Result<(EncodedCompactBlockLink, EncodedCompactBlockLink), CanonicalStoreError> {
     let asc_execution = ShieldedPlanExecution {
         order: HeightOrder::Ascending,
         selection: params.request.selection,
         cancel: params.cancel,
     };
-    let shielded_blocks = reader
-        .read_bounded_projected_blocks_for_plan(bounded, asc_execution, &mut acc.scratch)
+    let (shielded_blocks, (low, high)) = reader
+        .read_bounded_projected_blocks_for_plan_with_links(bounded, asc_execution, &mut acc.scratch)
         .map_err(map_shielded_read_error)?;
     let completed = resolved_sup
         .reader
@@ -670,23 +690,7 @@ fn emit_settled_spliced_step(
     if !completed {
         return Err(CanonicalStoreError::ReplayCancelled);
     }
-    Ok(())
-}
-
-fn read_segment_boundary_links(
-    reader: &crate::SettledShieldedSegmentReader,
-    bounded: &BoundedShieldedRangePlan,
-    order: HeightOrder,
-) -> Result<(EncodedCompactBlockLink, EncodedCompactBlockLink), CanonicalStoreError> {
-    let (low_pair, high_pair) = reader
-        .block_link_pair(bounded.lowest_height, bounded.highest_height)
-        .map_err(map_shielded_read_error)?;
-    let low_link = link_from_pair(low_pair);
-    let high_link = link_from_pair(high_pair);
-    Ok(match order {
-        HeightOrder::Ascending => (low_link, high_link),
-        HeightOrder::Descending => (high_link, low_link),
-    })
+    Ok((link_from_pair(low), link_from_pair(high)))
 }
 
 const fn link_from_pair(pair: (zinder_core::BlockId, BlockHash)) -> EncodedCompactBlockLink {
@@ -697,6 +701,40 @@ const fn link_from_pair(pair: (zinder_core::BlockId, BlockHash)) -> EncodedCompa
     }
 }
 
+fn drain_cached_live_tail_prefix(
+    unread: &mut std::ops::RangeInclusive<u32>,
+    request: EncodedCompactBlockRangeRequest,
+    cancel: Option<&AtomicBool>,
+    acc: &mut RangeAccumulator<'_>,
+) -> Result<Option<bool>, CanonicalStoreError> {
+    let Some(cache) = acc.live_tail_cache else {
+        return Ok(None);
+    };
+    let batch_len = acc.next_live_tail_batch_len();
+    let stopped = cache.visit_cached_prefix(unread, request.order, batch_len, |entry| {
+        check_cancelled(cancel)?;
+        let appended = append_live_tail_row(
+            &entry.wire(),
+            entry.stored_row_bytes,
+            request,
+            acc,
+            Some(&entry.frame),
+        )?;
+        Ok::<_, CanonicalStoreError>(if appended {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        })
+    })?;
+    if stopped || acc.is_budget_spent() {
+        return Ok(Some(false));
+    }
+    if unread.is_empty() {
+        return Ok(Some(true));
+    }
+    Ok(None)
+}
+
 fn read_live_tail_span(
     ctx: SegmentStoreContext<'_>,
     span: BlockHeightRange,
@@ -705,21 +743,23 @@ fn read_live_tail_span(
     acc: &mut RangeAccumulator<'_>,
 ) -> Result<bool, CanonicalStoreError> {
     let mut unread = span.start.value()..=span.end.value();
-    let mut next_height = || {
-        match request.order {
-            HeightOrder::Ascending => unread.next(),
-            HeightOrder::Descending => unread.next_back(),
-        }
-        .map(BlockHeight::new)
-    };
     let splice_transparent =
         request.includes_any_transparent() && !request.selection.nullifiers_only;
     while !acc.is_budget_spent() {
         check_cancelled(cancel)?;
-        let batch_len = acc.next_live_tail_batch_len();
-        let heights = std::iter::from_fn(&mut next_height)
-            .take(batch_len)
-            .collect::<Vec<_>>();
+        if let Some(done) = drain_cached_live_tail_prefix(&mut unread, request, cancel, acc)? {
+            return Ok(done);
+        }
+        let next_batch_len = acc.next_live_tail_batch_len();
+        let heights = std::iter::from_fn(|| {
+            match request.order {
+                HeightOrder::Ascending => unread.next(),
+                HeightOrder::Descending => unread.next_back(),
+            }
+            .map(BlockHeight::new)
+        })
+        .take(next_batch_len)
+        .collect::<Vec<_>>();
         if heights.is_empty() {
             return Ok(true);
         }
@@ -3342,6 +3382,154 @@ mod tests {
                 })
             ));
         }
+        Ok(())
+    }
+
+    fn seed_mainnet_shaped_live_tail_db(
+        dir: &std::path::Path,
+        block_count: u32,
+    ) -> TestOutcome<DB> {
+        let mut opts = rust_rocksdb::Options::default();
+        opts.create_if_missing(true);
+        opts.create_missing_column_families(true);
+        let descriptors = CANONICAL_DATA_COLUMN_FAMILIES
+            .into_iter()
+            .map(|name| rust_rocksdb::ColumnFamilyDescriptor::new(name, opts.clone()))
+            .collect::<Vec<_>>();
+        let db = DB::open_cf_descriptors(&opts, dir, descriptors)?;
+        let live_cf = db
+            .cf_handle(LIVE_TAIL_BLOCK_COLUMN_FAMILY)
+            .ok_or("missing live_tail_block cf")?;
+
+        // 56 Orchard actions per block yields an ~8.4 KiB shielded CompactBlock payload.
+        let actions: Vec<CompactShieldedAction> = (0_u8..56)
+            .map(|idx| CompactShieldedAction {
+                nullifier: [idx; 32],
+                commitment: [idx.wrapping_add(1); 32],
+                ephemeral_key: [idx.wrapping_add(2); 32],
+                ciphertext: [idx.wrapping_add(3); 52],
+            })
+            .collect();
+        let metadata = CompactChainMetadata {
+            sapling_commitment_tree_size: 1_000,
+            orchard_commitment_tree_size: 2_000,
+            ironwood_commitment_tree_size: 0,
+        };
+        for h in 1..=block_count {
+            let parent = if h == 1 {
+                Network::ZcashRegtest.genesis_hash()
+            } else {
+                hash_with_tag(h - 1)
+            };
+            let tx = CompactTransaction {
+                index: 1,
+                transaction_id: TransactionId::from_bytes([u8::try_from(h % 251)?; 32]),
+                data: CompactTransactionData {
+                    fee_zat: Some(10_000),
+                    orchard_actions: actions.clone(),
+                    ..CompactTransactionData::default()
+                },
+            };
+            let compact = CompactBlock::new(
+                BlockId::new(BlockHeight::new(h), hash_with_tag(h)),
+                parent,
+                1_730_000_000 + h,
+                vec![tx],
+                metadata,
+            )?;
+            let record = LiveTailBlockRecord::from_compact_block(&compact, true, None)?;
+            db.put_cf(
+                &live_cf,
+                encode_height_key_ascending(BlockHeight::new(h)),
+                record.encode_v1()?,
+            )?;
+        }
+        drop(live_cf);
+        Ok(db)
+    }
+
+    #[test]
+    fn mainnet_shaped_live_tail_cache_serves_1000_8kib_blocks_with_zero_multiget_fallbacks()
+    -> TestOutcome {
+        use crate::canonical_store::live_tail_cache::LiveTailCacheBounds;
+
+        const BLOCK_COUNT: u32 = 1_000;
+        let dir = TempDir::new()?;
+        let db = seed_mainnet_shaped_live_tail_db(dir.path(), BLOCK_COUNT)?;
+        let cache = LiveTailShieldedCache::new(LiveTailCacheBounds {
+            sealed: None,
+            settled: BlockHeight::new(900),
+            visible: BlockHeight::new(BLOCK_COUNT),
+        });
+        let ctx = SegmentStoreContext {
+            db: &db,
+            segment_cache: None,
+            sealed_segments: Some(&[]),
+        };
+        let request = EncodedCompactBlockRangeRequest {
+            range: BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(BLOCK_COUNT)),
+            order: HeightOrder::Ascending,
+            selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
+            include_transparent: false,
+            include_pq_transparent: false,
+            output: EncodedCompactBlockOutput::BatchedFrames {
+                opening_frame: true,
+            },
+            max_bytes: 32 * 1024 * 1024,
+            enforce_wire_fee_limit: true,
+        };
+
+        // Warm-up pass admits all 1,000 x ~8 KiB blocks into the 24 MiB cache.
+        let warm = read_encoded_range(ctx, request, None, Some(&cache))?
+            .ok_or("expected warm live-tail range")?;
+        assert_eq!(warm.block_count, usize::try_from(BLOCK_COUNT)?);
+        assert_eq!(cache.cached_heights().len(), usize::try_from(BLOCK_COUNT)?);
+        assert!(cache.holds_exact_accounting_within_cap());
+
+        // Delete every row from RocksDB so any MultiGet fallback fails closed.
+        let live_cf = db
+            .cf_handle(LIVE_TAIL_BLOCK_COLUMN_FAMILY)
+            .ok_or("missing live_tail_block cf")?;
+        for h in 1..=BLOCK_COUNT {
+            db.delete_cf(&live_cf, encode_height_key_ascending(BlockHeight::new(h)))?;
+        }
+        drop(live_cf);
+
+        let served = read_encoded_range(ctx, request, None, Some(&cache))?
+            .ok_or("expected cache-hit live-tail range with zero MultiGet fallbacks")?;
+        assert_eq!(served.block_count, usize::try_from(BLOCK_COUNT)?);
+        assert_eq!(served.covered, request.range);
+        Ok(())
+    }
+
+    #[test]
+    fn shielded_only_unary_get_block_performs_zero_supplement_chunk_reads() -> TestOutcome {
+        use crate::canonical_store::settled_segments::cache::SettledSegmentReaderCache;
+
+        let dir = TempDir::new()?;
+        let (db, _artifacts, entry) = seed_spliced_settled_and_live_store(dir.path(), None)?;
+        let cache = SettledSegmentReaderCache::with_default_capacity(dir.path(), false)?;
+        let ctx = SegmentStoreContext {
+            db: &db,
+            segment_cache: Some(&cache),
+            sealed_segments: Some(std::slice::from_ref(&entry)),
+        };
+
+        // Height 1 is shielded-only (no transparent or PQ supplement rows).
+        let _ = encoded_compact_block_at_for_context(
+            ctx,
+            BlockHeight::new(1),
+            CompactBlockSpliceSelection::FULL_BLOCK,
+        )?;
+        let sup_reader = cache
+            .get_or_open_supplement(&entry)?
+            .ok_or("expected cached supplement reader")?;
+        assert_eq!(
+            sup_reader.chunk_decodes(),
+            0,
+            "shielded-only unary GetBlock must perform 0 ZSTSUP01 chunk reads"
+        );
+        assert!(sup_reader.chunk_is_unvalidated_at(BlockHeight::new(1))?);
         Ok(())
     }
 }

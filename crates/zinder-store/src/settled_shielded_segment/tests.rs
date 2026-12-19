@@ -3023,6 +3023,12 @@ fn block_link_pair_coalesces_portable_pages_and_matches_single_reads() -> TestOu
     assert_eq!(source.take_reads().len(), 2);
 
     assert_eq!(
+        reader.block_link_pair(BlockHeight::new(1), BlockHeight::new(140))?,
+        expected_pair(1, 140)
+    );
+    assert_eq!(source.take_reads().len(), 0);
+
+    assert_eq!(
         reader.block_link_pair(BlockHeight::new(1), BlockHeight::new(50))?,
         expected_pair(1, 50)
     );
@@ -3072,13 +3078,18 @@ fn block_link_pair_coalesces_adjacent_external_reads_without_spanning_gaps() -> 
     assert_eq!(distant_reads[1].len, ROW_INDEX_ENTRY_LEN + 32);
 
     assert_eq!(
+        reader.block_link_pair(BlockHeight::new(1), BlockHeight::new(140))?,
+        expected_pair(1, 140)
+    );
+    assert_eq!(source.take_reads().len(), 0);
+
+    assert_eq!(
         reader.block_link_pair(BlockHeight::new(1), BlockHeight::new(100))?,
         expected_pair(1, 100)
     );
     let start_reads = source.take_reads();
-    assert_eq!(start_reads.len(), 2);
-    assert_eq!(start_reads[0].len, 32);
-    assert_eq!(start_reads[1].len, ROW_INDEX_ENTRY_LEN + 32);
+    assert_eq!(start_reads.len(), 1);
+    assert_eq!(start_reads[0].len, ROW_INDEX_ENTRY_LEN + 32);
 
     assert_eq!(
         reader.block_link_pair(BlockHeight::new(10), BlockHeight::new(10))?,

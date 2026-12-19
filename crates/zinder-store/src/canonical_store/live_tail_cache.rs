@@ -1,19 +1,29 @@
 //! Validated shielded wire frames retained by one canonical secondary generation.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    ops::{ControlFlow, RangeInclusive},
+};
 
 use parking_lot::RwLock;
 use zinder_core::{BlockHash, BlockHeight, BlockId};
 use zinder_proto::compat::lightwalletd::EncodedBlock;
 
-use crate::settled_shielded_segment::PoolPresenceMask;
+use crate::{HeightOrder, settled_shielded_segment::PoolPresenceMask};
 
 use super::{
     CanonicalStoreError, encoded_compact_range::encoded_block_from_payload,
     live_tail::LiveTailShieldedWire,
 };
 
-const MAX_CACHE_BYTES: usize = 5 * 1024 * 1024;
+/// Maximum memory retained by one secondary generation's live-tail shielded
+/// frame cache (`24 MiB`).
+///
+/// Under ADR-0005, this bounded per-generation budget covers `1,000+`
+/// post-NU7 Mainnet `8-10 KiB` live-tail blocks, including `BTreeMap` node
+/// overhead and `Bytes` bookkeeping, preventing `RocksDB` `MultiGet` fallbacks
+/// during warm wallet tail scans.
+const MAX_CACHE_BYTES: usize = 24 * 1024 * 1024;
 // Allow for the shared allocation bookkeeping used by Bytes.
 const FRAME_OVERHEAD: usize = 64;
 
@@ -239,6 +249,49 @@ impl LiveTailShieldedCache {
             .iter()
             .map(|height| entries.blocks.get(height).cloned())
             .collect()
+    }
+
+    /// Visits a contiguous prefix of cached blocks from `unread` in `order`
+    /// without allocating per-lookup vectors or cloning cache entries.
+    ///
+    /// Stops at the first cache miss, after `max_steps` hits, or when `visit`
+    /// returns `ControlFlow::Break(())`. Returns `true` when `visit` requested
+    /// stopping early.
+    pub(super) fn visit_cached_prefix<E>(
+        &self,
+        unread: &mut RangeInclusive<u32>,
+        order: HeightOrder,
+        max_steps: usize,
+        mut visit: impl FnMut(&CachedLiveTailBlock) -> Result<ControlFlow<()>, E>,
+    ) -> Result<bool, E> {
+        let entries = self.entries.read();
+        let mut stopped = false;
+        for _ in 0..max_steps {
+            if unread.is_empty() {
+                break;
+            }
+            let next = match order {
+                HeightOrder::Ascending => *unread.start(),
+                HeightOrder::Descending => *unread.end(),
+            };
+            let Some(entry) = entries.blocks.get(&BlockHeight::new(next)) else {
+                break;
+            };
+            match visit(entry)? {
+                ControlFlow::Continue(()) => {
+                    let _ = match order {
+                        HeightOrder::Ascending => unread.next(),
+                        HeightOrder::Descending => unread.next_back(),
+                    };
+                }
+                ControlFlow::Break(()) => {
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+        drop(entries);
+        Ok(stopped)
     }
 
     pub(super) fn admit(
@@ -543,7 +596,7 @@ mod tests {
     {
         // Frames large enough that tens of them fill the cap, and the
         // smallest frames, whose node memory dominates their charge.
-        for (payload_len, settled) in [(64 * 1024, 3_000), (1, 40_000)] {
+        for (payload_len, settled) in [(64 * 1024, 3_000), (1, 80_000)] {
             let payload = vec![0; payload_len];
             let unsettled = [settled + 1, settled + 2];
             let cache = LiveTailShieldedCache::new(bounds(0, settled, settled + 2));
@@ -624,6 +677,39 @@ mod tests {
         let emptied = followed.follow(bounds(9, 9, 10), BlockHeight::new(9));
         assert_eq!(cached_heights(&emptied), Vec::<u32>::new());
         assert_eq!(emptied.entries.read().frame_bytes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn mainnet_shaped_1000_blocks_of_8kib_fit_with_zero_misses() -> Result<(), CanonicalStoreError>
+    {
+        const BLOCK_COUNT: u32 = 1_000;
+        let cache = LiveTailShieldedCache::new(bounds(0, 900, BLOCK_COUNT));
+        let payload = vec![0x5a; 8 * 1024];
+        for height in 1..=BLOCK_COUNT {
+            assert!(
+                cache
+                    .admit(&wire(height, &payload), payload.len())?
+                    .is_some(),
+                "height {height} must fit in the 24 MiB live-tail cache"
+            );
+        }
+        assert_exact_accounting(&cache);
+        let mut unread = 1..=BLOCK_COUNT;
+        let mut visited = 0_u32;
+        let stopped = cache.visit_cached_prefix(
+            &mut unread,
+            HeightOrder::Ascending,
+            usize::try_from(BLOCK_COUNT).unwrap_or(0),
+            |entry| -> Result<ControlFlow<()>, CanonicalStoreError> {
+                visited += 1;
+                assert_eq!(entry.block_id.height.value(), visited);
+                Ok(ControlFlow::Continue(()))
+            },
+        )?;
+        assert!(!stopped);
+        assert_eq!(visited, BLOCK_COUNT);
+        assert!(unread.is_empty());
         Ok(())
     }
 }

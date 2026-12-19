@@ -379,11 +379,12 @@ before verification keeps its first-read checks for its lifetime, even when
 later generations share it.
 
 Supplement readers reuse a Zstd decompressor on each reader thread. They share
-an LRU that retains up to 4 MiB of decompressed chunk payloads across the
-process. Each reader verifies the compressed chunk from its own source before
-caching it. Reads continue to authenticate row-index bytes and verify the
-requested row payload. Explicit full-payload verification reads the source
-directly.
+an LRU that retains up to 16 MiB and 1,024 entries of decompressed chunk
+payloads across the process. Each reader verifies the compressed chunk from its
+own source before caching it. Reads continue to authenticate row-index bytes and
+verify the requested row payload. Shielded-only unary block reads skip
+supplement chunk planning when a block has no transparent or post-quantum
+supplement rows. Explicit full-payload verification reads the source directly.
 
 #### Admission and background verification
 
@@ -505,9 +506,13 @@ unsealed heights `> sealed_tip`):
   (`encoded_compact_block_range_up_to`) reads `ZSHRNG01` `Slab 0` through
   `SettledSegmentReaderCache` (using sans-I/O `ByteRange` plans) and
   `live_tail_block`, verifying frame lengths, digests, and `(height, block_hash,
-  previous_block_hash)` linkage across segment and tail boundaries. Each
+  previous_block_hash)` linkage across segment and tail boundaries. Segment
+  readers cache each segment's 128-byte endpoint link hashes, extract interior
+  chunk linkage directly from the read slab without extra boundary-link reads,
+  and pass contiguous ascending slabs straight into
+  `EncodedBlockBatcher::push_preframed_batch` without an extra copy. Each
   secondary lazily caches validated shielded frames above `sealed_tip` for
-  its current READY generation. The cache retains up to 5 MiB, counting
+  its current READY generation. The cache retains up to 24 MiB, counting
   each frame and an upper bound on its height-ordered map's node memory,
   and serves admitted rows without another MultiGet. When it is full, a new
   frame displaces the lowest cached frames at or below `settled_tip` that
