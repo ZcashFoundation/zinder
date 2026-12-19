@@ -242,6 +242,31 @@ network-upgrade activation schedule, `canonical-construction-manifest.v2.json`
 digest, and current chain event. Admission checks all of them, as described under
 [schema admission](#schema-admission).
 
+### Build lock
+
+Canonical and wallet `RocksDB` lifecycles share one advisory file-lock helper,
+`zinder_rocksdb_bulk_load::BuildLock`. For any store path `<parent>/<name>`,
+the lock resolves `<parent>` through `canonicalize` (creating missing parent
+directories only when absent) and opens `<canonical_parent>/<name>.build-lock`
+with a non-blocking `try_lock`. Every equivalent spelling of a store path locks
+the same file, and the lock file stays in place so concurrent processes share
+one inode. When the owning process drops the lock or exits, the operating
+system releases the advisory lock and an unlocked lock file remains reusable.
+
+`CanonicalBuildLock` wraps `BuildLock` for canonical paths. Writers acquire
+it before reading store or staging state, deleting unpublished staging or
+block-load staging, upgrading the RocksDB schema, constructing a fresh store,
+publishing a baseline, or installing a staged store. Contention returns
+`CanonicalStoreError::BuildInProgress`, naming the canonical path and resolved
+lock file. `run_canonical_writer` and `run_canonical_writer_with_control` hold
+the lock for the full writer lifetime, including continuous following.
+`RocksDbCanonicalStore::read_ready_summary` stays lock-free because readers
+call it while the writer runs.
+
+`WalletBuildLock` wraps `BuildLock` for wallet paths with the same lock-file
+path convention and returns `RocksDbWalletError::WalletBuildInProgress` on
+contention.
+
 A fresh store is built in an inactive staging path and published once as a
 validated baseline. After that, each live block commit or reorg applies atomically:
 any newly completed aligned `4,096`-block settled boundary is sealed into external
@@ -633,7 +658,8 @@ and filter blocks; filters share the store's block cache. Materialized-view
 stores and canonical families other than `block_hash_index`,
 `transaction_location`, `chain_epoch`, and `chain_event` use no filters.
 
-**Construction.** `WalletBuildLock` acquires an operating-system file lock
+**Construction.** `WalletBuildLock` (backed by the shared
+[`BuildLock`](#build-lock)) acquires an operating-system file lock
 beside `wallet.path` and removes any unpublished `BUILDING` staging directory
 left by a crashed build. Construction pins the canonical `settled_tip`
 sequence checkpoint (`1..=settled_tip`), bulk-loads the settled rows into
@@ -1688,9 +1714,19 @@ records the header before RocksDB creates a file, and reads it again when it
 reopens the store for publication. If the build stops before READY, the header
 admits the store, but the control checks refuse to serve it.
 
-Ingest builds in a staging directory beside the store. If it stops after the
-header and before RocksDB creates a file, the next start removes that
-directory and builds again.
+Ingest holds the [canonical build lock](#build-lock) and builds in a staging
+directory beside the store. If it stops after the header and before RocksDB
+creates a file, the next start acquires the lock first, removes that directory,
+and builds again. It installs a published build by renaming the staging
+directory to the store path, then syncs the parent directory before it reopens
+the store. Syncing a file does not persist the entry that names it, so without
+that sync a power loss could undo an install that ingest had already acted on.
+A failed sync stops ingest. The next start either installs the staged build
+again or finds the installed store, and it syncs the parent directory before it
+upgrades, admits, or writes that store, which completes an install whose sync
+never succeeded. A canonical or wallet build that creates missing directories
+above its store syncs the parent of each one it creates, so a new data directory
+survives a power loss along with the store in it.
 
 `RocksDbCanonicalStore::read_ready_summary`, which roles call before they open
 a store, applies the same decision to the network the header names. An edge
@@ -1698,7 +1734,8 @@ snapshot without the header file is refused.
 
 A wallet build holds the wallet's build lock. It records the header, with the
 rebuild byte set, in an initialization directory before RocksDB creates a
-file, and renames that directory into place. After the `READY` control record
+file, renames that directory into place, and syncs the parent directory before
+it goes on. After the `READY` control record
 is synced, it clears the rebuild byte. The header file alone decides whether
 the build finished: `RocksDbWalletSecondary::primary_is_ready` reads only that
 file, and the projector discards a wallet whose rebuild byte is set, even when

@@ -5,7 +5,7 @@
 //! wallet built on the same cohort refuses to start, or schedules a shutdown,
 //! when that table differs from its own schedule. These tests parse the
 //! recorded responses through the production JSON-RPC path and fail when any
-//! branch id or activation height through NU7 differs from the cohort.
+//! branch id or activation height through NU8 differs from the cohort.
 
 use std::{collections::HashMap, time::Duration};
 
@@ -42,25 +42,25 @@ async fn relayed_table(
 }
 
 #[tokio::test]
-async fn relayed_mainnet_table_matches_the_compiled_schedule_through_nu7() -> eyre::Result<()> {
+async fn relayed_mainnet_table_matches_the_compiled_schedule_through_nu8() -> eyre::Result<()> {
     let table = relayed_table(Network::ZcashMainnet, ZEBRA_MAINNET_BLOCKCHAIN_INFO).await?;
 
     assert_eq!(compiled_schedule_divergences(&table), Vec::<String>::new());
     assert_eq!(
-        table.activation_height_by_name("NU7"),
-        Some(BlockHeight::new(3_543_405))
+        table.activation_height_by_name("NU8"),
+        Some(BlockHeight::new(3_685_000))
     );
     Ok(())
 }
 
 #[tokio::test]
-async fn relayed_testnet_table_matches_the_compiled_schedule_through_nu7() -> eyre::Result<()> {
+async fn relayed_testnet_table_matches_the_compiled_schedule_through_nu8() -> eyre::Result<()> {
     let table = relayed_table(Network::ZcashTestnet, ZEBRA_TESTNET_BLOCKCHAIN_INFO).await?;
 
     assert_eq!(compiled_schedule_divergences(&table), Vec::<String>::new());
     assert_eq!(
-        table.activation_height_by_name("NU7"),
-        Some(BlockHeight::new(4_465_026))
+        table.activation_height_by_name("NU8"),
+        Some(BlockHeight::new(4_726_000))
     );
     Ok(())
 }
@@ -82,35 +82,35 @@ fn with_entry(
 }
 
 #[tokio::test]
-async fn any_change_through_nu7_is_a_divergence() -> eyre::Result<()> {
-    const NU7: u32 = 0x7719_0ad9;
+async fn any_change_through_nu8_is_a_divergence() -> eyre::Result<()> {
+    const NU8: u32 = 0x42e1_3092;
     const NU6_3: u32 = 0x37a5_165b;
     for (network, recorded) in [
         (Network::ZcashMainnet, ZEBRA_MAINNET_BLOCKCHAIN_INFO),
         (Network::ZcashTestnet, ZEBRA_TESTNET_BLOCKCHAIN_INFO),
     ] {
         let table = relayed_table(network, recorded).await?;
-        let nu7_height = table
-            .activation_height_by_branch_id(ConsensusBranchId::new(NU7))
-            .ok_or_else(|| eyre::eyre!("the recorded table must carry NU7"))?;
+        let nu8_height = table
+            .activation_height_by_branch_id(ConsensusBranchId::new(NU8))
+            .ok_or_else(|| eyre::eyre!("the recorded table must carry NU8"))?;
 
         let moved_height = with_entry(
             &table,
-            NU7,
+            NU8,
             Some(NetworkUpgradeActivation {
-                branch_id: ConsensusBranchId::new(NU7),
-                activation_height: BlockHeight::new(nu7_height.value() + 1),
-                name: "NU7".to_owned(),
+                branch_id: ConsensusBranchId::new(NU8),
+                activation_height: BlockHeight::new(nu8_height.value() + 1),
+                name: "NU8".to_owned(),
             }),
         )?;
         let missing_upgrade = with_entry(&table, NU6_3, None)?;
         let changed_branch_id = with_entry(
             &table,
-            NU7,
+            NU8,
             Some(NetworkUpgradeActivation {
-                branch_id: ConsensusBranchId::new(NU7 ^ 1),
-                activation_height: nu7_height,
-                name: "NU7".to_owned(),
+                branch_id: ConsensusBranchId::new(NU8 ^ 1),
+                activation_height: nu8_height,
+                name: "NU8".to_owned(),
             }),
         )?;
         let unknown_with_height = with_entry(
@@ -118,16 +118,16 @@ async fn any_change_through_nu7_is_a_divergence() -> eyre::Result<()> {
             0xdead_beef,
             Some(NetworkUpgradeActivation {
                 branch_id: ConsensusBranchId::new(0xdead_beef),
-                activation_height: BlockHeight::new(nu7_height.value() + 10),
+                activation_height: BlockHeight::new(nu8_height.value() + 10),
                 name: "Unknown".to_owned(),
             }),
         )?;
 
-        // A changed branch id both drops NU7 and adds an unknown upgrade.
+        // A changed branch id both drops NU8 and adds an unknown upgrade.
         for (case, changed, expected_divergences) in [
-            ("moved NU7 height", moved_height, 1),
+            ("moved NU8 height", moved_height, 1),
             ("missing NU6.3", missing_upgrade, 1),
-            ("changed NU7 branch id", changed_branch_id, 2),
+            ("changed NU8 branch id", changed_branch_id, 2),
             ("unknown upgrade with a height", unknown_with_height, 1),
         ] {
             let divergences = compiled_schedule_divergences(&changed);

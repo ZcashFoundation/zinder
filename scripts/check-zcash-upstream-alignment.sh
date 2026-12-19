@@ -5,11 +5,10 @@ repository_root="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$repository_root"
 
 # Each node runtime is pinned to one image, by digest, everywhere the live and
-# parity lanes or their reference docs name it. Zebra has two: the certified
-# runtime, and Zebra 8.0.0 that speaks the NU8 encoding this build decodes.
-# Only the NU8 Regtest jobs of the live and parity workflows, the NU8
-# configuration, and the runbook that describes both lanes name the NU8
-# runtime.
+# parity lanes or their reference docs name it. Zebra is also pinned in the
+# personal Compose bundle, the NU8 Regtest configuration, and the Regtest
+# scripts. scripts/mainnet-fixture keeps its own pin, which its snapshots' state
+# format fixes.
 runtime_pin_files=(
   .github/workflows/live-tests.yml
   .github/workflows/parity-compat.yml
@@ -17,48 +16,35 @@ runtime_pin_files=(
   docs/runbooks/capturing-node-fixtures.md
   docs/runbooks/testing.md
 )
-certified_zebra_only_files=(
-  docs/reference/lightwalletd-compatibility.md
-  docs/runbooks/capturing-node-fixtures.md
+zebra_only_pin_files=(
+  deploy/personal/compose.yaml
+  deploy/zebra/regtest-nu8.toml
+  scripts/regtest-fixture.py
+  scripts/rehearse-schema-migration.sh
 )
-both_zebra_files=(
-  .github/workflows/live-tests.yml
-  .github/workflows/parity-compat.yml
-  docs/runbooks/testing.md
-)
-zebra_image_pattern='(docker\.io/)?zfnd/zebra:[0-9A-Za-z._-]+(@sha256:[a-f0-9]{64})?'
-certified_zebra_image='docker.io/zfnd/zebra:7.3.0@sha256:c1c46dc115a080ac9c760da3d279038e5f108b58929c5c97c70c4a3a3ffc4d9e'
-nu8_zebra_image='docker.io/zfnd/zebra:8.0.0@sha256:f067b780eb416e7cfd0b0e36f9c84a690e396e6c6a9959431a2f479ef4564571'
 
 # Fails unless the images FILES name together, matched by IMAGE_PATTERN, are
-# exactly EXPECTED, one image per line.
+# exactly EXPECTED.
 require_runtime_pins() {
-  local node_name="$1" image_pattern="$2" expected found
-  expected="$(sort -u <<<"$3")"
+  local node_name="$1" image_pattern="$2" expected="$3" found
   shift 3
   found="$(grep -hEo "$image_pattern" "$@" | sort -u)" || true
   found="${found:-none}"
   if [[ "$found" != "$expected" ]]; then
-    echo >&2 "$node_name runtime pins in $* must be exactly: ${expected//$'\n'/ }; found: ${found//$'\n'/ }"
+    echo >&2 "$node_name runtime pins in $* must be exactly: $expected; found: ${found//$'\n'/ }"
     exit 1
   fi
 }
 
-# A file for the certified lanes may name no Zebra image, only the certified one.
-for file in "${certified_zebra_only_files[@]}"; do
-  if grep -qE "$zebra_image_pattern" "$file"; then
-    require_runtime_pins Zebra "$zebra_image_pattern" "$certified_zebra_image" "$file"
-  fi
+for file in "${runtime_pin_files[@]}" "${zebra_only_pin_files[@]}"; do
+  require_runtime_pins Zebra \
+    '(docker\.io/)?zfnd/zebra:[0-9A-Za-z._-]+(@sha256:[a-f0-9]{64})?' \
+    'docker.io/zfnd/zebra:8.0.1@sha256:1b8419d93d1457eb21696d58d615ac1113ecab26c10208ce1768530408b609ad' \
+    "$file"
 done
-for file in "${both_zebra_files[@]}"; do
-  require_runtime_pins Zebra "$zebra_image_pattern" \
-    "$certified_zebra_image"$'\n'"$nu8_zebra_image" "$file"
-done
-require_runtime_pins 'NU8 Regtest Zebra' "$zebra_image_pattern" "$nu8_zebra_image" \
-  deploy/zebra/regtest-nu8.toml
 require_runtime_pins Zakura \
   '(docker\.io/)?zakuracore/zakura:[0-9A-Za-z._-]+(@sha256:[a-f0-9]{64})?' \
-  'docker.io/zakuracore/zakura:1.9.1@sha256:99e7b901dd61b0dc27fb2d418697a496f72a8a139d780540a738c3f4ce8553c6' \
+  'docker.io/zakuracore/zakura:1.10.2@sha256:e5e128082b2eaadd486fdd76651e3ed18f2b4cafa9a4a5efa7c938eab698215f' \
   "${runtime_pin_files[@]}"
 
 workspace_tree="$(cargo tree --workspace --locked --prefix none)"
@@ -77,7 +63,7 @@ resolved_versions() {
   ' <<<"$tree" | sort -u
 }
 
-# The parser must be the zebra-chain release Zebra 8.0.0 uses.
+# The parser must be the zebra-chain release Zebra 8.0.1 uses.
 expected_zebra_chain_version='20.0.0'
 mapfile -t zebra_chain_versions < <(
   resolved_versions zebra-chain "$workspace_tree"
@@ -87,7 +73,7 @@ if [[
   "${zebra_chain_versions[0]:-}" != "$expected_zebra_chain_version"
 ]]; then
   echo >&2 \
-    "zebra-chain must resolve to exactly $expected_zebra_chain_version, the release Zebra 8.0.0 uses; found: ${zebra_chain_versions[*]:-none}"
+    "zebra-chain must resolve to exactly $expected_zebra_chain_version, the release Zebra 8.0.1 uses; found: ${zebra_chain_versions[*]:-none}"
   exit 1
 fi
 

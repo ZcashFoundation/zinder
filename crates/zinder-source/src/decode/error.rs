@@ -10,7 +10,7 @@ use zcash_protocol::{
 };
 use zebra_chain::block::MAX_BLOCK_BYTES;
 use zinder_core::{
-    TransactionId,
+    BlockHeight, NetworkUpgradeActivations, TransactionId,
     wire::{
         encode_rpc_merkle_root_hex, encode_rpc_transaction_id_hex, encode_version_group_id_hex,
     },
@@ -226,6 +226,21 @@ pub fn admits_transaction_version(branch_id: u32, version: u32) -> bool {
         _ => return false,
     };
     version.valid_in_branch(branch)
+}
+
+/// Returns the lowest height at which `activations` admits version 7
+/// transactions, the only ones with post-quantum inputs and outputs, or
+/// `None` when it schedules no such upgrade.
+#[must_use]
+pub fn post_quantum_activation_height(
+    activations: &NetworkUpgradeActivations,
+) -> Option<BlockHeight> {
+    activations
+        .activations()
+        .iter()
+        .filter(|upgrade| admits_transaction_version(upgrade.branch_id.value(), V7_TX_VERSION))
+        .map(|upgrade| upgrade.activation_height)
+        .min()
 }
 
 impl DecodeError {

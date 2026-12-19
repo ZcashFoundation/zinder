@@ -2,7 +2,7 @@ name: zinder-personal-${ZINDER_NETWORK__NAME:-zcash-mainnet}
 
 services:
   zebra:
-    image: docker.io/zfnd/zebra:7.3.0@sha256:c1c46dc115a080ac9c760da3d279038e5f108b58929c5c97c70c4a3a3ffc4d9e
+    image: docker.io/zfnd/zebra:8.0.1@sha256:1b8419d93d1457eb21696d58d615ac1113ecab26c10208ce1768530408b609ad
     restart: unless-stopped
     mem_limit: 4g
     environment:

@@ -192,10 +192,10 @@ impl ChainEventLocator {
 /// Opaque identity of the store generation that issues chain-event cursors.
 ///
 /// It is derived from the store's cursor key, so it changes exactly when the
-/// key does: a newly built store and an edge-snapshot bootstrap get a new
-/// lineage, and a coherent private backup keeps it. A chain-event cursor
-/// names the lineage that issued it, and a store of another lineage refuses
-/// it as replaced.
+/// key does: a newly built store, a private backup restore, and an
+/// edge-snapshot bootstrap each get a new lineage. A chain-event cursor names
+/// the lineage that issued it, and a store of another lineage refuses it as
+/// replaced.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct StoreLineageId([u8; STORE_LINEAGE_ID_LEN]);
 

@@ -1,0 +1,7 @@
+kind: changed
+body: The personal Compose bundle now runs Zebra 8.0.1, which follows Mainnet past NU8. Back up existing Zebra 7.x state first. Zebra 8 migrates it one way from state v29 to v30.
+time: 2026-12-18T22:17:03Z
+custom:
+    Bump: patch
+    PR: "1447"
+    Upgrade: compatible

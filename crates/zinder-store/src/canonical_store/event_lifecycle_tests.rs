@@ -170,7 +170,8 @@ fn wallet_cursor_from_a_diverged_copy_of_the_store_is_refused_as_replaced()
         BlockHeight::new(4),
         BlockHeight::new(2),
     )?);
-    // A restored copy keeps the store's key, so it keeps its lineage.
+    // A raw copy outside restore keeps the store's key, so the tip check catches
+    // divergence even if an operator bypasses restore.
     copy_tree(&original_path, &restored_path)?;
 
     let original = open_store(&original_path, &activations, REORG_WINDOW)?;
@@ -1065,4 +1066,173 @@ fn with_coinbase(
             [marker],
         )),
     )
+}
+
+#[test]
+fn private_restore_after_different_reorg_sequence_refuses_old_cursor()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = TempDir::new()?;
+    let activations = super::test_network_upgrade_activations(Network::ZcashTestnet)?;
+    let original_path = directory.path().join("original");
+    let checkpoint_path = directory.path().join("restored");
+    let mut original = published_store(
+        &original_path,
+        REORG_WINDOW,
+        BlockHeight::new(4),
+        BlockHeight::new(2),
+    )?;
+    let checkpoint = original
+        .create_owner_checkpoint(&checkpoint_path, RocksDbResourceBudget::for_local_tests())?;
+    let original = follow_reorg_sequence_to_shared_tip(original, &activations, [0x51, 0x52], 1)?;
+
+    RocksDbCanonicalStore::release_restored_projection_leases(&checkpoint_path, &checkpoint)?;
+    let probed_tip = RocksDbCanonicalStore::probe_ready_tip(
+        &checkpoint_path,
+        &activations,
+        checkpoint.build_plan.raw_blob_retention(),
+        checkpoint.reorg_policy,
+        RocksDbResourceBudget::for_local_tests(),
+        checkpoint.build_plan.light_client_proofs(),
+    )?;
+    let restored = open_store(&checkpoint_path, &activations, REORG_WINDOW)?;
+    assert_eq!(probed_tip, restored.event_fence().visible_tip());
+    let restored = follow_reorg_sequence_to_shared_tip(restored, &activations, [0x59, 0x58], 10)?;
+
+    assert_lineage_replaced_at_same_event_and_tip(
+        &original_path,
+        &checkpoint_path,
+        directory.path(),
+        restored,
+        &activations,
+    )?;
+    drop(original);
+    Ok(())
+}
+
+fn follow_reorg_sequence_to_shared_tip(
+    store: RocksDbCanonicalStore,
+    activations: &zinder_core::NetworkUpgradeActivations,
+    intermediate_hashes: [u8; 2],
+    created_at_base: u64,
+) -> Result<RocksDbCanonicalStore, Box<dyn std::error::Error>> {
+    let settled = BlockId::new(BlockHeight::new(3), BlockHash::from_bytes([3; 32]));
+    let fence = store.event_fence();
+    let (store, _) = store.commit_live_append(
+        CanonicalLiveAppend::new(
+            fence,
+            replacement_block(
+                BlockHeight::new(5),
+                [intermediate_hashes[0]; 32],
+                [4; 32],
+                intermediate_hashes[0],
+            )?,
+            Vec::new(),
+            settled,
+            UnixTimestampMillis::new(BASELINE_CREATED_AT + created_at_base),
+        ),
+        activations,
+    )?;
+    let fence = store.event_fence();
+    let (store, _) = store.commit_live_replacement(
+        super::CanonicalLiveReplacement::new(
+            fence,
+            vec![super::CanonicalReplacementBlock::new(
+                replacement_block(
+                    BlockHeight::new(5),
+                    [intermediate_hashes[1]; 32],
+                    [4; 32],
+                    intermediate_hashes[1],
+                )?,
+                Vec::new(),
+            )],
+            UnixTimestampMillis::new(BASELINE_CREATED_AT + created_at_base + 1),
+        ),
+        activations,
+    )?;
+    let fence = store.event_fence();
+    let (store, _) = store.commit_live_replacement(
+        super::CanonicalLiveReplacement::new(
+            fence,
+            vec![super::CanonicalReplacementBlock::new(
+                replacement_block(BlockHeight::new(5), [0x55; 32], [4; 32], 0x55)?,
+                Vec::new(),
+            )],
+            UnixTimestampMillis::new(BASELINE_CREATED_AT + created_at_base + 2),
+        ),
+        activations,
+    )?;
+    Ok(store)
+}
+
+fn assert_lineage_replaced_at_same_event_and_tip(
+    original_path: &Path,
+    restored_path: &Path,
+    secondary_root: &Path,
+    restored: RocksDbCanonicalStore,
+    activations: &zinder_core::NetworkUpgradeActivations,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let original_secondary = open_secondary(original_path, &secondary_root.join("orig-sec"))?;
+    let mut restored_secondary = open_secondary(restored_path, &secondary_root.join("rest-sec"))?;
+    let original_point =
+        original_secondary.wallet_chain_event_resume_point(ChainEventStreamFamily::Visible)?;
+    let restored_point =
+        restored_secondary.wallet_chain_event_resume_point(ChainEventStreamFamily::Visible)?;
+    assert_eq!(original_point.through_block, restored_point.through_block);
+    assert_eq!(original_secondary.event_fence().chain_event_sequence(), 4);
+    assert_eq!(restored_secondary.event_fence().chain_event_sequence(), 4);
+    assert_ne!(
+        original_point.store_lineage_id,
+        restored_point.store_lineage_id
+    );
+
+    let history_error = wallet_history(
+        &restored_secondary,
+        Some(&original_point.resume_cursor),
+        ChainEventStreamFamily::Visible,
+        10,
+    )
+    .err()
+    .ok_or("a pre-restore cursor must be refused after different reorgs to the same tip")?;
+    assert!(
+        matches!(
+            history_error,
+            CanonicalStoreError::CanonicalEventCursorStoreReplaced { .. }
+        ),
+        "unexpected pre-restore history error: {history_error:?}"
+    );
+    let start_error = restored_secondary
+        .resolve_wallet_chain_event_stream_start(
+            &EventStreamStartPosition::AfterCursor(original_point.resume_cursor),
+            ChainEventStreamFamily::Visible,
+        )
+        .err()
+        .ok_or("a pre-restore cursor must not open a stream after restore")?;
+    assert!(
+        matches!(
+            start_error,
+            CanonicalStoreError::CanonicalEventCursorStoreReplaced { .. }
+        ),
+        "unexpected pre-restore stream-start error: {start_error:?}"
+    );
+
+    let fence = restored.event_fence();
+    let (_restored, _) = restored.commit_live_append(
+        CanonicalLiveAppend::new(
+            fence,
+            replacement_block(BlockHeight::new(6), [0x66; 32], [0x55; 32], 0x66)?,
+            Vec::new(),
+            BlockId::new(BlockHeight::new(4), BlockHash::from_bytes([4; 32])),
+            UnixTimestampMillis::new(BASELINE_CREATED_AT + 100),
+        ),
+        activations,
+    )?;
+    restored_secondary.try_catch_up()?;
+    let post_restore = wallet_history(
+        &restored_secondary,
+        Some(&restored_point.resume_cursor),
+        ChainEventStreamFamily::Visible,
+        10,
+    )?;
+    assert_eq!(event_sequences(&post_restore), vec![5]);
+    Ok(())
 }

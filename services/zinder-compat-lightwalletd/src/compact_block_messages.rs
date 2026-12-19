@@ -98,17 +98,6 @@ impl CompactBlockShape {
         ..Self::FULL_BLOCK
     };
 
-    /// Returns whether this shape requests post-quantum transparent fields.
-    pub(crate) const fn includes_pq_transparent(self) -> bool {
-        self.pq_transparent
-    }
-
-    /// Returns this shape with post-quantum transparent fields omitted.
-    pub(crate) const fn without_pq_transparent(mut self) -> Self {
-        self.pq_transparent = false;
-        self
-    }
-
     pub(crate) fn for_range(pool_types: &[i32]) -> Result<Self, Status> {
         Self::select(pool_types, Payload::SelectedPools)
     }

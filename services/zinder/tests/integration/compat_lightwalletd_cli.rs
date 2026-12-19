@@ -821,7 +821,7 @@ const FORWARDED_READ_SETTINGS: [(&str, &str, &str, &str, &str); 8] = [
     (
         "FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT",
         "forwarded_utxo_response_max_concurrent",
-        "64",
+        "48",
         "2048",
         "2049",
     ),
