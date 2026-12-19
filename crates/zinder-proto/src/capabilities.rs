@@ -642,7 +642,7 @@ pub enum AdvertisePolicy {
     /// path is online (which itself requires a native `ChainIndex` endpoint).
     RequiresPrevoutResolution,
     /// Explorer: advertised when transaction history has verified full
-    /// coverage through its typed projection position and wallet-query is online.
+    /// coverage through its typed projection position and the native query endpoint is online.
     RequiresCompleteTransactionHistory,
     /// Wallet: requires a store that retains full block blobs (ingest
     /// `raw_blob_policy = all`).

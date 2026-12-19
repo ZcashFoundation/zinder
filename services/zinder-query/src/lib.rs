@@ -16,12 +16,12 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use zinder_core::{
     BlockBlobArtifact, BlockHeader, BlockHeight, BlockHeightRange, BlockId, BlockSelector,
-    ChainEpoch, ChainEpochId, ChainEpochPin, CompactBlock, CompactBlockNullifiers, CompactPool,
+    ChainEpoch, ChainEpochId, CompactBlock, CompactBlockNullifiers, CompactPool,
     MAX_SUBTREE_ROOTS_PER_REQUEST, NetworkUpgradeActivations, RawTransactionBytes,
     ShieldedProtocol, StandardFee, SubtreeRootArtifact, SubtreeRootIndex, SubtreeRootRange,
     TransactionBroadcastOutcome, TransactionId, TransparentAddressBalance,
     TransparentAddressTxIndexArtifact, TransparentLockHash, TransparentOutPoint,
-    TransparentOutpointSpendStatus, TxStatus,
+    TransparentOutpointSpendStatus, TxStatus, VisibleTipPin,
 };
 use zinder_proto::compat::lightwalletd::EncodedBlock;
 use zinder_source::SourceError;
@@ -112,7 +112,7 @@ pub use postgres_mempool_feed::{
     PostgresMempoolEventFeed, PostgresMempoolEvents, PostgresMempoolFeedError,
 };
 pub use postgres_serving_readers::{
-    PostgresCanonicalReader, PostgresWalletReader, build_postgres_pool_config,
+    PostgresSnapshotReader, PostgresWalletReader, build_postgres_pool_config,
     build_segment_blob_store, map_postgres_store_error,
 };
 pub use postgres_wallet_follow::{
@@ -203,7 +203,7 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     /// The default resolves against [`Self::current_chain_epoch`] only.
     fn chain_epoch_id_for_pin(
         &self,
-        pin: ChainEpochPin,
+        pin: VisibleTipPin,
         chain_epoch_id: Option<ChainEpochId>,
     ) -> Option<ChainEpochId> {
         self.current_chain_epoch()
@@ -1615,10 +1615,10 @@ pub enum QueryError {
 
     /// No current or retained epoch of this reader has the pinned visible
     /// tip.
-    #[error("chain-epoch pin is unavailable: {pin:?}")]
+    #[error("visible-tip pin is unavailable: {pin:?}")]
     VisibleTipPinUnavailable {
         /// Requested pin.
-        pin: ChainEpochPin,
+        pin: VisibleTipPin,
     },
 
     /// A compact-block range met requested blocks above its header epoch's

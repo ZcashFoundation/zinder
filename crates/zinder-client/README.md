@@ -1,7 +1,7 @@
 # zinder-client
 
-`zinder-client` is the remote-first typed Rust SDK for Zinder wallet-query
-consumers. It keeps generated protobuf messages and transport status values
+`zinder-client` is the remote-first typed Rust SDK for Zinder `ChainIndex` and
+`WalletIndex` consumers. It keeps generated protobuf messages and transport status values
 behind `ChainIndex`, `ChainSnapshot`, `ServerInfo`, and `IndexerError`.
 
 The [quickstart](https://github.com/ZcashFoundation/zinder/blob/main/docs/reference/integration-surfaces.md#quickstart)

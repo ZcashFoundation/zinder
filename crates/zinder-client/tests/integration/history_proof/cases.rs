@@ -1020,12 +1020,12 @@ fn changed_witnesses() -> [WitnessChange; 10] {
 
 async fn witness_page(
     endpoint: &str,
-    tip: zinder_client::ChainEpochPin,
+    tip: zinder_client::VisibleTipPin,
 ) -> eyre::Result<Vec<zinder_core::history::CompactBlockWitness>> {
     use tonic_types::StatusExt as _;
 
     let mut client = ChainIndexClient::connect(endpoint.to_owned()).await?;
-    let pin = zinder_proto::wire::chain_epoch_pin_message(tip);
+    let pin = zinder_proto::wire::visible_tip_pin_message(tip);
     let request = chain::CompactBlockWitnessesRequest {
         start_height: 2,
         end_height: 29,
@@ -1076,7 +1076,7 @@ async fn witness_page(
     assert!(view.freshness.is_some());
     assert_eq!(
         view.chain_epoch.and_then(|epoch| epoch.visible_tip),
-        Some(zinder_proto::wire::chain_epoch_pin_message(tip))
+        Some(zinder_proto::wire::visible_tip_pin_message(tip))
     );
     Ok(wire
         .witnesses

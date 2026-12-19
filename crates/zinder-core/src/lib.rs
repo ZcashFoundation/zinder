@@ -47,7 +47,7 @@ pub use block_id::{BlockId, BlockSelector};
 pub use canonical_history::{CanonicalHistoryBounds, CanonicalHistoryBoundsError};
 pub use chain_epoch::{
     ArtifactSchemaVersion, BlockHash, BlockHeight, BlockHeightRange, BlockHeightRangeIter,
-    ChainEpoch, ChainEpochId, ChainEpochPin, ChainTipMetadata, Network, UnixTimestampMillis,
+    ChainEpoch, ChainEpochId, ChainTipMetadata, Network, UnixTimestampMillis, VisibleTipPin,
 };
 pub use chain_freshness::{
     ChainFreshness, ChainFreshnessState, DEFAULT_CHAIN_FRESHNESS_MAX_AGE, UpstreamHeights,

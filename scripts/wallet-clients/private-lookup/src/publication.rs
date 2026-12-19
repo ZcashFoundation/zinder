@@ -19,7 +19,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use zakura_pir_publisher::transparent::TableGeometry;
-use zinder_client::ChainEpochPin;
+use zinder_client::VisibleTipPin;
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub(crate) struct Activity {
@@ -49,7 +49,7 @@ pub(crate) struct Coverage {
 }
 
 pub(crate) struct Publication {
-    pub pin: ChainEpochPin,
+    pub pin: VisibleTipPin,
     pub restored: bool,
     pub coverage: Coverage,
     pub routes: Router,

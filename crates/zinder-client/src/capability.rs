@@ -108,8 +108,8 @@ pub enum Capability {
     NetworkUpgradeSchedule,
     /// Compact block ranges of any width up to the visible tip in one call.
     WideCompactBlockRange,
-    /// Epoch pins by visible tip, which every reader of the network can
-    /// check. Pinned reads through [`crate::ChainEpochPin`] require it.
+    /// Visible-tip pins, which every reader of the network can
+    /// check. Pinned reads through [`crate::VisibleTipPin`] require it.
     VisibleTipPin,
     /// Data coverage on every read and the coverage policy in `ServerInfo`.
     /// [`crate::ChainSnapshot::coverage`] states coverage only with it.

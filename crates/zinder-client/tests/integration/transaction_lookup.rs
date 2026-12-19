@@ -26,9 +26,9 @@ use tonic::{
 };
 use tonic_types::ErrorDetails;
 use zinder_client::{
-    BlockHash, BlockHeight, BlockHeightRange, ChainEpochId, ChainEpochPin, ChainIndex, ErrorReason,
-    IndexerError, Network, RemoteChainIndex, RemoteClientOptions, RemoteOpenOptions, RetryPolicy,
-    TransactionId, TxStatus,
+    BlockHash, BlockHeight, BlockHeightRange, ChainEpochId, ChainIndex, ErrorReason, IndexerError,
+    Network, RemoteChainIndex, RemoteClientOptions, RemoteOpenOptions, RetryPolicy, TransactionId,
+    TxStatus, VisibleTipPin,
 };
 use zinder_proto::status_with_reason;
 use zinder_proto::v1::{chain, ops};
@@ -46,7 +46,7 @@ use zinder_testkit::{
 
 const TRANSACTION_ID: TransactionId = TransactionId::from_bytes([0x5a; 32]);
 const TIP_HASH: BlockHash = BlockHash::from_bytes([0x77; 32]);
-const PIN: ChainEpochPin = ChainEpochPin::new(BlockHeight::new(120), TIP_HASH);
+const PIN: VisibleTipPin = VisibleTipPin::new(BlockHeight::new(120), TIP_HASH);
 
 #[tokio::test]
 async fn typed_absence_is_the_only_not_found_status() -> eyre::Result<()> {
@@ -82,7 +82,7 @@ async fn absence_that_does_not_answer_the_request_is_rejected() -> eyre::Result<
 
     // An absence on another chain at the pinned height does not cover the
     // pin, even when the reader numbers its epoch the same.
-    let other_chain = ChainEpochPin::new(BlockHeight::new(120), BlockHash::from_bytes([0x78; 32]));
+    let other_chain = VisibleTipPin::new(BlockHeight::new(120), BlockHash::from_bytes([0x78; 32]));
     let other_epoch = lookup(absence.into_status("absent"), Some(other_chain)).await?;
     assert!(
         matches!(
@@ -590,7 +590,7 @@ async fn pinned_status_retry_requires_both_capabilities_on_the_replacement_chann
 
 async fn lookup(
     status: Status,
-    at_epoch: Option<ChainEpochPin>,
+    at_epoch: Option<VisibleTipPin>,
 ) -> eyre::Result<Result<TxStatus, IndexerError>> {
     let (outcome, _) = scripted_lookup(status, at_epoch, RemoteClientOptions::default()).await?;
     Ok(outcome)
@@ -598,7 +598,7 @@ async fn lookup(
 
 async fn scripted_lookup(
     status: Status,
-    at_epoch: Option<ChainEpochPin>,
+    at_epoch: Option<VisibleTipPin>,
     options: RemoteClientOptions,
 ) -> eyre::Result<(Result<TxStatus, IndexerError>, usize)> {
     let attempts = Arc::new(AtomicUsize::new(0));

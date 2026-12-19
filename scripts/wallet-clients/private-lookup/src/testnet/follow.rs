@@ -9,7 +9,7 @@ use serde_json::json;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::{net::UnixListener, time::sleep};
 use zakura_pir_publisher::transparent::filter::BlockHash;
-use zinder_client::{BlockHeight, ChainEpochPin};
+use zinder_client::{BlockHeight, VisibleTipPin};
 
 const SETTLEMENT: u64 = 1_000;
 const POLL: Duration = Duration::from_secs(15);
@@ -48,7 +48,7 @@ pub(super) async fn common_height(
     Ok(low)
 }
 
-async fn changes(remote: &mut Remote, state: &State, pin: ChainEpochPin) -> Result<Changes> {
+async fn changes(remote: &mut Remote, state: &State, pin: VisibleTipPin) -> Result<Changes> {
     let end = u64::from(pin.visible_tip_height.value());
     let base = LiveTestnet.parent().0;
     ensure!(end >= LiveTestnet.first(), "Testnet behind coverage");
@@ -149,7 +149,7 @@ impl Follower {
             );
         }
         let target = remote.target(through).await?;
-        let pin = ChainEpochPin::new(
+        let pin = VisibleTipPin::new(
             BlockHeight::new(target.height.try_into()?),
             zinder_client::BlockHash::from_bytes(target.hash.as_slice().try_into()?),
         );

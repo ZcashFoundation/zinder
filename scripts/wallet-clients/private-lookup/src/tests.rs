@@ -1,7 +1,7 @@
 use super::*;
 use crate::{publication::Coverage, records::Records, source::Chain};
 use axum::body::{Body, to_bytes};
-use zinder_client::{BlockHash, BlockHeight, BlockId, ChainEpochPin, CompactBlock, TransactionId};
+use zinder_client::{BlockHash, BlockHeight, BlockId, CompactBlock, TransactionId, VisibleTipPin};
 use zinder_core::{
     CompactChainMetadata, CompactTransaction, CompactTransactionData, CompactTransparentInput,
     CompactTransparentOutput,
@@ -419,7 +419,7 @@ async fn in_flight_queries_keep_their_publication_during_replacement() -> Result
     let ready = |routes, generation| {
         Status::Ready(Arc::new(Publication {
             restored: false,
-            pin: ChainEpochPin::new(
+            pin: VisibleTipPin::new(
                 BlockHeight::new(12),
                 BlockHash::from_bytes([generation; 32]),
             ),

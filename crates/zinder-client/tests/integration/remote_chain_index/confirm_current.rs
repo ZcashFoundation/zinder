@@ -32,7 +32,7 @@ use zinder_proto::{
     capabilities::{CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1, CHAIN_READ_VISIBLE_TIP_PIN_V1},
     status_for_reason,
     v1::{chain, ops::ErrorReason},
-    wire::{chain_epoch_message, chain_epoch_pin_message, chain_freshness_message},
+    wire::{chain_epoch_message, chain_freshness_message, visible_tip_pin_message},
 };
 use zinder_testkit::ChainFixture;
 
@@ -80,7 +80,7 @@ impl AttestedReader {
                 freshness: freshness.as_ref().map(chain_freshness_message),
                 ..Default::default()
             },
-            visible_tip_pin: chain_epoch_pin_message(epoch.pin()),
+            visible_tip_pin: visible_tip_pin_message(epoch.pin()),
             retains_pins,
             pinned_reads: Arc::new(AtomicU64::new(0)),
             unpinned_misses: Arc::new(AtomicU64::new(0)),

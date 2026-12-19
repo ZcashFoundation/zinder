@@ -124,7 +124,7 @@ impl HistoryAnchor {
     pub(crate) async fn verify_states_in_view<I: crate::ChainIndex + ?Sized>(
         &self,
         index: &I,
-        pin: crate::ChainEpochPin,
+        pin: crate::VisibleTipPin,
         heights: &[BlockHeight],
         proof: HistoryProof,
     ) -> Result<Vec<VerifiedTreeState>, IndexerError> {

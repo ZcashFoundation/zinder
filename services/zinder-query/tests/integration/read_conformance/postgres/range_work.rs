@@ -14,7 +14,7 @@ use zinder_core::{
     CompactTransaction, CompactTransactionData, CompactTransparentInput, Network,
     PostQuantumOutput, TransactionId,
 };
-use zinder_query::{CanonicalReader, PostgresCanonicalReader};
+use zinder_query::{CanonicalReader, PostgresSnapshotReader};
 use zinder_store::{
     CanonicalReorgPolicy, EncodedCompactBlockPayload, EncodedCompactBlockRange,
     EncodedCompactBlockRangeRequest, HeightOrder, RawBlobRetention, encode_compact_block_artifact,
@@ -215,7 +215,7 @@ impl LoadedBlocks {
 
 /// Both offers must load exactly the blocks on the page.
 async fn assert_pages_ignore_the_rest_of_the_offer(
-    reader: &PostgresCanonicalReader,
+    reader: &PostgresSnapshotReader,
     tiers: [Tier; 2],
 ) -> eyre::Result<()> {
     let chain_blocks = reader.compact_blocks_in_range(range(FIRST, TIP)).await?;
@@ -279,7 +279,7 @@ async fn assert_pages_ignore_the_rest_of_the_offer(
 /// Requires reads of the whole chain without a byte budget to load every
 /// block from `tier`, as a page that loaded its whole offer would.
 async fn assert_unbounded_reads_load_every_block(
-    reader: &PostgresCanonicalReader,
+    reader: &PostgresSnapshotReader,
     tier: Tier,
 ) -> eyre::Result<()> {
     let whole = (FIRST, TIP);
@@ -477,7 +477,7 @@ fn same_encoded_page(left: &EncodedCompactBlockRange, right: &EncodedCompactBloc
 }
 
 async fn decoded_page(
-    reader: &PostgresCanonicalReader,
+    reader: &PostgresSnapshotReader,
     (start, end): (u32, u32),
     order: HeightOrder,
     max_bytes: usize,

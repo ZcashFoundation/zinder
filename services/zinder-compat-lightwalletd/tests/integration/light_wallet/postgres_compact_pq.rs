@@ -136,7 +136,7 @@ async fn postgres_and_rocksdb_serve_identical_nu8_height_133_pq_compact_blocks()
         let (_pg_reader_handle, snapshot, _fence_status) =
             zinder_postgres::PostgresCanonicalReader::open(reader_cfg).await?;
         let pg_slot = CanonicalReaderSlot::new(Arc::new(
-            zinder_query::PostgresCanonicalReader::new(snapshot),
+            zinder_query::PostgresSnapshotReader::new(snapshot),
         ));
         let node = verifiable_node(
             activations,

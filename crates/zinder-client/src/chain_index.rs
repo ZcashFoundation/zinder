@@ -7,12 +7,13 @@ use async_trait::async_trait;
 use futures_core::Stream;
 use zinder_core::{
     BlockBlobArtifact, BlockHash, BlockHeader, BlockHeight, BlockHeightRange, BlockId,
-    BlockSelector, ChainEpoch, ChainEpochPin, ChainFreshness, ChainValuePoolsAtTip, CompactBlock,
+    BlockSelector, ChainEpoch, ChainFreshness, ChainValuePoolsAtTip, CompactBlock,
     CompactBlockNullifiers, CompactPool, MempoolEntry, MempoolEvictionReason,
     NetworkUpgradeActivations, RawTransactionBytes, StandardFee, SubtreeRootArtifact,
     SubtreeRootRange, TransactionBroadcastOutcome, TransactionId, TransparentAddressBalance,
     TransparentAddressTxIndexArtifact, TransparentLockHash, TransparentOutPoint,
     TransparentOutpointSpendStatus, TransparentUnspentOutput, TreeStateArtifact, TxStatus,
+    VisibleTipPin,
 };
 
 #[cfg(any(feature = "remote", feature = "history-proofs"))]
@@ -276,7 +277,7 @@ pub struct CompactRangeQuery {
     /// Nullifier scans accept shielded pools.
     pub pools: Vec<CompactPool>,
     /// Optional chain epoch to read.
-    pub at_epoch: Option<ChainEpochPin>,
+    pub at_epoch: Option<VisibleTipPin>,
 }
 
 impl CompactRangeQuery {
@@ -300,9 +301,9 @@ pub struct TransparentAddressUnspentOutputsQuery {
     pub lock_hash: TransparentLockHash,
     /// Wallet-birthday floor: minimum mined height to include.
     pub start_height: BlockHeight,
-    /// Optional chain-epoch pin. `None` resolves against the live visible
+    /// Optional visible-tip pin. `None` resolves against the live visible
     /// tip; `Some(pin)` pins the unspent read to that epoch.
-    pub at_epoch: Option<ChainEpochPin>,
+    pub at_epoch: Option<VisibleTipPin>,
 }
 
 /// Stream of unspent transparent outputs returned by
@@ -334,7 +335,7 @@ pub struct TransparentAddressTxIdsQuery {
     pub from_cursor: Option<TransparentHistoryCursor>,
     /// Optional expected response epoch. `None` accepts the server's current
     /// epoch; `Some(pin)` rejects a response header from any other epoch.
-    pub at_epoch: Option<ChainEpochPin>,
+    pub at_epoch: Option<VisibleTipPin>,
 }
 
 /// One streamed tx-history chunk.
@@ -976,7 +977,7 @@ where
 /// the chain-event stream comes from the writer, and the wallet-plane server
 /// descriptor is the endpoint's own advertisement.
 ///
-/// Canonical reads take `at_epoch: Option<ChainEpochPin>`. `None` resolves
+/// Canonical reads take `at_epoch: Option<VisibleTipPin>`. `None` resolves
 /// to the visible chain epoch at call time; `Some(pin)` pins the read to the
 /// epoch with that visible tip, which [`ChainEpoch::pin`] returns. The pin
 /// names the same chain on every reader, so a read that reaches another
@@ -1117,7 +1118,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// ```
     async fn visible_tip_block(
         &self,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<BlockId, IndexerError>;
 
     /// Resolves the block at the chain epoch's settled finality watermark.
@@ -1134,7 +1135,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// ```
     async fn settled_tip_block(
         &self,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<BlockId, IndexerError>;
 
     /// Resolves a block selector against the canonical best chain.
@@ -1157,7 +1158,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     async fn block_id_by_selector(
         &self,
         selector: BlockSelector,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<BlockId, IndexerError>;
 
     /// Returns the typed block-header read model for a block selector.
@@ -1179,7 +1180,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     async fn block_header_by_selector(
         &self,
         selector: BlockSelector,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<BlockHeader, IndexerError>;
 
     /// Fetches the consensus serialization of a header. The remote adapter
@@ -1198,7 +1199,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     async fn consensus_header_by_selector(
         &self,
         _selector: BlockSelector,
-        _at_epoch: Option<ChainEpochPin>,
+        _at_epoch: Option<VisibleTipPin>,
     ) -> Result<Vec<u8>, IndexerError> {
         Err(IndexerError::FailedPrecondition {
             reason: "this index does not serve consensus headers".into(),
@@ -1220,7 +1221,7 @@ pub trait ChainIndex: Send + Sync + 'static {
         &self,
         _anchor: BlockId,
         _heights: &[BlockHeight],
-        _at_epoch: Option<ChainEpochPin>,
+        _at_epoch: Option<VisibleTipPin>,
     ) -> Result<crate::HistoryProof, IndexerError> {
         Err(IndexerError::FailedPrecondition {
             reason: "this index does not serve history proofs".into(),
@@ -1254,7 +1255,7 @@ pub trait ChainIndex: Send + Sync + 'static {
         &self,
         _range: BlockHeightRange,
         _anchor: &crate::HistoryAnchor,
-        _at_epoch: Option<ChainEpochPin>,
+        _at_epoch: Option<VisibleTipPin>,
     ) -> Result<crate::AuthenticatedScan, IndexerError> {
         Err(IndexerError::FailedPrecondition {
             reason: "this index does not serve authenticated scans".into(),
@@ -1281,7 +1282,7 @@ pub trait ChainIndex: Send + Sync + 'static {
         &self,
         height: BlockHeight,
         anchor: &crate::HistoryAnchor,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<crate::VerifiedTreeState, IndexerError> {
         let states = self
             .verified_tree_states_at(&[height], anchor, at_epoch)
@@ -1312,7 +1313,7 @@ pub trait ChainIndex: Send + Sync + 'static {
         &self,
         heights: &[BlockHeight],
         anchor: &crate::HistoryAnchor,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<Vec<crate::VerifiedTreeState>, IndexerError> {
         anchor.check_heights(heights)?;
         let (network, pin) = if let Some(pin) = at_epoch {
@@ -1343,7 +1344,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     async fn compact_block_at(
         &self,
         height: BlockHeight,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<CompactBlock, IndexerError>;
 
     /// Streams compact block artifacts for an inclusive range.
@@ -1410,7 +1411,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     async fn compact_blocks_in_range(
         &self,
         block_range: BlockHeightRange,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<IndexStream<CompactBlock>, IndexerError>;
 
     /// Reads one full serialized block.
@@ -1432,7 +1433,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     async fn full_block_at(
         &self,
         height: BlockHeight,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<BlockBlobArtifact, IndexerError>;
 
     /// Streams full serialized blocks for an inclusive range.
@@ -1460,7 +1461,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     async fn full_blocks_in_range(
         &self,
         block_range: BlockHeightRange,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<IndexStream<BlockBlobArtifact>, IndexerError>;
 
     /// Reads the tree-state artifact at exactly `height`.
@@ -1488,7 +1489,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     async fn tree_state_at(
         &self,
         height: BlockHeight,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<TreeStateArtifact, IndexerError>;
 
     /// Reads the tree-state artifact at the visible tip.
@@ -1503,7 +1504,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// ```
     async fn latest_tree_state_checkpoint(
         &self,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<TreeStateArtifact, IndexerError>;
 
     /// Reads subtree roots for a bounded range.
@@ -1534,7 +1535,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     async fn subtree_roots_in_range(
         &self,
         subtree_root_range: SubtreeRootRange,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<Vec<SubtreeRootArtifact>, IndexerError>;
 
     /// Looks up a transaction by id.
@@ -1591,7 +1592,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     async fn transaction_by_id(
         &self,
         transaction_id: TransactionId,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<TxStatus, IndexerError>;
 
     /// Looks up a transaction's status without reading its body.
@@ -1631,7 +1632,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     async fn transaction_status(
         &self,
         _transaction_id: TransactionId,
-        _at_epoch: Option<ChainEpochPin>,
+        _at_epoch: Option<VisibleTipPin>,
     ) -> Result<TxStatus, IndexerError> {
         Err(IndexerError::FailedPrecondition {
             reason: "the chain index does not support status-only transaction lookups".to_owned(),
@@ -1706,7 +1707,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     async fn transparent_address_balances(
         &self,
         addresses: &[TransparentLockHash],
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<TransparentAddressBalance, IndexerError>;
 
     /// Streams the complete unspent set across a bounded address batch at one epoch.
@@ -1729,7 +1730,7 @@ pub trait ChainIndex: Send + Sync + 'static {
         &self,
         addresses: &[TransparentLockHash],
         start_height: BlockHeight,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<TransparentAddressUnspentOutputsStream, IndexerError>;
 
     /// Streams the complete unspent transparent output set for one
@@ -1831,7 +1832,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     async fn transparent_outpoint_spend_status(
         &self,
         outpoints: &[TransparentOutPoint],
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<TransparentOutpointSpendStatuses, IndexerError>;
 
     /// Returns the wallet-plane server descriptor advertised by the endpoint.
@@ -2227,7 +2228,7 @@ mod tests {
             &self,
             height: BlockHeight,
             anchor: &crate::HistoryAnchor,
-            at_epoch: Option<ChainEpochPin>,
+            at_epoch: Option<VisibleTipPin>,
         ) -> Result<crate::VerifiedTreeState, IndexerError> {
             assert_eq!(height, self.epoch.settled_tip_height);
             assert_eq!(anchor.block().hash, self.epoch.visible_tip_hash);
@@ -2243,14 +2244,14 @@ mod tests {
 
         async fn visible_tip_block(
             &self,
-            _at_epoch: Option<ChainEpochPin>,
+            _at_epoch: Option<VisibleTipPin>,
         ) -> Result<BlockId, IndexerError> {
             Self::unsupported()
         }
 
         async fn settled_tip_block(
             &self,
-            _at_epoch: Option<ChainEpochPin>,
+            _at_epoch: Option<VisibleTipPin>,
         ) -> Result<BlockId, IndexerError> {
             Self::unsupported()
         }
@@ -2258,7 +2259,7 @@ mod tests {
         async fn block_id_by_selector(
             &self,
             _selector: BlockSelector,
-            _at_epoch: Option<ChainEpochPin>,
+            _at_epoch: Option<VisibleTipPin>,
         ) -> Result<BlockId, IndexerError> {
             Self::unsupported()
         }
@@ -2266,7 +2267,7 @@ mod tests {
         async fn block_header_by_selector(
             &self,
             _selector: BlockSelector,
-            _at_epoch: Option<ChainEpochPin>,
+            _at_epoch: Option<VisibleTipPin>,
         ) -> Result<BlockHeader, IndexerError> {
             Self::unsupported()
         }
@@ -2274,7 +2275,7 @@ mod tests {
         async fn compact_block_at(
             &self,
             _height: BlockHeight,
-            _at_epoch: Option<ChainEpochPin>,
+            _at_epoch: Option<VisibleTipPin>,
         ) -> Result<CompactBlock, IndexerError> {
             Self::unsupported()
         }
@@ -2282,7 +2283,7 @@ mod tests {
         async fn compact_blocks_in_range(
             &self,
             _block_range: BlockHeightRange,
-            _at_epoch: Option<ChainEpochPin>,
+            _at_epoch: Option<VisibleTipPin>,
         ) -> Result<IndexStream<CompactBlock>, IndexerError> {
             Self::unsupported()
         }
@@ -2290,7 +2291,7 @@ mod tests {
         async fn full_block_at(
             &self,
             _height: BlockHeight,
-            _at_epoch: Option<ChainEpochPin>,
+            _at_epoch: Option<VisibleTipPin>,
         ) -> Result<BlockBlobArtifact, IndexerError> {
             Self::unsupported()
         }
@@ -2298,7 +2299,7 @@ mod tests {
         async fn full_blocks_in_range(
             &self,
             _block_range: BlockHeightRange,
-            _at_epoch: Option<ChainEpochPin>,
+            _at_epoch: Option<VisibleTipPin>,
         ) -> Result<IndexStream<BlockBlobArtifact>, IndexerError> {
             Self::unsupported()
         }
@@ -2306,14 +2307,14 @@ mod tests {
         async fn tree_state_at(
             &self,
             _height: BlockHeight,
-            _at_epoch: Option<ChainEpochPin>,
+            _at_epoch: Option<VisibleTipPin>,
         ) -> Result<TreeStateArtifact, IndexerError> {
             Self::unsupported()
         }
 
         async fn latest_tree_state_checkpoint(
             &self,
-            _at_epoch: Option<ChainEpochPin>,
+            _at_epoch: Option<VisibleTipPin>,
         ) -> Result<TreeStateArtifact, IndexerError> {
             Self::unsupported()
         }
@@ -2321,7 +2322,7 @@ mod tests {
         async fn subtree_roots_in_range(
             &self,
             _subtree_root_range: SubtreeRootRange,
-            _at_epoch: Option<ChainEpochPin>,
+            _at_epoch: Option<VisibleTipPin>,
         ) -> Result<Vec<SubtreeRootArtifact>, IndexerError> {
             Self::unsupported()
         }
@@ -2329,7 +2330,7 @@ mod tests {
         async fn transaction_by_id(
             &self,
             _transaction_id: TransactionId,
-            _at_epoch: Option<ChainEpochPin>,
+            _at_epoch: Option<VisibleTipPin>,
         ) -> Result<TxStatus, IndexerError> {
             Self::unsupported()
         }
@@ -2344,7 +2345,7 @@ mod tests {
         async fn transparent_address_balances(
             &self,
             _addresses: &[TransparentLockHash],
-            _at_epoch: Option<ChainEpochPin>,
+            _at_epoch: Option<VisibleTipPin>,
         ) -> Result<TransparentAddressBalance, IndexerError> {
             Self::unsupported()
         }
@@ -2353,7 +2354,7 @@ mod tests {
             &self,
             _addresses: &[TransparentLockHash],
             _start_height: BlockHeight,
-            _at_epoch: Option<ChainEpochPin>,
+            _at_epoch: Option<VisibleTipPin>,
         ) -> Result<TransparentAddressUnspentOutputsStream, IndexerError> {
             Self::unsupported()
         }
@@ -2375,7 +2376,7 @@ mod tests {
         async fn transparent_outpoint_spend_status(
             &self,
             _outpoints: &[TransparentOutPoint],
-            _at_epoch: Option<ChainEpochPin>,
+            _at_epoch: Option<VisibleTipPin>,
         ) -> Result<TransparentOutpointSpendStatuses, IndexerError> {
             Self::unsupported()
         }

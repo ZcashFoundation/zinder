@@ -420,12 +420,13 @@ pub enum TransparentOutpointSpendStatus {
     NotFound,
 }
 
-/// Canonical transparent spend fact resolved from a spend-index row and the
-/// transparent output it consumes.
+/// Canonical transparent spend fact combining a spending input with the value,
+/// lock hash, and producing block of the output it consumes.
 ///
-/// The ingest writer persists this fact once with the chain epoch that mined
-/// the spending transaction. Materialized-view consumers read it directly instead of
-/// rehydrating spend context from transparent-output rows during replay.
+/// The materializer derives this fact during replay from the canonical store's
+/// recorded spent-output facts and producing block headers for
+/// materialized-view consumers; it is not persisted as a separate ingest epoch
+/// record.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TransparentSpendFact {
     /// Output consumed by this transparent input.
@@ -455,7 +456,7 @@ impl TransparentSpendFact {
     #[must_use]
     #[allow(
         clippy::too_many_arguments,
-        reason = "transparent spend facts are immutable persisted facts"
+        reason = "transparent spend facts carry immutable spending and spent-output fields"
     )]
     pub fn new(
         spent_outpoint: TransparentOutPoint,

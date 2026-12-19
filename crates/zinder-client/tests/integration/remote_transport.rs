@@ -37,7 +37,7 @@ use zinder_client::{
 use zinder_proto::{
     status_with_reason,
     v1::{chain, chain::compact_blocks_in_range_chunk::Body as RangeChunk, ops::ErrorReason},
-    wire::{chain_epoch_message, chain_epoch_pin_message, compact_block_message},
+    wire::{chain_epoch_message, compact_block_message, visible_tip_pin_message},
 };
 use zinder_testkit::ChainFixture;
 
@@ -382,7 +382,7 @@ async fn compact_range_retries_opening_but_surfaces_errors_after_a_block() -> ey
             start_height: range.start.value(),
             end_height: range.end.value(),
             at_epoch_id: None,
-            at_visible_tip: Some(chain_epoch_pin_message(epoch.pin())),
+            at_visible_tip: Some(visible_tip_pin_message(epoch.pin())),
             pool_types: Vec::new(),
         }
     );

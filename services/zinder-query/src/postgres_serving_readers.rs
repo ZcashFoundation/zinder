@@ -1,6 +1,6 @@
 //! `PostgreSQL` implementation of the canonical serving reader boundary.
 //!
-//! Each [`PostgresCanonicalReader`] owns an immutable [`PostgresCanonicalSnapshot`]
+//! Each [`PostgresSnapshotReader`] owns an immutable [`PostgresCanonicalSnapshot`]
 //! captured at one committed epoch/event fence and serves all canonical reads
 //! from PostgreSQL and its external settled-segment object store without blocking
 //! the Tokio reactor.
@@ -59,11 +59,11 @@ const POSTGRES_REPLAY_FACT_BATCH_SIZE: usize = 8;
 
 /// A pinned [`CanonicalReader`] backed by one immutable `PostgreSQL` snapshot.
 #[derive(Clone)]
-pub struct PostgresCanonicalReader {
+pub struct PostgresSnapshotReader {
     snapshot: PostgresCanonicalSnapshot,
 }
 
-impl PostgresCanonicalReader {
+impl PostgresSnapshotReader {
     /// Wraps one admitted immutable `PostgreSQL` canonical snapshot.
     #[must_use]
     pub const fn new(snapshot: PostgresCanonicalSnapshot) -> Self {
@@ -138,7 +138,7 @@ impl PostgresCanonicalReader {
 }
 
 #[async_trait]
-impl CanonicalReader for PostgresCanonicalReader {
+impl CanonicalReader for PostgresSnapshotReader {
     async fn published_standard_fee(&self) -> Option<zinder_core::StandardFee> {
         match self.snapshot.published_standard_fee().await {
             Ok(fee) => fee,

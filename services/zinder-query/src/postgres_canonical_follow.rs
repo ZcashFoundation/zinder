@@ -14,7 +14,7 @@ use tokio::{task::JoinHandle, time::Instant};
 use tokio_util::sync::CancellationToken;
 use zinder_core::{ChainEpoch, Network};
 use zinder_postgres::{
-    PostgresCanonicalReader as PgCanonicalReader, PostgresCanonicalSnapshot, PostgresMempoolReader,
+    PostgresCanonicalReader, PostgresCanonicalSnapshot, PostgresMempoolReader,
     PostgresReaderConfig, PostgresStoreError, PostgresWriterFenceStatus, PostgresWriterUpgradePark,
     probe_ready_store,
 };
@@ -54,7 +54,7 @@ pub enum PostgresCanonicalFollowError {
 /// The first admitted snapshot of a `PostgreSQL` canonical store, the writer
 /// fence recorded with it, and the reader that refreshes it.
 pub type OpenedPostgresCanonical = (
-    PgCanonicalReader,
+    PostgresCanonicalReader,
     PostgresCanonicalSnapshot,
     PostgresWriterFenceStatus,
 );
@@ -111,8 +111,11 @@ pub async fn open_postgres_canonical(
         let opened =
             match probe_ready_store(&reader_config.pool, reader_config.expected_network).await {
                 Ok(true) => Some(
-                    PgCanonicalReader::open_with_reorg_policy(reader_config.clone(), reorg_policy)
-                        .await,
+                    PostgresCanonicalReader::open_with_reorg_policy(
+                        reader_config.clone(),
+                        reorg_policy,
+                    )
+                    .await,
                 ),
                 Ok(false) => None,
                 Err(error) => Some(Err(error)),
@@ -186,7 +189,7 @@ pub struct PostgresCanonicalRefresh {
 /// The task fails when the store refuses the reader for good or `publish`
 /// fails.
 pub fn spawn_postgres_canonical_refresh<Publish>(
-    reader: PgCanonicalReader,
+    reader: PostgresCanonicalReader,
     readiness: WalletServingReadiness,
     refresh: PostgresCanonicalRefresh,
     mut publish: Publish,

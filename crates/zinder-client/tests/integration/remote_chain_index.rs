@@ -2921,8 +2921,8 @@ async fn open_scripted_unspent_stream(
 }
 
 /// Pin of another chain at `chain_epoch`'s visible tip height.
-fn foreign_pin(chain_epoch: zinder_client::ChainEpoch) -> zinder_client::ChainEpochPin {
-    zinder_client::ChainEpochPin::new(
+fn foreign_pin(chain_epoch: zinder_client::ChainEpoch) -> zinder_client::VisibleTipPin {
+    zinder_client::VisibleTipPin::new(
         chain_epoch.visible_tip_height,
         zinder_client::BlockHash::from_bytes([0xee; 32]),
     )

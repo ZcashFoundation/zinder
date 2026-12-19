@@ -17,8 +17,9 @@ use zinder_core::wire::{
 };
 use zinder_core::{
     BlockHeight, BlockHeightRange, BlockSelector, ChainCoverage, ChainEpoch, ChainEpochId,
-    ChainEpochPin, CompactPool, MAX_TRANSPARENT_ADDRESSES_PER_BATCH, Network, RawTransactionBytes,
+    CompactPool, MAX_TRANSPARENT_ADDRESSES_PER_BATCH, Network, RawTransactionBytes,
     ShieldedProtocol, SubtreeRootIndex, SubtreeRootRange, TransactionId, TransparentLockHash,
+    VisibleTipPin,
 };
 use zinder_proto::{
     capabilities, status_for_reason, status_with_reason,
@@ -29,9 +30,9 @@ use zinder_proto::{
     },
     wire::{
         CHAIN_EVENT_FAMILY_HEADER, TransactionAbsence, chain_coverage_message,
-        chain_epoch_from_message, chain_epoch_pin_from_message, compact_block_message_for_pools,
+        chain_epoch_from_message, compact_block_message_for_pools,
         compact_block_nullifiers_message, compact_pool_from_message, outpoint_from_message,
-        standard_fee_message,
+        standard_fee_message, visible_tip_pin_from_message,
     },
 };
 use zinder_runtime::{
@@ -404,14 +405,14 @@ impl<QueryApi: WalletQueryApi> NativeIndexGrpcAdapter<QueryApi> {
         let Some(visible_tip) = at_visible_tip else {
             return Ok(at_epoch_id);
         };
-        let pin = chain_epoch_pin_from_message(&visible_tip)
+        let pin = visible_tip_pin_from_message(&visible_tip)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         self.resolve_visible_tip(pin, at_epoch_id).map(Some)
     }
 
     fn resolve_visible_tip(
         &self,
-        pin: ChainEpochPin,
+        pin: VisibleTipPin,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<ChainEpochId, Status> {
         self.query_api
@@ -671,7 +672,7 @@ where
         let pin = request
             .at_visible_tip
             .as_ref()
-            .and_then(|tip| chain_epoch_pin_from_message(tip).ok())
+            .and_then(|tip| visible_tip_pin_from_message(tip).ok())
             .ok_or_else(|| {
                 invalid_witness_field(
                     "at_visible_tip",

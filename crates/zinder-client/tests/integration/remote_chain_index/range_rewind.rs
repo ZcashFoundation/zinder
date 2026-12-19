@@ -25,8 +25,8 @@ use tonic::{
     transport::Server,
 };
 use zinder_client::{
-    BlockHeight, BlockHeightRange, BlockId, ChainEpochPin, ChainIndex, IndexerError, Network,
-    RemoteChainIndex, RemoteOpenOptions, RetryPolicy,
+    BlockHeight, BlockHeightRange, BlockId, ChainIndex, IndexerError, Network, RemoteChainIndex,
+    RemoteOpenOptions, RetryPolicy, VisibleTipPin,
 };
 use zinder_core::wire::decode_rpc_block_hash_hex;
 use zinder_proto::{
@@ -74,9 +74,9 @@ fn block_id(epoch: u64, height: u32) -> Result<BlockId> {
     ))
 }
 
-fn opening_pin() -> Result<ChainEpochPin> {
+fn opening_pin() -> Result<VisibleTipPin> {
     let tip = block_id(OPENING_EPOCH, TIP)?;
-    Ok(ChainEpochPin::new(tip.height, tip.hash))
+    Ok(VisibleTipPin::new(tip.height, tip.hash))
 }
 
 fn branch(epoch: u64, heights: std::ops::RangeInclusive<u32>) -> Result<Vec<BlockId>> {
@@ -273,7 +273,7 @@ impl ServerStreamingService<chain::CompactBlocksInRangeRequest> for ReorgedEndpo
 /// epoch, as the endpoint's current epoch when the call starts.
 async fn read_opening_range(
     index: &RemoteChainIndex,
-    at_epoch: Option<ChainEpochPin>,
+    at_epoch: Option<VisibleTipPin>,
 ) -> Result<(Vec<BlockId>, IndexerError)> {
     let mut blocks = index
         .compact_blocks_in_range(

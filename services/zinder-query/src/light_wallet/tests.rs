@@ -357,7 +357,7 @@ async fn open_postgres_tree_state_fixture(
         PostgresReaderConfig::new(pool, blobs, network),
     )
     .await?;
-    let captured = Arc::new(crate::PostgresCanonicalReader::new(snapshot)).into_arc_served_reader();
+    let captured = Arc::new(crate::PostgresSnapshotReader::new(snapshot)).into_arc_served_reader();
     Ok((writer, captured))
 }
 
