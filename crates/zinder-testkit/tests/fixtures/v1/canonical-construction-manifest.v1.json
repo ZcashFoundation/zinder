@@ -2911,7 +2911,7 @@
     {
       "entry_count": 2,
       "family": "block_header",
-      "file_bytes": 1377,
+      "file_bytes": 1,
       "first_key": [
         0,
         0,
@@ -2963,7 +2963,7 @@
     {
       "entry_count": 2,
       "family": "block_hash_index",
-      "file_bytes": 1713,
+      "file_bytes": 1,
       "first_key": [
         21,
         211,
@@ -3071,7 +3071,7 @@
     {
       "entry_count": 2,
       "family": "live_tail_block",
-      "file_bytes": 2415,
+      "file_bytes": 1,
       "first_key": [
         0,
         0,
@@ -3123,7 +3123,7 @@
     {
       "entry_count": 2,
       "family": "live_tail_raw_block",
-      "file_bytes": 1579,
+      "file_bytes": 1,
       "first_key": [
         0,
         0,
@@ -3175,7 +3175,7 @@
     {
       "entry_count": 2,
       "family": "transaction_location",
-      "file_bytes": 1855,
+      "file_bytes": 1,
       "first_key": [
         18,
         25,
@@ -3283,7 +3283,7 @@
     {
       "entry_count": 3,
       "family": "tree_state_checkpoint",
-      "file_bytes": 1800,
+      "file_bytes": 1,
       "first_key": [
         0,
         0,

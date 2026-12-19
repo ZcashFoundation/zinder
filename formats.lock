@@ -1,9 +1,9 @@
 {
   "canonical": {
     "version": 1,
-    "sha256": "616dcf9e814bfe4900f2395649142e104169e3c990bed0e43ece6c3630070c7a",
+    "sha256": "c969be12661bfb72ba0eb4640f0d69dc944c5eee578284c8506391c95525c718",
     "files": {
-      "crates/zinder-testkit/tests/fixtures/v1/canonical-construction-manifest.v1.json": "babbde9b7d6f2693119255701e87a0c15ffac9a4a2a11b9cbaefff4182be7733",
+      "crates/zinder-testkit/tests/fixtures/v1/canonical-construction-manifest.v1.json": "14c47cf2b3a922b708383000e9c7d45f1b850f425e93cdd52df4b1ebb415a830",
       "crates/zinder-testkit/tests/fixtures/v1/canonical.json": "4b5faaf1137e57c69adf390e51f52aa6002f61aa1e160aa2db6db7df153d2df8",
       "crates/zinder-testkit/tests/fixtures/v1/canonical.zst": "f8bb5cf671d11c68d3076e9f21070989a8f8091c84f15432618e2b9774456b3e"
     }

@@ -389,6 +389,26 @@ pub fn normalize_construction_manifest(raw: &[u8]) -> Result<Vec<u8>> {
         "construction_id must be 32 lowercase hex characters, got {observed:?}"
     );
     *field = serde_json::Value::String(NORMALIZED_CONSTRUCTION_ID.to_owned());
+    // RocksDB SST properties embed host-dependent metadata (such as db.host_id), so physical
+    // file_bytes can vary across machines while family, ordinal, entry_count, key bounds, and
+    // ordered_key_value_digest remain deterministic.
+    let staged_ssts = parsed
+        .get_mut("staged_ssts")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or_else(|| eyre!("canonical construction manifest staged_ssts must be an array"))?;
+    for entry in staged_ssts {
+        let file_bytes = entry
+            .get_mut("file_bytes")
+            .ok_or_else(|| eyre!("staged_ssts entry missing file_bytes"))?;
+        let observed_bytes = file_bytes
+            .as_u64()
+            .ok_or_else(|| eyre!("staged_ssts entry file_bytes must be a positive integer"))?;
+        ensure!(
+            observed_bytes > 0,
+            "staged_ssts entry file_bytes must be > 0"
+        );
+        *file_bytes = serde_json::Value::from(1_u64);
+    }
     Ok(serde_json::to_vec_pretty(&parsed)?)
 }
 
