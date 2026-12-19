@@ -46,6 +46,9 @@ use super::{
 };
 use crate::{RawBlobRetention, RocksDbResourceBudget, StoreRole};
 
+// One RocksDB MultiGet sub-batch. Bound prefetched rows even for a long scan.
+const HEADER_READ_BATCH_SIZE: usize = 32;
+
 /// A canonical secondary opened to verify stored tree-state checkpoints.
 ///
 /// It bypasses the block cache for checkpoint and block-header data blocks
@@ -235,7 +238,10 @@ impl RocksDbTreeStateVerifier {
         match read_checksummed(store, TREE_STATE_CHECKPOINT_COLUMN_FAMILY, height)? {
             ChecksummedRead::Absent => Ok(TreeStateCheckpointRowVerification::Absent),
             ChecksummedRead::Stored(encoded) => {
-                verify_row(store, network_upgrade_activations, height, &encoded).map(|mismatch| {
+                verify_row(store, network_upgrade_activations, height, &encoded, || {
+                    read_checksummed(store, BLOCK_HEADER_COLUMN_FAMILY, height)
+                })
+                .map(|mismatch| {
                     mismatch.map_or(
                         TreeStateCheckpointRowVerification::Intact,
                         TreeStateCheckpointRowVerification::Mismatch,
@@ -302,55 +308,135 @@ fn verify_tree_state_checkpoints(
         .through()
         .height;
     let db = &store.serving_open().db;
-    let family = column_family(db, TREE_STATE_CHECKPOINT_COLUMN_FAMILY)
+    let checkpoint_family = column_family(db, TREE_STATE_CHECKPOINT_COLUMN_FAMILY)
         .map_err(|source| interrupted(&verification, source))?;
-    let mut read_options = ReadOptions::default();
-    read_options.set_verify_checksums(true);
+    let header_family = column_family(db, BLOCK_HEADER_COLUMN_FAMILY)
+        .map_err(|source| interrupted(&verification, source))?;
+    let mut checkpoint_read_options = ReadOptions::default();
+    checkpoint_read_options.set_verify_checksums(true);
     // A scan of heights through the settled tip ends where a scan from the
     // height above it starts, so it never reads an entry above settlement,
     // a key that extends the settled tip's key included.
     if let Some(above_settled) = settled_height.next() {
-        read_options.set_iterate_upper_bound(ascending_height_key_scan_start(above_settled));
+        checkpoint_read_options
+            .set_iterate_upper_bound(ascending_height_key_scan_start(above_settled));
     }
     let start = ascending_height_key_scan_start(from);
-    for entry in db.iterator_cf_opt(
-        &family,
-        read_options,
-        IteratorMode::From(&start, Direction::Forward),
-    ) {
-        let (height, encoded) =
-            match scanned_entry(entry).map_err(|source| interrupted(&verification, source))? {
-                ScannedEntry::Row { height, encoded } => (height, encoded),
-                ScannedEntry::Unreadable { reason } => {
-                    verification.mismatch = Some(TreeStateCheckpointMismatch {
-                        height: verification.next_from,
-                        kind: TreeStateCheckpointMismatchKind::UnreadableEntry,
-                        pool: None,
-                        reason,
-                    });
-                    return Ok(verification);
-                }
-            };
-        if verification.verified_rows >= max_rows.get() {
-            return Ok(verification);
+    let mut entries = db
+        .iterator_cf_opt(
+            &checkpoint_family,
+            checkpoint_read_options,
+            IteratorMode::From(&start, Direction::Forward),
+        )
+        .map(scanned_entry)
+        .peekable();
+    let mut batch = Vec::with_capacity(HEADER_READ_BATCH_SIZE);
+    while verification.verified_rows < max_rows.get() {
+        let remaining = max_rows.get() - verification.verified_rows;
+        read_checkpoint_batch(&mut entries, remaining, &mut batch);
+        if batch.is_empty() {
+            break;
         }
-        if let Some(mismatch) = verify_row(store, network_upgrade_activations, height, &encoded)
-            .map_err(|source| interrupted(&verification, source))?
+        if let Some(mismatch) = verify_checkpoint_batch(
+            store,
+            &header_family,
+            network_upgrade_activations,
+            &batch,
+            &mut verification,
+        )
+        .map_err(|source| interrupted(&verification, source))?
         {
             verification.mismatch = Some(mismatch);
-            verification.next_from = height;
             return Ok(verification);
+        }
+    }
+
+    // At the row limit, distinguish the settled end from a further row or a damaged key.
+    match entries
+        .next()
+        .transpose()
+        .map_err(|source| interrupted(&verification, source))?
+    {
+        None => verification.reached_settled_tip = true,
+        Some(ScannedEntry::Row { .. }) => {}
+        Some(ScannedEntry::Unreadable { reason }) => {
+            verification.mismatch = Some(TreeStateCheckpointMismatch {
+                height: verification.next_from,
+                kind: TreeStateCheckpointMismatchKind::UnreadableEntry,
+                pool: None,
+                reason,
+            });
+        }
+    }
+    Ok(verification)
+}
+
+fn read_checkpoint_batch(
+    entries: &mut std::iter::Peekable<
+        impl Iterator<Item = Result<ScannedEntry, CanonicalStoreError>>,
+    >,
+    remaining: u32,
+    batch: &mut Vec<(BlockHeight, Box<[u8]>)>,
+) {
+    let limit = HEADER_READ_BATCH_SIZE.min(usize::try_from(remaining).unwrap_or(usize::MAX));
+    batch.clear();
+    // Leave the first scan error pending until all earlier rows have been checked.
+    while batch.len() < limit
+        && let Some(row) = entries.next_if_map(|entry| match entry {
+            Ok(ScannedEntry::Row { height, encoded }) => Ok((height, encoded)),
+            other => Err(other),
+        })
+    {
+        batch.push(row);
+    }
+}
+
+fn verify_checkpoint_batch(
+    store: &impl CanonicalServingRead,
+    header_family: &impl rust_rocksdb::AsColumnFamilyRef,
+    network_upgrade_activations: &NetworkUpgradeActivations,
+    batch: &[(BlockHeight, Box<[u8]>)],
+    verification: &mut TreeStateCheckpointVerification,
+) -> Result<Option<TreeStateCheckpointMismatch>, CanonicalStoreError> {
+    let predecessor = store.serving_build_plan().history_predecessor();
+    // Checkpoint and header keys use the same ascending height encoding.
+    // The predecessor has no retained header, and sparse gaps need no reads.
+    let keys: Vec<_> = batch
+        .iter()
+        .filter(|(height, _)| *height != predecessor.block_id.height)
+        .map(|(height, _)| encode_block_position(*height))
+        .collect();
+    let mut options = ReadOptions::default();
+    options.set_verify_checksums(true);
+    let mut headers = store
+        .serving_open()
+        .db
+        .batched_multi_get_cf_slice_opt(
+            header_family,
+            keys.iter().map(<[u8; 4]>::as_slice),
+            true,
+            &options,
+        )
+        .into_iter();
+    for (height, encoded) in batch {
+        let mismatch = verify_row(store, network_upgrade_activations, *height, encoded, || {
+            let outcome = headers.next().ok_or_else(|| {
+                CanonicalStoreError::publication(
+                    "tree-state verification is missing a batched header result",
+                )
+            })?;
+            classify_checksummed_read(outcome)
+        })?;
+        if let Some(mismatch) = mismatch {
+            verification.next_from = *height;
+            return Ok(Some(mismatch));
         }
         verification.verified_rows += 1;
         verification.next_from = height.next().ok_or_else(|| {
-            interrupted(
-                &verification,
-                CanonicalStoreError::publication("tree-state verification height exceeds u32::MAX"),
-            )
+            CanonicalStoreError::publication("tree-state verification height exceeds u32::MAX")
         })?;
     }
-    verification.reached_settled_tip = true;
-    Ok(verification)
+    Ok(None)
 }
 
 /// One entry a verification scan read.
@@ -393,12 +479,14 @@ fn scanned_entry(
     }
 }
 
-/// Checks one stored row as a writer checks the checkpoint it stores.
-fn verify_row(
+/// Consume the header result only after the checkpoint itself passes. A
+/// damaged row takes precedence over any failure reading its header.
+fn verify_row<Bytes: AsRef<[u8]>>(
     store: &impl CanonicalServingRead,
     network_upgrade_activations: &NetworkUpgradeActivations,
     height: BlockHeight,
     encoded: &[u8],
+    read_header: impl FnOnce() -> Result<ChecksummedRead<Bytes>, CanonicalStoreError>,
 ) -> Result<Option<TreeStateCheckpointMismatch>, CanonicalStoreError> {
     let (block_time_seconds, frontiers) = match decode_stored_tree_state_checkpoint(encoded) {
         Ok(decoded) => decoded,
@@ -418,45 +506,41 @@ fn verify_row(
             frontiers,
         },
         network_upgrade_activations,
-        || canonical_block_at(store, height),
+        || {
+            let predecessor = store.serving_build_plan().history_predecessor();
+            if height == predecessor.block_id.height {
+                return Ok(CanonicalCheckpointBlock::BlockTime(i64::from(
+                    predecessor.block_time_seconds,
+                )));
+            }
+            Ok(canonical_header_block(height, read_header()?))
+        },
     )
 }
 
-/// Reads the canonical block a row at `height` must match: the history
-/// predecessor, which has no retained header, or the canonical header.
-///
-/// Every other settled height has a header, so a header that is missing,
-/// sits in a block that fails its checksum, or does not decode fails the
-/// row as well, instead of stopping verification at it.
-fn canonical_block_at(
-    store: &impl CanonicalServingRead,
+fn canonical_header_block(
     height: BlockHeight,
-) -> Result<CanonicalCheckpointBlock, CanonicalStoreError> {
-    let history_predecessor = store.serving_build_plan().history_predecessor();
-    if height == history_predecessor.block_id.height {
-        return Ok(CanonicalCheckpointBlock::BlockTime(i64::from(
-            history_predecessor.block_time_seconds,
-        )));
-    }
-    let encoded = match read_checksummed(store, BLOCK_HEADER_COLUMN_FAMILY, height)? {
+    read: ChecksummedRead<impl AsRef<[u8]>>,
+) -> CanonicalCheckpointBlock {
+    let encoded = match read {
         ChecksummedRead::Stored(encoded) => encoded,
         ChecksummedRead::Absent => {
-            return Ok(CanonicalCheckpointBlock::Unusable(
+            return CanonicalCheckpointBlock::Unusable(
                 "no canonical block header is stored at the checkpoint's height".to_owned(),
-            ));
+            );
         }
         ChecksummedRead::Corrupt(source) => {
-            return Ok(CanonicalCheckpointBlock::Unusable(format!(
+            return CanonicalCheckpointBlock::Unusable(format!(
                 "the stored block_header block holding the checkpoint's height is corrupt: {source}"
-            )));
+            ));
         }
     };
-    Ok(match decode_block_header(height, &encoded) {
+    match decode_block_header(height, encoded.as_ref()) {
         Ok(header) => CanonicalCheckpointBlock::BlockTime(header.block_time),
         Err(error) => CanonicalCheckpointBlock::Unusable(format!(
             "the canonical block header at the checkpoint's height does not decode: {error}"
         )),
-    })
+    }
 }
 
 /// One stored tree-state checkpoint row as its storage engine framed it.
@@ -636,28 +720,19 @@ impl From<&TreeStateCheckpointMismatch> for CanonicalStoreDamage {
 
 /// What a read of the value stored at one height found, with the checksum of
 /// every block it read verified.
-enum ChecksummedRead {
+enum ChecksummedRead<Bytes> {
     /// No value is stored at the height.
     Absent,
     /// The stored value.
-    Stored(Vec<u8>),
+    Stored(Bytes),
     /// The table block holding the height fails its checksum.
     Corrupt(rust_rocksdb::Error),
 }
 
-/// Reads the value `family_name` stores at `height`, keeping a block that
-/// fails its checksum apart from every other store failure, such as a table
-/// file compacted away under the secondary.
-fn read_checksummed(
-    store: &impl CanonicalServingRead,
-    family_name: &'static str,
-    height: BlockHeight,
-) -> Result<ChecksummedRead, CanonicalStoreError> {
-    let db = &store.serving_open().db;
-    let family = column_family(db, family_name)?;
-    let mut read_options = ReadOptions::default();
-    read_options.set_verify_checksums(true);
-    match db.get_cf_opt(&family, encode_block_position(height), &read_options) {
+fn classify_checksummed_read<Bytes>(
+    outcome: Result<Option<Bytes>, rust_rocksdb::Error>,
+) -> Result<ChecksummedRead<Bytes>, CanonicalStoreError> {
+    match outcome {
         Ok(None) => Ok(ChecksummedRead::Absent),
         Ok(Some(encoded)) => Ok(ChecksummedRead::Stored(encoded)),
         Err(source) if source.kind() == ErrorKind::Corruption => {
@@ -668,4 +743,19 @@ fn read_checksummed(
             source,
         }),
     }
+}
+
+/// Reads the value `family_name` stores at `height`, keeping a block that
+/// fails its checksum apart from every other store failure, such as a table
+/// file compacted away under the secondary.
+fn read_checksummed(
+    store: &impl CanonicalServingRead,
+    family_name: &'static str,
+    height: BlockHeight,
+) -> Result<ChecksummedRead<Vec<u8>>, CanonicalStoreError> {
+    let db = &store.serving_open().db;
+    let family = column_family(db, family_name)?;
+    let mut read_options = ReadOptions::default();
+    read_options.set_verify_checksums(true);
+    classify_checksummed_read(db.get_cf_opt(&family, encode_block_position(height), &read_options))
 }

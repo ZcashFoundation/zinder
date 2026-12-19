@@ -721,8 +721,8 @@ published view at a time while it reads its next chunk. The stream ends if a
 chunk does not link by block hash to the previous one. In light-wallet mode,
 the publisher alternates between two canonical secondaries. See [Block range methods](../reference/lightwalletd-compatibility.md#getblockrange-and-getblockrangenullifiers).
 
-All generations in one process share one block cache per store. The configured
-`block_cache_bytes` therefore bounds the process, not each generation. Each
+Serving generations in one process share one block cache per store. The
+configured `block_cache_bytes` applies across those generations. Each
 generation keeps its own table cache and memtables.
 
 On Unix, canonical generations opened with the same secondary resources can
@@ -875,12 +875,19 @@ flushes and secondary WAL replay.
 | Role | Block cache | WAL | Open files | Memtable budget |
 | --- | --- | --- | --- | --- |
 | Canonical writer | 512 MiB | 256 MiB | 512 | 256 MiB |
-| Canonical reader | 1/8 of the container memory limit, from 128 to 512 MiB | 32 MiB | 1024 to 2048, scaled with the block cache (2048 without a limit) | 16 MiB |
+| Canonical reader | 1/8 of the container memory limit, from 128 to 512 MiB (128 MiB without a limit) | 32 MiB | 1024 to 2048, scaled with the block cache (2048 without a limit) | 16 MiB |
 | Wallet writer | 256 MiB | 32 MiB | 512 | 512 MiB |
 | Wallet reader | 64 MiB | 16 MiB | 1024 | 16 MiB |
 | Materialized-view writer | 256 MiB | 256 MiB | 512 | 512 MiB |
 | Materialized-view reader | 64 MiB | 16 MiB | 64 | 16 MiB |
 | Read-only admission probe | 4 MiB (or caller's shared cache) | — | 32 (or caller's budget) | — |
+
+Ingest opens a separate canonical secondary for each active background
+pass that densifies checkpoints, verifies tree states, or records spent
+outputs. Each uses the writer's budget with its own block cache capped at
+64 MiB. The verifier bypasses that cache for checkpoint and block-header
+data. Cache capacities describe limits on cached data. Process memory also
+includes memtables, table readers, and each pass's working data.
 
 The wallet writer caps its live WAL at 32 MiB so primary flushes bound WAL
 replay memtables across retained serving secondary generations. Secondary and

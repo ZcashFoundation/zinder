@@ -499,12 +499,8 @@ alike:
   height fails this check when its header is missing, does not decode, or
   sits in a table block that fails its checksum when read.
 
-Verification normally runs during tip follow once Explorer views catch up.
-When replay fails to read canonical history or rebuild commitment state, it
-requests one verification step. During tip follow, this lets the verifier
-resume its paced scan from its existing position while the views are behind.
-Repeated failures share one pending step. A successful replay pass or a
-resource pause clears an unused request.
+Ingest checks each batch while the writer follows the tip. The verifier runs
+independently of [materialized view replay](materialized-view-plane.md).
 
 On restart, ingest rechecks recorded damage as described below. Verification
 reads through its own canonical secondary and writes nothing to the store, so it runs
@@ -534,12 +530,16 @@ per cycle at the default rate. A real cycle takes longer: checking adds up to
 4.3 ms per row, the pass waits while historical work is closed, a store error
 costs a 30-second retry, and a restart can check up to a minute of rows again.
 
-The verification secondary bypasses the RocksDB block cache for checkpoint
-and header rows. For rows stored in table files, each read checks the
-checksum of the data block again. A block that fails its checksum is damage,
-reported like a row that fails a check, at the first height it may hold. A
-table file that the writer's compaction deleted under the pass's secondary is
-not damage: the step stops, and the pass retries it after catching up.
+The RocksDB verification secondary bypasses the block cache for checkpoint
+and header rows. It fetches headers for up to 32 stored checkpoints at a
+time with `MultiGet`, skipping the predecessor and gaps in sparse history.
+This lets nearby headers share a table read. Each read checks the data
+block's checksum again.
+
+The verifier checks rows in height order and reports the first mismatch.
+If a block fails its checksum, the verifier reports damage at the first
+height it may hold. If compaction removed a table file, the secondary
+catches up and resumes from the first unchecked position.
 
 The pass records the height its current cycle continues from in
 `tree-state-verification-watermark.json` inside the canonical store
