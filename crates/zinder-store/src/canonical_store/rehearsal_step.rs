@@ -15,6 +15,15 @@ use crate::schema_admission::SchemaVersion;
 use zinder_core::{BlockHeaderArtifact, BlockHeight};
 
 pub(super) const BLOCK_SUMMARY_COLUMN_FAMILY: &str = "rehearsal_block_summary";
+pub(super) const BLOCK_SUMMARY_VALUE_LEN: usize = 64;
+
+/// Logical key and value bytes stored for `block_count` summary rows.
+pub(super) fn summary_logical_bytes(block_count: u64) -> Result<u64, CanonicalStoreError> {
+    let row_bytes = 4_u64 + 64_u64;
+    block_count.checked_mul(row_bytes).ok_or_else(|| {
+        CanonicalStoreError::block_load_sequence("rehearsal block summary bytes exceed u64::MAX")
+    })
+}
 
 /// Slows each row down so that the rehearsal can kill the process mid-step.
 const ROW_DELAY: std::time::Duration = std::time::Duration::from_millis(5);

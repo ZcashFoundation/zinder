@@ -36,7 +36,7 @@ use zinder_store::{
     RocksDbResourceBudget, TreeStateCheckpointSelection, TreeStateStrideCommit,
 };
 use zinder_store::{
-    schema_admission::{SchemaVersion, StoreHeader, StoreIdentity},
+    schema_admission::{StoreHeader, StoreIdentity},
     store_header_file::{self, Rebuild},
 };
 use zinder_testkit::{
@@ -881,14 +881,14 @@ async fn opening_the_secondary_leaves_the_async_runtime_free() -> eyre::Result<(
     let primary_path = root.path().join("canonical");
     std::fs::create_dir(&primary_path)?;
     // The header admits the store, so the open goes on to its database.
-    let baseline = SchemaVersion::BASELINE;
+    let support = RocksDbCanonicalStore::schema_support();
     let header = StoreHeader::new(
         StoreIdentity::Canonical,
         Network::ZcashRegtest,
-        baseline,
-        baseline,
+        support.schema(),
+        support.compat_floor(),
     )
-    .ok_or_else(|| eyre::eyre!("the baseline header is valid"))?;
+    .ok_or_else(|| eyre::eyre!("the supported header is valid"))?;
     store_header_file::replace(&primary_path, header, Rebuild::Finished, None)?;
     let current = primary_path.join("CURRENT");
     eyre::ensure!(

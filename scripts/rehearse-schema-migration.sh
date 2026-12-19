@@ -323,8 +323,9 @@ check_wallet_rows() {
   fi
   # PostgreSQL keeps settled blocks only, so its rows stop below the tip.
   cut -d' ' -f1,2 "$work/$engine-node-final.txt" | head -n "$(wc -l <"$work/wallet-rows.txt")" >"$work/wallet-node.txt"
-  [[ -s "$work/wallet-rows.txt" ]] && cmp "$work/wallet-rows.txt" "$work/wallet-node.txt" ||
+  if ! { [[ -s "$work/wallet-rows.txt" ]] && cmp "$work/wallet-rows.txt" "$work/wallet-node.txt"; }; then
     fail "the wallet's new rows differ from the node"
+  fi
   say "every new wallet row matches the node: $(wc -l <"$work/wallet-rows.txt") rows"
 }
 
@@ -347,7 +348,10 @@ rehearse() {
     await_running 60 wallet_at_node_tip || fail "the released projector did not follow the node"
     await_running 60 serves_node_tip || fail "the released reader did not follow the node"
     commits=$(wallet_commits)
-  else canonical=$(dirname "$(find "$data" -name store-header.v1.bin -path '*canonical*' | head -1)"); fi
+  else
+    canonical=$data/canonical
+    [[ -f "$canonical/store-header.v1.bin" ]] || fail "missing canonical store header at $canonical"
+  fi
   local tip derived_before rows total
   tip=$(served_tip)
   capture_reads "$tip" >"$work/$engine-reads-before.json"
@@ -422,14 +426,21 @@ upgrade_under_a_running_reader() {
   start_index "$new" 6-new-index
   pids[0]=$!
   canonical=$data/canonical
-  until curl -sf "$index_ops/readyz" >/dev/null; do
+  # Check reads while the canonical step is still in progress; once the new
+  # writer finishes canonical schema 2 and opens ingest-control, the released
+  # reader legitimately honors its post-reopen `canonical_tip_unconfirmed` gate.
+  until [[ $(status "$new" | jq -r '.store.schema // 0') == 2 ]]; do
     all_running || fail "a process exited during the upgrade"
-    capture_reads "$tip" >"$work/rocksdb-reads-during.json" || fail "the released reader refused a read during the upgrade"
-    cmp "$work/rocksdb-reads-before.json" "$work/rocksdb-reads-during.json" || fail "a read changed during the upgrade"
-    ! step_is_partway || partway=$((partway + 1))
+    if capture_reads "$tip" >"$work/rocksdb-reads-during.json"; then
+      cmp "$work/rocksdb-reads-before.json" "$work/rocksdb-reads-during.json" || fail "a read changed during the upgrade"
+      ! step_is_partway || partway=$((partway + 1))
+    elif [[ $(status "$new" | jq -r '.store.schema // 0') != 2 ]]; then
+      fail "the released reader refused a read during the upgrade"
+    fi
   done
   ((partway > 0)) || fail "no read landed while the step was partway"
   say "the running reader returned the same bytes during the upgrade ($partway reads partway)"
+  await_running 120 curl -sf "$index_ops/readyz" || fail "the upgraded writer did not become ready"
 
   rpc generate '[3]' >/dev/null
   await 30 reader_unready || fail "the released reader stayed ready behind the upgraded store"
@@ -471,7 +482,10 @@ docker run -d --name "$zebra" -p 127.0.0.1:26232:39232 -p 127.0.0.1:26155:8155 \
   -e ZEBRA_RPC__ENABLE_COOKIE_AUTH=false -e ZEBRA_MINING__MINER_ADDRESS="$miner" \
   docker.io/zfnd/zebra:8.0.1@sha256:1b8419d93d1457eb21696d58d615ac1113ecab26c10208ce1768530408b609ad >/dev/null
 docker run -d --name "$postgres" -p 127.0.0.1:26432:5432 \
-  -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17-alpine >/dev/null
+  -e POSTGRES_HOST_AUTH_METHOD=trust \
+  "${REHEARSAL_POSTGRES_IMAGE:-postgres:17.6-alpine@sha256:ef257d85f76e48da1c64832459b59fcaba1a4dac97bf5d7450c77753542eee94}" >/dev/null
+await 60 psql -X -q -v ON_ERROR_STOP=1 postgres://postgres@127.0.0.1:26432/postgres -c 'SELECT 1' ||
+  fail "postgres did not accept connections"
 scripts/mine-live-regtest.sh "$node" 1500
 
 for engine in "${engines[@]}"; do

@@ -653,3 +653,364 @@ async fn finished_ledger_row_with_incomplete_progress_fails_every_admission_chec
 mod pinned;
 #[path = "schema_upgrade_tests/wallet.rs"]
 mod wallet;
+
+#[cfg(zinder_migration_rehearsal)]
+mod cursor_continuity {
+    use std::{
+        num::{NonZeroU16, NonZeroU32},
+        sync::Arc,
+    };
+
+    use secrecy::SecretString;
+    use tempfile::TempDir;
+    use tokio_postgres::NoTls;
+    use zinder_canonical_facts::{
+        CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
+        SerializedBytesDigest, encode_canonical_block_replay,
+    };
+    use zinder_core::{
+        BlockHash, BlockHeaderArtifact, BlockHeight, BlockId, ChainTipMetadata,
+        CommitmentTreeCheckpoint, CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata,
+        UnixTimestampMillis,
+    };
+    use zinder_segment_store::{FsSegmentBlobStore, SegmentBlobStore};
+    use zinder_store::{
+        CanonicalBuildBlock, CanonicalReorgPolicy, CanonicalStoreBuildPlan, ChainEvent,
+        ChainEventStreamFamily, EventStreamStartPosition, RawBlobRetention, StreamCursorTokenV1,
+        schema_admission::SchemaVersion,
+    };
+    use zinder_testkit::sample_regtest_upgrade_activations;
+
+    use super::{NETWORK, SchemaUpgrade};
+    use crate::{
+        LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalReader,
+        PostgresCanonicalWriter, PostgresPoolConfig, PostgresReaderConfig, PostgresWriterConfig,
+        schema::REHEARSAL_TABLE, upgrade_canonical_schema,
+    };
+
+    const CURSOR_AUTH_KEY: [u8; 32] = [0x51; 32];
+
+    fn synthetic_hash(height: u32, salt: u8) -> BlockHash {
+        let mut bytes = [salt; 32];
+        bytes[..4].copy_from_slice(&height.to_le_bytes());
+        BlockHash::from_bytes(bytes)
+    }
+
+    fn synthetic_block(
+        height_val: u32,
+        salt: u8,
+        parent_hash: BlockHash,
+    ) -> eyre::Result<CanonicalBuildBlock> {
+        let height = BlockHeight::new(height_val);
+        let block_hash = synthetic_hash(height_val, salt);
+        let block_time = height_val.saturating_add(1_700_000_000);
+        let facts = CanonicalBlockFacts {
+            block_header: BlockHeaderArtifact::new(
+                height,
+                block_hash,
+                parent_hash,
+                [3; 32],
+                [4; 32],
+                i64::from(block_time),
+                0x1d00_ffff,
+                [5; 32],
+                4,
+                128,
+            ),
+            serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[]),
+            transactions: Vec::new(),
+        };
+        let replay_envelope = encode_canonical_block_replay(
+            &facts,
+            CanonicalBlockReplayFormatVersion::CURRENT,
+            CanonicalBlockFactsDigestVersion::CURRENT,
+        )?;
+        let compact_block = CompactBlock::empty(
+            BlockId::new(height, block_hash),
+            parent_hash,
+            block_time,
+            CompactChainMetadata {
+                sapling_commitment_tree_size: 0,
+                orchard_commitment_tree_size: 0,
+                ironwood_commitment_tree_size: 0,
+            },
+        );
+        Ok(CanonicalBuildBlock {
+            proof_input: None,
+            compact_block,
+            replay_envelope,
+            tip_metadata: ChainTipMetadata::new(0, 0, 0),
+            tree_state_checkpoint: Some(CommitmentTreeCheckpoint::new(
+                BlockId::new(height, block_hash),
+                block_time,
+                CommitmentTreeFrontiers::default(),
+            )),
+            transaction_blobs: Vec::new(),
+            block_blob: None,
+            facts,
+        })
+    }
+
+    struct CursorEnv {
+        url: String,
+        client: tokio_postgres::Client,
+        schema: String,
+        _segments: TempDir,
+        blob_store: Arc<dyn SegmentBlobStore>,
+    }
+
+    impl CursorEnv {
+        async fn setup(slug: &str) -> eyre::Result<Self> {
+            let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+            let schema = format!("zpg_cursor_{slug}_{}", std::process::id());
+            let (client, connection) = tokio_postgres::connect(&url, NoTls).await?;
+            tokio::spawn(connection);
+            zinder_testkit::postgres::drop_test_schema(&client, &schema).await?;
+            let segments = TempDir::new()?;
+            let blob_store: Arc<dyn SegmentBlobStore> =
+                Arc::new(FsSegmentBlobStore::open(segments.path())?);
+            Ok(Self {
+                url,
+                client,
+                schema,
+                _segments: segments,
+                blob_store,
+            })
+        }
+
+        fn pool_config(&self) -> PostgresPoolConfig {
+            let mut config =
+                PostgresPoolConfig::new(SecretString::from(self.url.clone()), &self.schema);
+            config.max_connections = NonZeroU16::MIN;
+            config
+        }
+
+        fn writer_config(&self) -> PostgresWriterConfig {
+            PostgresWriterConfig::new(
+                self.pool_config(),
+                Arc::clone(&self.blob_store),
+                "cursor-continuity-writer",
+            )
+        }
+
+        fn reader_config(&self) -> PostgresReaderConfig {
+            PostgresReaderConfig::new(self.pool_config(), Arc::clone(&self.blob_store), NETWORK)
+        }
+
+        async fn leave_at_schema_1(&self) -> eyre::Result<()> {
+            self.client
+                .batch_execute(&format!(
+                    "DROP TABLE {schema}.{REHEARSAL_TABLE};
+                     UPDATE {schema}.store_header_v1 SET schema_version = 1, compat_floor = 1;",
+                    schema = self.schema
+                ))
+                .await?;
+            Ok(())
+        }
+
+        async fn cleanup(self) -> eyre::Result<()> {
+            zinder_testkit::postgres::drop_test_schema(&self.client, &self.schema).await?;
+            Ok(())
+        }
+    }
+
+    async fn build_initial_store(
+        env: &CursorEnv,
+    ) -> eyre::Result<(PostgresCanonicalWriter, BlockId)> {
+        let activations = sample_regtest_upgrade_activations();
+        let mut parent = activations.network().genesis_hash();
+        let mut blocks = Vec::new();
+        for height in 1..=3 {
+            let block = synthetic_block(height, 1, parent)?;
+            parent = block.facts.block_header.block_hash;
+            blocks.push(block);
+        }
+        let tip = BlockId::new(BlockHeight::new(3), parent);
+        let plan = CanonicalStoreBuildPlan::complete(
+            &activations,
+            0,
+            tip,
+            RawBlobRetention::None,
+            CanonicalReorgPolicy::new(10)?,
+        )?;
+        // Under rehearsal cfg, `begin_construction` expects the table that the
+        // rehearsal schema step creates.
+        let ddl = format!(
+            "{}CREATE TABLE {schema}.{REHEARSAL_TABLE} (
+                 height INT8 PRIMARY KEY,
+                 block_hash BYTEA NOT NULL,
+                 parent_hash BYTEA NOT NULL
+             );",
+            crate::render_schema_ddl(&env.schema, NETWORK),
+            schema = env.schema
+        );
+        env.client.batch_execute(&ddl).await?;
+        let mut builder = PostgresCanonicalBuilder::begin_construction(
+            env.writer_config(),
+            plan,
+            CURSOR_AUTH_KEY,
+        )
+        .await?;
+        builder.bulk_load_blocks(blocks, Vec::new()).await?;
+        let (writer, _) = builder
+            .finish_baseline(
+                tip,
+                UnixTimestampMillis::new(1_700_000_000_000),
+                &activations,
+            )
+            .await?;
+        Ok((writer, tip))
+    }
+
+    async fn assert_stream_start_resumes(
+        snapshot: &crate::PostgresCanonicalSnapshot,
+        cursor: &StreamCursorTokenV1,
+    ) -> eyre::Result<()> {
+        let resume = snapshot
+            .resolve_wallet_chain_event_stream_start(
+                EventStreamStartPosition::AfterCursor(cursor.clone()),
+                ChainEventStreamFamily::Visible,
+            )
+            .await?;
+        assert_eq!(resume.family, ChainEventStreamFamily::Visible);
+        assert_eq!(resume.cursor.as_ref(), Some(cursor));
+        Ok(())
+    }
+
+    async fn history_after(
+        snapshot: &crate::PostgresCanonicalSnapshot,
+        cursor: &StreamCursorTokenV1,
+    ) -> eyre::Result<Vec<zinder_store::ChainEventEnvelope>> {
+        let limit = NonZeroU32::new(16).ok_or_else(|| eyre::eyre!("zero limit"))?;
+        Ok(snapshot
+            .wallet_chain_event_history(
+                Some(cursor.clone()),
+                ChainEventStreamFamily::Visible,
+                limit,
+            )
+            .await?)
+    }
+
+    async fn assert_reopened_continuity(
+        env: &CursorEnv,
+        lineage: zinder_store::StoreLineageId,
+        pre_step_cursor: &StreamCursorTokenV1,
+        append_cursor: &StreamCursorTokenV1,
+    ) -> eyre::Result<()> {
+        let (_reopened_reader, reopened_snapshot, _) =
+            PostgresCanonicalReader::open(env.reader_config()).await?;
+        let post_restart = reopened_snapshot
+            .wallet_chain_event_resume_point(ChainEventStreamFamily::Visible)
+            .await?;
+        assert_eq!(post_restart.store_lineage_id, lineage);
+        assert_stream_start_resumes(&reopened_snapshot, pre_step_cursor).await?;
+
+        let from_pre_step = history_after(&reopened_snapshot, pre_step_cursor).await?;
+        assert_eq!(from_pre_step.len(), 2);
+        assert!(matches!(
+            from_pre_step[0].event,
+            ChainEvent::ChainCommitted { .. }
+        ));
+        assert!(matches!(
+            from_pre_step[1].event,
+            ChainEvent::ChainReorged { .. }
+        ));
+
+        let from_append = history_after(&reopened_snapshot, append_cursor).await?;
+        assert_eq!(from_append.len(), 1);
+        assert!(matches!(
+            from_append[0].event,
+            ChainEvent::ChainReorged { .. }
+        ));
+        assert_eq!(
+            history_after(&reopened_snapshot, &from_append[0].cursor).await?,
+            []
+        );
+        assert_stream_start_resumes(&reopened_snapshot, &from_append[0].cursor).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+    async fn chain_event_cursor_survives_rehearsal_step_append_reorg_and_restart()
+    -> eyre::Result<()> {
+        let env = CursorEnv::setup("rh_canonical").await?;
+        let activations = sample_regtest_upgrade_activations();
+        let (writer, tip_before) = build_initial_store(&env).await?;
+        let (reader, snapshot, _) = PostgresCanonicalReader::open(env.reader_config()).await?;
+        let pre_step = snapshot
+            .wallet_chain_event_resume_point(ChainEventStreamFamily::Visible)
+            .await?;
+        assert_eq!(history_after(&snapshot, &pre_step.resume_cursor).await?, []);
+        drop(snapshot);
+        drop(reader);
+        drop(writer);
+
+        env.leave_at_schema_1().await?;
+        let schema_2 = SchemaVersion::new(2).ok_or_else(|| eyre::eyre!("schema 2"))?;
+        assert_eq!(
+            upgrade_canonical_schema(&env.pool_config(), NETWORK).await?,
+            SchemaUpgrade::Finished(schema_2)
+        );
+
+        let mut writer = PostgresCanonicalWriter::open_ready(
+            env.writer_config(),
+            NETWORK,
+            RawBlobRetention::None,
+            CanonicalReorgPolicy::new(10)?,
+            &activations,
+        )
+        .await?;
+        let (reader, snapshot, _) = PostgresCanonicalReader::open(env.reader_config()).await?;
+        let post_step = snapshot
+            .wallet_chain_event_resume_point(ChainEventStreamFamily::Visible)
+            .await?;
+        assert_eq!(post_step.store_lineage_id, pre_step.store_lineage_id);
+        assert_stream_start_resumes(&snapshot, &pre_step.resume_cursor).await?;
+        assert_eq!(history_after(&snapshot, &pre_step.resume_cursor).await?, []);
+
+        let block_4 = synthetic_block(4, 1, tip_before.hash)?;
+        writer
+            .commit_live_append(
+                LiveAppendCommit {
+                    block: block_4,
+                    subtree_roots: Vec::new(),
+                    settled_tip: tip_before,
+                    created_at: UnixTimestampMillis::new(1_700_000_001_000),
+                },
+                &activations,
+            )
+            .await?;
+        let (after_append_snap, _) = reader.refresh_snapshot().await?;
+        let after_append = history_after(&after_append_snap, &pre_step.resume_cursor).await?;
+        assert_eq!(after_append.len(), 1);
+        assert!(matches!(
+            after_append[0].event,
+            ChainEvent::ChainCommitted { .. }
+        ));
+        let append_cursor = after_append[0].cursor.clone();
+
+        let fork_4 = synthetic_block(4, 9, tip_before.hash)?;
+        let fork_5 = synthetic_block(5, 9, fork_4.facts.block_header.block_hash)?;
+        writer
+            .commit_live_replacement(
+                BlockHeight::new(4),
+                vec![(fork_4, Vec::new()), (fork_5, Vec::new())],
+                &activations,
+                UnixTimestampMillis::new(1_700_000_002_000),
+            )
+            .await?;
+        drop(after_append_snap);
+        drop(snapshot);
+        drop(reader);
+        drop(writer);
+
+        assert_reopened_continuity(
+            &env,
+            pre_step.store_lineage_id,
+            &pre_step.resume_cursor,
+            &append_cursor,
+        )
+        .await?;
+        env.cleanup().await
+    }
+}

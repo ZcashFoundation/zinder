@@ -1752,7 +1752,10 @@ fn validate_cold_block_families(
         ),
     ];
     let mut family_evidence = Vec::with_capacity(
-        expected_families.len() + 2 + CANONICAL_PRE_PUBLICATION_EMPTY_FAMILIES.len(),
+        expected_families.len()
+            + 2
+            + CANONICAL_PRE_PUBLICATION_EMPTY_FAMILIES.len()
+            + usize::from(cfg!(zinder_migration_rehearsal)),
     );
     family_evidence.push(replay.evidence.settled_segment_index_evidence.clone());
     family_evidence.push(replay.evidence.live_tail_block_evidence.clone());
@@ -1767,6 +1770,19 @@ fn validate_cold_block_families(
     for (name, expected_count, expected_logical_bytes) in expected_families {
         let observed = scan_family(ctx.db, name)?;
         if !observed.matches(expected_count, expected_logical_bytes) {
+            return Err(CanonicalStoreError::publication(format!(
+                "cold {name} count or logical bytes differ from the source load"
+            )));
+        }
+        family_evidence.push(observed.evidence);
+    }
+    #[cfg(zinder_migration_rehearsal)]
+    {
+        let name = super::rehearsal_step::BLOCK_SUMMARY_COLUMN_FAMILY;
+        let expected_logical_bytes =
+            super::rehearsal_step::summary_logical_bytes(expected.block_header_count)?;
+        let observed = scan_family(ctx.db, name)?;
+        if !observed.matches(expected.block_header_count, expected_logical_bytes) {
             return Err(CanonicalStoreError::publication(format!(
                 "cold {name} count or logical bytes differ from the source load"
             )));
