@@ -8,9 +8,9 @@ Zinder first builds its chain index, then any additional stores your preset need
 
 ## Before you start
 
-- Use a synced archive node. Check its [Mainnet support window](upgrading-the-node.md#check-mainnet-support). For Zakura, sync without fast sync so Zinder can read historical commitment trees. For [public Testnet after NU8](upgrading-the-node.md#public-testnet-after-nu8), confirm the node follows the canonical chain before indexing.
+- [Check your archive node](deploying.md#check-your-node) and wait for it to sync.
 - On RocksDB, [size the host](deploying.md#what-you-need) and start with an empty or absent `storage.path`. Leave `wallet.path` absent. The projector treats even an empty directory as an existing wallet store.
-- On PostgreSQL, [prepare the database and bucket](shared-index.md#prepare-the-stores).
+- On PostgreSQL, [prepare the bucket, initialize the schema, and grant access](shared-index.md#prepare-the-stores) before starting the writer.
 - [Choose your preset](deploying.md#choose-a-profile), full block retention, and [wallet verification settings](deploying.md#wallet-verification) before starting.
 
 ## Start and watch the sync
@@ -18,21 +18,21 @@ Zinder first builds its chain index, then any additional stores your preset need
 1. Start [a local server](deploying.md#personal-node-compose), [a VM deployment](deploying-on-a-vm.md), or [a PostgreSQL writer](shared-index.md#start-one-writer).
 2. With separate writers and readers, poll the writer’s `/readyz` on port `9105` for Mainnet while stores are building. Once the readers start, poll their `/readyz` on port `9108` and run the smoke calls in the [quickstart](deploying.md#quickstart-with-docker-compose). In a single `zinder serve` process, follow the whole startup on port `9108`. See [Readiness](../reference/readiness.md#readiness-causes) for every `/readyz` cause.
 
-When `zinder serve` supervises writers, ingest publishes the canonical store and opens its control listener before the next writer starts. On the `explorer` preset, the materializer starts next and the projector right after it; nothing waits for the materializer to become ready. On the `wallet` and `explorer` presets, readers start once the wallet store is READY, which a restart finds at once and a first build reaches when the projector publishes it. A reader that starts behind the projector waits for it to catch up before it listens. The Explorer serves its canonical methods at once and attaches the view store once the materializer has recorded its manifest. The supervisor's `/readyz` never requires the materializer, nor the Explorer and Cipherscan when they run beside `zinder-query`. This order also applies to warm restarts. In split deployments, `zinder serve --readers-only` waits for the canonical store and, when the preset uses one, the wallet store to publish READY state before starting any reader.
+On RocksDB, `zinder serve` publishes the chain index first. With `wallet` and `explorer`, readers also wait for the wallet index. The `explorer-materializer` starts after the chain index opens and can build views while wallets sync. The explorer can answer [queries that use only the chain index](../architecture/explorer-plane.md) while it waits for the views.
 
-A startup log line with `phase=ready` means startup wiring finished, not that `/readyz` is `200`.
+In a split deployment, `zinder serve --readers-only` waits for the [stores its preset needs](../features.md#deployment-profiles). After a restart it can reuse published stores. Check `/readyz` before routing traffic. The startup log entry `phase=ready` only means the process has started.
 
 ## Phases
 
 | Phase | Runtime | What it does | `/readyz` while running | Progress signals |
 | --- | --- | --- | --- | --- |
-| Node checks | `zinder-ingest` | Verifies network, genesis block, archive capability, and upgrade table | `starting` | Logs `phase=connect_node`, `phase=check_schema` |
-| Canonical construction | `zinder-ingest` | Fixes `target_height` one reorg window below the node tip ([why](../architecture/chain-ingestion.md#fresh-construction)) and loads blocks into `<canonical>.building` before publishing | `syncing`, `phase: "bulk_catchup"`, updating `current_height`, `target_height`, and shrinking `lag_blocks` | `zinder_ingest_construction_loaded_height` rises toward `zinder_ingest_construction_target_height`, `zinder_readiness_sync_lag_blocks` falls, `zinder_ingest_source_segment_connected_blocks_total` rises; logs `canonical_fresh_construction_started` / `canonical_fresh_construction_ready` |
-| Canonical catch-up | `zinder-ingest` | Appends the remaining reorg window plus blocks mined during construction and loads mempool | `syncing` until lag ≤ `ingest.follow.lag_threshold_blocks` (1) and mempool hydrates | `zinder_ingest_canonical_tip_height` rises; `zinder_ingest_canonical_lag_blocks` falls |
-| Wallet build start | `zinder-wallet-projector` | Opens the canonical secondary and verifies the writer fence | `syncing` (`replica_lagging` or `writer_status_unavailable` after fence timeout) | Retries automatically without exiting |
-| Wallet construction | `zinder-wallet-projector` | Bulk-loads through the settled tip using cgroup-scaled sort memory. Temporary runs go in `<wallet>.projection-load-staging` | `syncing`, `target_height` set to canonical tip | Staging directory grows; logs `wallet_projection_construction_complete` with `build_seconds` |
-| Wallet catch-up | `zinder-wallet-projector` | Refreshes the canonical secondary, applies the replay tail, and publishes READY with the authenticated cursor. Then follows retained events as they arrive | `syncing` until caught up to canonical tip | `current_height` approaches `target_height` |
-| Serving admission | `zinder-query`, `zinder-lightwalletd` | Opens matching canonical/wallet secondaries and verifies chain alignment | `starting`, `replica_lagging`, `writer_status_unavailable`, or `canonical_tip_unconfirmed` | Readers return `ready` once admitted |
+| Node checks | `ingest` | Verifies network, genesis block, archive capability, and upgrade table | `starting` | Logs `phase=connect_node`, `phase=check_schema` |
+| Canonical construction | `ingest` | Fixes `target_height` one reorg window below the node tip ([why](../architecture/chain-ingestion.md#fresh-construction)) and loads blocks into `<canonical>.building` before publishing | `syncing`, `phase: "bulk_catchup"`, updating `current_height`, `target_height`, and shrinking `lag_blocks` | `zinder_ingest_construction_loaded_height` rises toward `zinder_ingest_construction_target_height`, `zinder_readiness_sync_lag_blocks` falls, `zinder_ingest_source_segment_connected_blocks_total` rises. Look for `canonical_fresh_construction_started` and `canonical_fresh_construction_ready` in the logs. |
+| Canonical catch-up | `ingest` | Appends the remaining reorg window plus blocks mined during construction and loads mempool | `syncing` until lag ≤ `ingest.follow.lag_threshold_blocks` (1) and mempool hydrates | `zinder_ingest_canonical_tip_height` rises as `zinder_ingest_canonical_lag_blocks` falls |
+| Wallet build start | `wallet-projector` | Opens the canonical secondary and verifies the writer fence | `syncing` (`replica_lagging` or `writer_status_unavailable` after fence timeout) | Retries automatically without exiting |
+| Wallet construction | `wallet-projector` | Bulk-loads through the settled tip using cgroup-scaled sort memory. Temporary runs go in `<wallet>.projection-load-staging` | `syncing`, `target_height` set to canonical tip | The staging directory grows. At completion, `wallet_projection_construction_complete` reports `build_seconds`. |
+| Wallet catch-up | `wallet-projector` | Refreshes the canonical secondary, applies the replay tail, and publishes READY with the authenticated cursor. Then follows retained events as they arrive | `syncing` until caught up to canonical tip | `current_height` approaches `target_height` |
+| Serving admission | `query`, `lightwalletd` | Opens matching canonical/wallet secondaries and verifies chain alignment | `starting`, `replica_lagging`, `writer_status_unavailable`, or `canonical_tip_unconfirmed` | Readers return `ready` once admitted |
 
 Under `wallet-serving` coverage with Explorer views off, ingest densifies tree-state checkpoints during construction (`every-block` by default, or `commitment-budget` when configured) so tree-state reads hit stored checkpoints immediately at `READY`. See [Bulk-catchup resource tuning](bulk-catchup-resource-tuning.md) for cgroup-scaled budgets and smaller-CPU options.
 
@@ -46,12 +46,12 @@ Any restart (clean stop or crash/OOM) before publication discards unfinished sta
 
 | Stopped while | On restart |
 | --- | --- |
-| `zinder-ingest` is loading blocks | Deletes `<canonical>.building`, logs `canonical_unpublished_construction_restarted`, and rebuilds from genesis to a new target tip |
-| `zinder-ingest` finished publication but hadn't moved the store into place | Installs the published store without rebuilding |
-| `zinder-wallet-projector` is building | Keeps the published canonical store, discards `<wallet>` staging (`wallet_projection_unpublished_build_discarded`), and rebuilds the wallet store |
+| `ingest` is loading blocks | Deletes `<canonical>.building`, logs `canonical_unpublished_construction_restarted`, and rebuilds from genesis to a new target tip |
+| `ingest` finished publication but hadn't moved the store into place | Installs the published store without rebuilding |
+| `wallet-projector` is building | Keeps the published canonical store, discards `<wallet>` staging (`wallet_projection_unpublished_build_discarded`), and rebuilds the wallet store |
 | Any runtime after its store is published | Reopens the published store and resumes following |
 
-During a running build, `zinder-ingest` can continue on a configured
+During a running build, `ingest` can continue on a configured
 `[node_fallbacks.N]` endpoint after retries for transport or node-not-ready
 failures expire. Each standby must be ready, report `pruned: false`, use the same
 network and activation table, and hold the fixed build-tip block. Check
@@ -69,16 +69,16 @@ directories under the writer's control while processes may be running. See
 
 The `light-wallet` preset has no wallet projection to rebuild.
 
-Zinder refuses an incompatible wallet store without modifying it. If the
-canonical store also fails [schema admission](../architecture/storage-backend.md#schema-admission),
-rebuild it before rebuilding the wallet.
+If Zinder refuses a wallet store, [check the plan for both stores](upgrading-zinder.md#read-the-plan).
+Resolve any problem with the chain index first. When only the wallet needs
+a rebuild, you can reuse the chain index.
 
-| Operation | Error message excerpt |
+| Operation | What the error identifies |
 | --- | --- |
-| A projector or reader opens a wallet at another schema | `wallet store uses projection schema version 2, and this release reads only version 1` |
+| A projector or reader opens a wallet at another schema | The error names the stored projection schema and the schemas this release accepts |
 | A projector or reader opens a PostgreSQL wallet at a schema this release does not read | `this release does not read the wallet in schema 'wallet'` |
-| A projector or reader opens a wallet built with facts digest version 2 | `wallet store was built against canonical facts digest version 2, and canonical stores carry version 1` |
-| `zinder backup verify` or `zinder backup restore` checks a wallet at another schema | `wallet checkpoint uses wallet schema version 6, and this release reads only version 1` |
+| A projector or reader opens a wallet built with another facts digest | The error names the stored facts digest version and the version carried by the canonical store |
+| `zinder backup verify` or `zinder backup restore` checks a wallet at another schema | The error names the checkpoint schema and the schemas this release accepts |
 
 To keep serving during the rebuild, follow the [side-by-side cutover procedure](deploying-on-a-vm.md#side-by-side-wallet-rebuild-and-cutover).
 
@@ -86,21 +86,20 @@ To keep serving during the rebuild, follow the [side-by-side cutover procedure](
 
 These steps apply to RocksDB. On PostgreSQL, follow the [wallet schema and rebuild instructions](../architecture/storage-backend.md#postgresql-wallet-projection).
 
-1. Verify a [backup](private-backups.md) with the old release. Drain traffic and stop every Zinder process in the deployment, including standalone `zinder-ingest` and `zinder-explorer-views` roles that do not open the wallet store. The new release restarts them, and a writer left running holds the RocksDB primary locks.
+1. Verify a [backup](private-backups.md) with the old release. Drain traffic and stop every Zinder process in the deployment, including standalone `ingest` and `explorer-materializer` roles that do not open the wallet store. The new release restarts them, and a writer left running holds the RocksDB primary locks.
 2. Move `wallet.path` aside for rollback. With `--data-dir`, the default path is `<data-dir>/wallet`. Leave the path absent. The projector treats even an empty directory as an existing store.
 3. Start the new release with the same preset and storage settings. Use `zinder serve` for a single process. For split deployments, start `zinder index` before `zinder serve --readers-only`. The projector builds the wallet from the canonical store.
 4. Before routing traffic, check that the readers return `200` on `/readyz`, confirm the expected block hash, and test a wallet read. Capture a new backup.
 
-### When the canonical schema changes
+<a id="when-the-canonical-schema-changes"></a>
+
+## Rebuild the chain index
 
 [Check the upgrade plan](upgrading-zinder.md) before rebuilding. If the new binary can upgrade the chain index in place, keep the index and follow the steps for your storage engine.
 
-A store without a 1.x store header cannot be upgraded: every open refuses it
-with `REBUILD_REQUIRED`. Build fresh canonical, wallet, and materialized-view
-stores on empty paths, or in separate empty PostgreSQL schemas. Choose
-[`storage.light_client_proofs`](../reference/configuration.md) before the
-build. Keep the previous stores together for rollback, and capture a new
-backup after rebuilding.
+A nonempty chain index without its required header reports `REBUILD_REQUIRED`. On RocksDB, a missing `construction_id` in `canonical-construction-manifest.v1.json` also requires a rebuild, even if the schema check succeeds. Startup verifies the [original manifest](../architecture/storage-backend.md#schema-admission) against the READY record, so editing the file won’t repair the store.
+
+Keep the previous stores together for rollback. Choose [`storage.light_client_proofs`](../reference/configuration.md) before rebuilding. Build the chain index and its dependent projections in fresh directories or [new PostgreSQL schemas](shared-index.md#initialize-postgresql-as-the-schema-owner), then take a new backup.
 
 To roll back across a canonical schema change, stop all Zinder
 processes and restore the earlier release's compatible canonical store and
@@ -111,10 +110,12 @@ stores in their own paths for a later upgrade.
 
 ## Problems
 
-The projector uses `<wallet>.build-lock` to hold exclusive access during construction.
+On RocksDB, `ingest` holds `<canonical>.build-lock` as long as it runs. The wallet projector holds `<wallet>.build-lock` while building the wallet store. **Leave both files in place.** The operating system releases the lock when the process exits, even though the file remains.
 
 | Symptom | Cause | Action |
 | --- | --- | --- |
+| PostgreSQL writer reports `STORE_UNINITIALIZED` | The chain schema is missing or empty | Check the database and schema names. For a new index, [initialize the schema](shared-index.md#initialize-postgresql-as-the-schema-owner) with the writer’s preset. |
+| Projector logs `postgres_wallet_schema_waiting` with `STORE_UNINITIALIZED` | The wallet schema is missing or empty | Check the wallet schema name. For a new wallet index, run `zinder migrate apply --preset wallet` as the owner and grant the [wallet roles](../architecture/storage-backend.md#wallet-schema-and-roles) access. |
 | Ingest exits at startup; `/readyz` showed `node_capability_missing` for `historical_block_bodies` | Node is pruned or hides storage mode, and no store exists yet | Point ingest at an archive node |
 | Ingest or projector restarts with exit code 137 | Out of memory (OOM) | Tune budgets or raise container ceiling in [Bulk-catchup resource tuning](bulk-catchup-resource-tuning.md) |
 | Mainnet `docker compose up` waits for `zinder-index` | Canonical or wallet construction still in progress | Leave `zinder-index` running and follow `/readyz` on `:9105`. If Compose exits, follow the recovery step in the [quickstart](deploying.md#quickstart-with-docker-compose). |
@@ -122,6 +123,7 @@ The projector uses `<wallet>.build-lock` to hold exclusive access during constru
 | Construction stops with `capability_missing` on tree-state or subtree read | Zakura node built with fast sync | Use a non-fast-sync node |
 | Projector exits with `wallet construction needs ... temporary bytes in one sorter` or `stopped a sorter whose input had not ended` | `wallet_projector.build.max_temporary_file_bytes_per_sorter` below required spill size | Unset to use default (192 GiB) or raise above reported figure and ensure free disk space |
 | Projector fails with disk-full late in construction | Too little free space for the temporary sort files | The canonical store stays on disk, and the wallet build starts again from scratch. The projector deletes the failed build's temporary files when it restarts. Beside the canonical store, free the space [Mainnet disk](deploying.md#mainnet-disk) gives for a wallet store on its own volume, then restart |
-| Projector exits with `wallet projection build at ... is in progress` | Second projector using same wallet path | Stop the duplicate projector; do not delete `<wallet>.build-lock` |
+| Ingest reports a canonical build already in progress | Another process holds the canonical path's build lock | Stop the duplicate writer or schema operation. Do not delete `<canonical>.build-lock` |
+| Projector exits with `wallet projection build at ... is in progress` | Second projector using same wallet path | Stop the duplicate projector. Do not delete `<wallet>.build-lock` |
 | Projector stays at `replica_lagging` or `writer_status_unavailable` | Secondary trailing or ingest control unreachable | Check ingest health and matching `ingest.token` |
 | Readers stay at `canonical_tip_unconfirmed` | Ingest restarted and has not confirmed tip with node | Restore node connectivity; do not restart readers |

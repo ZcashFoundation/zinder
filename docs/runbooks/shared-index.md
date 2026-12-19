@@ -10,17 +10,77 @@ This guide uses **`light-wallet`** for lightwalletd and the native `ChainIndex` 
 
 PostgreSQL holds recent blocks, the mempool, and a catalog of older blocks. As blocks settle, the writer uploads them in immutable segments to a private S3-compatible bucket. It records a segment in the catalog only after the upload succeeds.
 
-For an older block, a reader finds the segment in PostgreSQL, fetches the data from the bucket, and checks it against the catalog. **Each reader needs access to both stores.** Readers also contact the node for broadcasts and transparent lookups.
+For an older block, a reader finds the segment in PostgreSQL, fetches the data from the bucket, and checks it against the catalog. **Each reader needs access to both stores.** Readers contact the node for broadcasts and ordinary transparent address lookups. For [post-quantum payments](../reference/post-quantum.md), wallets must scan compact blocks. PostgreSQL readers don’t forward those address lookups.
 
 ## Prepare the stores
 
-1. Install the same [Zinder release](https://github.com/ZcashFoundation/zinder/releases) on each host. Install [grpcurl](https://github.com/fullstorydev/grpcurl#installation) to check a reader. Use a synced [archive node](deploying.md#step-3-size-your-host) with transparent address indexes.
-2. Start with an empty PostgreSQL schema. Initialize it with `zinder migrate apply` (or apply [deploy/kubernetes/postgres-migrate-job.yaml](../../deploy/kubernetes/postgres-migrate-job.yaml)) using `ZINDER_STORAGE__POSTGRES__MIGRATE_URL_PATH` before starting `zinder index`. The writer and projector run no DDL and wait on `STORE_UNINITIALIZED` until initialization finishes. Give readers read-only access.
-3. Create a private bucket with versioning enabled. Give the writer read and write access. Give each reader read-only access, including byte-range requests. Keep each network’s schema and object keys separate.
+Use the same [Zinder release](https://github.com/ZcashFoundation/zinder/releases) on every host and a [synced archive node](deploying.md#check-your-node) with transparent address indexes. Install [grpcurl](https://github.com/fullstorydev/grpcurl#installation) to test a reader.
+
+- **PostgreSQL.** Give the schema owner permission to create a schema in the database. Use separate login roles for the writer and readers.
+- **Object storage.** Enable versioning on a private bucket. Give the writer read and write access and readers read-only access, including byte-range requests. Use separate schemas and bucket prefixes for each network.
+
+## Initialize PostgreSQL as the schema owner
+
+The writer waits for the schema owner to create the tables. Run the command below in a separate session before starting the writer. Keep the owner’s connection URL out of the writer and reader environments.
+
+If PostgreSQL uses a private certificate authority, set `ZINDER_STORAGE__POSTGRES__SSL_ROOT_CERT_PATH` to its PEM file for every role.
+
+```bash
+export ZINDER_NETWORK__NAME=zcash-mainnet
+export ZINDER_STORAGE__ENGINE=postgres
+export ZINDER_STORAGE__POSTGRES__SCHEMA=zinder_canonical
+export ZINDER_STORAGE__POSTGRES__MIGRATE_URL_PATH=/run/secrets/postgres-owner
+zinder migrate apply --preset light-wallet
+```
+
+Look for `Initialized the canonical store` or `The canonical store needs no upgrade`. This is the only index `light-wallet` needs.
+
+For a native `wallet` deployment, use `--preset wallet` (the default) to prepare both schemas. Grant access to the [wallet schema](../architecture/storage-backend.md#wallet-schema-and-roles) separately.
+
+<details>
+<summary>Run the owner step as a Kubernetes Job</summary>
+
+Use the [migration Job](../../deploy/kubernetes/postgres-migrate-job.yaml) in place of the command above. Create the `zinder-postgres-owner` Secret with the connection URL under `migrate-url`. Match the network, preset, and schema names to the writer. Pin the Job image to the target release’s exact tag or digest.
+
+The Job has a fixed name. If a previous run completed, delete that completed Job before applying the manifest again. Check the logs of any unfinished run first.
+
+```bash
+kubectl apply -f deploy/kubernetes/postgres-migrate-job.yaml
+kubectl wait --for=condition=complete job/zinder-postgres-migrate
+kubectl logs job/zinder-postgres-migrate
+```
+
+Wait for the Job to complete before starting the writer and readers. Keep the owner Secret off their Pods.
+
+</details>
+
+## Grant access to the index
+
+`migrate apply` creates tables but leaves permissions to the owner. Give both roles read access to the schema header and migration history. Only the writer needs to change index data.
+
+<details>
+<summary>SQL for a new light-wallet deployment</summary>
+
+Run this as the owner in the same database. The example assumes a dedicated `zinder_canonical` schema and two existing roles, `zinder_writer` and `zinder_reader`.
+
+```sql
+BEGIN;
+GRANT USAGE ON SCHEMA zinder_canonical TO zinder_writer, zinder_reader;
+GRANT SELECT ON ALL TABLES IN SCHEMA zinder_canonical
+  TO zinder_writer, zinder_reader;
+GRANT INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA zinder_canonical
+  TO zinder_writer;
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE
+  ON zinder_canonical.store_header_v1, zinder_canonical.schema_migrations_v1
+  FROM zinder_writer;
+COMMIT;
+```
+
+</details>
 
 ## Configure every host
 
-Set these variables in the writer and reader environments. Replace the example node and storage endpoints, bucket name, and paths. Mount each role’s own credentials at the indicated paths. This Mainnet example uses a private node connection with [cookie authentication](../reference/configuration.md#the-node-sections).
+Start a separate session on each writer and reader host. Replace the example node and storage endpoints, bucket name, and paths. Mount each role’s own credentials at the indicated paths. This Mainnet example uses a private node connection with [cookie authentication](../reference/configuration.md#the-node-sections).
 
 ```bash
 export ZINDER_NETWORK__NAME=zcash-mainnet
@@ -28,6 +88,7 @@ export ZINDER_NODE__JSON_RPC_ADDR=http://node.internal:8232
 export ZINDER_NODE__AUTH__METHOD=cookie
 export ZINDER_NODE__AUTH__PATH=/run/secrets/node.cookie
 export ZINDER_STORAGE__ENGINE=postgres
+export ZINDER_STORAGE__POSTGRES__SCHEMA=zinder_canonical
 export ZINDER_STORAGE__SEGMENT_STORE__BACKEND=s3
 export ZINDER_STORAGE__SEGMENT_STORE__ENDPOINT=https://storage.example.org
 export ZINDER_STORAGE__SEGMENT_STORE__BUCKET=wallet-history
@@ -36,7 +97,7 @@ export ZINDER_STORAGE__SEGMENT_STORE__ACCESS_KEY_ID_PATH=/run/secrets/bucket-id
 export ZINDER_STORAGE__SEGMENT_STORE__SECRET_ACCESS_KEY_PATH=/run/secrets/bucket-key
 ```
 
-Use the same bucket and prefix on every host. If your provider requires a signing region or virtual-hosted URLs, set `ZINDER_STORAGE__SEGMENT_STORE__REGION` or `ZINDER_STORAGE__SEGMENT_STORE__ADDRESSING_STYLE` accordingly. PostgreSQL verifies the server certificate and hostname by default. For a private CA, set `ZINDER_STORAGE__POSTGRES__SSL_ROOT_CERT_PATH` to its PEM file.
+Use the same bucket and prefix on every host. If your provider requires a signing region or virtual-hosted URLs, set `ZINDER_STORAGE__SEGMENT_STORE__REGION` or `ZINDER_STORAGE__SEGMENT_STORE__ADDRESSING_STYLE` accordingly. PostgreSQL verifies the server certificate and hostname by default.
 
 ## Start one writer
 
@@ -55,6 +116,12 @@ On each reader, use a read-only connection URL for the same database. You can po
 
 ```bash
 export ZINDER_STORAGE__POSTGRES__READ_URL_PATH=/run/secrets/postgres-read
+zinder migrate status --preset light-wallet
+```
+
+Look for `open` on the `Outcome` line. It means the reader accepts the schema. Start the reader to check whether it can serve blocks.
+
+```bash
 zinder serve --readers-only --preset light-wallet
 ```
 
@@ -85,11 +152,22 @@ Repeat the reader steps on each new host. Keep operations ports private. For pub
 
 Keep database backups together with every object those backups reference. Prevent bucket lifecycle rules from deleting those objects. `zinder backup` applies to RocksDB.
 
-[Check the upgrade plan](upgrading-zinder.md) with the reader configuration. To initialize empty schemas or run a required migration, the schema owner sets `ZINDER_STORAGE__POSTGRES__MIGRATE_URL_PATH` and runs `zinder migrate apply --preset light-wallet` (or [deploy/kubernetes/postgres-migrate-job.yaml](../../deploy/kubernetes/postgres-migrate-job.yaml)). Keep the owner’s connection URL out of the writer and reader environments.
+[Check the upgrade plan](upgrading-zinder.md) with the reader configuration. If a migration is required, [run the owner step](#initialize-postgresql-as-the-schema-owner) with the target release before starting the new writer and readers.
 
-## Recover a stopped writer
+<a id="recover-a-stopped-writer"></a>
 
-- **Connection lost.** If the log shows `postgres_writer_reconnecting`, leave the writer running while PostgreSQL recovers. Check readiness and the chain height again.
+## If the writer stops indexing
+
+If the log shows `postgres_writer_reconnecting`, check the accompanying error. The writer retries automatically when the connection recovers or the schema is ready.
+
+| Error | What to check |
+| --- | --- |
+| `STORE_UNINITIALIZED` | Check the database and schema names. For a new index, [run the owner step](#initialize-postgresql-as-the-schema-owner). |
+| `MIGRATION_REQUIRED` | [Check the upgrade plan](upgrading-zinder.md) with the writer’s preset. |
+| `MIGRATION_IN_PROGRESS` | Check the owner’s migration logs before starting another job. |
+
+### Lease, metadata, and chain errors
+
 - **Writer lease lost.** Look for a competing writer before restarting. A lease can take up to 30 seconds to expire. Reusing the same `ZINDER_STORAGE__POSTGRES__WRITER_ID` takes over that lease immediately, even from a running writer. Give independent writers distinct IDs.
 - **Missing metadata.** If a populated store has lost its `store_metadata` row, keep the writer stopped and preserve the database.
 - **Deep fork.** A restart won’t clear `REORG_WINDOW_EXCEEDED`. Readers wait for the writer to confirm the stored tip or commit a valid replacement. See [recovery rules](../reference/error-vocabulary.md#failed_precondition).

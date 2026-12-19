@@ -62,13 +62,14 @@ Check these core variables in `/etc/zinder/zinder.env` (never put `DEPLOY_*` var
 
 | Variable | Meaning |
 | --- | --- |
-| `ZINDER_DEPLOYMENT__PRESET` | Deployment profile: `light-wallet`, `wallet` (default), or `explorer`. |
+| `ZINDER_DEPLOYMENT__PRESET` | Choose `light-wallet`, `wallet` (default), or `explorer`. |
 | `ZINDER_NETWORK__NAME` | `zcash-mainnet`, `zcash-testnet`, or `zcash-regtest`. |
 | `ZINDER_NODE__JSON_RPC_ADDR` | Node's JSON-RPC URL on that network. |
 | `ZINDER_NODE__INDEXER_GRPC_ADDR` | Optional node indexer gRPC URL (omit or set `none` to poll mempool over JSON-RPC; empty `ZINDER_NODE__INDEXER_GRPC_ADDR=` is rejected). |
 
-- **Profiles and raw-blob retention:** `deploy/profiles/*/zinder.env` sets `ZINDER_DEPLOYMENT__PRESET=wallet` (`raw_blob_policy = "none"`), and `deploy/docker-compose.yml` passes `ZINDER_*` settings via `env_file:`. Set `ZINDER_DEPLOYMENT__PRESET=light-wallet` for minimal shielded-only serving, `ZINDER_DEPLOYMENT__PRESET=explorer` to add `zinder-explorer-views`, `ExplorerQuery`, and `zinder-cipherscan`, and add `ZINDER_STORAGE__FULL_BLOCKS=true` (`raw_blob_policy = "all"`) to retain full raw block and transaction blobs. Changing persisted retention requires rebuilding on fresh volumes.
-- **Streaming mempool & binary block fetch:** Set `ZEBRA_RPC__INDEXER_LISTEN_ADDR=0.0.0.0:8155` in Z3's `.env`, restart Z3, and set `ZINDER_NODE__INDEXER_GRPC_ADDR=http://zebra:8155` in `/etc/zinder/zinder.env` to stream mempool events with either `ingest.source`. To also fetch blocks over indexer gRPC on a node release that supports it ([Block fetch and mempool streaming](../reference/configuration.md#block-fetch-and-mempool-streaming)), put `ZINDER_INGEST__SOURCE=zebra-indexer-grpc` in writer-only `/etc/zinder/index.env` referenced by `DEPLOY_INDEX_ENV=/etc/zinder/index.env` in `/etc/zinder/deploy.env` (`zinder-serve` rejects writer-only ingest settings; for standalone binaries, export `ZINDER_INGEST__SOURCE=zebra-indexer-grpc` for `zinder index` / `zinder-ingest`).
+- **Preset and storage.** The supplied profiles use `wallet`. Choose `light-wallet` to forward transparent lookups to the node, or `explorer` to add explorer queries, views, and Cipherscan. To keep full blocks and transaction bodies, set `ZINDER_STORAGE__FULL_BLOCKS=true` before the first sync. Changing retention requires fresh volumes.
+- **Stream the mempool.** In Z3’s `.env`, set `ZEBRA_RPC__INDEXER_LISTEN_ADDR=0.0.0.0:8155` and restart Z3. Set `ZINDER_NODE__INDEXER_GRPC_ADDR=http://zebra:8155` in `/etc/zinder/zinder.env`. Keep the node listener private.
+- **[Fetch blocks over gRPC](../reference/configuration.md#block-fetch-and-mempool-streaming).** Set `DEPLOY_INDEX_ENV=/etc/zinder/index.env` in `/etc/zinder/deploy.env` and add `ZINDER_INGEST__SOURCE=zebra-indexer-grpc` to that writer file. The reader rejects writer-only settings. In a native deployment, set the source only for `zinder index` or `zinder run ingest`.
 - **High-concurrency Mainnet endpoints:** On 64+ GiB hosts, size `zinder-serve`'s memory ceiling above 32 GiB (`DEPLOY_SERVE_MEMORY_LIMIT`). See the [settled-segment sizing guidance](deploying.md#step-3-size-your-host).
 - Leave `DEPLOY_VERSION` unset to build `:local` from the checkout instead of pulling the release image, or pin `ghcr.io/zcashfoundation/zinder@sha256:...` via `DEPLOY_IMAGE`.
 
@@ -187,7 +188,11 @@ docker compose --env-file /etc/zinder/deploy.env \
   -f deploy/docker-compose.yml up -d --no-build
 ```
 
-`zinder-index` adds `zinder-explorer-views`, which builds the views, and `zinder-serve` adds `zinder-explorer-query` (`:9068`) and `zinder-cipherscan` (`:9070`). Wallet roles never wait for the materializer, and `zinder-index` reports ready without it. The Explorer starts on its canonical methods and attaches the views within seconds of the materializer recording the view store's manifest. A view fault never makes it unready: it withdraws the view-backed methods and lists `materialized_view_catchup` under `degraded` on `/readyz`. Views live under `<data_dir>/canonical/materialized-views` and pause automatically on low free space ([Explorer plane](../architecture/explorer-plane.md#what-it-needs)). Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) begin serving once `zinder-index` reaches canonical READY (restart `zinder-serve` if `zinder-explorer-query` started before canonical primary became READY); `BlockDetail`, block production, `BlockTransactions`, `CommitmentRootSearch`, and aggregate/search methods additionally depend on the materializer's catch-up/backfill coverage and `ChainIndex` readiness. If an upgrade changes the view store's schema or view schemas, the materializer exits with `materializer_run_failed` and a schema error, the supervisor stops restarting it after 5 restarts in a row, and the Explorer logs `materialized_view_store_refused`, serves only its canonical methods, and attaches the rebuilt views once they exist. Rebuild the views on a fresh path:
+The `zinder-index` container runs `explorer-materializer` to build the views. The `zinder-serve` container runs `explorer-query` on port `9068` and `cipherscan` on `9070`. Wallets can sync before the views catch up.
+
+Check [which methods need views](../architecture/explorer-plane.md#what-it-needs) before routing explorer traffic. If `/readyz` lists `materialized_view_catchup` under `degraded`, the explorer can still answer queries that use only the chain index. Check free space if the materializer stops advancing.
+
+If the logs show `materializer_run_failed` with a schema error and `materialized_view_store_refused`, rebuild the views on a fresh path.
 
 1. Record capabilities from `ExplorerQuery.ServerInfo`.
 2. Stop `zinder-serve` and `zinder-index` (or restart cleanly after moving views). The moved views stay on the same volume until step 5. Keep free space on it above `explorer_materializer.min_free_bytes` (10 GiB by default), because the materializer pauses the rebuild below that floor.
@@ -273,11 +278,11 @@ docker run --rm -it \
 | Ingest stops advancing; `/readyz` shows `node_retained_history_insufficient` | The pruned node no longer retains block bodies from the store's recovery floor. | Point ingest at an archive node, or at a pruned node that retains more history. |
 | Ingest `/readyz` reports `node_unavailable` while node answers | Node cookie not readable by UID 10001. | Run the node as UID 10001; do not set `user:` on Zinder containers. |
 | Projector `/readyz` reports `wallet_transition_limit_exceeded` | Wallet update exceeds `max_transition_logical_bytes`. | Raise `ZINDER_WALLET_PROJECTOR__FOLLOW__MAX_TRANSITION_LOGICAL_BYTES` and restart; see [Wallet transition exceeds its logical-byte limit](deploying-single-volume.md#wallet-transition-exceeds-its-logical-byte-limit). |
-| Query and compat refuse with `REORG_WINDOW_EXCEEDED` | Reorg deeper than `1000` blocks parked ingest. | Verify chain health, then rebuild on empty paths (a restart parks again). |
+| `query` and `lightwalletd` refuse with `REORG_WINDOW_EXCEEDED` | Reorg deeper than `1000` blocks parked ingest. | Verify chain health, then rebuild on empty paths (a restart parks again). |
 
 ## Private backups
 
-See [Backups and Edge Snapshots](private-backups.md) for coherent `zinder backup` / `zinder-wallet-projector` backup/restore and `ADR-0024` verified edge-snapshot bootstrap (`zinder snapshot`).
+Use [private backups](private-backups.md) to restore the chain and wallet stores together, or [bootstrap a new reader from a verified snapshot](private-backups.md#verified-edge-snapshot-bootstrap-adr-0024).
 
 ## Side-by-side wallet rebuild and cutover
 

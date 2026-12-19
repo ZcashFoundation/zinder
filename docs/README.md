@@ -29,7 +29,9 @@ The public servers offer lightwalletd. For native queries, [choose an API](refer
 
 ## Run a server
 
-With a synced archive node, [start a local wallet server](runbooks/deploying.md#personal-node-compose) using RocksDB. To add servers without indexing the chain again, [share an index through PostgreSQL and a private bucket](runbooks/shared-index.md).
+[Start Zebra and Zinder together](runbooks/deploying.md#personal-node-compose) with Docker Compose, or [check your existing node](runbooks/deploying.md#check-your-node) before the first sync. To serve wallets from several hosts, [share an index through PostgreSQL and a private bucket](runbooks/shared-index.md).
+
+[Check readiness](reference/readiness.md) before connecting wallets. For an existing server, [plan an upgrade](runbooks/upgrading-zinder.md) before taking it offline.
 
 <a id="reference"></a>
 <a id="architecture-adrs--contribute"></a>
@@ -40,4 +42,4 @@ With a synced archive node, [start a local wallet server](runbooks/deploying.md#
 
 ## More guides
 
-[Plan an upgrade](runbooks/upgrading-zinder.md), [explore Zinder’s features](features.md), [compare indexers](reference/indexer-comparison.md), or [follow a block through Zinder](architecture/overview.md).
+[Explore Zinder’s features](features.md), [compare indexers](reference/indexer-comparison.md), or [follow a block through Zinder](architecture/overview.md).

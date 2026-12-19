@@ -18,9 +18,9 @@ With `storage.engine = "postgres"`, one `zinder index` writer and any number of 
 
 ## Personal-node Compose
 
-**Do not start a new sync with a personal bundle that pins Zebra 7.3.0.** Release bundles through v0.44.0 do. That node stops after Mainnet block 3,676,768 and follows a different chain on [public Testnet after NU8](../docs/runbooks/upgrading-the-node.md#public-testnet-after-nu8). [Connect Zinder to a synced node](../docs/runbooks/deploying.md#personal-node-compose) instead.
+[Start Zebra and Zinder together](../docs/runbooks/deploying.md#personal-node-compose) with [personal/compose.yaml](personal/compose.yaml). It runs an archive Zebra node and the `light-wallet` preset, limits Zinder to 8 GiB by default, and publishes both ports on loopback.
 
-[personal/compose.yaml](personal/compose.yaml) shows how the bundled setup runs an archive Zebra 8.0.1 node alongside `zinder serve` with the `light-wallet` preset. It limits Zinder to 8 GiB by default and publishes the wallet and operations ports on loopback. Check the [node’s support window](../docs/runbooks/upgrading-the-node.md#check-mainnet-support) before using any release bundle.
+Before you start, check that the [Zebra image supports your network](../docs/runbooks/upgrading-the-node.md#check-mainnet-support). Use the Compose file and Zinder image from the same revision.
 
 Releases also provide [native archives](../docs/adrs/0022-release-artifacts.md#decision)
 for Apple Silicon, ARM64 Linux, optimized x86-64 Linux, and baseline x86-64 Linux.
@@ -61,13 +61,7 @@ The [Mainnet PIR replica](pir/README.md) serves private queries from published d
 
 Create the `zinder-node-cookie` `Secret` before you apply [kubernetes/statefulset.yaml](kubernetes/statefulset.yaml) ([Deploy on Kubernetes](../docs/runbooks/deploying-single-volume.md#deploy-on-kubernetes-statefulset)). The manifest includes a `zinder-config` `ConfigMap` (`ZINDER_DEPLOYMENT__PRESET=wallet`) and runs `zinder serve` in a single non-root `StatefulSet` (`UID 10001`, `fsGroup: 10001`, read-only root filesystem, ReadWriteOnce PVC at `/var/lib/zinder`, `startupProbe` and `livenessProbe` on `/healthz`, `readinessProbe` on `/readyz`).
 
-For PostgreSQL schema initialization and upgrades, create the `zinder-postgres-owner` `Secret` (key `migrate-url`) and run [kubernetes/postgres-migrate-job.yaml](kubernetes/postgres-migrate-job.yaml), which invokes `zinder migrate apply` with the same non-root hardened Pod security context and keeps `ZINDER_STORAGE__POSTGRES__MIGRATE_URL` off `zinder index` and `zinder serve`. Set `ZINDER_DEPLOYMENT__PRESET` (and `ZINDER_STORAGE__POSTGRES__SCHEMA`, defaulting to `zinder_canonical`) in `zinder-postgres-migrate-config` to match the writer, and pin the Job image to the exact immutable release tag or `@sha256` digest matching the target writer and readers' release. Runtime writers execute no DDL and wait on `STORE_UNINITIALIZED` until `zinder migrate apply` initializes empty canonical and wallet schemas. Because the Job name is fixed and its Pod template is immutable, delete any completed Job before recreating it for each run and wait for completion before rolling out the writer and readers:
-
-```bash
-kubectl delete job zinder-postgres-migrate --ignore-not-found
-kubectl apply -f deploy/kubernetes/postgres-migrate-job.yaml
-kubectl wait --for=condition=complete job/zinder-postgres-migrate
-```
+For PostgreSQL, [run the schema owner Job and grant access](../docs/runbooks/shared-index.md#initialize-postgresql-as-the-schema-owner) before starting the writer and readers. Only [the Job](kubernetes/postgres-migrate-job.yaml) needs the `zinder-postgres-owner` Secret.
 
 ## Systemd
 

@@ -151,9 +151,9 @@ Reconnect with your last saved cursor.
 A `SETTLED` cursor whose block is no longer on the chain is always expired,
 because a settled stream never carries a reorg.
 
-A cursor is valid only on the store that issued it. Each cursor carries its
-store's lineage, and the event it names must have committed the cursor's
-block in the serving store's history. A rebuilt store, a private backup
+An in-place schema upgrade preserves the store’s identity, so you can resume
+with a saved cursor while the event is still available. The server checks
+both the identity in the cursor and the block its event committed. A rebuilt store, a private backup
 restore, or one bootstrapped from a snapshot has a new lineage. On a raw copy
 that bypassed restore, the cursor's event names a different block once the copy
 re-ingests past the cursor on another branch. The server refuses a cursor that
@@ -181,10 +181,12 @@ quiet blocks, not a per-address feed:
 While your subscription is open, the server scans past every examined event,
 including a full page of quiet blocks. Delivered events keep their original
 cursors, so you can reconnect with a different filter, or resume the same
-position on unfiltered `ChainEvents`. After a hint, read the
-address again through the transparent address methods. Compact blocks leave out
-post-quantum inputs and outputs, so a wallet that rebuilds address state from
-them misses post-quantum coins.
+position on unfiltered `ChainEvents`.
+
+After a hint, refresh the address through the transparent address methods.
+If you also scan for post-quantum coins, leave the pool filter empty on
+[native compact ranges](wallet-data-plane.md#compact-blocks). Over lightwalletd,
+[request `PQ_TRANSPARENT` explicitly](../reference/post-quantum.md#scan-without-sending-an-address).
 
 ## Retention
 

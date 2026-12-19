@@ -75,7 +75,9 @@ zinder backup restore --network "$network" --archive "$archive" --sha256 "$pin" 
 
 If transfer stops, resume or repeat it with your transfer client and verify against the saved pin. If restore stops before publication, retry with the same paths. The retry discards its reserved incomplete workspace. When the destination already exists, preserve it and inspect the prior attempt before choosing a fresh path.
 
-### Start the inactive lane
+<a id="start-the-inactive-lane"></a>
+
+### Verify the restored server before switching traffic
 
 1. After restore publishes the new directory, point `zinder serve --data-dir /srv/zinder/replacement` or the standalone roles at the restored `canonical` and `wallet` directories. Check the resolved configuration for explicit overrides. Give every reader a fresh secondary path and use listener addresses separate from the active lane.
 2. Give the replacement its own node config and control tokens. Ingest hydrates its live mempool from the configured node.
@@ -84,22 +86,30 @@ If transfer stops, resume or repeat it with your transfer client and verify agai
    - **Canonical store.** Compare `ChainIndex.BlockIdBySelector` block hashes with the validator's `getblockhash` for the range, using the same byte order. If the active lane is available, compare both lanes' `CompactTxStreamer.GetBlockRange` responses for the same request.
    - **Wallet store.** Use the validator's `getblock <height> 2` at a height in the range to find a P2PKH or P2SH output, preferably in the coinbase. Send `WalletIndex.TransparentAddressTxIdsInRange` with `address: { address: "<transparent address>" }`, `start_height` and `end_height` both set to that height, `max_entries: 16`, and an empty `from_cursor`. Require the selected transaction's ID, height, block index, and block hash to match the validator. If a full page precedes the selected transaction, choose another sample. With an active lane, compare the ordered items from the same request on both lanes, excluding the header and opaque cursors. If the range has no suitable transparent output, extend it as the tips advance or record why the wallet-store sample was skipped.
 
+   The wallet check covers only the returned history page. Zinder reports the projection digest when capturing a backup, so you cannot compare digests at an arbitrary height.
+
    Recheck the reference validator's end-height hash after the probes and repeat them if it changed. If that hash is stable and a lane differs only in its newest blocks, wait for the lane to advance and probe again. A persistent or deeper mismatch fails the check. Keep the candidate out of traffic and preserve its stores for inspection. If the old lane is available, save the ranges, requests, and expected responses for rollback. For stronger evidence, repeat the checks as blocks [settle](../architecture/wallet-data-plane.md#how-reads-stay-consistent). The first post-fence block settles after `reorg_window_blocks + 1` new blocks, about 21 hours at the default window and a 75-second block interval.
 
-4. If the old lane is available, drain its endpoint and record the canonical writer's final visible height when you stop its writers (`zinder-ingest` and `zinder-wallet-projector`). Then expose the replacement as the sole active deployment. Restore rotates `cursor_auth_key` (assigning a new store lineage) and clears projection build leases and mempool events before the store serves or follows the node. Post-restore cursors and checkpoints verify normally, and clients holding pre-restore tokens must reset:
-
-   - **`ChainEvents` cursors.** Pre-restore cursors fail with `STORE_REPLACED`. Rebuild from a paired resume point and follow from its cursor.
-   - **`FollowBlocks` checkpoints.** Pre-restore checkpoints fail with `INVALID_ARGUMENT` and `FOLLOW_CHECKPOINT_INVALID`, which `zinder-client` treats as a client error rather than an automatic restart signal. Discard the saved checkpoint, rebuild local state or reconcile it to a verified common block on the serving store so diverged old-lane blocks are unwound, and resume `FollowBlocks` from that verified block or a fresh checkpoint paired to that reconciled state.
-   - **`MempoolEvents` cursors and `MempoolSnapshot` page cursors.** Pre-restore `MempoolEvents` cursors fail validation, and pre-restore snapshot page cursors fail with `INVALID_ARGUMENT` and `SNAPSHOT_PAGE_CURSOR_INVALID`, which `zinder-client` also treats as a client error rather than an automatic restart signal. Abandon any in-progress snapshot walk, fetch a fresh `MempoolSnapshot` with an empty `from_cursor`, and resubscribe to `MempoolEvents` from its `events_resume_cursor` (or `earliest_retained` when empty).
+4. If the old deployment is available, drain its endpoint and stop its writers (`ingest` and `wallet-projector`). Record the writer’s final visible height. Route traffic only to the replacement and [reset clients](#resume-clients-after-a-restore).
 5. If you restored a lost lane, keep the verified archive through the retention window and skip rollback. Use the following procedure only if step 4 recorded a stop height.
 
    - Keep the old deployment and verified off-host archive through the rollback window. Before stopping the replacement, save its reference responses for the range from one block above the end of the first saved range through the replacement's visible tip. This also covers any gap between the first range and the old lane's stop height. If the replacement is unavailable, use the reference validator's tip for the end height and check the second range against that validator alone. If the end is at or below the first range's end, record that there is no second range.
    - Drain the replacement and stop its writers, then start the previous deployment outside traffic. Wait until it is ready and its `ChainIndex.VisibleTipBlock` height reaches the highest end height you will probe.
-   - Repeat the canonical-store and wallet-store checks for each range before routing clients back. If a saved range has reorganized, repeat the probes against the reference validator's current best chain and record the change. Because rollback switches back to the previous deployment's `cursor_auth_key` and mempool log, clients holding `ChainEvents` cursors, `FollowBlocks` checkpoints, `MempoolEvents` cursors, or `MempoolSnapshot` page cursors issued by the replacement must apply the same reset and refresh steps from step 4.
+   - Repeat the canonical-store and wallet-store checks for each range before routing clients back. If a saved range has reorganized, repeat the probes against the reference validator's current best chain and record the change. Because rollback switches back to the previous deployment's `cursor_auth_key` and mempool log, clients holding `ChainEvents` cursors, `FollowBlocks` checkpoints, `MempoolEvents` cursors, or `MempoolSnapshot` page cursors issued by the replacement must [reset again](#resume-clients-after-a-restore).
 
 6. Once retention expires, dispose of retired stores, archives, captures, and abandoned staging as private key material after confirming none are in use.
 
-The shipped commands can report a wallet projection digest at a newly captured fence. They provide no digest lookup at an operator-selected height. The sampled wallet-store check covers the returned address history page.
+### Resume clients after a restore
+
+A restore gives the index a new identity, even when the block hashes match. It rotates `cursor_auth_key` and clears projection build leases and mempool events. Clients can use new cursors and checkpoints immediately. Discard tokens from the previous store, including when you switch back after a rollback.
+
+- **Payment tracking.** A `ChainEvents` cursor from another store fails with `STORE_REPLACED`. [Request a snapshot and cursor together](../architecture/chain-events.md#start-from-a-snapshot), rebuild payment state through the snapshot, and follow from its cursor.
+- **Block sync.** A checkpoint from the old store fails with `INVALID_ARGUMENT` and `FOLLOW_CHECKPOINT_INVALID`. Rebuild local state or rewind to a block whose hash you verified on both chains. [Resume `FollowBlocks`](../architecture/wallet-data-plane.md#follow-blocks) at the first height you still need to apply. If you kept the effects of block 500, start at 501.
+- **Pending transactions.** Discard the `MempoolEvents` cursor and any unfinished `MempoolSnapshot` pages. Request a fresh snapshot with an empty `from_cursor`. Subscribe from its `events_resume_cursor` or use `earliest_retained` if it’s empty.
+
+The Rust client treats invalid block checkpoints and invalid snapshot page cursors (`INVALID_ARGUMENT` with `SNAPSHOT_PAGE_CURSOR_INVALID`) as client errors. Your app must restart those reads.
+
+### Check the backup format
 
 `zinder backup verify` and `zinder backup restore` check both store schemas.
 Both commands reject an unsupported manifest schema before reading or copying

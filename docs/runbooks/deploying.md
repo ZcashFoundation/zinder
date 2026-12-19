@@ -2,13 +2,15 @@
 
 # Deploy Zinder on one host
 
-<!-- description: Run a wallet server with a synced Zcash node. Choose a preset, check how much disk space you need, and verify that the server is ready. -->
+<!-- description: Start Zebra and Zinder together with Docker Compose or use a synced node. Choose a preset, plan disk space, and check when wallets can connect. -->
 
-If you already run an archive Zebra node, [start a personal wallet server](#personal-node-compose) on the same machine. For a payment app or an explorer, [choose a preset](#step-1-choose-a-preset) before the first sync. To serve wallets from several hosts, [share an index](shared-index.md).
+For a personal wallet, [run Zebra and Zinder together](#personal-node-compose) or [connect Zinder to a synced node](#start-zinder-with-an-existing-node). For a payment app or an explorer, [choose a preset](#step-1-choose-a-preset) before the first sync. To serve wallets from several hosts, [share an index](shared-index.md).
 
-**Check your node before you start.** Confirm that it [supports Mainnet](upgrading-the-node.md#check-mainnet-support) or [follows the correct Testnet chain](upgrading-the-node.md#public-testnet-after-nu8).
+## Check your node
 
-Zinder is in alpha. Pin an exact release, [match your client to the server](../reference/integration-surfaces.md#match-your-client-to-the-server), and [check the upgrade plan](upgrading-zinder.md) before upgrading.
+To build the index from the first block, use an archive node on the same network as Zinder. For Zakura, build without fast sync so the node can supply the commitment trees from before the last checkpoint.
+
+Check [how far your node can follow Mainnet](upgrading-the-node.md#check-mainnet-support) or [verify its Testnet block hashes](upgrading-the-node.md#public-testnet-after-nu8). A node that has stopped following the chain can still answer requests for older blocks.
 
 <a id="personal-node-compose"></a>
 
@@ -16,13 +18,27 @@ Zinder is in alpha. Pin an exact release, [match your client to the server](../r
 
 ## Run a personal wallet server
 
-Use `light-wallet` with a synced archive Zebra node that indexes transparent addresses. For Docker Compose with a separately managed node, follow [the VM guide](deploying-on-a-vm.md).
+Both options use `light-wallet` on Mainnet. Allow at least [45 GB for Zinder](#mainnet-disk) in addition to the space for an archive node.
 
-**Check the Zebra image in your Compose file.** Release bundles through v0.44.0 pin Zebra 7.3.0. Don’t start a new sync with it. It stops after [Mainnet block 3,676,768](upgrading-the-node.md#check-mainnet-support) and follows the wrong [Testnet chain after NU8](upgrading-the-node.md#public-testnet-after-nu8). If you already use it, keep your volumes and [check the node upgrade steps](upgrading-the-node.md) before restarting.
+### Start Zebra and Zinder together
+
+The personal Compose file starts an archive Zebra node and a wallet server on the same machine. For existing volumes, [back up the node](upgrading-the-node.md#before-you-start) and [check the Zinder store](upgrading-zinder.md) before upgrading.
+
+For a new installation, run these commands from the repository root with Docker and the Compose plugin installed. This builds the image from the same checkout as the Compose file.
+
+```bash
+export DEPLOY_IMAGE=zinder:personal DEPLOY_VERSION=local
+docker build -f deploy/Dockerfile --target zinder -t "$DEPLOY_IMAGE" .
+docker compose -f deploy/personal/compose.yaml up -d
+```
+
+On the first start, Zebra also needs to sync the chain. Follow both services with `docker compose -f deploy/personal/compose.yaml logs -f`, then [check readiness](#check-when-wallets-can-connect). To stop both services and keep their data, run `docker compose -f deploy/personal/compose.yaml down` in the same shell.
 
 ### Start Zinder with an existing node
 
-Install the [release binary](deploying-on-a-vm.md#run-the-release-binary-without-docker) and put `zinder` on your path. Allow at least [45 GB for Zinder](#mainnet-disk) in addition to the node. This example uses Mainnet, Zebra’s local JSON-RPC port, and cookie authentication. Replace the cookie path with the path your node uses. Start with a new data directory.
+Use a synced archive Zebra node with transparent address indexes. Install the [release binary](deploying-on-a-vm.md#run-the-release-binary-without-docker) and put `zinder` on your path. For Docker Compose with a separately managed node, follow [the VM guide](deploying-on-a-vm.md).
+
+This example uses Zebra’s local JSON-RPC port and a fresh data directory. Replace the cookie path with the one your node uses.
 
 ```bash
 export ZINDER_NETWORK__NAME=zcash-mainnet
@@ -32,16 +48,18 @@ export ZINDER_NODE__AUTH__PATH=/path/to/zebra/.cookie
 zinder serve --preset light-wallet --data-dir "$HOME/zinder-mainnet"
 ```
 
-In another terminal, check when the server is ready.
+Leave `zinder serve` running and open another terminal for the check below. To stop the server later, press Ctrl+C in the first terminal. Use the same settings and directory to restart it.
+
+### Check when wallets can connect
 
 ```bash
 curl -i http://127.0.0.1:9108/readyz
 ```
 
-- **HTTP 503** is expected during [initial sync](initial-sync.md). Leave the writer running. Restarting it discards the unfinished build. If progress stops, check `phase` and the node’s tip.
+- **HTTP 503** is expected during [initial sync](initial-sync.md). Leave the writer running so it keeps the unfinished build. If progress stops, check the [startup phase and role status](../reference/readiness.md#supervisor-endpoint-zinder-serve--zinder-index) and compare the reported heights with the node’s tip.
 - **HTTP 200** with `status` set to `ready` means you can [check the network](../reference/integration-surfaces.md#lightwalletd-clients) and connect a local wallet to `127.0.0.1:9067` without TLS.
 
-Both ports listen on this computer only. To serve another device, [set up TLS](exposing-over-tls.md) on the wallet port. Keep the operations port private. To stop the server, press Ctrl+C in the first terminal. Use the same settings and directory to restart it.
+Both ports listen on this computer only. To serve another device, [set up TLS](exposing-over-tls.md) on the wallet port. Keep the operations port private.
 
 ### Connect a browser wallet
 
@@ -99,7 +117,7 @@ RocksDB readers need the same local filesystem as the writer. For readers on sep
 
 ## Size your host
 
-The first build needs an archive node on the same network and enough disk for **both** the node and Zinder. Check [Mainnet support](upgrading-the-node.md#check-mainnet-support). For Zakura, build the node without fast sync. Fast sync omits the per-height commitment trees before the last checkpoint. For Testnet, [check the network upgrade first](upgrading-the-node.md#public-testnet-after-nu8).
+Allow enough disk for **both** [the archive node](#check-your-node) and Zinder.
 
 After the first build, a pruned node can work if it retains blocks from one reorg window below the settled tip. Zinder skips a node that lacks this history at startup until the next restart. If the active node prunes too far, `/readyz` reports `node_retained_history_insufficient` and indexing pauses. Restore the required history or [switch to another node](../reference/configuration.md#the-node-sections).
 
@@ -167,18 +185,18 @@ Sample disk use throughout the build. The [`wallet_projection_construction_compl
 
 In `deploy/docker-compose.yml`, `zinder-index` (`zinder index`) writes the canonical and wallet stores while `zinder-serve` (`zinder serve --readers-only`) supervises the reader processes sharing the same volume and network namespace (`network_mode: "service:zinder-index"`). In a single-volume PaaS or `StatefulSet`, `zinder serve` supervises both writers and readers together. See the [architecture overview](../architecture/overview.md) for data flow.
 
-| Surface / Supervisor | Mode / Role | Mainnet port | Notes |
-| --- | --- | --- | --- |
-| `zinder serve` ops | Supervisor `/healthz`, `/readyz`, `/metrics` | `9108` | Default ops listener for `zinder serve` |
-| `zinder index` ops | Writer supervisor `/healthz`, `/readyz`, `/metrics` | `9105` | Default ops listener for `zinder index` (and standalone `zinder-ingest`) |
-| `zinder-lightwalletd` | lightwalletd `CompactTxStreamer` gRPC + gRPC-Web | `9067` | All presets |
-| `zinder-query` | [Native gRPC](../reference/integration-surfaces.md#match-your-client-to-the-server) | `9102` | `wallet` and `explorer` presets |
-| `zinder-explorer-query` | `ExplorerQuery` gRPC | `9068` | `explorer` preset |
-| `zinder-cipherscan` | Cipherscan-compatible REST & WebSocket | `9070` | `explorer` preset |
+| Command | Mainnet port | What listens there |
+| --- | --- | --- |
+| `zinder serve` | `9108` | Health, readiness, and metrics for the server |
+| `zinder index` | `9105` | Health, readiness, and metrics for the writer |
+| `zinder run lightwalletd` | `9067` | Lightwalletd over gRPC and gRPC-Web for all RocksDB presets |
+| `zinder run query` | `9102` | [Native gRPC](../reference/integration-surfaces.md#match-your-client-to-the-server) for `wallet` and `explorer` |
+| `zinder run explorer-query` | `9068` | `ExplorerQuery` gRPC for `explorer` |
+| `zinder run cipherscan` | `9070` | Cipherscan REST and WebSocket for `explorer` |
 
 When running individual roles directly via `zinder run <role>`, per-role standalone ops defaults remain `9105` (`ingest`), `9110` (`wallet-projector`), `9106` (`query`), `9107` (`lightwalletd`), `9069` (`explorer-query`), `9108` (`cipherscan`), and `9111` (`explorer-materializer`). The serving gRPC ports also serve `grpc.health.v1.Health` ([gRPC health](../reference/readiness.md#grpc-health)).
 
-These are the **Mainnet** ports. The shipped Compose env files add `+10000` on Testnet (for example, `19067`, `19068`, `19070`, `19102`, `19105`, and `19108`) and `+20000` on Regtest, and bind all six published ports to host loopback (`127.0.0.1`) only.
+These are the **Mainnet** ports. The network profiles for `deploy/docker-compose.yml` add `+10000` on Testnet (for example, `19067`, `19068`, `19070`, `19102`, `19105`, and `19108`) and `+20000` on Regtest, and bind all six published ports to host loopback (`127.0.0.1`) only.
 
 Compose also exposes these internal/observability ports:
 
@@ -222,7 +240,7 @@ Use this path to connect Zinder to an **existing, synced Testnet node**. You nee
    head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' | sudo install -o root -g 10001 -m 0440 /dev/stdin /etc/zinder/control-secrets/checkpoint.token
    ```
 
-4. **Pull the signed image and start Zinder.** Add `-portable` to the tag for baseline x86-64. Keep `--no-build` to use the published image. The default profile is `wallet`. To change it, set `ZINDER_DEPLOYMENT__PRESET` in the matching `zinder.env`. The optional `--profile observability` adds Prometheus on `19095` and Grafana on `13002`.
+4. **Pull the signed image and start Zinder.** Add `-portable` to the tag for baseline x86-64. Keep `--no-build` to use the published image. The default preset is `wallet`. To change it, set `ZINDER_DEPLOYMENT__PRESET` in the matching `zinder.env`. The optional `--profile observability` adds Prometheus on `19095` and Grafana on `13002`.
 
    ```bash
    export DEPLOY_VERSION=vX.Y.Z
@@ -232,7 +250,7 @@ Use this path to connect Zinder to an **existing, synced Testnet node**. You nee
      -f deploy/docker-compose.yml up -d --no-build
    ```
 
-   Compose runs `state-init` to set `/var/lib/zinder` ownership to `10001:10001`, then starts `zinder-index`. The index health check probes `/readyz`. Once the writers report ready, Compose starts `zinder-serve --readers-only` in the shared volume and network namespace. See [Initial sync](initial-sync.md#start-and-watch-the-sync) for the order in which the supervisor starts individual roles.
+   Compose runs `state-init` to set `/var/lib/zinder` ownership to `10001:10001`, then starts `zinder-index`. The index health check probes `/readyz`. Once the writers report ready, Compose starts the `zinder-serve` container, which runs `zinder serve --readers-only` with the same volume and network namespace. See [Initial sync](initial-sync.md#start-and-watch-the-sync) for the order in which the supervisor starts individual roles.
 
    The index health check allows 24 hours for first startup by default. Set `DEPLOY_INDEX_HEALTH_START_PERIOD` in the Compose env file if your build needs more time. If Compose exits because the index is still syncing, leave `zinder-index` running, wait for its `/readyz` to return HTTP 200, then rerun the same `up` command to start the readers.
 
@@ -302,7 +320,7 @@ A wallet-facing endpoint keeps all history from block 1, never a checkpoint star
 Check the start of the history before serving wallets.
 
 - Ingest rejects `ingest.run_overrides.checkpoint_height` and refuses an existing store whose history starts after block 1.
-- The wallet-facing readers, `zinder-query` and `zinder-lightwalletd`, refuse to serve a store that starts later.
+- The wallet-facing readers, `query` and `lightwalletd`, refuse to serve a store that starts later.
 - Edge-snapshot bootstrap refuses a snapshot whose first retained block is above block 1. Bootstrap only from a snapshot whose history starts at block 1.
 
 Following the chain cannot repair omitted history, so rebuild the store. [ADR-0014](../adrs/0014-consumer-neutral-wallet-data-plane.md) decision 3 records this contract. Only a hand-configured deployment with no preset can open a checkpointed store, and it is not wallet-facing.

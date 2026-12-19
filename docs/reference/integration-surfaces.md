@@ -31,7 +31,7 @@ Use Testnet for integration tests, Regtest for a private chain, and Mainnet for 
 
 <a id="generate-bindings-from-a-pinned-release"></a>
 
-[Generate bindings](generating-bindings.md) from the release your server runs. For native queries, check `ServerInfo` for the network, contract revision, and [capabilities](capabilities.md#native-index-capabilities) your app needs.
+Use the Rust SDK or [generate bindings](generating-bindings.md) from the same release as the server. For native queries, check `ServerInfo` for the network, contract revision, and [capabilities](capabilities.md#native-index-capabilities) your app needs.
 
 ## Lightwalletd clients
 
@@ -144,7 +144,7 @@ Start in the directory containing your `zinder` checkout. Use the local client s
    Check the network and contract revision in the first line. The epoch ID and both heights come from one snapshot.
 
    ```text
-   zinder-query <version> on ZcashTestnet, contract revision <revision>
+   query <version> on ZcashTestnet, contract revision 1
    chain epoch <epoch>
    visible tip height <visible-tip>
    settled tip height <settled-tip>
@@ -217,7 +217,7 @@ Use a snapshot when your app needs several answers from the same point in the ch
 <details>
 <summary>Snapshot limits, range recovery, and capability checks</summary>
 
-- Use `ChainIndex` for chain reads and live updates. `snapshot()` issues a `VisibleTipBlock` RPC to capture one chain epoch and returns a `ChainSnapshot<&I>` that pins every later read through it to that epoch. `OwnedChainSnapshot` is the same snapshot over an `Arc`, for a cloneable, `'static` view.
+- `snapshot()` calls `VisibleTipBlock` and pins subsequent reads to the same block height and hash. A `ChainSnapshot<&I>` borrows the client. Use `OwnedChainSnapshot` for a cloneable, `'static` snapshot backed by an `Arc`.
 - `compact_blocks_in_range` accepts any range inside retained history.
   - With `chain.read.wide_compact_block_range_v1`, the server streams the range in one call and reads settled blocks from later epochs. A long first sync can then outlive the window a pinned epoch stays readable, which is 60 seconds by default and at most 300 ([`query.epoch_pin_retention_seconds`](configuration.md#environment-variables)).
   - Without that capability, a request wider than 1,000 blocks fails closed with `IndexerError::FailedPrecondition`.
@@ -307,7 +307,7 @@ bearer token, send it in the RPC's `authorization` metadata.
 
 ## Explorer and analytics backends
 
-Use `ExplorerQuery` on `zinder-explorer-query` for derived views: block and transaction pages, address activity, search, fees, mempool summaries, and value-pool history. Use `ChainIndex` directly for canonical blocks, transactions, tree states, broadcast, and chain events. [Explorer plane](../architecture/explorer-plane.md) covers freshness and privacy refusals, and [Chain data catalog](chain-data-catalog.md) maps data to methods.
+Use `ExplorerQuery` on `explorer-query` for derived views: block and transaction pages, address activity, search, fees, mempool summaries, and value-pool history. Use `ChainIndex` directly for canonical blocks, transactions, tree states, broadcast, and chain events. [Explorer plane](../architecture/explorer-plane.md) covers freshness and privacy refusals, and [Chain data catalog](chain-data-catalog.md) maps data to methods.
 
 Explorer data has three access paths:
 
@@ -315,12 +315,12 @@ Explorer data has three access paths:
 | --- | --- |
 | `zinder_client::ExplorerIndex` | The supported Rust SDK path. It refuses a read the endpoint does not advertise before sending it, pins reads to one chain epoch through `snapshot_at`, follows cursors with the `*_pages` streams, and decodes each response's chain epoch, writer-attested `ChainFreshness`, and `DataCoverage`. Responses keep the generated message. |
 | The generated `ExplorerQuery` client | Low-level access to the wire contract, for other languages and for code that needs only the messages. The caller checks `ServerInfo` capabilities, sets `at_epoch_id`, loops over cursors, and decodes `freshness.chain_view` itself. |
-| Cipherscan REST and WebSocket on `zinder-cipherscan` | Cipherscan's own routes and JSON shapes, kept for the Cipherscan frontend ([Cipherscan adapter](../architecture/cipherscan-adapter.md)). Use one of the paths above for anything else. |
+| Cipherscan REST and WebSocket on `cipherscan` | Cipherscan's own routes and JSON shapes, kept for the Cipherscan frontend ([Cipherscan adapter](../architecture/cipherscan-adapter.md)). Use one of the paths above for anything else. |
 
 Which reads a deployment serves depends on its storage engine:
 
 - **RocksDB.** The `explorer` preset serves every `ExplorerQuery` read its views and `ChainIndex` support, and Cipherscan REST.
-- **PostgreSQL.** The `explorer` preset runs `zinder-explorer-query` alone over the canonical store. It serves `ServerInfo`, `DisplacedBlockHistory`, and `DisplacedBlockDetail`, and no materialized-view, `ChainIndex`-composed, or Cipherscan reads.
+- **PostgreSQL.** The `explorer` preset runs `explorer-query` alone over the canonical store. It serves `ServerInfo`, `DisplacedBlockHistory`, and `DisplacedBlockDetail`, and no materialized-view, `ChainIndex`-composed, or Cipherscan reads.
 
 `ExplorerQuery.ServerInfo` lists exactly the reads served now on either engine, and `ExplorerIndex` checks it for you. On both engines, a response that names a chain epoch carries the writer's freshness attestation, and the data coverage behind it when the Explorer or its `ChainIndex` reads exactly that epoch. A response without an attestation reads as `ChainFreshnessState::Unknown`, and coverage the Explorer did not state fails every check.
 
@@ -373,17 +373,17 @@ issuance, HTTP/3, and per-client request-rate limits.
 **Native capability discovery.** When connecting to a native endpoint, call `ServerInfo` and check the following.
 
 1. `network` is exactly `zcash-mainnet`, `zcash-testnet`, or `zcash-regtest`, matching what you expect.
-2. `contract_revision` meets your client’s minimum. The Rust client accepts revision 20 or later. Check capabilities before using newer methods.
+2. `contract_revision` meets your client’s minimum. The Rust client requires at least revision 1. This check alone does not establish which methods the server supports.
 3. Every capability string your client depends on is present. Strings match exactly. [Capabilities](capabilities.md) lists them.
 
-On `zinder-query`, a method whose capability is absent fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE`. On `zinder-explorer-query`, a method whose backing store or `ChainIndex` endpoint is not configured fails with `FAILED_PRECONDITION` and `DEPENDENCY_NOT_CONFIGURED`. The `node` field describes the node that broadcasts transactions and can change while the server runs, so read it from a fresh `ServerInfo` instead of caching it.
+On `query`, a method whose capability is absent fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE`. On `explorer-query`, a method whose backing store or `ChainIndex` endpoint is not configured fails with `FAILED_PRECONDITION` and `DEPENDENCY_NOT_CONFIGURED`. The `node` field describes the node that broadcasts transactions and can change while the server runs, so read it from a fresh `ServerInfo` instead of caching it.
 
 **Message compression.** gRPC clients of `CompactTxStreamer`, `ChainIndex`, `WalletIndex`, and `ExplorerQuery` can send `gzip` or `zstd` requests. Each compressed request must fit the [request message limits](configuration.md#public-grpc-listeners). Responses are uncompressed unless the operator enables [response compression](configuration.md#response-compression) on the listener. On such a listener, a client that lists an enabled encoding in `grpc-accept-encoding` receives compressed responses. Read the `grpc-encoding` response header to see which codec the server chose.
 
 **Errors.** Most native failures carry a `google.rpc.ErrorInfo` with `domain = "zinder.dev"` and a stable reason string. Branch on the reason, not the message. Some rejections carry only a gRPC status code. Listener overload returns `UNAVAILABLE` with [retry pushback metadata](error-vocabulary.md#retry-pushback). Malformed request fields, such as a missing block selector or an oversized repeated field, return `INVALID_ARGUMENT`. Handle a status without `ErrorInfo` by its code. [Error vocabulary](error-vocabulary.md) gives each reason's status code and retry rule.
 
-**Consistent reads.** Native responses carry the chain epoch they read. Pin related reads to one epoch with its visible tip (`at_visible_tip`), and restart the workflow when a pin fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`. [Wallet data plane](../architecture/wallet-data-plane.md) explains the rules.
+**Consistent reads.** For related `ChainIndex` or `WalletIndex` calls, use a Rust snapshot or [pin the visible tip](../architecture/wallet-data-plane.md#how-reads-stay-consistent) with `at_visible_tip`. If a call fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`, take a fresh snapshot and repeat the related reads.
 
-**Streams.** Read through the terminal gRPC status before treating any stream as complete.
+**Streams.** Mark a range complete only after the final gRPC status is `OK`. If a [connection drops](error-vocabulary.md#when-a-stream-stops-early) during `FollowBlocks`, resume from the checkpoint you saved with the last update.
 
 **Network upgrades.** Compare your wallet’s activation heights with the [schedule Zinder receives from the node](../architecture/wallet-data-plane.md#network-upgrade-schedule). Use the chain view from the same response to check which upgrades are active.

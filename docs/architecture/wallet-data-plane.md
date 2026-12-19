@@ -8,19 +8,21 @@ Your wallet keeps its keys, scans for notes, and builds transactions. Check [ser
 
 ## How reads stay consistent
 
-Zinder publishes the chain as a sequence of numbered, immutable snapshots called chain epochs. Each time ingest commits new blocks or a reorg, it creates a new epoch, and `zinder-query` starts serving it. An epoch names one visible tip, one settled tip, and the stored data that belongs to that chain.
+Zinder publishes the chain as a sequence of numbered, immutable snapshots called chain epochs. Each time ingest commits new blocks or a reorg, it creates a new epoch, and the `query` role starts serving it. An epoch names one visible tip, one settled tip, and the stored data that belongs to that chain.
 
 Each stored chain lookup answers from exactly one epoch. A unary response carries it in `chain_view.chain_epoch`. A range or transparent-address stream sends it once in a leading header message. `FullBlocksInRange` repeats it on every chunk. One response therefore never mixes data from two branches of a reorg.
 
-To make several reads agree, pin them to one epoch:
+To read a deposit and its block from the same chain, use a [Rust snapshot](../reference/integration-surfaces.md#quickstart). The client pins the tip for you. If you need the pin itself, `ChainEpoch::pin()` returns a `VisibleTipPin` with the block’s height and hash.
 
-1. Make the first read without a pin. The server answers from the current epoch.
-2. Copy `chain_view.chain_epoch.visible_tip` from that response.
-3. Send it as `at_visible_tip` on every later read in the same workflow.
+With a generated gRPC client, check that each reader advertises `chain.read.visible_tip_pin_v1`. A server without that capability can ignore the pin. The Rust client checks the capability on every attempt, including retries, and returns `IndexerError::FailedPrecondition` if it’s missing.
 
-A pinned read answers from an epoch with exactly that visible tip height and hash, or fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`. It never answers from a newer chain instead. A block hash commits to every block below it, so the pin names the same chain on every reader: a read that a load balancer sends to another replica, or that reaches a rebuilt store, answers from the same chain or fails. Servers that accept this pin advertise `chain.read.visible_tip_pin_v1`. A server without it ignores `at_visible_tip` and answers unpinned, so `zinder-client` sends a pinned read, including each retry, only to a server that advertises the capability and otherwise fails with `IndexerError::FailedPrecondition`. A `ChainSnapshot` pins its reads this way.
+1. Make the first read without a pin.
+2. Copy `chain_view.chain_epoch.visible_tip` from the response.
+3. Send that value as `at_visible_tip` on each related read. If you get `CHAIN_EPOCH_PIN_UNAVAILABLE`, restart the group of reads with a fresh tip.
 
-The older `at_epoch_id` pin takes `chain_view.chain_epoch.chain_epoch_id`. That id counts epochs within one canonical store: every store numbers its first epoch 1 and adds one per commit, so another store, or the same store after a rebuild, can give the same id to a different chain. Use `at_epoch_id` only with one reader that shares its stores. A request that sends both pins reads the epoch its id names, if that epoch is current or retained and has the pinned visible tip, and otherwise fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`. A reorg can restore an earlier visible tip in a newer epoch, and a request with only `at_visible_tip` then reads the newest epoch with that tip. On this page, a method's `at_epoch_id` parameter stands for either pin.
+The height and hash identify the same chain across replicas and rebuilds. If a reorg restores that tip, the reader uses the newest epoch with that tip.
+
+Use `at_epoch_id` only when all reads go to the same store. Each store starts numbering epochs at 1, so a different store can assign the same ID to a different chain. When you send both pins, the named epoch must still be available and its visible tip must match. Otherwise the request fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`. In the method descriptions below, `at_epoch_id` stands for either pin.
 
 The response reports the answering reader's epoch, including its own `chain_epoch_id` and settled tip. A reader configured with a different `reorg_window_blocks` reports a different settled tip for the same visible tip. `zinder-client` accepts that difference and keeps the lowest settled tip it saw for a pinned range: a `ChainSnapshot` range and its settlement cutoff never report a settled tip above the one any answering reader reported. Two settled tips at the same height with different hashes cannot both be ancestors of the pinned visible tip, so the client rejects that response as malformed.
 

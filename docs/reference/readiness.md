@@ -18,15 +18,15 @@ The operational endpoint serves without authentication. Keep it private, as
 [Service operations](../architecture/service-operations.md#security-boundary)
 describes.
 
-`zinder-query`, `zinder-lightwalletd`, and `zinder-explorer-query` also report
+`query`, `lightwalletd`, and `explorer-query` also report
 readiness on their gRPC listeners, as [gRPC health](#grpc-health) describes.
 
 ## Response bodies
 
 `/healthz` returns `status` (`alive`), `service`, `version`, `git_commit`,
 `network`, and `capabilities`, the capability strings the runtime advertises.
-The Explorer and `zinder-query` snapshot these at startup; `zinder-query`
-takes its snapshot after its first sample of the node that supplies omitted
+The `explorer-query` and `query` roles record these values at startup. The
+`query` role waits for its first check of the node that supplies omitted
 transaction bodies. Query `ServerInfo` for current
 [capabilities](capabilities.md#how-a-client-discovers-capabilities).
 A local build reports `git_commit` as `unknown`.
@@ -99,17 +99,26 @@ only the fields listed above.
 
 ## Supervisor endpoint (`zinder serve` / `zinder index`)
 
-When running under the unified `zinder serve` (default `:9108`) or `zinder index` (default `:9105`) supervisor, the parent process binds its operational HTTP endpoint at **T=0** before child stores finish constructing:
+During [initial sync](../runbooks/initial-sync.md), `/healthz` can return HTTP 200 while `/readyz` still returns 503. The supervisor starts listening before the stores are ready, on port `9108` for `zinder serve` or `9105` for `zinder index`.
 
-- `/healthz`: returns HTTP 200 immediately with `{"status":"alive","service":"zinder","mode":...,"preset":...,"version":...,"git_commit":...,"network":...,"capabilities":[...]}` so container liveness and startup probes succeed while initial sync runs. `capabilities` is the sorted union of the strings the supervised roles advertise, and is empty until a role answers. The supervisor asks `zinder-ingest`, `zinder-query`, and `zinder-explorer-query` again until each lists some, so `zinder-query` on PostgreSQL, which publishes its capabilities once it opens the store, joins the list then.
-- `/readyz`: aggregates every supervised role into `{"status":"ready"|"not_ready","mode":...,"preset":...,"network":...,"phase":"bootstrapping_canonical"|"catching_up_wallet_projection"|"waiting_for_serving_listeners"|"ready"|"shutting_down"|"failed","roles":[...]}` and returns HTTP 200 only once every required role answers its own `/readyz` with HTTP 200. When a required role reports heights, `current_height` is the lowest of them and `target_height` the highest.
+Use `/readyz` to find out what’s holding up startup. It reports the `mode`, `preset`, `network`, `phase`, and a `roles` list. The supervisor reports `ready` only when all required roles are ready. When they report heights, `current_height` is the lowest current height and `target_height` the highest target.
 
-  Each `roles` entry has `role`, `required`, `state` (`starting`, `ready`, `not_ready`, `restarting`, `exited`, or `stopped`), `ready`, and `restarts`, the number of times the supervisor has restarted the role. It adds `cause` exactly as the role's `/readyz` reports it, detail included, and `phase`, `current_height`, and `target_height` when the role reports them. `last_exit` describes how the role last stopped, such as `exited with exit status: 3`, and stays after a restart. `detail` carries the exit status once the role has exited, or the parse error when the role answers with a body the supervisor cannot read; the role's HTTP status still decides its `ready`.
+1. Check `phase`. Startup moves from `bootstrapping_canonical` through `catching_up_wallet_projection` when needed, then `waiting_for_serving_listeners` and `ready`. The other phases are `shutting_down` and `failed`.
+2. Find an entry with `required: true` and `ready: false`. Its `role` matches the [command and configuration table](configuration.md#sections-by-runtime). Check its `cause`, `phase`, and heights when present.
+3. For an optional endpoint, check its own `ready` flag before routing traffic. An explorer can be catching up while wallets sync. Lightwalletd is required whenever it runs.
 
-  A role that fails alone, such as `zinder-explorer-query` or `zinder-cipherscan` beside `zinder-query`, or `zinder-explorer-views` anywhere, is restarted by the supervisor. While it waits for the restart, its entry reports `state: "restarting"` and `restart_attempt`, the number of the restart within the current row of failures, and `/healthz` stops advertising its capabilities. Once it stops restarting, its entry reports `state: "exited"`, and `detail` names its last exit and the number of restarts in a row. [Core and bundled roles](../architecture/overview.md#core-and-bundled-roles) describes which roles fail alone and the restart delays.
+<details>
+<summary>Role failures, restarts, and capabilities</summary>
 
-  `required` is true for every role whose exit drains every role, and for `zinder-lightwalletd` wherever it runs. Other roles report `required: false`, so their faults never hold `/readyz`. While a required role restarts, `/readyz` returns HTTP 503; when it stops restarting, the supervisor drains every role. Any exit that drains every role reports `phase: "failed"`.
-- `/metrics`: exports `zinder_supervisor_ready`, `zinder_supervisor_role_ready`, `zinder_supervisor_role_restarts_total`, and `zinder_supervisor_role_last_exit_code` alongside scraped child role metrics.
+Each role reports `state` (`starting`, `ready`, `not_ready`, `restarting`, `exited`, or `stopped`). Inspect `last_exit` for the most recent exit and `detail` for an exit status or a malformed probe response. The role’s HTTP status determines readiness.
+
+`restarts` counts all restarts. During a restart, `restart_attempt` counts consecutive attempts. If a required role exhausts its [restart attempts](../architecture/overview.md#core-and-bundled-roles), the supervisor shuts down the group. A failed optional role can stay `exited` while the rest keep serving.
+
+`/healthz` combines the capabilities reported by the running roles. The list starts empty, grows as readers open their stores, and drops a role’s capabilities while it restarts. The response also includes the service, mode, preset, version, Git commit, and network.
+
+`/metrics` includes the [supervisor gauges and restart counters](metrics.md#every-runtime) alongside the metrics from each role.
+
+</details>
 
 ## Container healthcheck
 
@@ -131,9 +140,9 @@ The flags and defaults below apply to `zinder healthcheck`:
 | `--path` | `/healthz`. Override with `--path /readyz` or pass `--ready`. |
 | `--addr` | `ZINDER_OPS__LISTEN_ADDR`, then `[ops] listen_addr` in the `--config` file, then `127.0.0.1:9108`. |
 
-Standalone role binaries have two CLI differences:
-- `zinder-ingest`, `zinder-wallet-projector`, `zinder-explorer-views`, `zinder-query`, `zinder-lightwalletd`, and `zinder-explorer-query` accept `healthcheck --addr <ADDR> --path <PATH> --config <PATH>`, default `--path` to `/readyz` (with no `--ready` flag; pass `--path /healthz` for liveness), and default `--addr` to each role's own ops port.
-- `zinder-cipherscan` has no `healthcheck` subcommand.
+For a role started with `zinder run`, pass its [operations port](../runbooks/deploying.md#processes-and-canonical-ports) explicitly. For example, `zinder healthcheck --ready --addr 127.0.0.1:9106` probes `query`. This works even for `cipherscan`, which has no healthcheck subcommand of its own.
+
+If you use `zinder run query healthcheck` or another role’s built-in probe, it defaults to that role’s port and `/readyz`. Pass `--path /healthz` for liveness.
 
 - The probe reads only `[ops] listen_addr` from the config file. It skips a
   file that is missing, unreadable, or not TOML.
@@ -160,8 +169,8 @@ See [Deploying the single-volume container](../runbooks/deploying-single-volume.
 
 ## gRPC health
 
-`zinder-query`, `zinder-explorer-query`, and both serving modes of
-`zinder-lightwalletd` serve [`grpc.health.v1.Health`](https://github.com/grpc/grpc/blob/master/doc/health-checking.md)
+`query`, `explorer-query`, and both serving modes of
+`lightwalletd` serve [`grpc.health.v1.Health`](https://github.com/grpc/grpc/blob/master/doc/health-checking.md)
 (`Check` and `Watch`) on their public gRPC listeners. gRPC-aware load
 balancers, Envoy, and Kubernetes `grpc` probes can then ask the serving port
 directly. Each gRPC listener reads the same readiness state as its own
@@ -215,28 +224,36 @@ listener while it closes. A `SERVING` the stream was already sending as the
 drain began can still arrive just before that final `NOT_SERVING`. A stream that reported `SERVICE_UNKNOWN` ends
 without another message.
 
-A Kubernetes `grpc` probe needs no `service` field. This example probes the
-lightwalletd port directly.
+### Probe a lightwalletd Pod
+
+For a standalone `zinder run lightwalletd` process on Mainnet, probe the
+plaintext gRPC listener on `9067` for readiness and the HTTP operations
+listener on `9107` for liveness. Both listeners must be reachable from the
+kubelet at the Pod IP. Keep the operations port private.
 
 ```yaml
 readinessProbe:
   grpc:
-    port: 9102
+    port: 9067
   periodSeconds: 5
 livenessProbe:
   httpGet:
     path: /healthz
-    port: 9106
+    port: 9107
 ```
 
-Keep liveness on `/healthz`. A readiness failure should only remove the pod
-from the load balancer, not restart it. The ports are the Mainnet defaults
-from [Deploying Zinder](../runbooks/deploying.md#what-you-deploy), and
-`grpcurl` can run the same check:
+Leaving `service` empty checks the whole listener. A failed readiness check
+takes the Pod out of rotation while the process catches up. Keep liveness
+on `/healthz` so a long sync won’t restart the Pod.
+
+With reflection enabled, forward port `9067` to your machine and run the same check with `grpcurl`.
 
 ```bash
-grpcurl -plaintext -d '{}' 127.0.0.1:9102 grpc.health.v1.Health/Check
+grpcurl -plaintext -d '{}' 127.0.0.1:9067 grpc.health.v1.Health/Check
 ```
+
+For `zinder serve`, use the [StatefulSet probes](../runbooks/deploying-single-volume.md#kubernetes-statefulset).
+They check the supervisor on `9108` for the combined status of all required roles.
 
 ## Readiness causes
 
@@ -255,7 +272,7 @@ admit traffic. `upgrade_not_decodable` still refuses the
 | `node_capability_missing` | Refused | The node lacks a capability the runtime needs. Detail: `capability`. | Configure or upgrade the node to provide it. |
 | `node_retained_history_insufficient` | Refused | Ingest follows an existing store from a pruned node whose retained block bodies start above the store's recovery floor, whose prune horizon it cannot verify, or that stops reporting its storage mode. Ingest commits no chain updates from that node. Detail: `required_recovery_floor` and, when the node reported a usable horizon, `earliest_retained_height`. | Point ingest at an archive node, or at a pruned node that retains bodies from `required_recovery_floor`. Ingest resumes on its own once a sample finds the floor covered. |
 | `upstream_not_ready` | Refused | The node answers but is not synchronized. Detail: node heights, verification progress, and the health source and reason. | Wait for the node to sync. |
-| `storage_unavailable` | Refused | A required store cannot be opened or read. | Check the volume, free space, and permissions. If the store is damaged, rebuild it; see [Recovery](../architecture/service-operations.md#recovery). After an in-place canonical store replacement, restart the reader; see [Canonical store replacement](#canonical-store-replacement). |
+| `storage_unavailable` | Refused | A required store cannot be opened or read. | Check storage access and disk space. On PostgreSQL, check for a schema wait in [ingest](#ingest) or the [projector](#projector). For a damaged store, see [Recovery](../architecture/service-operations.md#recovery). After an in-place canonical store replacement, restart the reader; see [Canonical store replacement](#canonical-store-replacement). |
 | `canonical_store_damaged` | Refused | Ingest found a stored row of the canonical store that fails verification. Ingest and the store's wallet-serving readers report it. Detail: `height`, absent when ingest cannot read its verification record, and, when one pool's frontier failed, `pool`. | Rebuild the canonical store; see [Recovery](../architecture/service-operations.md#recovery). Restarting does not help: ingest reports the recorded damage again until it checks it. |
 | `schema_mismatch` | Refused | A store's identity or schema differs from what the binary expects. A PostgreSQL wallet-serving query also reports it, and exits, when its wallet projection can never pair with the canonical store: the stores name different networks or replay contracts, or the wallet's ready source differs from the canonical store at the same epoch on three consecutive polls, as when the wallet was built from another canonical lineage. | Run a binary that matches the store, or rebuild the store. See [Recovery](../architecture/service-operations.md#recovery). After an in-place canonical store replacement, restart the reader; see [Canonical store replacement](#canonical-store-replacement). |
 | `reorg_window_exceeded` | Refused | Ingest refused a reorg deeper than its reorg window and stopped following. Detail: `depth`, `configured`, and `covered`. | Look for a replaced, resynced, or misbehaving node. Confirm the correct chain, then rebuild the stores; see [Recovery](../architecture/service-operations.md#recovery). Restarting ingest parks it again. |
@@ -312,7 +329,7 @@ snapshot for up to 30 seconds while it loads the next one.
 | Cause | When |
 | --- | --- |
 | `starting` | Until startup finishes. With `node.health.addr` set, also until the first successful health probe. |
-| `storage_unavailable` | Ingest is [reconnecting to PostgreSQL](../runbooks/shared-index.md). It retries in the same process. |
+| `storage_unavailable` | Ingest retries while PostgreSQL is unreachable, the schema awaits initialization or migration, or a concurrent change interrupts the check. [Check the writer log](../runbooks/shared-index.md#recover-a-stopped-writer). |
 | `syncing` | During fresh construction, while trailing the node, when the certified mempool snapshot trails the tip for 30 seconds, or when a replacement has waited 30 seconds for certification. |
 | `node_unavailable` | The active node fails. During following, ingest keeps its state and retries. During construction, see the failover conditions below. |
 | `upstream_not_ready` | The `[node.health]` probe reports the node not synchronized. |
@@ -371,6 +388,7 @@ following the canonical store at a position the writer attests.
 | --- | --- |
 | `ready` | Also while the wallet trails the writer, as long as it applies a block at least every 30 seconds and has trailed for less than 2 minutes. |
 | `syncing` | Building the wallet, or trailing past either bound above. |
+| `storage_unavailable` | On PostgreSQL, `postgres_wallet_schema_waiting` means the projector is waiting for the owner to [initialize or upgrade the wallet schema](../runbooks/shared-index.md#initialize-postgresql-as-the-schema-owner) with `--preset wallet`. |
 | `replica_lagging` | Its canonical copy could not reach the writer's state within `wallet_projector.fence_convergence_timeout_seconds`. It keeps retrying and does not exit. |
 | `writer_status_unavailable` | The writer did not answer during that attempt, or refused every status read as busy (`RESOURCE_EXHAUSTED`), as it can while it admits its store. It keeps retrying and does not exit. |
 | `wallet_transition_limit_exceeded` | Parked on an oversized update, until a restart with a larger limit or a later reorg that changes the update. |
@@ -384,7 +402,7 @@ traffic over it.
 
 ### Materializer
 
-`zinder-explorer-views` is ready once it holds the view store primary and has
+`explorer-materializer` is ready once it holds the view store primary and has
 admitted the store's view manifest. View lag is reported in the view status
 record and in metrics, not as a readiness cause.
 
@@ -405,7 +423,7 @@ transition stays `ready` and reports the stop in
 
 ### Wallet-serving readers
 
-`zinder-query` and `zinder-lightwalletd` in wallet mode serve from a
+`query` and `lightwalletd` in wallet mode serve from a
 published pair of read-only store copies: one canonical and one wallet.
 Before publishing a pair, the reader checks it against the writer's private
 status RPC. The pair decides readiness once the reader has observed its node
@@ -650,7 +668,7 @@ catch-up lists `materialized_view_catchup` under `degraded`.
 
 ### Cipherscan adapter
 
-`zinder-cipherscan` stores nothing. It fails startup if it cannot
+`cipherscan` stores nothing. It fails startup if it cannot
 connect to Explorer and wallet query, and then stays `ready` until shutdown,
 except that it reports `upgrade_not_decodable` while the canonical writer
 holds below a block this release cannot decode. It learns the hold from the
@@ -668,11 +686,11 @@ unreachable.
 
 | Runtime | Readiness | Keeps serving | Stops |
 | --- | --- | --- | --- |
-| `zinder-ingest` | `node_unavailable` | Its private control API, including writer status. | Committing blocks. The chain tip stops advancing. |
-| `zinder-wallet-projector` | `ready` | Its last wallet state. | Nothing new to apply. |
-| `zinder-query`, wallet-mode compatibility | `ready` while writer attestation holds, with configured `node_source` under `degraded`. A reader that starts during the outage waits for its first failed probe before it reports ready. | Stored blocks, retained transactions, pending and absent transaction lookups, transparent address queries, tree states, and subtree roots. Native query also serves chain events and server info. | Broadcasts and wallet-mode `GetStandardFee` fail with `UNAVAILABLE` and `NODE_UNAVAILABLE`. |
+| `ingest` | `node_unavailable` | Its private control API, including writer status. | Committing blocks. The chain tip stops advancing. |
+| `wallet-projector` | `ready` | Its last wallet state. | Nothing new to apply. |
+| `query`, wallet-mode compatibility | `ready` while writer attestation holds, with configured `node_source` under `degraded`. A reader that starts during the outage waits for its first failed probe before it reports ready. | Stored blocks, retained transactions, pending and absent transaction lookups, transparent address queries, tree states, and subtree roots. Native query also serves chain events and server info. | Broadcasts and wallet-mode `GetStandardFee` fail with `UNAVAILABLE` and `NODE_UNAVAILABLE`. |
 | Light-wallet compatibility | Ready while the canonical view is admitted, with `node_source` under `degraded` after the node probe fails. A reader that starts during the outage waits for its first failed probe before it reports ready. | Local block ranges, tree states, subtree roots, retained transaction bodies, cached verified transaction bodies, and `GetTransaction` answers for pending and absent transactions. | Calls that need the forwarding node fail with `UNAVAILABLE`, including broadcast. A history stream can fail after delivering rows. See the [method contracts](lightwalletd-compatibility.md#method-behavior). |
-| `zinder-explorer-query` | `ready` | Canonical methods and stored views. | Observing the node's tip for `ExplorerFreshness`. |
+| `explorer-query` | `ready` | Canonical methods and stored views. | Observing the node's tip for `ExplorerFreshness`. |
 
 An all-in-one `zinder serve` without `--readers-only` supervises ingest as a
 required role. While ingest reports `node_unavailable`, the supervisor's

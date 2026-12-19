@@ -6,34 +6,37 @@ map Zinder errors to retries, alerts, and operator actions.
 
 ## How an error appears on the wire
 
-A failed Zinder gRPC call carries:
+Start with the gRPC status. For a native API error, look for a
+`google.rpc.ErrorInfo` detail with `domain = "zinder.dev"`. Its `reason`
+identifies the failure, for example `CHAIN_EPOCH_PIN_UNAVAILABLE`.
+Only use the reason when the domain matches. Some errors include more
+context in `ErrorInfo.metadata`, `BadRequest.field_violations`,
+`PreconditionFailure.violations`, or `ResourceInfo`.
 
-- a standard gRPC status code, which is the general retry signal;
-- a `google.rpc.ErrorInfo` detail with `domain = "zinder.dev"` and `reason`
-  set to an `ErrorReason` name, such as `"CHAIN_EPOCH_PIN_UNAVAILABLE"`; and
-- for some reasons, `ErrorInfo.metadata` keys or a second detail:
-  `BadRequest.field_violations`, `PreconditionFailure.violations`, or
-  `ResourceInfo`.
+[Listener limits](configuration.md#public-grpc-listeners) can reject a call
+before it reaches a handler. These failures have no `ErrorInfo`.
 
-Check the domain before you trust the reason, so another service's
-`ErrorInfo` is not mistaken for Zinder's. The status code always matches the
-reason, because one table, `reason_policy` in
-`crates/zinder-proto/src/error_policy.rs`, assigns both. The enum is defined in
-`crates/zinder-proto/proto/zinder/v1/ops/error.proto`.
+### When a stream stops early
 
-Transport refusals, which happen before any handler runs, carry no
-`ErrorInfo`. [Configuration](configuration.md#public-grpc-listeners) lists
-them with their status codes.
+If the response ends partway through a message, tonic reports `INTERNAL`
+without `ErrorInfo`, even if the trailers carry a different status.
+The Rust SDK treats this as a service interruption. Check
+[`retry_policy()`](#retry-dispositions) on the returned error. For example,
+an interrupted compact block range can require a [fresh snapshot](../architecture/wallet-data-plane.md#resume-a-range-on-one-branch).
 
-A response whose client stops reading it ends at the send-stall deadline with
-an HTTP/2 stream reset (`RST_STREAM` with `CANCEL`) instead of a status.
-Clients built on grpc-go, grpc-java, and tonic with its `server` feature
-report it as `CANCELLED` with no `ErrorInfo`. gRPC Swift on SwiftNIO reports `UNAVAILABLE`, and other
-clients, or a proxy in front of Zinder, may report it differently.
-`zinder-client` classifies it as `RetryPolicy::RetryWithBackoff`.
+If the client stops reading, Zinder resets the HTTP/2 stream at the send-stall
+deadline (`RST_STREAM` with `CANCEL`). Clients built on grpc-go, grpc-java,
+and tonic with its `server` feature report `CANCELLED` without `ErrorInfo`.
+gRPC Swift on SwiftNIO reports `UNAVAILABLE`. A proxy can change the status
+a client sees. `zinder-client` classifies the reset as `RetryPolicy::RetryWithBackoff`.
 
-A node that rejects a broadcast transaction is not an error. The response
-carries a `BroadcastRejectionReason` verdict instead, as
+### When a transaction submission fails
+
+If the reply is incomplete, [check the transaction’s status](../architecture/wallet-data-plane.md#broadcast)
+before deciding whether to send it again.
+
+When the node rejects the transaction, the reply carries a
+`BroadcastRejectionReason` verdict, as
 [ADR-0018](../adrs/0018-transaction-facts-status-and-broadcast.md) describes.
 
 ## Retry pushback
@@ -241,7 +244,10 @@ carry a status message. Retry with backoff.
 
 ### `INTERNAL`
 
-`NonRetryable`. Client policy: `OperatorActionRequired`.
+For the reasons below, the server reports `NonRetryable` and the Rust client
+returns `OperatorActionRequired`.
+For an `INTERNAL` status without a Zinder reason, check for an
+[interrupted response](#when-a-stream-stops-early).
 
 | Reason | Meaning |
 | --- | --- |
