@@ -1,0 +1,18 @@
+{
+  "commitment_root_search": [
+    4,
+    "7665ad61b6bb6ecb7ad60891209ca9ad256bb5eaac802afb42e3705539db50f9"
+  ],
+  "commitment_root_search_coverage": [
+    1,
+    "8f18394843bc48d50c70fa0755b6c56e3ab7a5205ece494ca0817844b5c80fc4"
+  ],
+  "commitment_root_search_index": [
+    2,
+    "56515a7075cbc46fafc124390b09f2112cf3848820e30028c821dfd635074a21"
+  ],
+  "manifest:commitment_root_search": [
+    1,
+    "5f1e20e8919256a16ef4dfa2cbb01e3a1e42a24eaf7c5e7881039fdb4c530c54"
+  ]
+}

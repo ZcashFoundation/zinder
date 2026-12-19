@@ -1,0 +1,22 @@
+{
+  "manifest:paid_fee_distribution": [
+    1,
+    "57d88b0f259ab0693e9b06557c4fc74e07bb97868e15137e2b83972b50244048"
+  ],
+  "paid_fee_distribution": [
+    2,
+    "43777d62478213da70eb32f5aa179e658316584869ca56f23d161f9fd1a4c087"
+  ],
+  "paid_fee_distribution_coverage": [
+    1,
+    "bc382b36274f44cb901eee3070bd7808bcf5520db05801c473ed2b445ef8f704"
+  ],
+  "paid_fee_distribution_day": [
+    2,
+    "075bb81cd243eae49d98f2b2c2798b2f5e6418e2a98ed7f78ef521233fcbc08a"
+  ],
+  "paid_fee_distribution_index": [
+    2,
+    "0cb773e425f479a88fa42e5c64849bfe55266addbc5500c01913c9ade0c3fcf9"
+  ]
+}

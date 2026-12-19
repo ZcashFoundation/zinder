@@ -159,7 +159,7 @@ junit = { path = "target/nextest/perf.xml" }
 [profile.ci-postgres]
 default-filter = """
 test(/^integration::(history_proof::)?postgres::/)
-| test(/^integration::postgres_canonical_store::/)
+| (test(/^integration::postgres_canonical_store::/) and not test(=integration::postgres_canonical_store::formats::golden_format_postgres_canonical_and_wallet))
 | (package(=zinder-ingest) & test(/^runtime::postgres_ingest_tests::/))
 | test(=integration::light_wallet::postgres_standard_fee::postgres_standard_fee_uses_only_a_current_publication)
 | test(=runtime::postgres_serving::tests::postgres_serving_refresh_exits_after_an_equal_epoch_rebuild)

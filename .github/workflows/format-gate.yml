@@ -1,0 +1,121 @@
+name: format-gate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Keep CARGO_* aligned with ci-pr.yml; format-tests saves its own cache on main.
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  PROTOC: /does/not/exist
+
+jobs:
+  format-scripts:
+    name: format gate scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Install Changie
+        uses: miniscruff/changie-action@3223cb29b92a0972dedc864ace3da01e04780ae4 # v3.0.1
+        with:
+          version: v1.26.0
+
+      - name: Self-test check-formats.py
+        run: python3 scripts/test-check-formats.py
+
+      - name: Verify formats.lock
+        env:
+          BASE_COMMIT: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${BASE_COMMIT}" ]] && git show "${BASE_COMMIT}:formats.lock" >/dev/null 2>&1; then
+            python3 scripts/check-formats.py --base "${BASE_COMMIT}"
+          else
+            python3 scripts/check-formats.py
+          fi
+
+  format-tests:
+    name: golden formats and pinned upgrades
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:18.7-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35
+        env:
+          POSTGRES_DB: zinder_formats
+          POSTGRES_USER: zinder_formats
+          POSTGRES_PASSWORD: zinder_formats_ci_only
+          POSTGRES_INITDB_ARGS: --data-checksums --encoding=UTF8 --locale=C --auth-host=scram-sha-256
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready --username zinder_formats --dbname zinder_formats"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      ZINDER_TEST_POSTGRES_DATABASE_URL: postgres://zinder_formats:zinder_formats_ci_only@127.0.0.1:5432/zinder_formats
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          cache-key: format-gate
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
+          tools: cargo-nextest
+
+      - name: Run RocksDB golden format and pinned v1 upgrade tests
+        run: |
+          cargo nextest run --locked --profile=ci --no-tests=fail \
+            -p zinder-testkit \
+            -p zinder-store \
+            -p zinder-wallet-rocksdb \
+            -p zinder-wallet-projector \
+            -p zinder-explorer-views \
+            -E 'test(golden_format_) | test(pinned_canonical_v1_upgrade_skips_version_chain) | test(pinned_wallet_v1_upgrade_skips_version_chain) | test(formats_lock_)'
+
+      - name: Run PostgreSQL golden format and pinned v1 upgrade tests
+        env:
+          ZINDER_TEST_POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          cargo nextest run --locked --profile=ci-postgres --ignore-default-filter --run-ignored=all --no-tests=fail \
+            -p zinder-postgres \
+            -E 'test(golden_format_)'
+          cargo nextest run --locked --profile=ci-postgres --ignore-default-filter --run-ignored=all --no-tests=fail \
+            -p zinder-postgres \
+            -E 'test(pinned_postgres_v1_upgrade_skips_version_chain)'
+
+      - name: Run pinned v1 upgrade tests under zinder_migration_rehearsal
+        env:
+          RUSTFLAGS: --cfg zinder_migration_rehearsal
+          CARGO_TARGET_DIR: target/rehearsal
+        run: |
+          cargo nextest run --locked --profile=ci --no-tests=fail \
+            -p zinder-store \
+            -p zinder-wallet-rocksdb \
+            -p zinder-wallet-projector \
+            -E 'test(pinned_canonical_v1_rehearsal_upgrade) | test(pinned_wallet_v1_rehearsal_upgrade) | test(golden_format_frozen_wallet_admission)'
+          cargo nextest run --locked --profile=ci-postgres --ignore-default-filter --run-ignored=all --no-tests=fail \
+            -p zinder-postgres \
+            -E 'test(pinned_postgres_v1_rehearsal_upgrade)'

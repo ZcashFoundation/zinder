@@ -44,6 +44,8 @@ mod build;
 mod build_lock;
 mod build_progress;
 mod error;
+#[cfg(test)]
+mod format_gates_tests;
 mod projection_load;
 #[cfg(any(test, zinder_migration_rehearsal))]
 mod rehearsal_step;

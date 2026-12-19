@@ -1,0 +1,16 @@
+SET statement_timeout = 0;
+SET lock_timeout = 0;
+SET idle_in_transaction_session_timeout = 0;
+SET transaction_timeout = 0;
+SET client_encoding = 'UTF8';
+SET standard_conforming_strings = on;
+SELECT pg_catalog.set_config('search_path', '', false);
+SET check_function_bodies = false;
+SET xmloption = content;
+SET client_min_messages = warning;
+SET row_security = off;
+INSERT INTO @schema@.settled_block_hash (height, block_hash) VALUES (1, '\x323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3dae1e8eff6fd040b');
+INSERT INTO @schema@.settled_block_hash (height, block_hash) VALUES (2, '\x434a51585f666d747b828990979ea5acb3bac1c8cfd6dde4ebf2f900070e151c');
+INSERT INTO @schema@.settled_unspent_output (creating_txid, output_index, lock_hash, encoded_lock, creating_height, creating_tx_index, value_zat) VALUES ('\x121920272e353c434a51585f666d747b828990979ea5acb3bac1c8cfd6dde4eb', 3, '\xe54fb6c2f34d773dea63a3adfef909b34f1161a8879a355d5ac54e7cbc41e3b6', '\x030102706f73742d7175616e74756d2d726567746573742d77616c6c65742d6c6f636b', 1, 0, 12000);
+INSERT INTO @schema@.store_header_v1 (id, identity, network, schema_version, compat_floor) VALUES (1, 'wallet', 'zcash-regtest', 1, 1);
+INSERT INTO @schema@.wallet_writer_fence (id, owner_id, instance_id, lease_term, lease_expires_at, fenced_at) VALUES (1, 'golden-wallet', '00000000-0000-0000-0000-000000000003', 1, '1970-01-01 00:00:00+00', '1970-01-01 00:00:00+00');

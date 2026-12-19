@@ -72,6 +72,7 @@ pub mod client_address_privacy;
 pub mod commitment_tree_fixtures;
 #[cfg(feature = "construction-fixture")]
 pub mod construction_fixture;
+pub mod formats;
 pub mod grpc_web;
 pub mod history_chain;
 pub mod http2_frame_tap;

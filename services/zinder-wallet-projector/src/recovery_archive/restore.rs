@@ -186,8 +186,8 @@ mod tests {
         sample_regtest_upgrade_activations,
     };
     use zinder_wallet_rocksdb::{
-        RocksDbWalletBuildOptions, RocksDbWalletError, RocksDbWalletStore,
-        build_wallet_from_canonical,
+        RocksDbWalletBuildOptions, RocksDbWalletError, RocksDbWalletFollowingStore,
+        RocksDbWalletStore, build_wallet_from_canonical,
     };
 
     use super::*;
@@ -917,6 +917,163 @@ mod tests {
             );
             assert!(!dest_link.exists());
             fs::remove_file(&link)?;
+        }
+        Ok(())
+    }
+
+    fn verify_post_quantum_rows(wallet_path: &Path) -> eyre::Result<()> {
+        use std::num::NonZeroU16;
+        use zinder_core::{BlockHeight, TransparentOutPoint};
+        use zinder_testkit::formats;
+        use zinder_wallet_projection::WalletCanonicalSourceIdentity;
+
+        let following = RocksDbWalletStore::open_ready_for_following(
+            wallet_path,
+            Network::ZcashRegtest,
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+        let source = WalletCanonicalSourceIdentity::from_ready_evidence(following.ready_evidence());
+        drop(following);
+        let wallet = RocksDbWalletStore::open_ready(
+            wallet_path,
+            Network::ZcashRegtest,
+            source,
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+        let lock_hash = formats::POST_QUANTUM_LOCK.lock_hash();
+        let page_size = NonZeroU16::new(10).ok_or_else(|| eyre::eyre!("invalid page size"))?;
+        let utxos = wallet.address_unspent_outputs_page_from_height(
+            lock_hash,
+            BlockHeight::new(1),
+            None,
+            page_size,
+        )?;
+        assert_eq!(utxos.outputs.len(), 1);
+        assert_eq!(utxos.outputs[0].outpoint, formats::POST_QUANTUM_CHANGE);
+        assert_eq!(utxos.outputs[0].value_zat, 9_000);
+        assert_eq!(utxos.outputs[0].lock, formats::POST_QUANTUM_LOCK);
+        let funding_tx = formats::funding_transaction_id();
+        let payment_tx = formats::payment_transaction_id();
+        assert_eq!(
+            formats::POST_QUANTUM_CREDIT,
+            TransparentOutPoint::new(funding_tx, 3)
+        );
+        assert_eq!(
+            formats::POST_QUANTUM_CHANGE,
+            TransparentOutPoint::new(payment_tx, 1)
+        );
+        assert!(
+            wallet
+                .find_spent_output(formats::POST_QUANTUM_CREDIT)?
+                .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn golden_format_wallet_state_bundle_and_recovery_archive() -> eyre::Result<()> {
+        use crate::recovery_archive::RECOVERY_ARCHIVE_FORMAT_VERSION;
+        use zinder_store::CANONICAL_STORE_SCHEMA_VERSION;
+        use zinder_testkit::formats;
+        use zinder_wallet_projection::WALLET_PROJECTION_SCHEMA_VERSION;
+
+        let temporary = TempDir::new()?;
+        let root = temporary.path();
+        let network = Network::ZcashRegtest;
+        let mut writer = formats::regtest_writer()?;
+        let mut owner = writer.take_canonical_primary()?;
+        let (fresh, _) = capture_checkpoints(root, &mut owner)?;
+        let staging = root.join("golden");
+        fs::create_dir(&staging)?;
+        let paths = prepare_state_bundle_capture(&staging, "backup")?;
+        let rebuilt = fresh.join("backup");
+        formats::checkpoint(
+            "canonical",
+            CANONICAL_STORE_SCHEMA_VERSION,
+            &rebuilt.join(CANONICAL_CHECKPOINT_DIRECTORY_NAME),
+            paths.canonical_checkpoint(),
+        )?;
+        let fresh_wallet = rebuilt.join(WALLET_CHECKPOINT_DIRECTORY_NAME);
+        formats::checkpoint(
+            "wallet",
+            WALLET_PROJECTION_SCHEMA_VERSION,
+            &fresh_wallet,
+            paths.wallet_checkpoint(),
+        )?;
+        let rows = formats::family_digests(&fresh_wallet)?;
+        assert_eq!(
+            formats::family_digests(paths.wallet_checkpoint())?,
+            rows,
+            "wallet: current checkpoint differs from rebuilt projection"
+        );
+        // Inspect the rebuilt wallet so cold_admit and export see the untouched frozen checkpoint.
+        verify_post_quantum_rows(&fresh_wallet)?;
+        formats::vector(
+            "wallet",
+            WALLET_PROJECTION_SCHEMA_VERSION,
+            "wallet.json",
+            &serde_json::to_vec_pretty(&rows)?,
+        )?;
+
+        let budget = RecoveryValidationBudget::default();
+        let canonical = RocksDbCanonicalStore::cold_admit_recovery_checkpoint(
+            paths.canonical_checkpoint(),
+            network,
+            owner.raw_blob_retention(),
+            owner.reorg_policy(),
+        )?;
+        let wallet = RocksDbWalletFollowingStore::cold_admit_recovery_checkpoint(
+            paths.wallet_checkpoint(),
+            network,
+            budget.wallet_admission(root),
+        )?;
+        let manifest = StateBundleManifest::from_checkpoints("backup", &canonical, &wallet)?;
+        fs::write(paths.manifest(), serde_json::to_vec_pretty(&manifest)?)?;
+        let archive = root.join("backup");
+        let digest = export_private_backup(
+            &staging,
+            &archive,
+            network,
+            &Sha256::digest(fs::read(paths.manifest())?).into(),
+            budget.into(),
+        )?;
+        verify_private_backup(&archive, network, &digest, budget)?;
+
+        formats::vector(
+            "state-bundle",
+            manifest.format_version(),
+            STATE_BUNDLE_MANIFEST_FILE_NAME,
+            &fs::read(archive.join(STATE_BUNDLE_MANIFEST_FILE_NAME))?,
+        )?;
+        formats::vector(
+            "recovery-archive",
+            RECOVERY_ARCHIVE_FORMAT_VERSION,
+            RECOVERY_ARCHIVE_MANIFEST_FILE_NAME,
+            &fs::read(archive.join(RECOVERY_ARCHIVE_MANIFEST_FILE_NAME))?,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn golden_format_frozen_wallet_admission() -> eyre::Result<()> {
+        use zinder_testkit::formats;
+
+        let temporary = TempDir::new()?;
+        let root = temporary.path();
+        let wallet = root.join("wallet");
+        formats::restore_v1_checkpoint("wallet", &wallet)?;
+        let admission = RocksDbWalletFollowingStore::cold_admit_recovery_checkpoint(
+            &wallet,
+            Network::ZcashRegtest,
+            RecoveryValidationBudget::default().wallet_admission(root),
+        );
+        if cfg!(zinder_migration_rehearsal) {
+            assert!(matches!(
+                admission,
+                Err(RocksDbWalletError::SchemaStepPending { .. })
+            ));
+        } else {
+            admission?;
         }
         Ok(())
     }
