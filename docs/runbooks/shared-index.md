@@ -15,7 +15,7 @@ For an older block, a reader finds the segment in PostgreSQL, fetches the data f
 ## Prepare the stores
 
 1. Install the same [Zinder release](https://github.com/ZcashFoundation/zinder/releases) on each host. Install [grpcurl](https://github.com/fullstorydev/grpcurl#installation) to check a reader. Use a synced [archive node](deploying.md#step-3-size-your-host) with transparent address indexes.
-2. Start with an empty PostgreSQL schema. The writer needs permission to create the tables on the first build, or the owner can [prepare them in advance](../architecture/storage-backend.md#postgresql-engine). Give readers read-only access.
+2. Start with an empty PostgreSQL schema. Initialize it with `zinder migrate apply` (or apply [deploy/kubernetes/postgres-migrate-job.yaml](../../deploy/kubernetes/postgres-migrate-job.yaml)) using `ZINDER_STORAGE__POSTGRES__MIGRATE_URL_PATH` before starting `zinder index`. The writer and projector run no DDL and wait on `STORE_UNINITIALIZED` until initialization finishes. Give readers read-only access.
 3. Create a private bucket with versioning enabled. Give the writer read and write access. Give each reader read-only access, including byte-range requests. Keep each network’s schema and object keys separate.
 
 ## Configure every host
@@ -85,7 +85,7 @@ Repeat the reader steps on each new host. Keep operations ports private. For pub
 
 Keep database backups together with every object those backups reference. Prevent bucket lifecycle rules from deleting those objects. `zinder backup` applies to RocksDB.
 
-[Check the upgrade plan](upgrading-zinder.md) with the reader configuration. If a migration is required, the schema owner sets `ZINDER_STORAGE__POSTGRES__MIGRATE_URL_PATH` and runs `zinder migrate apply --preset light-wallet`. Keep the owner’s connection URL out of the writer and reader environments.
+[Check the upgrade plan](upgrading-zinder.md) with the reader configuration. To initialize empty schemas or run a required migration, the schema owner sets `ZINDER_STORAGE__POSTGRES__MIGRATE_URL_PATH` and runs `zinder migrate apply --preset light-wallet` (or [deploy/kubernetes/postgres-migrate-job.yaml](../../deploy/kubernetes/postgres-migrate-job.yaml)). Keep the owner’s connection URL out of the writer and reader environments.
 
 ## Recover a stopped writer
 

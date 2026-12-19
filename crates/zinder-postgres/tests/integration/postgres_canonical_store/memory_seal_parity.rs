@@ -36,6 +36,7 @@ async fn build_store(
         CanonicalReorgPolicy::new(reorg_window_blocks)?,
     )?;
     let cfg = env.writer_config("parity", 4, Duration::from_secs(30));
+    zinder_postgres::upgrade_canonical_schema(&cfg.pool, activations.network()).await?;
     let mut builder =
         PostgresCanonicalBuilder::begin_construction(cfg, plan, CURSOR_AUTH_KEY).await?;
     let mut remaining = blocks.into_iter().peekable();
@@ -132,6 +133,7 @@ async fn abandon_construction(env: &PostgresTestEnv) -> Result<()> {
         CanonicalReorgPolicy::new(5)?,
     )?;
     let cfg = env.writer_config("abandoned", 4, Duration::from_secs(1));
+    zinder_postgres::upgrade_canonical_schema(&cfg.pool, activations.network()).await?;
     let mut builder =
         PostgresCanonicalBuilder::begin_construction(cfg, plan, CURSOR_AUTH_KEY).await?;
     let mut remaining = blocks.into_iter();
@@ -260,6 +262,7 @@ async fn begin_failing_construction(
         fail_at,
         release,
     });
+    zinder_postgres::upgrade_canonical_schema(&cfg.pool, activations.network()).await?;
     let builder = PostgresCanonicalBuilder::begin_construction(cfg, plan, CURSOR_AUTH_KEY).await?;
     Ok((builder, blocks, settled))
 }

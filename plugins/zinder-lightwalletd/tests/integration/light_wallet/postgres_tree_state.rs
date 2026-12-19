@@ -696,6 +696,7 @@ async fn build_sparse_store(
         RawBlobRetention::None,
         CanonicalReorgPolicy::new(10)?,
     )?;
+    zinder_postgres::upgrade_canonical_schema(&config.pool, schedule.network()).await?;
     let mut builder =
         PostgresCanonicalBuilder::begin_construction(config, plan, [0x42; 32]).await?;
     builder.bulk_load_blocks(blocks, Vec::new()).await?;

@@ -148,6 +148,8 @@ async fn build_commitment_store(env: &PostgresTestEnv, owner: &str) -> Result<Co
         RawBlobRetention::None,
         CanonicalReorgPolicy::new(10)?,
     )?;
+    zinder_postgres::upgrade_canonical_schema(&env.write_pool_config(), activations.network())
+        .await?;
     let mut builder = PostgresCanonicalBuilder::begin_construction(
         env.writer_config(owner, 101, Duration::from_secs(30)),
         plan,

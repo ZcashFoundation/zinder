@@ -164,6 +164,7 @@ async fn open_and_snapshot_at_e1_after_e2_through_e5_match_wallet_source() -> Re
         RawBlobRetention::None,
         reorg_policy,
     )?;
+    zinder_postgres::upgrade_canonical_schema(&env.write_pool_config(), network).await?;
     let mut builder = PostgresCanonicalBuilder::begin_construction(
         env.writer_config("historical-e1", 2, Duration::from_secs(30)),
         plan,
@@ -276,6 +277,7 @@ async fn reorg_past_e1_invalidates_historical_epoch_snapshot() -> Result<()> {
         RawBlobRetention::None,
         reorg_policy,
     )?;
+    zinder_postgres::upgrade_canonical_schema(&env.write_pool_config(), network).await?;
     let mut builder = PostgresCanonicalBuilder::begin_construction(
         env.writer_config("historical-reorg", 64, Duration::from_secs(30)),
         plan,
@@ -350,6 +352,7 @@ async fn a_historical_epoch_whose_events_were_pruned_is_refused() -> Result<()> 
         RawBlobRetention::None,
         reorg_policy,
     )?;
+    zinder_postgres::upgrade_canonical_schema(&env.write_pool_config(), network).await?;
     let mut builder = PostgresCanonicalBuilder::begin_construction(
         env.writer_config("historical-pruned", 2, Duration::from_secs(30)),
         plan,
@@ -451,6 +454,8 @@ async fn build_unsealed_e1_baseline(
         RawBlobRetention::None,
         CanonicalReorgPolicy::new(5)?,
     )?;
+    zinder_postgres::upgrade_canonical_schema(&env.write_pool_config(), activations.network())
+        .await?;
     let mut builder = PostgresCanonicalBuilder::begin_construction(
         env.writer_config("unsealed-digest", segment_blocks, Duration::from_secs(30)),
         plan,

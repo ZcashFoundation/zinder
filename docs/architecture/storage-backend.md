@@ -1271,8 +1271,12 @@ generation with a fresh one, or validating, catching up, or promoting a
 finished RocksDB staged store. A replacement at the active schema keeps the
 active header, F included; a replacement of a newer stage gets the header
 of the binary built for that stage's schema, whose F can differ from the
-stage's. The engine and the kind of work
-pick the actor:
+stage's. The shared `schema_admission` model still defines staged-generation
+and replacement-request states for derived stores, while the shipped RocksDB
+and PostgreSQL engines currently run declared forward steps in place without
+sibling generations, active-set pointers, or active-generation pointers (and
+operators rebuild on a fresh path or schema when no step applies). The engine
+and the kind of work pick the actor:
 
 | Work | RocksDB | PostgreSQL |
 | --- | --- | --- |
@@ -2336,11 +2340,14 @@ The canonical construction manifest keeps the column families the store was
 built with. Admission accepts the family set of any schema in this binary's
 chain of steps there, and requires the current set in the database itself.
 
-**PostgreSQL.** The schema owner runs `zinder migrate apply` with
-`storage.postgres.migrate_url` or `migrate_url_path`. It upgrades the
-canonical store first and then, in a deployment that
+**PostgreSQL.** The schema owner runs `zinder migrate apply` (or
+[`deploy/kubernetes/postgres-migrate-job.yaml`](../../deploy/kubernetes/postgres-migrate-job.yaml))
+with `storage.postgres.migrate_url` or `migrate_url_path`. It initializes empty
+canonical and wallet schemas, then upgrades the canonical store first and, in a
+deployment that
 [keeps a wallet on PostgreSQL](#inspecting-with-zinder-migrate), the wallet
-schema, and prints one line for each. Every transaction assumes the role
+schema, and prints one line for each. Writers and the projector run no DDL and
+wait on `STORE_UNINITIALIZED` until initialization finishes. Every upgrade transaction assumes the role
 that owns that schema's `store_header_v1`, so the migrate role is a member of
 the canonical owner role and, in such a deployment, of the wallet's
 `SchemaOwner`. Every transaction also turns `row_security` off for itself. A
@@ -2441,7 +2448,7 @@ Pass `--preset` wherever `zinder index` gets it.
   [header file](#rocksdb-header-file) and never opens the database. Under
   `wallet` and `explorer`, they then inspect `wallet.path`, or
   `<data_dir>/wallet`, through `RocksDbWalletStore::observe_schema` the same
-  way.
+  way. Under `light-wallet`, `wallet.path` is skipped.
 - On PostgreSQL they connect only through `storage.postgres.read_url*`, with the
   configured schema and TLS settings, and call `inspect_canonical_store`. They
   never use `storage.postgres.write_url*` or `storage.postgres.migrate_url*`. A missing
@@ -2482,21 +2489,24 @@ If that retry also fails, or no budget remains, the command exits 1 with the
 serialization failure. A query cancellation (SQLSTATE `57014`), such as a
 statement timeout, and a deadlock with a concurrent schema change (SQLSTATE
 `40P01`) are not connection failures, so the command never retries them
-and exits 1. Running the command again is safe after any of these. No
-deployment runs an owner job yet, so a PostgreSQL report names the
-`owner_command` actor.
+and exits 1. Running the command again is safe after any of these. For
+Kubernetes deployments,
+[`deploy/kubernetes/postgres-migrate-job.yaml`](../../deploy/kubernetes/postgres-migrate-job.yaml)
+runs `zinder migrate apply` as the owner job; otherwise a PostgreSQL report
+names the `owner_command` actor (`zinder migrate apply`).
 
 `status --json` prints the status document above for the canonical store,
 unchanged and in its key order. Where the deployment keeps a wallet
 (`wallet` or `explorer` on RocksDB; `wallet` on PostgreSQL), the document has
 one more member, `wallet`, last: the wallet store's status document, with the
 same keys and `"identity": "wallet"`. No other document has a `wallet` member.
-`status` prints a short text summary, and `plan` its plan; with a wallet
-each prints the canonical store's block, an empty line, and the wallet
-store's block. `apply` prints `Upgraded the canonical store to schema N.` or
-`The canonical store needs no upgrade.`, and then, with a wallet on
-PostgreSQL, the same line for `the wallet schema`. When the canonical upgrade
-fails, `apply` exits before it touches the wallet. Both text forms describe only
+`status` prints a short text summary, and `plan` its plan; with a wallet store
+each prints the canonical store's block, an empty line, and the wallet store's
+block. `apply` prints `Initialized the canonical store at schema N.`,
+`Upgraded the canonical store to schema N.`, or `The canonical store needs no
+upgrade.`, and then, with a wallet on PostgreSQL, the same line for
+`the wallet schema`. When canonical initialization or upgrade fails, `apply`
+exits before it touches the wallet. Both text forms describe only
 whether this candidate binary admits the store's schema. A `Scope` line in
 each says so, and says that inspection checks neither the store's inventory
 nor runtime readiness. The readiness effect in `plan` follows that scope:

@@ -174,8 +174,11 @@ async fn postgres_projector_runtime_builds_from_empty_schema_matches_oracle_and_
         Box::pin(setup_canonical_chain("rt_empty", 6, 4)).await?;
     let network = Network::ZcashRegtest;
 
-    // Drop the wallet schema so the runtime proves automatic empty-schema initialization.
+    // Drop and re-initialize the wallet schema as the owner so the runtime
+    // builds into an initialized schema without wallet rows.
     zinder_testkit::postgres::drop_test_schema(&env.client, &env.wallet_schema).await?;
+    zinder_postgres::upgrade_wallet_schema(&env.wallet_pool(), &env.canonical_schema, network)
+        .await?;
     assert!(!probe_ready_wallet_store(&env.wallet_pool(), network).await?);
 
     let config = load_test_projector_config(&env, "runtime-empty-1")?;
@@ -809,6 +812,50 @@ async fn postgres_projector_runtime_rejects_reused_canonical_schema_name() -> Re
         ),
         "unexpected error for reused canonical schema: {err}"
     );
+    writer.release_lease().await?;
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_projector_runtime_waits_for_owner_wallet_initialization() -> Result<()> {
+    let (env, _activations, _fixture, writer, _, _) =
+        Box::pin(setup_canonical_chain("rt_wait_init", 6, 4)).await?;
+    let network = zinder_core::Network::ZcashRegtest;
+    zinder_testkit::postgres::drop_test_schema(&env.client, &env.wallet_schema).await?;
+    let config = load_test_projector_config(&env, "runtime-wait-init")?;
+    let readiness = Readiness::default();
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn({
+        let (config, readiness, cancel) = (config.clone(), readiness.clone(), cancel.clone());
+        async move { run_owned_projector(&config, &readiness, cancel).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let report = readiness.report();
+            if !report.is_ready && report.cause == ReadinessCause::StorageUnavailable {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await?;
+    let exists: bool = env
+        .client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)",
+            &[&env.wallet_schema],
+        )
+        .await?
+        .get(0);
+    assert!(!exists, "waiting projector must not create wallet schema");
+    assert!(!task.is_finished(), "waiting projector exited");
+
+    zinder_postgres::upgrade_wallet_schema(&env.wallet_pool(), &env.canonical_schema, network)
+        .await?;
+    wait_for_ready_height(&readiness, 6).await?;
+    cancel.cancel();
+    task.await??;
     writer.release_lease().await?;
     env.cleanup().await
 }

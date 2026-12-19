@@ -770,3 +770,325 @@ async fn concurrent_refreshes_keep_the_newest_admission() -> Result<()> {
     owner.close();
     env.cleanup().await
 }
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn begin_construction_on_empty_schema_waits_unchanged() -> Result<()> {
+    let env = PostgresTestEnv::setup("rt_admit_empty_build").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let blocks = super::build_synthetic_chain(activations.network(), 1, 1, false)?;
+    let tip = zinder_core::BlockId::new(
+        zinder_core::BlockHeight::new(1),
+        blocks[0].facts.block_header.block_hash,
+    );
+    let plan = zinder_store::CanonicalStoreBuildPlan::complete(
+        &activations,
+        0,
+        tip,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+    )?;
+    let before = env.fingerprint().await?;
+    let outcome = zinder_postgres::PostgresCanonicalBuilder::begin_construction(
+        env.writer_config("builder", 2, Duration::from_secs(60)),
+        plan,
+        super::CURSOR_AUTH_KEY,
+    )
+    .await;
+    assert!(
+        matches!(
+            outcome,
+            Err(PostgresStoreError::SchemaAdmissionWait {
+                code: ReasonCode::StoreUninitialized
+            })
+        ),
+        "expected StoreUninitialized on empty schema, got {}",
+        outcome
+            .err()
+            .map_or_else(|| "Ok".to_owned(), |error| error.to_string())
+    );
+    assert_eq!(env.fingerprint().await?, before);
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn canonical_admission_and_reads_match_inspection_on_ledger_history() -> Result<()> {
+    let env = PostgresTestEnv::setup("rt_admit_ledger_parity").await?;
+    let writer = super::build_test_writer(
+        env.admitted_writer_config("builder"),
+        CanonicalReorgPolicy::new(10)?,
+    )
+    .await?;
+    let tip = writer.event_fence().visible_tip();
+    let mut mp_writer = writer.open_mempool_writer().await?;
+    mp_writer
+        .replace_snapshot(&[], &[], zinder_core::UnixTimestampMillis::now(), tip)
+        .await?;
+    writer.release_lease().await?;
+    env.provision_owner(Some(("canonical", "zcash-regtest", 2, 1)))
+        .await?;
+
+    // Valid finished history (1 -> 2, floor 1, complete progress) admits every path.
+    env.execute_sql(&format!(
+        "INSERT INTO {{schema}}.schema_migrations_v1
+             (from_schema, to_schema, compat_floor, step_checksum, step_compatibility,
+              completed_units, total_units, finished_at)
+         VALUES (1, 2, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'), 'blocking', 5, 5, now());"
+    ))
+    .await?;
+    let writer = env.open_writer("valid").await?;
+    let mut mp_writer = writer.open_mempool_writer().await?;
+    mp_writer
+        .replace_snapshot(&[], &[], zinder_core::UnixTimestampMillis::now(), tip)
+        .await?;
+    let (reader, snapshot, _) =
+        PostgresCanonicalReader::open(env.reader_config(NETWORK, false)).await?;
+    let mp_reader = zinder_postgres::PostgresMempoolReader::open(
+        zinder_postgres::PostgresMempoolReaderConfig {
+            pool: env.read_pool_config(),
+            expected_network: NETWORK,
+        },
+    )
+    .await?;
+    let _ = snapshot.published_standard_fee().await?;
+    let _ = mp_reader
+        .snapshot_page(
+            None,
+            std::num::NonZeroU32::MIN,
+            zinder_postgres::DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES,
+        )
+        .await?;
+    drop(mp_writer);
+    drop(writer);
+    drop(snapshot);
+    drop(reader);
+    drop(mp_reader);
+    for (case, header, insert_sql) in canonical_malformed_ledger_cases() {
+        assert_canonical_ledger_refused(&env, case, header, &insert_sql).await?;
+    }
+    assert_unfinished_online_cases_fail_mempool(&env).await?;
+    env.execute_sql(&format!(
+        "UPDATE {{schema}}.store_header_v1 SET schema_version = 2, compat_floor = 1;
+         TRUNCATE {{schema}}.schema_migrations_v1;
+         INSERT INTO {{schema}}.schema_migrations_v1
+             (from_schema, to_schema, compat_floor, step_checksum, step_compatibility,
+              completed_units, total_units, finished_at)
+         VALUES (1, 2, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'), 'blocking', 5, 5, now());"
+    ))
+    .await?;
+    let mp_reader = zinder_postgres::PostgresMempoolReader::open(
+        zinder_postgres::PostgresMempoolReaderConfig {
+            pool: env.read_pool_config(),
+            expected_network: NETWORK,
+        },
+    )
+    .await?;
+    let _ = mp_reader
+        .snapshot_page(
+            None,
+            std::num::NonZeroU32::MIN,
+            zinder_postgres::DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES,
+        )
+        .await?;
+    env.cleanup().await
+}
+
+fn canonical_malformed_ledger_cases() -> Vec<(&'static str, (i32, i32), String)> {
+    vec![
+        (
+            "incomplete_progress",
+            (2, 1),
+            format!(
+                "INSERT INTO {{schema}}.schema_migrations_v1
+                     (from_schema, to_schema, compat_floor, step_checksum, step_compatibility,
+                      completed_units, total_units, finished_at)
+                 VALUES (1, 2, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'), 'blocking', 2, 5, now());"
+            ),
+        ),
+        (
+            "short_checksum",
+            (2, 1),
+            "INSERT INTO {schema}.schema_migrations_v1
+                 (from_schema, to_schema, compat_floor, step_checksum, step_compatibility,
+                  completed_units, total_units, finished_at)
+             VALUES (1, 2, 1, decode('deadbeef', 'hex'), 'blocking', 5, 5, now());"
+                .to_owned(),
+        ),
+        (
+            "unknown_compatibility",
+            (2, 1),
+            format!(
+                "INSERT INTO {{schema}}.schema_migrations_v1
+                     (from_schema, to_schema, compat_floor, step_checksum, step_compatibility,
+                      completed_units, total_units, finished_at)
+                 VALUES (1, 2, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'), 'bogus', 5, 5, now());"
+            ),
+        ),
+        (
+            "gap_skipping_schema",
+            (2, 1),
+            format!(
+                "INSERT INTO {{schema}}.schema_migrations_v1
+                     (from_schema, to_schema, compat_floor, step_checksum, step_compatibility,
+                      completed_units, total_units, finished_at)
+                 VALUES (1, 3, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'), 'blocking', 5, 5, now());"
+            ),
+        ),
+        (
+            "online_step_raises_floor",
+            (2, 2),
+            format!(
+                "INSERT INTO {{schema}}.schema_migrations_v1
+                     (from_schema, to_schema, compat_floor, step_checksum, step_compatibility,
+                      completed_units, total_units, finished_at)
+                 VALUES (1, 2, 2, decode('{STEP_CHECKSUM_HEX}', 'hex'), 'online', 5, 5, now());"
+            ),
+        ),
+    ]
+}
+
+async fn assert_canonical_ledger_refused(
+    env: &PostgresTestEnv,
+    case: &str,
+    (schema_v, floor_v): (i32, i32),
+    insert_sql: &str,
+) -> Result<()> {
+    env.execute_sql(&format!(
+        "UPDATE {{schema}}.store_header_v1 SET schema_version = 2, compat_floor = 1;
+         TRUNCATE {{schema}}.schema_migrations_v1;
+         INSERT INTO {{schema}}.schema_migrations_v1
+             (from_schema, to_schema, compat_floor, step_checksum, step_compatibility,
+              completed_units, total_units, finished_at)
+         VALUES (1, 2, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'), 'blocking', 5, 5, now());"
+    ))
+    .await?;
+    let (_reader, snapshot, _) =
+        PostgresCanonicalReader::open(env.reader_config(NETWORK, false)).await?;
+    let mp_reader = zinder_postgres::PostgresMempoolReader::open(
+        zinder_postgres::PostgresMempoolReaderConfig {
+            pool: env.read_pool_config(),
+            expected_network: NETWORK,
+        },
+    )
+    .await?;
+    env.execute_sql(&format!(
+        "UPDATE {{schema}}.store_header_v1
+             SET schema_version = {schema_v}, compat_floor = {floor_v};
+         TRUNCATE {{schema}}.schema_migrations_v1;"
+    ))
+    .await?;
+    env.execute_sql(insert_sql).await?;
+
+    let obs = zinder_postgres::inspect_canonical_store(&env.read_pool_config()).await?;
+    let assessment = zinder_store::schema_admission::AdmissionContext::new(
+        zinder_postgres::canonical_schema_support(),
+        NETWORK,
+    )
+    .assess(obs);
+    assert_eq!(
+        assessment.code(),
+        Some(ReasonCode::MigrationInProgress),
+        "{case}"
+    );
+    assert_eq!(
+        assessment.disposition(zinder_store::schema_admission::AdmissionRole::Reader),
+        zinder_store::schema_admission::Disposition::Refuse(
+            zinder_store::schema_admission::RefusalReason::MigrationInProgress {
+                cause: zinder_store::schema_admission::JournalConflict::Unreadable,
+                journal: None,
+            }
+        ),
+        "{case}"
+    );
+    assert_opens_fail_unchanged(
+        env,
+        Expected::Refused(ReasonCode::MigrationInProgress),
+        case,
+    )
+    .await?;
+    let retained = snapshot.published_standard_fee().await;
+    assert!(
+        matches!(
+            retained,
+            Err(PostgresStoreError::SchemaAdmissionRefused { ref reason })
+                if reason.code() == ReasonCode::MigrationInProgress
+        ),
+        "{case}: retained read returned {retained:?}"
+    );
+    let mempool = mp_reader
+        .snapshot_page(
+            None,
+            std::num::NonZeroU32::MIN,
+            zinder_postgres::DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES,
+        )
+        .await;
+    assert!(
+        matches!(mempool, Err(PostgresStoreError::MempoolUnavailable)),
+        "{case}: mempool read returned {mempool:?}"
+    );
+    Ok(())
+}
+
+async fn assert_unfinished_online_cases_fail_mempool(env: &PostgresTestEnv) -> Result<()> {
+    for (case, insert_sql) in [
+        (
+            "two_unfinished_online_rows",
+            format!(
+                "INSERT INTO {{schema}}.schema_migrations_v1
+                     (from_schema, to_schema, compat_floor, step_checksum, step_compatibility,
+                      completed_units, total_units, finished_at)
+                 VALUES
+                     (1, 2, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'), 'blocking', 5, 5, now()),
+                     (2, 3, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'), 'online', 0, 5, NULL),
+                     (3, 4, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'), 'online', 0, 5, NULL);"
+            ),
+        ),
+        (
+            "unfinished_online_wrong_source_and_floor",
+            format!(
+                "INSERT INTO {{schema}}.schema_migrations_v1
+                     (from_schema, to_schema, compat_floor, step_checksum, step_compatibility,
+                      completed_units, total_units, finished_at)
+                 VALUES
+                     (1, 2, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'), 'blocking', 5, 5, now()),
+                     (3, 4, 2, decode('{STEP_CHECKSUM_HEX}', 'hex'), 'online', 0, 5, NULL);"
+            ),
+        ),
+    ] {
+        env.execute_sql(&format!(
+            "UPDATE {{schema}}.store_header_v1 SET schema_version = 2, compat_floor = 1;
+             TRUNCATE {{schema}}.schema_migrations_v1;
+             INSERT INTO {{schema}}.schema_migrations_v1
+                 (from_schema, to_schema, compat_floor, step_checksum, step_compatibility,
+                  completed_units, total_units, finished_at)
+             VALUES (1, 2, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'), 'blocking', 5, 5, now());"
+        ))
+        .await?;
+        let mp_reader = zinder_postgres::PostgresMempoolReader::open(
+            zinder_postgres::PostgresMempoolReaderConfig {
+                pool: env.read_pool_config(),
+                expected_network: NETWORK,
+            },
+        )
+        .await?;
+        env.execute_sql(
+            "UPDATE {schema}.store_header_v1 SET schema_version = 2, compat_floor = 1;
+             TRUNCATE {schema}.schema_migrations_v1;",
+        )
+        .await?;
+        env.execute_sql(&insert_sql).await?;
+        let mempool = mp_reader
+            .snapshot_page(
+                None,
+                std::num::NonZeroU32::MIN,
+                zinder_postgres::DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES,
+            )
+            .await;
+        assert!(
+            matches!(mempool, Err(PostgresStoreError::MempoolUnavailable)),
+            "{case}: mempool read returned {mempool:?}"
+        );
+    }
+    Ok(())
+}

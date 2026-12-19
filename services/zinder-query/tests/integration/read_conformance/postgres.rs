@@ -552,6 +552,7 @@ impl UnbuiltStore {
         );
         config.segment_blocks = segment_blocks;
         let writer = block_on(async {
+            zinder_postgres::upgrade_canonical_schema(&config.pool, activations.network()).await?;
             let mut builder = PostgresCanonicalBuilder::begin_construction(
                 config,
                 inputs.build_plan,

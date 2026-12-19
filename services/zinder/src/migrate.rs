@@ -229,17 +229,22 @@ async fn apply(scope: MigrateScopeArgs) -> Result<String, InspectionError> {
         return Ok(canonical);
     };
     emit_stdout(&canonical);
-    let wallet = zinder_postgres::upgrade_wallet_schema(&wallet_pool, network)
+    let wallet = zinder_postgres::upgrade_wallet_schema(&wallet_pool, &pool.schema_name, network)
         .await
         .map_err(InspectionError::WalletUpgrade)?;
     Ok(describe_upgrade("wallet schema", wallet))
 }
 
 fn describe_upgrade(store: &str, outcome: SchemaUpgrade) -> String {
-    if let SchemaUpgrade::Finished(schema) = outcome {
-        return format!("Upgraded the {store} to schema {schema}.");
+    match outcome {
+        SchemaUpgrade::Initialized(schema) => {
+            format!("Initialized the {store} at schema {schema}.")
+        }
+        SchemaUpgrade::Finished(schema) => {
+            format!("Upgraded the {store} to schema {schema}.")
+        }
+        SchemaUpgrade::NotNeeded | _ => format!("The {store} needs no upgrade."),
     }
-    format!("The {store} needs no upgrade.")
 }
 
 type ResolvePool = fn(&PostgresStorageSection) -> Result<ResolvedPostgresPoolSettings, ConfigError>;
@@ -1779,12 +1784,7 @@ fn next_lines(document: &JsonDocument, lines: &mut Vec<String>) {
         lines.push(format!("Handoff:     {handoff}"));
     }
     if let Some(command) = document.get("command").and_then(JsonDocument::as_str) {
-        lines.push(if text(document, "code") == "STORE_UNINITIALIZED" {
-            "Owner runs:  nothing yet, because `zinder index` still initializes an empty schema"
-                .to_owned()
-        } else {
-            format!("Owner runs:  `{command}`")
-        });
+        lines.push(format!("Owner runs:  `{command}`"));
     }
     let remedy = text(document, "remedy");
     if !remedy.is_empty() {

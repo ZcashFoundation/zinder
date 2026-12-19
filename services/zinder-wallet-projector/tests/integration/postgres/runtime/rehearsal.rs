@@ -202,11 +202,11 @@ async fn the_projector_waits_for_the_wallet_step_and_then_maintains_its_table() 
     // The owner's step, as `zinder migrate apply` runs it.
     let settled_at_step = number(&env, "SELECT count(*) FROM {wallet}.settled_block_hash").await?;
     assert_eq!(
-        upgrade_wallet_schema(&env.wallet_pool(), network).await?,
+        upgrade_wallet_schema(&env.wallet_pool(), &env.canonical_schema, network).await?,
         SchemaUpgrade::Finished(SchemaVersion::new(2).ok_or_else(|| eyre!("schema 2"))?)
     );
     assert_eq!(
-        upgrade_wallet_schema(&env.wallet_pool(), network).await?,
+        upgrade_wallet_schema(&env.wallet_pool(), &env.canonical_schema, network).await?,
         SchemaUpgrade::NotNeeded
     );
 

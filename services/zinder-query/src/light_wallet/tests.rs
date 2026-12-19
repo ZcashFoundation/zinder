@@ -342,6 +342,7 @@ async fn open_postgres_tree_state_fixture(
         RawBlobRetention::None,
         CanonicalReorgPolicy::new(10)?,
     )?;
+    zinder_postgres::upgrade_canonical_schema(&pool, activations.network()).await?;
     let mut builder = PostgresCanonicalBuilder::begin_construction(
         PostgresWriterConfig::new(pool.clone(), Arc::clone(&blobs), "light-wallet-cache-test"),
         plan,

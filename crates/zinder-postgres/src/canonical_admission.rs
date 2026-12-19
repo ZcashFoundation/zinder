@@ -5,8 +5,8 @@
 //! the observation with the shared [`zinder_store::schema_admission`]
 //! decision, and continues only on [`Disposition::Open`]. Every other
 //! disposition becomes a typed error before the open takes the writer lease
-//! or reads a layout-specific row. Only the builder creates a schema, and
-//! only in an empty location.
+//! or reads a layout-specific row. Writers and builders never create a schema;
+//! the schema owner initializes an empty schema with `zinder migrate apply`.
 //!
 //! A reader's open and each of its refreshes decide admission inside the
 //! repeatable-read transaction that reads the versioned state, before any
@@ -39,10 +39,9 @@ use zinder_store::schema_admission::{
 
 use crate::PostgresStoreError;
 use crate::connection::{PostgresClientPool, PreludeFuture, ReadPrelude};
-use crate::schema::provision_schema;
 use crate::schema_inspection::{
     HEADER_TABLE, LEDGER_TABLE, inspect_canonical_store_in_txn, inspect_canonical_store_with_pool,
-    ledger_blocks_fast_admission_sql, ledger_row_has_inconsistent_finished_progress_sql,
+    ledger_admits_serving_reader_sql, ledger_is_absent_sql,
 };
 use crate::schema_upgrade::canonical_schema_support;
 
@@ -68,32 +67,6 @@ pub(crate) async fn admit_writer(
     let observation = inspect_canonical_store_with_pool(pool).await?;
     let assessment = AdmissionContext::new(canonical_schema_support(), network).assess(observation);
     require_open(&assessment, assessment.disposition(AdmissionRole::Writer))
-}
-
-/// Like [`admit_writer`], and first creates the store's tables and header
-/// when the schema is missing or holds nothing.
-///
-/// A schema its owner created with [`crate::render_schema_ddl`] already has
-/// its header, so the writer role then needs no `CREATE` privilege.
-///
-/// # Errors
-///
-/// As [`admit_writer`], and the error that kept an empty schema from being
-/// created unless another builder created it first.
-pub(crate) async fn admit_builder(
-    pool: &PostgresClientPool,
-    network: Network,
-) -> Result<AdmittedSchema, PostgresStoreError> {
-    let observation = inspect_canonical_store_with_pool(pool).await?;
-    if observation != EMPTY {
-        return admit_writer(pool, network).await;
-    }
-    let provisioned = provision_schema(pool, network).await;
-    let admitted = admit_writer(pool, network).await;
-    if admitted.is_err() {
-        provisioned?;
-    }
-    admitted
 }
 
 /// Like [`admit_reader_in_txn`] for a new open, but returns `false` for a
@@ -325,19 +298,17 @@ impl RetainedAdmission {
         } = self;
         let header = held.store();
         let version = header.schema().get();
+        let floor = header.compat_floor().get();
         format!(
             "(SELECT pg_catalog.count(*) = 1 AND pg_catalog.bool_and(
                          identity = '{}' AND network = '{}'
-                         AND schema_version = {version} AND compat_floor = {})
+                         AND schema_version = {version} AND compat_floor = {floor})
               FROM ONLY \"{schema}\".{HEADER_TABLE})
-             AND NOT EXISTS (
-                 SELECT 1 FROM ONLY \"{schema}\".{LEDGER_TABLE}
-                 WHERE {})
+             AND {}
              AND {}",
             header.identity().as_str(),
             zinder_core::wire::encode_zinder_native_chain_name(*network),
-            header.compat_floor().get(),
-            ledger_blocks_fast_admission_sql("", &version.to_string()),
+            ledger_is_absent_sql(schema, &version.to_string(), &floor.to_string()),
             admission_tables_are_plain_sql(schema),
         )
     }
@@ -425,22 +396,17 @@ pub(crate) fn store_admission_lock_sql(schema: &str) -> String {
 /// locking rule is that of [`RetainedAdmission::unchanged_sql`].
 pub(crate) fn store_admits_sql(schema: &str, network: Network) -> String {
     let binary = canonical_schema_support().schema().get();
-    let inconsistent_progress = ledger_row_has_inconsistent_finished_progress_sql("step.");
     format!(
-        "(SELECT pg_catalog.count(*) = 1 AND pg_catalog.bool_and(
+        "(SELECT pg_catalog.count(*) = 1 AND COALESCE(pg_catalog.bool_and(COALESCE(
                      store.identity = '{}' AND store.network = '{}'
-                     AND store.compat_floor <= {binary} AND store.schema_version >= {binary}
-                     AND NOT EXISTS (
-                         SELECT 1 FROM ONLY \"{schema}\".{LEDGER_TABLE} step
-                         WHERE (step.finished_at IS NULL
-                                AND step.step_compatibility IS DISTINCT FROM 'online')
-                            OR (step.finished_at IS NOT NULL
-                                AND (step.to_schema > store.schema_version
-                                     OR {inconsistent_progress}))))
+                     AND store.compat_floor >= 1 AND store.compat_floor <= {binary}
+                     AND store.schema_version >= {binary} AND store.schema_version <= 65535
+                     AND {}, FALSE)), FALSE)
           FROM ONLY \"{schema}\".{HEADER_TABLE} store)
          AND {}",
         zinder_store::schema_admission::StoreIdentity::Canonical.as_str(),
         zinder_core::wire::encode_zinder_native_chain_name(network),
+        ledger_admits_serving_reader_sql(schema, "store.schema_version", "store.compat_floor"),
         admission_tables_are_plain_sql(schema),
     )
 }
@@ -578,8 +544,9 @@ mod tests {
         for sql in [&unchanged, &store_admits] {
             assert!(sql.contains("completed_units"), "{sql}");
             assert!(sql.contains("total_units"), "{sql}");
-            assert!(sql.contains("to_schema >"), "{sql}");
-            assert!(sql.contains("IS NULL) <>"), "{sql}");
+            assert!(sql.contains("step_checksum"), "{sql}");
+            assert!(sql.contains("step_compatibility"), "{sql}");
+            assert!(sql.contains("lag(to_schema)"), "{sql}");
         }
         Ok(())
     }

@@ -1121,6 +1121,7 @@ mod tests {
             RawBlobRetention::None,
             zinder_store::CanonicalReorgPolicy::new(1)?,
         )?;
+        zinder_postgres::upgrade_canonical_schema(&config.pool, network).await?;
         let mut builder =
             zinder_postgres::PostgresCanonicalBuilder::begin_construction(config, plan, [42; 32])
                 .await?;

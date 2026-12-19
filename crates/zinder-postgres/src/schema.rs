@@ -252,7 +252,7 @@ pub fn render_schema_ddl(schema: &str, network: Network) -> String {
 
 fn render_tables_ddl(schema: &str, network: Network) -> String {
     format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}{}",
         render_metadata_and_header_ddl(schema),
         render_segment_and_live_ddl(schema),
         render_archive_and_mempool_ddl(schema),
@@ -263,7 +263,24 @@ fn render_tables_ddl(schema: &str, network: Network) -> String {
         render_spent_output_ddl(schema),
         render_writer_freshness_ddl(schema),
         render_header_ddl(schema, network),
+        render_rehearsal_table_ddl(schema),
     )
+}
+
+#[cfg(zinder_migration_rehearsal)]
+fn render_rehearsal_table_ddl(schema: &str) -> String {
+    format!(
+        "\n\nCREATE TABLE {schema}.{REHEARSAL_TABLE} (
+    height INT8 PRIMARY KEY,
+    block_hash BYTEA NOT NULL,
+    parent_hash BYTEA NOT NULL
+);"
+    )
+}
+
+#[cfg(not(zinder_migration_rehearsal))]
+const fn render_rehearsal_table_ddl(_schema: &str) -> &'static str {
+    ""
 }
 
 /// The store's header and its migration ledger, which schema inspection reads.

@@ -334,6 +334,9 @@ fenced() { ! curl -sf "$ops/readyz" && ! curl -sf "$index_ops/readyz"; }
 rehearse() {
   say "== $engine: build and serve with the released binary"
   configure
+  if [[ "$engine" == postgres ]]; then
+    ZINDER_STORAGE__POSTGRES__MIGRATE_URL=$owner_url "$old" migrate apply || fail "could not initialize the PostgreSQL schemas"
+  fi
   start_zinder "$old" 1-old
   await_running 120 ready || fail "the released binary did not become ready"
   await_running 60 serves_node_tip || fail "the released binary did not reach the node's tip"

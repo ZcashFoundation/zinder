@@ -381,6 +381,7 @@ async fn build_test_writer(
         reorg_policy,
     )?;
     config.pool.max_connections = NonZeroU16::MIN;
+    zinder_postgres::upgrade_canonical_schema(&config.pool, activations.network()).await?;
     let mut builder =
         PostgresCanonicalBuilder::begin_construction(config, plan, CURSOR_AUTH_KEY).await?;
     builder.bulk_load_blocks(blocks, Vec::new()).await?;
@@ -637,6 +638,7 @@ async fn cold_baseline_seals_external_segments_and_serves_settled_and_live_reads
         CanonicalReorgPolicy::new(10)?,
     )?;
 
+    zinder_postgres::upgrade_canonical_schema(&env.write_pool_config(), network).await?;
     let mut builder = PostgresCanonicalBuilder::begin_construction(
         env.writer_config("builder-1", 4, Duration::from_secs(30)),
         plan,
@@ -746,6 +748,7 @@ async fn version_7_facts_round_trip_through_settled_segments_and_the_live_tail()
         RawBlobRetention::All,
         CanonicalReorgPolicy::new(10)?,
     )?;
+    zinder_postgres::upgrade_canonical_schema(&env.write_pool_config(), network).await?;
     let mut builder = PostgresCanonicalBuilder::begin_construction(
         env.writer_config("builder-version7", 4, Duration::from_secs(30)),
         plan,
@@ -799,6 +802,7 @@ async fn body_free_mined_transaction_read_survives_an_unreadable_body() -> Resul
         RawBlobRetention::All,
         CanonicalReorgPolicy::new(10)?,
     )?;
+    zinder_postgres::upgrade_canonical_schema(&env.write_pool_config(), network).await?;
     let mut builder = PostgresCanonicalBuilder::begin_construction(
         env.writer_config("builder-body-free", 4, Duration::from_secs(30)),
         plan,
@@ -1074,6 +1078,8 @@ async fn build_two_segment_store(
         RawBlobRetention::All,
         CanonicalReorgPolicy::new(10)?,
     )?;
+    zinder_postgres::upgrade_canonical_schema(&env.write_pool_config(), activations.network())
+        .await?;
     let mut builder = PostgresCanonicalBuilder::begin_construction(
         env.writer_config("builder-resolved-hash", 2, Duration::from_secs(30)),
         plan,
@@ -1272,6 +1278,7 @@ async fn live_append_reorg_displaced_archive_and_snapshot_invalidation() -> Resu
         CanonicalReorgPolicy::new(10)?,
     )?;
 
+    zinder_postgres::upgrade_canonical_schema(&env.write_pool_config(), network).await?;
     let mut builder = PostgresCanonicalBuilder::begin_construction(
         env.writer_config("writer-reorg", 1, Duration::from_secs(30)),
         plan,
@@ -1351,6 +1358,7 @@ async fn a_displaced_mixed_coinbase_reads_back_every_output_in_order() -> Result
         RawBlobRetention::All,
         CanonicalReorgPolicy::new(10)?,
     )?;
+    zinder_postgres::upgrade_canonical_schema(&env.write_pool_config(), network).await?;
     let mut builder = PostgresCanonicalBuilder::begin_construction(
         env.writer_config("writer-mixedcoinbase", 1, Duration::from_secs(30)),
         plan,
@@ -1862,6 +1870,7 @@ async fn writer_fence_rejects_split_brain_and_allows_expired_lease_takeover() ->
         CanonicalReorgPolicy::new(10)?,
     )?;
 
+    zinder_postgres::upgrade_canonical_schema(&env.write_pool_config(), network).await?;
     let mut builder = PostgresCanonicalBuilder::begin_construction(
         env.writer_config("writer-a", 2, Duration::from_secs(30)),
         plan,
@@ -2658,6 +2667,7 @@ async fn incomplete_construction_reset_truncates_tables() -> Result<()> {
         CanonicalReorgPolicy::new(10)?,
     )?;
     let config = env.writer_config("first", 2, Duration::from_secs(60));
+    zinder_postgres::upgrade_canonical_schema(&config.pool, activations.network()).await?;
     let mut builder =
         PostgresCanonicalBuilder::begin_construction(config, plan.clone(), CURSOR_AUTH_KEY).await?;
     builder.bulk_load_blocks(blocks, Vec::new()).await?;
@@ -2704,6 +2714,7 @@ async fn stale_construction_probe_preserves_the_published_baseline() -> Result<(
     let reorg = CanonicalReorgPolicy::new(10)?;
     let plan =
         CanonicalStoreBuildPlan::complete(&activations, 0, tip, RawBlobRetention::None, reorg)?;
+    zinder_postgres::upgrade_canonical_schema(&env.write_pool_config(), network).await?;
     let mut first = PostgresCanonicalBuilder::begin_construction(
         env.writer_config("publisher", 2, Duration::from_secs(60)),
         plan.clone(),
@@ -2761,6 +2772,7 @@ async fn failed_publication_and_ready_admission_release_the_writer_lease() -> Re
     let reorg = CanonicalReorgPolicy::new(10)?;
     let plan =
         CanonicalStoreBuildPlan::complete(&activations, 0, tip, RawBlobRetention::None, reorg)?;
+    zinder_postgres::upgrade_canonical_schema(&env.write_pool_config(), network).await?;
     let initial = PostgresCanonicalBuilder::begin_construction(
         env.writer_config("unpublished", 2, Duration::from_secs(60)),
         plan.clone(),
@@ -2825,6 +2837,7 @@ async fn ready_admission_refuses_a_fork_that_activates_an_upgrade_by_the_tip() -
     let tip = BlockId::new(BlockHeight::new(2), blocks[1].facts.block_header.block_hash);
     let reorg = CanonicalReorgPolicy::new(10)?;
     let plan = CanonicalStoreBuildPlan::complete(&public, 0, tip, RawBlobRetention::None, reorg)?;
+    zinder_postgres::upgrade_canonical_schema(&env.write_pool_config(), network).await?;
     let mut builder = PostgresCanonicalBuilder::begin_construction(
         env.writer_config("publisher", 2, Duration::from_secs(60)),
         plan,
@@ -2952,6 +2965,8 @@ async fn construction_refuses_a_writer_missing_truncate_privilege() -> Result<()
         RawBlobRetention::None,
         CanonicalReorgPolicy::new(10)?,
     )?;
+    zinder_postgres::upgrade_canonical_schema(&env.write_pool_config(), activations.network())
+        .await?;
     let mut builder = PostgresCanonicalBuilder::begin_construction(
         env.writer_config("publisher", 2, Duration::from_secs(60)),
         plan.clone(),
@@ -3038,6 +3053,7 @@ async fn open_mempool_store(
         CanonicalReorgPolicy::new(10)?,
     )?;
 
+    zinder_postgres::upgrade_canonical_schema(&env.write_pool_config(), network).await?;
     let mut builder = PostgresCanonicalBuilder::begin_construction(
         env.writer_config("writer-mp", 2, lease_ttl),
         plan,
@@ -3076,6 +3092,7 @@ async fn opaque_mempool_entry_reads_as_pending_until_mined() -> Result<()> {
         RawBlobRetention::None,
         CanonicalReorgPolicy::new(10)?,
     )?;
+    zinder_postgres::upgrade_canonical_schema(&env.write_pool_config(), network).await?;
     let mut builder = PostgresCanonicalBuilder::begin_construction(
         env.writer_config("writer-mp-opaque", 2, Duration::from_secs(5)),
         plan,
@@ -3596,6 +3613,8 @@ async fn fixed_tip_confirmation_rejects_different_partial_frontier() -> Result<(
         RawBlobRetention::None,
         CanonicalReorgPolicy::new(10)?,
     )?;
+    zinder_postgres::upgrade_canonical_schema(&env.write_pool_config(), activations.network())
+        .await?;
     let mut builder = PostgresCanonicalBuilder::begin_construction(
         env.writer_config("checkpoint", 2, Duration::from_secs(30)),
         plan,
@@ -3680,6 +3699,7 @@ async fn none_retention_preserves_tx_digests_and_replays_early_tree_state() -> R
         RawBlobRetention::None,
         CanonicalReorgPolicy::new(10)?,
     )?;
+    zinder_postgres::upgrade_canonical_schema(&env.write_pool_config(), network).await?;
     let mut builder = PostgresCanonicalBuilder::begin_construction(
         env.writer_config("writer-none", 4, Duration::from_secs(30)),
         plan,
@@ -3850,8 +3870,22 @@ async fn run_precreated_schema_construction(
     let mut pool_cfg = PostgresPoolConfig::new(limited_url, &env.schema_name);
     pool_cfg.ssl_mode = PostgresSslMode::Prefer;
     pool_cfg.max_connections = NonZeroU16::new(4).unwrap_or(NonZeroU16::MIN);
-    let mut writer_cfg = PostgresWriterConfig::new(pool_cfg, Arc::clone(&env.blob_store), "lim-1");
+    let mut writer_cfg =
+        PostgresWriterConfig::new(pool_cfg.clone(), Arc::clone(&env.blob_store), "lim-1");
     writer_cfg.segment_blocks = 2;
+    let uninitialized = PostgresCanonicalBuilder::begin_construction(
+        writer_cfg.clone(),
+        plan.clone(),
+        CURSOR_AUTH_KEY,
+    )
+    .await;
+    assert!(matches!(
+        uninitialized,
+        Err(PostgresStoreError::SchemaAdmissionWait {
+            code: zinder_store::schema_admission::ReasonCode::StoreUninitialized
+        })
+    ));
+    zinder_postgres::upgrade_canonical_schema(&pool_cfg, activations.network()).await?;
     let mut builder =
         PostgresCanonicalBuilder::begin_construction(writer_cfg, plan, CURSOR_AUTH_KEY).await?;
     builder.bulk_load_blocks(initial, Vec::new()).await?;
@@ -4342,6 +4376,8 @@ async fn build_buffered_sealing_baseline(
         RawBlobRetention::None,
         CanonicalReorgPolicy::new(1)?,
     )?;
+    zinder_postgres::upgrade_canonical_schema(&env.write_pool_config(), activations.network())
+        .await?;
     let mut builder = PostgresCanonicalBuilder::begin_construction(
         env.writer_config("writer-buf", 3, Duration::from_secs(30)),
         plan,
@@ -5069,6 +5105,8 @@ async fn build_prefetch_baseline(env: &PostgresTestEnv) -> Result<(Network, Vec<
         RawBlobRetention::None,
         CanonicalReorgPolicy::new(1)?,
     )?;
+    zinder_postgres::upgrade_canonical_schema(&env.write_pool_config(), activations.network())
+        .await?;
     let mut builder = PostgresCanonicalBuilder::begin_construction(
         env.writer_config("prefetch", 2, Duration::from_secs(30)),
         plan,
@@ -5543,6 +5581,8 @@ async fn rebuild_catalog(
         RawBlobRetention::None,
         CanonicalReorgPolicy::new(1)?,
     )?;
+    zinder_postgres::upgrade_canonical_schema(&env.write_pool_config(), activations.network())
+        .await?;
     let mut builder = PostgresCanonicalBuilder::begin_construction(
         env.writer_config("catalog-rebuild", segment_blocks, Duration::from_secs(30)),
         plan,

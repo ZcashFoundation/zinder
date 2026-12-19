@@ -221,6 +221,11 @@ impl ProofChain {
         retention: RawBlobRetention,
         proofs: bool,
     ) -> Result<PostgresCanonicalBuilder> {
+        zinder_postgres::upgrade_canonical_schema(
+            &env.write_pool_config(),
+            self.activations.network(),
+        )
+        .await?;
         Ok(PostgresCanonicalBuilder::begin_construction(
             self.writer_config(env, proofs),
             self.build_plan(retention, proofs)?,
@@ -553,6 +558,11 @@ async fn public_network_proofs_keep_activation_headers_and_check_shortened_rows(
         CanonicalReorgPolicy::new(REORG_WINDOW_BLOCKS)?,
     )?
     .with_light_client_proofs(true)?;
+    zinder_postgres::upgrade_canonical_schema(
+        &env.write_pool_config(),
+        chain.activations.network(),
+    )
+    .await?;
     let mut builder = PostgresCanonicalBuilder::begin_construction(
         chain.writer_config(&env, true),
         build,

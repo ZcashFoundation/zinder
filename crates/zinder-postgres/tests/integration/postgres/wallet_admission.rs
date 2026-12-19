@@ -4,7 +4,14 @@ use eyre::{Result, eyre};
 use secrecy::SecretString;
 use tokio_postgres::{Client, NoTls};
 use zinder_core::{BlockHash, BlockHeight, BlockId, Network};
-use zinder_postgres::{PostgresPoolConfig, PostgresStoreError, PostgresWalletStore};
+use zinder_postgres::{
+    PostgresPoolConfig, PostgresStoreError, PostgresWalletStore, SchemaUpgrade,
+    inspect_wallet_store, upgrade_wallet_schema,
+};
+use zinder_store::schema_admission::{
+    AdmissionContext, AdmissionRole, Disposition, JournalConflict, ReasonCode, RefusalReason,
+    SchemaVersion,
+};
 
 const NETWORK: Network = Network::ZcashRegtest;
 
@@ -35,12 +42,12 @@ impl WalletSchema {
 
     async fn created(slug: &str) -> Result<Self> {
         let wallet = Self::absent(slug).await?;
-        wallet.open_for_writer(NETWORK).await?;
+        upgrade_wallet_schema(&wallet.pool, &wallet.canonical, NETWORK).await?;
         Ok(wallet)
     }
 
     async fn open_for_writer(&self, network: Network) -> Result<(), PostgresStoreError> {
-        PostgresWalletStore::ensure_schema_initialized(&self.pool, &self.canonical, network).await
+        PostgresWalletStore::admit_writer_schema(&self.pool, &self.canonical, network).await
     }
 
     async fn start_build(&self, network: Network) -> Result<(), PostgresStoreError> {
@@ -102,7 +109,28 @@ async fn a_new_wallet_records_its_header_and_opens_again() -> Result<()> {
         None,
         "a reader waits for a wallet that does not exist yet"
     );
-    wallet.open_for_writer(NETWORK).await?;
+    assert!(matches!(
+        wallet.open_for_writer(NETWORK).await,
+        Err(PostgresStoreError::SchemaAdmissionWait {
+            code: ReasonCode::StoreUninitialized
+        })
+    ));
+    let absent: bool = wallet
+        .client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)",
+            &[&wallet.pool.schema_name],
+        )
+        .await?
+        .get(0);
+    assert!(
+        !absent,
+        "a waiting projector must not create the wallet schema"
+    );
+    assert_eq!(
+        upgrade_wallet_schema(&wallet.pool, &wallet.canonical, NETWORK).await?,
+        SchemaUpgrade::Initialized(SchemaVersion::BASELINE)
+    );
     let header = wallet
         .client
         .query_one(
@@ -128,14 +156,32 @@ async fn a_new_wallet_records_its_header_and_opens_again() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
-async fn projectors_that_start_together_create_one_wallet() -> Result<()> {
+async fn owners_that_start_together_create_one_wallet() -> Result<()> {
     let wallet = WalletSchema::absent("race").await?;
     let (first, second) = tokio::join!(
-        wallet.open_for_writer(NETWORK),
-        wallet.open_for_writer(NETWORK)
+        upgrade_wallet_schema(&wallet.pool, &wallet.canonical, NETWORK),
+        upgrade_wallet_schema(&wallet.pool, &wallet.canonical, NETWORK)
     );
-    first?;
-    second?;
+    let mut created = 0;
+    for outcome in <[_; 2]>::from((first, second)) {
+        match outcome {
+            Ok(SchemaUpgrade::Initialized(SchemaVersion::BASELINE)) => created += 1,
+            Ok(SchemaUpgrade::NotNeeded)
+            | Err(
+                PostgresStoreError::SerializationFailure { .. } | PostgresStoreError::Sql { .. },
+            ) => {}
+            other => return Err(eyre!("unexpected concurrent init outcome: {other:?}")),
+        }
+    }
+    assert!(
+        created >= 1,
+        "at least one owner run must initialize the schema"
+    );
+    assert_eq!(
+        upgrade_wallet_schema(&wallet.pool, &wallet.canonical, NETWORK).await?,
+        SchemaUpgrade::NotNeeded
+    );
+    wallet.open_for_writer(NETWORK).await?;
     wallet.drop().await
 }
 
@@ -228,4 +274,152 @@ async fn a_pre_baseline_wallet_with_unversioned_header_tables_is_refused() -> Re
         "a refused pre-baseline wallet never gains a v1 header"
     );
     wallet.drop().await
+}
+
+const STEP_CHECKSUM_HEX: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn wallet_admission_and_fence_recheck_match_inspection_on_ledger_history() -> Result<()> {
+    let wallet = WalletSchema::created("ledger_parity").await?;
+    wallet
+        .execute(
+            "DROP TABLE {schema}.store_header_v1, {schema}.schema_migrations_v1;
+             CREATE TABLE {schema}.store_header_v1 (
+                 id SMALLINT, identity TEXT, network TEXT,
+                 schema_version INT4, compat_floor INT4
+             );
+             CREATE TABLE {schema}.schema_migrations_v1 (
+                 from_schema INT4, to_schema INT4, compat_floor INT4,
+                 step_checksum BYTEA, step_compatibility TEXT,
+                 completed_units INT8, total_units INT8,
+                 started_at TIMESTAMPTZ DEFAULT now(), finished_at TIMESTAMPTZ
+             );
+             INSERT INTO {schema}.store_header_v1 VALUES (1, 'wallet', 'zcash-regtest', 2, 1);",
+        )
+        .await?;
+
+    // Valid finished history (1 -> 2, floor 1, complete progress) admits all paths.
+    wallet
+        .execute(&format!(
+            "INSERT INTO {{schema}}.schema_migrations_v1
+                 (from_schema, to_schema, compat_floor, step_checksum, step_compatibility,
+                  completed_units, total_units, finished_at)
+             VALUES (1, 2, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'), 'blocking', 5, 5, now());"
+        ))
+        .await?;
+    assert_eq!(
+        serde_json::to_value(
+            AdmissionContext::new(zinder_postgres::wallet_schema_support(), NETWORK)
+                .assess(inspect_wallet_store(&wallet.pool).await?)
+        )?
+        .pointer("/journal/state"),
+        Some(&serde_json::json!("absent"))
+    );
+    wallet.open_for_writer(NETWORK).await?;
+    let _fence =
+        PostgresWalletStore::claim_writer_fence(&wallet.pool, "projector", Duration::from_secs(60))
+            .await?;
+    for (case, insert_sql) in wallet_malformed_ledger_cases() {
+        assert_wallet_ledger_refused(&wallet, case, &insert_sql).await?;
+    }
+    wallet.drop().await
+}
+
+fn wallet_malformed_ledger_cases() -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "incomplete_progress",
+            format!(
+                "INSERT INTO {{schema}}.schema_migrations_v1
+                     (from_schema, to_schema, compat_floor, step_checksum, step_compatibility,
+                      completed_units, total_units, finished_at)
+                 VALUES (1, 2, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'), 'blocking', 2, 5, now());"
+            ),
+        ),
+        (
+            "short_checksum",
+            "INSERT INTO {schema}.schema_migrations_v1
+                 (from_schema, to_schema, compat_floor, step_checksum, step_compatibility,
+                  completed_units, total_units, finished_at)
+             VALUES (1, 2, 1, decode('deadbeef', 'hex'), 'blocking', 5, 5, now());"
+                .to_owned(),
+        ),
+        (
+            "gap_not_reaching_header",
+            format!(
+                "INSERT INTO {{schema}}.schema_migrations_v1
+                     (from_schema, to_schema, compat_floor, step_checksum, step_compatibility,
+                      completed_units, total_units, finished_at)
+                 VALUES (1, 3, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'), 'blocking', 5, 5, now());"
+            ),
+        ),
+        (
+            "incomplete_finished_beside_unfinished",
+            format!(
+                "INSERT INTO {{schema}}.schema_migrations_v1
+                     (from_schema, to_schema, compat_floor, step_checksum, step_compatibility,
+                      completed_units, total_units, finished_at)
+                 VALUES
+                     (1, 2, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'), 'blocking', 2, 5, now()),
+                     (2, 3, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'), 'blocking', 0, 5, NULL);"
+            ),
+        ),
+    ]
+}
+
+async fn assert_wallet_ledger_refused(
+    wallet: &WalletSchema,
+    case: &str,
+    insert_sql: &str,
+) -> Result<()> {
+    wallet
+        .execute("TRUNCATE {schema}.schema_migrations_v1")
+        .await?;
+    wallet.execute(insert_sql).await?;
+    let obs = inspect_wallet_store(&wallet.pool).await?;
+    let assessment =
+        AdmissionContext::new(zinder_postgres::wallet_schema_support(), NETWORK).assess(obs);
+    assert_eq!(
+        assessment.code(),
+        Some(ReasonCode::MigrationInProgress),
+        "{case}"
+    );
+    assert_eq!(
+        assessment.disposition(AdmissionRole::Writer),
+        Disposition::Refuse(RefusalReason::MigrationInProgress {
+            cause: JournalConflict::Unreadable,
+            journal: None,
+        }),
+        "{case}"
+    );
+    for (role, outcome) in [
+        ("writer_schema", wallet.open_for_writer(NETWORK).await),
+        (
+            "reader",
+            PostgresWalletStore::inspect_control_state(&wallet.pool, NETWORK)
+                .await
+                .map(drop),
+        ),
+        (
+            "fence_recheck",
+            PostgresWalletStore::claim_writer_fence(
+                &wallet.pool,
+                "projector",
+                Duration::from_secs(60),
+            )
+            .await
+            .map(drop),
+        ),
+    ] {
+        assert!(
+            matches!(
+                &outcome,
+                Err(PostgresStoreError::SchemaAdmissionRefused { reason })
+                    if reason.code() == ReasonCode::MigrationInProgress
+            ),
+            "{case} / {role}: expected SchemaAdmissionRefused(MigrationInProgress), got {outcome:?}"
+        );
+    }
+    Ok(())
 }

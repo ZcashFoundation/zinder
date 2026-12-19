@@ -23,6 +23,8 @@ async fn sealed_chain(
         RawBlobRetention::None,
         CanonicalReorgPolicy::new(10)?,
     )?;
+    zinder_postgres::upgrade_canonical_schema(&env.write_pool_config(), activations.network())
+        .await?;
     let mut builder = PostgresCanonicalBuilder::begin_construction(
         env.writer_config("writer-sparse-replay", 32, Duration::from_secs(30)),
         plan,

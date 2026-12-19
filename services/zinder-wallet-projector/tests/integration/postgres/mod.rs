@@ -84,20 +84,9 @@ impl PgBuildTestEnv {
         let wallet_ddl =
             render_wallet_schema_ddl(&wallet_schema, &canonical_schema, Network::ZcashRegtest)?;
         client.batch_execute(&wallet_ddl).await?;
-        // The rehearsal build's canonical writer fills a table that only its
-        // schema step creates, so the store is provisioned as that step
-        // leaves it.
-        #[cfg(zinder_migration_rehearsal)]
-        client
-            .batch_execute(&format!(
-                "{}CREATE TABLE {canonical_schema}.rehearsal_block_summary (
-                     height INT8 PRIMARY KEY,
-                     block_hash BYTEA NOT NULL,
-                     parent_hash BYTEA NOT NULL
-                 );",
-                zinder_postgres::render_schema_ddl(&canonical_schema, Network::ZcashRegtest)
-            ))
-            .await?;
+        let canonical_pool =
+            PostgresPoolConfig::new(SecretString::from(url.clone()), &canonical_schema);
+        zinder_postgres::upgrade_canonical_schema(&canonical_pool, Network::ZcashRegtest).await?;
 
         let segment_dir = TempDir::new()?;
         let blob_store: Arc<dyn SegmentBlobStore> =
