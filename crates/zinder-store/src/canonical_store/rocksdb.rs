@@ -1,9 +1,10 @@
-use std::{fs, io, path::Path, sync::Arc};
+use std::{collections::BTreeSet, fs, io, path::Path, sync::Arc};
 
 use parking_lot::Mutex;
 use rust_rocksdb::{
-    Cache, ColumnFamilyDescriptor, DB, DBCompressionType, ErrorKind, IteratorMode, Options,
-    WriteBatch, WriteOptions, checkpoint::Checkpoint,
+    BottommostLevelCompaction, Cache, ColumnFamilyDescriptor, CompactOptions, DB,
+    DBCompressionType, ErrorKind, IteratorMode, Options, WriteBatch, WriteOptions,
+    checkpoint::Checkpoint,
 };
 use zinder_core::{
     BlockHeight, BlockId, CanonicalHistoryBounds, Network, NetworkUpgradeActivations,
@@ -423,6 +424,26 @@ impl Drop for RocksDbCanonicalStore {
     fn drop(&mut self) {
         drop(self.payload_scan.take());
     }
+}
+
+fn local_control_and_mempool_tables(db: &DB) -> Result<BTreeSet<String>, CanonicalStoreError> {
+    db.live_files()
+        .map(|files| {
+            files
+                .into_iter()
+                .filter(|file| {
+                    matches!(
+                        file.column_family_name.as_str(),
+                        "default" | MEMPOOL_EVENT_COLUMN_FAMILY
+                    )
+                })
+                .map(|file| file.name)
+                .collect()
+        })
+        .map_err(|source| CanonicalStoreError::RocksDbOperation {
+            operation: "reset restored local state",
+            source,
+        })
 }
 
 impl RocksDbCanonicalStore {
@@ -1181,8 +1202,11 @@ impl RocksDbCanonicalStore {
         })
     }
 
-    /// Releases the source projector's retention leases on an exclusively owned,
-    /// inactive private restore. The next owner acquires a fresh generation.
+    /// Clears the source projector's retention leases and mempool events and
+    /// rotates `cursor_auth_key` on an exclusively owned, inactive private
+    /// restore. The next projector lease acquires a fresh generation, and the
+    /// rotated key assigns a new [`StoreLineageId`](crate::StoreLineageId) so
+    /// pre-restore chain-event cursors are refused as `STORE_REPLACED`.
     /// The caller must supply the cold evidence for this exact copy.
     pub fn release_restored_projection_leases(
         target: &Path,
@@ -1213,7 +1237,88 @@ impl RocksDbCanonicalStore {
                 "private restore checkpoint changed before releasing its source leases",
             ));
         }
-        store.clear_restored_retention_leases()
+        store.reset_restored_local_state()?;
+        drop(store);
+        drop(Self::open_ready_with_mode(
+            target,
+            &expectation,
+            RocksDbResourceBudget::read_only_probe_defaults(),
+            PrimarySegmentOpenMode::VerifyImmutableCold,
+        )?);
+        Ok(())
+    }
+
+    /// Clears projection build leases and mempool event state, rotates
+    /// `cursor_auth_key` so restored stores receive a new lineage, and forces
+    /// bottommost compaction so inherited `default` and `mempool_event` SSTs
+    /// cannot survive.
+    pub(super) fn reset_restored_local_state(&self) -> Result<(), CanonicalStoreError> {
+        self.clear_restored_retention_leases()?;
+        let db = &self.bounded_open.db;
+        let path = db.path();
+        let db_error = |source| CanonicalStoreError::RocksDbOperation {
+            operation: "reset restored local state",
+            source,
+        };
+        let inherited_tables = local_control_and_mempool_tables(db)?;
+        let encoded = db
+            .get(STORE_CONTROL_KEY)
+            .map_err(db_error)?
+            .ok_or_else(|| CanonicalStoreError::admission(path, "missing store control"))?;
+        let control = decode_store_control(path, &encoded)?;
+        let mut cursor_auth_key = [0; 32];
+        getrandom::fill(&mut cursor_auth_key).map_err(|error| {
+            CanonicalStoreError::admission(path, format!("OS randomness failed: {error}"))
+        })?;
+        let control_bytes = encode_ready_store_control_with_revisions(
+            &control.build_plan,
+            cursor_auth_key,
+            &self.ready_evidence(),
+            control.revisions(),
+        )
+        .map_err(|error| CanonicalStoreError::admission(path, error.to_string()))?;
+        let mut changes = WriteBatch::default();
+        let events = super::publication::column_family(db, MEMPOOL_EVENT_COLUMN_FAMILY)?;
+        if let Some((first, _)) = db
+            .iterator_cf(&events, IteratorMode::Start)
+            .next()
+            .transpose()
+            .map_err(db_error)?
+        {
+            let (last, _) = db
+                .iterator_cf(&events, IteratorMode::End)
+                .next()
+                .transpose()
+                .map_err(db_error)?
+                .ok_or_else(|| {
+                    CanonicalStoreError::admission(
+                        path,
+                        "mempool event range changed during sanitization",
+                    )
+                })?;
+            // Appending a zero byte places the exclusive end immediately after the last key.
+            let mut end = last.into_vec();
+            end.push(0);
+            changes.delete_range_cf(&events, first.as_ref(), end.as_slice());
+        }
+        changes.delete(MEMPOOL_EVENT_SEQUENCE_KEY);
+        changes.delete(MEMPOOL_EVENT_RETENTION_FLOOR_KEY);
+        changes.put(STORE_CONTROL_KEY, control_bytes);
+        db.write(&changes).map_err(db_error)?;
+        db.flush().map_err(db_error)?;
+        db.flush_cf(&events).map_err(db_error)?;
+        let mut options = CompactOptions::default();
+        options.set_bottommost_level_compaction(BottommostLevelCompaction::Force);
+        db.compact_range_opt(None::<&[u8]>, None::<&[u8]>, &options);
+        db.compact_range_cf_opt(&events, None::<&[u8]>, None::<&[u8]>, &options);
+        if !local_control_and_mempool_tables(db)?.is_disjoint(&inherited_tables) {
+            return Err(CanonicalStoreError::admission(
+                path,
+                "compaction retained inherited control or mempool tables",
+            ));
+        }
+        db.flush_wal(true).map_err(db_error)?;
+        Ok(())
     }
 
     /// Reads the immutable construction-manifest identity without opening a
