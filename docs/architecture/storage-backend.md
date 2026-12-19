@@ -661,7 +661,14 @@ stores and canonical families other than `block_hash_index`,
 **Construction.** `WalletBuildLock` (backed by the shared
 [`BuildLock`](#build-lock)) acquires an operating-system file lock
 beside `wallet.path` and removes any unpublished `BUILDING` staging directory
-left by a crashed build. Construction pins the canonical `settled_tip`
+left by a crashed build. Before it creates anything, it refuses a `wallet.path`
+that is a mount point with `WalletPathIsMountPoint`, because the lock and
+staging would sit outside the mounted volume and a rename cannot replace a
+mount. A mount point is a path on a different device from its parent or, on
+Linux, a mount point listed in `/proc/self/mountinfo`, which also finds a
+same-filesystem bind mount. `RocksDbWalletStore::open_resumable` still opens a
+READY wallet at a mount point and refuses anything else there unchanged.
+Construction pins the canonical `settled_tip`
 sequence checkpoint (`1..=settled_tip`), bulk-loads the settled rows into
 external SSTs with zero `reorg_undo` rows, reopens the store cold, and reads
 every row back to verify the `LtHash16` row digest, per-family row counts, and

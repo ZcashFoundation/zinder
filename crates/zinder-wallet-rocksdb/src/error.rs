@@ -57,6 +57,15 @@ pub enum RocksDbWalletError {
         /// Rejected build path.
         path: PathBuf,
     },
+    /// The wallet path is itself a mount point, so a build could neither keep
+    /// its staging on the mounted volume nor rename a new wallet onto it.
+    #[error(
+        "wallet path {path} is a mount point; mount its parent directory instead and set wallet.path to a subdirectory of that mount"
+    )]
+    WalletPathIsMountPoint {
+        /// Refused wallet path, left unchanged.
+        path: PathBuf,
+    },
     /// An owner checkpoint was pointed at a path that already exists.
     #[error("wallet owner checkpoint requires an absent target path: {path}")]
     CheckpointTargetExists {

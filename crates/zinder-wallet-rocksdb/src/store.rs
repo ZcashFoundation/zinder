@@ -53,6 +53,7 @@ use crate::{
     build_progress::{
         BuildProgress, check_build_cancelled, record_progress, record_progress_every_interval,
     },
+    mount_root::{MountTable, SystemMounts, refuse_mount_root},
     projection_load::PreparedWalletProjectionLoad,
     schema_open,
 };
@@ -861,19 +862,40 @@ impl RocksDbWalletStore {
     ///
     /// Returns every refusal of [`Self::open_ready_for_following`] other
     /// than [`RocksDbWalletError::StoreNotReady`], and any failure to remove
-    /// the unfinished build.
+    /// the unfinished build. A wallet path that is a mount point and holds no
+    /// READY wallet is [`RocksDbWalletError::WalletPathIsMountPoint`], and is
+    /// left unchanged.
     pub fn open_resumable(
         path: impl AsRef<Path>,
         expected_network: Network,
         resource_budget: RocksDbResourceBudget,
     ) -> Result<ResumableWallet, RocksDbWalletError> {
-        let path = path.as_ref();
+        Self::open_resumable_with(
+            path.as_ref(),
+            expected_network,
+            resource_budget,
+            &SystemMounts,
+        )
+    }
+
+    /// Opens as [`Self::open_resumable`] does, reading mount points from
+    /// `mounts`.
+    ///
+    /// A READY wallet at a mount point still opens. Anything else there is
+    /// refused unchanged, because no build could replace it.
+    pub(crate) fn open_resumable_with(
+        path: &Path,
+        expected_network: Network,
+        resource_budget: RocksDbResourceBudget,
+        mounts: &dyn MountTable,
+    ) -> Result<ResumableWallet, RocksDbWalletError> {
         if !path.exists() {
             return Ok(ResumableWallet::Absent);
         }
         match Self::open_ready_for_following(path, expected_network, resource_budget) {
             Ok(wallet) => Ok(ResumableWallet::Ready(Box::new(wallet))),
             Err(RocksDbWalletError::StoreNotReady { .. }) => {
+                refuse_mount_root(path, mounts)?;
                 RocksDbWalletBuildStore::open(path, expected_network, resource_budget)?
                     .discard_unpublished()?;
                 Ok(ResumableWallet::UnfinishedBuildDiscarded)
@@ -4774,6 +4796,38 @@ mod tests {
                 RocksDbResourceBudget::for_local_tests(),
             )?);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn resuming_a_mounted_wallet_path_without_a_ready_wallet_is_refused_unchanged()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let root = fs::canonicalize(temporary.path())?;
+        let empty_volume = root.join("empty-volume");
+        fs::create_dir(&empty_volume)?;
+        let unfinished_build = root.join("unfinished-build");
+        drop(create_test_build_store(&unfinished_build)?);
+        let entries_before = crate::mount_root::entry_names(&root)?;
+
+        for wallet_path in [&empty_volume, &unfinished_build] {
+            assert!(matches!(
+                RocksDbWalletStore::open_resumable_with(
+                    wallet_path,
+                    Network::ZcashRegtest,
+                    RocksDbResourceBudget::for_local_tests(),
+                    &crate::mount_root::SimulatedMount::Separate(wallet_path.clone()),
+                ),
+                Err(RocksDbWalletError::WalletPathIsMountPoint { .. })
+            ));
+        }
+        assert_eq!(crate::mount_root::entry_names(&root)?, entries_before);
+        assert!(crate::mount_root::entry_names(&empty_volume)?.is_empty());
+        drop(RocksDbWalletBuildStore::open(
+            &unfinished_build,
+            Network::ZcashRegtest,
+            RocksDbResourceBudget::for_local_tests(),
+        )?);
         Ok(())
     }
 

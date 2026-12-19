@@ -150,6 +150,8 @@ The [Zebra](https://perf.zinder.zfnd.org/data/build.csv) and [Zakura](https://pe
 
 For `wallet` on separate volumes, allow at least 79 GB for the wallet store and its temporary files. The projector creates `<wallet path>.projection-load-staging` beside the wallet store and removes it when construction completes.
 
+Mount the wallet volume at a parent directory and set `wallet.path` to a subdirectory of it, such as a volume at `/var/lib/zinder-wallet` with `wallet.path = "/var/lib/zinder-wallet/wallet"`. A build creates its lock and staging beside `wallet.path` and then renames the new wallet onto it, so all of them must be on the same volume. The projector refuses a `wallet.path` that is itself a mount point with `WalletPathIsMountPoint` and leaves it unchanged. A READY wallet already there still opens, but it cannot be rebuilt in place. To recover, stop the projector, move the wallet directory into a subdirectory of the volume, mount the volume at its parent, and update `wallet.path`.
+
 Sample disk use throughout the build. The [`wallet_projection_construction_complete`](../reference/metrics.md#structured-logs) event sums each sorter’s peak in `peak_temporary_file_bytes`. These peaks may occur at different times and exclude the stores and staged SST files. The `wallet_projector.build.max_temporary_file_bytes_per_sorter` limit applies to one sorter, and several can run at once.
 
 </details>
