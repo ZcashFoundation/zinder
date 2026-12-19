@@ -1,7 +1,10 @@
 //! Process-lifetime exclusion for canonical store construction, recovery,
 //! staging cleanup, publication, and schema upgrades.
 
-use std::{ffi::OsString, path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use zinder_rocksdb_bulk_load::{BuildLock, BuildLockError};
 
@@ -9,6 +12,10 @@ use super::CanonicalStoreError;
 
 /// Advisory lock held for one canonical store path across construction,
 /// recovery, staging cleanup, publication, and schema upgrades.
+///
+/// A `<store>.building` staging sibling maps to the same `<store>.build-lock`
+/// file as `<store>` so staging cleanup and construction always contend with
+/// the final canonical store's lock.
 ///
 /// Clones share ownership of the same underlying lock handle, so the lock
 /// stays held until the last clone is dropped. The operating system releases
@@ -34,7 +41,8 @@ impl CanonicalBuildLock {
                 source: error.source,
             }
         })?;
-        BuildLock::acquire(store_path)
+        let target = canonical_lock_target(store_path)?;
+        BuildLock::acquire(&target)
             .map(|lock| Self(Arc::new(lock)))
             .map_err(map_build_lock_error)
     }
@@ -42,21 +50,10 @@ impl CanonicalBuildLock {
     /// Verifies that this lock protects `path` directly or protects the final
     /// canonical path corresponding to a `<store>.building` staging sibling.
     pub(super) fn verify_protects(&self, path: &Path) -> Result<(), CanonicalStoreError> {
-        let expected = BuildLock::resolve_lock_path(path).map_err(map_build_lock_error)?;
+        let target = canonical_lock_target(path)?;
+        let expected = BuildLock::resolve_lock_path(&target).map_err(map_build_lock_error)?;
         if expected == self.lock_path() {
             return Ok(());
-        }
-        // Check the resolved lock path (not the raw input path) so a staging
-        // symlink pointing to an unrelated store cannot satisfy the check.
-        if let Some(lock_name) = expected.file_name().and_then(|name| name.to_str())
-            && let Some(stem) = lock_name.strip_suffix(".building.build-lock")
-            && !stem.is_empty()
-        {
-            let mut parent_lock_name = OsString::from(stem);
-            parent_lock_name.push(".build-lock");
-            if expected.with_file_name(parent_lock_name) == self.lock_path() {
-                return Ok(());
-            }
         }
         Err(CanonicalStoreError::BuildLockMismatch {
             path: path.to_path_buf(),
@@ -70,6 +67,21 @@ impl CanonicalBuildLock {
     pub fn lock_path(&self) -> &Path {
         self.0.lock_path()
     }
+}
+
+/// Maps a resolved `<store>.building` staging path to its `<store>` target so
+/// staging cleanup and construction always share the final store's lock file.
+fn canonical_lock_target(path: &Path) -> Result<PathBuf, CanonicalStoreError> {
+    let resolved = BuildLock::resolve_lock_path(path).map_err(map_build_lock_error)?;
+    // Inspect the resolved lock path (not the raw input path) so a staging
+    // symlink pointing to an unrelated store cannot remap onto another lock.
+    if let Some(lock_name) = resolved.file_name().and_then(|name| name.to_str())
+        && let Some(stem) = lock_name.strip_suffix(".building.build-lock")
+        && !stem.is_empty()
+    {
+        return Ok(resolved.with_file_name(stem));
+    }
+    Ok(path.to_path_buf())
 }
 
 fn map_build_lock_error(error: BuildLockError) -> CanonicalStoreError {

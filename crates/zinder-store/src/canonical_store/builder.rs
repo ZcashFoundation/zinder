@@ -656,6 +656,49 @@ mod tests {
     }
 
     #[test]
+    fn final_store_lock_refuses_staging_discard_and_builder_creation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let canonical_path = temporary.path().join("canonical");
+        let staging_store = temporary.path().join("canonical.building");
+        let block_load_staging_path = canonical_block_staging_path(&staging_store);
+        std::fs::create_dir(&block_load_staging_path)?;
+        let marker_path = block_load_staging_path.join("marker.sst");
+        std::fs::write(&marker_path, b"partial")?;
+
+        let held = CanonicalBuildLock::acquire(&canonical_path)?;
+        let expected_lock = std::fs::canonicalize(temporary.path())?.join("canonical.build-lock");
+
+        let discard_error =
+            RocksDbCanonicalBuilder::discard_unpublished_block_load_staging(&staging_store)
+                .err()
+                .ok_or("staging discard must contend on the final canonical build lock")?;
+        assert!(matches!(
+            &discard_error,
+            CanonicalStoreError::BuildInProgress { lock_path, .. } if lock_path == &expected_lock
+        ));
+        assert!(marker_path.is_file());
+
+        let create_error = RocksDbCanonicalBuilder::create_fresh(
+            &staging_store,
+            complete_build_plan()?,
+            RocksDbResourceBudget::for_local_tests(),
+        )
+        .err()
+        .ok_or("create_fresh on .building must contend on the final canonical build lock")?;
+        assert!(matches!(
+            &create_error,
+            CanonicalStoreError::BuildInProgress { lock_path, .. } if lock_path == &expected_lock
+        ));
+        assert!(!staging_store.exists());
+
+        drop(held);
+        assert!(RocksDbCanonicalBuilder::discard_unpublished_block_load_staging(&staging_store)?);
+        assert!(!block_load_staging_path.exists());
+        Ok(())
+    }
+
+    #[test]
     fn create_fresh_with_lock_retains_guard_until_worker_finishes_publication()
     -> Result<(), Box<dyn std::error::Error>> {
         let temporary = TempDir::new()?;
