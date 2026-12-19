@@ -41,18 +41,18 @@ fn configuration_env_var_table_mirrors_runtime_constant() -> Result<()> {
 }
 
 #[test]
-fn configuration_block_carries_at_least_one_row() -> Result<()> {
+fn configuration_block_has_one_row_per_variable() -> Result<()> {
     let block_in_doc = extract_block(CONFIGURATION_DOC)?;
-    let row_count = block_in_doc
+    let names: Vec<_> = block_in_doc
         .lines()
-        .filter(|line| line.starts_with("| `ZINDER_"))
-        .count();
-    assert!(
-        row_count >= 1,
-        "env-var-table block must contain at least one ZINDER_* row; the block \
-         was found but empty, which is a maintenance bug (no operator surface \
-         to document)."
-    );
+        .filter_map(|line| line.strip_prefix("| `"))
+        .filter_map(|line| line.split_once('`').map(|(name, _)| name))
+        .collect();
+    let expected: Vec<_> = ENVIRONMENT_VARIABLES
+        .iter()
+        .map(|variable| variable.name)
+        .collect();
+    assert_eq!(names, expected);
     Ok(())
 }
 

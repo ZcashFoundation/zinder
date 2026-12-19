@@ -126,6 +126,8 @@ curl -fsS http://127.0.0.1:9108/metrics |
   grep 'surface="lightwalletd"'
 ```
 
+Compare the counters before and after the test on every listener the wallet used. If a scrape fails, a listener goes unobserved, a series disappears, or a counter resets, repeat the test. A gap in the measurements can hide a lookup.
+
 Exercise both an empty account and a funded account with transparent receipts,
 spends, and an unspent output, verifying balances, transaction details (against
 [ADR-0026](../adrs/0026-private-information-retrieval-sidecar-boundary.md#wallet-operations)),

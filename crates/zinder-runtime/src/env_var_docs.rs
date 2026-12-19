@@ -32,8 +32,7 @@ pub struct EnvVarDoc {
     /// The TOML config field the variable resolves to. Mirrors the inverse
     /// mapping from the env-var name back to its config struct's field path.
     pub toml_path: &'static str,
-    /// Which Zinder binaries consume this variable. Used for the "Used by"
-    /// column so operators can scan the table for one runtime at a time.
+    /// Which Zinder binaries consume this variable.
     pub used_by: &'static [&'static str],
     /// Whether the field is required, optional, or required-when-conditioned
     /// (string descriptors keep the column compact).
@@ -424,22 +423,24 @@ const PLACEHOLDER_DOC: EnvVarDoc = EnvVarDoc {
     description: "",
 };
 
-const fn count_env_var_docs(groups: &[&[EnvVarDoc]]) -> usize {
+type DocGroup = (&'static str, &'static [EnvVarDoc]);
+
+const fn count_env_var_docs(groups: &[DocGroup]) -> usize {
     let mut total = 0;
     let mut idx = 0;
     while idx < groups.len() {
-        total += groups[idx].len();
+        total += groups[idx].1.len();
         idx += 1;
     }
     total
 }
 
-const fn flatten_env_var_docs<const TOTAL: usize>(groups: &[&[EnvVarDoc]]) -> [EnvVarDoc; TOTAL] {
+const fn flatten_env_var_docs<const TOTAL: usize>(groups: &[DocGroup]) -> [EnvVarDoc; TOTAL] {
     let mut out = [PLACEHOLDER_DOC; TOTAL];
     let mut cursor = 0;
     let mut group_idx = 0;
     while group_idx < groups.len() {
-        let slice = groups[group_idx];
+        let (_, slice) = groups[group_idx];
         let mut entry_idx = 0;
         while entry_idx < slice.len() {
             out[cursor] = slice[entry_idx];
@@ -451,7 +452,7 @@ const fn flatten_env_var_docs<const TOTAL: usize>(groups: &[&[EnvVarDoc]]) -> [E
     out
 }
 
-const CORE_HEAD_DOCS: &[EnvVarDoc] = &[
+const PRESET_AND_NETWORK_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_DEPLOYMENT__PRESET",
         toml_path: "deployment.preset",
@@ -463,8 +464,27 @@ const CORE_HEAD_DOCS: &[EnvVarDoc] = &[
         ],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Coordinates the consumer preset (`light-wallet`, `wallet`, or `explorer`; defaults to `wallet` when configuring a preset). Combine with `ZINDER_STORAGE__FULL_BLOCKS=true` to retain full raw blocks. See [deployment profiles](#deployment-profiles).",
+        description: "Choose which APIs to serve. Use the same [preset](#deployment-profiles) on the writer and readers. The default is `wallet`.",
     },
+    EnvVarDoc {
+        name: "ZINDER_NETWORK__NAME",
+        toml_path: "network.name",
+        used_by: &[
+            "zinder-ingest",
+            "zinder-wallet-projector",
+            "zinder-explorer-views",
+            "zinder-query",
+            "zinder-lightwalletd",
+            "zinder-explorer-query",
+            "zinder-cipherscan",
+        ],
+        requirement: Requirement::Required,
+        sensitive: false,
+        description: "Choose `zcash-mainnet`, `zcash-testnet`, or `zcash-regtest` to match your node.",
+    },
+];
+
+const OBSERVABILITY_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_OBSERVABILITY__OTLP_ENDPOINT",
         toml_path: "observability.otlp_endpoint",
@@ -508,24 +528,6 @@ const CORE_HEAD_DOCS: &[EnvVarDoc] = &[
                       that ends with another code logs too. Accepts 0 through 1 and defaults to 0, \
                       which logs no wallet RPC. See [Wallet RPC logs](#wallet-rpc-logs).",
     },
-    EnvVarDoc {
-        name: "ZINDER_NETWORK__NAME",
-        toml_path: "network.name",
-        used_by: &[
-            "zinder-ingest",
-            "zinder-wallet-projector",
-            "zinder-explorer-views",
-            "zinder-query",
-            "zinder-lightwalletd",
-            "zinder-explorer-query",
-            "zinder-cipherscan",
-        ],
-        requirement: Requirement::Required,
-        sensitive: false,
-        description: "Network identifier: `zcash-mainnet`, `zcash-testnet`, or `zcash-regtest`. \
-                      Note: live-test gating reads the bare `ZINDER_NETWORK` env var directly \
-                      and never reaches the config loader, so test runbooks still quote that form.",
-    },
 ];
 
 const NODE_PRIMARY_DOCS: [EnvVarDoc; 22] = node_env_var_docs!(
@@ -554,13 +556,13 @@ const NODE_PRIMARY_DOCS: [EnvVarDoc; 22] = node_env_var_docs!(
     tls_client_key_path_desc: "Path to the PEM private key for the indexer client certificate. The path is shown in `--print-config`; the key is read at startup and whenever an indexer stream reconnects. Mutually exclusive with `ZINDER_NODE__INDEXER_TLS__CLIENT_KEY_PEM`.",
     tls_client_key_pem_desc: "Inline PEM private key for the indexer client certificate. Mutually exclusive with `ZINDER_NODE__INDEXER_TLS__CLIENT_KEY_PATH`. Redacted in `--print-config` and structured logs.",
     tls_server_name_desc: "Name verified against the indexer's certificate when it differs from the host in `ZINDER_NODE__INDEXER_GRPC_ADDR`.",
-    auth_method_desc: "Upstream-node auth shape: `basic`, `cookie`, or `none` / unset for no auth.",
+    auth_method_desc: "Use `basic` for [independent Zebra containers](../runbooks/deploying-single-volume.md#connect-to-zebra) or `cookie` for a shared cookie file. The default is `none`.",
     auth_user_cond: "ZINDER_NODE__AUTH__METHOD=basic",
     auth_user_desc: "Basic-auth username. Paired with `ZINDER_NODE__AUTH__PASSWORD`.",
     auth_pass_desc: "Basic-auth password. Redacted in `--print-config` and structured logs.",
     auth_cookie_cond: "ZINDER_NODE__AUTH__METHOD=cookie",
     auth_path_desc: "Path to a cookie file. Mutually exclusive with `ZINDER_NODE__AUTH__COOKIE`.",
-    auth_cookie_desc: "Inline cookie credentials (`username:password`). Mutually exclusive with `ZINDER_NODE__AUTH__PATH`. Accepted for PaaS environments without persistent disks.",
+    auth_cookie_desc: "Inline `username:password` from the node’s cookie. Replace it each time the node rotates the cookie. Omit `ZINDER_NODE__AUTH__PATH`.",
     req_timeout_desc: "Upstream-node JSON-RPC request timeout in seconds. Defaults to 30. With PostgreSQL storage, ingest renews its 30-second writer lease while a request waits. This timeout can therefore be longer than the lease ([PostgreSQL engine](../architecture/storage-backend.md#postgresql-engine)).",
     max_resp_desc: "Maximum JSON-RPC response body size (bytes) accepted from the node. Defaults to 67108864 (64 MiB). This is a ceiling on what Zinder accepts, not a request size: Zebra 8.0.1 and Zakura 1.10.2 refuse responses above 50 MiB by default, and ingest splits a source segment the node refuses.",
     broadcast_desc: "Per-call timeout (seconds) applied only to `sendrawtransaction`. When unset, the global `request_timeout_secs` applies instead. Recommended: 7. With fallback endpoints, a broadcast moves to the next endpoint only after the endpoint's own timeout, so keep it well below wallet request deadlines. Fallback endpoints do not inherit it; set `ZINDER_NODE_FALLBACKS__<N>__BROADCAST_TIMEOUT_SECS` for each.",
@@ -603,7 +605,7 @@ const NODE_FALLBACK_DOCS: [EnvVarDoc; 22] = node_env_var_docs!(
     health_gap_desc: "Same as `ZINDER_NODE__HEALTH__ESTIMATED_GAP_FLOOR_BLOCKS`, for fallback endpoint `<N>`.",
 );
 
-const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
+const BINDING_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_OPS__LISTEN_ADDR",
         toml_path: "ops.listen_addr",
@@ -643,6 +645,9 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
                       with built-in TLS are exempt. Allow public plaintext binds only on a network \
                       that restricts access to your proxy.",
     },
+];
+
+const CONTROLS_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_INGEST_CONTROL__LISTEN_ADDR",
         toml_path: "ingest_control.listen_addr",
@@ -765,6 +770,9 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
                       `/var/lib/zinder/checkpoints`). The projector sends only a SHA-256 \
                       root binding to canonical control, never a path.",
     },
+];
+
+const STORE_PATHS_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_STORAGE__PATH",
         toml_path: "storage.path",
@@ -928,7 +936,7 @@ const CANONICAL_ROCKSDB_DOCS: [EnvVarDoc; 8] = rocksdb_env_var_docs!(
                        `full`. Defaults to `tickers`.",
 );
 
-const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
+const QUERY_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_QUERY__LISTEN_ADDR",
         toml_path: "query.listen_addr",
@@ -1110,6 +1118,9 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       refuse. Set it only when clients reach the listener solely through a \
                       proxy that replaces the header. Defaults to false.",
     },
+];
+
+const LIGHTWALLETD_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_LIGHTWALLETD__LISTEN_ADDR",
         toml_path: "lightwalletd.listen_addr",
@@ -1257,6 +1268,9 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       slot. A rebuild that finds every waiting place taken fails at once with \
                       `UNAVAILABLE`. Applies to wallet and light-wallet serving. Accepts 1 to 256 and defaults to 64.",
     },
+];
+
+const FORWARDED_READS_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_LIGHTWALLETD__FORWARDED_READ_MAX_CONCURRENT",
         toml_path: "lightwalletd.forwarded_read_max_concurrent",
@@ -1343,6 +1357,9 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       `UNAVAILABLE`. Accepts 0 to 2048 and defaults to 1024, a waiting place for \
                       each request when 512 wallets each open two history streams at once.",
     },
+];
+
+const TIP_AND_ADMISSION_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_LIGHTWALLETD__STALE_TIP_LIMIT_MS",
         toml_path: "lightwalletd.stale_tip_limit_ms",
@@ -1486,7 +1503,7 @@ const MATERIALIZED_VIEWS_ROCKSDB_DOCS: [EnvVarDoc; 8] = rocksdb_env_var_docs!(
                        Defaults to `tickers`.",
 );
 
-const TAIL_DOCS: &[EnvVarDoc] = &[
+const HISTORY_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_INGEST__SOURCE",
         toml_path: "ingest.source",
@@ -1594,6 +1611,9 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
                       alone so reconciliation can make progress. Must be greater than zero. \
                       Defaults to 16000000.",
     },
+];
+
+const WALLET_PROJECTOR_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_WALLET_PROJECTOR__REORG_WINDOW_BLOCKS",
         toml_path: "wallet_projector.reorg_window_blocks",
@@ -1729,6 +1749,9 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
                       value; see [Wallet transition exceeds its logical-byte \
                       limit](../runbooks/deploying-single-volume.md#wallet-transition-exceeds-its-logical-byte-limit).",
     },
+];
+
+const SYNC_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_INGEST__PHASE_CLASSIFICATION__CATCHUP_THRESHOLD_BLOCKS",
         toml_path: "ingest.phase_classification.catchup_threshold_blocks",
@@ -1853,6 +1876,9 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
                       `ReplacementBytesExceeded` before any write; raise the limit to follow \
                       it. Defaults to 2147483648.",
     },
+];
+
+const CHECKPOINTS_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_INGEST__TREE_STATE_DENSIFICATION__ENABLED",
         toml_path: "ingest.tree_state_densification.enabled",
@@ -1939,6 +1965,9 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
                       and verifies about 2.2 million rows a day. Must be greater than zero. \
                       Defaults to 25.",
     },
+];
+
+const RUN_OVERRIDES_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_INGEST__RUN_OVERRIDES__TARGET_HEIGHT",
         toml_path: "ingest.run_overrides.target_height",
@@ -1966,6 +1995,9 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
         description: "Ingest coverage mode: `\"explicit\"` or `\"wallet-serving\"`. Defaults to \
                       `\"explicit\"`.",
     },
+];
+
+const RETENTION_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_RETENTION__CHAIN_EVENT_RETENTION_HOURS",
         toml_path: "retention.chain_event_retention_hours",
@@ -2045,6 +2077,9 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
                       mempool-retention step. The first row may exceed the target to guarantee \
                       progress. Must be greater than zero. Defaults to 16000000.",
     },
+];
+
+const EXPLORER_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_EXPLORER_QUERY__BEARER_TOKEN_PATH",
         toml_path: "explorer_query.bearer_token_path",
@@ -2139,6 +2174,9 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
                       `\"none\"` to disable the explorer capabilities that compose canonical wallet \
                       reads; empty values are rejected.",
     },
+];
+
+const CIPHERSCAN_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_CIPHERSCAN__LISTEN_ADDR",
         toml_path: "cipherscan.listen_addr",
@@ -2236,7 +2274,7 @@ const EXPLORER_TLS_DOCS: &[EnvVarDoc] = &listener_identity_env_var_docs!(
     "zinder-explorer-query"
 );
 
-const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
+const POSTGRES_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_STORAGE__ENGINE",
         toml_path: "storage.engine",
@@ -2455,6 +2493,9 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
         description: "PostgreSQL `SET LOCAL statement_timeout` transaction guard in milliseconds. \
                       Defaults to 15000. See [PostgreSQL statement timeout](#postgresql-statement-timeout).",
     },
+];
+
+const SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_STORAGE__SEGMENT_STORE__BACKEND",
         toml_path: "storage.segment_store.backend",
@@ -2729,22 +2770,36 @@ const WALLET_POSTGRES_DOCS: &[EnvVarDoc] = &[
     },
 ];
 
-const DOC_GROUPS: &[&[EnvVarDoc]] = &[
-    CORE_HEAD_DOCS,
-    &NODE_PRIMARY_DOCS,
-    &NODE_FALLBACK_DOCS,
-    OPS_CONTROL_STORAGE_DOCS,
-    &WALLET_ROCKSDB_DOCS,
-    WALLET_POSTGRES_DOCS,
-    &CANONICAL_ROCKSDB_DOCS,
-    POSTGRES_AND_SEGMENT_STORE_DOCS,
-    QUERY_COMPAT_DOCS,
-    &MATERIALIZED_VIEWS_ROCKSDB_DOCS,
-    TAIL_DOCS,
-    QUERY_TLS_DOCS,
-    QUERY_CLIENT_CA_DOCS,
-    COMPAT_TLS_DOCS,
-    EXPLORER_TLS_DOCS,
+const DOC_GROUPS: &[DocGroup] = &[
+    ("Preset and network", PRESET_AND_NETWORK_DOCS),
+    ("Logs and traces", OBSERVABILITY_DOCS),
+    ("Primary node", &NODE_PRIMARY_DOCS),
+    ("Fallback nodes", &NODE_FALLBACK_DOCS),
+    ("Operations port and public binds", BINDING_DOCS),
+    ("Writer and projector controls", CONTROLS_DOCS),
+    ("Local paths and reader lag", STORE_PATHS_DOCS),
+    ("Wallet RocksDB", &WALLET_ROCKSDB_DOCS),
+    ("Wallet PostgreSQL", WALLET_POSTGRES_DOCS),
+    ("Chain RocksDB", &CANONICAL_ROCKSDB_DOCS),
+    ("Storage engine and PostgreSQL", POSTGRES_DOCS),
+    ("Object storage", SEGMENT_STORE_DOCS),
+    ("Native wallet API", QUERY_DOCS),
+    ("Lightwalletd service", LIGHTWALLETD_DOCS),
+    ("Forwarded wallet requests", FORWARDED_READS_DOCS),
+    ("Tip freshness and request limits", TIP_AND_ADMISSION_DOCS),
+    ("Explorer RocksDB", &MATERIALIZED_VIEWS_ROCKSDB_DOCS),
+    ("Block source and stored history", HISTORY_DOCS),
+    ("Wallet indexing", WALLET_PROJECTOR_DOCS),
+    ("Initial sync and chain updates", SYNC_DOCS),
+    ("Tree checkpoints", CHECKPOINTS_DOCS),
+    ("Indexing range", RUN_OVERRIDES_DOCS),
+    ("Event retention", RETENTION_DOCS),
+    ("Explorer service", EXPLORER_DOCS),
+    ("Cipherscan adapter", CIPHERSCAN_DOCS),
+    ("Native API certificates", QUERY_TLS_DOCS),
+    ("Native client certificates", QUERY_CLIENT_CA_DOCS),
+    ("Lightwalletd certificates", COMPAT_TLS_DOCS),
+    ("Explorer certificates", EXPLORER_TLS_DOCS),
 ];
 
 const DOC_COUNT: usize = count_env_var_docs(DOC_GROUPS);
@@ -2762,35 +2817,34 @@ static ENVIRONMENT_VARIABLES_STORAGE: [EnvVarDoc; DOC_COUNT] = flatten_env_var_d
 /// the runtime config loader so production binaries never observe them.
 pub static ENVIRONMENT_VARIABLES: &[EnvVarDoc] = &ENVIRONMENT_VARIABLES_STORAGE;
 
-/// Renders [`ENVIRONMENT_VARIABLES`] as a GitHub-flavored Markdown table.
+/// Renders the configuration reference as Markdown tables grouped by task.
 ///
-/// The rendered block is the canonical content of the
-/// `env-var-table:public-interfaces` doc block; the doc-mirror integration
-/// test fails when the doc and renderer diverge so adding a field to one
-/// without the other is caught at build time.
+/// The documentation mirror test checks the generated block in
+/// `docs/reference/configuration.md` against this output.
 #[must_use]
 pub fn render_environment_variable_table() -> String {
     let mut output = String::new();
-    output.push_str("| Variable | Used by | Requirement | TOML field | Description |\n");
-    output.push_str("| -------- | ------- | ----------- | ---------- | ----------- |\n");
-    for env_var in ENVIRONMENT_VARIABLES {
-        let used_by = env_var.used_by.join(", ");
-        let toml_field = format!("`{}`", env_var.toml_path);
-        let sensitivity_marker = if env_var.sensitive {
-            " (sensitive; redacted)"
-        } else {
-            ""
-        };
-        let _ = writeln!(
-            output,
-            "| `{}` | {} | {} | {} | {}{} |",
-            env_var.name,
-            used_by,
-            env_var.requirement.label(),
-            toml_field,
-            env_var.description,
-            sensitivity_marker,
-        );
+    for &(heading, entries) in DOC_GROUPS {
+        let _ = writeln!(output, "### {heading}\n");
+        output.push_str("| Variable and TOML field | Usage |\n| --- | --- |\n");
+        for entry in entries {
+            let redaction = if entry.sensitive {
+                " (sensitive; redacted)"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                output,
+                "| `{}`<br>`{}` | {}<br><small>{}{} · {}</small> |",
+                entry.name,
+                entry.toml_path,
+                entry.description,
+                entry.requirement.label(),
+                redaction,
+                entry.used_by.join(", "),
+            );
+        }
+        output.push('\n');
     }
     output
 }
@@ -2802,7 +2856,7 @@ mod tests {
     #[test]
     fn rendered_table_includes_required_network_row() {
         let rendered = render_environment_variable_table();
-        assert!(rendered.contains("| `ZINDER_NETWORK__NAME` |"));
+        assert!(rendered.contains("| `ZINDER_NETWORK__NAME`<br>`network.name` |"));
         assert!(rendered.contains("Required"));
         assert!(rendered.contains("zcash-mainnet"));
     }
