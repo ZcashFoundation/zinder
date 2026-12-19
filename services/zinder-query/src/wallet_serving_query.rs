@@ -42,8 +42,8 @@ use crate::{
     DEFAULT_MAX_FULL_BLOCK_RANGE, EncodedCompactBlockRangeRead, FULL_BLOCK_STREAM_CHANNEL_CAPACITY,
     FULL_BLOCK_STREAM_SUB_READ_BLOCKS, FullBlock, FullBlockStream, IndexedTransaction,
     NativeWalletEndpointCapabilities, NetworkUpgradeSchedule, OrderedBroadcaster,
-    PostgresLiveMempool, QueryError, ServedTipSnapshot, ServedTreeStateHex, SettledTipBlock,
-    SpendStatusReadEnd, SubtreeRoots, TransactionStatus, TransparentAddressTxIds,
+    PostgresLiveMempool, QueryError, ServedNetworkUpgrades, ServedTipSnapshot, ServedTreeStateHex,
+    SettledTipBlock, SpendStatusReadEnd, SubtreeRoots, TransactionStatus, TransparentAddressTxIds,
     TransparentAddressTxIdsInRangeRequest, TransparentAddressUnspentOutputs,
     TransparentAddressUnspentOutputsRequest, TransparentOutpointSpendStatuses, TreeState,
     TreeStateFrontiers, UpstreamNodeCapabilities, VisibleTipBlock, WalletQueryApi,
@@ -1639,6 +1639,16 @@ where
             .serving_pair_slot
             .with_ephemeral(|pair| pair.network_upgrade_activations().clone());
         serving_read::record("network_upgrade_activations", None, ready(Ok(activations))).await
+    }
+
+    async fn served_network_upgrades(&self) -> Result<ServedNetworkUpgrades, QueryError> {
+        let served = self
+            .serving_pair_slot
+            .with_ephemeral(|pair| ServedNetworkUpgrades {
+                activations: pair.network_upgrade_activations().clone(),
+                serves_post_quantum_addresses: pair.serves_post_quantum_addresses(),
+            });
+        serving_read::record("network_upgrade_activations", None, ready(Ok(served))).await
     }
 
     async fn network_upgrade_schedule(&self) -> Result<NetworkUpgradeSchedule, QueryError> {

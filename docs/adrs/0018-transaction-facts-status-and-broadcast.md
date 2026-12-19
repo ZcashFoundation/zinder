@@ -135,10 +135,14 @@ matched substrings of node messages broke whenever the wording changed.
     address. The [chain data catalog](../reference/chain-data-catalog.md#post-quantum-transparent-coins)
     lists which surfaces serve these coins. The lightwalletd adapter
     exposes the same index on RocksDB wallet serving for canonical
-    single-receiver post-quantum addresses. It advertises support when the
-    admitted serving pair can answer history, balances, and unspent outputs,
-    and its schedule includes NU8. Forwarding compositions refuse those
-    addresses. A post-quantum UTXO carries its lock metadata in `pq`, with
+    single-receiver post-quantum addresses. It advertises support only when
+    the admitted serving pair can answer history, balances, and unspent
+    outputs, its schedule includes NU8, and its history starts at or below
+    the NU8 activation height. The index then covers every block that can
+    hold a post-quantum coin. RocksDB light-wallet serving forwards those
+    addresses while its schedule includes NU8 and its node answers a support
+    probe. The probe does not prove which blocks the node's own address
+    index covers. PostgreSQL serving refuses them. A post-quantum UTXO carries its lock metadata in `pq`, with
     an empty script and the shared transparent outpoint index.
 
 Method behavior is in

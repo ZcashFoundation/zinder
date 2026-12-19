@@ -1,0 +1,7 @@
+kind: added
+body: Canonical RocksDB construction, recovery, staging cleanup, publication, and schema upgrades now hold a shared `<parent>/<name>.build-lock` advisory file lock before inspecting state or deleting files, so a second writer targeting the same canonical directory refuses with `CanonicalStoreError::BuildInProgress` naming the lock and path.
+time: 2026-12-19T00:02:01.354804304Z
+custom:
+    Bump: minor
+    PR: "1448"
+    Upgrade: compatible

@@ -1717,11 +1717,10 @@ fn open_canonical_secondary(
     if cancel.is_cancelled() {
         return Ok(None);
     }
-    std::fs::create_dir_all(&config.canonical_secondary_path).map_err(|source| {
-        ProjectorError::CanonicalSecondaryDirectoryCreate {
-            path: config.canonical_secondary_path.clone(),
-            source,
-        }
+    zinder_store::store_directory::create_directory_all_durably(&config.canonical_secondary_path)
+        .map_err(|error| ProjectorError::CanonicalSecondaryDirectoryCreate {
+        path: error.path,
+        source: error.source,
     })?;
     let resources = SharedSecondaryResources::new(config.canonical_rocksdb_budget);
     let canonical = RocksDbCanonicalSecondary::open_ready_adopting_writer_schedule(
@@ -3900,6 +3899,55 @@ mod tests {
             super::open_canonical_secondary(&cfg, reorg_policy, &CancellationToken::new())?;
         assert!(opened.is_some());
         assert!(secondary_path.is_dir());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_canonical_secondary_syncs_newly_created_ancestor_directories()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestorePermissions(PathBuf);
+        impl Drop for RestorePermissions {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let temporary = TempDir::new()?;
+        let shared = temporary.path().join("shared");
+        std::fs::create_dir(&shared)?;
+        let _restore = RestorePermissions(shared.clone());
+        // Write and search without read lets `create_dir_all` create nested
+        // directories while denying the open needed to fsync `shared`.
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o300))?;
+        if std::fs::File::open(&shared).is_ok() {
+            // A privileged user ignores the mode, so EACCES cannot be triggered.
+            return Ok(());
+        }
+
+        let secondary_path = shared.join("nested").join("canonical-secondary");
+        let cfg = test_projector_config(
+            temporary.path().join("canonical"),
+            secondary_path,
+            shared.join("nested").join("wallet"),
+        )?;
+        let Err(error) = super::open_canonical_secondary(
+            &cfg,
+            CanonicalReorgPolicy::new(3)?,
+            &CancellationToken::new(),
+        ) else {
+            return Err("creating nested ancestors under an unsyncable parent must fail".into());
+        };
+        assert!(
+            matches!(
+                error,
+                ProjectorError::CanonicalSecondaryDirectoryCreate { ref path, ref source }
+                    if *path == shared && source.kind() == std::io::ErrorKind::PermissionDenied
+            ),
+            "{error}"
+        );
         Ok(())
     }
 

@@ -19,9 +19,9 @@ use crate::{
 };
 
 use super::{
-    CanonicalActivationSchedule, CanonicalEventFence, CanonicalSequenceCheckpoint,
-    CanonicalStoreBuildState, CanonicalStoreError, CanonicalStoreReadyEvidence,
-    RocksDbCanonicalBuilder, RocksDbCanonicalStore,
+    CanonicalActivationSchedule, CanonicalBuildLock, CanonicalEventFence,
+    CanonicalSequenceCheckpoint, CanonicalStoreBuildState, CanonicalStoreError,
+    CanonicalStoreReadyEvidence, RocksDbCanonicalBuilder, RocksDbCanonicalStore,
     block_load::{
         CanonicalBlockLoadEvidence, CanonicalTrustedFreshBlockEvidence,
         ConstructionTreeStateCheckpointPolicy, encode_block_position, read_persisted_tip_metadata,
@@ -107,6 +107,7 @@ pub struct ValidatedRocksDbCanonicalBuild {
     sealed_segments: Vec<SettledSegmentIndexEntry>,
     segment_cache: Arc<SettledSegmentReaderCache>,
     admitted_schema: AdmittedSchema,
+    _build_lock: CanonicalBuildLock,
 }
 
 /// Baseline input checked against one specific cold-validated canonical build.
@@ -139,6 +140,7 @@ struct PublicationContext {
     trusted_fresh_subtree_family_evidence: CanonicalConstructionFamilyEvidence,
     source_tip_checkpoint: zinder_core::CommitmentTreeCheckpoint,
     admitted_schema: AdmittedSchema,
+    build_lock: CanonicalBuildLock,
 }
 
 impl RocksDbCanonicalBuilder {
@@ -245,6 +247,7 @@ impl PublicationContext {
             trusted_fresh_subtree_family_evidence,
             source_tip_checkpoint,
             admitted_schema: builder.admitted_schema,
+            build_lock: builder.build_lock.clone(),
         })
     }
 
@@ -322,6 +325,7 @@ impl PublicationContext {
             sealed_segments,
             segment_cache,
             admitted_schema: self.admitted_schema,
+            _build_lock: self.build_lock,
         })
     }
 
@@ -404,6 +408,7 @@ impl PublicationContext {
             sealed_segments,
             segment_cache,
             admitted_schema: self.admitted_schema,
+            _build_lock: self.build_lock,
         })
     }
 

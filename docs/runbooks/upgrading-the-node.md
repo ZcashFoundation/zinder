@@ -16,7 +16,7 @@ Check the last block your node supports before you start a sync. A node can answ
 | [Zebra 8.0.0 and 8.0.1](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.1) | 3,777,123 |
 | [Zakura 1.10.0 to 1.10.2](https://github.com/zakura-core/zakura/releases/tag/v1.10.2) | 3,728,739 |
 
-Mainnet activated NU8 at block **3,685,000**. Zebra 7.3.0, Zebra 8.0.0-rc.1, and Zakura 1.9.x stop before that block, so they cannot follow Mainnet. Run Zebra 8.0.0 or later, or Zakura 1.10.0 or later. Zinder’s [certified versions](#before-you-start) are still Zebra 7.3.0 and Zakura 1.9.1, so test a newer node with your Zinder release on separate storage before directing wallets to it. When you need a working wallet connection without running a node, [use a public server](../reference/public-endpoints.md).
+Mainnet activated NU8 at block **3,685,000**. Zebra 7.3.0, Zebra 8.0.0-rc.1, and Zakura 1.9.x stop before that block and cannot follow the chain. Use the [certified versions](#before-you-start), Zebra 8.0.1 or Zakura 1.10.2. When you need a working wallet connection without running a node, [use a public server](../reference/public-endpoints.md).
 
 ## Public Testnet after NU8
 
@@ -24,14 +24,15 @@ Public Testnet activated NU8 at block **4,726,000**. Zebra 7.x and Zebra 8.0.0-r
 
 If your node finalized blocks on the wrong chain, follow the node’s recovery instructions first. Keep the old index separate. If the upgrade table changed at or below Zinder’s stored tip, [build a fresh index](initial-sync.md) from the corrected node.
 
-The [NU8 Regtest checks](testing.md#nu8-regtest-verification) use stable Zebra 8.0.0. Qualify your Zinder and node versions together before switching a public Testnet deployment. For wallet development, you can [use the public Testnet server](../reference/public-endpoints.md#hosts).
+The [NU8 Regtest checks](testing.md#nu8-regtest-verification) use the certified Zebra 8.0.1. Qualify your Zinder and node versions together before switching a public Testnet deployment. For wallet development, you can [use the public Testnet server](../reference/public-endpoints.md#hosts).
 
 ## Before you start
 
 - Run the same Zinder release across ingest, projector, query, compat, and Explorer.
-- Confirm in the release notes that your Zinder release decodes blocks for every upgrade the new node activates on your network. The certified node versions are **Zebra 7.3.0** and **Zakura 1.9.1**. Both predate NU8, which Mainnet and public Testnet have activated, so [choose a newer node](#check-mainnet-support) for those networks and qualify it first.
+- Confirm in the release notes that your Zinder release decodes blocks for every upgrade the new node activates on your network. The certified node versions are **Zebra 8.0.1** and **Zakura 1.10.2**. Both follow NU8 on Mainnet and Testnet. Zinder’s [NU8 Regtest checks](testing.md#nu8-regtest-verification) run against Zebra only.
 - Confirm the store's tip (`current_height` on ingest `/readyz`) is below any newly activated upgrade's activation height.
 - Upgrade Zakura before Mainnet passes the release's end-of-support height. Zakura halts once the chain tip passes that height. Check `end_of_support.last_supported_height` for the height and `end_of_support.remaining_blocks` for the blocks left.
+- Before you move Zebra 7.x to Zebra 8, stop the node and back up its `state/v29` directory. Zebra 8 moves the state to v30, and Zebra 7.x cannot read it afterwards. The [Zebra 8.0.0 release notes](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0) give the steps.
 - Before a Zakura state format upgrade, let the [non-finalized state backup](testing.md#regtest-through-nu7) catch up with the tip so your copy includes the most recent blocks.
   Then stop the node and copy or snapshot its whole state directory. Roll back only from that backup.
   If the upgrade moves the database to a new format path, an older release creates a fresh database at the old path and starts syncing from genesis without an error.

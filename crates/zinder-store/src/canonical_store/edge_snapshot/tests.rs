@@ -1,8 +1,20 @@
 use ring::{rand::SystemRandom, signature::KeyPair};
+use rust_rocksdb::IteratorMode;
 use zinder_core::{MempoolEvictionReason, Network, UnixTimestampMillis};
 
 use super::*;
-use crate::{MempoolEvent, MempoolEventHistoryRequest};
+use crate::{
+    ChainEventHistoryRequest, ChainEventStreamFamily, EventStreamStartPosition, MempoolEvent,
+    MempoolEventHistoryRequest, RocksDbCanonicalSecondary,
+    canonical_store::{
+        CanonicalLiveAppend, CanonicalLiveReplacement, CanonicalReplacementBlock,
+        control::{decode_store_control, encode_ready_store_control_with_revisions},
+        live_replacement_tests::replacement_block_with_retention,
+        mempool_lifecycle::{MEMPOOL_EVENT_RETENTION_FLOOR_KEY, MEMPOOL_EVENT_SEQUENCE_KEY},
+        publication::column_family,
+        rocksdb::{MEMPOOL_EVENT_COLUMN_FAMILY, STORE_CONTROL_KEY},
+    },
+};
 use zinder_testkit::{CanonicalBaseline, CanonicalWriterFixture, ChainFixture};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -1105,5 +1117,304 @@ fn store_identity_includes_light_client_proof_retention() -> TestResult {
             "snapshot {snapshot}, receiver {receiver}"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn edge_snapshot_restore_after_different_reorg_sequence_refuses_old_cursor() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (source_fixture, mut source) = admitted_source()?;
+    let source_path = source_fixture.canonical_primary_path().to_path_buf();
+    let activations = source
+        .network_upgrade_activations()
+        .ok_or("missing upgrade schedule")?
+        .clone();
+    let reorg_policy = source.reorg_policy();
+    let tip_4096 = source.event_fence().visible_tip();
+    let signing_key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+        .map_err(|_| "key generation failed")?;
+    let publisher =
+        Ed25519KeyPair::from_pkcs8(signing_key.as_ref()).map_err(|_| "key parsing failed")?;
+    let keys = [publisher.public_key().as_ref().try_into()?];
+    let key_file = root.path().join("signer.der");
+    fs::write(&key_file, signing_key.as_ref())?;
+    let bundle = root.path().join("bundle");
+    export_edge_snapshot(&mut source, &bundle, &key_file)?;
+
+    let target = root.path().join("restored");
+    let config = EdgeSnapshotStoreConfig {
+        activations: &activations,
+        raw_blob_retention: source.raw_blob_retention(),
+        light_client_proofs: source.light_client_proofs(),
+        reorg_policy,
+        required_first_available_height: BlockHeight::new(u32::MAX),
+        resource_budget: RocksDbResourceBudget::for_local_tests(),
+    };
+    prepare_bootstrapped_store(
+        EdgeSnapshotDestination::reserve(&target, false)?,
+        EdgeSnapshotBootstrap {
+            source: &bundle,
+            trusted_keys: &keys,
+            spot_check_blocks: DEFAULT_SPOT_CHECK_BLOCKS,
+        },
+        config,
+        |_| async { Ok::<_, EdgeSnapshotError>(()) },
+    )
+    .await?;
+
+    let source = follow_snapshot_reorgs(source, &activations, tip_4096, [0x71, 0x72], 1)?;
+    let restored = RocksDbCanonicalStore::open_ready(
+        &target,
+        &activations,
+        RawBlobRetention::None,
+        reorg_policy,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    let restored = follow_snapshot_reorgs(restored, &activations, tip_4096, [0x79, 0x78], 10)?;
+
+    let source_secondary = open_snapshot_secondary(
+        &source_path,
+        &root.path().join("src-sec"),
+        &activations,
+        reorg_policy,
+    )?;
+    let mut restored_secondary = open_snapshot_secondary(
+        &target,
+        &root.path().join("dst-sec"),
+        &activations,
+        reorg_policy,
+    )?;
+    assert_snapshot_cursor_replaced_and_resumes(
+        &source_secondary,
+        &mut restored_secondary,
+        restored,
+        tip_4096,
+        &activations,
+    )?;
+    drop(source);
+    Ok(())
+}
+
+fn assert_snapshot_cursor_replaced_and_resumes(
+    source_secondary: &RocksDbCanonicalSecondary,
+    restored_secondary: &mut RocksDbCanonicalSecondary,
+    restored: RocksDbCanonicalStore,
+    tip_4096: BlockId,
+    activations: &NetworkUpgradeActivations,
+) -> TestResult {
+    let source_point =
+        source_secondary.wallet_chain_event_resume_point(ChainEventStreamFamily::Visible)?;
+    let restored_point =
+        restored_secondary.wallet_chain_event_resume_point(ChainEventStreamFamily::Visible)?;
+    assert_eq!(source_point.through_block, restored_point.through_block);
+    assert_eq!(source_secondary.event_fence().chain_event_sequence(), 4);
+    assert_eq!(restored_secondary.event_fence().chain_event_sequence(), 4);
+    assert_ne!(
+        source_point.store_lineage_id,
+        restored_point.store_lineage_id
+    );
+
+    let history_error = restored_secondary
+        .wallet_chain_event_history(ChainEventHistoryRequest::new_for_family(
+            Some(&source_point.resume_cursor),
+            ChainEventStreamFamily::Visible,
+            NonZeroU32::MAX,
+        ))
+        .err()
+        .ok_or("pre-snapshot cursor must be refused")?;
+    assert!(matches!(
+        history_error,
+        CanonicalStoreError::CanonicalEventCursorStoreReplaced { .. }
+    ));
+    let start_error = restored_secondary
+        .resolve_wallet_chain_event_stream_start(
+            &EventStreamStartPosition::AfterCursor(source_point.resume_cursor),
+            ChainEventStreamFamily::Visible,
+        )
+        .err()
+        .ok_or("pre-snapshot cursor must not start a stream")?;
+    assert!(matches!(
+        start_error,
+        CanonicalStoreError::CanonicalEventCursorStoreReplaced { .. }
+    ));
+
+    let fence = restored.event_fence();
+    let (_restored, _) = restored.commit_live_append(
+        CanonicalLiveAppend::new(
+            fence,
+            replacement_block_with_retention(
+                BlockHeight::new(4098),
+                [0x88; 32],
+                [0x75; 32],
+                0x88,
+                RawBlobRetention::None,
+            )?,
+            Vec::new(),
+            tip_4096,
+            UnixTimestampMillis::new(100),
+        ),
+        activations,
+    )?;
+    restored_secondary.try_catch_up()?;
+    let delivered =
+        restored_secondary.wallet_chain_event_history(ChainEventHistoryRequest::new_for_family(
+            Some(&restored_point.resume_cursor),
+            ChainEventStreamFamily::Visible,
+            NonZeroU32::MAX,
+        ))?;
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].event_sequence, 5);
+    Ok(())
+}
+
+fn follow_snapshot_reorgs(
+    store: RocksDbCanonicalStore,
+    activations: &NetworkUpgradeActivations,
+    settled: BlockId,
+    intermediate_hashes: [u8; 2],
+    created_at_base: u64,
+) -> TestResult<RocksDbCanonicalStore> {
+    let parent = settled.hash.as_bytes();
+    let fence = store.event_fence();
+    let (store, _) = store.commit_live_append(
+        CanonicalLiveAppend::new(
+            fence,
+            replacement_block_with_retention(
+                BlockHeight::new(4097),
+                [intermediate_hashes[0]; 32],
+                parent,
+                intermediate_hashes[0],
+                RawBlobRetention::None,
+            )?,
+            Vec::new(),
+            settled,
+            UnixTimestampMillis::new(created_at_base),
+        ),
+        activations,
+    )?;
+    let fence = store.event_fence();
+    let (store, _) = store.commit_live_replacement(
+        CanonicalLiveReplacement::new(
+            fence,
+            vec![CanonicalReplacementBlock::new(
+                replacement_block_with_retention(
+                    BlockHeight::new(4097),
+                    [intermediate_hashes[1]; 32],
+                    parent,
+                    intermediate_hashes[1],
+                    RawBlobRetention::None,
+                )?,
+                Vec::new(),
+            )],
+            UnixTimestampMillis::new(created_at_base + 1),
+        ),
+        activations,
+    )?;
+    let fence = store.event_fence();
+    let (store, _) = store.commit_live_replacement(
+        CanonicalLiveReplacement::new(
+            fence,
+            vec![CanonicalReplacementBlock::new(
+                replacement_block_with_retention(
+                    BlockHeight::new(4097),
+                    [0x75; 32],
+                    parent,
+                    0x75,
+                    RawBlobRetention::None,
+                )?,
+                Vec::new(),
+            )],
+            UnixTimestampMillis::new(created_at_base + 2),
+        ),
+        activations,
+    )?;
+    Ok(store)
+}
+
+fn open_snapshot_secondary(
+    primary: &Path,
+    secondary: &Path,
+    activations: &NetworkUpgradeActivations,
+    reorg_policy: CanonicalReorgPolicy,
+) -> TestResult<RocksDbCanonicalSecondary> {
+    Ok(RocksDbCanonicalSecondary::open_ready(
+        primary,
+        secondary,
+        activations,
+        crate::CanonicalStoreRequirements::for_blob_retention(RawBlobRetention::None),
+        reorg_policy,
+        RocksDbResourceBudget::for_local_tests(),
+    )?)
+}
+
+#[tokio::test]
+async fn reservation_and_bootstrap_hold_canonical_build_lock_until_finished() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (_source_directory, mut source) = admitted_source()?;
+    let signing_key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+        .map_err(|_| "key generation failed")?;
+    let publisher =
+        Ed25519KeyPair::from_pkcs8(signing_key.as_ref()).map_err(|_| "key parsing failed")?;
+    let keys = [publisher.public_key().as_ref().try_into()?];
+    let bundle = root.path().join("bundle");
+    let key_file = root.path().join("signer.der");
+    fs::write(&key_file, signing_key.as_ref())?;
+    export_edge_snapshot(&mut source, &bundle, &key_file)?;
+    let activations = source
+        .network_upgrade_activations()
+        .ok_or("missing schedule")?
+        .clone();
+    let config = EdgeSnapshotStoreConfig {
+        activations: &activations,
+        raw_blob_retention: source.raw_blob_retention(),
+        light_client_proofs: source.light_client_proofs(),
+        reorg_policy: source.reorg_policy(),
+        required_first_available_height: BlockHeight::new(u32::MAX),
+        resource_budget: RocksDbResourceBudget::for_local_tests(),
+    };
+    let target = root.path().join("canonical");
+    let expected_lock = fs::canonicalize(root.path())?.join("canonical.build-lock");
+
+    // While another writer holds the destination lock, reserve must refuse
+    // before creating private staging or download directories.
+    let external_lock = CanonicalBuildLock::acquire(&target)?;
+    let refusal = EdgeSnapshotDestination::reserve(&target, true)
+        .err()
+        .ok_or("reserve must refuse while canonical build lock is held")?;
+    assert!(matches!(
+        &refusal,
+        EdgeSnapshotError::Store(CanonicalStoreError::BuildInProgress { lock_path, .. })
+            if lock_path == &expected_lock
+    ));
+    assert!(!root.path().join("canonical.bootstrap.staging").exists());
+    assert!(!root.path().join("canonical.bootstrap.download").exists());
+    drop(external_lock);
+
+    // Once reserve acquires the lock, it stays held through attestation and
+    // publication until prepare_bootstrapped_store drops the destination.
+    let destination = EdgeSnapshotDestination::reserve(&target, false)?;
+    let run = EdgeSnapshotBootstrap {
+        source: &bundle,
+        trusted_keys: &keys,
+        spot_check_blocks: DEFAULT_SPOT_CHECK_BLOCKS,
+    };
+    let attest_lock_path = expected_lock.clone();
+    let attest_target = target.clone();
+    prepare_bootstrapped_store(destination, run, config, move |_evidence| async move {
+        let during_attest = CanonicalBuildLock::acquire(&attest_target)
+            .err()
+            .ok_or_else(|| refused("build lock must stay held during snapshot attestation"))?;
+        assert!(matches!(
+            &during_attest,
+            CanonicalStoreError::BuildInProgress { lock_path, .. }
+                if lock_path == &attest_lock_path
+        ));
+        Ok::<_, EdgeSnapshotError>(())
+    })
+    .await?;
+
+    let reacquired = CanonicalBuildLock::acquire(&target)?;
+    assert_eq!(reacquired.lock_path(), expected_lock);
+    assert!(target.is_dir());
     Ok(())
 }
