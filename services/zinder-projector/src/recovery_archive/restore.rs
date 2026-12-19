@@ -492,6 +492,24 @@ mod tests {
                     .is_err()
             );
         }
+        let replayed_first = append_mempool_event(restored, 1)?;
+        let replayed_second = append_mempool_event(restored, 2)?;
+        assert_eq!(replayed_first.event_sequence, captured.event_sequence);
+        assert_eq!(replayed_second.event_sequence, later.event_sequence);
+        for cursor in [&captured.cursor, &later.cursor] {
+            assert!(matches!(
+                restored.mempool_event_history(MempoolEventHistoryRequest::with_default_limit(
+                    Some(cursor)
+                )),
+                Err(zinder_store::CanonicalStoreError::MempoolEventCursorInvalid { .. })
+            ));
+        }
+        assert_eq!(
+            restored.mempool_event_history(MempoolEventHistoryRequest::with_default_limit(
+                Some(&replayed_first.cursor)
+            ))?,
+            vec![replayed_second]
+        );
         Ok(())
     }
 
