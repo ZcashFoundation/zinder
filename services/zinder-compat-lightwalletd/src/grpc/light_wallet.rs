@@ -670,7 +670,10 @@ impl NodeBackedLightWallet {
                 let hash = read_block_hash_at_height(&reader, end).await?;
                 BlockId::new(end, hash)
             };
-            (start.map(|start_height| (start_height, end)), Some(end_block))
+            (
+                start.map(|start_height| (start_height, end)),
+                Some(end_block),
+            )
         } else {
             let range = script_history_bounds(&filter, &receiver, epoch.visible_tip_height)?;
             (Some(range), None)
@@ -685,12 +688,14 @@ impl NodeBackedLightWallet {
             let slot = self.slot.clone();
             let query = self.query.clone();
             let reads = self.reads.clone();
-            return Ok(Box::pin(futures_util::stream::once(async move {
-                verify_pq_end(&slot, &query, &reads, end, deadline)
-                    .await
-                    .map(|()| None)
-            })
-            .filter_map(|item| item.transpose())));
+            return Ok(Box::pin(
+                futures_util::stream::once(async move {
+                    verify_pq_end(&slot, &query, &reads, end, deadline)
+                        .await
+                        .map(|()| None)
+                })
+                .filter_map(Result::transpose),
+            ));
         };
         let permit = self
             .reads
@@ -724,7 +729,9 @@ impl NodeBackedLightWallet {
         })
         .await
         .map_err(|_| history_deadline_exceeded())??;
-        if history.page.as_slice().is_empty() && history.pending.is_empty() && history.pq_end.is_none()
+        if history.page.as_slice().is_empty()
+            && history.pending.is_empty()
+            && history.pq_end.is_none()
         {
             return Ok(Box::pin(stream::empty()));
         }
@@ -1424,8 +1431,7 @@ async fn read_block_hash_at_height(
     reader: &Arc<ServedCanonicalReader>,
     height: BlockHeight,
 ) -> Result<zinder_core::BlockHash, Status> {
-    let range = BlockHeightRange::new(height, height)
-        .map_err(|error| Status::invalid_argument(error.to_string()))?;
+    let range = BlockHeightRange::inclusive(height, height);
     let hashes = if reader.is_postgres() {
         reader.block_hashes_in_range(range).await
     } else {

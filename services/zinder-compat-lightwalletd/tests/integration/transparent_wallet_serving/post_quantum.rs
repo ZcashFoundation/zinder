@@ -1304,3 +1304,194 @@ async fn lightd_info_takes_post_quantum_address_support_from_the_refreshed_pair(
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn post_quantum_history_allows_floor_at_activation() -> Result<()> {
+    let (chain, address) = checkpointed_pq_history_fixture()?;
+    let unused = encode_post_quantum_lookup(Network::ZcashRegtest, 1, &[0x99; 32]);
+    let upgrades = Nu8RegtestChain::load()?
+        .activations()
+        .activations()
+        .iter()
+        .cloned()
+        .map(|upgrade| {
+            let height = if upgrade.name == "NU8" { 2 } else { 1 };
+            zinder_core::NetworkUpgradeActivation {
+                activation_height: BlockHeight::new(height),
+                ..upgrade
+            }
+        })
+        .collect();
+    let activations = NetworkUpgradeActivations::new(Network::ZcashRegtest, upgrades)?;
+
+    // floor == activation (height 2): retained range is permitted on both RPCs.
+    let mut at_activation_store = CanonicalWriterFixture::publish(
+        &CanonicalBaseline::new(&chain).with_history_floor(BlockHeight::new(1)),
+        &activations,
+    )?
+    .into_serving_store_fixture()?;
+    let at_activation_adapter = build_wallet_serving_adapter(&mut at_activation_store)?;
+    for rows in open_history(&at_activation_adapter, &address, 2, Some(3)).await? {
+        let heights = rows
+            .collect::<Result<Vec<_>, _>>()
+            .await?
+            .into_iter()
+            .map(|tx| tx.height)
+            .collect::<Vec<_>>();
+        assert_eq!(heights, [2, 3]);
+    }
+    for mut rows in open_history(&at_activation_adapter, &unused, 2, Some(3)).await? {
+        assert!(rows.next().await.is_none());
+    }
+    // start < floor still fails with FAILED_PRECONDITION / CANONICAL_HISTORY_UNAVAILABLE.
+    let excluded_filter = transparent_history_filter(address, 1, 3);
+    for status in [
+        at_activation_adapter
+            .get_taddress_transactions(Request::new(excluded_filter.clone()))
+            .await
+            .err()
+            .ok_or_else(|| eyre!("expected FAILED_PRECONDITION for start < floor"))?,
+        at_activation_adapter
+            .get_taddress_txids(Request::new(excluded_filter))
+            .await
+            .err()
+            .ok_or_else(|| eyre!("expected FAILED_PRECONDITION for txids start < floor"))?,
+    ] {
+        assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+        assert_eq!(
+            status
+                .get_error_details()
+                .error_info()
+                .map(|info| info.reason.as_str()),
+            Some("CANONICAL_HISTORY_UNAVAILABLE"),
+            "{status:?}"
+        );
+    }
+    Ok(())
+}
+
+fn writer_status_snapshot(
+    writer: &CanonicalWriterFixture,
+) -> Result<zinder_proto::v1::ingest::CanonicalWriterStatusResponse> {
+    let primary = writer.canonical_primary()?;
+    Ok(writer_status_for_fence(
+        primary.event_fence(),
+        Network::ZcashRegtest,
+        primary.network_upgrade_schedule(),
+    ))
+}
+
+async fn spawn_canonical_control_server(
+    initial: zinder_proto::v1::ingest::CanonicalWriterStatusResponse,
+) -> Result<(
+    Arc<parking_lot::Mutex<zinder_proto::v1::ingest::CanonicalWriterStatusResponse>>,
+    zinder_runtime::CanonicalWriterStatusClient,
+    tokio::task::JoinHandle<std::result::Result<(), tonic::transport::Error>>,
+)> {
+    let status_cell = Arc::new(parking_lot::Mutex::new(initial));
+    let control = MutableCanonicalControl {
+        status: Arc::clone(&status_cell),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(
+        Server::builder()
+            .add_service(CanonicalControlServer::new(control))
+            .serve_with_incoming(TcpListenerStream::new(listener)),
+    );
+    let client =
+        zinder_runtime::CanonicalWriterStatusClient::connect(&format!("http://{addr}"), None)
+            .await?;
+    Ok((status_cell, client, server))
+}
+
+#[tokio::test]
+async fn post_quantum_history_verifies_against_live_canonical_writer_when_wallet_pair_lags()
+-> Result<()> {
+    let (chain, address, _) = pq_history_completeness_fixture()?;
+    let activations = Nu8RegtestChain::load()?.activations().clone();
+    let mut writer = CanonicalWriterFixture::publish(
+        &CanonicalBaseline::new(&chain).through(BlockHeight::new(1)),
+        &activations,
+    )?;
+    writer.append_live_block(&chain)?;
+    let (status_cell, writer_client, server) =
+        spawn_canonical_control_server(writer_status_snapshot(&writer)?).await?;
+
+    let mut initial = writer.serving_store_fixture()?;
+    let (slot, updater) =
+        WalletServingPairSlot::with_updater(take_pair(&mut initial)?, EpochPinRetention::default());
+    let adapter = LightwalletdGrpcAdapter::from_admitted_compatibility_query(
+        WalletServingQuery::from_serving_pair_slot(slot),
+    )?
+    .with_canonical_writer_status(writer_client);
+
+    // Matching writer tip: default and explicit ends succeed.
+    for end in [None, Some(0), Some(2)] {
+        for rows in open_history(&adapter, &address, 2, end).await? {
+            let txs = rows.collect::<Result<Vec<_>, _>>().await?;
+            assert_eq!(txs.len(), 1);
+            assert_eq!(txs[0].height, 2);
+        }
+    }
+
+    // Writer advances to height 3 while the wallet pair lags at height 2.
+    writer.append_live_block(&chain)?;
+    *status_cell.lock() = writer_status_snapshot(&writer)?;
+    for end in [None, Some(0)] {
+        let filter = history_filter_with_end(address.clone(), 2, end);
+        assert_history_refused(&adapter, filter, Code::Unavailable).await?;
+    }
+    for rows in open_history(&adapter, &address, 2, Some(2)).await? {
+        let status = rows
+            .collect::<Result<Vec<_>, _>>()
+            .await
+            .err()
+            .ok_or_else(|| eyre!("unsettled end succeeded on lagging wallet pair"))?;
+        assert_eq!(status.code(), Code::Unavailable);
+    }
+    for rows in open_history(&adapter, &address, 1, Some(1)).await? {
+        let txs = rows.collect::<Result<Vec<_>, _>>().await?;
+        assert_eq!(txs.len(), 1);
+        assert_eq!(txs[0].height, 1);
+    }
+
+    // Publish height 3, then replace it while the wallet pair lags on old height 3.
+    let mut extended = writer.serving_store_fixture()?;
+    drop(updater.publish(take_pair(&mut extended)?)?);
+    let unused = encode_post_quantum_lookup(Network::ZcashRegtest, 1, &[0x99; 32]);
+    let empty = open_history(&adapter, &unused, 2, Some(3)).await?;
+    let mut partial = open_history(&adapter, &address, 2, Some(3)).await?;
+    for rows in &mut partial {
+        assert_eq!(rows.next().await.transpose()?.map(|tx| tx.height), Some(2));
+    }
+
+    let height = BlockHeight::new(3);
+    let fork = chain.fork_at(height)?.extend_blocks(1);
+    let hash = fork.tip_hash().ok_or_else(|| eyre!("missing fork tip"))?;
+    let coinbase = FixtureTransactionRows::coinbase(
+        TransactionId::from_bytes([0x74; 32]),
+        height,
+        hash,
+        vec![4],
+    );
+    writer.replace_live_blocks(&fork.with_transaction_rows(coinbase), height)?;
+    *status_cell.lock() = writer_status_snapshot(&writer)?;
+    for mut rows in empty {
+        assert_eq!(
+            first_stream_error(&mut rows).await?.code(),
+            Code::Unavailable
+        );
+        assert!(rows.next().await.is_none());
+    }
+    for rows in partial {
+        let status = rows.collect::<Result<Vec<_>, _>>().await.err();
+        assert_eq!(status.map(|error| error.code()), Some(Code::Unavailable));
+    }
+
+    status_cell.lock().fence = None;
+    let filter = history_filter_with_end(address, 2, Some(3));
+    assert_history_refused(&adapter, filter, Code::Unavailable).await?;
+    server.abort();
+    Ok(())
+}
