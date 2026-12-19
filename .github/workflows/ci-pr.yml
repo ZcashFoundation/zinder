@@ -744,6 +744,11 @@ jobs:
           cache-key: sdk
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Install Changie
+        uses: miniscruff/changie-action@3223cb29b92a0972dedc864ace3da01e04780ae4 # v3.0.1
+        with:
+          version: v1.26.0
+
       # Compare a pull request merge with its base branch, a push with its
       # previous tip on main (even for multi-commit pushes), and anything else
       # with its first parent.

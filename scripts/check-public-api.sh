@@ -4,7 +4,8 @@
 # cargo-semver-checks compares zinder-core, zinder-proto, and zinder-client
 # with BASE_REV as a minor release, so any breaking change fails. A break
 # passes only when the change declares it: a `.changes/unreleased/*.yaml`
-# fragment added or changed since BASE_REV sets `custom.Bump` to `major`.
+# fragment added or changed since BASE_REV sets `custom.Bump` to `major`,
+# parsed with Changie (pinned at v1.26.0, overridable via CHANGIE_BIN).
 #
 # Install the pinned tool with `scripts/install-ci-tool.sh cargo-semver-checks`.
 set -euo pipefail
@@ -29,320 +30,101 @@ env -u CARGO_TARGET_DIR cargo semver-checks --baseline-rev "$base_rev" --release
   -p zinder-core -p zinder-proto -p zinder-client || status=$?
 [[ "$status" -eq "$breaking_change_status" ]] || exit "$status"
 
+changie_bin="${CHANGIE_BIN:-changie}"
+if [[ -z "$changie_bin" ]] || ! command -v "$changie_bin" >/dev/null 2>&1; then
+  echo >&2 "check-public-api: changie is required to parse .changes/unreleased/*.yaml fragments (go install github.com/miniscruff/changie@v1.26.0, or set CHANGIE_BIN)."
+  exit 2
+fi
+
 declared="$(
-  python3 - "$base_rev" <<'PY'
-import re
+  python3 - "$base_rev" "$repo_root" "$changie_bin" <<'PY'
+import os
 import subprocess
 import sys
+import tempfile
 
-base_rev = sys.argv[1]
-BLOCK_HEADER_RE = re.compile(r"^[|>]([+-][1-9]?|[1-9][+-]?)?(?:\s+#.*|\s*)$")
-
-
-def line_indent(line):
-    return len(line) - len(line.lstrip(" "))
-
-
-def is_blank_or_comment(line):
-    stripped = line.lstrip(" ")
-    return not stripped or stripped.startswith("#")
-
-
-def strip_inline_comment(value):
-    for idx, ch in enumerate(value):
-        if ch == "#" and (idx == 0 or value[idx - 1].isspace()):
-            return value[:idx].rstrip()
-    return value.rstrip()
-
-
-def parse_quoted(lines, row, col):
-    quote = lines[row][col]
-    out = []
-    pos = col + 1
-    while row < len(lines):
-        line = lines[row]
-        while pos < len(line):
-            ch = line[pos]
-            if quote == "'" and ch == "'":
-                if pos + 1 < len(line) and line[pos + 1] == "'":
-                    out.append("'")
-                    pos += 2
-                    continue
-                return "".join(out), row, pos + 1
-            if quote == '"' and ch == "\\":
-                if pos + 1 < len(line):
-                    nxt = line[pos + 1]
-                    escapes = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\"}
-                    out.append(escapes.get(nxt, nxt))
-                    pos += 2
-                    continue
-                row += 1
-                pos = 0
-                break
-            if quote == '"' and ch == '"':
-                return "".join(out), row, pos + 1
-            out.append(ch)
-            pos += 1
-        else:
-            out.append("\n")
-            row += 1
-            pos = 0
-    return None, len(lines), 0
+base_rev, repo_root, changie_bin = sys.argv[1:4]
+STRIP_KEYS = {
+    "versionFormat",
+    "kindFormat",
+    "changeFormat",
+    "componentFormat",
+    "headerFormat",
+    "footerFormat",
+    "newlines",
+    "changesDir",
+    "unreleasedDir",
+}
+INSPECT_SUFFIX = [
+    "changesDir: .changes",
+    "unreleasedDir: unreleased",
+    "versionFormat: ''",
+    "kindFormat: ''",
+    "componentFormat: ''",
+    "headerFormat: ''",
+    "footerFormat: ''",
+    'changeFormat: \'ZINDER_BUMP|{{printf "%x" .Filename}}{{range $k, $v := .Custom}}|{{printf "%x" $k}}={{printf "%x" $v}}{{end}}\'',
+    "newlines: {}",
+]
 
 
-def parse_key_and_value(line):
-    stripped = line.lstrip(" ")
-    if stripped.startswith(("'", '"')):
-        key, end_row, end_col = parse_quoted([stripped], 0, 0)
-        if key is None or end_row != 0:
-            return None, None
-        rest = stripped[end_col:].lstrip(" ")
-        if not rest.startswith(":"):
-            return None, None
-        after = rest[1:]
-        if after and not after[0].isspace():
-            return None, None
-        return key, after.strip(" ")
-    match = re.match(r"^([^:#\s][^:]*?)\s*:(?:\s+(.*)|\s*)$", stripped)
-    if not match:
-        return None, None
-    return match.group(1), (match.group(2) or "").strip(" ")
+def build_inspect_config(raw_cfg):
+    out_lines = []
+    skip = False
+    for line in raw_cfg.splitlines():
+        if line and not line[0].isspace() and not line.lstrip().startswith("#"):
+            key = line.split(":", 1)[0].strip().strip("'\"")
+            skip = key in STRIP_KEYS
+        if not skip:
+            out_lines.append(line)
+    out_lines.extend(INSPECT_SUFFIX)
+    return "\n".join(out_lines) + "\n"
 
 
-def skip_block_scalar(lines, start_row, parent_indent, header):
-    ind_match = re.search(r"[1-9]", header)
-    content_indent = parent_indent + int(ind_match.group(0)) if ind_match else None
-    row = start_row + 1
-    while row < len(lines):
-        line = lines[row]
-        if not line.strip():
-            row += 1
-            continue
-        indent = line_indent(line)
-        if content_indent is None:
-            if indent <= parent_indent:
-                return row
-            content_indent = indent
-        elif indent < content_indent:
-            return row
-        row += 1
-    return row
-
-
-def skip_flow(lines, start_row, col, opener, closer):
-    depth = 0
-    row = start_row
-    pos = col
-    while row < len(lines):
-        line = lines[row]
-        while pos < len(line):
-            ch = line[pos]
-            if ch in ("'", '"'):
-                _, row, pos = parse_quoted(lines, row, pos)
-                if row >= len(lines):
-                    return row, 0
-                line = lines[row]
-                continue
-            if ch == "#" and (pos == 0 or line[pos - 1].isspace()):
-                break
-            if ch == opener:
-                depth += 1
-            elif ch == closer:
-                depth -= 1
-                if depth == 0:
-                    return row, pos + 1
-            pos += 1
-        row += 1
-        pos = 0
-    return len(lines), 0
-
-
-def consume_value(lines, row, parent_indent, rest):
-    if not rest or rest.startswith("#"):
-        next_row = row + 1
-        while next_row < len(lines):
-            if is_blank_or_comment(lines[next_row]):
-                next_row += 1
-                continue
-            if line_indent(lines[next_row]) <= parent_indent:
-                return None, next_row
-            next_row += 1
-        return None, next_row
-    if BLOCK_HEADER_RE.match(rest):
-        return None, skip_block_scalar(lines, row, parent_indent, rest)
-    if rest[0] in ("'", '"'):
-        col = len(lines[row]) - len(lines[row].lstrip(" "))
-        col = lines[row].index(":", col) + 1
-        while col < len(lines[row]) and lines[row][col].isspace():
-            col += 1
-        val, end_row, end_col = parse_quoted(lines, row, col)
-        if end_row < len(lines):
-            tail = lines[end_row][end_col:].lstrip(" ")
-            if tail and not tail.startswith("#"):
-                return None, end_row + 1
-        return val, end_row + 1
-    if rest[0] in ("{", "["):
-        col = lines[row].index(rest[0], lines[row].index(":"))
-        closer = "}" if rest[0] == "{" else "]"
-        end_row, _ = skip_flow(lines, row, col, rest[0], closer)
-        return None, end_row + 1
-    scalar = strip_inline_comment(rest)
-    next_row = row + 1
-    while next_row < len(lines):
-        if is_blank_or_comment(lines[next_row]):
-            next_row += 1
-            continue
-        if line_indent(lines[next_row]) <= parent_indent:
-            break
-        scalar = None
-        next_row += 1
-    return scalar, next_row
-
-
-def parse_flow_mapping_bump(lines, start_row, start_col):
-    end_row, end_col = skip_flow(lines, start_row, start_col, "{", "}")
-    if end_row >= len(lines):
-        return None, len(lines)
-    if end_row == start_row:
-        raw = lines[start_row][start_col + 1 : end_col - 1]
-    else:
-        parts = [lines[start_row][start_col + 1 :]]
-        parts.extend(lines[start_row + 1 : end_row])
-        parts.append(lines[end_row][: end_col - 1])
-        raw = "\n".join(parts)
-
-    # Split top-level comma-separated entries while respecting quotes and nested braces.
-    entries = []
-    buf = []
-    depth = 0
-    quote = None
-    i = 0
-    while i < len(raw):
-        ch = raw[i]
-        if quote is not None:
-            buf.append(ch)
-            if quote == "'" and ch == "'" and i + 1 < len(raw) and raw[i + 1] == "'":
-                buf.append("'")
-                i += 2
-                continue
-            if quote == '"' and ch == "\\" and i + 1 < len(raw):
-                buf.append(raw[i + 1])
-                i += 2
-                continue
-            if ch == quote:
-                quote = None
-        else:
-            if ch in ("'", '"'):
-                quote = ch
-                buf.append(ch)
-            elif ch == "#" and (i == 0 or raw[i - 1].isspace()):
-                while i < len(raw) and raw[i] != "\n":
-                    i += 1
-                continue
-            elif ch in ("{", "["):
-                depth += 1
-                buf.append(ch)
-            elif ch in ("}", "]"):
-                depth -= 1
-                buf.append(ch)
-            elif ch == "," and depth == 0:
-                entries.append("".join(buf))
-                buf = []
-                i += 1
-                continue
-            else:
-                buf.append(ch)
-        i += 1
-    if buf:
-        entries.append("".join(buf))
-
-    bumps = []
-    for entry in entries:
-        entry = entry.strip()
-        if not entry:
-            continue
-        key, rest = parse_key_and_value(entry)
-        if key != "Bump":
-            continue
-        if not rest or rest.startswith("#"):
-            bumps.append(None)
-        elif rest[0] in ("'", '"'):
-            val, r, c = parse_quoted([rest], 0, 0)
-            tail = rest[c:].lstrip(" ") if r == 0 else "invalid"
-            bumps.append(val if (r == 0 and (not tail or tail.startswith("#"))) else None)
-        elif rest[0] in ("{", "["):
-            bumps.append(None)
-        else:
-            bumps.append(strip_inline_comment(rest))
-    if len(bumps) != 1:
-        return None, end_row + 1
-    return bumps[0], end_row + 1
-
-
-def parse_custom_block_bump(lines, start_row, parent_indent):
-    row = start_row
-    custom_indent = None
-    bumps = []
-    while row < len(lines):
-        if is_blank_or_comment(lines[row]):
-            row += 1
-            continue
-        indent = line_indent(lines[row])
-        if indent <= parent_indent:
-            break
-        if custom_indent is None:
-            custom_indent = indent
-        elif indent != custom_indent:
-            return None, row
-        key, rest = parse_key_and_value(lines[row])
-        if key is None:
-            return None, row
-        val, next_row = consume_value(lines, row, custom_indent, rest)
-        if key == "Bump":
-            bumps.append(val)
-        row = next_row
-    if len(bumps) != 1:
-        return None, row
-    return bumps[0], row
-
-
-def parse_custom_bump(text):
-    text = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
-    lines = text.split("\n")
-    row = 0
-    started = False
-    custom_bumps = []
-    while row < len(lines):
-        line = lines[row]
-        if is_blank_or_comment(line):
-            row += 1
-            continue
-        stripped = line.strip()
-        if stripped == "---" and not started:
-            row += 1
-            continue
-        if stripped in ("---", "..."):
-            break
-        started = True
-        if line_indent(line) != 0:
-            return None
-        key, rest = parse_key_and_value(line)
-        if key is None:
-            return None
-        if key == "custom":
-            if not rest or rest.startswith("#"):
-                val, row = parse_custom_block_bump(lines, row + 1, 0)
-            elif rest.startswith("{"):
-                col = line.index("{", line.index(":"))
-                val, row = parse_flow_mapping_bump(lines, row, col)
-            else:
-                return None
-            custom_bumps.append(val)
-        else:
-            _, row = consume_value(lines, row, 0, rest)
-    if len(custom_bumps) != 1:
-        return None
-    return custom_bumps[0]
+def read_bump(yaml_text, inspect_cfg):
+    with tempfile.TemporaryDirectory() as td:
+        unreleased = os.path.join(td, ".changes", "unreleased")
+        os.makedirs(unreleased, exist_ok=True)
+        with open(os.path.join(unreleased, "fragment.yaml"), "w", encoding="utf-8") as fh:
+            fh.write(yaml_text)
+        cfg_path = os.path.join(td, "changie.yaml")
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(inspect_cfg)
+        env = dict(os.environ)
+        env["CHANGIE_CONFIG_PATH"] = cfg_path
+        proc = subprocess.run(
+            [changie_bin, "batch", "auto", "--dry-run", "--allow-no-changes=false"],
+            cwd=td,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            return False, None
+        matches = [
+            line for line in proc.stdout.splitlines() if line.startswith("ZINDER_BUMP|")
+        ]
+        if len(matches) != 1:
+            return False, None
+        parts = matches[0].split("|")
+        try:
+            filename = bytes.fromhex(parts[1]).decode("utf-8")
+        except (IndexError, ValueError, UnicodeDecodeError):
+            return False, None
+        if os.path.normpath(filename) != os.path.join(".changes", "unreleased", "fragment.yaml"):
+            return False, None
+        custom = {}
+        for item in parts[2:]:
+            if "=" not in item:
+                return False, None
+            k_hex, v_hex = item.split("=", 1)
+            try:
+                key = bytes.fromhex(k_hex).decode("utf-8")
+                val = bytes.fromhex(v_hex).decode("utf-8")
+            except (ValueError, UnicodeDecodeError):
+                return False, None
+            custom[key] = val
+        return True, custom.get("Bump")
 
 
 def git_read_file(rev, path):
@@ -355,6 +137,12 @@ def git_read_file(rev, path):
         return None
     return subprocess.check_output(["git", "show", f"{rev}:{path}"]).decode("utf-8")
 
+
+with open(os.path.join(repo_root, ".changie.yaml"), "r", encoding="utf-8") as fh:
+    head_cfg = build_inspect_config(fh.read())
+
+raw_base_cfg = git_read_file(base_rev, ".changie.yaml")
+base_cfg = build_inspect_config(raw_base_cfg) if raw_base_cfg is not None else head_cfg
 
 diff = subprocess.check_output(
     [
@@ -373,14 +161,19 @@ for raw_path in diff.split(b"\0"):
         continue
     fragment = raw_path.decode("utf-8")
     try:
-        with open(fragment, "r", encoding="utf-8") as fh:
+        with open(os.path.join(repo_root, fragment), "r", encoding="utf-8") as fh:
             head_text = fh.read()
     except OSError:
         continue
-    if parse_custom_bump(head_text) != "major":
+    head_ok, head_bump = read_bump(head_text, head_cfg)
+    if not head_ok or head_bump != "major":
         continue
     base_text = git_read_file(base_rev, fragment)
-    if base_text is None or parse_custom_bump(base_text) != "major":
+    if base_text is None:
+        print(fragment)
+        break
+    base_ok, base_bump = read_bump(base_text, base_cfg)
+    if base_ok and base_bump != "major":
         print(fragment)
         break
 PY

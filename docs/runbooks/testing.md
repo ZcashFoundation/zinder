@@ -140,7 +140,7 @@ changed signature, or a removed enum variant or public field. Install the
 pinned tool with `scripts/install-ci-tool.sh cargo-semver-checks`. A
 deliberate break passes only when the change declares it with a
 `.changes/unreleased/*.yaml` fragment, added or changed since `<base>`, whose
-`Bump` is `major`. The script then names that fragment and exits 0. The
+`Bump` is `major` (parsed with Changie). The script then names that fragment and exits 0. The
 `public SDK packages` job runs it against the first parent of the tested
 commit, which is the base branch on a pull request.
 
