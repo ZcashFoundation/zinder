@@ -60,9 +60,11 @@ With Zinder, you can [check a private lookup service](../runbooks/private-wallet
 
 ## Post-quantum addresses
 
-[Go lightwalletd](https://github.com/zcash/lightwalletd/releases/tag/v0.7.0), [Zaino](https://github.com/umbriel-sys/zaino/blob/zainod-0.12.0/docs/rpc_api.md#nu8-v7-transactions-and-pq-transparent-coins), [Zingod](https://github.com/zingolabs/zingod/releases/tag/v1.3.0), and [Zinder](post-quantum.md) support both compact post-quantum data and address queries. A particular server may offer just one. Go lightwalletd checks its node for address support, while Zingod checks which indexes are enabled.
+To [scan for payments](post-quantum.md) without revealing an address, check `GetLightdInfo.pqCompactSupport` and request `PQ_TRANSPARENT`. For a direct lookup, check `pqTransparentSupport` separately.
 
-For any server, check `GetLightdInfo`. Look for `pqCompactSupport` and request `PQ_TRANSPARENT` to scan a block range. Check `pqTransparentSupport` before sharing an address. [ztreamer’s source documentation](https://github.com/zcashlabs/ztreamer/blob/2f43358973aa4cc2b66e86bfe09238de4d82ec6b/README.md#protocol-compatibility) describes an optional compact mode that fetches this data from the node. Check whether your build includes it.
+- **Zinder** can answer from its local address index or forward lookups to a node that passes a support check. On [PostgreSQL](post-quantum.md#choose-a-server-setup), use a compact scan for post-quantum payments.
+- [Go lightwalletd](https://github.com/zcash/lightwalletd/releases/tag/v0.7.0) checks its node for address support. [Zingod](https://github.com/zingolabs/zingod/releases/tag/v1.3.0) checks which indexes are enabled. Both also serve compact data.
+- [Zaino](https://github.com/umbriel-sys/zaino/blob/zainod-0.12.0/docs/rpc_api.md#nu8-v7-transactions-and-pq-transparent-coins) supports both operations. [ztreamer](https://github.com/zcashlabs/ztreamer/blob/2f43358973aa4cc2b66e86bfe09238de4d82ec6b/README.md#protocol-compatibility) documents an optional compact mode that fetches the data from its node.
 
 ## Lightwalletd methods
 
@@ -74,13 +76,13 @@ Check the methods your wallet calls. For example, [Zingod](https://github.com/zi
 
 ## Choosing a node
 
-[Zebra](https://github.com/ZcashFoundation/zebra/blob/v8.0.0/book/src/user/lightwalletd.md#experimental-serving-light-clients-directly-from-zebra) has an experimental lightwalletd listener. For [Zakura](https://github.com/zakura-core/zakura/releases/tag/v1.10.0), pair the node with a wallet server. Check [Mainnet support](../runbooks/upgrading-the-node.md#check-mainnet-support) or [Testnet compatibility](../runbooks/upgrading-the-node.md#public-testnet-after-nu8) before you sync.
+[Zebra](https://github.com/ZcashFoundation/zebra/blob/v8.0.1/book/src/user/lightwalletd.md#experimental-serving-light-clients-directly-from-zebra) has an experimental lightwalletd listener. For [Zakura](https://github.com/zakura-core/zakura/releases/tag/v1.10.2), pair the node with a wallet server. Check [Mainnet support](../runbooks/upgrading-the-node.md#check-mainnet-support) or [Testnet compatibility](../runbooks/upgrading-the-node.md#public-testnet-after-nu8) before you sync.
 
 ### On a pruned validator
 
 To build from scratch, Zinder needs an archive node. Alternatively, start from a [signed snapshot](../runbooks/private-backups.md#verified-edge-snapshot-bootstrap-adr-0024) that Zinder checks against your node. [Zingod](https://github.com/zingolabs/zingod/blob/v1.3.0/book/src/operators/first-sync.md#index-snapshot) and [ztreamer](https://github.com/zcashlabs/ztreamer/blob/v0.3.1/README.md#remote) also support importing history.
 
-Before pruning, check [recovery requirements](../architecture/chain-ingestion.md#what-ingest-checks-before-it-writes). [Zakura with pruning and checkpoint sync](https://github.com/zakura-core/zakura/blob/v1.10.0/crates/zakura-state/src/config.rs#L224-L230) drops indexes that `light-wallet` needs for transparent lookups.
+Before pruning, check [recovery requirements](../architecture/chain-ingestion.md#what-ingest-checks-before-it-writes). [Zakura with pruning and checkpoint sync](https://github.com/zakura-core/zakura/blob/v1.10.2/crates/zakura-state/src/config.rs#L224-L230) drops indexes that `light-wallet` needs for transparent lookups.
 
 <a id="measured-mainnet-workload-behavior-zebra-710-height-3593347"></a>
 

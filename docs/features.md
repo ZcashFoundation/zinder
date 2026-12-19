@@ -21,7 +21,7 @@ With a block hash from an independent source, a wallet can [check the shielded p
 
 ## Post-quantum payments
 
-A wallet can [scan compact blocks for post-quantum payments](reference/post-quantum.md) without disclosing an address. If you want to look up a balance directly, check that the server supports address queries first.
+A wallet can [scan for post-quantum payments](reference/post-quantum.md) without sharing an address. For direct balance and history lookups, [check whether the server supports them](reference/post-quantum.md#choose-a-server-setup) before sending an address.
 
 <a id="deployment-flexibility"></a>
 <a id="packaging-options"></a>
@@ -40,7 +40,7 @@ A wallet can [scan compact blocks for post-quantum payments](reference/post-quan
 | `wallet` (default) | Lightwalletd, native chain and wallet APIs, and local transparent history | Native chain and wallet APIs only |
 | `explorer` | Everything in `wallet` plus explorer queries, analytics, and Cipherscan | A [subset of explorer queries](reference/integration-surfaces.md#explorer-and-analytics-backends) only |
 
-**Use RocksDB for `WalletIndex` in production.** The PostgreSQL `wallet` preset serves native queries, but its wallet index [hasn’t passed the performance checks](adrs/0004-storage-and-deployment-topologies.md#decision). For a shared lightwalletd service, choose `light-wallet`.
+**Use RocksDB for `WalletIndex` in production.** The PostgreSQL wallet index still needs performance testing. For a [shared lightwalletd service](runbooks/shared-index.md), choose `light-wallet`.
 
 <a id="built-for-reliability-and-verification"></a>
 
@@ -54,4 +54,4 @@ Without a working node, broadcasts and forwarded lookups stop. If the node can n
 
 ## Plan an upgrade
 
-Before taking a server offline, [inspect the store with the new binary](runbooks/upgrading-zinder.md). The plan tells you whether the binary accepts the schema and who needs to act if an upgrade is required.
+[Check the chain and wallet indexes](runbooks/upgrading-zinder.md) before taking a server offline. When you upgrade the chain index in place, payment apps can resume from their saved cursors as long as the events are still available.

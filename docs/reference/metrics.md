@@ -7,6 +7,8 @@ Each runtime serves metrics at `/metrics` on its operational endpoint,
 [Service operations](../architecture/service-operations.md#security-boundary)
 describes.
 
+For a supervised process, filter on the [role name](configuration.md#sections-by-runtime). For example, `zinder_supervisor_role_ready{role="wallet-projector"}` reports whether the wallet projector is ready. Its own [metrics](#zinder-wallet-projector) use underscores, as in `zinder_wallet_projector_following_stage_duration_seconds`.
+
 When you build dashboards, keep these conventions in mind.
 
 - Labels are closed sets. A label never carries a path, address, hash,
@@ -415,6 +417,8 @@ missing when the host does not expose its source.
 | `zinder_ingest_memory_pressure_ratio` | gauge | | Anonymous memory divided by `memory.high`, or `memory.max` when unset. |
 | `zinder_ingest_memory_current_pressure_ratio` | gauge | | `memory.current` divided by the same limit. |
 
+<a id="zinder-projector"></a>
+
 ## zinder-wallet-projector
 
 | Metric | Type | Labels | Meaning |
@@ -425,6 +429,8 @@ missing when the host does not expose its source.
 | `zinder_wallet_projector_wallet_transition_point_reads` | histogram | none | Durable point reads one applied wallet transition made against the wallet store. |
 | `zinder_wallet_projection_build_stage_duration_seconds` | histogram | `stage` | Wall time of each stage of a fresh wallet build, recorded once when the build publishes READY. The stages run in this order and do not overlap: `store_initialization`, `canonical_scan`, `outpoint_run_spill`, `outpoint_sort`, `outpoint_drain`, `primary_sst_write`, `address_index_run_spill`, `address_transaction_run_spill`, `secondary_address_derivation`, `reorg_undo_write`, `logical_evidence`, `row_load`, `flush_and_close`, `cold_reopen`, `cold_validation_family_readback`, `cold_validation_reorg_undo_readback`, and `ready_publication`. A `*_run_spill` stage is the time a sorter spent writing runs while records were still arriving, and `primary_sst_write` is the SST writer time inside `outpoint_drain`; each is taken out of the stage it ran inside. `outpoint_sort` is the outpoint sorter's final run flush and any merge passes that write runs. `secondary_address_derivation` is the wall time of deriving the address-unspent index, address balances, and address transaction history (sorting and draining their sorters). `reorg_undo_write` is always zero, because a fresh build writes its reorg-undo rows while publishing the live tail, inside `ready_publication`. With `wallet_projector.build.accumulator_hashing_workers` above 1, `canonical_scan` scans settled canonical replay chunks across that many workers, `outpoint_sort` flushes their sharded runs in parallel, `secondary_address_derivation` runs the address-index and address-transaction branches concurrently while splitting hashing threads between them, bulk `OrderedSstWriter` instances offload `SstFileWriter` writes and dual SHA-256 hashing behind bounded queued batches, and a drain waits at the end for the rows it handed to the hashing threads. `cold_validation_family_readback` is the wall time of the concurrent family scans: the address-index scan, and the primary output and address-transaction scans each split into up to `wallet_projector.build.accumulator_hashing_workers` hash-prefix key ranges. The sum is at most the build's total, and the rest is bookkeeping between stages. |
 | `zinder_wallet_projection_build_peak_temporary_file_bytes` | gauge | `sorter` | Highest temporary sort-run bytes one external sorter of a fresh wallet build held at once, set once when the build publishes READY. `sorter` is `outpoint`, `address_index`, or `address_transaction`. The `wallet_projection_construction_complete` [log event](#structured-logs) carries the same values. |
+
+<a id="zinder-query-and-zinder-compat-lightwalletd"></a>
 
 ## zinder-query and zinder-lightwalletd
 
@@ -629,6 +635,8 @@ every request.
 | `zinder_grpc_response_send_stalls_total` | counter | | Responses the listener abandoned because the transport held a piece of their data for 60 seconds, waiting for the client's window or for the connection to write the data ahead of it. The listener resets the response's HTTP/2 stream, or closes its HTTP/1.1 connection. |
 | `zinder_grpc_response_release_probes_total` | counter | | Times the listener probed an HTTP/2 stream's flow-control window before ending a response or waiting for its producer, either by wrapping a chunk of at most 4 KiB whole or by holding back the last byte of a larger chunk to send on its own. Counted when the listener prepares the probe; a stream reset first never finishes sending it. About one per response that ends after data, plus one per pause in a stream. |
 
+<a id="zinder-compat-lightwalletd"></a>
+
 ## zinder-lightwalletd
 
 | Metric | Type | Labels | Meaning |
@@ -648,6 +656,8 @@ every request.
 | `zinder_lightwalletd_block_range_reorg_endings_total` | counter | `cause` | Streams ended early by a reorg: `chain_replaced` or `tip_lowered`. Clients retry. |
 | `zinder_lightwalletd_light_wallet_refresh_failures_total` | counter | `cause` | Light-wallet mode: failed canonical-secondary refreshes, by readiness cause. |
 | `zinder_lightwalletd_light_wallet_candidate_prepared_total` | counter | `kind` | Light-wallet mode: candidate preparation attempts, `cold` for a newly opened canonical secondary, `recycled` for catching the drained retired generation's secondary up in place. Requests holding the retired generation delay refresh until they drain rather than incrementing `cold`; more than two `cold` means refreshes keep failing and discarding the retired secondary. |
+
+<a id="zinder-explorer"></a>
 
 ## zinder-explorer-query
 

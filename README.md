@@ -25,9 +25,7 @@ Your keys and shielded balance stay in your wallet. [What the server can see](do
 
 ## Run your own
 
-Before you [start a local wallet server](docs/runbooks/deploying.md#personal-node-compose) with `zinder serve`, check that your archive Zebra node is synced and [supports your network](docs/runbooks/upgrading-the-node.md#check-mainnet-support).
-
-**Check the Zebra image before starting a personal Compose server.** Release bundles through v0.44.0 pin Zebra 7.3.0, which stops after Mainnet block 3,676,768. [Choose a compatible node](docs/runbooks/upgrading-the-node.md#check-mainnet-support).
+[Run a personal wallet server](docs/runbooks/deploying.md#personal-node-compose) with Docker Compose to start Zebra and Zinder together, or point Zinder at a synced archive node. Check [which nodes can follow your network](docs/runbooks/upgrading-the-node.md#check-mainnet-support) before starting a sync.
 
 The `zinder` binary and [container image](deploy/README.md) both offer three presets on RocksDB.
 
@@ -40,7 +38,7 @@ The `zinder` binary and [container image](deploy/README.md) both offer three pre
 [Run your own server](docs/runbooks/deploying.md) for native or explorer APIs. If you need full blocks and transaction bodies locally, choose `--full-blocks` before the first sync to avoid rebuilding the index later.
 
 > [!WARNING]
-> **Zinder is in alpha.** Pin an exact release and check the [release notes](https://github.com/ZcashFoundation/zinder/releases) for each intervening version before upgrading. An upgrade can change APIs or require a new index.
+> Pin an exact release. Before upgrading, check the [release notes](https://github.com/ZcashFoundation/zinder/releases) for client changes and [inspect your stores](docs/runbooks/upgrading-zinder.md) with the new binary.
 
 ## Build with Zinder
 

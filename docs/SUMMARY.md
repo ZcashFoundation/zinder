@@ -20,7 +20,7 @@
 - [Wallets, payments, and explorers](use-cases.md)
 - [Choose a client API](reference/integration-surfaces.md)
   - [Generate client bindings](reference/generating-bindings.md)
-  - [Lightwalletd compatibility](reference/lightwalletd-compatibility.md)
+- [Lightwalletd compatibility](reference/lightwalletd-compatibility.md)
 - [Verify a shielded scan](reference/verified-scans.md)
 - [Post-quantum payments](reference/post-quantum.md)
 - [Native wallet queries](architecture/wallet-data-plane.md)
@@ -37,6 +37,9 @@
 - [Initial sync](runbooks/initial-sync.md)
   - [Tune resources](runbooks/bulk-catchup-resource-tuning.md)
 - [Expose a server over TLS](runbooks/exposing-over-tls.md)
+
+# Maintain a server
+
 - [Check readiness and status](reference/readiness.md)
   - [Metrics and logs](reference/metrics.md)
   - [Service operations](architecture/service-operations.md)

@@ -2340,14 +2340,14 @@ The canonical construction manifest keeps the column families the store was
 built with. Admission accepts the family set of any schema in this binary's
 chain of steps there, and requires the current set in the database itself.
 
-**PostgreSQL.** The schema owner runs `zinder migrate apply` (or
-[`deploy/kubernetes/postgres-migrate-job.yaml`](../../deploy/kubernetes/postgres-migrate-job.yaml))
-with `storage.postgres.migrate_url` or `migrate_url_path`. It initializes empty
-canonical and wallet schemas, then upgrades the canonical store first and, in a
-deployment that
-[keeps a wallet on PostgreSQL](#inspecting-with-zinder-migrate), the wallet
-schema, and prints one line for each. Writers and the projector run no DDL and
-wait on `STORE_UNINITIALIZED` until initialization finishes. Every upgrade transaction assumes the role
+**PostgreSQL.** The [schema owner](../runbooks/shared-index.md#initialize-postgresql-as-the-schema-owner)
+runs `zinder migrate apply` with `storage.postgres.migrate_url` or
+`migrate_url_path`. It initializes or upgrades the canonical schema first.
+With the `wallet` preset it then does the same for the wallet schema,
+printing a separate result for each. The writer and projector wait for the
+owner when a schema is uninitialized.
+
+Every upgrade transaction assumes the role
 that owns that schema's `store_header_v1`, so the migrate role is a member of
 the canonical owner role and, in such a deployment, of the wallet's
 `SchemaOwner`. Every transaction also turns `row_security` off for itself. A
@@ -2399,7 +2399,7 @@ the upgraded schema.
 Runtimes of the new release that start before or during a step wait and
 continue when it finishes. On the wallet schema, the projector reports
 `storage_unavailable`, logs `postgres_wallet_schema_waiting` with
-`MIGRATION_REQUIRED` or `MIGRATION_IN_PROGRESS`, and looks again every
+`STORE_UNINITIALIZED`, `MIGRATION_REQUIRED`, or `MIGRATION_IN_PROGRESS`, and looks again every
 second. The query and lightwalletd readers stay unready and retry the same
 way they wait for a wallet that is still building. No runtime exits, and
 none asks for a new schema name. `zinder index` and `zinder serve` pass `migrate_url*` to no role, and
@@ -2417,31 +2417,25 @@ adds `rehearsal_settled_block`, a copy of `settled_block_hash`.
 
 ### Inspecting with `zinder migrate`
 
-`zinder migrate status` and `zinder migrate plan` print this decision in the
-inspector role: for the canonical store, and also for the wallet store in a
-deployment that keeps a wallet (`wallet` or `explorer` on RocksDB; `wallet` on
-PostgreSQL). Every `zinder` binary includes them, and the release archive check
-fails one that does not.
+Use `zinder migrate status` for the schema decision and `zinder migrate plan`
+for the work it requires. Both commands inspect the chain index first and
+then the wallet index when the preset uses one.
 
 ```bash
 zinder migrate status --json --config zinder.toml
 zinder migrate plan --data-dir /var/lib/zinder
 ```
 
-Both commands load configuration the same way as `zinder index`: `--config`,
-then `ZINDER_*` variables, then `--data-dir`. They need `network.name` and the
-store location, and nothing else.
+Set the network and store location as you would for `zinder index`.
+Environment variables override `--config`, and `--data-dir` overrides
+the configured data directory.
 
-All three `zinder migrate` commands decide whether the deployment keeps a
-wallet as the supervisor does. The profile is `--preset`, else
-`deployment.preset`, else `wallet`: on PostgreSQL only the `wallet` profile
-runs the projector and reads the wallet schema, and on RocksDB the `wallet` and
-`explorer` profiles keep a local wallet. Under `light-wallet` (or `explorer`
-on PostgreSQL), no command resolves `wallet.path` or `wallet.postgres.*`,
-connects to the wallet schema, reads the wallet header file, or reports it, so
-on PostgreSQL the canonical schema may carry any name, including the wallet
-schema's default, and the migrate role needs only the canonical owner role.
-Pass `--preset` wherever `zinder index` gets it.
+Pass the same `--preset` as the writer. All three commands use
+`deployment.preset` if you omit the flag and default to `wallet` if neither
+is set. On RocksDB, `wallet` and `explorer` keep a wallet index. On
+PostgreSQL, only `wallet` does. Other presets skip the wallet settings and
+store entirely, so the PostgreSQL owner needs access only to the canonical
+schema in those deployments.
 
 - On RocksDB they inspect `storage.path`, or `<data_dir>/canonical`, through
   `RocksDbCanonicalStore::observe_schema`, which reads the
@@ -2702,9 +2696,9 @@ empty location that this candidate binary needs:
   empty. A wallet store uses `wallet.path` or the `wallet` subdirectory
   instead.
 
-The line also says that the existing store stays untouched. An empty PostgreSQL schema reports the 1.x initialization by the
-schema owner, and the text says that the owner runs nothing yet, because the
-PostgreSQL writer still provisions an empty schema itself.
+The existing store stays untouched. For an empty PostgreSQL schema,
+[run the owner step](../runbooks/shared-index.md#initialize-postgresql-as-the-schema-owner)
+before starting the writer.
 
 ## Checkpoints
 
@@ -2719,19 +2713,18 @@ With `storage.engine = "postgres"`, the `zinder-postgres` crate stores
 canonical and mempool data in PostgreSQL, and settled segments in the
 deployment's `SegmentBlobStore`. One fenced `zinder index` writer commits, and
 stateless readers serve from the database and the segment store.
-The `wallet` preset also reads a [wallet projection](#postgresql-wallet-projection). The store's
-[header](#postgresql-runtime-admission) decides whether a role opens it.
+The `wallet` preset also reads a [wallet projection](#postgresql-wallet-projection). Each role checks the
+[header and migration history](#postgresql-runtime-admission) before opening the store.
 The required `canonical_writer_reorg_halt` table keeps a deep-fork halt
 across a writer restart or lease takeover. A missing table refuses the open.
 The schema owner grants the writer `SELECT`, `INSERT`, and `UPDATE` on this
 table and grants each reader `SELECT`.
 
-Constructing a store creates its tables, header, and ledger when the schema
-is missing or empty. `render_schema_ddl` gives an operator the same
-statements to run as the schema owner, so the writer role needs no `CREATE`
-privilege. The statements fail on a schema that already has any of the
-tables, so an existing store never gains a header. Opening a constructed
-store runs no DDL.
+For a missing or empty schema, `zinder migrate apply` creates the tables,
+header, and migration ledger in one transaction. The schema owner then
+[grants access](../runbooks/shared-index.md#grant-access-to-the-index).
+Runtime roles need no `CREATE` privilege. They never add a header to an
+existing store.
 
 If an existing store lacks a header, Zinder returns `REBUILD_REQUIRED`.
 Build the canonical store and each dependent projection in fresh PostgreSQL
@@ -3060,16 +3053,13 @@ unreadable journal.
 
 #### PostgreSQL runtime admission
 
-The canonical builder, writer, reader, and readiness probe admit a store by
-its header alone. Construction first creates the schema when inspection
-reports it empty, and the transaction that creates it checks again that it
-is. No other open runs DDL, and no runtime role changes the header or the
-ledger.
+The canonical builder, writer, reader, and readiness probe check the store
+header against its migration ledger. If the ledger records completed steps,
+they must form a consistent history ending at the schema and compatibility
+floor in the header. Only the owner can initialize or migrate the schema.
 
-Both roles use the inspection above, with its pinned `search_path`,
-`row_security` off, quoted schema, `ONLY` reads, and relation-binding
-proofs, and assess its observation with the shared decision. Only
-`Disposition::Open` continues. A refusal returns
+The checks use the pinned `search_path`, `row_security` off, quoted schema,
+`ONLY` reads, and relation checks described above. Only `Disposition::Open` continues. A refusal returns
 `PostgresStoreError::SchemaAdmissionRefused` with its `RefusalReason`; a
 wait, such as an unfinished step, returns
 `PostgresStoreError::SchemaAdmissionWait` with its reason code. Either
@@ -3150,8 +3140,8 @@ transaction of an open or a refresh. The steps run in this order:
 A read of a retained `PostgresCanonicalSnapshot` does not repeat the
 inspection, which takes some twenty round trips. It checks, in the database
 snapshot it reads from, that the header is exactly the one its snapshot was
-issued on, that no ledger step is unfinished or goes past that header, and
-that the header and the ledger are ordinary tables without row-level
+issued on, that the finished steps agree with the header, that no step
+is unfinished, and that both tables are ordinary tables without row-level
 security, which could hide a step. The check takes the same `ACCESS SHARE` lock before that database
 snapshot. A single-statement read carries the check in its own statement,
 and a multi-statement read runs it before any other. When the check does not
@@ -3517,15 +3507,15 @@ Every open,
 every reader refresh, and every build start admits the header and the ledger
 in the same transaction that then reads `wallet_control`. A projector's claim
 of `wallet_writer_fence` admits them again in the claiming transaction.
-One query decides the common case, and only while both are ordinary tables
-without row-level security, as for a
-[retained canonical snapshot](#postgresql-runtime-admission). On
-any other wallet the full inspection decides with `row_security` off, so a
-policy that would hide an unfinished step from the projector or a reader
-fails its open and its claim instead. A missing or empty schema is a
-wallet that is yet to be built: the projector creates it, and readers wait. A
-schema that `SchemaOwner` created in advance needs no DDL from the projector,
-which also checks that every table in `WALLET_REQUIRED_TABLES` exists.
+One query checks the header and the entire migration history when both
+tables are ordinary tables without row-level security, as for a
+[retained canonical snapshot](#postgresql-runtime-admission). Otherwise,
+full inspection runs with `row_security` off. A policy that would hide
+a step causes the check to fail.
+
+For a missing or empty wallet schema, the projector waits for the owner
+to run `zinder migrate apply --preset wallet`. The projector checks for every
+table in `WALLET_REQUIRED_TABLES` before building the projection.
 
 A wallet at an earlier schema that this release's steps start at, or with an
 unfinished step, waits for the schema owner, as

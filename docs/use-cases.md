@@ -38,7 +38,9 @@ To check whether one payment was mined, [look up its status](architecture/wallet
 
 To track many deposits, [request a snapshot and cursor together](architecture/chain-events.md#start-from-a-snapshot). Import payments through the snapshot’s last block, then resume from the cursor to catch blocks that arrived during the import.
 
-If a fork replaces the block containing a deposit, [undo the credit and check the replacement blocks](architecture/chain-events.md#event-contents). The same transaction may appear again. Save each cursor with the update it represents so you can resume after a disconnect. If the cursor expires, [start from a new snapshot](architecture/chain-events.md#resume-with-a-cursor).
+If a fork replaces the block containing a deposit, [undo the credit and check the replacement blocks](architecture/chain-events.md#event-contents). The same transaction may appear again. Save each cursor with the update it represents so you can resume after a disconnect.
+
+If the cursor [expires](architecture/chain-events.md#resume-with-a-cursor) or the server returns [`STORE_REPLACED`](runbooks/private-backups.md#resume-clients-after-a-restore), rebuild your payment history from a fresh snapshot and its matching cursor.
 
 For transparent deposits, [check unspent outputs](architecture/wallet-data-plane.md#transparent-address-data) or [find which transaction spent an output](architecture/wallet-data-plane.md#outpoint-spend-status). For shielded deposits, scan compact blocks with your own viewing keys.
 

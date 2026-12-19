@@ -109,6 +109,8 @@ Clients reach `<service>.railway.internal:9067` and `:9102` over Railway private
 
 ## Deploy on Kubernetes (`StatefulSet`)
 
+The StatefulSet keeps RocksDB on one volume. For a shared PostgreSQL index, start with the [schema owner Job](shared-index.md#initialize-postgresql-as-the-schema-owner).
+
 Check the image before applying the example. Replace its tag with a [release](https://github.com/ZcashFoundation/zinder/releases) that understands the active network upgrade, and [check the node](upgrading-the-node.md).
 
 [deploy/kubernetes/statefulset.yaml](../../deploy/kubernetes/statefulset.yaml) packages the single-volume `zinder serve` pattern as a single-replica Kubernetes `StatefulSet` (`replicas: 1`) with a `zinder-config` `ConfigMap` and one headless `Service`. Create the `zinder-node-cookie` `Secret` before you apply it. The pod mounts it at `/var/run/auth`, so it needs a `.cookie` key that holds your node's cookie. The manifest also sets:

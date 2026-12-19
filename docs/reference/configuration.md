@@ -6,28 +6,26 @@ Use `zinder serve --print-config` to check which settings Zinder will use before
 
 For a working example, start with [one RocksDB host](../runbooks/deploying.md#personal-node-compose) or [a shared PostgreSQL index](../runbooks/shared-index.md). The settings below cover a RocksDB wallet deployment.
 
-| Setting | Runtimes | Value |
+| TOML setting | Environment variable | What to set |
 | --- | --- | --- |
-| `deployment.preset` | ingest, projector, query, compat | [Choose a preset](#deployment-profiles) for your clients. The default is `wallet`. |
-| `network.name` | all | `zcash-mainnet`, `zcash-testnet`, or `zcash-regtest` |
-| `node.json_rpc_addr` | ingest; query and compat to broadcast and serve lean-mode transaction bytes | JSON-RPC URL of a Zebra or Zakura node. Building a store needs an archive node; a pruned node can follow an existing store. See [The node sections](#the-node-sections). |
-| `node.auth.method` | wherever `[node]` is set | `cookie`, with a cookie file in `node.auth.path`; or `basic`, with `node.auth.username` and `node.auth.password` |
-| `ingest.source` | ingest | `"zebra-json-rpc"` (default) or `"zebra-indexer-grpc"` (binary block fetch; requires `node.indexer_grpc_addr`). See [Block fetch and mempool streaming](#block-fetch-and-mempool-streaming). |
-| `storage.path` | ingest, projector, query, compat, explorer | Canonical store directory |
-| `wallet.path` | projector, query, compat | Wallet store directory |
-| `storage.secondary_path`, `wallet.secondary_path` | projector, query, compat, explorer | A directory for each process, never shared (`wallet.secondary_path` applies to `query` and `compat`) |
-| `ingest_control.bearer_token_path` | ingest, projector, query, compat | File holding a shared secret. Ingest requires it when `ingest_control.listen_addr` is not a loopback address. |
-| `security.allow_public_bind` | plaintext listeners bound to `0.0.0.0`, `::`, or a public address | `true` on a network that restricts access to your proxy |
+| `deployment.preset` | `ZINDER_DEPLOYMENT__PRESET` | [Choose a preset](#deployment-profiles) or pass `--preset`. The default is `wallet`. |
+| `network.name` | `ZINDER_NETWORK__NAME` | `zcash-mainnet`, `zcash-testnet`, or `zcash-regtest` |
+| `node.json_rpc_addr` | `ZINDER_NODE__JSON_RPC_ADDR` | JSON-RPC URL of the [archive node](#the-node-sections) that supplies the blocks |
+| `node.auth.method` | `ZINDER_NODE__AUTH__METHOD` | For `cookie`, set `node.auth.path`. For `basic`, set `node.auth.username` and `node.auth.password`. |
+| `storage.data_dir` | `ZINDER_STORAGE__DATA_DIR` | Base directory for the stores. You can also pass `--data-dir`. |
+| `ops.listen_addr` | `ZINDER_OPS__LISTEN_ADDR` | Private address for [health checks and metrics](readiness.md). For `zinder serve` the default is `127.0.0.1:9108`. |
 
 You can configure a server entirely through `ZINDER_*` environment variables. If you prefer a TOML file, pass `--config <path>`. Several processes can use the same file, and each reads the sections it needs.
 
 Every standalone listener binds to loopback by default. The [security boundary](../architecture/service-operations.md#security-boundary) explains which addresses `security.allow_public_bind` admits and when to use an edge proxy.
 
-The unified `ghcr.io/zcashfoundation/zinder` OCI image runs `zinder serve` (or `zinder index` in [deploy/docker-compose.yml](../../deploy/docker-compose.yml)) without a baked-in `/etc/zinder/config.toml`. Compose configures public container listeners on `[::]` with `ZINDER_SECURITY__ALLOW_PUBLIC_BIND=true` and publishes loopback host ports for `:9108` (`zinder serve` ops), `:9105` (`zinder index` ops), `:9102` (`ChainIndex` and `WalletIndex`), `:9067` (`CompactTxStreamer`), `:9068` (`ExplorerQuery`, `explorer` preset), and `:9070` (Cipherscan REST, `explorer` preset), while `ingest_control.listen_addr` keeps its loopback default (see [Integration surfaces](integration-surfaces.md#endpoints)).
+With [two-container Compose](../runbooks/deploying.md#processes-and-canonical-ports), the containers listen on `[::]` and publish ports only on the host’s loopback interface. Keep the ingest control port private. Give each RocksDB reader its own secondary directory if you [set paths explicitly](#environment-variables).
 
-## Deployment profiles
+<a id="deployment-profiles"></a>
 
-Pass `--preset` to `zinder serve` or `zinder index`, or set `deployment.preset` on each runtime. Use the same preset for the writer and its readers. If an explicit setting conflicts with the preset, Zinder refuses to start. `--print-config` shows the profile and omits the values it supplies.
+## Deployment presets
+
+Pass `--preset` to `zinder serve` or `zinder index`, or set `deployment.preset` on each runtime. Use the same preset for the writer and its readers. If an explicit setting conflicts with the preset, Zinder refuses to start. `--print-config` shows the preset and omits the values it supplies.
 
 | Preset | Roles on RocksDB |
 | --- | --- |
@@ -72,7 +70,9 @@ Equihash solution before database overhead and compression.
 
 For [authenticated scans](verified-scans.md), enable both proofs and full blocks before the first sync.
 
-## Light-wallet profile
+<a id="light-wallet-profile"></a>
+
+## Light-wallet preset
 
 Use `--preset light-wallet` or set `ZINDER_DEPLOYMENT__PRESET=light-wallet`. Configure the same network and a single archive node with transparent address indexes.
 
@@ -80,7 +80,7 @@ Use `--preset light-wallet` or set `ZINDER_DEPLOYMENT__PRESET=light-wallet`. Con
 
 With `lightwalletd.serving = "light-wallet"` on RocksDB, the compatibility server also asks `[node]` at startup and every 60 seconds whether it answers post-quantum address lookups, with one `getaddressbalance` call. The interval is fixed. Wallet serving and PostgreSQL deployments send no probe. The [probe counter and log event](metrics.md#zinder-lightwalletd) show the node's answer. See [Post-quantum addresses](lightwalletd-compatibility.md#post-quantum-addresses).
 
-**PostgreSQL.** [Start the writer and readers](../runbooks/shared-index.md) with the same database schema and segment store. Give the writer `storage.postgres.write_url` and the readers `storage.postgres.read_url`. Omit local store paths and `ingest_control` settings. The native `ChainIndex` reader rejects `ingest_control` settings.
+**PostgreSQL.** Have the schema owner [initialize the database and grant access](../runbooks/shared-index.md#initialize-postgresql-as-the-schema-owner). Point the writer and readers at the same schema and segment store. Give the writer `storage.postgres.write_url` and the readers `storage.postgres.read_url`. Omit local store paths and `ingest_control` settings. The native `ChainIndex` reader rejects `ingest_control` settings.
 
 Both PostgreSQL readers need the same reorg window as the store. With `zinder serve`, `query.reorg_window_blocks` defaults to `lightwalletd.reorg_window_blocks`. With `zinder run query`, it defaults to 1000.
 
@@ -97,28 +97,31 @@ Every binary merges four layers. Each layer overrides the one before it:
 
 An environment variable name is `ZINDER_` followed by the TOML path in uppercase, with `__` between levels. A single `_` stays inside a key. For example, `ingest.follow.poll_interval_ms` becomes `ZINDER_INGEST__FOLLOW__POLL_INTERVAL_MS`.
 
-The loader enforces these rules:
+Run `zinder config validate` with the environment, file, and flags you plan to use. It checks the active roles without opening stores. Unknown sections and fields fail validation even for inactive roles. Remove blank environment values and `[REDACTED]` placeholders. For settings that allow it, use `none` to disable a default, such as `ops.listen_addr`.
 
-- Every runtime and the unified `zinder` supervisor deserialize into one strict typed `ZinderConfig` schema covering these sections (`deployment`, `observability`, `network`, `ops`, `security`, `storage`, `wallet`, `node`, `node_fallbacks`, `retention`, `ingest_control`, `projector_control`, `ingest`, `projector`, `query`, `compat`, `explorer`, `materializer`, `cipherscan`). Unknown sections, unknown fields, and typos fail startup even in inactive roles' sections. Empty or whitespace-only environment values and literal `[REDACTED]` placeholders fail closed; use `"none"` to opt out of a default-enabled toggle such as `ops.listen_addr`. For a rejected variable, the error names it and suggests a correction.
-- Cross-field rules are checked before storage opens or a listener binds.
-- `--print-config` prints the merged configuration as TOML without opening storage, creating persisted state on disk, or binding. Passwords, inline cookies, inline TLS PEMs (`*_pem`), and inline bearer tokens (`bearer_token`, `checkpoint_bearer_token`) are redacted.
-- `ZINDER_TEST_*` variables never reach the loader. They are test-only knobs.
-- `RUST_LOG` sets the log filter and has no TOML field. Unset or blank means `info`. A value that does not parse fails startup.
-- Every binary directly accepts both `*_path` and inline (`*_pem`, `bearer_token`) credentials natively, and derives unset canonical/wallet/explorer storage paths from `storage.data_dir` (defaulting to `/var/lib/zinder` when neither `storage.data_dir` nor explicit storage paths are overridden). See [single-volume deployment](../runbooks/deploying-single-volume.md).
+- `--print-config` prints the merged TOML without opening a store or listener. It redacts passwords, inline cookies, TLS credentials, and bearer tokens.
+- `ZINDER_TEST_*` variables are reserved for tests. Use `RUST_LOG` to set a log filter. It defaults to `info` when blank or unset.
+- Zinder derives unset paths from `storage.data_dir`, which defaults to `/var/lib/zinder`. See [single-volume deployment](../runbooks/deploying-single-volume.md).
 
 [ADR-0021](../adrs/0021-shared-configuration-sections.md) records why sections such as `[node]`, `[ops]`, and `[security]` are shared by every runtime.
 
+<a id="renamed-keys"></a>
+
 ## Sections by runtime
 
-| Runtime | Sections |
-| --- | --- |
-| `zinder-ingest` | `deployment`, `network`, `node`, `node_fallbacks.N`, `storage`, `ingest`, `retention`, `ingest_control`, `ops`, `security` |
-| `zinder-wallet-projector` | `deployment`, `network`, `storage`, `wallet`, `projector`, `ingest_control`, `projector_control`, `ops`, `security` |
-| `zinder-explorer-views` | `network`, `storage`, `retention`, `ingest_control`, `materializer`, `ops`, `security` |
-| `zinder-query` | `deployment`, `network`, `node`, `node_fallbacks.N`, `storage`, `wallet`, `query`, `ingest_control`, `ops`, `security` |
-| `zinder-lightwalletd` | `deployment`, `network`, `node`, `node_fallbacks.N`, `storage`, `wallet`, `compat`, `ingest_control`, `ops`, `security` |
-| `zinder-explorer-query` | `network`, `node`, `node_fallbacks.N`, `storage`, `explorer`, `ops`, `security` |
-| `zinder-cipherscan` | `network`, `cipherscan`, `ops`, `security` |
+Use the role name in `zinder run <role>`, logs, and health checks. In a TOML section or environment variable, replace the hyphens with underscores. For example, `zinder run wallet-projector` reads `[wallet_projector.build]` settings from the file or from variables beginning with `ZINDER_WALLET_PROJECTOR__BUILD__`.
+
+| Role | TOML section | Environment prefix |
+| --- | --- | --- |
+| `ingest` | `[ingest]` | `ZINDER_INGEST__` |
+| `wallet-projector` | `[wallet_projector]` | `ZINDER_WALLET_PROJECTOR__` |
+| `query` | `[query]` | `ZINDER_QUERY__` |
+| `lightwalletd` | `[lightwalletd]` | `ZINDER_LIGHTWALLETD__` |
+| `explorer-materializer` | `[explorer_materializer]` | `ZINDER_EXPLORER_MATERIALIZER__` |
+| `explorer-query` | `[explorer_query]` | `ZINDER_EXPLORER_QUERY__` |
+| `cipherscan` | `[cipherscan]` | `ZINDER_CIPHERSCAN__` |
+
+Keep shared settings such as `[network]`, `[storage]`, and `[ops]` at the top level. The wallet store uses `[wallet]` and the projector’s control listener uses `[projector_control]`. See [environment variables](#environment-variables) for the complete list by package.
 
 `[ingest]` has the subsections `construction`, `follow`, `mempool`, `phase_classification`, `run_overrides`, `tree_state_densification`, and `tree_state_verification`. `[wallet_projector]` has `build` and `follow`.
 
@@ -127,7 +130,7 @@ The loader enforces these rules:
 Each runtime uses `[node]` differently:
 
 - Ingest requires it. Both `"zebra-json-rpc"` and `"zebra-indexer-grpc"` values of `ingest.source` require `node.json_rpc_addr` (control plane); selecting `"zebra-indexer-grpc"` also requires `indexer_grpc_addr` on `[node]` and every `[node_fallbacks.N]`. Any endpoint may be a pruned validator once a store exists, provided it keeps block bodies from one reorg window (`ingest.reorg_window_blocks`, which must be at least the window the store already records) below the store's settled tip; building a store needs an archive. A pruned endpoint short of that at startup stays excluded until ingest restarts, and one that falls short while ingest follows it holds ingest without committing chain updates and reports `node_retained_history_insufficient`. [Chain ingestion](../architecture/chain-ingestion.md#what-ingest-checks-before-it-writes) gives the exact rule.
-- Query and wallet-mode compatibility use it only to broadcast transactions and, in compatibility, to read the recommended fee, for which a pruned node works. They start without contacting the node. Without `[node]` they serve stored data and do not advertise broadcast, and compatibility answers `GetStandardFee` with `UNIMPLEMENTED`. Any node setting requires `node.json_rpc_addr`.
+- `query` and `lightwalletd` in wallet mode use the node to broadcast transactions and [fetch transaction bodies](lightwalletd-compatibility.md#node-forwarded-reads) omitted from local storage. Lightwalletd also asks the node for the recommended fee. Without a node, a server with full blocks can answer from storage, but cannot broadcast or answer `GetStandardFee`. Any node setting requires `node.json_rpc_addr`.
 - Light-wallet serving requires one `[node]` and rejects fallbacks. For the methods it forwards, see [Lightwalletd serving modes](lightwalletd-compatibility.md#runtime-serving-selection).
 - Explorer uses it only to report the node's tip in its freshness envelope.
 - The projector does not contact or read `[node]` (and ignores sibling `[node]` entries in shared configs).
@@ -159,7 +162,7 @@ max_concurrent_requests = 32
 
 ### Block fetch and mempool streaming
 
-`ingest.source` selects only how ingest fetches blocks. `node.indexer_grpc_addr` works on its own: with it set, ingest streams mempool events over indexer gRPC whichever source fetches blocks, and without it ingest polls the mempool over JSON-RPC. To stream the mempool and keep the default JSON-RPC block fetch, set only the address:
+By default, Zinder fetches blocks and polls the mempool over JSON-RPC. Add `node.indexer_grpc_addr` to stream mempool events over gRPC while keeping JSON-RPC for blocks.
 
 ```toml
 [node]
@@ -167,10 +170,7 @@ json_rpc_addr = "http://zebra:8232"
 indexer_grpc_addr = "http://zebra:8155"
 ```
 
-`zebra-indexer-grpc` sends one unary `GetBlock` per block, so it needs a node whose indexer listener sets `TCP_NODELAY` on the connections it accepts. Without it, each response waits for the client's delayed ACK, and a store build over indexer gRPC takes far longer than over `zebra-json-rpc`. Keep `zebra-json-rpc` on these releases:
-
-- Zebra 7.2.0 and earlier. Zebra 7.3.0 sets `TCP_NODELAY` on its indexer and lightwalletd gRPC listeners ([zebra#12666](https://github.com/ZcashFoundation/zebra/pull/12666)).
-- Zakura 1.9.1. Zakura sets it on its indexer listener from 1.9.2 ([zakura#2846](https://github.com/zakura-core/zakura/pull/2846)).
+To fetch blocks over gRPC too, set `ingest.source = "zebra-indexer-grpc"` on the writer and configure an indexer address for every standby. Zinder makes one `GetBlock` call per block. Use a listener with `TCP_NODELAY` enabled so delayed acknowledgments don’t slow the build. Both [supported nodes](../runbooks/upgrading-the-node.md#check-mainnet-support) enable it.
 
 ## Trace export
 
@@ -195,7 +195,7 @@ printing redacts the collector endpoint.
 
 ## Wallet RPC logs
 
-`zinder-query` and `zinder-lightwalletd` can log one
+`query` and `lightwalletd` can log one
 `wallet_rpc_completed` event for each finished call on their public listener.
 Each event records the outcome the client received, which a load balancer that
 logs only HTTP status cannot show, because gRPC reports failures in a
@@ -216,7 +216,7 @@ lists their fields.
 
 ## Environment variables
 
-Every `ZINDER_*` variable maps directly into the unified `ZinderConfig` schema (`<SECTION>__<FIELD>`). Empty or whitespace-only `ZINDER_*` values are rejected; opt out of default-enabled endpoints or allowlists explicitly with `"none"`. The table below is generated by `zinder_runtime::render_environment_variable_table()`. Tests check both that every leaf field in `ZinderConfig` matches a documented variable bijectively and that the generated Markdown table matches this document.
+Use the TOML field or its corresponding environment variable. The “Used by” column names the Rust packages. Use the [role names](#sections-by-runtime) when you run a process.
 
 The tree-state densification settings in this table apply to RocksDB.
 PostgreSQL accepts an unset section or `enabled = false`. Its `light-wallet`

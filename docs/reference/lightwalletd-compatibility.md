@@ -286,7 +286,9 @@ Go lightwalletd v0.6.3 leaves `CompactTx.fee` unset for every transaction. A cli
 
 ### `CompactTx` field 10
 
-`lightwallet-protocol` `v0.7.0` assigns `CompactTx` field 10 to `pqVin`. Zkool's ZSA build already uses field 10 for [`issuances`](https://github.com/hhanh00/zkool2/blob/4ec0b5cb35ec60aac3c96550c79d9e2f01c4b55a/protos/compact_formats.proto#L48). It decodes each post-quantum input as an issuance with an empty issuer key, and its scanner then [stops with an invalid issuer key error](https://github.com/hhanh00/zkool2/blob/4ec0b5cb35ec60aac3c96550c79d9e2f01c4b55a/rust/src/warp/sync/shielded.rs#L336-L337), so that build cannot sync past a block whose compact data includes `pqVin`. Zinder writes field 10 only for version 7 transactions with post-quantum inputs, so the conflict arises from NU8 activation, at block 3,685,000 on Mainnet and 4,726,000 on Testnet. Zkool `v6.40.0` (`9f1a93b52d`, [`protos/compact_formats.proto#L49-L52`](https://github.com/hhanh00/zkool2/blob/9f1a93b52d8f70695072739031fbd28ae9f0ec44/protos/compact_formats.proto#L49-L52)) resolved the conflict by keeping field 10 as undecoded `bytes` and skipping it on non-ZSA chains, so the sync failure affects only older ZSA builds such as `4ec0b5c`.
+Check how your client decodes `CompactTx`. Zinder sends post-quantum inputs in `pqVin` (field 10) and outputs in `pqVout` (field 11). A client that treats field 10 as a [Zcash Shielded Asset issuance](https://github.com/hhanh00/zkool2/blob/4ec0b5cb35ec60aac3c96550c79d9e2f01c4b55a/protos/compact_formats.proto#L48) can [stop syncing](https://github.com/hhanh00/zkool2/blob/4ec0b5cb35ec60aac3c96550c79d9e2f01c4b55a/rust/src/warp/sync/shielded.rs#L336-L337) when it encounters a post-quantum input.
+
+Skipping field 10 lets a client continue syncing but hides those spends from its scanner. To [scan post-quantum payments](post-quantum.md#scan-without-sending-an-address), use bindings that decode both fields and request the matching pool.
 
 ### `GetBlockRange` and `GetBlockRangeNullifiers`
 
@@ -904,7 +906,9 @@ For `GetMempoolTx`, both servers return `INVALID_ARGUMENT` for 20,001 through 40
 
 ## Reference inputs
 
-The vendored protocol and the images the parity suite runs are:
+<details>
+<summary>Protocol revisions and images used in parity tests</summary>
+
 
 - `lightwallet-protocol` `v0.7.0` (`release/v0.7.0`, `f32801f231d57228546f4b237b5fdb10cbb7854b`);
 - `lightwalletd` `v0.7.0` (`b29ac5601d822012cbabff05ad0bb7e337187a6d`), which serves `lightwallet-protocol` `v0.7.0` and parses the version-6 and version-7 transactions of NU6.3 and NU8;
@@ -914,16 +918,23 @@ The vendored protocol and the images the parity suite runs are:
 
 A release needs the parity suite to pass with both node images. The [differential parity suite](../runbooks/testing.md#differential-parity-suite) also runs on the NU8 chain fixture. Its `KNOWN_DIVERGENCES` list holds only deliberate differences, each stated in a section of this page: the Regtest `chainName`, `GetBlock` by hash, [invalid script addresses](#invalid-transparent-addresses), and refusing a range above the tip before sending any block. The test setup is in [Testing](../runbooks/testing.md).
 
+</details>
+
 ### Consumer protocol pins
 
-The following revisions identify the schemas consumers use. They do not establish wallet certification.
+Check the schema your client actually uses, including any gateway that decodes wallet messages. The revisions below identify protocol files. They don’t establish wallet compatibility.
+
+<details>
+<summary>Wallet and gateway schemas</summary>
 
 | Consumer | Protocol source |
 | --- | --- |
 | [Slipstream `245a2d2`](https://github.com/zodl-inc/slipstream/blob/245a2d2aa1f2bcd5d932d992eff759ad8efaf248/Cargo.lock#L7903-L7905) | `zcash_client_backend` from librustzcash `9a3ffd33`, which vendors `lightwallet-protocol` `v0.5.0` |
 | [ZODL OHTTP gateway `ecf9134`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/gateway/proto/lightwalletd/README.md#L1-L12) | lightwalletd `v0.6.1` (`0bf0a408`). The gateway tests its hand-written decoders against these files. |
 | [ZODL iOS SDK `0571cb4e4`](https://github.com/zodl-inc/zodl-swift-wallet-sdk/blob/0571cb4e435fcb107541a59f71688268134e8a75/lightwallet-protocol/CHANGELOG.md#L8-L25) | `lightwallet-protocol` `v0.5.0` |
-| [librustzcash `8e77ea9f`](https://github.com/zcash/librustzcash/blob/8e77ea9fa6d2f0fb2342287427d8d638eecc5f19/zcash_client_backend/lightwallet-protocol/CHANGELOG.md#L8-L25) | `lightwallet-protocol` `v0.7.0` (shipped in `zcash_client_backend 0.26.0`; earlier `84ce70bd` pinned `v0.5.0`) |
-| Zkool `4ec0b5c` | ZSA schema with [`CompactTx` field 10](#compacttx-field-10), resolved in [Zkool `v6.40.0` (`9f1a93b52d`)](https://github.com/hhanh00/zkool2/blob/9f1a93b52d8f70695072739031fbd28ae9f0ec44/protos/compact_formats.proto#L49-L52) |
+| [librustzcash `8e77ea9f`](https://github.com/zcash/librustzcash/blob/8e77ea9fa6d2f0fb2342287427d8d638eecc5f19/zcash_client_backend/lightwallet-protocol/CHANGELOG.md#L8-L25) | `lightwallet-protocol` `v0.7.0` in `zcash_client_backend 0.26.0` |
+| [Zkool `v6.40.0`](https://github.com/hhanh00/zkool2/blob/9f1a93b52d8f70695072739031fbd28ae9f0ec44/protos/compact_formats.proto#L49-L52) | Keeps [field 10](#compacttx-field-10) as bytes and skips it on chains without Zcash Shielded Assets. |
 
-The `v0.5.0` schema checked in `librustzcash@9a3ffd33` lacks `StandardFee` and `GetStandardFee`. Both byte-compared cuts (`librustzcash@9a3ffd33` and `zodl-ohttp@ecf9134`) lack the `v0.7.0` [post-quantum](#post-quantum-addresses) additions: `CompactTx.pqVin`, `CompactTx.pqVout`, `CompactPqTxOut`, `PoolType.PQ_TRANSPARENT`, `LightdInfo.pqTransparentSupport`, `LightdInfo.pqCompactSupport`, `PqOutputData`, and `GetAddressUtxosReply.pq`. See the full byte comparison in [`UPSTREAM.md`](../../crates/zinder-proto/proto/compat/lightwalletd/UPSTREAM.md#consumer-schema-differences).
+The schemas in `librustzcash@9a3ffd33` and `zodl-ohttp@ecf9134` lack the [post-quantum fields and pool selector](#post-quantum-addresses). The former also lacks `StandardFee` and `GetStandardFee`. See the [field-by-field comparison](../../crates/zinder-proto/proto/compat/lightwalletd/UPSTREAM.md#consumer-schema-differences).
+
+</details>

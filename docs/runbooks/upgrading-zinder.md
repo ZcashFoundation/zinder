@@ -6,22 +6,37 @@ Use the new binary to check your existing index before stopping a server. If you
 
 ## Check the upgrade plan
 
-Read the [upgrade class](../../.changes/README.md#upgrade-classes) in each release’s notes up to your target, in order. A skipped release may require an intermediate step. Keep the previous binary, configuration, and matching stores together for rollback.
+Keep the current binary, configuration, and matching stores together for rollback. Check your [role names and settings](../reference/configuration.md#sections-by-runtime), systemd units, [monitoring queries](../reference/metrics.md), and [native clients](../reference/integration-surfaces.md#match-your-client-to-the-server) separately from the stored data.
 
-Run `zinder migrate plan` with the same network, paths, and preset as the writer. For example, on a Mainnet RocksDB host that uses `wallet`, replace the data directory below with your own.
+On RocksDB, use the writer’s settings and paths. If you use a TOML file, pass `--config` to both commands. This example assumes a local Mainnet node and the `wallet` preset.
 
 ```bash
 export ZINDER_NETWORK__NAME=zcash-mainnet
+export ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:8232
+zinder config validate --preset wallet --data-dir /var/lib/zinder
 zinder migrate plan --preset wallet --data-dir /var/lib/zinder
 ```
 
-On PostgreSQL, use the reader configuration and pass the writer’s preset. For a [shared lightwalletd service](shared-index.md), run `zinder migrate plan --preset light-wallet`.
+On PostgreSQL, use the reader configuration and the writer’s preset. For a [shared lightwalletd service](shared-index.md), run `zinder config validate --readers-only --preset light-wallet`, then `zinder migrate plan --preset light-wallet`.
 
-The [inspection](../architecture/storage-backend.md#inspecting-with-zinder-migrate) reads the canonical store’s schema. When the preset keeps a wallet (`wallet` or `explorer` on RocksDB; `wallet` on PostgreSQL), it also checks the wallet store. It leaves the stores unchanged. A result of `schema admitted` tells you the binary accepts the schema. You still need to check the data and server readiness after startup.
+### Read the plan
+
+The first result covers the chain index (the canonical store). Look for a second result for the wallet index if you use `wallet` on either engine or `explorer` on RocksDB.
+
+An `open` result means the binary accepts that schema. Inspection leaves the stores unchanged, skips explorer views and block contents, and never contacts the node. [Test the server after startup](#restart-and-verify).
+
+For example, the chain index might report `open` while the wallet reports `STORE_UNINITIALIZED`. If this server already serves wallet queries, check the wallet path or schema name. You may be inspecting an empty location while the wallet data is somewhere else.
+
+<details>
+<summary>Check both results in a deployment script</summary>
+
+Run `zinder migrate status --json` with the same settings. A successful exit means the command produced a report. Read `outcome` for the chain index and `wallet.outcome` when the preset uses a wallet index. If either is missing unexpectedly or differs from `open`, stop the rollout and [read the plan](../architecture/storage-backend.md#inspecting-with-zinder-migrate) for that store.
+
+</details>
 
 ## Decide what to do
 
-Follow all the steps in the release notes that apply to your deployment. A migration and a projection rebuild can be part of the same upgrade.
+Check each [upgrade class](../../.changes/README.md#upgrade-classes) in the release notes. One upgrade can require both a migration and a projection rebuild.
 
 | Upgrade class | Action |
 | --- | --- |
@@ -31,25 +46,17 @@ Follow all the steps in the release notes that apply to your deployment. A migra
 | `projection-rebuild` | [Rebuild the affected wallet store or explorer views](initial-sync.md#rebuild-a-refused-wallet-store) from the chain index. |
 | `canonical-rebuild` | [Build a fresh chain index](initial-sync.md#when-the-canonical-schema-changes) and new projections. Drain traffic before switching all roles together. |
 
-If the chain index has no store header, Zinder returns `REBUILD_REQUIRED`. An in-place migration can’t add the missing header. [Rebuild the index and its projections](initial-sync.md#when-the-canonical-schema-changes) in fresh directories or empty PostgreSQL schemas. Keep the old stores for rollback.
+If the chain index reports `REBUILD_REQUIRED`, check the reason before proceeding. A store missing its required header needs a [fresh chain index and projections](initial-sync.md#when-the-canonical-schema-changes). A backup or edge snapshot with the same incompatible format can’t seed that rebuild.
 
-For a migration, the storage engine determines who updates the schema.
+### Who runs a migration?
 
-- **RocksDB** writers perform supported [schema upgrades](../architecture/storage-backend.md#running-a-schema-step) at startup. [Verify your backup](private-backups.md) before restarting.
-- **PostgreSQL** requires the schema owner to run `zinder migrate apply` with the writer’s preset (on Kubernetes, use [`deploy/kubernetes/postgres-migrate-job.yaml`](../../deploy/kubernetes/postgres-migrate-job.yaml)). `zinder migrate apply` initializes empty 1.x canonical and wallet schemas as well as upgrading existing 1.x schemas; runtime writers execute no DDL and wait on `STORE_UNINITIALIZED`. Keep the [database backup and its bucket objects](shared-index.md#back-up-and-upgrade) together.
-
-  On Kubernetes, pin the Job image to the target release’s exact immutable tag or `@sha256` digest and match any custom `ZINDER_STORAGE__POSTGRES__SCHEMA` (the default is `zinder_canonical`). Because the Job name is fixed and its Pod template is immutable, delete any previous completed Job before recreating it and wait for completion before rolling out the writer and readers:
-
-  ```bash
-  kubectl delete job zinder-postgres-migrate --ignore-not-found
-  kubectl apply -f deploy/kubernetes/postgres-migrate-job.yaml
-  kubectl wait --for=condition=complete job/zinder-postgres-migrate
-  ```
+- **RocksDB.** [Verify your backup](private-backups.md) before restarting. At startup, ingest applies supported schema steps to the chain index and the wallet projector applies them to the wallet store.
+- **PostgreSQL.** Keep the [database backup and its bucket objects](shared-index.md#back-up-and-upgrade) together. Have the schema owner [run `zinder migrate apply` or the Kubernetes Job](shared-index.md#initialize-postgresql-as-the-schema-owner) with the writer’s preset before starting the new writer and readers.
 
 ## Restart and verify
 
 1. Restart with the new release. For systemd and Compose, use the [VM upgrade steps](deploying-on-a-vm.md#upgrade-restart-and-roll-back).
 2. Check [readiness](../reference/readiness.md) and confirm that the served height follows the node. Test a wallet read before routing traffic.
-3. After rebuilding the chain index, [take a new snapshot and cursor together](../architecture/chain-events.md#start-from-a-snapshot) before resuming payment tracking. The new index rejects [`FollowBlocks` checkpoints](../architecture/wallet-data-plane.md#follow-blocks) from the previous store. Restart the stream at the first height you need to apply.
+3. Check that clients can resume before reopening traffic. An in-place schema upgrade preserves the chain index’s identity, so clients can reuse unexpired `ChainEvents` cursors and valid `FollowBlocks` checkpoints. If you rebuilt or restored the chain index, [reset those positions](private-backups.md#resume-clients-after-a-restore) even if the block hashes match.
 
 If you need to roll back, stop the new processes first. Restore the previous binary with its matching stores and configuration unless the release notes confirm you can reuse the upgraded stores.

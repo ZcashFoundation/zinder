@@ -1,26 +1,26 @@
 # Upgrading the node
 
-Use this runbook to upgrade Zebra or Zakura under a running Zinder deployment, including node releases that add a network upgrade. You can keep the index if the new node agrees with the chain and the upgrade schedule through the stored tip.
-
-Ingest admits network-upgrade table changes strictly above the store's tip (assigning a new revision number) and refuses changes at or below it ([ADR-0008](../adrs/0008-consensus-parameters-from-the-node.md)).
+You can keep your index when the new node agrees with the chain and the [upgrade schedule](../adrs/0008-consensus-parameters-from-the-node.md) through the last block Zinder stored. If the schedule changes only above that block, Zinder accepts the new schedule at startup.
 
 ## Check Mainnet support
 
-Check the last block your node supports before you start a sync. A node can answer requests for old blocks after it falls behind. Compare its tip with an independent source and check its [release notes](https://github.com/ZcashFoundation/zebra/releases).
+Use a node that can follow the chain beyond the height you plan to serve. These are the node releases tested with Zinder. Check the release notes before the chain reaches the last supported block.
 
 | Node | Last supported Mainnet block |
 | --- | ---: |
-| [Zebra 7.3.0](https://github.com/ZcashFoundation/zebra/releases/tag/v7.3.0) | 3,676,768 |
-| [Zakura 1.9.1 to 1.9.3](https://github.com/zakura-core/zakura/releases/tag/v1.9.3) | 3,678,627 |
-| [Zebra 8.0.0-rc.1](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0-rc.1) | 3,680,355 |
-| [Zebra 8.0.0 and 8.0.1](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.1) | 3,777,123 |
-| [Zakura 1.10.0 to 1.10.2](https://github.com/zakura-core/zakura/releases/tag/v1.10.2) | 3,728,739 |
+| [Zebra 8.0.1](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.1) | 3,777,123 |
+| [Zakura 1.10.2](https://github.com/zakura-core/zakura/releases/tag/v1.10.2) | 3,728,739 |
 
-Mainnet activated NU8 at block **3,685,000**. Zebra 7.3.0, Zebra 8.0.0-rc.1, and Zakura 1.9.x stop before that block and cannot follow the chain. Use the [certified versions](#before-you-start), Zebra 8.0.1 or Zakura 1.10.2. When you need a working wallet connection without running a node, [use a public server](../reference/public-endpoints.md).
+Mainnet activated NU8 at block **3,685,000**. A node that stopped before activation can still answer requests for older blocks. Compare its tip with an independent source before you start indexing.
 
 ## Public Testnet after NU8
 
-Public Testnet activated NU8 at block **4,726,000**. Zebra 7.x and Zebra 8.0.0-rc.0 followed different forks. The [Zebra 8.0.0-rc.1 release notes](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0-rc.1) give the recovery steps and identify the canonical chain. The block hash at height 4,726,000 starts with `0000192b58c1` and the one at 4,727,361 starts with `000007071846`. Compare both in display order. A matching height alone is insufficient.
+Check two block hashes in display order against the [canonical Testnet chain](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0-rc.1). Two nodes can report the same height while following different forks.
+
+| Testnet height | Expected hash prefix |
+| --- | --- |
+| 4,726,000 (NU8 activation) | `0000192b58c1` |
+| 4,727,361 | `000007071846` |
 
 If your node finalized blocks on the wrong chain, follow the node’s recovery instructions first. Keep the old index separate. If the upgrade table changed at or below Zinder’s stored tip, [build a fresh index](initial-sync.md) from the corrected node.
 
@@ -28,38 +28,33 @@ The [NU8 Regtest checks](testing.md#nu8-regtest-verification) use the certified 
 
 ## Before you start
 
-- Run the same Zinder release across ingest, projector, query, compat, and Explorer.
-- Confirm in the release notes that your Zinder release decodes blocks for every upgrade the new node activates on your network. The certified node versions are **Zebra 8.0.1** and **Zakura 1.10.2**. Both follow NU8 on Mainnet and Testnet. Zinder’s [NU8 Regtest checks](testing.md#nu8-regtest-verification) run against Zebra only.
-- Confirm the store's tip (`current_height` on ingest `/readyz`) is below any newly activated upgrade's activation height.
-- Upgrade Zakura before Mainnet passes the release's end-of-support height. Zakura halts once the chain tip passes that height. Check `end_of_support.last_supported_height` for the height and `end_of_support.remaining_blocks` for the blocks left.
-- Before you move Zebra 7.x to Zebra 8, stop the node and back up its `state/v29` directory. Zebra 8 moves the state to v30, and Zebra 7.x cannot read it afterwards. The [Zebra 8.0.0 release notes](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0) give the steps.
-- Before a Zakura state format upgrade, let the [non-finalized state backup](testing.md#regtest-through-nu7) catch up with the tip so your copy includes the most recent blocks.
-  Then stop the node and copy or snapshot its whole state directory. Roll back only from that backup.
-  If the upgrade moves the database to a new format path, an older release creates a fresh database at the old path and starts syncing from genesis without an error.
-  It can report healthy while serving only the genesis block.
-- Include `static_files` in every backup of the upgraded state. It sits inside the node's database directory and holds finalized transaction bodies that a RocksDB checkpoint of the upgraded state does not contain. Copy the whole state directory with the node stopped or take a filesystem snapshot. Do not hard link static files into a restore.
-- The state upgrade needs free disk space while it moves transaction bodies. Check the [Zakura release notes](https://github.com/zakura-core/zakura/blob/v1.9.0/CHANGELOG.md#L177-L193) for the amount.
-- If you may roll Zinder back to an older release later, plan a separate store for rollback: an older release can refuse a store whose schedule revision was raised (`unexpected default-column-family key`).
+- Run the same Zinder build across all roles. Confirm it decodes every upgrade the node activates on your network.
+- Record the writer’s current height from [`/readyz`](../reference/readiness.md). Check any changes to the node’s activation schedule against that height.
+- Keep a separate copy of the Zinder stores for rollback. A binary that does not recognize the updated schedule can refuse to open them.
+
+**Zebra.** Stop the node and back up its state directory before a [state format change](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0). An older binary may be unable to read the upgraded directory.
+
+**Zakura.** Check `end_of_support.remaining_blocks` and allow time for the upgrade before the node halts. Check the [free space needed for the state upgrade](https://github.com/zakura-core/zakura/blob/v1.9.0/CHANGELOG.md#L177-L193).
+
+Let the [non-finalized state backup](testing.md#regtest-through-nu7) catch up with the tip, then stop Zakura and copy or snapshot the whole state directory. Include `static_files`, which contains finalized transaction bodies that a RocksDB checkpoint omits. Keep the backup independent of the live files. To roll back, restore this backup and check the tip. Starting with an empty state path can give you a healthy node at genesis.
 
 ## Upgrade the node
 
-1. Stop Zinder (`zinder-serve` and `zinder-index`, or `zinder serve` / any standalone processes sharing the store).
-2. Upgrade the node and wait until JSON-RPC responds.
-3. Verify `upgrades` in the node's `getblockchaininfo`: entries at or below the store's tip must keep the exact same name, branch ID, height, and order; entries above the tip may be added, moved, or removed.
-4. Start `zinder-index` (or `zinder-ingest`) so ingest admits the updated schedule on reopen.
-5. Start `zinder-serve --readers-only` (or `zinder-wallet-projector`, `zinder-query`, `zinder-lightwalletd`, and `zinder-explorer-query` in order; they read the admitted schedule from the store).
+1. Stop Zinder, including any standalone roles that share the store.
+2. Upgrade the node and wait for JSON-RPC to respond.
+3. Check `upgrades` in the node’s `getblockchaininfo` reply. At or below the stored tip, the name, branch ID, height, and order of each upgrade must match the stored schedule. If they differ, keep the index offline and check which chain the node follows.
+4. Restart `zinder serve` with your existing configuration. In a split deployment, start `zinder index` before `zinder serve --readers-only`. With [individual roles](../architecture/overview.md#runtimes-and-stores), start `ingest` first so the writer checks the schedule before the readers open the store.
 
 ## Verify the upgrade
 
-1. Confirm ingest logs `canonical_ready_store_reopened` (`network_upgrade_schedule_revision` increments if the table changed).
-2. Confirm `NetworkUpgradeActivations` returns the new table (Mainnet port shown; Compose adds `+10000` Testnet, `+20000` Regtest):
+Check for `canonical_ready_store_reopened` in the writer’s logs. Confirm that [`/readyz`](../reference/readiness.md) returns HTTP 200 and that the served tip advances with the node. Check for an [upgrade hold](#when-zinder-cannot-decode-a-new-upgrade) even when the server reports ready.
 
-   ```bash
-   grpcurl -plaintext -d '{}' 127.0.0.1:9102 \
-     zinder.v1.chain.ChainIndex/NetworkUpgradeActivations
-   ```
+For a lightwalletd server, [check the network](../reference/integration-surfaces.md#lightwalletd-clients) and compare `GetLatestBlock` with the node. For a `ChainIndex` server, compare its activation schedule with the node’s. This example uses the default local Mainnet port with gRPC reflection.
 
-3. Confirm every `/readyz` endpoint returns `200`.
+```bash
+grpcurl -plaintext -d '{}' 127.0.0.1:9102 \
+  zinder.v1.chain.ChainIndex/NetworkUpgradeActivations
+```
 
 ## With fallback nodes
 
@@ -67,7 +62,7 @@ Ingest admits a new table only at startup and fails over only to nodes advertisi
 
 1. Upgrade standby `[node_fallbacks.N]` nodes first. Until ingest restarts, it logs `node_endpoint_skipped` (`schedule_conflict`) for upgraded standbys while continuing on the active node (`active_node.position` on `/readyz`).
 2. Upgrade the remaining nodes.
-3. Restart `zinder-ingest` while `[node]` is reachable so it admits the updated schedule; all nodes then qualify again.
+3. Restart the writer while `[node]` is reachable. Check that the standbys now report the same schedule.
 
 Readers keep broadcasting through verified nodes during the rollout; once an upgrade activates, broadcasts skip un-upgraded nodes until they are upgraded.
 
