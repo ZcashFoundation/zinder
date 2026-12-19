@@ -39,6 +39,7 @@ use zinder_testkit::{
 mod address_validation;
 mod canonical;
 mod history_burst;
+mod post_quantum_support;
 mod postgres_compact_pq;
 mod postgres_standard_fee;
 mod postgres_tree_state;
@@ -47,6 +48,23 @@ mod utxo_burst;
 mod utxo_transport;
 
 const ADDRESS: &str = "tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx";
+
+/// [`one_upgrade_per_height`] with the NU8 activation of the captured chain.
+fn schedule_through_nu8() -> Result<zinder_core::NetworkUpgradeActivations> {
+    let mut activations = one_upgrade_per_height()?.activations().to_vec();
+    activations.extend(
+        zinder_testkit::Nu8RegtestChain::load()?
+            .activations()
+            .activations()
+            .iter()
+            .filter(|upgrade| upgrade.name == "NU8")
+            .cloned(),
+    );
+    Ok(zinder_core::NetworkUpgradeActivations::new(
+        Network::ZcashRegtest,
+        activations,
+    )?)
+}
 
 struct Fixture {
     adapter: LightwalletdGrpcAdapter<NodeBackedLightWallet>,
@@ -1697,13 +1715,21 @@ async fn cancelling_a_pending_unary_utxo_read_frees_admission() -> Result<()> {
     refused_for_admission(&refused);
     assert_eq!(fixture.node.requests_for("getaddressutxos")?.len(), 1);
     drop(pending);
+    // The blocking thread that polls the cancelled call returns its slots just
+    // after the drop.
+    let served = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match fixture.adapter.get_address_utxos(utxo_request(0)).await {
+                Err(status) if status.code() == Code::Unavailable => {
+                    tokio::task::yield_now().await;
+                }
+                answered => break answered,
+            }
+        }
+    })
+    .await??;
     assert_eq!(
-        fixture
-            .adapter
-            .get_address_utxos(utxo_request(0))
-            .await?
-            .into_inner()
-            .address_utxos,
+        served.into_inner().address_utxos,
         Vec::<lightwalletd::GetAddressUtxosReply>::new()
     );
     Ok(())

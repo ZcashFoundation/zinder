@@ -540,7 +540,7 @@ async fn lightd_info_and_latest_block_follow_the_identity_contract() -> eyre::Re
         upgrade_height: 2,
         lightwallet_protocol_version: lightwalletd::LIGHTWALLETD_PROTOCOL_VERSION.to_owned(),
         pq_transparent_support: false,
-        pq_compact_support: false,
+        pq_compact_support: true,
     };
     assert_eq!(lightd_info, expected);
     assert!(lightd_info.estimated_height >= lightd_info.block_height);
@@ -3999,6 +3999,12 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
         &self,
     ) -> Result<zinder_core::NetworkUpgradeActivations, QueryError> {
         self.inner.network_upgrade_activations().await
+    }
+
+    async fn served_network_upgrades(
+        &self,
+    ) -> Result<zinder_query::ServedNetworkUpgrades, QueryError> {
+        self.inner.served_network_upgrades().await
     }
 
     async fn visible_tip_block(

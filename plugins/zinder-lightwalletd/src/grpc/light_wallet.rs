@@ -5,7 +5,10 @@ use std::{
     convert::Infallible,
     num::NonZeroU32,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
     vec::IntoIter,
@@ -18,7 +21,7 @@ use futures_util::{
 };
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use tokio::{
-    sync::mpsc,
+    sync::{Semaphore, mpsc},
     time::{Instant, timeout_at},
 };
 use tokio_stream::{self as stream, Stream, StreamExt as _};
@@ -26,33 +29,39 @@ use tonic::{Request, Response, Status, body::Body, server::NamedService, service
 use tower::{Service, util::MapResponseLayer};
 use tracing::Instrument as _;
 use zinder_core::{
-    BlockHeight, BlockId, ChainEpoch, RawTransactionBytes, SubtreeRootRange,
-    TransactionBroadcastOutcome, TransactionId, TransactionLocation,
-    wire::{decode_internal_transaction_id, encode_internal_transaction_id},
+    BlockHeight, BlockHeightRange, BlockId, ChainEpoch, RawTransactionBytes, SubtreeRootRange,
+    TransactionBroadcastOutcome, TransactionId, TransactionLocation, TransparentOutPoint,
+    wire::decode_internal_transaction_id,
 };
-use zinder_proto::{compat::lightwalletd, status_for_reason, v1::ops::ErrorReason};
+use zinder_proto::{
+    compat::lightwalletd, status_for_reason, v1::ops::ErrorReason,
+    wire::lightwalletd_address_utxo_message,
+};
 use zinder_query::{
     ArtifactKey, CanonicalReader, FORWARDED_HISTORY_DEADLINE, ForwardedReadKind,
     ForwardedReadLimit, ForwardedReadRefused, ForwardedResponseKind, ForwardedResponsePermit,
     ForwardedTransactionError, LightWalletNodeQuery, MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES,
-    MinedTransactionDigest, QueryError, ServedCanonicalReader, StorageReadError, SubtreeRoots,
-    VerifiedNodeTarget, parse_transparent_lookup, read_on_blocking_thread, status_from_query_error,
+    MinedTransactionDigest, QueryError, ServedCanonicalReader, ServedNetworkUpgrades,
+    StorageReadError, SubtreeRoots, VerifiedNodeTarget, parse_transparent_lookup,
+    read_on_blocking_thread, run_abandonable_on_blocking_thread, status_from_query_error,
 };
 use zinder_runtime::RetryPushback;
 use zinder_source::{
-    SourceError, SourceTransparentUnspentOutput, SourceTransparentUtxoPage,
-    TransactionBroadcaster as _, TransparentAddressLookup, TransparentAddressRowLimit,
-    ZebraJsonRpcSource, parse_transparent_receiver,
+    PostQuantumSupportAnswer, SourceError, SourceTransparentUnspentOutput,
+    SourceTransparentUtxoPage, TransactionBroadcaster as _, TransparentAddressLookup,
+    TransparentAddressLookupBuilder, TransparentAddressRowLimit, ZebraJsonRpcSource,
+    parse_transparent_receiver,
 };
 use zinder_store::{ArtifactFamily, BlockHashLookup};
 
 use super::{
-    AddressUtxoResponseBudget, CanonicalTransactionMiss, CanonicalTransactionRead, CompatBackend,
-    GrpcStream, LightwalletdGrpcAdapter, SubtreeRootReads, address_utxo_height_limit_exceeded,
-    lightwalletd_tree_state_from_hex, parse_compat_receivable_address,
-    reject_future_tree_state_height, reject_genesis_tree_state, require_post_quantum_index,
-    standard_fee_response, transparent_address_tx_history_request, tree_state_block_lookup_status,
-    tree_state_status, u32_to_usize, wire_decode_error_to_status,
+    AddressUtxoResponseBudget, AdmittedUtxoRequest, CanonicalTransactionMiss,
+    CanonicalTransactionRead, CompatBackend, GrpcStream, LightwalletdGrpcAdapter, SubtreeRootReads,
+    address_utxo_height_limit_exceeded, lightwalletd_tree_state_from_hex, long_address_list_slot,
+    parse_compat_receivable_address, post_quantum_history_bounds, reject_future_tree_state_height,
+    reject_genesis_tree_state, require_post_quantum_support, script_history_bounds,
+    standard_fee_response, streamed_addresses, tree_state_block_lookup_status, tree_state_status,
+    u32_to_usize, wire_decode_error_to_status,
 };
 use crate::CanonicalReaderSlot;
 use crate::block_methods::RequestedBlock;
@@ -65,7 +74,16 @@ pub struct NodeBackedLightWallet {
     query: LightWalletNodeQuery,
     reads: ForwardedReadLimit,
     fees: FeeReads,
+    /// The node the post-quantum support probe asks.
+    node: ZebraJsonRpcSource,
+    /// Whether the node answered the last conclusive support probe with a
+    /// balance. False until one does.
+    node_serves_post_quantum: Arc<AtomicBool>,
 }
+
+/// How often light-wallet serving asks its node whether it answers
+/// post-quantum address lookups. lightwalletd v0.7.0 uses the same interval.
+pub(crate) const POST_QUANTUM_SUPPORT_PROBE_INTERVAL: Duration = Duration::from_mins(1);
 
 type FeeRead = BoxFuture<'static, Result<lightwalletd::StandardFee, Status>>;
 
@@ -126,7 +144,7 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
         let current_check = slot.clone();
         let query = LightWalletNodeQuery::new(
             move || readers.capture(),
-            node,
+            node.clone(),
             replay_wait,
             replay_waiters_per_slot,
         )
@@ -136,6 +154,39 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
             query,
             reads,
             fees: FeeReads::default(),
+            node,
+            node_serves_post_quantum: Arc::default(),
+        })
+    }
+
+    /// Asks the node at once, and then every `interval`, whether it answers
+    /// post-quantum address lookups, and keeps `pqTransparentSupport` and the
+    /// forwarding of those lookups at its last answer.
+    ///
+    /// The interval runs from the start of one probe to the start of the next.
+    /// Probes never overlap: one that outlasts the interval is followed at
+    /// once by the next.
+    ///
+    /// Only a balance turns support on, and any JSON-RPC error turns it off.
+    /// A probe the node did not answer keeps the last answer. Without this
+    /// task, the adapter never forwards a post-quantum lookup.
+    #[must_use]
+    pub fn spawn_post_quantum_support_probe(
+        &self,
+        interval: Duration,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        let node = self.query_api.node.clone();
+        let observer =
+            PostQuantumSupportObserver::new(Arc::clone(&self.query_api.node_serves_post_quantum));
+        tokio::spawn(async move {
+            let probes = repeat_from_start(interval, || async {
+                observer.observe(node.probe_post_quantum_address_support().await);
+            });
+            tokio::select! {
+                () = cancel.cancelled() => {}
+                () = probes => {}
+            }
         })
     }
 
@@ -346,6 +397,37 @@ async fn forwarded_transaction_evidence(
 }
 
 impl NodeBackedLightWallet {
+    /// Whether a post-quantum lookup may reach the node: the served schedule
+    /// includes NU8, the node answered the last probe, and the store is not
+    /// PostgreSQL, which answers these lookups only from its own projection.
+    fn forwards_post_quantum_addresses(&self) -> bool {
+        self.forwards_post_quantum_addresses_at(&self.slot.capture())
+    }
+
+    /// [`Self::forwards_post_quantum_addresses`] for the schedule and store of
+    /// `reader`.
+    fn forwards_post_quantum_addresses_at(&self, reader: &ServedCanonicalReader) -> bool {
+        self.node_serves_post_quantum.load(Ordering::Relaxed)
+            && !reader.is_postgres()
+            && reader.network_upgrade_schedule().is_some_and(|schedule| {
+                crate::block_methods::schedules_post_quantum_transparent(schedule.activations())
+            })
+    }
+
+    /// The served view `lookup` is forwarded against. A post-quantum lookup
+    /// is admitted by the schedule of the same reader, so a refresh cannot
+    /// separate the two.
+    fn lookup_view(
+        &self,
+        reader: &ServedCanonicalReader,
+        lookup: &TransparentAddressLookup,
+    ) -> Result<ServedView, Status> {
+        if lookup.names_post_quantum_key() {
+            require_post_quantum_support(self.forwards_post_quantum_addresses_at(reader))?;
+        }
+        served_view(reader)
+    }
+
     /// Verifies the node's schedule and that it holds the served tip.
     async fn node(&self, view: &ServedView) -> Result<&ZebraJsonRpcSource, Status> {
         self.query
@@ -371,11 +453,9 @@ impl NodeBackedLightWallet {
     ) -> Result<lightwalletd::Balance, Status> {
         let network = self.slot.capture().network();
         let mut distinct = HashMap::new();
-        let mut post_quantum = false;
         while let Some(address) = addresses.next().await {
             let receiver = parse_transparent_lookup(&address?, network)
                 .map_err(|error| status_from_query_error(&error))?;
-            post_quantum |= receiver.is_post_quantum();
             distinct.insert(receiver.lock_hash(), receiver);
             if distinct.len() > u32_to_usize(MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES) {
                 return Err(status_from_query_error(
@@ -389,27 +469,33 @@ impl NodeBackedLightWallet {
         if distinct.is_empty() {
             return Err(Status::invalid_argument(super::EMPTY_BALANCE_ADDRESSES));
         }
-        if post_quantum {
-            require_post_quantum_index(false)?;
-        }
         let lookup = TransparentAddressLookup::new(network, distinct.into_values())
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         // The node's balance RPC does not report the tip it answered at, so
         // the balance is summed from outputs the node attests at the served tip.
         let deadline = self.reads.deadline();
+        let retry = TipRetry {
+            method,
+            tip_wait,
+            deadline,
+            long_list: None,
+        };
         let unspent = self
-            .run_with_tip_wait(method, tip_wait, deadline, || async {
-                let view = served_view(&self.slot.capture()).map_err(UtxoAttemptError::Status)?;
+            .run_with_tip_wait(retry, || async {
+                let view = self
+                    .lookup_view(&self.slot.capture(), &lookup)
+                    .map_err(UtxoAttemptError::Status)?;
                 let reads = NodeReads {
                     node: self
                         .schedule_node(&view)
                         .await
                         .map_err(UtxoAttemptError::Status)?,
+                    lookup: &lookup,
                     limit: &self.reads,
-                    kind: ForwardedReadKind::Utxo,
+                    response_permit: None,
                     deadline,
                 };
-                served_utxo_page(&reads, &lookup, BlockHeight::new(0), None, view.tip).await
+                served_utxo_page(&reads, BlockHeight::new(0), None, view.tip).await
             })
             .await?;
         let exceeds = || Status::out_of_range("transparent address balance exceeds i64");
@@ -425,82 +511,111 @@ impl NodeBackedLightWallet {
 
     async fn utxos(
         &self,
-        request: lightwalletd::GetAddressUtxosArg,
+        admitted: AdmittedUtxoRequest,
         response_limit: NonZeroU32,
         method: &'static str,
         tip_wait: &TipWait,
     ) -> Result<
         Option<(
             Vec<lightwalletd::GetAddressUtxosReply>,
-            ForwardedResponsePermit,
+            Arc<ForwardedResponsePermit>,
         )>,
         Status,
     > {
+        let AdmittedUtxoRequest {
+            request,
+            mut decoding,
+            list_slots,
+        } = admitted;
         if request.addresses.is_empty() {
             return Ok(None);
         }
         let network = self.slot.capture().network();
-        let mut addresses = Vec::with_capacity(request.addresses.len());
+        let mut lookup = TransparentAddressLookupBuilder::new(network);
         let mut post_quantum = false;
         for text in request.addresses {
+            decoding.next_address().await;
             let receiver = parse_transparent_receiver(&text, network)
                 .map_err(|error| Status::invalid_argument(error.to_string()))?;
             post_quantum |= receiver.is_post_quantum();
-            addresses.push(receiver);
+            lookup
+                .insert(receiver)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
         }
         if post_quantum {
-            require_post_quantum_index(false)?;
+            require_post_quantum_support(self.forwards_post_quantum_addresses())?;
         }
-        let lookup = TransparentAddressLookup::new(network, addresses)
+        let lookup = lookup
+            .build()
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let height = BlockHeight::new(
             u32::try_from(request.start_height)
                 .map_err(|_| Status::invalid_argument("startHeight exceeds u32"))?,
         );
+        // The request takes a response slot or a waiting place next, without
+        // an await in between, so its lookup is always counted.
+        drop(decoding);
         // The response slot is taken before any node-call slot, so this
         // request never holds a node-call slot while it waits, and it is
         // dropped before TipWait waits on a mismatch.
         let deadline = self.reads.deadline();
+        let retry = TipRetry {
+            method,
+            tip_wait,
+            deadline,
+            long_list: Some((&list_slots, lookup.address_count())),
+        };
         let (rows, response_permit) = self
-            .run_with_tip_wait(method, tip_wait, deadline, || async {
+            .run_with_tip_wait(retry, || async {
                 let response_permit = self
                     .reads
                     .admit_response(ForwardedResponseKind::UtxoResponse, deadline)
                     .await
+                    .map(Arc::new)
                     .map_err(forwarded_read_refused)
                     .map_err(UtxoAttemptError::Status)?;
-                let view = served_view(&self.slot.capture()).map_err(UtxoAttemptError::Status)?;
+                let view = self
+                    .lookup_view(&self.slot.capture(), &lookup)
+                    .map_err(UtxoAttemptError::Status)?;
                 let reads = NodeReads {
                     node: self
                         .schedule_node(&view)
                         .await
                         .map_err(UtxoAttemptError::Status)?,
+                    lookup: &lookup,
                     limit: &self.reads,
-                    kind: ForwardedReadKind::Utxo,
+                    response_permit: Some(&response_permit),
                     deadline,
                 };
                 let max_entries = request.max_entries.min(response_limit.get());
-                let rows =
-                    height_complete_utxos(&reads, &lookup, height, max_entries, view.tip).await?;
+                let rows = height_complete_utxos(&reads, height, max_entries, view.tip).await?;
                 Ok((rows, response_permit))
             })
             .await?;
-        let replies = utxo_page_replies(
-            rows,
-            request.max_entries,
-            u32_to_usize(response_limit.get()),
-        )?;
+        let replies = run_holding_permit(Some(&response_permit), move || {
+            utxo_page_replies(
+                rows,
+                request.max_entries,
+                u32_to_usize(response_limit.get()),
+            )
+        })
+        .await??;
         if replies.is_empty() {
             return Ok(None);
         }
         Ok(Some((replies, response_permit)))
     }
 
+    /// Runs `attempt`, and once more after a bounded wait when the node
+    /// answered at a tip this reader has not served yet.
+    ///
+    /// `attempt` keeps the request's lookup through the wait, after the first
+    /// run has returned its response slot. A long list therefore takes a list
+    /// slot for the wait, or is refused at once. Taking it never waits, so
+    /// waiting requests cannot block each other.
     async fn run_with_tip_wait<T, Attempt, Fut>(
         &self,
-        method: &'static str,
-        tip_wait: &TipWait,
-        deadline: Instant,
+        retry: TipRetry<'_>,
         mut attempt: Attempt,
     ) -> Result<T, Status>
     where
@@ -513,35 +628,75 @@ impl NodeBackedLightWallet {
                 served_tip,
                 answered_tip,
             }) if answered_tip.height > served_tip.height => {
-                let progress = tip_wait
-                    .await_height_until(&self.slot, method, answered_tip.height, Some(deadline))
+                let list_slot = retry
+                    .long_list
+                    .map(|(slots, address_count)| long_address_list_slot(slots, address_count))
+                    .transpose()?;
+                let progress = retry
+                    .tip_wait
+                    .await_height_until(
+                        &self.slot,
+                        retry.method,
+                        answered_tip.height,
+                        Some(retry.deadline),
+                    )
                     .await?;
                 if progress != TipWaitProgress::Reached {
                     return Err(served_tip_mismatch(TIP_MISMATCH_MESSAGE));
                 }
+                // The second run takes a response slot or a waiting place
+                // without an await in between.
+                drop(list_slot);
                 attempt().await.map_err(UtxoAttemptError::into_status)
             }
             Err(error) => Err(error.into_status()),
         }
     }
 
+    /// Forwards a history lookup admitted and bound by `reader`.
     async fn history(
         &self,
+        reader: Arc<ServedCanonicalReader>,
         filter: lightwalletd::TransparentAddressBlockFilter,
     ) -> Result<GrpcStream<lightwalletd::RawTransaction>, Status> {
-        let reader = self.slot.capture();
         let epoch = reader.chain_epoch();
-        let receiver = parse_compat_receivable_address(&filter.address, epoch.network, false)?;
-        let range = transparent_address_tx_history_request(
-            &filter,
-            receiver.lock_hash(),
-            epoch.visible_tip_height,
-        )?;
+        let receiver = parse_compat_receivable_address(&filter.address, epoch.network)?;
+        let (range, pq_end) = if receiver.is_post_quantum() {
+            require_post_quantum_support(self.forwards_post_quantum_addresses_at(&reader))?;
+            let (start, end) = post_quantum_history_bounds(&filter, epoch.visible_tip_height)?;
+            let end_block = if end == epoch.visible_tip_height {
+                BlockId::new(end, epoch.visible_tip_hash)
+            } else {
+                let hash = read_block_hash_at_height(&reader, end).await?;
+                BlockId::new(end, hash)
+            };
+            (
+                start.map(|start_height| (start_height, end)),
+                Some(end_block),
+            )
+        } else {
+            let range = script_history_bounds(&filter, &receiver, epoch.visible_tip_height)?;
+            (Some(range), None)
+        };
         let lookup = TransparentAddressLookup::new(epoch.network, [receiver])
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let view = served_view(&reader)?;
         drop(reader);
         let deadline = Instant::now() + FORWARDED_HISTORY_DEADLINE;
+        let Some(range) = range else {
+            let end = pq_end.ok_or_else(|| Status::internal("missing post-quantum end block"))?;
+            let slot = self.slot.clone();
+            let query = self.query.clone();
+            let reads = self.reads.clone();
+            return Ok(Box::pin(
+                futures_util::stream::once(async move {
+                    verify_pq_end(&slot, &query, &reads, end, deadline)
+                        .await
+                        .map(|()| None)
+                })
+                .filter_map(Result::transpose),
+            ));
+        };
         let permit = self
             .reads
             .admit_response(
@@ -560,11 +715,12 @@ impl NodeBackedLightWallet {
                 reads: self.reads.clone(),
                 slot: self.slot.clone(),
                 lookup,
-                pending: vec![(range.start_height, range.end_height)],
+                pending: vec![range],
                 served: view.tip,
+                pq_end,
                 page: IntoIter::default(),
                 locations: IntoIter::default(),
-                page_range: (range.start_height, range.end_height),
+                page_range: range,
                 last_position: None,
                 deadline,
             };
@@ -573,10 +729,105 @@ impl NodeBackedLightWallet {
         })
         .await
         .map_err(|_| history_deadline_exceeded())??;
-        if history.page.as_slice().is_empty() && history.pending.is_empty() {
+        if history.page.as_slice().is_empty()
+            && history.pending.is_empty()
+            && history.pq_end.is_none()
+        {
             return Ok(Box::pin(stream::empty()));
         }
         Ok(history.into_stream(permit))
+    }
+}
+
+/// Runs `task` at once and then every `interval`, measured from start to
+/// start. Runs never overlap: one that outlasts the interval is followed at
+/// once by the next.
+async fn repeat_from_start<Fut: Future<Output = ()>>(
+    interval: Duration,
+    mut task: impl FnMut() -> Fut,
+) {
+    loop {
+        let next_start = Instant::now() + interval;
+        task().await;
+        tokio::time::sleep_until(next_start).await;
+    }
+}
+
+/// Support probes of the node, by outcome.
+const SUPPORT_PROBES_COUNTER: &str = "zinder_lightwalletd_post_quantum_support_probes_total";
+
+/// The `outcome` of a support probe the node did not answer.
+const UNANSWERED_PROBE: &str = "unanswered";
+
+/// Applies support probe outcomes to the flag the lookups read, and reports
+/// them apart from the node request metrics, which count a refusal as `ok`.
+struct PostQuantumSupportObserver {
+    support: Arc<AtomicBool>,
+    /// Outcome and error code of the last answer, logged when they change.
+    last_answer: parking_lot::Mutex<Option<(&'static str, Option<i64>)>>,
+}
+
+impl PostQuantumSupportObserver {
+    /// Registers the probe counter at zero for every outcome.
+    fn new(support: Arc<AtomicBool>) -> Self {
+        metrics::describe_counter!(
+            SUPPORT_PROBES_COUNTER,
+            metrics::Unit::Count,
+            "Post-quantum support probes of the node, by outcome: `balance` turns support on, \
+             `refused` and `unexpected_reply` turn it off, and `unanswered` keeps it."
+        );
+        for outcome in ["balance", "refused", "unexpected_reply", UNANSWERED_PROBE] {
+            metrics::counter!(SUPPORT_PROBES_COUNTER, "outcome" => outcome).increment(0);
+        }
+        Self {
+            support,
+            last_answer: parking_lot::Mutex::default(),
+        }
+    }
+
+    fn observe(&self, probed: Result<PostQuantumSupportAnswer, SourceError>) {
+        let answer = match probed {
+            Ok(answer) => answer,
+            Err(error) => {
+                metrics::counter!(SUPPORT_PROBES_COUNTER, "outcome" => UNANSWERED_PROBE)
+                    .increment(1);
+                tracing::warn!(
+                    target: "zinder::compat_lightwalletd",
+                    event = "post_quantum_support_probe_failed",
+                    supported = self.support.load(Ordering::Relaxed),
+                    %error,
+                    "the node did not answer the post-quantum support probe; keeping its last answer"
+                );
+                return;
+            }
+        };
+        let (outcome, code, reason) = match &answer {
+            PostQuantumSupportAnswer::Balance => ("balance", None, None),
+            PostQuantumSupportAnswer::Refused { code, reason } => {
+                ("refused", *code, Some(reason.as_str()))
+            }
+            PostQuantumSupportAnswer::UnexpectedReply => ("unexpected_reply", None, None),
+        };
+        let supported = answer == PostQuantumSupportAnswer::Balance;
+        self.support.store(supported, Ordering::Relaxed);
+        metrics::counter!(SUPPORT_PROBES_COUNTER, "outcome" => outcome).increment(1);
+        if self.is_new_answer(outcome, code) {
+            tracing::info!(
+                target: "zinder::compat_lightwalletd",
+                event = "post_quantum_support_answer_changed",
+                supported,
+                outcome,
+                code,
+                reason,
+                "the node's answer to the post-quantum support probe changed"
+            );
+        }
+    }
+
+    /// Records the answer and returns whether it differs from the last one.
+    /// The refusal text is left out, because it may vary between probes.
+    fn is_new_answer(&self, outcome: &'static str, code: Option<i64>) -> bool {
+        self.last_answer.lock().replace((outcome, code)) != Some((outcome, code))
     }
 }
 
@@ -602,26 +853,86 @@ fn served_view_with(
     })
 }
 
-/// One request's node calls of a single kind, each run under its own
-/// node-call slot so no slot is held between calls.
+/// How a forwarded lookup waits for the served tip to reach the node's.
+struct TipRetry<'a> {
+    method: &'static str,
+    tip_wait: &'a TipWait,
+    deadline: Instant,
+    /// The slots for long address lists and this request's address count. A
+    /// balance names at most 256 addresses, so it has none.
+    long_list: Option<(&'a Arc<Semaphore>, usize)>,
+}
+
+/// One request's unspent-output lookups, each run under its own node-call
+/// slot so no slot is held between calls.
 struct NodeReads<'a> {
     node: &'a ZebraJsonRpcSource,
+    lookup: &'a TransparentAddressLookup,
     limit: &'a ForwardedReadLimit,
-    kind: ForwardedReadKind,
+    /// The request's response slot, unless it has none.
+    response_permit: Option<&'a Arc<ForwardedResponsePermit>>,
     deadline: Instant,
 }
 
 impl NodeReads<'_> {
-    async fn call<T>(
+    async fn run_on_blocking_thread<T: Send + 'static>(
         &self,
-        call: impl Future<Output = Result<T, SourceError>>,
+        work: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, Status> {
+        run_holding_permit(self.response_permit, work).await
+    }
+
+    /// Reads one `getaddressutxos` page, complete when `limit` is unset.
+    ///
+    /// A reply can hold 100,000 rows, so it is parsed and checked on a
+    /// blocking thread. A cancelled request does not stop that work, which
+    /// keeps the node-call slot and the response slot until it ends.
+    async fn utxo_page(
+        &self,
+        height: BlockHeight,
+        limit: Option<TransparentAddressRowLimit>,
+    ) -> Result<SourceTransparentUtxoPage, Status> {
+        let response_permit = self.response_permit.cloned();
+        let (node, lookup) = (self.node.clone(), self.lookup.clone());
+        let read = async move {
+            let _response_permit = response_permit;
+            match limit {
+                None => node.fetch_transparent_address_utxos(&lookup, height).await,
+                Some(limit) => {
+                    node.fetch_transparent_address_utxo_page(&lookup, height, limit)
+                        .await
+                }
+            }
+        };
         self.limit
-            .node_call(self.kind, self.deadline, call)
+            .node_call_on_blocking_thread(ForwardedReadKind::Utxo, self.deadline, read)
             .await
             .map_err(forwarded_read_refused)?
-            .map_err(node_status)
+            .map_err(|error| address_lookup_status(error, self.lookup))
     }
+}
+
+/// Runs `work` over the rows of one response on a blocking thread.
+///
+/// Started work keeps the response slot until it ends, even when the request
+/// is cancelled first. Cancelling a request whose work has not started drops
+/// the rows and the slot at once.
+async fn run_holding_permit<T: Send + 'static>(
+    response_permit: Option<&Arc<ForwardedResponsePermit>>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Status> {
+    let response_permit = response_permit.cloned();
+    let running = run_abandonable_on_blocking_thread(move || {
+        let _response_permit = response_permit;
+        work()
+    });
+    tracing::trace!(
+        target: "zinder::compat_lightwalletd",
+        "queued unspent-output rows on a blocking thread"
+    );
+    running
+        .await
+        .map_err(|error| Status::internal(format!("unspent-output response failed: {error}")))
 }
 
 /// Reports a forwarded read refused for want of a slot as `UNAVAILABLE`.
@@ -657,25 +968,14 @@ fn forwarded_transaction_status(error: ForwardedTransactionError) -> Status {
 /// A complete page is read when `limit` is unset.
 async fn served_utxo_page(
     reads: &NodeReads<'_>,
-    lookup: &TransparentAddressLookup,
     height: BlockHeight,
     limit: Option<TransparentAddressRowLimit>,
     served: BlockId,
 ) -> Result<SourceTransparentUtxoPage, UtxoAttemptError> {
-    let node = reads.node;
-    let page = match limit {
-        None => {
-            reads
-                .call(node.fetch_transparent_address_utxos(lookup, height))
-                .await
-        }
-        Some(limit) => {
-            reads
-                .call(node.fetch_transparent_address_utxo_page(lookup, height, limit))
-                .await
-        }
-    }
-    .map_err(UtxoAttemptError::Status)?;
+    let page = reads
+        .utxo_page(height, limit)
+        .await
+        .map_err(UtxoAttemptError::Status)?;
     if page.tip == served {
         Ok(page)
     } else {
@@ -692,20 +992,17 @@ async fn served_utxo_page(
 /// exhaust its row budget.
 async fn height_complete_utxos(
     node: &NodeReads<'_>,
-    lookup: &TransparentAddressLookup,
     height: BlockHeight,
     max_entries: u32,
     served: BlockId,
 ) -> Result<Vec<SourceTransparentUnspentOutput>, UtxoAttemptError> {
     let max_entries = max_entries.min(TransparentAddressRowLimit::MAX.get());
     let Some(requested) = TransparentAddressRowLimit::new(max_entries) else {
-        return Ok(served_utxo_page(node, lookup, height, None, served)
-            .await?
-            .outputs);
+        return Ok(served_utxo_page(node, height, None, served).await?.outputs);
     };
     let limit = TransparentAddressRowLimit::new(requested.get() + 1)
         .unwrap_or(TransparentAddressRowLimit::MAX);
-    let page = served_utxo_page(node, lookup, height, Some(limit), served).await?;
+    let page = served_utxo_page(node, height, Some(limit), served).await?;
     let mut rows = page.outputs;
     let max_entries = u32_to_usize(requested.get());
     if rows.len() < max_entries {
@@ -726,43 +1023,77 @@ async fn height_complete_utxos(
     // earlier page: it repeats, in order, the longest run of cutoff-height
     // outputs seen so far, and names no output an earlier page placed below
     // the cutoff.
-    let mut verified = rows.split_off(before_cutoff);
-    let earlier: HashSet<_> = rows.iter().map(|row| row.outpoint).collect();
+    let mut outputs = node
+        .run_on_blocking_thread(move || CutoffOutputs::split(rows, before_cutoff))
+        .await
+        .map_err(UtxoAttemptError::Status)?;
     let mut tail_limit = limit;
     loop {
         // The RPC has no end height. Later outputs can push a bounded read
         // over the node limit and leave the cutoff block's final order unknown.
-        let unbounded = verified.len() == u32_to_usize(TransparentAddressRowLimit::MAX.get());
+        let unbounded =
+            outputs.at_cutoff.len() == u32_to_usize(TransparentAddressRowLimit::MAX.get());
         let page = if unbounded {
-            served_utxo_page(node, lookup, cutoff, None, served).await?
+            served_utxo_page(node, cutoff, None, served).await?
         } else {
             tail_limit = TransparentAddressRowLimit::new(tail_limit.get() * 2)
                 .unwrap_or(TransparentAddressRowLimit::MAX);
-            served_utxo_page(node, lookup, cutoff, Some(tail_limit), served).await?
+            served_utxo_page(node, cutoff, Some(tail_limit), served).await?
         };
-        let at_cutoff = page
-            .outputs
-            .partition_point(|row| row.block_height == cutoff);
-        let agrees = page.outputs[..at_cutoff].starts_with(&verified)
-            && !page
-                .outputs
-                .iter()
-                .any(|row| earlier.contains(&row.outpoint));
-        if !agrees {
-            return Err(UtxoAttemptError::PagesDisagreed);
+        let (agreed, passed_cutoff) = node
+            .run_on_blocking_thread(move || outputs.extend(page.outputs, cutoff))
+            .await
+            .map_err(UtxoAttemptError::Status)??;
+        outputs = agreed;
+        if before_cutoff > 0 && before_cutoff + outputs.at_cutoff.len() > max_entries {
+            return Ok(outputs.below);
         }
-        if before_cutoff > 0 && before_cutoff + at_cutoff > max_entries {
-            return Ok(rows);
-        }
-        let finished = unbounded || page.complete || at_cutoff < page.outputs.len();
-        verified = page.outputs;
-        verified.truncate(at_cutoff);
-        if finished {
+        if unbounded || page.complete || passed_cutoff {
             break;
         }
     }
-    rows.append(&mut verified);
+    let mut rows = outputs.below;
+    rows.append(&mut outputs.at_cutoff);
     Ok(rows)
+}
+
+/// Outputs read so far, split at the height whose outputs are read again.
+struct CutoffOutputs {
+    below: Vec<SourceTransparentUnspentOutput>,
+    below_outpoints: HashSet<TransparentOutPoint>,
+    at_cutoff: Vec<SourceTransparentUnspentOutput>,
+}
+
+impl CutoffOutputs {
+    fn split(mut rows: Vec<SourceTransparentUnspentOutput>, before_cutoff: usize) -> Self {
+        let at_cutoff = rows.split_off(before_cutoff);
+        Self {
+            below_outpoints: rows.iter().map(|row| row.outpoint).collect(),
+            below: rows,
+            at_cutoff,
+        }
+    }
+
+    /// Replaces the outputs at the cutoff height with those of `reread`, and
+    /// returns whether it also holds outputs above that height.
+    fn extend(
+        mut self,
+        mut reread: Vec<SourceTransparentUnspentOutput>,
+        cutoff: BlockHeight,
+    ) -> Result<(Self, bool), UtxoAttemptError> {
+        let at_cutoff = reread.partition_point(|row| row.block_height == cutoff);
+        let agrees = reread[..at_cutoff].starts_with(&self.at_cutoff)
+            && !reread
+                .iter()
+                .any(|row| self.below_outpoints.contains(&row.outpoint));
+        if !agrees {
+            return Err(UtxoAttemptError::PagesDisagreed);
+        }
+        let passed_cutoff = at_cutoff < reread.len();
+        reread.truncate(at_cutoff);
+        self.at_cutoff = reread;
+        Ok((self, passed_cutoff))
+    }
 }
 
 fn utxo_page_replies(
@@ -805,22 +1136,14 @@ fn utxo_page_replies(
 fn utxo_reply(
     row: &SourceTransparentUnspentOutput,
 ) -> Result<lightwalletd::GetAddressUtxosReply, Status> {
-    // The lookup holds script addresses only, and the source refuses a row
-    // for a receiver the lookup does not hold.
-    let script = row.receiver.script_pub_key().ok_or_else(|| {
-        Status::internal("a script address lookup returned a post-quantum output")
-    })?;
-    Ok(lightwalletd::GetAddressUtxosReply {
-        address: row.receiver.canonical_text(),
-        txid: encode_internal_transaction_id(row.outpoint.transaction_id).to_vec(),
-        index: i32::try_from(row.outpoint.output_index)
-            .map_err(|_| Status::data_loss("transparent output index exceeds i32"))?,
-        script,
-        value_zat: i64::try_from(row.value_zat)
-            .map_err(|_| Status::data_loss("transparent output value exceeds i64"))?,
-        height: u64::from(row.block_height.value()),
-        pq: None,
-    })
+    lightwalletd_address_utxo_message(
+        row.receiver.canonical_text(),
+        row.lock(),
+        row.outpoint,
+        row.value_zat,
+        row.block_height,
+    )
+    .map_err(super::address_utxo_status)
 }
 
 const HISTORY_LOCATION_BATCH_SIZE: usize = 32;
@@ -838,6 +1161,7 @@ struct NodeAddressHistory {
     lookup: TransparentAddressLookup,
     pending: Vec<(BlockHeight, BlockHeight)>,
     served: BlockId,
+    pq_end: Option<BlockId>,
     page: IntoIter<TransactionId>,
     locations: IntoIter<Option<TransactionLocation>>,
     page_range: (BlockHeight, BlockHeight),
@@ -971,7 +1295,7 @@ impl NodeAddressHistory {
                     self.pending.push((BlockHeight::new(mid + 1), end));
                     self.pending.push((start, BlockHeight::new(mid)));
                 }
-                Err(error) => return Err(node_status(error)),
+                Err(error) => return Err(address_lookup_status(error, &self.lookup)),
             }
         }
         Ok(())
@@ -1078,7 +1402,11 @@ impl NodeAddressHistory {
                 continue;
             }
             if self.pending.is_empty() {
-                self.verify_served_tip().await?;
+                if let Some(end) = self.pq_end {
+                    verify_pq_end(&self.slot, &self.query, &self.reads, end, self.deadline).await?;
+                } else {
+                    self.verify_served_tip().await?;
+                }
                 return Ok(None);
             }
             self.read_page().await?;
@@ -1096,6 +1424,73 @@ fn history_transaction_status(error: ForwardedTransactionError) -> Status {
     match error {
         ForwardedTransactionError::OutsideServedView => history_changed(),
         error => forwarded_transaction_status(error),
+    }
+}
+
+async fn read_block_hash_at_height(
+    reader: &Arc<ServedCanonicalReader>,
+    height: BlockHeight,
+) -> Result<zinder_core::BlockHash, Status> {
+    let range = BlockHeightRange::inclusive(height, height);
+    let hashes = if reader.is_postgres() {
+        reader.block_hashes_in_range(range).await
+    } else {
+        let reader = Arc::clone(reader);
+        tokio::task::spawn_blocking(move || {
+            read_on_blocking_thread(reader.block_hashes_in_range(range))
+        })
+        .await
+        .map_err(|error| {
+            Status::unavailable(format!("post-quantum history end read failed: {error}"))
+        })?
+    }
+    .map_err(storage_status)?;
+    hashes
+        .into_iter()
+        .next()
+        .ok_or_else(|| Status::unavailable("post-quantum history end block unavailable"))
+}
+
+async fn verify_pq_end(
+    slot: &CanonicalReaderSlot,
+    query: &LightWalletNodeQuery,
+    reads: &ForwardedReadLimit,
+    end: BlockId,
+    deadline: Instant,
+) -> Result<(), Status> {
+    let reader = slot.capture();
+    let epoch = reader.chain_epoch();
+    let local_holds = BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash) == end
+        || if reader.is_postgres() {
+            reader.block_hash_lookup(end.hash).await
+        } else {
+            let reader = Arc::clone(&reader);
+            tokio::task::spawn_blocking(move || {
+                read_on_blocking_thread(reader.block_hash_lookup(end.hash))
+            })
+            .await
+            .map_err(|error| {
+                Status::unavailable(format!("post-quantum history end check failed: {error}"))
+            })?
+        }
+        .map_err(storage_status)?
+            == BlockHashLookup::Resolved(end);
+    if !local_holds {
+        return Err(history_changed());
+    }
+    if query
+        .node_holds_block_admitted(
+            end,
+            reads,
+            ForwardedReadKind::History,
+            reads.deadline().min(deadline),
+        )
+        .await
+        .map_err(forwarded_query_status)?
+    {
+        Ok(())
+    } else {
+        Err(history_changed())
     }
 }
 
@@ -1161,6 +1556,24 @@ fn served_tip_mismatch(message: &str) -> Status {
         .apply(status_for_reason(ErrorReason::ServedTipMismatch, message))
 }
 
+/// Reports a node's refusal of an address lookup.
+///
+/// Every address is validated before it is forwarded, so a node that cannot
+/// read one lacks its format. The refusal does not name the address, so it
+/// means missing post-quantum support only when the lookup holds nothing
+/// else. The next support probe then withdraws the advertisement.
+fn address_lookup_status(error: SourceError, lookup: &TransparentAddressLookup) -> Status {
+    if matches!(
+        error,
+        SourceError::TransparentAddressUnreadableByNode { .. }
+    ) && lookup.names_only_post_quantum_keys()
+    {
+        Status::unimplemented(super::POST_QUANTUM_ADDRESS_UNIMPLEMENTED)
+    } else {
+        node_status(error)
+    }
+}
+
 #[allow(
     clippy::wildcard_enum_match_arm,
     reason = "Other node errors follow the shared query status policy."
@@ -1216,6 +1629,20 @@ impl CompatBackend for NodeBackedLightWallet {
         true
     }
 
+    async fn served_network_upgrades(
+        &self,
+        _adapter_support: bool,
+        view: Arc<ServedCanonicalReader>,
+    ) -> Result<ServedNetworkUpgrades, Status> {
+        Ok(ServedNetworkUpgrades {
+            activations: crate::block_methods::CompactBlockReads::view_activations(
+                &self.slot, &view,
+            )
+            .await?,
+            serves_post_quantum_addresses: self.forwards_post_quantum_addresses_at(&view),
+        })
+    }
+
     async fn get_transaction(
         adapter: &LightwalletdGrpcAdapter<Self>,
         request: Request<lightwalletd::TxFilter>,
@@ -1234,7 +1661,8 @@ impl CompatBackend for NodeBackedLightWallet {
         adapter: &LightwalletdGrpcAdapter<Self>,
         filter: lightwalletd::TransparentAddressBlockFilter,
     ) -> Result<GrpcStream<lightwalletd::RawTransaction>, Status> {
-        adapter.query_api.history(filter).await
+        let backend = &adapter.query_api;
+        backend.history(backend.slot.capture(), filter).await
     }
 
     async fn transparent_balance(
@@ -1266,7 +1694,7 @@ impl CompatBackend for NodeBackedLightWallet {
         adapter
             .query_api
             .balance(
-                stream.map(|row| row.map(|address| address.address)),
+                streamed_addresses(stream),
                 "get_taddress_balance_stream",
                 adapter.block_methods.tip_wait(),
             )
@@ -1330,7 +1758,7 @@ impl CompatBackend for NodeBackedLightWallet {
         let outputs = adapter
             .query_api
             .utxos(
-                request,
+                adapter.admit_utxo_request(request)?,
                 adapter.response_limits.max_address_utxos,
                 "get_address_utxos",
                 adapter.block_methods.tip_wait(),
@@ -1344,9 +1772,9 @@ impl CompatBackend for NodeBackedLightWallet {
         let mut response = Response::new(lightwalletd::GetAddressUtxosReplyList {
             address_utxos: rows,
         });
-        response.extensions_mut().insert(UtxoResponsePermit {
-            _permit: Arc::new(permit),
-        });
+        response
+            .extensions_mut()
+            .insert(UtxoResponsePermit { _permit: permit });
         Ok(response)
     }
 
@@ -1360,7 +1788,7 @@ impl CompatBackend for NodeBackedLightWallet {
         let outputs = adapter
             .query_api
             .utxos(
-                request,
+                adapter.admit_utxo_request(request)?,
                 adapter.response_limits.max_address_utxos,
                 "get_address_utxos_stream",
                 adapter.block_methods.tip_wait(),
@@ -1454,45 +1882,300 @@ impl HttpBody for ReservedUtxoBody {
 mod tests {
     use super::*;
 
-    /// Bytes the rows of one unspent-output body keep at the row cap, at
-    /// each stage the response slot covers: the node rows with the replies
-    /// built from them, then the replies with their encoded message.
+    /// A support probe that times out takes 30 seconds of its minute.
+    #[tokio::test(start_paused = true)]
+    async fn repeated_runs_start_on_the_interval_whatever_a_run_takes() {
+        let origin = Instant::now();
+        let starts = parking_lot::Mutex::new(Vec::new());
+        let run_seconds = [30, 0, 90, 30, 0];
+        let runs = repeat_from_start(POST_QUANTUM_SUPPORT_PROBE_INTERVAL, || async {
+            let run = starts.lock().len();
+            starts.lock().push(origin.elapsed().as_secs());
+            let seconds = run_seconds.get(run).copied().unwrap_or(0);
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+        });
+        let stopped = tokio::time::timeout(Duration::from_secs(300), runs).await;
+
+        assert!(stopped.is_err());
+        // The 90-second run started at 120, so the next starts as it ends.
+        assert_eq!(starts.lock()[..5], [0, 60, 120, 210, 270]);
+    }
+
+    #[test]
+    fn a_support_answer_is_new_only_when_its_outcome_or_code_changes() {
+        let observer = PostQuantumSupportObserver::new(Arc::default());
+        for (outcome, code, is_new) in [
+            ("refused", Some(-5), true),
+            ("refused", Some(-5), false),
+            ("refused", Some(-32_601), true),
+            ("balance", None, true),
+            ("balance", None, false),
+        ] {
+            assert_eq!(observer.is_new_answer(outcome, code), is_new, "{outcome}");
+        }
+    }
+
+    /// A backend whose node answered the support probe, and the reader a
+    /// refresh publishes. Its schedule differs in NU8 from the served one.
+    struct ScheduleRefresh {
+        adapter: LightwalletdGrpcAdapter<NodeBackedLightWallet>,
+        next: zinder_query::RocksDbCanonicalReader,
+        _stores: [zinder_testkit::WalletServingStoreFixture; 2],
+    }
+
+    impl ScheduleRefresh {
+        fn new(nu8_before: bool) -> eyre::Result<Self> {
+            use zinder_testkit::{ChainFixture, Nu8RegtestChain, WalletServingStoreFixture};
+
+            let with_nu8 = Nu8RegtestChain::load()?.activations().clone();
+            let without_nu8 = zinder_testkit::sample_regtest_upgrade_activations();
+            let (before, after) = if nu8_before {
+                (&with_nu8, &without_nu8)
+            } else {
+                (&without_nu8, &with_nu8)
+            };
+            let chain = ChainFixture::new(zinder_core::Network::ZcashRegtest).extend_blocks(1);
+            let mut first = WalletServingStoreFixture::from_chain(&chain, before)?;
+            let mut second = WalletServingStoreFixture::from_chain(&chain, after)?;
+            let served = zinder_query::RocksDbCanonicalReader::new(first.take_readers()?.0)?;
+            let next = zinder_query::RocksDbCanonicalReader::new(second.take_readers()?.0)?;
+            let adapter = crate::canonical_reader_slot::light_wallet_adapter_for_test(
+                CanonicalReaderSlot::new(Arc::new(served)),
+            )?;
+            adapter
+                .query_api
+                .node_serves_post_quantum
+                .store(true, Ordering::Relaxed);
+            Ok(Self {
+                adapter,
+                next,
+                _stores: [first, second],
+            })
+        }
+    }
+
+    fn post_quantum_lookup() -> String {
+        zinder_core::wire::encode_post_quantum_lookup(
+            zinder_core::Network::ZcashRegtest,
+            1,
+            &[0x5a; 32],
+        )
+    }
+
+    /// The flags describe the reader the reply's tip came from, although the
+    /// slot already serves a reader with another schedule.
+    #[tokio::test]
+    async fn post_quantum_flags_follow_the_captured_reader() -> eyre::Result<()> {
+        for scheduled in [true, false] {
+            let refresh = ScheduleRefresh::new(scheduled)?;
+            let backend = &refresh.adapter.query_api;
+            let view = backend.slot.capture();
+            let captured = view
+                .network_upgrade_schedule()
+                .map(|schedule| schedule.activations().clone());
+            drop(backend.slot.publish(Arc::new(refresh.next)));
+            let served = backend.served_network_upgrades(false, view).await?;
+
+            assert_eq!(Some(&served.activations), captured.as_ref());
+            assert_eq!(served.serves_post_quantum_addresses, scheduled);
+            assert_eq!(backend.forwards_post_quantum_addresses(), !scheduled);
+        }
+        Ok(())
+    }
+
+    /// A refresh after the capture changes neither the admission of a history
+    /// lookup nor the view it is forwarded against. The test node is
+    /// unreachable, so an admitted lookup ends as `UNAVAILABLE`.
+    #[tokio::test]
+    async fn a_history_lookup_is_admitted_by_the_reader_it_is_forwarded_against() -> eyre::Result<()>
+    {
+        for (scheduled, code) in [
+            (false, tonic::Code::Unimplemented),
+            (true, tonic::Code::Unavailable),
+        ] {
+            let refresh = ScheduleRefresh::new(scheduled)?;
+            let backend = &refresh.adapter.query_api;
+            let reader = backend.slot.capture();
+            drop(backend.slot.publish(Arc::new(refresh.next)));
+            let block = |height| {
+                Some(lightwalletd::BlockId {
+                    height,
+                    hash: Vec::new(),
+                })
+            };
+            let refused = backend
+                .history(
+                    reader,
+                    lightwalletd::TransparentAddressBlockFilter {
+                        address: post_quantum_lookup(),
+                        range: Some(lightwalletd::BlockRange {
+                            start: block(1),
+                            end: block(1),
+                            pool_types: Vec::new(),
+                        }),
+                    },
+                )
+                .await
+                .err()
+                .ok_or_else(|| eyre::eyre!("the unreachable node answered"))?;
+            assert_eq!(refused.code(), code, "{refused:?}");
+        }
+        Ok(())
+    }
+
+    /// A refresh that removes NU8 while the lookup waits for a response slot
+    /// refuses it, because it would be forwarded against the new schedule.
+    #[tokio::test]
+    async fn a_utxo_lookup_is_admitted_again_after_its_slot_wait() -> eyre::Result<()> {
+        let refresh = ScheduleRefresh::new(true)?;
+        let backend = &refresh.adapter.query_api;
+        let held = take_every_slot(&backend.reads, ForwardedResponseKind::UtxoResponse).await;
+        let lookup = backend.utxos(
+            refresh
+                .adapter
+                .admit_utxo_request(lightwalletd::GetAddressUtxosArg {
+                    addresses: vec![post_quantum_lookup()],
+                    ..Default::default()
+                })?,
+            crate::DEFAULT_MAX_LIGHTWALLETD_ADDRESS_UTXOS,
+            "get_address_utxos",
+            refresh.adapter.block_methods.tip_wait(),
+        );
+        // The lookup is polled first, so it waits for a slot before the
+        // refresh frees one.
+        let (answered, ()) = tokio::join!(lookup, async {
+            drop(backend.slot.publish(Arc::new(refresh.next)));
+            drop(held);
+        });
+        let refused = answered
+            .err()
+            .ok_or_else(|| eyre::eyre!("the lookup was served without NU8"))?;
+        assert_eq!(refused.code(), tonic::Code::Unimplemented, "{refused:?}");
+        Ok(())
+    }
+
+    /// Fields of an unspent output whose encoded size depends on their value.
+    #[derive(Clone, Copy)]
+    struct ScalarFields {
+        output_index: u32,
+        value_zat: u64,
+        first_height: u32,
+        scheme: u8,
+    }
+
+    /// Bytes one unspent-output body keeps at the row cap, at each stage the
+    /// response slot covers: the node rows with the replies built from them,
+    /// then the replies with their encoded message.
     ///
-    /// Every row is a mainnet P2PKH output with the widest field encodings,
-    /// the largest row the response can carry.
+    /// Post-quantum rows are the largest. The encoded size limit ends their
+    /// reply before the row cap does, so the smallest scalar fields fit the
+    /// most replies and keep the most bytes.
     #[test]
     fn a_utxo_body_at_the_row_cap_stays_within_its_documented_bytes()
     -> Result<(), Box<dyn std::error::Error>> {
-        use prost::Message as _;
-        use zinder_query::MAX_FORWARDED_UTXO_RESPONSE_BYTES;
-
-        let rows = u32_to_usize(crate::DEFAULT_MAX_LIGHTWALLETD_ADDRESS_UTXOS.get());
-        let address = zebra_chain::transparent::Address::from_pub_key_hash(
+        let rows = crate::DEFAULT_MAX_LIGHTWALLETD_ADDRESS_UTXOS.get();
+        let smallest = ScalarFields {
+            output_index: 0,
+            value_zat: 0,
+            first_height: 1,
+            scheme: 1,
+        };
+        let widest = ScalarFields {
+            output_index: i32::MAX.unsigned_abs(),
+            value_zat: 21_000_000 * 100_000_000,
+            first_height: u32::MAX - rows,
+            scheme: u8::MAX,
+        };
+        let script = zebra_chain::transparent::Address::from_pub_key_hash(
             zebra_chain::parameters::NetworkKind::Mainnet,
             [0xff; 20],
         );
+        for scalars in [smallest, widest] {
+            assert_eq!(
+                replies_within_body_budget(&script.into(), scalars, rows)?,
+                u32_to_usize(rows)
+            );
+        }
+
+        // Networks differ in the length of their lookup strings.
+        for network in [
+            zinder_core::Network::ZcashMainnet,
+            zinder_core::Network::ZcashTestnet,
+            zinder_core::Network::ZcashRegtest,
+        ] {
+            let undefined_scheme = ScalarFields {
+                scheme: 0,
+                ..smallest
+            };
+            let [most, common, fewest] = [undefined_scheme, smallest, widest].map(|scalars| {
+                let lookup = zinder_core::wire::encode_post_quantum_lookup(
+                    network,
+                    scalars.scheme,
+                    &[0xff; 32],
+                );
+                replies_within_body_budget(
+                    &parse_transparent_receiver(&lookup, network)?,
+                    scalars,
+                    rows,
+                )
+            });
+            let (most, common, fewest) = (most?, common?, fewest?);
+            assert!(
+                fewest < common && common <= most && most < u32_to_usize(rows),
+                "{network:?} fits {fewest}, {common}, and {most} replies"
+            );
+        }
+        Ok(())
+    }
+
+    /// Bytes an allocation of `capacity` keeps: the allocator adds a header
+    /// of 8 bytes and rounds up to 16.
+    fn allocated_bytes(capacity: usize) -> usize {
+        if capacity == 0 {
+            0
+        } else {
+            (capacity + 8).next_multiple_of(16)
+        }
+    }
+
+    /// Builds the replies of `rows` outputs of `receiver`, 1,000 per height,
+    /// checks the bytes they keep, and returns how many replies fit.
+    fn replies_within_body_budget(
+        receiver: &zinder_source::TransparentReceiver,
+        scalars: ScalarFields,
+        rows: u32,
+    ) -> Result<usize, Box<dyn std::error::Error>> {
+        use prost::Message as _;
+        use zinder_query::MAX_FORWARDED_UTXO_RESPONSE_BYTES;
+
         let node_rows: Vec<SourceTransparentUnspentOutput> = (0..rows)
-            .map(|_| SourceTransparentUnspentOutput {
-                receiver: address.into(),
+            .map(|row| SourceTransparentUnspentOutput {
+                receiver: receiver.clone(),
                 outpoint: zinder_core::TransparentOutPoint {
                     transaction_id: zinder_core::TransactionId::from_bytes([0xff; 32]),
-                    output_index: i32::MAX.unsigned_abs(),
+                    output_index: scalars.output_index,
                 },
-                value_zat: 21_000_000 * 100_000_000,
-                block_height: BlockHeight::new(u32::MAX),
+                value_zat: scalars.value_zat,
+                block_height: BlockHeight::new(scalars.first_height + row / 1_000),
             })
             .collect();
-        // A script receiver holds its address inline, so a row owns no heap
+        // Rows of one receiver share its lookup string, so a row owns no heap
         // bytes beyond itself.
         let node_bytes = node_rows.capacity() * size_of::<SourceTransparentUnspentOutput>();
 
-        let replies = utxo_page_replies(node_rows, 0, rows)?;
-        assert_eq!(replies.len(), rows);
+        let replies = utxo_page_replies(node_rows, rows, u32_to_usize(rows))?;
+        let reply_count = replies.len();
         let reply_bytes = replies.capacity() * size_of::<lightwalletd::GetAddressUtxosReply>()
             + replies
                 .iter()
                 .map(|reply| {
-                    reply.address.capacity() + reply.txid.capacity() + reply.script.capacity()
+                    allocated_bytes(reply.address.capacity())
+                        + allocated_bytes(reply.txid.capacity())
+                        + allocated_bytes(reply.script.capacity())
+                        + reply
+                            .pq
+                            .as_ref()
+                            .map_or(0, |pq| allocated_bytes(pq.commitment.capacity()))
                 })
                 .sum::<usize>();
         let encoded_bytes = lightwalletd::GetAddressUtxosReplyList {
@@ -1502,11 +2185,11 @@ mod tests {
 
         let held = (node_bytes + reply_bytes).max(reply_bytes + encoded_bytes);
         assert!(
-            u64::try_from(held)? <= MAX_FORWARDED_UTXO_RESPONSE_BYTES * 7 / 8,
+            u64::try_from(held)? <= MAX_FORWARDED_UTXO_RESPONSE_BYTES * 15 / 16,
             "a body at the row cap keeps {held} bytes: {node_bytes} node rows, \
-             {reply_bytes} replies, {encoded_bytes} encoded"
+             {reply_count} replies of {reply_bytes} bytes, {encoded_bytes} encoded"
         );
-        Ok(())
+        Ok(reply_count)
     }
 
     /// Takes every free response slot of `kind`, so the next request must
@@ -1524,6 +2207,76 @@ mod tests {
 
     async fn slot_free(reads: &ForwardedReadLimit, kind: ForwardedResponseKind) -> bool {
         reads.admit_response(kind, Instant::now()).await.is_ok()
+    }
+
+    /// The only blocking thread stays busy throughout, so the cancelled work
+    /// can return its slot only without being picked up.
+    #[test]
+    fn row_work_cancelled_before_it_starts_returns_its_response_slot_at_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()?
+            .block_on(async {
+                let reads = ForwardedReadLimit::default();
+                let kind = ForwardedResponseKind::UtxoResponse;
+                let mut held = take_every_slot(&reads, kind).await;
+                let permit = Arc::new(held.pop().ok_or("no response slot")?);
+                let (release, blocked) = std::sync::mpsc::channel::<()>();
+                let busy_thread = tokio::task::spawn_blocking(move || blocked.recv());
+                let rows = Arc::new(());
+                let owned = Arc::clone(&rows);
+                let mut work = Box::pin(async move {
+                    run_holding_permit(Some(&permit), move || drop(owned)).await
+                });
+                assert!(
+                    futures_util::future::poll_immediate(&mut work)
+                        .await
+                        .is_none()
+                );
+                assert!(!slot_free(&reads, kind).await);
+
+                drop(work);
+                assert!(slot_free(&reads, kind).await);
+                assert_eq!(Arc::strong_count(&rows), 1);
+                assert!(!busy_thread.is_finished());
+
+                release.send(())?;
+                busy_thread.await??;
+                Ok(())
+            })
+    }
+
+    #[tokio::test]
+    async fn cancelled_row_work_keeps_its_response_slot_until_it_ends()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let reads = ForwardedReadLimit::default();
+        let kind = ForwardedResponseKind::UtxoResponse;
+        let mut held = take_every_slot(&reads, kind).await;
+        let permit = Arc::new(held.pop().ok_or("no response slot")?);
+        let (entered, working) = tokio::sync::oneshot::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let request = tokio::spawn(async move {
+            run_holding_permit(Some(&permit), move || {
+                let _ = entered.send(());
+                let _ = finished.recv_timeout(Duration::from_secs(10));
+            })
+            .await
+        });
+        working.await?;
+        request.abort();
+        assert!(request.await.is_err_and(|error| error.is_cancelled()));
+        assert!(!slot_free(&reads, kind).await);
+
+        finish.send(())?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !slot_free(&reads, kind).await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]

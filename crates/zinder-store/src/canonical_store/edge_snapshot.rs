@@ -15,7 +15,6 @@ use std::{
 };
 
 use ring::signature::{ED25519, Ed25519KeyPair, UnparsedPublicKey};
-use rust_rocksdb::{BottommostLevelCompaction, CompactOptions, IteratorMode, WriteBatch};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zinder_core::{
@@ -27,14 +26,10 @@ use zinder_core::{
 use crate::RocksDbResourceBudget;
 
 use super::{
-    CANONICAL_STORE_SCHEMA_VERSION, CanonicalReorgPolicy, CanonicalStoreError, RawBlobRetention,
-    RocksDbCanonicalStore,
+    CANONICAL_STORE_SCHEMA_VERSION, CanonicalBuildLock, CanonicalReorgPolicy, CanonicalStoreError,
+    RawBlobRetention, RocksDbCanonicalStore,
     block_replay::read_persisted_replay,
     construction_manifest::CANONICAL_CONSTRUCTION_MANIFEST_FILE_NAME,
-    control::{decode_store_control, encode_ready_store_control_with_revisions},
-    mempool_lifecycle::{MEMPOOL_EVENT_RETENTION_FLOOR_KEY, MEMPOOL_EVENT_SEQUENCE_KEY},
-    publication::column_family,
-    rocksdb::{MEMPOOL_EVENT_COLUMN_FAMILY, STORE_CONTROL_KEY},
     settled_segments::layout::{
         SEGMENTS_DIR_NAME, SEGMENTS_MANIFEST_FILE_NAME, validate_settled_segment_filename,
     },
@@ -493,81 +488,6 @@ fn random_below(bound: u64) -> Result<u64, EdgeSnapshotError> {
     }
 }
 
-fn reset_local_state(store: &RocksDbCanonicalStore) -> Result<(), EdgeSnapshotError> {
-    store.clear_restored_retention_leases()?;
-    let db = &store.bounded_open.db;
-    let db_error = |source| CanonicalStoreError::RocksDbOperation {
-        operation: "reset snapshot-local state",
-        source,
-    };
-    let local_tables = || {
-        db.live_files()
-            .map(|files| {
-                files
-                    .into_iter()
-                    .filter(|file| {
-                        matches!(
-                            file.column_family_name.as_str(),
-                            "default" | MEMPOOL_EVENT_COLUMN_FAMILY
-                        )
-                    })
-                    .map(|file| file.name)
-                    .collect::<BTreeSet<_>>()
-            })
-            .map_err(db_error)
-    };
-    let inherited_tables = local_tables()?;
-    let encoded = db
-        .get(STORE_CONTROL_KEY)
-        .map_err(db_error)?
-        .ok_or_else(|| refused("missing store control"))?;
-    let control = decode_store_control(db.path(), &encoded)?;
-    let key = entropy()?;
-    let control_bytes = encode_ready_store_control_with_revisions(
-        &control.build_plan,
-        key,
-        &store.ready_evidence(),
-        control.revisions(),
-    )
-    .map_err(|error| refused(error.to_string()))?;
-    let mut changes = WriteBatch::default();
-    let events = column_family(db, MEMPOOL_EVENT_COLUMN_FAMILY)?;
-    let first = db
-        .iterator_cf(&events, IteratorMode::Start)
-        .next()
-        .transpose()
-        .map_err(db_error)?;
-    if let Some((first, _)) = first {
-        let (last, _) = db
-            .iterator_cf(&events, IteratorMode::End)
-            .next()
-            .transpose()
-            .map_err(db_error)?
-            .ok_or_else(|| refused("mempool event range changed during sanitization"))?;
-        // Appending a zero byte places the exclusive end immediately after the last key.
-        let mut end = last.into_vec();
-        end.push(0);
-        changes.delete_range_cf(&events, first.as_ref(), end.as_slice());
-    }
-    changes.delete(MEMPOOL_EVENT_SEQUENCE_KEY);
-    changes.delete(MEMPOOL_EVENT_RETENTION_FLOOR_KEY);
-    changes.put(STORE_CONTROL_KEY, control_bytes);
-    db.write(&changes).map_err(db_error)?;
-    db.flush().map_err(db_error)?;
-    db.flush_cf(&events).map_err(db_error)?;
-    let mut options = CompactOptions::default();
-    options.set_bottommost_level_compaction(BottommostLevelCompaction::Force);
-    db.compact_range_opt(None::<&[u8]>, None::<&[u8]>, &options);
-    db.compact_range_cf_opt(&events, None::<&[u8]>, None::<&[u8]>, &options);
-    if !local_tables()?.is_disjoint(&inherited_tables) {
-        return Err(refused(
-            "compaction retained inherited control or mempool tables",
-        ));
-    }
-    db.flush_wal(true).map_err(db_error)?;
-    Ok(())
-}
-
 /// Exports a settled boundary from an admitted canonical owner.
 ///
 /// Both the checkpoint and the inventory are complete before the output becomes
@@ -606,7 +526,7 @@ pub fn export_edge_snapshot(
         resource_budget: RocksDbResourceBudget::read_only_probe_defaults(),
     };
     let copy = config.open(&working_copy)?;
-    reset_local_state(&copy)?;
+    copy.reset_restored_local_state()?;
     drop(copy);
     let mut copy = config.open(&working_copy)?;
     if EdgeSnapshotAttestation::read(&copy)?.manifest_anchors(&copy)? != anchors {
@@ -649,24 +569,31 @@ pub fn export_edge_snapshot(
 
 /// A canonical destination and its exclusively reserved private workspaces.
 ///
-/// Dropping the reservation removes the workspaces it created. Destination
-/// paths are checked again at publication.
+/// Holds the destination's [`CanonicalBuildLock`] from reservation through
+/// publication (and workspace cleanup on drop). Dropping the reservation
+/// removes the workspaces it created before releasing the build lock.
+/// Destination paths are checked again at publication.
 pub struct EdgeSnapshotDestination {
     target: PathBuf,
     stage: Workspace,
     download: Option<Workspace>,
+    _build_lock: CanonicalBuildLock,
 }
 
 impl EdgeSnapshotDestination {
-    /// Checks every destination and reserves private scratch directories.
+    /// Checks every destination, acquires its canonical build lock, and reserves
+    /// private scratch directories.
     ///
     /// Set `download` for an HTTP source that needs a private download directory.
     ///
     /// # Errors
     ///
-    /// Refuses occupied or overlapping destinations and preexisting scratch directories.
+    /// Refuses destinations whose canonical build lock is already held, occupied
+    /// or overlapping destinations, and preexisting scratch directories.
     pub fn reserve(target: &Path, download: bool) -> Result<Self, EdgeSnapshotError> {
-        let target = resolve_destination(target)?;
+        let target = resolve_destination_path(target)?;
+        let build_lock = CanonicalBuildLock::acquire(&target)?;
+        require_empty_or_absent(&target)?;
         let stage = sibling_path(&target, ".bootstrap.staging")?;
         let download = download
             .then(|| sibling_path(&target, ".bootstrap.download"))
@@ -678,6 +605,7 @@ impl EdgeSnapshotDestination {
             target,
             stage: Workspace::create(stage)?,
             download: download.map(Workspace::create).transpose()?,
+            _build_lock: build_lock,
         })
     }
 
@@ -731,7 +659,9 @@ where
         return Err(refused("signed anchors disagree with the staged store").into());
     }
     evidence.sample(&staged_store, bootstrap.spot_check_blocks)?;
-    reset_local_state(&staged_store)?;
+    staged_store
+        .reset_restored_local_state()
+        .map_err(EdgeSnapshotError::from)?;
     drop(staged_store);
     drop(config.open(&canonical)?);
     let staged = PinnedBootstrap::open(&destination)?;
@@ -1172,9 +1102,13 @@ struct Workspace {
     directory: File,
 }
 
-fn resolve_destination(path: &Path) -> Result<PathBuf, EdgeSnapshotError> {
+fn resolve_destination_path(path: &Path) -> Result<PathBuf, EdgeSnapshotError> {
     let name = destination_name(path)?;
-    let resolved = parent(path).canonicalize()?.join(name);
+    Ok(parent(path).canonicalize()?.join(name))
+}
+
+fn resolve_destination(path: &Path) -> Result<PathBuf, EdgeSnapshotError> {
+    let resolved = resolve_destination_path(path)?;
     require_empty_or_absent(&resolved)?;
     Ok(resolved)
 }

@@ -5,7 +5,7 @@
     "chain": "main",
     "blocks": 0,
     "headers": 0,
-    "difficulty": 4.1538295640116107e+34,
+    "difficulty": 4.1538295640116107E+34,
     "verificationprogress": 0.0,
     "chainwork": 0,
     "pruned": false,
@@ -51,6 +51,12 @@
       },
       {
         "id": "ironwood",
+        "chainValue": 0.0,
+        "chainValueZat": 0,
+        "monitored": false
+      },
+      {
+        "id": "fdldf",
         "chainValue": 0.0,
         "chainValueZat": 0,
         "monitored": false
@@ -110,6 +116,11 @@
       "77190ad9": {
         "name": "NU7",
         "activationheight": 3543405,
+        "status": "pending"
+      },
+      "42e13092": {
+        "name": "NU8",
+        "activationheight": 3685000,
         "status": "pending"
       }
     },

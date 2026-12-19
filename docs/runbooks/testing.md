@@ -492,7 +492,7 @@ and their `ci gate` result alone.
 | `ci-pr` | Every pull request, pushes to `main`, and weekly | The selected Rust jobs below, dependency policy, and vendored protocol checks. On a ready PR, a missing release note or waiver stops the run before compilation. Coverage and mutation run weekly and by default on manual runs. Set `extended=false` for core CI alone. |
 | [`docs-site`](../../.github/workflows/docs-site.yml) | Every pull request, site changes on `main`, and manual runs | Builds the site, checks navigation and local links, and tests which files can be published. Only enrolled builds on `main` can request publication. |
 | `protocol-contracts` | Pull requests and `main` pushes that touch the protocol | Checked-in generated code, standalone API archive verification, capability coverage, and the protobuf compatibility checks that [Protobuf breaking changes](#protobuf-breaking-changes) describes |
-| `live-tests` | Ready node-facing PRs, pushes to `main` changing `CHANGELOG.md`, nightly Regtest, weekly Testnet, and manual runs | Tests Zebra and Zakura on Regtest, including native systemd on Zebra, and runs the [NU8 Regtest verification](#nu8-regtest-verification) on Zebra 8.0.0 |
+| `live-tests` | Ready node-facing PRs, pushes to `main` changing `CHANGELOG.md`, nightly Regtest, weekly Testnet, and manual runs | Tests Zebra and Zakura on Regtest, including native systemd on Zebra, and runs the [NU8 Regtest verification](#nu8-regtest-verification) on Zebra |
 | `parity-compat` | The same PRs and changelog pushes, nightly, and manual runs | Builds Zinder and the benchmark tool, the nextest client archive, and the pinned CBB client in parallel. Four Regtest scenarios share the outputs, including the [differential parity suite](#differential-parity-suite) on the NU8 chain fixture. |
 | `darkside-macos` | Changes to the Darkside CLI, gRPC-Web fixtures, protocol crate, lockfile, or build tools, and manual runs | Exercises the CLI with native gRPC and gRPC-Web on Apple Silicon |
 | `binary-archives` | Selected ready PRs, nightly, manual runs, and build inputs on `main` | Checks four archives and the two native Linux images. The nightly run skips a commit already covered by a successful nightly run. Main pushes only warm missing caches. |
@@ -749,7 +749,7 @@ commits.
 
 CI runs every Regtest job twice: once against Zebra with
 [`deploy/zebra/regtest.toml`](../../deploy/zebra/regtest.toml), and once
-against Zakura 1.9.1 with
+against Zakura 1.10.2 with
 [`deploy/zakura/regtest.toml`](../../deploy/zakura/regtest.toml). A Regtest
 node started without such a file stays on Canopy and never produces
 version-5 or version-6 transactions. Both files activate the upgrades on the
@@ -764,6 +764,13 @@ same schedule:
 | NU6.2 | 5 |
 | NU6.3 | 6 |
 | NU7 | 140 |
+| NU8 | 100000 (pending) |
+
+No suite mines to the NU8 height, so every block in these runs is below NU8.
+The entry is there because Zinder serves post-quantum address reads only when
+the node's schedule names NU8, while lightwalletd forwards them to the node
+under any schedule. Without it, the
+[differential suite](#differential-parity-suite) fails.
 
 Environment variables cannot set these keys, because config-rs lowercases
 them and `NU6.1` contains its path separator. Mount the file.
@@ -784,7 +791,7 @@ docker run -d --name zebra-regtest \
   -e ZEBRA_RPC__INDEXER_LISTEN_ADDR=0.0.0.0:8155 \
   -e ZEBRA_RPC__ENABLE_COOKIE_AUTH=false \
   -e ZEBRA_MINING__MINER_ADDRESS=tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx \
-  docker.io/zfnd/zebra:7.3.0@sha256:c1c46dc115a080ac9c760da3d279038e5f108b58929c5c97c70c4a3a3ffc4d9e
+  docker.io/zfnd/zebra:8.0.1@sha256:1b8419d93d1457eb21696d58d615ac1113ecab26c10208ce1768530408b609ad
 scripts/mine-live-regtest.sh http://127.0.0.1:39232 120
 ```
 
@@ -819,7 +826,7 @@ start_zakura() {
     -e ZAKURA_RPC__INDEXER_TLS__KEY_FILE=/etc/zakura/indexer-tls/server-key.pem \
     -e ZAKURA_RPC__INDEXER_TLS__CLIENT_CA_FILE=/etc/zakura/indexer-tls/ca.pem \
     "$@" \
-    docker.io/zakuracore/zakura:1.9.1@sha256:99e7b901dd61b0dc27fb2d418697a496f72a8a139d780540a738c3f4ce8553c6 \
+    docker.io/zakuracore/zakura:1.10.2@sha256:e5e128082b2eaadd486fdd76651e3ed18f2b4cafa9a4a5efa7c938eab698215f \
     --config /etc/zakura/zakurad.toml start
 }
 start_zakura
@@ -890,8 +897,8 @@ without checking anything.
 
 #### Wallet handshake gate at NU7
 
-Run this gate immediately after the activation test on Zebra 7.3.0 or
-Zakura 1.9.1, with the same environment:
+Run this gate immediately after the activation test on Zebra 8.0.1 or
+Zakura 1.10.2, with the same environment:
 
 ```bash
 cargo nextest run -p zinder-lightwalletd --profile=ci-live --run-ignored=all \
@@ -999,8 +1006,9 @@ migration.
 
 ### NU8 Regtest verification
 
-The certified nodes, Zebra 7.3.0 and Zakura 1.9.1, predate NU8, so the NU8
-checks use Zebra 8.0.0, the release whose `zebra-chain` Zinder decodes with.
+Both certified nodes support NU8. The suites above keep the through-NU7
+schedule, so these checks start the certified Zebra image on a schedule that
+activates NU8. They do not run against Zakura.
 [The verifier](../../scripts/verify-nu8-regtest.sh) checks served RPCs and
 routes. The live `zinder-ingest` tests compare the directly stored canonical
 facts and inspect the affected block range on each reorg branch. One reorg
@@ -1031,7 +1039,7 @@ docker run -d --name zebra-nu8-regtest \
   -e ZEBRA_RPC__INDEXER_LISTEN_ADDR=0.0.0.0:8155 \
   -e ZEBRA_RPC__ENABLE_COOKIE_AUTH=false \
   -e ZEBRA_MINING__MINER_ADDRESS=tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx \
-  docker.io/zfnd/zebra:8.0.0@sha256:f067b780eb416e7cfd0b0e36f9c84a690e396e6c6a9959431a2f479ef4564571
+  docker.io/zfnd/zebra:8.0.1@sha256:1b8419d93d1457eb21696d58d615ac1113ecab26c10208ce1768530408b609ad
 ```
 
 **2. Load the fixture chain.** [The loader](../../scripts/load-nu8-regtest-chain.sh)
@@ -1166,7 +1174,7 @@ height. A tip change between successful reads returns `UNAVAILABLE`.
 In the synthetic cutoff fixture, one height supplies 100,000 outputs and a
 later height supplies one more. The node has no ending-height filter, so
 light-wallet serving returns `RESOURCE_EXHAUSTED` when it cannot establish wallet
-order. On Zebra 7.3.0 and Zakura 1.9.1, each indexed output takes at least
+order. On Zebra 8.0.1 and Zakura 1.10.2, each indexed output takes at least
 32 bytes. Those 100,000 outputs alone exceed the 2,000,000-byte block limit.
 
 Each light-wallet instance admits one nonempty UTXO request and one
@@ -1458,10 +1466,10 @@ the loader leaves pending: a post-quantum-only transaction, a legacy spend
 with a post-quantum output, and a ZIP 233 NSM bundle. Exclusion requests are
 made from the pending txids.
 
-`KNOWN_DIVERGENCES` in the test source lists each current difference, either
-as deliberate, with the section of the
+`KNOWN_DIVERGENCES` in the test source lists each current difference. Each one
+is deliberate and names the section of the
 [compatibility reference](../reference/lightwalletd-compatibility.md) that
-states it, or as a gap, with the issue that fixes it. Each entry also lists
+states it. Each entry also lists
 the fields its cases may differ in, with how each side's value starts. A case
 the entry covers logs `KNOWN` when it differs only in those fields, and
 `FAIL` on any other difference. The suite fails when every case of an entry
@@ -1480,7 +1488,7 @@ ZINDER_TEST_LIVE=1 \
     --success-output final -E 'test(/^live::lightwalletd_differential::/)'
 ```
 
-For the NU8 leg, start Zebra 8.0.0 with empty state as in step 1 of
+For the NU8 leg, start Zebra 8.0.1 with empty state as in step 1 of
 [NU8 Regtest verification](#nu8-regtest-verification), but serve JSON-RPC on
 port 39232 so the reference command above reaches it. Load the fixture with
 the last block pending instead of mining, which stops at height 132 with that
@@ -1496,7 +1504,7 @@ docker run -d --name zebra-nu8-regtest \
   -e ZEBRA_RPC__LISTEN_ADDR=0.0.0.0:39232 \
   -e ZEBRA_RPC__ENABLE_COOKIE_AUTH=false \
   -e ZEBRA_MINING__MINER_ADDRESS=tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx \
-  docker.io/zfnd/zebra:8.0.0@sha256:f067b780eb416e7cfd0b0e36f9c84a690e396e6c6a9959431a2f479ef4564571
+  docker.io/zfnd/zebra:8.0.1@sha256:1b8419d93d1457eb21696d58d615ac1113ecab26c10208ce1768530408b609ad
 NU8_FIXTURE_PENDING_LAST_BLOCK=1 scripts/load-nu8-regtest-chain.sh http://127.0.0.1:39232
 REGTEST_NODE_RPC_URL=http://127.0.0.1:39232 scripts/start-parity-zinder.sh
 ZINDER_TEST_LIVE=1 \

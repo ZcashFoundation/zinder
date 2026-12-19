@@ -644,6 +644,7 @@ every request.
 | `zinder_lightwalletd_tip_waiters` | gauge | | Reads waiting for a tip or writer epoch now, against `lightwalletd.tip_wait_max_waiters`. |
 | `zinder_lightwalletd_get_transaction_epoch_miss_total` | counter | | [`GetTransaction`](lightwalletd-compatibility.md#gettransaction) lookups refused with `UNAVAILABLE`, retry pushback, and `retry with a fresh snapshot` after a cross-epoch miss. |
 | `zinder_lightwalletd_stale_tip_refusals_total` | counter | `method` | `GetLatestBlock` (`get_latest_block`) and `GetLightdInfo` (`get_lightd_info`) calls refused with `UNAVAILABLE` because the served tip was older than `lightwalletd.stale_tip_limit_ms` and the writer's node did not vouch for it. |
+| `zinder_lightwalletd_post_quantum_support_probes_total` | counter | `outcome` | RocksDB light-wallet mode: [post-quantum support probes](lightwalletd-compatibility.md#post-quantum-addresses) of the node. `balance` turns support on, `refused` (a JSON-RPC error) and `unexpected_reply` turn it off, and `unanswered` keeps the last value. Every series is registered at zero. The `post_quantum_support_answer_changed` log event carries the error code and reason. |
 | `zinder_lightwalletd_block_range_reorg_endings_total` | counter | `cause` | Streams ended early by a reorg: `chain_replaced` or `tip_lowered`. Clients retry. |
 | `zinder_lightwalletd_light_wallet_refresh_failures_total` | counter | `cause` | Light-wallet mode: failed canonical-secondary refreshes, by readiness cause. |
 | `zinder_lightwalletd_light_wallet_candidate_prepared_total` | counter | `kind` | Light-wallet mode: candidate preparation attempts, `cold` for a newly opened canonical secondary, `recycled` for catching the drained retired generation's secondary up in place. Requests holding the retired generation delay refresh until they drain rather than incrementing `cold`; more than two `cold` means refreshes keep failing and discarding the retired secondary. |
@@ -663,7 +664,7 @@ Any runtime that calls a node exports these series. `source` is
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
-| `zinder_node_request_total` | counter | `source`, `method`, `status`, `error_class` | Node requests. |
+| `zinder_node_request_total` | counter | `source`, `method`, `status`, `error_class` | Node requests. A [post-quantum support probe](lightwalletd-compatibility.md#post-quantum-addresses) the node refuses counts as `ok`. |
 | `zinder_node_request_duration_seconds` | histogram | `source`, `method`, `status`, `error_class` | Duration of node requests. |
 | `zinder_node_request_admission_wait_seconds` | histogram | `source`, `method` | Time a request waited for a request slot: an indexer block request, or a JSON-RPC call under `node.max_concurrent_requests`. |
 | `zinder_node_request_admission_waits_total` | counter | `source`, `method` | JSON-RPC calls that found every eligible node-call slot taken and began waiting. |

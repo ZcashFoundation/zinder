@@ -3,13 +3,14 @@ name: live-tests
 # T3 (live) tests under tests/live/, double-gated by #[ignore] and
 # require_live():
 #   - regtest runs nightly, and on pull requests that touch node-facing code,
-#     once against a Dockerized Zebra 7.3.0 and once against a Dockerized
-#     Zakura 1.9.1 Regtest node. Both activate every upgrade through NU7 on the
-#     same schedule (deploy/zebra/regtest.toml, deploy/zakura/regtest.toml).
+#     once against a Dockerized Zebra 8.0.1 and once against a Dockerized
+#     Zakura 1.10.2 Regtest node. Both activate every upgrade through NU7 on the
+#     same schedule (deploy/zebra/regtest.toml, deploy/zakura/regtest.toml),
+#     with NU8 pending above every height the tests mine.
 #     The Zebra leg reads the indexer over plaintext and the Zakura leg over
 #     mutual TLS. Both legs must pass on a release commit.
-#   - the NU8 verifier runs whenever regtest does, against Zebra 8.0.0
-#     on the NU8 chain fixture's schedule (deploy/zebra/regtest-nu8.toml)
+#   - the NU8 verifier runs whenever regtest does, against the same Zebra
+#     image on the NU8 chain fixture's schedule (deploy/zebra/regtest-nu8.toml)
 #   - testnet runs weekly against a hosted testnet node
 #   - mainnet is workflow_dispatch-only until runner topology and trigger
 #     ownership are settled.
@@ -182,7 +183,7 @@ jobs:
             -e ZEBRA_RPC__INDEXER_LISTEN_ADDR=0.0.0.0:8155 \
             -e ZEBRA_RPC__ENABLE_COOKIE_AUTH=false \
             -e ZEBRA_MINING__MINER_ADDRESS=tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx \
-            docker.io/zfnd/zebra:7.3.0@sha256:c1c46dc115a080ac9c760da3d279038e5f108b58929c5c97c70c4a3a3ffc4d9e
+            docker.io/zfnd/zebra:8.0.1@sha256:1b8419d93d1457eb21696d58d615ac1113ecab26c10208ce1768530408b609ad
 
       # The Zakura leg serves its indexer over mutual TLS, so the indexer tests
       # run Zinder's TLS client against a real node while the Zebra leg covers
@@ -237,7 +238,7 @@ jobs:
               -e ZAKURA_RPC__INDEXER_TLS__KEY_FILE=/etc/zakura/indexer-tls/server-key.pem \
               -e ZAKURA_RPC__INDEXER_TLS__CLIENT_CA_FILE=/etc/zakura/indexer-tls/ca.pem \
               "$@" \
-              docker.io/zakuracore/zakura:1.9.1@sha256:99e7b901dd61b0dc27fb2d418697a496f72a8a139d780540a738c3f4ce8553c6 \
+              docker.io/zakuracore/zakura:1.10.2@sha256:e5e128082b2eaadd486fdd76651e3ed18f2b4cafa9a4a5efa7c938eab698215f \
               --config /etc/zakura/zakurad.toml start
           }
           rpc() {
@@ -353,11 +354,11 @@ jobs:
         if: failure()
         run: docker logs ${{ matrix.container }} 2>&1 | tail -n 100 || true
 
-  # The certified nodes predate NU8, so this job runs Zebra 8.0.0, the release
-  # whose zebra-chain the decoder pins.
-  # It loads the NU8 chain fixture, runs every outcome of
-  # scripts/verify-nu8-regtest.sh against the Zinder built from this commit,
-  # and then the live NU8 ingest tests on the chain the verifier leaves behind.
+  # The regtest legs above stop at NU7, so this job runs the certified Zebra
+  # image on a schedule that activates NU8. It loads the NU8 chain fixture,
+  # runs every outcome of scripts/verify-nu8-regtest.sh against the Zinder built
+  # from this commit, and then the live NU8 ingest tests on the chain the
+  # verifier leaves behind.
   # It runs whenever the regtest legs above run: the verifier drives ingest,
   # storage, and every serving surface, so any Rust change can break it.
   nu8-regtest:
@@ -406,7 +407,7 @@ jobs:
             -e ZEBRA_RPC__INDEXER_LISTEN_ADDR=0.0.0.0:8155 \
             -e ZEBRA_RPC__ENABLE_COOKIE_AUTH=false \
             -e ZEBRA_MINING__MINER_ADDRESS=tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx \
-            docker.io/zfnd/zebra:8.0.0@sha256:f067b780eb416e7cfd0b0e36f9c84a690e396e6c6a9959431a2f479ef4564571
+            docker.io/zfnd/zebra:8.0.1@sha256:1b8419d93d1457eb21696d58d615ac1113ecab26c10208ce1768530408b609ad
 
       - name: Wait for Zinder and the NU8 tests to compile
         timeout-minutes: 40

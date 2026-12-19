@@ -2,12 +2,12 @@ name: parity-compat
 
 # T3 (live) fixed-fence parity diff between Zinder's `zinder-lightwalletd`
 # and the pinned upstream `electriccoinco/lightwalletd` v0.7.0 Go reference,
-# both pointed at the same pinned regtest node. One leg runs against Zebra 7.3.0
-# and one against Zakura 1.9.1; both legs must pass on a release commit. Each
+# both pointed at the same pinned regtest node. One leg runs against Zebra 8.0.1
+# and one against Zakura 1.10.2; both legs must pass on a release commit. Each
 # leg also compares the qualification build with ordinary wallet serving,
 # including a signed spend and a node outage under both retention policies.
 # A separate Zebra fixture checks GetTreeState immediately before Sapling, and
-# a Zebra 8.0.0 leg loads the NU8 chain fixture and runs the differential suite
+# a Zebra leg loads the NU8 chain fixture and runs the differential suite
 # over its post-quantum, NSM, and lockbox blocks and addresses.
 #
 # Test sources: plugins/zinder-lightwalletd/tests/live/parity_against_lightwalletd.rs
@@ -166,16 +166,13 @@ jobs:
           - node: zebra
             container: zebra-regtest
             zebra_config: regtest.toml
-            zebra_image: docker.io/zfnd/zebra:7.3.0@sha256:c1c46dc115a080ac9c760da3d279038e5f108b58929c5c97c70c4a3a3ffc4d9e
           - node: zebra-sapling-boundary
             container: zebra-regtest
             zebra_config: regtest-sapling-boundary.toml
-            zebra_image: docker.io/zfnd/zebra:7.3.0@sha256:c1c46dc115a080ac9c760da3d279038e5f108b58929c5c97c70c4a3a3ffc4d9e
             sapling_boundary: true
           - node: zebra-nu8
             container: zebra-regtest
             zebra_config: regtest-nu8.toml
-            zebra_image: docker.io/zfnd/zebra:8.0.0@sha256:f067b780eb416e7cfd0b0e36f9c84a690e396e6c6a9959431a2f479ef4564571
             nu8_fixture: true
           - node: zakura
             container: zakura-regtest
@@ -219,7 +216,7 @@ jobs:
         if: matrix.zebra_config != ''
         env:
           ZEBRA_CONFIG: ${{ matrix.zebra_config }}
-          ZEBRA_IMAGE: ${{ matrix.zebra_image }}
+          ZEBRA_IMAGE: docker.io/zfnd/zebra:8.0.1@sha256:1b8419d93d1457eb21696d58d615ac1113ecab26c10208ce1768530408b609ad
         run: |
           set -euo pipefail
           miner_args=()
@@ -256,7 +253,7 @@ jobs:
               -v "${GITHUB_WORKSPACE}/deploy/zakura/regtest.toml:/etc/zakura/zakurad.toml:ro" \
               -v "${state_dir}:/var/lib/zakura/state" \
               "$@" \
-              docker.io/zakuracore/zakura:1.9.1@sha256:99e7b901dd61b0dc27fb2d418697a496f72a8a139d780540a738c3f4ce8553c6 \
+              docker.io/zakuracore/zakura:1.10.2@sha256:e5e128082b2eaadd486fdd76651e3ed18f2b4cafa9a4a5efa7c938eab698215f \
               --config /etc/zakura/zakurad.toml start
           }
           rpc() {

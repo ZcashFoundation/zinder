@@ -17,6 +17,7 @@ use tokio::{net::TcpListener, sync::Notify};
 use tokio_stream::{StreamExt as _, wrappers::TcpListenerStream};
 use tonic::{Code, Request, Status, transport::Channel};
 use tonic_types::StatusExt as _;
+use zebra_chain::{parameters::NetworkKind, transparent::Address};
 use zinder_core::{
     BlockHash, BlockHeight, BlockId, Network, TransactionId,
     wire::{
@@ -41,7 +42,10 @@ use zinder_testkit::{
     JsonRpcTestServer, RpcReply, WalletServingStoreFixture, method,
 };
 
-use super::{ADDRESS, Fixture, address_output, balance_request, history_request, utxos_at};
+use super::{
+    ADDRESS, Fixture, address_output, balance_request, history_request, refused_for_admission,
+    utxos_at,
+};
 use crate::common::verified_node::{one_upgrade_per_height, verifiable_node};
 
 /// Served by the reader at height 1.
@@ -1121,6 +1125,79 @@ async fn utxo_tip_wait_releases_forwarded_response_permit_before_waiting() -> Re
         assert_eq!(fixture.utxo_calls()? - before_calls, 2);
     }
     Ok(())
+}
+
+/// A lookup waiting for the tip holds no response slot, so a long address
+/// list must hold a list slot instead.
+///
+/// All 80 lists pass decoding, because each half is polled past it before the
+/// other starts. 64 of them may then wait for the tip, and 16 are refused.
+#[tokio::test]
+async fn long_address_lists_waiting_for_the_tip_hold_list_slots() -> Result<()> {
+    const HALF: usize = 40;
+    const LIST_SLOTS: u32 = 64;
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let metrics = recorder.handle();
+    let fixture = CatchUpFixture::new(
+        default_tip_wait(Duration::from_secs(8)),
+        ForwardedReadLimit::default(),
+    )?;
+    let mut lookups = futures_util::stream::FuturesUnordered::new();
+    for _ in 0..2 {
+        let mut decoding = (0..HALF)
+            .map(|_| fixture.adapter.get_address_utxos(long_utxo_request()))
+            .collect::<Vec<_>>();
+        // The 257 addresses decode in two turns.
+        for _ in 0..2 {
+            for lookup in &mut decoding {
+                let answered = futures_util::future::poll_immediate(lookup).await;
+                assert!(answered.is_none(), "{answered:?}");
+            }
+        }
+        lookups.extend(decoding);
+    }
+
+    for _ in LIST_SLOTS..u32::try_from(2 * HALF)? {
+        let refused = next_answer(&mut lookups).await?;
+        refused_for_admission(&refused.err().ok_or_else(|| eyre!("answered too early"))?);
+    }
+    tokio::select! {
+        answered = lookups.next() => return Err(eyre!("answered before the tip: {answered:?}")),
+        waiting = wait_for_tip_waiters(&metrics, LIST_SLOTS) => waiting?,
+    }
+    let late = fixture.adapter.get_address_utxos(long_utxo_request()).await;
+    refused_for_admission(&late.err().ok_or_else(|| eyre!("a 65th list was kept"))?);
+
+    fixture.publish_block3();
+    for _ in 0..LIST_SLOTS {
+        let served = next_answer(&mut lookups).await??;
+        assert_eq!(served.into_inner().address_utxos.len(), 2);
+    }
+    let after = fixture
+        .adapter
+        .get_address_utxos(long_utxo_request())
+        .await?;
+    assert_eq!(after.into_inner().address_utxos.len(), 2);
+    Ok(())
+}
+
+async fn next_answer<Answer>(
+    answers: &mut (impl futures_util::Stream<Item = Answer> + Unpin),
+) -> Result<Answer> {
+    tokio::time::timeout(Duration::from_secs(10), answers.next())
+        .await?
+        .ok_or_else(|| eyre!("no lookup is left"))
+}
+
+/// [`ADDRESS`] and 256 others, one address more than a list without a slot.
+fn long_utxo_request() -> Request<lightwalletd::GetAddressUtxosArg> {
+    let mut request = utxo_request();
+    request.get_mut().addresses.extend(
+        (0..=u8::MAX)
+            .map(|key| Address::from_pub_key_hash(NetworkKind::Regtest, [key; 20]).to_string()),
+    );
+    request
 }
 
 #[tokio::test]

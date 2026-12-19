@@ -24,14 +24,14 @@ Some changes revise what an existing RPC means without changing its name or fiel
 6. **In-place semantic changes raise `contract_revision`.** `ops.ServerInfo.contract_revision` increases whenever an existing RPC changes meaning while its name and fields survive. Consumers require a minimum revision and refuse an older server. The server serves exactly one revision, so this is not a negotiation. The 1.0 contract is revision 1.
 
 7. **Mobile wake-ups are level-triggered companion work.** The ratified `zinder-client` example in [Use cases](../use-cases.md#mobile-wallet-wake-ups) opens `ChainEvents` at `live_tail` on every connection. Its public tip signal prompts wallets to run their own sync. Durable replay remains a separate consumer contract under decision 2.
-8. **A cursor resumes only the history that numbered it.** A chain-event cursor carries its store's lineage, and the event it names must have committed the cursor's tip in the serving store. A cursor that fails either check is refused with `STORE_REPLACED`, at open or as a later item, and is never resumed from the earliest retained event. A consumer rebuilds from a paired resume point ([ADR-0027](0027-plugin-architecture.md) decision 11).
+8. **A cursor resumes only the history that numbered it.** A chain-event cursor carries its store's lineage, and the event it names must have committed the cursor's tip in the serving store. Every canonical restore (private backup restore and edge snapshot bootstrap) rotates the cursor key to record a new lineage and clears projection build leases and mempool events before the store serves or follows the node. A cursor that fails either check is refused with `STORE_REPLACED`, at open or as a later item, and is never resumed from the earliest retained event. A consumer rebuilds from a paired resume point ([ADR-0027](0027-plugin-architecture.md) decision 11).
 
 [Chain events](../architecture/chain-events.md) owns the envelope, cursor, and resume contract. [ADR-0002](0002-serialization-and-byte-order.md) records the cursor encoding.
 
 ## Evidence
 
 - Decision 7: Judgment. A wake-up only asks the wallet to check current state, so replaying intermediate tips adds traffic without improving sync correctness. Reopen it if a consumer cannot recover by syncing to the current tip. Apple's advisory delivery limit is an External constraint on the companion's coalescing interval. [APNs background updates](https://developer.apple.com/documentation/usernotifications/pushing-background-updates-to-your-app).
-- Decision 8: Judgment. Epoch identity is chain identity, so a fresh store that ingested the same chain numbers the same events with the same tips. Only a per-store value tells such a store apart, and the per-store cursor key already exists. A restored backup keeps the key, so the tip check catches a backup that re-ingested past a cursor on another branch.
+- Decision 8: Judgment. Epoch identity is chain identity, so a fresh store that ingested the same chain numbers the same events with the same tips. Only a per-store value tells such a store apart, and the per-store cursor key already exists. Rotating the cursor key on every canonical restore (private backup restore and edge snapshot bootstrap) guarantees that a restored store that follows a different reorg sequence to the same event number and tip still refuses pre-restore public lineage-bound cursors (`StreamCursorTokenV1`) with `STORE_REPLACED`. Bundled internal `CanonicalEventCursor` consumers (such as `reorg_incidents`) do not check lineage, so a retained view store that holds one can still resume divergent history across a canonical restore. The tip check remains as defense in depth for a raw copied store that bypassed restore.
 
 ## Consequences
 
@@ -42,7 +42,7 @@ Some changes revise what an existing RPC means without changing its name or fiel
 - A snapshot followed by a subscription is a gapless bootstrap, and `GetMempoolStream` is composed from exactly that. Consumers must apply mempool events idempotently.
 - Consumers check `contract_revision` against the semantics they were built for.
 - A consumer must accept `CursorAdvanced` on a Settled stream. An event stream can no longer go silent for longer than retention while its consumer keeps reading.
-- Rebuilding a store or bootstrapping it from a snapshot invalidates every chain-event cursor its consumers hold, and each consumer rebuilds instead of resuming silently.
+- Rebuilding a store, restoring a private backup, or bootstrapping from a snapshot invalidates every chain-event cursor its consumers hold, and each consumer rebuilds instead of resuming silently.
 
 ## Alternatives rejected
 

@@ -41,7 +41,7 @@ broadcast test seed.
    skips the image entrypoint, which would drop root to UID 10001.
 
    ```bash
-   zakura_image=docker.io/zakuracore/zakura:1.9.1@sha256:99e7b901dd61b0dc27fb2d418697a496f72a8a139d780540a738c3f4ce8553c6
+   zakura_image=docker.io/zakuracore/zakura:1.10.2@sha256:e5e128082b2eaadd486fdd76651e3ed18f2b4cafa9a4a5efa7c938eab698215f
    docker run -d --name zakura-fixture-capture --network host \
      --user "$(id -u):$(id -g)" --entrypoint /usr/local/bin/zakurad \
      -v "$PWD/deploy/zakura/regtest-fixture-capture.toml:/etc/zakura/zakurad.toml:ro" \
@@ -155,8 +155,8 @@ lists the version group and refusal rules.
 
 ## Refresh the upgrade-schedule fixtures
 
-`crates/zinder-testkit/fixtures/zebra-7.3.0-mainnet-getblockchaininfo.json`
-and `zebra-7.3.0-testnet-getblockchaininfo.json` hold the `getblockchaininfo`
+`crates/zinder-testkit/fixtures/zebra-8.0.1-mainnet-getblockchaininfo.json`
+and `zebra-8.0.1-testnet-getblockchaininfo.json` hold the `getblockchaininfo`
 responses of the certified Zebra image. Zinder relays the `upgrades` table in
 them to wallets, and
 `crates/zinder-source/tests/integration/compiled_upgrade_schedule.rs` checks
@@ -167,7 +167,7 @@ Record them again when the certified Zebra image or the cohort changes.
    block, so it needs no state.
 
    ```bash
-   zebra_image=docker.io/zfnd/zebra:7.3.0@sha256:c1c46dc115a080ac9c760da3d279038e5f108b58929c5c97c70c4a3a3ffc4d9e
+   zebra_image=docker.io/zfnd/zebra:8.0.1@sha256:1b8419d93d1457eb21696d58d615ac1113ecab26c10208ce1768530408b609ad
    for network in Mainnet Testnet; do
      docker run -d --name "zebra-schedule-${network,,}" \
        -p "127.0.0.1:$([[ $network == Mainnet ]] && echo 48232 || echo 48233):8232" \
@@ -186,7 +186,7 @@ Record them again when the certified Zebra image or the cohort changes.
      curl -s -H 'content-type: application/json' \
        -d '{"jsonrpc":"2.0","id":1,"method":"getblockchaininfo","params":[]}' \
        "http://127.0.0.1:${pair%%:*}" | jq . \
-       > "crates/zinder-testkit/fixtures/zebra-7.3.0-${pair##*:}-getblockchaininfo.json"
+       > "crates/zinder-testkit/fixtures/zebra-8.0.1-${pair##*:}-getblockchaininfo.json"
    done
    docker rm -f zebra-schedule-mainnet zebra-schedule-testnet
    ```

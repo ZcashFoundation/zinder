@@ -4,7 +4,7 @@
 //! transactions fund and spend a post-quantum coin, as the Testing Runbook's
 //! NU8 verification section describes. A node whose upgrade table has no NU8,
 //! or whose tip is still below it, makes every test log and return, so the
-//! Zebra 7.3.0 and Zakura 1.9.1 lanes skip them.
+//! lanes on the through-NU7 Regtest schedule skip them.
 //!
 //! Each test runs the production canonical writer from genesis. Construction
 //! stops one reorg window below the node tip, and the window reaches below

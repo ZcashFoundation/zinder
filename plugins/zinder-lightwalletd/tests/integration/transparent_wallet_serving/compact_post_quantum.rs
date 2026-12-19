@@ -1,6 +1,5 @@
 use eyre::{Result, eyre};
 use tokio_stream::StreamExt as _;
-use tonic::Code;
 use zinder_core::{
     BlockHeightRange, BlockId, CompactBlock, CompactTransaction, CompactTransactionData,
     PostQuantumOutput, wire::encode_internal_transaction_id,
@@ -171,7 +170,7 @@ async fn nu8_height_133_serves_pq_compact_data_across_settled_live_tail_and_pres
         Arc::new(RocksDbCanonicalReader::new(live_tail_adapter_sec)?),
     ))?;
 
-    // Both wallet and light-wallet presets set pq_compact_support = true on NU8,
+    // Both wallet and light-wallet presets set pq_compact_support = true,
     // independently of pq_transparent_support.
     let wallet_info = wallet_adapter
         .get_lightd_info(Request::new(lightwalletd::Empty {}))
@@ -200,10 +199,9 @@ async fn nu8_height_133_serves_pq_compact_data_across_settled_live_tail_and_pres
     // Also verify mixed legacy + PQ block: CompactPqTxOut.index == n + j even when !TRANSPARENT.
     assert_mixed_legacy_and_pq_outpoint_index(chain.activations()).await?;
 
-    // On a pre-NU8 schedule: pqCompactSupport is false; GetBlock omits pq fields;
-    // GetBlockRange([PQ_TRANSPARENT]) returns UNIMPLEMENTED; GetBlockRangeNullifiers([PQ_TRANSPARENT])
-    // ignores it and succeeds.
-    assert_pre_nu8_behavior().await?;
+    // Without NU8 there is no post-quantum data, so the same requests succeed
+    // with empty post-quantum fields.
+    assert_chain_without_nu8_serves_empty_pq_fields().await?;
 
     drop(live_tail_store);
     Ok(())
@@ -523,78 +521,83 @@ async fn assert_mixed_legacy_and_pq_outpoint_index(
     Ok(())
 }
 
-async fn assert_pre_nu8_behavior() -> Result<()> {
-    let activations = Arc::new(sample_regtest_upgrade_activations());
+async fn assert_chain_without_nu8_serves_empty_pq_fields() -> Result<()> {
     let chain = ChainFixture::new(Network::ZcashRegtest)
         .with_raw_blob_retention(RawBlobRetention::All)
         .extend_blocks(1);
-    let b1 = chain.blocks()[0].clone();
-    let default_cb = b1.compact_block_artifact();
-    let txid = TransactionId::from_bytes([0x71; 32]);
-    let rows = FixtureTransactionRows::coinbase(txid, b1.height, b1.hash, vec![0x01]);
-    let cb = CompactBlock::new(
-        BlockId::new(b1.height, b1.hash),
+    let block = chain.blocks()[0].clone();
+    let transaction_id = TransactionId::from_bytes([0x71; 32]);
+    let mut rows =
+        FixtureTransactionRows::coinbase(transaction_id, block.height, block.hash, vec![0x01]);
+    rows.facts.transparent_outputs = vec![zinder_core::TransparentOutputFact::script(
+        0,
+        5_000,
+        vec![0x51],
+    )];
+    let compact_block = CompactBlock::new(
+        BlockId::new(block.height, block.hash),
         Network::ZcashRegtest.genesis_hash(),
-        b1.block_time_seconds,
+        block.block_time_seconds,
         vec![CompactTransaction {
             index: 0,
-            transaction_id: txid,
+            transaction_id,
             data: CompactTransactionData {
-                fee_zat: None,
-                post_quantum_outputs: vec![PostQuantumOutput {
+                transparent_outputs: vec![zinder_core::CompactTransparentOutput {
                     value_zat: 5_000,
-                    format: 0,
-                    scheme: 1,
-                    commitment: [0x72; 32],
+                    script_pub_key: vec![0x51],
                 }],
                 ..CompactTransactionData::default()
             },
         }],
-        default_cb.chain_metadata(),
+        block.compact_block_artifact().chain_metadata(),
     )?;
     let chain = chain
         .with_transaction_rows(rows)
-        .with_compact_block_artifact(cb);
-    let (adapter, _fixture) = single_block_wallet_adapter(&chain, &activations)?;
+        .with_compact_block_artifact(compact_block);
+    let (adapter, _fixture) =
+        single_block_wallet_adapter(&chain, &sample_regtest_upgrade_activations())?;
 
     let lightd_info = adapter
         .get_lightd_info(Request::new(lightwalletd::Empty {}))
         .await?
         .into_inner();
-    assert!(!lightd_info.pq_compact_support);
+    assert!(lightd_info.pq_compact_support);
+    assert!(!lightd_info.pq_transparent_support);
 
-    let err = adapter
-        .get_block_range(Request::new(pq_range_request(
-            1,
-            1,
-            vec![lightwalletd::PoolType::PqTransparent as i32],
-        )))
-        .await
-        .err()
-        .ok_or_else(|| eyre!("expected UNIMPLEMENTED without NU8"))?;
-    assert_eq!(err.code(), Code::Unimplemented);
+    let pq_transparent = lightwalletd::PoolType::PqTransparent as i32;
+    let transparent = lightwalletd::PoolType::Transparent as i32;
+    for (pool_types, transaction_count) in [
+        (vec![pq_transparent], 0),
+        (vec![transparent, pq_transparent], 1),
+    ] {
+        let blocks = adapter
+            .get_block_range(Request::new(pq_range_request(1, 1, pool_types)))
+            .await?
+            .into_inner()
+            .collect::<Result<Vec<_>, _>>()
+            .await?;
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].vtx.len(), transaction_count);
+        assert_no_pq_fields(&blocks[0]);
+    }
+    assert_encoded_matches_standard(&adapter, 1).await?;
 
-    let nf: Vec<lightwalletd::CompactBlock> = adapter
-        .get_block_range_nullifiers(Request::new(pq_range_request(
-            1,
-            1,
-            vec![lightwalletd::PoolType::PqTransparent as i32],
-        )))
-        .await?
-        .into_inner()
-        .collect::<Result<Vec<_>, _>>()
-        .await?;
-    assert_eq!(nf.len(), 1);
-
-    let blk = adapter
+    let served_block = adapter
         .get_block(Request::new(lightwalletd::BlockId {
             height: 1,
             hash: Vec::new(),
         }))
         .await?
         .into_inner();
-    assert_eq!(blk.vtx.len(), 1);
-    assert_eq!(blk.vtx[0].pq_vin, Vec::new());
-    assert_eq!(blk.vtx[0].pq_vout, Vec::new());
+    assert_eq!(served_block.vtx.len(), 1);
+    assert_eq!(served_block.vtx[0].vout.len(), 1);
+    assert_no_pq_fields(&served_block);
     Ok(())
+}
+
+fn assert_no_pq_fields(block: &lightwalletd::CompactBlock) {
+    for transaction in &block.vtx {
+        assert_eq!(transaction.pq_vin, Vec::new());
+        assert_eq!(transaction.pq_vout, Vec::new());
+    }
 }

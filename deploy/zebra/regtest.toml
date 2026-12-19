@@ -1,4 +1,4 @@
-# Zebra 7.3.0 Regtest configuration for Zinder's live and parity suites.
+# Zebra 8.0.1 Regtest configuration for Zinder's live and parity suites.
 #
 # Zebra's Regtest activates Overwinter through Canopy at height 1 and leaves
 # NU5 and every later upgrade unset unless they are configured, so a chain
@@ -13,6 +13,11 @@
 #   height 5   NU6.2
 #   height 6   NU6.3   (v6 transactions, Ironwood)
 #   height 140 NU7     (ZIP 2003 rejects v4 transactions)
+#   height 100000 NU8  (stays pending: no suite mines this far)
+#
+# NU8 is scheduled but never reached, so the suites cover blocks below it.
+# Zinder serves post-quantum address reads only when the schedule names NU8,
+# while lightwalletd follows the node, which answers them either way.
 #
 # `scripts/mine-live-regtest.sh` mines the shielded prefix and the funded
 # transparent range below NU7, so a suite can broadcast before and after the
@@ -25,7 +30,7 @@
 network = "Regtest"
 
 [network.testnet_parameters]
-# Zebra 7 rejects funding streams whose effective height ranges overlap, so
+# Zebra rejects funding streams whose effective height ranges overlap, so
 # each stream below starts where the previous one ends.
 extend_funding_stream_addresses_as_required = true
 
@@ -41,6 +46,7 @@ NU6 = 3
 "NU6.2" = 5
 "NU6.3" = 6
 NU7 = 140
+NU8 = 100000
 
 # NU6 until NU6.1: the ZIP 1015 lockbox and Major Grants streams.
 [[network.testnet_parameters.funding_streams]]

@@ -71,7 +71,10 @@ pub use block::{
     decode_block_without_merkle_check, transaction_merkle_root,
 };
 pub use compact_openings::compact_transaction_openings;
-pub use error::{DecodeError, NewerProtocol, admits_transaction_version, decodes_consensus_branch};
+pub use error::{
+    DecodeError, NewerProtocol, admits_transaction_version, decodes_consensus_branch,
+    post_quantum_activation_height,
+};
 pub use transaction::{
     DecodedTransaction, TransactionPublicFactSet, decode_transaction, decode_transaction_prefix,
 };

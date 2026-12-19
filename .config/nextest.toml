@@ -127,6 +127,14 @@ slow-timeout = { period = "60s", terminate-after = 2 }
 filter = "package(=zinder-lightwalletd) & test(=integration::lightwalletd_grpc::canonical_range::descending_gap_retry_delivers_every_previously_checked_retained_block)"
 slow-timeout = { period = "60s", terminate-after = 2 }
 
+[[profile.default.overrides]]
+# This test publishes a canonical chain long enough to seal a settled segment
+# and replays it into two view stores. It takes 3-6s on a fast host in a debug
+# build, but 8-20s in a 4-vCPU CI shard, where it has crossed the 20s default
+# kill window.
+filter = "package(=zinder-explorer-views) & test(=integration::canonical_block_context::transaction_fee_rows_match_after_sealing_and_rebuilding)"
+slow-timeout = { period = "60s", terminate-after = 2 }
+
 [[profile.ci.overrides]]
 # These qualification tests pass 100,000 UTXOs through JSON-RPC to exercise
 # the node's actual page limit. The cutoff proof can read a full page more

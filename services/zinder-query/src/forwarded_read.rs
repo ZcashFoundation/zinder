@@ -25,9 +25,10 @@ use std::{num::NonZeroU32, sync::Arc, time::Duration};
 use thiserror::Error;
 use tokio::{task::JoinHandle, time::Instant};
 use tokio_util::sync::{CancellationToken, DropGuard};
+use tracing::Instrument as _;
 use zinder_source::{SourceError, SourceFailureClass, ZebraJsonRpcSource};
 
-use crate::{MinedTransactionDigest, QueryError};
+use crate::{MinedTransactionDigest, QueryError, run_abandonable_on_blocking_thread};
 use slot_pool::{ClassShare, PoolSlot, SlotPool};
 use transaction_bytes::TransactionBytes;
 
@@ -69,12 +70,12 @@ pub const FORWARDED_HISTORY_DEADLINE: Duration = Duration::from_mins(1);
 /// Default unspent-output response bodies held at once.
 ///
 /// One decoded body keeps at most [`MAX_FORWARDED_UTXO_RESPONSE_BYTES`], so
-/// 64 bodies keep at most 2.5 GiB, under a third of the default 8 GiB serving
-/// container, even when every request names an address at the row cap. A
-/// wallet body of a few outputs keeps about a kilobyte. Node replies still
+/// 48 bodies keep under 2.5 GiB even when every request names an address at
+/// the row cap. With the default waiting places full of the largest requests,
+/// that is under 4.75 GiB of the default 8 GiB serving container. A wallet body of a few outputs keeps about a kilobyte. Node replies still
 /// being decoded are bounded separately by the node-call budget.
 pub const DEFAULT_FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT: NonZeroU32 =
-    NonZeroU32::MIN.saturating_add(63);
+    NonZeroU32::MIN.saturating_add(47);
 
 /// Most unspent-output response bodies an operator may let be held at once.
 pub const MAX_FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT: NonZeroU32 =
@@ -112,19 +113,19 @@ pub const DEFAULT_FORWARDED_HISTORY_STREAM_MAX_WAITERS: u32 = 2 * WALLET_STARTUP
 /// Most requests an operator may let wait for one response pool.
 ///
 /// A waiting request holds its parsed request but no response body. A UTXO
-/// request may name 10,000 addresses, about 0.7 MiB, so a full queue of
-/// 2,048 keeps under 1.5 GiB of requests and leaves the queue short enough
-/// to scan when a waiter leaves.
+/// request may name 10,000 addresses. With post-quantum addresses, the
+/// largest, it keeps at most 2.25 MiB, so a full queue of 2,048 keeps at most
+/// 4.5 GiB of requests. The queue stays short enough to scan when a waiter
+/// leaves.
 pub const MAX_FORWARDED_RESPONSE_MAX_WAITERS: u32 = 2_048;
 
 /// Most bytes one decoded unspent-output response body keeps.
 ///
-/// A body at the 100,000-row response cap keeps about 34 MB at its peak: the
-/// node rows with the replies built from them, or the replies with their
-/// encoded message. The bound leaves room for allocator rounding. It starts
-/// once the node reply is decoded; the reply's JSON and its parse happen
-/// under a node-call slot.
-pub const MAX_FORWARDED_UTXO_RESPONSE_BYTES: u64 = 40 * 1024 * 1024;
+/// A body near the 100,000-row response cap keeps about 50 MB at its peak,
+/// allocator rounding included, when post-quantum replies with small values
+/// are held with their encoded message. The bound starts once the node reply
+/// is decoded; the reply's JSON and its parse happen under a node-call slot.
+pub const MAX_FORWARDED_UTXO_RESPONSE_BYTES: u64 = 52 * 1024 * 1024;
 
 const UTXO_RESPONSE_LIMIT: ResponseLimit = ResponseLimit {
     active: DEFAULT_FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT,
@@ -884,16 +885,57 @@ impl ForwardedReadLimit {
         let slot = self.node_call_slot(kind, deadline).await?;
         let outcome = call.await;
         drop(slot);
-        if let Err(error) = &outcome
-            && error.upstream_classification() == SourceFailureClass::NodeRateLimited
-        {
-            metrics::counter!(
-                REFUSALS_COUNTER,
-                "kind" => kind.label(),
-                "reason" => RefusalReason::NodeRateLimited.label(),
-            )
-            .increment(1);
+        record_rate_limit(kind, &outcome);
+        Ok(outcome)
+    }
+
+    /// Runs `call` as [`Self::node_call`] does, but polls it on a thread of
+    /// the blocking pool, for a call whose reply takes long to parse and check.
+    ///
+    /// When the caller stops waiting, a call no thread has picked up yet is
+    /// dropped at once with its slot. A started `call` is dropped at its next
+    /// await point. Work between two await points runs to its end, and keeps
+    /// the slot and everything `call` owns until then. Move in anything else
+    /// that bounds the work, such as a [`ForwardedResponsePermit`].
+    ///
+    /// Each call occupies one blocking thread while it waits for the node, so
+    /// the kind's cap also bounds those threads.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::node_call`]. A call that panics is
+    /// reported as [`SourceError::NodeUnavailable`].
+    pub async fn node_call_on_blocking_thread<T: Send + 'static>(
+        &self,
+        kind: ForwardedReadKind,
+        deadline: Instant,
+        call: impl Future<Output = Result<T, SourceError>> + Send + 'static,
+    ) -> Result<Result<T, SourceError>, ForwardedReadRefused> {
+        let slot = self.node_call_slot(kind, deadline).await?;
+        let abandoned = CancellationToken::new();
+        let _abandon_on_drop = abandoned.clone().drop_guard();
+        let runtime = tokio::runtime::Handle::current();
+        let polled = async move {
+            let _slot = slot;
+            abandoned.run_until_cancelled_owned(call).await
         }
+        .in_current_span();
+        let call = run_abandonable_on_blocking_thread(move || runtime.block_on(polled));
+        tracing::trace!(
+            target: "zinder::wallet_serving",
+            kind = kind.label(),
+            "queued forwarded node call on a blocking thread"
+        );
+        let outcome = call
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|outcome| outcome.ok_or_else(|| "the caller stopped waiting".to_owned()))
+            .unwrap_or_else(|reason| {
+                Err(SourceError::NodeUnavailable {
+                    reason: format!("forwarded node call did not finish: {reason}"),
+                })
+            });
+        record_rate_limit(kind, &outcome);
         Ok(outcome)
     }
 
@@ -1061,6 +1103,20 @@ impl ForwardedReadLimit {
     /// waiting for one.
     pub(crate) fn node_call_counts(&self, kind: ForwardedReadKind) -> (u32, usize) {
         self.inner.node_calls.counts(kind.class())
+    }
+}
+
+/// Counts a call the node refused with HTTP 429.
+fn record_rate_limit<T>(kind: ForwardedReadKind, outcome: &Result<T, SourceError>) {
+    if let Err(error) = outcome
+        && error.upstream_classification() == SourceFailureClass::NodeRateLimited
+    {
+        metrics::counter!(
+            REFUSALS_COUNTER,
+            "kind" => kind.label(),
+            "reason" => RefusalReason::NodeRateLimited.label(),
+        )
+        .increment(1);
     }
 }
 

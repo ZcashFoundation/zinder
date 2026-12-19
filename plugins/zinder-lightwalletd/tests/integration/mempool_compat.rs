@@ -128,8 +128,8 @@ async fn lightwalletd_get_mempool_tx_rejects_invalid_pool_type_before_surface_lo
         .await;
     let pq_status = pq_outcome
         .err()
-        .ok_or_else(|| eyre!("expected unimplemented PoolType 5"))?;
-    assert_eq!(pq_status.code(), Code::Unimplemented);
+        .ok_or_else(|| eyre!("expected the missing mempool surface to refuse PoolType 5"))?;
+    assert_eq!(pq_status.code(), Code::Unavailable);
 
     let invalid = lightwalletd::PoolType::Invalid as i32;
     for mixed in [
@@ -284,6 +284,19 @@ async fn lightwalletd_get_mempool_tx_drops_transactions_outside_requested_pool_t
         transactions.next().await.is_none(),
         "expected exactly one transparent mempool transaction"
     );
+
+    // The chain schedules no NU8, so a post-quantum selection succeeds and
+    // matches no pending transaction.
+    let post_quantum = adapter
+        .get_mempool_tx(Request::new(lightwalletd::GetMempoolTxRequest {
+            exclude_txid_suffixes: Vec::new(),
+            pool_types: vec![lightwalletd::PoolType::PqTransparent as i32],
+        }))
+        .await?
+        .into_inner()
+        .collect::<Result<Vec<_>, _>>()
+        .await?;
+    assert_eq!(post_quantum, Vec::new());
     Ok(())
 }
 

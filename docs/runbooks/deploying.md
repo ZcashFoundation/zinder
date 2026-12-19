@@ -18,7 +18,7 @@ Zinder is in alpha. Pin an exact release, [match your client to the server](../r
 
 Use `light-wallet` with a synced archive Zebra node that indexes transparent addresses. For Docker Compose with a separately managed node, follow [the VM guide](deploying-on-a-vm.md).
 
-**Check the Zebra image in your Compose file.** Don’t start a new sync with Zebra 7.3.0. It stops after [Mainnet block 3,676,768](upgrading-the-node.md#check-mainnet-support) and follows the wrong [Testnet chain after NU8](upgrading-the-node.md#public-testnet-after-nu8). If you already use it, keep your volumes and [check the node upgrade steps](upgrading-the-node.md) before restarting.
+**Check the Zebra image in your Compose file.** Release bundles through v0.44.0 pin Zebra 7.3.0. Don’t start a new sync with it. It stops after [Mainnet block 3,676,768](upgrading-the-node.md#check-mainnet-support) and follows the wrong [Testnet chain after NU8](upgrading-the-node.md#public-testnet-after-nu8). If you already use it, keep your volumes and [check the node upgrade steps](upgrading-the-node.md) before restarting.
 
 ### Start Zinder with an existing node
 
