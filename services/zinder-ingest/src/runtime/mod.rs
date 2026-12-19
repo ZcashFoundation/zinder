@@ -27,8 +27,8 @@ use zinder_source::{
     ZebraJsonRpcSource, validate_zebra_indexer_endpoint,
 };
 use zinder_store::{
-    CanonicalReorgPolicy, DEFAULT_SPENT_OUTPUT_CACHE_MAX_OUTPUTS, MempoolEventRetentionConfig,
-    RocksDbResourceBudget,
+    CanonicalBuildLock, CanonicalReorgPolicy, DEFAULT_SPENT_OUTPUT_CACHE_MAX_OUTPUTS,
+    MempoolEventRetentionConfig, RocksDbResourceBudget,
 };
 
 use crate::{
@@ -39,11 +39,11 @@ use crate::{
     FailoverReadiness, HistoricalWorkGate, IngestError, LiveMempoolOwner, MempoolReadySignal,
     MempoolRetentionSettings, NoNodeEndpointAdmitted, NodeEndpointAdmissions, NodeEndpointMonitor,
     NodeFailover, NodeFailoverPolicy, NodeSourceKind, SpentOutputRecordingContext,
-    TreeStateDensificationContext, TreeStateVerificationContext, admit_canonical_store,
-    canonical_control_channel, check_single_endpoint_genesis, classify_phase,
-    follow_admitted_canonical_store, mempool_ready_channel, missing_required_capability,
-    run_live_mempool_owner, run_mempool_retention, spawn_node_endpoint_monitor,
-    spawn_runtime_memory_metrics_task, spawn_upstream_health_probe_task,
+    TreeStateDensificationContext, TreeStateVerificationContext, canonical_control_channel,
+    check_single_endpoint_genesis, classify_phase, follow_admitted_canonical_store,
+    mempool_ready_channel, missing_required_capability, run_live_mempool_owner,
+    run_mempool_retention, spawn_node_endpoint_monitor, spawn_runtime_memory_metrics_task,
+    spawn_upstream_health_probe_task,
 };
 
 pub use config::{
@@ -368,6 +368,16 @@ async fn execute_ingest(
         &termination,
     );
 
+    let on_postgres =
+        command_config.runtime_config.storage_engine == zinder_runtime::StorageEngine::Postgres;
+    let build_lock = if on_postgres {
+        None
+    } else {
+        Some(
+            CanonicalBuildLock::acquire(&command_config.runtime_config.storage_path)
+                .map_err(crate::CanonicalWriterError::from)?,
+        )
+    };
     let connect_node_phase = StartupPhase::ConnectNode.start();
     let (nodes, node_switch) = connect_node_set(&command_config.runtime_config)?;
     connect_node_phase.complete();
@@ -378,6 +388,7 @@ async fn execute_ingest(
             nodes.clone(),
             node_switch,
             &writer_readiness,
+            build_lock.as_ref(),
         ))
         .await
     else {
@@ -399,8 +410,6 @@ async fn execute_ingest(
         CanonicalReorgPolicy::new(command_config.runtime_config.reorg_window_blocks)
             .map_err(crate::CanonicalWriterError::from)?;
     let historical_work_gate = HistoricalWorkGate::new(writer_readiness.clone());
-    let on_postgres =
-        command_config.runtime_config.storage_engine == zinder_runtime::StorageEngine::Postgres;
     // Created before the control plane answers, so a restart over a store
     // ingest found damaged reports that damage from its first writer status.
     // PostgreSQL readers read recorded damage from the store instead.
@@ -510,13 +519,25 @@ async fn execute_ingest(
                 )
             });
     log_canonical_writer_start(&command_config, &writer_config);
+    let Some(build_lock) = build_lock else {
+        return Err(crate::CanonicalWriterError::from(
+            zinder_store::CanonicalStoreError::PathUnavailable {
+                path: writer_config.storage_path.clone(),
+                source: std::io::Error::other(
+                    "canonical build lock was not acquired for rocksdb ingest",
+                ),
+            },
+        )
+        .into());
+    };
     let admission = Box::pin(supervise_canonical_writer(
-        admit_canonical_store(
+        crate::writer::admit_canonical_store_with_lock(
             &nodes,
             network_upgrade_activations,
             &writer_config,
             &writer_readiness,
             &worker_cancel,
+            &build_lock,
         ),
         &worker_cancel,
         &mut canonical_control_tasks,
@@ -1351,15 +1372,23 @@ type AdmittedNodeFailover = Option<(NodeFailover, NodeEndpointMonitor<IngestNode
 /// answering. Dropping this future stops the upgrade at its next batch.
 async fn upgrade_rocksdb_store(
     config: &crate::IngestRuntimeConfig,
+    build_lock: &CanonicalBuildLock,
 ) -> Result<(), crate::CanonicalWriterError> {
     let stop = CancellationToken::new();
     let _stop_on_drop = stop.clone().drop_guard();
     let storage_path = config.storage_path.clone();
     let (network, resource_budget) = (config.node.network, config.canonical_rocksdb_budget);
+    // Share the caller's lock with the blocking worker so cancellation during
+    // an in-flight batch cannot release exclusivity before the worker stops.
+    let worker_lock = build_lock.clone();
     tokio::task::spawn_blocking(move || {
-        crate::upgrade_store_schema(&storage_path, network, resource_budget, || {
-            stop.is_cancelled()
-        })
+        crate::writer::upgrade_store_schema_with_lock(
+            &storage_path,
+            network,
+            resource_budget,
+            &worker_lock,
+            || stop.is_cancelled(),
+        )
     })
     .await
     .map_err(
@@ -1371,33 +1400,43 @@ async fn upgrade_rocksdb_store(
 
 async fn read_node_admission_store_summary(
     config: &crate::IngestRuntimeConfig,
+    build_lock: Option<&CanonicalBuildLock>,
 ) -> Result<Option<zinder_store::CanonicalReadyStoreSummary>, IngestConfigError> {
     let configured_reorg_policy =
         zinder_store::CanonicalReorgPolicy::new(config.reorg_window_blocks)
             .map_err(crate::CanonicalWriterError::from)?;
     let storage_path = &config.storage_path;
-    let summary =
-        if config.storage_engine == zinder_runtime::StorageEngine::Postgres {
-            let settings = config.postgres_writer.as_ref().ok_or(
-                zinder_runtime::ConfigError::MissingField {
+    let summary = if config.storage_engine == zinder_runtime::StorageEngine::Postgres {
+        let settings =
+            config
+                .postgres_writer
+                .as_ref()
+                .ok_or(zinder_runtime::ConfigError::MissingField {
                     field: "storage.postgres.write_url",
-                },
-            )?;
-            let pool = crate::writer::postgres_writer::build_postgres_pool_config(settings);
-            zinder_postgres::probe_ready_store_summary(
-                &pool,
-                config.node.network,
-                configured_reorg_policy,
-            )
-            .await
+                })?;
+        let pool = crate::writer::postgres_writer::build_postgres_pool_config(settings);
+        zinder_postgres::probe_ready_store_summary(
+            &pool,
+            config.node.network,
+            configured_reorg_policy,
+        )
+        .await
+        .map_err(crate::CanonicalWriterError::from)?
+    } else {
+        let build_lock = build_lock.ok_or_else(|| {
+            crate::CanonicalWriterError::from(zinder_store::CanonicalStoreError::PathUnavailable {
+                path: storage_path.clone(),
+                source: std::io::Error::other(
+                    "canonical build lock was not acquired for rocksdb admission",
+                ),
+            })
+        })?;
+        upgrade_rocksdb_store(config, build_lock).await?;
+        crate::writer::read_ready_store_summary_with_lock(storage_path, build_lock)?
+            .map(|store| store.opened_with_reorg_policy(storage_path, configured_reorg_policy))
+            .transpose()
             .map_err(crate::CanonicalWriterError::from)?
-        } else {
-            upgrade_rocksdb_store(config).await?;
-            crate::read_ready_store_summary(storage_path)?
-                .map(|store| store.opened_with_reorg_policy(storage_path, configured_reorg_policy))
-                .transpose()
-                .map_err(crate::CanonicalWriterError::from)?
-        };
+    };
     Ok(summary)
 }
 
@@ -1416,10 +1455,11 @@ async fn admit_node_endpoints(
     nodes: NodeSet<IngestNodeEndpoint>,
     node_switch: NodeSetSwitch<IngestNodeEndpoint>,
     readiness: &ComposedReadiness,
+    build_lock: Option<&CanonicalBuildLock>,
 ) -> Result<(Arc<NetworkUpgradeActivations>, AdmittedNodeFailover), IngestConfigError> {
     let node = &command_config.runtime_config.node;
     let store = loop {
-        match read_node_admission_store_summary(&command_config.runtime_config).await {
+        match read_node_admission_store_summary(&command_config.runtime_config, build_lock).await {
             Err(IngestConfigError::CanonicalWriter(error))
                 if crate::writer::postgres_writer::admission_can_retry(&error) =>
             {
@@ -2731,6 +2771,190 @@ source = "zebra-json-rpc"
             nodes.active(),
             IngestNodeEndpoint::ZebraIndexerGrpc(_)
         ));
+        Ok(())
+    }
+
+    struct GatedFollowRpc {
+        _server: zinder_testkit::JsonRpcTestServer,
+        admitted_reached: Arc<tokio::sync::Notify>,
+        gate_tx: std::sync::mpsc::SyncSender<()>,
+        tip_polled: Arc<tokio::sync::Notify>,
+        config_path: std::path::PathBuf,
+        _config_dir: tempfile::TempDir,
+    }
+
+    fn start_gated_follow_rpc(
+        activations: &zinder_core::NetworkUpgradeActivations,
+        tip: zinder_core::BlockId,
+        storage_path: &std::path::Path,
+        reorg_window_blocks: u32,
+    ) -> Result<GatedFollowRpc, Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
+
+        let admitted_reached = Arc::new(tokio::sync::Notify::new());
+        let (gate_tx, gate_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let gate_rx = parking_lot::Mutex::new(gate_rx);
+        let gate_open = Arc::new(AtomicBool::new(false));
+        let tip_polled = Arc::new(tokio::sync::Notify::new());
+        let genesis = hex::encode(zinder_testkit::regtest_genesis_block_bytes()?);
+        let blockchain_info =
+            RpcReply::blockchain_info(serde_json::json!({"pruned": false}), activations)?;
+        let tip_reply = serde_json::json!({
+            "height": tip.height.value(),
+            "hash": tip.hash.as_bytes().to_vec(),
+        });
+        let reached_for_rpc = Arc::clone(&admitted_reached);
+        let tip_polled_for_rpc = Arc::clone(&tip_polled);
+        let openrpc = serde_json::json!({
+            "methods": [
+                {"name": "getblockchaininfo"},
+                {"name": "getbestblockheightandhash"},
+                {"name": "getblock"},
+                {"name": "z_gettreestate"},
+                {"name": "z_getsubtreesbyindex"},
+                {"name": "sendrawtransaction"},
+                {"name": "getstandardfee"},
+            ]
+        });
+        let server = JsonRpcTestServer::start([
+            method("rpc.discover").reply_with(move |_| RpcReply::result(openrpc.clone())),
+            method("getblockchaininfo").reply_with(move |_| {
+                if !gate_open.swap(true, Ordering::AcqRel) {
+                    reached_for_rpc.notify_one();
+                    let _ = gate_rx.lock().recv_timeout(Duration::from_secs(10));
+                }
+                blockchain_info.clone()
+            }),
+            method("getbestblockheightandhash").reply_with(move |_| {
+                tip_polled_for_rpc.notify_one();
+                RpcReply::result(tip_reply.clone())
+            }),
+            method("getblock")
+                .reply_with(move |_| RpcReply::result(serde_json::Value::String(genesis.clone()))),
+        ])?;
+        let config_dir = tempdir()?;
+        let config_path = config_dir.path().join("zinder-ingest.toml");
+        fs::write(
+            &config_path,
+            format!(
+                "[network]\nname = \"zcash-regtest\"\n\n[node]\njson_rpc_addr = \"{}\"\n\n[storage]\npath = \"{}\"\nraw_blob_policy = \"none\"\n\n[ingest]\nsource = \"zebra-json-rpc\"\nreorg_window_blocks = {reorg_window_blocks}\n\n[ingest.follow]\npoll_interval_ms = 20\n",
+                server.url(),
+                storage_path.display()
+            ),
+        )?;
+        Ok(GatedFollowRpc {
+            _server: server,
+            admitted_reached,
+            gate_tx,
+            tip_polled,
+            config_path,
+            _config_dir: config_dir,
+        })
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "keeps admission contention, following contention, and shutdown release assertions in one linear scenario"
+    )]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn execute_ingest_holds_build_lock_across_admission_and_following_until_shutdown()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let activations = zinder_testkit::sample_regtest_upgrade_activations();
+        let chain =
+            zinder_testkit::ChainFixture::new(zinder_core::Network::ZcashRegtest).extend_blocks(2);
+        let baseline = zinder_testkit::CanonicalBaseline::new(&chain);
+        let mut fixture = zinder_testkit::CanonicalWriterFixture::publish(&baseline, &activations)
+            .map_err(|error| error.to_string())?;
+        let store = fixture
+            .take_canonical_primary()
+            .map_err(|error| error.to_string())?;
+        let tip = store.event_fence().visible_tip();
+        let reorg_window_blocks = store.reorg_policy().reorg_window_blocks();
+        let storage_path = fixture.canonical_primary_path().to_path_buf();
+        let expected_lock = std::fs::canonicalize(
+            storage_path
+                .parent()
+                .ok_or("fixture storage path missing parent")?,
+        )?
+        .join("canonical-primary.build-lock");
+        drop(store);
+
+        let rpc = start_gated_follow_rpc(&activations, tip, &storage_path, reorg_window_blocks)?;
+        let command_config = super::config::load_ingest_config(
+            Some(rpc.config_path.clone()),
+            super::IngestConfigOverrides::default(),
+        )?;
+        let second_config = super::config::load_ingest_config(
+            Some(rpc.config_path.clone()),
+            super::IngestConfigOverrides::default(),
+        )?;
+
+        let termination = CancellationToken::new();
+        let readiness = super::Readiness::default();
+        let first_task = tokio::spawn(super::execute_ingest(
+            command_config,
+            readiness,
+            termination.clone(),
+            None,
+        ));
+
+        // 1. Lock is held during startup inspection / node admission.
+        let mut first_task = first_task;
+        tokio::select! {
+            res = tokio::time::timeout(Duration::from_secs(10), rpc.admitted_reached.notified()) => {
+                res?;
+            }
+            outcome = &mut first_task => {
+                return Err(format!("execute_ingest exited before node admission: {outcome:?}").into());
+            }
+        }
+        let during_admission = super::CanonicalBuildLock::acquire(&storage_path)
+            .err()
+            .ok_or("execute_ingest must hold canonical build lock during startup admission")?;
+        assert!(matches!(
+            during_admission,
+            zinder_store::CanonicalStoreError::BuildInProgress { lock_path, .. }
+                if lock_path == expected_lock
+        ));
+
+        // Release admission so execute_ingest enters live following.
+        let _ = rpc.gate_tx.try_send(());
+        tokio::select! {
+            res = tokio::time::timeout(Duration::from_secs(10), rpc.tip_polled.notified()) => {
+                res?;
+            }
+            outcome = &mut first_task => {
+                return Err(format!("execute_ingest exited before following: {outcome:?}").into());
+            }
+        }
+
+        // 2. Same lock stays held while following, and a second execute_ingest
+        // refuses with BuildInProgress rather than a RocksDB lock error.
+        let second = super::execute_ingest(
+            second_config,
+            super::Readiness::default(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .err()
+        .ok_or("second execute_ingest must refuse while the first is following")?;
+        assert!(matches!(
+            second,
+            super::IngestConfigError::CanonicalWriter(
+                crate::CanonicalWriterError::Store(
+                    zinder_store::CanonicalStoreError::BuildInProgress { lock_path, .. }
+                )
+            ) if lock_path == expected_lock
+        ));
+
+        // 3. Shutdown releases the lock cleanly.
+        termination.cancel();
+        let first_result = tokio::time::timeout(Duration::from_secs(10), first_task).await??;
+        first_result?;
+        let reacquired = super::CanonicalBuildLock::acquire(&storage_path)?;
+        assert_eq!(reacquired.lock_path(), expected_lock);
         Ok(())
     }
 }

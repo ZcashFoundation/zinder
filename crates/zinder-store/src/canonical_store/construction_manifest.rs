@@ -421,12 +421,12 @@ fn read_manifest_bytes(path: &Path) -> Result<Vec<u8>, CanonicalStoreError> {
 }
 
 fn sync_directory(path: &Path) -> Result<(), CanonicalStoreError> {
-    File::open(path)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|source| CanonicalStoreError::PathUnavailable {
-            path: path.to_path_buf(),
-            source,
-        })
+    crate::store_directory::sync_directory(path).map_err(|error| {
+        CanonicalStoreError::PathUnavailable {
+            path: error.path,
+            source: error.source,
+        }
+    })
 }
 
 fn manifest_path(store_path: &Path) -> PathBuf {

@@ -654,6 +654,15 @@ pub trait WalletProjectionReader: Send + Sync + 'static {
     /// Returns the READY evidence this reader admitted.
     fn ready_evidence(&self) -> &WalletProjectionReadyEvidence;
 
+    /// Returns whether balance, history, and unspent-output reads answer for
+    /// post-quantum locks as they do for script locks.
+    ///
+    /// The default is `false`. [`PostgresWalletReader`](crate::PostgresWalletReader)
+    /// keeps it until it serves the same lookups as [`RocksDbWalletReader`](crate::RocksDbWalletReader).
+    fn serves_post_quantum_addresses(&self) -> bool {
+        false
+    }
+
     /// Reads at most `page_size` of the address's unspent outputs created at
     /// or above `start_height`, after the `after` key, in ascending
     /// `(height, outpoint)` order.

@@ -27,7 +27,7 @@ Your keys and shielded balance stay in your wallet. [What the server can see](do
 
 Before you [start a local wallet server](docs/runbooks/deploying.md#personal-node-compose) with `zinder serve`, check that your archive Zebra node is synced and [supports your network](docs/runbooks/upgrading-the-node.md#check-mainnet-support).
 
-**Check the Zebra image before starting a personal Compose server.** Zebra 7.3.0 stops after Mainnet block 3,676,768. [Choose a compatible node](docs/runbooks/upgrading-the-node.md#check-mainnet-support).
+**Check the Zebra image before starting a personal Compose server.** Release bundles through v0.44.0 pin Zebra 7.3.0, which stops after Mainnet block 3,676,768. [Choose a compatible node](docs/runbooks/upgrading-the-node.md#check-mainnet-support).
 
 The `zinder` binary and [container image](deploy/README.md) both offer three presets on RocksDB.
 

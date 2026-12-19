@@ -32,6 +32,7 @@ mod settled_raw_block_segment;
 mod settled_segment_metrics;
 mod settled_shielded_segment;
 mod settled_supplement_segment;
+pub mod store_directory;
 mod store_error;
 pub mod store_header_file;
 
@@ -45,7 +46,7 @@ pub use canonical_store::{
     ArchivedDisplacedBlockSummary, CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION,
     CANONICAL_STORE_IDENTITY, CANONICAL_STORE_SCHEMA_VERSION, CURRENT_ARTIFACT_SCHEMA_VERSION,
     CanonicalActivationSchedule, CanonicalAppendAnchor, CanonicalBaselinePublication,
-    CanonicalBlockLoadEvidence, CanonicalBuildBlock, CanonicalBuildSubtreeRoot,
+    CanonicalBlockLoadEvidence, CanonicalBuildBlock, CanonicalBuildLock, CanonicalBuildSubtreeRoot,
     CanonicalCheckpointBlock, CanonicalConstructionManifestBinding, CanonicalEventCursor,
     CanonicalEventFence, CanonicalEventHeadSubscription, CanonicalEventHistoryRequest,
     CanonicalEventKind, CanonicalEventRetentionReport, CanonicalEventRetentionStepBudget,

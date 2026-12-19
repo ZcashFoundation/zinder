@@ -6,7 +6,8 @@
 //! the source admits calls through a shared semaphore sized by
 //! `node.max_concurrent_requests`. Upstream-health probes take a separate
 //! single slot, so a budget saturated by slow forwarded calls never fails the
-//! readiness probe.
+//! readiness probe. The post-quantum support probe takes another, so a probe
+//! the node never answers delays neither forwarded calls nor readiness.
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -19,10 +20,13 @@ use crate::SourceError;
 /// Which slot pool a JSON-RPC call is admitted through.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum NodeCallLane {
-    /// Every call except upstream-health probes.
+    /// Every call except the probes below.
     Shared,
     /// Upstream-health probes, which must not queue behind other calls.
     Health,
+    /// The post-quantum support probe, which can run for a whole request
+    /// timeout and must not hold a slot another call waits for.
+    SupportProbe,
 }
 
 /// Concurrency budget shared by every clone of one source.
@@ -30,6 +34,7 @@ pub(crate) enum NodeCallLane {
 pub(crate) struct NodeCallBudget {
     shared: Arc<Semaphore>,
     health: Arc<Semaphore>,
+    support_probe: Arc<Semaphore>,
     max_concurrent_requests: NonZeroU32,
     /// Admits every call through the health slot, for a readiness probe
     /// that must not queue behind the shared budget.
@@ -44,6 +49,7 @@ impl NodeCallBudget {
         Self {
             shared: Arc::new(Semaphore::new(shared_slots)),
             health: Arc::new(Semaphore::new(1)),
+            support_probe: Arc::new(Semaphore::new(1)),
             max_concurrent_requests,
             readiness_only: false,
         }
@@ -69,11 +75,15 @@ impl NodeCallBudget {
         operation: &'static str,
         wait_limit: Duration,
     ) -> Result<SemaphorePermit<'_>, SourceError> {
-        let health_slot = self.readiness_only || lane == NodeCallLane::Health;
-        let slots = if health_slot {
-            &self.health
+        let lane = if self.readiness_only {
+            NodeCallLane::Health
         } else {
-            &self.shared
+            lane
+        };
+        let slots = match lane {
+            NodeCallLane::Shared => &self.shared,
+            NodeCallLane::Health => &self.health,
+            NodeCallLane::SupportProbe => &self.support_probe,
         };
         let wait_started_at = Instant::now();
         let admission = match slots.try_acquire() {
@@ -110,19 +120,18 @@ impl NodeCallBudget {
                     "method" => operation
                 )
                 .increment(1);
-                let reason = if health_slot {
-                    format!(
-                        "{operation} waited {}ms for the readiness-probe JSON-RPC call slot",
-                        wait_limit.as_millis(),
-                    )
-                } else {
-                    format!(
-                        "{operation} waited {}ms for one of node.max_concurrent_requests={} \
-                         JSON-RPC call slots",
-                        wait_limit.as_millis(),
+                let awaited = match lane {
+                    NodeCallLane::Shared => format!(
+                        "one of node.max_concurrent_requests={} JSON-RPC call slots",
                         self.max_concurrent_requests,
-                    )
+                    ),
+                    NodeCallLane::Health => "the readiness-probe JSON-RPC call slot".to_owned(),
+                    NodeCallLane::SupportProbe => "the support-probe JSON-RPC call slot".to_owned(),
                 };
+                let reason = format!(
+                    "{operation} waited {}ms for {awaited}",
+                    wait_limit.as_millis(),
+                );
                 Err(SourceError::NodeUnavailable { reason })
             }
         }

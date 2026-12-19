@@ -25,6 +25,6 @@ Look for `pqVin` and `pqVout` in each compact transaction. If a transaction has 
 
 ## Look up an address
 
-For a self-hosted lightwalletd server with local address history, choose [`wallet` on RocksDB](../runbooks/deploying.md#step-1-choose-a-preset). Check the flag before sending an address, even if a compact scan worked.
+For a self-hosted lightwalletd server with local address history, choose [`wallet` on RocksDB](../runbooks/deploying.md#step-1-choose-a-preset). The `light-wallet` preset on RocksDB forwards address lookups to your node, if the node supports them. Check the flag before sending an address, even if a compact scan worked.
 
 Use a lookup address containing one post-quantum receiver. In an unspent output reply, read `pq` for the lock details. An empty `script` is expected for these coins. See [accepted addresses and response fields](lightwalletd-compatibility.md#post-quantum-addresses) for the exact rules.

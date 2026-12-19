@@ -10,7 +10,9 @@
 #   and `zinder-explorer` when reproducing a historical pinned release).
 set -euo pipefail
 
-# Zebra 7.3.0, the node runtime pinned in CLAUDE.md and the live lanes.
+# Zebra 7.3.0, not the certified runtime of the live lanes: the published node
+# snapshots hold state format v29, which Zebra 8 migrates one way to v30. The
+# fixture chain ends below the last Mainnet block this release supports.
 ZEBRA_IMAGE=docker.io/zfnd/zebra:7.3.0@sha256:c1c46dc115a080ac9c760da3d279038e5f108b58929c5c97c70c4a3a3ffc4d9e
 JQ_URL=https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64
 JQ_SHA256=b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f
