@@ -417,7 +417,7 @@ pub(crate) fn resolve_canonical_primary(
     })
 }
 
-fn resolve_wallet_primary(
+pub(crate) fn resolve_wallet_primary(
     profile: DeploymentProfile,
     wallet: &WalletSection,
     data_dir: Option<&Path>,

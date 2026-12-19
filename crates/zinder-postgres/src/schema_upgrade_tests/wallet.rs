@@ -771,3 +771,63 @@ mod rehearsal {
         the_step_continues_after("rh_finish", Interrupted::BeforeFinishing).await
     }
 }
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn finished_wallet_ledger_row_with_incomplete_progress_is_refused() -> eyre::Result<()> {
+    use zinder_store::schema_admission::AdmissionRole;
+
+    use crate::wallet_admission::{admit_wallet_in_txn, recheck_wallet_writer_in_txn};
+
+    let env = WalletEnv::setup("wallet_incomplete_progress").await?;
+    env.client
+        .batch_execute(&format!(
+            "INSERT INTO {schema}.schema_migrations_v1
+                 (from_schema, to_schema, compat_floor, step_checksum, step_compatibility,
+                  completed_units, total_units, finished_at)
+             VALUES (0, 1, 1, decode(repeat('5a', 32), 'hex'), 'blocking',
+                     3, 5, clock_timestamp());",
+            schema = env.schema
+        ))
+        .await?;
+
+    let schema = env.schema.clone();
+    for role in [AdmissionRole::Writer, AdmissionRole::Reader] {
+        let schema = schema.clone();
+        let outcome = env
+            .pool
+            .with_write_transaction("checking wallet admission", move |txn| {
+                Box::pin(async move {
+                    let admitted = admit_wallet_in_txn(&txn, &schema, NETWORK, role).await;
+                    Ok((txn, admitted))
+                })
+            })
+            .await?;
+        assert!(
+            matches!(
+                outcome,
+                Err(PostgresStoreError::SchemaAdmissionRefused { .. })
+            ),
+            "{role:?}: {outcome:?}"
+        );
+    }
+
+    let schema = env.schema.clone();
+    let recheck = env
+        .pool
+        .with_write_transaction("rechecking wallet writer admission", move |txn| {
+            Box::pin(async move {
+                let checked = recheck_wallet_writer_in_txn(&txn, &schema).await;
+                Ok((txn, checked))
+            })
+        })
+        .await?;
+    assert!(
+        matches!(
+            recheck,
+            Err(PostgresStoreError::SchemaAdmissionRefused { .. })
+        ),
+        "{recheck:?}"
+    );
+    env.cleanup().await
+}

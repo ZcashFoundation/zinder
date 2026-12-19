@@ -13,16 +13,19 @@
 //! `wallet.postgres.read_url*`, and inspection holds a transaction-scoped
 //! `ACCESS SHARE` lock on each metadata table it reads.
 //!
-//! Where the deployment keeps a wallet on PostgreSQL they also assess the
-//! wallet schema, `wallet.postgres.schema`. Its document has the canonical
-//! document's shape and is the `wallet` member of the JSON output; the text
-//! renderings print it after the canonical store's.
+//! Where the deployment keeps a wallet on PostgreSQL or `RocksDB` they also
+//! assess that wallet store (`wallet.postgres.schema`, or `wallet.path` /
+//! `<data_dir>/wallet`). Its document has the canonical document's shape and
+//! is the `wallet` member of the JSON output; the text renderings print it
+//! after the canonical store's.
 //!
 //! The supervisor's own rule decides whether a deployment keeps that wallet:
-//! the profile from `--preset`, else `deployment.preset`, else `wallet`, and
-//! on PostgreSQL only the `wallet` profile. For every other profile no
-//! command resolves `wallet.postgres.*`, connects to the wallet schema, or
-//! reports it, and `apply` upgrades the canonical store alone.
+//! the profile from `--preset`, else `deployment.preset`, else `wallet`; on
+//! PostgreSQL only the `wallet` profile, and on `RocksDB` the `wallet` and
+//! `explorer` profiles (not `light-wallet`). For every other profile no
+//! command resolves wallet paths or `wallet.postgres.*`, connects to the
+//! wallet schema, reads the wallet header file, or reports it, and `apply`
+//! on PostgreSQL upgrades the canonical store alone.
 //!
 //! On `RocksDB` they read only the store's header file, never the database, so
 //! damage to the database or a running writer cannot affect them.
@@ -42,15 +45,17 @@ use thiserror::Error;
 use zinder_core::Network;
 use zinder_postgres::{PostgresPoolConfig, PostgresStoreError, SchemaUpgrade};
 use zinder_runtime::{
-    ConfigError, PostgresStorageSection, ResolvedPostgresPoolSettings, StorageEngine,
-    WalletPostgresSection, resolve_postgres_owner_storage, resolve_postgres_reader_storage,
-    resolve_postgres_wallet_owner_storage, resolve_postgres_wallet_reader_storage,
-    validate_optional_data_dir, validate_optional_path,
+    ConfigError, DeploymentProfile, PostgresStorageSection, ResolvedPostgresPoolSettings,
+    StorageEngine, WalletPostgresSection, resolve_postgres_owner_storage,
+    resolve_postgres_reader_storage, resolve_postgres_wallet_owner_storage,
+    resolve_postgres_wallet_reader_storage, validate_optional_data_dir, validate_optional_path,
 };
 use zinder_store::{
     CanonicalStoreError, RocksDbCanonicalStore,
     schema_admission::{AdmissionContext, SchemaAssessment, StoreObservation},
+    store_header_file::StoreLocationError,
 };
+use zinder_wallet_rocksdb::RocksDbWalletStore;
 
 use crate::{
     cli::{ConfigScopeArgs, MigrateCommand, MigrateScopeArgs},
@@ -58,7 +63,7 @@ use crate::{
         ConfigScope, UnifiedConfigError,
         plan::{
             keeps_postgres_wallet, load_combined_config, resolve_canonical_primary,
-            resolve_deployment_profile,
+            resolve_deployment_profile, resolve_wallet_primary,
         },
     },
     emit_cli_error,
@@ -75,6 +80,8 @@ enum InspectionError {
     Config(#[from] UnifiedConfigError),
     #[error("cannot read the canonical RocksDB store: {0}")]
     RocksDb(#[from] CanonicalStoreError),
+    #[error("cannot read the RocksDB wallet store: {0}")]
+    WalletRocksDb(#[source] StoreLocationError),
     #[error("cannot read the canonical PostgreSQL schema: {0}")]
     Postgres(#[from] PostgresStoreError),
     #[error("cannot read the PostgreSQL wallet schema: {0}")]
@@ -99,6 +106,9 @@ impl From<ConfigError> for InspectionError {
 enum InspectionTarget {
     RocksDb {
         path: PathBuf,
+        /// The wallet store path for presets that keep a local wallet
+        /// (`wallet` and `explorer`), or `None` for `light-wallet`.
+        wallet_path: Option<PathBuf>,
         network: Network,
     },
     Postgres {
@@ -275,11 +285,16 @@ fn resolve_target(
     }
     // A blank path would otherwise resolve against the working directory.
     validate_optional_path(config.storage.path.clone(), "storage.path")?;
+    let data_dir = cli_data_dir.or(config_data_dir);
+    let wallet_path = if profile == DeploymentProfile::LightWallet {
+        None
+    } else {
+        validate_optional_path(config.wallet.path.clone(), "wallet.path")?;
+        resolve_wallet_primary(profile, &config.wallet, data_dir.as_deref())
+    };
     Ok(InspectionTarget::RocksDb {
-        path: resolve_canonical_primary(
-            &config.storage,
-            cli_data_dir.or(config_data_dir).as_deref(),
-        ),
+        path: resolve_canonical_primary(&config.storage, data_dir.as_deref()),
+        wallet_path,
         network,
     })
 }
@@ -289,11 +304,25 @@ impl InspectionTarget {
     /// the text renderings: the canonical store's, then the wallet schema's.
     async fn assess(self) -> Result<(String, Vec<JsonDocument>), InspectionError> {
         let (canonical, wallet) = match self {
-            Self::RocksDb { path, network } => (
-                AdmissionContext::new(RocksDbCanonicalStore::schema_support(), network)
-                    .assess(observe_rocksdb(&path).await?),
-                None,
-            ),
+            Self::RocksDb {
+                path,
+                wallet_path,
+                network,
+            } => {
+                let canonical = observe_rocksdb(&path).await?;
+                let wallet = match wallet_path {
+                    Some(wallet_path) => Some(observe_rocksdb_wallet(&wallet_path).await?),
+                    None => None,
+                };
+                (
+                    AdmissionContext::new(RocksDbCanonicalStore::schema_support(), network)
+                        .assess(canonical),
+                    wallet.map(|wallet| {
+                        AdmissionContext::new(RocksDbWalletStore::schema_support(), network)
+                            .assess(wallet)
+                    }),
+                )
+            }
             Self::Postgres {
                 pool,
                 wallet_pool,
@@ -340,6 +369,20 @@ async fn observe_rocksdb(path: &Path) -> Result<StoreObservation, InspectionErro
                 tokio::time::sleep(RETRY_DELAY).await;
             }
             Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+async fn observe_rocksdb_wallet(path: &Path) -> Result<StoreObservation, InspectionError> {
+    let mut attempt = 1;
+    loop {
+        match RocksDbWalletStore::observe_schema(path) {
+            Ok(observation) => return Ok(observation),
+            Err(error) if attempt < READ_ATTEMPTS && error.is_transient() => {
+                attempt += 1;
+                tokio::time::sleep(RETRY_DELAY).await;
+            }
+            Err(error) => return Err(InspectionError::WalletRocksDb(error)),
         }
     }
 }

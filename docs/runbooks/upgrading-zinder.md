@@ -17,7 +17,7 @@ zinder migrate plan --preset wallet --data-dir /var/lib/zinder
 
 On PostgreSQL, use the reader configuration and pass the writer’s preset. For a [shared lightwalletd service](shared-index.md), run `zinder migrate plan --preset light-wallet`.
 
-The [inspection](../architecture/storage-backend.md#inspecting-with-zinder-migrate) reads the canonical store’s schema. With `wallet` on PostgreSQL it also checks the wallet schema. It leaves the stores unchanged. A result of `schema admitted` tells you the binary accepts the schema. You still need to check the data and server readiness after startup.
+The [inspection](../architecture/storage-backend.md#inspecting-with-zinder-migrate) reads the canonical store’s schema. When the preset keeps a wallet (`wallet` or `explorer` on RocksDB; `wallet` on PostgreSQL), it also checks the wallet store. It leaves the stores unchanged. A result of `schema admitted` tells you the binary accepts the schema. You still need to check the data and server readiness after startup.
 
 ## Decide what to do
 
@@ -36,7 +36,7 @@ If the chain index has no store header, Zinder returns `REBUILD_REQUIRED`. An in
 For a migration, the storage engine determines who updates the schema.
 
 - **RocksDB** writers perform supported [schema upgrades](../architecture/storage-backend.md#running-a-schema-step) at startup. [Verify your backup](private-backups.md) before restarting.
-- **PostgreSQL** requires the schema owner to run `zinder migrate apply` with the writer’s preset. Keep the [database backup and its bucket objects](shared-index.md#back-up-and-upgrade) together.
+- **PostgreSQL** requires the schema owner to run `zinder migrate apply` with the writer’s preset (on Kubernetes, use [`deploy/kubernetes/postgres-migrate-job.yaml`](../../deploy/kubernetes/postgres-migrate-job.yaml)). `zinder migrate apply` upgrades existing 1.x schemas only; empty-schema provisioning stays with `zinder index` or out-of-band owner DDL. Keep the [database backup and its bucket objects](shared-index.md#back-up-and-upgrade) together.
 
 ## Restart and verify
 

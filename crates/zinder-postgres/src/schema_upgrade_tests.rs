@@ -431,5 +431,50 @@ async fn an_owner_upgrade_gives_a_table_exactly_its_source_grants() -> eyre::Res
     env.cleanup().await
 }
 
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn finished_ledger_row_with_incomplete_progress_fails_every_admission_check()
+-> eyre::Result<()> {
+    use crate::canonical_admission::{RetainedAdmission, store_admits_sql};
+
+    let env = UpgradeEnv::setup("incomplete_progress").await?;
+    let admitted = admit_writer(&env.pool, NETWORK).await?;
+    let retained = RetainedAdmission::new(&env.schema, NETWORK, admitted);
+    env.client
+        .batch_execute(&format!(
+            "INSERT INTO {schema}.schema_migrations_v1
+                 (from_schema, to_schema, compat_floor, step_checksum, step_compatibility,
+                  completed_units, total_units, finished_at)
+             VALUES (0, 1, 1, decode(repeat('5a', 32), 'hex'), 'blocking',
+                     3, 5, clock_timestamp());",
+            schema = env.schema
+        ))
+        .await?;
+
+    let unchanged: bool = env
+        .client
+        .query_one(&format!("SELECT {}", retained.unchanged_sql()), &[])
+        .await?
+        .get(0);
+    assert!(!unchanged);
+
+    let store_admits: bool = env
+        .client
+        .query_one(
+            &format!("SELECT {}", store_admits_sql(&env.schema, NETWORK)),
+            &[],
+        )
+        .await?
+        .get(0);
+    assert!(!store_admits);
+
+    let inspected = admit_writer(&env.pool, NETWORK).await;
+    assert!(matches!(
+        inspected,
+        Err(PostgresStoreError::SchemaAdmissionRefused { .. })
+    ));
+    env.cleanup().await
+}
+
 #[path = "schema_upgrade_tests/wallet.rs"]
 mod wallet;

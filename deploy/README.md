@@ -61,6 +61,8 @@ The [Mainnet PIR replica](pir/README.md) serves private queries from published d
 
 Create the `zinder-node-cookie` `Secret` before you apply [kubernetes/statefulset.yaml](kubernetes/statefulset.yaml) ([Deploy on Kubernetes](../docs/runbooks/deploying-single-volume.md#deploy-on-kubernetes-statefulset)). The manifest includes a `zinder-config` `ConfigMap` (`ZINDER_DEPLOYMENT__PRESET=wallet`) and runs `zinder serve` in a single non-root `StatefulSet` (`UID 10001`, `fsGroup: 10001`, read-only root filesystem, ReadWriteOnce PVC at `/var/lib/zinder`, `startupProbe` and `livenessProbe` on `/healthz`, `readinessProbe` on `/readyz`).
 
+For PostgreSQL schema upgrades of existing 1.x schemas, create the `zinder-postgres-owner` `Secret` (key `migrate-url`) and run [kubernetes/postgres-migrate-job.yaml](kubernetes/postgres-migrate-job.yaml), which invokes `zinder migrate apply` with the same non-root hardened Pod security context and keeps `ZINDER_STORAGE__POSTGRES__MIGRATE_URL` off `zinder index` and `zinder serve`. Set `ZINDER_DEPLOYMENT__PRESET` in `zinder-postgres-migrate-config` to match the writer. Empty-schema provisioning remains with `zinder index` (or out-of-band owner DDL), not `zinder migrate apply`.
+
 ## Systemd
 
 The GNU/Linux archives include the [native units and loopback environment

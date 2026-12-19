@@ -34,7 +34,9 @@ use zinder_store::schema_admission::{
 
 use crate::PostgresStoreError;
 use crate::canonical_admission::admission_tables_are_plain_sql;
-use crate::schema_inspection::{HEADER_TABLE, LEDGER_TABLE, inspect_canonical_store_in_txn};
+use crate::schema_inspection::{
+    HEADER_TABLE, LEDGER_TABLE, inspect_canonical_store_in_txn, ledger_blocks_fast_admission_sql,
+};
 use crate::schema_upgrade::wallet_schema_support;
 
 const OPERATION: &str = "admitting postgres wallet schema";
@@ -116,6 +118,7 @@ async fn header_admits(
         return Ok(false);
     }
     let binary = i32::from(wallet_schema_support().schema().get());
+    let blocks = ledger_blocks_fast_admission_sql("step.", "store.schema_version");
     let admitted: Option<bool> = txn
         .query_typed_one(
             &format!(
@@ -124,8 +127,7 @@ async fn header_admits(
                      AND compat_floor <= $3 AND schema_version >= $3 \
                      AND NOT EXISTS ( \
                          SELECT 1 FROM ONLY {ledger} step \
-                         WHERE step.finished_at IS NULL \
-                            OR step.to_schema > store.schema_version)) \
+                         WHERE {blocks})) \
                         AND {plain} \
                  FROM ONLY {header} store",
                 plain = admission_tables_are_plain_sql(schema),
@@ -188,12 +190,16 @@ pub(crate) async fn recheck_wallet_writer_in_txn(
         return Err(no_wallet());
     }
     let binary = i32::from(wallet_schema_support().schema().get());
+    let blocks = ledger_blocks_fast_admission_sql("step.", "store.schema_version");
     let row = txn
         .query_typed_one(
             &format!(
                 "SELECT (SELECT pg_catalog.count(*) = 1 AND pg_catalog.bool_and( \
-                             identity = $1 AND compat_floor <= $2 AND schema_version >= $2) \
-                         FROM ONLY {header}), \
+                             identity = $1 AND compat_floor <= $2 AND schema_version >= $2 \
+                             AND NOT EXISTS ( \
+                                 SELECT 1 FROM ONLY {ledger} step \
+                                 WHERE {blocks})) \
+                         FROM ONLY {header} store), \
                         EXISTS (SELECT 1 FROM ONLY {ledger} WHERE finished_at IS NULL), \
                         (SELECT pg_catalog.min(network) FROM ONLY {header}), \
                         {plain}",
