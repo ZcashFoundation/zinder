@@ -612,5 +612,7 @@ async fn finished_ledger_row_with_incomplete_progress_fails_every_admission_chec
     env.cleanup().await
 }
 
+#[path = "schema_upgrade_tests/pinned.rs"]
+mod pinned;
 #[path = "schema_upgrade_tests/wallet.rs"]
 mod wallet;

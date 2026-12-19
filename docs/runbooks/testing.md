@@ -1616,6 +1616,64 @@ that the projector and readers wait and then serve, compare the table with a
 fresh build after more blocks and a reorg, and run `zinder migrate apply` on
 both stores.
 
+### Stored-format gate
+
+`formats.lock` pins the SHA-256 digest of every v1 stored-format vector under
+`crates/zinder-testkit/tests/fixtures/v1/`:
+
+- `store-headers.json`: binary `ZNDRSH01` baseline headers for `canonical`,
+  `wallet`, and `materialized-views`.
+- `canonical.json`, `canonical.zst`, and `canonical-construction-manifest.v1.json`
+  (with random `construction_id` entropy validated as 32 lowercase hex characters
+  and normalized for reproducible comparison).
+- `wallet.json` and `wallet.zst`, covering nonuniform transaction IDs and
+  post-quantum wallet rows.
+- `views.json`, `views-manifest.json`, `views.zst`, and one `view-<name>.json`
+  per bundled Explorer view consumer.
+- `postgres.sql`, `postgres-rows.sql`, `postgres-wallet.sql`,
+  `postgres-wallet-rows.sql`, and the cataloged `postgres-*.zseg` segment blobs
+  from `pg_dump` (PostgreSQL 18.7).
+- `state-bundle.json`, `recovery-archive.json`, and the edge snapshot archive
+  (`edge-snapshot.zst`, `manifest.v1.json`, `manifest.v1.sig`).
+
+Run the lock verifier and its self-test locally:
+
+```bash
+python3 scripts/test-check-formats.py
+python3 scripts/check-formats.py --base origin/main
+```
+
+Any change to a pinned vector fails until its format version increments by 1
+alongside the preserved previous version, plus a forward migration step (for
+`canonical` and `postgres`), a `projection-rebuild` release fragment naming the
+projection (for `wallet`, `views`, and `view:*`), or `"upgrade": "rebuild"` in
+`formats.lock` (for exported artifacts). `.github/workflows/format-gate.yml`
+runs the Python checks, golden format tests, version-skipping `v1 -> v2 -> v3`
+upgrade-chain tests, and `--cfg zinder_migration_rehearsal` upgrade tests
+against the pinned Regtest v1 stores on RocksDB and PostgreSQL.
+
+#### Pinned Regtest v1 rehearsal measurements
+
+Measured across 5 sequential runs (`n = 5`) on the pinned Regtest v1 fixtures
+using `RUSTFLAGS="--cfg zinder_migration_rehearsal"` (`target/rehearsal`,
+unoptimized test profile) on `Linux 7.0.0-48-generic x86_64` with
+`rustc 1.100.0 (0ef1bc386 2026-11-09)` and ephemeral Docker `postgres:17-alpine`
+(PostgreSQL 17.12). Each rehearsal step includes the built-in 5 ms per-row
+artificial delay (`ROW_DELAY` on RocksDB; `pg_sleep(0.005)` on PostgreSQL)
+intended to let crash tests interrupt upgrades mid-step.
+
+| Store | Fixture rows copied | Rehearsal upgrade (`v1 -> v2`) median (min–max) | Unchanged restart median (min–max) |
+| --- | --- | --- | --- |
+| RocksDB canonical (`canonical.zst`) | 3 (`block_header`) | 90.63 ms (89.31–91.54 ms) | 0.19 ms (0.17–0.21 ms) |
+| RocksDB wallet (`wallet.zst`) | 3 (`block_hash_by_height`) | 26.61 ms (26.57–27.10 ms) | 0.05 ms (0.05–0.06 ms) |
+| PostgreSQL 17.12 canonical (`postgres.sql` + `postgres-rows.sql`) | 3 (`block_header`) | 34.06 ms (33.59–35.05 ms) | 8.39 ms (7.80–9.27 ms) |
+| PostgreSQL 17.12 wallet (`postgres-wallet.sql` + `postgres-wallet-rows.sql`) | 2 (`settled_block_hash`) | 28.25 ms (26.94–29.43 ms) | 8.05 ms (8.03–8.51 ms) |
+
+These numbers measure only the `upgrade_schema` / `upgrade_*_schema` call to
+readiness on the small pinned Regtest store (excluding container startup and
+process launch). Production upgrade time scales with row count and disk I/O
+without the rehearsal delay.
+
 ### Reorg sweep
 
 `live::reorg_sweep` starts the production canonical writer, invalidates the

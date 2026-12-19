@@ -1418,3 +1418,109 @@ async fn reservation_and_bootstrap_hold_canonical_build_lock_until_finished() ->
     assert!(target.is_dir());
     Ok(())
 }
+
+fn seal_golden_bundle(
+    source: &mut RocksDbCanonicalStore,
+    fresh: &Path,
+    bundle: &Path,
+    key: &Ed25519KeyPair,
+) -> TestResult {
+    use zinder_testkit::formats;
+
+    create_private_dir(bundle)?;
+    source.create_owner_checkpoint_physical(fresh)?;
+    formats::checkpoint(
+        "edge-snapshot",
+        CANONICAL_STORE_SCHEMA_VERSION,
+        fresh,
+        &bundle.join(CANONICAL),
+    )?;
+    let anchors = EdgeSnapshotAttestation::read(source)?.manifest_anchors(source)?;
+    let mut files = Vec::new();
+    for (relative, path) in inventory(bundle)? {
+        let (bytes, sha256) = transfer(&path, None, None)?;
+        files.push(SnapshotFile {
+            path: relative,
+            bytes,
+            sha256,
+        });
+    }
+    let manifest = EdgeSnapshotManifest {
+        format: FORMAT.to_owned(),
+        anchors,
+        files,
+    };
+    manifest.validate_inventory()?;
+    let encoded_manifest = serde_json::to_vec(&manifest)?;
+    let signature = key.sign(&signature_message(&encoded_manifest));
+    let version: u16 = FORMAT
+        .strip_prefix("zinder-edge-snapshot.v")
+        .ok_or("invalid edge-snapshot format")?
+        .parse()?;
+    let golden_manifest =
+        formats::vector("edge-snapshot", version, MANIFEST_FILE, &encoded_manifest)?;
+    let golden_signature =
+        formats::vector("edge-snapshot", version, SIGNATURE_FILE, signature.as_ref())?;
+    fs::write(bundle.join(MANIFEST_FILE), &golden_manifest)?;
+    fs::write(bundle.join(SIGNATURE_FILE), &golden_signature)?;
+    Ok(())
+}
+
+#[test]
+fn golden_format_edge_snapshot_manifest_and_bootstrap() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let activations =
+        crate::canonical_store::test_network_upgrade_activations(Network::ZcashRegtest)?;
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(4096);
+    let baseline = CanonicalBaseline::new(&chain).with_history_floor(BlockHeight::new(4059));
+    let mut fixture =
+        CanonicalWriterFixture::publish(&baseline, &activations).map_err(|e| e.to_string())?;
+    let primary_path = fixture.canonical_primary_path().to_path_buf();
+    let external = fixture
+        .take_canonical_primary()
+        .map_err(|e| e.to_string())?;
+    let reorg_policy = CanonicalReorgPolicy::new(external.reorg_policy().reorg_window_blocks())?;
+    drop(external);
+    let mut source = RocksDbCanonicalStore::open_ready(
+        &primary_path,
+        &activations,
+        RawBlobRetention::None,
+        reorg_policy,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    let bundle = temp.path().join("bundle");
+    let key = Ed25519KeyPair::from_seed_unchecked(&[0x5a; 32]).map_err(|_| "seed key failed")?;
+    seal_golden_bundle(&mut source, &temp.path().join("fresh"), &bundle, &key)?;
+
+    let stage = temp.path().join("stage");
+    create_private_dir(&stage)?;
+    let config = EdgeSnapshotStoreConfig {
+        activations: &activations,
+        raw_blob_retention: source.raw_blob_retention(),
+        light_client_proofs: source.light_client_proofs(),
+        reorg_policy: source.reorg_policy(),
+        required_first_available_height: source.ready_evidence().first_retained_block.height,
+        resource_budget: RocksDbResourceBudget::for_local_tests(),
+    };
+    let verified = stage_files(
+        &EdgeSnapshotBootstrap {
+            source: &bundle,
+            trusted_keys: &[key.public_key().as_ref().try_into()?],
+            spot_check_blocks: DEFAULT_SPOT_CHECK_BLOCKS,
+        },
+        &stage,
+        &config,
+    )?;
+    let root = stage.join(CANONICAL);
+    File::create_new(root.join("LOCK"))?;
+    let restored = config.open(&root)?;
+    assert_eq!(
+        EdgeSnapshotAttestation::read(&restored)?.manifest_anchors(&restored)?,
+        verified.anchors
+    );
+    assert_eq!(
+        restored.ready_evidence().visible_sequence_digest,
+        source.ready_evidence().visible_sequence_digest
+    );
+    Ok(())
+}

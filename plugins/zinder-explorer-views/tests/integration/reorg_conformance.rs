@@ -1225,3 +1225,149 @@ fn ranking_snapshot_rows(block: &BlockCommitContext) -> Vec<TransparentAddressRa
 const fn range(start: u32, end: u32) -> BlockHeightRange {
     BlockHeightRange::inclusive(BlockHeight::new(start), BlockHeight::new(end))
 }
+
+fn golden_views() -> TestResult<ReplayStore> {
+    use zinder_explorer_views::{
+        BlockProductionTimeBackfillCoverage, BlockProductionTimeConsumer,
+        CommitmentRootBackfillCoverage, CommitmentRootSearchConsumer, MempoolConsumerEvent,
+        MempoolConsumerEventVariant, MempoolEventCountsConsumer, ValuePoolBalanceBackfillCoverage,
+        ValuePoolBalanceHistoryConsumer,
+    };
+
+    let prefix = Chain::build(1, PREFIX_BRANCH, &Chain::default());
+    let replaced = Chain::build(2, REPLACED_BRANCH, &prefix);
+    let replacement = Chain::build(2, REPLACEMENT_BRANCH, &prefix);
+    let replay = ReplayStore::open(FIXTURE_REORG_WINDOW_BLOCKS, UndoRows::Pruned)?;
+    replay.commit_in_chunks(&replaced, 1)?;
+    replay.reorg(2, &replaced, &replacement)?;
+
+    let settled = prefix.block(1)?;
+    let blocks = std::slice::from_ref(settled.as_ref());
+    let height = settled.height;
+    let time = settled.block_time_unix_seconds;
+    BlockProductionTimeConsumer::new().write_backfill_batch(
+        &replay.store,
+        blocks,
+        BlockProductionTimeBackfillCoverage::new(height, height, time, time),
+    )?;
+    CommitmentRootSearchConsumer::new().write_backfill_batch(
+        &replay.store,
+        blocks,
+        CommitmentRootBackfillCoverage::new(height, height),
+    )?;
+    ValuePoolBalanceHistoryConsumer::new().write_backfill_batch(
+        &replay.store,
+        blocks,
+        ValuePoolBalanceBackfillCoverage::new(height, height),
+    )?;
+    let transaction_id = zinder_testkit::formats::nonuniform_id(4);
+    let event = MempoolConsumerEvent::new(
+        1,
+        1_700_006_400_000,
+        MempoolConsumerEventVariant::Invalidated {
+            transaction_id: &transaction_id,
+        },
+    );
+    let cursor = zinder_store::StreamCursorTokenV1::mempool_event(
+        Network::ZcashRegtest,
+        event.event_sequence,
+        TransactionId::from_bytes(transaction_id),
+        [0x33; 32],
+    )?;
+    replay.store.write_mempool_event(
+        &mut MempoolEventCountsConsumer::new(),
+        &event,
+        cursor.as_bytes(),
+    )?;
+    Ok(replay)
+}
+
+type ViewDigests = BTreeMap<String, (u64, String)>;
+
+fn view_digests(path: &std::path::Path) -> eyre::Result<ViewDigests> {
+    use zinder_explorer_views::MaterializedViewStoreTable;
+
+    zinder_testkit::formats::partitioned_family_digests_with_optional(
+        path,
+        &["default", "ironwood_migrations"],
+        |family, key| {
+            if family != MaterializedViewStoreTable::ConsumerMetadata.column_family_name() {
+                return None;
+            }
+            let name = key.strip_prefix(b"\x00\x03consumer_schema:")?;
+            Some(format!("manifest:{}", std::str::from_utf8(name).ok()?))
+        },
+    )
+}
+
+fn check_view_vectors(mut fresh: ViewDigests, frozen: &ViewDigests) -> eyre::Result<()> {
+    use zinder_testkit::formats;
+
+    for schema in MaterializedViewStore::bundled_consumers() {
+        let name = schema.name.as_str();
+        let manifest = format!("manifest:{name}");
+        let mut owned = ViewDigests::new();
+        for family in schema
+            .column_families
+            .iter()
+            .copied()
+            .chain([manifest.as_str()])
+        {
+            if let Some(digest) = fresh.remove(family) {
+                owned.insert(family.to_owned(), digest);
+            }
+        }
+        formats::vector(
+            &format!("view:{name}"),
+            schema.schema_version,
+            &format!("view-{name}.json"),
+            &serde_json::to_vec_pretty(&owned)?,
+        )?;
+        if schema.schema_version == 1 || frozen.get(&manifest) == owned.get(&manifest) {
+            for (family, digest) in owned {
+                assert_eq!(
+                    frozen.get(&family),
+                    Some(&digest),
+                    "view:{name}: checkpoint differs for {family}"
+                );
+            }
+        }
+    }
+    formats::vector(
+        "views",
+        1,
+        "views.json",
+        &serde_json::to_vec_pretty(&fresh)?,
+    )?;
+    for (family, digest) in fresh {
+        assert_eq!(
+            frozen.get(&family),
+            Some(&digest),
+            "views: checkpoint differs for {family}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn golden_format_view_container() -> eyre::Result<()> {
+    use zinder_testkit::formats;
+
+    let rebuilt = golden_views().map_err(|error| eyre::eyre!("{error}"))?;
+    let root = TempDir::new()?;
+    let fresh = root.path().join("fresh");
+    rebuilt.store.create_checkpoint(&fresh)?;
+    let golden = root.path().join("views");
+    formats::checkpoint("views", 1, &fresh, &golden)?;
+    check_view_vectors(view_digests(&fresh)?, &view_digests(&golden)?)?;
+    let options = MaterializedViewStoreOptions {
+        network: Network::ZcashRegtest,
+        sync_writes: false,
+        consumers: MaterializedViewStore::bundled_consumers(),
+        rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
+        reorg_policy: Some(CanonicalReorgPolicy::new(FIXTURE_REORG_WINDOW_BLOCKS)?),
+    };
+    let reopened = MaterializedViewStore::open_explorer_views(&golden, options)?;
+    assert!(reopened.has_explorer_view_manifest());
+    Ok(())
+}

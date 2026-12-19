@@ -1,0 +1,22 @@
+{
+  "manifest:transparent_address_ranking": [
+    1,
+    "3ae9c661782adde2c20208478ac55d8caab48bf419a5917e80992c218c9a77c8"
+  ],
+  "transparent_address_ranking_index": [
+    3,
+    "9363b6c08b658bc209b476385cd78a149adf6c500a835c70bd4aa48655554f74"
+  ],
+  "transparent_address_ranking_metadata": [
+    1,
+    "4dc3e5e66b6ae96ce14ebb9be0529c31b5ee446fc8db8390f36cd2e7b9855a0b"
+  ],
+  "transparent_address_ranking_summary": [
+    3,
+    "753c857611119a74dcb369c5deef0f400556445f5e1b3c77186d124900bf9594"
+  ],
+  "transparent_address_ranking_undo": [
+    1,
+    "44db3856a911591d64d4bc5cdd65da7e356e82720d0db7e14fbc95daf4102583"
+  ]
+}

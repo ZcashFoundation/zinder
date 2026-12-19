@@ -1,0 +1,66 @@
+{
+  "block_hash_index": [
+    3,
+    "83a9ad4bd3be455afc2c9dc1d92984227719e80bdbe085948c8d205b8738036c"
+  ],
+  "block_header": [
+    3,
+    "b982b0435bc8c2b87a594bec7710d0d3bee7088874a585c1db914d5d4524fb69"
+  ],
+  "block_spent_output_scripts": [
+    1,
+    "be5b03bcc67645c65ecc7bcf9119a22ecda4fa317ec032d84ea288140f15d872"
+  ],
+  "block_spent_outputs": [
+    3,
+    "d130bf3fe9a7207a06c3439bc72de83c45735450b6f204187d5a9184a38d65c2"
+  ],
+  "chain_epoch": [
+    3,
+    "9d4defaf7e0b32beb395398b4ef3f6d15ba48f155057b56fa963fb5563c09caa"
+  ],
+  "chain_event": [
+    3,
+    "7141924ad8126cc297025f0769eb114a75b26e8cbd186d1baaa29530703a2afa"
+  ],
+  "default": [
+    4,
+    "8f33da4e54397bee5232f35e930f976dc67b1a81de4e47561c684daa9198f128"
+  ],
+  "displaced_block_facts": [
+    8,
+    "c9ffe2ded2504af2774e03debb780e4e682a92eb038875865502727abd8c5441"
+  ],
+  "light_client_proof": [
+    0,
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  ],
+  "live_tail_block": [
+    2,
+    "7ed47cb0fe4d2836c81e41ac6ed3cb78977d818c3bc549685b20f77516a16012"
+  ],
+  "live_tail_raw_block": [
+    2,
+    "ec7b7d98faa9a541456137b42baddb45f8cbf58a2381c8629c484144b547b4ca"
+  ],
+  "mempool_event": [
+    1,
+    "259ac5e7b016c357f41d0a033cf1e274de559a1d7443fd32f35133556dc12b81"
+  ],
+  "settled_segment_index": [
+    1,
+    "c5cf2a89e20928999bbef26b0ebbad3622a056c42204737e6c69742ef10a4e59"
+  ],
+  "subtree_root": [
+    1,
+    "8778764324e62b0e887b367339856a198a91726c47275f7ae0cf88f83a5ee920"
+  ],
+  "transaction_location": [
+    4,
+    "fa7852a9182669b4581e1c0ace0fdc19015abaf59524ae9d1b61bc49c12524e4"
+  ],
+  "tree_state_checkpoint": [
+    4,
+    "5cbed8dcc576b460e4f7fdf577a457764f946855bcc5c2ccf6757d7521c503d5"
+  ]
+}

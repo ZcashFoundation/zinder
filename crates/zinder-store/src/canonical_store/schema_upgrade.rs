@@ -97,7 +97,7 @@ impl RocksDbCanonicalStore {
     }
 }
 
-fn upgrade_with(
+pub(super) fn upgrade_with(
     path: &Path,
     network: Network,
     resource_budget: RocksDbResourceBudget,

@@ -1,0 +1,14 @@
+{
+  "manifest:transparent_outpoint_spend": [
+    1,
+    "0d263ce5e5902ce6328da55e99d5862ebdac2f664579aed22429cdb153ea6783"
+  ],
+  "transparent_outpoint_spend": [
+    1,
+    "0c0e4c41bc2e7444cf1055fee8db5e8a97cb9a226cedf958d429df95a450be8d"
+  ],
+  "transparent_outpoint_spend_index": [
+    2,
+    "a365e5b65f14c2e9ed30306781654c5694a0730ad897f5b3400ebf0aaf83a0e3"
+  ]
+}

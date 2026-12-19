@@ -4713,6 +4713,27 @@ mod tests {
     }
 
     #[test]
+    fn golden_format_view_manifest_round_trips_schema_version_and_column_families() -> Result<()> {
+        let key = consumer_schema_manifest_key("example");
+        let encoded = encode_manifest_entry(3, &["alpha", "beta_index"])
+            .map_err(|reason| eyre::eyre!(reason))?;
+        let golden = zinder_testkit::formats::vector(
+            "views",
+            1,
+            "views-manifest.json",
+            &serde_json::to_vec(&(key, encoded))?,
+        )?;
+        let (_, payload): (Vec<u8>, Vec<u8>) = serde_json::from_slice(&golden)?;
+        let decoded = decode_manifest_entry(&payload).map_err(|reason| eyre::eyre!(reason))?;
+        assert_eq!(decoded.schema_version, 3);
+        assert_eq!(
+            decoded.column_families,
+            vec!["alpha".to_owned(), "beta_index".to_owned()]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn consumer_state_round_trips_verified_coverage() -> Result<()> {
         let state = MaterializedViewState {
             chain_epoch_id: ChainEpochId::new(42),

@@ -1,0 +1,18 @@
+{
+  "block_production_time": [
+    2,
+    "796ae2354b2bd9522a2d06628f26008ba987b17c5d422c3c3f1e21991cbce91d"
+  ],
+  "block_production_time_coverage": [
+    1,
+    "000e3d5c5ad9db8fef4191739403b8d3b77af2153fe7f31295275ac90d08a321"
+  ],
+  "block_production_time_index": [
+    2,
+    "0cb773e425f479a88fa42e5c64849bfe55266addbc5500c01913c9ade0c3fcf9"
+  ],
+  "manifest:block_production_time": [
+    1,
+    "ede3c19e171412401a761fd8c99cb36b3d9ac33c8e258b538859f8c5a18f6834"
+  ]
+}

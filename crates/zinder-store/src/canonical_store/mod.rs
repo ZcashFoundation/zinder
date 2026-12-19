@@ -18,6 +18,8 @@ mod encoded_compact_range;
 mod event_lifecycle;
 #[cfg(test)]
 mod event_lifecycle_tests;
+#[cfg(test)]
+mod format_gates_tests;
 mod light_client_proof_rows;
 #[cfg(test)]
 mod light_client_proof_tests;

@@ -1,0 +1,14 @@
+{
+  "manifest:transaction_fees": [
+    1,
+    "c99fe1a9173b246efa11a324831d107fd08360dd2ba538874b0e4bd2f91ad6db"
+  ],
+  "transaction_fees": [
+    2,
+    "5c6e369cf19b7d3a583120e094dedaed4a53419846d7c51b1af00feb519d3ed7"
+  ],
+  "transaction_fees_index": [
+    2,
+    "c7b86ba2d03c5b8c0a07ac787a83b582d8ce219d0f3b911d75f3a2d0c8b5177e"
+  ]
+}
