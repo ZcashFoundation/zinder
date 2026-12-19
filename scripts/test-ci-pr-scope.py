@@ -276,6 +276,7 @@ class Selection(unittest.TestCase):
             (".github/workflows/darkside-macos.yml", code | {"darkside"}),
             ("scripts/test-lthash16-backends.sh", code | {"cpu"}),
             ("scripts/test-changelog.sh", {"policy"}),
+            ("scripts/test-check-public-api.sh", {"policy"}),
             ("scripts/test-mutations.sh", {"policy"}),
             ("scripts/wallet-clients/test-wallet-roundtrip.py", {"policy"}),
             ("scripts/validate-deployment-admission.sh", {"policy"}),

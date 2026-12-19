@@ -205,7 +205,7 @@ groups:
           severity: warning
         annotations:
           summary: "Zinder compat block-range streams are being refused"
-          description: "{{ $labels.service }} is refusing lightwalletd block-range stream requests ({{ $labels.reason }}); check compat.max_concurrent_block_range_streams and proxy per-client limits."
+          description: "{{ $labels.service }} is refusing lightwalletd block-range stream requests ({{ $labels.reason }}); check lightwalletd.max_concurrent_block_range_streams and proxy per-client limits."
 
       - alert: ZinderForwardedReadRefusals
         expr: sum by (service, kind, reason) (rate(zinder_forwarded_read_refusals_total[5m])) > 0

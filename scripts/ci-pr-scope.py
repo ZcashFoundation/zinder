@@ -78,7 +78,8 @@ RUST_SOURCE = ("crates/**", "services/**", "plugins/**", "tools/**")
 POLICY_ONLY = (
     ".github/workflows/ci-pr-edits.yml", ".github/actions/read-pr-declaration/**",
     ".github/pull_request_template.md", "scripts/wallet-clients/*.py",
-    "scripts/test-changelog.sh", "scripts/test-release-tag.sh", "scripts/test-release-qualification.py",
+    "scripts/test-changelog.sh", "scripts/test-check-public-api.sh",
+    "scripts/test-release-tag.sh", "scripts/test-release-qualification.py",
     "scripts/test-deployment-admission.sh", "scripts/validate-deployment-admission.sh",
     "scripts/test-metric-names.py", "scripts/test-observability-rules.py", "scripts/test-mutations.sh",
     "scripts/test-buildkit-cargo-cache-key.sh",
