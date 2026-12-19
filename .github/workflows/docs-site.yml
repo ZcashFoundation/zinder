@@ -122,13 +122,18 @@ jobs:
           app-id: ${{ secrets.PUBLISH_DISPATCH_APP_ID }}
           private-key: ${{ secrets.PUBLISH_DISPATCH_APP_PRIVATE_KEY }}
           owner: ZcashFoundation
-          repositories: zf-platform
+          repositories: ${{ secrets.PUBLISH_DISPATCH_REPO }}
           permission-actions: write
       - name: Dispatch the Foundation publisher
         env:
           GH_TOKEN: ${{ steps.dispatch.outputs.token }}
           ATTESTATION_URL: ${{ steps.attest.outputs.attestation-url }}
+          PUBLISH_DISPATCH_REPO: ${{ secrets.PUBLISH_DISPATCH_REPO }}
         run: |
+          if [[ -z "$PUBLISH_DISPATCH_REPO" ]]; then
+            echo "::error::PUBLISH_DISPATCH_REPO secret is not set"
+            exit 1
+          fi
           jq --arg url "$ATTESTATION_URL" --arg name "$ARTIFACT" '.source | {
             source_repository: (.repository | split("/")[1]),
             source_repository_id: .repository_id, source_sha: .sha,
@@ -136,5 +141,5 @@ jobs:
             job_workflow_ref, artifact_name: $name, manifest_path: "manifest.v1.json",
             bundle_artifact_name: ($name + "-attestation"), attestation_url: $url
           }' dist/manifest.v1.json |
-            gh workflow run publish.yml --repo ZcashFoundation/zf-platform --ref main --json
+            gh workflow run publish.yml --repo "ZcashFoundation/$PUBLISH_DISPATCH_REPO" --ref main --json
           echo "Requested publication for $SITE. Check the platform run for the result." >> "$GITHUB_STEP_SUMMARY"

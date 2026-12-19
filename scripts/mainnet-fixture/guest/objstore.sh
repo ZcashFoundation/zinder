@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # objstore.sh: sourced by offhost-upload.sh and offhost-download.sh.
 # With R2_ACCOUNT_ID, R2_BUCKET, R2_ACCESS_KEY_ID, and R2_SECRET_ACCESS_KEY set,
-# objects go to R2 through the AWS CLI v2, in the zcash-fleet-ops style: a
+# objects go to R2 through the AWS CLI v2 using a
 # private config file, credentials exported only inside a subshell, and request
 # checksums only when required. Otherwise they go to Cloud Storage with
 # `gcloud storage` and the access token in /root/.gcs-token.
