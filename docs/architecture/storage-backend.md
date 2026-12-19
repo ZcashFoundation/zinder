@@ -13,8 +13,8 @@ whose identity or layout does not match the binary is refused, and you
 rebuild it.
 [ADR-0004](../adrs/0004-storage-and-deployment-topologies.md) records the
 two topologies: `rocksdb` on one host, and `postgres`, which keeps the
-canonical catalog (`canonical_settled_segment`), live tail, and active mempool
-(`mempool_active_entry`) in PostgreSQL and settled segments in a
+canonical catalog (`settled_segment_catalog`), live tail, and active mempool
+(`mempool_tx`) in PostgreSQL and settled segments in a
 content-addressed `SegmentBlobStore`. [PostgreSQL engine](#postgresql-engine)
 describes how the `postgres` writer and readers use them.
 [ADR-0003](../adrs/0003-epoch-bound-reads-and-storage-roles.md) records the
@@ -347,49 +347,9 @@ per segment across all three formats so each segment also fits single-object
 PostgreSQL `BYTEA STORAGE EXTERNAL` and object-storage bounds (oversized strides
 presplit deterministically):
 
-- **`ZSHRNG01` (`segments/shielded/<start:010>-<end:010>.zshrng01`, always present):**
-  128-byte fixed big-endian header, `Slab 0` containing 5-byte gRPC-framed
-  pre-encoded `DEFAULT_RANGE` lightwalletd `CompactBlock` payloads, an `80`-byte
-  per-block row index (block hash, `payload_sha256`, `block_time`, slab offset,
-  `native_bytes` budget, `PoolPresenceMask` distinguishing Sapling spends from Sapling
-  outputs plus Orchard and Ironwood, and row flags — with wire frame lengths derived
-  by `frame_span` from adjacent slab offsets or the slab end), and a 32-byte whole-body SHA-256 trailer. Reader
-  opening validates `index_sha256` in one positioned read (`O(index)`),
-  retaining `12 B/block` compact rows (`+ 0.5 B/block` 64-row page digests when
-  not backed by kernel `fs-verity`). Sans-I/O `ByteRange` planning groups short
-  rows (`< 32 KiB`) into `512 KiB` slabs, isolates large rows (`>= 32 KiB`), skips
-  `Slab 0` on unmatched/empty blocks for `GetBlockRangeNullifiers`, and projects
-  narrowed pool subsets or nullifier wire payloads on the fly without decoding
-  full blocks.
-- **`ZSTSUP01` (`segments/supplement/<start:010>-<end:010>.zstsup01`, supplement module):**
-  `16`-block `Zstd` level-3 (or uncompressed) compressed chunks of per-block
-  tagged sections: Tag `1` (version 1) compact transparent supplement (`tx.index`, `txid`,
-  `fee_zat`, legacy `vin`/`vout`, and v7 post-quantum `pq_vin`/`pq_vout`, with `ROW_FLAG_HAS_PQ_TRANSPARENT = 0x08` tracked separately from script `ROW_FLAG_HAS_TRANSPARENT = 0x01`) and Tag `2` (version 1) extensible canonical block/tx metadata
-  (ZIP 229/258/248/226/270/272 fields, transparent serialized sizes,
-  explicit anchors, `paid_fee`, and `burn_zat`), with `O(index)`
-  `index_sha256` reader opening and sans-I/O `ByteRange` planning. Tag `2`
-  stores a version 7 transaction's explicit fee, and its per-transaction
-  extension `0x0002` holds that transaction's post-quantum inputs and lockbox
-  deposits. The supplement and live tail use version 1 for explicit
-  transparent facts. The shared transaction-version kind uses 7 for version 7
-  and 8 for unsupported versions. Each explicit transparent output starts with a 4-byte
-  output index and an 8-byte value, both big-endian. The lock encoding starts with a
-  lock-kind byte, followed by either a length-prefixed `scriptPubKey` or the
-  post-quantum lock's format, scheme, and 32-byte commitment. A reader rejects
-  a post-quantum output or these version 7 facts on an earlier transaction
-  version. Together with
-  `ZSHRNG01` `Slab 0`, `splice_compact_block_wire` yields byte-identical
-  transparent-inclusive `CompactBlock` frames. The supplement also provides
-  the transaction facts for canonical replay.
-- **`ZSBLKB01` (`segments/raw_block/<start:010>-<end:010>.zsblkb01`, when `raw_blob_policy = "all"`):**
-  single-copy full consensus block vault storing each block once (`Zstd` level 3
-  or uncompressed), a flat `40`-byte per-transaction slice table `(tx_offset,
-  tx_len, tx_sha256)` read on demand without retaining an in-memory tx vector, a
-  `128`-byte per-block row index, and a 32-byte trailer, with `O(index)`
-  `index_sha256` reader opening and sans-I/O `ByteRange` planning. Setting
-  `storage.full_blocks = true` (`storage.raw_blob_policy = "all"`) enables
-  `ZSBLKB01` + `live_tail_raw_block` with one copy of full block bytes instead
-  of separate transaction and block blob copies.
+- **`ZSHRNG01` (`segments/shielded/<start:010>-<end:010>.zshrng01`, always present):** Pre-encoded gRPC-framed `DEFAULT_RANGE` lightwalletd `CompactBlock` payloads with an `index_sha256`-authenticated per-block index (distinguishing Sapling spends/outputs, Orchard, and Ironwood) and trailer. Supports `O(index)` opening, coalesced `ByteRange` planning, nullifier slab skipping, and on-the-fly pool/nullifier projection without decoding full blocks (`crates/zinder-segments/src/shielded/`).
+- **`ZSTSUP01` (`segments/supplement/<start:010>-<end:010>.zstsup01`, supplement module):** 16-block Zstd-compressed chunks of compact transparent/post-quantum supplements (tracking script and PQ transparent presence separately) plus canonical replay metadata and version-7 explicit facts (rejecting v7 facts or PQ outputs on earlier versions). Spliced with `ZSHRNG01`, `splice_compact_block_wire` yields byte-identical transparent-inclusive `CompactBlock` frames (`crates/zinder-segments/src/supplement/`).
+- **`ZSBLKB01` (`segments/raw_block/<start:010>-<end:010>.zsblkb01`, when `storage.full_blocks = true` / `raw_blob_policy = "all"`):** Single-copy full consensus block vault with authenticated on-demand per-transaction slicing, paired with `live_tail_raw_block` (`crates/zinder-segments/src/raw_block/`).
 
 `SettledSegmentReaderCache` holds a thread-safe bounded-LRU lazy cache (default
 `1,024` segments per cache) keyed by `(start_height, SettledSegmentKind)` with miss
@@ -673,61 +633,7 @@ applies the unsettled live tail (`(settled_tip + 1)..=visible_tip`) with its
 self-contained `reorg_undo` rows and the `READY` control record in one
 synchronous batch bounded by the transition logical-byte limit.
 
-**Row digest.** The row accumulator is a 2,048-byte `LtHash16` accumulator
-over every row of the seven families (`WalletProjectionRowFamily` tags `1..=7`,
-including `BlockHashByHeight = 7`): 1,024 little-endian 16-bit lanes, summed
-modulo 2^16. The row digest is the 32-byte BLAKE2b-256 hash of it. Each row
-contributes 2,048 bytes derived from its preimage. The preimage is the
-domain `zinder:wallet-projection:row:v1\0`, the accumulator version
-`WALLET_PROJECTION_ACCUMULATOR_VERSION` (1), the value encoding version
-`WALLET_PROJECTION_VALUE_ENCODING_VERSION` (1), the
-family tag, and the key and value, each prefixed with its 32-bit big-endian
-length. An unkeyed 44-byte BLAKE2b hash of the preimage with the
-personalization `ZinderWProjRoot1` supplies a ChaCha12 key (32 bytes) and
-nonce (12 bytes). The first 2,048 keystream bytes are the row's lanes, and
-removing a row subtracts the same lanes. The control record keeps the full
-accumulator. The UTXO set commitment uses the same expansion over its own
-element encoding and personalization.
-[ADR-0017](../adrs/0017-transparent-wallet-queries.md) records the choice and
-its security limits. A store written under another accumulator version carries
-another schema version. The projector refuses to open it, and the wallet must
-be rebuilt.
-
-The row digest and the UTXO set commitment are sums of per-row hashes, so they
-do not depend on the order rows are hashed in. Construction also scans the
-settled canonical replay prefix in `4,096`-block
-height chunks across
-`wallet_projector.build.accumulator_hashing_workers` threads into sharded outpoint
-sorters that split `wallet_projector.build.max_outpoint_sort_memory_bytes` evenly
-while sharing `wallet_projector.build.max_temporary_file_bytes_per_sorter`, bounding
-in-flight chunk digests to at most `min(4W, 64)` chunks while verifying every
-chunk boundary and the ordered sequence digest against the pinned settled
-checkpoint. Construction hashes
-rows on `wallet_projector.build.accumulator_hashing_workers` threads, in batches,
-while the build thread drains its sorters and writes SST files (and, above 1 worker,
-overlaps the secondary address-index/balance and address-transaction sort-and-drain
-branches, sharing the build's hashing worker pool and global batch budget between them, while offloading `SstFileWriter`
-writes and dual SHA-256 evidence hashing onto bounded-memory worker queues capped
-at `clamp(sst_target_logical_bytes / 8, 64 KiB, 4 MiB)` per open bulk SST writer,
-at most 12 MiB across the 3 concurrent secondary writers). Each batch is allocated
-once with room for 256 KiB of keys, values, and scripts, 4,096 rows, and 2,048
-unspent outputs, and is handed to a worker before an entry would overflow it.
-A batch takes 512 KiB on 64-bit targets and less on 32-bit ones, whose row and
-output descriptors hold smaller offsets. A row or script larger than a batch is hashed on the build
-thread instead. At most twice the worker count of batches, never more than 64,
-wait for or run on the workers or sit hashed in their replies, and the build
-thread holds two more. With W workers, hashing therefore holds at most
-(min(2W, 64) + 2) × 512 KiB of batches: at most 5 MiB at 4 workers and 33 MiB
-at 64.
-Each completed batch also carries two 2 KiB partial accumulators, and each
-worker builds one row's hash input at a time, at most 256 KiB plus 45 bytes.
-None of this grows with the number of rows, as
-[ADR-0005](../adrs/0005-bounded-process-memory.md) requires. Cold validation reads the unspent and spent output families and the address-transaction family back in up
-to the same number of hash-prefix key ranges, at most one per 65,536 of each
-scan's rows, each on its own thread, and checks every row as one scan would. The
-setting is at most 64; a build that asks for more is refused before it creates
-any wallet state. A thread that cannot start fails the build like any other
-error, so its lease is released. Any worker count publishes the same rows and
+**Row digest and hashing.** `LtHash16` (1,024 mod-2^16 lanes, BLAKE2b-256 final digest, versioned domain separation) commits every row across the seven wallet families independently of hashing order; the UTXO set commitment uses the same construction with its own domain. Changing `WALLET_PROJECTION_ACCUMULATOR_VERSION` changes the schema version and requires a rebuild ([ADR-0017](../adrs/0017-transparent-wallet-queries.md)). Construction scans settled prefixes with bounded sharded outpoint sorters and hashes rows on at most 64 `wallet_projector.build.accumulator_hashing_workers` threads within a fixed per-worker batch budget ([ADR-0005](../adrs/0005-bounded-process-memory.md)), offloading SST writes and dual SHA-256 evidence hashing onto bounded queues and cold-validating rows in parallel. A thread-start failure fails the build and releases its lease. See `crates/zinder-wallet-projection/src/{digest,lthash16}.rs` and `crates/zinder-wallet-rocksdb/src/{accumulator_hashing,projection_load}.rs` for byte layouts and batch arithmetic. Any worker count publishes the same rows and
 evidence.
 
 **Following.** The projector plans each canonical chain event through
@@ -1086,581 +992,15 @@ settled history.
 
 ### Header admission
 
-Every RocksDB store uses header admission: every build records a
-[header file](#rocksdb-header-file), and every open requires one before it
-applies the checks in [Schema admission](#schema-admission). The PostgreSQL
-canonical store uses header admission for every open, as
-[PostgreSQL runtime admission](#postgresql-runtime-admission) describes, and so
-does the [PostgreSQL wallet](#wallet-schema-and-roles). Canonical stores
-on both engines run upgrade steps, as
-[Running a schema step](#running-a-schema-step) describes. No release declares
-a step yet. The PostgreSQL wallet holds one store per schema and has no staged
-generation. The staged generations of derived PostgreSQL stores in this section
-describe planned behavior for later derived stores.
+`zinder_store::schema_admission` implements one pure admission decision shared by writers, readers, the schema owner, restore, readiness, health probes, and `zinder migrate` on both engines. An engine reads only the frozen header, any migration journal, and any derived-store rebuild state as a `StoreObservation` (returning transient read/I/O errors directly without turning them into an observation).
 
-`zinder_store::schema_admission` defines one admission decision for
-writers, readers, the schema owner, restore, readiness, health probes, and
-`zinder migrate` inspection on both engines. An engine reads only the frozen
-header, any migration journal, and any derived-store rebuild state, without
-decoding any layout-specific record, and reports them as a
-`StoreObservation`. For a derived store the observation pairs the active
-generation with any staged one, each a `GenerationObservation` with its own
-contents, journal, and rebuild state, read in one snapshot. Every role
-passes the same pair. The decision is pure and never changes the store.
-Every observation describes persisted state. A transient failure to read
-it, such as a lost connection or an I/O error, is the engine's own error,
-returned to its caller before any assessment, and never becomes an
-observation.
+- **Frozen header shape:** `identity` (`canonical`, `wallet`, or `materialized-views`), `network`, `schema_version` (`S`), and `compat_floor` (`F`). On RocksDB, `store-header.v1.bin` begins with `ZNDRSH01`; on PostgreSQL, each 1.x store keeps one row in `store_header_v1` (canonical and wallet stores also keep `schema_migrations_v1`). Exported artifacts validate the same v1 manifest and header names before decoding rows.
+- **Classification order:** Check identity and network first (including recognizable fields on a `DefectiveHeader`), then journal and rebuild state, then `S` and `F`. Any non-empty location lacking 1.x metadata is `Unrecognized` (`REBUILD_REQUIRED`, left untouched); a missing header beside 1.x metadata is `InvalidHeader` (`missing_header`, `REBUILD_REQUIRED`).
+- **Admission rule:** A binary built for schema `B` opens a store with no unfinished step when `F <= B <= S`. Each binary declares a contiguous chain of adjacent `MigrationStep`s ending at `B` with non-decreasing floors. A step defaults to `blocking` (`StepCompatibility::Blocking`); an `online` step must keep the store's floor unchanged and prove every reader admitted at that floor reads safely during and after the step.
+- **Unfinished journals:** A recorded journal fences new opens until finished (an unreadable or inconsistent ledger/journal refuses with `MIGRATION_IN_PROGRESS` / `recover_journal`). A journal is resumed only when its source, target, floor, 32-byte checksum, and compatibility class match the binary's first step. A reader already holding an `AdmittedSchema` continues serving via `serving_reader_disposition` only when the journal records `online`, the engine, header, and binary schema match the held admission, and the finished step still admits `B`.
+- **Roles and estimates:** `AdmissionDecision` drives both `disposition(AdmissionRole)` and the `zinder migrate status --json` document. Pending forward-migration and initialization work picks its actor (RocksDB: the store's own writer; PostgreSQL: the schema owner via the owner job or `zinder migrate apply`), while PostgreSQL derived replacement requests are recorded by the derived writer. Work that reads inputs returns `CheckInputs` until the acting process observes them; measured space estimates (`AtMost`) sum conservatively (overflow or unmeasured reports `null` in JSON while still checking measured shortfalls), and `downtime_seconds` sums every step's duration except an `online` first step.
 
-The header has a fixed shape. It records the identity (`canonical`, `wallet`,
-or `materialized-views`), the network, the store's schema S, and the
-compatibility floor F. The byte form is the magic `ZNDRSH01`, a one-byte
-identity length, the identity, the network identifier as a big-endian u32,
-then S and F as big-endian u16s. On PostgreSQL every 1.x store, canonical
-or derived, keeps the same four fields in its own single-row header table,
-with the network as its Zinder-native chain name in `TEXT`, which
-`StoreHeader::from_postgres_row` reads. Creating the schema
-writes that row, and the schema owner changes S and F only in an upgrade step;
-it is immutable to every runtime role and separate from the writer's
-control records.
-
-The header's name identifies a 1.x store. On RocksDB it is the file
-`store-header.v1.bin`, whose record starts with `ZNDRSH01`. On PostgreSQL it is
-the table `store_header_v1`, beside the ledger `schema_migrations_v1`. The `v1`
-in each name is the version of that record's frozen shape, which every 1.x
-release reads.
-
-A non-empty location without any of this 1.x metadata is `Unrecognized` and is
-refused with `REBUILD_REQUIRED`, unchanged. Admission looks only for these
-names: it does not look for other layouts or earlier names, and no release
-converts one. Rebuild the canonical store, the wallet projection, and any
-Explorer materialized views on fresh storage, then capture new state bundles,
-backups, and edge snapshots.
-
-An exported artifact carries stores, so the same names refuse an earlier one.
-An edge snapshot's manifest must list `store-header.v1.bin` and may list only
-the files a 1.x checkpoint holds, so `zinder snapshot` refuses an earlier
-manifest before it fetches a file. A state bundle and a backup are refused at
-their manifest when it records another bundle or construction manifest format.
-Any that passes still opens both checkpoints through header admission before
-it reads a row.
-A canonical store whose active header is missing, although the store
-holds metadata only a 1.x store writes, such as a migration journal, is
-missing a required record. It is neither unrecognized nor empty. The
-engine reports `InvalidHeader` with the `missing_header` defect beside
-the journal state it observed. The writer, the reader, and the schema
-owner each refuse the store with `REBUILD_REQUIRED` and
-`rebuild_on_fresh_path`, and `zinder migrate` inspection reports that
-refusal without acting on it.
-
-An engine classifies the record with `StoreContents::from_encoded_header`
-or `StoreContents::from_postgres_header_row`. A record whose magic, length,
-or checksum is wrong names nothing and is `InvalidHeader` with that defect. A record
-whose frame is intact, and every PostgreSQL header row, is read field by
-field. When a field is defective, the record is `DefectiveHeader` with the
-first defect in identity, network, schema, floor order. It keeps each
-identity and network recognized on its own. For example, a row with
-schema 0 still names its lineage and network. Both report the
-`invalid_header` state with their `defect`. A `DefectiveHeader` also carries
-`identity` and `network`, each `null` when not recognized.
-`StoreHeader::decode` and `StoreHeader::from_postgres_row` report the same
-defect but keep no fields.
-
-The decision checks identity, network, journal and rebuild state, S, and F
-in that order, reading the identity and network of a defective header as
-well as a valid one, and only then lets the engine validate the admitted inventory
-strictly. A binary built for schema B opens the store when `F <= B <= S` and
-nothing unfinished is recorded. When S is above B, the writer keeps the newer
-fields and leaves the header unchanged. Each engine numbers its schemas
-independently. A binary declares its schema, its floor for fresh stores, and
-one contiguous chain of adjacent `MigrationStep`s ending at B in a
-`SchemaSupport`. Each step goes from one schema to the next and never skips
-one. Floors never decrease along the chain, the last step's floor
-is the fresh-store floor, and a plan never lowers the store's floor.
-
-A derived store declares steps the same way. A READY active generation
-whose schema a step starts at, with no staged generation beside it and no
-trigger or writer's request for a fresh one, is upgraded in place by the store's schema actor, and its readers wait as they
-do for a canonical step. Every other older generation is rebuilt: one that
-never finished its build holds nothing a step could keep, and a schema no
-step starts at has no path.
-
-A recorded journal fences every new open until its step finishes. A step
-is blocking by default. The release that declares a step may classify it as
-`online` (`StepCompatibility::Online`), and only when its tests show that
-every reader binary the step's floor admits reads the source correctly
-during and after the step. An unchanged floor alone never makes a step
-online, but an online step always keeps the floor of the store it runs on,
-so the finished step admits exactly the readers the source admitted. A
-declaration whose online step changes its predecessor's floor, or whose
-first online step has a floor above its source schema, is invalid. A plan
-whose first step is online, including one that starts partway along the
-chain, exists only when the observed store's floor equals the step's. A
-blocking step may still raise the floor. An older reader cannot know a newer release's step. It learns the
-class only from the recorded journal, which the step's runner copies from
-its declaration. An engine whose journal record carries no class reports
-`blocking`. The PostgreSQL canonical ledger records every step's class, so
-it never reports a step as unclassified. A binary resumes a journal only when its recorded class equals
-the step's declared class. A step declared online therefore needs an engine
-that records the class, or the binary that declares it refuses its own
-journal as a mismatch. A recorded journal whose class is online but whose
-floor differs from the header's contradicts itself. The decision refuses it
-as inconsistent with the header, with `recover_journal`, before any binary
-resumes it or any serving reader continues through it. A backfill that runs under supervision on an already
-admitted schema is not a step and records no journal here.
-
-The engine validates the journal before it reports it, and the decision
-trusts that report. `absent` means the engine verified that no step is
-unfinished. On the PostgreSQL canonical store and the PostgreSQL wallet
-schema the `schema_migrations_v1`
-ledger is the journal, so `absent` also means that the ledger exists and
-its finished history is consistent with the header. That history is empty
-for a store the owner provisioned directly at its header, and otherwise
-leads exactly to the header. A missing ledger, a
-malformed row, a history that contradicts the header, or more than one
-unfinished step is `unreadable`. The decision refuses an unreadable journal
-with `MIGRATION_IN_PROGRESS` and `recover_journal` before it compares
-schemas or plans work, so no role opens or upgrades an incomplete or
-corrupt store. Identity and network mismatches are still reported first.
-
-`SchemaAssessment` holds one `AdmissionDecision`, which drives both the
-status document and `disposition(AdmissionRole)`:
-
-| Decision | Actor's role | Other writer, reader, or owner | Inspector |
-| --- | --- | --- | --- |
-| Open | Opens. | Opens. | Reports. |
-| A trigger, or a PostgreSQL writer's replacement request, retires a READY active generation that admits B | Performs, checks inputs, or refuses as for the replacement's own decision. | Readers open the active generation. The writer and owner follow the replacement's decision. | Reports. |
-| Pending work | Performs it once this process observed every input the work reads; otherwise checks them first (`CheckInputs`). | Waits and assesses again. A PostgreSQL owner beside a derived writer's rebuild or request has no work. | Reports. |
-| Blocked: this process lacks the actor's space or inputs, or the schema of an unfinished rebuild | Refuses with the first unmet requirement. | Waits and assesses again. A PostgreSQL owner beside a derived writer's rebuild or request has no work. | Reports. |
-| Awaiting a recorded step this binary cannot run | Refuses. | Waits and assesses again. A reader already serving the step's unchanged source keeps serving when the step is online. | Reports. |
-| Refused | Refuses. | Refuses. | Reports. |
-
-An open decision yields `Open` for every role. The only other `Open` is a
-reader's admission to a READY active derived generation that an observed
-rebuild trigger or a writer's replacement request retires, described under
-[Rebuild triggers and source evidence](#rebuild-triggers-and-source-evidence).
-In both cases the `AdmittedSchema` is the header the active generation
-records. While a PostgreSQL derived writer's
-rebuild or replacement request is pending or blocked, the schema owner,
-with or without an owner job, gets `NoOwnerWork`: it finishes without
-opening the store, and the generation being built admits no role.
-
-A reader that is already serving calls
-`serving_reader_disposition(admitted)` when it assesses the store again,
-and a new open calls `disposition(AdmissionRole::Reader)`. The two differ
-only for a recorded step that this binary cannot run. The serving reader
-keeps serving with `Open` when all of these hold:
-
-- The journal records the step as `online`, which keeps the header's floor.
-- The admission came from an assessment on the same engine.
-- The observed header is exactly the header the reader was admitted at.
-- The reader's binary schema is this assessment's.
-- The finished step still admits the reader's binary.
-
-In every other case, including a blocking, unclassified, mismatched, or
-unreadable journal, the serving reader gets the new-open disposition, so
-it waits or refuses. The caller passes the admission it holds for the same
-store the assessment observed. The admission binds the engine, header, and
-binary schema but not the store's location, so a process serving several
-stores keeps each admission with its own store. The actor still resumes or refuses the step as before,
-and inspection only reports.
-
-Pending work is initializing an empty location, upgrading or resuming a
-plan, building a fresh or obsolete derived store, replacing a derived
-generation with a fresh one, or validating, catching up, or promoting a
-finished RocksDB staged store. A replacement at the active schema keeps the
-active header, F included; a replacement of a newer stage gets the header
-of the binary built for that stage's schema, whose F can differ from the
-stage's. The shared `schema_admission` model still defines staged-generation
-and replacement-request states for derived stores, while the shipped RocksDB
-and PostgreSQL engines currently run declared forward steps in place without
-sibling generations, active-set pointers, or active-generation pointers (and
-operators rebuild on a fresh path or schema when no step applies). The engine
-and the kind of work pick the actor:
-
-| Work | RocksDB | PostgreSQL |
-| --- | --- | --- |
-| Initialize, upgrade, or resume | The store's writer on its normal start. | The schema owner: the configured owner job, or else an operator running `zinder migrate apply`. |
-| Prepare an obsolete derived store | Not separate: the writer rebuilds. | The schema owner (`prepare_rebuild`), as a new staged generation schema. |
-| Rebuild derived data | The store's writer, beside the active store, switching at READY. | The projector or materializer (`derived_writer`), under its own role, in the staged generation, switching the active-generation pointer at READY. |
-| Replace a generation with a fresh one (`replace_derived`) | The store's writer built for exactly the target schema, building a fresh store beside the active one, READY or unfinished, and discarding any staged store. An older binary blocked on a newer stage's replacement reports the observed stage header with its F raised to a READY active generation's F above it. That target is provisional: only the published F bounds the header that writer builds, whose F can be below the stage's. That writer reports its own exact header, even when it is blocked on space or inputs. | Not separate: the writer requests a fresh generation at an exact target (`request_replacement`), and the schema owner stages that target (`prepare_rebuild`). |
-| Request a fresh generation (`request_replacement`) | Never: the writer stages its own replacement. | The projector or materializer (`derived_writer`), with DML on the active-generation pointer, when only it observed why. |
-| Validate a READY staged store's source (`check_staged_source`) | The store's writer built for exactly the staged schema. It records source evidence and switches nothing. | Never: a READY staged generation is refused. |
-| Catch up a READY staged store (`catch_up_derived`) | The store's writer built for exactly the staged schema. | Never. |
-| Finish an interrupted promotion (`promote_derived`) | The store's writer built for exactly the staged schema, on current source evidence only. | Never: promotion is one transaction, so a READY staged generation is refused. |
-
-On PostgreSQL every schema change, including provisioning, DDL, grants, S
-and F, and the `schema_migrations_v1` ledger, belongs to the schema owner. The
-ingest, projector, materializer, and serving roles hold no schema
-privileges, run no DDL, and never perform schema work.
-
-To initialize a store, the owner provisions the schema, writes its header
-row, and grants the runtime roles their table privileges; it writes no
-control record. What follows depends on the store:
-
-- A canonical store is then open for its writer, which creates its
-  construction and control records and marks it READY. The canonical engine
-  never reports a rebuild, so its readers are admitted by the header and
-  wait for READY through their normal epoch checks.
-- A derived store is provisioned as its first generation, already named by
-  its active-generation pointer and not yet READY. Its writer populates it
-  as `RebuildDerived` work while readers wait. With no earlier generation to
-  protect, the first population needs no switch.
-
-A derived store is never rebuilt in the generation readers serve. Each
-PostgreSQL derived store has an active-generation pointer, a control row
-that the owner provisions with the store, which names the active generation
-schema and any staged one. For an obsolete wallet or materialized-view
-store, the owner's `PrepareRebuild` provisions a new generation schema in
-one transaction. It writes the generation's header row at the new header
-with no READY control record, grants the writer DML on the generation's
-data and control tables and the readers `SELECT` on them, and names it as
-the staged generation. The wallet owner role has no access to the canonical
-schema, so it never rebuilds wallet data itself. On RocksDB the writer
-builds the replacement store beside the active one and swaps it in at
-READY.
-
-The projector or materializer rebuilds the data in the staged generation
-from its sources and verifies it, then promotes it. Outside the
-generation's own tables, the writer holds DML only for that `UPDATE` on the
-pointer and for the active generation's writer fence row; it never changes a header row and never drops or recreates a
-schema. Readers find the new generation already granted to them. The
-previous generation stays intact, and only the owner retires it. Until
-promotion the staged generation serves nothing, and readers the active
-generation admits keep serving from it. A failed or interrupted rebuild
-leaves the active generation intact, and the writer resumes in the staged
-one.
-
-Each change to a derived store's generations is fenced in the transaction
-that makes it, so an actor working from a superseded assessment changes
-nothing:
-
-- Promotion marks the staged generation READY and makes it active in one
-  transaction. It commits only while the pointer still names, as its staged
-  generation, exactly the generation this writer built, at the header it
-  built, records no replacement request, and while the writer's fence is
-  still the current one. `request_replacement` updates the same pointer row,
-  so it cannot record a request between that check and the commit. When a
-  guard fails, the transaction rolls back both changes and the writer
-  assesses again. Without the request guard, a switch would leave an orphan
-  request that refuses the writer and owner.
-- The first population of an initialized derived store marks it READY only
-  while the pointer still names it as active with no staged generation
-  beside it, records no replacement request, and the writer's fence holds.
-  No release records a request there, and the decision refuses one before
-  the population starts
-  ([Writer requests to the schema owner](#writer-requests-to-the-schema-owner)),
-  so a request that appears afterwards fails the guard instead of retiring
-  the generation the moment it is published.
-- The owner's `PrepareRebuild` updates the pointer only while it still
-  names the active and staged generations the owner assessed, records
-  exactly the replacement request the owner observed, or none when it
-  observed none, and the active generation's readiness is still the one
-  the owner observed. Naming a new staged generation invalidates every
-  writer fence taken on the one it replaces, so a writer still building a
-  stale staged generation, or still populating a superseded first
-  generation, can never promote it. The same update clears the observed
-  request.
-- The first population's READY mark and the owner's staging are
-  serialized: each commits only under a guard the other also takes, such
-  as a lock on the pointer row, so exactly one of them commits on a given
-  pair. The readiness guard matters because the owner's target depends on
-  it. For example, a schema-3 owner whose own F is 1 finds an unfinished
-  S2/F2 first generation and plans S3/F1. If it stages first, the schema-2
-  population never marks READY, and the schema-3 writer builds S3/F1. If
-  the population marks S2/F2 READY first, the staging fails its readiness
-  guard, and the owner's next assessment stages S3/F2, because F2 is now
-  published.
-- The writer's `RequestReplacement` is one atomic `UPDATE` of the pointer.
-  It commits only while the writer's fence is the current one, the pointer
-  still names the active and staged generations the writer assessed, and
-  the pointer records no request, as the writer observed. The request is
-  therefore bound to that pair, a writer that another writer superseded
-  records nothing, and no writer overwrites a request or records a second
-  one.
-- Generation names are never reused, so a pointer that still names the
-  assessed pair was not staged again in between.
-- When any of these guards fails, the update changes nothing and the role
-  assesses again.
-
-- RocksDB marks a staged store READY durably and then switches the
-  separate active-set pointer. A crash between the two leaves a READY
-  staged store. Its READY record and header alone never switch readers to
-  it. The writer built for exactly its schema performs `PromoteDerived`
-  only on current source evidence, as described under
-  [Rebuild triggers and source evidence](#rebuild-triggers-and-source-evidence).
-  It never rebuilds the finished data and reserves no rebuild space.
-
-Building or validating a generation is separate from switching to it.
-Whatever the writer validated earlier, at the switch it holds the store's
-exclusive writer ownership, or on PostgreSQL the switching transaction,
-and revalidates all of these:
-
-- the staged generation's header, READY record, identity, network, schema,
-  and floor;
-- that the staged cursor resumes the serving canonical history: it carries
-  the serving store's lineage, and the event it numbers committed its tip
-  there ([ADR-0013](../adrs/0013-chain-event-streams.md) decision 8). In a
-  materialized-view generation this holds for the shared replay cursor and
-  for every consumer that follows its own cursor, with or without a READY
-  active generation;
-- the canonical source's fence and replay contract against the ones the
-  staged generation binds;
-- that the source still retains the event after the staged generation's
-  cursor;
-- the staged generation's position against the READY active generation:
-  not behind it by event number when both cursors are verified in the
-  serving history, at or ahead of its fence when the active history
-  differs, or, when the active fence is off the source's branch, at the
-  event that committed the source's tip;
-- for a materialized-view generation, that its replay-stop marker is
-  absent, read in the same snapshot or transaction as the staged
-  generation. A marker the writer cannot read stops the switch;
-- for a materialized-view generation that replaces a READY active one,
-  that its `consumer_history` still proves the history as described
-  under [Rebuild triggers and source evidence](#rebuild-triggers-and-source-evidence), read
-  in the same snapshot or transaction as both generations. A proof the
-  writer cannot read, or one the active generation has outdated, stops the
-  switch;
-- that the pointer still names the active and staged generations it
-  assessed and, on PostgreSQL, records no replacement request, and that its
-  fence is still current.
-
-On PostgreSQL, the active generation can have another writer, such as an
-older binary that is still running. Before the switching transaction reads
-the active generation's position or rows, it takes that generation's writer
-fence, which every one of its commits takes, and holds it through the
-commit. The reads happen after the fence is granted, so a commit that
-landed first is seen. The switch also ends that writer's term in the same
-transaction, by advancing the fence token. A writer that was waiting for the
-fence then finds its token superseded and writes nothing, so the previous
-generation stays as the switch left it. On RocksDB, one exclusive writer owns both
-generations.
-
-The derived writer's own guards do not protect the source checks. The
-canonical writer can commit after the checks and before the switch
-commits. An ordinary append moves the source's tip, so a stage the checks
-placed at the tip of an abandoned active fence is `behind_source` once the
-next block commits. A reorganization moves the branch, pruning raises the
-oldest retained event, and the replay contract or the history itself can
-change. The switch therefore holds a canonical source fence from its
-source checks through its commit:
-
-- The fence is a guard that every canonical commit also takes, ordinary
-  appends included, so none of them can commit while the switch holds it.
-  An equivalent is a validation that commits atomically with the switch
-  and fails when any canonical commit landed after the source checks.
-- On PostgreSQL, the switching transaction takes the fence. Taking a lock
-  does not refresh a snapshot taken before it, so the transaction runs at
-  `READ COMMITTED` and reads everything a fence protects, for both the
-  active generation's writer fence and the source fence, in statements that
-  start after it holds that fence. At `REPEATABLE READ`, a commit that
-  landed while it waited would stay invisible to the checks.
-- On RocksDB, another process writes the canonical store, so the
-  canonical writer grants the fence.
-- A writer that cannot hold the fence, or finds that it moved, does not
-  switch.
-
-The source fence stops canonical ingestion, so the switch holds it only for
-checks of bounded size. It compares retained consumer history, which grows
-without a limit, after it has fenced the active generation and before it
-takes the source fence. Neither generation can change after that
-comparison, but the canonical store can, so the proof stands only while the
-cursor verdicts it used do. The switch then takes the source fence, verifies
-every cursor of both generations again, one per independent consumer plus
-the shared one, checks retention, replay contract, fence, and tip, and
-commits. A verdict that changed since the comparison stops the switch. Optional explorer
-work therefore never holds up canonical commits for longer than those
-checks ([ADR-0004](../adrs/0004-storage-and-deployment-topologies.md)
-decision 1).
-
-The fence covers `rebuild_derived`, `replace_derived`, and
-`promote_derived`. A canonical change that commits after the switch
-reaches the promoted generation as it reaches any active generation: its
-writer follows an ordinary reorg, and a rebuild trigger retires it
-otherwise.
-
-When any check fails, the writer switches nothing and assesses again, and
-the active generation keeps serving. These are the engine's guards; the
-decision itself only names the work. No engine implements them yet.
-
-The pair decides the work. After both generations' identity and network
-and the active generation's journal and readiness record are checked, a
-READY active generation decides first, whatever the staged generation
-holds. One that admits B opens for every role, so readers keep serving
-through any rebuild. One whose F is above B refuses every role with
-`STORE_NEWER_THAN_BINARY` at that F and `use_compatible_binary`, because
-no staged work, healthy or damaged, makes an older binary usable.
-Otherwise:
-
-- With a staged generation, it decides. At exactly B its writer
-  (`derived_writer`, `store_writer` on RocksDB) acts and the readers wait on
-  it, and the status document names no owner command, because the owner's
-  work is done. On RocksDB a READY staged store is validated, caught up,
-  or promoted by its source evidence, and an unfinished one is
-  `RebuildDerived`. Above B with a
-  floor that admits B, it blocks like any unfinished rebuild above B,
-  READY or not. One whose floor excludes B is refused with
-  `STORE_NEWER_THAN_BINARY`. One below B is stale: a newer binary never
-  resumes it, and its owner stages a fresh generation in its place, or on
-  RocksDB its writer rebuilds afresh.
-- Without one, an unfinished active generation that admits B is its first
-  population, which only a writer built for exactly its S performs. An
-  active generation older than B is replaced at B's header.
-
-A READY active generation has published its F: it admits exactly the
-binaries at or above it. Every fresh generation that replaces it at a newer
-S, whether it supersedes the active generation directly, a stale stage, or
-a newer stage that can never become current, takes the higher of the READY
-active F and B's own fresh-store F, on both engines. A stale or failed stage
-was never published, so its F binds nothing, and an unfinished active
-generation never served, so its F binds nothing either. A newer stage whose
-F is below the READY active F is never resumed or promoted: the writer and
-owner refuse with `REBUILD_REQUIRED` and `retire_staged_generation`
-(`staged_floor_below_active`). A binary newer than that stage replaces it as
-stale instead, at the READY active F or above.
-
-On PostgreSQL the owner's `Initialize` leaves a derived store's first
-generation active and unfinished. A newer binary's owner may stage a
-replacement beside it before the first population finishes. That pair is
-valid: every role then waits on the writer built for the staged schema,
-nothing serves the unfinished active generation, and the superseded writer
-never finishes it, refusing with `run_rebuild_schema` when the staged floor
-admits it and `STORE_NEWER_THAN_BINARY` otherwise.
-
-Both generations' identity and network are checked first, before readiness,
-journals, schemas, or any header defect, so no role writes either
-generation beside a foreign one, and no actor builds a valid stage beside an
-active generation from another network. A defective header that names
-another lineage or network is foreign in either generation, so a READY
-active generation never hides a foreign stage whose schema or floor is
-invalid. An unrecognized field names nothing and never makes a header
-foreign. A staged generation is refused with
-`REBUILD_REQUIRED` and `retire_staged_generation` when it has no usable
-header, an unreadable readiness record, any journal, or a schema not above
-the active one. A trigger, or on PostgreSQL a writer's replacement request,
-also admits a staged generation at the active schema. On PostgreSQL a READY record is also refused. That refusal reaches every role whose admission depends on the
-staged generation, readers included, while roles the READY active
-generation admits keep serving. A staged generation beside an empty
-location or a canonical store is refused as `REBUILD_REQUIRED` with
-`rebuild_on_fresh_path` unless either generation names another lineage or
-network.
-
-The engine projects `rebuild` from each generation's persisted readiness
-record, never from a separate flag. For a derived store it is `absent`
-when the generation is READY and `unfinished` while it is not; for a
-canonical store it is always `absent`. An active readiness record that
-exists but cannot be decoded is `unreadable` on either kind of store and at
-any schema, including one older than the binary. Every role but inspection
-refuses it with `REBUILD_REQUIRED` and `rebuild_on_fresh_path` before any
-schema comparison or work, and inspection reports that refusal. It is never
-resumed as unfinished, because a writer would build over state it cannot
-interpret.
-
-An owner whose binary an unfinished generation admits never provisions it
-again over the work in progress. It gets `NoOwnerWork`, because its own
-work is done, and holds no admission to the generation. Only a binary built
-for exactly the unfinished generation's S builds it. An older binary that F still admits cannot write
-the target layout. As the actor it refuses with `REBUILD_REQUIRED` and
-`run_rebuild_schema`, the status document reports the work as blocked and
-names no command, and its readers wait. It still opens any READY store it
-admits. A journal in a derived store's READY active generation, with no
-staged generation beside it, is an unfinished step and decides as it does in
-a canonical store. A journal, readable or not, in a generation that is not
-READY or that has a staged generation beside it belongs to no step and is
-refused as `REBUILD_REQUIRED`, as is an unfinished rebuild in a canonical
-store.
-
-A derived store's `SchemaSupport` carries its `RebuildRequirements`: the
-sources the rebuild reads, always including the canonical store
-(`canonical_store`), and the space it adds, measured for this store by the
-engine and unknown until then. The data actor checks them with the same
-input and space check as an upgrade before every first population, resumed
-rebuild, and replacement, on both engines, including the RocksDB writer's
-initialization of an empty derived store. A shortfall blocks only that
-actor, which refuses with `UPGRADE_INPUT_MISSING` or `INSUFFICIENT_SPACE`.
-Readers keep waiting, and a PostgreSQL owner still initializes or prepares
-the generation, because its own work reads no canonical data. The status
-document reports rebuild requirements when requesting, preparing, building,
-replacing, or catching up a generation. Catching up reads the rebuild's
-sources but reserves no rebuild space, so its requirements report
-`space_bytes` as `null`. Validating or promoting a READY staged store reads
-only the canonical store and reserves no rebuild space, so
-`rebuild_requirements` is `null` for that work.
-
-The status document names the owner command only when no owner job is
-configured and the schema owner's disposition on the same assessment is to
-perform pending work. It names none while the owner first has to check
-inputs its process never observed (`CheckInputs`), because running the
-command would then check them instead of performing the work. It never
-names a command for blocked work or for a recorded step this binary cannot
-run.
-
-A journal is resumed only when its source is the header's schema and its
-target, floor, step checksum, and compatibility class match this binary's
-first step exactly.
-The remaining plan's inputs and space are then checked again. A journal is
-compared with this binary's own step from the same source even when no plan
-from the header exists, so a recorded step that differs from it is refused
-with `StepMismatch` rather than awaited as unknown. A journal that skips a
-schema was written by no release and is refused with `recover_journal`. A binary that
-cannot resume the step never opens past it. Readers wait only when the
-finished step will admit them; a step whose floor excludes the binary is
-refused with `STORE_NEWER_THAN_BINARY`.
-
-Estimates are measured per store and stay unknown until measured. A
-measured estimate (`AtMost`) is an upper bound, so every sum of estimates
-is a conservative reservation. It is the most the measured work can need,
-not the least it will consume. Admission may therefore refuse work that
-would in fact have fit. A plan's total space is unknown when any step's is
-or when the sum exceeds `u64::MAX`, because a saturated sum would understate
-the bound. The actor's free space is still checked against the reservation
-of the measured steps, when starting or resuming, so neither an unmeasured
-step nor an overflowing sum hides a measured shortfall. A rebuild reserves
-its measured bound in the same way, and an unmeasured rebuild never blocks
-on space. The check is exact for any sum, and an `INSUFFICIENT_SPACE`
-refusal whose reservation is above `u64::MAX` reports `u64::MAX`.
-A duration never changes the actor. Each step reports its own
-`duration_seconds`, its elapsed time, and new opens wait through every
-step. A plan's `downtime_seconds` is a conservative bound on how long the
-steps interrupt a reader already admitted at the plan's source whose binary
-the plan's target floor still admits. It is the sum of every step's
-duration except an online first step's, and it is unknown when any counted
-step is unmeasured or the sum exceeds `u64::MAX`. A plan with a single
-online step reports zero. Later online steps count because the header
-changes when each step finishes: a reader that misses the journal-free gap
-before the next step, or that is still waiting, no longer holds an
-admission at that step's source, so it waits through the step. A plan that
-resumes a journal is bounded from the header the journal was recorded on,
-with the recorded step's full duration. The bound excludes time before and
-between steps and the delay before a waiting reader assesses again,
-including scheduling and retries. A reader whose binary a raised floor
-excludes is refused with `use_compatible_binary` and serves again only
-through a compatible binary, so the bound promises it no return. The
-policy for which forward steps a 1.x release ships, and so which steps
-this bound describes, is
-[ADR-0004](../adrs/0004-storage-and-deployment-topologies.md) decision 9.
-Free space and inputs are measured by the
-assessing process and bind only the actor. When the acting process lacks
-space or an input, it refuses with `INSUFFICIENT_SPACE` or
-`UPGRADE_INPUT_MISSING`, while other roles keep waiting with the store's
-code. Unmeasured space never blocks, but an unobserved input is not
-evidence that the input exists. An actor whose process assessed without
-recording its inputs gets `CheckInputs` with every input its pending work
-reads, performs nothing, and assesses again after recording the inputs it
-has, which then performs the work or refuses. Recording an empty list is an
-observation that nothing is available, so it refuses. This covers upgrades,
-resumed plans, and every derived first population, resumed rebuild, and
-replacement, including the RocksDB writer's initialization of an empty
-derived store, and every step on a READY RocksDB staged store, which
-reads the canonical store. Work that reads no input performs without the
-check: canonical initialization, PostgreSQL owner work, and the derived
-writer's replacement request, which records what it already observed. The decision and every other
-role are the same whether or not inputs were recorded, and so is the
-status document, except for `command`, which appears only where the
-schema owner's disposition is to perform the work, as described above. The status document keeps the plan or rebuild requirements, target,
-actor, and work, and lists every unmet requirement. Nothing is fetched, pruned, or
-rebuilt in its place.
+The shared `schema_admission` state machine also models staged derived generations, rebuild triggers, source evidence, and writer-to-owner replacement requests (summarized below). Shipped RocksDB and PostgreSQL engines currently run declared forward steps in place without sibling generations or active-generation pointers; when no forward step applies, operators rebuild derived stores on a fresh path or schema. See `crates/zinder-store/src/schema_admission/` (`assess.rs`, `header.rs`, `plan.rs`, `report.rs`, `source.rs`) for exact rule evaluation and unit tests.
 
 #### RocksDB header file
 
@@ -1785,458 +1125,13 @@ never says how far the views are built
 
 #### Rebuild triggers and source evidence
 
-A READY active derived generation whose header admits B opens, even beside
-a staged generation at its own schema. The decision never infers from S or
-F that such a generation must be rebuilt. Only an observed rebuild trigger
-(`RebuildTrigger`) retires it. A trigger is evidence the engine reads
-beside the headers in the same snapshot, never a header field:
+`zinder_store::schema_admission::source` models rebuild triggers (`replay_contract_changed`, `source_cursor_expired`, `source_history_replaced`, `fence_diverged`), staged-generation `SourceEvidence` (`history`, fence/replay binding, `replay_stopped` marker for materialized views, `active_cursor`, optional `transition` progress, and `consumer_history` proof for independent-cursor consumers such as `reorg_incidents`), and the ordered `SourceStanding` evaluation (`replay_stopped`, history/binding/cursor errors, `fence_reorganized`, `transition_unfinished`, `behind_active`, `unknown`, `behind_source`, `consumer_history_behind`, `consumer_history_unproven`, `current`). Ordinary reorgs are never triggers while retained transitions connect the active fence to the current branch.
 
-- `replay_contract_changed`: the canonical replay contract differs from the
-  one the active generation binds.
-- `source_cursor_expired`: the canonical store no longer retains the event
-  after the active generation's cursor.
-- `source_history_replaced`: the active generation's cursor no longer
-  resumes the serving canonical store's history. Its cursor carries another
-  store's lineage, the event it numbers did not commit its tip in this
-  store, or its cursor record lacks the lineage or tip it was committed
-  with (`unrecorded`). An unrecorded cursor can never be verified, so the
-  engine treats it as one from a replaced history; a failed lookup is
-  omitted evidence, never `unrecorded`. A cursor resumes only the history that
-  numbered it ([ADR-0013](../adrs/0013-chain-event-streams.md) decision 8),
-  so this trigger applies even when the replay contract matches, the next
-  event is retained, and the tip block is still on the source's branch.
-- `fence_diverged`: the active generation's recorded fence left the
-  source's branch, and no retained transition leads from it back to the
-  current branch.
-
-An ordinary reorg is no trigger. While the source retains the transitions
-from the active fence to the current branch, the writer follows them by
-unwinding to the fork point.
-
-The engine keeps reporting a trigger until a replacement is promoted. A
-trigger beside a canonical store or an empty location is refused with
-`REBUILD_REQUIRED` and `rebuild_on_fresh_path`. Beside a derived generation
-that is not READY, or that B does not admit, it changes nothing, because
-that generation is already being built or replaced.
-
-With a trigger, readers keep serving the READY active generation, and the
-writer replaces it side by side. Identity, network, the active journal,
-and the active floor are checked first, as without a trigger. The trigger
-grants readers only the header admission they already had, and every
-serving check after it, such as the wallet's source binding, still runs.
-The replacement then follows the rules above, with one difference: a
-staged generation may have the active generation's schema.
-
-- Without a staged generation, a binary built for exactly the active S
-  replaces it at the active header, F included, even when B's own fresh
-  header has a higher F. A replacement never changes which binaries the
-  store admits. On RocksDB the writer builds a fresh store
-  beside the active one (`replace_derived`). On PostgreSQL the writer
-  requests a fresh generation and the owner stages it, as described under
-  [Writer requests to the schema owner](#writer-requests-to-the-schema-owner).
-- An unfinished staged generation at B is filled by its writer
-  (`rebuild_derived`), and a PostgreSQL owner has no work.
-- A READY staged generation at B is validated, caught up, or promoted on
-  RocksDB as described below. On PostgreSQL it is refused with
-  `retire_staged_generation`.
-- A staged generation at the active S, below B, is an interrupted
-  replacement and stale for B, whether or not the role observes the trigger
-  or a request. A binary built for B replaces it at B's header through the
-  ordinary path: on RocksDB by `rebuild_derived`, and on PostgreSQL by the
-  owner's `prepare_rebuild`, with no writer request. B's readers wait.
-  Beside an active generation that is not READY, the same stage is refused
-  with `retire_staged_generation`.
-- A staged generation at the active S whose F differs from the active F
-  is refused with `retire_staged_generation`
-  (`replacement_floor_differs`), unfinished or READY, because promoting it
-  would change which binaries the store admits. A binary built for a
-  schema above S replaces it as stale instead.
-- A staged generation at the active S that can never become current is
-  replaced by a fresh one at the active header, F included.
-- A damaged staged generation, one below the active schema, or on
-  PostgreSQL one already marked READY, refuses the writer and owner with
-  `retire_staged_generation`.
-- An older binary that the active floor admits never replaces newer data
-  at its own lower schema. Its actor refuses with `run_rebuild_schema`
-  for the active S, and the status document reports the work the active
-  S's writer or owner would perform next.
-
-In every case, readers keep serving the active generation. No engine
-reports a trigger or source evidence yet, and no runtime performs the work.
-
-A staged generation's source evidence (`SourceEvidence`) is what the
-derived writer validated against the canonical store in the same snapshot
-as that generation. It records these facts:
-
-- the stage cursor's history (`history`), which the engine always states:
-  `verified` when the cursor carries the serving store's lineage and the
-  event it numbers committed the cursor's tip there, and otherwise
-  `lineage_differs`, `event_differs`, or `unrecorded`;
-- the binding of the generation's recorded fence and replay contract:
-  `matches`; `fence_reorganized`, when the fence left the source's branch
-  in a reorg the writer can follow because the source retains every
-  transition from the fence to the current branch and the generation keeps
-  the undo data to unwind to the fork point; `fence_diverged`, when the
-  fence left the branch and the generation cannot follow the source back,
-  or is ahead of the source; `replay_contract_differs`; or
-  `replay_stopped`, described below;
-- the last source event the generation applied;
-- the oldest event the source retains, which is never zero;
-- optionally, the event that committed the source's tip
-  (`source_tip_event`);
-- the READY active generation's cursor (`active_cursor`): its own history
-  verdict, the last event it applied in the history that numbered it, and,
-  optionally, a `fence_order`. `at_or_ahead` and `behind` compare the
-  staged fence with the active fence on the source's current branch.
-  `active_off_branch` states that the active fence is not on the source's
-  current branch, so no height on that branch orders it. The engine
-  compares published positions: the block a generation's rows end at,
-  which for a materialized-view generation partway through a multi-batch
-  transition is the last block that transition applied, not the fence its
-  cursor records;
-- for a materialized-view generation, optionally, each generation's
-  transition progress (`transition`, on the stage and on `active_cursor`):
-  `finished` when the engine read no transition record in the same snapshot
-  as the cursor, and `unfinished` when a record shows that the generation
-  published rows of the event after its cursor. A wallet generation applies
-  each event in one commit, so its engine reports no progress. The status
-  document omits the field when the engine reported none;
-- for a materialized-view stage beside a READY active generation,
-  optionally, its consumer-history proof (`consumer_history`), described
-  below. The status document omits the field when the engine reported
-  none.
-
-Event numbers compare only inside one history. The decision compares the
-stage's applied event with the retained floor only when the stage's
-history is `verified`. It compares the stage's applied event with the
-active generation's only when the active cursor is `verified` too, and
-then a strictly lower or higher event decides. When the active cursor
-belongs to another history, only a fence order places the stage. A
-`behind` fence order keeps any stage from switching, whatever the event
-numbers say.
-
-A level or later verified event places a wallet stage, because a wallet
-cursor is its position. A materialized-view transition wider than one
-replay batch publishes rows batch by batch and advances the cursor only
-with its last batch, and one synthetic transition can span several events
-([Materialized-view plane](materialized-view-plane.md#replay-and-coverage)),
-so two view generations can publish positions their events do not order.
-A materialized-view stage is therefore current only when it reports
-`finished` itself, with or without a READY active generation; wherever it
-would otherwise be current, a stage that reports no progress is `unknown`.
-Beside a level verified view cursor, the stage is placed only by an
-`at_or_ahead` fence order, or by the active generation's `finished`
-progress. An `active_off_branch` fence order places it against the
-source's tip, as below. An `unfinished` active generation leads the
-stage, which is `behind_active`. Past a verified view cursor, the later
-event places the stage only when the active generation reports
-`finished`. Beside an `unfinished` or unreported active transition, whose
-rows can lead its cursor past the stage's event, only an `at_or_ahead`
-fence order, or `active_off_branch` with the source's tip, places it.
-Without any of these the stage's position is `unknown`. A lower verified
-event is always `behind_active`. For example, a replacement at event 50 of
-a new history can be current beside an active generation at event 1000 of
-the replaced one.
-
-When that fence order is `active_off_branch`, the stage is placed against
-the source's tip instead, whose event the serving history numbered like the
-stage's own. Consider an active generation at block 105 of fork A, beside a
-canonical store restored from block 100 and extended on fork B through
-block 104. The replacement is current once it applied the event that
-committed block 104B, although it is shorter than the abandoned fence, and
-it catches up while it applied less. Without the source's tip, or with one
-below the stage's own event, its position stays unknown, so divergence
-alone never promotes a stage. A source tip changes nothing anywhere else:
-an irrecoverable fork inside one history leaves the active cursor
-`verified`, and the stage's later events already place it, except a view
-stage past an active transition that is not `finished`, which the tip
-places as above. The engine compares recorded
-identifiers to reach these verdicts. It does no cryptographic work, and the
-status document shows only the verdicts, never a lineage or a tip.
-
-A materialized-view generation writes a terminal replay-stop marker when
-its replay meets a transition it can never finish
-([Materialized-view plane](materialized-view-plane.md#replay-and-coverage)).
-Its cursor, fence, and replay contract can still match the source
-afterwards, so the marker is a binding outcome of its own. For a
-materialized-view stage, the engine reads the marker in the same snapshot
-as the stage's cursor:
-
-- When the marker is present, the binding is `replay_stopped`, whatever
-  the fence and replay contract say.
-- Every other binding means that the engine read the marker and found it
-  absent.
-- When the engine cannot read the marker, it omits the evidence.
-
-A wallet generation has no replay-stop marker, so its engine never reports
-`replay_stopped`.
-
-Some view consumers follow their own event cursor instead of the shared
-replay cursor, and keep rows after the canonical store prunes the events
-they came from. The reorg-incident log keeps every incident it recorded
-past chain-event retention
-([Materialized-view plane](materialized-view-plane.md#bundled-consumers)).
-A replacement view generation replays only the events the source still
-retains, so it can lack incidents the READY active generation serves, which
-no replay can rebuild, and its shared cursor says nothing about them. The
-engine therefore compares the rows the active generation retains for each
-such consumer with the stage's, in the same snapshot as both generations.
-
-A verified shared cursor says nothing about the history of these consumers'
-own cursors. For example, `reorg_incidents` can reach event 20 while shared
-replay is at event 10. If the canonical store is then restored at event 10,
-the shared cursor still verifies, but the incidents from events 11 to 20
-belong to the abandoned history. The engine therefore verifies each such
-consumer's cursor separately, in both generations.
-
-A staged generation's history is `verified` only when its shared cursor and
-every such consumer's cursor verify. Otherwise the engine reports the failing
-verdict as the stage's, and the stage is replaced like any other stage from
-another history, with or without a READY active generation.
-
-When such a consumer's cursor in the active generation does not verify, the
-rules below for an active cursor from another history
-apply to that consumer, whatever the shared cursor's verdict, and the engine
-never reports `covered` or `behind`. When a consumer's cursor verifies, the
-engine also compares it in the two generations. It reports one of these:
-
-- `covered`: the stage's own replay covers that history. Every row the
-  active generation retains is in the stage, and each such cursor in the
-  stage is at or past the active generation's.
-- `transferred`: the stage holds a verified copy of every retained row its
-  replay could not rebuild, and its replay brought each such consumer
-  through the serving history up to the stage's position. Beside an active
-  cursor verified in the serving history, each such cursor in the stage is
-  also at or past the active generation's. Beside an active cursor from
-  another history, the engine verifies only that the stage preserves every
-  retained row. Each consumer keeps its own cursor in the serving history,
-  and the engine neither copies nor compares event numbers from the old
-  history. Across histories, the proof also requires row keys that name the
-  history. A key that is only an event number can be overwritten when the
-  serving history reaches that number. `reorg_incidents` has such a key, so
-  its rows cannot be transferred across histories, and the engine reports
-  `incomplete`.
-- `behind`: such a cursor in the stage is behind the active generation's,
-  and every row the stage lacks comes from an event the source still
-  retains, so the stage's replay can still reach it.
-- `stale`: the proof describes an earlier state of the active generation,
-  which has since recorded rows or advanced such a cursor.
-- `incomplete`: the stage lacks retained rows whose events the source no
-  longer retains, so no replay rebuilds them.
-
-Such a cursor need not be level with the stage's shared replay cursor: the
-reorg-incident log can lead block replay. The proof compares what each
-consumer holds, never the two cursors with each other. Replay rebuilds
-only the history that numbered the active cursor, so beside an active
-cursor from another history, such as a generation retired by
-`source_history_replaced`, only `transferred` proves anything; `covered`
-and `behind` count as no proof. Nothing transfers the history implicitly.
-The engine omits the proof when it could not make the comparison. Only a
-view stage beside a READY active generation needs it. A wallet engine
-reports none, and the decision ignores one there.
-
-The engine omits evidence it could not validate. A role that cannot read
-the canonical store, such as a PostgreSQL schema owner, omits all of it.
-Evidence describes only the pair it was validated against. The engine
-reports it after both generations, and observing a staged generation,
-even one with an identical header, or the active generation's readiness
-discards evidence reported before it. Evidence reported without a staged
-generation is dropped. A replacement request is a recorded fact instead,
-and the decision keeps it even beside no staged generation
-([Writer requests to the schema owner](#writer-requests-to-the-schema-owner)).
-The decision classifies the evidence in this order:
-
-| Standing | Condition |
-| --- | --- |
-| `replay_stopped` | The binding is `replay_stopped`. A stopped replay describes the stage itself, so it decides before any verdict on the source. |
-| `lineage_differs`, `cursor_event_differs`, or `cursor_unrecorded` | The stage cursor's history is not `verified`. |
-| `fence_diverged` or `replay_contract_differs` | The binding is `fence_diverged` or `replay_contract_differs`. |
-| `cursor_exhausted` | The applied event is the largest event sequence, so the cursor cannot advance. |
-| `cursor_expired` | The oldest retained event is above the applied event plus one. |
-| `fence_reorganized` | The binding is `fence_reorganized`. |
-| `transition_unfinished` | The stage reports `unfinished` transition progress: it is partway through a multi-batch view transition, whatever its position. |
-| `behind_active` | The fence order is `behind`, the applied event is below the verified active cursor's, or a materialized-view active generation at the stage's verified event reports `unfinished` without an `at_or_ahead` or `active_off_branch` fence order. |
-| `unknown` | No evidence, or evidence beside a READY active generation that omits its cursor, or whose cursor is from another history and has no fence order, or whose fence order is `active_off_branch` without a source tip at or above the applied event. For a materialized-view stage, also a stage at the active generation's verified event without an `at_or_ahead` or `active_off_branch` fence order and without the active generation's `finished` progress; a stage past it without that progress and without either fence order; and any stage that would otherwise be `current` but does not report `finished` itself. |
-| `behind_source` | The fence order is `active_off_branch`, it decides the stage's position, and the applied event is below the source tip's. |
-| `consumer_history_behind` | A materialized-view stage beside a READY active generation whose cursor is `verified`, that reports `finished` and would otherwise be `current`, whose `consumer_history` is `behind`. |
-| `consumer_history_unproven` | A materialized-view stage beside a READY active generation that reports `finished` and would otherwise be `current`, whose `consumer_history` is missing, `stale`, or `incomplete`, or, when the active cursor is not `verified`, anything but `transferred`. |
-| `current` | Every other case. A materialized-view stage is `current` only when it reports `finished`, and beside a READY active generation only with `consumer_history` `transferred`, or `covered` when the active cursor is `verified`. |
-
-At exactly B, a stage whose standing is `replay_stopped`, `lineage_differs`,
-`cursor_event_differs`, `cursor_unrecorded`, `fence_diverged`,
-`replay_contract_differs`, `cursor_exhausted`, or `cursor_expired` can
-never become current. A `replay_stopped` stage is replaced even when its
-cursor, binding, and position all match. It is replaced by a fresh
-generation at B's header,
-or at the active header when the stage has the active S,
-whether it is finished or not: on RocksDB by `replace_derived`, with its
-rebuild requirements checked, and on PostgreSQL by the owner's
-`prepare_rebuild`, which fences off the stale stage's writer, at the
-target the writer requested. The active generation stays in place until the
-replacement's switch, READY or unfinished, such as a first generation the
-failed stage superseded. Only a READY active generation keeps serving the
-readers it admits meanwhile; beside an unfinished one they wait. An older
-binary that the stage's F admits is blocked on this replacement. Until a
-request is recorded it reports the observed stage header as its target,
-its identity, network, and S unchanged and its F raised to a READY active
-generation's F when that is higher, because B's writer never builds below
-the published F. That target is provisional: it describes the stage, not
-the header B's writer will build. Only the published F is a minimum for
-that writer's F, which can be below the stage's. For example, a schema-3
-binary beside a READY S2/F2 active generation and a failed S4/F1 stage
-reports S4/F2, and beside a READY S2/F1 active generation and a failed
-S4/F3 stage it reports S4/F3, while a schema-4 writer whose fresh F is 1
-builds S4/F1. On PostgreSQL, once a request that fits the pair is
-recorded, the blocked binary reports that request's exact target, like
-every role.
-
-On PostgreSQL the owner cannot read that evidence, so the writer requests
-the fresh generation as described under
-[Writer requests to the schema owner](#writer-requests-to-the-schema-owner).
-
-Otherwise an unfinished stage resumes, because its writer validates the
-source as it builds and again at the switch. That includes a
-`fence_reorganized` stage, whose writer follows the reorg as the active
-generation's writer does. A READY RocksDB stage at B
-switches only on evidence:
-
-- `unknown` or `consumer_history_unproven`: the writer performs
-  `check_staged_source`, which records evidence and switches nothing. A
-  view stage whose history is `incomplete`, or that replaces a generation
-  from another history without a `transferred` proof, therefore stays
-  unpromoted while the READY active generation keeps serving, and is
-  never replaced for that alone, because a fresh generation would replay
-  the same retained events. No work transfers that history yet, so such
-  a stage is promoted only once its engine reports a verified transfer.
-- `behind_active`, `behind_source`, `fence_reorganized`,
-  `transition_unfinished`, or `consumer_history_behind`: the writer
-  performs `catch_up_derived`, because switching would move readers
-  backwards, serve a position the source has already passed, serve a
-  branch the source abandoned, serve a view transition partway through,
-  or drop consumer history the stage can still replay. A reorganized stage is unwound to the fork
-  point first, and it catches up even when its applied event is level with
-  or past the active generation's, or no active generation is READY,
-  because until it follows the reorg it has no position on the current
-  branch. A stage partway through a transition finishes it first, under
-  the same rule, and its position is then checked again.
-- `current`: the writer performs `promote_derived`, and revalidates under
-  exclusivity before it switches.
-
-All three read the canonical store. An actor that has not observed it gets
-`CheckInputs`, and one that lacks it refuses with `UPGRADE_INPUT_MISSING`.
-None reserves rebuild space. An older binary that a READY stage's floor
-admits is blocked on the same work its standing names, or on
-`replace_derived` for a stage that can never become current, and never on a
-promotion its evidence does not allow.
+Under this model, a `READY` active derived generation continues serving readers while a trigger retires it; only current, verified evidence allows `promote_derived` (otherwise `check_staged_source`, `catch_up_derived`, or `replace_derived` runs). No shipped engine currently reports triggers or source evidence or runs sibling staged generations. See `crates/zinder-store/src/schema_admission/source.rs` for the full standing precedence table and unit tests.
 
 #### Writer requests to the schema owner
 
-On PostgreSQL only the derived writer reads the canonical source, so only
-it observes a trigger or a staged generation's source evidence. The schema
-owner never reads either. When one of them requires a fresh generation that
-only the owner can stage, the two hand off through a replacement request
-(`ReplacementRequest`) on the active-generation pointer:
-
-1. The writer performs `request_replacement`. In one atomic `UPDATE` of
-   the pointer, guarded by its current fence, the assessed pair, and the
-   absence of a recorded request, it records exactly the request its work
-   carries: the target
-   header the owner stages, identity, network, S, and F, and the reason.
-   The target is the active header, F included, when the replacement has
-   the active S, and the writer's own fresh header, with F raised to a
-   READY active F above it, when it replaces a newer stage at the
-   writer's S. The reason is `staged_source`, with
-   the standing that rules the stage out, whenever a staged generation can
-   never become current, even while the writer also observes a trigger.
-   It is `rebuild_trigger`, with the trigger, when a trigger retires the
-   READY active generation and no stage exists. A newer stage's request
-   therefore never retires the active generation that older binaries
-   still serve.
-   The owner has no work until then and gets `NoOwnerWork`. Readers keep
-   serving a READY active generation the request retires, and otherwise
-   wait.
-2. The engine reports the request to every role beside the pair it was
-   recorded against. The owner performs `prepare_rebuild` at exactly the
-   recorded target, and the writer waits instead of requesting again. The
-   owner never recomputes the header from its own binary: a writer and an
-   owner built for the same S may declare different F, and the store gets
-   the F the writer asked for.
-3. The owner's pointer update stages the fresh generation and clears the
-   request in the same transaction. It commits only while the pointer
-   still names the pair and records exactly the request the owner
-   observed; otherwise it changes nothing and the owner assesses again. The writer then fills the fresh stage
-   with `rebuild_derived`. A later trigger or failed source check on that
-   stage starts a new request, bound to the new pair.
-
-A `rebuild_trigger` request retires the READY active generation it was
-recorded beside, as the trigger does for the writer. A `staged_source`
-request names only the stage, so it retires the active generation only when
-the stage has the active schema, which exists only to replace it. Beside a
-newer stage with a valid header, such as a newer binary's upgrade, the
-active generation keeps opening for the writer, owner, and readers of every
-binary it admits, and only an owner built for the stage's schema acts on
-the request. No newer binary can claim any other `staged_source` request,
-so the binaries the READY active generation admits settle it. Beside no
-stage at all the request is an orphan, and they refuse it as described
-below. Their readers keep serving, and no owner stages on such a request.
-
-Whenever a trigger or a request retires the READY active generation beside
-a stage, the decision validates the stage before it weighs the request,
-because retiring the stage also ends every request bound to it. A stage
-with no valid header, an unexpected journal, an unreadable readiness
-record, a schema below the active S, or, at the active S, an F that
-differs from the active F, is refused with `retire_staged_generation` for
-that stage. The remedy is the same whether a trigger, a request, or both
-retire the active generation, and whether or not the request fits. For
-example, beside a READY S2/F2 active generation and an S2/F1 stage, a
-`staged_source` request for S2/F1 leaves the schema-2 writer and owner
-refusing with `replacement_floor_differs`, as a trigger alone would, and a
-`rebuild_trigger` request beside a stage with no header, or below the
-active S, refuses on the stage rather than as `trigger_beside_stage`.
-Beside a valid stage the request is then checked against it, as described
-below.
-
-A request beside an unfinished active generation and no staged generation
-is never recorded by any release. The decision refuses it before the
-first population starts, as `staged_source_without_stage`,
-`trigger_beside_unfinished`, or `foreign_target`, so the writer never
-populates a generation that the request would retire the moment it is
-marked READY. Readers, who have nothing to serve yet, refuse with the same
-reason. A binary newer than that generation still supersedes it through the
-ordinary path, and a newer staged generation beside it still decides as
-usual.
-A binary newer than a same-schema stage replaces it through the ordinary
-path without a request, so no writer requests across versions. Observing
-the active generation's readiness discards a request reported before it,
-as it discards evidence. The decision never drops any other request the
-engine reports, an orphan included.
-
-Before anything honors a request, the decision checks its target against
-the pair it is bound to. The target must name the store's identity and
-network. A `rebuild_trigger` request must be recorded beside a READY
-active generation and no staged generation, and target exactly the active
-header, F included. A
-`staged_source` request must be recorded beside a staged generation. Beside
-a stage at the active S it must target exactly the active header, and
-beside a newer stage it must target that stage's S, at any F that is not
-below a READY active F. No release records a request that fails these
-checks, so nothing honors one. The writer and owner that would act on it
-refuse with `REBUILD_REQUIRED` and `clear_replacement_request`, also when
-the writer observes a trigger, and the refusal names the defect:
-`foreign_target`, `trigger_beside_stage`, `trigger_beside_unfinished`,
-`staged_source_without_stage`, `schema_differs`, `floor_differs`, or
-`floor_below_active`. Readers of a READY active generation that admits them keep
-serving it. A request on a newer stage never concerns the binaries the
-active generation serves, so they keep opening it whether or not the
-request fits. A binary newer than both generations replaces them through
-the ordinary path, which clears the request.
-
-A request is not evidence. It never changes `staged_standing`, never admits
-or promotes a generation, and grants the owner no access to the source. A
-request beside a canonical store or an empty location is refused with
-`REBUILD_REQUIRED` and `rebuild_on_fresh_path`. RocksDB writers stage their
-own replacements, so a RocksDB engine never records one and the decision
-ignores one there. No engine records or reports a request yet.
+On PostgreSQL, the schema owner never reads the canonical source, so the `schema_admission` model routes source-driven derived replacements through a `ReplacementRequest` (exact target header plus `rebuild_trigger` or `staged_source` reason) recorded atomically by the derived writer on the active-generation pointer (`request_replacement`). The owner stages exactly the recorded target and clears the request in one transaction (`prepare_rebuild`), or clears an invalid/orphaned request (`clear_replacement_request`: `foreign_target`, `trigger_beside_stage`, `schema_differs`, `floor_differs`, `floor_below_active`). No shipped engine currently records replacement requests. See `crates/zinder-store/src/schema_admission/assess.rs` for guard conditions and unit tests.
 
 #### Reason codes and the status document
 
@@ -2437,268 +1332,12 @@ PostgreSQL, only `wallet` does. Other presets skip the wallet settings and
 store entirely, so the PostgreSQL owner needs access only to the canonical
 schema in those deployments.
 
-- On RocksDB they inspect `storage.path`, or `<data_dir>/canonical`, through
-  `RocksDbCanonicalStore::observe_schema`, which reads the
-  [header file](#rocksdb-header-file) and never opens the database. Under
-  `wallet` and `explorer`, they then inspect `wallet.path`, or
-  `<data_dir>/wallet`, through `RocksDbWalletStore::observe_schema` the same
-  way. Under `light-wallet`, `wallet.path` is skipped.
-- On PostgreSQL they connect only through `storage.postgres.read_url*`, with the
-  configured schema and TLS settings, and call `inspect_canonical_store`. They
-  never use `storage.postgres.write_url*` or `storage.postgres.migrate_url*`. A missing
-  schema needs no grant. An existing schema, even an empty one, needs
-  `USAGE` for the reader role. Beyond that, the role needs `SELECT` only on
-  the metadata tables inspection reads: `store_header_v1` when it is an ordinary
-  table with the header columns and no inheriting or partition child, and
-  `schema_migrations_v1` when that header is canonical and the ledger is such a
-  table with the ledger columns. The catalogs and `pg_locks`, which
-  inspection also reads, need no grant. No row-level security policy on a
-  table it reads may apply to the role, as
-  [PostgreSQL schema admission inspection](#postgresql-schema-admission-inspection)
-  describes. Without them the read fails: the command exits 1 with nothing on
-  stdout, and never reports the schema as empty or open. A schema dropped
-  after inspection's snapshot is a concurrent change, never a denied grant.
-- Under the `wallet` profile on PostgreSQL they then inspect
-  `wallet.postgres.schema` the same way,
-  through `wallet.postgres.read_url*`, or
-  `storage.postgres.read_url*` when the wallet has none. The same grant rules
-  apply to that schema. A wallet schema that does not exist yet reads as
-  empty and needs no grant.
+- On RocksDB, `status` and `plan` read `store-header.v1.bin` through `observe_schema` without opening the database or taking locks (`wallet` and `explorer` also inspect the wallet store).
+- On PostgreSQL, `status` and `plan` connect only via `storage.postgres.read_url*` (and `wallet.postgres.read_url*` for `wallet`), never `write_url*` or `migrate_url*`. Existing schemas require `USAGE` and `SELECT` on the metadata tables read (with no applicable row-level security); a missing schema reads as empty. Transient read failures retry twice; serialization failures retry once inside `inspect_canonical_store`; `57014` (`query_canceled`) and `40P01` (`deadlock_detected`) fail immediately without retry.
+- `apply` runs the schema owner's forward steps (and empty-schema initialization) on PostgreSQL via `migrate_url*` (or `deploy/kubernetes/postgres-migrate-job.yaml`); on RocksDB it changes nothing and names `zinder index` as the upgrade actor.
+- `status --json` emits the status document above (adding a `wallet` object when the preset keeps a wallet); text `status` and `plan` render `Scope` ("schema admitted", never runtime readiness), target schema/floor, next actor, steps, downtime/space estimates, unmet requirements, and `Remedy` lines from the same document without printing credentials. Exit 0 prints an assessment; exit 1 reports invalid configuration or unreadable storage.
 
-Neither command creates, repairs, or migrates a store, and neither contacts
-the node. Neither takes a RocksDB store's exclusive lock or the PostgreSQL
-writer lease. On PostgreSQL, inspection holds a transaction-scoped
-`ACCESS SHARE` lock on each metadata table it reads. That lock conflicts
-only with `ACCESS EXCLUSIVE`, which commands such as `DROP TABLE`,
-`TRUNCATE`, and most `ALTER TABLE` forms take. Inspection waits for such a
-command in progress on the table, and such a command issued during
-inspection waits until inspection ends. A transient read failure is
-retried twice: on RocksDB, a failure that `is_transient_read_failure`
-reports; on PostgreSQL, a connection failure, which includes the client
-read deadline `ReadDeadlineElapsed`. Each retry is a fresh inspection call.
-When a metadata table, a column it reads, or its schema was dropped,
-renamed, replaced, or rewritten after the snapshot, inspection itself
-retries once with a fresh snapshot if its statement-timeout budget allows.
-If that retry also fails, or no budget remains, the command exits 1 with the
-serialization failure. A query cancellation (SQLSTATE `57014`), such as a
-statement timeout, and a deadlock with a concurrent schema change (SQLSTATE
-`40P01`) are not connection failures, so the command never retries them
-and exits 1. Running the command again is safe after any of these. For
-Kubernetes deployments,
-[`deploy/kubernetes/postgres-migrate-job.yaml`](../../deploy/kubernetes/postgres-migrate-job.yaml)
-runs `zinder migrate apply` as the owner job; otherwise a PostgreSQL report
-names the `owner_command` actor (`zinder migrate apply`).
-
-`status --json` prints the status document above for the canonical store,
-unchanged and in its key order. Where the deployment keeps a wallet
-(`wallet` or `explorer` on RocksDB; `wallet` on PostgreSQL), the document has
-one more member, `wallet`, last: the wallet store's status document, with the
-same keys and `"identity": "wallet"`. No other document has a `wallet` member.
-`status` prints a short text summary, and `plan` its plan; with a wallet store
-each prints the canonical store's block, an empty line, and the wallet store's
-block. `apply` prints `Initialized the canonical store at schema N.`,
-`Upgraded the canonical store to schema N.`, or `The canonical store needs no
-upgrade.`, and then, with a wallet on PostgreSQL, the same line for
-`the wallet schema`. When canonical initialization or upgrade fails, `apply`
-exits before it touches the wallet. Both text forms describe only
-whether this candidate binary admits the store's schema. A `Scope` line in
-each says so, and says that inspection checks neither the store's inventory
-nor runtime readiness. The readiness effect in `plan` follows that scope:
-
-- An `open` outcome reads `schema admitted`, never ready, because a store
-  with a valid header can still lack the data a role needs.
-- A `pending`, `blocked`, or `refused` outcome reads `not admitted` by this
-  candidate binary.
-
-Both text forms print the
-`target` schema and compatibility floor of any pending or blocked work, and
-name the next actor; a RocksDB writer is named for the store it writes, so
-derived work never names the canonical writer. `plan` adds the steps, the
-readiness effect, downtime and space estimates, node use, and rollback
-limits. The text is derived from the same document. Both text forms
-label a recorded journal `blocking` or `online`, and print the refusal's
-detail, such as the rebuild or journal cause, the minimum schema, or the
-schema whose writer or owner can finish a rebuild, a replacement, or an
-interrupted promotion. They print one line for each unmet requirement, with
-the reserved and available bytes or the missing inputs. A journal conflict names the recorded class, so a step this
-binary declares with another class, or an online step that changes the
-floor, reads as such.
-
-Both text forms also print the derived-generation keys when the document
-carries them, although a canonical store has none, so inspection always
-reports them as `null`:
-
-- `rebuild_trigger` as a `Trigger` line naming the observed trigger,
-  including `source_history_replaced` and `fence_diverged`.
-- `staged` as a `Staged` line, and an unusable stage's cause, including a
-  replacement whose floor differs from the active generation's and a newer
-  stage whose floor is below the READY active floor
-  (`staged_floor_below_active`).
-- `staged_source` and `staged_standing` as one `Evidence` line: the stage
-  cursor's history verdict, the binding, the applied and oldest retained
-  events, the event that committed the source's tip, the active cursor's
-  history verdict, applied event, and fence order, and what the standing
-  permits, including `behind_source`, `fence_reorganized`,
-  `transition_unfinished`, and the history standings. A `fence_diverged`
-  binding reads as a fence the stage cannot follow back, and a
-  `fence_reorganized` one as a fence on a branch the source abandoned in a
-  reorg the writer can follow. The `at_or_ahead` and `behind` fence orders
-  read as the stage's published position against the active one. Each
-  cursor's `transition` progress follows its applied event only where the
-  document carries it: `finished` reads as rows that stop at the cursor,
-  and `unfinished` as rows that lead it into the next event. The `current`
-  meaning says that a materialized-view stage also needs its own finished
-  transition and, level with or past the verified active cursor, the
-  active generation's finished transition, a published position at or
-  ahead, or the source's tip when the active fence left the source's
-  branch, and the
-  `behind_active` meaning includes a level active generation partway
-  through a transition. Without evidence it
-  reads `none observed` with the `unknown` standing, on which nothing
-  switches.
-- `replacement_request` as a `Request` line naming the exact target the
-  writer recorded, with its identity, network, schema, and floor, and the
-  trigger or standing.
-- `proposed_replacement_request` as a separate `Proposed` line, marked not
-  yet recorded, naming the target and the trigger or standing that the
-  pending or blocked `request_replacement` would record, and whether it
-  replaces the active or the staged generation.
-- `serving` as a `Serving` line. `plan` then adds to the readiness effect
-  that readers keep serving that READY generation until a replacement is
-  promoted, and reports no downtime for the readers it admits.
-
-The `Work` line describes every derived work, including `replace_derived`,
-which builds at the reported target rather than at the replaced
-generation's header, `check_staged_source`, `catch_up_derived`, and `request_replacement`, and
-says that `promote_derived` switches only on current evidence the writer
-revalidates under exclusivity, and that `catch_up_derived` extends a stage
-behind the active generation, or behind the source's tip when the active
-fence left the source's branch. For a `transition_unfinished` stage, the
-line says that `catch_up_derived` first finishes the stage's view
-transition, then checks its position again. For a `fence_reorganized` stage, the line
-says that the writer unwinds the stage to the fork point and follows the
-source's current branch: `catch_up_derived` for a READY stage, and
-`rebuild_derived` at the stage's schema for an unfinished one, which the
-writer resumes. A `rebuild_derived` target above the stage's schema comes
-from a newer binary. That binary builds a fresh generation that supersedes
-the stage, READY or unfinished, so the line says it rebuilds and resumes
-nothing. A `fence_diverged` stage is replaced instead.
-
-For `request_replacement`, and for an owner's `prepare_rebuild` on a
-recorded request, a `Handoff` line describes the exchange:
-
-- For `request_replacement`, the source-blind owner has no work until the
-  writer records the request, and then stages exactly the recorded target.
-- For `prepare_rebuild` at a target schema no higher than the active or
-  the staged schema, the owner stages exactly the recorded target, even
-  when its own release declares another floor, and the writer waits.
-- For `prepare_rebuild` at a target schema above both the active and the
-  staged schema, the ordinary upgrade of a newer binary supersedes the
-  stale request, and the line names the target the request recorded. This
-  holds even when a foreign or malformed request names the same schema and
-  floor as the upgrade, because the owner never honors such a request.
-
-When a binary older than the active generation is blocked on a trigger with no
-staged generation, the reason names the active generation as the one being
-replaced. A binary blocked on `request_replacement` names the generation its
-proposed request replaces, so a trigger beside a newer stage that can never
-become current names the staged generation. Such a binary, and an older
-RocksDB writer blocked on `replace_derived` of a newer stage, reports the
-observed stage header as `target`, its floor raised to a READY active
-generation's floor. That floor is provisional: the writer built for the
-stage's schema may declare another floor, which it raises to the READY
-active floor, so only the active floor bounds it, and the stage's own floor
-can be above or below it. The `Target` and `Proposed` lines therefore name
-only the schema and, when the active generation is READY, that bound. The
-`Target` line also gives the provisional target's floor and the floor the
-stage's own header records.
-Once the writer has recorded its request, a binary blocked on the owner's
-`prepare_rebuild` reports the recorded target exactly, floor included,
-because the owner stages that header.
-
-A request that does not fit the pair it is bound to prints a `Reason` line
-naming its defect: `foreign_target`, `trigger_beside_stage`,
-`schema_differs`, `floor_differs`, or `floor_below_active`. The `Remedy`
-line says that the schema owner clears the request, which changes no
-generation. The `Request` line still shows the recorded target. When the
-request would retire the READY active generation, the `Serving` line names
-it; a request on a newer stage never does.
-
-`plan` labels each step `blocking` or `online` with its own elapsed
-estimate. An online step lets readers that hold an admission at its own
-source schema keep serving, and other readers built for its floor or later
-wait. A reader that waited through an earlier step, or missed the
-journal-free gap before this one, waits through it too. A blocking step
-makes readers built for its floor or later wait, and one that raises the
-floor refuses readers built below it once it is recorded.
-
-`plan` prints the plan's `downtime_seconds` as an upper bound on how long
-the steps interrupt readers already admitted at the plan's source and built
-for the target's compatibility floor or later. The bound counts only the
-steps' own elapsed times, a resumed step's in full rather than the
-remainder its progress suggests. It excludes scheduling, retries,
-reassessment, and delays between steps. It is unknown when a counted step
-is unmeasured or the total overflows. Only a plan of one online step reports
-no interruption; a blocking step measured at zero seconds prints a bound of
-zero seconds. A resumed plan is bounded from the header its journal was
-recorded on. A reader admitted at the source is built for a schema from the
-source floor through the source schema. When the target raises the floor,
-`plan` says that readers built below the target floor are refused once a
-step raising the floor above theirs is recorded, and serve again only
-through a compatible binary. When the target floor is above the source
-schema, no admitted reader can return, so `plan` prints that no bound
-applies instead of the number; `status --json` still carries
-`downtime_seconds`. New opens built for the target floor or later wait
-through every step.
-
-When another release must finish a recorded step, `plan` describes that
-step alone, because this binary knows neither its elapsed time nor any
-later step. For an online step it names the source schema at which readers
-holding an admission keep serving. For a blocking step it says that readers
-built for the step's floor or later wait, and, when the step raised the
-floor, that readers built below it are already refused. New opens built
-for the step's floor or later wait at least until the step finishes.
-
-Space is the conservative reservation the actor must have free before it
-starts, the sum of the measured upper bounds, so the work may use less;
-when a step is unmeasured, `plan` prints the measured part the actor still
-reserves. `check_staged_source`, `catch_up_derived`, and `promote_derived`
-reserve no space. `check_staged_source` and `promote_derived` read only the
-canonical store, and `catch_up_derived` reads the rebuild's sources.
-On a PostgreSQL derived store, `initialize`, `prepare_rebuild`, and
-`request_replacement` reserve nothing themselves; `plan` attributes the
-rebuild's reservation to the derived writer, which reserves it later,
-before it rebuilds. An unmeasured estimate prints as unknown. When every
-step is measured but the bounds sum past `u64::MAX`, the plan's space is
-`null`, and `plan` prints it as unknown with the exact sum the actor still
-reserves. An `INSUFFICIENT_SPACE` reservation reported as `u64::MAX` prints
-as at least that many bytes. Node use comes from the plan's steps or a rebuild's sources. It is not applicable when
-neither runs, and unknown for a recorded step, whose inputs only the release
-that started it declares. Both commands exit 0 whenever they print an
-assessment, whatever its outcome. They exit 1, print nothing on stdout, and
-name the failure on stderr when configuration is invalid or the store cannot
-be read. A blank or `[REDACTED]` `storage.data_dir`, from `--data-dir` or
-configuration, is refused on either engine before any connection, and so is
-such a `storage.path` before RocksDB is read. Connection URLs and passwords
-never appear in either output.
-
-This build's support is the 1.x baseline: schema 1 with no steps. A
-PostgreSQL schema and a RocksDB store that a 0.x release built report
-`unrecognized` with `REBUILD_REQUIRED` and name no command.
-
-For `rebuild_on_fresh_path`, the `Remedy` line of both text forms names the
-empty location that this candidate binary needs:
-
-- On PostgreSQL, set `storage.postgres.schema` to a schema that is absent or
-  empty. A wallet store uses `wallet.postgres.schema` instead.
-- On RocksDB, set `storage.path`, or the `storage.data_dir` whose
-  `canonical` subdirectory the store uses, to a location that is absent or
-  empty. A wallet store uses `wallet.path` or the `wallet` subdirectory
-  instead.
-
-The existing store stays untouched. For an empty PostgreSQL schema,
-[run the owner step](../runbooks/shared-index.md#initialize-postgresql-as-the-schema-owner)
-before starting the writer.
+See `services/zinder/src/migrate.rs` for exact text formatting. For `rebuild_on_fresh_path`, set `storage.path` / `wallet.path` (RocksDB) or `storage.postgres.schema` / `wallet.postgres.schema` (PostgreSQL) to an absent or empty location. For an empty PostgreSQL schema, [run the owner step](../runbooks/shared-index.md#initialize-postgresql-as-the-schema-owner) before starting the writer.
 
 ## Checkpoints
 
@@ -2748,308 +1387,29 @@ bytes or the post-quantum format, scheme, and commitment.
 
 ### PostgreSQL schema admission inspection
 
-`inspect_canonical_store(&PostgresPoolConfig)` and
-`PostgresProbePool::inspect_canonical_store()` report a canonical schema as a
-`StoreObservation` for [header admission](#header-admission).
-`canonical_schema_support()` gives this binary's support: the 1.x baseline,
-with no steps. Every canonical open and refresh runs the same inspection, as
-[runtime admission](#postgresql-runtime-admission) describes. The tables
-below are the shape that creating a store gives them and that inspection
-reads.
+`inspect_canonical_store(&PostgresPoolConfig)` and `PostgresProbePool::inspect_canonical_store()` report a canonical schema as a `StoreObservation` for [header admission](#header-admission) without taking the writer lease, running DDL, or reading writer control records.
 
-Inspection runs in one repeatable-read, read-only transaction. It reads the
-system catalogs, the header table, and the ledger. It never takes the writer
-lease, runs DDL, writes a row, or reads writer control records. Before its
-first query, the transaction sets `search_path` to `pg_catalog, pg_temp`, and
-`row_security` and `quote_all_identifiers` off, for itself only. No table,
-function, or operator in the role's path or the session's temporary schema can
-stand in for a catalog, a row-level security policy cannot hide a header or
-ledger row, and column types compare by their unquoted names. The settings end
-with the transaction, so they hold behind a transaction-pooling PgBouncer and
-never reach the next user of the connection.
-
-DDL is not MVCC-safe. A statement resolves schema, table, and column names
-against the current catalog and reads the storage there now. A snapshot
-taken before a `TRUNCATE`, a rewriting `ALTER TABLE`, a table renamed away
-and replaced, a column renamed or retyped without a rewrite, or a renamed
-schema commits could read an empty table, a replacement table, or another
-column under the snapshot's name. Inspection learns the table names from its
-own snapshot, so it cannot lock them first. It records each table's OID,
-`relfilenode`, and each read column's `attnum` and type in the snapshot.
-Immediately before it reads a table, it takes an `ACCESS SHARE` lock on that
-table alone. That lock conflicts only with `ACCESS EXCLUSIVE`, which
-`TRUNCATE`, a table rewrite, a rename or retype of the table or a column, a
-dropped column or table, and a changed generation expression all take. The
-lock waits for such an operation in progress and blocks new ones, so the
-table's storage and read columns cannot change until inspection ends.
-Operations that take a weaker lock or none, such as `CREATE INDEX` or a
-grant, still proceed. It then checks the current catalog: the qualified name still resolves to
-the snapshot's OID, that relation still has the snapshot's `relfilenode`,
-which `ALTER TABLE ... SET LOGGED` and `SET UNLOGGED` also replace,
-each column the snapshot found still has its name at its `attnum`, and each
-name still resolves to the snapshot's type.
-
-`ALTER SCHEMA ... RENAME` takes no lock on the tables, so a schema can be
-renamed, replaced, and renamed back between those checks and the read.
-PostgreSQL keeps every relation lock a statement takes until the transaction
-ends, and a statement locks each relation its names resolve to while it is
-parsed, planned, or replanned, before it runs. After the check, and again
-after every read that completes, inspection requires its transaction to
-hold relation locks only on catalogs and on the metadata tables it has
-checked, with their indexes and TOAST tables. The check after the read is
-the guarantee: it is a statement of its own, so it runs whatever plan the
-read got, and a read whose name led to any other relation fails the
-attempt, even when it returned no row or the name leads back by then. An
-index created on a metadata table after the snapshot fails the check the
-same way. The row description of a read does not serve as this proof: a
-computed column names no table, and the client does not expose it when the
-read returns no row.
-
-The read also carries the requirement inside itself, as a subquery in its
-`WHERE` clause that refers to nothing the read scans, so that another
-relation's rows are not read in the first place. PostgreSQL does not
-promise where it runs such a subquery. On PostgreSQL 17 and 18, the planner
-places it in these single-table reads as an `InitPlan` that a `One-Time
-Filter` above the scan evaluates before the scan begins, so the scan of
-another relation never starts and none of the read's casts or functions
-runs over its rows. A test checks that no replacement table is scanned on
-each supported version. Inspection does not depend on that placement for
-its result, only for not reading the rows.
-
-Neither proof can run before PostgreSQL parses and plans the read against
-the relation its name leads to at that moment, and SQL has no way to read a
-table by its OID. Parsing resolves the read's casts and functions against
-that relation's column types without running them. Planning expands a
-view's definition and simplifies any of its expressions, or a partial
-index's predicate, whose arguments are all constants, which can call a
-function its owner declared immutable and can fail a built-in conversion of
-a view's constant. Only the owner of the store's schema, or a superuser,
-can rename the schema and lead the name elsewhere, so inspection trusts
-them: the proofs reject what such a swap leads the read to, but cannot undo
-what parsing and planning ran.
-
-A read whose name led to another relation can fail while it is parsed or
-planned, before either proof runs, with that relation's error: a type with
-no cast, a table the role may not read, or a value planning computes from
-the relation's definition. Once the lock is held, the snapshot's own table
-cannot fail a conversion. Each
-table's lock, checks, and read therefore run inside a savepoint. When one of
-them fails with a data exception (SQLSTATE class `22`) or an access rule
-violation (class `42`), inspection rolls back to the savepoint and asks the
-current catalog for the snapshot's table by OID, which needs no grant and
-takes no lock. A table that no longer has its schema and name, or no longer
-exists, makes the failure a change; otherwise the error is returned, such
-as a grant revoked after the lock. A deadlock, a statement timeout, a
-cancellation, or a lost connection is returned as it is, without another
-statement.
-
-The header is locked, checked, and read first; the ledger only when the
-header is canonical, just before the ledger read. Each lock is held until
-inspection ends. A table that was dropped, renamed away, replaced, or
-rewritten, a read column renamed or retyped, or a schema dropped or renamed
-after the snapshot fails the attempt with a retryable
-`PostgresStoreError::SerializationFailure`, and so does a schema, table,
-column, or function over a column's type that a statement no longer finds.
-The read retries once with a fresh snapshot when its statement-timeout
-budget still allows the retry delay; a second failure, or one with no budget
-left, returns the `SerializationFailure` to the caller, which may inspect
-again. Each attempt reads every fact from its own snapshot, so a retry never
-combines the header of one schema with the ledger of another, and a ledger
-is never reported empty because of a concurrent change.
-
-A transaction that holds `ACCESS EXCLUSIVE` on the ledger while it waits
-for the header, which inspection already holds, deadlocks with inspection.
-PostgreSQL cancels one of them with SQLSTATE `40P01`
-(`deadlock_detected`); inspection returns that error and never retries it.
-
-On a physical hot standby, WAL replay applies the same DDL by taking the
-primary's `ACCESS EXCLUSIVE` lock. Replay that finishes before inspection
-locks a table changes what the checks see, so the attempt fails and retries
-as on the primary. Replay that reaches a table inspection has locked waits
-for that lock for up to `max_standby_streaming_delay`, then the standby
-cancels inspection's statement or, when it cannot cancel only that, such as
-between statements or inside a savepoint, ends the session. Either way the
-server sends an error with SQLSTATE `40001`. What inspection returns
-depends on what its connection sees first, not on where the session was.
-When the closed connection is seen first, such as an error sent while no
-statement was waiting for a response, inspection returns
-`PostgresStoreError::Connect`, a connection failure that it does not retry.
-When a statement receives the `40001` error itself, inspection returns a
-`SerializationFailure` and retries it once, like a change, when the read
-budget allows. Inspection never reads the replayed storage under its
-earlier snapshot.
-
-The only retry inside inspection is the single `SerializationFailure`
-retry, and it stays within the original read budget: when its backoff would
-not fit, or the budget has run out after it, inspection returns the first
-failure. Inspection retries none of these three outcomes:
-
-- `PostgresStoreError::ReadDeadlineElapsed` is the client deadline. The
-  whole inspection, retry included, has one budget equal to the statement
-  timeout, measured from the call. The standalone `inspect_canonical_store`
-  also spends that budget initializing its pool, and cancels an
-  initialization still queued behind a busy blocking pool. The error is
-  returned when the budget runs out while initializing the pool, acquiring
-  a connection, or setting up the transaction, or when the whole operation
-  exceeds the budget plus a short grace for the transaction's response. The
-  statements inside the snapshot are not checked against the deadline one
-  by one.
-- `PostgresStoreError::Sql` with SQLSTATE `57014` (`query_canceled`) is a
-  query cancellation, such as the server's statement timeout or an explicit
-  cancel request.
-- `PostgresStoreError::Sql` with SQLSTATE `40P01` (`deadlock_detected`) is
-  the deadlock above.
-
-Only `ReadDeadlineElapsed` counts as a connection failure
-(`is_connection_failure`); the caller decides whether to retry any of them
-with a fresh inspection.
-
-The header table `store_header_v1` holds one row. The ledger
-`schema_migrations_v1` holds one row per schema step. Inspection matches each
-column by name and catalog type and ignores added columns. Each column it
-reads must be stored: a PostgreSQL 18 virtual generated column is computed
-on every read, and `ALTER COLUMN ... SET EXPRESSION` changes its values
-without changing the table's storage or the column's name, number, or type.
-A stored generated column is read like any other, because changing its
-expression rewrites the table. An added column may be virtual.
+Inspection runs in one repeatable-read, read-only transaction with transaction-local `search_path = pg_catalog, pg_temp`, `row_security = off`, and `quote_all_identifiers = off` (safe behind transaction-pooling PgBouncer). Because DDL is not MVCC-safe, it takes transaction-scoped `ACCESS SHARE` locks on the metadata tables it reads, verifies OID, `relfilenode`, column `attnum`/type, non-virtual storage, and `pg_locks` bindings before and after each read (inside savepoints), and retries once on `SerializationFailure` (SQLSTATE `40001`, including hot-standby replay cancellations) within its read budget. It does not retry `ReadDeadlineElapsed`, `57014` (`query_canceled`), or `40P01` (`deadlock_detected`).
 
 | Table | Column | Type | Meaning |
 | --- | --- | --- | --- |
-| `store_header_v1` | `identity` | `text` | Store lineage, such as `canonical`. |
-| `store_header_v1` | `network` | `text` | Zinder-native chain name. |
-| `store_header_v1` | `schema_version` | `integer` | The store's schema, S. |
-| `store_header_v1` | `compat_floor` | `integer` | The compatibility floor, F. |
-| `schema_migrations_v1` | `from_schema`, `to_schema` | `integer` | The step's source and target schema. |
-| `schema_migrations_v1` | `compat_floor` | `integer` | The floor the store records when the step finishes. |
-| `schema_migrations_v1` | `step_checksum` | `bytea` | The step definition's 32-byte checksum. |
-| `schema_migrations_v1` | `step_compatibility` | `text` | The step's declared class, `blocking` or `online`, which the step's runner copies from its declaration. |
-| `schema_migrations_v1` | `completed_units`, `total_units` | `bigint` | Progress in work units. Both are null when the step does not track progress, including a step with no work units. Otherwise `total_units` is above 0 and `completed_units` is from 0 to `total_units` inclusive, equal to it once the step finishes. |
-| `schema_migrations_v1` | `finished_at` | `timestamp with time zone` | Null while the step is unfinished. |
+| `store_header_v1` | `identity`, `network` | `text` | Store lineage (`canonical`, `wallet`, etc.) and Zinder-native chain name. |
+| `store_header_v1` | `schema_version`, `compat_floor` | `integer` | Store schema `S` and compatibility floor `F`. |
+| `schema_migrations_v1` | `from_schema`, `to_schema`, `compat_floor` | `integer` | Step source schema, target schema, and resulting floor. |
+| `schema_migrations_v1` | `step_checksum` | `bytea` | 32-byte checksum of the step definition. |
+| `schema_migrations_v1` | `step_compatibility` | `text` | `blocking` or `online`. |
+| `schema_migrations_v1` | `completed_units`, `total_units` | `bigint` | Work-unit progress (both `NULL` when untracked, otherwise `0 <= completed <= total` and `total > 0`). |
+| `schema_migrations_v1` | `finished_at` | `timestamp with time zone` | `NULL` while the step is unfinished. |
 
-Inspection classifies the schema in this order:
+Classification order (mutually exclusive):
 
-1. A missing schema is `Empty`. An existing schema is classified only when
-   the inspecting role has `USAGE` on it, even when it is empty. The grant
-   is checked in the current catalog, where a schema the snapshot lists but
-   that was dropped since has no grant at all. That is a retryable change,
-   and the retry sees the schema missing, never a denied grant.
-2. An existing schema that holds no object is `Empty`. Any relation,
-   function, type, collation, operator, operator class or family,
-   conversion, extension, statistics object, or text search object in it
-   counts, and so does any other object that records a dependency on the
-   schema. Default privileges and a publication of the schema's tables only
-   refer to it, so they leave it empty.
-3. A schema with no relation named `store_header_v1` or `schema_migrations_v1` is
-   `Unrecognized`. The names alone do not prove a 1.x store.
-4. Only a table with the owner's frozen shape proves a 1.x store. That
-   shape is a permanent ordinary table, with `pg_class.relpersistence`
-   `p`, and no inheriting or partition child. PostgreSQL empties an
-   `UNLOGGED` table after a crash while a logged table keeps its rows, so
-   an unlogged ledger could lose an unfinished step beside a header that
-   remains. The table has every required column from the table above at
-   its catalog type, and each of those columns is stored, not virtual.
-   Inspection ignores additional columns. A schema is `Unrecognized` when any of these holds:
-   - Its `store_header_v1` relation lacks the header shape, whatever else the
-     schema holds.
-   - It has no `store_header_v1` relation, and its `schema_migrations_v1`
-     relation lacks the ledger shape.
-   - Its header table holds more than one row.
-5. A store whose 1.x metadata proves it requires a header it lacks is
-   `InvalidHeader` with the `missing_header` defect. Either of these proves
-   it:
-   - A `store_header_v1` table with the header shape holds zero rows.
-   - The schema has no relation named `store_header_v1`, and its
-     `schema_migrations_v1` relation has the ledger shape.
+1. Missing schema, or existing schema with no objects (requiring `USAGE` when it exists) -> `Empty`.
+2. Existing schema with objects but neither `store_header_v1` nor `schema_migrations_v1`, or a `store_header_v1` that lacks the permanent ordinary table shape (`relpersistence = 'p'`, no partitions/inheritance, required stored columns) or holds more than one row, or a `schema_migrations_v1` without `store_header_v1` that lacks the ledger shape -> `Unrecognized`.
+3. Valid `store_header_v1` shape with zero rows, or recognizable `schema_migrations_v1` ledger with no `store_header_v1` -> `InvalidHeader` (`missing_header`, `REBUILD_REQUIRED`).
+4. Valid single header row failing `StoreHeader::from_postgres_row` -> `DefectiveHeader` (first defect in identity/network/schema/floor order; foreign identity or network checked before journal).
+5. Valid header -> for canonical/wallet stores, verify `schema_migrations_v1` (missing relation, invalid table shape, invalid row values, broken contiguous chain, mismatch with `S`/`F`, or multiple unfinished rows -> unreadable journal, `MIGRATION_IN_PROGRESS` / `recover_journal`).
 
-   A missing header names no lineage, so inspection never locks or reads
-   the ledger behind it. The journal is unreadable when a relation named
-   `schema_migrations_v1` exists, whatever its shape, and absent otherwise.
-   The writer, the reader, and the schema owner each refuse the store with
-   `REBUILD_REQUIRED` and `rebuild_on_fresh_path`. Inspection reports that
-   refusal.
-6. A header row that fails `StoreHeader::from_postgres_row` is
-   `DefectiveHeader`, built by `StoreContents::from_postgres_header_row`,
-   with its first defect and the identity and network it names on their
-   own. A null text column reads as an empty name and a null number as
-   schema 0, so a null is a defect, never a known value. A defective
-   header, like a missing one, names no lineage the decision can trust, so
-   inspection never locks or reads the ledger behind it and needs no grant
-   on it. The journal is unreadable when a relation named
-   `schema_migrations_v1` exists, whatever its shape, and absent otherwise.
-   The decision refuses a defective header that names another lineage or
-   network with `check_store_path` before it looks at the journal or the
-   defect.
-7. A valid header is reported as `Header`, whatever its identity. The
-   decision then refuses a header of another identity or network with
-   `check_store_path` before it reads any journal. A materialized-view
-   header reports no journal. If a ledger relation exists beside it, the
-   journal is unreadable. Inspection never locks or reads that ledger.
-8. A canonical or wallet header without a permanent `schema_migrations_v1` ordinary
-   table that has the ledger columns, none of them virtual, and no
-   inheriting or partition child has an unreadable journal, even when an
-   unlogged ledger is empty. The store refuses with `MIGRATION_IN_PROGRESS` and
-   `recover_journal`.
-
-For a canonical or wallet header, inspection reads the whole ledger and checks it.
-The journal is unreadable when any of these holds:
-
-- A row has a null or out-of-range schema, `from_schema` not below
-  `to_schema`, a floor above `to_schema`, a checksum that is not exactly 32
-  bytes, a `step_compatibility` other than exactly `blocking` or `online`,
-  including a null, or progress that is one-sided, negative, past its
-  total, or has a total of 0. A `0/0` row is unreadable, finished or not; a step with no
-  work units leaves both progress columns null.
-- A finished row's progress is not complete.
-- The finished rows do not form one contiguous chain of adjacent steps,
-  each raising the schema by exactly one. A duplicate, gap, overlap, or
-  skipped schema breaks the chain, and so does a floor that decreases. A
-  finished online step kept the floor it ran on, so one whose floor
-  differs from the previous finished row's breaks the chain too, and so
-  does a first finished online row whose floor is above its source
-  schema.
-- The last finished row does not end at the header's S and F.
-- More than one row is unfinished.
-
-A store the owner provisioned directly at its schema has no finished rows,
-and that is valid at any schema. One well-formed unfinished row is reported
-as the recorded journal, with its class, and the
-[header admission](#header-admission) decision judges whether it continues
-the header, keeps the header's floor when it is online, and is a step this
-binary can resume. An already serving older reader keeps serving through
-it only when the class is `online`.
-
-Every read is bounded. Header text is read up to 64 characters, which is
-longer than every known name, and a step class up to 16 characters, longer
-than every known class. The ledger read returns at most S + 1 rows,
-because a consistent ledger holds at most S − 1 finished rows and one
-unfinished row. The read is unordered, so it stops after those rows;
-inspection orders the history itself. A checksum is fetched only when it is
-exactly 32 bytes. Every value is read as a built-in type, so a name that
-leads to another table cannot make the client look up a custom type, which
-would prepare a named statement that outlives the transaction.
-
-The inspecting role needs `USAGE` on the schema and `SELECT` on
-`store_header_v1`. It needs `SELECT` on `schema_migrations_v1` only when the
-header is canonical or wallet, because only then is the ledger locked and
-read; a materialized-view, malformed, missing, or duplicated header is
-classified without it. The `SELECT` grant also covers the `ACCESS SHARE` locks, which a
-read-only transaction may take. Every role can read the catalogs and
-`pg_locks`.
-A runtime role needs `SELECT` on both tables: the check on each retained
-read always reads the ledger.
-Inspection also fails when row-level security on a table it reads applies
-to the inspecting role. Inspect as a role it does not apply to: the table
-owner without `FORCE ROW LEVEL SECURITY`, a role with `BYPASSRLS`, or any
-granted role when the tables do not enable row-level security. A missing grant, an applicable
-policy, or any other read failure is a `PostgresStoreError`, never an
-observation. A denied grant or policy reports SQLSTATE `42501`
-(`insufficient_privilege`).
-A header or ledger value the client cannot decode, such as text the server
-sends in a session `client_encoding` other than UTF-8, is such a read
-failure, with no SQLSTATE. It names the column, never the value. Inspection decodes every
-field of every row it read before judging any, so a malformed field or an
-earlier malformed row never turns it into a defective header or an
-unreadable journal.
+The inspecting role needs `USAGE` on the schema, `SELECT` on `store_header_v1`, and (for canonical/wallet stores) `SELECT` on `schema_migrations_v1` with no applicable row-level security (`42501` is returned as a `PostgresStoreError`, never an observation). See `crates/zinder-postgres/src/schema_inspection.rs` for the full SQL, savepoint, and `InitPlan` proof comments and tests.
 
 #### PostgreSQL runtime admission
 
@@ -3251,31 +1611,20 @@ On a least-privilege deployment, the schema owner grants the writer
 `SELECT`, `INSERT`, `DELETE`, and `TRUNCATE` on both tables and the reader
 `SELECT`.
 
+#### Segment sealing and live-tail reads
+
 When a live append seals new segments, PostgreSQL commits the segment catalog
-with the new epoch. It keeps the newest sealed span in `live_tail_block` and
-prunes older rows in separate transactions of up to 256 rows. The writer skips
-locked rows and retries them on a later append. The five-second cleanup budget
-starts after the writer locks and verifies its fence. The lock wait is
-limited to four seconds. The prune holds the lock without renewing the
-lease, and PostgreSQL ends its session after any pause between statements
-longer than the configured timeout, two seconds, or an eighth of the
-remaining lease, whichever is shortest. PostgreSQL rechecks the lease during each
-delete and limits the statement to the configured timeout, two seconds, or
-the remaining lease and cleanup budget, whichever is shortest. A delete
-timeout halves the batch and allows one smaller retry when at least 100 ms
-of cleanup time remains. Eight consecutive full deletes taking at most
-250 ms each increase the batch size by one row.
+with the new epoch, keeps the newest sealed span in `live_tail_block`, and
+prunes older rows in separate bounded transactions (skipping locked rows to
+retry on a later append; lease and cleanup budgets are enforced server-side in
+`crates/zinder-postgres/src/writer.rs`).
 
-Point reads and unbounded ranges use the live copy of the newest segment
-when it covers every requested height in that segment. A byte-limited page
-checks only the heights it reaches. If the live copy has a gap before the
-page fills, the reader takes that part of the range from the immutable
-segment. Earlier segments always supply their own blocks.
-
-PostgreSQL charges both decoded and encoded pages for the stored size of
-each compact block, including post-quantum fields even when the response
-omits them. An empty page always admits its first block. The live query
-checks the snapshot pin and walks consecutive heights in request order.
+Point reads and unbounded ranges use the live copy of the newest segment when
+it covers the requested heights; byte-limited pages fall back to immutable
+segments at gaps, and earlier segments always serve their own blocks. Both
+decoded and encoded pages charge each compact block's stored size (including
+post-quantum fields even when omitted), always admit the first block of an
+empty page, and verify the snapshot pin in request order.
 It stops at a gap or when the running total reaches the budget. If the
 last block would overflow a nonempty page, the query returns only its
 height. Decoded reads omit the wire payload for every block.
@@ -3298,6 +1647,8 @@ The reader appends newly sealed descriptors to its cached catalog when the
 sealed tip advances. It reloads the catalog on an epoch regression or a
 discontinuity at the append boundary within the admitted generation. Compact
 ranges strictly below the newest cached segment plan from that catalog.
+
+#### Reader generation, standby replay, and retained epochs
 
 A reader stays bound to its admitted store generation and cursor key. A
 confirmed ready replacement generation or cursor key rotation permanently
@@ -3340,25 +1691,17 @@ original pin remains usable once the replica catches up.
 To pair a canonical snapshot with a lagging wallet projection at an older epoch
 `E_w`, `PostgresCanonicalReader` also provides `open_at_epoch`,
 `open_at_epoch_with_reorg_policy`, and `snapshot_at_epoch`. In one
-`REPEATABLE READ` transaction, the reader checks `store_metadata` and
-`chain_epoch` at `E_w` (returning `StoreNotReady` when `E_w` exceeds
-`visible_epoch_id`, and `SnapshotInvalidated` when the row is absent or a reorg
-displaced `E_w`'s tip), rebuilds `ChainEpoch` and `CanonicalEventFence` from
-`chain_epoch`'s stored `visible_sequence_digest_version`,
-`visible_sequence_block_count`, and `visible_sequence_digest` (separate from
-the sealed checkpoint in `sequence_digest_*`), and
-reads the current
-`settled_segment_catalog` (because sealed segments are immutable and blocks
-from `E_w`'s live tail may have since been sealed and pruned). `chain_epoch`,
-`block_header`, settled-segment catalog, checkpoint, subtree-root,
-transaction-location, and spent-output rows are never pruned by time-based event
-retention, so `E_w` remains readable as long as its branch stays canonical.
-Chain-event pruning (`retention.chain_event_retention_hours`) deletes only
-`chain_event`, `displaced_block`, and `displaced_root` rows; config validation
-refuses non-zero windows shorter than
+`REPEATABLE READ` transaction, the reader verifies `E_w` is present and
+unreplaced (`StoreNotReady` ahead of `visible_epoch_id`; `SnapshotInvalidated`
+if absent or displaced), rebuilds `ChainEpoch` and `CanonicalEventFence` from
+the stored visible sequence digest, and reads the current
+`settled_segment_catalog` (sealed segments are immutable). Time-based event
+retention (`retention.chain_event_retention_hours`) prunes only `chain_event`,
+`displaced_block`, and `displaced_root` rows (leaving epochs, headers, segment
+catalog, checkpoints, subtree roots, transaction locations, and spent outputs
+intact), and config validation enforces a floor of
 `storage.serving_pair_staleness_ceiling_ms + query.epoch_pin_retention_seconds`
-when those sections are loaded together, while cross-writer pruning leases for
-independently configured writer and reader processes remain a later slice.
+when those sections are loaded together.
 
 Retained mempool handles check the header, readiness, generation, and cursor key before reading.
 Mempool snapshot, point, and event reads require certification for the
@@ -3388,27 +1731,21 @@ Keep a publisher and its logical subscriber in separate reader pools.
 Displaced block summaries persist one ordered list of coinbase outputs,
 with the lock kind of each output.
 
-Fresh construction stages only the blocks it may leave unsealed in
-`live_tail_block`. It seals every full segment chunk that ends at or below
-`build tip − reorg window` from the blocks it holds in memory, so those blocks
-never pass through the table, and it encodes their `live_tail_block` columns
-only for the blocks it stages. One chunk at a time is encoded, uploaded, and
-recorded in the segment catalog on a task that runs while later batches load,
-so at most one more chunk waits in memory. Each catalog row commits after its
-blobs upload and after the previous chunk's row. A failed seal fails a later
-batch, or publication at the latest, because publication joins the running
-seal before it seals the staged tail. Once a seal has failed, or a call was
-cancelled while it waited on one, the builder refuses further batches and
-publication. Chunk boundaries, segment bytes, and catalog rows
-match staged sealing.
+#### Construction sealing and reset
+
+Fresh construction stages only unsealed blocks in `live_tail_block`, sealing
+each full chunk at or below `build tip − reorg window` from memory on a
+background task (at most one additional chunk buffered). Catalog rows commit in
+order after their blobs upload; a failed or cancelled seal poisons subsequent
+batches and publication, and chunk boundaries, segment bytes, and catalog rows
+match staged sealing (`crates/zinder-postgres/src/writer/construction_seal.rs`).
 
 If row 1 of `store_metadata` is missing, the writer refuses construction
 unless every required table except `canonical_writer_fence` is empty.
 It checks before claiming the lease and again in the reset transaction
 under the fence. The lease commits separately, so a fence alone can remain
 after an interrupted first construction. A halt row alone is enough to
-refuse a reset. The writer only adds a missing `writer_freshness` table
-to a store with a matching schema version.
+refuse a reset.
 
 Construction truncates the canonical tables and resets
 the build metadata in one transaction, with a five-second lock timeout and a
@@ -3419,6 +1756,8 @@ those tables, which the reset checks before issuing the command. Construction
 batch writes and overlapping seal catalog commits use `synchronous_commit = off`.
 The synchronous ready commit flushes every earlier commit before readers see
 the store.
+
+#### Writer and mempool leases
 
 The `zinder index` writer holds its lease for 30 seconds. While it waits for
 its node, it renews the lease every 10 seconds. This covers each node
@@ -3468,6 +1807,8 @@ which outlasts the server-side timeout of an abandoned cleanup delete.
 A construction builder stops its in-flight seal before releasing its lease. If
 the writer future is dropped, its mempool task is aborted and any remaining
 leases expire at their recorded deadlines.
+
+#### Reader segment caches
 
 The reader keeps up to 100 MiB of authenticated index bytes and decoded
 descriptors across three least-recently-used caches for shielded, supplement,
@@ -3524,10 +1865,9 @@ declares no wallet step, because schema 1 is the only wallet schema.
 
 Any other schema is refused and left unchanged: a wallet without a header or
 a ledger, at a schema this release neither reads nor steps from, or on
-another network. To rebuild a wallet, set `wallet.postgres.schema` to a new name and
-restart the projector, which builds the wallet from the canonical store. When
-the projector's role cannot create schemas, `SchemaOwner` first creates the new
-schema with its tables, header, and grants.
+another network. To rebuild a wallet, set `wallet.postgres.schema` to a new name,
+have `SchemaOwner` initialize the new schema with `zinder migrate apply --preset wallet`,
+and restart the projector, which builds the wallet from the canonical store.
 The previous schema is untouched, so the previous projector and readers can keep
 running on it until the new wallet is ready. Drop it when nothing uses it.
 
@@ -3595,7 +1935,8 @@ through the following lifecycle:
    schema names, polls canonical readiness via `probe_ready_store` (failing
    immediately on fatal admission errors such as wrong network, and retrying
    recoverable connection or `StoreNotReady` errors while reporting `Syncing`
-   or `StorageUnavailable`), and runs `ensure_wallet_schema_initialized`.
+   or `StorageUnavailable`), and admits the owner-initialized wallet schema
+   (waiting on `STORE_UNINITIALIZED` until `zinder migrate apply --preset wallet` runs).
 2. **State inspection**: Reads `wallet_control` via `inspect_wallet_control_state`.
    An absent row or `BUILD_STATE_BUILDING` enters cold build; `BUILD_STATE_READY`
    skips directly to continuous following.

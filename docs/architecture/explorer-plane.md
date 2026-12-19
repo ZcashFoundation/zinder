@@ -20,9 +20,9 @@ Run with the `explorer` preset (`--preset explorer` or `ZINDER_DEPLOYMENT__PRESE
 
 | Deployment | What to run |
 | --- | --- |
-| Docker Compose | Set `ZINDER_DEPLOYMENT__PRESET=explorer` in your runtime `zinder.env` (referenced by `DEPLOY_ZINDER_ENV`) with `deploy/docker-compose.yml`. `zinder-index` runs `zinder-explorer-views` beside ingest and the projector, and `zinder-serve --readers-only` runs `zinder-explorer-query` (`:9068`) and `zinder-cipherscan` (`:9070`) alongside wallet readers. |
+| Docker Compose | Set `ZINDER_DEPLOYMENT__PRESET=explorer` in your runtime `zinder.env` (referenced by `DEPLOY_ZINDER_ENV`) with `deploy/docker-compose.yml`. The `zinder-index` service runs `explorer-materializer` beside `ingest` and `wallet-projector`, and the `zinder-serve` service runs `zinder serve --readers-only` with `explorer-query` (`:9068`) and `cipherscan` (`:9070`) alongside wallet readers. |
 | Single-volume container or Kubernetes | Run `ghcr.io/zcashfoundation/zinder` with `ZINDER_DEPLOYMENT__PRESET=explorer` (for example in the `zinder-config` `ConfigMap` in [Kubernetes StatefulSet](../../deploy/kubernetes/statefulset.yaml), whose `args: ["serve"]` defers to `ZINDER_DEPLOYMENT__PRESET`; or pass `zinder serve --preset explorer` on standalone CLI runs; see also [Single-volume deployment](../runbooks/deploying-single-volume.md)). |
-| Standalone roles | Run `zinder run explorer-materializer` and `zinder run explorer-query` (or `zinder-explorer-views` and `zinder-explorer-query`) against `storage.path` (or `storage.data_dir`) via `ZINDER_*` environment variables or an optional `--config` TOML file; [Deploying on a VM](../runbooks/deploying-on-a-vm.md) lists what a non-container host needs. |
+| Standalone roles | Run `zinder run explorer-materializer` and `zinder run explorer-query` against `storage.path` (or `storage.data_dir`) via `ZINDER_*` environment variables or an optional `--config` TOML file; [Deploying on a VM](../runbooks/deploying-on-a-vm.md) lists what a non-container host needs. |
 
 The Explorer reads these settings. [Configuration](../reference/configuration.md) lists them with their environment variables.
 
@@ -122,14 +122,7 @@ A transaction's logical actions are the sum of these parts:
 - the larger of the Sapling spend and output counts;
 - one for each Orchard and Ironwood action.
 
-The transparent part follows [ZIP 317](https://zips.z.cash/zip-0317) using the rule active at the transaction's height under node-admitted consensus upgrade activations (keyed by upgrade name `NU8`):
-
-- **Before NU8 (`height < nu8_height`, or `NU8` not activated):** `ceil((T + P) / 150)`. Version 7 transactions mined before NU8 are treated as invalid/corrupt and yield an unavailable fee and action count.
-- **At or above NU8 (`height >= nu8_height`, ZIP 317 Revision 3):** `ceil((5 * T + P) / 800)` evaluated in wide arithmetic before a single ceiling division. `T` is the serialized size of legacy transparent inputs (with 2-byte `sighashInfo` included on version 7 legacy inputs, and zero PQ bytes `P = 0` on pre-v7 transactions where the formula equals `ceil(T / 160)`), and `P` is the serialized size of version 7 post-quantum transparent inputs.
-
-The transparent output term remains `ceil(tx_out_total_size / 34)` across all heights, with legacy outputs counting their value plus length-prefixed script and version 7 post-quantum outputs counting a fixed 42 bytes each. The transparent contribution is `max(input_actions, output_actions)`.
-
-For example, sixteen 150-byte legacy P2PKH inputs count 16 logical actions before NU8 and 15 actions from NU8 (`ceil(5 * 2,400 / 800) = 15`); a 148-byte legacy input plus 60 PQ input bytes reaches `5 * 148 + 60 = 800` weighted bytes (1 action) while 61 PQ bytes tips to 2 actions; and seventeen 32-byte P2SH outputs take 544 bytes (16 actions). The component counts on the wire carry no serialized sizes. Answers that carry component counts report the count in a `logical_actions` field beside them (`0` when Zinder does not read the transaction's value flow, such as for unmodeled versions or unsupported sections, or when no valid NU8/fee-height context applies, such as version 7 before NU8 or an unanchored mempool tip). You can reproduce non-zero counts from the transaction's bytes and height.
+The transparent part follows [ZIP 317](../adrs/0028-zip317-revision-3-action-counting.md) under the node-admitted `NU8` activation height (`ceil((T + P) / 150)` before NU8; `ceil((5 * T + P) / 800)` from NU8, with `ceil(tx_out_total_size / 34)` for outputs). [ADR-0028](../adrs/0028-zip317-revision-3-action-counting.md) owns the formula, byte definitions, and rationale. Answers carrying component counts report `logical_actions` beside them (`0` when unmodeled, version 7 before NU8, or unanchored mempool tip).
 
 A paid total is absent if any contributing fee is unknown. A conventional
 total in `BlockSummary`, `FeeSummary`, or `OverviewFeeSummary` covers the

@@ -114,8 +114,7 @@ On RocksDB, `ingest` holds `<canonical>.build-lock` as long as it runs. The wall
 
 | Symptom | Cause | Action |
 | --- | --- | --- |
-| PostgreSQL writer reports `STORE_UNINITIALIZED` | The chain schema is missing or empty | Check the database and schema names. For a new index, [initialize the schema](shared-index.md#initialize-postgresql-as-the-schema-owner) with the writer’s preset. |
-| Projector logs `postgres_wallet_schema_waiting` with `STORE_UNINITIALIZED` | The wallet schema is missing or empty | Check the wallet schema name. For a new wallet index, run `zinder migrate apply --preset wallet` as the owner and grant the [wallet roles](../architecture/storage-backend.md#wallet-schema-and-roles) access. |
+| PostgreSQL writer or projector reports `STORE_UNINITIALIZED` | Chain or wallet schema missing or empty | [Initialize as the schema owner](shared-index.md#initialize-postgresql-as-the-schema-owner) with the matching preset and role grants. |
 | Ingest exits at startup; `/readyz` showed `node_capability_missing` for `historical_block_bodies` | Node is pruned or hides storage mode, and no store exists yet | Point ingest at an archive node |
 | Ingest or projector restarts with exit code 137 | Out of memory (OOM) | Tune budgets or raise container ceiling in [Bulk-catchup resource tuning](bulk-catchup-resource-tuning.md) |
 | Mainnet `docker compose up` waits for `zinder-index` | Canonical or wallet construction still in progress | Leave `zinder-index` running and follow `/readyz` on `:9105`. If Compose exits, follow the recovery step in the [quickstart](deploying.md#quickstart-with-docker-compose). |

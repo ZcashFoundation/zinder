@@ -34,15 +34,11 @@ test is `#[ignore]`d for the same reason.
 The T4 parity tier checks the request and error shapes that consumers depend
 on: lightwalletd clients, Zallet, lightwalletd operators, and explorers. Real
 wallets are certified as [Certify a consumer](#certify-a-consumer) describes.
-The Zallet `ChainView` suite (`tests/parity/zallet_chain_view/`) serves a
-Regtest chain across Ironwood activation and a reorg from the wallet
-composition with full blocks. It checks every read Zallet's backend makes on a
-pinned view, that each pinned read fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`
-once its epoch is retired, and that a fork-point locate costs one round trip
-per locator entry it tests. Run it with `--no-capture` to see the locate
-timings at the injected 0, 50, and 150 ms round trips. Live
-parity against a reference lightwalletd is a T3 test, described in
-[Parity against a reference lightwalletd](#parity-against-a-reference-lightwalletd).
+The Zallet `ChainView` suite (`tests/parity/zallet_chain_view/`) checks pinned
+views, `CHAIN_EPOCH_PIN_UNAVAILABLE` retirement, and one-round-trip-per-entry
+fork locates on Regtest across Ironwood activation and a reorg (`--no-capture`
+prints locate timings). Live parity against a reference lightwalletd is a T3
+test; see [Parity against a reference lightwalletd](#parity-against-a-reference-lightwalletd).
 
 ## Default validation gate
 
@@ -66,47 +62,16 @@ scripts/test-install-ci-tool.sh
 git diff --check
 ```
 
-`scripts/test-nextest-selectors.sh` checks that every test-name predicate in
-the nextest profiles, qualification script, and the live and parity workflows selects a
-compiled test, including ignored tests. It checks exclusions individually and
-reuses the all-features workspace test binaries, which match the CI archive.
-It also requires the PostgreSQL 18 driver step to select the
-`zinder migrate` inspection tests and no other `zinder` test, and confirms
-that check fails on a listing without them or with another `zinder` test.
-With `NEXTEST_ARCHIVE_FILE` set to a
-`cargo nextest archive` of this tree, it lists the archived tests instead and
-needs neither Cargo nor rustc. If you already extracted that archive, set
-`NEXTEST_EXTRACTED` to the directory containing its `target/` tree. The
-selector check reuses that directory even if both variables are set.
-
-The same script checks the
+`scripts/test-nextest-selectors.sh` verifies every test-name predicate across
+the nextest profiles, qualification script, and live/parity workflows, enforces
+that the PostgreSQL 18 driver step selects only the `zinder migrate` inspection
+tests from `zinder`, and delegates
 [read conformance suite](../architecture/storage-backend.md#read-interfaces)
-with `scripts/check-read-conformance-selection.py`. It lists each engine's
-lane with the selection arguments of the `ci-pr` step that runs it: the
-in-memory and `RocksDB` cases with the `test` shards, and the PostgreSQL cases,
-ignored ones included, with the PostgreSQL 18 driver step. Before listing
-the `test` shards together, the script checks that the matrix runs every
-hash partition exactly once. Use a single line or a literal YAML block
-(`run: |`) for these commands. Each step must run nextest unconditionally.
-Only the directory creation for the extracted archive may precede it.
-The selector check runs in `test-tiers`. Its policy tests and the deployment
-admission check run in `dependencies`. These checks must run whenever their
-jobs run, and a failure must fail the job. Set `shell: bash` on each check
-and both nextest steps so a workflow or job default cannot change how the
-runner executes them.
-The checker rejects folded blocks because folding can change which
-arguments belong to a command. It fails when an
-engine lacks a shared case another engine runs, when the canonical, chain
-event, coverage, or `ChainIndex` family is empty, when a lane omits or wrongly selects a
-case, or when the PostgreSQL step does not test PostgreSQL 18. Both persistent
-engines must run the same segment sealing, store lineage, spent-output, and
-`FollowBlocks` cases, which the in-memory reader does not register. The wallet and
-stateless serving families require a wallet projection and run on
-`RocksDB`. Driver-specific tests, such as the PostgreSQL mempool checks,
-live under their engine's directory. The inventory requires every such
-test module to register cases in its engine's lane. The script then confirms that the check fails on the same listings
-without one PostgreSQL case, or without the `zinder-query` tests in the
-PostgreSQL selection. Listing needs no database.
+lane validation to `scripts/check-read-conformance-selection.py` (which enforces
+exact matrix partitioning, `shell: bash`, literal `run: |` blocks, and parity
+across in-memory, `RocksDB`, and PostgreSQL 18 lanes). Set
+`NEXTEST_ARCHIVE_FILE` or `NEXTEST_EXTRACTED` (which takes precedence) to list
+archived tests without Cargo or rustc. No database is required.
 
 The `dependency hygiene` CI job also runs script tests for release, deployment,
 storage-benchmark, and entrypoint policy. When you change one of those areas,
@@ -128,29 +93,13 @@ Run these in addition to the default gate when your change touches the area.
 | Node-facing code | The [live tests](#live-tests) on Regtest |
 | The `proto breaking` job or the scripts it runs | `scripts/test-base-proto-compatibility.sh`, `scripts/test-published-proto-compatibility.sh`, and `scripts/test-proto-break-approvals.sh`, with the Buf version that `BUF_VERSION` in `protocol-contracts.yml` pins on `PATH` |
 
-`scripts/verify-sdk-packages.sh` packages the three public crates, builds them
-with `PROTOC` unavailable, and compiles a standalone consumer against the
-extracted packages. It catches path leakage and missing package files that a
-workspace build hides.
-
-`scripts/check-public-api.sh <base>` runs `cargo-semver-checks` on the three
-public crates against `<base>`, as a minor release, so it fails on any
-breaking change to their public Rust API: a removed or renamed item, a
-changed signature, or a removed enum variant or public field. Install the
-pinned tool with `scripts/install-ci-tool.sh cargo-semver-checks`. A
-deliberate break passes only when the change declares it with a
-`.changes/unreleased/*.yaml` fragment, added or changed since `<base>`, whose
-`Bump` is `major` (parsed with Changie). The script then names that fragment and exits 0. The
-`public SDK packages` job runs it against the first parent of the tested
-commit, which is the base branch on a pull request.
-
-`scripts/test-base-proto-compatibility.sh` builds fixture contracts with Buf
-and checks them as a pull request and its base, with and without the label.
-`scripts/test-published-proto-compatibility.sh` builds fixture contracts with
-Buf and serves them as published releases through a fake `gh`.
-`scripts/test-proto-break-approvals.sh` builds a fixture Git history and
-answers pull request lookups through a fake `gh`. None of them needs the
-network. The `proto breaking` job runs all three before comparing contracts.
+`scripts/verify-sdk-packages.sh` packages and builds the three public crates
+without `PROTOC` and compiles a standalone consumer against the extracted
+packages. `scripts/check-public-api.sh <base>` runs `cargo-semver-checks`
+(installed via `scripts/install-ci-tool.sh cargo-semver-checks`); a deliberate
+break passes only with a `.changes/unreleased/*.yaml` fragment whose `Bump` is
+`major`. The three `scripts/test-*-proto-*.sh` scripts run offline against
+fixtures and fake `gh` responses.
 
 ### Native history proofs
 
@@ -201,101 +150,24 @@ ZINDER_TEST_POSTGRES_DATABASE_URL='postgresql://zinder_bench:zinder_bench_local_
     -E 'package(=zinder-bench) | package(=zinder-postgres) | package(=zinder-lightwalletd) | package(=zinder-ingest) | package(=zinder-explorer-query) | package(=zinder-query) | package(=zinder-client) | (package(=zinder) & test(/^integration::postgres::migrate::/))'
 ```
 
-The `transaction_work` cases compare two PostgreSQL batch reads with RocksDB
-on stores with full and checkpointed history. Each read of 32 transaction IDs
-must use one `transaction_location` statement. Reading the same IDs
-individually must produce the same answers and count 32 statements. These counts measure
-database work only.
+The `transaction_work`, `range_work`, and `live_page_work` assertions live in
+`crates/zinder-postgres/tests/`. Set `ZINDER_TEST_POSTGRES_READER_DATABASE_URL`
+to a transaction-mode `PgBouncer` endpoint and
+`ZINDER_TEST_POSTGRES_POOLER_ADMIN_DATABASE_URL` to its admin console
+(`pgbouncer` database) to exercise segmented readers through the pooler. CI
+runs the seven-package selection and `zinder migrate` inspection tests directly
+on PostgreSQL 18, `zinder-bench` and `zinder-postgres` through `PgBouncer` on
+18 and directly on 17, a separate `zinder-query` tree-state cache regression on
+18, and the standby replay suite on 18 and 17.
 
-The `range_work` cases offer 100 and 1,000 heights for the same compact
-block page. They require identical results in each direction and check
-that `zinder_postgres_compact_range_blocks_loaded_total` counts exactly
-the returned blocks in each tier. An unbounded read must count all 1,000.
-The tests cover decoded blocks, wire blocks, nullifier frames, and pages
-that cross a seal. Post-quantum fields count toward the stored size even
-when omitted from the response. For the same heights, the projected
-bytes must match RocksDB.
-
-The `live_page_work` test measures database work with
-`pg_stat_xact_user_tables` and requires the default `track_counts = on`.
-It subtracts index probes made by the planner using `EXPLAIN` with the
-same parameters. For four blocks that fit and a fifth that does not,
-PostgreSQL must visit five live rows and return four payloads for both
-offers, including when a live copy of the newest segment exists. A
-control query returns the same heights after scanning the whole offer.
-These checks do not measure throughput or latency.
-
-Set `ZINDER_TEST_POSTGRES_READER_DATABASE_URL` to a `PgBouncer` endpoint in
-`pool_mode = transaction` in front of the same database to run the segmented
-readers through the pooler, and set `ZINDER_TEST_POSTGRES_POOLER_ADMIN_DATABASE_URL`
-to that pooler's admin console (database `pgbouncer`, a user in
-`admin_users`). A pooled run needs the admin console to confirm that every
-reader connects through the pooler and to record its settings. CI runs the
-seven-package selection and the `zinder migrate` inspection tests against
-PostgreSQL 18 directly. The other `zinder` PostgreSQL tests stay out of that
-step. It also runs the
-`zinder-bench` and `zinder-postgres` selection through `PgBouncer` on
-PostgreSQL 18 and directly on PostgreSQL 17. A separate PostgreSQL 18
-invocation runs the `zinder-query` regression for tree-state cache reads
-after a reorg. Separate PostgreSQL 18 and 17 steps run the standby tests
-below.
-
-To exercise reader admission against a lagging replica, include
-`-p zinder-postgres` and set `ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL` to
-the same database on a disposable physical standby. Without the variable
-the standby tests return without checking anything, and an empty value
-fails them. The test pauses and
-resumes WAL replay, so the standby connection must permit both operations.
-The reader refresh test holds a metadata read open while the standby
-replays a reorg window raise. That refresh must confirm the stale window in a
-later snapshot and recover without losing the original pin. A later confirmed raise must still refuse the reader.
-
-The same test switches between the primary and a paused standby during a
-deep-fork halt. Check that the halt survives a lease takeover at the same
-chain epoch, that the previous owner cannot clear it, and that the reader
-resumes on the standby only after it replays the successor's clear.
-
-The same variable runs the reader admission standby test. It opens a
-reader on the primary after the owner provisions the header, and
-then routes it to the standby, whose replay is paused before that header.
-Refreshes and every read of the opening snapshot must return
-`StoreNotReady`, never a latched refusal. After the standby catches up, they
-must serve. A blocking step the standby replays must make the retained
-snapshot wait, and a refusal the caught-up standby confirms must be latched.
-
-The same variable runs the schema inspection test on the standby. Its
-primary must be the server in `ZINDER_TEST_POSTGRES_DATABASE_URL`, the
-standby must be streaming, and its `max_standby_streaming_delay` must be
-between 200 milliseconds and ten seconds; one second is recommended. The
-test watches replay wait for inspection's lock, which a shorter delay
-cancels before the test can see it, so the test rejects a shorter delay,
-including zero, before it inspects. The test commits a ledger rewrite on
-the primary while inspection holds a snapshot on the standby. When replay
-finishes before inspection locks the ledger, inspection must retry and read
-the unfinished step. The standby can cancel inspection first for another
-recovery conflict, such as replaying the primary's pruning of rows its
-snapshot can still see. The test then repeats the case, up to five times.
-When replay needs that lock, the standby must cancel inspection before
-replay passes the rewrite. Inspection must then return a connection failure,
-or a serialization failure, or read the unfinished step on its one retry.
-It never returns an empty ledger. The test records the replay positions and
-the outcome in the standby's server log.
-
-`scripts/run-postgres-standby-replay.sh CONTAINER PORT` runs the three tests
-against such a standby that exists only for the run. `CONTAINER` runs the
-official `postgres` image as the primary in
-`ZINDER_TEST_POSTGRES_DATABASE_URL`, and `PORT` is the standby's port inside
-it. Publish that port when you start the container, and point
-`ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL` at it. Before it touches the
-container, the script fails unless both URLs are set without whitespace and
-the `ci-postgres` profile selects exactly the three standby tests. It then
-copies the primary with `pg_basebackup` into `/tmp/zinder-standby`, refusing
-when that path already exists, serves the copy with
-`max_standby_streaming_delay = 1s`, and waits up to a minute for it to
-stream. Whatever the outcome, it stops the standby, waits until the primary
-has no replication connection from it, and removes only the directory it
-created. CI runs it against its PostgreSQL 18 and 17 services after every
-other PostgreSQL test and before the parity and performance profiles:
+To run the three standby replay tests manually, include `-p zinder-postgres`
+and set `ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL` to a streaming physical
+standby of the primary (unset skips silently; empty fails) with
+`max_standby_streaming_delay` between 200 ms and 10 s (1 s recommended) and
+permission to pause and resume WAL replay.
+`scripts/run-postgres-standby-replay.sh CONTAINER PORT` manages a temporary
+`pg_basebackup` standby inside `/tmp/zinder-standby` of an official `postgres`
+container and cleans it up on exit:
 
 ```bash
 docker run --detach --name zinder-standby-pg18 \
@@ -333,37 +205,14 @@ ZINDER_TEST_POSTGRES_DATABASE_URL='postgresql://zinder_bench:zinder_bench_local_
 
 ### Heavy probes
 
-Coverage and mutation testing are slow. Scheduled CI runs them weekly. Edit the
-[file list and filters](../../scripts/test-mutations.sh) to cover a new
-contract. CI and the local command share that selection.
-
-`--cap-lints true` stops the workspace's denied warnings from failing a
-mutant's build. Without it, a mutant that replaces a function body leaves the
-parameters unused, fails to compile, and counts as unviable instead of being
-tested.
-
-`cargo mutants --workspace` selects the packages to mutate, but it runs only
-the tests of the package that holds each mutant. A mutant in `zinder-store`
-is therefore caught only by a `zinder-store` test, so put the assertion that
-kills a mutant in the crate that owns the mutated file.
-
-Append `--list` to the mutation command to inspect the selected functions and
-mutations. CI splits them across eight shards, tests three mutants at a time
-with `--jobs 3`, and gives each shard a 180-minute job timeout. If a shard
-approaches the timeout, increase the workflow matrix and the `--shard`
-denominator together.
-Use `--shard 0/8` to run one shard locally.
-
-Before it tests any mutant, cargo-mutants runs an unmutated baseline: the
-tests of every package the shard mutates. In CI the baseline has no test time
-limit of its own, so only the job timeout bounds it. Each mutant then runs the
-tests of its own package, limited to three times the baseline test time and
-to at least 180 seconds. Three mutants share a runner, which slows each test
-run to between two and three times the baseline. CI passes these limits as
-`--timeout-multiplier 3 --minimum-test-timeout 180`; the command below
-leaves them out and uses the cargo-mutants defaults. Do not pass `--timeout`:
-cargo-mutants applies it to the baseline as well, and a shard whose baseline
-exceeds it tests no mutants.
+Coverage and mutation testing are slow. Scheduled CI runs them weekly. Edit
+[scripts/test-mutations.sh](../../scripts/test-mutations.sh) to cover a new
+contract. `cargo mutants` runs only the tests of the package owning each
+mutated file, so put assertions that kill a mutant in that crate. Use `--list`
+to inspect selected mutations and `--shard 0/8` to run one CI shard locally;
+see `.github/workflows/ci-pr.yml` and `scripts/test-mutations.sh` for timeout,
+`--cap-lints true`, and shard settings (do not pass `--timeout`, which also
+caps the unmutated baseline).
 
 ```bash
 cargo llvm-cov --workspace --all-features --no-report
@@ -428,14 +277,9 @@ them, so they must not depend on build-machine paths:
   `zinder-testkit` constant, such as `PQ_UA_LOOKUP_VECTORS`.
 - Never include or read another crate's file by path, whether through
   `#[path]`, `include_str!`, or a path joined to `CARGO_MANIFEST_DIR`.
-  In the `lint` job, `scripts/check-crate-file-boundary.py` repeats
-  `cargo check --workspace --all-targets --all-features` with JSON messages,
-  reads the dep-info rustc wrote for each unit Cargo reports, and rejects any
-  file it opened inside another crate. A target that the build did not
-  compile both normally and, when it has tests, under `cfg(test)` fails the
-  check. Workspace
-  files outside every crate, such as `docs/` and `deploy/`, stay readable.
-  Files read at run time are not in dep-info, so review those by hand.
+  `scripts/check-crate-file-boundary.py` enforces this in the `lint` job from
+  compiler dep-info (workspace files outside every crate, such as `docs/` and
+  `deploy/`, stay readable). Review runtime file reads by hand.
 
 Process-crash tests kill a real writer at a named point inside a commit, then
 reopen the store and assert it holds exactly one complete batch. To cover a
@@ -471,21 +315,10 @@ need several rounds of edits, return the PR to draft and mark it ready again
 when the changes are complete.
 
 If the release note check fails because you missed the waiver, check
-`- [x] No release note required` in the PR description. No push is needed.
-Removing the waiver fails the gate unless another valid declaration remains.
-
-The [PR edit workflow](../../.github/workflows/ci-pr-edits.yml) waits behind
-running and queued builds for the PR. When you restore a waiver, it looks
-for the latest build of the head commit, including reruns and builds started
-by earlier edits. It reuses the result only if that build and its `ci gate`
-passed for this PR, base branch, and exact merge commit. A failed or cancelled
-build, incomplete history, or a change of base branch triggers fresh checks.
-
-Before acting on the edit, the workflow confirms that the PR still has
-the same head commit, base branch, draft state, and release note decision.
-A new push or conversion to draft cancels obsolete builds. Title edits and
-description edits that keep the declaration valid leave the running checks
-and their `ci gate` result alone.
+`- [x] No release note required` in the PR description (no push is needed).
+[ci-pr-edits.yml](../../.github/workflows/ci-pr-edits.yml) reuses a passing
+`ci gate` result for the same head, base, and merge commit when restoring the
+waiver, and otherwise starts fresh checks.
 
 | Workflow | Runs on | What it checks |
 | --- | --- | --- |
@@ -499,32 +332,13 @@ and their `ci gate` result alone.
 | `build-images` | Docker and deployment inputs on ready PRs, build-base inputs on `main`, and manual runs | Exercises direct Dockerfile builds on PRs and manual runs. Main pushes only refresh the base layer. |
 | `edge-images` | Manual dispatch from a branch (`main` or feature branch) | Builds, smoke tests, and pushes `edge` / `edge-<commit>` from `main`, or isolated `exp-branch-<slug>-<ref-hash>` / `exp-sha-<ref-hash>-<commit>` images (and optional `zinder-bench`) from another branch, as [Releasing](releasing.md#validate-main-with-an-edge-image) describes |
 
-The [scope rules](../../scripts/ci-pr-scope.py) select checks from the merge
-diff. The `ci gate` check requires success for each selected job and rejects
-an unexpected skip, failure, or cancellation. The separate `docs-site` and
-`protocol-contracts` workflows can also run on drafts.
-
-- Documentation and change notes skip workspace builds unless a check consumes
-  the changed content. For example, a Rust contract test reads the configuration
-  reference. The archive fixture in `dependency hygiene` packages the root
-  README without building release binaries. Changes confined to policy tests
-  such as the changelog and deployment checks also skip the Rust workspace.
-- Ordinary Rust edits run the workspace checks and relevant node tests.
-  Packaging inputs, manifests, build scripts, toolchain changes, and
-  platform-specific source changes also select the four archive builds.
-  To check another change on all platforms, dispatch `binary-archives` on the
-  branch. The nightly run covers the merged tree.
-- A release-preparation PR limited to first-party version edits and release
-  notes checks the archives, core Rust code, and SDK packages. CI compares
-  the manifests and the full lockfile, including dependency edges. The
-  [release commit](releasing.md#confirm-both-node-runtimes) gets its own node checks.
-- The two native Linux image checks run on the corresponding archive runner.
-  Each loads and exports the image, checks the user, CLI, health check, and
-  profiles, and starts the personal Compose deployment. Editing a runtime
-  profile, the personal Compose file, its smoke test, or its Zebra Regtest
-  config selects these archive checks. Those inputs alone skip the Rust
-  workspace tests and the separate source image build. The Zebra config
-  also selects node tests.
+The [scope rules](../../scripts/ci-pr-scope.py) select jobs from the merge
+diff; `ci gate` requires success for every selected job and rejects unexpected
+skips, failures, or cancellations. `docs-site` and `protocol-contracts` can
+also run on drafts. Docs-only edits skip workspace builds unless a check reads
+the changed file; release-prep PRs check archives, core Rust, and SDK packages;
+and runtime-profile or personal Compose edits run native Linux image checks
+without the full workspace suite.
 
 The `ci-pr` jobs run in parallel where their inputs allow:
 
@@ -540,77 +354,19 @@ The `ci-pr` jobs run in parallel where their inputs allow:
 | Pasta and LtHash16 parity | Assembly and portable backends on x86-64 and AArch64, including the Pasta runtime guard. Ready PRs run them for changes to their inputs. |
 | `public SDK packages` | The public Rust API check against the base, the registry packages, and an extracted consumer build |
 
-All workflows follow these rules:
+All workflows follow these rules (see `.github/workflows/*.yml` and
+`.github/actions/` for cache keys and BuildKit mechanics):
 
-- **A new push cancels the superseded run.** Every workflow groups pull
-  request runs by pull request and cancels the older one. Main CI and
-  release qualification run independently for each commit. `binary-archives`
-  and `build-images` serialize cache writers per branch. A newer pending
-  cache run can replace an older pending run.
-- **Every job has a timeout.** A hung job stops at its `timeout-minutes`.
-- **Tools come from checksum-pinned release assets.** No job compiles
-  `cargo-nextest`, `cargo-deny`, `cargo-machete`, `cargo-llvm-cov`,
-  `cargo-mutants`, or `cargo-semver-checks`. `scripts/install-ci-tool.sh <name>` reads
-  [`.github/ci-tools.lock`](../../.github/ci-tools.lock), verifies the
-  archive's sha256 before extracting it, and installs the executable into
-  `~/.cargo/bin`. To bump a tool, change its version, URL, and checksum
-  together. The lock has x86_64 assets only, because no tool-installing job
-  runs on arm64.
-- **External actions are pinned to commit SHAs.**
-  `scripts/test-workflow-action-pins.sh` checks every `uses:` in the
-  workflows, the composite actions under `.github/actions/`, and
-  `scripts/release-wallet-action/`. The `setup-rust` composite action installs
-  the toolchain, the Rust cache, and CI tools for every Rust job. A workflow
-  with a `paths` filter lists the composite actions it calls.
-- **Archived tests run without a toolchain.** Jobs that run a nextest archive
-  install only `cargo-nextest` and call `cargo-nextest nextest` directly, so
-  rustup never installs the toolchain from `rust-toolchain.toml`. Jobs with
-  multiple commands use `extract-nextest` once and run `archived-nextest`
-  against the extracted metadata. Tests must follow
-  [Writing tests that CI can run](#writing-tests-that-ci-can-run).
-- **Zebra and Zakura share test binaries.** For Regtest, nextest lists the
-  default-feature workspace tests that match `ci-live` and archives their
-  binaries. The NU7 burst uses a separate build of the compatibility library
-  because selecting that package alone changes the enabled features. Each
-  node starts with fresh state. NU8 uses its own fixture build.
-- **Rust caches are written from `main` only.** Every `Swatinem/rust-cache`
-  step saves only when `github.ref` is `refs/heads/main`. The `ci-pr`
-  `test build` job saves the `test` key. Live tests, capability coverage,
-  and the parity test archive only read it. The parity binaries use the
-  separate `parity` key. Pasta uses a key per backend. The action hashes
-  every `CARGO_*` and `RUST*` variable into the key, so all four workflows keep
-  identical `CARGO_*` workflow-level variables, including
-  `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` set to
-  `line-tables-only`.
-- **PR and edge builds restore third-party crates from `main`.** BuildKit does
-  not export `RUN --mount=type=cache` directories with `--cache-to`, so the
-  `buildkit-cargo-cache` composite action moves the Cargo registry, git, and
-  target cache mounts of `deploy/Dockerfile` through the Actions cache.
-  The restore prefix covers the toolchain and the Dockerfile before the
-  workspace copy. The exact key also covers third-party lockfile entries,
-  dependency and feature tables, the release profile, and the Cargo build
-  stages. Source edits and workspace version bumps reuse the key. After a
-  feature change, a prefix match still seeds the build. Cached Linux CI
-  builds use the Dockerfile's fixed `SOURCE_DATE_EPOCH` so a new commit
-  timestamp does not force RocksDB and other native dependencies to rebuild.
-  The binary still records the commit. Archive packaging, edge images, and
-  uncached tag builds use the commit timestamp.
-  On export, `cargo clean --workspace` removes workspace artifacts from a
-  copy of the target directory, leaving the builder's cache intact. On `main`,
-  `binary-archives` checks the exact key before starting Buildx. Only a
-  miss builds the native Linux target and saves its third-party artifacts.
-  The portable x86-64 build uses a separate key and target mount because it
-  uses a different CPU baseline and disables Pasta assembly. The nightly
-  archive build on `main` saves this key on a miss.
-  `build-images` saves the `zinder-build-base` layer
-  cache once per platform from `main`, and `edge-images` reads it. The
-  workflows that call `docker buildx build` directly run
-  `crazy-max/ghaction-github-runtime` first, because the command reaches the
-  Actions cache only through the `ACTIONS_*` variables it exports.
-  `edge-images` builds through `docker/build-push-action`, which passes them
-  itself. `release.yml` builds without either cache.
-- **Live and parity Cargo commands use `--locked`**, so a stale lockfile fails
-  the job.
+- A new push cancels superseded PR runs; every job sets `timeout-minutes`.
+- CI tools install from checksum-pinned release assets via
+  `scripts/install-ci-tool.sh <name>` and
+  [`.github/ci-tools.lock`](../../.github/ci-tools.lock) (x86_64 only).
+- External actions are SHA-pinned and checked by
+  `scripts/test-workflow-action-pins.sh`.
+- Archived-test jobs install only `cargo-nextest` and run without rustup;
+  tests must follow [Writing tests that CI can run](#writing-tests-that-ci-can-run).
+- Rust and BuildKit third-party Cargo caches are written from `main` only;
+  live and parity Cargo commands pass `--locked`.
 
 ### Protobuf breaking changes
 
@@ -627,86 +383,21 @@ no list of accepted breaks. Later pull requests find the break on their base,
 so the published comparison lists it as already present and passes. The break
 stops being listed once a published release contains it.
 
-A maintainer approves a break by labeling the pull request that introduces it
-`allow-proto-breaking`. The label accepts every break the pull request
-contains, not one finding. Adding or removing the label triggers a fresh
-`protocol-contracts` run through the `labeled` and `unlabeled` pull request
-events, so the check reads the updated label set. A plain workflow rerun replays
-the original webhook payload and does not pick up later label changes. With the
-label, the base comparison still lists the breaks but does not fail, and the
-published comparison does not run. Before you approve, read that list and
-confirm that every entry is intended.
+A maintainer approves an intended break by adding the `allow-proto-breaking`
+label to the introducing pull request (adding or removing the label re-triggers
+`protocol-contracts`; a plain workflow rerun does not). The label accepts every
+break listed by the base comparison and skips the published comparison. Any
+change to `crates/zinder-proto/buf.release.yaml` also requires
+`allow-proto-breaking`, even when it breaks nothing, because each comparison
+applies rules from both the PR and its base.
 
-The published comparison matches a finding on three parts: Buf's rule, the
-directory of the finding's file, and Buf's finding text. It ignores the file
-name and line, so a protobuf message that moves to another file of its package
-still matches. The directory keeps the same finding in two packages apart.
-Identical findings are counted, so a second copy of a break the base already
-has is still reported.
-
-Each comparison applies the breaking rules in
-`crates/zinder-proto/buf.release.yaml` from both the pull request and its
-base. Relaxing those rules in a pull request therefore cannot hide that pull
-request's breaks. The published comparison also applies the rules in the
-release archive, so rules relaxed on `main` take effect there only after a
-release ships them.
-
-Rules relaxed on `main` stop reporting the breaks they allow in every later
-pull request. A change to `buf.release.yaml` therefore needs the
-`allow-proto-breaking` label, even when it breaks nothing. The base comparison
-fails a pull request that changes the file without the label.
-
-Buf's finding text names a protobuf message by its short name only, without
-its package or enclosing message. Two nested messages with the same short name
-in one package directory can therefore collide in the published comparison. A
-new break in one of them can match a break of the other that the base already
-has, and the published comparison then lists the new break as already present.
-The base comparison still reports that break, because it compares the two
-contracts directly:
-
-- Without the label, the base comparison fails.
-- With the label, the base comparison lists the break among those the label
-  accepts.
-
-The base comparison misses the break only when the rules of both the base and
-the pull request allow it. Relaxing the rules takes a labeled change to
-`buf.release.yaml`, and that label accepts the breaks the relaxed rules allow.
-
-On every push to `main`, the `proto-break-audit` job runs
-`scripts/check-proto-break-approvals.sh` without a `paths` filter, checking
-each first-parent commit of the push even when a later commit restores a
-deleted field and leaves no net protocol diff. Pushes to `main` skip
-`generated-proto`, `proto-breaking`, and `capability-coverage`, which run on
-protocol pull requests and manual dispatches. A commit that breaks its
-parent's contract, or changes `buf.release.yaml`, must come from a merged pull
-request labeled `allow-proto-breaking`. The check also fails in these cases:
-
-- It cannot resolve the previous `main` commit.
-- `main` was force-pushed.
-- The previous `main` commit is not on the first-parent history of the pushed
-  commit.
-- A commit that needs the label belongs to no merged pull request, or to more
-  than one.
-- A commit's contract does not build, or Buf cannot compare it with its
-  parent's.
-
-The check has these limits:
-
-- Each push checks only its own commits. A later push does not report an
-  earlier failure again.
-- GitHub runs no workflow for a push whose head commit message contains
-  `[skip ci]`. A squash merge whose title contains it therefore skips the
-  check entirely.
-
-If a break reaches `main` without the label:
-
-- The push check fails on `main`.
-- Later pull requests already pass the published comparison, because the
-  break is on their base.
-
-Revert the commit. If a maintainer approves the break instead, label its pull
-request `allow-proto-breaking` and re-run the failed `proto-break-audit` job.
-That job reads pull request labels live through the GitHub API.
+On every push to `main`, `proto-break-audit` runs
+`scripts/check-proto-break-approvals.sh` on each first-parent commit (unless
+skipped by `[skip ci]`) and fails if a break or `buf.release.yaml` edit lacks a
+merged PR carrying `allow-proto-breaking`. If an unlabeled break lands on
+`main`, revert it, or label its PR `allow-proto-breaking` and re-run
+`proto-break-audit`. See `scripts/check-proto-break-approvals.sh` and
+`.github/workflows/protocol-contracts.yml` for matching and audit edge cases.
 
 ## Live tests
 
@@ -887,22 +578,12 @@ cargo nextest run --workspace --profile=ci-live --run-ignored=all \
   -E 'test(/^live::nu7_activation::/)'
 ```
 
-The test broadcasts a funded spend on each side of NU7 and expects a
-version-4 spend after NU7 to be rejected as `UnsupportedTransactionVersion`
-(ZIP 2003). It then builds a canonical store and wallet projection from
-genesis and checks, against the node, the consensus branch of each spend and
-coinbase, every block's tree sizes, tree states at every height, and subtree
-roots. Throughout, it reads `GetStandardFee` below NU7, at the last pre-NU7 block, at
-the first NU7 block, and after the crossing. At each point it reads wallet
-serving through a constructed serving pair and light-wallet serving through the
-node source, and requires both to equal the node's own `getstandardfee` reply.
-It then checks the fee against the Revision 2 schedule described under
-[`GetStandardFee`](../reference/lightwalletd-compatibility.md#getstandardfee),
-including the known divergence below NU7. These reads do not cross the gRPC
-adapters, which the light-wallet qualification below covers on a chain past
+The test exercises spends across NU7 (including ZIP 2003 rejection of v4
+spends), checks canonical/wallet state and
+[`GetStandardFee`](../reference/lightwalletd-compatibility.md#getstandardfee)
+directly against the node (not through gRPC adapters), and logs
+`nu7_activation_already_reached` without checking anything if the tip is past
 NU7.
-On a chain already past NU7 it logs `nu7_activation_already_reached` and passes
-without checking anything.
 
 #### Wallet handshake gate at NU7
 
@@ -946,38 +627,14 @@ cargo nextest run --workspace --profile=ci-live --run-ignored=all \
   -E 'test(streaming_source_recovers_after_zebra_indexer_restart)'
 ```
 
-Every Regtest test should pass. The `sleep` lets the node back up its whole
-chain before the restart. Tests limited to Testnet or Mainnet pass without
-running.
-
-This run covers parsing, canonical construction, wallet projection, and
-serving reads for version-5 and version-6 blocks before, at, and after NU7.
-It includes a transparent-to-Ironwood shielding spend with a real Halo2 proof
-(`shielded_outputs_are_indexed_after_mining`). These areas are outside this
-run:
-
-- Zakura's Sapling and Orchard pools. A captured fixture covers a Zakura
-  Orchard spend; see [Capturing node fixtures](capturing-node-fixtures.md).
-- Spends of shielded notes, or a completed subtree. Both nodes report empty
-  subtree-root lists.
-- Indexer TLS verified against system roots, or rotated certificate files.
-- NU7 on Testnet or Mainnet, production capacity, reorgs deeper than the
-  reorg window, and restarts of the Zinder runtimes.
-
-Integration tests in
-`services/zinder-ingest/tests/integration/node_failover.rs` and
-`services/zinder-query/tests/integration/broadcast_failover.rs` cover node
-endpoint failover with simulated sources, because the local Regtest nodes do
-not peer with each other. `live::broadcast_fallback` needs one Regtest node: it puts a
-proxy to the node at `[node]` and the node itself at `[node_fallbacks.1]`,
-stops the proxy, and checks that a broadcast moves to the fallback with cause
-`node_unreachable`.
-
-On this chain the [wallet handshake gate](#wallet-handshake-gate-at-nu7)
-replays wallet client checks at heights 139, 140, and 141, across NU7
-activation. Every sampled height is past Ironwood activation, so the gate does
-not check the Ironwood transition. Real clients cross NU7 in the lanes under
-[Certify a consumer](#certify-a-consumer).
+Every Regtest test should pass; the `sleep` lets the node back up its chain
+before the restart. Outside this Regtest run: Zakura Sapling/Orchard spends
+(see [Capturing node fixtures](capturing-node-fixtures.md)), completed subtree
+roots, system-root/rotated indexer TLS, Testnet/Mainnet NU7, production
+capacity, reorgs deeper than the window, and Zinder restarts. Failover tests
+use simulated sources (`node_failover.rs`, `broadcast_failover.rs`) or a local
+proxy (`live::broadcast_fallback`). The handshake gate tests heights 139–141
+(past Ironwood); real clients cross NU7 under [Certify a consumer](#certify-a-consumer).
 
 #### NU7 broadcast burst
 
@@ -990,28 +647,10 @@ ZINDER_TEST_NU7_BURST=1 cargo nextest run -p zinder-lightwalletd \
   --profile=ci-live --run-ignored=all --no-capture -E 'test(/^live::nu7_burst::/)'
 ```
 
-The scenario starts both gRPC serving modes on the production listener below
-NU7, then mines across the activation. Each mode sends 12 distinct spends for
-the first time. Both modes replay the signed transactions with 8, 24, 32, 96,
-and 128 independent clients while the transactions are pending and again
-after mining. Waves above 24 clients repeat signed transactions. Both modes
-talk to the node through a local TCP proxy. Wallet serving also has one
-direct fallback to the same node.
-A failed tip probe fails the wave. A separate tip probe in each mode must
-finish while the proxy holds the node's reply to a resubmission. After mining,
-the test stops the proxy and checks that a resubmission through the fallback
-returns the transaction id with code 0.
-
-On Zebra, set `ZINDER_TEST_NU7_BURST_REPORT=1` to log the measurements.
-Each `nu7_broadcast_burst` log entry reports the mode, phase, client count,
-transaction sizes, peak reserved broadcast bytes, byte-budget refusals,
-request-receive refusals, node-call slot waits, first-attempt send p50 and
-p99 in microseconds, response-code counts, and tip probes. The client times
-the gRPC request after opening its connection. The test retries any
-receive-refused sends serially after the wave and the advertised pushback.
-The fixture uses transparent inputs and outputs, so its
-transaction bytes and node validation cost differ from an Orchard-to-Ironwood
-migration.
+This scenario drives both gRPC serving modes across NU7 activation with
+transparent-spend waves and fallback checks (see `live::nu7_burst`). On Zebra,
+set `ZINDER_TEST_NU7_BURST_REPORT=1` to log per-wave latency, refusal, and
+slot-wait measurements.
 
 ### NU8 Regtest verification
 
@@ -1026,13 +665,8 @@ and the block below it. The live tests skip nodes that do not schedule NU8. The 
 node-independent `integration::nu8_comparison` regression tests.
 
 The `live regtest (zebra, NU8 verifier)` job in `live-tests` runs steps 1 to
-4 with the Zinder built from the commit. It runs with the other Regtest jobs:
-on node-facing pull requests, nightly, on release changelog pushes, and on
-manual Regtest runs. Node-facing changes include every Rust change, the NU8
-chain fixture, and the NU8 scripts. The verifier drives ingest, storage, and
-every serving surface, so a narrower path filter would miss changes that
-break it. On failure the job uploads the verifier's scratch directory as the
-`verify-nu8-regtest` artifact.
+4 on node-facing PRs, nightly, changelog pushes, and manual runs, uploading
+`.tmp/verify-nu8-regtest` as an artifact on failure.
 
 **1. Start the node.** [`deploy/zebra/regtest-nu8.toml`](../../deploy/zebra/regtest-nu8.toml)
 schedules every upgrade at the height of the NU8 chain fixture,
@@ -1064,28 +698,12 @@ node's own:
 scripts/load-nu8-regtest-chain.sh http://127.0.0.1:48232
 ```
 
-**3. Run the script.** It needs `curl`, `jq`, `xxd`, `python3`, `grpcurl`
-(`scripts/install-ci-tool.sh grpcurl` installs the pinned version), and
-Docker. It starts
-`zinder serve --preset explorer --full-blocks` from an empty data directory
-while the node is rewound below NU8, then returns the node's blocks one
-post-quantum block at a time. Ingest follows the node across the activation,
-and at each step the script compares every post-quantum and script address
-the chain uses with the node's `getaddressbalance`, `getaddressutxos`, and
-`getaddresstxids`. At the final tip, it compares the RocksDB lightwalletd
-balance, unspent-output, and full transaction history replies for PQ
-addresses. It also runs the PostgreSQL light-wallet composition against a
-throwaway `postgres:17.6-alpine` container. It compares PostgreSQL's forwarded
-script address reads, checks its PQ address refusals, and removes the
-container on exit. E5 fails when that composition cannot start. Set
-`VERIFY_NU8_POSTGRES=0` to skip it and run without Docker. At the final tip it checks
-the capability names and contract revision each native service advertises,
-`ExplorerQuery.Search` for every compared address, the Cipherscan rich list
-and transparent supply breakdown against the node's balances and transparent
-pool, and the displaced-block archive against the blocks the node served. The
-breakdown needs a wallet endpoint that serves chain value pools. When the
-node does not report them, the script reports the breakdown as a documented
-gap:
+**3. Run the script.** Requires `curl`, `jq`, `xxd`, `python3`, `grpcurl`
+(`scripts/install-ci-tool.sh grpcurl`), and Docker (set `VERIFY_NU8_POSTGRES=0`
+to skip the disposable `postgres:17.6-alpine` comparison). The script prints
+outcomes E1 to E16 (`pass`, `fail`, or `not run`), logs mismatches to
+`.tmp/verify-nu8-regtest/mismatches.log`, and keeps snapshots under
+`checkpoints/`; see `scripts/verify-nu8-regtest.sh --help` for flags.
 
 ```bash
 cargo build -p zinder
@@ -1093,18 +711,6 @@ ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:48232 \
   ZINDER_NODE__INDEXER_GRPC_ADDR=http://127.0.0.1:48230 \
   scripts/verify-nu8-regtest.sh
 ```
-
-The script prints one line per outcome from E1 to E16, each `pass`, `fail`,
-or `not run`, and exits 1 when any outcome fails. A request that fails, or an
-answer the script cannot read, is a mismatch for the check that sent it, never
-an empty answer. A `documented gap` line
-follows an outcome when the chain exercises a documented limit, such as a
-transparent supply breakdown without node value pools; it never fails the run.
-Each mismatch prints as it happens and is also written to
-`.tmp/verify-nu8-regtest/mismatches.log`, next to `zinder.log`. The node's
-and Zinder's answers at each address step are kept under `checkpoints/`.
-`scripts/verify-nu8-regtest.sh --help` lists the settings for the binary,
-scratch directory, ports, PostgreSQL composition, and timeout.
 
 **4. Check the canonical store.** Run the live tests against the loaded
 chain or the chain the script leaves behind.
@@ -1148,50 +754,13 @@ percentiles. See [wallet mempool timing](../reference/lightwalletd-compatibility
 
 ### Light-wallet serving
 
-Use the pinned Regtest node and mined chain from [Regtest through NU7](#regtest-through-nu7).
-The [light-wallet profile](../reference/configuration.md#light-wallet-profile) serves wallet RPCs with one canonical store and ingest
-control. Light-wallet serving checks the writer's canonical fence when admitting
-a reader and also requires the writer to attest the reader's upgrade schedule. It uses the node for
-transparent balances, UTXOs, address history, transaction submission, and the
-recommended fee. Each forwarded read checks that the node holds, on its best
-chain, the tip of the reader the request captured. A broadcast checks the
-currently served reader instead, and checks again when Zinder serves a new
-block during that check. [Served-tip checks](../reference/lightwalletd-compatibility.md#served-tip-checks)
-describes how long the schedule evidence is kept and when a broadcast is
-refused without being sent.
-
-Use the forwarded read contracts in
+Use the pinned Regtest node and mined chain from
+[Regtest through NU7](#regtest-through-nu7). See
+[Light-wallet profile](../reference/configuration.md#light-wallet-profile) and
 [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md#method-behavior)
-to check results. A node on another chain fails the tip check.
-The node answers UTXO lookups at its own tip and reports that tip, so
-light-wallet serving keeps an answer only when every page names the served tip. The
-balance is the sum of the unspent outputs the node reports at the served tip,
-because `getaddressbalance` does not report the tip it answered at. While the
-node is ahead of the served tip, balance and UTXO calls fail, and a retry
-succeeds once ingest serves the newer blocks. A balance over more than
-100,000 unspent outputs returns `RESOURCE_EXHAUSTED`. Each reread of the last
-height of a bounded UTXO request must repeat, in order, every output an
-earlier read returned at that height, and must not name an output an earlier
-read placed below it. Otherwise the call returns `UNAVAILABLE`.
-
-The node orders UTXOs within a block by position. Light-wallet serving needs every
-matching output in the last block of a wallet's request to sort them by wallet
-transaction ID. A request can match more than 100,000 outputs across multiple
-blocks. Light-wallet serving uses bounded prefixes to finish the last requested
-height. A tip change between successful reads returns `UNAVAILABLE`.
-
-In the synthetic cutoff fixture, one height supplies 100,000 outputs and a
-later height supplies one more. The node has no ending-height filter, so
-light-wallet serving returns `RESOURCE_EXHAUSTED` when it cannot establish wallet
-order. On Zebra 8.0.1 and Zakura 1.10.2, each indexed output takes at least
-32 bytes. Those 100,000 outputs alone exceed the 2,000,000-byte block limit.
-
-Each light-wallet instance admits one nonempty UTXO request and one
-address-history request at a time. Balance requests read the node's UTXOs and
-share the UTXO slot. `GetTaddressTxids` and
-`GetTaddressTransactions` share the history slot. Each request holds its slot
-while it reads from the node and while the client drains the stream. A request
-for an occupied slot receives `RESOURCE_EXHAUSTED` and can retry with backoff.
+for forwarded-read, slot, and
+[served-tip check](../reference/lightwalletd-compatibility.md#served-tip-checks)
+contracts.
 
 Build the unified `zinder` binary with Cargo.
 
@@ -1222,37 +791,11 @@ target/debug/zinder run lightwalletd --network zcash-regtest \
   --canonical-secondary-root .tmp/light-wallet-secondary
 ```
 
-The canonical reader serves compact blocks, nullifiers, tree states, and subtree
-roots. A subtree-root stream returns roots completed by its starting tip.
-It can continue across an append and returns `UNAVAILABLE` if a later page
-finds that tip has left the best chain. A writer halt observed by ingest control
-closes admission until the publisher verifies the recovered writer's fence.
-
-Both mempool methods use ingest control. If an address-history lookup
-exceeds a row or byte limit, light-wallet serving splits it into disjoint height ranges.
-Each page is read in order. For each transaction, one verbose node call
-obtains its bytes and mined block, then a block-hash lookup checks that the
-node still holds the served tip before the wallet receives the row. The stream
-also checks the served tip before reporting completion. A replacement returns
-`UNAVAILABLE`, bytes that differ from the recorded digest return `DATA_LOSS`,
-and cancelling the stream stops further calls. If one
-height exceeds the response limit, the stream ends with `RESOURCE_EXHAUSTED`.
-With `none`, `GetTransaction` finds the transaction's block in the canonical
-store and fetches only its bytes from the node. The node must report the same
-block, and the bytes must match the digest ingest recorded for that
-transaction, which every blob-retention policy keeps. Other bytes return
-`DATA_LOSS`. A transaction the served chain does not mine is looked up in the
-ingest mempool, as wallet serving does, even when the node has mined it in a
-later block. To exercise local mined-transaction reads, repeat with fresh store
-paths. Unset `ZINDER_DEPLOYMENT__PRESET`, set `ZINDER_STORAGE__RAW_BLOB_POLICY=all`
-for both binaries, set `ZINDER_INGEST__RUN_OVERRIDES__COVERAGE=wallet-serving`
-for ingest, and pass `--serving light-wallet` to compatibility.
-
-Use `GetAddressUtxosStream` when a wallet may receive a large set. The
-generated Rust client's default unary decoding limit is 4 MiB. The
-100,000-output transport fixture produces a 10,748,600-byte unary response.
-The default client streams all rows, and a client configured with a 16 MiB
-decoding limit also receives the complete unary response.
+To exercise local mined-transaction reads instead of node-fetched raw blobs,
+repeat with fresh store paths, unset `ZINDER_DEPLOYMENT__PRESET`, set
+`ZINDER_STORAGE__RAW_BLOB_POLICY=all` for both binaries, set
+`ZINDER_INGEST__RUN_OVERRIDES__COVERAGE=wallet-serving` for ingest, and pass
+`--serving light-wallet` to compatibility.
 
 The parity workflow compares the light-wallet composition with wallet serving on
 both pinned nodes, and holds the `GetStandardFee` answer of each mode to the
@@ -1442,48 +985,14 @@ the JSON reports on failure. Timing is recorded without a latency threshold.
 
 ### Differential parity suite
 
-`live::lightwalletd_differential` has one test per method: `GetBlock`,
-`GetBlockRange`, `GetMempoolTx`, `GetTaddressTxids`,
-`GetTaddressTransactions`, `GetTaddressBalance`, `GetTaddressBalanceStream`,
-`GetAddressUtxos`, `GetAddressUtxosStream`, and the `GetLightdInfo` network
-label and post-quantum capability flags. Each test sends the same requests to
-both servers and compares everything a wallet observes: every decoded field,
-message order, how a stream ends, and status codes. It logs a `PASS`, `FAIL`,
-or `KNOWN` line per case. A failing case names the first unexpected differing
-field, such as `Stream.messages[3].vtx[0].pq_vout[1]`. A call that does not
-finish within 30 seconds fails its case, keeping the stream messages that
-arrived. Each test has a 120-second comparison budget, after which its
-remaining calls time out at once so it can report every case. The `ci-live`
-profile gives these tests 180 seconds and no retries.
-
-The requests come from the chain the node serves: the blocks around every
-upgrade activation, the tip by height and by hash, a future height, ranges
-under every pool selection including unknown and invalid pool values, and
-malformed addresses. Every Regtest post-quantum lookup string in
-`test-vectors/pq_ua_lookup_vectors.json` goes to all six transparent address
-methods, including strings at and past the 256-character limit, with expiry or
-unknown metadata, and with another network's prefix. On the NU8
-chain fixture, the suite also selects blocks by transaction shape: mixed
-legacy and post-quantum transactions, post-quantum-only inputs, ZIP 233 NSM
-bundles, and lockbox deposits, and queries every fixture address.
-
-`GetMempoolTx` compares a mempool that holds transactions both servers list.
-Through NU7 the test signs a spend of a mature output of the parity
-transparent address and sends it through Zinder. On the NU8 chain fixture the
-mempool holds the version 7 transactions of the fixture's last block, which
-the loader leaves pending: a post-quantum-only transaction, a legacy spend
-with a post-quantum output, and a ZIP 233 NSM bundle. Exclusion requests are
-made from the pending txids.
-
-`KNOWN_DIVERGENCES` in the test source lists each current difference. Each one
-is deliberate and names the section of the
-[compatibility reference](../reference/lightwalletd-compatibility.md) that
-states it. Each entry also lists
-the fields its cases may differ in, with how each side's value starts. A case
-the entry covers logs `KNOWN` when it differs only in those fields, and
-`FAIL` on any other difference. The suite fails when every case of an entry
-matches the reference, so a fix removes its entry in the same change, and when
-an entry covers no case.
+`live::lightwalletd_differential` compares every decoded field, message order,
+stream termination, and status code between Zinder and the reference
+lightwalletd (30 s per-call / 120 s per-test budget; `ci-live` gives 180 s with
+no retries). Deliberate differences are registered in `KNOWN_DIVERGENCES` and
+mapped to [lightwalletd compatibility](../reference/lightwalletd-compatibility.md);
+a suite failure requires removing stale entries once they match. See the test
+source for the exact request matrix across NU7, NU8, and
+`test-vectors/pq_ua_lookup_vectors.json`.
 
 With the servers from the steps above, run:
 
@@ -1574,44 +1083,18 @@ on PostgreSQL, using two builds of the `zinder` binary:
 scripts/rehearse-schema-migration.sh
 ```
 
-On each engine it kills the canonical upgrade partway, checks that the
-earlier binary refuses the store and that nothing serves it, and finishes
-that upgrade. It then kills the wallet upgrade partway, checks that the
-wallet is not rebuilt and that the next run continues from the rows already
-copied, and finishes it. On PostgreSQL the new projector must wait for the
-wallet step and commit nothing meanwhile. The rehearsal then compares every
-new canonical and wallet row with the node, compares wallet reads byte for
-byte with those from before the upgrade, and follows new blocks and a reorg.
-On RocksDB it also upgrades a store while a separate reader of the earlier
-release serves it.
+The script needs Docker, `grpcurl`, `jq`, and `psql`, uses
+`--cfg zinder_migration_rehearsal` (never build a deployment with it), logs to
+`.tmp/rehearsal`, and accepts `rocksdb` or `postgres` to run one engine. See
+`scripts/rehearse-schema-migration.sh` for the exact interruption and
+verification checks.
 
-The sample step, `rehearsal_block_summary`, compiles only with
-`--cfg zinder_migration_rehearsal`, which the script sets. Never build a
-deployment with it. The script needs Docker, `grpcurl`, `jq`, and `psql`,
-starts its own Zebra and PostgreSQL containers, and removes them at the end.
-Logs stay in `.tmp/rehearsal`. Pass `rocksdb` or `postgres` to run one engine.
-
-The same build declares a sample RocksDB wallet step,
-`rehearsal_block_hash_copy`, so the rehearsal projector upgrades the wallet in
-place when it starts. The wallet store's unit tests run that step in every
-test build. After changing a wallet schema step, the code that runs it, or
-wallet store admission, run them:
+Run the RocksDB and PostgreSQL rehearsal wallet-step tests directly when
+changing wallet schema steps or admission:
 
 ```bash
 cargo nextest run --profile=ci -p zinder-wallet-rocksdb -E 'test(/schema_step/)'
 ```
-
-They cover a kill at each crash point, a fresh schema 2 build with the same
-rows, readers that wait for the step, and a wallet that keeps its rows when the
-projector starts on a pending or unfinished step.
-
-The same cfg compiles a sample PostgreSQL wallet step,
-`rehearsal_settled_block`, which copies `settled_block_hash` and which that
-build's projector fills with it. Run its tests after changing a wallet schema
-step, the code that runs it, wallet admission, or the projector's wallet
-open path. They need the PostgreSQL test database and their own target
-directory, because the cfg rebuilds the workspace. Select them by name: the
-rest of the suite builds its stores at schema 1 and fails under the cfg.
 
 ```bash
 RUSTFLAGS='--cfg zinder_migration_rehearsal' CARGO_TARGET_DIR=target/rehearsal \
@@ -1620,32 +1103,11 @@ RUSTFLAGS='--cfg zinder_migration_rehearsal' CARGO_TARGET_DIR=target/rehearsal \
   -E 'test(/rehearsal|apply_upgrades/)'
 ```
 
-The tests interrupt the step between batches and before it finishes, check
-that the projector and readers wait and then serve, compare the table with a
-fresh build after more blocks and a reorg, and run `zinder migrate apply` on
-both stores.
-
 ### Stored-format gate
 
 `formats.lock` pins the SHA-256 digest of every v1 stored-format vector under
-`crates/zinder-testkit/tests/fixtures/v1/`:
-
-- `store-headers.json`: binary `ZNDRSH01` baseline headers for `canonical`,
-  `wallet`, and `materialized-views`.
-- `canonical.json`, `canonical.zst`, and `canonical-construction-manifest.v1.json`
-  (with random `construction_id` entropy validated as 32 lowercase hex characters
-  and normalized for reproducible comparison).
-- `wallet.json` and `wallet.zst`, covering nonuniform transaction IDs and
-  post-quantum wallet rows.
-- `views.json`, `views-manifest.json`, `views.zst`, and one `view-<name>.json`
-  per bundled Explorer view consumer.
-- `postgres.sql`, `postgres-rows.sql`, `postgres-wallet.sql`,
-  `postgres-wallet-rows.sql`, and the cataloged `postgres-*.zseg` segment blobs
-  from `pg_dump` (PostgreSQL 18.7).
-- `state-bundle.json`, `recovery-archive.json`, and the edge snapshot archive
-  (`edge-snapshot.zst`, `manifest.v1.json`, `manifest.v1.sig`).
-
-Run the lock verifier and its self-test locally:
+`crates/zinder-testkit/tests/fixtures/v1/`. Run the lock verifier and its
+self-test locally:
 
 ```bash
 python3 scripts/test-check-formats.py
@@ -1657,31 +1119,8 @@ alongside the preserved previous version, plus a forward migration step (for
 `canonical` and `postgres`), a `projection-rebuild` release fragment naming the
 projection (for `wallet`, `views`, and `view:*`), or `"upgrade": "rebuild"` in
 `formats.lock` (for exported artifacts). `.github/workflows/format-gate.yml`
-runs the Python checks, golden format tests, version-skipping `v1 -> v2 -> v3`
-upgrade-chain tests, and `--cfg zinder_migration_rehearsal` upgrade tests
-against the pinned Regtest v1 stores on RocksDB and PostgreSQL.
-
-#### Pinned Regtest v1 rehearsal measurements
-
-Measured across 5 sequential runs (`n = 5`) on the pinned Regtest v1 fixtures
-using `RUSTFLAGS="--cfg zinder_migration_rehearsal"` (`target/rehearsal`,
-unoptimized test profile) on `Linux 7.0.0-48-generic x86_64` with
-`rustc 1.100.0 (0ef1bc386 2026-11-09)` and ephemeral Docker `postgres:17-alpine`
-(PostgreSQL 17.12). Each rehearsal step includes the built-in 5 ms per-row
-artificial delay (`ROW_DELAY` on RocksDB; `pg_sleep(0.005)` on PostgreSQL)
-intended to let crash tests interrupt upgrades mid-step.
-
-| Store | Fixture rows copied | Rehearsal upgrade (`v1 -> v2`) median (min–max) | Unchanged restart median (min–max) |
-| --- | --- | --- | --- |
-| RocksDB canonical (`canonical.zst`) | 3 (`block_header`) | 90.63 ms (89.31–91.54 ms) | 0.19 ms (0.17–0.21 ms) |
-| RocksDB wallet (`wallet.zst`) | 3 (`block_hash_by_height`) | 26.61 ms (26.57–27.10 ms) | 0.05 ms (0.05–0.06 ms) |
-| PostgreSQL 17.12 canonical (`postgres.sql` + `postgres-rows.sql`) | 3 (`block_header`) | 34.06 ms (33.59–35.05 ms) | 8.39 ms (7.80–9.27 ms) |
-| PostgreSQL 17.12 wallet (`postgres-wallet.sql` + `postgres-wallet-rows.sql`) | 2 (`settled_block_hash`) | 28.25 ms (26.94–29.43 ms) | 8.05 ms (8.03–8.51 ms) |
-
-These numbers measure only the `upgrade_schema` / `upgrade_*_schema` call to
-readiness on the small pinned Regtest store (excluding container startup and
-process launch). Production upgrade time scales with row count and disk I/O
-without the rehearsal delay.
+runs the Python checks, golden tests, version-skipping upgrade chains, and
+`--cfg zinder_migration_rehearsal` upgrade tests.
 
 ### Reorg sweep
 
@@ -1798,136 +1237,13 @@ after the others finish.
 | How does a wallet endpoint hold up while many wallets sync? | `zinder-bench lightwalletd-wallet-load` | Follow [section 7 of the zinder-bench README](../../tools/zinder-bench/README.md#7-drive-wallet-shaped-load-at-an-endpoint). |
 | How long, and how much memory and disk, does a full build take? | `scripts/run-rocksdb-storage-lifecycle.sh` | Follow [RocksDB storage lifecycle](../../deploy/rocksdb-storage-lifecycle.md). |
 
-#### Run a paired benchmark campaign
-
-To compare two wallet reader binaries on the same private fixture and check the paired changes against a PR budget, follow [Wallet performance qualification](wallet-performance-qualification.md).
-
-Use `scripts/run-benchmark-campaign.py` to run the same cases against two
-prepared targets. It runs the existing benchmark commands in alternating
-before/after order and saves their raw reports. Build the clients first, and
-start the targets with equivalent data, resource limits, and cache preparation.
-Pin the workload to the same network, dataset, and height window. Record each
-server's revision or image digest, serving settings, and cache preparation in
-the campaign. The runner records client affinity and executable hashes.
-
-For example, save this campaign as `wallet-campaign.json`. Set the binary
-paths, endpoint addresses, revisions, and height window for your targets. This
-example assumes both Testnet endpoints serve the same history through height
-4,600,000. The two cases measure closed-loop block streaming and a classic SDK
-sync. Both use four clients.
-
-```json
-{
-  "environment": {"network": "zcash-testnet", "transport": "loopback h2c"},
-  "arms": {
-    "before": {"endpoint": "http://127.0.0.1:9067", "cbb_endpoint": "before=http://127.0.0.1:9067", "revision": "BASELINE_SHA"},
-    "after": {"endpoint": "http://127.0.0.1:9167", "cbb_endpoint": "after=http://127.0.0.1:9167", "revision": "CANDIDATE_SHA"}
-  },
-  "cases": {
-    "cbb-range": {
-      "command": ["cbb", "--endpoint", "{cbb_endpoint}", "--concurrency", "4", "--steps", "10", "--chunk", "100", "--start-height", "4598000", "--tree-every", "0", "--warmup", "0", "--json"],
-      "expect": {"/0/total_requests": 40, "/0/errors": 0}
-    },
-    "classic-sdk": {
-      "command": ["zinder-bench", "lightwalletd-wallet-load", "--endpoint", "{endpoint}", "--workload", "classic-sdk", "--wallets", "4", "--from-height", "4580011", "--to-height", "4600000", "--report", "{report}"],
-      "expect": {"/wallets_completed": 4, "/wallets_failed": 0, "/incomplete_streams": 0},
-      "match": ["/server/chain_name", "/from_height", "/to_height", "/blocks_received", "/bytes_received"]
-    }
-  }
-}
-```
-
-```sh
-python3 scripts/run-benchmark-campaign.py wallet-campaign.json \
-  --output .tmp/wallet-campaign
-```
-
-Each command runs in your current directory. A whole argument such as
-`{endpoint}` takes its value from the current arm. Use `{report}` for tools
-that write their own JSON file. Otherwise the runner reads JSON from standard
-output. Pass `{scratch}` when the tool needs an unused path where it can
-create a scratch or secondary directory for each run. `expect` checks values
-against a known workload contract. `match` checks that values agree across
-the two reports in each pair. Both use JSON pointers. For a store case, check
-the fixture digest, read range, and output digest. For wallet comparisons
-where the expected payload differs, use block counts and the window for
-matching and compare payload sizes in the raw reports. To check the same
-value in every case and both arms, map report pointers to keys from the
-campaign’s `environment` object with `expect_from_environment`.
-
-Add fixture manifests or an explicit CBB tree-height list to the optional
-`inputs` array to record their hashes. Each case defaults to four repetitions
-in `AB`, `BA`, `BA`, `AB` order. Set `repeats` or `timeout_seconds` at the top
-level to override the defaults of four repetitions and 600 seconds per command.
-Use credentials configured outside the campaign because its arguments and
-reports are saved verbatim.
-
-Read `summary.json` for failed commands, missing reports, and mismatched
-fields. Failures preserve their logs and do not stop later pairs. Compare
-per-method latency, errors, and work completed from the raw reports. Interpret
-RPC, storage, and wallet scanner results in their own units. Use the
-dedicated [storage campaign validator](../../deploy/storage-benchmark.md)
-for the PostgreSQL qualification contract.
-
-#### Compare first-block and whole-wallet latency
-
-The [Slipstream and Vizor campaign](../../scripts/compact-range-campaign.example.json)
-runs 16 simulated wallets per endpoint over Testnet heights 4,624,102 through
-4,644,091. The benchmark reads the tip before and after the wallet workload.
-Each observation must match the height and hash pinned in `environment`.
-For a stacked change, build the baseline from the preceding PR head and the
-candidate from the new head. Bind both listeners to the same four physical
-cores and use separate cores for the client and writers.
-Hold the store contents, serving settings (including the 256 KiB opening),
-and build flags constant. Run each profile once on each endpoint to warm
-the caches, and exclude those runs from the comparison.
-Copy the example to `compact-range-campaign.json` and record the server
-revisions, binary hashes, fixture identity, and CPU sets in its `environment`
-object. Use the same `zinder-bench` binary with request-identity reporting
-for both endpoints. Put it on `PATH` and run the command on
-your reserved client cores (8–11 here).
-
-```sh
-taskset -c 8-11 python3 scripts/run-benchmark-campaign.py compact-range-campaign.json \
-  --output .tmp/compact-range
-```
-
-A successful run has eight pairs per profile, 319,840 blocks per endpoint
-in each pair, and matching delivered bytes. Both reports must also have the
-same `wallet_request_identity_sha256`. Each wallet contributes the ranges,
-transaction IDs, and tree states it requested, including repeated attempts.
-Wallets can run in any order. Moving a request between wallets can change
-their individual completion times, so the comparison checks how the work
-was distributed. Slipstream
-connection counts can vary between runs and must agree within each pair.
-After the runner exits successfully,
-calculate each pair's change in `GetBlockRange` first-message p99 and whole-wallet sync p99 separately.
-A positive difference means the candidate took longer.
-
-```python
-import json
-from collections import defaultdict
-from pathlib import Path
-from statistics import median
-
-output = Path(".tmp/compact-range")
-
-
-def read_report(run):
-    return json.loads((output / run["path"] / "report.json").read_text())
-
-
-changes = defaultdict(list)
-for pair in json.loads((output / "summary.json").read_text()):
-    before = read_report(pair["runs"]["baseline"])
-    after = read_report(pair["runs"]["candidate"])
-    first = [r["rpcs"]["GetBlockRange"]["first_message_seconds"]["p99"] for r in (before, after)]
-    sync = [r["wallet_sync_seconds"]["p99"] for r in (before, after)]
-    for metric, (old, new) in (("range first", first), ("wallet sync", sync)):
-        changes[pair["case"], metric].append(1000 * (new - old))
-for (profile, metric), samples in changes.items():
-    print(f"{profile} {metric}: {median(samples):+.2f} ms")
-```
+For paired reader comparisons, follow
+[Wallet performance qualification](wallet-performance-qualification.md) and
+run `scripts/run-benchmark-campaign.py` (see
+[`scripts/compact-range-campaign.example.json`](../../scripts/compact-range-campaign.example.json)
+for the 16-wallet Slipstream/Vizor campaign template and
+[`deploy/storage-benchmark.md`](../../deploy/storage-benchmark.md) for the
+PostgreSQL qualification validator).
 
 ### Canonical runtime tracer
 
@@ -2026,14 +1342,9 @@ Keep these claims apart, each with its own receipt:
 
 #### Measure a Zkool restore on a fixed fixture
 
-Build the Zkool evaluator and prepare a loopback lightwalletd fixture using
-the [pinned zcash-sync-evals workflow](https://github.com/craftsoldier/zcash-sync-evals/blob/f0928f9fcc2292ea6be6b406d67355108aa61177/.github/workflows/bench.yml).
-The workflow records the Zkool revision, corpus checksum, and served height
-for each window. The evaluator uses a public test seed and the Mainnet
-consensus rules for the frozen corpus.
-
-For the Sapling fixture, run the evaluator against the server capped at
-height 1,499,999. Use a scratch path that does not exist and whose parent does.
+Build the Zkool evaluator using the
+[pinned zcash-sync-evals workflow](https://github.com/craftsoldier/zcash-sync-evals/blob/f0928f9fcc2292ea6be6b406d67355108aa61177/.github/workflows/bench.yml),
+and run it against a server capped at height 1,499,999 with a fresh scratch path:
 
 ```sh
 python3 scripts/run-zkool-restore.py \
@@ -2044,15 +1355,9 @@ python3 scripts/run-zkool-restore.py \
   --scratch .tmp/zkool-restore
 ```
 
-The command saves the wallet database and evaluator logs under the scratch
-path. It prints JSON only after the evaluator reports the expected tip.
-`sync_seconds` measures the restore and synchronization, with database
-reporting outside the timed interval. The JSON records the evaluator SHA-256,
-which you can require with `--expected-sha256`. When comparing endpoints,
-verify that the final height, balances, note count, and history count agree
-before comparing timings. Record the evaluator revision and corpus checksum
-alongside the reports. This Sapling window exercises a restore with zero
-wallet activity.
+Pass `--expected-sha256` to pin the evaluator binary. Compare endpoints only
+when height, balances, note count, and history count agree; see
+`scripts/run-zkool-restore.py` for output fields.
 
 ## Failure interpretation
 
@@ -2213,35 +1518,16 @@ earlier height with an empty staging area. A later apply can reveal the hidden
 suffix again. Failed applies leave the published chain and staging area intact.
 Call `Reset` to clear a scenario if its staged inputs need replacement.
 
-- Stage serialized blocks as hex with `StageBlocksStream` and transactions
-  as raw bytes with `StageTransactionsStream`. The latter requires the
-  height of the block that will contain each transaction. For URL staging,
-  pass `--fixture-origin` for the HTTP(S) origin that serves the fixture
-  files, with one hex record per line. The server refuses other origins and
-  redirects.
-- Register fixtures with `AddTreeState`, `SetSubtreeRoots`, and
-  `AddAddressUtxo` after applying the relevant blocks. Reads hide entries
-  above the presented tip. Replacing or dropping a block removes the
-  fixtures from the orphaned range. Add replacements explicitly.
-- `SendTransaction` returns the accepted transaction ID as display-order
-  hexadecimal in `errorMessage`. Pending transactions have height zero in
-  `GetTransaction` and `GetMempoolStream`. A tip change closes open
-  `GetMempoolStream` calls. `GetIncomingTransactions` drains the capture
-  queue and returns each transaction with height `u64::MAX`. Set its height
-  to the destination block before staging it.
-  Start the server with `--reject-broadcasts` to test a wallet's send
-  failure path using a valid transaction.
-- For browser SDKs, add `--grpc-web-origin http://127.0.0.1:5173` or
-  the origin of the browser test page. Use gRPC-Web for wallet reads
-  and native gRPC from the test runner for client-streaming fixture setup.
-- Keep the listener on loopback where possible. Use
-  `--allow-non-loopback` only on an isolated runner network, such as for a
-  device emulator that needs a non-loopback bind. Any reachable client can
-  change the scenario or shut down the server. Call `Stop` during teardown
-  or let the process exit at its deadline.
-
-Darkside exercises wallet behavior against supplied fixtures. Use the live
-validator lanes to verify consensus and node compatibility.
+- Stage blocks/transactions with `StageBlocksStream` and
+  `StageTransactionsStream` (use `--fixture-origin` for URL staging), and add
+  `AddTreeState`, `SetSubtreeRoots`, and `AddAddressUtxo` after applying blocks.
+- `SendTransaction` returns the display-order txid in `errorMessage`; pending
+  txs have height 0 and tip changes close `GetMempoolStream`. Start with
+  `--reject-broadcasts` to exercise send failures, and
+  `--grpc-web-origin <origin>` for browser SDKs.
+- Keep the listener on loopback (use `--allow-non-loopback` only on an
+  isolated runner network); call `Stop` on teardown or let `--timeout-secs`
+  expire. Darkside tests fixture handling, not consensus or node compatibility.
 
 ## Disposable wallet Regtest fixtures
 
@@ -2291,63 +1577,17 @@ scripts/regtest-fixture.py status --project zinder-fixture-review-a
 scripts/regtest-fixture.py down --project zinder-fixture-review-a
 ```
 
-Choose an unused project name and port range for each run. Ports are loopback
-only: base + 32 is node RPC, + 2 is the native query listener, + 67 is lightwalletd,
-and + 5 and + 8 are the `zinder-index` and `zinder-serve` ops listeners. Each project owns distinct internal Compose networks and volumes. The node's
-peer listener binds container loopback; it has no published peer port. An owned
-Python TCP relay exposes only the selected loopback ports. On native Linux the
-relay connects to bridge addresses. On Docker Desktop it uses `docker exec` to
-connect from inside the fixture's internal network. Both modes accept up to 64
-active forwards. The shutdown listener has its own connection limit.
-Readiness verifies internal network isolation, absence of a default route, and
-an empty peer list.
-Two unused /28 subnets are selected from `10.253.0.0/16`, excluding existing
-Docker networks and, for direct bridge access, Linux host routes. Set `--subnet-pool` if that range conflicts
-with your host. This avoids consuming Docker's large default address pools.
-Do not attach unrelated containers to these fixture networks. The unauthenticated RPC can mine only this project's
-fresh Regtest chain.
-
-The default node config and mining helper exercise the CI schedule through NU7
-and its shielded prefix. Use `--node-config <Regtest TOML>` for a client release's
-consensus schedule. The checked-in `deploy/zebra/regtest-nu6-at-one.toml` activates
-through NU6.3 at height 1, matching the demonstrated Zingo nakednet release.
-`deploy/zebra/regtest-ironwood-at-250.toml` delays NU6.3 to 250, matching the
-Zkool release evaluator; pass `--tip 260`. Both leave NU7 unset. Custom configs
-use transparent `generate` mining; they do not assert the default helper's
-three-pool shielded prefix. Schedule selection belongs to the fixture config,
-not wallet names in server runtime. Client adapters still own their wallet's
-funding and lifecycle transactions.
-
-Pass `--raw-blob-policy all` for Zallet full-block serving. Every canonical
-reader receives the same retention admission expectation. Use a new fixture
-when changing retention. To test a built or extracted unified `bin/zinder`
-executable with an existing runtime image, add `--bin-dir /absolute/candidate/bin`.
-The fixture mounts a copy at `/usr/local/bin/zinder` and records its SHA-256
-digest. Both `zinder-index` and `zinder-serve` run that copy as the release
-user (`10001:10001`). Both `/healthz` revisions must match `--revision`.
-This check establishes executable identity, not release signature provenance.
-Verify downloaded archives or images through the release workflow separately.
-
-The fixture verifies the node reached the requested tip before starting Zinder.
-It waits for `zinder-index` to build its stores before starting the readers.
-The command prints the absolute `ready.json` path only after both `zinder-index`
-and `zinder-serve` `/readyz` responses reach the node tip. The receipt includes the actual node activation
-map, complete health capabilities and versions, candidate commit, image IDs,
-optional binary hashes, endpoints, retention, chain hash, and observation time.
-`mine` and `status` refresh it; a failed refresh removes stale readiness.
-Startup also saves `ready.initial.json` once. Pin that immutable receipt's SHA256
-as a lifecycle harness input. Keep the changing `ready.json` outside pinned
-inputs, because mining and status refresh it. Readiness does
-not certify a wallet lifecycle.
-
-Startup failure or interruption tears down this project's relay, containers,
-networks, and volumes. A random ownership label prevents stale state directories
-from controlling a newer instance that reuses the same Compose project name.
-`down` removes those resources and readiness but keeps local
-configuration and identity files for inspection. A stopped project directory
-cannot be reused accidentally: select a new name, or remove that specific
-stopped directory under `.tmp/regtest-fixtures/` before a fresh run. Never use
-another campaign's project name, store, or ports.
+Ports are loopback-only: base + 32 (node RPC), + 2 (native query), + 67
+(lightwalletd), and + 5 / + 8 (`zinder-index` / `zinder-serve` ops). Each
+project runs isolated internal Compose networks (`--subnet-pool` overrides
+`10.253.0.0/16`). Pass `--node-config <Regtest TOML>` for an alternate
+activation schedule (`regtest-ironwood-at-250.toml` needs `--tip 260`),
+`--raw-blob-policy all` for Zallet full-block serving, and `--bin-dir <dir>`
+to mount a candidate `bin/zinder` as `10001:10001`. Startup saves immutable
+`ready.initial.json` once for pinning alongside the mutable `ready.json`;
+`down` removes resources while retaining identity files, and stopped project
+directories under `.tmp/regtest-fixtures/` are never silently reused. See
+`scripts/regtest-fixture.py` for relay, isolation, and cleanup mechanics.
 
 Exercise setup, following, concurrent schedules, full-block capability, a fresh
 repeat, failed-start cleanup, and project-name reuse protection with:
@@ -2365,67 +1605,31 @@ python3 -m unittest scripts/test-regtest-fixture.py
 
 ## Test private transparent recovery and transaction display
 
-Run this Linux check from the repository root with Git, Rust build
-prerequisites, Python 3.11.4 or later, Docker Compose, Bash, curl, jq,
-iproute2, and a local Docker daemon. The first run may download Rust
-dependencies and the pinned container images.
+Requires Linux, Git, Rust build prerequisites, Python 3.11.4+, Docker Compose,
+Bash, `curl`, `jq`, `iproute2`, and Docker. Pass `--image` with `--revision`
+to test a candidate image serving `ChainIndex` (contract revision 1+),
+`--port-base` if default ports are busy, or `--output` for a new report path:
 
 ```bash
 python3 scripts/wallet-clients/private-lookup/regtest.py
 ```
 
-The runner prepares the wallet client and builds Zinder from the same
-checkout as the publisher. It runs Zinder in a pinned Debian image and
-records the Git revision and binary digest. To check a candidate Zinder
-image, pass `--image` with its full `--revision`. The candidate must serve
-`ChainIndex` at native contract revision 1 or later.
-
-The runner starts an isolated Regtest node, Zinder, the publisher, and a
-wallet process. It removes the fixture and wallet data at exit. Use
-`--port-base` if the default ports are busy.
-
-The wallet requests shielded compact blocks through lightwalletd and
-recovers transparent history and selected transaction details through the
-local private information retrieval (PIR) publisher. The check rejects
-ordinary address or transaction RPCs during private recovery. The report in
-`.tmp/` records expected ledger state, wallet attempts, publisher generations,
-and listener counts. Pass `--output` to choose a new report path.
-
-The check exercises the 10,000-record display floor, a spend that arrives
-while publication is one block behind, wallet catch-up, a fresh restore,
-publisher restart, source outage, and a replacement branch. It checks that
-incomplete or unavailable history does not expose a current balance and that
-recovered balances and selected display details match the Regtest node.
-It also withholds the mined spend's display record while keeping the
-remaining 10,000 records available. The same wallet must keep its balance
-and history, then show the spend's details when the record returns.
-
-This check uses synthetic funds on a disposable Regtest chain. The result
-covers the wallet engine, local publisher, and recorded Zinder build.
-Testnet support, production operation, and released wallets need separate
-checks.
+The runner exercises shielded compact sync alongside PIR transparent recovery
+and display on a disposable Regtest chain (10,000-record floor, lag, restore,
+restart, outage, reorg, and withheld display records). It does not cover
+Testnet, production operation, or released wallets; see
+`scripts/wallet-clients/private-lookup/regtest.py` for assertions.
 
 ### Run the private lookup publisher independently
 
-Use this loopback service to test private information retrieval (PIR) for
-transparent history and transaction display. It follows the disposable
-Regtest chain, including recent blocks. It runs outside the release
-workspace and does not change the production coverage in
-[ADR-0026](../adrs/0026-private-information-retrieval-sidecar-boundary.md).
-
 Start the [disposable wallet Regtest fixture](#disposable-wallet-regtest-fixtures)
-with a Zinder build from this checkout and leave it running. The publisher
-uses `ChainIndex`, which requires native contract revision 1 or later.
-Use port base 42100 for the loopback addresses below.
-
-The publisher checks the writer's readiness and compares the native query
-endpoint's tip hash with the Regtest node's. After a replacement at the same
-height, the publisher stays unavailable until the hashes match.
-
-Before running Cargo, prepare the pinned `zakura-pir-client` 0.0.1-rc7
-archive. The helper verifies its digest and changes only the test copy's
-`rusqlite` dependency to 0.41 for
-[RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html).
+at port base 42100 (serving `ChainIndex` revision 1+). Prepare the pinned
+`zakura-pir-client` 0.0.1-rc7 archive (`prepare.py` also bumps the test copy's
+`rusqlite` to 0.41 for
+[RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html)),
+then run the publisher on loopback (`/healthz` and `/readyz` on
+`127.0.0.1:19090`). This stays outside the release workspace and
+[ADR-0026](../adrs/0026-private-information-retrieval-sidecar-boundary.md).
 
 ```bash
 python3 scripts/wallet-clients/private-lookup/prepare.py
@@ -2436,112 +1640,40 @@ cargo run --locked \
   --node-rpc 127.0.0.1:42132 --state .tmp/regtest-publisher.sqlite3
 ```
 
-The publisher reads compact blocks from Zinder, resolves spent outputs, and
-serves private history and transaction display on loopback. Check its
-`/healthz` and `/readyz` endpoints at `127.0.0.1:19090`. Give each fixture a
-separate state file and reuse it to resume after a stop. A reorganization
-across sealed history makes the publisher unavailable.
-
-This Regtest check covers transparent activity from height 11 through a tip
-of at most 24,000. Shielded-only transactions do not add display records.
-Below 10,000 display records, the wallet can recover history but skips
-transaction display. An unresolved input or missing mixed-transaction fee
-prevents publication. Stop the publisher with Ctrl+C and stop the fixture
-when finished.
-
 ### Add a local OHTTP relay
 
-Install `protoc`, then add `--ohttp` to the Regtest command to include
-compact sync through a local relay and gateway. The first run may also
-fetch the pinned relay source and container image.
+Install `protoc` and pass `--ohttp` to route compact sync through a local
+relay and gateway while PIR stays on the local publisher (does not establish
+public-network unlinkability or exact transaction-byte retrieval):
 
 ```bash
 python3 scripts/wallet-clients/private-lookup/regtest.py --ohttp
 ```
 
-The wallet client fetches the tip and compact ranges through the relay. The
-runner restores those responses into a fresh wallet and compares its ledger
-and display with direct sync. PIR requests still go to the local publisher.
-A relay-stop control checks that the next request fails. The relay uses
-local HTTP and short-lived keys under private fixture scratch. Cleanup removes
-the generated services and keys.
-
-This checks local request routing with one operator. It does not establish
-public-network unlinkability, independent relay operation, retrieval of exact
-transaction bytes through PIR, or production performance.
-
 ### Replay a fixed public Testnet range
 
-Run the first command to capture and replay the sample. The second runs
-the same checks from the verified cache. Neither spends funds.
+Captures and replays heights 1,834,507–1,844,506 from
+`testnet.lwd.zfnd.org:443` in isolated containers (no funds spent; `--offline`
+reuses the verified cache). See
+`scripts/wallet-clients/private-lookup/testnet.py` for fixture checks and
+scope limits:
 
 ```bash
 python3 scripts/wallet-clients/private-lookup/testnet.py
 python3 scripts/wallet-clients/private-lookup/testnet.py --offline
 ```
 
-The capture reads heights 1,834,507 through 1,844,506 from
-`testnet.lwd.zfnd.org:443` using system TLS roots. It checks 10,000 linked
-blocks, 307 mixed transactions, and 36 earlier transactions used to resolve
-inputs against pinned digests. The publisher and wallet run in separate
-containers. Only the publisher receives transparent block data. The wallet
-uses shielded compact blocks and a local PIR connection. The runner checks
-balances and transaction details for six scripts. A seventh spends an
-output created before the sample. The wallet must report that spend as
-unresolved and withhold the balance. The report is saved under `.tmp/`.
-
-The runner calls `prepare.py` before building. The first run needs access
-to the Testnet endpoint, Rust dependencies, and the pinned
-runtime image. `--offline` requires the verified capture, build dependencies,
-and image to be cached. This sample covers a fixed historical range. It does
-not prove complete Testnet recovery, Mainnet behavior, or retrieval of exact
-transaction bytes through PIR.
-
 ### Follow live Testnet tips
 
-Run this command to check two higher Testnet tips after restarting the publisher.
+Checks two higher Testnet tips after restarting the publisher from its locked
+checkpoint at `.tmp/private-lookup-testnet-live/publisher.sqlite` (no funds
+spent; wallet has no network access). See
+`scripts/wallet-clients/private-lookup/testnet.py` for gap-resume, outage, and
+reorg assertions:
 
 ```bash
 python3 scripts/wallet-clients/private-lookup/testnet.py --follow 2
 ```
-
-The host publisher and wallet scanner connect to
-`testnet.lwd.zfnd.org:443`. The wallet container has no network access and
-uses a local Unix socket for PIR. The publisher checkpoint remains in
-`.tmp/private-lookup-testnet-live/publisher.sqlite`. Only one run can use it
-at a time. The publisher verifies the checkpoint under an exclusive lock.
-A damaged or locked checkpoint stops the run.
-
-The publisher first holds one block before a known spend. An interruption
-can leave a database with no publication or with only that first publication.
-In either case, the next run repeats the one-block gap check. Only a later
-committed publication lets the runner skip it. The publisher then catches up
-to the tip. Each run starts a fresh shielded wallet scan, checks an outage,
-and restarts the publisher from its checkpoint.
-
-After restart, `--follow 2` waits for two publications at higher heights.
-The wallet scan and publisher must agree on each block hash. Each requested
-new tip must arrive within 15 minutes. The report records publications,
-wallet scans, source reads, and outage results. Each publication records
-the height restored at startup in `checkpoint`, or `null` for a fresh start. Check
-`resumed_from_checkpoint` to see whether the run skipped the initial
-one-block gap.
-
-The runner checks every wallet's request counts before retrying. An
-identifying request, a missing report, or a failed probe ends the run.
-If the publisher changes during an outage or an anchor conflict, the
-runner saves each wallet's status and counts under `superseded` and
-tries the new publication. A scan on a different branch needs a replacement
-that rebuilt the disputed height within two publisher polls. An ordinary
-tip advance cannot explain a different hash at an earlier height.
-
-This covers six fixed scripts and their known events from the pinned parent
-at height 4,723,999 through observed tips. Live recovery keeps script events
-when the compact values cannot distinguish a ZIP 233 removal from a
-post-quantum transfer. Those transactions have no display summary. A
-reorganization across sealed history makes publication unavailable. The
-check does not establish complete Testnet wallet coverage, Mainnet behavior,
-exact transaction-byte retrieval, or production operation.
 
 ## Gate a real wallet lifecycle
 
@@ -2601,61 +1733,12 @@ python3 scripts/run-wallet-lifecycle.py \
   --output .tmp/wallet-lifecycle-evidence
 ```
 
-Start from [the schema v2 manifest example](../../scripts/wallet-lifecycle.example.json).
-Replace its paths, SHA-256 pins, endpoint, and adapter arguments. The example
-cannot certify without real inputs and an adapter. Run
-`python3 scripts/test-wallet-lifecycle.py` for isolated runner contract checks.
-Those checks use a test adapter; they do not qualify a real wallet.
-
-The manifest contains `schema_version: 2`, positive `timeout_seconds` per child,
-and nonempty named `cases`. Each case identifies `wallet`, `version`, `variant`,
-`network`, `implementation` (`app`, `engine`, or `simulated-profile`), `interface`
-(`lightwalletd` or `native-wallet-query`), `endpoint`, and boolean
-`require_no_fallback`. Use separate cases for Zkool `internal-enabled` and
-`external-only`, and for each wallet/version/network/endpoint you intend to
-qualify. The gate cannot infer a wallet omitted from the manifest.
-
-`client` contains an absolute executable `path` and `sha256`. `inputs` maps
-absolute file paths to required SHA-256 digests. Pin the client, adapter
-executable, interpreted adapter source, configuration, activation schedule,
-fixture identity, and patches. For a Python adapter, pin both interpreter and
-script. Record exact service image digests, source commits, node schedule,
-fixture height/hash, and configuration in the pinned fixture manifest. Pin an
-immutable readiness snapshot, such as the fixture operator's `ready.initial.json`;
-exclude mutable `ready.json` and wallet/node stores. The runner verifies inputs
-before and after the case and before each command. Missing or mismatched pins
-block execution. Hashes identify supplied inputs; reviewed adapter source and
-its receipts must show that the real client used them.
-
-`steps` maps these ordered names to commands: `bootstrap`, `restore`,
-`transparent-discovery`, `shielded-discovery`, `send`, `pending`, `mined`,
-`scanned`, `restart`, and `resume`. Commands are argv arrays. Whole arguments
-`{report}`, `{scratch}`, and `{endpoint}` expand to a fresh JSON report path, a
-shared private case directory, and the endpoint. Every command must receive
-`{report}` and have a nonempty `expect` map of JSON pointers to domain results.
-A counting-only command cannot qualify. Keep the persisted wallet in `{scratch}`
-across the lifecycle, and use a separate new database for restore.
-
-A single-process suite may execute once in `prepare` and save individual
-observations in `{scratch}` for ordered readers to export. Pin its source and
-record actual suite execution order in the fixture manifest. Reader order does
-not establish the order of wallet operations. A funded restore may occur after
-funding in that suite, provided it recovers existing activity into a genuinely
-new, independent wallet database.
-
-Every completed report contains `status: "completed"`, the exact `endpoint`,
-boolean `fallback_used`, `assertions_enabled: true`, and
-`assertion_mode: "always-on"`, plus domain fields. Always-on checks use explicit
-failure paths, such as Python `if`/`raise`, that survive interpreter optimization.
-Python `assert` alone is insufficient. An adapter may reject `-O`, but adapters
-using explicit checks can run safely with it. A compiled adapter keeps its
-checks enabled in the build it measures. These declarations are part of the pinned
-adapter contract; the runner cannot establish real observations from an
-unreviewed program that fabricates reports.
-
-The following typed objects are required in v2 reports. All fingerprints are
-64 lowercase hexadecimal SHA-256 characters; raw keys, seeds, transactions,
-and authorization material must never appear in them or in report identifiers.
+Start from [the schema v2 manifest example](../../scripts/wallet-lifecycle.example.json)
+(replace paths, SHA-256 pins, endpoint, and adapter arguments) and run
+`python3 scripts/test-wallet-lifecycle.py` for isolated contract checks.
+Every lifecycle step must produce sanitized, always-on typed evidence (no raw
+keys, seeds, transactions, or credentials in argv, manifests, or reports;
+fingerprints are `sha256(bytes.fromhex(display_txid))`):
 
 | Step | Required typed evidence |
 | --- | --- |
@@ -2663,139 +1746,25 @@ and authorization material must never appear in them or in report identifiers.
 | `pending` | `transaction` with the same fingerprint and `observation: "wallet-pending"` |
 | `mined` | `transaction` with the same fingerprint, `observation: "canonical-mined"`, and positive u32 `mined_height` |
 | `scanned` | `transaction` with the same fingerprint, `observation: "wallet-scanned"`, and the same `mined_height` |
-| `restore` | `restore` with the independent database, wallet, and activity fields below |
-| `restart` | `restart_scope` matching the case; process evidence fields below when `process-restart` |
+| `restore` | `restore` with `fresh_database: true`, positive `restored_activity_count`, distinct database fingerprints, and matching wallet/activity fingerprints |
+| `restart` | `restart_scope` matching the case; distinct positive PIDs and non-regressing heights when `process-restart` |
 | `resume` | `progress` with u32 `before_height`, greater u32 `after_height`, and `new_block_mined_after_restart: true` |
 
-Compute the transaction fingerprint as SHA-256 of the 32 bytes decoded from the
-canonical RPC display transaction ID: `sha256(bytes.fromhex(display_txid))`.
-Normalize a wallet's byte order to that display form first. This fingerprint is
-not a hash of the full transaction. Obtain each stage independently from the
-send outcome, selected wallet pending record, canonical mined response, and
-selected scanned wallet record. Node mempool evidence alone cannot establish
-wallet pending observation. All four fingerprints and both mined heights must
-agree; sanitized linkage is retained in the receipts.
-
-The `restore` object contains `fresh_database: true`, positive integer
-`restored_activity_count`, and these fingerprint pairs:
-
-- `source_database_fingerprint_sha256` and `restored_database_fingerprint_sha256`
-  must differ. Hash canonical database paths or independent database identifiers.
-- `source_wallet_fingerprint_sha256` and `restored_wallet_fingerprint_sha256`
-  must agree. Use stable public account/address identity, never a seed or secret.
-- `source_activity_fingerprint_sha256` and `restored_activity_fingerprint_sha256`
-  must agree. Use the transaction fingerprint of known preexisting wallet activity.
-
-An empty restore or reopening the existing database does not satisfy restore.
-The known restored activity may precede the primary send tested later.
-
-`restart_scope` is `process-restart`, `wallet-reopen`, or `unspecified` (default).
-The completed restart report must repeat it. For `process-restart`, its `restart`
-object contains distinct positive `before_process_id` and `after_process_id`,
-and u32 `before_height` and `after_height` with no regression. These identify the
-old wallet process and a different process reopening its persisted wallet.
-Reopening at the same height is sufficient; a new block need not be scanned
-until resume. `resume.progress.before_height` must be at least the reopened
-height, and `after_height` must show actual progress on a block mined after
-restart. Neither a same-process reopen nor resuming without new progress grants
-process-restart lifecycle qualification.
-
-Record endpoint observations in `endpoint_evidence` with `scope`
-(`configured`, `process-trace`, or `local-only`), boolean `target_connected`, nonnegative integer
-`unexpected_connections`, and, for a process trace, `trace_fingerprint_sha256`.
-`local-only` means the operation made no Internet socket connection. Set
-`target_connected: false` and `unexpected_connections: 0`; it never supplies a
-positive connection observation. For example, an offline wallet list, local
-confirmation lookup, or database reopen can use this scope. Missing endpoint
-metadata also supplies no positive connection. A case needs at least one
-explicit `target_connected: true` observation from a wallet lifecycle step to
-qualify its target; fixture preparation or cleanup traffic cannot supply it.
-Mixed online and local steps can qualify, while an entirely offline case cannot.
-
-Retain a sanitized trace artifact matching that digest. Distinguish client
-traffic from control-node mining connections in the reviewed adapter. Configured
-endpoint evidence cannot establish the separate process-trace claim. That
-claim requires a trace digest for every step, including a socketless trace for
-local-only operations, and at least one observed target connection. A case
-cannot qualify its target if fallback is allowed, observed, or contradicted by
-unexpected trace connections. `require_no_fallback` must be true.
-
-Other report statuses are `skipped`, `blocked`, `unsupported`, and `no-evidence`;
-incomplete reports may add a non-sensitive identifier `reason_code`. Nonzero
-exits, timeouts, missing reports, and failed checks become `failed`. Missing
-steps become `no-evidence`, and later steps become `blocked`.
-
-Optional `prepare` and `cleanup` use the same command/report/check contract.
-Preparation can call the deployment runner for an isolated fixture. Cleanup runs
-after partial preparation or execution; it is skipped if no pinned command was
-entered. It must tolerate partial state and touch only case-owned resources.
-By default cleanup verifies every case input. If teardown can run independently,
-set `cleanup.input_paths` to the case input paths it needs, including any files
-the teardown program reads indirectly. The runner also checks its executable
-and pinned paths passed as command arguments. This lets teardown run if an
-unrelated input changes. Qualification checks every case input before and after
-cleanup, and an input change fails the case.
-Reuse deployment runners and `scripts/mine-live-regtest.sh`; do not stop shared
-processes by executable name. Process-group timeouts reuse the benchmark runner.
-SIGINT and SIGTERM trigger bounded cleanup. Independently daemonized services
-require explicit cleanup. Sends and mining are never retried automatically.
-
-V2 `certified` requires all steps and cleanup to complete, a real app or engine,
-linked primary transaction evidence, independent populated restore, target
-endpoint policy, different-process reopen, and post-restart progress. Case
-receipts expose `workflow_completed`, `transaction_linkage_certified`,
-`restore_certified`, `process_restart_certified`, `wallet_reopen_certified`,
-`resume_progress_certified`, `target_endpoint_certified`, and
-`endpoint_trace_certified` separately. `target_connection_observed` records
-whether any lifecycle step explicitly observed the target connection. A receipt
-without this field set to true does not independently establish that connection
-claim; retain its original runner digest and configured-versus-traced scope. `qualification_problems` names unmet flags.
-`endpoint_evidence_scope` is `configured`, `process-trace`, or `unqualified`.
-
-Schema v1 manifests remain accepted for workflow completeness, but cannot
-produce a qualification pass in this runner. Historical v1 receipts retain their
-original meaning and runner digest; do not reinterpret their `certified` field
-as the stronger v2 claim. The gate returns 0 only for complete v2 qualification,
-1 for incomplete qualification, 2 for invalid setup, and 130 on interruption.
-
-`summary.json` contains the case matrix, individual `receipt.json` files contain
-checks and sanitized typed observations, and `provenance.json` records schema,
-manifest and runner digests, source revision, and tracked diff digest. The named
-app or engine is the qualification scope; no mobile UI, platform build, or
-external certification follows from an engine run. General workflow completeness
-and simulated profiles remain separately visible.
-
-Keep credentials outside argv and manifests. Endpoint URLs omit userinfo, query
-strings, and fragments. The output directory is private. The runner discards
-child stdout/stderr, deletes raw reports and wallet scratch after cleanup, and
-retains only assertion names, pass/fail, hashes, heights, process IDs, and endpoint
-metadata. Adapters must not put secrets in identifiers or write sensitive files
-outside `{scratch}` and `{report}`. Review receipts before sharing them and retain
-the manifest privately to reproduce its digest. Historical sync-only evaluations
-and paired throughput campaigns remain separate evidence, using
-`scripts/run-zkool-restore.py` and `scripts/run-benchmark-campaign.py` respectively.
+Schema v1 manifests cannot produce a qualification pass in this runner.
+See `scripts/run-wallet-lifecycle.py` for the full schema-v2 field, trace,
+cleanup, receipt (`summary.json`, `receipt.json`, `provenance.json`), and exit
+code (`0` pass, `1` incomplete, `2` invalid setup, `130` interrupted) contract.
 
 ## Compare wallet correctness across releases
 
-The [wallet coverage baseline](../../scripts/wallet-clients/coverage-v0.22.0.json) records each wallet build, interface, fixture, action, observed RPCs, and wallet assertions. A successful restore can prove persisted history even when its receipt identifies only the endpoint. Field handling requires a wallet observation or an inspection of the pinned consumer. Keep native query and lightwalletd observations under their respective interfaces.
-
-Build the pinned Zingo CLI and Zkool example and generate the Python protobuf
-modules using the [client build instructions](../../scripts/wallet-clients/README.md#prerequisites).
-Use Linux with `strace`. Install the Python `toml` package in the same venv
-for the native ZIT driver and fixture commands. Set `release_tag` to the locally available selected
-release tag and `release_sha` to its peeled commit. Set `evidence` to a new
-private parent directory and `python_proto` to the generated modules.
-
-For the Testnet checks, serve an isolated, peerless copy of the Zebra, canonical,
-and wallet stores at the height and hash in the
-[fixture descriptor](../../scripts/wallet-clients/subtree-testnet.json).
-Use the selected release's ingest, projector, and lightwalletd binaries. Wait
-until all three report the fixture tip. Set `local_wallet_url` to that compat
-listener on IPv4 loopback. Each command verifies the running server commit and
-chain fence before starting. The public recovery vector has known historical
-activity in this window. Keep wallet databases and raw logs private.
-
-The reference Zkool engines have pinned executable digests. For a different build, pass `--client-version VERSION` from its source checkout to the interrupted-stream and reorg commands. Each receipt records the version alongside the executable digest.
+Compare against the
+[wallet coverage baseline](../../scripts/wallet-clients/coverage-v0.22.0.json)
+using the pinned builds from
+[client build instructions](../../scripts/wallet-clients/README.md#prerequisites)
+(Linux with `strace`, `toml` in the venv, `$release_tag`, `$release_sha`,
+`$evidence`, `$python_proto`, and a Testnet listener at
+[subtree-testnet.json](../../scripts/wallet-clients/subtree-testnet.json) as
+`$local_wallet_url`; pass `--client-version VERSION` for unpinned Zkool builds):
 
 ```bash
 release_sha=$(git rev-parse "$release_tag^{commit}")
@@ -2810,20 +1779,10 @@ export PYTHONPATH="$python_proto"
   --output "$evidence/interrupted"
 ```
 
-The first case restores the same wallet into fresh databases and changes only the
-completion block hash byte order. Separate controls exercise one-row pagination
-and the wallet's error path for an invalid Sapling root. The second case ends a
-compact-block stream after 64 delivered blocks, reopens the same Zkool database
-in a fresh process, and compares its final transaction history, notes, and pool
-balances with an uninterrupted restore. Both cases observe the wallet process's
-connections. The Zkool example exposes `testnet-read sync`, `resume`, and
-`report` for this check.
-
-To test wallet-visible rollback, use disposable Regtest images and matching
-release binaries. The runner creates an isolated fixture, mines an owned
-Ironwood coinbase on each side of the fork point, invalidates the later block,
-and follows the replacement chain through another process restart. It verifies
-the surviving transaction and the removal of the orphan's note and balance.
+Run the disposable Regtest rollback check and native Zallet stale-view recovery
+check (ZIT driver from `zcash/integration-tests` at
+`485e7616f75b176ace08ac359cfd56d40dab951c`; v0.22.0 baseline used Zallet
+`32488c5554e5e0275c3313b2fc06c00e6780746a`):
 
 ```bash
 "$client_venv/bin/python" scripts/wallet-clients/reorg-zkool.py \
@@ -2831,19 +1790,6 @@ the surviving transaction and the removal of the orphan's note and balance.
   --images "$fixture_images" --bin-dir "$release_bin_dir" \
   --revision "$release_sha" --proto-dir "$python_proto" \
   --port-base 48100 --output "$evidence/reorg"
-```
-
-For native stale-view recovery, build the ZIT external driver from
-`zcash/integration-tests` at `485e7616f75b176ace08ac359cfd56d40dab951c`
-against the selected Zallet checkout. The v0.22.0 baseline used Zallet
-`32488c5554e5e0275c3313b2fc06c00e6780746a`. Pin the resulting test executable
-and ordinary backend by SHA-256. The driver exposes a barrier before a native
-full-block read. The scenario changes the query epoch on its own disposable
-fixture, checks that the rejected read leaves scan work pending, then retries
-the entire range and verifies persisted canonical block hashes. The test
-harness triggers the retry.
-
-```bash
 zit_driver=$("$client_venv/bin/python" "$zit_root/qa/rpc-tests/build_zinder_driver.py" \
   --zallet-root "$zallet_root" --build-dir "$zit_build")
 "$client_venv/bin/python" scripts/wallet-clients/native-expiry.py \
@@ -2853,13 +1799,9 @@ zit_driver=$("$client_venv/bin/python" "$zit_root/qa/rpc-tests/build_zinder_driv
   --revision "$release_sha" --port-base 48300 --output "$evidence/native-expiry"
 ```
 
-Collect all eight schema-v2 lifecycle results using one `--lifecycle MANIFEST
-SUMMARY READY` argument per run. Supply fresh scenario receipts for the selected
-release. The comparator reports missing scenarios, lost calls, and lost wallet
-assertions. A focused rerun may legitimately report uncovered scenarios; review
-those lines before making a release-wide claim. To compare one family of
-scenarios, add `--scenario-prefix zkool-reorg-` to `compare`. Supply existing
-release-bound observations with repeated `--observations FILE` arguments.
+Aggregate the eight schema-v2 lifecycle runs (`--lifecycle MANIFEST SUMMARY
+READY` each) and the four checks above (see `scripts/wallet-clients/*.py` for
+assertion details and `--scenario-prefix` / `--observations`):
 
 ```bash
 python3 scripts/wallet-clients/coverage.py collect --release "$release_tag" \
@@ -2875,8 +1817,9 @@ python3 scripts/wallet-clients/coverage.py render "$evidence/coverage.json" > "$
 
 ## Verify a two-wallet payment and return
 
-For Vizor, zcash-devtool, and Zally, the [counterparty payment procedure](../../scripts/wallet-clients/payment-roles.md) checks the engine and Zingo in both payment roles, the return spend, and persisted balances. It also shows how to compare the eighteen role observations against a release baseline.
-
-Use the [Zingo and Zallet round-trip procedure](../../scripts/wallet-clients/roundtrip.md) to verify a transfer through lightwalletd and the native query listener on the same chain. The disposable Regtest case controls mining and compares outcomes across independent runs. The live Testnet case can fund one payer through Fauzec and observe the payment through the selected release. Keep its private wallet state for interruption recovery. The [payment recovery cases](../../scripts/wallet-clients/payment-recovery.md) exercise a stopped wallet, a shallow rollback, and a running native wallet reconnecting to its endpoint.
-
-For Zkool’s internal-enabled and external-only profiles and Cake Wallet’s software Zcash engine, run the [two-party payment campaign](../../scripts/wallet-clients/zkool-payment.md). Each profile uses its own NU6.3-at-250 chain and verifies a spend from a note received from Zallet.
+For Vizor, zcash-devtool, and Zally, use
+[payment-roles.md](../../scripts/wallet-clients/payment-roles.md). For Zingo
+and Zallet, use [roundtrip.md](../../scripts/wallet-clients/roundtrip.md) and
+[payment-recovery.md](../../scripts/wallet-clients/payment-recovery.md). For
+Zkool and Cake Wallet, use
+[zkool-payment.md](../../scripts/wallet-clients/zkool-payment.md).

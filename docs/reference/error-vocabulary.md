@@ -72,31 +72,14 @@ A `FollowBlocks` stream resolves forks on the server, so a reorg arrives as a `R
 
 `IndexerError::IncompatibleServer` has no wire reason. A handle from `RemoteChainIndex::connect_and_preflight` raises it when the server, or a replacement channel's server, lacks a required capability or speaks a contract revision older than the client supports. It lists every shortfall at once, and its policy is `OperatorActionRequired`.
 
-```rust
-use zinder_client::{IndexerError, RetryPolicy};
-
-match error.retry_policy() {
-    RetryPolicy::RetryWithBackoff => retry_with_backoff(),
-    RetryPolicy::RefreshChainEpoch => {
-        if let IndexerError::CompactRangeInterrupted { cause, .. } = &error
-            && cause.retry_policy() == RetryPolicy::RetryWithBackoff
-        {
-            back_off();
-        }
-        // A raw compact range keeps its sent blocks at or below
-        // `error.compact_range_settled_tip()` and reads the rest, or
-        // discards them all when it returns `None`.
-        restart_at_current_epoch();
-    }
-    RetryPolicy::RestartFromEarliestRetained => resubscribe_from_earliest(),
-    RetryPolicy::RefreshMempoolSnapshot => restart_mempool_snapshot(),
-    RetryPolicy::ClientError => fix_request(),
-    RetryPolicy::Resnapshot => rebuild_from_snapshot(),
-    _ => alert_operator(),
-}
-```
-
-`IndexerError::CompactRangeInterrupted` reports `RefreshChainEpoch` when its cause can be retried, even when the cause alone would report `RetryWithBackoff`: a range that sent blocks above its settled tip cannot safely retry the same pinned request, because that epoch can still serve a branch a reorg replaced while it is retained. Back off first when the cause asks for it. A terminal cause keeps its policy, such as `ClientError` for a broken stream contract; handle that nested contract error exactly as a bare `MalformedResponse` and keep none of the range's blocks, which is why `compact_range_settled_tip()` returns `None` for it. [Resume a range on one branch](../architecture/wallet-data-plane.md#resume-a-range-on-one-branch) gives the resume rule.
+For `RetryPolicy` dispatch examples in Rust, see
+[`crates/zinder-client/README.md`](../../crates/zinder-client/README.md) and
+`zinder_client::RetryPolicy`. Note that `IndexerError::CompactRangeInterrupted`
+reports `RefreshChainEpoch` when its cause is retryable (back off first when
+the cause asks for it, and keep only blocks at or below
+`error.compact_range_settled_tip()`); terminal causes keep their own policy
+with `None`. See
+[Resume a range on one branch](../architecture/wallet-data-plane.md#resume-a-range-on-one-branch).
 
 The client converts known reason strings to `ErrorReason` variants and keeps
 unknown ones as `ErrorReason::Unknown(String)`. For an unknown reason, it
@@ -146,7 +129,7 @@ with a `type` and `subject`.
 | `RESNAPSHOT_REQUIRED` | A `FollowBlocks` stream has no trusted point that reaches the caller's last block, for example after a reorg deeper than the displaced-block archive, or a settled block that left the chain. The stream fails with it at open or sends it as its last item, and no step was applied for it. Discard the followed state, rebuild it from a fresh snapshot, and follow again from the snapshot's height. Violation type `RESNAPSHOT_REQUIRED`, subject `checkpoint`. Client policy: `Resnapshot`. |
 | `MEMPOOL_EVENT_CURSOR_EXPIRED` | The event cursor is older than retained mempool events. The client reports `RefreshMempoolSnapshot`. |
 | `SNAPSHOT_PAGE_CURSOR_EXPIRED` | The snapshot page cursor is ahead of the writer’s applied events, or its pinned multi-page snapshot is no longer retained after the writer’s applied events moved on. Over PostgreSQL storage, it also means an entry was removed or replaced, or the writer started a new view, during the walk. The client reports `RefreshMempoolSnapshot`. |
-| `CHAIN_EPOCH_PIN_UNAVAILABLE` | The pinned epoch is no longer retained, or, for an `at_visible_tip` pin, no current or retained epoch of this reader has that visible tip height and hash. `ExplorerQuery` methods whose pin the wallet reader resolves return it for the same pins. `BlockTransactions` and the block-production methods return `EXPLORER_PRECONDITION_UNSATISFIED` instead ([Explorer epoch pins](../architecture/explorer-plane.md#epoch-pins)). A `TransparentAddressUnspentOutputs` or `FullBlocksInRange` stream can also end with it after sending items, when its serving pair is released or replaced; discard the partial result and read again at a newer epoch. A `CompactNullifiersInRange` stream ends with it after sending items when its epoch leaves retention; it sent only blocks of its header epoch, so resume it from the header's settled tip. A `CompactBlocksInRange` stream ends with it after sending items only when blocks above its header's settled tip changed, and its metadata then repeats that settled tip as `settled_tip_height` and `settled_tip_hash`. For either range, the settled tip is a settlement cutoff, not the last block sent: keep the sent blocks at or below it, discard the sent blocks above it, and read every requested height you did not keep at a newer epoch, as [Resume a range on one branch](../architecture/wallet-data-plane.md#resume-a-range-on-one-branch) describes. `zinder-client` reports a range that ends this way as `IndexerError::CompactRangeEpochUnavailable`. `MempoolSnapshot` and a mempool `Transaction` lookup return it while the writer's mempool has not yet caught up with a new tip ([Mempool](../architecture/wallet-data-plane.md#mempool)). Client policy: `RefreshChainEpoch`. |
+| `CHAIN_EPOCH_PIN_UNAVAILABLE` | The pinned epoch is retired or missing (`BlockTransactions` and block-production methods return `EXPLORER_PRECONDITION_UNSATISFIED`; see [Explorer epoch pins](../architecture/explorer-plane.md#epoch-pins)). Streaming reads that lose their epoch end early; for ranges, keep blocks at or below the `settled_tip_*` cutoff and re-read the rest ([Resume a range on one branch](../architecture/wallet-data-plane.md#resume-a-range-on-one-branch)). Also returned by `MempoolSnapshot` and mempool `Transaction` while the mempool trails a new tip. Client policy: `RefreshChainEpoch`. |
 | `SCHEMA_MISMATCH` | The store's schema does not match the running binary. |
 | `HISTORY_ANCHOR_UNAVAILABLE` | The anchor falls outside the selected view or its hash differs from the stored header. Check the trusted hash and whether the reader has caught up. The client treats this as `ClientError`. |
 | `SCHEMA_TOO_NEW` | A newer Zinder wrote the store. Rolling back is unsafe. |
@@ -156,7 +139,7 @@ with a `type` and `subject`.
 | `MATERIALIZED_VIEW_UNAVAILABLE` | A required wallet projection or explorer view is not configured. Violation subject: the capability. |
 | `ENDPOINT_CAPABILITY_UNAVAILABLE` | The endpoint lacks the required capability or cannot use it for the requested data. For example, an endpoint that advertises compact block witnesses can still encounter an [unsupported transaction version](../architecture/wallet-data-plane.md#compact-witness-encoding). The violation subject names the capability. |
 | `DEPENDENCY_NOT_CONFIGURED` | An explorer request needs a dependency that is not configured: the canonical store, a materialized view, or a wallet query endpoint. Waiting never clears it. |
-| `NODE_CAPABILITY_MISSING` | The node lacks a capability the request needs: broadcast, or a read forwarded to a node that cannot answer it, such as an address lookup on a node without transparent address indexes. Retrying the same node never clears it. A forwarded lightwalletd lookup naming a script address, alone or with post-quantum addresses, also returns this reason when the node cannot read an address. Two [post-quantum lookups](lightwalletd-compatibility.md#post-quantum-addresses) return `UNIMPLEMENTED` instead: any lookup naming a valid post-quantum address while `pqTransparentSupport` is false, whatever else it names, and a forwarded lookup naming only post-quantum addresses when the node cannot read one. |
+| `NODE_CAPABILITY_MISSING` | The node lacks broadcast or a required forwarded-read capability (such as transparent address indexes); retrying never clears it. For `UNIMPLEMENTED` post-quantum cases, see [Post-quantum addresses](lightwalletd-compatibility.md#post-quantum-addresses). |
 | `EXPLORER_PRECONDITION_UNSATISFIED` | An explorer read cannot serve the requested transaction or block state. It includes an epoch pin that `BlockTransactions` or a block-production method cannot serve, and a `BlockDetail` hash whose block the views have replaced or not yet applied at the epoch the read resolved ([Explorer epoch pins](../architecture/explorer-plane.md#epoch-pins)). |
 | `CANONICAL_HISTORY_UNAVAILABLE` | The store's history starts at a checkpoint, so a transaction lookup, `TransparentOutpointSpendStatus` miss, or transparent address history range reaching below the checkpoint cannot prove an absence or complete history. An unpinned transaction lookup checks the live mempool first. Metadata: `first_available_height`. Client policy: `OperatorActionRequired`. A store with complete history answers with a proven absence instead. |
 
@@ -218,9 +201,9 @@ which is `OperatorActionRequired`.
 | `TRANSACTION_BODY_UNAVAILABLE` | The store locates a mined transaction it keeps no body for, and the node that supplies omitted bodies did not return it: a pruned node no longer stores it, or the node has not reached or no longer holds the block. `ChainIndex.Transaction` and lightwalletd `GetTransaction` both return it; a `ChainIndex.Transaction` request that sets `status_only` never does, and answers with the mined location instead. Lightwalletd `GetTransaction` also returns it with retry pushback when the body read exceeds its deadline after resolving the canonical location. On a store that only pruned nodes back, a pruned body stays unavailable until ingest and the reader use an archive node. |
 | `SERVED_TIP_MISMATCH` | A forwarded transparent UTXO or balance lookup in light-wallet serving answered at a different tip than the reader's served tip, or consecutive UTXO pages disagreed at that tip. Lightwalletd tree-state reads also return this reason when the pinned epoch becomes unavailable. Retry after the delay in [retry pushback](#retry-pushback). |
 | `SERVED_VIEW_CHANGED` | A light-wallet broadcast was refused before Zinder sent it, because the served chain view kept changing while Zinder verified its node. Resending is safe because this call made no submission. The response carries `grpc-retry-pushback-ms: 250`. Lightwalletd `SendTransaction` returns the same reason. A failure after Zinder sent the transaction keeps its node reason, such as `NODE_UNAVAILABLE`, because the node may hold the transaction. |
-| `STORAGE_UNAVAILABLE` | Local storage cannot serve the request. Tree-state replay returns this reason when a required checkpoint or retained header is missing, block linkage fails, or the commitments do not reach the recorded tree sizes. Both engines return this reason when a completed subtree root is missing within the store's coverage. PostgreSQL also returns it when the completing block's header is missing. A compact block range returns it when a live block inside retained history is missing. Native query forwards this reason for mempool reads, value-pool reads, and stream establishment when the writer’s store owner stalls or stops. The writer reserves up to one second of the caller’s deadline to return the refusal. Reads without a deadline and owner writes retain the 60-second bound. |
+| `STORAGE_UNAVAILABLE` | Local storage cannot serve the request (missing checkpoint, header, subtree root, or live block; or stalled/stopped writer store owner). The writer reserves up to 1 s of a caller deadline to return this refusal. |
 | `UPSTREAM_UNREACHABLE` | A configured federated endpoint, such as the explorer's wallet query endpoint or native query's ingest control, is temporarily unreachable. |
-| `SERVICE_NOT_READY` | The process is alive but not ready. Metadata: `readiness_cause`, a label from [Readiness](readiness.md#readiness-causes). With `canonical_store_damaged`, retrying does not succeed until an operator rebuilds the canonical store. With `upgrade_not_decodable`, only the [requests whose answer depends on the chain tip](readiness.md#upgrade-not-decodable) fail. Their metadata adds `undecodable_height`, the first block ingest cannot decode, `consensus_branch_id`, the branch the node activates there as 8 lowercase hex digits, and, when ingest refused a transaction format or bundle rather than the branch, `transaction_version`, the refused transaction's version in decimal. The response carries `grpc-retry-pushback-ms: -1`, because retrying does not succeed until an operator upgrades Zinder or the node stops serving that block. |
+| `SERVICE_NOT_READY` | Alive but not ready. Metadata carries `readiness_cause` ([Readiness](readiness.md#readiness-causes)); `upgrade_not_decodable` adds `undecodable_height`, `consensus_branch_id`, optional `transaction_version`, and `grpc-retry-pushback-ms: -1` ([Upgrade not decodable](readiness.md#upgrade-not-decodable)). |
 | `NO_VISIBLE_CHAIN_EPOCH` | No chain epoch has been committed yet. |
 | `BROADCAST_BUDGET_EXHAUSTED` | The process is already broadcasting its 16 MiB budget of transaction bytes. Covers lightwalletd `SendTransaction` too. The broadcast never reached a node. |
 | `BLOCKING_TASK_FAILED` | An internal background task failed. |

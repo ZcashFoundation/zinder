@@ -29,26 +29,12 @@ records which configurations have been tested and which checks remain.
 
 1. **Use an external lightwalletd-gRPC gateway.** The supported OHTTP route
    runs from the wallet through an independent relay to a third-party gateway
-   that speaks lightwalletd gRPC, with `zinder-compat-lightwalletd` as the
+   that speaks lightwalletd gRPC, with `zinder-lightwalletd` as the
    gateway's backend. `zodl-ohttp` is the deployed example. `bin/zinder`
    holds no HPKE private keys, opens no decapsulation listener, and ships no
-   gateway. The route carries `CompactTxStreamer` only; native `WalletQuery`
+   gateway. The route carries `CompactTxStreamer` only; native `ChainIndex` and `WalletIndex`
    and gRPC-Web are not part of it.
-2. **Serve the gateway as a qualified backend.** A compat listener that a
-   gateway fronts meets this profile:
-   - It accepts cleartext HTTP/2 with prior knowledge (h2c) from the gateway
-     over a private network, because the gateway's upstream client does not
-     use TLS.
-   - It answers with uncompressed (`identity`) messages and `grpc-status` in
-     trailers, and it honors `grpc-timeout`.
-   - It answers every unary call, or fails it with a retryable status, within
-     the gateway's unary deadline (10 seconds in `zodl-ohttp`).
-   - It sends a stream's first message, and each next one, within the
-     gateway's idle bound (20 seconds), and ends the stream within the
-     gateway's total bound (80 seconds).
-   - Every reader instance the gateway can send a request to gives the same
-     answer at the same tip. The `GetLatestBlock` hash is byte-identical to
-     the `CompactBlock.hash` at that height.
+2. **Serve the gateway as a qualified backend.** Over a private network, speak cleartext HTTP/2 (h2c), send uncompressed (`identity`) responses with `grpc-status` in trailers, honor `grpc-timeout`, meet the gateway's 10 s unary / 20 s idle / 80 s total qualification targets, and return byte-identical `GetLatestBlock` and `CompactBlock.hash` values at the same tip across readers. Method-specific deadline exceptions live in [Use Zinder behind an OHTTP gateway](../runbooks/oblivious-http-gateway.md#stay-inside-the-gateways-deadlines).
 3. **Admit the gateway as one aggregator peer.** Every wallet behind a
    gateway arrives from the gateway's address, often over connections the
    gateway pools. A listener that serves a gateway applies only process-wide
@@ -57,56 +43,15 @@ records which configurations have been tested and which checks remain.
    none, because forwarding one would recreate the link the relay removes.
    [ADR-0007](0007-node-failure-recovery-and-transport-policy.md) decision 10
    owns the listener mechanism.
-4. **Bound server streams over chunked OHTTP.** Server streams, including
-   `GetBlockRange`, `GetBlockRangeNullifiers`, `GetSubtreeRoots`,
-   `GetAddressUtxosStream`, and `GetMempoolStream`, cross the gateway as
-   chunked OHTTP responses that the gateway seals and forwards as data
-   arrives.
-   - **Block count.** The gateway refuses a range whose span exceeds its cap
-     (10,000 blocks in `zodl-ohttp`) with `INVALID_ARGUMENT` before
-     forwarding it, and ZODL clients halve the span and retry.
-   - **Bytes.** Qualify only sealed responses below 256 MiB. Size wallet
-     ranges to include the cost of sealing. The size check in
-     `zodl-ohttp-client` 2.6.0 allows up to 269,484,032 sealed bytes
-     (257 MiB) and at most 64 KiB of plaintext per chunk.
-   - **Mempool.** `GetMempoolStream` crosses as a long poll that the gateway
-     ends on its own silence bounds or on a new block.
+4. **Bound server streams over chunked OHTTP.** The gateway enforces its range-span cap (10,000 blocks in `zodl-ohttp`; ZODL clients halve and retry). Qualify only sealed responses below 256 MiB (`zodl-ohttp-client` 2.6.0 allows up to 269,484,032 sealed bytes and 64 KiB plaintext chunks), sizing wallet ranges for sealing overhead. `GetMempoolStream` runs as a long poll ended by the gateway's silence bounds or a new block. See [OHTTP gateway profile](../reference/lightwalletd-compatibility.md#behind-an-oblivious-http-gateway).
 5. **Leave key publication and HPKE suites to the gateway.** Wallets obtain
    key configurations from the gateway in use, and Zinder publishes none.
    `GetLightdInfo` and `ServerInfo` carry no HPKE key configuration. The
    deployed gateway serves `application/ohttp-keys` at `GET /ohttp-configs`
    with `max-age` 300, alongside an Ed25519-signed envelope that clients pin.
    It uses `DHKEM(X25519, HKDF-SHA256)`, `HKDF-SHA256`, and `AES-128-GCM`.
-6. **Leave replay protection to the gateway.** The deployed gateway keeps the
-   digest of every Encapsulated Request for its replay window (600 seconds in
-   `zodl-ohttp`) in a store that survives gateway restarts, and it refuses
-   every request while that store is unavailable. It can hold writes,
-   `SendTransaction` included, until the digest has replicated. That wait is
-   off by default. The gateway can refuse inner requests outside a freshness
-   window. It never resends or hedges a `SendTransaction` that may have
-   reached Zinder. Zinder keeps no replay state of its own. Every compat
-   read is free of side effects, and a repeated `SendTransaction` returns
-   the duplicate outcome.
-7. **Keep request parameters apart from client addresses in logs.** Public
-   listeners (`zinder-query`, `zinder-compat-lightwalletd`, and
-   `zinder-explorer`) never log or retain a client address together with
-   request parameters. The rule applies to direct clients as well as to a
-   gateway peer.
-   - **Client addresses.** No log event, span attribute, or metric label
-     carries a client address, whether it is the TCP peer, the address a
-     PROXY preface names, or `x-zinder-client-address`. A listener keeps a
-     client address only in memory. Its receive-slot and block-range
-     admission entries for a client end when the client's last call ends.
-     The TCP peer or PROXY-preface address also stays in the connection's
-     transport metadata until the connection closes, so an idle keep-alive
-     connection holds it after its last call.
-   - **Request parameters.** Heights, ranges, transaction IDs, transparent
-     addresses and scripts, subtree indexes, and resume cursors never appear
-     in a metric label or in an event at `info` or above. They may appear in
-     `debug` and `trace` events, which carry no connection identifier.
-
-   [Client addresses and request parameters](../architecture/service-operations.md#client-addresses-and-request-parameters)
-   describes how the listeners apply the rule.
+6. **Leave replay protection to the gateway.** The gateway stores Encapsulated Request digests for its replay window (600 s in `zodl-ohttp`), fails closed when that store is unavailable, never hedges or resends writes (`SendTransaction`), and keeps optional write-replication and freshness settings in its own config ([Classify read-only methods](../runbooks/oblivious-http-gateway.md#classify-read-only-methods-at-the-gateway)). Zinder keeps no replay state; every read is side-effect-free and duplicate broadcasts return the duplicate outcome.
+7. **Keep request parameters apart from client addresses in logs.** Public listeners (`query`, `lightwalletd`, and `explorer-query`) never log or retain a client address together with request parameters, for direct clients or gateway peers. [Client addresses and request parameters](../architecture/service-operations.md#client-addresses-and-request-parameters) defines how listeners enforce this rule.
 8. **Interoperate with the deployed client if Zinder builds a gateway.** A
    gateway that Zinder ships, if one is ever built, interoperates with
    `zodl-ohttp-client` 2.6.0 through an independent relay. It uses the same
@@ -133,8 +78,8 @@ The `zodl-ohttp` citations are to
   The deployment fixtures admit only
   `POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/*` for the gateway host
   ([`mainnet.vars`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/gateway/tests/fixtures/characterisation/mainnet.vars#L6)),
-  so `WalletQuery` would need its own backend alias and operator policy.
-  Reopen if a supported wallet needs native `WalletQuery` through OHTTP.
+  so `ChainIndex` and `WalletIndex` would need their own backend alias and operator policy.
+  Reopen if a supported wallet needs native `ChainIndex` or `WalletIndex` through OHTTP.
 - Decision 1, key placement: Judgment. Keeping private keys at the gateway
   limits where they are held. Reopen if no independent gateway can front
   Zinder for a supported wallet.
@@ -165,9 +110,8 @@ The `zodl-ohttp` citations are to
   encoding, applies `grpc-timeout` on every public listener, and sends a
   range response's headers within the tip wait plus the 10-second slot wait
   ([`GetBlockRange`](../reference/lightwalletd-compatibility.md#getblockrange-and-getblockrangenullifiers)).
-  The [Mainnet range results](../reference/lightwalletd-compatibility.md#mainnet-range-results)
-  show that some dense ranges exceed the sealed byte limit before a
-  deadline expires. The client stops reading, so the time to complete the
+  Some dense Mainnet ranges exceed the sealed byte limit before a
+  deadline expires ([OHTTP gateway profile](../reference/lightwalletd-compatibility.md#behind-an-oblivious-http-gateway)). The client stops reading, so the time to complete the
   stream remains unknown. Reopen the deadlines if a response below the
   sealed byte target misses either deadline.
 - Decision 3: Judgment over an external constraint. With connection pooling
@@ -210,59 +154,9 @@ The `zodl-ohttp` citations are to
   and
   [`gateway/src/signing.rs`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/gateway/src/signing.rs#L29-L41).
   Reopen if a supported wallet expects key configuration from the backend.
-- Decision 6: External constraint for the gateway's model and Judgment for
-  Zinder's reliance on it. The replay store, its fail-closed rule, write
-  replication, and the freshness window are described in
-  [`docs/architecture.md`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/docs/architecture.md?plain=1#L164-L183).
-  The write replica wait, `replay_write_wait_replicas` in the `[settings]`
-  table of the gateway's host file, is 0 by default, with a 100 ms
-  `replay_write_wait_ms` timeout
-  ([`gateway/CONFIG.md`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/gateway/CONFIG.md?plain=1#L471-L472),
-  [`L736-L738`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/gateway/CONFIG.md?plain=1#L736-L738)).
-  With a replica count of 1 and no replay peers, the gateway waits for
-  one replica of its security Redis to acknowledge each write's digest.
-  If that wait expires, the gateway returns grpc-status 14 without sending
-  the write to the backend
-  ([`gateway/src/main.rs`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/gateway/src/main.rs#L2758-L2852)).
-  `read_routes` decides only which requests count as writes.
-  The freshness window is observed but not enforced by default, so an
-  Encapsulated Request is executable at most once only within the digest
-  window unless the operator enforces it. Zinder answers a repeated
-  broadcast with the duplicate outcome
-  ([`SendTransaction`](../reference/lightwalletd-compatibility.md#sendtransaction)).
-  Reopen if a request replayed through a gateway changes Zinder state beyond
-  a duplicate broadcast outcome.
-- Decision 7: Judgment. ZIP 318 describes an adversary that compromises the
-  light-wallet server and correlates a user's synchronization, attached to a
-  public IP address, with the wallet's choices
-  ([`zip-0318.md`](https://github.com/zcash/zips/blob/a389d2a7e6054b366d31db9362c8f04ca525daa5/zips/zip-0318.md?plain=1#L568-L576)),
-  and it lets a wallet broadcast through a server it does not sync from
-  ([`L884-L891`](https://github.com/zcash/zips/blob/a389d2a7e6054b366d31db9362c8f04ca525daa5/zips/zip-0318.md?plain=1#L884-L891)).
-  ZIP 307 requires that block streaming leak no per-address interest
-  ([`zip-0307.rst`](https://github.com/zcash/zips/blob/a389d2a7e6054b366d31db9362c8f04ca525daa5/zips/zip-0307.rst?plain=1#L65-L69)).
-  librustzcash plans uniformly sized, randomly ordered scan ranges to hide
-  request shape
-  ([librustzcash#1737](https://github.com/zcash/librustzcash/issues/1737)),
-  which an `info` log of request heights would undo. No ZIP states a server
-  logging rule. Listener tests capture every event, span, and metric of the
-  listener's threads, including a `wallet_rpc_completed` event for every
-  call, while a client drives the `CompactTxStreamer` methods and the
-  transparent and transaction `WalletQuery` methods, and a
-  `SendTransaction` sent alone on a new connection reaches the node. Reopen
-  if abuse handling needs per-client request logs; that need belongs at the
-  relay.
-- Decision 8: Judgment. A gateway with its own contract would serve no
-  deployed client. `zodl-ohttp-client` 2.6.0 is the client the Android,
-  iOS, and Slipstream profiles share
-  ([`client/Cargo.toml`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/client/Cargo.toml#L2-L3)).
-  The gateway limits Encapsulated Request bodies to 10 MiB
-  ([`gateway/CONFIG.md`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/gateway/CONFIG.md),
-  Encapsulated Request limits), the shared client crate pads requests to
-  fixed size classes
-  ([`docs/architecture.md`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/docs/architecture.md?plain=1#L322-L331)),
-  and Slipstream refuses plaintext chunks above 64 KiB
-  ([`core/CHANGELOG.md`](https://github.com/zodl-inc/slipstream/blob/245a2d2aa1f2bcd5d932d992eff759ad8efaf248/core/CHANGELOG.md),
-  0.5.0). Reopen if a supported wallet ships a different OHTTP client.
+- Decision 6: External constraint for the gateway model; judgment for Zinder's reliance on it. The replay store fails closed, `replay_write_wait_replicas` defaults to 0 (`replay_write_wait_ms` = 100 ms; see [Classify read-only methods](../runbooks/oblivious-http-gateway.md#classify-read-only-methods-at-the-gateway)), freshness is observed rather than enforced by default, and repeated broadcasts return the duplicate outcome ([`SendTransaction`](../reference/lightwalletd-compatibility.md#sendtransaction)). Citations: [`docs/architecture.md`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/docs/architecture.md?plain=1#L164-L183), [`gateway/CONFIG.md`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/gateway/CONFIG.md?plain=1#L471-L472), [`gateway/src/main.rs`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/gateway/src/main.rs#L2758-L2852). Reopen if a replayed request changes Zinder state beyond a duplicate broadcast outcome.
+- Decision 7: Judgment informed by [ZIP 318](https://github.com/zcash/zips/blob/a389d2a7e6054b366d31db9362c8f04ca525daa5/zips/zip-0318.md?plain=1#L568-L576), [ZIP 307](https://github.com/zcash/zips/blob/a389d2a7e6054b366d31db9362c8f04ca525daa5/zips/zip-0307.rst?plain=1#L65-L69), and [librustzcash#1737](https://github.com/zcash/librustzcash/issues/1737) (no ZIP states a server logging rule). Reopen if abuse handling needs per-client request logs; that belongs at the relay.
+- Decision 8: Judgment. `zodl-ohttp-client` 2.6.0 is shared across Android, iOS, and Slipstream ([`client/Cargo.toml`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/client/Cargo.toml#L2-L3)), with a 10 MiB padded request cap and 64 KiB plaintext response chunks ([`gateway/CONFIG.md`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/gateway/CONFIG.md), [`core/CHANGELOG.md`](https://github.com/zodl-inc/slipstream/blob/245a2d2aa1f2bcd5d932d992eff759ad8efaf248/core/CHANGELOG.md)). Reopen if a supported wallet ships a different OHTTP client.
 
 ## Consequences
 
@@ -275,7 +169,7 @@ The `zodl-ohttp` citations are to
   tokens, and capabilities, do not reach wallets on this route.
 - The compatibility listener's [unary response budget](../reference/lightwalletd-compatibility.md#rpc-wait-budgets)
   leaves time to return retryable refusals before the gateway's unary deadline.
-- Operators name the gateway in `compat.range_admission.trusted_aggregator_cidrs`
+- Operators name the gateway in `lightwalletd.range_admission.trusted_aggregator_cidrs`
   under [ADR-0007](0007-node-failure-recovery-and-transport-policy.md)
   decision 10, because neither the per-connection nor the `subnet` key fits a
   pooling gateway.

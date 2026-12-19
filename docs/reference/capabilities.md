@@ -59,39 +59,16 @@ minimum revision as well as specific capabilities. `zinder-query` and
 revision, so the runtimes of one deployment must share a revision; see
 [Upgrading the node](../runbooks/upgrading-the-node.md#before-you-start).
 
-In Rust, check the typed `Capability` instead of copying a string. A string
-the client does not know arrives as `Capability::Unknown`, so a newer server
-does not break an older client:
+In Rust (`zinder-client`), check typed `Capability` variants (unknown strings
+decode to `Capability::Unknown`), re-reading `Capability::TransactionBytes`
+per request; see [`crates/zinder-client/README.md`](../../crates/zinder-client/README.md)
+for examples. Use `info.has(...)` for strings without a typed variant
+(`chain.read.block_header_by_selector_v1`, `chain.read.compact_block_at_v1`,
+and `chain.read.latest_tree_state_checkpoint_v1`).
 
-```rust
-use zinder_client::{Capability, CapabilityDescriptor, ChainIndex};
-
-let info = index.server_info().await?;
-if info.supports(Capability::Broadcast) {
-    // The server can broadcast transactions.
-}
-```
-
-Check `Capability::TransactionBytes` (`chain.read.transaction_bytes_v1`) on
-the `ServerInfo` you fetch for each request:
-
-```rust
-// Per request: re-read ServerInfo, because this one can change while the server runs.
-if info.supports(Capability::TransactionBytes) {
-    // `Transaction` carries raw bytes for this request.
-}
-```
-
-These wallet strings have no typed variant and arrive as
-`Capability::Unknown`: `chain.read.block_header_by_selector_v1`,
-`chain.read.compact_block_at_v1`, and
-`chain.read.latest_tree_state_checkpoint_v1`. To check one, call
-`info.has("chain.read.compact_block_at_v1")` with the exact string.
-
-`IndexServerInfo.node` is a different list. It holds the capabilities that
-the first verified broadcast node reported, and it stays empty until a node
-passes verification. [ADR-0015](../adrs/0015-wallet-runtime-composition.md)
-records how a wallet runtime composes its capability set.
+`IndexServerInfo.node` is a separate list holding the capabilities reported by
+the first verified broadcast node. See
+[ADR-0015](../adrs/0015-wallet-runtime-composition.md).
 
 ## Capability list
 
@@ -249,58 +226,18 @@ PostgreSQL query serves `ChainIndex` alone and advertises no `wallet.*` string.
 | `wallet.read.transparent_outpoint_spend_status_v1` | `TransparentOutpointSpendStatus` | With `WalletIndex` |
 | `wallet.events.transparent_address_chain_v1` | `TransparentAddressChainEvents` | With `WalletIndex` |
 
-The live mempool is the writer's ingest control over RocksDB storage and
-the writer's mempool tables over PostgreSQL storage. `zinder-ingest` serves
-every mempool read through both, so the three live-mempool conditions hold in
-every deployment that runs `zinder-query`. The query reads which methods
-ingest control serves once, when it admits ingest control at startup. A query
-over PostgreSQL storage admits no ingest control, so it reads chain value pools
-from its own node instead. It advertises
-`chain.read.chain_value_pools_at_tip_v1` only when a `[node]` is configured.
-
-The `wallet.address.*` capabilities accept a post-quantum address
-as well as a script address, and their unspent outputs carry a post-quantum
-output's lock rather than a script; see
-[Transparent address data](../architecture/wallet-data-plane.md#transparent-address-data).
-
-Every lock hash is tagged, so a script's lock hash differs from the plain
-SHA-256 of its `scriptPubKey`. `chain.read.transaction_by_id_v1`,
-`chain.snapshot.mempool_v1`, and `chain.events.mempool_v1` carry tagged
-output lock hashes in mempool entries, and so do ingest control's
-`ingest.control.mempool_snapshot_v1`, `ingest.control.mempool_transaction_v1`,
-and `ingest.control.mempool_events_v1`.
-`wallet.read.transparent_outpoint_spend_status_v1` reports an `input_index`
-that can number a post-quantum input. The Explorer capabilities that carry
-lock hashes are listed under [Explorer capabilities](#explorer-capabilities).
-
-Broadcast is advertised as soon as a node endpoint is configured, before any
-endpoint is verified; see
-[Node source boundary](../architecture/node-source-boundary.md#capabilities)
-for verification.
-
-`BlockHeaderBySelector` returns the block identity, previous block hash,
-transaction Merkle root, raw commitment bytes, block time in Unix seconds,
-compact difficulty target, nonce, and version. Hashes and the Merkle root use
-lowercase hex in RPC byte order. Ordinary reads omit the Equihash solution.
-With `chain.read.consensus_header_v1`, set `include_consensus_header = true`
-to receive the complete consensus serialization, including the solution, in
-`block_header.consensus_header`. The SDK exposes `consensus_header_by_selector`.
-
-With `chain.read.history_proof_v1`, [verify a tree state](../architecture/wallet-data-plane.md#verify-a-historical-tree-state)
-against a later block whose hash you trust. The proof includes all required
-headers. You do not need a separate header lookup or a wallet projection.
-The `BLOCK_HEADERS` and `TREE_STATES` coverage classes alone do not imply
-proof support. The proof and both kinds of header response carry the
-coverage of their own epoch when the reader can state it.
-
-`chain.read.compact_block_witnesses_v1` adds evidence for an
-[authenticated shielded scan](../architecture/wallet-data-plane.md#authenticate-a-shielded-scan).
-Use `ChainIndex::authenticated_scan` with the `history-proofs` SDK feature.
-The endpoint must support visible-tip pins, history proofs, tree states,
-and shielded compact range filters. A store retaining only proofs still
-serves verified tree states. Stop the scan if the witness capability is
-missing. Even with this capability, Zinder cannot prove a [block with both
-shielded activity and a version 7 transaction](verified-scans.md#which-blocks-can-you-verify).
+The live mempool uses ingest control (RocksDB) or mempool tables (PostgreSQL);
+PostgreSQL `zinder-query` has no ingest control and reads chain value pools
+from its own `[node]`. `wallet.address.*` accepts post-quantum addresses and
+tagged lock hashes (see
+[Transparent address data](../architecture/wallet-data-plane.md#transparent-address-data)),
+and broadcast is advertised as soon as `[node]` is configured (before
+verification; see
+[Node source boundary](../architecture/node-source-boundary.md#capabilities)).
+For `BlockHeaderBySelector`, `HistoryProof`, and `CompactBlockWitnesses`
+semantics (including version 7 limits), see
+[Wallet data plane](../architecture/wallet-data-plane.md#verify-a-historical-tree-state)
+and [Verified scans](verified-scans.md#which-blocks-can-you-verify).
 
 ## Explorer capabilities
 
@@ -359,19 +296,9 @@ for `storage.path` is open.
 | `explorer.migration.cohorts_v1` | `MigrationCohorts` | Views and wallet query |
 | `explorer.migration.denominations_v1` | `MigrationDenominations` | Views and wallet query |
 
-These explorer capabilities are defined on the wire but a Zinder deployment never advertises them:
-
-- `explorer.fee.paid_distribution_v1`
-- `explorer.value_pool.balance_history_v1`
-- `explorer.mempool.event_counts_v1`
-
-`explorer.search_v1`, `explorer.transparent_address.activity_v1`,
-`explorer.transparent_address.deltas_v1`, `explorer.transparent_address.ranking_v1`,
-and `explorer.transaction.detail_v1` take and return tagged lock hashes and
-name post-quantum keys.
-
 [Explorer plane](../architecture/explorer-plane.md) describes what each
-explorer method returns.
+explorer method returns (the three capabilities marked "Unadvertised" above
+are defined on the wire but never advertised).
 
 ## Capabilities by preset
 
@@ -387,25 +314,8 @@ See [Features](../features.md#deployment-profiles) for what each preset stores.
 | `explorer` on `rocksdb` | The `chain.*` and `wallet.*` strings, plus the explorer strings whose conditions in [Explorer capabilities](#explorer-capabilities) hold. |
 | `explorer` on `postgres` | Only [explorer reads from the canonical store](integration-surfaces.md#explorer-and-analytics-backends). |
 
-A `ChainIndex`-only PostgreSQL deployment has no wallet projection, so it
-advertises no `wallet.*` string. When a PostgreSQL wallet store is configured,
-`zinder-query` mounts `WalletIndex` and advertises every `wallet.*` capability. It reads the live mempool from the writer's mempool tables,
-so it advertises the transaction and mempool strings as a RocksDB deployment
-does. It has no ingest control, so it reads chain value pools from its own
-node. With a `[node]`, it advertises `chain.read.chain_value_pools_at_tip_v1`,
-`chain.read.standard_fee_v1`, and `chain.broadcast.transaction_v1`.
-
-On RocksDB with `wallet` and `explorer`, a default store retains no raw blobs, and these
-presets then require a `[node]`. As a result:
-
-- `chain.read.standard_fee_v1` and `chain.broadcast.transaction_v1` are
-  advertised.
-- `chain.read.transaction_bytes_v1` needs that `[node]` to pass verification
-  and report archive storage.
-- `chain.read.full_block_at_v1` and `chain.read.full_block_range_v1` are
-  absent. `--full-blocks` sets `storage.raw_blob_policy = "all"`, which
-  advertises them and `chain.read.transaction_bytes_v1` without a node.
-
-Several explorer conditions need the materialized views to cover the chain, so
-a freshly started `explorer` preset advertises fewer strings until the views
-catch up. Read `ServerInfo` for the live set instead of copying a list.
+Read `ServerInfo` for the live set: PostgreSQL `ChainIndex`-only deployments
+omit `wallet.*` (adding a wallet store mounts `WalletIndex`), RocksDB `wallet`
+and `explorer` require `--full-blocks` to advertise `full_block_*` and
+node-free `transaction_bytes_v1`, and `explorer` advertises view-dependent
+strings only after materialized views catch up.

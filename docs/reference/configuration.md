@@ -4,22 +4,14 @@ Use `zinder serve --print-config` to check which settings Zinder will use before
 
 ## Settings for a first deployment
 
-For a working example, start with [one RocksDB host](../runbooks/deploying.md#personal-node-compose) or [a shared PostgreSQL index](../runbooks/shared-index.md). The settings below cover a RocksDB wallet deployment.
-
-| TOML setting | Environment variable | What to set |
-| --- | --- | --- |
-| `deployment.preset` | `ZINDER_DEPLOYMENT__PRESET` | [Choose a preset](#deployment-profiles) or pass `--preset`. The default is `wallet`. |
-| `network.name` | `ZINDER_NETWORK__NAME` | `zcash-mainnet`, `zcash-testnet`, or `zcash-regtest` |
-| `node.json_rpc_addr` | `ZINDER_NODE__JSON_RPC_ADDR` | JSON-RPC URL of the [archive node](#the-node-sections) that supplies the blocks |
-| `node.auth.method` | `ZINDER_NODE__AUTH__METHOD` | For `cookie`, set `node.auth.path`. For `basic`, set `node.auth.username` and `node.auth.password`. |
-| `storage.data_dir` | `ZINDER_STORAGE__DATA_DIR` | Base directory for the stores. You can also pass `--data-dir`. |
-| `ops.listen_addr` | `ZINDER_OPS__LISTEN_ADDR` | Private address for [health checks and metrics](readiness.md). For `zinder serve` the default is `127.0.0.1:9108`. |
-
-You can configure a server entirely through `ZINDER_*` environment variables. If you prefer a TOML file, pass `--config <path>`. Several processes can use the same file, and each reads the sections it needs.
-
-Every standalone listener binds to loopback by default. The [security boundary](../architecture/service-operations.md#security-boundary) explains which addresses `security.allow_public_bind` admits and when to use an edge proxy.
-
-With [two-container Compose](../runbooks/deploying.md#processes-and-canonical-ports), the containers listen on `[::]` and publish ports only on the host’s loopback interface. Keep the ingest control port private. Give each RocksDB reader its own secondary directory if you [set paths explicitly](#environment-variables).
+For a working example, start with
+[one RocksDB host](../runbooks/deploying.md#personal-node-compose) or
+[a shared PostgreSQL index](../runbooks/shared-index.md). Every standalone
+listener binds loopback by default (see
+[security boundary](../architecture/service-operations.md#security-boundary));
+under two-container Compose, containers bind `[::]` and publish on host
+loopback only. All required keys live in
+[environment variables](#environment-variables) below.
 
 <a id="deployment-profiles"></a>
 
@@ -37,54 +29,46 @@ Pass `--preset` to `zinder serve` or `zinder index`, or set `deployment.preset` 
 
 ### Retain full blocks
 
-By default, Zinder [fetches mined transaction bodies from the node](lightwalletd-compatibility.md#node-forwarded-reads) and verifies them against the index. To keep them locally, set `storage.full_blocks = true` or add `--full-blocks` before indexing. This can reduce the load on a shared or remote node. Changing retention requires a rebuild.
-
-<details>
-<summary>Storage formats and cache settings</summary>
-
-All presets store complete canonical history in `ZSHRNG01` and `ZSTSUP01`. Full blocks set `storage.raw_blob_policy = "all"` and use `ZSBLKB01` and `live_tail_raw_block`. Transactions share the block bytes. Zinder rejects `storage.raw_blob_policy = "transactions"` at startup.
-
-For node reads, use `forwarded_read_*` under `[query]` or `[lightwalletd]` to limit concurrent calls and waiting requests. Set `forwarded_transaction_cache_bytes` to bound the cache of verified transaction bodies.
-
-</details>
+By default, Zinder
+[fetches mined transaction bodies from the node](lightwalletd-compatibility.md#node-forwarded-reads)
+and verifies them against the index. Set `storage.full_blocks = true` or pass
+`--full-blocks` before indexing to store them locally (changing retention
+requires a rebuild). `storage.raw_blob_policy = "transactions"` is rejected at
+startup.
 
 ### Serve wallet proofs
 
-To serve [verified tree states](../architecture/wallet-data-plane.md#verify-a-historical-tree-state),
-set `storage.light_client_proofs = true` on the writer before building the
-canonical store from genesis. The default is `false`. A checkpoint bootstrap
-lacks the earlier history and cannot enable proofs. Both RocksDB and
-PostgreSQL require a rebuild to change this setting. Query readers discover
-proof support from the store they open.
-
-Expose a native `ChainIndex` endpoint for proof requests. The `wallet` and
-`explorer` presets do this on RocksDB. On PostgreSQL, use `light-wallet` or `wallet`.
-The RocksDB `light-wallet` preset serves only the compatibility API, so
-enabling storage alone there gives wallets no way to request proofs.
-
-An enabled writer calculates and checks the history commitment at every
-block from Heartwood. Sparse builds also need the intermediate tree roots.
-Allow disk space for history nodes and authorization roots. Unless you retain
-full blocks, also allow 1,344 bytes per Mainnet or Testnet block for the
-Equihash solution before database overhead and compression.
-
-For [authenticated scans](verified-scans.md), enable both proofs and full blocks before the first sync.
+Set `storage.light_client_proofs = true` before building from genesis (default
+`false`; changing it requires a rebuild, and checkpoint bootstraps cannot
+enable proofs). Expose a native `ChainIndex` endpoint (`wallet` or `explorer`
+on RocksDB; `light-wallet` or `wallet` on PostgreSQL); RocksDB `light-wallet`
+serves no proof RPC. Unless retaining full blocks, budget an extra 1,344 bytes
+per Mainnet or Testnet block for the Equihash solution before compression and
+database overhead. For [authenticated scans](verified-scans.md), enable both
+proofs and full blocks before first sync.
 
 <a id="light-wallet-profile"></a>
 
 ## Light-wallet preset
 
-Use `--preset light-wallet` or set `ZINDER_DEPLOYMENT__PRESET=light-wallet`. Configure the same network and a single archive node with transparent address indexes.
+Use `--preset light-wallet` (`ZINDER_DEPLOYMENT__PRESET=light-wallet`) with an
+archive node that enables transparent address indexes.
 
-**RocksDB.** Give ingest and lightwalletd the same canonical store path and reorg window. Give lightwalletd its own secondary path and set `ingest_control.addr`.
+- **RocksDB:** Share the canonical store path and reorg window, give
+  lightwalletd its own secondary path, and set `ingest_control.addr`. In
+  `lightwalletd.serving = "light-wallet"` mode, the compatibility server probes
+  `[node]` for post-quantum address support at startup and every 60 seconds
+  (see [Post-quantum addresses](lightwalletd-compatibility.md#post-quantum-addresses)).
+- **PostgreSQL:** Have the schema owner
+  [initialize the database](../runbooks/shared-index.md#initialize-postgresql-as-the-schema-owner),
+  give the writer `storage.postgres.write_url` and readers
+  `storage.postgres.read_url`, and omit local store paths and `ingest_control`
+  settings. Match `query.reorg_window_blocks` to the store (`zinder serve`
+  defaults it to `lightwalletd.reorg_window_blocks`; standalone `zinder run query`
+  defaults to 1000).
 
-With `lightwalletd.serving = "light-wallet"` on RocksDB, the compatibility server also asks `[node]` at startup and every 60 seconds whether it answers post-quantum address lookups, with one `getaddressbalance` call. The interval is fixed. Wallet serving and PostgreSQL deployments send no probe. The [probe counter and log event](metrics.md#zinder-lightwalletd) show the node's answer. See [Post-quantum addresses](lightwalletd-compatibility.md#post-quantum-addresses).
-
-**PostgreSQL.** Have the schema owner [initialize the database and grant access](../runbooks/shared-index.md#initialize-postgresql-as-the-schema-owner). Point the writer and readers at the same schema and segment store. Give the writer `storage.postgres.write_url` and the readers `storage.postgres.read_url`. Omit local store paths and `ingest_control` settings. The native `ChainIndex` reader rejects `ingest_control` settings.
-
-Both PostgreSQL readers need the same reorg window as the store. With `zinder serve`, `query.reorg_window_blocks` defaults to `lightwalletd.reorg_window_blocks`. With `zinder run query`, it defaults to 1000.
-
-Lightwalletd needs complete block history and all subtree roots from the start of the chain. For a [standalone process](lightwalletd-compatibility.md#runtime-serving-selection) with `lightwalletd.serving = "light-wallet"`, set `storage.raw_blob_policy` to match the writer (`none` by default, `all` for full blocks).
+Standalone `lightwalletd.serving = "light-wallet"` processes must match the
+writer's `storage.raw_blob_policy` (`none` by default, `all` for full blocks).
 
 ## How configuration is loaded
 
@@ -174,11 +158,11 @@ To fetch blocks over gRPC too, set `ingest.source = "zebra-indexer-grpc"` on the
 
 ## Trace export
 
-Set an OTLP gRPC collector origin to enable trace export for the runtime roles
-in your deployment. Use HTTPS with the system trust roots or HTTP on a trusted
-network. Supply an origin such as `https://collector.internal:4317`. The origin
-can contain a port. Credentials, additional path segments, queries, and
-fragments are rejected.
+Set `observability.otlp_endpoint` to an OTLP gRPC collector origin (HTTPS with
+system trust roots, or HTTP on a trusted network; no credentials, path, query,
+or fragment). Set `"none"` to disable; empty env values are rejected. Private
+control calls inherit their W3C trace parent's sampling decision, and
+`--print-config` redacts the collector endpoint.
 
 ```toml
 [observability]
@@ -186,33 +170,18 @@ otlp_endpoint = "https://collector.internal:4317"
 sampling_rate = 0.1
 ```
 
-You can also use `ZINDER_OBSERVABILITY__OTLP_ENDPOINT` and
-`ZINDER_OBSERVABILITY__SAMPLING_RATE`. Omit or set `observability.otlp_endpoint = "none"`
-to disable export; empty environment values are rejected.
-The sampling rate defaults to 0.1 and applies to new traces. Private control
-calls follow the sampling decision of their W3C trace parent. Configuration
-printing redacts the collector endpoint.
-
 ## Wallet RPC logs
 
-`query` and `lightwalletd` can log one
-`wallet_rpc_completed` event for each finished call on their public listener.
-Each event records the outcome the client received, which a load balancer that
-logs only HTTP status cannot show, because gRPC reports failures in a
-`grpc-status` trailer behind HTTP 200.
+`query` and `lightwalletd` can log one `wallet_rpc_completed` event per
+finished call at `info` under `zinder::wallet_rpc` (see
+[Metrics and logs](metrics.md#wallet-rpc-completion-events) for fields). At any
+rate above 0 (default 0), every non-`OK` call logs and `OK` calls sample at
+that probability.
 
 ```toml
 [observability]
 wallet_rpc_log_sampling_rate = 0.05
 ```
-
-The rate defaults to 0, which logs nothing. At any rate above 0, every call
-that ends with a code other than `OK` logs, and each successful call logs with
-the given probability, so 0.05 logs about one success in twenty. Set 1 to log
-every call. `ZINDER_OBSERVABILITY__WALLET_RPC_LOG_SAMPLING_RATE` sets the same
-value. The events log at `info` under the `zinder::wallet_rpc` target, so
-`RUST_LOG` can still silence them. [Metrics and logs](metrics.md#wallet-rpc-completion-events)
-lists their fields.
 
 ## Environment variables
 
@@ -693,19 +662,25 @@ The combined explorer preset requires a query listener that accepts direct gRPC 
 
 These limits count all clients together. A client that opens many connections counts as many clients when Zinder keys it by connection, as it does for a direct connection or an `ip:port` proxy header. When a proxy names only a bare IP address, every connection from that address counts as one client. For proxy-side connection and request rate guidance, see [Exposing over TLS](../runbooks/exposing-over-tls.md#add-access-control-and-rate-limits).
 
-A response ends once one piece of it has waited 60 seconds to go out. A piece waits either for the client's flow-control window to cover everything queued ahead of it plus one byte, or, once it has that window, for HTTP/2 to write out the data queued ahead of it. The listener then resets the response's HTTP/2 stream with `RST_STREAM` and `CANCEL`. The reset drops the call, so it starts no further work. HTTP/2 discards the data it holds for the response, and frees the stream's place among its connection's 200 streams, the next time it writes to the connection; a connection that cannot write is closed by the write rule below. A read already in flight finishes first, and a `GetBlockRange` stream returns its range-stream slot once that read is done. The connection and its other streams stay open. A response that is waiting for the server to produce its next message is reset only if data it already sent is still waiting to go out.
+A response resets with `RST_STREAM`/`CANCEL` (`CANCELLED` in grpc-go, grpc-java,
+and tonic; `UNAVAILABLE` in gRPC Swift) if any piece waits 60 s for the client's
+HTTP/2 flow-control window or socket write capacity
+(`zinder_grpc_response_send_stalls_total`); an in-flight read finishes first and
+releases its slot, while other streams on the connection stay open. On a
+steady reader using Rust's `h2`, a 1 MiB window needs ~5.7 KiB/s (~1.1 KiB/s
+with a 64 KiB window), and one stalled stream on a 1 MiB send buffer holds up
+to ~1,216 KiB of payload (~1,280 KiB for gRPC-Web text; ~3,456 KiB of zero-copy
+block slices for identity `GetBlockRange`, up to ~675 MiB per 200-stream
+connection). Zinder sets no process-wide cap across connections, so enforce
+proxy connection-rate limits
+([Exposing over TLS](../runbooks/exposing-over-tls.md#add-access-control-and-rate-limits)).
 
-A client that reads slowly is reset when a piece waits 60 seconds for window. The shortfall comes from the piece queued just ahead of the waiting one, so window updates that arrive often but grant too little in total can still end the stream. In the worst case, when the connection's window is not the limit and the client's settings do not change, the waiting piece needs a whole piece of new window: 64 KiB for gRPC and binary gRPC-Web, or 87,384 bytes for gRPC-Web text. Shorter pieces need less. How fast a client must then read depends on how it grants window. Rust's h2, which tonic and hyper use, sends a window update once the capacity it has released reaches half of its remaining window, roughly a third of the configured window for a steady reader. Under those assumptions, a worst-case reader with a 1 MiB window must read about 341 KiB within 60 seconds, about 5.7 KiB/s, and one with a 64 KiB window must read about 64 KiB, about 1.1 KiB/s.
-
-A piece that has window still waits while the connection cannot write out the data ahead of it. Before the server ends a response or waits for its producer, it waits for HTTP/2 to encode everything queued ahead of the last byte. If that takes 60 seconds, because the client's socket takes data slowly or other busy streams on the connection share it, the stream is reset with `CANCEL` and counted in `zinder_grpc_response_send_stalls_total`, even while the connection writes enough to meet the 16 KiB rule below. As an illustration, assume a stream has its 1 MiB send buffer and one 64 KiB piece queued ahead of that byte, about 1,088 KiB (about 1,109 KiB for gRPC-Web text), and that HTTP/2 shares the socket evenly among busy streams. Then a socket that takes less than about 18.1 KiB/s over 60 seconds resets a stream that is alone on its connection, and with n busy streams the socket must take about n times that.
-
-A client that reads again receives the data that reached it before the reset, then the reset. grpc-go, grpc-java, and tonic built with its `server` feature report the reset as `CANCELLED`. gRPC Swift on SwiftNIO reports `UNAVAILABLE`, and other clients, or a proxy in front of Zinder, may report it differently.
-
-While a response is open, the transport holds less than about 1,216 KiB of its payload, or 1,280 KiB and 8 bytes for a gRPC-Web text response: the 1 MiB HTTP/2 send buffer, the piece queued past it, the piece waiting for window, and the next piece. These are estimates of transport payload. The listener also keeps the response chunk it is splitting into pieces until it hands out that chunk's last piece; for `GetBlockRange` that chunk is one encoded block, or a batch of smaller ones. A gRPC-Web response's trailers add a frame of their own. One connection holds at most 200 responses, about 237.5 MiB of transport payload, or 250 MiB in gRPC-Web text mode. An identity-encoded `GetBlockRange` response on the lightwalletd listener hands HTTP/2 slices of its stored blocks instead of copies, so a stalled range stream can keep up to about 3,456 KiB of block allocations alive, and one connection about 675 MiB ([lightwalletd compatibility](lightwalletd-compatibility.md)). That data is held only until the stream's reset.
-
-The server ends a response, or waits for its producer, only once HTTP/2 has encoded every byte sent so far. It sends the last byte as a frame of its own, which HTTP/2 encodes only after everything queued ahead of it on the stream. A response that has ended therefore waits for nothing but the client's socket. A client that lowers its stream window with an HTTP/2 `SETTINGS` frame before that point leaves the rest waiting for window again, and the stream is reset if that still keeps the rest from being encoded when its piece has waited 60 seconds. Zinder sets no process-wide bound on the data responses hold, because a client can open many connections. Apply proxy connection-rate limits sized for wallet polling and short retries; see [Exposing over TLS](../runbooks/exposing-over-tls.md#add-access-control-and-rate-limits).
-
-Once a write to a connection blocks, the connection must write 16 KiB, or finish writing everything it had buffered, within 60 seconds or it is closed. This closes a connection whose client has stopped reading every stream on it, which not even a reset can reach. A client that reads its socket a few bytes at a time stays within the memory bounds above but has no deadline: its connection stays open while it reads 16 KiB a minute, and HTTP/2 frees a reset stream's data only when it next writes to that connection. An HTTP/1.1 connection on a browser-enabled listener carries one response at a time, so a stalled response closes its connection. [ADR-0007](../adrs/0007-node-failure-recovery-and-transport-policy.md) records this policy.
+Once a connection write blocks, it must drain 16 KiB (or its buffered bytes)
+within 60 s or the connection closes; HTTP/1.1 browser listeners close on a
+stalled response. Before ending a response or waiting on a producer, the server
+ensures HTTP/2 has encoded all bytes sent so far. See
+[ADR-0007](../adrs/0007-node-failure-recovery-and-transport-policy.md) for the
+full transport rationale and derivations.
 
 ### Lightwalletd shutdown
 
@@ -772,9 +747,10 @@ A field that its handler also caps gets a bound of twice the cap. A request just
 | `GetAddressUtxos` and `GetAddressUtxosStream` requests listing more than 256 addresses that decode their list or wait for the served tip at once, per process | 64, with no waiting places. Not configurable | `UNAVAILABLE` |
 | Forwarded unspent-output responses and address-history streams open at once, per process | 48 unspent-output responses with 1,024 waiting places (`lightwalletd.forwarded_utxo_response_max_concurrent`, 1 to 2,048, and `lightwalletd.forwarded_utxo_response_max_waiters`, 0 to 2,048) and 32 address-history streams with 1,024 waiting places (`lightwalletd.forwarded_history_stream_max_concurrent`, 1 to 1,024, and `lightwalletd.forwarded_history_stream_max_waiters`, 0 to 2,048), with the same wait. See [Response pools](lightwalletd-compatibility.md#response-pools) for sizing | `UNAVAILABLE` |
 
-The broadcast budget covers native `BroadcastTransaction` and lightwalletd `SendTransaction`. A broadcast holds its transaction's bytes until the node answers or the broadcast times out. One that does not fit is refused at once, without reaching any node. The budget always fits one maximum-size transaction.
-
-`zinder-lightwalletd` adds `lightwalletd.max_concurrent_block_range_streams`, `lightwalletd.tree_state_replay_wait_ms`, `lightwalletd.tree_state_replay_waiters_per_slot`, `lightwalletd.stale_tip_limit_ms`, `lightwalletd.tip_wait_ms`, `lightwalletd.tip_wait_max_blocks`, `lightwalletd.tip_wait_max_waiters`, `lightwalletd.donation_address`, and `lightwalletd.ping_very_insecure`, which [Lightwalletd compatibility](lightwalletd-compatibility.md) describes with the methods they govern.
+The 16 MiB broadcast budget covers `BroadcastTransaction` and `SendTransaction`
+(always fits one max-size transaction; exhausted requests never reach a node).
+See [Lightwalletd compatibility](lightwalletd-compatibility.md) for the
+`lightwalletd.*` stream, replay, tip, stale-tip, donation, and ping settings.
 
 ### HTTP listeners
 
