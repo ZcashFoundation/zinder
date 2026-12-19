@@ -56,6 +56,10 @@ Test functions under `tests/live/` use plain `snake_case_describing_behavior` na
 
 ## Testing Guidelines
 
+Before adding or removing a check on a hot path, trace a real request or restart through the shipped defaults. Identify who can produce the state, which boundary already validates it, and what can change afterward. Reuse an invariant while it holds. Account for untrusted input, interrupted writes, and operator changes at the boundaries where they can occur.
+
+Cover the ordinary path and a reachable failure in the same fixture where practical. Assert work directly, for example by counting reads or advancing a paused clock. Keep benchmark overrides separate from evidence about shipped defaults. For quick feedback on checkpoint and forwarded wallet changes, run the [wallet regression tests](docs/runbooks/testing.md#check-wallet-regressions-locally).
+
 Tests should exercise public boundaries and contract shapes: append, reorg, settlement, cursor validation, storage recovery, and parser edge cases. Tier organization is by directory: T0 unit (`#[cfg(test)] mod tests` in `src/`), T1 integration (`tests/integration/`), T2 perf (`tests/perf/`), T3 live (`tests/live/`). T3 tests are double-gated by `#[ignore = LIVE_TEST_IGNORE_REASON]` and `zinder_testkit::live::require_live()`; mainnet is rejected by default. Mutation testing is targeted at critical storage and parser functions through the CI workflow; expand that target set when changing those contracts.
 
 ## Investigation & Benchmark Artifacts

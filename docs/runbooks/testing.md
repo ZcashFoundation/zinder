@@ -244,6 +244,21 @@ Nextest has no rerun-failures flag, so copy the failed name into `-E`.
 `cargo test --workspace --all-features` works as a fallback runner, but it is
 not the gate.
 
+### Check wallet regressions locally
+
+For changes to checkpoint construction, restart, verification, or forwarded
+wallet reads, run the focused Rust fixtures without a node or external database.
+
+```bash
+cargo nextest run --profile=wallet-regressions -p zinder-ingest -p zinder-store -p zinder-lightwalletd
+```
+
+The profile selects existing unit and integration tests and runs them without
+retries. Keep new regression cases beside the behavior they exercise. Use
+`cargo nextest list` with the same arguments to check that the profile selects
+them. The [default validation gate](#default-validation-gate) runs the full
+suite. For an actual node handshake, use [Regtest](#regtest-through-nu7).
+
 ### Check slow lightwalletd range readers
 
 Run the workspace h2 client with identity, gzip, zstd, and both
