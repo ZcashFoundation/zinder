@@ -66,7 +66,7 @@ impl CompactBlockShape {
         payload: Payload::FullBlock,
     };
 
-    /// The shielded projection stored by the signed history and live tail.
+    /// The shielded projection stored by the settled segments and live tail.
     pub(crate) const DEFAULT_RANGE: Self = Self {
         transparent: false,
         pq_transparent: false,
@@ -74,7 +74,7 @@ impl CompactBlockShape {
         ..Self::FULL_BLOCK
     };
 
-    /// The nullifier-only projection stored by the signed history's second
+    /// The nullifier-only projection stored by the settled segments' nullifier
     /// slab and the live tail: every stored shielded transaction reduced to
     /// its nullifiers with an empty chain metadata envelope.
     pub(crate) const DEFAULT_NULLIFIER_RANGE: Self = Self {

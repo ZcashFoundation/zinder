@@ -8,8 +8,8 @@ The same Prometheus rules and Grafana dashboard ship with the reference Compose 
 
 `scripts/observability-smoke.sh run` does the following:
 
-1. Builds `zinder-ingest`, `zinder-wallet-projector`, `zinder-query`, and `zinder-lightwalletd` with `cargo build`.
-2. Starts Prometheus and Grafana from `docker-compose.observability.yml`. They load `observability/prometheus/` and `observability/grafana/`.
+1. Builds `zinder` with `cargo build -p zinder` and runs `ingest`, `wallet-projector`, `query`, and `lightwalletd` via `zinder run <role>`.
+2. Starts Prometheus and Grafana from `deploy/bench/docker-compose.observability.yml`. They load `observability/prometheus/` and `observability/grafana/`.
 3. Builds a fresh store from a checkpoint 50 blocks below the node's tip.
 4. Starts the four runtimes as host processes and waits until every `/readyz` reports ready.
 5. Sends native `ChainIndex` and lightwalletd `CompactTxStreamer` requests with `grpcurl`.
