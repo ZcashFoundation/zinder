@@ -1,6 +1,6 @@
 # Clean RocksDB storage construction against an existing Zebra.
 #
-# The topology reuses only Zebra's external network and authentication cookie.
+# Only the network is shared with Zebra. The runner supplies a fixed RPC secret.
 # Canonical and wallet state are project-scoped, disposable volumes. Zebra's
 # chain volume is neither declared nor mounted.
 name: ${ZINDER_STORAGE_LIFECYCLE_PROJECT_NAME:-zinder-storage-lifecycle-test}
@@ -66,12 +66,6 @@ services:
         bind:
           create_host_path: false
       - type: volume
-        source: source_cookie
-        target: /var/run/zebra-auth
-        read_only: true
-        volume:
-          nocopy: true
-      - type: volume
         source: canonical_state
         target: /var/lib/zinder/canonical-state
         volume:
@@ -81,14 +75,20 @@ services:
         target: /var/lib/zinder/wallet-state
         volume:
           nocopy: true
+    secrets:
+      - source: rpc-credentials
+        uid: "${ZINDER_STORAGE_LIFECYCLE_UID:-10001}"
+        gid: "${ZINDER_STORAGE_LIFECYCLE_GID:-10001}"
+        mode: 0400
     command:
       - rocksdb-storage-lifecycle
       - --network
       - ${ZINDER_NETWORK:-zcash-testnet}
       - --json-rpc-addr
       - ${ZINDER_NODE_JSON_RPC_ADDR:-http://zebra:18232}
+      # This benchmark flag reads a username:password file for HTTP Basic.
       - --node-auth-cookie
-      - /var/run/zebra-auth/.cookie
+      - /run/secrets/rpc-credentials
       - --canonical-store
       - /var/lib/zinder/canonical-state/canonical
       - --wallet-store
@@ -125,9 +125,10 @@ services:
 volumes:
   canonical_state:
   wallet_state:
-  source_cookie:
-    external: true
-    name: ${ZINDER_SOURCE_COOKIE_VOLUME_NAME:-z3-testnet-cookie}
+
+secrets:
+  rpc-credentials:
+    environment: ZINDER_BENCH_RPC_CREDENTIALS
 
 networks:
   source:

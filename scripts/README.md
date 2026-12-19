@@ -43,7 +43,7 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | [test-dependency-boundary.py](test-dependency-boundary.py) | Plants an edge that breaks each boundary rule and checks that `check-dependency-boundary.py` rejects it |
 | [test-install-ci-tool.sh](test-install-ci-tool.sh) | Self-tests `install-ci-tool.sh` checksum verification and download failures |
 | [test-lthash16-backends.sh](test-lthash16-backends.sh) | Verifies `lthash16` backend equivalence across feature flags |
-| [test-personal-compose.sh](test-personal-compose.sh) | Starts the personal-node Compose bundle on a disposable Regtest chain and checks readiness |
+| [test-personal-compose.sh](test-personal-compose.sh) | Checks that the personal Compose stack indexes new Regtest blocks after Zebra and Zinder restart independently |
 | [test-mutations.sh](test-mutations.sh) | Selects the critical storage and parser contracts for weekly mutation testing. Pass `--list` to inspect the mutants locally. |
 | [test-nextest-selectors.sh](test-nextest-selectors.sh) | Verifies `.config/nextest.toml` profile selectors and test tier filters, and runs `check-read-conformance-selection.py` on the listed tests with two negative controls |
 | [test-read-conformance-selection.py](test-read-conformance-selection.py) | Checks that `check-read-conformance-selection.py` rejects missing, misrouted, and unscoped cases, and lanes it cannot list from the workflow |

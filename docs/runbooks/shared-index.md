@@ -10,7 +10,11 @@ This guide uses **`light-wallet`** for lightwalletd and the native `ChainIndex` 
 
 PostgreSQL holds recent blocks, the mempool, and a catalog of older blocks. As blocks settle, the writer uploads them in immutable segments to a private S3-compatible bucket. It records a segment in the catalog only after the upload succeeds.
 
-For an older block, a reader finds the segment in PostgreSQL, fetches the data from the bucket, and checks it against the catalog. **Each reader needs access to both stores.** Readers contact the node for broadcasts and ordinary transparent address lookups. For [post-quantum payments](../reference/post-quantum.md), wallets must scan compact blocks. PostgreSQL readers don’t forward those address lookups.
+For an older block, a reader finds the segment in PostgreSQL, fetches the data from the bucket, and checks it against the catalog. **Each reader needs access to both stores.**
+
+![One writer stores recent blocks and a catalog in PostgreSQL and settled segments in object storage. Each reader reads both stores.](../architecture/shared-index.svg)
+
+Readers contact the node for broadcasts and ordinary transparent address lookups. For [post-quantum payments](../reference/post-quantum.md), wallets must scan compact blocks. PostgreSQL readers don’t forward those address lookups.
 
 ## Prepare the stores
 
@@ -80,13 +84,15 @@ COMMIT;
 
 ## Configure every host
 
-Start a separate session on each writer and reader host. Replace the example node and storage endpoints, bucket name, and paths. Mount each role’s own credentials at the indicated paths. This Mainnet example uses a private node connection with [cookie authentication](../reference/configuration.md#the-node-sections).
+[Configure Basic authentication on Zebra](deploying-single-volume.md#connect-to-zebra) and inject the RPC password into each writer and reader as `ZINDER_NODE__AUTH__PASSWORD`. Use an encrypted tunnel or a TLS proxy between hosts.
+
+Start a separate session on each host. This Mainnet example uses a local tunnel to Zebra. Replace the endpoints, bucket name, and paths, and mount each role’s storage credentials at the indicated paths.
 
 ```bash
 export ZINDER_NETWORK__NAME=zcash-mainnet
-export ZINDER_NODE__JSON_RPC_ADDR=http://node.internal:8232
-export ZINDER_NODE__AUTH__METHOD=cookie
-export ZINDER_NODE__AUTH__PATH=/run/secrets/node.cookie
+export ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:8232
+export ZINDER_NODE__AUTH__METHOD=basic
+export ZINDER_NODE__AUTH__USERNAME=zinder
 export ZINDER_STORAGE__ENGINE=postgres
 export ZINDER_STORAGE__POSTGRES__SCHEMA=zinder_canonical
 export ZINDER_STORAGE__SEGMENT_STORE__BACKEND=s3

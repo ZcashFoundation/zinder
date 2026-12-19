@@ -1,8 +1,8 @@
 # Real zinder canonical-runtime certification against an existing Zebra.
 #
 # This topology owns only its disposable Zinder volume. It attaches Zebra's
-# external network and read-only auth cookie, and never mounts Zebra chain
-# state. `/healthz` is the container liveness contract; the certifier polls
+# external network and never mounts Zebra chain state. `/healthz` is the
+# container liveness contract; the certifier polls
 # `/readyz` separately for the exact authenticated canonical fence.
 name: ${ZINDER_CANONICAL_RUNTIME_PROJECT_NAME:-zinder-canonical-runtime-test}
 
@@ -42,8 +42,9 @@ services:
       RUST_LOG: ${RUST_LOG:-info}
       ZINDER_NETWORK__NAME: ${ZINDER_NETWORK:-zcash-testnet}
       ZINDER_NODE__JSON_RPC_ADDR: ${ZINDER_NODE_JSON_RPC_ADDR:-http://zebra:18232}
-      ZINDER_NODE__AUTH__METHOD: cookie
-      ZINDER_NODE__AUTH__PATH: /var/run/zebra-auth/.cookie
+      ZINDER_NODE__AUTH__METHOD: basic
+      ZINDER_NODE__AUTH__USERNAME: ${ZINDER_NODE__AUTH__USERNAME:-zinder}
+      ZINDER_NODE__AUTH__PASSWORD: ${ZINDER_NODE__AUTH__PASSWORD:?set ZINDER_NODE__AUTH__PASSWORD}
       ZINDER_NODE__REQUEST_TIMEOUT_SECS: ${ZINDER_NODE_REQUEST_TIMEOUT_SECS:-30}
       ZINDER_NODE__MAX_RESPONSE_BYTES: ${ZINDER_NODE_MAX_RESPONSE_BYTES:-67108864}
       ZINDER_STORAGE__PATH: /var/lib/zinder/canonical
@@ -60,12 +61,6 @@ services:
         hard: 1048576
     volumes:
       - type: volume
-        source: source_cookie
-        target: /var/run/zebra-auth
-        read_only: true
-        volume:
-          nocopy: true
-      - type: volume
         source: canonical_state
         target: /var/lib/zinder
         volume:
@@ -81,10 +76,6 @@ services:
 
 volumes:
   canonical_state:
-  source_cookie:
-    external: true
-    name: ${ZINDER_SOURCE_COOKIE_VOLUME_NAME:-z3-testnet-cookie}
-
 networks:
   source:
     external: true

@@ -401,7 +401,9 @@ without the method is `NodeCapabilityMissing` for `standard_fee`.
 
 ## Authentication
 
-`node.auth.method` selects one mode:
+For [Zebra and Zinder in separate containers](../runbooks/deploying-single-volume.md#connect-to-zebra), use `basic` so each can restart independently. With a shared cookie file, Zinder can read a new cookie after a restart. An inline copy stays fixed until you replace it.
+
+Set `node.auth.method` to match the node.
 
 | Method | Fields |
 | --- | --- |

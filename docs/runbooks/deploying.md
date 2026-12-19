@@ -6,6 +6,27 @@
 
 For a personal wallet, [run Zebra and Zinder together](#personal-node-compose) or [connect Zinder to a synced node](#start-zinder-with-an-existing-node). For a payment app or an explorer, [choose a preset](#step-1-choose-a-preset) before the first sync. To serve wallets from several hosts, [share an index](shared-index.md).
 
+<a id="choose-a-profile"></a>
+<a id="step-1-choose-a-preset"></a>
+
+## Choose a preset
+
+On one host, Zinder stores the index in RocksDB. Set `--preset` or `ZINDER_DEPLOYMENT__PRESET` to choose [which services to run](../reference/configuration.md#deployment-profiles).
+
+| Preset | When to use it |
+| --- | --- |
+| `light-wallet` | Your wallets use lightwalletd and your node can handle transparent address lookups. |
+| `wallet` (default) | You need local address history, the native wallet API, or a busy lightwalletd service. |
+| `explorer` | You need everything in `wallet` plus explorer queries, analytics, and Cipherscan. |
+
+Check [what your wallet needs](#which-wallets-an-endpoint-can-serve) and [plan disk space](#mainnet-disk) before the first sync. To serve mined transaction bodies locally, add `--full-blocks` now. Changing that setting later requires a rebuild.
+
+### Wallet verification
+
+A wallet can check a [historical tree state](../architecture/wallet-data-plane.md#verify-a-historical-tree-state) against a later block it trusts. Set `ZINDER_STORAGE__LIGHT_CLIENT_PROOFS=true` on the writer before indexing from genesis. For [authenticated shielded scans](../reference/verified-scans.md), enable `--full-blocks` as well.
+
+Choose a preset that serves [`ChainIndex`](../reference/configuration.md#deployment-profiles). Changing either storage setting requires a rebuild.
+
 ## Check your node
 
 To build the index from the first block, use an archive node on the same network as Zinder. For Zakura, build without fast sync so the node can supply the commitment trees from before the last checkpoint.
@@ -24,27 +45,36 @@ Both options use `light-wallet` on Mainnet. Allow at least [45 GB for Zinder](#m
 
 The personal Compose file starts an archive Zebra node and a wallet server on the same machine. For existing volumes, [back up the node](upgrading-the-node.md#before-you-start) and [check the Zinder store](upgrading-zinder.md) before upgrading.
 
-For a new installation, run these commands from the repository root with Docker and the Compose plugin installed. This builds the image from the same checkout as the Compose file.
+For a new installation, run these commands from the repository root with Docker Compose and OpenSSL installed. Generate the RPC password once and keep it outside the checkout. Compose mounts the password as a secret in Zebra and gives Zinder the same password for HTTP Basic authentication.
 
 ```bash
+mkdir -p "$HOME/.config/zinder"
+password_file="$HOME/.config/zinder/personal-rpc"
+if [ ! -e "$password_file" ]; then
+  (umask 077 && openssl rand -hex 32 > "$password_file")
+fi
+ZINDER_NODE__AUTH__PASSWORD=$(cat "$password_file")
+export ZINDER_NODE__AUTH__PASSWORD
 export DEPLOY_IMAGE=zinder:personal DEPLOY_VERSION=local
 docker build -f deploy/Dockerfile --target zinder -t "$DEPLOY_IMAGE" .
 docker compose -f deploy/personal/compose.yaml up -d
 ```
 
-On the first start, Zebra also needs to sync the chain. Follow both services with `docker compose -f deploy/personal/compose.yaml logs -f`, then [check readiness](#check-when-wallets-can-connect). To stop both services and keep their data, run `docker compose -f deploy/personal/compose.yaml down` in the same shell.
+On the first start, Zebra also needs to sync the chain. Follow both services with `docker compose -f deploy/personal/compose.yaml logs -f`, then [check readiness](#check-when-wallets-can-connect). To stop both services and keep their data, run `docker compose -f deploy/personal/compose.yaml down`.
+
+In a new shell, load the same password and image settings before running Compose commands. Ordinary container restarts reuse the configured credentials. To rotate the password, update the file, reload the variable, and recreate both containers with `up -d --force-recreate`.
 
 ### Start Zinder with an existing node
 
-Use a synced archive Zebra node with transparent address indexes. Install the [release binary](deploying-on-a-vm.md#run-the-release-binary-without-docker) and put `zinder` on your path. For Docker Compose with a separately managed node, follow [the VM guide](deploying-on-a-vm.md).
+Use a synced archive Zebra node with transparent address indexes. Install the [release binary](deploying-on-a-vm.md#run-the-release-binary-without-docker) and put `zinder` on your path.
 
-This example uses Zebra’s local JSON-RPC port and a fresh data directory. Replace the cookie path with the one your node uses.
+This example connects over loopback. [Configure Zebra for Basic authentication](deploying-single-volume.md#connect-to-zebra) and export the matching password as `ZINDER_NODE__AUTH__PASSWORD` from your secret manager.
 
 ```bash
 export ZINDER_NETWORK__NAME=zcash-mainnet
 export ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:8232
-export ZINDER_NODE__AUTH__METHOD=cookie
-export ZINDER_NODE__AUTH__PATH=/path/to/zebra/.cookie
+export ZINDER_NODE__AUTH__METHOD=basic
+export ZINDER_NODE__AUTH__USERNAME=zinder
 zinder serve --preset light-wallet --data-dir "$HOME/zinder-mainnet"
 ```
 
@@ -64,28 +94,6 @@ Both ports listen on this computer only. To serve another device, [set up TLS](e
 ### Connect a browser wallet
 
 Set `ZINDER_LIGHTWALLETD__CORS_ORIGINS` to the wallet’s exact origin, including the port if it uses one, before starting Zinder. For example, run `export ZINDER_LIGHTWALLETD__CORS_ORIGINS=https://wallet.example.org` in the first terminal. Then [configure TLS and check the browser request](exposing-over-tls.md#enable-browser-clients).
-
-<a id="choose-a-profile"></a>
-<a id="step-1-choose-a-preset"></a>
-
-## Choose a preset
-
-Set `--preset` or `ZINDER_DEPLOYMENT__PRESET` (`light-wallet`, `wallet`
-default, or `explorer`; see
-[Deployment presets](../reference/configuration.md#deployment-profiles) for
-the role matrix). Add `--full-blocks` before the first sync to store
-transaction bodies locally (changing retention requires a rebuild). Use
-`wallet` for public Slipstream endpoints
-([UTXO streaming](../reference/lightwalletd-compatibility.md#getaddressutxos-and-getaddressutxosstream)).
-Check [your wallet's requirements](#which-wallets-an-endpoint-can-serve) before
-first sync, follow [initial sync](initial-sync.md) to monitor progress, and
-[tune the build](bulk-catchup-resource-tuning.md) for your hardware.
-
-### Wallet verification
-
-A wallet can check a [historical tree state](../architecture/wallet-data-plane.md#verify-a-historical-tree-state) against a later block it trusts. Set `ZINDER_STORAGE__LIGHT_CLIENT_PROOFS=true` on the writer before indexing from genesis. For [authenticated shielded scans](../reference/verified-scans.md), enable `--full-blocks` as well.
-
-Choose a preset that serves [`ChainIndex`](../reference/configuration.md#deployment-profiles). Changing either storage setting requires a rebuild.
 
 <a id="choose-a-deployment"></a>
 
@@ -212,11 +220,10 @@ Use this path to connect Zinder to an **existing, synced Testnet node**. You nee
 
 1. **Check the node and network.** Verify that the node follows [public Testnet after NU8](upgrading-the-node.md#public-testnet-after-nu8) and that your Zinder release can decode its blocks. A node can report a tip on the wrong fork.
 
-   For Zebra, the [Testnet profile](../../deploy/profiles/testnet/deploy.env) expects the [Z3](https://github.com/ZcashFoundation/z3) network `z3-testnet`, the cookie volume `z3-testnet-cookie`, and RPC at `http://zebra:18232`. These commands check that the network and volume exist.
+   The [Zebra Testnet profile](../../deploy/profiles/testnet/deploy.env) connects to `http://zebra:18232` on the `z3-testnet` network. [Set up Basic authentication](deploying-on-a-vm.md#connect-to-an-existing-zebra-node) with the username `zinder`. Export the matching password as `ZINDER_NODE__AUTH__PASSWORD` before running Compose. If you already use Z3, check its other clients before changing how Zebra authenticates them.
 
    ```bash
    docker network inspect z3-testnet --format '{{.Name}}'
-   docker volume inspect z3-testnet-cookie --format '{{.Name}}'
    ```
 
    For Zakura, follow [Attach a Zakura node](deploying-on-a-vm.md#attach-a-zakura-node) instead. Use `deploy/profiles/zakura-testnet/deploy.env` for every Compose command below.
@@ -285,26 +292,17 @@ docker compose --env-file deploy/profiles/testnet/deploy.env \
 
 ## Which wallets an endpoint can serve
 
-Use this table to choose what to test. Before advertising support, [verify the exact wallet release](../reference/lightwalletd-compatibility.md#claim-boundary) on your network, including first sync and restore. Zallet requires full blocks from the first build.
+Start with the `wallet` preset and [history from block 1](#history-from-block-1). The table shows what to test before you [claim support for a wallet release](../reference/lightwalletd-compatibility.md#claim-boundary). If you run Zallet, enable full blocks before the first build.
 
-<details>
-<summary>Which configuration to test with each wallet</summary>
-
-| Wallet | Configuration to test | Wallet behavior behind it |
-| --- | --- | --- |
-| ZODL Android | `wallet`, [complete history](#history-from-block-1), [tree-state coverage](#tree-state-coverage) | Fetches subtree roots before it processes blocks and a tree state for each block batch (`CompactBlockProcessor.kt`). |
-| ZODL iOS | Same as ZODL Android | Requests tree states at chunk boundaries through Slipstream (`scheduler.rs`) and fetches transactions to enhance them (`BlockEnhancer.swift`). |
-| Slipstream | Same as ZODL Android | Reads subtree roots from index 0 on restore (`engine.rs`), and its follow passes refresh transparent UTXOs and history (`transparent.rs`, `enhance.rs`). |
-| Vizor | Same as ZODL Android | Calls the same tree-state and subtree-root methods in its sync engine (`sync_engine/lwd.rs`). |
-| Wallets built on librustzcash | `wallet` with complete history | Ironwood backfill requeues scanning from the NU6.3 activation (librustzcash issue 3176), so the endpoint needs history from block 1. |
-| Zingo (zingolib) | `wallet` with complete history | Calls `GetBlockRangeNullifiers` (`fetch.rs`) and starts a first sync from the block before the wallet birthday (`sync.rs`). Its sync is transparent-heavy. |
-| Edge | `wallet` | Reads UTXOs and `GetTaddressTxids` on its live path (`fetch.rs`). |
-| Zkool | `wallet`, plus `--full-blocks` for Ledger signing | Sends one `GetTaddressTxids` per address during gap-limit discovery and calls `GetTransaction` (`lwd.rs`, `transparent.rs`). |
-| Zallet | `wallet` with `--full-blocks` from the first build (hard requirement) | Scans full blocks through the native API (`steps.rs`) and refuses a store without them (`chain.rs`). [Match the native service version](../reference/integration-surfaces.md#match-your-client-to-the-server). |
-
-The file names point into each wallet’s repository.
-
-</details>
+| Wallet | What to check during a restore |
+| --- | --- |
+| ZODL | Test the Android and iOS releases separately. Slipstream reads subtree roots at startup and requests tree states at batch boundaries. Check [tree-state coverage](#tree-state-coverage) and [transparent UTXO streaming](../reference/lightwalletd-compatibility.md#getaddressutxos-and-getaddressutxosstream). |
+| Vizor | Restore from a height between wallet checkpoints. Verify subtree roots and tree states, then test [private queries](private-wallet-lookup.md) separately from direct address lookups. |
+| Zkool | Try an account with several transparent addresses. Discovery requests history for each address. Enable [full blocks](#retained-transaction-bodies) for local transaction details. Test hardware signing separately. |
+| Zingo | Start one block before the wallet birthday and check `GetBlockRangeNullifiers` and transparent history. |
+| Edge | Check unspent outputs and `GetTaddressTxids` with an address that has received and spent funds. |
+| Wallets using librustzcash | Check that the wallet can rescan from NU6.3 activation when it needs to backfill Ironwood history. |
+| Zallet | [Match the native API version](../reference/integration-surfaces.md#match-your-client-to-the-server). Zallet scans full blocks and rejects an index built without `--full-blocks`. |
 
 ### Serving mode
 
@@ -321,18 +319,19 @@ Rebuild from block 1 if a store lacks early history.
 
 ### Tree-state coverage
 
-Wait for `zinder_ingest_tree_state_densification_complete == 1` (scraped from
-`zinder serve` or split `zinder index`) as well as `/readyz` `200` before
-advertising a wallet endpoint; `wallet` builds dense checkpoints upfront,
-while `explorer` fills them in the background
-([ADR-0016](../adrs/0016-wallet-serving-readiness.md),
-[metrics](../reference/metrics.md#following-the-chain)).
+A restore can start between checkpoints. After `/readyz` returns HTTP 200, check how much of the chain has the tree states your wallet needs.
+
+On RocksDB, read the [coverage gauge](../reference/metrics.md#following-the-chain) `zinder_ingest_tree_state_densification_complete` from `zinder serve` or, on a split deployment, `zinder index`.
+
+| Gauge | Meaning |
+| --- | --- |
+| `1` | The pass confirmed the selected checkpoints in every complete batch through the last settled tip it checked. The default selects every block. A sparse selection still leaves gaps. |
+| `0` | The check is running or has found work to do. [Check progress](../reference/metrics.md#following-the-chain) before sending wallets here. |
+| Missing | Check the scrape, the writer logs, and the [checkpoint settings](../reference/configuration.md#tree-checkpoints). The series can be absent if the pass is disabled or cannot start. |
 
 ### Transparent reads
 
-Use `wallet` for Zingo, Edge, Zkool, and Slipstream; `light-wallet` forwards
-transparent lookups to one node, where busy address histories can hit 60 s
-`DEADLINE_EXCEEDED` ([ADR-0023](../adrs/0023-deployment-profiles.md) decision 4).
+Use `wallet` for Zingo, Edge, Zkool, and Slipstream. With `light-wallet`, the node handles transparent lookups. Long address histories can reach the 60-second deadline and return `DEADLINE_EXCEEDED` ([ADR-0023](../adrs/0023-deployment-profiles.md) decision 4).
 
 ### Retained transaction bodies
 

@@ -4,6 +4,12 @@
 
 Use the new binary to check your existing index before stopping a server. If you’re changing Zebra or Zakura, follow [Upgrade the node](upgrading-the-node.md) instead.
 
+## Check the Zebra connection
+
+If you use the Zebra deployment examples, check the RPC credentials before replacing containers. The [personal Compose file](deploying.md#start-zebra-and-zinder-together) and the [Mainnet and Testnet profiles](deploying-on-a-vm.md#connect-to-an-existing-zebra-node) require `ZINDER_NODE__AUTH__PASSWORD`. The [Kubernetes example](deploying-single-volume.md#kubernetes-statefulset) reads the username and password from the `zinder-node-rpc` Secret.
+
+If Zebra still issues a cookie, update every client that uses it when you switch to Basic authentication. A custom deployment that shares the cookie file can keep using it.
+
 ## Check the upgrade plan
 
 Keep the current binary, configuration, and matching stores together for rollback. Check your [role names and settings](../reference/configuration.md#sections-by-runtime), systemd units, [monitoring queries](../reference/metrics.md), and [native clients](../reference/integration-surfaces.md#match-your-client-to-the-server) separately from the stored data.
@@ -36,7 +42,15 @@ Run `zinder migrate status --json` with the same settings. A successful exit mea
 
 ## Decide what to do
 
-Check each [upgrade class](../../.changes/README.md#upgrade-classes) in the release notes (`compatible`, `additive-schema`, `store-migration`, `projection-rebuild`, or `canonical-rebuild`). One upgrade can require both a migration and a projection rebuild. For `projection-rebuild`, [rebuild the affected wallet store or explorer views](initial-sync.md#rebuild-a-refused-wallet-store). For `canonical-rebuild`, [build a fresh chain index](initial-sync.md#when-the-canonical-schema-changes) and new projections before switching traffic.
+Check each [upgrade class](../../.changes/README.md#upgrade-classes) in the release notes. One upgrade can require both a migration and a projection rebuild.
+
+| Upgrade class | Action |
+| --- | --- |
+| `compatible` | Restart with the existing stores. You can roll back with the previous binary. |
+| `additive-schema` | Follow the engine’s instructions to add the new data. Both binaries can use the expanded schema. |
+| `store-migration` | Back up first. After migration, the previous binary may need its original stores to run. |
+| `projection-rebuild` | Rebuild the affected [wallet store](initial-sync.md#rebuild-a-refused-wallet-store) or [explorer views](deploying-on-a-vm.md#add-the-explorer) from the existing chain index. |
+| `canonical-rebuild` | [Build a fresh chain index](initial-sync.md#when-the-canonical-schema-changes) and new projections. Drain traffic before switching all roles together. |
 
 If the chain index reports `REBUILD_REQUIRED`, check the reason before proceeding. A store missing its required header needs a [fresh chain index and projections](initial-sync.md#when-the-canonical-schema-changes). A backup or edge snapshot with the same incompatible format can’t seed that rebuild.
 

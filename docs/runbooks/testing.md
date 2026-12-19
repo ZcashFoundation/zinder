@@ -823,18 +823,18 @@ ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:39232 \
 
 ### Testnet
 
-Testnet uses the same command with a cookie-authenticated node. This example
-reads the cookie from a Z3 stack's shared volume:
+Testnet uses the same command with a Zebra node configured for HTTP Basic
+authentication. Set the password in your shell before running the tests.
 
 ```bash
-cookie=$(docker run --rm -v z3-testnet-cookie:/auth:ro alpine cat /auth/.cookie)
+: "${ZINDER_NODE__AUTH__PASSWORD:?set ZINDER_NODE__AUTH__PASSWORD}"
+export ZINDER_NODE__AUTH__PASSWORD
 ZINDER_TEST_LIVE=1 \
   ZINDER_NETWORK=zcash-testnet \
   ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:18232 \
   ZINDER_NODE__INDEXER_GRPC_ADDR=http://127.0.0.1:18155 \
   ZINDER_NODE__AUTH__METHOD=basic \
-  ZINDER_NODE__AUTH__USERNAME=${cookie%%:*} \
-  ZINDER_NODE__AUTH__PASSWORD=${cookie#*:} \
+  ZINDER_NODE__AUTH__USERNAME=${ZINDER_NODE__AUTH__USERNAME:-zinder} \
   cargo nextest run --profile=ci-live --run-ignored=all
 ```
 
@@ -857,9 +857,12 @@ Two tests matter mostly on Testnet and Mainnet:
   it. You can also run it locally on Testnet.
 
 To run that tracer in Docker beside a Z3 Testnet node, without touching the
-node's chain volume:
+node's chain volume, export the node's Basic authentication password first.
+The username defaults to `zinder`:
 
 ```bash
+export ZINDER_NODE__AUTH__PASSWORD
+export ZINDER_NODE__AUTH__USERNAME=${ZINDER_NODE__AUTH__USERNAME:-zinder}
 docker build -f deploy/Dockerfile --target zinder-ingest-live-tests \
   -t zinder-ingest-live-tests:local .
 docker compose -p zinder-canonical-live-test \
@@ -876,13 +879,13 @@ Mainnet only if it opts in with `require_live_mainnet()` or
 without running.
 
 ```bash
-cookie=$(docker run --rm -v z3-mainnet-cookie:/auth:ro alpine cat /auth/.cookie)
+: "${ZINDER_NODE__AUTH__PASSWORD:?set ZINDER_NODE__AUTH__PASSWORD}"
+export ZINDER_NODE__AUTH__PASSWORD
 ZINDER_TEST_LIVE=1 \
   ZINDER_NETWORK=zcash-mainnet \
   ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:8232 \
   ZINDER_NODE__AUTH__METHOD=basic \
-  ZINDER_NODE__AUTH__USERNAME=${cookie%%:*} \
-  ZINDER_NODE__AUTH__PASSWORD=${cookie#*:} \
+  ZINDER_NODE__AUTH__USERNAME=${ZINDER_NODE__AUTH__USERNAME:-zinder} \
   cargo nextest run --profile=ci-live --run-ignored=all
 ```
 
@@ -1249,12 +1252,17 @@ PostgreSQL qualification validator).
 
 This runs the unified `zinder` image (invoking `zinder-ingest`) beside an existing Zebra Testnet
 node, in a 10-CPU, 10 GiB container with its own disposable volume. It mounts
-only the node's cookie, never its chain volume.
+no Zebra data and never mounts its chain volume. Zebra uses HTTP Basic
+authentication. Set `ZINDER_NODE__AUTH__PASSWORD` in your shell first. The
+username defaults to `zinder`.
 
 ```bash
 docker build -f deploy/Dockerfile --target zinder \
   -t zinder:canonical-runtime-local .
 image_id=$(docker image inspect zinder:canonical-runtime-local --format '{{.Id}}')
+: "${ZINDER_NODE__AUTH__PASSWORD:?set ZINDER_NODE__AUTH__PASSWORD}"
+export ZINDER_NODE__AUTH__PASSWORD
+export ZINDER_NODE__AUTH__USERNAME=${ZINDER_NODE__AUTH__USERNAME:-zinder}
 ZINDER_CANONICAL_RUNTIME_IMAGE="$image_id" \
 ZINDER_CANONICAL_RUNTIME_CHECKPOINT_HEIGHT="${checkpoint_height:?set a height below the node tip}" \
   docker compose -f deploy/bench/docker-compose.canonical-runtime-test.yml up -d zinder-ingest

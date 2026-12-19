@@ -9,9 +9,13 @@ instructions, see [Deploying Zinder](../docs/runbooks/deploying.md).
 
 ## Prerequisites
 
-- Synchronized Testnet Zebra from the Z3 stack (`z3-testnet` network and read-only `z3-testnet-cookie` volume; never mount the chain volume).
+- Synchronized Testnet Zebra on `z3-testnet` with [Basic authentication](../docs/runbooks/deploying-single-volume.md#connect-to-zebra). Export `ZINDER_NODE__AUTH__PASSWORD` before running the harness. Set `ZINDER_NODE__AUTH__USERNAME` if the username differs from `zinder`.
 - Docker with the chosen CPU and memory limits.
 - Clean checkout of the revision under test.
+
+The runner passes `username:password` to the benchmark as a read-only Compose
+secret. The benchmark reads it through `--node-auth-cookie`, so it needs no
+access to Zebra’s volumes.
 
 ## Build the image
 
@@ -69,7 +73,7 @@ Canonical construction uses `cadence-and-tip` tree-state checkpoint coverage by 
 
 ## State and cleanup
 
-Before each run, the runner verifies the rendered Compose model (Testnet only, safe project name, read-only cookie mount, no Zebra chain volume) and runs `docker compose down --volumes` for the harness project. Finished volumes stay available for diagnosis until the next run or manual removal:
+Before each run, the runner verifies the rendered Compose model (Testnet only, safe project name, read-only RPC secret, no Zebra chain volume) and runs `docker compose down --volumes` for the harness project. Finished volumes stay available for diagnosis until the next run or manual removal:
 
 ```bash
 docker volume rm \

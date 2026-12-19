@@ -128,6 +128,49 @@
   hint.textContent = 'Try a shorter search or browse the table of contents.';
   document.getElementById('mdbook-searchresults-outer').append(hint);
 
+  const settings = document.getElementById('setting-groups');
+  if (settings) {
+    const filter = document.getElementById('settings-filter').content.cloneNode(true);
+    const input = filter.querySelector('input');
+    const count = filter.querySelector('output');
+    const groups = [...settings.querySelectorAll('h3')].map(title => {
+      const table = title.nextElementSibling;
+      const rows = [...table.querySelectorAll('tbody tr')].map(row => ({
+        row,
+        text: [title, ...row.cells].map(item => item.textContent).join(' ').toLowerCase(),
+      }));
+      return { title, table, rows };
+    });
+    function updateSettings() {
+      const terms = input.value.toLowerCase().trim().split(/\s+/);
+      let total = 0;
+      for (const { title, table, rows } of groups) {
+        const before = total;
+        for (const { row, text } of rows) {
+          row.hidden = !terms.every(term => text.includes(term));
+          if (!row.hidden) total++;
+        }
+        title.hidden = table.hidden = total === before;
+      }
+      count.value = total ? total + (total === 1 ? ' setting' : ' settings') : 'No matches. Try a shorter term.';
+    }
+    input.addEventListener('input', updateSettings);
+    function revealGroup(hash) {
+      const target = document.getElementById(hash.slice(1));
+      if (!input.value || !settings.contains(target)) return;
+      input.value = '';
+      updateSettings();
+      target.scrollIntoView();
+    }
+    window.addEventListener('hashchange', () => revealGroup(location.hash));
+    document.addEventListener('click', event => {
+      const link = event.target.closest('a[href^="#"]');
+      if (link && link.hash === location.hash) revealGroup(link.hash);
+    });
+    settings.before(filter);
+    updateSettings();
+  }
+
   const scrolling = new ResizeObserver(entries => {
     for (const { target } of entries) {
       if (target.scrollWidth > target.clientWidth) target.tabIndex = 0;

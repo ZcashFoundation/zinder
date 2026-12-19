@@ -17,7 +17,8 @@ manifest="$(
   ' "$repository_root/deploy/personal/compose.yaml"
 )"
 
-docker compose --env-file /dev/null -f - config --format json <<< "$manifest" \
+ZINDER_NODE__AUTH__PASSWORD=personal-compose-render-validation-only \
+  docker compose --env-file /dev/null -f - config --format json <<< "$manifest" \
   | jq -e --arg zinder "$zinder_image" '
     .services.zinder.image == $zinder
     and (.services.zebra.image | test("@sha256:[0-9a-f]{64}$"))

@@ -25,18 +25,24 @@ runs.
 Point the harness at a synced Zebra JSON-RPC endpoint and capture a dense
 range. The default range is an inclusive 50,001-block window.
 
+For a Zebra node with Basic authentication, mount a read-only file containing
+`username:password` at `/run/secrets/rpc-credentials`. The `--node-auth-cookie`
+flag reads this pair from the file. Omit the flag for an isolated node that
+accepts unauthenticated requests.
+
 ```bash
 zinder-bench capture \
   --network zcash-mainnet \
   --json-rpc-addr http://127.0.0.1:8232 \
+  --node-auth-cookie /run/secrets/rpc-credentials \
   --from-height 150000 \
   --to-height 200000 \
   --out ./fixtures/mainnet-150k-200k
 ```
 
-Optional flags: `--node-auth-cookie <path>` for cookie auth, `--segment-blocks`
+Other options include `--segment-blocks`
 (blocks per segment file, default 1000), `--fetch-concurrency` (default 16),
-`--prepare-concurrency` (default 10), `--request-timeout-secs`,
+`--prepare-concurrency` (default 10), `--request-timeout-secs`, and
 `--max-response-bytes`.
 
 The fixture directory holds one `segment-NNNNNN.bin` file per segment plus a
@@ -59,7 +65,8 @@ same range remains on Zebra's best chain:
 zinder-bench capture-canonical-fixture-checkpoints \
   --fixture ./fixtures/mainnet-150k-200k \
   --network zcash-mainnet \
-  --json-rpc-addr http://127.0.0.1:8232
+  --json-rpc-addr http://127.0.0.1:8232 \
+  --node-auth-cookie /run/secrets/rpc-credentials
 ```
 
 The command admits the manifest, activation fingerprint, every segment digest,
@@ -85,7 +92,7 @@ Compose runner and resource limits.
 zinder-bench rocksdb-storage-lifecycle \
   --network zcash-testnet \
   --json-rpc-addr http://127.0.0.1:18232 \
-  --node-auth-cookie /var/run/zebra-auth/.cookie \
+  --node-auth-cookie /run/secrets/rpc-credentials \
   --canonical-store ./state/canonical \
   --wallet-store ./state/wallet \
   --tip-height 4174755 \
@@ -171,7 +178,7 @@ You need 3 inputs that line up at a start height `H`:
      --fixture ./fixtures/testnet-tip \
      --network zcash-testnet \
      --json-rpc-addr http://127.0.0.1:18232 \
-     --node-auth-cookie /var/run/zebra-auth/.cookie
+     --node-auth-cookie /run/secrets/rpc-credentials
    ```
 
    The command admits the manifest, segment digests, and block linkage before

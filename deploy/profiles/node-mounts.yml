@@ -1,0 +1,6 @@
+# Only profiles with a shared cookie volume need a node filesystem mount.
+services:
+  node: {}
+  node-cookie:
+    volumes:
+      - node-cookie:/var/run/auth:ro

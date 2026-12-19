@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 370 326" role="img" aria-labelledby="title description">
+  <title id="title">Shared index data flow</title>
+  <desc id="description">One Zinder writer stores recent blocks and a catalog in PostgreSQL, and settled segments in object storage. Multiple stateless readers read from both stores.</desc>
+  <style>
+    text { font: 17px system-ui, sans-serif; fill: #47535a }
+    .heading { font-size: 18px; font-weight: 650; fill: #121a1f }
+    .box { fill: #fff; stroke: #727c7f; stroke-width: 1.5 }
+    .store { fill: #fff0e7; stroke: #ca4100; stroke-width: 1.5 }
+    .flow { fill: none; stroke: #a43604; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round }
+    .arrow { fill: #a43604 }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #b2bfc1 }
+      .heading { fill: #f4f2ea }
+      .box { fill: #182126; stroke: #818f96 }
+      .store { fill: #34281f; stroke: #ff9256 }
+      .flow { stroke: #ff9256 }
+      .arrow { fill: #ff9256 }
+    }
+  </style>
+
+  <rect class="box" x="100" y="12" width="170" height="54" rx="8"/>
+  <text class="heading" x="185" y="45" text-anchor="middle">Zinder writer</text>
+
+  <rect class="store" x="10" y="112" width="167" height="88" rx="8"/>
+  <text class="heading" x="93.5" y="142" text-anchor="middle">PostgreSQL</text>
+  <text x="93.5" y="165" text-anchor="middle">Recent blocks</text>
+  <text x="93.5" y="187" text-anchor="middle">+ catalog</text>
+
+  <rect class="store" x="193" y="112" width="167" height="88" rx="8"/>
+  <text class="heading" x="276.5" y="142" text-anchor="middle">Object storage</text>
+  <text x="276.5" y="176" text-anchor="middle">Settled segments</text>
+
+  <path class="flow" d="M185 66v24H93.5v17"/>
+  <path class="arrow" d="m88.5 103 5 9 5-9z"/>
+  <path class="flow" d="M185 66v24h91.5v17"/>
+  <path class="arrow" d="m271.5 103 5 9 5-9z"/>
+  <text x="71" y="84" text-anchor="middle">writes</text>
+  <text x="299" y="84" text-anchor="middle">writes</text>
+
+  <rect class="box" x="10" y="262" width="350" height="52" rx="8"/>
+  <text class="heading" x="185" y="285" text-anchor="middle">Stateless readers</text>
+  <text x="185" y="307" text-anchor="middle">Each reads both stores</text>
+
+  <path class="flow" d="M93.5 200v57"/>
+  <path class="arrow" d="m88.5 253 5 9 5-9z"/>
+  <path class="flow" d="M276.5 200v57"/>
+  <path class="arrow" d="m271.5 253 5 9 5-9z"/>
+  <text x="59" y="237" text-anchor="middle">reads</text>
+  <text x="311" y="237" text-anchor="middle">reads</text>
+</svg>

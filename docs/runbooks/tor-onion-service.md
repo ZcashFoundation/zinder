@@ -10,6 +10,7 @@ matrix](#privacy-boundary-matrix) shows what the operator can still learn.
 
 Use the `wallet` preset to serve both interfaces. Follow [Deploying Zinder](deploying.md)
 to prepare your node network, env file, storage, and control credentials.
+For the Zebra profile below, export the [RPC password](deploying-on-a-vm.md#connect-to-an-existing-zebra-node) as `ZINDER_NODE__AUTH__PASSWORD`.
 Use Docker Compose with [`!reset` support](https://docs.docker.com/reference/compose-file/merge/#reset-value).
 Run the commands from the repository root. Use the same Compose project
 name and env file as your deployment when switching an existing stack.

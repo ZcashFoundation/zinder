@@ -8,8 +8,7 @@ data:
   ZINDER_DEPLOYMENT__PRESET: wallet
   ZINDER_NETWORK__NAME: zcash-mainnet
   ZINDER_NODE__JSON_RPC_ADDR: http://zcash-node:8232
-  ZINDER_NODE__AUTH__METHOD: cookie
-  ZINDER_NODE__AUTH__PATH: /var/run/auth/.cookie
+  ZINDER_NODE__AUTH__METHOD: basic
 ---
 apiVersion: v1
 kind: Service
@@ -74,6 +73,16 @@ spec:
             - configMapRef:
                 name: zinder-config
           env:
+            - name: ZINDER_NODE__AUTH__USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: zinder-node-rpc
+                  key: username
+            - name: ZINDER_NODE__AUTH__PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: zinder-node-rpc
+                  key: password
             - name: ZINDER_STORAGE__DATA_DIR
               value: /var/lib/zinder
             - name: ZINDER_OPS__LISTEN_ADDR
@@ -150,15 +159,9 @@ spec:
               mountPath: /var/lib/zinder
             - name: tmp
               mountPath: /tmp
-            - name: node-cookie
-              mountPath: /var/run/auth
-              readOnly: true
       volumes:
         - name: tmp
           emptyDir: {}
-        - name: node-cookie
-          secret:
-            secretName: zinder-node-cookie
   volumeClaimTemplates:
     - metadata:
         name: data

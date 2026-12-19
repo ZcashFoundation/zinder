@@ -192,7 +192,7 @@ the scan.
 
 ## Verify a tree state under a trusted block
 
-Enable `history-proofs` on a native endpoint advertising
+Enable the `history-proofs` feature on `zinder-client`. Choose a native endpoint that advertises
 `chain.read.history_proof_v1`, `chain.read.tree_state_at_height_v1`, and
 `chain.read.visible_tip_pin_v1`. Obtain a later block's height and hash from an
 independent trusted source (on Mainnet, the first provable block is Heartwood
@@ -228,10 +228,11 @@ for error handling and size-check rules.
 
 ## Authenticate a shielded scan
 
-Enable `history-proofs` on an endpoint advertising
-`chain.read.compact_block_witnesses_v1` (requires full blocks and history
-proofs), supplying a trusted anchor above the inclusive ascending range (at
-most `MAX_AUTHENTICATED_SCAN_BLOCKS` = 1,000 blocks, starting after Heartwood):
+Enable the `history-proofs` feature on `zinder-client`. The native server needs
+full blocks and history proofs to advertise `chain.read.compact_block_witnesses_v1`.
+Choose an ascending range of up to 1,000 blocks (`MAX_AUTHENTICATED_SCAN_BLOCKS`)
+after Heartwood. Both endpoints are inclusive. Supply a trusted anchor above
+the last block in the range.
 
 ```no_run
 # #[cfg(feature = "history-proofs")]

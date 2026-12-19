@@ -19,8 +19,9 @@ services:
       ZINDER_TEST_CANONICAL_BLOCK_COUNT: ${ZINDER_TEST_CANONICAL_BLOCK_COUNT:-1000}
       ZINDER_NETWORK: ${ZINDER_NETWORK:-zcash-testnet}
       ZINDER_NODE__JSON_RPC_ADDR: ${ZINDER_NODE__JSON_RPC_ADDR:-http://zebra:18232}
-      ZINDER_NODE__AUTH__METHOD: cookie
-      ZINDER_NODE__AUTH__PATH: /var/run/auth/.cookie
+      ZINDER_NODE__AUTH__METHOD: basic
+      ZINDER_NODE__AUTH__USERNAME: ${ZINDER_NODE__AUTH__USERNAME:-zinder}
+      ZINDER_NODE__AUTH__PASSWORD: ${ZINDER_NODE__AUTH__PASSWORD:?set ZINDER_NODE__AUTH__PASSWORD}
       ZINDER_NODE__REQUEST_TIMEOUT_SECS: ${ZINDER_NODE__REQUEST_TIMEOUT_SECS:-30}
       ZINDER_NODE__MAX_RESPONSE_BYTES: ${ZINDER_NODE__MAX_RESPONSE_BYTES:-67108864}
     command:
@@ -30,7 +31,6 @@ services:
       - --nocapture
     volumes:
       - live_test_data:/var/lib/zinder-live
-      - source_cookie:/var/run/auth:ro
     depends_on:
       live-test-data-init:
         condition: service_completed_successfully
@@ -40,10 +40,6 @@ services:
 
 volumes:
   live_test_data:
-  source_cookie:
-    external: true
-    name: ${ZINDER_SOURCE_COOKIE_VOLUME_NAME:-z3-testnet-cookie}
-
 networks:
   source:
     external: true

@@ -20,6 +20,8 @@ With `storage.engine = "postgres"`, one `zinder index` writer and any number of 
 
 [Start Zebra and Zinder together](../docs/runbooks/deploying.md#personal-node-compose) with [personal/compose.yaml](personal/compose.yaml). It runs an archive Zebra node and the `light-wallet` preset, limits Zinder to 8 GiB by default, and publishes both ports on loopback.
 
+Generate a password once and export it as `ZINDER_NODE__AUTH__PASSWORD` before running Compose. Zebra reads the password from a Compose secret. Keep it for subsequent starts.
+
 Before you start, check that the [Zebra image supports your network](../docs/runbooks/upgrading-the-node.md#check-mainnet-support). Use the Compose file and Zinder image from the same revision.
 
 Releases also provide [native archives](../docs/adrs/0022-release-artifacts.md#decision)
@@ -29,7 +31,8 @@ Use the baseline archive for Linux CPUs without AVX2 or ADX.
 ## Docker Compose
 
 1. Create the required host control tokens in `${DEPLOY_CONTROL_SECRETS_DIR:-/etc/zinder/control-secrets}` (`ingest.token` and `checkpoint.token`).
-2. Start the stack with the `deploy.env` file for your network and upstream node (which selects its matching `zinder.env` runtime file via `DEPLOY_ZINDER_ENV`):
+2. For Zebra Mainnet and Testnet, [set up HTTP Basic authentication](../docs/runbooks/deploying-on-a-vm.md#connect-to-an-existing-zebra-node) and export `ZINDER_NODE__AUTH__PASSWORD` from your secret manager. Both services use the username `zinder`. The [Zakura profiles](../docs/runbooks/deploying-on-a-vm.md#attach-a-zakura-node) use a shared cookie volume.
+3. Start the stack with the `deploy.env` file for your node and network. Use `config -q` to validate without printing credentials.
 
 ```bash
 docker compose --env-file deploy/profiles/mainnet/deploy.env -f deploy/docker-compose.yml up -d
@@ -59,7 +62,7 @@ The [Mainnet PIR replica](pir/README.md) serves private queries from published d
 
 ## Kubernetes
 
-Create the `zinder-node-cookie` `Secret` before you apply [kubernetes/statefulset.yaml](kubernetes/statefulset.yaml) ([Deploy on Kubernetes](../docs/runbooks/deploying-single-volume.md#deploy-on-kubernetes-statefulset)). The manifest includes a `zinder-config` `ConfigMap` (`ZINDER_DEPLOYMENT__PRESET=wallet`) and runs `zinder serve` in a single non-root `StatefulSet` (`UID 10001`, `fsGroup: 10001`, read-only root filesystem, ReadWriteOnce PVC at `/var/lib/zinder`, `startupProbe` and `livenessProbe` on `/healthz`, `readinessProbe` on `/readyz`).
+[Configure Basic authentication on Zebra](../docs/runbooks/deploying-single-volume.md#connect-to-zebra) and create the `zinder-node-rpc` Secret with matching `username` and `password` keys. Follow [Deploy on Kubernetes](../docs/runbooks/deploying-single-volume.md#kubernetes-statefulset) to run [one RocksDB pod](kubernetes/statefulset.yaml) with a persistent volume at `/var/lib/zinder`.
 
 For PostgreSQL, [run the schema owner Job and grant access](../docs/runbooks/shared-index.md#initialize-postgresql-as-the-schema-owner) before starting the writer and readers. Only [the Job](kubernetes/postgres-migrate-job.yaml) needs the `zinder-postgres-owner` Secret.
 

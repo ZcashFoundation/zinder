@@ -386,10 +386,10 @@ def provision(args, directory):
     env = dict(os.environ,
                DEPLOY_NETWORK='regtest',
                DEPLOY_NODE_NETWORK=args.project + '-node',
-               DEPLOY_NODE_COOKIE_VOLUME=args.project + '-cookie',
                DEPLOY_CONTROL_SECRETS_DIR=str(directory / 'tokens'),
                DEPLOY_ZINDER_ENV=str(directory / 'zinder.env'))
     env.pop('DEPLOY_INDEX_ENV', None)
+    env.pop('DEPLOY_NODE_COOKIE_VOLUME', None)
     model = json.loads(run('docker', 'compose', '-f', str(ROOT / 'deploy/docker-compose.yml'),
                            'config', '--format', 'json', env=env))
     owner = secrets.token_hex(16)
@@ -398,7 +398,7 @@ def provision(args, directory):
                          if k in ('state-init', 'zinder-index', 'zinder-serve')}
     model['networks'] = {name: {'internal': True, 'ipam': {'config': [{'subnet': subnet}]}}
                          for name, subnet in zip(('node', 'observability'), subnets)}
-    model['volumes'] = {n: {} for n in ('data', 'checkpoint-staging', 'node-cookie', 'node-state')}
+    model['volumes'] = {n: {} for n in ('data', 'checkpoint-staging', 'node-state')}
     model['services']['state-init'].update(image=node_image, entrypoint=[], pull_policy='never')
     binaries = {}
     if args.bin_dir:
