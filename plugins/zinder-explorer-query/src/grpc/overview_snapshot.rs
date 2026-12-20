@@ -142,7 +142,7 @@ pub(crate) async fn query_overview_snapshot(
         });
     }
     let value_pools = value_pools.into_pools(&mut freshness.unavailable);
-    let freshness = attach_upstream_observation(upstream_observation_cache, freshness).await;
+    let freshness = attach_upstream_observation(upstream_observation_cache, freshness);
     Ok(Response::new(OverviewSnapshotResponse {
         freshness: Some(freshness),
         tip_block_time_unix_seconds,

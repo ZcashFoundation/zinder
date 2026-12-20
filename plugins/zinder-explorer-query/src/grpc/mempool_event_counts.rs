@@ -60,8 +60,7 @@ pub(crate) async fn query_mempool_event_counts(
             Some(chain_epoch),
             0,
         )?,
-    )
-    .await;
+    );
     Ok(Response::new(MempoolEventCountsResponse {
         freshness: Some(freshness),
         window_seconds,

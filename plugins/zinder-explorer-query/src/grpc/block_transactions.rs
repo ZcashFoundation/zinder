@@ -115,8 +115,7 @@ pub(crate) async fn query_block_transactions(
             Some(chain_epoch_message(outcome.epoch)),
             0,
         )?,
-    )
-    .await;
+    );
 
     Ok(Response::new(BlockTransactionsResponse {
         freshness: Some(freshness),

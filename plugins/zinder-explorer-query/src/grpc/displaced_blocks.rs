@@ -75,8 +75,7 @@ pub(crate) async fn query_displaced_block_history(
             Some(chain_epoch_message(epoch)),
             0,
         ),
-    )
-    .await;
+    );
 
     Ok(Response::new(DisplacedBlockHistoryResponse {
         freshness: Some(freshness),
@@ -108,8 +107,7 @@ pub(crate) async fn query_displaced_block_detail(
             Some(chain_epoch_message(epoch)),
             0,
         ),
-    )
-    .await;
+    );
 
     Ok(Response::new(DisplacedBlockDetailResponse {
         freshness: Some(freshness),

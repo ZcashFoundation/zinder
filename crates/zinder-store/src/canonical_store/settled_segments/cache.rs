@@ -3,6 +3,7 @@
 
 use std::{collections::HashMap, fmt, io, num::NonZeroU64, path::Path, sync::Arc};
 
+use lru::LruCache;
 use parking_lot::{Condvar, Mutex, RwLock};
 use zinder_core::BlockHeight;
 
@@ -81,8 +82,8 @@ impl SharedSettledSegmentReaders {
                 && measured.extends(&inner.page_cache)
                 && inner
                     .slots
-                    .values()
-                    .all(|slot| measured.contains(&slot.pin))
+                    .iter()
+                    .all(|(_, slot)| measured.contains(&slot.pin))
                 && inner
                     .inflight
                     .values()
@@ -405,7 +406,6 @@ struct CachedSlot {
     shielded: Option<Arc<SettledShieldedSegmentReader>>,
     supplement: Option<Arc<SettledSupplementSegmentReader>>,
     raw_block: Option<Arc<SettledRawBlockSegmentReader>>,
-    last_used: u64,
 }
 
 impl CachedSlot {
@@ -419,13 +419,12 @@ impl CachedSlot {
         Ok(())
     }
 
-    const fn empty(pin: CacheIdentityPin, last_used: u64) -> Self {
+    const fn empty(pin: CacheIdentityPin) -> Self {
         Self {
             pin,
             shielded: None,
             supplement: None,
             raw_block: None,
-            last_used,
         }
     }
 
@@ -463,31 +462,24 @@ impl CachedSlot {
 }
 
 struct LruReaderState {
-    slots: HashMap<BlockHeight, CachedSlot>,
-    access_clock: u64,
+    slots: LruCache<BlockHeight, CachedSlot>,
     inflight: HashMap<InflightKey, Arc<InflightLoad>>,
     generation: u64,
     page_cache: SettledSegmentPageCache,
 }
 
 impl LruReaderState {
-    fn new(capacity: usize) -> Self {
+    fn new(_capacity: usize) -> Self {
         Self {
-            slots: HashMap::with_capacity(capacity),
-            access_clock: 0,
+            slots: LruCache::unbounded(),
             inflight: HashMap::new(),
             generation: 0,
             page_cache: SettledSegmentPageCache::default(),
         }
     }
 
-    const fn next_access_tick(&mut self) -> u64 {
-        self.access_clock = self.access_clock.wrapping_add(1);
-        self.access_clock
-    }
-
     fn clear_resident_readers(&mut self, metrics: &CacheMetrics) {
-        for (_, slot) in self.slots.drain() {
+        while let Some((_, slot)) = self.slots.pop_lru() {
             metrics.remove_slot(&slot, false);
         }
     }
@@ -522,7 +514,7 @@ pub(crate) struct SettledSegmentReaderCache {
 
 impl Drop for SettledSegmentReaderCache {
     fn drop(&mut self) {
-        for slot in self.inner.get_mut().slots.values() {
+        for (_, slot) in &self.inner.get_mut().slots {
             self.metrics.remove_slot(slot, false);
         }
     }
@@ -798,7 +790,7 @@ impl SettledSegmentReaderCache {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn contains_start_height(&self, start_height: BlockHeight) -> bool {
-        self.inner.lock().slots.contains_key(&start_height)
+        self.inner.lock().slots.contains(&start_height)
     }
 
     /// Returns `true` when `kind` for `start_height` is currently cached open.
@@ -811,7 +803,7 @@ impl SettledSegmentReaderCache {
         self.inner
             .lock()
             .slots
-            .get(&start_height)
+            .peek(&start_height)
             .is_some_and(|slot| slot.module(kind).is_some())
     }
 
@@ -892,7 +884,7 @@ impl SettledSegmentReaderCache {
     pub(crate) fn evict(&self, start_height: BlockHeight) -> bool {
         let mut guard = self.inner.lock();
         guard.generation = guard.generation.wrapping_add(1);
-        let removed = guard.slots.remove(&start_height);
+        let removed = guard.slots.pop(&start_height);
         if let Some(slot) = &removed {
             self.metrics.remove_slot(slot, false);
         }
@@ -1030,7 +1022,7 @@ impl SettledSegmentReaderCache {
         entry: &SettledSegmentIndexEntry,
         reader: SettledShieldedSegmentReader,
     ) -> Result<(), SettledSegmentsError> {
-        if let Some(slot) = self.inner.lock().slots.get_mut(&entry.start_height) {
+        if let Some(slot) = self.inner.lock().slots.peek_mut(&entry.start_height) {
             slot.check_pin(entry)?;
             if slot.shielded.is_some() {
                 slot.set_module(
@@ -1046,7 +1038,7 @@ impl SettledSegmentReaderCache {
         &self,
         entry: &SettledSegmentIndexEntry,
     ) -> Result<(), SettledSegmentsError> {
-        if let Some(slot) = self.inner.lock().slots.get(&entry.start_height) {
+        if let Some(slot) = self.inner.lock().slots.peek(&entry.start_height) {
             slot.check_pin(entry)?;
         }
         Ok(())
@@ -1095,11 +1087,10 @@ impl SettledSegmentReaderCache {
         let key = InflightKey { start_height, kind };
         let mut guard = self.inner.lock();
         let state = &mut *guard;
-        if let Some(slot) = state.slots.get_mut(&start_height) {
+        if let Some(slot) = state.slots.peek(&start_height) {
             slot.check_pin(expected_pin)?;
             if let Some(reader) = slot.module(kind) {
-                state.access_clock = state.access_clock.wrapping_add(1);
-                slot.last_used = state.access_clock;
+                state.slots.promote(&start_height);
                 return Ok(MissAcquisition::Hit(reader));
             }
         }
@@ -1206,27 +1197,17 @@ impl SettledSegmentReaderCache {
                 )));
             }
             existing.set_module(reader, &self.metrics);
-            guard.access_clock = guard.access_clock.wrapping_add(1);
-            existing.last_used = guard.access_clock;
             return Ok(());
         }
         while guard.slots.len() >= self.max_open_segments {
-            let Some(&evict_height) = guard
-                .slots
-                .iter()
-                .min_by_key(|(_, slot)| slot.last_used)
-                .map(|(height, _)| height)
-            else {
+            let Some((_, slot)) = guard.slots.pop_lru() else {
                 break;
             };
-            if let Some(slot) = guard.slots.remove(&evict_height) {
-                self.metrics.remove_slot(&slot, true);
-            }
+            self.metrics.remove_slot(&slot, true);
         }
-        let tick = guard.next_access_tick();
-        let mut new_slot = CachedSlot::empty(expected_pin.clone(), tick);
+        let mut new_slot = CachedSlot::empty(expected_pin.clone());
         new_slot.set_module(reader, &self.metrics);
-        guard.slots.insert(start_height, new_slot);
+        let _ = guard.slots.put(start_height, new_slot);
         Ok(())
     }
 

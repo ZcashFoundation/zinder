@@ -102,8 +102,7 @@ pub(crate) async fn query_value_pool_flow_history(
             chain_client,
         )
         .await?,
-    )
-    .await;
+    );
 
     let next_cursor = if page.has_more {
         page.cursor_key
@@ -183,8 +182,7 @@ pub(crate) async fn query_value_pool_flow_events_in_range(
                 chain_client,
             )
             .await?,
-        )
-        .await;
+        );
         let requested_range_complete =
             coverage_reaches_visible_tip(backfill_coverage, tail_coverage, visible_tip_height)
                 && materialized_tip_matches_chain_epoch(&freshness, &chain_epoch);
@@ -253,8 +251,7 @@ pub(crate) async fn query_value_pool_flow_summary(
             chain_client,
         )
         .await?,
-    )
-    .await;
+    );
     Ok(Response::new(ValuePoolFlowSummaryResponse {
         freshness: Some(freshness),
         buckets,
@@ -306,8 +303,7 @@ pub(crate) async fn query_value_pool_flow_amount_threshold_summary(
             chain_client,
         )
         .await?,
-    )
-    .await;
+    );
 
     Ok(Response::new(ValuePoolFlowAmountThresholdSummaryResponse {
         freshness: Some(freshness),
@@ -365,8 +361,7 @@ pub(crate) async fn query_value_pool_flow_rounded_amount_summary(
             chain_client,
         )
         .await?,
-    )
-    .await;
+    );
 
     Ok(Response::new(ValuePoolFlowRoundedAmountSummaryResponse {
         freshness: Some(freshness),

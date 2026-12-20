@@ -46,8 +46,7 @@ pub(crate) async fn query_value_pool_summary(
             Some(chain_epoch),
             0,
         ),
-    )
-    .await;
+    );
     Ok(Response::new(ValuePoolSummaryResponse {
         freshness: Some(freshness),
         pools: response.pools,

@@ -73,8 +73,7 @@ pub(crate) async fn query_value_pool_balance_history(
             chain_client,
         )
         .await?,
-    )
-    .await;
+    );
     Ok(Response::new(ValuePoolBalanceHistoryResponse {
         freshness: Some(freshness),
         points: days.into_iter().map(map_point).collect(),

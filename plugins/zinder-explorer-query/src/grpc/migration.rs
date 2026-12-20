@@ -99,7 +99,7 @@ pub(crate) async fn query_migration_overview(
         }
         None => (OverviewAggregate::default(), PoolDelta::default()),
     };
-    let freshness = attach_upstream_observation(upstream_observation_cache, freshness).await;
+    let freshness = attach_upstream_observation(upstream_observation_cache, freshness);
     Ok(Response::new(MigrationOverviewResponse {
         freshness: Some(freshness),
         total_migrated_ironwood_zat: aggregate.total_migrated_ironwood_zat,
@@ -135,7 +135,7 @@ pub(crate) async fn query_migration_cohorts(
         fenced.read_through,
     )?;
     let (cohorts, stats) = group_cohorts(&migrations);
-    let freshness = attach_upstream_observation(upstream_observation_cache, fenced.freshness).await;
+    let freshness = attach_upstream_observation(upstream_observation_cache, fenced.freshness);
     Ok(Response::new(MigrationCohortsResponse {
         freshness: Some(freshness),
         cohorts,
@@ -170,7 +170,7 @@ pub(crate) async fn query_migration_denominations(
         fenced.read_through,
     )?;
     let (bins, total_tx) = bin_denominations(&migrations);
-    let freshness = attach_upstream_observation(upstream_observation_cache, fenced.freshness).await;
+    let freshness = attach_upstream_observation(upstream_observation_cache, fenced.freshness);
     Ok(Response::new(MigrationDenominationsResponse {
         freshness: Some(freshness),
         bins,

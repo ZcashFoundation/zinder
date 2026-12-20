@@ -71,8 +71,7 @@ pub(crate) async fn query_block_summaries_in_range(
             Some(chain_epoch),
             0,
         )?,
-    )
-    .await;
+    );
 
     Ok(Response::new(BlockSummariesInRangeResponse {
         freshness: Some(freshness),
@@ -172,8 +171,7 @@ pub(crate) async fn query_block_detail(
             Some(chain_epoch),
             0,
         )?,
-    )
-    .await;
+    );
     Ok(Response::new(BlockDetailResponse {
         freshness: Some(freshness),
         summary: Some(materialized.summary),

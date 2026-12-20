@@ -15,7 +15,7 @@ publish.workspace = true
 bytes.workspace = true
 getrandom.workspace = true
 hex.workspace = true
-lru = { version = "0.19.2", default-features = false }
+lru.workspace = true
 metrics.workspace = true
 parking_lot.workspace = true
 prost.workspace = true

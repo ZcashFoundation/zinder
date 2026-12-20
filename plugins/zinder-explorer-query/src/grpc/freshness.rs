@@ -13,8 +13,8 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use arc_swap::ArcSwapOption;
 use prost::Message as _;
-use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
@@ -37,17 +37,19 @@ use zinder_proto::v1::explorer::{BlockSummaryRecord, ExplorerFreshness};
 use zinder_runtime::AuthenticatedChannel;
 use zinder_source::{NodeSource, UpstreamHealthSnapshot};
 
-/// Shared, lock-protected handle to the most recent
+/// Shared, lock-free handle to the most recent
 /// [`UpstreamHealthSnapshot`] the adapter has observed.
 ///
-/// Cloned cheaply (it is `Arc<RwLock<_>>` inside) and passed into every
+/// Cloned cheaply (it is `Arc<ArcSwapOption<_>>` inside) and passed into every
 /// handler so the response builder can read the cached snapshot without
-/// hitting the upstream node on the request path. Updated only by the
-/// background probe task spawned by
+/// hitting the upstream node or acquiring a lock on the request path. Updated
+/// only by the background probe task spawned by
 /// [`spawn_upstream_observation_probe_task`].
 #[derive(Clone, Debug, Default)]
 pub(crate) struct UpstreamObservationCache {
-    inner: Arc<RwLock<Option<UpstreamHealthSnapshot>>>,
+    inner: Arc<ArcSwapOption<UpstreamHealthSnapshot>>,
+    #[cfg(test)]
+    test_hold: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl UpstreamObservationCache {
@@ -56,23 +58,26 @@ impl UpstreamObservationCache {
         Self::default()
     }
 
-    /// Reads the latest cached snapshot, if the probe has fired at least
-    /// once. Cloned out so handlers do not hold the read guard across
-    /// freshness construction.
-    pub(crate) async fn observe(&self) -> Option<UpstreamHealthSnapshot> {
-        self.inner.read().await.clone()
+    /// Reads the latest cached snapshot, if the probe has fired at least once.
+    pub(crate) fn observe(&self) -> Option<Arc<UpstreamHealthSnapshot>> {
+        self.inner.load_full()
     }
 
-    async fn store(&self, snapshot: UpstreamHealthSnapshot) {
-        *self.inner.write().await = Some(snapshot);
+    fn store(&self, snapshot: UpstreamHealthSnapshot) {
+        self.inner.store(Some(Arc::new(snapshot)));
     }
 
-    /// Holds the cache, so a test can park a handler at its first await.
+    /// Holds the test gate so a test can park `ServerInfo` after reading view
+    /// freshness.
     #[cfg(test)]
-    pub(crate) async fn hold(
-        &self,
-    ) -> tokio::sync::RwLockWriteGuard<'_, Option<UpstreamHealthSnapshot>> {
-        self.inner.write().await
+    pub(crate) async fn hold(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.test_hold.write().await
+    }
+
+    /// Waits for any active test hold to release.
+    #[cfg(test)]
+    pub(crate) async fn wait_if_held(&self) {
+        let _guard = self.test_hold.read().await;
     }
 }
 
@@ -96,12 +101,12 @@ pub(crate) fn upstream_tip_from_snapshot(snapshot: &UpstreamHealthSnapshot) -> U
 /// the upstream tip as the sync-progress denominator during cold starts and
 /// source-node catch-up. In that case this function creates a minimal
 /// `chain_view` that carries only `upstream_tip`.
-pub(crate) async fn attach_upstream_observation(
+pub(crate) fn attach_upstream_observation(
     cache: &UpstreamObservationCache,
     mut freshness: ExplorerFreshness,
 ) -> ExplorerFreshness {
-    if let Some(snapshot) = cache.observe().await {
-        let upstream_tip = upstream_tip_from_snapshot(&snapshot);
+    if let Some(snapshot) = cache.observe() {
+        let upstream_tip = upstream_tip_from_snapshot(snapshot.as_ref());
         match freshness.chain_view.as_mut() {
             Some(chain_view) => {
                 chain_view.upstream_tip = Some(upstream_tip);
@@ -637,7 +642,7 @@ async fn run_upstream_observation_probe_once<Source>(
     Source: NodeSource,
 {
     match source.poll_upstream_health().await {
-        Ok(snapshot) => cache.store(snapshot).await,
+        Ok(snapshot) => cache.store(snapshot),
         Err(error) => {
             tracing::warn!(
                 target: "zinder::explorer",
@@ -727,32 +732,28 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn attach_leaves_upstream_unset_when_probe_never_fired() {
+    #[test]
+    fn attach_leaves_upstream_unset_when_probe_never_fired() {
         let cache = UpstreamObservationCache::empty();
         let freshness =
-            attach_upstream_observation(&cache, synthetic_freshness(Some(synthetic_chain_view())))
-                .await;
+            attach_upstream_observation(&cache, synthetic_freshness(Some(synthetic_chain_view())));
         let upstream_tip = freshness
             .chain_view
             .and_then(|chain_view| chain_view.upstream_tip);
         assert!(upstream_tip.is_none());
     }
 
-    #[tokio::test]
-    async fn attach_copies_cached_snapshot_into_freshness() -> Result<(), &'static str> {
+    #[test]
+    fn attach_copies_cached_snapshot_into_freshness() -> Result<(), &'static str> {
         let cache = UpstreamObservationCache::empty();
-        cache
-            .store(UpstreamHealthSnapshot::ready(
-                UPSTREAM_HEALTH_SOURCE_ZEBRA_READY_ENDPOINT,
-                Some(2_530_000),
-                Some(2_544_375),
-                Some(0.9943),
-            ))
-            .await;
+        cache.store(UpstreamHealthSnapshot::ready(
+            UPSTREAM_HEALTH_SOURCE_ZEBRA_READY_ENDPOINT,
+            Some(2_530_000),
+            Some(2_544_375),
+            Some(0.9943),
+        ));
         let freshness =
-            attach_upstream_observation(&cache, synthetic_freshness(Some(synthetic_chain_view())))
-                .await;
+            attach_upstream_observation(&cache, synthetic_freshness(Some(synthetic_chain_view())));
         let Some(upstream) = freshness
             .chain_view
             .and_then(|chain_view| chain_view.upstream_tip)

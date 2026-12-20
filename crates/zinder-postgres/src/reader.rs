@@ -1,6 +1,6 @@
 //! PostgreSQL canonical store reader (`PostgresCanonicalReader`, `PostgresCanonicalSnapshot`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -65,7 +65,8 @@ use crate::reader_segments::{
     SegmentIndexCache, SegmentReadTarget, SettledSegmentDescriptor, count_range_blocks_loaded,
     encode_live_compact_block, read_settled_block_blob, read_settled_commitments,
     read_settled_compact_blocks_bounded, read_settled_compact_blocks_section,
-    read_settled_encoded_compact_block, read_settled_replay_facts_section, read_settled_tx_blob,
+    read_settled_encoded_compact_block, read_settled_replay_facts_section,
+    read_settled_tx_blobs_for_segment,
 };
 use crate::reorg_halt::{ObservedReorgHalt, PostgresWriterReorgHalt, read_observed_reorg_halt};
 use crate::schema::{CANONICAL_SCHEMA_FORMAT_VERSION_U16, validate_schema_name};
@@ -1399,15 +1400,38 @@ impl PostgresCanonicalSnapshot {
             self.refuse_unproven_absence(&requested)?;
         }
         // The read transaction has ended, so settled body reads hold no
-        // pooled connection.
-        let mut results = Vec::with_capacity(requested.len());
-        for entry in requested {
+        // pooled connection. Group settled requests by `(segment_idx, block_height)`
+        // so each settled block slab is fetched, decompressed, and verified once.
+        let mut results: Vec<Option<LocatedMinedTransaction>> = Vec::with_capacity(requested.len());
+        let mut settled_by_segment: BTreeMap<
+            usize,
+            BTreeMap<BlockHeight, Vec<(usize, TransactionLocation)>>,
+        > = BTreeMap::new();
+        for (slot_idx, entry) in requested.into_iter().enumerate() {
             let Some(entry) = entry else {
                 results.push(None);
                 continue;
             };
             let transaction_blob = match body_read {
-                TransactionBodyRead::Include => self.resolve_located_tx_blob(entry, &found).await?,
+                TransactionBodyRead::Include => {
+                    if let Some(live_block) = found.live_blocks.get(&entry.location.block_height) {
+                        let slice = slice_live_tx(live_block, entry.raw_offset, entry.raw_len)?;
+                        Some(TransactionBlobArtifact::new(entry.location, slice))
+                    } else {
+                        if let Some(segment_idx) = found.segments.iter().position(|d| {
+                            entry.location.block_height >= d.start_height
+                                && entry.location.block_height <= d.end_height
+                        }) {
+                            settled_by_segment
+                                .entry(segment_idx)
+                                .or_default()
+                                .entry(entry.location.block_height)
+                                .or_default()
+                                .push((slot_idx, entry.location));
+                        }
+                        None
+                    }
+                }
                 TransactionBodyRead::Skip => None,
             };
             results.push(Some(LocatedMinedTransaction {
@@ -1415,6 +1439,23 @@ impl PostgresCanonicalSnapshot {
                 block_header: entry.block_header.clone(),
                 transaction_blob,
             }));
+        }
+        for (segment_idx, by_block) in settled_by_segment {
+            let decoded = read_settled_tx_blobs_for_segment(
+                SegmentReadTarget {
+                    cache: &self.shared.index_cache,
+                    blob_store: self.shared.blob_store.as_ref(),
+                    network: self.shared.network,
+                    desc: &found.segments[segment_idx],
+                },
+                by_block,
+            )
+            .await?;
+            for (slot_idx, artifact) in decoded {
+                if let Some(Some(located)) = results.get_mut(slot_idx) {
+                    located.transaction_blob = Some(artifact);
+                }
+            }
         }
         Ok(results)
     }
@@ -1470,34 +1511,6 @@ impl PostgresCanonicalSnapshot {
             });
         }
         Ok(())
-    }
-
-    async fn resolve_located_tx_blob(
-        &self,
-        entry: &ResolvedTxRow,
-        rows: &MinedTransactionRows,
-    ) -> Result<Option<TransactionBlobArtifact>, PostgresStoreError> {
-        if let Some(live_block) = rows.live_blocks.get(&entry.location.block_height) {
-            let slice = slice_live_tx(live_block, entry.raw_offset, entry.raw_len)?;
-            return Ok(Some(TransactionBlobArtifact::new(entry.location, slice)));
-        }
-        let Some(desc) = rows.segments.iter().find(|d| {
-            entry.location.block_height >= d.start_height
-                && entry.location.block_height <= d.end_height
-        }) else {
-            return Ok(None);
-        };
-        read_settled_tx_blob(
-            SegmentReadTarget {
-                cache: &self.shared.index_cache,
-                blob_store: self.shared.blob_store.as_ref(),
-                network: self.shared.network,
-                desc,
-            },
-            entry.location,
-        )
-        .await
-        .map(Some)
     }
 
     /// Reads raw consensus bytes for one transaction or returns a typed unavailability error.

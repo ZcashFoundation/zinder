@@ -1774,11 +1774,10 @@ impl ExplorerQueryGrpcAdapter {
         // ADR-0019 so consumers can read `chain_view.upstream_tip` from the
         // bootstrap call, before any view-backed capability is up. It makes
         // no snapshot-consistency claim, so `chain_epoch` stays unset.
-        let freshness = attach_upstream_observation(
-            &self.upstream_observation_cache,
-            build_explorer_freshness(readable, EXPLORER_SERVER_INFO_V1, None, 0)?,
-        )
-        .await;
+        let freshness = build_explorer_freshness(readable, EXPLORER_SERVER_INFO_V1, None, 0)?;
+        #[cfg(test)]
+        self.upstream_observation_cache.wait_if_held().await;
+        let freshness = attach_upstream_observation(&self.upstream_observation_cache, freshness);
         let admission = match current {
             Some(store) => {
                 self.server_info_admission(

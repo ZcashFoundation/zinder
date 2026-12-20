@@ -1,7 +1,6 @@
 //! Host `fs-verity` admission, chunk caching, and streaming reader for `ZSTSUP01`.
 
 use std::{
-    collections::{BTreeMap, HashMap},
     fs::File,
     ops::Deref,
     path::Path,
@@ -11,6 +10,7 @@ use std::{
     },
 };
 
+use lru::LruCache;
 use parking_lot::Mutex;
 use sha2::{Digest as _, Sha256};
 use zinder_core::{BlockHash, BlockHeaderArtifact, BlockHeight, CompactBlock};
@@ -229,43 +229,32 @@ static CHUNK_CACHE: LazyLock<Mutex<ChunkCache>> =
 
 type ChunkCacheKey = (u64, usize);
 
-struct CachedChunkEntry {
-    tick: u64,
-    bytes: Arc<Vec<u8>>,
+struct ChunkCache {
+    entries: LruCache<ChunkCacheKey, Arc<Vec<u8>>>,
+    bytes: usize,
 }
 
-#[derive(Default)]
-struct ChunkCache {
-    entries: HashMap<ChunkCacheKey, CachedChunkEntry>,
-    lru: BTreeMap<u64, ChunkCacheKey>,
-    clock: u64,
-    bytes: usize,
+impl Default for ChunkCache {
+    fn default() -> Self {
+        Self {
+            entries: LruCache::unbounded(),
+            bytes: 0,
+        }
+    }
 }
 
 impl ChunkCache {
     fn get(&mut self, reader_id: u64, chunk_idx: usize) -> Option<Arc<Vec<u8>>> {
-        let key = (reader_id, chunk_idx);
-        let (old_tick, bytes) = {
-            let entry = self.entries.get(&key)?;
-            (entry.tick, Arc::clone(&entry.bytes))
-        };
-        self.lru.remove(&old_tick);
-        self.clock = self.clock.wrapping_add(1);
-        let new_tick = self.clock;
-        if let Some(entry) = self.entries.get_mut(&key) {
-            entry.tick = new_tick;
-        }
-        self.lru.insert(new_tick, key);
-        Some(bytes)
+        self.entries.get(&(reader_id, chunk_idx)).cloned()
     }
 
     fn contains(&self, reader_id: u64, chunk_idx: usize) -> bool {
-        self.entries.contains_key(&(reader_id, chunk_idx))
+        self.entries.contains(&(reader_id, chunk_idx))
     }
 
     fn insert(&mut self, reader_id: u64, chunk_idx: usize, bytes: Arc<Vec<u8>>) {
         let key = (reader_id, chunk_idx);
-        if self.get(reader_id, chunk_idx).is_some() {
+        if self.entries.get(&key).is_some() {
             return;
         }
         let size = bytes.capacity();
@@ -275,19 +264,13 @@ impl ChunkCache {
         while self.bytes + size > CHUNK_CACHE_MAX_BYTES
             || self.entries.len() >= CHUNK_CACHE_MAX_ENTRIES
         {
-            let Some((&oldest_tick, &evicted_key)) = self.lru.iter().next() else {
+            let Some((_, evicted)) = self.entries.pop_lru() else {
                 break;
             };
-            self.lru.remove(&oldest_tick);
-            if let Some(evicted) = self.entries.remove(&evicted_key) {
-                self.bytes -= evicted.bytes.capacity();
-            }
+            self.bytes -= evicted.capacity();
         }
-        self.clock = self.clock.wrapping_add(1);
-        let tick = self.clock;
         self.bytes += size;
-        self.entries.insert(key, CachedChunkEntry { tick, bytes });
-        self.lru.insert(tick, key);
+        let _ = self.entries.put(key, bytes);
     }
 }
 

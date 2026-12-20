@@ -125,7 +125,7 @@ pub(crate) async fn query_recent_transactions(
         chain_client,
     )
     .await?;
-    let freshness = attach_upstream_observation(upstream_observation_cache, freshness).await;
+    let freshness = attach_upstream_observation(upstream_observation_cache, freshness);
     let chunk = RecentTransactionsChunk {
         freshness: Some(freshness),
         cursor,

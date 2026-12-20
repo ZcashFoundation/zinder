@@ -90,6 +90,15 @@ pub enum MaterializerRunError {
         /// Canonical primary path.
         path: PathBuf,
     },
+
+    /// A supervised background worker exited before shutdown was requested.
+    #[error("materializer worker `{worker}` exited unexpectedly: {reason}")]
+    WorkerExitedUnexpectedly {
+        /// Name of the worker task that exited.
+        worker: &'static str,
+        /// Human-readable exit or panic reason.
+        reason: String,
+    },
 }
 
 /// Loads configuration from defaults, file, environment, and CLI overrides.

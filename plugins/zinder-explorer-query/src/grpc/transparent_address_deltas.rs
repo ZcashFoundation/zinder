@@ -88,7 +88,7 @@ pub(crate) async fn query_transparent_address_deltas(
             from_cursor: inner.from_cursor.as_slice(),
         },
     )?;
-    let freshness = attach_upstream_observation(upstream_observation_cache, fenced.freshness).await;
+    let freshness = attach_upstream_observation(upstream_observation_cache, fenced.freshness);
     Ok(Response::new(TransparentAddressDeltasResponse {
         freshness: Some(freshness),
         entries,

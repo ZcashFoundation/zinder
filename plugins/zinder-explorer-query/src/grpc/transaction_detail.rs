@@ -130,8 +130,10 @@ pub(crate) async fn query_transaction_detail(
         response.intrinsic_value_balances = None;
     }
     let freshness = response.freshness.take().unwrap_or_default();
-    response.freshness =
-        Some(attach_upstream_observation(upstream_observation_cache, freshness).await);
+    response.freshness = Some(attach_upstream_observation(
+        upstream_observation_cache,
+        freshness,
+    ));
     Ok(Response::new(response))
 }
 

@@ -64,8 +64,7 @@ pub(crate) async fn query_conventional_fee_distribution(
             chain_client,
         )
         .await?,
-    )
-    .await;
+    );
 
     Ok(Response::new(ConventionalFeeDistributionResponse {
         freshness: Some(freshness),

@@ -66,8 +66,7 @@ pub(crate) async fn query_search(
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
         build_freshness(materialized_view_store, chain_client).await?,
-    )
-    .await;
+    );
     Ok(Response::new(SearchResponse {
         freshness: Some(freshness),
         candidates,

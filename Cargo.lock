@@ -7050,6 +7050,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hmac",
  "incrementalmerkletree",
+ "lru",
  "metrics",
  "metrics-exporter-prometheus",
  "parking_lot 0.13.0",

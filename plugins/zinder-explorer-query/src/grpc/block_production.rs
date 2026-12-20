@@ -85,8 +85,7 @@ pub(crate) async fn query_block_production_series(
             Some(chain_epoch_message(epoch)),
             0,
         )?,
-    )
-    .await;
+    );
 
     Ok(Response::new(BlockProductionSeriesResponse {
         freshness: Some(freshness),
@@ -140,8 +139,7 @@ pub(crate) async fn query_block_production_in_time_range(
             Some(chain_epoch_message(page_outcome.epoch)),
             0,
         )?,
-    )
-    .await;
+    );
 
     Ok(Response::new(BlockProductionInTimeRangeResponse {
         freshness: Some(freshness),

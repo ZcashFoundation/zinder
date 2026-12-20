@@ -63,8 +63,10 @@ pub(crate) async fn query_fee_summary(
     .await?;
     let mut response = build_response(aggregate, freshness);
     if let Some(freshness) = response.freshness.take() {
-        response.freshness =
-            Some(attach_upstream_observation(upstream_observation_cache, freshness).await);
+        response.freshness = Some(attach_upstream_observation(
+            upstream_observation_cache,
+            freshness,
+        ));
     }
     Ok(Response::new(response))
 }
