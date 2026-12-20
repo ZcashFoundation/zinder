@@ -191,6 +191,10 @@ mod tests {
         clippy::too_many_lines,
         reason = "one scenario walks admission, queueing, refusal, cancellation, and caching in order"
     )]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test harness drives deterministic in-memory channel events without backpressure"
+    )]
     async fn cold_fetches_beyond_the_share_queue_and_a_cancelled_slot_goes_to_the_oldest()
     -> Result<()> {
         let (_store, reader, schedule) = cold_fetch_fixture()?;
@@ -312,6 +316,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test harness drives deterministic in-memory channel events without backpressure"
+    )]
     async fn revoking_the_pair_releases_a_transaction_stalled_at_the_node() -> Result<()> {
         use crate::{
             OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader, WalletQueryApi,
@@ -450,6 +458,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test harness drives deterministic in-memory channel events without backpressure"
+    )]
     async fn revoking_the_pair_releases_ordered_transactions_stalled_at_the_node() -> Result<()> {
         use crate::{
             OrderedBroadcaster, WalletQueryApi as _, WalletServingPairSlot, WalletServingQuery,
@@ -671,6 +683,10 @@ mod tests {
     /// The evidence refresh calls the node through its verification view, so
     /// it never waits on, or is refused by, the forwarded-read budget.
     #[tokio::test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test harness drives deterministic in-memory channel events without backpressure"
+    )]
     async fn saturated_transaction_reads_leave_archive_evidence_standing() -> Result<()> {
         let (_store, reader, schedule) = cold_fetch_fixture()?;
         let tip = reader.event_fence().visible_tip();
@@ -732,6 +748,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test harness drives deterministic in-memory channel events without backpressure"
+    )]
     async fn admitted_tip_check_waits_for_the_forwarding_budget_and_coalesces() -> Result<()> {
         let (_store, reader, schedule) = cold_fetch_fixture()?;
         let tip = reader.event_fence().visible_tip();

@@ -751,6 +751,10 @@ fn write_paired_segments(
     Ok((sup_path, shielded_reader, sup_id, sup_reader))
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test constructs raw zstd test payloads directly"
+)]
 fn build_synthetic_segment_bytes(
     start_height: u32,
     records: &[(CompactBlock, BlockSupplementRecord)],
@@ -1862,6 +1866,10 @@ fn forged_interior_envelope_sets_sticky_invalid_on_all_read_paths() -> TestOutco
 }
 
 #[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test constructs raw zstd test payloads directly"
+)]
 fn rejects_corrupt_zstd_stream_exceeding_declared_chunk_bound() -> TestOutcome {
     let dir = TempDir::new()?;
     let block = empty_block(250);

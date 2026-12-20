@@ -28,6 +28,10 @@ const NETWORK: Network = Network::ZcashRegtest;
 const COPY_CF: &str = "pinned_block_hash_copy";
 const KEY_PREFIX_CF: &str = "pinned_block_hash_key_tag";
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test inspects raw RocksDB column families in read-only mode outside the bounded production open path"
+)]
 fn read_families(path: &Path) -> TestResult<Vec<(String, Rows)>> {
     let mut names = DB::list_cf(&Options::default(), path)?;
     names.sort();

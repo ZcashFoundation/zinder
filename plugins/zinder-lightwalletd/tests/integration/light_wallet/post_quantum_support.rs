@@ -557,6 +557,10 @@ fn a_reply_is_built_off_the_workers_while_admitted() -> Result<()> {
         .block_on(reply_construction_admission())
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test harness drives deterministic in-memory channel events without backpressure"
+)]
 async fn reply_construction_admission() -> Result<()> {
     let tip = served_tip(1)?;
     let rows = (0..2_000)

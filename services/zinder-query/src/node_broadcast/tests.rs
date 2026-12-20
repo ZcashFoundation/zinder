@@ -572,6 +572,10 @@ struct SaturableNode {
 }
 
 impl SaturableNode {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test harness drives deterministic in-memory channel events without backpressure"
+    )]
     fn start(schedule: &NetworkUpgradeActivations, tip: BlockId) -> Result<Self> {
         use serde_json::json;
         use zinder_core::wire::{encode_branch_id_hex, encode_rpc_block_hash_hex};

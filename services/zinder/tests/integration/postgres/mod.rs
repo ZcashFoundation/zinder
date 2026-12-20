@@ -254,6 +254,10 @@ impl PgE2eHarness {
 }
 
 impl Drop for PgE2eHarness {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test fixture runs synchronous cleanup from a multi-thread test runtime"
+    )]
     fn drop(&mut self) {
         let Ok(runtime) = Handle::try_current() else {
             return;

@@ -25,6 +25,10 @@ thread_local! {
 /// Returns an `io::Error` if the decompressor cannot be initialized, the
 /// compressed frame is malformed, or `destination` is smaller than the
 /// decompressed payload.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "centralizes the thread-local zstd Decompressor slot and reentrant fallback"
+)]
 pub fn decompress_to_buffer(compressed: &[u8], destination: &mut [u8]) -> io::Result<usize> {
     ZSTD_DECOMPRESSOR.with(|slot| {
         let Ok(mut slot) = slot.try_borrow_mut() else {

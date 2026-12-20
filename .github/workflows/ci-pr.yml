@@ -177,6 +177,12 @@ jobs:
       - name: Check that no crate reads another crate's files
         run: python3 -B scripts/check-crate-file-boundary.py
 
+      - name: Check transport hygiene
+        run: python3 -B scripts/check-transport-hygiene.py
+
+      - name: Check storage and RPC hygiene
+        run: python3 -B scripts/check-storage-rpc-hygiene.py
+
       - name: Check hermetic protobuf consumer build
         run: cargo check --locked -p zinder-proto
 
@@ -545,6 +551,12 @@ jobs:
 
       - name: Test crate file boundary policy
         run: python3 -B scripts/test-crate-file-boundary.py
+
+      - name: Test transport hygiene policy
+        run: python3 -B scripts/test-transport-hygiene.py
+
+      - name: Test storage and RPC hygiene policy
+        run: python3 -B scripts/test-storage-rpc-hygiene.py
 
       - name: Test read conformance selection policy
         shell: bash

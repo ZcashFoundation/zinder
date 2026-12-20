@@ -549,6 +549,10 @@ fn fixed_tip_build_matches_exact_version_one_wallet_contract()
 }
 
 #[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test inspects raw RocksDB column families in read-only mode outside the bounded production open path"
+)]
 fn bulk_built_hash_keyed_families_carry_partitioned_filters_and_the_rest_do_not()
 -> Result<(), Box<dyn std::error::Error>> {
     let temporary = TempDir::new()?;
@@ -1290,6 +1294,10 @@ fn canonical_ready_evidence_records_the_versions_the_wallet_store_requires()
 }
 
 #[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test inspects or mutates raw RocksDB column families outside the bounded production open path"
+)]
 fn a_wallet_store_recording_another_canonical_facts_digest_is_refused()
 -> Result<(), Box<dyn std::error::Error>> {
     let temporary = TempDir::new()?;

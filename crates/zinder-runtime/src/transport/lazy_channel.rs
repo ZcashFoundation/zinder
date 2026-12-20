@@ -161,6 +161,10 @@ mod tests {
     /// Accepts every connection and holds it open without answering, sending
     /// the client address of each one on the returned channel in the order
     /// the listener accepted them.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test harness drives deterministic in-memory channel events without backpressure"
+    )]
     fn spawn_silent_peer(
         listener: TcpListener,
     ) -> (JoinHandle<()>, mpsc::UnboundedReceiver<SocketAddr>) {

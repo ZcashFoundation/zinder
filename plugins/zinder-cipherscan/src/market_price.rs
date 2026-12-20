@@ -396,6 +396,10 @@ mod tests {
     }
 
     impl MockServer {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "test fixture serves an ephemeral loopback router without production HttpListenerLimits"
+        )]
         async fn start(responses: impl IntoIterator<Item = MockResponse>) -> TestResult<Self> {
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let address = listener.local_addr()?;

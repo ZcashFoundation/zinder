@@ -21,6 +21,10 @@ use crate::integration::lightwalletd_grpc::GatedChunkRead;
 
 type Adapter = LightwalletdGrpcAdapter<EpochPinRecorder<WalletServingQuery<()>>>;
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test harness drives deterministic in-memory channel events without backpressure"
+)]
 fn gated_adapter(
     store: &ReaderFixture,
     later_views: Vec<WalletServingQuery<()>>,

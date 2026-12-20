@@ -274,6 +274,10 @@ impl Default for Bounds {
     }
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test harness drives deterministic in-memory channel events without backpressure"
+)]
 fn serve(bounds: Bounds) -> Result<TestServer> {
     let (scripts_sender, scripts) = mpsc::unbounded_channel();
     let produced = Arc::new(AtomicUsize::new(0));

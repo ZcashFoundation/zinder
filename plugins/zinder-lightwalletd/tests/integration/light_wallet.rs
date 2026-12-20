@@ -715,6 +715,10 @@ async fn await_two_admitted_history_streams(fixture: &Fixture) -> Result<()> {
 }
 
 #[tokio::test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test harness drives deterministic in-memory channel events without backpressure"
+)]
 async fn cancelling_the_first_history_page_frees_admission() -> Result<()> {
     let (entered, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
     let (resume_node, paused_node) = std::sync::mpsc::channel::<()>();

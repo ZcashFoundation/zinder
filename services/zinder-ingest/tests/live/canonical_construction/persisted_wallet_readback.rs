@@ -40,6 +40,10 @@ pub(super) struct PersistedCanonicalEvidence {
     pub(super) readback_milliseconds: u64,
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test inspects raw RocksDB column families in read-only mode outside the bounded production open path"
+)]
 pub(super) fn validate_persisted_wallet_families(
     store_path: &Path,
     expected: &CanonicalBlockLoadEvidence,

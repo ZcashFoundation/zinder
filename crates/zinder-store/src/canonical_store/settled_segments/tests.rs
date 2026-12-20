@@ -3107,6 +3107,10 @@ fn released_pages(capture: &zinder_testkit::LogCapture) -> bool {
 }
 
 #[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test inspects or mutates raw RocksDB state outside the bounded production open path"
+)]
 fn constrained_readers_keep_the_pages_of_served_reads() -> TestResult {
     use super::store_access::{
         SegmentReplayReaders, SegmentStoreContext, read_raw_blocks_in_range_split,

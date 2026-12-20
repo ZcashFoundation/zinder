@@ -222,6 +222,10 @@ async fn a_resolved_hash_without_its_compact_block_reports_the_block_unavailable
 
 /// Deletes the compact block at `height` from a closed canonical primary,
 /// as store damage would.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test inspects or mutates raw RocksDB column families outside the bounded production open path"
+)]
 fn delete_compact_block_row(
     canonical_primary_path: &std::path::Path,
     height: BlockHeight,

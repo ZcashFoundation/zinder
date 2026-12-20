@@ -194,6 +194,10 @@ fn directory_files(
 }
 
 /// Returns every column family except `default` that holds a row.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test inspects raw RocksDB column families in read-only mode outside the bounded production open path"
+)]
 fn nonempty_column_families(staging: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     let options = rust_rocksdb::Options::default();
     let families = rust_rocksdb::DB::list_cf(&options, staging)?;

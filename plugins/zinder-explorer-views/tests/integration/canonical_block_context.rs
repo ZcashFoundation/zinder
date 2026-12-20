@@ -1450,6 +1450,10 @@ impl CanonicalHarness {
 
     /// Closes the primary, deletes `heights` from `family` directly on disk,
     /// and reopens the secondary so reads observe the modified column family.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test inspects or mutates raw RocksDB column families outside the bounded production open path"
+    )]
     fn delete_rows(&mut self, family: &str, heights: &[u32]) -> Result<(), Box<dyn Error>> {
         let primary_path = self.temporary.path().join("canonical");
         let activations = self
@@ -1473,6 +1477,10 @@ impl CanonicalHarness {
         self.reopen_secondary(&primary_path, &activations, family)
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test inspects or mutates raw RocksDB column families outside the bounded production open path"
+    )]
     fn corrupt_live_tail_shielded_payload(
         &mut self,
         heights: &[u32],

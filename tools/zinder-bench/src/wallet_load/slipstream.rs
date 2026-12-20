@@ -135,6 +135,10 @@ pub(super) async fn sync_wallet(
     let mut shared = None;
     tree_state_with_retries(&connector, &progress, &mut shared, plan.from_height - 1).await?;
     let client = connector.reuse_or_connect(&mut shared).await?.clone();
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "benchmark driver reports bounded per-boundary errors from JoinSet workers"
+    )]
     let (boundary_failures, mut failed_boundaries) = mpsc::unbounded_channel();
     let wallet = Arc::new(Wallet {
         dispatcher: Dispatcher::new(&plan, chunk_target_bytes(settings.split_bytes)),
@@ -615,6 +619,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test harness drives deterministic in-memory channel events without backpressure"
+    )]
     async fn finished_tree_state_tasks_are_dropped_while_blocks_still_arrive() -> TestResult {
         let (failures, mut failed) = mpsc::unbounded_channel();
         let mut boundaries = JoinSet::new();
@@ -632,6 +640,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test harness drives deterministic in-memory channel events without backpressure"
+    )]
     async fn a_tree_state_failure_already_reaped_fails_the_wallet_after_its_blocks() -> TestResult {
         let (failures, mut failed) = mpsc::unbounded_channel();
         let mut boundaries = JoinSet::new();

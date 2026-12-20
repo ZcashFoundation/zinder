@@ -204,6 +204,10 @@ impl MempoolSource for MockMempoolSource {
                 reason: "mock mempool source node is unavailable".to_owned(),
             });
         }
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "test fixture injects synthetic mempool events synchronously without async backpressure"
+        )]
         let (event_sender, event_receiver) = mpsc::unbounded_channel();
         *self.inner.pending_sender.lock() = Some(event_sender);
         self.inner.open_count.fetch_add(1, Ordering::SeqCst);

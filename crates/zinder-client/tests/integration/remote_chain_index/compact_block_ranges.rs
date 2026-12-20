@@ -197,6 +197,10 @@ impl RangeEndpoint {
 
     /// Starts the endpoint and returns its address, so a test can open a
     /// new index against it as a restarted process would.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test harness drives deterministic in-memory channel events without backpressure"
+    )]
     async fn serve(
         wide: bool,
         failure: Option<(u32, CallFailure)>,

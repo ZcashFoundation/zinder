@@ -2133,6 +2133,10 @@ mod tests {
 
     type IngestedRows = Vec<(Box<[u8]>, Box<[u8]>)>;
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test helper opens a disposable single-CF TempDir DB to verify SST ingestion"
+    )]
     fn read_sst_entries(paths: &[PathBuf]) -> Result<IngestedRows, Box<dyn std::error::Error>> {
         let db_dir = TempDir::new()?;
         let mut db_options = Options::default();

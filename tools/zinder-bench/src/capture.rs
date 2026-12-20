@@ -693,6 +693,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test harness drives deterministic in-memory channel events without backpressure"
+    )]
     async fn bounded_measurements_preserve_input_order_after_out_of_order_completion()
     -> Result<(), Box<dyn Error>> {
         let (completion_sender, mut completion_receiver) = tokio::sync::mpsc::unbounded_channel();

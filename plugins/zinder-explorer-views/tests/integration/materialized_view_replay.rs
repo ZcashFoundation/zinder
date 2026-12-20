@@ -1384,6 +1384,10 @@ pub(super) fn view_rows(
 }
 
 /// Deletes one row from a closed view store, as damage or a lost write leaves it.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test inspects or mutates raw RocksDB column families outside the bounded production open path"
+)]
 fn delete_consumer_row(
     path: &Path,
     column_family: &'static str,
@@ -1432,6 +1436,10 @@ fn consumer_states(
 
 /// Removes chain-event cursors from a closed view store, leaving the rows they
 /// describe in place, as a rebuild interrupted between pages leaves the store.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test inspects or mutates raw RocksDB column families outside the bounded production open path"
+)]
 fn delete_chain_event_cursors(
     path: &Path,
     consumers: impl IntoIterator<Item = MaterializedViewConsumerName>,
@@ -1451,6 +1459,10 @@ fn delete_chain_event_cursors(
 /// Removes every transparent-address ranking row and its cursor from a closed
 /// view store, as a store whose views were built before the ranking was
 /// published leaves them.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test inspects or mutates raw RocksDB column families outside the bounded production open path"
+)]
 pub(super) fn clear_transparent_address_ranking(path: &Path) -> Result<(), Box<dyn Error>> {
     let options = rust_rocksdb::Options::default();
     let column_families = rust_rocksdb::DB::list_cf(&options, path)?;

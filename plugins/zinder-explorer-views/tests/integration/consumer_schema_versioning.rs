@@ -280,6 +280,10 @@ fn adding_a_consumer_to_an_existing_manifest_rejects_without_mutation() -> Resul
 }
 
 #[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test creates a raw RocksDB column family directly to exercise upgrade or corruption behavior; test inspects or mutates raw RocksDB column families outside the bounded production open path"
+)]
 fn physical_column_family_drift_rejects_before_primary_open_mutates_the_store() -> Result<()> {
     let tempdir = TempDir::new()?;
     open(tempdir.path(), ONLY_A_V1)?;
@@ -514,6 +518,10 @@ fn secondary_open_rejects_unknown_manifest_consumer() -> Result<()> {
 }
 
 #[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test creates a raw RocksDB column family directly to exercise upgrade or corruption behavior; test inspects or mutates raw RocksDB column families outside the bounded production open path"
+)]
 fn secondary_open_rejects_physical_column_family_drift_through_open_handle() -> Result<()> {
     let missing_cf_primary = TempDir::new()?;
     let missing_cf_secondary = TempDir::new()?;

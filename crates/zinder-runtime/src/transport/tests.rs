@@ -427,6 +427,10 @@ async fn a_dial_needs_no_route_or_credential_from_a_proxy() -> TestResult {
 
 /// Terminates TLS and serves the health check over HTTP/2, the way a
 /// TLS-terminating proxy does, reporting the URI of every request it serves.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test harness drives deterministic in-memory channel events without backpressure"
+)]
 fn spawn_tls_terminating_peer(
     listener: TcpListener,
     server_config: Arc<rustls::ServerConfig>,

@@ -22,6 +22,10 @@ const EVICTING_TABLE_CACHE_CAPACITY: usize = 118;
 const CGROUP_FLOOR_MAX_OPEN_FILES: i32 = 1024;
 const TEST_REORG_WINDOW: u32 = 100;
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test inspects or mutates raw RocksDB column families outside the bounded production open path"
+)]
 fn split_family_into_bottom_level_ssts(
     primary_path: &Path,
     family_name: &str,

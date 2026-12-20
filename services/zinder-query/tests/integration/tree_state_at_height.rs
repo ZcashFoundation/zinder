@@ -634,6 +634,10 @@ fn expected_payload(checkpoint: &CommitmentTreeCheckpoint) -> Value {
 
 /// Deletes the stored tree-state checkpoint at `height` from a closed
 /// canonical primary, as store damage would.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test inspects or mutates raw RocksDB column families outside the bounded production open path"
+)]
 fn delete_tree_state_checkpoint(
     canonical_primary_path: &std::path::Path,
     height: BlockHeight,

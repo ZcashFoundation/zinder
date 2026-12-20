@@ -3063,7 +3063,7 @@ enabled = {enabled}
         fs::write(
             &config_path,
             format!(
-                "[network]\nname = \"zcash-regtest\"\n\n[node]\njson_rpc_addr = \"{}\"\n\n[storage]\npath = \"{}\"\nraw_blob_policy = \"none\"\n\n[ingest]\nsource = \"zebra-json-rpc\"\nreorg_window_blocks = {reorg_window_blocks}\n\n[ingest.follow]\npoll_interval_ms = 20\n",
+                "[network]\nname = \"zcash-regtest\"\n\n[node]\njson_rpc_addr = \"{}\"\n\n[storage]\npath = \"{}\"\nraw_blob_policy = \"none\"\n\n[ingest]\nsource = \"zebra-json-rpc\"\nreorg_window_blocks = {reorg_window_blocks}\n\n[ingest.follow]\npoll_interval_ms = 20\n\n[ingest_control]\nlisten_addr = \"127.0.0.1:0\"\n\n[ops]\nlisten_addr = \"none\"\n",
                 server.url(),
                 storage_path.display()
             ),

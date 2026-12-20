@@ -161,6 +161,10 @@ impl SpentOutputHarness for PostgresReaderHarness {
     /// Records runs as the ingest recording pass does: resolved on a
     /// blocking thread from a snapshot, then committed under the writer's
     /// fence.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test fixture runs synchronous cleanup from a multi-thread test runtime"
+    )]
     fn record_spent_outputs(&mut self) -> eyre::Result<()> {
         let snapshot = self.snapshot()?;
         let spent_output_writer = self.writer.spent_output_writer();

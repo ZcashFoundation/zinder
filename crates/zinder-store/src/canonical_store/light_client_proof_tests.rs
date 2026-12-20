@@ -932,6 +932,10 @@ fn live_commits_refuse_proof_inputs_that_do_not_match_the_store() -> TestResult 
 
 /// Gives a published store the shape of another schema: no proof family and
 /// `version` in its control header. Returns the rewritten control record.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test inspects or mutates raw RocksDB column families outside the bounded production open path"
+)]
 fn without_proof_family(path: &Path, version: u16) -> TestResult<Vec<u8>> {
     let options = Options::default();
     let db = DB::open_cf(&options, path, DB::list_cf(&options, path)?)?;
@@ -944,6 +948,10 @@ fn without_proof_family(path: &Path, version: u16) -> TestResult<Vec<u8>> {
     Ok(control)
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test inspects raw RocksDB column families in read-only mode outside the bounded production open path"
+)]
 fn read_control(path: &Path) -> TestResult<Option<Vec<u8>>> {
     let options = Options::default();
     let db = DB::open_cf_for_read_only(&options, path, DB::list_cf(&options, path)?, false)?;

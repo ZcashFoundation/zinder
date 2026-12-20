@@ -675,6 +675,10 @@ impl PublishedStore {
     }
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test inspects or mutates raw RocksDB column families outside the bounded production open path"
+)]
 fn delete_checkpoint_row(primary_path: &Path, height: u32) -> eyre::Result<()> {
     let options = rust_rocksdb::Options::default();
     let column_families = rust_rocksdb::DB::list_cf(&options, primary_path)?;
@@ -691,6 +695,10 @@ fn delete_checkpoint_row(primary_path: &Path, height: u32) -> eyre::Result<()> {
 }
 
 /// Rewrites the row the canonical family `family_name` stores at `height`.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test inspects or mutates raw RocksDB column families outside the bounded production open path"
+)]
 fn rewrite_row(
     primary_path: &Path,
     family_name: &str,

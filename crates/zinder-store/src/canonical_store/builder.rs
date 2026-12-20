@@ -3685,6 +3685,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test inspects or mutates raw RocksDB column families outside the bounded production open path"
+    )]
     fn ready_open_rejects_missing_atomic_baseline_member() -> Result<(), Box<dyn std::error::Error>>
     {
         let temporary = TempDir::new()?;
@@ -3733,6 +3737,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test inspects or mutates raw RocksDB column families outside the bounded production open path"
+    )]
     fn ready_open_rejects_wrong_first_retained_block_hash() -> Result<(), Box<dyn std::error::Error>>
     {
         let temporary = TempDir::new()?;
@@ -4586,6 +4594,10 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test inspects raw RocksDB column families in read-only mode outside the bounded production open path"
+    )]
     fn assert_building_without_baseline(
         store_path: &Path,
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -4689,6 +4701,10 @@ mod tests {
         Ok(())
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test inspects or mutates raw RocksDB column families outside the bounded production open path"
+    )]
     fn rewrite_corrupted_sequence_checkpoint(
         store_path: &Path,
         corruption: u8,

@@ -1546,6 +1546,10 @@ impl MempoolSurface for ScriptedMempoolSurface {
         })
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test harness drives deterministic in-memory channel events without backpressure"
+    )]
     async fn mempool_events(
         &self,
         from_cursor: Option<StreamCursorTokenV1>,

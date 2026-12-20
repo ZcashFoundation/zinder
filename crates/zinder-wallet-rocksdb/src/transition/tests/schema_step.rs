@@ -64,6 +64,10 @@ fn upgrade(path: &Path, steps: &[FamilyBackfill]) -> Result<SchemaUpgrade, Rocks
 }
 
 /// Every family of the closed wallet at `path`, with its rows.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test inspects raw RocksDB column families in read-only mode outside the bounded production open path"
+)]
 fn closed_families(path: &Path) -> TestResult<Families> {
     let names = DB::list_cf(&Options::default(), path)?;
     let db = DB::open_cf_for_read_only(&Options::default(), path, &names, false)?;
@@ -252,6 +256,10 @@ fn a_stopped_step_fences_the_wallet_and_continues() -> TestResult {
 }
 
 #[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test creates a raw RocksDB column family directly to exercise upgrade or corruption behavior; test inspects or mutates raw RocksDB column families outside the bounded production open path"
+)]
 fn a_wallet_that_cannot_be_upgraded_records_no_journal() -> TestResult {
     let steps = sample_steps();
     let unchanged = |path: &Path, recorded: &StoreObservation| -> TestResult {

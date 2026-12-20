@@ -60,6 +60,10 @@ fn decode_hex(encoded: &str) -> TestResult<Vec<u8>> {
     Ok(decoded)
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test inspects raw RocksDB column families in read-only mode outside the bounded production open path"
+)]
 fn read_families(path: &Path) -> TestResult<Vec<(String, Rows)>> {
     let mut names = DB::list_cf(&Options::default(), path)?;
     names.sort();

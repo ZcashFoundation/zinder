@@ -4296,6 +4296,10 @@ mod tests {
         Ok(())
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test inspects or mutates raw RocksDB state outside the bounded production open path"
+    )]
     fn assert_sst_family_entries_match(
         parallel_family: &PreparedWalletColumnFamily,
         serial_family: &PreparedWalletColumnFamily,
@@ -4441,6 +4445,10 @@ mod tests {
         ]
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test inspects or mutates raw RocksDB state outside the bounded production open path"
+    )]
     fn assert_prepared_load_ingests_match_serial(
         serial: &PreparedWalletProjectionLoad,
         sharded: &PreparedWalletProjectionLoad,

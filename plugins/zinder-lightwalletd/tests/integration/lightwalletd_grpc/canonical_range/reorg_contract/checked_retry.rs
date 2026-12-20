@@ -79,6 +79,10 @@ impl LoweredDenseRange {
     ///
     /// The first chunk and the next one read the original chain; every read
     /// after them reads the lowered one.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test harness drives deterministic in-memory channel events without backpressure"
+    )]
     async fn gated_endpoint(&self) -> Result<(Endpoint, Recorder, Reads)> {
         let (gates, reads) = mpsc::unbounded_channel();
         let mut recorder = direct_recorder(self.before.query.clone())

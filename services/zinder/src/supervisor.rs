@@ -1337,6 +1337,10 @@ mod tests {
     /// The child's HTTP status decides readiness when the supervisor cannot
     /// read its body, and the role names the unreadable body.
     #[tokio::test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test fixture serves an ephemeral loopback router without production HttpListenerLimits"
+    )]
     async fn an_unreadable_child_body_keeps_its_status_and_is_named() -> eyre::Result<()> {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let child_addr = listener.local_addr()?;

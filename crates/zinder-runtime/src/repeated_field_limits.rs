@@ -785,6 +785,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test constructs raw zstd test payloads directly"
+    )]
     fn oversized_zstd_frame_with_known_content_size_is_resource_exhausted() -> io::Result<()> {
         let compressed = zstd::bulk::compress(&vec![0; MAX_DECODING_MESSAGE_BYTES + 1], 3)?;
         assert_eq!(
@@ -800,6 +804,10 @@ mod tests {
 
     const SMALL_ZSTD_REQUEST: &[u8] = &[0x0a, 1, b'a'];
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test verifies raw zstd test payloads directly"
+    )]
     fn small_zstd_frame(window_log: u32) -> eyre::Result<Vec<u8>> {
         use zstd::zstd_safe::{FrameHeaderStatus, get_frame_content_size, get_frame_header};
 
@@ -1003,6 +1011,10 @@ mod tests {
         frame
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test constructs raw zstd test payloads directly"
+    )]
     fn compressed_grpc_frame(
         message: &[u8],
         compression: RequestCompression,

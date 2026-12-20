@@ -58,6 +58,10 @@ impl ServerStreamingService<CompactBlocksInRangeRequest> for RangeProbe {
     type ResponseStream = UnboundedReceiverStream<RangeChunk>;
     type Future = Ready<std::result::Result<Response<Self::ResponseStream>, Status>>;
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test harness drives deterministic in-memory channel events without backpressure"
+    )]
     fn call(&mut self, request: Request<CompactBlocksInRangeRequest>) -> Self::Future {
         let Some(peer) = request.remote_addr() else {
             return ready(Err(Status::internal("missing range peer address")));
@@ -71,6 +75,10 @@ impl ServerStreamingService<CompactBlocksInRangeRequest> for RangeProbe {
 }
 
 #[tokio::test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test harness drives deterministic in-memory channel events without backpressure"
+)]
 async fn native_range_admission_refusals_preserve_the_channel_and_its_quota() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}", listener.local_addr()?);

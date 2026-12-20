@@ -194,7 +194,11 @@ cargo = { level = "deny", priority = -1 }
 pedantic = { level = "deny", priority = -1 }
 nursery = { level = "warn", priority = -1 }
 allow_attributes_without_reason = "deny"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
 dbg_macro = "deny"
+disallowed_methods = "deny"
+disallowed_types = "deny"
 expect_used = "deny"
 missing_const_for_fn = "allow"
 missing_errors_doc = "allow"
@@ -210,7 +214,6 @@ unimplemented = "deny"
 undocumented_unsafe_blocks = "deny"
 unwrap_used = "deny"
 wildcard_enum_match_arm = "deny"
-disallowed_types = "deny"
 
 [profile.release]
 lto = "thin"

@@ -236,6 +236,10 @@ async fn wait_for_counts(pool: &SlotPool, expected: (u32, usize)) -> Result<()> 
 }
 
 #[tokio::test(start_paused = true)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test harness drives deterministic in-memory channel events without backpressure"
+)]
 async fn waiting_reads_are_admitted_in_arrival_order() -> Result<()> {
     let pool = single_slot_pool(4);
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -354,6 +358,10 @@ async fn address_history_cannot_take_the_transaction_floor() -> Result<()> {
 }
 
 #[tokio::test(start_paused = true)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test harness drives deterministic in-memory channel events without backpressure"
+)]
 async fn returning_a_shared_slot_rotates_among_waiting_kinds_instead_of_reclaiming() -> Result<()> {
     let limit = ForwardedReadLimit::default();
     let now = Instant::now();
@@ -537,6 +545,10 @@ struct TransactionNode {
 }
 
 impl TransactionNode {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test harness drives deterministic in-memory channel events without backpressure"
+    )]
     fn start(open: bool, reply: fn(&serde_json::Value) -> RpcReply) -> Result<Self> {
         let (entered, calls) = mpsc::unbounded_channel();
         let gate = Arc::new((Mutex::new(open), Condvar::new()));

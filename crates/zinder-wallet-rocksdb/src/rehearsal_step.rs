@@ -133,6 +133,10 @@ mod tests {
         let path = env::var("ZINDER_REHEARSAL_WALLET")?;
         let options = Options::default();
         let names = DB::list_cf(&options, &path)?;
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "rehearsal test inspects upgraded RocksDB column families directly in read-only mode"
+        )]
         let db = DB::open_cf_for_read_only(&options, &path, &names, false)?;
         let rows_of = |name: &str| -> Result<Vec<_>, Box<dyn std::error::Error>> {
             let family = db.cf_handle(name).ok_or("the family is absent")?;

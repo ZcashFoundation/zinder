@@ -669,6 +669,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test inspects or mutates raw RocksDB state outside the bounded production open path"
+    )]
     fn revision_journal_is_durable_and_reopens_as_one_future_only_schedule()
     -> Result<(), Box<dyn std::error::Error>> {
         let baseline_activations = NetworkUpgradeActivations::new(
@@ -719,6 +723,10 @@ mod tests {
     /// The public constructors build the revisions a writer records, so a
     /// reader of another engine can rebuild the schedule it serves.
     #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test inspects or mutates raw RocksDB state outside the bounded production open path"
+    )]
     fn public_revisions_equal_the_journal_the_writer_records()
     -> Result<(), Box<dyn std::error::Error>> {
         let construction = NetworkUpgradeActivations::new(

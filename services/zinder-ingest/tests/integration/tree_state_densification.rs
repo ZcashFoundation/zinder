@@ -371,6 +371,10 @@ async fn a_completed_pass_records_its_progress_and_a_restart_commits_nothing() -
 }
 
 #[tokio::test(start_paused = true)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test harness drives deterministic in-memory channel events without backpressure"
+)]
 async fn coverage_reports_completion_resume_and_newly_settled_work() -> eyre::Result<()> {
     let harness =
         Harness::with_chain(&ChainFixture::new(Network::ZcashRegtest).extend_blocks(400))?;
@@ -410,6 +414,10 @@ async fn coverage_reports_completion_resume_and_newly_settled_work() -> eyre::Re
 }
 
 #[tokio::test(start_paused = true)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test harness drives deterministic in-memory channel events without backpressure"
+)]
 async fn restart_extends_confirmed_coverage_without_a_new_event() -> eyre::Result<()> {
     let harness = Harness::publish_with_coverage(
         &ChainFixture::new(Network::ZcashRegtest).extend_blocks(400),

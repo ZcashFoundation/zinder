@@ -2245,6 +2245,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test inspects raw RocksDB column families in read-only mode outside the bounded production open path"
+    )]
     fn read_only_probe_bounds_table_opens_and_table_reader_memory_when_ssts_exceed_max_open_files()
     -> Result<(), Box<dyn std::error::Error>> {
         let store_dir = tempfile::tempdir()?;
@@ -2392,6 +2396,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test inspects or mutates raw RocksDB state outside the bounded production open path"
+    )]
     fn bounded_writer_reads_an_older_table_and_flushes_format_seven()
     -> Result<(), Box<dyn std::error::Error>> {
         use std::io::{Read, Seek, SeekFrom};

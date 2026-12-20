@@ -1334,6 +1334,10 @@ async fn a_drained_generation_is_caught_up_in_place() -> Result<(), Box<dyn std:
     clippy::too_many_lines,
     reason = "The test keeps writer setup, SST flush, generation replacement, and Prometheus assertions in one path."
 )]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test inspects or mutates raw RocksDB column families outside the bounded production open path"
+)]
 async fn publisher_exports_live_sst_size_for_active_generation_without_per_file_properties()
 -> Result<(), Box<dyn std::error::Error>> {
     let recorder = Arc::new(metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder());
