@@ -1,0 +1,7 @@
+kind: changed
+body: Move PostgreSQL live settled-segment sealing, concurrent core and raw blob uploads, fenced catalog commits, and bounded `live_tail_block` pruning off the synchronous `commit_live_append` transaction onto an asynchronous background sealer, keeping live appends short while preserving crash-safe durability. Emit the `zinder_store_postgres_live_append_stage_duration_seconds` histogram labeled by `stage` for synchronous append stages (`live_append`, `prepare`, and `append_sql`) and background sealer stages (`seal_read`, `seal_encode`, `blob_upload`, `catalog_commit`, and `tail_prune`).
+time: 2026-12-20T23:15:32Z
+custom:
+    Bump: minor
+    PR: "1512"
+    Upgrade: compatible
