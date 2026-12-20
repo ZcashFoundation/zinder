@@ -12,9 +12,12 @@ use rayon::prelude::*;
 
 use super::{NOTE_COMMITMENT_TREE_DEPTH, SUBTREE_ROOT_LEVEL};
 
-/// Complete subtrees at or below this level are hashed on one thread, because
-/// splitting them costs more than the few hashes they hold.
-const SEQUENTIAL_SUBTREE_LEVEL: u8 = 4;
+/// Complete subtrees at or below this level are hashed on one thread.
+///
+/// Level-by-level `Node::combine_pairs` batching amortizes curve inversions
+/// across up to 32 pairs at level 0 while staying below the crate-internal
+/// parallel split threshold.
+const SEQUENTIAL_SUBTREE_LEVEL: u8 = 6;
 
 type OmmerKey = (u8, u64);
 
@@ -363,12 +366,12 @@ where
     let mut level = Level::from(0);
     let mut nodes = leaves.to_vec();
     while nodes.len() > 1 {
-        nodes = nodes
+        let pairs = nodes
             .as_chunks::<2>()
             .0
             .iter()
-            .map(|[left, right]| Node::combine(level, left, right))
-            .collect();
+            .map(|[left, right]| (left, right));
+        nodes = Node::combine_pairs(level, pairs);
         level = level + 1;
     }
     nodes.pop().unwrap_or_else(Node::empty_leaf)
@@ -387,17 +390,17 @@ where
     let mut internal_ommers = Vec::new();
     for lvl in 0..level {
         let step = 1_u64 << lvl;
-        let mut next_nodes = Vec::with_capacity(nodes.len() / 2);
-        for (pair_index, [left, right]) in nodes.as_chunks::<2>().0.iter().enumerate() {
+        let chunks = nodes.as_chunks::<2>().0;
+        for (pair_index, [left, _right]) in chunks.iter().enumerate() {
             let left_pos = base_pos + (u64::try_from(pair_index).unwrap_or(u64::MAX) << (lvl + 1));
             let mid_pos = left_pos + step;
             let right_end = mid_pos + step;
             if has_tip_in_range(intermediate_tips, mid_pos, right_end) {
                 internal_ommers.push(((lvl, left_pos), left.clone()));
             }
-            next_nodes.push(Node::combine(Level::from(lvl), left, right));
         }
-        nodes = next_nodes;
+        let pairs = chunks.iter().map(|[left, right]| (left, right));
+        nodes = Node::combine_pairs(Level::from(lvl), pairs);
     }
     (
         nodes.pop().unwrap_or_else(Node::empty_leaf),
@@ -705,5 +708,141 @@ mod tests {
         assert_multi_block_matches_serial(subtree - 1, &[1, 0, 1, subtree, 3]);
         assert_multi_block_matches_serial(3 * subtree - 500, &[400, 100, 250, subtree, 700]);
         assert_multi_block_matches_serial(1_u64 << 20, &[17, 1_024, 3, 4_096, 1, 255]);
+    }
+
+    fn sequential_subtree_root_reference<Node>(leaves: &[Node]) -> Node
+    where
+        Node: Hashable + Clone,
+    {
+        let mut level = Level::from(0);
+        let mut nodes = leaves.to_vec();
+        while nodes.len() > 1 {
+            nodes = nodes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[left, right]| Node::combine(level, left, right))
+                .collect();
+            level = level + 1;
+        }
+        nodes.pop().unwrap_or_else(Node::empty_leaf)
+    }
+
+    fn sapling_leaf(index: u64) -> sapling::Node {
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&(index + 1).to_le_bytes());
+        Option::from(sapling::Node::from_bytes(bytes)).unwrap_or_else(sapling::Node::empty_leaf)
+    }
+
+    fn orchard_leaf(index: u64) -> orchard::tree::MerkleHashOrchard {
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&(index + 1).to_le_bytes());
+        Option::from(orchard::tree::MerkleHashOrchard::from_bytes(&bytes))
+            .unwrap_or_else(orchard::tree::MerkleHashOrchard::empty_leaf)
+    }
+
+    fn assert_crypto_pool_equivalence<Node>(make_leaf: fn(u64) -> Node)
+    where
+        Node: Hashable + Clone + PartialEq + std::fmt::Debug + Send + Sync,
+    {
+        // Check sequential_subtree_root and sequential_subtree_root_with_tips
+        // across power-of-two sizes up to SEQUENTIAL_SUBTREE_LEVEL.
+        for level in 1..=SEQUENTIAL_SUBTREE_LEVEL {
+            let count = 1_u64 << level;
+            let leaves: Vec<Node> = (0..count).map(make_leaf).collect();
+            let batched = sequential_subtree_root(&leaves);
+            let reference = sequential_subtree_root_reference(&leaves);
+            assert_eq!(batched, reference, "level {level} sequential root mismatch");
+
+            let tips = [1_u64, count / 2, count - 1];
+            let (tip_root, ommers) = sequential_subtree_root_with_tips(0, &leaves, level, &tips);
+            assert_eq!(
+                tip_root, reference,
+                "level {level} sequential_with_tips root mismatch"
+            );
+            assert!(!ommers.is_empty(), "level {level} must capture ommers");
+        }
+
+        // Check full append_batch and append_batch_with_frontiers against
+        // serial Frontier::append on 129 leaves (crossing multiple 64-leaf
+        // sequential subtrees and a tip leaf).
+        let leaves: Vec<Node> = (0..129).map(make_leaf).collect();
+        let empty = Frontier::<Node, NOTE_COMMITMENT_TREE_DEPTH>::empty();
+        let end_offsets = [1, 17, 64, 65, 128, 129];
+        let batch = append_batch_with_frontiers(&empty, &leaves, &end_offsets);
+        assert!(batch.is_some());
+        let Some(batch) = batch else { return };
+
+        let mut serial_frontier = empty;
+        let mut expected_frontiers = Vec::new();
+        let mut cursor = 0_usize;
+        for &end in &end_offsets {
+            for item in &leaves[cursor..end] {
+                assert!(serial_frontier.append(item.clone()));
+            }
+            cursor = end;
+            expected_frontiers.push(serial_frontier.clone());
+        }
+        assert_eq!(batch.frontiers, expected_frontiers);
+    }
+
+    #[test]
+    fn sapling_combine_pairs_matches_per_pair_combine_bit_for_bit() {
+        assert_crypto_pool_equivalence(sapling_leaf);
+    }
+
+    #[test]
+    fn orchard_combine_pairs_matches_per_pair_combine_bit_for_bit() {
+        assert_crypto_pool_equivalence(orchard_leaf);
+    }
+
+    #[test]
+    #[ignore = "manual report-only benchmark; run in release on an idle host"]
+    fn benchmark_combine_pairs_vs_combine_release() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const ROUNDS: usize = 9;
+        const SUBTREE_LEAVES: u64 = 1_u64 << SEQUENTIAL_SUBTREE_LEVEL;
+
+        fn measure_pair<Node>(name: &str, leaves: &[Node])
+        where
+            Node: Hashable + Clone + PartialEq + std::fmt::Debug,
+        {
+            let mut before_rounds = Vec::with_capacity(ROUNDS);
+            let mut after_rounds = Vec::with_capacity(ROUNDS);
+            for _ in 0..ROUNDS {
+                let start = Instant::now();
+                let reference = sequential_subtree_root_reference(black_box(leaves));
+                before_rounds.push(start.elapsed());
+
+                let start = Instant::now();
+                let batched = sequential_subtree_root(black_box(leaves));
+                after_rounds.push(start.elapsed());
+
+                assert_eq!(batched, reference);
+                black_box(batched);
+            }
+            before_rounds.sort_unstable();
+            after_rounds.sort_unstable();
+            let before_us = before_rounds[ROUNDS / 2].as_secs_f64() * 1e6;
+            let after_us = after_rounds[ROUNDS / 2].as_secs_f64() * 1e6;
+            let speedup = before_us / after_us;
+            #[allow(
+                clippy::print_stderr,
+                reason = "report-only benchmark prints its measurements for operator review"
+            )]
+            {
+                eprintln!(
+                    "parallel_append_bench pool={name} leaves={} before_combine_us={before_us:.1} after_combine_pairs_us={after_us:.1} speedup={speedup:.2}x (rounds={ROUNDS} median)",
+                    leaves.len()
+                );
+            }
+        }
+
+        let sapling_leaves: Vec<_> = (0..SUBTREE_LEAVES).map(sapling_leaf).collect();
+        let orchard_leaves: Vec<_> = (0..SUBTREE_LEAVES).map(orchard_leaf).collect();
+        measure_pair("sapling", &sapling_leaves);
+        measure_pair("orchard", &orchard_leaves);
     }
 }

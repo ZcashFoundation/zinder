@@ -17,7 +17,10 @@
 //! heuristic that a public `ChaCha12` stream keyed by a `BLAKE2b` output behaves
 //! like a random function of the element; ADR-0017 records the security limits.
 
-use blake2b_simd::Params;
+use blake2b_simd::{
+    Params,
+    many::{HashManyJob, hash_many},
+};
 use chacha20::ChaChaCore;
 use chacha20::cipher::array::Array;
 use chacha20::cipher::consts::U64;
@@ -26,6 +29,9 @@ use chacha20::variants::Ietf;
 
 /// Length in bytes of one element's expansion: 1,024 little-endian `u16` lanes.
 pub const LTHASH16_EXPANSION_LEN: usize = 2048;
+
+/// Number of independent `BLAKE2b` roots hashed together in one SIMD batch.
+const BLAKE2B_BATCH_LANES: usize = 4;
 
 /// `ChaCha` rounds of the expansion. Every accumulator byte depends on it, so a
 /// change is a new accumulator version and a new UTXO commitment scheme.
@@ -58,7 +64,105 @@ pub fn expand_lthash16_element(
         .hash_length(ROOT_LEN)
         .personal(personal)
         .hash(element);
-    let (key_bytes, nonce_bytes) = root.as_bytes().split_at(KEY_LEN);
+    expand_from_root(root.as_bytes())
+}
+
+/// Expands every element in `elements` into its 2,048-byte `LtHash16`
+/// expansion under `personal`, using 4-way batched `BLAKE2b` hashing via
+/// [`blake2b_simd::many::hash_many`].
+///
+/// Every returned expansion is bit-for-bit identical to calling
+/// [`expand_lthash16_element`] on that element.
+#[must_use]
+pub fn expand_lthash16_elements<T: AsRef<[u8]>>(
+    personal: &[u8; 16],
+    elements: &[T],
+) -> Vec<[u8; LTHASH16_EXPANSION_LEN]> {
+    let mut expansions = Vec::with_capacity(elements.len());
+    for_each_batched_root(personal, elements, |root| {
+        expansions.push(expand_from_root(root));
+    });
+    expansions
+}
+
+/// Expands every element in `elements` under `personal` using 4-way batched
+/// `BLAKE2b` hashing and folds each expansion into `accumulator` with `fold`.
+///
+/// `fold` combines each little-endian `u16` lane of `accumulator` with the
+/// corresponding lane of an element's expansion (for example,
+/// `u16::wrapping_add` to insert or `u16::wrapping_sub` to remove).
+///
+/// The resulting `accumulator` is bit-for-bit identical to calling
+/// [`expand_lthash16_element`] and folding each element individually.
+pub fn fold_lthash16_elements<T: AsRef<[u8]>>(
+    accumulator: &mut [u8; LTHASH16_EXPANSION_LEN],
+    personal: &[u8; 16],
+    elements: &[T],
+    fold: impl Fn(u16, u16) -> u16,
+) {
+    for_each_batched_root(personal, elements, |root| {
+        let expansion = expand_from_root(root);
+        let (accumulated_lanes, _) = accumulator.as_chunks_mut::<2>();
+        let (expansion_lanes, _) = expansion.as_chunks::<2>();
+        for (accumulated, other) in accumulated_lanes.iter_mut().zip(expansion_lanes) {
+            *accumulated =
+                fold(u16::from_le_bytes(*accumulated), u16::from_le_bytes(*other)).to_le_bytes();
+        }
+    });
+}
+
+fn for_each_batched_root<T: AsRef<[u8]>>(
+    personal: &[u8; 16],
+    elements: &[T],
+    mut on_root: impl FnMut(&[u8]),
+) {
+    let mut params = Params::new();
+    params.hash_length(ROOT_LEN).personal(personal);
+    let (chunks, remainder) = elements.as_chunks::<BLAKE2B_BATCH_LANES>();
+    for [e0, e1, e2, e3] in chunks {
+        let mut jobs = [
+            HashManyJob::new(&params, e0.as_ref()),
+            HashManyJob::new(&params, e1.as_ref()),
+            HashManyJob::new(&params, e2.as_ref()),
+            HashManyJob::new(&params, e3.as_ref()),
+        ];
+        hash_many(&mut jobs);
+        for job in &jobs {
+            on_root(job.to_hash().as_bytes());
+        }
+    }
+    match remainder {
+        [single] => {
+            let root = params.hash(single.as_ref());
+            on_root(root.as_bytes());
+        }
+        [e0, e1] => {
+            let mut jobs = [
+                HashManyJob::new(&params, e0.as_ref()),
+                HashManyJob::new(&params, e1.as_ref()),
+            ];
+            hash_many(&mut jobs);
+            for job in &jobs {
+                on_root(job.to_hash().as_bytes());
+            }
+        }
+        [e0, e1, e2] => {
+            let mut jobs = [
+                HashManyJob::new(&params, e0.as_ref()),
+                HashManyJob::new(&params, e1.as_ref()),
+                HashManyJob::new(&params, e2.as_ref()),
+            ];
+            hash_many(&mut jobs);
+            for job in &jobs {
+                on_root(job.to_hash().as_bytes());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn expand_from_root(root: &[u8]) -> [u8; LTHASH16_EXPANSION_LEN] {
+    let (key_bytes, nonce_bytes) = root.split_at(KEY_LEN);
     let mut key = [0; KEY_LEN];
     key.copy_from_slice(key_bytes);
     let mut nonce = [0; NONCE_LEN];
@@ -255,6 +359,59 @@ mod tests {
             let expansion = expand_lthash16_element(personal, &element);
             assert_eq!(block(&expansion, 0), *first, "{}", hex::encode(personal));
             assert_eq!(block(&expansion, 31), *last, "{}", hex::encode(personal));
+        }
+    }
+
+    #[test]
+    fn batched_expansion_and_fold_match_single_element_bit_for_bit() {
+        let personalizations = [
+            *PROJECTION_ROW_PERSONAL,
+            zinder_core::wire::UTXO_SET_COMMITMENT_PERSONAL,
+            [0x42; 16],
+        ];
+        for personal in &personalizations {
+            for count in [0_usize, 1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 17, 33] {
+                let elements: Vec<Vec<u8>> = (0..count)
+                    .map(|index| {
+                        let seed = u8::try_from(index & 0xff).unwrap_or(0);
+                        patterned_bytes((index * 37) % 300, seed)
+                    })
+                    .collect();
+
+                let batched_expansions = expand_lthash16_elements(personal, &elements);
+                assert_eq!(batched_expansions.len(), elements.len());
+
+                let mut single_acc = [0u8; LTHASH16_EXPANSION_LEN];
+                for (index, element) in elements.iter().enumerate() {
+                    let single = expand_lthash16_element(personal, element);
+                    assert_eq!(
+                        batched_expansions[index], single,
+                        "mismatch at index {index} of batch size {count}"
+                    );
+                    let (acc_lanes, _) = single_acc.as_chunks_mut::<2>();
+                    let (elem_lanes, _) = single.as_chunks::<2>();
+                    for (acc, lane) in acc_lanes.iter_mut().zip(elem_lanes) {
+                        *acc = u16::from_le_bytes(*acc)
+                            .wrapping_add(u16::from_le_bytes(*lane))
+                            .to_le_bytes();
+                    }
+                }
+
+                let mut batched_acc = [0u8; LTHASH16_EXPANSION_LEN];
+                fold_lthash16_elements(&mut batched_acc, personal, &elements, u16::wrapping_add);
+                assert_eq!(
+                    batched_acc, single_acc,
+                    "folded accumulator mismatch for batch size {count}"
+                );
+
+                // Subtracting the same batch in reverse order returns to all zeros.
+                let reversed: Vec<&[u8]> = elements.iter().rev().map(Vec::as_slice).collect();
+                fold_lthash16_elements(&mut batched_acc, personal, &reversed, u16::wrapping_sub);
+                assert_eq!(
+                    batched_acc, [0u8; LTHASH16_EXPANSION_LEN],
+                    "batched add+remove must invert to zero for batch size {count}"
+                );
+            }
         }
     }
 

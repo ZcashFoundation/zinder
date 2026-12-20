@@ -1,0 +1,7 @@
+kind: changed
+body: Commitment-tree subtree appends now combine adjacent nodes level by level via `Node::combine_pairs` across larger sequential batches, and `zinder-wallet-projection` exposes 4-way `blake2b_simd` `LtHash16` batch expansion and folding helpers with bit-for-bit identical outputs. Stored data and wire contracts are unchanged, and rollback is a binary redeploy.
+time: 2026-12-20T06:03:00Z
+custom:
+    Bump: patch
+    PR: "1477"
+    Upgrade: compatible
