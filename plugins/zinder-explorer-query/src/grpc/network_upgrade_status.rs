@@ -64,8 +64,7 @@ pub(crate) async fn query_network_upgrade_status(
             Some(chain_epoch),
             0,
         ),
-    )
-    .await;
+    );
     Ok(Response::new(NetworkUpgradeStatusResponse {
         freshness: Some(freshness),
         tip_height,

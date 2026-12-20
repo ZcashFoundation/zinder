@@ -980,6 +980,12 @@ impl StoreReader<'_> {
         options
     }
 
+    fn uncached_read_options(self) -> ReadOptions {
+        let mut options = self.read_options();
+        options.fill_cache(false);
+        options
+    }
+
     fn get_metadata(
         self,
         table: MaterializedViewStoreTable,
@@ -1182,11 +1188,11 @@ impl StoreReader<'_> {
     ) -> Result<u64, MaterializedViewStoreError> {
         let handle = self.store.consumer_column_family(column_family)?;
         let mut matching_count = 0_u64;
-        for entry in
-            self.store
-                .db
-                .iterator_cf_opt(&handle, self.read_options(), IteratorMode::Start)
-        {
+        for entry in self.store.db.iterator_cf_opt(
+            &handle,
+            self.uncached_read_options(),
+            IteratorMode::Start,
+        ) {
             let (key, payload) =
                 entry.map_err(|source| MaterializedViewStoreError::ConsumerOperation {
                     operation,
@@ -4330,6 +4336,63 @@ mod tests {
                 Ok(payload.starts_with(b"match"))
             })?,
             1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn count_consumer_rows_matching_bypasses_block_cache() -> Result<()> {
+        let tempdir = tempdir()?;
+        let options = MaterializedViewStoreOptions {
+            consumers: &[TEST_CONSUMER_SCHEMA],
+            ..MaterializedViewStoreOptions::new(Network::ZcashRegtest)
+        };
+        {
+            let store = MaterializedViewStore::open(tempdir.path(), options)?;
+            let payload = vec![0xAB_u8; 4096];
+            for idx in 0_u32..64 {
+                let key = zinder_core::wire::encode_height_key_ascending(BlockHeight::new(idx + 1));
+                store.put_consumer(TEST_CONSUMER_CF, &key, &payload)?;
+            }
+            let handle = store.consumer_column_family(TEST_CONSUMER_CF)?;
+            store.db.flush_cf(&handle)?;
+        }
+
+        // Reopen so the block cache starts cold and reads must hit the flushed SST.
+        let store = MaterializedViewStore::open(tempdir.path(), options)?;
+        let handle = store.consumer_column_family(TEST_CONSUMER_CF)?;
+        let before_scan = store
+            .db
+            .property_int_value_cf(&handle, "rocksdb.block-cache-usage")?
+            .unwrap_or(0);
+
+        assert_eq!(store.consumer_row_count(TEST_CONSUMER_CF)?, 64);
+        assert_eq!(
+            store.count_consumer_rows_matching(TEST_CONSUMER_CF, |_key, payload| {
+                Ok(payload.len() == 4096)
+            })?,
+            64
+        );
+        let after_scan = store
+            .db
+            .property_int_value_cf(&handle, "rocksdb.block-cache-usage")?
+            .unwrap_or(0);
+        assert_eq!(
+            after_scan, before_scan,
+            "full-CF count scans must set fill_cache(false) and not populate the block cache"
+        );
+
+        // Confirm that a normal cached point read DOES populate the block cache,
+        // proving the property measurement observes SST data-block fills.
+        let key = zinder_core::wire::encode_height_key_ascending(BlockHeight::new(1));
+        assert!(store.get_consumer(TEST_CONSUMER_CF, &key)?.is_some());
+        let after_cached_read = store
+            .db
+            .property_int_value_cf(&handle, "rocksdb.block-cache-usage")?
+            .unwrap_or(0);
+        assert!(
+            after_cached_read > after_scan,
+            "expected cached point read to populate block cache (before={after_scan}, after={after_cached_read})"
         );
         Ok(())
     }

@@ -62,8 +62,7 @@ pub(crate) async fn query_transparent_address_ranking(
             chain_client,
         )
         .await?,
-    )
-    .await;
+    );
 
     Ok(Response::new(map_page(page, freshness)?))
 }

@@ -52,7 +52,7 @@ pub(crate) async fn query_chain_reorg_history(
             .map(ReorgIncidentsConsumer::key_for_event_sequence)
     };
     let Some(start_key) = start_key else {
-        return empty_response(materialized_view_store, upstream_observation_cache).await;
+        return empty_response(materialized_view_store, upstream_observation_cache);
     };
     let end_key = [0xFFu8; REORG_INCIDENTS_KEY_LEN];
     let scan_cap = (max_events as usize).saturating_add(1);
@@ -92,8 +92,7 @@ pub(crate) async fn query_chain_reorg_history(
             None,
             0,
         )?,
-    )
-    .await;
+    );
 
     Ok(Response::new(ChainReorgHistoryResponse {
         freshness: Some(freshness),
@@ -102,7 +101,7 @@ pub(crate) async fn query_chain_reorg_history(
     }))
 }
 
-async fn empty_response(
+fn empty_response(
     materialized_view_store: &MaterializedViewStore,
     upstream_observation_cache: &UpstreamObservationCache,
 ) -> Result<Response<ChainReorgHistoryResponse>, Status> {
@@ -114,8 +113,7 @@ async fn empty_response(
             None,
             0,
         )?,
-    )
-    .await;
+    );
     Ok(Response::new(ChainReorgHistoryResponse {
         freshness: Some(freshness),
         events: Vec::new(),

@@ -60,8 +60,7 @@ pub(crate) async fn query_transaction_component_summary(
             chain_client,
         )
         .await?,
-    )
-    .await;
+    );
 
     let (totals, days) = map_summary(summary, request.totals_only);
     Ok(Response::new(TransactionComponentSummaryResponse {

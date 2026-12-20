@@ -1,0 +1,7 @@
+kind: changed
+body: Remove client-triggered `try_catch_up()` calls from Explorer canonical reads, switch `UpstreamObservationCache` to `arc_swap::ArcSwapOption`, set `fill_cache(false)` on full-CF and count-only RocksDB scans in `zinder-explorer-views` and `displaced_archive`, supervise materializer workers without affecting wallet readiness, replace `O(N)` and hand-rolled eviction in `SettledSegmentReaderCache`, `ZSTSUP01` `ChunkCache`, and Postgres `RangeCache` with bounded `lru::LruCache`, and group PostgreSQL batch settled transaction blob fetches by `(segment_idx, block_height)`.
+time: 2026-12-20T15:06:30Z
+custom:
+    Bump: patch
+    PR: "1494"
+    Upgrade: compatible

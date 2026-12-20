@@ -1,7 +1,7 @@
 //! Bounded segment index cache and coalesced object-store readers (`ZSHRNG01`, `ZSTSUP01`, `ZSBLKB01`).
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, OnceLock};
 
@@ -586,11 +586,18 @@ async fn read_blob_range(
 
 type RangeKey = (SegmentBlobKey, u64, u64, usize);
 
-#[derive(Default)]
 struct VerifiedRanges {
-    entries: HashMap<RangeKey, Bytes>,
-    order: VecDeque<RangeKey>,
+    entries: LruCache<RangeKey, Bytes>,
     bytes: usize,
+}
+
+impl Default for VerifiedRanges {
+    fn default() -> Self {
+        Self {
+            entries: LruCache::unbounded(),
+            bytes: 0,
+        }
+    }
 }
 
 struct RangeCache {
@@ -609,7 +616,7 @@ impl RangeCache {
     }
 
     fn get(&self, key: RangeKey) -> Option<Bytes> {
-        self.ready.lock().entries.get(&key).cloned()
+        self.ready.lock().entries.peek(&key).cloned()
     }
 
     fn admit(&self, key: RangeKey, bytes: Bytes) {
@@ -617,20 +624,17 @@ impl RangeCache {
             return;
         }
         let mut ready = self.ready.lock();
-        if ready.entries.contains_key(&key) {
+        if ready.entries.contains(&key) {
             return;
         }
         while ready.bytes > self.budget - bytes.len() {
-            let Some(evicted) = ready.order.pop_front() else {
+            let Some((_, removed)) = ready.entries.pop_lru() else {
                 return;
             };
-            if let Some(removed) = ready.entries.remove(&evicted) {
-                ready.bytes -= removed.len();
-            }
+            ready.bytes -= removed.len();
         }
         ready.bytes += bytes.len();
-        ready.order.push_back(key);
-        let _ = ready.entries.insert(key, bytes);
+        let _ = ready.entries.put(key, bytes);
     }
 
     async fn fetch(
@@ -1924,27 +1928,53 @@ pub(crate) async fn read_settled_block_blob(
     })?
 }
 
-/// Decodes one consensus transaction blob from a `ZSBLKB01` settled segment.
-pub(crate) async fn read_settled_tx_blob(
+/// Decodes consensus transaction blobs from one `ZSBLKB01` settled segment.
+///
+/// Requests are grouped by `block_height` so each block slab is fetched,
+/// decompressed, and verified once regardless of how many transactions are
+/// requested from it.
+pub(crate) async fn read_settled_tx_blobs_for_segment(
     target: SegmentReadTarget<'_>,
-    loc: TransactionLocation,
-) -> Result<TransactionBlobArtifact, PostgresStoreError> {
+    by_block: BTreeMap<BlockHeight, Vec<(usize, TransactionLocation)>>,
+) -> Result<Vec<(usize, TransactionBlobArtifact)>, PostgresStoreError> {
+    if by_block.is_empty() {
+        return Ok(Vec::new());
+    }
     let raw_idx = target
         .cache
         .raw_block_index(target.blob_store, target.network, target.desc)
         .await?;
-    let plan = raw_idx
-        .plan_tx_read(loc.block_height, loc.tx_index_in_block)
-        .map_err(|err| {
-            PostgresStoreError::corrupt(ArtifactFamily::TransactionBlob, err.to_string())
-        })?;
     let Some(pin) = target.desc.raw_block_pin() else {
         return Err(PostgresStoreError::corrupt(
             ArtifactFamily::TransactionBlob,
             "missing raw-block segment pin",
         ));
     };
-    let ranges = [plan.slab_byte_range()];
+
+    let mut block_plans = Vec::with_capacity(by_block.len());
+    let mut ranges = Vec::with_capacity(by_block.len());
+    let mut total_txs = 0_usize;
+    for (height, requests) in by_block {
+        let block_plan = raw_idx.plan_block_read(height).map_err(|err| {
+            PostgresStoreError::corrupt(ArtifactFamily::TransactionBlob, err.to_string())
+        })?;
+        ranges.push(block_plan.slab_byte_range());
+        let mut tx_plans = Vec::with_capacity(requests.len());
+        for (slot_idx, loc) in requests {
+            let tx_plan = raw_idx
+                .plan_tx_read(loc.block_height, loc.tx_index_in_block)
+                .map_err(|err| {
+                    PostgresStoreError::corrupt(ArtifactFamily::TransactionBlob, err.to_string())
+                })?;
+            tx_plans.push((slot_idx, loc, tx_plan));
+        }
+        total_txs += tx_plans.len();
+        block_plans.push(PlannedBlockTxReads {
+            block_plan,
+            tx_plans,
+        });
+    }
+
     let runs = fetch_coalesced_ranges(
         (target.cache, target.blob_store),
         pin.key,
@@ -1953,40 +1983,84 @@ pub(crate) async fn read_settled_tx_blob(
         ArtifactFamily::TransactionBlob,
     )
     .await?;
+
     tokio::task::spawn_blocking(move || {
-        let row_bytes =
-            raw_idx.slice(plan.row_index_byte_range(), ArtifactFamily::TransactionBlob)?;
-        let tx_bytes =
-            raw_idx.slice(plan.tx_table_byte_range(), ArtifactFamily::TransactionBlob)?;
-        let frame_bytes = runs.slice(plan.slab_byte_range(), ArtifactFamily::TransactionBlob)?;
-        let verified_rows = raw_idx
-            .authenticate_row_index_slice(RawBlockRowIndexSlice::new(
-                plan.row_index_byte_range().offset,
-                row_bytes,
-            ))
-            .map_err(|err| {
-                PostgresStoreError::corrupt(ArtifactFamily::TransactionBlob, err.to_string())
-            })?;
-        let verified_txs = raw_idx
-            .authenticate_tx_table_slice(RawBlockTxTableSlice::new(
-                plan.tx_table_byte_range().offset,
-                tx_bytes,
-            ))
-            .map_err(|err| {
-                PostgresStoreError::corrupt(ArtifactFamily::TransactionBlob, err.to_string())
-            })?;
-        let raw_transaction_bytes = raw_idx
-            .verify_and_decode_tx(&plan, verified_rows, verified_txs, frame_bytes)
-            .map_err(|err| {
-                PostgresStoreError::corrupt(ArtifactFamily::TransactionBlob, err.to_string())
-            })?;
-        runs.admit_verified()?;
-        Ok(TransactionBlobArtifact::new(loc, raw_transaction_bytes))
+        decode_settled_tx_blobs_for_segment(&raw_idx, &runs, &block_plans, total_txs)
     })
     .await
     .map_err(|err| PostgresStoreError::SegmentCodec {
         reason: format!("raw tx decode worker failed: {err}"),
     })?
+}
+
+struct PlannedBlockTxReads {
+    block_plan: RawBlockReadPlan,
+    tx_plans: Vec<(
+        usize,
+        TransactionLocation,
+        zinder_segments::RawTransactionReadPlan,
+    )>,
+}
+
+fn decode_settled_tx_blobs_for_segment(
+    raw_idx: &ResidentIndex<SettledRawBlockSegmentIndex>,
+    runs: &CoalescedRuns,
+    block_plans: &[PlannedBlockTxReads],
+    total_txs: usize,
+) -> Result<Vec<(usize, TransactionBlobArtifact)>, PostgresStoreError> {
+    let mut decoded = Vec::with_capacity(total_txs);
+    for PlannedBlockTxReads {
+        block_plan,
+        tx_plans,
+    } in block_plans
+    {
+        let row_bytes = raw_idx.slice(
+            block_plan.row_index_byte_range(),
+            ArtifactFamily::TransactionBlob,
+        )?;
+        let frame_bytes = runs.slice(
+            block_plan.slab_byte_range(),
+            ArtifactFamily::TransactionBlob,
+        )?;
+        let verified_rows = raw_idx
+            .authenticate_row_index_slice(RawBlockRowIndexSlice::new(
+                block_plan.row_index_byte_range().offset,
+                row_bytes,
+            ))
+            .map_err(|err| {
+                PostgresStoreError::corrupt(ArtifactFamily::TransactionBlob, err.to_string())
+            })?;
+        let decoded_block = raw_idx
+            .verify_and_decode_block(block_plan, verified_rows, frame_bytes)
+            .map_err(|err| {
+                PostgresStoreError::corrupt(ArtifactFamily::TransactionBlob, err.to_string())
+            })?;
+        for (slot_idx, loc, tx_plan) in tx_plans {
+            let tx_bytes = raw_idx.slice(
+                tx_plan.tx_table_byte_range(),
+                ArtifactFamily::TransactionBlob,
+            )?;
+            let verified_txs = raw_idx
+                .authenticate_tx_table_slice(RawBlockTxTableSlice::new(
+                    tx_plan.tx_table_byte_range().offset,
+                    tx_bytes,
+                ))
+                .map_err(|err| {
+                    PostgresStoreError::corrupt(ArtifactFamily::TransactionBlob, err.to_string())
+                })?;
+            let raw_transaction_bytes = raw_idx
+                .verify_and_decode_tx_from_block(tx_plan, &decoded_block, verified_txs)
+                .map_err(|err| {
+                    PostgresStoreError::corrupt(ArtifactFamily::TransactionBlob, err.to_string())
+                })?;
+            decoded.push((
+                *slot_idx,
+                TransactionBlobArtifact::new(*loc, raw_transaction_bytes),
+            ));
+        }
+    }
+    runs.admit_verified()?;
+    Ok(decoded)
 }
 
 /// The storage tier a compact block range read loads blocks from.
@@ -2990,6 +3064,211 @@ mod tests {
             descending.require_complete(),
             Err(PostgresStoreError::ArtifactCorrupt { .. })
         ));
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct CountingBlobStore {
+        inner: std::sync::Arc<dyn zinder_segment_store::SegmentBlobStore>,
+        range_reads: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl zinder_segment_store::SegmentBlobStore for CountingBlobStore {
+        async fn put(
+            &self,
+            key: zinder_segment_store::SegmentBlobKey,
+            content: bytes::Bytes,
+        ) -> Result<(), zinder_segment_store::SegmentBlobError> {
+            self.inner.put(key, content).await
+        }
+
+        async fn head(
+            &self,
+            key: zinder_segment_store::SegmentBlobKey,
+        ) -> Result<Option<u64>, zinder_segment_store::SegmentBlobError> {
+            self.inner.head(key).await
+        }
+
+        async fn read_range(
+            &self,
+            key: zinder_segment_store::SegmentBlobKey,
+            expected_len: u64,
+            offset: u64,
+            len: usize,
+        ) -> Result<bytes::Bytes, zinder_segment_store::SegmentBlobError> {
+            self.range_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.read_range(key, expected_len, offset, len).await
+        }
+
+        async fn verify(
+            &self,
+            key: zinder_segment_store::SegmentBlobKey,
+            expected_len: u64,
+        ) -> Result<(), zinder_segment_store::SegmentBlobError> {
+            self.inner.verify(key, expected_len).await
+        }
+
+        async fn usage(
+            &self,
+        ) -> Result<
+            Option<zinder_segment_store::SegmentBlobStoreUsage>,
+            zinder_segment_store::SegmentBlobError,
+        > {
+            self.inner.usage().await
+        }
+    }
+
+    async fn seal_two_block_raw_segment(
+        backing: &std::sync::Arc<dyn zinder_segment_store::SegmentBlobStore>,
+        b1_txs: [&[u8]; 3],
+        b2_txs: [&[u8]; 3],
+    ) -> TestOutcome<SettledSegmentDescriptor> {
+        let initial_seq = CanonicalBlockFactsSequenceDigestBuilder::new(
+            CanonicalBlockFactsSequenceDigestVersion::V1,
+        )
+        .finish();
+        let build_raw = |txs: [&[u8]; 3]| {
+            let mut raw = Vec::new();
+            let mut slices = Vec::new();
+            for tx in txs {
+                let offset = u32::try_from(raw.len()).unwrap_or(0);
+                let len = u32::try_from(tx.len()).unwrap_or(0);
+                raw.extend_from_slice(tx);
+                slices.push(zinder_segments::RawBlockTransactionSlice::new(offset, len));
+            }
+            (raw, slices)
+        };
+        let (b1_raw, b1_slices) = build_raw(b1_txs);
+        let (b2_raw, b2_slices) = build_raw(b2_txs);
+        let (b1_compact, b1_facts) = shielded_block_fixture(1, true)?;
+        let (b2_compact, b2_facts) = shielded_block_fixture(2, true)?;
+        let blocks = vec![
+            SettledSegmentBlock {
+                block_digest: b1_facts.digest(CanonicalBlockFactsDigestVersion::CURRENT),
+                facts: b1_facts,
+                compact_block: b1_compact,
+                raw_block_bytes: Some(b1_raw),
+                raw_tx_slices: Some(b1_slices),
+            },
+            SettledSegmentBlock {
+                block_digest: b2_facts.digest(CanonicalBlockFactsDigestVersion::CURRENT),
+                facts: b2_facts,
+                compact_block: b2_compact,
+                raw_block_bytes: Some(b2_raw),
+                raw_tx_slices: Some(b2_slices),
+            },
+        ];
+        let (bundles, _) = seal_settled_segments(
+            SealBatchParams {
+                network: Network::ZcashTestnet,
+                raw_blob_retention: RawBlobRetention::All,
+                segment_blocks: 10,
+                max_segment_bytes: 16 * 1024 * 1024,
+                preceding_sequence_digest: initial_seq,
+            },
+            blocks,
+        )
+        .await?;
+        upload_sealed_bundles(backing, &bundles).await?;
+        let bundle = &bundles[0];
+        let raw_bundle = bundle
+            .raw_block
+            .as_ref()
+            .ok_or("All retention must seal ZSBLKB01")?;
+        Ok(SettledSegmentDescriptor {
+            start_height: bundle.start_height,
+            end_height: bundle.end_block.height,
+            end_hash: bundle.end_block.hash,
+            modules_mask: bundle.modules_mask,
+            shielded_content_key: bundle.shielded.key,
+            shielded_file_sha256: bundle.shielded.file_sha256,
+            shielded_index_sha256: bundle.shielded.index_sha256,
+            shielded_byte_len: bundle.shielded.byte_len,
+            supplement_content_key: Some(bundle.supplement.key),
+            supplement_file_sha256: Some(bundle.supplement.file_sha256),
+            supplement_index_sha256: Some(bundle.supplement.index_sha256),
+            supplement_byte_len: Some(bundle.supplement.byte_len),
+            raw_block_content_key: Some(raw_bundle.key),
+            raw_block_file_sha256: Some(raw_bundle.file_sha256),
+            raw_block_index_sha256: Some(raw_bundle.index_sha256),
+            raw_block_byte_len: Some(raw_bundle.byte_len),
+        })
+    }
+
+    #[tokio::test]
+    async fn grouped_settled_tx_blobs_coalesce_and_decode_each_block_once() -> TestOutcome {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zinder_core::TransactionLocation;
+
+        let dir = tempfile::tempdir()?;
+        let backing: std::sync::Arc<dyn zinder_segment_store::SegmentBlobStore> =
+            std::sync::Arc::new(FsSegmentBlobStore::open(dir.path())?);
+        let b1_txs: [&[u8]; 3] = [b"b1-tx0-coinbase", b"b1-tx1-payload!", b"b1-tx2-spend!!!"];
+        let b2_txs: [&[u8]; 3] = [b"b2-tx0-coinbase", b"b2-tx1-shielded", b"b2-tx2-orchard!"];
+        let desc = seal_two_block_raw_segment(&backing, b1_txs, b2_txs).await?;
+
+        let cache = super::SegmentIndexCache::new(4);
+        let counting = CountingBlobStore {
+            inner: backing,
+            range_reads: AtomicUsize::new(0),
+        };
+        // Warm the raw-block index so the counter measures only slab range fetches.
+        let _ = cache
+            .raw_block_index(&counting, Network::ZcashTestnet, &desc)
+            .await?;
+        counting.range_reads.store(0, Ordering::Relaxed);
+
+        // Request 5 transactions across 2 blocks (3 in block 1 including a duplicate,
+        // 2 in block 2) with scrambled slot indices.
+        let tx_loc = |height: u32, idx: u32, tag: u8| TransactionLocation {
+            transaction_id: zinder_core::TransactionId::from_bytes([tag; 32]),
+            block_height: BlockHeight::new(height),
+            block_hash: hash_with_tag(height),
+            tx_index_in_block: idx,
+            serialized_bytes_sha256: Some([tag; 32]),
+        };
+        let mut by_block: BTreeMap<BlockHeight, Vec<(usize, TransactionLocation)>> =
+            BTreeMap::new();
+        by_block.insert(
+            BlockHeight::new(1),
+            vec![
+                (4, tx_loc(1, 2, 0x12)),
+                (0, tx_loc(1, 0, 0x10)),
+                (2, tx_loc(1, 2, 0x12)),
+            ],
+        );
+        by_block.insert(
+            BlockHeight::new(2),
+            vec![(3, tx_loc(2, 1, 0x21)), (1, tx_loc(2, 0, 0x20))],
+        );
+
+        let decoded = super::read_settled_tx_blobs_for_segment(
+            super::SegmentReadTarget {
+                cache: &cache,
+                blob_store: &counting,
+                network: Network::ZcashTestnet,
+                desc: &desc,
+            },
+            by_block,
+        )
+        .await?;
+
+        // All 5 transactions were fetched via one coalesced range read (instead of 5).
+        assert_eq!(counting.range_reads.load(Ordering::Relaxed), 1);
+        assert_eq!(decoded.len(), 5);
+
+        let mut by_slot = vec![None; 5];
+        for (slot, artifact) in decoded {
+            by_slot[slot] = Some(artifact.raw_transaction_bytes);
+        }
+        assert_eq!(by_slot[0].as_deref(), Some(b1_txs[0]));
+        assert_eq!(by_slot[1].as_deref(), Some(b2_txs[0]));
+        assert_eq!(by_slot[2].as_deref(), Some(b1_txs[2]));
+        assert_eq!(by_slot[3].as_deref(), Some(b2_txs[1]));
+        assert_eq!(by_slot[4].as_deref(), Some(b1_txs[2]));
         Ok(())
     }
 }

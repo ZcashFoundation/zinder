@@ -124,8 +124,7 @@ pub(crate) async fn query_transparent_address_activity(
             Some(chain_epoch),
             0,
         )?,
-    )
-    .await;
+    );
     Ok(Response::new(TransparentAddressActivityResponse {
         freshness: Some(freshness),
         entries: address_read.entries,

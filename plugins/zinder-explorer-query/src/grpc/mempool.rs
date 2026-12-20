@@ -190,8 +190,7 @@ pub(crate) async fn query_mempool_summary(
             Some(drained.chain_epoch),
             drained.snapshot_age_millis,
         ),
-    )
-    .await;
+    );
 
     Ok(Response::new(MempoolSummaryResponse {
         freshness: Some(freshness),
@@ -240,8 +239,7 @@ pub(crate) async fn query_mempool_snapshot(
             Some(drained.chain_epoch),
             drained.snapshot_age_millis,
         ),
-    )
-    .await;
+    );
 
     Ok(Response::new(MempoolSnapshotResponse {
         freshness: Some(freshness),
@@ -386,8 +384,7 @@ pub(crate) async fn query_mempool_activity(
             Some(drained.chain_epoch),
             drained.snapshot_age_millis,
         ),
-    )
-    .await;
+    );
 
     Ok(Response::new(MempoolActivityResponse {
         freshness: Some(freshness),

@@ -80,8 +80,7 @@ pub(crate) async fn query_commitment_root_search(
             Some(chain_epoch_message(outcome.epoch)),
             0,
         )?,
-    )
-    .await;
+    );
 
     Ok(Response::new(CommitmentRootSearchResponse {
         freshness: Some(freshness),

@@ -23,7 +23,7 @@ use zinder_proto::v1::{
 use zinder_query::{
     CanonicalReader, RocksDbLockedCanonicalReader, StorageReadError, canonical_chain_coverage_at,
 };
-use zinder_store::{CanonicalStoreError, RocksDbCanonicalSecondary};
+use zinder_store::RocksDbCanonicalSecondary;
 
 use super::error::ExplorerError;
 use super::post_quantum_parts::{
@@ -188,9 +188,8 @@ impl ExplorerCanonicalSource {
     }
 
     /// Returns the coverage the canonical reader states for a response at
-    /// `chain_epoch`, catching the reader up first when it is behind that
-    /// epoch. Returns `None` when the reader does not hold exactly that epoch
-    /// or cannot be loaded.
+    /// `chain_epoch`. Returns `None` when the reader does not hold exactly that
+    /// epoch or cannot be loaded.
     pub(crate) async fn coverage_at(&self, chain_epoch: &ChainEpoch) -> Option<ChainCoverage> {
         let reader = self
             .load_or_catch_up_reader(Some(chain_epoch.id.value()))
@@ -241,8 +240,13 @@ async fn load_rocksdb_locked_reader(
     at_epoch_id: Option<u64>,
 ) -> Result<Arc<dyn CanonicalReader>, Status> {
     tokio::task::spawn_blocking(move || {
-        maybe_catch_up_for_epoch(&secondary, at_epoch_id)?;
         let guard = secondary.read();
+        if !guard.has_admitted_view() {
+            return Err(ExplorerError::unsatisfied_precondition(
+                "canonical secondary has no admitted READY view",
+            )
+            .into());
+        }
         let locked = RocksDbLockedCanonicalReader::from_guard_for_epoch(
             Arc::clone(&secondary),
             &guard,
@@ -254,30 +258,6 @@ async fn load_rocksdb_locked_reader(
     })
     .await
     .map_err(|error| ExplorerError::internal(format!("canonical read task failed: {error}")))?
-}
-
-fn maybe_catch_up_for_epoch(
-    store: &SharedCanonicalSecondary,
-    at_epoch_id: Option<u64>,
-) -> Result<(), Status> {
-    let (has_admitted_view, current_epoch_id) = {
-        let guard = store.read();
-        let epoch_id = guard
-            .chain_epoch()
-            .map_err(internal_canonical_error)?
-            .id
-            .value();
-        (guard.has_admitted_view(), epoch_id)
-    };
-    let needs_advance = at_epoch_id.is_some_and(|requested| requested > current_epoch_id);
-    if has_admitted_view && !needs_advance {
-        return Ok(());
-    }
-    store
-        .write()
-        .try_catch_up()
-        .map_err(internal_canonical_error)?;
-    Ok(())
 }
 
 async fn resolve_pinned_epoch_on_reader(
@@ -331,15 +311,6 @@ pub(crate) fn canonical_store_not_configured(method: &'static str) -> Status {
         "{method} requires canonical-store reads, which are not configured on this explorer",
     ))
     .into()
-}
-
-/// Converts a canonical `RocksDB` failure into a boundary `Status`.
-#[allow(
-    clippy::needless_pass_by_value,
-    reason = "used directly as a Result::map_err callback consuming CanonicalStoreError"
-)]
-pub(crate) fn internal_canonical_error(error: CanonicalStoreError) -> Status {
-    ExplorerError::internal(format!("canonical store read failed: {error}")).into()
 }
 
 /// Converts an engine-neutral [`StorageReadError`] into a boundary `Status`.
@@ -652,6 +623,85 @@ mod tests {
             Some(Err(StorageReadError::ReaderInvalidated { .. }))
         ));
         assert!(source.resolve_pinned_reader(None).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn future_at_epoch_id_never_triggers_try_catch_up()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let h1 = chain_with_coinbase_at_tip(
+            ChainFixture::new(Network::ZcashRegtest).extend_blocks(1),
+            0x11,
+        )?;
+        let h2 = chain_with_coinbase_at_tip(h1.extend_blocks(1), 0x22)?;
+        let activations = sample_regtest_upgrade_activations();
+        let mut fixture = CanonicalWriterFixture::publish(
+            &CanonicalBaseline::new(&h2).with_settled_tip(BlockHeight::new(1)),
+            &activations,
+        )?;
+        let secondary_dir = tempdir()?;
+        let secondary = RocksDbCanonicalSecondary::open_ready(
+            fixture.canonical_primary_path(),
+            secondary_dir.path(),
+            &activations,
+            CanonicalStoreRequirements::for_blob_retention(h2.raw_blob_retention()),
+            CanonicalReorgPolicy::new(100)?,
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+        let initial_epoch = secondary.chain_epoch()?;
+        let shared = Arc::new(RwLock::new(secondary));
+        let source = ExplorerCanonicalSource::from_rocksdb_secondary(Arc::clone(&shared));
+
+        // Advance the primary to a newer epoch that try_catch_up() would expose.
+        let h3 = chain_with_coinbase_at_tip(h2.extend_blocks(1), 0x33)?;
+        fixture.append_live_block(&h3)?;
+        let future_epoch_id = initial_epoch.id.value() + 1;
+
+        // Hold a shared read guard on a helper thread across all three read paths:
+        // any attempt to acquire an exclusive write guard for try_catch_up() would
+        // deadlock.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let reader_thread = std::thread::spawn({
+            let shared = Arc::clone(&shared);
+            move || {
+                let _held_read = shared.read();
+                let _ = locked_tx.send(());
+                let _ = release_rx.recv();
+            }
+        });
+        locked_rx.recv()?;
+
+        let Err(err) = source.resolve_pinned_reader(Some(future_epoch_id)).await else {
+            let _ = release_tx.send(());
+            let _ = reader_thread.join();
+            return Err("future epoch must fail without triggering catch-up".into());
+        };
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            err.message().contains("not yet visible"),
+            "unexpected status message: {}",
+            err.message()
+        );
+        assert!(
+            source
+                .try_resolve_pinned_reader(future_epoch_id)
+                .await?
+                .is_none()
+        );
+        let future_epoch = ChainEpoch {
+            id: ChainEpochId::new(future_epoch_id),
+            ..initial_epoch
+        };
+        assert!(source.coverage_at(&future_epoch).await.is_none());
+        let _ = release_tx.send(());
+        let _ = reader_thread.join();
+        assert_eq!(shared.read().chain_epoch()?.id, initial_epoch.id);
+
+        // Background catch-up still advances the secondary normally.
+        shared.write().try_catch_up()?;
+        let (_, resolved) = source.resolve_pinned_reader(Some(future_epoch_id)).await?;
+        assert_eq!(resolved.id.value(), future_epoch_id);
         Ok(())
     }
 }

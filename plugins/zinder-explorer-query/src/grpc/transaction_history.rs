@@ -281,8 +281,7 @@ pub(crate) async fn transaction_history(
             Some(chain_epoch),
             0,
         )?,
-    )
-    .await;
+    );
     let read_fence = materialized_view_read_fence(snapshot_read.materialized_view_state);
     let coverage = materialized_view_coverage(snapshot_read.materialized_view_state);
     let response = TransactionHistoryResponse {

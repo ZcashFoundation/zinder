@@ -1455,7 +1455,9 @@ pub(super) fn first_displaced_block_hash_after_event(
             first_position[0] = ORDER_KEY_TAG;
             first_position[1..9].copy_from_slice(&context_sequence.to_be_bytes());
             first_position[9..13].copy_from_slice(&height.value().to_be_bytes());
-            let mut rows = db.raw_iterator_cf_opt(&family, ReadOptions::default());
+            let mut row_options = ReadOptions::default();
+            row_options.fill_cache(false);
+            let mut rows = db.raw_iterator_cf_opt(&family, row_options);
             rows.seek(first_position);
             let Some(key) = rows.key() else {
                 return Err(CanonicalStoreError::displaced_archive(

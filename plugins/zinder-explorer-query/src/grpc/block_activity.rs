@@ -79,7 +79,7 @@ pub(crate) async fn query_block_activity_distribution(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let aggregate = aggregate_block_activity(&summaries)?;
-    let freshness = attach_upstream_observation(upstream_observation_cache, fenced.freshness).await;
+    let freshness = attach_upstream_observation(upstream_observation_cache, fenced.freshness);
 
     Ok(Response::new(BlockActivityDistributionResponse {
         freshness: Some(freshness),
