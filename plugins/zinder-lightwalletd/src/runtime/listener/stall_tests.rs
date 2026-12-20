@@ -404,9 +404,15 @@ async fn check_stalled_http1_closes(encoding: &'static str) -> Result<()> {
         .await?;
     connection.write_all(&body).await?;
     let mut script = server.next_script().await?;
-    let feeder = tokio::spawn(async move { while script.send_message(PAYLOAD).await.is_ok() {} });
+    let feeder = tokio::spawn(async move {
+        let mut accepted = 0;
+        while script.send_message(PAYLOAD).await.is_ok() {
+            accepted += PAYLOAD;
+        }
+        accepted
+    });
 
-    within_wait_limit(feeder).await??;
+    let accepted = within_wait_limit(feeder).await??;
     wait_until("the stalled response's messages are freed", || {
         server.all_freed(1)
     })
@@ -421,8 +427,16 @@ async fn check_stalled_http1_closes(encoding: &'static str) -> Result<()> {
             Err(error) => return Err(error.into()),
         }
     }
-    let produced = server.produced.load(Ordering::SeqCst);
-    ensure!(delivered < produced * PAYLOAD, "the whole response arrived");
+    // HTTP framing and padding each text chunk can only add to this minimum.
+    let minimum_wire_bytes = if encoding == TEXT {
+        base64::encoded_len(accepted, true).ok_or_else(|| eyre!("response length overflow"))?
+    } else {
+        accepted
+    };
+    ensure!(
+        delivered < minimum_wire_bytes,
+        "received {delivered} bytes for a response of at least {minimum_wire_bytes} bytes"
+    );
     Ok(())
 }
 
