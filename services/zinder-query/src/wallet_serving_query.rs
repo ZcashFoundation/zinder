@@ -2009,7 +2009,13 @@ where
             validate_block_range(block_range, DEFAULT_MAX_COMPACT_BLOCK_RANGE)?;
             serving_read::read_at(self.pin(at_epoch_id), move |pair| async move {
                 let chain_epoch = Self::chain_epoch(&pair, at_epoch_id)?;
-                read_compact_block_range(&pair, chain_epoch, block_range, order, max_bytes).await
+                read_compact_block_range(
+                    &pair,
+                    chain_epoch,
+                    (block_range, order, max_bytes),
+                    at_epoch_id.is_none(),
+                )
+                .await
             })
             .await
         })
@@ -2036,7 +2042,7 @@ where
                     Self::confirm_cached_epoch(&pair, None).await?;
                     return Ok(CompactBlockRangeRead::TipBelowRange { chain_epoch });
                 }
-                read_compact_block_range(&pair, chain_epoch, block_range, order, max_bytes)
+                read_compact_block_range(&pair, chain_epoch, (block_range, order, max_bytes), true)
                     .await
                     .map(CompactBlockRangeRead::Read)
             })
@@ -2074,11 +2080,17 @@ where
                             chain_epoch,
                         }));
                     }
-                    let range = pair
-                        .canonical()
-                        .encoded_compact_block_range_up_to(request, cancel)
-                        .await
-                        .map_err(QueryError::canonical_read)?;
+                    let range = if at_epoch_id.is_none() {
+                        pair.canonical()
+                            .encoded_compact_block_range_up_to_current(request, cancel)
+                            .await
+                            .map_err(QueryError::canonical_read)?
+                    } else {
+                        pair.canonical()
+                            .encoded_compact_block_range_up_to(request, cancel)
+                            .await
+                            .map_err(QueryError::canonical_read)?
+                    };
                     Ok(
                         range
                             .map(|range| EncodedCompactBlockRangeRead::Read { chain_epoch, range }),
@@ -2751,15 +2763,20 @@ where
 async fn read_compact_block_range(
     pair: &WalletServingReadPair,
     chain_epoch: ChainEpoch,
-    block_range: BlockHeightRange,
-    order: HeightOrder,
-    max_bytes: usize,
+    (block_range, order, max_bytes): (BlockHeightRange, HeightOrder, usize),
+    unpinned: bool,
 ) -> Result<CompactBlockRange, QueryError> {
-    let compact_blocks = pair
-        .canonical()
-        .compact_blocks_in_range_up_to(block_range, order, max_bytes)
-        .await
-        .map_err(QueryError::canonical_read)?;
+    let compact_blocks = if unpinned {
+        pair.canonical()
+            .compact_blocks_in_range_up_to_current(block_range, order, max_bytes)
+            .await
+            .map_err(QueryError::canonical_read)?
+    } else {
+        pair.canonical()
+            .compact_blocks_in_range_up_to(block_range, order, max_bytes)
+            .await
+            .map_err(QueryError::canonical_read)?
+    };
     let block_range = match (compact_blocks.first(), compact_blocks.last()) {
         (Some(lowest), Some(highest)) => {
             BlockHeightRange::inclusive(lowest.height(), highest.height())
@@ -5755,6 +5772,94 @@ mod broadcast_byte_budget_tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pin_policy_routing_tests {
+    use std::{error::Error, sync::Arc};
+
+    use zinder_core::{BlockHeight, BlockHeightRange, Network};
+    use zinder_store::{
+        EncodedCompactBlockOutput, EncodedCompactBlockRangeRequest, HeightOrder,
+        ShieldedProjectionSelection,
+    };
+    use zinder_testkit::{
+        ChainFixture, WalletServingStoreFixture, sample_regtest_upgrade_activations,
+    };
+
+    use crate::{
+        RocksDbCanonicalReader, RocksDbWalletReader, WalletQueryApi, WalletServingPairSlot,
+        WalletServingQuery, WalletServingReadPair,
+        observed_canonical_reader::ObservedCanonicalReader,
+    };
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unpinned_range_reads_route_to_current_snapshot_while_pinned_stay_pinned()
+    -> Result<(), Box<dyn Error>> {
+        let activations = sample_regtest_upgrade_activations();
+        let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(3);
+        let mut store = WalletServingStoreFixture::from_chain(&chain, &activations)?;
+        let (canonical, wallet) = store.take_readers()?;
+        let observed = Arc::new(ObservedCanonicalReader::new(RocksDbCanonicalReader::new(
+            canonical,
+        )?));
+        let pair = Arc::new(WalletServingReadPair::new(
+            Arc::clone(&observed) as Arc<dyn crate::CanonicalReader>,
+            Arc::new(RocksDbWalletReader::new(wallet)),
+        )?);
+        let epoch_id = pair.canonical_fence().chain_epoch_id();
+        let query = WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(pair));
+        let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(2));
+        let encoded_req = EncodedCompactBlockRangeRequest {
+            range,
+            order: HeightOrder::Ascending,
+            selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
+            include_transparent: false,
+            include_pq_transparent: false,
+            output: EncodedCompactBlockOutput::Blocks,
+            max_bytes: usize::MAX,
+            enforce_wire_fee_limit: false,
+        };
+
+        // Unpinned reads must route to *_current (CurrentSnapshot).
+        let _ = query
+            .compact_blocks_in_range_up_to(range, HeightOrder::Ascending, usize::MAX, None)
+            .await?;
+        let _ = query
+            .current_compact_blocks_in_range_up_to(range, HeightOrder::Ascending, usize::MAX)
+            .await?;
+        let _ = query
+            .encoded_compact_block_range_up_to(encoded_req, None, None)
+            .await?;
+        let mut unpinned_stream = query
+            .ordered_compact_block_stream(range, HeightOrder::Ascending, None)
+            .await?;
+        while let Some(block) = unpinned_stream.blocks.recv().await {
+            let _ = block?;
+        }
+        assert_eq!(observed.range_read_counts(), (4, 0));
+
+        // Explicitly pinned reads must stay on the pinned path (PinnedEpoch).
+        let _ = query
+            .compact_blocks_in_range_up_to(
+                range,
+                HeightOrder::Ascending,
+                usize::MAX,
+                Some(epoch_id),
+            )
+            .await?;
+        let _ = query
+            .encoded_compact_block_range_up_to(encoded_req, Some(epoch_id), None)
+            .await?;
+        let mut pinned_stream = query
+            .ordered_compact_block_stream(range, HeightOrder::Ascending, Some(epoch_id))
+            .await?;
+        while let Some(block) = pinned_stream.blocks.recv().await {
+            let _ = block?;
+        }
+        assert_eq!(observed.range_read_counts(), (4, 3));
         Ok(())
     }
 }

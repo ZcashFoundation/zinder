@@ -52,6 +52,10 @@ pub fn decompress_to_buffer(compressed: &[u8], destination: &mut [u8]) -> io::Re
 ///
 /// Returns an `io::Error` if the compressor cannot be initialized or
 /// compression fails.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "zstd_codec is the centralized thread-local Compressor provider."
+)]
 pub fn compress(input: &[u8], level: i32) -> io::Result<Vec<u8>> {
     ZSTD_COMPRESSOR.with(|slot| {
         let Ok(mut slot) = slot.try_borrow_mut() else {

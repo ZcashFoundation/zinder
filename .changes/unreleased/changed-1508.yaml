@@ -1,0 +1,7 @@
+kind: changed
+body: Replace PostgreSQL's variable-key `32 MiB` settled range cache with a `1 MiB` page-aligned `256 MiB` bounded LRU cache with singleflight deduplication, parallelize cold segment index header and `256 KiB` tail loads, bypass per-chunk SQL `validate_pin()` on unpinned historical settled ranges (coalescing pinned checks over `100 ms`), and raise default PostgreSQL reader `max_connections` from `8` to `32`.
+time: 2026-12-20T20:03:18Z
+custom:
+    Bump: patch
+    PR: "1508"
+    Upgrade: compatible

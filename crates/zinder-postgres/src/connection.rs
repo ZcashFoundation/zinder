@@ -20,7 +20,7 @@ use crate::{PostgresSslMode, PostgresStoreError};
 
 const DEFAULT_PG_PORT: u16 = 5432;
 /// Default PostgreSQL client connection pool limit per process.
-pub const DEFAULT_MAX_CONNECTIONS: u16 = 8;
+pub const DEFAULT_MAX_CONNECTIONS: u16 = 32;
 /// Default PostgreSQL TCP/TLS dial timeout.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1533,5 +1533,15 @@ mod tests {
                 .contains("canceling statement due to conflict with recovery")
         );
         Ok(())
+    }
+
+    #[test]
+    fn default_max_connections_is_32() {
+        assert_eq!(DEFAULT_MAX_CONNECTIONS, 32);
+        let cfg = PostgresPoolConfig::new(
+            SecretString::from("postgres://localhost/zinder"),
+            "zinder_canonical",
+        );
+        assert_eq!(cfg.max_connections.get(), 32);
     }
 }

@@ -25,8 +25,8 @@ use zinder_core::{
     TransparentOutpointSpendStatus,
 };
 use zinder_postgres::{
-    PostgresCanonicalSnapshot, PostgresPoolConfig, PostgresSslMode, PostgresStoreError,
-    PostgresWalletSnapshot,
+    PinCheckPolicy, PostgresCanonicalSnapshot, PostgresPoolConfig, PostgresSslMode,
+    PostgresStoreError, PostgresWalletSnapshot,
 };
 use zinder_runtime::{
     PostgresSslModeSetting, ResolvedPostgresPoolSettings, ResolvedSegmentStoreSettings,
@@ -372,6 +372,23 @@ impl CanonicalReader for PostgresSnapshotReader {
             .map_err(map_postgres_store_error)
     }
 
+    async fn compact_blocks_in_range_up_to_current(
+        &self,
+        range: BlockHeightRange,
+        order: HeightOrder,
+        max_bytes: usize,
+    ) -> Result<Vec<CompactBlock>, StorageReadError> {
+        self.snapshot
+            .compact_blocks_in_range_up_to_with_policy(
+                range,
+                order,
+                max_bytes,
+                PinCheckPolicy::CurrentSnapshot,
+            )
+            .await
+            .map_err(map_postgres_store_error)
+    }
+
     async fn encoded_compact_block_range_up_to(
         &self,
         request: EncodedCompactBlockRangeRequest,
@@ -379,6 +396,21 @@ impl CanonicalReader for PostgresSnapshotReader {
     ) -> Result<Option<EncodedCompactBlockRange>, StorageReadError> {
         self.snapshot
             .encoded_compact_block_range_up_to(request, cancel.as_deref())
+            .await
+            .map_err(map_postgres_store_error)
+    }
+
+    async fn encoded_compact_block_range_up_to_current(
+        &self,
+        request: EncodedCompactBlockRangeRequest,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Option<EncodedCompactBlockRange>, StorageReadError> {
+        self.snapshot
+            .encoded_compact_block_range_up_to_with_policy(
+                request,
+                PinCheckPolicy::CurrentSnapshot,
+                cancel.as_deref(),
+            )
             .await
             .map_err(map_postgres_store_error)
     }
