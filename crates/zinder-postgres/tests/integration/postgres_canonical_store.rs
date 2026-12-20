@@ -5042,7 +5042,7 @@ impl SegmentBlobStore for SegmentRangeProbe {
     ) -> Result<Bytes, SegmentBlobError> {
         if let Some(position) = self.keys.iter().position(|candidate| *candidate == key) {
             let previous = self.calls[position].fetch_add(1, Ordering::SeqCst);
-            if (position == 0 && previous >= 2) || position == 1 {
+            if (position == 0 && previous >= 1) || position == 1 {
                 self.waiting.fetch_add(1, Ordering::SeqCst);
                 let _pending = PendingRange(&self.waiting);
                 self.started.notify_one();
@@ -5179,7 +5179,7 @@ async fn settled_prefetch_is_bounded_cancellable_ordered_and_cached() -> Result<
     };
     let (_reader, snap, _) = PostgresCanonicalReader::open(config).await?;
     tokio::time::timeout(Duration::from_secs(5), async {
-        while probe.calls[3].load(Ordering::SeqCst) < 2 {
+        while probe.calls[3].load(Ordering::SeqCst) < 1 {
             probe.started.notified().await;
         }
     })
@@ -5722,7 +5722,7 @@ async fn assert_prefetch_cancels(
             }
         }) => overlap?,
     }
-    assert_eq!(probe.calls[0].load(Ordering::SeqCst), 3);
+    assert_eq!(probe.calls[0].load(Ordering::SeqCst), 2);
     assert_eq!(probe.calls[1].load(Ordering::SeqCst), 1);
     assert_eq!(probe.calls[2].load(Ordering::SeqCst), 0);
     cancel.store(true, Ordering::SeqCst);
