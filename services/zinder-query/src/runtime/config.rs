@@ -37,6 +37,17 @@ use crate::{
     ForwardedReadConfig, MAX_TREE_STATE_REPLAY_WAIT, MAX_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
 };
 
+/// The routes besides `ChainIndex`, `WalletIndex`, and gRPC health that the
+/// gRPC listener answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PublicRoutes {
+    /// Whether the listener also answers `GET /status`, as the operational
+    /// endpoint does (`query.public_status`).
+    pub status: bool,
+    /// Whether the listener serves gRPC reflection v1 (`query.grpc_reflection`).
+    pub reflection: bool,
+}
+
 /// Resolved native wallet-query runtime configuration.
 #[derive(Clone, Debug)]
 pub struct QueryConfig {
@@ -73,6 +84,8 @@ pub struct QueryConfig {
     pub cors_origins: CorsOrigins,
     /// Response encodings the gRPC listener may send. Disabled by default.
     pub response_compression: ResponseCompression,
+    /// The routes besides the native index services that the gRPC listener answers.
+    pub public_routes: PublicRoutes,
     /// Operational HTTP endpoint listen address, or `None` when disabled.
     pub ops_listen_addr: Option<SocketAddr>,
     /// Optional trace export settings.
@@ -316,6 +329,8 @@ pub fn query_config_toml(config: &QueryConfig) -> Result<String, QueryConfigErro
             grpc_web: Some(config.grpc_web),
             cors_origins: config.cors_origins.clone(),
             response_compression: config.response_compression,
+            public_status: Some(config.public_routes.status),
+            grpc_reflection: Some(config.public_routes.reflection),
             reorg_window_blocks: Some(config.canonical_reorg_policy.reorg_window_blocks()),
             pair_convergence_attempts: Some(config.pair_convergence_attempts.get()),
             epoch_pin_retention_seconds: Some(config.epoch_pin_retention.seconds()),
@@ -583,6 +598,13 @@ pub fn resolve_query_config_from_raw(
             .unwrap_or(zinder_runtime::section_defaults::DEFAULT_GRPC_WEB),
         cors_origins: config.query.cors_origins,
         response_compression: config.query.response_compression,
+        public_routes: PublicRoutes {
+            status: config.query.public_status.unwrap_or(false),
+            reflection: config
+                .query
+                .grpc_reflection
+                .unwrap_or(zinder_runtime::section_defaults::DEFAULT_GRPC_REFLECTION),
+        },
         ops_listen_addr: listeners.ops_listen_addr,
         observability: config.observability,
         allow_public_bind: listeners.allow_public_bind,

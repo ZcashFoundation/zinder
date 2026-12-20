@@ -173,7 +173,7 @@ fn build_postgres_grpc_server(
         runtime,
         (servers.chain, has_wallet.then_some(servers.wallet)),
         listener,
-        &QueryListener::new(query_config),
+        &QueryListener::new(query_config, readiness),
         readiness,
     )
     .map_err(Into::into)

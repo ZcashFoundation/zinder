@@ -106,3 +106,32 @@ fn a_postgres_query_serves_the_wallet_profile_but_not_explorer() -> eyre::Result
     );
     Ok(())
 }
+
+#[test]
+fn query_public_status_and_reflection_default_and_override() -> eyre::Result<()> {
+    let defaults = load_postgres(&[("ZINDER_DEPLOYMENT__PRESET", "light-wallet")])?;
+    assert!(!defaults.public_routes.status);
+    assert!(defaults.public_routes.reflection);
+    let default_rendered = query_config_toml(&defaults)?;
+    assert!(default_rendered.contains("public_status = false"));
+    assert!(default_rendered.contains("grpc_reflection = true"));
+
+    let overridden = load_postgres(&[
+        ("ZINDER_DEPLOYMENT__PRESET", "light-wallet"),
+        ("ZINDER_QUERY__PUBLIC_STATUS", "true"),
+        ("ZINDER_QUERY__GRPC_REFLECTION", "false"),
+    ])?;
+    assert!(overridden.public_routes.status);
+    assert!(!overridden.public_routes.reflection);
+    let overridden_rendered = query_config_toml(&overridden)?;
+    assert!(overridden_rendered.contains("public_status = true"));
+    assert!(overridden_rendered.contains("grpc_reflection = false"));
+
+    let from_toml: zinder_runtime::ZinderConfig = toml::from_str(
+        "[network]\nname = \"zcash-regtest\"\n[query]\npublic_status = true\ngrpc_reflection = false\n",
+    )?;
+    let resolved = zinder_query::runtime::resolve_query_config_from_raw(from_toml)?;
+    assert!(resolved.public_routes.status);
+    assert!(!resolved.public_routes.reflection);
+    Ok(())
+}

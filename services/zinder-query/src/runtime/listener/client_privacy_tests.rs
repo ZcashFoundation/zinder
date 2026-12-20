@@ -129,6 +129,8 @@ impl CapturedListener {
             proxy_protocol,
             tls: None,
             range_admission: RangeAdmissionPolicy::default(),
+            public_status: None,
+            reflection: true,
         };
         let servers = adapter.into_servers();
         runtime.spawn(serve_listener(
