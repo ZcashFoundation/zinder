@@ -476,11 +476,32 @@ async fn assert_cross_engine_parity(
     expected_core_segments: usize,
     expected_raw_segments_when_all: usize,
 ) -> TestOutcome {
-    let (cp_none, rocks_none_blocks, pg_none_blocks) =
-        build_dense_chain(spec, RawBlobRetention::None)?;
     let (cp_all, rocks_all_blocks, pg_all_blocks) = build_dense_chain(spec, RawBlobRetention::All)?;
+    let rocks_none_blocks: Vec<CanonicalBuildBlock> = rocks_all_blocks
+        .iter()
+        .map(|block| CanonicalBuildBlock {
+            proof_input: block.proof_input.clone(),
+            facts: block.facts.clone(),
+            compact_block: block.compact_block.clone(),
+            replay_envelope: block.replay_envelope.clone(),
+            block_blob: None,
+            transaction_blobs: Vec::new(),
+            tree_state_checkpoint: block.tree_state_checkpoint.clone(),
+            tip_metadata: block.tip_metadata,
+        })
+        .collect();
+    let pg_none_blocks: Vec<SettledSegmentBlock> = pg_all_blocks
+        .iter()
+        .map(|block| SettledSegmentBlock {
+            block_digest: block.block_digest,
+            facts: block.facts.clone(),
+            compact_block: block.compact_block.clone(),
+            raw_block_bytes: None,
+            raw_tx_slices: None,
+        })
+        .collect();
 
-    let rocks_none = seal_on_rocksdb(cp_none, rocks_none_blocks, RawBlobRetention::None)?;
+    let rocks_none = seal_on_rocksdb(cp_all.clone(), rocks_none_blocks, RawBlobRetention::None)?;
     let rocks_all = seal_on_rocksdb(cp_all, rocks_all_blocks, RawBlobRetention::All)?;
     let pg_none = seal_on_postgres(pg_none_blocks, RawBlobRetention::None).await?;
     let pg_all = seal_on_postgres(pg_all_blocks, RawBlobRetention::All).await?;

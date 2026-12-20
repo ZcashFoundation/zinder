@@ -47,6 +47,7 @@ mod chain_event_retention;
 mod fee_commit_proxy;
 mod formats;
 mod historical_snapshot;
+mod legacy_v1_admission;
 mod light_client_proofs;
 mod memory_seal_parity;
 mod mempool_membership;

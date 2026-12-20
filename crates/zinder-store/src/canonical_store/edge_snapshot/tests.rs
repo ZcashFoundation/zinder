@@ -1530,3 +1530,157 @@ fn golden_format_edge_snapshot_manifest_and_bootstrap() -> TestResult {
     );
     Ok(())
 }
+
+fn drop_raw_block_segment_index_cf(path: &Path) -> TestResult {
+    let opts = rust_rocksdb::Options::default();
+    let cfs = rust_rocksdb::DB::list_cf(&opts, path)?;
+    let descriptors: Vec<rust_rocksdb::ColumnFamilyDescriptor> = cfs
+        .into_iter()
+        .map(|name| {
+            rust_rocksdb::ColumnFamilyDescriptor::new(name, rust_rocksdb::Options::default())
+        })
+        .collect();
+    let db = rust_rocksdb::DB::open_cf_descriptors(&opts, path, descriptors)?;
+    db.drop_cf("settled_raw_block_segment_index")?;
+    drop(db);
+    Ok(())
+}
+
+fn resign_bundle_manifest(bundle: &Path, publisher: &Ed25519KeyPair) -> TestResult {
+    let old_manifest: EdgeSnapshotManifest =
+        serde_json::from_slice(&fs::read(bundle.join(MANIFEST_FILE))?)?;
+    fs::remove_file(bundle.join(MANIFEST_FILE))?;
+    fs::remove_file(bundle.join(SIGNATURE_FILE))?;
+    let mut files = Vec::new();
+    for (relative, path) in inventory(bundle)? {
+        let (bytes, sha256) = transfer(&path, None, None)?;
+        files.push(SnapshotFile {
+            path: relative,
+            bytes,
+            sha256,
+        });
+    }
+    let resigned_manifest = EdgeSnapshotManifest {
+        format: FORMAT.to_owned(),
+        anchors: old_manifest.anchors,
+        files,
+    };
+    let encoded = serde_json::to_vec(&resigned_manifest)?;
+    fs::write(
+        bundle.join(SIGNATURE_FILE),
+        publisher.sign(&signature_message(&encoded)).as_ref(),
+    )?;
+    fs::write(bundle.join(MANIFEST_FILE), encoded)?;
+    Ok(())
+}
+
+fn assert_legacy_primary_and_secondary_refuse(
+    source_path: &Path,
+    secondary_dir: &Path,
+    activations: &NetworkUpgradeActivations,
+    raw_retention: RawBlobRetention,
+    reorg_policy: CanonicalReorgPolicy,
+) -> TestResult {
+    drop_raw_block_segment_index_cf(source_path)?;
+    let expected_cfs = rust_rocksdb::DB::list_cf(&rust_rocksdb::Options::default(), source_path)?;
+    assert!(
+        !expected_cfs
+            .iter()
+            .any(|name| name == "settled_raw_block_segment_index")
+    );
+    assert!(
+        RocksDbCanonicalStore::open_ready(
+            source_path,
+            activations,
+            raw_retention,
+            reorg_policy,
+            RocksDbResourceBudget::for_local_tests(),
+        )
+        .is_err(),
+        "primary open must refuse legacy v1 CF layout"
+    );
+    assert_eq!(
+        rust_rocksdb::DB::list_cf(&rust_rocksdb::Options::default(), source_path)?,
+        expected_cfs
+    );
+    assert!(
+        open_snapshot_secondary(source_path, secondary_dir, activations, reorg_policy).is_err(),
+        "secondary open must refuse legacy v1 CF layout"
+    );
+    assert_eq!(
+        rust_rocksdb::DB::list_cf(&rust_rocksdb::Options::default(), source_path)?,
+        expected_cfs
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_v1_store_missing_raw_block_segment_index_cf_is_refused_without_mutation()
+-> TestResult {
+    let root = tempfile::tempdir()?;
+    let (fixture, mut source, _segments) = sealed_source()?;
+    let source_path = fixture.canonical_primary_path().to_path_buf();
+    let activations = super::super::test_network_upgrade_activations(Network::ZcashRegtest)?;
+    let reorg_policy = source.reorg_policy();
+    let raw_retention = source.raw_blob_retention();
+    let light_client_proofs = source.light_client_proofs();
+
+    let signing_key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+        .map_err(|_| "key generation failed")?;
+    let publisher =
+        Ed25519KeyPair::from_pkcs8(signing_key.as_ref()).map_err(|_| "key parsing failed")?;
+    let trusted_keys = [publisher.public_key().as_ref().try_into()?];
+    let key_file = root.path().join("signer.der");
+    fs::write(&key_file, signing_key.as_ref())?;
+    let bundle = root.path().join("bundle");
+    export_edge_snapshot(&mut source, &bundle, &key_file)?;
+    drop(source);
+
+    assert_legacy_primary_and_secondary_refuse(
+        &source_path,
+        &root.path().join("secondary"),
+        &activations,
+        raw_retention,
+        reorg_policy,
+    )?;
+
+    let bundle_canonical = bundle.join(CANONICAL);
+    drop_raw_block_segment_index_cf(&bundle_canonical)?;
+    let bundle_cfs =
+        rust_rocksdb::DB::list_cf(&rust_rocksdb::Options::default(), &bundle_canonical)?;
+    resign_bundle_manifest(&bundle, &publisher)?;
+
+    let target = root.path().join("restored-legacy");
+    let config = EdgeSnapshotStoreConfig {
+        activations: &activations,
+        raw_blob_retention: raw_retention,
+        light_client_proofs,
+        reorg_policy,
+        required_first_available_height: BlockHeight::new(u32::MAX),
+        resource_budget: RocksDbResourceBudget::for_local_tests(),
+    };
+    let staged_err = prepare_bootstrapped_store(
+        EdgeSnapshotDestination::reserve(&target, false)?,
+        EdgeSnapshotBootstrap {
+            source: &bundle,
+            trusted_keys: &trusted_keys,
+            spot_check_blocks: DEFAULT_SPOT_CHECK_BLOCKS,
+        },
+        config,
+        |_| async { Ok::<_, EdgeSnapshotError>(()) },
+    )
+    .await;
+    assert!(
+        staged_err.is_err(),
+        "edge snapshot staged open must refuse legacy v1 CF layout"
+    );
+    assert!(
+        !target.exists(),
+        "refused edge snapshot must not publish destination"
+    );
+    assert_eq!(
+        rust_rocksdb::DB::list_cf(&rust_rocksdb::Options::default(), &bundle_canonical)?,
+        bundle_cfs
+    );
+    Ok(())
+}
