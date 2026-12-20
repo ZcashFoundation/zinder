@@ -1,0 +1,7 @@
+kind: changed
+body: Added `ingest.spent_output_recording.enabled` (`ZINDER_INGEST__SPENT_OUTPUT_RECORDING__ENABLED`), defaulting to `false` on the `light-wallet` and `wallet` deployment presets and `true` on `explorer` and standalone ingest; operators who need spent-output recording on wallet presets can set it to `true`. Background `tree_state_verification` now waits 1 hour between completed cycles, persists `last_completed_at_unix_secs` across restarts and fresh builds while keeping immediate damage rechecks, and catches up the RocksDB verifier once per cycle instead of per step. Light-wallet `GetTaddressTxids` now reuses cached settled `TransactionLocation` entries inline on the async worker. On-disk and wire formats are unchanged, and rollback is a binary redeploy.
+time: 2026-12-20T12:17:00Z
+custom:
+    Bump: minor
+    PR: "1484"
+    Upgrade: compatible
