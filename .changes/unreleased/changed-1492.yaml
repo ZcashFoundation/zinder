@@ -1,0 +1,7 @@
+kind: changed
+body: Wire 4-way `LtHash16` batching into `RowBatch::hash_partial` and cold-validation readback scans, add pre-sized `*_into` scratch helpers to avoid per-row allocations, share one thread-local `zstd` codec inside `zinder-segments`, and adopt `append_block_batch_in_parallel` for multi-block tree-state replay across `zinder-store` and `zinder-postgres`.
+time: 2026-12-20T15:01:00Z
+custom:
+    Bump: patch
+    PR: "1492"
+    Upgrade: compatible
