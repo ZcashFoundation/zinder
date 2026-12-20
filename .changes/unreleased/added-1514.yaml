@@ -1,0 +1,7 @@
+kind: added
+body: Add the Option A public settled-segment pool layout, signed availability envelopes, and resumable HTTP/S3 bootstrap under `zinder snapshot`, including `export-pool-snapshot`, `sign-availability`, `publish-availability`, and resumable `bootstrap-from-snapshot` with sidecar trust pinning.
+time: 2026-12-20T23:16:30Z
+custom:
+    Bump: minor
+    PR: "1514"
+    Upgrade: compatible
