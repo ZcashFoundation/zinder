@@ -350,18 +350,24 @@ where
             "block-range stream cancelled",
         )));
     }
-    let reader = match view {
-        ChunkView::Captured(reader) => reader,
-        ChunkView::Current => slot.capture(),
+    let (reader, is_current) = match view {
+        ChunkView::Captured(reader) => (reader, false),
+        ChunkView::Current => (slot.capture(), true),
     };
     let read_at = reader.chain_epoch();
     if !view_reaches(&read_at, chunk) {
         return ChunkReadOutcome::unread(ChunkReadFailure::TipBelowChunk(read_at));
     }
     let started_at = Instant::now();
-    let blocks = reader
-        .compact_blocks_in_range_up_to(chunk, order, max_bytes)
-        .await;
+    let blocks = if is_current {
+        reader
+            .compact_blocks_in_range_up_to_current(chunk, order, max_bytes)
+            .await
+    } else {
+        reader
+            .compact_blocks_in_range_up_to(chunk, order, max_bytes)
+            .await
+    };
     let read_duration = started_at.elapsed();
     drop(reader);
     if cancel.load(Ordering::Acquire) {
@@ -407,9 +413,15 @@ async fn read_encoded_chunk_async(
         };
     }
     let started_at = Instant::now();
-    let outcome = reader
-        .encoded_compact_block_range_up_to(request, Some(Arc::clone(cancel)))
-        .await;
+    let outcome = if was_captured {
+        reader
+            .encoded_compact_block_range_up_to(request, Some(Arc::clone(cancel)))
+            .await
+    } else {
+        reader
+            .encoded_compact_block_range_up_to_current(request, Some(Arc::clone(cancel)))
+            .await
+    };
     let read_duration = started_at.elapsed();
     finalize_encoded_chunk_outcome(
         outcome,
@@ -445,17 +457,22 @@ fn read_chunk_on_this_thread<Output>(
             "block-range stream cancelled",
         )));
     }
-    let reader = match view {
-        ChunkView::Captured(reader) => reader,
-        ChunkView::Current => slot.capture(),
+    let (reader, is_current) = match view {
+        ChunkView::Captured(reader) => (reader, false),
+        ChunkView::Current => (slot.capture(), true),
     };
     let read_at = reader.chain_epoch();
     if !view_reaches(&read_at, chunk) {
         return ChunkReadOutcome::unread(ChunkReadFailure::TipBelowChunk(read_at));
     }
     let started_at = Instant::now();
-    let blocks =
-        read_on_blocking_thread(reader.compact_blocks_in_range_up_to(chunk, order, max_bytes));
+    let blocks = if is_current {
+        read_on_blocking_thread(
+            reader.compact_blocks_in_range_up_to_current(chunk, order, max_bytes),
+        )
+    } else {
+        read_on_blocking_thread(reader.compact_blocks_in_range_up_to(chunk, order, max_bytes))
+    };
     let read_duration = started_at.elapsed();
     drop(reader);
     if cancel.load(Ordering::Acquire) {
@@ -504,9 +521,15 @@ fn read_encoded_chunk_on_this_thread(
         };
     }
     let started_at = Instant::now();
-    let outcome = read_on_blocking_thread(
-        reader.encoded_compact_block_range_up_to(request, Some(Arc::clone(cancel))),
-    );
+    let outcome = if was_captured {
+        read_on_blocking_thread(
+            reader.encoded_compact_block_range_up_to(request, Some(Arc::clone(cancel))),
+        )
+    } else {
+        read_on_blocking_thread(
+            reader.encoded_compact_block_range_up_to_current(request, Some(Arc::clone(cancel))),
+        )
+    };
     let read_duration = started_at.elapsed();
     finalize_encoded_chunk_outcome(
         outcome,

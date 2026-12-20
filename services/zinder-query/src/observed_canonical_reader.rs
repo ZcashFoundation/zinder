@@ -44,6 +44,8 @@ use crate::{
 pub(crate) struct ObservedCanonicalReader {
     inner: RocksDbCanonicalReader,
     reads: AtomicUsize,
+    current_range_reads: AtomicUsize,
+    pinned_range_reads: AtomicUsize,
     fail_latest_checkpoint: AtomicBool,
     fail_mined_transaction: AtomicBool,
     fail_header_read: AtomicBool,
@@ -99,6 +101,8 @@ impl ObservedCanonicalReader {
         Self {
             inner,
             reads: AtomicUsize::new(0),
+            current_range_reads: AtomicUsize::new(0),
+            pinned_range_reads: AtomicUsize::new(0),
             fail_latest_checkpoint: AtomicBool::new(false),
             fail_mined_transaction: AtomicBool::new(false),
             fail_header_read: AtomicBool::new(false),
@@ -110,6 +114,14 @@ impl ObservedCanonicalReader {
         }
     }
 
+    /// Returns `(current_range_reads, pinned_range_reads)` observed so far.
+    pub(crate) fn range_read_counts(&self) -> (usize, usize) {
+        (
+            self.current_range_reads.load(Ordering::Relaxed),
+            self.pinned_range_reads.load(Ordering::Relaxed),
+        )
+    }
+
     /// Observes `inner`, holding every replay until the returned gate
     /// releases it.
     pub(crate) fn holding_replays(inner: RocksDbCanonicalReader) -> (Self, Arc<ReplayGate>) {
@@ -118,6 +130,8 @@ impl ObservedCanonicalReader {
             Self {
                 inner,
                 reads: AtomicUsize::new(0),
+                current_range_reads: AtomicUsize::new(0),
+                pinned_range_reads: AtomicUsize::new(0),
                 fail_latest_checkpoint: AtomicBool::new(false),
                 fail_mined_transaction: AtomicBool::new(false),
                 fail_header_read: AtomicBool::new(false),
@@ -375,8 +389,21 @@ impl CanonicalReader for ObservedCanonicalReader {
         order: HeightOrder,
         max_bytes: usize,
     ) -> Result<Vec<CompactBlock>, StorageReadError> {
+        self.pinned_range_reads.fetch_add(1, Ordering::Relaxed);
         self.count()
             .compact_blocks_in_range_up_to(range, order, max_bytes)
+            .await
+    }
+
+    async fn compact_blocks_in_range_up_to_current(
+        &self,
+        range: BlockHeightRange,
+        order: HeightOrder,
+        max_bytes: usize,
+    ) -> Result<Vec<CompactBlock>, StorageReadError> {
+        self.current_range_reads.fetch_add(1, Ordering::Relaxed);
+        self.count()
+            .compact_blocks_in_range_up_to_current(range, order, max_bytes)
             .await
     }
 
@@ -385,9 +412,25 @@ impl CanonicalReader for ObservedCanonicalReader {
         request: EncodedCompactBlockRangeRequest,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Option<EncodedCompactBlockRange>, StorageReadError> {
+        self.pinned_range_reads.fetch_add(1, Ordering::Relaxed);
         if self.encoded_ranges {
             self.count()
                 .encoded_compact_block_range_up_to(request, cancel)
+                .await
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn encoded_compact_block_range_up_to_current(
+        &self,
+        request: EncodedCompactBlockRangeRequest,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Option<EncodedCompactBlockRange>, StorageReadError> {
+        self.current_range_reads.fetch_add(1, Ordering::Relaxed);
+        if self.encoded_ranges {
+            self.count()
+                .encoded_compact_block_range_up_to_current(request, cancel)
                 .await
         } else {
             Ok(None)

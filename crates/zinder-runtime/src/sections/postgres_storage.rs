@@ -25,7 +25,7 @@ pub const DEFAULT_POSTGRES_SCHEMA: &str = "zinder_canonical";
 /// Default PostgreSQL schema hosting Zinder wallet projection tables.
 pub const DEFAULT_WALLET_POSTGRES_SCHEMA: &str = "wallet";
 /// Default PostgreSQL connection pool size per process.
-pub const DEFAULT_POSTGRES_MAX_CONNECTIONS: u16 = 8;
+pub const DEFAULT_POSTGRES_MAX_CONNECTIONS: u16 = 32;
 /// Default PostgreSQL TCP/TLS dial timeout in milliseconds.
 pub const DEFAULT_POSTGRES_CONNECT_TIMEOUT_MS: u64 = 10_000;
 /// Default PostgreSQL per-transaction `SET LOCAL statement_timeout` in milliseconds.

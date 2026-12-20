@@ -1,6 +1,5 @@
 //! Bounded segment index cache and coalesced object-store readers (`ZSHRNG01`, `ZSTSUP01`, `ZSBLKB01`).
 
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, OnceLock};
@@ -46,9 +45,14 @@ use crate::encoding::{MODULE_RAW_BLOCK, MODULE_SUPPLEMENT, slice_to_array32};
 use crate::range_continuity::{RangeContinuity, compact_block_link, leading_height};
 
 const HEADER_SCHEMA_V1: u16 = 1;
-const COALESCE_GAP_BYTES: u64 = 64 * 1024;
-const COALESCE_MAX_SPAN_BYTES: usize = 8 * 1024 * 1024;
-const SETTLED_RANGE_CACHE_BYTES: usize = 32 * 1024 * 1024;
+/// Fixed page size (`1 MiB`) used by the settled segment page cache.
+const SLAB_PAGE_BYTES: usize = 1024 * 1024;
+const SLAB_PAGE_BYTES_U64: u64 = SLAB_PAGE_BYTES as u64;
+/// Speculative tail read size (`256 KiB`) issued in parallel with the segment header
+/// so cold index loads complete in one round trip when the index fits in the tail.
+const SPECULATIVE_INDEX_TAIL_BYTES: usize = 256 * 1024;
+/// Default byte budget (`256 MiB`) for the settled segment aligned page cache.
+pub const DEFAULT_SETTLED_RANGE_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Catalog descriptor for one settled segment span from `settled_segment_catalog`.
 #[derive(Clone, Debug)]
@@ -351,17 +355,17 @@ pub(crate) struct SegmentIndexCache {
     supplement: IndexCache<SettledSupplementSegmentIndex>,
     raw_block: IndexCache<SettledRawBlockSegmentIndex>,
     headers: OnceLock<HeaderCache>,
-    ranges: Arc<RangeCache>,
+    pages: Arc<AlignedSlabPageCache>,
 }
 
 impl SegmentIndexCache {
-    pub(crate) fn new(max_entries_per_kind: usize) -> Self {
+    pub(crate) fn new(max_entries_per_kind: usize, range_cache_bytes: usize) -> Self {
         Self {
             shielded: IndexCache::new(max_entries_per_kind, 64 * MIB),
             supplement: IndexCache::new(max_entries_per_kind, 24 * MIB),
             raw_block: IndexCache::new(max_entries_per_kind, 12 * MIB),
             headers: OnceLock::new(),
-            ranges: Arc::new(RangeCache::new(SETTLED_RANGE_CACHE_BYTES)),
+            pages: Arc::new(AlignedSlabPageCache::new(range_cache_bytes)),
         }
     }
 
@@ -373,22 +377,27 @@ impl SegmentIndexCache {
     ) -> Result<Arc<ResidentIndex<SettledShieldedSegmentIndex>>, PostgresStoreError> {
         self.shielded
             .get_or_load(desc.shielded_content_key, async {
-                let header_bytes = read_fixed_header::<SHIELDED_HEADER_LEN>(
+                let total_len = desc.shielded_byte_len;
+                let (header_bytes, tail) = read_header_and_speculative_tail::<SHIELDED_HEADER_LEN>(
                     blob_store,
                     desc.shielded_content_key,
-                    desc.shielded_byte_len,
+                    total_len,
                 )
                 .await?;
                 let identity = desc.shielded_identity(network);
-                let total_len = desc.shielded_byte_len;
                 let idx_range = ShieldedSegmentHeader::decode(&header_bytes, &identity, total_len)
                     .and_then(ShieldedSegmentHeader::index_and_trailer_range)
                     .map_err(|err| {
                         PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
                     })?;
-                let idx_bytes =
-                    read_blob_range(blob_store, desc.shielded_content_key, total_len, idx_range)
-                        .await?;
+                let idx_bytes = resolve_speculative_index_bytes(
+                    blob_store,
+                    desc.shielded_content_key,
+                    total_len,
+                    idx_range,
+                    &tail,
+                )
+                .await?;
                 tokio::task::spawn_blocking(move || {
                     let mut decoded =
                         SettledShieldedSegmentIndex::decode_index_with_resident_pages(
@@ -436,8 +445,11 @@ impl SegmentIndexCache {
         };
         self.supplement
             .get_or_load(key, async {
-                let header_bytes =
-                    read_fixed_header::<SUPPLEMENT_HEADER_LEN>(blob_store, key, total_len).await?;
+                let (header_bytes, tail) =
+                    read_header_and_speculative_tail::<SUPPLEMENT_HEADER_LEN>(
+                        blob_store, key, total_len,
+                    )
+                    .await?;
                 let idx_range =
                     SupplementSegmentHeader::decode(&header_bytes, &identity, total_len)
                         .and_then(SupplementSegmentHeader::indexes_and_trailer_range)
@@ -447,7 +459,9 @@ impl SegmentIndexCache {
                                 err.to_string(),
                             )
                         })?;
-                let idx_bytes = read_blob_range(blob_store, key, total_len, idx_range).await?;
+                let idx_bytes =
+                    resolve_speculative_index_bytes(blob_store, key, total_len, idx_range, &tail)
+                        .await?;
                 tokio::task::spawn_blocking(move || {
                     let decoded = SettledSupplementSegmentIndex::decode_index_with_integrity(
                         &header_bytes,
@@ -492,8 +506,12 @@ impl SegmentIndexCache {
         };
         self.raw_block
             .get_or_load(pin.key, async {
-                let header_bytes =
-                    read_fixed_header::<RAW_HEADER_LEN>(blob_store, pin.key, pin.byte_len).await?;
+                let (header_bytes, tail) = read_header_and_speculative_tail::<RAW_HEADER_LEN>(
+                    blob_store,
+                    pin.key,
+                    pin.byte_len,
+                )
+                .await?;
                 let header_unchecked = RawBlockSegmentHeader::decode_unchecked(&header_bytes)
                     .map_err(|err| {
                         PostgresStoreError::corrupt(ArtifactFamily::BlockBlob, err.to_string())
@@ -515,8 +533,14 @@ impl SegmentIndexCache {
                         .map_err(|err| {
                             PostgresStoreError::corrupt(ArtifactFamily::BlockBlob, err.to_string())
                         })?;
-                let idx_bytes =
-                    read_blob_range(blob_store, pin.key, pin.byte_len, idx_range).await?;
+                let idx_bytes = resolve_speculative_index_bytes(
+                    blob_store,
+                    pin.key,
+                    pin.byte_len,
+                    idx_range,
+                    &tail,
+                )
+                .await?;
                 tokio::task::spawn_blocking(move || {
                     let decoded = SettledRawBlockSegmentIndex::decode_index_with_resident_pages(
                         &header_bytes,
@@ -543,13 +567,68 @@ impl SegmentIndexCache {
     }
 }
 
-async fn read_fixed_header<const N: usize>(
+struct SpeculativeTail {
+    offset: u64,
+    bytes: Bytes,
+}
+
+async fn read_header_and_speculative_tail<const N: usize>(
     blob_store: &dyn SegmentBlobStore,
     key: SegmentBlobKey,
     total_len: u64,
-) -> Result<[u8; N], PostgresStoreError> {
-    let bytes = read_blob_range(blob_store, key, total_len, ByteRange::new(0, N)).await?;
-    let arr: [u8; N] = bytes.as_ref().try_into().map_err(|_| {
+) -> Result<([u8; N], SpeculativeTail), PostgresStoreError> {
+    if total_len <= SPECULATIVE_INDEX_TAIL_BYTES as u64 {
+        let len = usize::try_from(total_len).unwrap_or(0);
+        let whole = read_blob_range(blob_store, key, total_len, ByteRange::new(0, len)).await?;
+        let header = extract_fixed_header::<N>(&whole)?;
+        return Ok((
+            header,
+            SpeculativeTail {
+                offset: 0,
+                bytes: whole,
+            },
+        ));
+    }
+    let tail_len = SPECULATIVE_INDEX_TAIL_BYTES;
+    let tail_offset = total_len - tail_len as u64;
+    let (header, tail_bytes) = tokio::try_join!(
+        read_fixed_header::<N>(blob_store, key, total_len),
+        read_blob_range(
+            blob_store,
+            key,
+            total_len,
+            ByteRange::new(tail_offset, tail_len),
+        ),
+    )?;
+    Ok((
+        header,
+        SpeculativeTail {
+            offset: tail_offset,
+            bytes: tail_bytes,
+        },
+    ))
+}
+
+async fn resolve_speculative_index_bytes(
+    blob_store: &dyn SegmentBlobStore,
+    key: SegmentBlobKey,
+    total_len: u64,
+    idx_range: ByteRange,
+    tail: &SpeculativeTail,
+) -> Result<Bytes, PostgresStoreError> {
+    let tail_end = tail.offset.saturating_add(tail.bytes.len() as u64);
+    if idx_range.offset >= tail.offset
+        && idx_range.end().is_some_and(|end| end <= tail_end)
+        && let Ok(rel) = usize::try_from(idx_range.offset - tail.offset)
+        && let Some(slice) = tail.bytes.get(rel..rel.saturating_add(idx_range.len))
+    {
+        return Ok(Bytes::copy_from_slice(slice));
+    }
+    read_blob_range(blob_store, key, total_len, idx_range).await
+}
+
+fn extract_fixed_header<const N: usize>(bytes: &[u8]) -> Result<[u8; N], PostgresStoreError> {
+    let prefix = bytes.get(..N).ok_or_else(|| {
         PostgresStoreError::corrupt(
             ArtifactFamily::CompactBlock,
             format!(
@@ -558,7 +637,24 @@ async fn read_fixed_header<const N: usize>(
             ),
         )
     })?;
-    Ok(arr)
+    prefix.try_into().map_err(|_| {
+        PostgresStoreError::corrupt(
+            ArtifactFamily::CompactBlock,
+            format!(
+                "short segment header read: expected {N}, got {}",
+                bytes.len()
+            ),
+        )
+    })
+}
+
+async fn read_fixed_header<const N: usize>(
+    blob_store: &dyn SegmentBlobStore,
+    key: SegmentBlobKey,
+    total_len: u64,
+) -> Result<[u8; N], PostgresStoreError> {
+    let bytes = read_blob_range(blob_store, key, total_len, ByteRange::new(0, N)).await?;
+    extract_fixed_header::<N>(&bytes)
 }
 
 async fn read_blob_range(
@@ -588,19 +684,19 @@ async fn read_blob_range(
     Ok(Bytes::copy_from_slice(&bytes))
 }
 
-type RangeKey = (SegmentBlobKey, u64, u64, usize);
-const RANGE_CACHE_ENTRY_OVERHEAD_BYTES: usize = 128;
+type PageKey = (SegmentBlobKey, u32);
+const PAGE_CACHE_ENTRY_OVERHEAD_BYTES: usize = 128;
 
-fn range_entry_charge(bytes: &Bytes) -> usize {
-    bytes.len().saturating_add(RANGE_CACHE_ENTRY_OVERHEAD_BYTES)
+fn page_entry_charge(bytes: &Bytes) -> usize {
+    bytes.len().saturating_add(PAGE_CACHE_ENTRY_OVERHEAD_BYTES)
 }
 
-struct VerifiedRanges {
-    entries: LruCache<RangeKey, Bytes>,
+struct VerifiedPages {
+    entries: LruCache<PageKey, Bytes>,
     bytes: usize,
 }
 
-impl Default for VerifiedRanges {
+impl Default for VerifiedPages {
     fn default() -> Self {
         #[allow(
             clippy::disallowed_methods,
@@ -613,13 +709,13 @@ impl Default for VerifiedRanges {
     }
 }
 
-struct RangeCache {
+struct AlignedSlabPageCache {
     budget: usize,
-    ready: Mutex<VerifiedRanges>,
-    flights: Flights<RangeKey, Bytes>,
+    ready: Mutex<VerifiedPages>,
+    flights: Flights<PageKey, Bytes>,
 }
 
-impl RangeCache {
+impl AlignedSlabPageCache {
     fn new(budget: usize) -> Self {
         Self {
             budget,
@@ -628,12 +724,12 @@ impl RangeCache {
         }
     }
 
-    fn get(&self, key: RangeKey) -> Option<Bytes> {
+    fn get(&self, key: PageKey) -> Option<Bytes> {
         self.ready.lock().entries.get(&key).cloned()
     }
 
-    fn admit(&self, key: RangeKey, bytes: Bytes) {
-        let charge = range_entry_charge(&bytes);
+    fn admit(&self, key: PageKey, page: Bytes) {
+        let charge = page_entry_charge(&page);
         if charge > self.budget {
             return;
         }
@@ -645,17 +741,17 @@ impl RangeCache {
             let Some((_, removed)) = ready.entries.pop_lru() else {
                 return;
             };
-            ready.bytes -= range_entry_charge(&removed);
+            ready.bytes -= page_entry_charge(&removed);
         }
         ready.bytes += charge;
-        let _ = ready.entries.put(key, bytes);
+        let _ = ready.entries.put(key, page);
     }
 
     async fn fetch(
         &self,
-        key: RangeKey,
+        key: PageKey,
         load: impl Future<Output = Result<Bytes, PostgresStoreError>>,
-    ) -> Result<RangeFill, PostgresStoreError> {
+    ) -> Result<PageFill, PostgresStoreError> {
         let flight = Flight {
             flights: Arc::clone(&self.flights),
             key,
@@ -670,7 +766,7 @@ impl RangeCache {
             })
             .await?
             .clone();
-        Ok(RangeFill {
+        Ok(PageFill {
             bytes,
             _cell: cell,
             _flight: flight,
@@ -678,37 +774,62 @@ impl RangeCache {
     }
 }
 
-struct RangeFill {
+struct PageFill {
     bytes: Bytes,
     // Keep an unverified fill shareable until its consumers finish validation.
     // The cell reference drops before the flight removes the map entry.
     _cell: Arc<FlightCell<Bytes>>,
-    _flight: Flight<RangeKey, Bytes>,
+    _flight: Flight<PageKey, Bytes>,
+}
+
+fn page_span_for_range(
+    range: ByteRange,
+    family: ArtifactFamily,
+) -> Result<(u32, u32), PostgresStoreError> {
+    let end = range
+        .end()
+        .ok_or_else(|| PostgresStoreError::corrupt(family, "segment range end overflows u64"))?;
+    let start_page = u32::try_from(range.offset / SLAB_PAGE_BYTES_U64)
+        .map_err(|_| PostgresStoreError::corrupt(family, "segment page index overflows u32"))?;
+    let end_page = u32::try_from(end.saturating_sub(1) / SLAB_PAGE_BYTES_U64)
+        .map_err(|_| PostgresStoreError::corrupt(family, "segment page index overflows u32"))?;
+    Ok((start_page, end_page))
+}
+
+fn page_byte_range(
+    page_idx: u32,
+    total_len: u64,
+    family: ArtifactFamily,
+) -> Result<ByteRange, PostgresStoreError> {
+    let offset = u64::from(page_idx).saturating_mul(SLAB_PAGE_BYTES_U64);
+    let remaining = total_len.checked_sub(offset).ok_or_else(|| {
+        PostgresStoreError::corrupt(family, "settled page offset exceeds blob length")
+    })?;
+    let len = usize::try_from(remaining.min(SLAB_PAGE_BYTES_U64))
+        .map_err(|_| PostgresStoreError::corrupt(family, "settled page length overflows usize"))?;
+    Ok(ByteRange::new(offset, len))
 }
 
 struct CoalescedRuns {
-    runs: Vec<(u64, Bytes)>,
-    hits: HashMap<(u64, usize), Bytes>,
-    cache: Arc<RangeCache>,
-    missing: Vec<RangeKey>,
-    _fills: Vec<RangeFill>,
+    key: SegmentBlobKey,
+    pages: HashMap<u32, Bytes>,
+    stitched: HashMap<(u64, usize), Bytes>,
+    cache: Arc<AlignedSlabPageCache>,
+    missing_pages: Vec<u32>,
+    _fills: Vec<PageFill>,
 }
 
 impl CoalescedRuns {
-    // Admit only requested slices after the codec verifies them. Coalesced gaps
-    // are unauthenticated, and their backing allocation must not count as a slice.
+    // Admit only fetched pages after the codec verifies every requested slice.
     fn admit_verified(&self) -> Result<(), PostgresStoreError> {
-        for &key @ (_, _, offset, len) in &self.missing {
-            if len <= self.cache.budget {
-                let (backing, bytes) =
-                    self.locate(ByteRange::new(offset, len), ArtifactFamily::CompactBlock)?;
-                let verified = if len == backing.len() {
-                    backing.clone()
-                } else {
-                    Bytes::copy_from_slice(bytes)
-                };
-                self.cache.admit(key, verified);
-            }
+        for &page_idx in &self.missing_pages {
+            let page = self.pages.get(&page_idx).ok_or_else(|| {
+                PostgresStoreError::corrupt(
+                    ArtifactFamily::CompactBlock,
+                    "missing fetched page during verified cache admission",
+                )
+            })?;
+            self.cache.admit((self.key, page_idx), page.clone());
         }
         Ok(())
     }
@@ -736,34 +857,85 @@ impl CoalescedRuns {
         range: ByteRange,
         family: ArtifactFamily,
     ) -> Result<(&Bytes, &[u8]), PostgresStoreError> {
-        if let Some(hit) = self.hits.get(&(range.offset, range.len)) {
-            return Ok((hit, hit));
+        let (start_page, end_page) = page_span_for_range(range, family)?;
+        if start_page == end_page {
+            let page = self.pages.get(&start_page).ok_or_else(|| {
+                PostgresStoreError::corrupt(
+                    family,
+                    format!("settled page {start_page} missing from fetched set"),
+                )
+            })?;
+            let page_start = u64::from(start_page) * SLAB_PAGE_BYTES_U64;
+            let rel = usize::try_from(range.offset - page_start).map_err(|_| {
+                PostgresStoreError::corrupt(family, "relative segment offset overflows usize")
+            })?;
+            let end = rel.checked_add(range.len).ok_or_else(|| {
+                PostgresStoreError::corrupt(family, "relative segment slice overflows usize")
+            })?;
+            let slice = page.get(rel..end).ok_or_else(|| {
+                PostgresStoreError::corrupt(family, "segment slice out of aligned page bounds")
+            })?;
+            return Ok((page, slice));
         }
+        let stitched = self
+            .stitched
+            .get(&(range.offset, range.len))
+            .ok_or_else(|| {
+                PostgresStoreError::corrupt(
+                    family,
+                    format!(
+                        "cross-page range {}+{} missing from stitched fetch",
+                        range.offset, range.len
+                    ),
+                )
+            })?;
+        Ok((stitched, stitched))
+    }
+}
+
+fn stitch_cross_page_ranges(
+    ranges: &[ByteRange],
+    pages: &HashMap<u32, Bytes>,
+    family: ArtifactFamily,
+) -> Result<HashMap<(u64, usize), Bytes>, PostgresStoreError> {
+    let mut stitched = HashMap::new();
+    for &range in ranges {
+        let (start_page, end_page) = page_span_for_range(range, family)?;
+        if start_page == end_page || stitched.contains_key(&(range.offset, range.len)) {
+            continue;
+        }
+        let mut combined = bytes::BytesMut::with_capacity(range.len);
         let target_end = range.end().ok_or_else(|| {
             PostgresStoreError::corrupt(family, "segment range end overflows u64")
         })?;
-        for (start, buf) in &self.runs {
-            let run_end = start.saturating_add(buf.len() as u64);
-            if range.offset >= *start && target_end <= run_end {
-                let rel = usize::try_from(range.offset - *start).map_err(|_| {
-                    PostgresStoreError::corrupt(family, "relative segment offset overflows usize")
+        for page_idx in start_page..=end_page {
+            let page = pages.get(&page_idx).ok_or_else(|| {
+                PostgresStoreError::corrupt(family, "settled page missing while stitching range")
+            })?;
+            let page_start = u64::from(page_idx) * SLAB_PAGE_BYTES_U64;
+            let page_end = page_start.saturating_add(page.len() as u64);
+            let slice_start =
+                usize::try_from(range.offset.max(page_start) - page_start).map_err(|_| {
+                    PostgresStoreError::corrupt(family, "stitch start offset overflows usize")
                 })?;
-                let end = rel.checked_add(range.len).ok_or_else(|| {
-                    PostgresStoreError::corrupt(family, "relative segment slice overflows usize")
+            let slice_end =
+                usize::try_from(target_end.min(page_end) - page_start).map_err(|_| {
+                    PostgresStoreError::corrupt(family, "stitch end offset overflows usize")
                 })?;
-                return buf.get(rel..end).map(|slice| (buf, slice)).ok_or_else(|| {
-                    PostgresStoreError::corrupt(family, "segment slice out of coalesced run bounds")
-                });
-            }
+            let part = page.get(slice_start..slice_end).ok_or_else(|| {
+                PostgresStoreError::corrupt(family, "stitch slice out of page bounds")
+            })?;
+            combined.extend_from_slice(part);
         }
-        Err(PostgresStoreError::corrupt(
-            family,
-            format!(
-                "requested range {}+{} missing from coalesced fetch",
-                range.offset, range.len
-            ),
-        ))
+        if combined.len() != range.len {
+            return Err(PostgresStoreError::corrupt(
+                family,
+                "stitched cross-page range length mismatch",
+            ));
+        }
+        let _ = stitched.insert((range.offset, range.len), combined.freeze());
     }
+    Ok(stitched)
 }
 
 async fn fetch_coalesced_ranges(
@@ -774,10 +946,9 @@ async fn fetch_coalesced_ranges(
     family: ArtifactFamily,
 ) -> Result<CoalescedRuns, PostgresStoreError> {
     let (cache, blob_store) = store;
-    let cache = &cache.ranges;
-    let mut runs = Vec::new();
-    let mut hits = HashMap::new();
-    let mut missing = Vec::new();
+    let cache = &cache.pages;
+    let mut pages = HashMap::new();
+    let mut missing_pages = Vec::new();
     let mut non_empty = Vec::new();
     for &range in ranges.iter().filter(|range| range.len > 0) {
         if range.end().is_none_or(|end| end > total_len) {
@@ -786,34 +957,41 @@ async fn fetch_coalesced_ranges(
                 "settled byte range out of bounds",
             ));
         }
-        let range_key = (key, total_len, range.offset, range.len);
-        if let Some(hit) = cache.get(range_key) {
-            tracing::trace!(target: "zinder::postgres", "settled range cache hit");
-            let _ = hits.insert((range.offset, range.len), hit);
-        } else {
-            tracing::trace!(target: "zinder::postgres", "settled range cache miss");
-            missing.push(range_key);
-            non_empty.push(range);
+        non_empty.push(range);
+        let (start_page, end_page) = page_span_for_range(range, family)?;
+        for page_idx in start_page..=end_page {
+            if pages.contains_key(&page_idx) {
+                continue;
+            }
+            if let Some(hit) = cache.get((key, page_idx)) {
+                tracing::trace!(target: "zinder::postgres", page_idx, "settled page cache hit");
+                let _ = pages.insert(page_idx, hit);
+            } else {
+                tracing::trace!(target: "zinder::postgres", page_idx, "settled page cache miss");
+                missing_pages.push(page_idx);
+            }
         }
     }
-    let grouped = group_byte_ranges(non_empty, family)?;
-    let mut fills = Vec::with_capacity(grouped.len());
-    let fetch = |range: Option<&ByteRange>| {
-        let range = range.copied();
+    missing_pages.sort_unstable();
+    missing_pages.dedup();
+    let mut fills = Vec::with_capacity(missing_pages.len());
+    let fetch = |page_idx: Option<&u32>| {
+        let page_idx = page_idx.copied();
         async move {
-            let Some(range) = range else {
+            let Some(page_idx) = page_idx else {
                 return Ok(None);
             };
+            let page_range = page_byte_range(page_idx, total_len, family)?;
             let fill = cache
                 .fetch(
-                    (key, total_len, range.offset, range.len),
-                    read_blob_range(blob_store, key, total_len, range),
+                    (key, page_idx),
+                    read_blob_range(blob_store, key, total_len, page_range),
                 )
                 .await?;
-            Ok::<_, PostgresStoreError>(Some((range.offset, fill)))
+            Ok::<_, PostgresStoreError>(Some((page_idx, fill)))
         }
     };
-    for chunk in grouped.chunks(4) {
+    for chunk in missing_pages.chunks(4) {
         let batch: [_; 4] = tokio::try_join!(
             fetch(chunk.first()),
             fetch(chunk.get(1)),
@@ -821,48 +999,20 @@ async fn fetch_coalesced_ranges(
             fetch(chunk.get(3)),
         )?
         .into();
-        for (offset, fill) in batch.into_iter().flatten() {
-            runs.push((offset, fill.bytes.clone()));
+        for (page_idx, fill) in batch.into_iter().flatten() {
+            let _ = pages.insert(page_idx, fill.bytes.clone());
             fills.push(fill);
         }
     }
+    let stitched = stitch_cross_page_ranges(&non_empty, &pages, family)?;
     Ok(CoalescedRuns {
-        runs,
-        hits,
+        key,
+        pages,
+        stitched,
         cache: Arc::clone(cache),
-        missing,
+        missing_pages,
         _fills: fills,
     })
-}
-
-fn group_byte_ranges(
-    mut non_empty: Vec<ByteRange>,
-    family: ArtifactFamily,
-) -> Result<Vec<ByteRange>, PostgresStoreError> {
-    non_empty.sort_by_key(|r| (r.offset, Reverse(r.len)));
-    let mut grouped: Vec<ByteRange> = Vec::with_capacity(non_empty.len());
-    for range in non_empty {
-        let end = range.end().ok_or_else(|| {
-            PostgresStoreError::corrupt(family, "segment byte range overflows u64")
-        })?;
-        if let Some(prev) = grouped.last_mut()
-            && let Some(prev_end) = prev.end()
-            && range.offset <= prev_end.saturating_add(COALESCE_GAP_BYTES)
-        {
-            if end <= prev_end {
-                continue;
-            }
-            if let Ok(span) = usize::try_from(end - prev.offset)
-                && span <= COALESCE_MAX_SPAN_BYTES
-            {
-                prev.len = span;
-                continue;
-            }
-        }
-        grouped.push(range);
-    }
-
-    Ok(grouped)
 }
 
 pub(crate) struct ReplayBlockCommitments {
@@ -2572,20 +2722,20 @@ mod tests {
     }
 
     #[test]
-    fn verified_range_cache_evicts_by_bytes_and_skips_oversized_entries() {
-        let overhead = super::RANGE_CACHE_ENTRY_OVERHEAD_BYTES;
-        let cache = super::RangeCache::new(2 * overhead + 5);
+    fn verified_page_cache_evicts_by_bytes_with_true_lru_and_skips_oversized_entries() {
+        let overhead = super::PAGE_CACHE_ENTRY_OVERHEAD_BYTES;
+        let cache = super::AlignedSlabPageCache::new(2 * overhead + 5);
         let object = zinder_segment_store::SegmentBlobKey::of_content(b"123456789");
-        let first = (object, 9, 0, 3);
-        let second = (object, 9, 3, 2);
-        let third = (object, 9, 5, 2);
+        let first = (object, 0);
+        let second = (object, 1);
+        let third = (object, 2);
         cache.admit(first, bytes::Bytes::from_static(b"123"));
         cache.admit(second, bytes::Bytes::from_static(b"45"));
-        // Hitting `first` promotes it to MRU so admitting `third` evicts `second`.
+        // Touching `first` promotes it to MRU, so admitting `third` evicts `second`.
         assert!(cache.get(first).is_some());
         cache.admit(third, bytes::Bytes::from_static(b"67"));
         cache.admit(
-            (object, 9, 0, 2 * overhead + 9),
+            (object, 3),
             bytes::Bytes::from(vec![b'x'; 2 * overhead + 9]),
         );
         assert_eq!(cache.get(first).as_deref(), Some(b"123".as_slice()));
@@ -2595,16 +2745,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_identical_range_fills_share_bytes_until_validation() -> TestOutcome {
+    async fn concurrent_identical_page_fills_share_bytes_until_validation() -> TestOutcome {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let cache = super::RangeCache::new(super::RANGE_CACHE_ENTRY_OVERHEAD_BYTES + 8);
-        let key = (
-            zinder_segment_store::SegmentBlobKey::of_content(b"abcd"),
-            4,
-            0,
-            4,
-        );
+        let cache = super::AlignedSlabPageCache::new(super::PAGE_CACHE_ENTRY_OVERHEAD_BYTES + 8);
+        let key = (zinder_segment_store::SegmentBlobKey::of_content(b"abcd"), 0);
         let fetches = AtomicUsize::new(0);
         let fetch = || async {
             fetches.fetch_add(1, Ordering::Relaxed);
@@ -2880,7 +3025,7 @@ mod tests {
         let blob_store: std::sync::Arc<dyn zinder_segment_store::SegmentBlobStore> =
             std::sync::Arc::new(FsSegmentBlobStore::open(dir.path())?);
         let desc = seal_fixture_segment(&blob_store, vec![(cb1, facts1), (cb2, facts2)]).await?;
-        let cache = SegmentIndexCache::new(4);
+        let cache = SegmentIndexCache::new(4, super::DEFAULT_SETTLED_RANGE_CACHE_BYTES);
         let section = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(2));
         let mut target = SegmentReadTarget {
             desc: &desc,
@@ -2949,7 +3094,7 @@ mod tests {
         let blob_store: std::sync::Arc<dyn zinder_segment_store::SegmentBlobStore> =
             std::sync::Arc::new(FsSegmentBlobStore::open(dir.path())?);
         let desc = seal_fixture_segment(&blob_store, vec![(cb1, facts1), (cb2, facts2)]).await?;
-        let cache = SegmentIndexCache::new(4);
+        let cache = SegmentIndexCache::new(4, super::DEFAULT_SETTLED_RANGE_CACHE_BYTES);
         let target = SegmentReadTarget {
             cache: &cache,
             blob_store: &*blob_store,
@@ -3351,7 +3496,7 @@ mod tests {
         let b2_txs: [&[u8]; 3] = [b"b2-tx0-coinbase", b"b2-tx1-shielded", b"b2-tx2-orchard!"];
         let desc = seal_two_block_raw_segment(&backing, b1_txs, b2_txs).await?;
 
-        let cache = super::SegmentIndexCache::new(4);
+        let cache = super::SegmentIndexCache::new(4, super::DEFAULT_SETTLED_RANGE_CACHE_BYTES);
         let counting = CountingBlobStore {
             inner: backing,
             range_reads: AtomicUsize::new(0),
@@ -3492,14 +3637,14 @@ mod index_cache_tests {
     }
 
     #[test]
-    fn range_cache_get_promotes_lru_and_charges_per_entry_overhead() {
+    fn page_cache_get_promotes_lru_and_charges_per_entry_overhead() {
         let payload_len = 256;
-        let entry_charge = payload_len + RANGE_CACHE_ENTRY_OVERHEAD_BYTES;
+        let entry_charge = payload_len + PAGE_CACHE_ENTRY_OVERHEAD_BYTES;
         // Budget fits exactly 2 entries (including per-entry overhead).
-        let cache = RangeCache::new(entry_charge * 2);
-        let key_a = (SegmentBlobKey::from_sha256([1; 32]), 0, 0, payload_len);
-        let key_b = (SegmentBlobKey::from_sha256([2; 32]), 0, 0, payload_len);
-        let key_c = (SegmentBlobKey::from_sha256([3; 32]), 0, 0, payload_len);
+        let cache = AlignedSlabPageCache::new(entry_charge * 2);
+        let key_a = (SegmentBlobKey::from_sha256([1; 32]), 0);
+        let key_b = (SegmentBlobKey::from_sha256([2; 32]), 0);
+        let key_c = (SegmentBlobKey::from_sha256([3; 32]), 0);
 
         cache.admit(key_a, Bytes::from(vec![0xaa; payload_len]));
         cache.admit(key_b, Bytes::from(vec![0xbb; payload_len]));
@@ -3522,8 +3667,326 @@ mod index_cache_tests {
 
         // Verify per-entry overhead rejects an entry whose payload alone fits
         // the budget but payload + overhead exceeds it.
-        let tight_cache = RangeCache::new(RANGE_CACHE_ENTRY_OVERHEAD_BYTES);
+        let tight_cache = AlignedSlabPageCache::new(PAGE_CACHE_ENTRY_OVERHEAD_BYTES);
         tight_cache.admit(key_a, Bytes::from_static(b"x"));
         assert!(tight_cache.get(key_a).is_none());
+    }
+}
+
+#[cfg(test)]
+mod aligned_page_cache_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::sync::Notify;
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct RecordingBlobStore {
+        blobs: HashMap<SegmentBlobKey, Bytes>,
+        reads: Mutex<Vec<(u64, usize)>>,
+        gate: Option<(Arc<Notify>, Arc<Notify>, AtomicUsize)>,
+    }
+
+    impl RecordingBlobStore {
+        fn new(key: SegmentBlobKey, payload: Bytes) -> Self {
+            let mut blobs = HashMap::new();
+            let _ = blobs.insert(key, payload);
+            Self {
+                blobs,
+                reads: Mutex::new(Vec::new()),
+                gate: None,
+            }
+        }
+
+        fn with_barrier(key: SegmentBlobKey, payload: Bytes) -> (Self, Arc<Notify>, Arc<Notify>) {
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let mut store = Self::new(key, payload);
+            store.gate = Some((
+                Arc::clone(&entered),
+                Arc::clone(&release),
+                AtomicUsize::new(0),
+            ));
+            (store, entered, release)
+        }
+
+        fn recorded_reads(&self) -> Vec<(u64, usize)> {
+            self.reads.lock().clone()
+        }
+
+        fn clear_reads(&self) {
+            self.reads.lock().clear();
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SegmentBlobStore for RecordingBlobStore {
+        async fn put(
+            &self,
+            _key: SegmentBlobKey,
+            _content: Bytes,
+        ) -> Result<(), zinder_segment_store::SegmentBlobError> {
+            Ok(())
+        }
+
+        async fn head(
+            &self,
+            key: SegmentBlobKey,
+        ) -> Result<Option<u64>, zinder_segment_store::SegmentBlobError> {
+            Ok(self.blobs.get(&key).map(|blob| blob.len() as u64))
+        }
+
+        async fn read_range(
+            &self,
+            key: SegmentBlobKey,
+            _expected_len: u64,
+            offset: u64,
+            len: usize,
+        ) -> Result<Bytes, zinder_segment_store::SegmentBlobError> {
+            self.reads.lock().push((offset, len));
+            if let Some((entered, release, calls)) = &self.gate
+                && calls.fetch_add(1, Ordering::Relaxed) == 0
+            {
+                entered.notify_one();
+                release.notified().await;
+            }
+            let blob = self.blobs.get(&key).ok_or_else(|| {
+                zinder_segment_store::SegmentBlobError::Missing {
+                    key,
+                    location: "recording-blob-store".to_owned(),
+                }
+            })?;
+            let start = usize::try_from(offset).unwrap_or(usize::MAX);
+            let slice = blob.get(start..start.saturating_add(len)).ok_or(
+                zinder_segment_store::SegmentBlobError::InvalidRange {
+                    key,
+                    expected_len: blob.len() as u64,
+                    offset,
+                    len,
+                },
+            )?;
+            Ok(Bytes::copy_from_slice(slice))
+        }
+
+        async fn verify(
+            &self,
+            _key: SegmentBlobKey,
+            _expected_len: u64,
+        ) -> Result<(), zinder_segment_store::SegmentBlobError> {
+            Ok(())
+        }
+
+        async fn usage(
+            &self,
+        ) -> Result<
+            Option<zinder_segment_store::SegmentBlobStoreUsage>,
+            zinder_segment_store::SegmentBlobError,
+        > {
+            Ok(None)
+        }
+    }
+
+    fn synthetic_blob(len: usize) -> Bytes {
+        let raw: Vec<u8> = (0..len)
+            .map(|idx| u8::try_from((idx.wrapping_mul(31).wrapping_add(7)) & 0xff).unwrap_or(0))
+            .collect();
+        Bytes::from(raw)
+    }
+
+    #[test]
+    fn aligned_page_cache_promotes_hits_with_true_lru_recency() {
+        let key = SegmentBlobKey::from_sha256([0xaa; 32]);
+        let cache =
+            AlignedSlabPageCache::new(2 * (SLAB_PAGE_BYTES + PAGE_CACHE_ENTRY_OVERHEAD_BYTES));
+        let page = |tag: u8| Bytes::from(vec![tag; SLAB_PAGE_BYTES]);
+
+        cache.admit((key, 0), page(1));
+        cache.admit((key, 1), page(2));
+        // Access page 0 via get() so page 1 becomes the LRU victim.
+        assert!(cache.get((key, 0)).is_some());
+        cache.admit((key, 2), page(3));
+
+        assert!(cache.get((key, 0)).is_some());
+        assert!(cache.get((key, 1)).is_none());
+        assert!(cache.get((key, 2)).is_some());
+    }
+
+    #[tokio::test]
+    async fn aligned_page_cache_handles_1mib_alignment_cross_page_and_verified_admission()
+    -> eyre::Result<()> {
+        let total_len = 2 * SLAB_PAGE_BYTES + (SLAB_PAGE_BYTES / 2);
+        let blob = synthetic_blob(total_len);
+        let key = SegmentBlobKey::from_sha256([0xbb; 32]);
+        let store = RecordingBlobStore::new(key, blob.clone());
+        let index_cache = SegmentIndexCache::new(4, 4 * SLAB_PAGE_BYTES);
+
+        let intra = ByteRange::new(128, 512);
+        let cross = ByteRange::new(SLAB_PAGE_BYTES_U64 - 128, 384);
+        let tail = ByteRange::new(2 * SLAB_PAGE_BYTES_U64 + 64, 256);
+
+        let runs = fetch_coalesced_ranges(
+            (&index_cache, &store),
+            key,
+            total_len as u64,
+            &[intra, cross, tail],
+            ArtifactFamily::CompactBlock,
+        )
+        .await?;
+
+        assert_eq!(
+            store.recorded_reads(),
+            vec![
+                (0, SLAB_PAGE_BYTES),
+                (SLAB_PAGE_BYTES_U64, SLAB_PAGE_BYTES),
+                (2 * SLAB_PAGE_BYTES_U64, SLAB_PAGE_BYTES / 2),
+            ]
+        );
+        assert_eq!(
+            runs.slice(intra, ArtifactFamily::CompactBlock)?,
+            &blob[128..640]
+        );
+        assert_eq!(
+            runs.slice(cross, ArtifactFamily::CompactBlock)?,
+            &blob[SLAB_PAGE_BYTES - 128..SLAB_PAGE_BYTES + 256]
+        );
+        assert_eq!(
+            runs.slice(tail, ArtifactFamily::CompactBlock)?,
+            &blob[2 * SLAB_PAGE_BYTES + 64..2 * SLAB_PAGE_BYTES + 320]
+        );
+        // Unverified pages must not enter the cache before admit_verified().
+        assert!(index_cache.pages.get((key, 0)).is_none());
+
+        runs.admit_verified()?;
+        store.clear_reads();
+
+        // Reading different offsets inside already-cached 1 MiB pages issues 0 blob reads.
+        let other_offset = ByteRange::new(4096, 1024);
+        let other_cross = ByteRange::new(SLAB_PAGE_BYTES_U64 - 32, 96);
+        let cached_runs = fetch_coalesced_ranges(
+            (&index_cache, &store),
+            key,
+            total_len as u64,
+            &[other_offset, other_cross],
+            ArtifactFamily::CompactBlock,
+        )
+        .await?;
+        assert_eq!(store.recorded_reads(), Vec::<(u64, usize)>::new());
+        assert_eq!(
+            cached_runs.slice(other_offset, ArtifactFamily::CompactBlock)?,
+            &blob[4096..5120]
+        );
+        assert_eq!(
+            cached_runs.slice(other_cross, ArtifactFamily::CompactBlock)?,
+            &blob[SLAB_PAGE_BYTES - 32..SLAB_PAGE_BYTES + 64]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn aligned_page_cache_coalesces_concurrent_singleflight_per_page() -> eyre::Result<()> {
+        let total_len = SLAB_PAGE_BYTES + 4096;
+        let blob = synthetic_blob(total_len);
+        let key = SegmentBlobKey::from_sha256([0xcc; 32]);
+        let (store, entered, release) = RecordingBlobStore::with_barrier(key, blob.clone());
+        let index_cache = SegmentIndexCache::new(4, 4 * SLAB_PAGE_BYTES);
+
+        let range_a = [ByteRange::new(64, 256)];
+        let range_b = [ByteRange::new(8192, 512)];
+        let read_a = fetch_coalesced_ranges(
+            (&index_cache, &store),
+            key,
+            total_len as u64,
+            &range_a,
+            ArtifactFamily::CompactBlock,
+        );
+        let read_b = async {
+            entered.notified().await;
+            let second = fetch_coalesced_ranges(
+                (&index_cache, &store),
+                key,
+                total_len as u64,
+                &range_b,
+                ArtifactFamily::CompactBlock,
+            );
+            tokio::pin!(second);
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(5), &mut second).await;
+            release.notify_one();
+            second.await
+        };
+        let (runs_a, runs_b) = tokio::try_join!(read_a, read_b)?;
+
+        assert_eq!(store.recorded_reads(), vec![(0, SLAB_PAGE_BYTES)]);
+        assert_eq!(
+            runs_a.slice(range_a[0], ArtifactFamily::CompactBlock)?,
+            &blob[64..320]
+        );
+        assert_eq!(
+            runs_b.slice(range_b[0], ArtifactFamily::CompactBlock)?,
+            &blob[8192..8704]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn speculative_tail_index_loads_small_medium_and_oversized_indexes() -> eyre::Result<()> {
+        const HDR: usize = 32;
+        let key = SegmentBlobKey::from_sha256([0xdd; 32]);
+
+        // 1. Blob smaller than 256 KiB: single range read covers both header and index.
+        let small_len = 64 * 1024;
+        let small_blob = synthetic_blob(small_len);
+        let small_store = RecordingBlobStore::new(key, small_blob.clone());
+        let (small_hdr, small_tail) =
+            read_header_and_speculative_tail::<HDR>(&small_store, key, small_len as u64).await?;
+        let small_idx = resolve_speculative_index_bytes(
+            &small_store,
+            key,
+            small_len as u64,
+            ByteRange::new((small_len - 4096) as u64, 4096),
+            &small_tail,
+        )
+        .await?;
+        assert_eq!(small_hdr, &small_blob[..HDR]);
+        assert_eq!(small_idx.as_ref(), &small_blob[small_len - 4096..]);
+        assert_eq!(small_store.recorded_reads(), vec![(0, small_len)]);
+
+        // 2. Blob larger than 256 KiB with index fitting inside the 256 KiB tail: 0 fallback reads.
+        let medium_len = 512 * 1024;
+        let medium_blob = synthetic_blob(medium_len);
+        let medium_store = RecordingBlobStore::new(key, medium_blob.clone());
+        let (medium_hdr, medium_tail) =
+            read_header_and_speculative_tail::<HDR>(&medium_store, key, medium_len as u64).await?;
+        let medium_idx = resolve_speculative_index_bytes(
+            &medium_store,
+            key,
+            medium_len as u64,
+            ByteRange::new((medium_len - 128 * 1024) as u64, 128 * 1024),
+            &medium_tail,
+        )
+        .await?;
+        assert_eq!(medium_hdr, &medium_blob[..HDR]);
+        assert_eq!(medium_idx.as_ref(), &medium_blob[medium_len - 128 * 1024..]);
+        assert_eq!(medium_store.recorded_reads().len(), 2);
+
+        // 3. Blob larger than 256 KiB with index exceeding 256 KiB: clean fallback fetch.
+        let large_idx_len = 300 * 1024;
+        let large_store = RecordingBlobStore::new(key, medium_blob.clone());
+        let (_, large_tail) =
+            read_header_and_speculative_tail::<HDR>(&large_store, key, medium_len as u64).await?;
+        let large_idx = resolve_speculative_index_bytes(
+            &large_store,
+            key,
+            medium_len as u64,
+            ByteRange::new((medium_len - large_idx_len) as u64, large_idx_len),
+            &large_tail,
+        )
+        .await?;
+        assert_eq!(
+            large_idx.as_ref(),
+            &medium_blob[medium_len - large_idx_len..]
+        );
+        assert_eq!(large_store.recorded_reads().len(), 3);
+        Ok(())
     }
 }

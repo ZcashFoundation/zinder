@@ -130,16 +130,11 @@ impl PgBuildTestEnv {
     }
 
     fn reader_config(&self, network: Network) -> PostgresReaderConfig {
-        PostgresReaderConfig {
-            pool: self.canonical_pool(),
-            blob_store: Arc::clone(&self.blob_store),
-            expected_network: network,
-            require_raw_blobs: false,
-            min_reorg_window_blocks: 1,
-            required_history_from: Some(BlockHeight::new(1)),
-            require_complete_subtree_root_prefix: false,
-            index_cache_entries: 64,
-        }
+        let mut config =
+            PostgresReaderConfig::new(self.canonical_pool(), Arc::clone(&self.blob_store), network);
+        config.required_history_from = Some(BlockHeight::new(1));
+        config.index_cache_entries = 64;
+        config
     }
 
     fn build_options(
