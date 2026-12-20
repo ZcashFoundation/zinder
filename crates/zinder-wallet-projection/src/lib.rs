@@ -26,7 +26,10 @@ pub use digest::{
     WALLET_PROJECTION_ACCUMULATOR_LEN, WALLET_PROJECTION_ACCUMULATOR_VERSION,
     WalletProjectionAccumulator, WalletProjectionDigestBuilder, WalletProjectionRowFamily,
 };
-pub use lthash16::{LTHASH16_EXPANSION_LEN, expand_lthash16_element};
+pub use lthash16::{
+    LTHASH16_EXPANSION_LEN, expand_lthash16_element, expand_lthash16_elements,
+    fold_lthash16_elements,
+};
 pub use rows::{
     StoredWalletSpentOutput, StoredWalletUnspentOutput, WalletAddressBalance,
     WalletAddressTransaction, WalletAddressTransactionHistoryPage, WalletAddressTransactionKey,

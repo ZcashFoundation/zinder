@@ -151,3 +151,64 @@ fn median_nanos_per_call(mut rounds: Vec<Duration>) -> u128 {
     rounds.sort_unstable();
     rounds[rounds.len() / 2].as_nanos() / u128::from(CALLS_PER_ROUND)
 }
+
+#[test]
+#[ignore = "manual report-only benchmark; run in release on an idle host"]
+fn lthash16_batched_vs_single_reports_nanoseconds_per_element() {
+    use zinder_wallet_projection::{
+        LTHASH16_EXPANSION_LEN, expand_lthash16_element, fold_lthash16_elements,
+    };
+
+    let personal = zinder_core::wire::UTXO_SET_COMMITMENT_PERSONAL;
+    let elements: Vec<Vec<u8>> = (0..CALLS_PER_ROUND)
+        .map(|index| {
+            let mut preimage = vec![0u8; 96];
+            preimage[..4].copy_from_slice(&index.to_le_bytes());
+            preimage[4..36].fill(u8::try_from(index & 0xff).unwrap_or(0));
+            preimage
+        })
+        .collect();
+
+    let mut single_rounds = Vec::with_capacity(ROUNDS);
+    let mut batched_rounds = Vec::with_capacity(ROUNDS);
+    for _ in 0..ROUNDS {
+        let mut single_acc = [0u8; LTHASH16_EXPANSION_LEN];
+        let started = Instant::now();
+        for element in &elements {
+            let expansion = expand_lthash16_element(&personal, black_box(element));
+            let (acc_lanes, _) = single_acc.as_chunks_mut::<2>();
+            let (elem_lanes, _) = expansion.as_chunks::<2>();
+            for (acc, lane) in acc_lanes.iter_mut().zip(elem_lanes) {
+                *acc = u16::from_le_bytes(*acc)
+                    .wrapping_add(u16::from_le_bytes(*lane))
+                    .to_le_bytes();
+            }
+        }
+        single_rounds.push(started.elapsed());
+
+        let mut batched_acc = [0u8; LTHASH16_EXPANSION_LEN];
+        let started = Instant::now();
+        fold_lthash16_elements(
+            &mut batched_acc,
+            &personal,
+            black_box(&elements),
+            u16::wrapping_add,
+        );
+        batched_rounds.push(started.elapsed());
+
+        assert_eq!(batched_acc, single_acc);
+        black_box(batched_acc);
+    }
+
+    let single_ns = median_nanos_per_call(single_rounds);
+    let batched_ns = median_nanos_per_call(batched_rounds);
+    #[allow(
+        clippy::print_stderr,
+        reason = "report-only benchmark prints its measurements for operator review"
+    )]
+    {
+        eprintln!(
+            "lthash16_batch_bench single_ns={single_ns} batched_4way_ns={batched_ns} (elements_per_round={CALLS_PER_ROUND} rounds={ROUNDS} median)"
+        );
+    }
+}
