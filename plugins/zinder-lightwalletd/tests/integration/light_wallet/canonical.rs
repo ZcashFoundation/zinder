@@ -1967,6 +1967,10 @@ fn saturated_replays_return_unavailable_while_latest_checkpoint_is_readable() ->
         .build()?;
     // Handle::block_on drives the calls and RocksDB's blocking pool. Spawned replay
     // tasks wait for Runtime::block_on, keeping every admitted permit occupied.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test intentionally uses Handle::block_on on a fresh current_thread runtime so spawned replay tasks wait without running"
+    )]
     runtime.handle().block_on(async {
         let slots = std::thread::available_parallelism()?.get();
         let heights = (17_u32..)
@@ -2476,4 +2480,215 @@ fn ohttp_gateway_forwarded_read_wait_ms() -> Result<u64> {
         })
         .ok_or_else(|| eyre!("the OHTTP gateway profile sets no forwarded-read wait"))?
         .parse()?)
+}
+
+/// Proves settled `GetTransaction` cache hits incur `0` `spawn_blocking` hops
+/// while the only blocking thread is occupied, and unsettled heights remain
+/// strictly validated via `RocksDB` across reorgs.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "end-to-end settled tx_cache fast-path and unsettled reorg-safety verification"
+)]
+fn settled_tx_cache_serves_without_blocking_while_unsettled_validates_reorgs() -> Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(async {
+            let settled_tx_id = TransactionId::from_bytes([0x61; 32]);
+            let unsettled_tx_id = TransactionId::from_bytes([0x62; 32]);
+            let settled_bytes = vec![0x04, 0x00, 0x00, 0x80, 0x11, 0x22];
+            let unsettled_bytes = vec![0x04, 0x00, 0x00, 0x80, 0x33, 0x44];
+
+            let mut chain = ChainFixture::new(Network::ZcashRegtest)
+                .with_raw_blob_retention(RawBlobRetention::None)
+                .extend_blocks(4);
+            let block_one = chain
+                .blocks()
+                .first()
+                .ok_or_else(|| eyre!("missing block 1"))?
+                .clone();
+            let block_four = chain
+                .blocks()
+                .get(3)
+                .ok_or_else(|| eyre!("missing block 4"))?
+                .clone();
+            chain = chain
+                .with_transaction_rows(FixtureTransactionRows::from_raw_transaction(
+                    settled_tx_id,
+                    block_one.height,
+                    block_one.hash,
+                    0,
+                    settled_bytes.clone(),
+                ))
+                .with_transaction_rows(FixtureTransactionRows::coinbase(
+                    unsettled_tx_id,
+                    block_four.height,
+                    block_four.hash,
+                    unsettled_bytes.clone(),
+                ));
+
+            let block_two = chain
+                .blocks()
+                .get(1)
+                .ok_or_else(|| eyre!("missing block 2"))?
+                .clone();
+            let activations = crate::common::verified_node::one_upgrade_per_height()?;
+            let mut writer = zinder_testkit::CanonicalWriterFixture::publish(
+                &zinder_testkit::CanonicalBaseline::new(&chain).with_settled_tip(block_two.height),
+                &activations,
+            )?;
+            let mut initial_store = writer.serving_store_fixture()?;
+            let (canonical_reader, _) = initial_store.take_readers()?;
+            let reader = Arc::new(RocksDbCanonicalReader::new(canonical_reader)?);
+            assert!(
+                block_one.height <= reader.chain_epoch().settled_tip_height,
+                "block 1 must be settled"
+            );
+            assert!(
+                block_four.height > reader.chain_epoch().settled_tip_height,
+                "block 4 must be unsettled"
+            );
+
+            let settled_tx_hex = encode_rpc_transaction_id_hex(settled_tx_id);
+            let unsettled_tx_hex = encode_rpc_transaction_id_hex(unsettled_tx_id);
+            let block_one_hash = encode_rpc_block_hash_hex(block_one.hash);
+            let block_four_hash = encode_rpc_block_hash_hex(block_four.hash);
+            let settled_hex = hex::encode(&settled_bytes);
+            let unsettled_hex = hex::encode(&unsettled_bytes);
+            let node = crate::common::verified_node::verifiable_node(
+                &activations,
+                block_four.hash,
+                [method("getrawtransaction").reply_with(move |params| {
+                    let requested = params
+                        .as_array()
+                        .and_then(|array| array.first())
+                        .and_then(serde_json::Value::as_str);
+                    if requested == Some(settled_tx_hex.as_str()) {
+                        RpcReply::result(json!({
+                            "hex": settled_hex,
+                            "txid": settled_tx_hex,
+                            "blockhash": block_one_hash,
+                            "height": block_one.height.value(),
+                        }))
+                    } else if requested == Some(unsettled_tx_hex.as_str()) {
+                        RpcReply::result(json!({
+                            "hex": unsettled_hex,
+                            "txid": unsettled_tx_hex,
+                            "blockhash": block_four_hash,
+                            "height": block_four.height.value(),
+                        }))
+                    } else {
+                        RpcReply::result(json!(null))
+                    }
+                })],
+            )?;
+            let source = ZebraJsonRpcSource::new(
+                Network::ZcashRegtest,
+                node.url(),
+                NodeAuth::None,
+                Duration::from_secs(2),
+            )?;
+            let slot = zinder_lightwalletd::CanonicalReaderSlot::new(reader);
+            let adapter = LightwalletdGrpcAdapter::for_light_wallet(
+                slot.clone(),
+                source,
+                zinder_query::DEFAULT_TREE_STATE_REPLAY_WAIT,
+                zinder_query::DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
+                zinder_query::ForwardedReadLimit::default(),
+            );
+
+            // Warm both transactions.
+            let warmed_settled = adapter
+                .get_transaction(transaction(settled_tx_id))
+                .await?
+                .into_inner();
+            assert_eq!(warmed_settled.height, u64::from(block_one.height.value()));
+            assert_eq!(warmed_settled.data, settled_bytes);
+
+            let warmed_unsettled = adapter
+                .get_transaction(transaction(unsettled_tx_id))
+                .await?
+                .into_inner();
+            assert_eq!(
+                warmed_unsettled.height,
+                u64::from(block_four.height.value())
+            );
+            assert_eq!(warmed_unsettled.data, unsettled_bytes);
+
+            // Occupy the only blocking thread.
+            let (occupied, entered_blocking_pool) = tokio::sync::oneshot::channel();
+            let (release, blocked) = tokio::sync::oneshot::channel();
+            let blocking_slot = tokio::task::spawn_blocking(move || {
+                let _ = occupied.send(());
+                let _ = blocked.blocking_recv();
+            });
+            entered_blocking_pool.await?;
+
+            // Settled transaction must hit SettledTransactionCache with 0 spawn_blocking hops.
+            let fast_settled = tokio::time::timeout(
+                Duration::from_secs(5),
+                adapter.get_transaction(transaction(settled_tx_id)),
+            )
+            .await??
+            .into_inner();
+            assert_eq!(fast_settled.height, u64::from(block_one.height.value()));
+            assert_eq!(fast_settled.data, settled_bytes);
+
+            // Unsettled transaction must NOT use the settled fast path and must
+            // block waiting for RocksDB on the blocking pool.
+            let mut unsettled_call =
+                Box::pin(adapter.get_transaction(transaction(unsettled_tx_id)));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), &mut unsettled_call)
+                    .await
+                    .is_err(),
+                "unsettled transaction bypassed RocksDB validation"
+            );
+            drop(unsettled_call);
+
+            release
+                .send(())
+                .map_err(|()| eyre!("blocking pool gate closed early"))?;
+            blocking_slot.await?;
+
+            // Reorg block 4 so unsettled_tx_id is displaced.
+            let replacement = chain.fork_at(block_four.height)?.extend_blocks(1);
+            writer.replace_live_blocks(&replacement, block_four.height)?;
+            let mut reorg_store = writer.serving_store_fixture()?;
+            let (reorg_canonical, _) = reorg_store.take_readers()?;
+            let _replaced = slot.publish(Arc::new(RocksDbCanonicalReader::new(reorg_canonical)?));
+
+            let displaced = adapter
+                .get_transaction(transaction(unsettled_tx_id))
+                .await
+                .err()
+                .ok_or_else(|| eyre!("displaced unsettled transaction was still served"))?;
+            assert_eq!(displaced.code(), Code::NotFound);
+
+            // Settled transaction remains cached with 0 spawn_blocking hops after the reorg.
+            let (occupied, entered_blocking_pool) = tokio::sync::oneshot::channel();
+            let (release, blocked) = tokio::sync::oneshot::channel();
+            let blocking_slot = tokio::task::spawn_blocking(move || {
+                let _ = occupied.send(());
+                let _ = blocked.blocking_recv();
+            });
+            entered_blocking_pool.await?;
+
+            let still_fast = tokio::time::timeout(
+                Duration::from_secs(5),
+                adapter.get_transaction(transaction(settled_tx_id)),
+            )
+            .await??
+            .into_inner();
+            assert_eq!(still_fast.height, u64::from(block_one.height.value()));
+            assert_eq!(still_fast.data, settled_bytes);
+
+            release
+                .send(())
+                .map_err(|()| eyre!("blocking pool gate closed early"))?;
+            blocking_slot.await?;
+            Ok(())
+        })
 }

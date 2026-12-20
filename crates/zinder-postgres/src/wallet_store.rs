@@ -236,6 +236,10 @@ impl PostgresWalletSnapshot {
             + Clone
             + 'static,
     {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "synchronous PostgresWalletSnapshot bridge is documented to run outside async Tokio contexts"
+        )]
         self.runtime.block_on(self.read_transaction_async(body))
     }
 
@@ -298,6 +302,10 @@ impl PostgresWalletSnapshot {
         let schema = self.pool.schema_name().to_owned();
         let expected_network = self.admitted_control.network;
         let pinned_tip = self.pinned_tip;
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "synchronous WalletTransitionRead bridge runs outside async Tokio contexts"
+        )]
         self.runtime
             .block_on(self.pool.with_read_transaction(operation, move |txn| {
                 let schema = schema.clone();
@@ -487,6 +495,10 @@ impl WalletTransitionRead for PostgresWalletSnapshot {
         family: WalletProjectionRowFamily,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, WalletTransitionError<Self::Error>> {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "synchronous WalletTransitionRead bridge runs outside async Tokio contexts"
+        )]
         self.runtime.block_on(self.read_encoded_async(family, key))
     }
 
@@ -1396,6 +1408,10 @@ impl PostgresWalletBuildSession {
             + Clone
             + 'static,
     {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "synchronous PostgresWalletSnapshot bridge is documented to run outside async Tokio contexts"
+        )]
         self.runtime.block_on(self.read_transaction_async(body))
     }
 
@@ -1894,6 +1910,10 @@ impl WalletTransitionStore for PostgresWalletStore {
         publication: WalletTransitionPublication,
     ) -> Result<(), Self::Error> {
         let runtime = self.snapshot.runtime.clone();
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "synchronous WalletTransitionStore bridge runs outside async Tokio contexts"
+        )]
         runtime.block_on(self.apply_transition_batch_async(Arc::new(publication)))
     }
 }

@@ -25,10 +25,9 @@ use std::{num::NonZeroU32, sync::Arc, time::Duration};
 use thiserror::Error;
 use tokio::{task::JoinHandle, time::Instant};
 use tokio_util::sync::{CancellationToken, DropGuard};
-use tracing::Instrument as _;
 use zinder_source::{SourceError, SourceFailureClass, ZebraJsonRpcSource};
 
-use crate::{MinedTransactionDigest, QueryError, run_abandonable_on_blocking_thread};
+use crate::{MinedTransactionDigest, QueryError};
 use slot_pool::{ClassShare, PoolSlot, SlotPool};
 use transaction_bytes::TransactionBytes;
 
@@ -885,56 +884,6 @@ impl ForwardedReadLimit {
         let slot = self.node_call_slot(kind, deadline).await?;
         let outcome = call.await;
         drop(slot);
-        record_rate_limit(kind, &outcome);
-        Ok(outcome)
-    }
-
-    /// Runs `call` as [`Self::node_call`] does, but polls it on a thread of
-    /// the blocking pool, for a call whose reply takes long to parse and check.
-    ///
-    /// When the caller stops waiting, a call no thread has picked up yet is
-    /// dropped at once with its slot. A started `call` is dropped at its next
-    /// await point. Work between two await points runs to its end, and keeps
-    /// the slot and everything `call` owns until then. Move in anything else
-    /// that bounds the work, such as a [`ForwardedResponsePermit`].
-    ///
-    /// Each call occupies one blocking thread while it waits for the node, so
-    /// the kind's cap also bounds those threads.
-    ///
-    /// # Errors
-    ///
-    /// Returns the errors of [`Self::node_call`]. A call that panics is
-    /// reported as [`SourceError::NodeUnavailable`].
-    pub async fn node_call_on_blocking_thread<T: Send + 'static>(
-        &self,
-        kind: ForwardedReadKind,
-        deadline: Instant,
-        call: impl Future<Output = Result<T, SourceError>> + Send + 'static,
-    ) -> Result<Result<T, SourceError>, ForwardedReadRefused> {
-        let slot = self.node_call_slot(kind, deadline).await?;
-        let abandoned = CancellationToken::new();
-        let _abandon_on_drop = abandoned.clone().drop_guard();
-        let runtime = tokio::runtime::Handle::current();
-        let polled = async move {
-            let _slot = slot;
-            abandoned.run_until_cancelled_owned(call).await
-        }
-        .in_current_span();
-        let call = run_abandonable_on_blocking_thread(move || runtime.block_on(polled));
-        tracing::trace!(
-            target: "zinder::wallet_serving",
-            kind = kind.label(),
-            "queued forwarded node call on a blocking thread"
-        );
-        let outcome = call
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(|outcome| outcome.ok_or_else(|| "the caller stopped waiting".to_owned()))
-            .unwrap_or_else(|reason| {
-                Err(SourceError::NodeUnavailable {
-                    reason: format!("forwarded node call did not finish: {reason}"),
-                })
-            });
         record_rate_limit(kind, &outcome);
         Ok(outcome)
     }

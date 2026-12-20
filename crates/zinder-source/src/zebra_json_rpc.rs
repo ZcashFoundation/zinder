@@ -762,9 +762,31 @@ impl ZebraJsonRpcSource {
     where
         WireResponse: for<'de> Deserialize<'de>,
     {
+        self.call_decoding_async(method, params, map_call_error, |response| {
+            std::future::ready(decode(response))
+        })
+        .await
+    }
+
+    async fn call_decoding_async<WireResponse, Response, DecodeFuture>(
+        &self,
+        method: JsonRpcMethod,
+        params: ArrayParams,
+        map_call_error: impl FnOnce(JsonRpcCallError) -> SourceError,
+        decode: impl FnOnce(WireResponse) -> DecodeFuture,
+    ) -> Result<Response, SourceError>
+    where
+        WireResponse: for<'de> Deserialize<'de>,
+        DecodeFuture: Future<Output = Result<Response, SourceError>>,
+    {
         let _slot = self.admit(NodeCallLane::Shared, method.as_str()).await?;
-        self.call_decoding_admitted(method, params, |error| Err(map_call_error(error)), decode)
-            .await
+        self.call_decoding_admitted_async(
+            method,
+            params,
+            |error| Err(map_call_error(error)),
+            decode,
+        )
+        .await
     }
 
     /// Calls `method` on a call slot the caller holds.
@@ -782,6 +804,23 @@ impl ZebraJsonRpcSource {
     where
         WireResponse: for<'de> Deserialize<'de>,
     {
+        self.call_decoding_admitted_async(method, params, resolve_call_error, |response| {
+            std::future::ready(decode(response))
+        })
+        .await
+    }
+
+    async fn call_decoding_admitted_async<WireResponse, Response, DecodeFuture>(
+        &self,
+        method: JsonRpcMethod,
+        params: ArrayParams,
+        resolve_call_error: impl FnOnce(JsonRpcCallError) -> Result<Response, SourceError>,
+        decode: impl FnOnce(WireResponse) -> DecodeFuture,
+    ) -> Result<Response, SourceError>
+    where
+        WireResponse: for<'de> Deserialize<'de>,
+        DecodeFuture: Future<Output = Result<Response, SourceError>>,
+    {
         let method_name = method.as_str();
         let started_at = Instant::now();
         let client_result = self
@@ -794,7 +833,7 @@ impl ZebraJsonRpcSource {
             self.max_response_bytes,
         ));
         let rpc_outcome = match client_result {
-            Ok(response) => decode(response),
+            Ok(response) => decode(response).await,
             Err(ClientError::Call(error)) => resolve_call_error(JsonRpcCallError::from(error)),
             Err(error) => Err(map_transport_error(&error, method, self.max_response_bytes)),
         };
@@ -1422,35 +1461,32 @@ impl ZebraJsonRpcSource {
     ) -> Result<SourceTransparentUtxoPage, SourceError> {
         self.check_transparent_address_lookup(lookup)?;
         let method = JsonRpcMethod::GetAddressUtxos;
-        let JsonObject(reply): JsonObject<ZebraAddressUtxosAtTip> = self
-            .call_with_result_shape(
-                method,
-                positional_params([json!({
-                    "addresses": lookup.rpc_addresses().collect::<Vec<_>>(),
-                    "startHeight": start_height.value(),
-                    "maxEntries": bound.rpc_max_entries(),
-                    "chainInfo": true,
-                })])?,
-                |error| transparent_address_call_error(method.as_str(), error),
-                "getaddressutxos returned a result without unspent outputs and the tip they describe",
-            )
-            .await?;
-        let tip = BlockId::new(
-            BlockHeight::new(reply.height),
-            decode_rpc_block_hash(&reply.hash)?,
-        );
-        let rows: Vec<_> = reply.utxos.into_iter().map(|JsonObject(row)| row).collect();
-        if rows.iter().any(|row| row.height() > reply.height) {
-            return Err(SourceError::SourceProtocolMismatch {
-                reason: "getaddressutxos returned an output above the tip it reports",
-            });
-        }
-        let decoded = decode_address_utxos(&rows, lookup, start_height, bound)?;
-        Ok(SourceTransparentUtxoPage {
-            outputs: decoded.outputs,
-            complete: decoded.complete,
-            tip,
-        })
+        self.call_decoding_async(
+            method,
+            positional_params([json!({
+                "addresses": lookup.rpc_addresses().collect::<Vec<_>>(),
+                "startHeight": start_height.value(),
+                "maxEntries": bound.rpc_max_entries(),
+                "chainInfo": true,
+            })])?,
+            |error| transparent_address_call_error(method.as_str(), error),
+            |raw_result: Box<RawValue>| async move {
+                if raw_result.get().len() < BLOCKING_JSON_DECODE_THRESHOLD_BYTES {
+                    return decode_address_utxos_at_tip(&raw_result, lookup, start_height, bound);
+                }
+                let lookup = lookup.clone();
+                tracing::trace!(
+                    target: "zinder::source",
+                    raw_bytes = raw_result.get().len(),
+                    "queued getaddressutxos reply decode on a blocking thread"
+                );
+                run_abandonable_on_blocking_thread(move || {
+                    decode_address_utxos_at_tip(&raw_result, &lookup, start_height, bound)
+                })
+                .await?
+            },
+        )
+        .await
     }
 
     fn check_transparent_address_lookup(
@@ -2156,6 +2192,72 @@ impl TransactionBroadcaster for ZebraJsonRpcSource {
                 reason: "getstandardfee reported a zero standard fee",
             },
         )
+    }
+}
+
+/// Raw JSON result byte threshold at or above which `getaddressutxos`
+/// deserialization and row validation are offloaded to the blocking pool.
+const BLOCKING_JSON_DECODE_THRESHOLD_BYTES: usize = 64 * 1024;
+
+fn decode_address_utxos_at_tip(
+    raw_result: &RawValue,
+    lookup: &TransparentAddressLookup,
+    start_height: BlockHeight,
+    bound: UtxoRowBound,
+) -> Result<SourceTransparentUtxoPage, SourceError> {
+    let JsonObject(reply): JsonObject<ZebraAddressUtxosAtTip> = decode_result_shape(
+        raw_result,
+        "getaddressutxos returned a result without unspent outputs and the tip they describe",
+    )?;
+    let tip = BlockId::new(
+        BlockHeight::new(reply.height),
+        decode_rpc_block_hash(&reply.hash)?,
+    );
+    let rows: Vec<_> = reply.utxos.into_iter().map(|JsonObject(row)| row).collect();
+    if rows.iter().any(|row| row.height() > reply.height) {
+        return Err(SourceError::SourceProtocolMismatch {
+            reason: "getaddressutxos returned an output above the tip it reports",
+        });
+    }
+    let decoded = decode_address_utxos(&rows, lookup, start_height, bound)?;
+    Ok(SourceTransparentUtxoPage {
+        outputs: decoded.outputs,
+        complete: decoded.complete,
+        tip,
+    })
+}
+
+type QueuedBlockingWork<T> = Arc<Mutex<Option<Box<dyn FnOnce() -> T + Send>>>>;
+
+/// Queues synchronous CPU work on the blocking pool so a cancelled caller drops
+/// unstarted work and its owned payload immediately.
+fn run_abandonable_on_blocking_thread<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> impl Future<Output = Result<T, SourceError>> + Send {
+    let queued: QueuedBlockingWork<T> = Arc::new(Mutex::new(Some(Box::new(work))));
+    let abandon = AbandonBlockingWorkOnDrop(Arc::clone(&queued));
+    let running = tokio::task::spawn_blocking(move || {
+        let started = queued.lock().take();
+        started.map(|work| work())
+    });
+    async move {
+        let _abandon = abandon;
+        running
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|outcome| outcome.ok_or_else(|| "the work was abandoned".to_owned()))
+            .map_err(|reason| SourceError::NodeUnavailable {
+                reason: format!("source decode task did not finish: {reason}"),
+            })
+    }
+}
+
+struct AbandonBlockingWorkOnDrop<T>(QueuedBlockingWork<T>);
+
+impl<T> Drop for AbandonBlockingWorkOnDrop<T> {
+    fn drop(&mut self) {
+        let abandoned = self.0.lock().take();
+        drop(abandoned);
     }
 }
 

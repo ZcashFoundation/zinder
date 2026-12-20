@@ -260,6 +260,10 @@ impl Drop for PgE2eHarness {
         };
         if runtime.runtime_flavor() == RuntimeFlavor::MultiThread {
             let _ = tokio::task::block_in_place(|| {
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "synchronous Drop test cleanup uses block_in_place on a multi-thread runtime"
+                )]
                 runtime.block_on(drop_schemas(
                     &self.database_url,
                     &self.canonical_schema,

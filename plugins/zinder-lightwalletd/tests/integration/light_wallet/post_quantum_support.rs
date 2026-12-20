@@ -389,16 +389,52 @@ fn a_post_quantum_lookup_reads_its_reply_off_the_workers_while_admitted() -> Res
         .block_on(post_quantum_reply_admission())
 }
 
-/// Occupies the only blocking thread, so a lookup can read its reply only once
-/// the test frees it.
-///
-/// The only async worker must still answer the next call. The queued lookup
-/// keeps its response slot until it is cancelled, and then returns it without
-/// waiting for the blocking pool.
+/// Occupies the only blocking thread to prove both sides of the 64 KiB JSON
+/// decode boundary:
+/// - `< 64 KiB` `GetAddressUtxos` and `GetTaddressBalance` replies complete on
+///   the async worker with `0` `spawn_blocking` hops.
+/// - `>= 64 KiB` `GetAddressUtxos` replies fetch over HTTP asynchronously,
+///   offload JSON deserialization to the blocking pool, keep their response
+///   slot while queued, and return it immediately on cancellation without
+///   waiting for the blocking pool.
+#[allow(
+    clippy::too_many_lines,
+    reason = "verifies inline small-reply serving and blocking-pool offload for large replies under one occupied blocking thread"
+)]
 async fn post_quantum_reply_admission() -> Result<()> {
     let tip = served_tip(1)?;
-    let row = json!({"address": lookup_string(), "txid": "02".repeat(32), "outputIndex": 3,
+    let small_row = json!({"address": lookup_string(), "txid": "02".repeat(32), "outputIndex": 3,
         "script": "", "satoshis": 5_000, "height": 1});
+    let large_rows: Vec<_> = (0_u32..400)
+        .map(|output_index| {
+            json!({
+                "address": lookup_string(),
+                "txid": "03".repeat(32),
+                "outputIndex": output_index,
+                "script": "",
+                "satoshis": 1_000,
+                "height": 1,
+            })
+        })
+        .collect();
+    let large_json = json!(large_rows);
+    assert!(
+        large_json.to_string().len() >= 64 * 1024,
+        "large fixture reply must exceed the 64 KiB blocking decode threshold"
+    );
+    let large_reply = utxos_at(tip, &large_json);
+    let small_json = json!([small_row]);
+    assert!(
+        small_json.to_string().len() < 64 * 1024,
+        "small fixture reply must stay below the 64 KiB blocking decode threshold"
+    );
+    let small_reply = utxos_at(tip, &small_json);
+    let empty_reply = utxos_at(tip, &json!([]));
+    let serve_large = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let serve_empty = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let serve_large_flag = std::sync::Arc::clone(&serve_large);
+    let serve_empty_flag = std::sync::Arc::clone(&serve_empty);
+
     let reads = ForwardedReadLimit::new(ForwardedReadConfig::default().with_response_limit(
         ForwardedResponseKind::UtxoResponse,
         std::num::NonZeroU32::MIN,
@@ -407,13 +443,21 @@ async fn post_quantum_reply_admission() -> Result<()> {
     let probed = ProbedFixture::start_with_reads(
         ProbeAnswer::Balance,
         &schedule_through_nu8()?,
-        [method("getaddressutxos").reply_with(move |_| utxos_at(tip, &json!([row])))],
+        [method("getaddressutxos").reply_with(move |_| {
+            if serve_large_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                large_reply.clone()
+            } else if serve_empty_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                empty_reply.clone()
+            } else {
+                small_reply.clone()
+            }
+        })],
         reads.clone(),
     )?;
     probed.next_probe_applied().await?;
     let adapter = &probed.fixture.adapter;
 
-    let logs = zinder_testkit::LogCapture::install_for_target("zinder::wallet_serving");
+    let logs = zinder_testkit::LogCapture::install_for_target("zinder::source");
     let (occupied, entered_blocking_pool) = tokio::sync::oneshot::channel();
     let (release, blocked) = tokio::sync::oneshot::channel();
     let blocking_slot = tokio::task::spawn_blocking(move || {
@@ -421,12 +465,50 @@ async fn post_quantum_reply_admission() -> Result<()> {
         let _ = blocked.blocking_recv();
     });
     entered_blocking_pool.await?;
+
+    // 0-row and < 64 KiB GetAddressUtxos and GetTaddressBalance replies must
+    // complete with 0 spawn_blocking hops while the only blocking thread is held.
+    let empty_utxos = tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.get_address_utxos(post_quantum_utxos()),
+    )
+    .await??;
+    assert_eq!(empty_utxos.into_inner().address_utxos.len(), 0);
+
+    serve_empty.store(false, std::sync::atomic::Ordering::SeqCst);
+    let small_utxos = tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.get_address_utxos(post_quantum_utxos()),
+    )
+    .await??;
+    assert_eq!(small_utxos.into_inner().address_utxos.len(), 1);
+
+    let balance = tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.get_taddress_balance(Request::new(lightwalletd::AddressList {
+            addresses: vec![lookup_string()],
+        })),
+    )
+    .await??;
+    assert_eq!(balance.into_inner().value_zat, 5_000);
+    assert!(
+        !logs
+            .events()
+            .iter()
+            .any(|event| event.message()
+                == "queued getaddressutxos reply decode on a blocking thread"),
+        "small replies must not touch the blocking pool"
+    );
+
+    // A >= 64 KiB JSON body fetches asynchronously and offloads deserialization
+    // to the blocking pool.
+    serve_large.store(true, std::sync::atomic::Ordering::SeqCst);
     let mut lookup = adapter.get_address_utxos(post_quantum_utxos());
     tokio::select! {
-        _ = &mut lookup => return Err(eyre!("the lookup was answered off the blocking pool")),
+        _ = &mut lookup => return Err(eyre!("the >= 64 KiB lookup was answered off the blocking pool")),
         queued = tokio::time::timeout(Duration::from_secs(10), async {
             while !logs.events().iter().any(|event| {
-                event.message() == "queued forwarded node call on a blocking thread"
+                event.message() == "queued getaddressutxos reply decode on a blocking thread"
             }) {
                 tokio::task::yield_now().await;
             }
@@ -437,21 +519,13 @@ async fn post_quantum_reply_admission() -> Result<()> {
     reads
         .admit_response(ForwardedResponseKind::UtxoResponse, reads.deadline())
         .await?;
-    assert!(
-        probed
-            .fixture
-            .node
-            .requests_for("getaddressutxos")?
-            .is_empty(),
-        "a lookup called the node outside the blocking pool"
-    );
 
     release
         .send(())
         .map_err(|()| eyre!("blocking pool gate closed early"))?;
     blocking_slot.await?;
     let served = adapter.get_address_utxos(post_quantum_utxos()).await?;
-    assert_eq!(served.into_inner().address_utxos.len(), 1);
+    assert_eq!(served.into_inner().address_utxos.len(), 400);
     Ok(())
 }
 
@@ -511,17 +585,29 @@ async fn reply_construction_admission() -> Result<()> {
     )?;
     probed.next_probe_applied().await?;
     let adapter = &probed.fixture.adapter;
-    let logs = zinder_testkit::LogCapture::install_for_target("zinder::compat_lightwalletd");
+    let logs = zinder_testkit::LogCapture::install();
 
     let mut lookup = adapter.get_address_utxos(post_quantum_utxos());
     tokio::select! {
         _ = &mut lookup => return Err(eyre!("the lookup was answered before its node")),
         asked = node_asked.recv() => asked.ok_or_else(|| eyre!("the node stopped"))?,
     }
-    // Queued behind the node call, which holds the thread until it returns.
+    answer.send(())?;
+    // Wait until the large reply's JSON decode is queued on the single blocking
+    // thread, then queue `blocking_slot` behind it so the thread is held before
+    // `utxo_page_replies` runs.
+    tokio::select! {
+        _ = &mut lookup => return Err(eyre!("the reply was built before blocking_slot queued")),
+        queued = tokio::time::timeout(Duration::from_secs(10), async {
+            while !logs.events().iter().any(|event| {
+                event.message() == "queued getaddressutxos reply decode on a blocking thread"
+            }) {
+                tokio::task::yield_now().await;
+            }
+        }) => queued?,
+    }
     let (release, blocked) = tokio::sync::oneshot::channel::<()>();
     let blocking_slot = tokio::task::spawn_blocking(move || blocked.blocking_recv());
-    answer.send(())?;
     tokio::select! {
         _ = &mut lookup => return Err(eyre!("the reply was built off the blocking pool")),
         queued = tokio::time::timeout(Duration::from_secs(10), async {

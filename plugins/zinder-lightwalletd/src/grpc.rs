@@ -8,7 +8,7 @@ use std::sync::{
 };
 use std::{
     cmp::Reverse,
-    collections::{BinaryHeap, HashSet, binary_heap::PeekMut},
+    collections::{BinaryHeap, HashMap, HashSet, binary_heap::PeekMut},
     future::Future,
     num::{NonZeroU16, NonZeroU32},
     pin::Pin,
@@ -31,6 +31,7 @@ use zinder_core::{
     MinedTransaction, Network, NetworkUpgradeActivations, RawTransactionBytes, ShieldedProtocol,
     SubtreeRootIndex, SubtreeRootRange, TransactionBroadcastOutcome, TransactionId,
     TransparentAddressTxIndexArtifact, TransparentLockHash, TransparentUnspentOutput, TxStatus,
+    VisibleTipPin,
     wire::{
         decode_internal_block_hash, decode_internal_transaction_id, decode_rpc_block_hash_bytes,
         encode_bip70_chain_name, encode_rpc_block_hash_bytes, encode_rpc_transaction_id_hex,
@@ -185,6 +186,7 @@ pub struct LightwalletdGrpcAdapter<QueryApi> {
     /// One permit for each long address list kept outside the response slots.
     address_list_slots: Arc<Semaphore>,
     block_methods: BlockMethods,
+    subtree_roots_cache: SubtreeRootsCache,
     // Set only by admission of a local wallet projection and its raw transaction source.
     wallet_address_index: bool,
     mempool_surface: Option<SharedMempoolSurface>,
@@ -264,6 +266,7 @@ impl<QueryApi> LightwalletdGrpcAdapter<QueryApi> {
             response_limits,
             address_list_slots: Arc::new(Semaphore::new(MAX_LONG_ADDRESS_LISTS)),
             block_methods: BlockMethods::default(),
+            subtree_roots_cache: SubtreeRootsCache::default(),
             wallet_address_index: false,
             mempool_surface: None,
             tip_change_watcher: None,
@@ -2074,14 +2077,25 @@ where
         let epoch = self.query_api.capture_subtree_epoch().await?;
         let request = request.into_inner();
         let protocol = shielded_protocol_from_request(request.shielded_protocol)?;
+        if let Some(cached) = self.subtree_roots_cache.get(&epoch, protocol) {
+            return Ok(Response::new(inline_subtree_roots_stream(
+                cached,
+                request.start_index,
+                request.max_entries,
+            )));
+        }
         let source = SubtreeRootsStream::start(
             self.query_api.clone(),
-            protocol,
+            (epoch, protocol),
             &request,
             self.response_limits.max_subtree_roots,
-            epoch,
+            self.subtree_roots_cache.clone(),
         )
         .await?;
+
+        if source.next_index.is_none() {
+            return Ok(Response::new(Box::pin(stream::iter(source.page.map(Ok)))));
+        }
 
         Ok(Response::new(spawn_response_stream(
             source,
@@ -2607,6 +2621,71 @@ impl<Query: WalletQueryApi> SubtreeRootReads for Query {
     }
 }
 
+struct CachedSubtreeRoots {
+    epoch_id: ChainEpochId,
+    pin: VisibleTipPin,
+    roots: Arc<[lightwalletd::SubtreeRoot]>,
+}
+
+/// Bounded cache of completed subtree roots, keeping at most one epoch per
+/// shielded protocol so stale epochs are evicted automatically on advance or
+/// reorg.
+#[derive(Clone, Default)]
+struct SubtreeRootsCache {
+    entries: Arc<parking_lot::Mutex<HashMap<ShieldedProtocol, CachedSubtreeRoots>>>,
+}
+
+impl SubtreeRootsCache {
+    fn get(
+        &self,
+        epoch: &ChainEpoch,
+        protocol: ShieldedProtocol,
+    ) -> Option<Arc<[lightwalletd::SubtreeRoot]>> {
+        self.entries
+            .lock()
+            .get(&protocol)
+            .filter(|entry| entry.epoch_id == epoch.id && entry.pin == epoch.pin())
+            .map(|entry| Arc::clone(&entry.roots))
+    }
+
+    fn insert(
+        &self,
+        epoch: &ChainEpoch,
+        protocol: ShieldedProtocol,
+        roots: Arc<[lightwalletd::SubtreeRoot]>,
+    ) {
+        self.entries.lock().insert(
+            protocol,
+            CachedSubtreeRoots {
+                epoch_id: epoch.id,
+                pin: epoch.pin(),
+                roots,
+            },
+        );
+    }
+}
+
+fn inline_subtree_roots_stream(
+    roots: Arc<[lightwalletd::SubtreeRoot]>,
+    start_index: u32,
+    max_entries: u32,
+) -> GrpcStream<lightwalletd::SubtreeRoot> {
+    let start = usize::try_from(start_index)
+        .unwrap_or(usize::MAX)
+        .min(roots.len());
+    let available = roots.len().saturating_sub(start);
+    let count = if max_entries == 0 {
+        available
+    } else {
+        usize::try_from(max_entries)
+            .unwrap_or(usize::MAX)
+            .min(available)
+    };
+    Box::pin(stream::iter(
+        (start..start + count).map(move |index| Ok(roots[index].clone())),
+    ))
+}
+
 /// One protocol's subtree roots as of the opening tip, read in bounded pages.
 ///
 /// `start` reads the first page, so argument and retained-history-floor
@@ -2621,6 +2700,11 @@ struct SubtreeRootsStream<QueryApi> {
     remaining: u32,
     page_limit: NonZeroU32,
     page: std::vec::IntoIter<lightwalletd::SubtreeRoot>,
+    cache: SubtreeRootsCache,
+    /// Accumulates all completed roots when a cold request reads from index 0
+    /// through the full completed count, publishing to `cache` only on a clean
+    /// completion.
+    full_collection: Option<(usize, Vec<lightwalletd::SubtreeRoot>)>,
 }
 
 impl<QueryApi> SubtreeRootsStream<QueryApi>
@@ -2629,27 +2713,33 @@ where
 {
     async fn start(
         query_api: QueryApi,
-        protocol: ShieldedProtocol,
+        target: (ChainEpoch, ShieldedProtocol),
         request: &lightwalletd::GetSubtreeRootsArg,
         page_limit: NonZeroU32,
-        epoch: ChainEpoch,
+        cache: SubtreeRootsCache,
     ) -> Result<Self, Status> {
-        let available = epoch
-            .tip_metadata
-            .completed_subtree_count(protocol)
-            .saturating_sub(request.start_index);
+        let (epoch, protocol) = target;
+        let total = epoch.tip_metadata.completed_subtree_count(protocol);
+        let available = total.saturating_sub(request.start_index);
+        let remaining = if request.max_entries == 0 {
+            available
+        } else {
+            request.max_entries.min(available)
+        };
+        let full_collection = (request.start_index == 0 && remaining == total).then(|| {
+            let expected = usize::try_from(total).unwrap_or(0);
+            (expected, Vec::with_capacity(expected))
+        });
         let mut stream = Self {
             query_api,
             protocol,
             epoch,
             next_index: Some(request.start_index),
-            remaining: if request.max_entries == 0 {
-                available
-            } else {
-                request.max_entries.min(available)
-            },
+            remaining,
             page_limit: page_limit.min(MAX_SUBTREE_ROOT_PAGE_SIZE),
             page: Vec::new().into_iter(),
+            cache,
+            full_collection,
         };
         stream.read_next_page().await?;
         Ok(stream)
@@ -2660,6 +2750,12 @@ where
             (self.next_index, NonZeroU32::new(self.remaining))
         else {
             self.next_index = None;
+            if let Some((expected, collected)) = self.full_collection.take()
+                && collected.len() == expected
+            {
+                self.cache
+                    .insert(&self.epoch, self.protocol, Arc::from(collected));
+            }
             return Ok(());
         };
         let page_entries = remaining.min(self.page_limit);
@@ -2682,7 +2778,19 @@ where
         self.next_index = start_index
             .checked_add(received)
             .filter(|_| received >= page_entries.get() && self.remaining > 0);
-        self.page = lightwalletd_subtree_roots(&subtree_roots).into_iter();
+        let page_roots = lightwalletd_subtree_roots(&subtree_roots);
+        if let Some((expected, collected)) = &mut self.full_collection {
+            collected.extend(page_roots.iter().cloned());
+            if self.next_index.is_none() {
+                let completed = std::mem::take(collected);
+                if completed.len() == *expected {
+                    self.cache
+                        .insert(&self.epoch, self.protocol, Arc::from(completed));
+                }
+                self.full_collection = None;
+            }
+        }
+        self.page = page_roots.into_iter();
         Ok(())
     }
 }

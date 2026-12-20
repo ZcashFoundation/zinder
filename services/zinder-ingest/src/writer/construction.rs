@@ -1683,6 +1683,10 @@ impl CanonicalBuildBlockReceiver {
                     }
                     let loader_stop = &self.loader_stop;
                     let receiver = &mut self.receiver;
+                    #[allow(
+                        clippy::disallowed_methods,
+                        reason = "bulk construction runs on a dedicated OS thread outside Tokio workers"
+                    )]
                     self.runtime.block_on(async {
                         tokio::select! {
                             biased;

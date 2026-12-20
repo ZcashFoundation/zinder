@@ -432,6 +432,10 @@ impl<'snapshot> PostgresSpentOutputSource<'snapshot> {
         &self,
         heights: &[BlockHeight],
     ) -> Result<Vec<Option<CanonicalBlockFacts>>, PostgresStoreError> {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "synchronous SpentOutputSource bridge runs on a dedicated OS thread outside Tokio workers"
+        )]
         self.runtime
             .block_on(self.snapshot.block_replay_facts_batch(heights))
     }
@@ -469,6 +473,10 @@ impl SpentOutputSource for PostgresSpentOutputSource<'_> {
         &self,
         transaction_ids: &[TransactionId],
     ) -> Result<Vec<Option<TransactionLocation>>, PostgresStoreError> {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "synchronous SpentOutputSource bridge runs on a dedicated OS thread outside Tokio workers"
+        )]
         self.runtime.block_on(
             self.snapshot
                 .transaction_locations_in_retained_history(transaction_ids),

@@ -820,6 +820,10 @@ impl Drop for TestSchema {
             return;
         };
         if runtime.runtime_flavor() == RuntimeFlavor::MultiThread {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "synchronous Drop test cleanup uses block_in_place on a multi-thread runtime"
+            )]
             let _ = tokio::task::block_in_place(|| runtime.block_on(self.drop_schema()));
         }
     }
@@ -827,6 +831,10 @@ impl Drop for TestSchema {
 
 /// Runs `future` to completion from a synchronous harness method.
 fn block_on<F: Future>(future: F) -> F::Output {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "synchronous test harness helper uses block_in_place on a multi-thread runtime"
+    )]
     tokio::task::block_in_place(|| Handle::current().block_on(future))
 }
 
