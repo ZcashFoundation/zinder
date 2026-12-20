@@ -212,9 +212,25 @@ the fork is deeper than the window, and ingest parks as described next.
 A fork at or below the settled tip is deeper than the window. Ingest then
 parks: it stops following, keeps its control API open, and reports
 `reorg_window_exceeded`. Readers refuse requests with `REORG_WINDOW_EXCEEDED`.
-A parked writer needs an operator. A node whose tip is an older block of the
-store's own chain is behind, not forked, so ingest reports `node_unavailable`
-and waits.
+A parked writer needs an operator.
+
+If the node's tip drops below the store's visible tip, or moves to an older
+block of the store's own chain at or below the settled tip, without serving a
+replacement branch, ingest keeps its canonical fence, withdraws tip
+confirmation, and reports `upstream_tip_regressed` with `local_tip_height` and
+`observed_tip_height` (and `target_height` set to the observed lower height).
+Ingest keeps polling the node instead of parking, so a subsequent rewind to an
+even older canonical block updates `observed_tip_height` without halting, and a
+competing fork below settlement still parks as `reorg_window_exceeded`.
+Wallet-serving readers, Explorer readers, and mempool surfaces refuse traffic
+with `SERVICE_NOT_READY` (`readiness_cause=upstream_tip_regressed`), and open
+mempool streams end with the same typed status. On PostgreSQL, the writer
+persists the regression in `writer_freshness` (`state = AWAITING_REPLACEMENT`
+with `upstream_committed_height < store_metadata.visible_tip_height`) so
+restarted writers and readers keep refusing stale blocks until the node
+confirms the stored tip or the writer commits a replacement branch. A
+transient mid-fetch race where the node stays at or above the stored visible
+tip remains a retryable `upstream_view_changed` error.
 
 A PostgreSQL deployment has no writer control API, so readers learn of the
 fork from the store. Before it releases its lease, the parked writer records

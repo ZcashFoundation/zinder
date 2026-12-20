@@ -2939,6 +2939,7 @@ impl IngestControl for StaticIngestControl {
             freshness: None,
             network_upgrade_schedule_revision: None,
             network_upgrade_schedule_fingerprint: Vec::new(),
+            upstream_tip_regressed: None,
         }))
     }
 

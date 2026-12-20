@@ -221,8 +221,154 @@ async fn check_attestation(
         .await?
         .ok_or_else(|| eyre!("the current writer's attestation stays readable"))?;
     assert_eq!(kept.state, ChainFreshnessState::Current);
+    check_tip_regression(&writer, &reader, &mempool, epoch).await?;
     writer.release_lease().await?;
     check_successor_term(env, roles, epoch, &mempool).await
+}
+
+async fn check_tip_regression(
+    writer: &PostgresCanonicalWriter,
+    reader: &PostgresCanonicalReader,
+    mempool: &zinder_postgres::PostgresMempoolReader,
+    epoch: ChainEpoch,
+) -> Result<()> {
+    let tip = epoch.visible_tip_height;
+    let first_lower = BlockHeight::new(tip.value().saturating_sub(1));
+    let deeper_lower = BlockHeight::new(tip.value().saturating_sub(2));
+    let publisher = writer.writer_freshness_publisher();
+
+    let regressed_at = |observed: BlockHeight| {
+        attestation(
+            ChainFreshnessState::AwaitingReplacement,
+            None,
+            UpstreamHeights {
+                committed_height: Some(observed),
+                estimated_height: None,
+            },
+        )
+    };
+    assert!(
+        publisher
+            .publish(&regressed_at(first_lower), Duration::ZERO)
+            .await?
+    );
+    let (_, fence) = reader.refresh_snapshot().await?;
+    assert_eq!(
+        fence.upstream_tip_regressed,
+        Some(zinder_postgres::PostgresWriterTipRegression {
+            local_tip_height: tip,
+            observed_tip_height: first_lower,
+        })
+    );
+    assert_mempool_regression_immediate(mempool, tip, first_lower).await?;
+
+    // A second rewind moves the observed tip lower monotonically.
+    assert!(
+        publisher
+            .publish(&regressed_at(deeper_lower), Duration::ZERO)
+            .await?
+    );
+    let (_, deeper_fence) = reader.refresh_snapshot().await?;
+    assert_eq!(
+        deeper_fence.upstream_tip_regressed,
+        Some(zinder_postgres::PostgresWriterTipRegression {
+            local_tip_height: tip,
+            observed_tip_height: deeper_lower,
+        })
+    );
+    assert_regression_ignores_disconnected_and_clears_on_current(
+        &publisher,
+        reader,
+        epoch,
+        first_lower,
+    )
+    .await
+}
+
+async fn assert_regression_ignores_disconnected_and_clears_on_current(
+    publisher: &PostgresWriterFreshnessPublisher,
+    reader: &PostgresCanonicalReader,
+    epoch: ChainEpoch,
+    first_lower: BlockHeight,
+) -> Result<()> {
+    let tip = epoch.visible_tip_height;
+    let disconnected = attestation(
+        ChainFreshnessState::Disconnected,
+        None,
+        UpstreamHeights::default(),
+    );
+    assert!(publisher.publish(&disconnected, Duration::ZERO).await?);
+    assert_eq!(
+        reader.refresh_snapshot().await?.1.upstream_tip_regressed,
+        None
+    );
+
+    let regressed = attestation(
+        ChainFreshnessState::AwaitingReplacement,
+        None,
+        UpstreamHeights {
+            committed_height: Some(first_lower),
+            estimated_height: None,
+        },
+    );
+    assert!(publisher.publish(&regressed, Duration::ZERO).await?);
+    assert!(
+        reader
+            .refresh_snapshot()
+            .await?
+            .1
+            .upstream_tip_regressed
+            .is_some()
+    );
+    let current = attestation(
+        ChainFreshnessState::Current,
+        Some(BlockId::new(tip, epoch.visible_tip_hash)),
+        UpstreamHeights {
+            committed_height: Some(tip),
+            estimated_height: None,
+        },
+    );
+    assert!(publisher.publish(&current, Duration::ZERO).await?);
+    assert_eq!(
+        reader.refresh_snapshot().await?.1.upstream_tip_regressed,
+        None
+    );
+    Ok(())
+}
+
+async fn assert_mempool_regression_immediate(
+    mempool: &zinder_postgres::PostgresMempoolReader,
+    tip: BlockHeight,
+    observed: BlockHeight,
+) -> Result<()> {
+    let start = std::time::Instant::now();
+    assert!(matches!(
+        mempool
+            .snapshot_page_waiting_for_tip(
+                std::num::NonZeroU32::MIN,
+                zinder_postgres::DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES,
+            )
+            .await,
+        Err(PostgresStoreError::UpstreamTipRegressed {
+            local_tip_height,
+            observed_tip_height,
+        }) if local_tip_height == tip && observed_tip_height == observed
+    ));
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "mempool read must fail immediately on tip regression without certification wait"
+    );
+    assert!(matches!(
+        mempool
+            .transaction_lookup(zinder_core::TransactionId::from_bytes([0x11; 32]))
+            .await,
+        Err(PostgresStoreError::UpstreamTipRegressed { .. })
+    ));
+    assert!(matches!(
+        mempool.events_after(None, std::num::NonZeroU32::MIN).await,
+        Err(PostgresStoreError::UpstreamTipRegressed { .. })
+    ));
+    Ok(())
 }
 
 /// A writer that takes the lease and publishes nothing, as a release that

@@ -485,6 +485,14 @@ fn pg_admission(
             ))
         };
     }
+    if let Some(regression) = fence.upstream_tip_regressed {
+        // A tip regression without replacement refuses traffic immediately
+        // with no staleness allowance so readers never serve disconnected blocks.
+        return ReadinessState::upstream_tip_regressed(
+            regression.readiness_detail(),
+            visible_height,
+        );
+    }
     if fence
         .upgrade_not_decodable
         .is_some_and(|park| park.tip_unconfirmed)

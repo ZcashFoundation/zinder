@@ -1371,6 +1371,18 @@ across a writer restart or lease takeover. A missing table refuses the open.
 The schema owner grants the writer `SELECT`, `INSERT`, and `UPDATE` on this
 table and grants each reader `SELECT`.
 
+The existing `writer_freshness` table also carries an upstream tip
+regression without a replacement branch across writer and reader restarts,
+using no schema change. When the writer stores
+`state = AWAITING_REPLACEMENT` with
+`upstream_committed_height < store_metadata.visible_tip_height`, readers inspect
+that row without filtering by `lease_term` so restarted writers and readers
+continue refusing disconnected blocks with `upstream_tip_regressed` until the
+node confirms the stored tip or a live append or replacement clears the state
+with `UPDATE` (never `DELETE`). Restricted wallet writer and reader roles
+require `SELECT` on `writer_freshness`. The lease-term-filtered freshness
+attestation used by `ChainView.freshness` is unchanged.
+
 For a missing or empty schema, `zinder migrate apply` creates the tables,
 header, and migration ledger in one transaction. The schema owner then
 [grants access](../runbooks/shared-index.md#grant-access-to-the-index).

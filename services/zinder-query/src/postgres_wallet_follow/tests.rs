@@ -77,6 +77,7 @@ fn active_fence(ep: ChainEpoch) -> PostgresWriterFenceStatus {
         canonical_store_damaged: None,
         upgrade_not_decodable: None,
         reorg_window_exceeded: None,
+        upstream_tip_regressed: None,
     }
 }
 
@@ -432,4 +433,24 @@ fn a_refused_fence_mismatch_carries_no_source_detail() {
         .refusal(1)
         .to_string();
     assert!(!message.contains("canonical source"), "{message}");
+}
+
+#[test]
+fn hard_writer_refusal_reports_upstream_tip_regression() {
+    let regression = zinder_postgres::PostgresWriterTipRegression {
+        local_tip_height: BlockHeight::new(255),
+        observed_tip_height: BlockHeight::new(252),
+    };
+    let mut fence = active_fence(epoch(20, 255));
+    fence.upstream_tip_regressed = Some(regression);
+    let refused = super::hard_writer_refusal(&fence, Some(255));
+    assert_eq!(
+        refused
+            .as_ref()
+            .map(|state| (&state.cause, state.target_height)),
+        Some((
+            &ReadinessCause::upstream_tip_regressed(regression.readiness_detail()),
+            Some(252)
+        ))
+    );
 }

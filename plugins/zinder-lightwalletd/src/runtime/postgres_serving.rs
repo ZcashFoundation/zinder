@@ -1543,6 +1543,171 @@ mod tests {
         checked.and(stopped)
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires a disposable PostgreSQL database"]
+    async fn postgres_upstream_tip_regression_refuses_listener_and_ends_stream_across_restart()
+    -> eyre::Result<()> {
+        let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+        let schema = format!("zpg_tip_regressed_{}", std::process::id());
+        let pool = zinder_postgres::PostgresPoolConfig::new(url.clone().into(), &schema);
+        let segments = tempfile::tempdir()?;
+        let blobs: Arc<dyn zinder_segment_store::SegmentBlobStore> = Arc::new(
+            zinder_segment_store::FsSegmentBlobStore::open(segments.path())?,
+        );
+        let schedule = zinder_testkit::sample_regtest_upgrade_activations();
+        let writer = build_slot_store(
+            zinder_postgres::PostgresWriterConfig::new(
+                pool.clone(),
+                Arc::clone(&blobs),
+                "tip-regressed",
+            ),
+            &schedule,
+        )
+        .await?;
+        let tip = writer.event_fence().visible_tip();
+        let mut mempool = writer.open_mempool_writer().await?;
+        mempool
+            .replace_snapshot(
+                &[fixture_mempool_entry(writer.visible_epoch(), 7)?],
+                &[],
+                UnixTimestampMillis::now(),
+                tip,
+            )
+            .await?;
+        let node = peer_health_node(&schedule, tip)?;
+        let config = halt_listener_config(&url, &schema, segments.path(), &node.url())?;
+        let reader_cfg = PostgresReaderConfig::new(pool, blobs, schedule.network());
+        let checked = check_tip_regression_at_the_listener(&config, &reader_cfg, &writer).await;
+        drop(mempool);
+        let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+        let driver = tokio::spawn(conn);
+        client
+            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await?;
+        driver.abort();
+        checked
+    }
+
+    async fn check_tip_regression_at_the_listener(
+        config: &LightwalletdConfig,
+        reader_cfg: &PostgresReaderConfig,
+        writer: &zinder_postgres::PostgresCanonicalWriter,
+    ) -> eyre::Result<()> {
+        let mut listener = Box::pin(HaltListener::serve(config, reader_cfg)).await?;
+        let checked = check_tip_regression_before_restart(&mut listener, writer).await;
+        let stopped = listener.shut_down().await;
+        checked.and(stopped)?;
+
+        let mut restarted = Box::pin(HaltListener::serve(config, reader_cfg)).await?;
+        let restart_check = check_tip_regression_after_restart(&mut restarted, writer).await;
+        let stopped_restart = restarted.shut_down().await;
+        restart_check.and(stopped_restart)
+    }
+
+    async fn check_tip_regression_before_restart(
+        listener: &mut HaltListener,
+        writer: &zinder_postgres::PostgresCanonicalWriter,
+    ) -> eyre::Result<()> {
+        let tip = writer.event_fence().visible_tip();
+        let observed = zinder_core::BlockHeight::new(tip.height.value().saturating_sub(1));
+        let expected = zinder_proto::v1::ops::UpstreamTipRegressedDetail {
+            local_tip_height: tip.height.value(),
+            observed_tip_height: observed.value(),
+        };
+        listener.stored_block().await?;
+        let mut stream = listener.mempool_stream().await?;
+
+        publish_test_freshness(
+            writer,
+            zinder_core::ChainFreshnessState::Disconnected,
+            None,
+            None,
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        listener.stored_block().await?;
+
+        publish_test_freshness(
+            writer,
+            zinder_core::ChainFreshnessState::AwaitingReplacement,
+            None,
+            Some(observed),
+        )
+        .await?;
+        assert_tip_regressed(&listener.await_refusal().await?, expected)?;
+        assert_tip_regressed(&mempool_stream_end(&mut stream).await?, expected)?;
+        Ok(())
+    }
+
+    async fn check_tip_regression_after_restart(
+        restarted: &mut HaltListener,
+        writer: &zinder_postgres::PostgresCanonicalWriter,
+    ) -> eyre::Result<()> {
+        let tip = writer.event_fence().visible_tip();
+        let observed = tip.height.value().saturating_sub(1);
+        let expected = zinder_proto::v1::ops::UpstreamTipRegressedDetail {
+            local_tip_height: tip.height.value(),
+            observed_tip_height: observed,
+        };
+        let err = restarted
+            .stored_block()
+            .await
+            .err()
+            .ok_or_else(|| eyre::eyre!("restarted listener served stale block"))?;
+        assert_tip_regressed(&err, expected)?;
+
+        publish_test_freshness(
+            writer,
+            zinder_core::ChainFreshnessState::Current,
+            Some(tip),
+            Some(tip.height),
+        )
+        .await?;
+        restarted.await_admission_any_refusal().await?;
+        let _reopened = restarted.mempool_stream().await?;
+        Ok(())
+    }
+
+    async fn publish_test_freshness(
+        writer: &zinder_postgres::PostgresCanonicalWriter,
+        state: zinder_core::ChainFreshnessState,
+        confirmed_block: Option<BlockId>,
+        committed_height: Option<zinder_core::BlockHeight>,
+    ) -> eyre::Result<()> {
+        writer
+            .writer_freshness_publisher()
+            .publish(
+                &zinder_core::ChainFreshness::observed(
+                    state,
+                    std::time::SystemTime::now(),
+                    Duration::ZERO,
+                    confirmed_block,
+                    zinder_core::UpstreamHeights {
+                        committed_height,
+                        estimated_height: None,
+                    },
+                ),
+                Duration::ZERO,
+            )
+            .await?;
+        Ok(())
+    }
+
+    fn assert_tip_regressed(
+        status: &tonic::Status,
+        expected: zinder_proto::v1::ops::UpstreamTipRegressedDetail,
+    ) -> eyre::Result<()> {
+        eyre::ensure!(
+            status.code() == tonic::Code::Unavailable,
+            "expected UNAVAILABLE, got {status:?}"
+        );
+        eyre::ensure!(
+            zinder_proto::wire::upstream_tip_regressed_refusal(status) == Some(expected),
+            "expected upstream_tip_regressed={expected:?}, got {status:?}"
+        );
+        Ok(())
+    }
+
     /// Light-wallet serving configuration for a store in `schema`, served
     /// with the node at `node_url`.
     fn halt_listener_config(
@@ -1719,6 +1884,18 @@ mod tests {
                 eyre::ensure!(
                     Instant::now() < deadline,
                     "the listener kept refusing after the writer cleared its halt"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Ok(())
+        }
+
+        async fn await_admission_any_refusal(&mut self) -> eyre::Result<()> {
+            let deadline = Instant::now() + HALT_REFRESH_DEADLINE;
+            while self.stored_block().await.is_err() {
+                eyre::ensure!(
+                    Instant::now() < deadline,
+                    "the listener kept refusing after recovery"
                 );
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }

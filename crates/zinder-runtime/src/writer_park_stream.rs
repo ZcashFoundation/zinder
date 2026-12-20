@@ -438,4 +438,43 @@ mod tests {
         );
         Ok(())
     }
+
+    #[tokio::test]
+    async fn an_open_mempool_stream_ends_with_upstream_tip_regressed() -> TestOutcome {
+        let regression = zinder_proto::v1::ops::UpstreamTipRegressedDetail {
+            local_tip_height: 255,
+            observed_tip_height: 252,
+        };
+        let readiness = Readiness::new(ReadinessState::ready(Some(255)));
+        let mut native = open_mempool_events(&readiness);
+        let compat_open: ServerStream<u32> =
+            Box::pin(stream::iter([Ok(10)]).chain(stream::pending()));
+        let mut compat = WriterParkWatch::new(
+            Some(&readiness),
+            WalletRpcMetricsLayer::Lightwalletd,
+            "GetMempoolStream",
+        )
+        .guard(compat_open);
+
+        assert_eq!(native.next().await.transpose()?, Some(1));
+        assert_eq!(compat.next().await.transpose()?, Some(10));
+
+        readiness.set(ReadinessState::upstream_tip_regressed(
+            regression,
+            Some(255),
+        ));
+        for guarded in [&mut native, &mut compat] {
+            let refusal = tokio::time::timeout(Duration::from_secs(5), guarded.next())
+                .await?
+                .and_then(Result::err)
+                .ok_or("the mempool stream kept serving after tip regression")?;
+            assert_eq!(refusal.code(), Code::Unavailable);
+            assert_eq!(
+                zinder_proto::wire::upstream_tip_regressed_refusal(&refusal),
+                Some(regression)
+            );
+            assert!(guarded.next().await.is_none());
+        }
+        Ok(())
+    }
 }

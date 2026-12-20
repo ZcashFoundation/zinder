@@ -332,6 +332,7 @@ impl IngestControl for IngestControlFixtureService {
             network_upgrade_schedule_revision: schedule.map(|(revision, _)| revision),
             network_upgrade_schedule_fingerprint: schedule
                 .map_or_else(Vec::new, |(_, fingerprint)| fingerprint.to_vec()),
+            upstream_tip_regressed: None,
         }))
     }
 

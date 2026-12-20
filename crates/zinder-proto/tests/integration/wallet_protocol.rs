@@ -1750,6 +1750,7 @@ fn writer_status_response_round_trips_through_prost() -> eyre::Result<()> {
         freshness: None,
         network_upgrade_schedule_revision: Some(7),
         network_upgrade_schedule_fingerprint: vec![7; 32],
+        upstream_tip_regressed: None,
     };
     let decoded_response = round_trip(&response)?;
 
@@ -1834,6 +1835,7 @@ fn canonical_writer_status_admitted_schedule_round_trips_through_prost() -> eyre
         tip_unconfirmed: false,
         canonical_store_damaged: None,
         upgrade_not_decodable: None,
+        upstream_tip_regressed: None,
     };
     let schedule = round_trip(&response)?
         .network_upgrade_schedule
@@ -1866,6 +1868,7 @@ fn writer_phase_enum_round_trips_each_variant() -> eyre::Result<()> {
             freshness: None,
             network_upgrade_schedule_revision: None,
             network_upgrade_schedule_fingerprint: Vec::new(),
+            upstream_tip_regressed: None,
         };
         let decoded = round_trip(&response)?;
         assert_eq!(decoded.phase(), phase, "phase round-trip failed: {phase:?}");
@@ -1890,6 +1893,7 @@ fn parked_writer_status_round_trips_its_reorg_halt_without_a_chain_view() -> eyr
         freshness: None,
         network_upgrade_schedule_revision: None,
         network_upgrade_schedule_fingerprint: Vec::new(),
+        upstream_tip_regressed: None,
     };
     let decoded = round_trip(&response)?;
     assert_eq!(decoded.chain_view, None);
@@ -1933,6 +1937,7 @@ fn parked_canonical_writer_status_round_trips_its_reorg_halt_with_the_frozen_fen
         tip_unconfirmed: true,
         canonical_store_damaged: None,
         upgrade_not_decodable: None,
+        upstream_tip_regressed: None,
     };
     let decoded = round_trip(&response)?;
     assert_eq!(decoded.reorg_window_exceeded, Some(halt));
@@ -1959,6 +1964,7 @@ fn canonical_writer_status_round_trips_an_unconfirmed_tip() -> eyre::Result<()> 
         tip_unconfirmed: true,
         canonical_store_damaged: None,
         upgrade_not_decodable: None,
+        upstream_tip_regressed: None,
     };
     let decoded = round_trip(&response)?;
     assert!(decoded.tip_unconfirmed);
@@ -1993,6 +1999,7 @@ fn canonical_writer_status_round_trips_store_damage_beside_the_fence() -> eyre::
         tip_unconfirmed: false,
         canonical_store_damaged: Some(damage),
         upgrade_not_decodable: None,
+        upstream_tip_regressed: None,
     };
     let decoded = round_trip(&response)?;
     assert_eq!(decoded, response);
@@ -2783,6 +2790,7 @@ fn canonical_writer_status_round_trips_an_undecodable_upgrade_beside_the_fence()
         tip_unconfirmed: false,
         canonical_store_damaged: None,
         upgrade_not_decodable: Some(park),
+        upstream_tip_regressed: None,
     };
     let decoded = round_trip(&response)?;
     assert_eq!(decoded, response);
@@ -2793,6 +2801,70 @@ fn canonical_writer_status_round_trips_an_undecodable_upgrade_beside_the_fence()
         ..decoded
     };
     assert_eq!(round_trip(&legacy)?.upgrade_not_decodable, None);
+    Ok(())
+}
+
+#[test]
+fn canonical_writer_status_and_readiness_report_round_trip_upstream_tip_regression()
+-> eyre::Result<()> {
+    let regression = ops::UpstreamTipRegressedDetail {
+        local_tip_height: 255,
+        observed_tip_height: 252,
+    };
+    let canonical_status = ingest::CanonicalWriterStatusResponse {
+        network_name: "zcash-regtest".to_owned(),
+        fence: Some(ingest::CanonicalWriterFence {
+            chain_epoch_id: 7,
+            event_sequence: 7,
+            visible_tip_height: 255,
+            ..ingest::CanonicalWriterFence::default()
+        }),
+        oldest_retained_event_sequence: 1,
+        network_upgrade_schedule: None,
+        reorg_window_exceeded: None,
+        tip_unconfirmed: true,
+        canonical_store_damaged: None,
+        upgrade_not_decodable: None,
+        upstream_tip_regressed: Some(regression),
+    };
+    let decoded_canonical = round_trip(&canonical_status)?;
+    assert_eq!(decoded_canonical, canonical_status);
+    let legacy_canonical = ingest::CanonicalWriterStatusResponse {
+        upstream_tip_regressed: None,
+        ..decoded_canonical
+    };
+    assert_eq!(round_trip(&legacy_canonical)?.upstream_tip_regressed, None);
+
+    let writer_status = ingest::WriterStatusResponse {
+        network_name: "zcash-regtest".to_owned(),
+        upstream_tip_regressed: Some(regression),
+        ..ingest::WriterStatusResponse::default()
+    };
+    assert_eq!(round_trip(&writer_status)?, writer_status);
+
+    let report = ops::ReadinessReport {
+        cause: ops::ReadinessCause::UpstreamTipRegressed as i32,
+        current_height: Some(255),
+        target_height: Some(252),
+        detail: Some(ops::ReadinessCauseDetail {
+            payload: Some(ops::readiness_cause_detail::Payload::UpstreamTipRegressed(
+                regression,
+            )),
+        }),
+        materialized_view_identities: Vec::new(),
+        degraded: Vec::new(),
+        served_epoch_age_seconds: None,
+        active_node: None,
+    };
+    assert_eq!(round_trip(&report)?, report);
+    assert_eq!(
+        ops::ReadinessCause::try_from(24)?,
+        ops::ReadinessCause::UpstreamTipRegressed
+    );
+    assert_eq!(
+        ops::ReadinessCause::UpstreamTipRegressed.as_str_name(),
+        "READINESS_CAUSE_UPSTREAM_TIP_REGRESSED"
+    );
     Ok(())
 }
 

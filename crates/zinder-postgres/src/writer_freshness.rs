@@ -11,9 +11,9 @@ use std::{
 
 use parking_lot::Mutex;
 
-use tokio_postgres::types::Type;
+use tokio_postgres::{Transaction, types::Type};
 use zinder_core::{
-    BlockHash, BlockHeight, BlockId, ChainFreshness, Network,
+    BlockHash, BlockHeight, BlockId, ChainFreshness, ChainFreshnessState, Network,
     NetworkUpgradeActivationsFingerprintVersion, UpstreamHeights,
 };
 use zinder_proto::wire::{decode_chain_freshness_state, encode_chain_freshness_state};
@@ -61,7 +61,13 @@ impl PostgresWriterFreshnessPublisher {
                 confirmed_hash = EXCLUDED.confirmed_hash,
                 upstream_committed_height = EXCLUDED.upstream_committed_height,
                 upstream_estimated_height = EXCLUDED.upstream_estimated_height,
-                lease_term = EXCLUDED.lease_term, observed_at = EXCLUDED.observed_at
+                lease_term = EXCLUDED.lease_term,
+                observed_at = CASE
+                    WHEN previous.state IS DISTINCT FROM EXCLUDED.state
+                      OR previous.upstream_committed_height IS DISTINCT FROM EXCLUDED.upstream_committed_height
+                    THEN GREATEST(EXCLUDED.observed_at, previous.observed_at + interval '1 microsecond')
+                    ELSE EXCLUDED.observed_at
+                END
              WHERE previous.lease_term <= EXCLUDED.lease_term"
         );
         let state =
@@ -128,6 +134,167 @@ pub struct PostgresWriterAttestation {
     pub network_upgrade_schedule_revision: u64,
     /// Current-version fingerprint of that schedule's activation table.
     pub network_upgrade_schedule_fingerprint: [u8; 32],
+}
+
+/// A PostgreSQL canonical writer's observation that the upstream node tip
+/// regressed below the store's visible tip without a replacement branch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PostgresWriterTipRegression {
+    /// Stored visible tip height that the node no longer serves.
+    pub local_tip_height: BlockHeight,
+    /// Lower tip height most recently reported by the node.
+    pub observed_tip_height: BlockHeight,
+}
+
+impl PostgresWriterTipRegression {
+    /// Returns the readiness detail a reader publishes for this regression.
+    #[must_use]
+    pub const fn readiness_detail(self) -> zinder_proto::v1::ops::UpstreamTipRegressedDetail {
+        zinder_proto::v1::ops::UpstreamTipRegressedDetail {
+            local_tip_height: self.local_tip_height.value(),
+            observed_tip_height: self.observed_tip_height.value(),
+        }
+    }
+}
+
+/// Raw `writer_freshness` fields needed to detect tip regressions across lease terms.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct RawWriterFreshness {
+    pub(crate) state: Option<i16>,
+    pub(crate) upstream_committed_height: Option<i64>,
+    pub(crate) lease_term: i64,
+    pub(crate) observed_at_us: i64,
+}
+
+/// The tip regression state as a reader observed it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ObservedTipRegression {
+    pub(crate) epoch_id: u64,
+    pub(crate) lease_term: i64,
+    pub(crate) observed_at_us: i64,
+    pub(crate) regression: Option<PostgresWriterTipRegression>,
+}
+
+impl ObservedTipRegression {
+    /// Keeps the later of two observations of one store so a lagging standby
+    /// cannot clear a regression recorded at a higher epoch, lease term, or timestamp.
+    #[must_use]
+    pub(crate) fn newer(self, observed: Self) -> Self {
+        let current_key = (self.epoch_id, self.lease_term, self.observed_at_us);
+        let observed_key = (
+            observed.epoch_id,
+            observed.lease_term,
+            observed.observed_at_us,
+        );
+        match observed_key.cmp(&current_key) {
+            std::cmp::Ordering::Greater => observed,
+            std::cmp::Ordering::Equal => Self {
+                regression: self.regression.or(observed.regression),
+                ..self
+            },
+            std::cmp::Ordering::Less => self,
+        }
+    }
+
+    /// Returns the regression a reader reports after observing `current`, with
+    /// `self` the newest record it has seen, `current` included.
+    #[must_use]
+    pub(crate) fn reported_with(self, current: Self) -> Option<PostgresWriterTipRegression> {
+        self.regression.or(current.regression)
+    }
+}
+
+pub(crate) fn decode_tip_regression(
+    state: Option<i16>,
+    upstream_committed_height: Option<i64>,
+    visible_tip_height: BlockHeight,
+) -> Result<Option<PostgresWriterTipRegression>, PostgresStoreError> {
+    let Some(state) = state else {
+        return Ok(None);
+    };
+    if decode_chain_freshness_state(i32::from(state)) != ChainFreshnessState::AwaitingReplacement {
+        return Ok(None);
+    }
+    let Some(observed_raw) = upstream_committed_height else {
+        return Ok(None);
+    };
+    let observed_tip_height = BlockHeight::new(i64_to_u32(
+        observed_raw,
+        ArtifactFamily::BlockHeader,
+        "writer_freshness.upstream_committed_height",
+    )?);
+    if observed_tip_height < visible_tip_height {
+        Ok(Some(PostgresWriterTipRegression {
+            local_tip_height: visible_tip_height,
+            observed_tip_height,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(crate) fn decode_observed_tip_regression(
+    raw: RawWriterFreshness,
+    epoch_id: u64,
+    visible_tip_height: BlockHeight,
+) -> Result<ObservedTipRegression, PostgresStoreError> {
+    let regression =
+        decode_tip_regression(raw.state, raw.upstream_committed_height, visible_tip_height)?;
+    Ok(ObservedTipRegression {
+        epoch_id,
+        lease_term: raw.lease_term,
+        observed_at_us: raw.observed_at_us,
+        regression,
+    })
+}
+
+/// Reads raw `writer_freshness` without filtering by lease term so a
+/// restarted writer or reader still observes a regression from an earlier term.
+pub(crate) async fn read_raw_writer_freshness(
+    txn: &Transaction<'_>,
+    schema: &str,
+) -> Result<RawWriterFreshness, PostgresStoreError> {
+    let sql = format!(
+        "SELECT state, upstream_committed_height, lease_term,
+                ROUND(EXTRACT(EPOCH FROM observed_at) * 1000000)::INT8
+           FROM {schema}.writer_freshness WHERE id = 1"
+    );
+    let Some(row) = txn.query_typed_opt(&sql, &[]).await.map_err(|err| {
+        PostgresStoreError::sql("reading writer_freshness regression state", &err)
+    })?
+    else {
+        return Ok(RawWriterFreshness::default());
+    };
+    Ok(RawWriterFreshness {
+        state: Some(row.get(0)),
+        upstream_committed_height: row.get(1),
+        lease_term: row.get(2),
+        observed_at_us: row.get(3),
+    })
+}
+
+/// Clears a stored tip regression inside a committing append or replacement
+/// transaction using `UPDATE` so writers without `DELETE` privilege succeed.
+pub(crate) async fn clear_tip_regression_in_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+) -> Result<(), PostgresStoreError> {
+    let unknown = i16::try_from(encode_chain_freshness_state(ChainFreshnessState::Unknown) as i32)
+        .map_err(|_| PostgresStoreError::Config {
+            reason: "chain freshness state does not fit INT2".to_owned(),
+        })?;
+    let awaiting = i16::try_from(encode_chain_freshness_state(
+        ChainFreshnessState::AwaitingReplacement,
+    ) as i32)
+    .map_err(|_| PostgresStoreError::Config {
+        reason: "chain freshness state does not fit INT2".to_owned(),
+    })?;
+    let sql =
+        format!("UPDATE {schema}.writer_freshness SET state = $1 WHERE id = 1 AND state = $2");
+    txn.execute_typed(&sql, &[(&unknown, Type::INT2), (&awaiting, Type::INT2)])
+        .await
+        .map_err(|err| PostgresStoreError::sql("clearing writer_freshness tip regression", &err))?;
+    Ok(())
 }
 
 /// Reads the attestation of the current lease term's writer, with the
@@ -419,6 +586,91 @@ mod tests {
             activations
                 .fingerprint(NetworkUpgradeActivationsFingerprintVersion::CURRENT)
                 .as_bytes()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn observed_tip_regression_tracks_newest_epoch_term_and_timestamp() {
+        let reg = PostgresWriterTipRegression {
+            local_tip_height: BlockHeight::new(255),
+            observed_tip_height: BlockHeight::new(252),
+        };
+        let first = ObservedTipRegression {
+            epoch_id: 10,
+            lease_term: 1,
+            observed_at_us: 100,
+            regression: Some(reg),
+        };
+        let stale_standby = ObservedTipRegression {
+            epoch_id: 10,
+            lease_term: 1,
+            observed_at_us: 50,
+            regression: None,
+        };
+        assert_eq!(first.newer(stale_standby), first);
+        assert_eq!(first.reported_with(stale_standby), Some(reg));
+
+        let same_key_with_regression = ObservedTipRegression {
+            epoch_id: 10,
+            lease_term: 1,
+            observed_at_us: 100,
+            regression: None,
+        };
+        assert_eq!(same_key_with_regression.newer(first), first);
+        assert_eq!(same_key_with_regression.reported_with(first), Some(reg));
+
+        let cleared_later = ObservedTipRegression {
+            epoch_id: 10,
+            lease_term: 1,
+            observed_at_us: 200,
+            regression: None,
+        };
+        assert_eq!(first.newer(cleared_later), cleared_later);
+        assert_eq!(cleared_later.reported_with(first), Some(reg));
+
+        let cleared_new_epoch = ObservedTipRegression {
+            epoch_id: 11,
+            lease_term: 1,
+            observed_at_us: 100,
+            regression: None,
+        };
+        assert_eq!(first.newer(cleared_new_epoch), cleared_new_epoch);
+        assert_eq!(cleared_new_epoch.reported_with(cleared_new_epoch), None);
+    }
+
+    #[test]
+    fn decode_tip_regression_requires_awaiting_replacement_below_visible_tip()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let awaiting = i16::try_from(encode_chain_freshness_state(
+            ChainFreshnessState::AwaitingReplacement,
+        ) as i32)?;
+        let current =
+            i16::try_from(encode_chain_freshness_state(ChainFreshnessState::Current) as i32)?;
+        let disconnected =
+            i16::try_from(encode_chain_freshness_state(ChainFreshnessState::Disconnected) as i32)?;
+        assert_eq!(
+            decode_tip_regression(Some(awaiting), Some(252), BlockHeight::new(255))?,
+            Some(PostgresWriterTipRegression {
+                local_tip_height: BlockHeight::new(255),
+                observed_tip_height: BlockHeight::new(252),
+            })
+        );
+        assert_eq!(
+            decode_tip_regression(Some(awaiting), Some(255), BlockHeight::new(255))?,
+            None
+        );
+        assert_eq!(
+            decode_tip_regression(Some(current), Some(252), BlockHeight::new(255))?,
+            None
+        );
+        assert_eq!(
+            decode_tip_regression(Some(disconnected), Some(252), BlockHeight::new(255))?,
+            None
+        );
+        assert_eq!(
+            decode_tip_regression(None, None, BlockHeight::new(255))?,
+            None
         );
         Ok(())
     }

@@ -4,7 +4,7 @@ use std::{future::Future, num::NonZeroU32, sync::Arc, time::Duration};
 
 use tokio::{sync::Mutex, time::Instant};
 use tokio_postgres::types::Type;
-use zinder_core::{ChainEpochId, MempoolEntry, Network, TransactionId};
+use zinder_core::{BlockHeight, ChainEpochId, MempoolEntry, Network, TransactionId};
 use zinder_store::{
     ArtifactFamily, MempoolEventEnvelope, MempoolEventPosition, SnapshotPageCursorAnchor,
     StreamCursorError, StreamCursorTokenV1, decode_mempool_entry,
@@ -16,7 +16,7 @@ use crate::canonical_admission::{
     ReaderAdmission, admit_reader_in_txn, store_admission_lock_sql, store_admits_sql,
 };
 use crate::connection::PostgresClientPool;
-use crate::encoding::{i64_to_u64, slice_to_array32, u64_to_i64};
+use crate::encoding::{i64_to_u32, i64_to_u64, slice_to_array32, u64_to_i64};
 use crate::reader::ready_store_generation;
 use crate::schema::validate_schema_name;
 
@@ -331,7 +331,7 @@ impl PostgresMempoolReader {
                     CASE WHEN pending.position < $2
                               AND (pending.position = 1 OR pending.bytes_through <= $8)
                          THEN pending.entry_bytes END,
-                    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+                    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
              FROM state CROSS JOIN LATERAL (
                  SELECT transaction_id, entry_bytes,
                         ROW_NUMBER() OVER page AS position,
@@ -599,8 +599,8 @@ impl PostgresMempoolReader {
     /// Reads current live mempool heartbeat metadata if active, or `Ok(None)` when expired/absent.
     pub async fn live_heartbeat_age(&self) -> Result<Option<Duration>, PostgresStoreError> {
         match self.read_live_state("probing mempool heartbeat").await {
-            Ok(state) => Ok(Some(Duration::from_millis(state.age_ms))),
-            Err(PostgresStoreError::MempoolUnavailable) => Ok(None),
+            Ok(state) if state.alive => Ok(Some(Duration::from_millis(state.age_ms))),
+            Ok(_) | Err(PostgresStoreError::MempoolUnavailable) => Ok(None),
             Err(err) => Err(err),
         }
     }
@@ -637,7 +637,10 @@ impl PostgresMempoolReader {
             .await?;
         let row = rows.first().ok_or(PostgresStoreError::MempoolUnavailable)?;
         let expected_net = zinder_core::wire::encode_zinder_native_chain_name(self.network);
-        if decode_live_mempool_state(row, expected_net, 0)?.certified {
+        let state = decode_live_mempool_state(row, expected_net, 0)?;
+        state.require_no_tip_regression()?;
+        state.require_alive()?;
+        if state.certified {
             return Ok(None);
         }
         let uncertified_ms: i64 = row.get("uncertified_ms");
@@ -650,9 +653,12 @@ impl PostgresMempoolReader {
     /// Fails closed with [`PostgresStoreError::MempoolUnavailable`] when the
     /// writer's heartbeat has expired.
     pub async fn latest_event_sequence(&self) -> Result<u64, PostgresStoreError> {
-        self.read_live_state("reading postgres mempool live tail")
-            .await
-            .map(|state| state.latest_sequence)
+        let state = self
+            .read_live_state("reading postgres mempool live tail")
+            .await?;
+        state.require_no_tip_regression()?;
+        state.require_alive()?;
+        Ok(state.latest_sequence)
     }
 
     async fn read_live_state(
@@ -826,7 +832,9 @@ impl TipCertificationWait {
 struct LiveMempoolState {
     visible_epoch_id: ChainEpochId,
     snapshot_epoch: u64,
+    alive: bool,
     certified: bool,
+    upstream_tip_regressed: Option<crate::PostgresWriterTipRegression>,
     latest_sequence: u64,
     oldest_retained_sequence: u64,
     /// Time since the writer last renewed or changed its state.
@@ -840,7 +848,28 @@ impl LiveMempoolState {
         (self.snapshot_epoch, self.latest_sequence)
     }
 
+    const fn require_no_tip_regression(&self) -> Result<(), PostgresStoreError> {
+        if let Some(regression) = self.upstream_tip_regressed {
+            Err(PostgresStoreError::UpstreamTipRegressed {
+                local_tip_height: regression.local_tip_height,
+                observed_tip_height: regression.observed_tip_height,
+            })
+        } else {
+            Ok(())
+        }
+    }
+
+    const fn require_alive(&self) -> Result<(), PostgresStoreError> {
+        if self.alive {
+            Ok(())
+        } else {
+            Err(PostgresStoreError::MempoolUnavailable)
+        }
+    }
+
     fn require_snapshot(&self, continuation: Option<(u64, u64)>) -> Result<(), PostgresStoreError> {
+        self.require_no_tip_regression()?;
+        self.require_alive()?;
         if let Some((snapshot_epoch, as_of_sequence)) = continuation
             && (!self.certified
                 || snapshot_epoch != self.snapshot_epoch
@@ -907,9 +936,13 @@ fn live_mempool_state_sql(schema: &str, network: Network, key_param: usize) -> S
                 GREATEST(0.0, EXTRACT(EPOCH FROM (clock_timestamp() \
                     - CASE WHEN m.snapshot_certified_term = m.writer_term \
                         THEN m.snapshot_certified_at ELSE m.updated_at END)) * 1000.0)::FLOAT8 \
-                    AS certified_age_ms \
+                    AS certified_age_ms, \
+                s.visible_tip_height, \
+                w.state AS freshness_state, \
+                w.upstream_committed_height AS freshness_upstream_committed_height \
          FROM {schema}.store_metadata s \
          LEFT JOIN {schema}.mempool_writer_state m ON m.id = 1 \
+         LEFT JOIN {schema}.writer_freshness w ON w.id = 1 \
          WHERE s.id = 1 AND s.ready \
            AND s.cursor_auth_key = ${key_param} AND s.canonical_identity = ${generation_param} \
            AND {}",
@@ -950,17 +983,44 @@ fn decode_live_mempool_state(
     expected_net: &str,
     offset: usize,
 ) -> Result<LiveMempoolState, PostgresStoreError> {
-    let stored_net: &str = row
-        .get::<_, Option<&str>>(offset + 2)
-        .ok_or(PostgresStoreError::MempoolUnavailable)?;
-    if stored_net != expected_net {
+    let Some(visible_tip_raw) = row.get::<_, Option<i64>>(offset + 10) else {
+        return Err(PostgresStoreError::MempoolUnavailable);
+    };
+    let visible_tip_height = BlockHeight::new(i64_to_u32(
+        visible_tip_raw,
+        ArtifactFamily::BlockHeader,
+        "visible_tip_height",
+    )?);
+    let upstream_tip_regressed = crate::writer_freshness::decode_tip_regression(
+        row.get(offset + 11),
+        row.get(offset + 12),
+        visible_tip_height,
+    )?;
+    let stored_net: Option<&str> = row.get(offset + 2);
+    if let Some(stored_net) = stored_net
+        && stored_net != expected_net
+    {
         return Err(PostgresStoreError::admission(format!(
             "mempool_writer_state network '{stored_net}' != expected '{expected_net}'"
         )));
     }
-    let alive: bool = row.get(offset + 3);
-    if !alive {
+    let alive = stored_net.is_some() && row.get::<_, Option<bool>>(offset + 3).unwrap_or(false);
+    let Some(epoch_i64) = row.get::<_, Option<i64>>(offset + 5) else {
         return Err(PostgresStoreError::MempoolUnavailable);
+    };
+    let epoch_raw = i64_to_u64(epoch_i64, ArtifactFamily::BlockHeader, "visible_epoch_id")?;
+    if !alive {
+        return Ok(LiveMempoolState {
+            visible_epoch_id: ChainEpochId::new(epoch_raw),
+            snapshot_epoch: 0,
+            alive: false,
+            certified: false,
+            upstream_tip_regressed,
+            latest_sequence: 0,
+            oldest_retained_sequence: 0,
+            age_ms: 0,
+            certified_age_ms: 0,
+        });
     }
     let latest_sequence = i64_to_u64(
         row.get(offset),
@@ -972,11 +1032,6 @@ fn decode_live_mempool_state(
         ArtifactFamily::MempoolEvent,
         "oldest_retained_sequence",
     )?;
-    let epoch_raw = i64_to_u64(
-        row.get(offset + 5),
-        ArtifactFamily::BlockHeader,
-        "visible_epoch_id",
-    )?;
     Ok(LiveMempoolState {
         visible_epoch_id: ChainEpochId::new(epoch_raw),
         snapshot_epoch: i64_to_u64(
@@ -984,7 +1039,9 @@ fn decode_live_mempool_state(
             ArtifactFamily::MempoolEvent,
             "snapshot_epoch",
         )?,
+        alive: true,
         certified: row.get(offset + 7),
+        upstream_tip_regressed,
         latest_sequence,
         oldest_retained_sequence,
         age_ms: age_millis(row.get(offset + 4)),

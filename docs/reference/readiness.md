@@ -257,6 +257,7 @@ admit traffic. `upgrade_not_decodable` still refuses the
 | `schema_mismatch` | Refused | A store's identity or schema differs from what the binary expects. A PostgreSQL wallet-serving query also reports it, and exits, when its wallet projection can never pair with the canonical store: the stores name different networks or replay contracts, or the wallet's ready source differs from the canonical store at the same epoch on three consecutive polls, as when the wallet was built from another canonical lineage. | Run a binary that matches the store, or rebuild the store. See [Recovery](../architecture/service-operations.md#recovery). After an in-place canonical store replacement, restart the reader; see [Canonical store replacement](#canonical-store-replacement). |
 | `reorg_window_exceeded` | Refused | Ingest refused a reorg deeper than its reorg window and stopped following. Detail: `depth`, `configured`, and `covered`. | Look for a replaced, resynced, or misbehaving node. Confirm the correct chain, then rebuild the stores; see [Recovery](../architecture/service-operations.md#recovery). Restarting ingest parks it again. |
 | `upgrade_not_decodable` | Admitted, except tip calls | Ingest reached a block this Zinder release cannot decode: the node activated a consensus branch the release does not support, or the block carries a transaction format or bundle the release does not decode. Ingest holds its store at the last block below the first block it cannot decode, and readers keep serving the chain below that block. Detail: `height` of the first block ingest cannot decode, `consensus_branch_id` that the node's upgrade table activates there, and `transaction_version` when the decoder refused a transaction format, a bundle, or a post-quantum output format and scheme. A `consensus_branch_id` this release decodes, NU8, with `transaction_version` 7 means a version 7 encoding this release does not decode. | Upgrade Zinder to a release that supports the upgrade; see [Upgrading the node](../runbooks/upgrading-the-node.md#when-zinder-cannot-decode-a-new-upgrade). |
+| `upstream_tip_regressed` | Refused | The upstream node's tip dropped below the store's visible tip, or moved to an older block of the store's own chain at or below settlement, without serving a replacement branch. Detail: `local_tip_height` and `observed_tip_height`. `target_height` carries `observed_tip_height`. | Inspect the node for invalidated blocks or missing peers, then reconsider the block or let the node serve a replacement branch. |
 | `wallet_transition_limit_exceeded` | Refused | The projector parked because its next wallet update needs more memory than `wallet_projector.follow.max_transition_logical_bytes` allows. Detail: `required_bytes`, `configured_bytes`. | Restart the projector with a larger limit, as in [Wallet transition exceeds its logical-byte limit](../runbooks/deploying-single-volume.md#wallet-transition-exceeds-its-logical-byte-limit). It resumes without a rebuild. |
 | `replica_lagging` | Refused | A reader's copy of a store is more chain epochs behind the writer than allowed. Detail: `lag_chain_epochs`. | Check the writer and projector, then disk and CPU pressure. |
 | `serving_pair_stale` | Admitted | A RocksDB reader keeps serving the last attested chain view after a failed refresh, or a PostgreSQL reader is within its writer-lease staleness ceiling. Reports `lag_chain_epochs` and `staleness_seconds`. | Check why refreshes fail or ingest stopped renewing its lease. |
@@ -370,9 +371,11 @@ checkpoint coverage is reported separately in
   ([service operations](../architecture/service-operations.md#route-each-wallet-connection-to-one-reader)).
 - **Immediate withdrawal:** `canonical_store_damaged` withdraws on the first
   writer status reporting damage (no staleness allowance) and stays stopped
-  through status outages; `canonical_tip_unconfirmed`, `reorg_window_exceeded`,
-  `storage_unavailable`, and `schema_mismatch` fail closed immediately (new
-  calls return `UNAVAILABLE`/`SERVICE_NOT_READY` with `readiness_cause`).
+  through status outages; `upstream_tip_regressed`, `canonical_tip_unconfirmed`,
+  `reorg_window_exceeded`, `storage_unavailable`, and `schema_mismatch` fail
+  closed immediately (new calls return `UNAVAILABLE`/`SERVICE_NOT_READY` with
+  `readiness_cause`, and `upstream_tip_regressed` also ends open mempool
+  streams).
   `upgrade_not_decodable` keeps serving the held view except for tip calls
   ([Upgrade not decodable](#upgrade-not-decodable)); if the node reorganized
   onto an undecodable branch, `canonical_tip_unconfirmed` takes over.
@@ -386,7 +389,7 @@ Refusing dependency causes appear under `degraded` without withdrawing traffic
 | --- | --- | --- |
 | `node_source` | Broadcast, `GetStandardFee` (wallet mode), cold tx bytes, and light-wallet forwarded reads | `node_unavailable`, `upstream_not_ready`, or `node_capability_missing`. |
 | `ingest_control` | Mempool reads and unmined tx lookups | RocksDB: control failure, node outage, or `upstream_not_ready`. PostgreSQL: missing/expired writer lease past staleness ceiling (`writer_status_unavailable`) or unavailable mempool heartbeat (`ingest_control_unavailable`; native `ChainIndex` checks the lease alone). |
-| `wallet_query_tip` | Cipherscan adapter routes | `ChainIndex` refuses with `canonical_tip_unconfirmed`. |
+| `wallet_query_tip` | Cipherscan adapter routes | `ChainIndex` refuses with `upstream_tip_regressed` or `canonical_tip_unconfirmed`. |
 | `materialized_view_catchup` | Explorer view-backed methods | View catch-up failed or exceeded 100 ms (`schema_mismatch` or `storage_unavailable`). |
 
 See [Node source boundary](../architecture/node-source-boundary.md#capabilities)

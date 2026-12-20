@@ -334,6 +334,7 @@ fn lifecycle_writer_status(store: &RocksDbCanonicalStore) -> CanonicalWriterStat
         tip_unconfirmed: false,
         canonical_store_damaged: None,
         upgrade_not_decodable: None,
+        upstream_tip_regressed: None,
     }
 }
 
