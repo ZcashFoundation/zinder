@@ -132,16 +132,14 @@ impl PostgresTestEnv {
     }
 
     fn reader_config(&self, network: Network, require_raw_blobs: bool) -> PostgresReaderConfig {
-        PostgresReaderConfig {
-            pool: self.read_pool_config(),
-            blob_store: Arc::clone(&self.blob_store),
-            expected_network: network,
-            require_raw_blobs,
-            min_reorg_window_blocks: 1,
-            required_history_from: None,
-            require_complete_subtree_root_prefix: false,
-            index_cache_entries: 64,
-        }
+        let mut config = PostgresReaderConfig::new(
+            self.read_pool_config(),
+            Arc::clone(&self.blob_store),
+            network,
+        );
+        config.require_raw_blobs = require_raw_blobs;
+        config.index_cache_entries = 64;
+        config
     }
 
     /// Returns the direct `PostgreSQL` URL with `statement_timeout` set for
@@ -5245,6 +5243,10 @@ async fn reader_refresh_requires_readmission_after_store_rebuilds() -> Result<()
     client
         .batch_execute(&format!("UPDATE {meta} SET ready = FALSE"))
         .await?;
+    tokio::time::sleep(
+        zinder_postgres::DEFAULT_PIN_VALIDATION_COALESCE_WINDOW + Duration::from_millis(10),
+    )
+    .await;
     assert_snapshot_reads_invalidated(&opening).await;
     assert!(matches!(
         reader.refresh_snapshot().await,
@@ -5256,6 +5258,10 @@ async fn reader_refresh_requires_readmission_after_store_rebuilds() -> Result<()
 
     for (tip, salt) in [(8, 21), (8, 22), (6, 23), (10, 24)] {
         let _ = rebuild_catalog_fixture(&env, tip, salt, 1, CURSOR_AUTH_KEY).await?;
+        tokio::time::sleep(
+            zinder_postgres::DEFAULT_PIN_VALIDATION_COALESCE_WINDOW + Duration::from_millis(10),
+        )
+        .await;
         assert_snapshot_reads_invalidated(&opening).await;
         assert!(matches!(
             reader.refresh_snapshot().await,

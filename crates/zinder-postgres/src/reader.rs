@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use tokio_postgres::types::{ToSql, Type};
@@ -61,12 +62,12 @@ use crate::reader_archive::{
     search_displaced_roots_page,
 };
 use crate::reader_segments::{
-    EncodedRangeAccumulator, PlannedEncodedSection, RangeTier, ReplayBlockCommitments,
-    SegmentIndexCache, SegmentReadTarget, SettledSegmentDescriptor, count_range_blocks_loaded,
-    encode_live_compact_block, read_settled_block_blob, read_settled_commitments,
-    read_settled_compact_blocks_bounded, read_settled_compact_blocks_section,
-    read_settled_encoded_compact_block, read_settled_replay_facts_section,
-    read_settled_tx_blobs_for_segment,
+    DEFAULT_SETTLED_RANGE_CACHE_BYTES, EncodedRangeAccumulator, PlannedEncodedSection, RangeTier,
+    ReplayBlockCommitments, SegmentIndexCache, SegmentReadTarget, SettledSegmentDescriptor,
+    count_range_blocks_loaded, encode_live_compact_block, read_settled_block_blob,
+    read_settled_commitments, read_settled_compact_blocks_bounded,
+    read_settled_compact_blocks_section, read_settled_encoded_compact_block,
+    read_settled_replay_facts_section, read_settled_tx_blobs_for_segment,
 };
 use crate::reorg_halt::{ObservedReorgHalt, PostgresWriterReorgHalt, read_observed_reorg_halt};
 use crate::schema::{CANONICAL_SCHEMA_FORMAT_VERSION_U16, validate_schema_name};
@@ -82,6 +83,28 @@ use zinder_store::schema_admission::AdmittedSchema;
 mod light_client_proofs;
 
 const DEFAULT_SEGMENT_INDEX_CACHE_ENTRIES: usize = usize::MAX;
+/// Default coalescing window (`100 ms`) for pinned `validate_pin()` checks on
+/// historical settled ranges.
+pub const DEFAULT_PIN_VALIDATION_COALESCE_WINDOW: Duration = Duration::from_millis(100);
+const MAX_COALESCED_PIN_ENTRIES: usize = 64;
+
+/// Controls how compact-block range reads verify a snapshot's pinned tip before
+/// serving immutable historical settled segments.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PinCheckPolicy {
+    /// Unpinned read against the reader's current published snapshot.
+    ///
+    /// Ranges completely covered by `self.catalog.historical_plan(range)` skip
+    /// per-chunk SQL `validate_pin()` checks because settled historical
+    /// segments are immutable and content-addressed.
+    CurrentSnapshot,
+    /// Explicitly epoch-pinned read.
+    ///
+    /// Verifies that the pinned epoch remains canonical, coalescing concurrent
+    /// checks across a bounded singleflight window while failing closed on
+    /// retired or unseen epochs.
+    PinnedEpoch,
+}
 
 /// Configuration for opening [`PostgresCanonicalReader`].
 #[derive(Clone, Debug)]
@@ -112,6 +135,15 @@ pub struct PostgresReaderConfig {
     ///
     /// Defaults to no entry ceiling. A value of zero retains one entry per kind.
     pub index_cache_entries: usize,
+    /// Byte budget for the `1 MiB` page-aligned settled segment cache.
+    ///
+    /// Defaults to [`DEFAULT_SETTLED_RANGE_CACHE_BYTES`] (`256 MiB`).
+    pub settled_range_cache_bytes: usize,
+    /// Bounded coalescing window for pinned `validate_pin()` checks on
+    /// historical settled ranges.
+    ///
+    /// Defaults to [`DEFAULT_PIN_VALIDATION_COALESCE_WINDOW`] (`100 ms`).
+    pub pin_validation_coalesce_window: Duration,
 }
 
 impl PostgresReaderConfig {
@@ -131,6 +163,8 @@ impl PostgresReaderConfig {
             required_history_from: None,
             require_complete_subtree_root_prefix: false,
             index_cache_entries: DEFAULT_SEGMENT_INDEX_CACHE_ENTRIES,
+            settled_range_cache_bytes: DEFAULT_SETTLED_RANGE_CACHE_BYTES,
+            pin_validation_coalesce_window: DEFAULT_PIN_VALIDATION_COALESCE_WINDOW,
         }
     }
 }
@@ -344,10 +378,113 @@ impl SettledSegmentCatalog {
     }
 }
 
+type PinValidationKey = (u64, BlockId);
+type PinFlightMap =
+    Arc<parking_lot::Mutex<HashMap<PinValidationKey, Arc<tokio::sync::OnceCell<()>>>>>;
+
+struct PinFlightGuard {
+    flights: PinFlightMap,
+    key: PinValidationKey,
+}
+
+impl Drop for PinFlightGuard {
+    fn drop(&mut self) {
+        let mut flights = self.flights.lock();
+        if flights
+            .get(&self.key)
+            .is_some_and(|cell| Arc::strong_count(cell) == 1)
+        {
+            let _ = flights.remove(&self.key);
+        }
+    }
+}
+
+struct PinValidationCoalescer {
+    window: Duration,
+    verified_at: parking_lot::Mutex<HashMap<PinValidationKey, tokio::time::Instant>>,
+    flights: PinFlightMap,
+}
+
+impl PinValidationCoalescer {
+    fn new(window: Duration) -> Self {
+        Self {
+            window,
+            verified_at: parking_lot::Mutex::new(HashMap::new()),
+            flights: Arc::default(),
+        }
+    }
+
+    fn is_fresh(&self, key: PinValidationKey) -> bool {
+        if self.window.is_zero() {
+            return false;
+        }
+        self.verified_at
+            .lock()
+            .get(&key)
+            .is_some_and(|verified| verified.elapsed() < self.window)
+    }
+
+    fn record_valid(&self, key: PinValidationKey) {
+        if self.window.is_zero() {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        let mut verified = self.verified_at.lock();
+        if verified.len() >= MAX_COALESCED_PIN_ENTRIES && !verified.contains_key(&key) {
+            verified.retain(|_, ts| ts.elapsed() < self.window);
+            if verified.len() >= MAX_COALESCED_PIN_ENTRIES {
+                verified.clear();
+            }
+        }
+        let _ = verified.insert(key, now);
+    }
+
+    fn invalidate(&self, key: PinValidationKey) {
+        let _ = self.verified_at.lock().remove(&key);
+    }
+
+    async fn check<F>(
+        &self,
+        key: PinValidationKey,
+        probe: impl FnOnce() -> F,
+    ) -> Result<(), PostgresStoreError>
+    where
+        F: Future<Output = Result<(), PostgresStoreError>>,
+    {
+        if self.is_fresh(key) {
+            return Ok(());
+        }
+        let _guard = PinFlightGuard {
+            flights: Arc::clone(&self.flights),
+            key,
+        };
+        let cell = Arc::clone(self.flights.lock().entry(key).or_default());
+        let outcome = cell
+            .get_or_try_init(|| async {
+                if self.is_fresh(key) {
+                    return Ok(());
+                }
+                match probe().await {
+                    Ok(()) => {
+                        self.record_valid(key);
+                        Ok(())
+                    }
+                    Err(err) => {
+                        self.invalidate(key);
+                        Err(err)
+                    }
+                }
+            })
+            .await;
+        outcome.copied()
+    }
+}
+
 struct PostgresCanonicalShared {
     pool: PostgresClientPool,
     blob_store: Arc<dyn SegmentBlobStore>,
     index_cache: Arc<SegmentIndexCache>,
+    pin_coalescer: PinValidationCoalescer,
     warmed_segment: Arc<tokio::sync::Mutex<Option<(u64, i64)>>>,
     catalog: tokio::sync::Mutex<Arc<SettledSegmentCatalog>>,
     network: Network,
@@ -491,7 +628,11 @@ impl PostgresCanonicalReader {
         let shared = Arc::new(PostgresCanonicalShared {
             pool,
             blob_store: config.blob_store,
-            index_cache: Arc::new(SegmentIndexCache::new(config.index_cache_entries)),
+            index_cache: Arc::new(SegmentIndexCache::new(
+                config.index_cache_entries,
+                config.settled_range_cache_bytes,
+            )),
+            pin_coalescer: PinValidationCoalescer::new(config.pin_validation_coalesce_window),
             warmed_segment: Arc::default(),
             catalog: tokio::sync::Mutex::new(Arc::clone(&init.catalog)),
             network: config.expected_network,
@@ -1046,6 +1187,25 @@ impl PostgresCanonicalSnapshot {
         order: HeightOrder,
         max_bytes: usize,
     ) -> Result<Vec<CompactBlock>, PostgresStoreError> {
+        self.compact_blocks_in_range_up_to_with_policy(
+            range,
+            order,
+            max_bytes,
+            PinCheckPolicy::PinnedEpoch,
+        )
+        .await
+    }
+
+    /// Reads lossless `CompactBlock` rows in `range` in `order` bounded by
+    /// `max_bytes`, applying `pin_policy` when a chunk lies completely within
+    /// immutable historical settled segments.
+    pub async fn compact_blocks_in_range_up_to_with_policy(
+        &self,
+        range: BlockHeightRange,
+        order: HeightOrder,
+        max_bytes: usize,
+        pin_policy: PinCheckPolicy,
+    ) -> Result<Vec<CompactBlock>, PostgresStoreError> {
         self.shared.pool.check_admission()?;
         if range.start > range.end {
             return Ok(Vec::new());
@@ -1061,7 +1221,7 @@ impl PostgresCanonicalSnapshot {
                 include_proto: false,
             };
             let (_, plan, _) = self
-                .load_compact_read_plan(CompactReadTarget::Range(request))
+                .load_compact_read_plan(CompactReadTarget::Range(request), pin_policy)
                 .await?;
             let (settled_read_end, ..) = plan;
             remaining = request.deferred_after(settled_read_end);
@@ -1144,6 +1304,23 @@ impl PostgresCanonicalSnapshot {
         request: EncodedCompactBlockRangeRequest,
         cancel: Option<&AtomicBool>,
     ) -> Result<Option<EncodedCompactBlockRange>, PostgresStoreError> {
+        self.encoded_compact_block_range_up_to_with_policy(
+            request,
+            PinCheckPolicy::PinnedEpoch,
+            cancel,
+        )
+        .await
+    }
+
+    /// Reads bounded canonical wire-encoded blocks or batched frames across
+    /// settled segments and live tail, applying `pin_policy` when a chunk lies
+    /// completely within immutable historical settled segments.
+    pub async fn encoded_compact_block_range_up_to_with_policy(
+        &self,
+        request: EncodedCompactBlockRangeRequest,
+        pin_policy: PinCheckPolicy,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<EncodedCompactBlockRange>, PostgresStoreError> {
         self.shared.pool.check_admission()?;
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return Err(PostgresStoreError::Cancelled);
@@ -1163,7 +1340,7 @@ impl PostgresCanonicalSnapshot {
                 include_proto: true,
             };
             let (_, (settled_read_end, descriptors, live_rows), _) = self
-                .load_compact_read_plan(CompactReadTarget::Range(page))
+                .load_compact_read_plan(CompactReadTarget::Range(page), pin_policy)
                 .await?;
             acc.begin_plan(settled_read_end);
             let plan = EncodedStreamPlan {
@@ -1684,7 +1861,7 @@ impl PostgresCanonicalSnapshot {
         cancel: Option<&AtomicBool>,
     ) -> Result<(Vec<ReplayBlockCommitments>, BlockHeaderArtifact), PostgresStoreError> {
         let (_, (settled_read_end, descriptors, live_rows), header) = self
-            .load_compact_read_plan(CompactReadTarget::Replay(span))
+            .load_compact_read_plan(CompactReadTarget::Replay(span), PinCheckPolicy::PinnedEpoch)
             .await?;
         let header = header.ok_or_else(|| {
             PostgresStoreError::tree_state_unavailable(format!(
@@ -2429,7 +2606,12 @@ impl PostgresCanonicalSnapshot {
         let rows = self
             .read_typed_admitted(operation, &sql, &all_params, cancel)
             .await?;
-        verify_observed_pin(rows.first(), &self.snapshot_pin(), schema)?;
+        if let Err(err) = verify_observed_pin(rows.first(), &self.snapshot_pin(), schema) {
+            self.shared
+                .pin_coalescer
+                .invalidate(self.pin_validation_key());
+            return Err(err);
+        }
         Ok(rows)
     }
 
@@ -2565,8 +2747,9 @@ impl PostgresCanonicalSnapshot {
                 return Ok(CompactPoint::Live(cached));
             }
         }
-        let (height, (settled_read_end, descriptors, live_rows), _) =
-            self.load_compact_read_plan(target).await?;
+        let (height, (settled_read_end, descriptors, live_rows), _) = self
+            .load_compact_read_plan(target, PinCheckPolicy::PinnedEpoch)
+            .await?;
         let Some(height) = height else {
             return Ok(CompactPoint::Absent);
         };
@@ -2653,16 +2836,31 @@ impl PostgresCanonicalSnapshot {
         Ok(())
     }
 
+    const fn pin_validation_key(&self) -> PinValidationKey {
+        (self.chain_epoch.id.value(), self.pinned_tip())
+    }
+
+    async fn validate_pin_coalesced(&self) -> Result<(), PostgresStoreError> {
+        self.shared.pool.check_admission()?;
+        self.shared
+            .pin_coalescer
+            .check(self.pin_validation_key(), || self.validate_pin())
+            .await
+    }
+
     async fn load_compact_read_plan(
         &self,
         target: CompactReadTarget,
+        pin_policy: PinCheckPolicy,
     ) -> Result<PlannedCompactRead, PostgresStoreError> {
         // A later catalog can only extend this immutable prefix. Keep the newest
         // segment on the SQL path because it may still overlap the live tail.
         if let CompactReadTarget::Range(CompactRangePage { range, .. }) = target
             && let Some(plan) = self.catalog.historical_plan(range)
         {
-            self.validate_pin().await?;
+            if matches!(pin_policy, PinCheckPolicy::PinnedEpoch) {
+                self.validate_pin_coalesced().await?;
+            }
             return Ok((Some(range.start), plan, None));
         }
         self.query_compact_read_plan(target).await
@@ -6141,7 +6339,7 @@ mod tests {
     }
 
     /// The admission of a store at the 1.x baseline.
-    fn baseline_admission() -> eyre::Result<AdmittedSchema> {
+    pub(super) fn baseline_admission() -> eyre::Result<AdmittedSchema> {
         use zinder_store::schema_admission::{
             AdmissionContext, AdmissionRole, Disposition, SchemaVersion, StoreContents,
             StoreHeader, StoreIdentity, StoreObservation,
@@ -6655,5 +6853,452 @@ mod tests {
                 ));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pin_policy_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use secrecy::SecretString;
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+    use zinder_canonical_facts::{
+        CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigestBuilder,
+        CanonicalBlockFactsSequenceDigestVersion,
+    };
+    use zinder_core::{BlockHeaderArtifact, CompactBlock, CompactChainMetadata};
+    use zinder_segment_store::{FsSegmentBlobStore, SegmentBlobError};
+    use zinder_segments::ShieldedProjectionSelection;
+    use zinder_store::EncodedCompactBlockOutput;
+
+    use super::*;
+    use crate::segment_sealer::{
+        SealBatchParams, SettledSegmentBlock, seal_settled_segments, upload_sealed_bundles,
+    };
+
+    #[derive(Debug)]
+    struct CountingStore {
+        inner: Arc<dyn SegmentBlobStore>,
+        range_reads: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl SegmentBlobStore for CountingStore {
+        async fn put(
+            &self,
+            key: SegmentBlobKey,
+            content: bytes::Bytes,
+        ) -> Result<(), SegmentBlobError> {
+            self.inner.put(key, content).await
+        }
+
+        async fn head(&self, key: SegmentBlobKey) -> Result<Option<u64>, SegmentBlobError> {
+            self.inner.head(key).await
+        }
+
+        async fn read_range(
+            &self,
+            key: SegmentBlobKey,
+            expected_len: u64,
+            offset: u64,
+            len: usize,
+        ) -> Result<bytes::Bytes, SegmentBlobError> {
+            self.range_reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.read_range(key, expected_len, offset, len).await
+        }
+
+        async fn verify(
+            &self,
+            key: SegmentBlobKey,
+            expected_len: u64,
+        ) -> Result<(), SegmentBlobError> {
+            self.inner.verify(key, expected_len).await
+        }
+
+        async fn usage(
+            &self,
+        ) -> Result<Option<zinder_segment_store::SegmentBlobStoreUsage>, SegmentBlobError> {
+            self.inner.usage().await
+        }
+    }
+
+    fn synthetic_hash(height: u32) -> BlockHash {
+        let mut bytes = [0x42; 32];
+        bytes[..4].copy_from_slice(&height.to_le_bytes());
+        BlockHash::from_bytes(bytes)
+    }
+
+    fn block_fixture(height: u32) -> SettledSegmentBlock {
+        let block_id = BlockId::new(BlockHeight::new(height), synthetic_hash(height));
+        let prev_hash = if height == 1 {
+            Network::ZcashRegtest.genesis_hash()
+        } else {
+            synthetic_hash(height - 1)
+        };
+        let block_time = 1_700_000_000 + height;
+        let compact_block = CompactBlock::empty(
+            block_id,
+            prev_hash,
+            block_time,
+            CompactChainMetadata {
+                sapling_commitment_tree_size: 0,
+                orchard_commitment_tree_size: 0,
+                ironwood_commitment_tree_size: 0,
+            },
+        );
+        let header = BlockHeaderArtifact::new(
+            block_id.height,
+            block_id.hash,
+            prev_hash,
+            [0x11; 32],
+            [0x22; 32],
+            i64::from(block_time),
+            0,
+            [0x33; 32],
+            0,
+            0,
+        );
+        let facts = CanonicalBlockFacts {
+            block_header: header,
+            serialized_bytes_digest:
+                zinder_canonical_facts::SerializedBytesDigest::from_serialized_bytes(&[1, 2]),
+            transactions: vec![],
+        };
+        SettledSegmentBlock {
+            block_digest: facts.digest(CanonicalBlockFactsDigestVersion::CURRENT),
+            facts,
+            compact_block,
+            raw_block_bytes: None,
+            raw_tx_slices: None,
+        }
+    }
+
+    fn descriptor_from_bundle(
+        bundle: &crate::segment_sealer::SealedSegmentBundle,
+    ) -> SettledSegmentDescriptor {
+        SettledSegmentDescriptor {
+            start_height: bundle.start_height,
+            end_height: bundle.end_block.height,
+            end_hash: bundle.end_block.hash,
+            modules_mask: bundle.modules_mask,
+            shielded_content_key: bundle.shielded.key,
+            shielded_file_sha256: bundle.shielded.file_sha256,
+            shielded_index_sha256: bundle.shielded.index_sha256,
+            shielded_byte_len: bundle.shielded.byte_len,
+            supplement_content_key: Some(bundle.supplement.key),
+            supplement_file_sha256: Some(bundle.supplement.file_sha256),
+            supplement_index_sha256: Some(bundle.supplement.index_sha256),
+            supplement_byte_len: Some(bundle.supplement.byte_len),
+            raw_block_content_key: None,
+            raw_block_file_sha256: None,
+            raw_block_index_sha256: None,
+            raw_block_byte_len: None,
+        }
+    }
+
+    fn test_pool(pg_port: u16) -> eyre::Result<PostgresClientPool> {
+        let mut pool_cfg = PostgresPoolConfig::new(
+            SecretString::from(format!("postgres://zinder@127.0.0.1:{pg_port}/zinder")),
+            "zinder_canonical",
+        );
+        pool_cfg.ssl_mode = crate::PostgresSslMode::Disable;
+        pool_cfg.connect_timeout = Duration::from_millis(200);
+        pool_cfg.acquire_timeout = Duration::from_millis(200);
+        pool_cfg.statement_timeout = Duration::from_millis(200);
+        Ok(PostgresClientPool::new(pool_cfg)?)
+    }
+
+    fn build_test_snapshot(
+        blob_store: Arc<dyn SegmentBlobStore>,
+        descriptors: Vec<SettledSegmentDescriptor>,
+        pg_port: u16,
+    ) -> eyre::Result<PostgresCanonicalSnapshot> {
+        let header_admission = super::tests::baseline_admission()?;
+        let tip_height = BlockHeight::new(2);
+        let tip_hash = synthetic_hash(2);
+        let epoch = ChainEpoch {
+            id: ChainEpochId::new(1),
+            network: Network::ZcashRegtest,
+            visible_tip_height: tip_height,
+            visible_tip_hash: tip_hash,
+            settled_tip_height: tip_height,
+            settled_tip_hash: tip_hash,
+            artifact_schema_version: ArtifactSchemaVersion::new(1),
+            tip_metadata: ChainTipMetadata::empty(),
+            created_at: UnixTimestampMillis::new(1_700_000_000_000),
+        };
+        let catalog = Arc::new(SettledSegmentCatalog {
+            epoch_id: 1,
+            sealed_tip: 2,
+            cache_id: 1,
+            descriptors: Arc::from(descriptors),
+        });
+        let shared = Arc::new(PostgresCanonicalShared {
+            pool: test_pool(pg_port)?,
+            blob_store,
+            index_cache: Arc::new(SegmentIndexCache::new(
+                64,
+                DEFAULT_SETTLED_RANGE_CACHE_BYTES,
+            )),
+            pin_coalescer: PinValidationCoalescer::new(DEFAULT_PIN_VALIDATION_COALESCE_WINDOW),
+            warmed_segment: Arc::default(),
+            catalog: tokio::sync::Mutex::new(Arc::clone(&catalog)),
+            network: Network::ZcashRegtest,
+            require_raw_blobs: false,
+            cursor_auth_key: [0x55; 32],
+            admission: Arc::new(StoreAdmission {
+                generation: Arc::from("test-gen"),
+                wal_lsn: "0/1".to_owned(),
+                reorg_window_blocks: 1,
+            }),
+            verification: parking_lot::Mutex::new(ObservedVerification::default()),
+            reorg_halt: parking_lot::Mutex::new(ObservedReorgHalt::default()),
+            header_admission: parking_lot::Mutex::new(header_admission),
+        });
+        let predecessor = CommitmentTreeCheckpoint::new(
+            BlockId::new(BlockHeight::new(0), Network::ZcashRegtest.genesis_hash()),
+            1_700_000_000,
+            zinder_core::CommitmentTreeFrontiers::default(),
+        );
+        Ok(PostgresCanonicalSnapshot {
+            shared,
+            catalog,
+            raw_blob_retention: RawBlobRetention::None,
+            reorg_window_blocks: 1,
+            light_client_proofs: false,
+            history_bounds: CanonicalHistoryBounds::complete(),
+            history_predecessor: Arc::new(predecessor),
+            history_predecessor_digest: [0; 32],
+            chain_epoch: epoch,
+            event_fence: CanonicalEventFence::new(
+                CANONICAL_SCHEMA_FORMAT_VERSION_U16,
+                epoch.id,
+                1,
+                BlockId::new(tip_height, tip_hash),
+                CanonicalBlockFactsSequenceDigestBuilder::new(
+                    CanonicalBlockFactsSequenceDigestVersion::V1,
+                )
+                .finish(),
+            ),
+            oldest_retained_event_sequence: 1,
+            activation_schedule: None,
+            header_admission,
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pin_validation_coalescer_coalesces_concurrent_and_windowed_calls() -> eyre::Result<()>
+    {
+        let coalescer = PinValidationCoalescer::new(DEFAULT_PIN_VALIDATION_COALESCE_WINDOW);
+        let key: PinValidationKey = (7, BlockId::new(BlockHeight::new(100), synthetic_hash(100)));
+        let probes = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        let (p1, e1, r1) = (
+            Arc::clone(&probes),
+            Arc::clone(&entered),
+            Arc::clone(&release),
+        );
+        let first = coalescer.check(key, move || async move {
+            p1.fetch_add(1, Ordering::Relaxed);
+            e1.notify_one();
+            r1.notified().await;
+            Ok(())
+        });
+        let (p2, e2, r2) = (
+            Arc::clone(&probes),
+            Arc::clone(&entered),
+            Arc::clone(&release),
+        );
+        let second = async {
+            e2.notified().await;
+            let fut = coalescer.check(key, move || async move {
+                p2.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            });
+            tokio::pin!(fut);
+            let _ = tokio::time::timeout(Duration::from_millis(1), &mut fut).await;
+            r2.notify_one();
+            fut.await
+        };
+        let ((), ()) = tokio::try_join!(first, second)?;
+        assert_eq!(probes.load(Ordering::Relaxed), 1);
+
+        coalescer
+            .check(key, || async {
+                probes.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            })
+            .await?;
+        assert_eq!(probes.load(Ordering::Relaxed), 1);
+
+        coalescer.invalidate(key);
+        coalescer
+            .check(key, || async {
+                probes.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            })
+            .await?;
+        assert_eq!(probes.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pin_validation_coalescer_fails_closed_after_window_on_retired_and_unseen_epochs()
+    -> eyre::Result<()> {
+        let coalescer = PinValidationCoalescer::new(DEFAULT_PIN_VALIDATION_COALESCE_WINDOW);
+        let key: PinValidationKey = (7, BlockId::new(BlockHeight::new(100), synthetic_hash(100)));
+        let probes = AtomicUsize::new(0);
+
+        coalescer
+            .check(key, || async {
+                probes.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            })
+            .await?;
+        tokio::time::advance(DEFAULT_PIN_VALIDATION_COALESCE_WINDOW).await;
+
+        let retired = coalescer
+            .check(key, || async {
+                probes.fetch_add(1, Ordering::Relaxed);
+                Err(PostgresStoreError::SnapshotInvalidated {
+                    epoch_id: 7,
+                    reason: PostgresSnapshotInvalidation::TipReplaced {
+                        pinned_height: BlockHeight::new(100),
+                    },
+                })
+            })
+            .await;
+        assert!(matches!(
+            retired,
+            Err(PostgresStoreError::SnapshotInvalidated { .. })
+        ));
+        assert_eq!(probes.load(Ordering::Relaxed), 2);
+
+        let unseen = coalescer
+            .check(key, || async {
+                probes.fetch_add(1, Ordering::Relaxed);
+                Err(PostgresStoreError::StoreNotReady {
+                    schema: "zinder_canonical".to_owned(),
+                })
+            })
+            .await;
+        assert!(matches!(
+            unseen,
+            Err(PostgresStoreError::StoreNotReady { .. })
+        ));
+        assert_eq!(probes.load(Ordering::Relaxed), 3);
+        Ok(())
+    }
+
+    async fn seal_two_historical_segments(
+        backing: &Arc<dyn SegmentBlobStore>,
+    ) -> eyre::Result<Vec<SettledSegmentDescriptor>> {
+        let initial_seq = CanonicalBlockFactsSequenceDigestBuilder::new(
+            CanonicalBlockFactsSequenceDigestVersion::V1,
+        )
+        .finish();
+        let (bundles, _) = seal_settled_segments(
+            SealBatchParams {
+                network: Network::ZcashRegtest,
+                raw_blob_retention: RawBlobRetention::None,
+                segment_blocks: 1,
+                max_segment_bytes: 16 * 1024 * 1024,
+                preceding_sequence_digest: initial_seq,
+            },
+            vec![block_fixture(1), block_fixture(2)],
+        )
+        .await?;
+        assert_eq!(bundles.len(), 2);
+        upload_sealed_bundles(backing, &bundles).await?;
+        Ok(bundles.iter().map(descriptor_from_bundle).collect())
+    }
+
+    #[tokio::test]
+    async fn unpinned_historical_settled_range_executes_zero_sql_statements() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let backing: Arc<dyn SegmentBlobStore> = Arc::new(FsSegmentBlobStore::open(dir.path())?);
+        let descriptors = seal_two_historical_segments(&backing).await?;
+        let counting_blobs = Arc::new(CountingStore {
+            inner: backing,
+            range_reads: AtomicUsize::new(0),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let pg_port = listener.local_addr()?.port();
+        let sql_attempts = Arc::new(AtomicUsize::new(0));
+        let sql_attempts_bg = Arc::clone(&sql_attempts);
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                sql_attempts_bg.fetch_add(1, Ordering::Relaxed);
+                drop(stream);
+            }
+        });
+
+        let snapshot = build_test_snapshot(
+            Arc::clone(&counting_blobs) as Arc<dyn SegmentBlobStore>,
+            descriptors,
+            pg_port,
+        )?;
+        let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(1));
+        let request = EncodedCompactBlockRangeRequest {
+            range,
+            order: HeightOrder::Ascending,
+            selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
+            include_transparent: false,
+            include_pq_transparent: false,
+            output: EncodedCompactBlockOutput::Blocks,
+            max_bytes: usize::MAX,
+            enforce_wire_fee_limit: false,
+        };
+
+        let first = snapshot
+            .encoded_compact_block_range_up_to_with_policy(
+                request,
+                PinCheckPolicy::CurrentSnapshot,
+                None,
+            )
+            .await?
+            .ok_or_else(|| eyre::eyre!("expected historical encoded range"))?;
+        assert_eq!(first.block_count, 1);
+        assert_eq!(sql_attempts.load(Ordering::Relaxed), 0);
+
+        counting_blobs.range_reads.store(0, Ordering::Relaxed);
+        let second = snapshot
+            .encoded_compact_block_range_up_to_with_policy(
+                request,
+                PinCheckPolicy::CurrentSnapshot,
+                None,
+            )
+            .await?
+            .ok_or_else(|| eyre::eyre!("expected cached historical encoded range"))?;
+        assert_eq!(second.block_count, 1);
+        assert_eq!(sql_attempts.load(Ordering::Relaxed), 0);
+        assert_eq!(counting_blobs.range_reads.load(Ordering::Relaxed), 0);
+
+        let decoded = snapshot
+            .compact_blocks_in_range_up_to_with_policy(
+                range,
+                HeightOrder::Ascending,
+                usize::MAX,
+                PinCheckPolicy::CurrentSnapshot,
+            )
+            .await?;
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(sql_attempts.load(Ordering::Relaxed), 0);
+
+        let pinned_outcome = snapshot
+            .encoded_compact_block_range_up_to_with_policy(
+                request,
+                PinCheckPolicy::PinnedEpoch,
+                None,
+            )
+            .await;
+        assert!(pinned_outcome.is_err());
+        assert!(sql_attempts.load(Ordering::Relaxed) >= 1);
+
+        server.abort();
+        Ok(())
     }
 }

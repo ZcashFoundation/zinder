@@ -41,10 +41,12 @@ pub use mempool::{
     PostgresMempoolReaderConfig, PostgresMempoolSnapshotPage, PostgresMempoolTransactionLookup,
 };
 pub use reader::{
-    LocatedMinedTransaction, PostgresCanonicalReader, PostgresCanonicalSnapshot,
-    PostgresReaderConfig, PostgresWriterFenceStatus, PostgresWriterUpgradePark, PreparedTreeState,
+    DEFAULT_PIN_VALIDATION_COALESCE_WINDOW, LocatedMinedTransaction, PinCheckPolicy,
+    PostgresCanonicalReader, PostgresCanonicalSnapshot, PostgresReaderConfig,
+    PostgresWriterFenceStatus, PostgresWriterUpgradePark, PreparedTreeState,
     PreparedTreeStateReplay, probe_ready_store, probe_ready_store_summary,
 };
+pub use reader_segments::DEFAULT_SETTLED_RANGE_CACHE_BYTES;
 pub use reorg_halt::PostgresWriterReorgHalt;
 pub use schema::{
     CANONICAL_SCHEMA_FORMAT_VERSION, CANONICAL_SCHEMA_FORMAT_VERSION_U16,

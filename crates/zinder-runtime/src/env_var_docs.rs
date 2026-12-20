@@ -2472,7 +2472,7 @@ const POSTGRES_DOCS: &[EnvVarDoc] = &[
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Maximum pooled PostgreSQL connections per process. Must be greater than \
-                      zero. Defaults to 8. `zinder-ingest` also opens up to three connections \
+                      zero. Defaults to 32. `zinder-ingest` also opens up to three connections \
                       outside this pool: one each for mempool lease renewal, tree-state \
                       verification, and standard-fee recovery.",
     },
