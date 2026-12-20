@@ -1,0 +1,7 @@
+kind: changed
+body: Keep background and verification RocksDB scans out of the serving block cache with explicit upper bounds, key the settled supplement chunk cache by segment and index SHA-256 with `Arc<[u8]>` and single-flight guards, wrap `write_indexes` in `BufWriter`, switch production digest folds to `*_into` and 4-way SIMD batchers, add batched `MultiGet` helpers on `RocksDbWalletStore` and `RocksDbWalletSecondary`, fix `BlockHashChunkCache` locking and LRU eviction, and use geometric doubling in `variable_value_sort.rs`.
+time: 2026-12-20T19:58:27Z
+custom:
+    Bump: patch
+    PR: "1502"
+    Upgrade: compatible
