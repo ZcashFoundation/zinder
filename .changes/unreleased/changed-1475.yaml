@@ -1,0 +1,7 @@
+kind: changed
+body: Light-wallet serving now keeps `getaddressutxos` HTTP transport async, decodes UTXO replies below 64 KiB inline instead of hopping to the blocking pool, caches settled verified `GetTransaction` bodies before canonical storage lookup, and streams warm `GetSubtreeRoots` snapshots inline. Stored data and wire contracts are unchanged, and rollback is a binary redeploy.
+time: 2026-12-20T05:58:30Z
+custom:
+    Bump: patch
+    PR: "1475"
+    Upgrade: compatible
