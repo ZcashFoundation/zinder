@@ -394,6 +394,18 @@ impl CanonicalReader for ObservedCanonicalReader {
         }
     }
 
+    fn try_read_cached_encoded_compact_block_range(
+        &self,
+        request: EncodedCompactBlockRangeRequest,
+    ) -> Option<Result<EncodedCompactBlockRange, StorageReadError>> {
+        if self.encoded_ranges {
+            self.inner
+                .try_read_cached_encoded_compact_block_range(request)
+        } else {
+            None
+        }
+    }
+
     async fn block_blob_at(
         &self,
         height: BlockHeight,

@@ -197,6 +197,15 @@ impl RocksDbCanonicalReader {
         self.read(move |secondary| secondary.transaction_location_or_proven_absence(transaction_id))
             .await
     }
+
+    fn try_read_cached_encoded_range(
+        &self,
+        request: EncodedCompactBlockRangeRequest,
+    ) -> Option<Result<EncodedCompactBlockRange, StorageReadError>> {
+        self.secondary
+            .try_read_cached_encoded_compact_block_range(request)
+            .map(|outcome| outcome.map_err(canonical_read_error))
+    }
 }
 
 /// Where the served chain mines a transaction and the digest of the bytes
@@ -747,6 +756,13 @@ macro_rules! impl_rocksdb_canonical_reader_ops {
             .await
         }
 
+        fn try_read_cached_encoded_compact_block_range(
+            &self,
+            request: EncodedCompactBlockRangeRequest,
+        ) -> Option<Result<EncodedCompactBlockRange, StorageReadError>> {
+            self.try_read_cached_encoded_range(request)
+        }
+
         async fn block_blob_at(
             &self,
             height: BlockHeight,
@@ -1122,6 +1138,17 @@ impl RocksDbLockedCanonicalReader {
             outcome.map_err(canonical_read_error)
         })
         .await
+    }
+
+    #[expect(
+        clippy::unused_self,
+        reason = "Matches RocksDbCanonicalReader so the shared reader macro stays uniform."
+    )]
+    fn try_read_cached_encoded_range(
+        &self,
+        _request: EncodedCompactBlockRangeRequest,
+    ) -> Option<Result<EncodedCompactBlockRange, StorageReadError>> {
+        None
     }
 }
 

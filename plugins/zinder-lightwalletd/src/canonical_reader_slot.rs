@@ -195,6 +195,30 @@ impl CompactBlockReads for CanonicalReaderSlot {
         }
     }
 
+    fn try_read_cached_encoded_compact_block_chunk(
+        &self,
+        view: Option<&Self::View>,
+        request: EncodedCompactBlockRangeRequest,
+    ) -> Option<EncodedChunkReadOutcome<Self::View>> {
+        if view.map_or_else(|| self.current.load().is_postgres(), |r| r.is_postgres()) {
+            return None;
+        }
+        let reader = view.map_or_else(|| self.capture(), Arc::clone);
+        let read_at = reader.chain_epoch();
+        if !view_reaches(&read_at, request.range) {
+            return None;
+        }
+        let started_at = Instant::now();
+        let outcome = reader.try_read_cached_encoded_compact_block_range(request)?;
+        let read_duration = started_at.elapsed();
+        drop(reader);
+        outcome.ok().map(|range| EncodedChunkReadOutcome::Direct {
+            read_at,
+            range,
+            read_duration,
+        })
+    }
+
     async fn read_encoded_compact_block_chunk(
         &self,
         view: ChunkView<Self::View>,

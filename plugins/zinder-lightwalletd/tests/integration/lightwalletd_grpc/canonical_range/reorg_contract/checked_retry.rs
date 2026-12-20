@@ -30,7 +30,7 @@ use crate::integration::lightwalletd_grpc::{DrainedBlockRange, GatedChunkRead};
 const ORIGINAL_TIP: u32 = CHUNK_END + 20;
 /// The lowered tip: past every height the second chunk is offered, and
 /// below the heights the third is offered.
-const LOWERED_TIP: u32 = CHUNK_END + 1;
+const LOWERED_TIP: u32 = CHUNK_END + 4;
 /// Bounds each test below the test runner's own timeout, so a read that
 /// never reaches its gate fails with this test's error.
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);

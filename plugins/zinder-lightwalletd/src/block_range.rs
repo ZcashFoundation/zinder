@@ -77,14 +77,17 @@ pub const BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES: usize = 256 * 1024;
 /// Stored compact-block bytes one local canonical block-range chunk keeps at
 /// most in steady state.
 ///
-/// Aligned to two `512 KiB` `ZSHRNG01` slabs so dense streams never re-read
-/// the same slab across multiple `64-128 KiB` chunk calls, while keeping
-/// steady-state hold times half of PostgreSQL's `2 MiB` ceiling.
+/// Aligned to two `512 KiB` `ZSHRNG01` slabs and the `1 MiB` per-stream
+/// HTTP/2 send buffer so dense streams stay cache-friendly without inflating
+/// steady-state peak memory.
 pub(crate) const LOCAL_BLOCK_RANGE_CHUNK_MAX_BYTES: usize = 1024 * 1024;
 
 /// Stored compact-block bytes the opening chunk of a local canonical
-/// block-range stream keeps at most, so a response opens after a small read.
-pub(crate) const LOCAL_BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES: usize = 32 * 1024;
+/// block-range stream keeps at most.
+///
+/// Matches [`BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES`] so sparse and small dense
+/// requests complete in a single read without spawning a continuation task.
+pub(crate) const LOCAL_BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES: usize = 256 * 1024;
 
 /// Storage backend characteristics that govern block-range chunk sizing and
 /// concurrent encoded-range read scheduling.
@@ -407,7 +410,8 @@ impl BlockRangeStreamLimit {
     /// PostgreSQL preserves its `512 KiB` to `2 MiB` SQL amortization floor.
     /// Local `RocksDB` and settled-segment storage scales from `1 MiB` down to
     /// a `512 KiB` floor (one full `ZSHRNG01` slab) under high concurrency
-    /// while honoring `32 KiB` opening chunks.
+    /// while capping dense reads at 8 permits and honoring `256 KiB` opening
+    /// chunks.
     pub(crate) fn encoded_range_chunk_budget_for(
         &self,
         backend: RangeReadBackend,
@@ -1447,7 +1451,7 @@ mod tests {
             limit.encoded_range_chunk_budget_for(super::RangeReadBackend::Postgres, 256 * 1024),
             256 * 1024
         );
-        // Local storage scales down to one 512 KiB slab floor and honors 32 KiB opening chunks.
+        // Local storage scales down to one 512 KiB slab floor and honors 256 KiB opening chunks.
         assert_eq!(
             limit.encoded_range_chunk_budget_for(super::RangeReadBackend::Local, usize::MAX),
             512 * 1024
@@ -1457,7 +1461,7 @@ mod tests {
                 super::RangeReadBackend::Local,
                 super::LOCAL_BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES,
             ),
-            32 * 1024
+            256 * 1024
         );
         Ok(())
     }
