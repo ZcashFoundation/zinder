@@ -1,9 +1,10 @@
 //! gRPC routes for canonical and node-backed light-wallet serving.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     convert::Infallible,
-    num::NonZeroU32,
+    mem::size_of,
+    num::{NonZeroU32, NonZeroUsize},
     pin::Pin,
     sync::{
         Arc,
@@ -20,6 +21,7 @@ use futures_util::{
     stream::try_unfold,
 };
 use http_body::{Body as HttpBody, Frame, SizeHint};
+use lru::LruCache;
 use tokio::{
     sync::{Semaphore, mpsc},
     time::{Instant, timeout_at},
@@ -29,8 +31,8 @@ use tonic::{Request, Response, Status, body::Body, server::NamedService, service
 use tower::{Service, util::MapResponseLayer};
 use tracing::Instrument as _;
 use zinder_core::{
-    BlockHeight, BlockHeightRange, BlockId, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
-    Network, RawTransactionBytes, SubtreeRootRange, TransactionBroadcastOutcome, TransactionId,
+    BlockHeight, BlockHeightRange, BlockId, CanonicalHistoryBounds, ChainEpoch,
+    RawTransactionBytes, SubtreeRootRange, TransactionBroadcastOutcome, TransactionId,
     TransactionLocation, TransparentOutPoint, wire::decode_internal_transaction_id,
 };
 use zinder_proto::{
@@ -64,7 +66,7 @@ use super::{
     u32_to_usize, wire_decode_error_to_status,
 };
 use crate::CanonicalReaderSlot;
-use crate::block_methods::RequestedBlock;
+use crate::block_methods::{LineageDisposition, RequestedBlock, SettledCacheLineage};
 use crate::tip_wait::{TipWait, TipWaitProgress};
 
 /// The canonical reader and node-backed methods for light-wallet serving.
@@ -82,54 +84,43 @@ pub struct NodeBackedLightWallet {
     node_serves_post_quantum: Arc<AtomicBool>,
 }
 
-/// Lineage watermark for [`SettledTransactionCache`].
-///
-/// Any regression in epoch id or settled tip height, any settled tip hash
-/// mismatch at the same height, or any change in network or history bounds
-/// invalidates the cache.
-#[derive(Clone, Copy, Eq, PartialEq)]
-struct SettledCacheLineage {
-    network: Network,
-    history_bounds: CanonicalHistoryBounds,
-    last_epoch_id: ChainEpochId,
-    settled_tip: BlockId,
-}
+const SETTLED_TRANSACTION_CACHE_MAX_ENTRIES: NonZeroUsize =
+    NonZeroUsize::MIN.saturating_add(16_383);
+const SETTLED_TRANSACTION_CACHE_ENTRY_OVERHEAD: usize =
+    size_of::<TransactionId>() + size_of::<(usize, TransactionLocation, Arc<[u8]>)>() + 64;
 
-#[derive(Default)]
 struct SettledTransactionCacheState {
     lineage: Option<SettledCacheLineage>,
-    entries: HashMap<TransactionId, (u64, TransactionLocation, Arc<[u8]>)>,
-    lru: BTreeMap<u64, TransactionId>,
-    clock: u64,
+    entries: LruCache<TransactionId, (usize, TransactionLocation, Arc<[u8]>)>,
+    max_entries: NonZeroUsize,
     bytes: usize,
 }
 
 impl SettledTransactionCacheState {
-    fn reconcile_lineage(&mut self, epoch: &ChainEpoch, history_bounds: CanonicalHistoryBounds) {
-        let settled_tip = BlockId::new(epoch.settled_tip_height, epoch.settled_tip_hash);
-        let compatible = self.lineage.is_some_and(|lineage| {
-            lineage.network == epoch.network
-                && lineage.history_bounds == history_bounds
-                && epoch.id >= lineage.last_epoch_id
-                && settled_tip.height >= lineage.settled_tip.height
-                && (settled_tip.height > lineage.settled_tip.height
-                    || settled_tip.hash == lineage.settled_tip.hash)
-        });
-        if !compatible {
-            self.entries.clear();
-            self.lru.clear();
-            self.bytes = 0;
+    fn new(max_entries: NonZeroUsize) -> Self {
+        Self {
+            lineage: None,
+            entries: LruCache::new(max_entries),
+            max_entries,
+            bytes: 0,
         }
-        self.lineage = Some(SettledCacheLineage {
-            network: epoch.network,
-            history_bounds,
-            last_epoch_id: epoch.id,
-            settled_tip,
-        });
+    }
+
+    fn reconcile_lineage(
+        &mut self,
+        epoch: &ChainEpoch,
+        history_bounds: CanonicalHistoryBounds,
+    ) -> LineageDisposition {
+        let entries = &mut self.entries;
+        let bytes = &mut self.bytes;
+        SettledCacheLineage::reconcile(&mut self.lineage, epoch, history_bounds, || {
+            entries.clear();
+            *bytes = 0;
+        })
     }
 }
 
-/// Byte-bounded LRU cache mapping settled `TransactionId`s to
+/// Entry- and byte-bounded LRU cache mapping settled `TransactionId`s to
 /// `(TransactionLocation, Bytes)`.
 ///
 /// Only transactions at or below `epoch.settled_tip_height` and within the
@@ -143,8 +134,14 @@ struct SettledTransactionCache {
 
 impl SettledTransactionCache {
     fn new(capacity: usize) -> Self {
+        Self::with_limits(SETTLED_TRANSACTION_CACHE_MAX_ENTRIES, capacity)
+    }
+
+    fn with_limits(max_entries: NonZeroUsize, capacity: usize) -> Self {
         Self {
-            state: Arc::default(),
+            state: Arc::new(parking_lot::Mutex::new(SettledTransactionCacheState::new(
+                max_entries,
+            ))),
             capacity,
         }
     }
@@ -159,25 +156,21 @@ impl SettledTransactionCache {
             return None;
         }
         let mut state = self.state.lock();
-        state.reconcile_lineage(epoch, history_bounds);
-        let (old_tick, location, bytes) = {
-            let (tick, location, bytes) = state.entries.get(&id)?;
-            if location.block_height > epoch.settled_tip_height
+        let readable_through = match state.reconcile_lineage(epoch, history_bounds) {
+            LineageDisposition::Current => epoch.settled_tip_height,
+            LineageDisposition::StaleReadOnly { readable_through } => readable_through,
+            LineageDisposition::Bypass => return None,
+        };
+        let found = state.entries.get(&id).and_then(|(_, location, bytes)| {
+            if location.block_height > readable_through
                 || history_bounds.intentionally_excludes(location.block_height)
             {
                 return None;
             }
-            (*tick, *location, Arc::clone(bytes))
-        };
-        state.lru.remove(&old_tick);
-        state.clock += 1;
-        let new_tick = state.clock;
-        if let Some((tick, _, _)) = state.entries.get_mut(&id) {
-            *tick = new_tick;
-        }
-        state.lru.insert(new_tick, id);
+            Some((*location, Arc::clone(bytes)))
+        });
         drop(state);
-        Some((location, bytes))
+        found
     }
 
     fn insert(
@@ -189,45 +182,35 @@ impl SettledTransactionCache {
     ) {
         let (epoch, history_bounds) = lineage;
         let height = location.block_height;
+        let entry_bytes = bytes
+            .len()
+            .saturating_add(SETTLED_TRANSACTION_CACHE_ENTRY_OVERHEAD);
         if self.capacity == 0
             || bytes.is_empty()
-            || bytes.len() > self.capacity
+            || entry_bytes > self.capacity
             || height > epoch.settled_tip_height
             || history_bounds.intentionally_excludes(height)
         {
             return;
         }
         let mut state = self.state.lock();
-        state.reconcile_lineage(epoch, history_bounds);
-        let new_len = bytes.len();
-        if let Some((tick, existing_location, existing_bytes)) = state.entries.get_mut(&id) {
-            let old_tick = *tick;
-            *existing_location = location;
-            let old_len = existing_bytes.len();
-            *existing_bytes = bytes;
-            state.bytes = state.bytes.saturating_sub(old_len).saturating_add(new_len);
-            state.lru.remove(&old_tick);
-            state.clock += 1;
-            let new_tick = state.clock;
-            if let Some((tick, _, _)) = state.entries.get_mut(&id) {
-                *tick = new_tick;
-            }
-            state.lru.insert(new_tick, id);
+        if state.reconcile_lineage(epoch, history_bounds) != LineageDisposition::Current {
             return;
         }
-        while state.bytes.saturating_add(bytes.len()) > self.capacity {
-            let Some((_, oldest)) = state.lru.pop_first() else {
+        if let Some((old_bytes, _, _)) = state.entries.pop(&id) {
+            state.bytes = state.bytes.saturating_sub(old_bytes);
+        }
+        let max_entries = state.max_entries.get();
+        while state.entries.len() >= max_entries
+            || state.bytes.saturating_add(entry_bytes) > self.capacity
+        {
+            let Some((_, (evicted_bytes, _, _))) = state.entries.pop_lru() else {
                 break;
             };
-            if let Some((_, _, removed)) = state.entries.remove(&oldest) {
-                state.bytes = state.bytes.saturating_sub(removed.len());
-            }
+            state.bytes = state.bytes.saturating_sub(evicted_bytes);
         }
-        state.clock += 1;
-        let tick = state.clock;
-        state.bytes = state.bytes.saturating_add(bytes.len());
-        state.lru.insert(tick, id);
-        state.entries.insert(id, (tick, location, bytes));
+        state.bytes = state.bytes.saturating_add(entry_bytes);
+        let _ = state.entries.put(id, (entry_bytes, location, bytes));
     }
 }
 
@@ -2662,5 +2645,67 @@ mod tests {
             .parse::<i32>()?;
         assert!((500..=1500).contains(&delay_ms));
         Ok(())
+    }
+
+    #[test]
+    fn settled_transaction_cache_advances_monotonically_and_evicts_lru_with_overhead() {
+        let make_epoch = |id: u64, settled_height: u32, settled_hash_byte: u8| ChainEpoch {
+            id: zinder_core::ChainEpochId::new(id),
+            network: zinder_core::Network::ZcashRegtest,
+            visible_tip_height: BlockHeight::new(settled_height + 5),
+            visible_tip_hash: zinder_core::BlockHash::from_bytes(
+                [settled_hash_byte.wrapping_add(1); 32],
+            ),
+            settled_tip_height: BlockHeight::new(settled_height),
+            settled_tip_hash: zinder_core::BlockHash::from_bytes([settled_hash_byte; 32]),
+            artifact_schema_version: zinder_core::ArtifactSchemaVersion::new(1),
+            tip_metadata: zinder_core::ChainTipMetadata::empty(),
+            created_at: zinder_core::UnixTimestampMillis::new(0),
+        };
+        let bounds = CanonicalHistoryBounds::complete();
+        let payload = |byte: u8| Arc::<[u8]>::from(vec![byte; 32]);
+        let location = |height: u32, byte: u8| TransactionLocation {
+            transaction_id: TransactionId::from_bytes([byte; 32]),
+            block_height: BlockHeight::new(height),
+            block_hash: zinder_core::BlockHash::from_bytes([byte; 32]),
+            tx_index_in_block: 0,
+            serialized_bytes_sha256: None,
+        };
+
+        let entry_cost = 32_usize.saturating_add(SETTLED_TRANSACTION_CACHE_ENTRY_OVERHEAD);
+        let cache = SettledTransactionCache::with_limits(
+            NonZeroUsize::MIN.saturating_add(1),
+            entry_cost * 2,
+        );
+
+        let epoch_old = make_epoch(1, 10, 0x10);
+        let epoch_new = make_epoch(2, 20, 0x20);
+        let epoch_next = make_epoch(3, 25, 0x25);
+        let epoch_reorg = make_epoch(4, 25, 0x99);
+
+        let tx_a = TransactionId::from_bytes([1; 32]);
+        let tx_b = TransactionId::from_bytes([2; 32]);
+        let tx_c = TransactionId::from_bytes([3; 32]);
+        let tx_stale = TransactionId::from_bytes([4; 32]);
+
+        cache.insert(tx_a, location(10, 1), payload(1), (&epoch_new, bounds));
+        cache.insert(tx_b, location(20, 2), payload(2), (&epoch_new, bounds));
+
+        // Concurrent stale reader reads below min(settled_tip) without wiping
+        // or regressing the cache, and its inserts are skipped.
+        assert!(cache.get(tx_a, &epoch_old, bounds).is_some());
+        assert!(cache.get(tx_b, &epoch_old, bounds).is_none());
+        cache.insert(tx_stale, location(5, 4), payload(4), (&epoch_old, bounds));
+        assert!(cache.get(tx_stale, &epoch_new, bounds).is_none());
+        assert!(cache.get(tx_b, &epoch_new, bounds).is_some());
+
+        // Forward advance preserves entries and LRU evicts tx_a (tx_b was promoted).
+        cache.insert(tx_c, location(25, 3), payload(3), (&epoch_next, bounds));
+        assert!(cache.get(tx_a, &epoch_next, bounds).is_none());
+        assert!(cache.get(tx_b, &epoch_next, bounds).is_some());
+        assert!(cache.get(tx_c, &epoch_next, bounds).is_some());
+
+        // Reorg at epoch.id >= last_epoch_id invalidates the cache.
+        assert!(cache.get(tx_b, &epoch_reorg, bounds).is_none());
     }
 }

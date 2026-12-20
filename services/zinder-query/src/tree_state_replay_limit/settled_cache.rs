@@ -7,14 +7,13 @@
 //! entries survive tip advances without rebuilding or re-reading storage.
 
 use std::{
-    collections::HashMap,
     fmt,
     mem::size_of,
-    sync::{
-        Arc, OnceLock, Weak,
-        atomic::{AtomicU64, Ordering},
-    },
+    num::NonZeroUsize,
+    sync::{Arc, OnceLock, Weak},
 };
+
+use lru::LruCache;
 
 use zinder_core::{
     ArtifactSchemaVersion, BlockHeight, BlockId, CanonicalHistoryBounds, Network,
@@ -254,7 +253,6 @@ pub(super) enum LookupStep {
 struct CachedEntry {
     state: Arc<CachedTreeState>,
     bytes: usize,
-    last_used: AtomicU64,
 }
 
 /// Bounded LRU cache of settled replayed tree states.
@@ -263,10 +261,9 @@ pub(super) struct SettledStates {
     max_entries: usize,
     max_bytes: usize,
     total_bytes: usize,
-    next_tick: AtomicU64,
     anchor: Option<SettledChainAnchor>,
     anchor_generations: Vec<Weak<dyn Send + Sync>>,
-    entries: HashMap<BlockHeight, CachedEntry>,
+    entries: LruCache<BlockHeight, CachedEntry>,
 }
 
 impl Default for SettledStates {
@@ -277,14 +274,14 @@ impl Default for SettledStates {
 
 impl SettledStates {
     pub(super) fn new(max_entries: usize, max_bytes: usize) -> Self {
+        let cap = NonZeroUsize::new(max_entries.max(1)).unwrap_or(NonZeroUsize::MIN);
         Self {
             max_entries,
             max_bytes,
             total_bytes: 0,
-            next_tick: AtomicU64::new(0),
             anchor: None,
             anchor_generations: Vec::new(),
-            entries: HashMap::new(),
+            entries: LruCache::new(cap),
         }
     }
 
@@ -309,10 +306,6 @@ impl SettledStates {
         }
     }
 
-    fn allocate_tick(&self) -> u64 {
-        self.next_tick.fetch_add(1, Ordering::Relaxed)
-    }
-
     fn reset_to(&mut self, anchor: SettledChainAnchor, generation: &Weak<dyn Send + Sync>) {
         self.entries.clear();
         self.total_bytes = 0;
@@ -321,12 +314,10 @@ impl SettledStates {
         self.adopt_generation(generation);
     }
 
-    fn get_touching(&self, height: BlockHeight) -> Option<Arc<CachedTreeState>> {
-        let entry = self.entries.get(&height)?;
-        entry
-            .last_used
-            .store(self.allocate_tick(), Ordering::Relaxed);
-        Some(Arc::clone(&entry.state))
+    fn get_touching(&mut self, height: BlockHeight) -> Option<Arc<CachedTreeState>> {
+        self.entries
+            .get(&height)
+            .map(|entry| Arc::clone(&entry.state))
     }
 
     pub(super) fn classify_lookup(
@@ -432,7 +423,7 @@ impl SettledStates {
     /// reader whose address is tracked is already guaranteed to match
     /// `self.anchor`.
     pub(super) fn cached_for_tracked_generation(
-        &self,
+        &mut self,
         addr: usize,
         height: BlockHeight,
     ) -> Option<Arc<CachedTreeState>> {
@@ -444,7 +435,7 @@ impl SettledStates {
     }
 
     pub(super) fn cached_at_anchor(
-        &self,
+        &mut self,
         target: SettledChainAnchor,
         height: BlockHeight,
     ) -> Option<Arc<CachedTreeState>> {
@@ -500,42 +491,31 @@ impl SettledStates {
         if let Some(existing) = self.entries.get(&height)
             && existing.state.state() == &state
         {
-            existing
-                .last_used
-                .store(self.allocate_tick(), Ordering::Relaxed);
             return Ok(Arc::clone(&existing.state));
         }
         let bytes = tree_state_byte_footprint(&state);
         if self.max_entries == 0 || bytes > self.max_bytes {
             return Err(state);
         }
-        if let Some(removed) = self.entries.remove(&height) {
+        if let Some(removed) = self.entries.pop(&height) {
             self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
         }
         while !self.entries.is_empty()
             && (self.entries.len() >= self.max_entries
                 || self.total_bytes.saturating_add(bytes) > self.max_bytes)
         {
-            let Some((&oldest_height, _)) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used.load(Ordering::Relaxed))
-            else {
+            let Some((_, evicted)) = self.entries.pop_lru() else {
                 break;
             };
-            if let Some(evicted) = self.entries.remove(&oldest_height) {
-                self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
-            }
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
         }
-        let tick = self.allocate_tick();
         self.total_bytes = self.total_bytes.saturating_add(bytes);
         let cached = Arc::new(CachedTreeState::new(state));
-        self.entries.insert(
+        let _ = self.entries.put(
             height,
             CachedEntry {
                 state: Arc::clone(&cached),
                 bytes,
-                last_used: AtomicU64::new(tick),
             },
         );
         Ok(cached)
