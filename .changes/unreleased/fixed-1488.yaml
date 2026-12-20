@@ -1,0 +1,7 @@
+kind: fixed
+body: 'In `zinder-core`, the `BlockHeightRange` and `SubtreeRootRange` iterators now report an exact `size_hint`, so adapters such as `skip` no longer panic when asked for their length.'
+time: 2026-12-20T12:52:24Z
+custom:
+    Bump: patch
+    PR: "1488"
+    Upgrade: compatible
