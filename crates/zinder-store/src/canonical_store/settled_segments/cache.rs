@@ -470,6 +470,10 @@ struct LruReaderState {
 
 impl LruReaderState {
     fn new(_capacity: usize) -> Self {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "LruReaderState enforces an explicit slot and byte budget via manual LRU eviction."
+        )]
         Self {
             slots: LruCache::unbounded(),
             inflight: HashMap::new(),

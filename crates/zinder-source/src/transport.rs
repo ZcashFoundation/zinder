@@ -156,6 +156,10 @@ pub(crate) fn build_zebra_source_client(
     max_response_bytes: NonZeroU64,
     headers: HeaderMap,
 ) -> Result<ZebraSourceClient, ZebraTransportError> {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "Legacy rpc_logger site pending removal in the transport cleanup wave."
+    )]
     let middleware = RpcServiceBuilder::new()
         .layer_fn(batch_ids::CheckBatchIds)
         .rpc_logger(1024);

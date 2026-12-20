@@ -236,6 +236,10 @@ struct ChunkCache {
 
 impl Default for ChunkCache {
     fn default() -> Self {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "ChunkCache enforces an explicit byte ceiling via manual LRU eviction."
+        )]
         Self {
             entries: LruCache::unbounded(),
             bytes: 0,

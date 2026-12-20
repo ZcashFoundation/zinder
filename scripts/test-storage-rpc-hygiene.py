@@ -128,6 +128,129 @@ class StorageRpcHygieneTests(unittest.TestCase):
             )
             self.assertEqual(hygiene.check(root), [])
 
+    def test_rejects_new_read_options_default_bare_iterator_and_cached_start_scan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_file(
+                root,
+                "crates/zinder-store/src/new_scan.rs",
+                "fn bad_scan(db: &DB, cf: &CF) {\n"
+                "    let _opts = ReadOptions::default();\n"
+                "    let _it = db.iterator_cf(cf, IteratorMode::Start);\n"
+                "}\n",
+            )
+            errors = hygiene.check(root)
+            self.assertEqual(len(errors), 3)
+            self.assertTrue(any("rocksdb-read-options:" in e for e in errors))
+            self.assertTrue(any("rocksdb-bare-iterator:" in e for e in errors))
+            self.assertTrue(any("rocksdb-scan-fill-cache:" in e for e in errors))
+
+    def test_accepts_named_scan_helper_and_explicit_fill_cache_false(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_file(
+                root,
+                "crates/zinder-store/src/good_scan.rs",
+                "fn good_scan(db: &DB, cf: &CF) {\n"
+                "    let opts = scan_read_options();\n"
+                "    let _it = db.iterator_cf_opt(cf, opts, IteratorMode::Start);\n"
+                "}\n",
+            )
+            self.assertEqual(hygiene.check(root), [])
+
+    def test_rejects_lru_peek_without_promote_in_get(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_file(
+                root,
+                "crates/zinder-runtime/src/bad_cache.rs",
+                "struct BadCache { entries: LruCache<u64, Vec<u8>> }\n"
+                "impl BadCache {\n"
+                "    fn get(&self, key: &u64) -> Option<&Vec<u8>> {\n"
+                "        self.entries.peek(key)\n"
+                "    }\n"
+                "}\n",
+            )
+            errors = hygiene.check(root)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("lru-peek-in-get:", errors[0])
+
+    def test_allows_lru_peek_with_promote_in_get(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_file(
+                root,
+                "crates/zinder-runtime/src/good_cache.rs",
+                "struct GoodCache { entries: LruCache<u64, Vec<u8>> }\n"
+                "impl GoodCache {\n"
+                "    fn get(&mut self, key: &u64) -> Option<&Vec<u8>> {\n"
+                "        if self.entries.peek(key).is_some() {\n"
+                "            self.entries.promote(key);\n"
+                "        }\n"
+                "        self.entries.peek(key)\n"
+                "    }\n"
+                "}\n",
+            )
+            self.assertEqual(hygiene.check(root), [])
+
+    def test_rejects_wallet_transition_batched_impl_missing_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_file(
+                root,
+                "crates/zinder-postgres/src/incomplete_transition.rs",
+                "impl WalletTransitionRead for IncompleteReader {\n"
+                "    fn prefers_batched_reads(&self) -> bool {\n"
+                "        true\n"
+                "    }\n"
+                "    fn read_unspent_outputs(&self) {}\n"
+                "}\n",
+            )
+            errors = hygiene.check(root)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("wallet-transition-batch:", errors[0])
+            self.assertIn("read_block_hashes", errors[0])
+
+    def test_rejects_unbounded_plugin_string_cache_and_accepts_bounded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_file(
+                root,
+                "plugins/zinder-cipherscan/src/unbounded.rs",
+                "struct State {\n"
+                "    cache: RwLock<BTreeMap<String, Vec<u8>>>,\n"
+                "}\n",
+            )
+            write_file(
+                root,
+                "plugins/zinder-cipherscan/src/bounded.rs",
+                "const MAX_PERIOD_ENTRIES: usize = 32;\n"
+                "struct State {\n"
+                "    cache: RwLock<HashMap<String, Vec<u8>>>,\n"
+                "}\n"
+                "fn insert(len: usize) -> bool { len < MAX_PERIOD_ENTRIES }\n",
+            )
+            errors = hygiene.check(root)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("plugin-unbounded-string-cache:", errors[0])
+            self.assertIn("unbounded.rs", errors[0])
+
+    def test_rejects_try_reserve_exact_in_push(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_file(
+                root,
+                "crates/zinder-store/src/bad_buf.rs",
+                "impl Buf {\n"
+                "    fn push(&mut self, bytes: &[u8]) {\n"
+                "        self.data.try_reserve_exact(bytes.len()).unwrap();\n"
+                "    }\n"
+                "}\n",
+            )
+            errors = hygiene.check(root)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("push-try-reserve-exact:", errors[0])
+
 
 if __name__ == "__main__":
     unittest.main()

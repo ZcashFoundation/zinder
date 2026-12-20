@@ -552,6 +552,9 @@ jobs:
       - name: Test crate file boundary policy
         run: python3 -B scripts/test-crate-file-boundary.py
 
+      - name: Test shared Rust hygiene scanner
+        run: python3 -B scripts/test-rust-hygiene.py
+
       - name: Test transport hygiene policy
         run: python3 -B scripts/test-transport-hygiene.py
 

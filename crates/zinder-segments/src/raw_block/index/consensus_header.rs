@@ -239,6 +239,10 @@ fn decompress_zstd_header(
             "raw block zstd header decompression failed: {err}"
         ))
     };
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "Prefix-bounded streaming decompression reads only header_len bytes from an incomplete frame."
+    )]
     let mut decoder = zstd::stream::read::Decoder::with_buffer(payload)
         .map_err(decode_failure)?
         .single_frame();

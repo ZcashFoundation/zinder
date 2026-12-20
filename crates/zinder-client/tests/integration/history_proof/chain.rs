@@ -80,6 +80,10 @@ impl HistoryBranches {
         fixture.fork_height = BlockHeight::new(3);
         fixture.replacement.clear();
         let bytes = include_bytes!("../../fixtures/history-proof/regtest-dense.dat.zst");
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "Integration test decodes a checked-in compressed history-proof fixture."
+        )]
         let mut reader = zstd::stream::read::Decoder::new(&bytes[..])?;
         for block in &mut fixture.blocks[4..] {
             let mut size = [0; 4];

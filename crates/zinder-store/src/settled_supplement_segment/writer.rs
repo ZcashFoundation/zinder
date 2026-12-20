@@ -124,8 +124,9 @@ impl SettledSupplementSegmentWriter {
         staged_file.as_file_mut().write_all(&[0_u8; HEADER_LEN])?;
 
         #[allow(
+            clippy::disallowed_methods,
             clippy::wildcard_enum_match_arm,
-            reason = "SupplementCompressionCodec is #[non_exhaustive] across crate boundaries."
+            reason = "Writer owns one long-lived Compressor for the segment; SupplementCompressionCodec is #[non_exhaustive]."
         )]
         let compressor = match options.codec {
             SupplementCompressionCodec::None => None,

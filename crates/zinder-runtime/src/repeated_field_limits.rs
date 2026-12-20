@@ -294,6 +294,10 @@ impl RequestCompression {
             Self::Gzip => decode_frame(flate2::bufread::MultiGzDecoder::new(payload)),
             Self::Zstd => {
                 validate_zstd_frames(payload)?;
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "Legacy bounded request-frame stream decoder pending resettable decoder reuse."
+                )]
                 let mut decoder = zstd::stream::read::Decoder::with_buffer(payload)
                     .map_err(|error| compression_status(error.kind()))?;
                 // A small frame can declare a much larger decoder window.
@@ -876,6 +880,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "Unit test verifies a fixed 15-byte legacy zstd frame fixture."
+    )]
     fn zstd_rejects_legacy_frames() -> eyre::Result<()> {
         // A v0.7 single-segment frame with one raw block and an end block.
         let legacy = [
