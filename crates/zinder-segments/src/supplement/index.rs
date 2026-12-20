@@ -13,11 +13,12 @@ use super::{
     format::{
         CHUNK_INDEX_ENTRY_LEN, CompactSupplementRow, DecodedChunkIndexEntry, DecodedRowIndexEntry,
         HEADER_LEN, INDEX_PAGE_ROWS, IndexedChunk, ROW_INDEX_ENTRY_LEN, VALIDATION_INVALID,
-        max_chunk_bytes, max_compressed_chunk_bytes, validate_block_payload_limit,
+        VALIDATION_VALID, max_chunk_bytes, max_compressed_chunk_bytes,
+        validate_block_payload_limit,
     },
     section::{
-        BlockEnvelopeIdentity, BlockSupplementRecord, block_hash_wire_to_domain,
-        decode_block_record,
+        BlockEnvelopeIdentity, BlockSupplementRecord, CompactTransparentSupplementTx,
+        block_hash_wire_to_domain, decode_block_record, decode_tag1_only_record,
     },
     wire_splice::CompactBlockSpliceSelection,
 };
@@ -922,12 +923,14 @@ impl SettledSupplementSegmentIndex {
                 "fetched compressed chunk length disagrees with index".to_owned(),
             ));
         }
-        let actual_sha: [u8; 32] = Sha256::digest(compressed_chunk_bytes).into();
-        if actual_sha != chunk.chunk_sha256 {
-            chunk.mark_invalid();
-            return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
-                "supplement chunk {chunk_idx} SHA-256 digest mismatch"
-            )));
+        if !matches!(self.integrity, IndexPageIntegrity::ExternallyAuthenticated) {
+            let actual_sha: [u8; 32] = Sha256::digest(compressed_chunk_bytes).into();
+            if actual_sha != chunk.chunk_sha256 {
+                chunk.mark_invalid();
+                return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
+                    "supplement chunk {chunk_idx} SHA-256 digest mismatch"
+                )));
+            }
         }
         usize::try_from(chunk.uncompressed_len).map_err(|_| {
             chunk.mark_invalid();
@@ -990,6 +993,52 @@ impl SettledSupplementSegmentIndex {
         chunk_bytes: &[u8],
         verified_rows: VerifiedSupplementRowIndexSlice<'_>,
     ) -> Result<Vec<BlockSupplementRecord>, SettledSupplementSegmentError> {
+        self.validate_chunk_decode_inputs(step, verified_rows)?;
+        let mut out = Vec::with_capacity(step.row_range.len());
+        for row_idx in step.row_range() {
+            out.push(self.decode_verified_row_from_chunk(row_idx, chunk_bytes, verified_rows)?);
+        }
+        Ok(out)
+    }
+
+    /// Decodes only Tag-1 transparent supplements for `step.row_range()` from
+    /// an already-decompressed `chunk_bytes` buffer.
+    ///
+    /// Skips per-row SHA-256 when kernel `fs-verity` authenticates the file
+    /// ([`IndexPageIntegrity::ExternallyAuthenticated`]) or when `chunk_bytes`
+    /// came from the verified in-memory chunk cache and that row already
+    /// passed validation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledSupplementSegmentError`] on prior invalid state,
+    /// offset/SHA-256 mismatch, or malformed Tag-1/Tag-2 framing, latching
+    /// `VALIDATION_INVALID`.
+    pub fn decode_chunk_tag1_rows(
+        &self,
+        step: &SupplementChunkReadStep,
+        chunk_bytes: &[u8],
+        verified_rows: VerifiedSupplementRowIndexSlice<'_>,
+        chunk_from_verified_cache: bool,
+    ) -> Result<Vec<Vec<CompactTransparentSupplementTx>>, SettledSupplementSegmentError> {
+        self.validate_chunk_decode_inputs(step, verified_rows)?;
+        let mut out = Vec::with_capacity(step.row_range.len());
+        for row_idx in step.row_range() {
+            out.push(self.decode_tag1_row_from_chunk(
+                row_idx,
+                chunk_bytes,
+                verified_rows,
+                chunk_from_verified_cache,
+            )?);
+        }
+        Ok(out)
+    }
+
+    fn validate_chunk_decode_inputs(
+        &self,
+        step: &SupplementChunkReadStep,
+        verified_rows: VerifiedSupplementRowIndexSlice<'_>,
+    ) -> Result<(), SettledSupplementSegmentError> {
         if step.segment_sha256 != self.identity.sha256 {
             return Err(SettledSupplementSegmentError::InvalidFormat(
                 "supplement chunk read step belongs to a different segment".to_owned(),
@@ -1007,19 +1056,16 @@ impl SettledSupplementSegmentIndex {
             self.ensure_row_not_invalid(row_idx)?;
             let _ = verified_rows.entry(row_idx)?;
         }
-        let mut out = Vec::with_capacity(step.row_range.len());
-        for row_idx in step.row_range() {
-            out.push(self.decode_verified_row_from_chunk(row_idx, chunk_bytes, verified_rows)?);
-        }
-        Ok(out)
+        Ok(())
     }
 
-    fn decode_verified_row_from_chunk(
+    fn slice_and_verify_row<'a>(
         &self,
         row_idx: usize,
-        chunk_bytes: &[u8],
+        chunk_bytes: &'a [u8],
         verified_rows: VerifiedSupplementRowIndexSlice<'_>,
-    ) -> Result<BlockSupplementRecord, SettledSupplementSegmentError> {
+        skip_sha256: bool,
+    ) -> Result<(&'a [u8], BlockEnvelopeIdentity, u8), SettledSupplementSegmentError> {
         let row = &self.rows[row_idx];
         let entry = verified_rows
             .entry(row_idx)
@@ -1042,17 +1088,55 @@ impl SettledSupplementSegmentIndex {
                 "row span extends past decompressed chunk bounds".to_owned(),
             )
         })?;
-        let actual_sha: [u8; 32] = Sha256::digest(raw_row).into();
-        if actual_sha != entry.payload_sha256 {
-            row.mark_invalid();
-            return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
-                "supplement block row {row_idx} payload SHA-256 mismatch"
-            )));
+        if !skip_sha256 {
+            let actual_sha: [u8; 32] = Sha256::digest(raw_row).into();
+            if actual_sha != entry.payload_sha256 {
+                row.mark_invalid();
+                return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
+                    "supplement block row {row_idx} payload SHA-256 mismatch"
+                )));
+            }
         }
         let envelope = self
             .expected_envelope_from_slice(row_idx, verified_rows)
             .inspect_err(|_| row.mark_invalid())?;
-        match decode_block_record(raw_row, envelope, row.row_flags()) {
+        Ok((raw_row, envelope, row.row_flags()))
+    }
+
+    fn decode_tag1_row_from_chunk(
+        &self,
+        row_idx: usize,
+        chunk_bytes: &[u8],
+        verified_rows: VerifiedSupplementRowIndexSlice<'_>,
+        chunk_from_verified_cache: bool,
+    ) -> Result<Vec<CompactTransparentSupplementTx>, SettledSupplementSegmentError> {
+        let row = &self.rows[row_idx];
+        let skip_sha256 = matches!(self.integrity, IndexPageIntegrity::ExternallyAuthenticated)
+            || (chunk_from_verified_cache && row.validation_state() == VALIDATION_VALID);
+        let (raw_row, envelope, row_flags) =
+            self.slice_and_verify_row(row_idx, chunk_bytes, verified_rows, skip_sha256)?;
+        match decode_tag1_only_record(raw_row, envelope, row_flags) {
+            Ok(transparent) => {
+                row.mark_valid();
+                Ok(transparent)
+            }
+            Err(err) => {
+                row.mark_invalid();
+                Err(err)
+            }
+        }
+    }
+
+    fn decode_verified_row_from_chunk(
+        &self,
+        row_idx: usize,
+        chunk_bytes: &[u8],
+        verified_rows: VerifiedSupplementRowIndexSlice<'_>,
+    ) -> Result<BlockSupplementRecord, SettledSupplementSegmentError> {
+        let row = &self.rows[row_idx];
+        let (raw_row, envelope, row_flags) =
+            self.slice_and_verify_row(row_idx, chunk_bytes, verified_rows, false)?;
+        match decode_block_record(raw_row, envelope, row_flags) {
             Ok(record) => {
                 row.mark_valid();
                 Ok(record)

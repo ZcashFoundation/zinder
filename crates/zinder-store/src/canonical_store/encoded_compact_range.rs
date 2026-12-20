@@ -350,6 +350,50 @@ const fn unary_shielded_projection(
     }
 }
 
+pub(super) fn try_read_cached_encoded_compact_block_range(
+    store: &impl CanonicalServingRead,
+    request: EncodedCompactBlockRangeRequest,
+) -> Option<Result<EncodedCompactBlockRange, CanonicalStoreError>> {
+    if request.range.start > request.range.end {
+        return None;
+    }
+    if request.includes_any_transparent() && !request.selection.nullifiers_only {
+        return None;
+    }
+    let ctx = store.serving_context();
+    let sealed_tip = ctx.sealed_segments?.last().map(|entry| entry.end_block);
+    if sealed_tip.is_some_and(|tip| request.range.start <= tip.height) {
+        return None;
+    }
+    if require_retained_compact_blocks(store, request.range).is_err() {
+        return None;
+    }
+    let cache = store.serving_live_tail_cache()?;
+    let mut acc = RangeAccumulator::new(request);
+    acc.live_tail_cache = Some(cache);
+    let mut unread = request.range.start.value()..=request.range.end.value();
+    let stopped = cache
+        .visit_cached_prefix(&mut unread, request.order, usize::MAX, |entry| {
+            let appended = append_live_tail_row(
+                &entry.wire(),
+                entry.stored_row_bytes,
+                request,
+                &mut acc,
+                Some(&entry.frame),
+            )?;
+            Ok::<_, CanonicalStoreError>(if appended {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            })
+        })
+        .ok()?;
+    if stopped || unread.is_empty() || acc.is_budget_spent() {
+        return acc.finish().map(Ok);
+    }
+    None
+}
+
 pub(super) fn encoded_compact_block_range_up_to(
     store: &impl CanonicalServingRead,
     request: EncodedCompactBlockRangeRequest,

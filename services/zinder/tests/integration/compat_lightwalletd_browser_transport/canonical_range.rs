@@ -577,9 +577,9 @@ fn in_process_web_request(
 #[tokio::test]
 async fn browser_canonical_streams_report_mid_stream_data_loss_at_live_tail_boundary() -> Result<()>
 {
-    // Align the 32 KiB local opening chunk (229 fixture blocks) ahead of
+    // Align the 256 KiB local opening chunk (1,000 fixture blocks) ahead of
     // a full 1,000-block steady-state chunk so chunk 3 starts at corrupt 4,097.
-    const OPENING_CHUNK_BLOCKS: u64 = 229;
+    const OPENING_CHUNK_BLOCKS: u64 = 1_000;
     const BOUNDARY_START: u64 = 4_096 - (1_000 + OPENING_CHUNK_BLOCKS) + 1;
     let writer = build_boundary_writer(RawBlobRetention::None)?;
     let primary = writer.canonical_primary_path().to_path_buf();

@@ -343,6 +343,17 @@ pub trait CanonicalReader: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// Synchronously serves `request` from an in-memory live-tail frame cache
+    /// without blocking I/O when the entire bounded chunk hits the cache.
+    ///
+    /// Returns `None` on any miss or when the reader has no in-memory cache.
+    fn try_read_cached_encoded_compact_block_range(
+        &self,
+        _request: EncodedCompactBlockRangeRequest,
+    ) -> Option<Result<EncodedCompactBlockRange, StorageReadError>> {
+        None
+    }
+
     /// Reads the retained raw block at `height`, or `None` when the store
     /// does not hold it.
     async fn block_blob_at(

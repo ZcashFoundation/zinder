@@ -15,7 +15,7 @@ use zinder_core::{BlockHeightRange, ChainEpoch, CompactBlock};
 use zinder_proto::compat::lightwalletd::{EncodedBlock, EncodedBlockBatcher, EncodedBlockFrame};
 use zinder_store::{
     EncodedCompactBlockLink, EncodedCompactBlockOutput, EncodedCompactBlockPayload,
-    EncodedCompactBlockRange, EncodedCompactBlockRangeRequest,
+    EncodedCompactBlockRange, EncodedCompactBlockRangeRequest, HeightOrder,
 };
 
 use crate::block_methods::{
@@ -152,6 +152,20 @@ impl<Reads: CompactBlockReads> RangeSource<Reads> for EncodedRangeRead {
         }
     }
 
+    fn try_read_cached(
+        &self,
+        reads: &Reads,
+        view: Option<&Reads::View>,
+        params: (BlockHeightRange, HeightOrder, usize),
+    ) -> Option<(ChainEpoch, Self::Chunk, std::time::Duration)> {
+        CanonicalEncodedMode {
+            shape: self.shape,
+            batched_frames: false,
+            opening_frame: false,
+        }
+        .try_read_cached(reads, view, params)
+    }
+
     fn read<Output, Convert>(
         &self,
         reads: &Reads,
@@ -234,6 +248,20 @@ impl<Reads: CompactBlockReads> RangeSource<Reads> for EncodedFrameRangeRead {
         }
     }
 
+    fn try_read_cached(
+        &self,
+        reads: &Reads,
+        view: Option<&Reads::View>,
+        params: (BlockHeightRange, HeightOrder, usize),
+    ) -> Option<(ChainEpoch, Self::Chunk, std::time::Duration)> {
+        CanonicalEncodedMode {
+            shape: self.shape,
+            batched_frames: true,
+            opening_frame: self.is_opening.load(Ordering::Acquire),
+        }
+        .try_read_cached(reads, view, params)
+    }
+
     fn read<Output, Convert>(
         &self,
         reads: &Reads,
@@ -261,6 +289,49 @@ struct CanonicalEncodedMode {
 }
 
 impl CanonicalEncodedMode {
+    fn request(
+        self,
+        chunk: BlockHeightRange,
+        order: HeightOrder,
+        max_bytes: usize,
+    ) -> Option<EncodedCompactBlockRangeRequest> {
+        let range_selection = self.shape.encoded_range_selection()?;
+        let output = if self.batched_frames {
+            EncodedCompactBlockOutput::BatchedFrames {
+                opening_frame: self.opening_frame,
+            }
+        } else {
+            EncodedCompactBlockOutput::Blocks
+        };
+        Some(EncodedCompactBlockRangeRequest {
+            range: chunk,
+            order,
+            selection: range_selection.shielded,
+            include_transparent: range_selection.include_transparent,
+            include_pq_transparent: range_selection.include_pq_transparent,
+            output,
+            max_bytes,
+            enforce_wire_fee_limit: true,
+        })
+    }
+
+    fn try_read_cached<Reads: CompactBlockReads>(
+        self,
+        reads: &Reads,
+        view: Option<&Reads::View>,
+        (chunk, order, max_bytes): (BlockHeightRange, HeightOrder, usize),
+    ) -> Option<(ChainEpoch, EncodedRangeChunk, std::time::Duration)> {
+        let request = self.request(chunk, order, max_bytes)?;
+        match reads.try_read_cached_encoded_compact_block_chunk(view, request)? {
+            EncodedChunkReadOutcome::Direct {
+                read_at,
+                range,
+                read_duration,
+            } => Some((read_at, EncodedRangeChunk::direct(range), read_duration)),
+            EncodedChunkReadOutcome::Fallback(_) | EncodedChunkReadOutcome::Failed { .. } => None,
+        }
+    }
+
     async fn read_chunk<Reads, Output, Convert>(
         self,
         reads: &Reads,

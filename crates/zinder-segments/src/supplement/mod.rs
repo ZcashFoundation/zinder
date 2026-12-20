@@ -48,13 +48,14 @@ pub use section::{
     CanonicalTransactionSupplement, CompactTransparentSupplementTx, ExplicitTransparentFacts,
     ExplicitTransparentFactsLimits, SupplementShieldedAnchors, SupplementTxFeeAndBurn,
     Version7FactsViolation, Version7TransactionFacts, block_hash_wire_to_domain,
-    decode_block_record, encode_block_record, reconstruct_canonical_block_facts,
-    transparent_supplement_from_compact,
+    decode_block_record, decode_tag1_only_record, encode_block_record,
+    reconstruct_canonical_block_facts, transparent_supplement_from_compact,
 };
 pub use wire_splice::{
-    CompactBlockSpliceSelection, ShieldedWireBlock, SpliceChunkRowsParams, SpliceScratch,
-    SpliceTarget, finish_encoded_frame, reconstruct_compact_block_artifact,
-    reconstruct_compact_block_from_proto, splice_chunk_rows_ordered, splice_compact_block_wire,
+    CompactBlockSpliceSelection, ShieldedWireBlock, SpliceChunkRowsParams,
+    SpliceChunkTag1RowsParams, SpliceScratch, SpliceTarget, finish_encoded_frame,
+    reconstruct_compact_block_artifact, reconstruct_compact_block_from_proto,
+    splice_chunk_rows_ordered, splice_chunk_tag1_rows_ordered, splice_compact_block_wire,
     splice_compact_block_wire_into, validate_and_inspect_shielded_block_wire,
     validate_shielded_block_wire,
 };

@@ -316,9 +316,9 @@ async fn crossing_a_replaced_live_suffix(
     replacement_tip: u32,
     expected_status: Code,
 ) -> eyre::Result<()> {
-    const TIP: u32 = 1_275;
-    const FORK: u32 = 1_258;
-    const PREFIX_END: u64 = 1_260;
+    const TIP: u32 = 2_015;
+    const FORK: u32 = 1_998;
+    const PREFIX_END: u64 = 2_000;
     let mut chain = ChainFixture::new(NETWORK)
         .with_raw_blob_retention(RawBlobRetention::None)
         .extend_blocks(TIP);
@@ -343,7 +343,7 @@ async fn crossing_a_replaced_live_suffix(
     let before = ReaderFixture::new(writer.serving_store_fixture()?)?;
     writer.replace_live_blocks(&replacement, BlockHeight::new(FORK))?;
     let after = ReaderFixture::new(writer.into_serving_store_fixture()?)?;
-    // Two chunks (1..=260 opening + 261..=1_260 steady-state) read `before`;
+    // Two chunks (1..=1_000 opening + 1_001..=2_000 steady-state) read `before`;
     // chunk 3 hits `after`.
     let recorder =
         direct_recorder(before.query.clone()).with_later_views(vec![before.query, after.query]);
@@ -375,16 +375,16 @@ async fn crossing_a_replaced_live_suffix(
 #[tokio::test]
 async fn crossing_into_a_replaced_live_chunk_aborts_before_a_forked_block_is_sent()
 -> eyre::Result<()> {
-    crossing_a_replaced_live_suffix(1_275, Code::Aborted).await
+    crossing_a_replaced_live_suffix(2_015, Code::Aborted).await
 }
 
 #[tokio::test]
 async fn crossing_into_a_shorter_live_view_ends_out_of_range_before_the_missing_chunk()
 -> eyre::Result<()> {
-    crossing_a_replaced_live_suffix(1_265, Code::OutOfRange).await
+    crossing_a_replaced_live_suffix(2_005, Code::OutOfRange).await
 }
 
-const SETTLED_OPENING_CHUNK_END: u32 = 260;
+const SETTLED_OPENING_CHUNK_END: u32 = 1_000;
 
 async fn stream_settled_prefix(
     endpoint: &mut Endpoint,
@@ -451,7 +451,7 @@ async fn retiring_the_epoch_during_a_covered_later_chunk_reads_the_linked_curren
 #[tokio::test]
 async fn a_replaced_tail_must_link_to_the_last_settled_block() -> eyre::Result<()> {
     const TIP: u32 = 1_015;
-    const OPENING_END: u32 = 260;
+    const OPENING_END: u32 = 1_000;
     let chain = ChainFixture::new(NETWORK).extend_blocks(TIP);
     let publish_at = |target: &ChainFixture| -> eyre::Result<ReaderFixture> {
         let writer = CanonicalWriterFixture::publish(
@@ -1369,4 +1369,79 @@ async fn assert_pool_type_5_range_behavior(wallet: &mut Endpoint) -> eyre::Resul
     .await;
     assert_eq!(pq_nf.blocks, default_nf.blocks);
     Ok(())
+}
+
+#[test]
+fn warm_live_tail_range_completes_without_blocking_pool_hops() -> eyre::Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(async {
+            let chain = ChainFixture::new(NETWORK)
+                .with_raw_blob_retention(RawBlobRetention::None)
+                .extend_blocks(12);
+            let schedule = sample_regtest_upgrade_activations();
+            let writer = CanonicalWriterFixture::publish(
+                &CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(6)),
+                &schedule,
+            )?;
+            let mut store = writer.into_serving_store_fixture()?;
+            let (mut canonical, _) = store.take_readers()?;
+            canonical.try_catch_up()?;
+            let reader = Arc::new(zinder_query::RocksDbCanonicalReader::new(canonical)?);
+            let slot = zinder_lightwalletd::CanonicalReaderSlot::new(reader);
+            let node = zinder_testkit::JsonRpcTestServer::start([])?;
+            let source = zinder_source::ZebraJsonRpcSource::new(
+                NETWORK,
+                node.url(),
+                zinder_source::NodeAuth::None,
+                std::time::Duration::from_secs(2),
+            )?;
+            let adapter = LightwalletdGrpcAdapter::for_light_wallet(
+                slot,
+                source,
+                zinder_query::DEFAULT_TREE_STATE_REPLAY_WAIT,
+                zinder_query::DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
+                zinder_query::ForwardedReadLimit::default(),
+            );
+            let mut endpoint =
+                Endpoint::start(Server::builder().add_service(adapter.into_server())).await?;
+
+            // Warm the live-tail cache for blocks 1..=12 (no sealed segment yet).
+            let warm = drain_slowly(
+                endpoint
+                    .client
+                    .get_block_range(block_range_request(1, 12))
+                    .await?
+                    .into_inner(),
+            )
+            .await;
+            assert!(warm.ending.is_none());
+            assert_one_linked_chain(&warm.blocks, 1, 12);
+
+            // Occupy the only blocking thread; a warm live-tail hit must finish inline.
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            });
+            entered_rx.await?;
+            let hot = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                let stream = endpoint
+                    .client
+                    .get_block_range(block_range_request(1, 12))
+                    .await?
+                    .into_inner();
+                Ok::<_, tonic::Status>(drain_slowly(stream).await)
+            })
+            .await
+            .map_err(|_| eyre!("warm live-tail GetBlockRange stalled on blocking pool"))??;
+            let _ = release_tx.send(());
+            blocker.await?;
+            assert!(hot.ending.is_none());
+            assert_eq!(hot.blocks, warm.blocks);
+            Ok(())
+        })
 }

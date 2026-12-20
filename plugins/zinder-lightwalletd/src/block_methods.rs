@@ -16,6 +16,7 @@
 //! encodes the messages to protobuf on the async runtime as it sends them.
 
 use std::{
+    collections::{BTreeMap, HashMap},
     num::NonZeroU32,
     sync::{
         Arc,
@@ -28,7 +29,8 @@ use prost::Message as _;
 use tokio::sync::OwnedSemaphorePermit;
 use tonic::{Code, Status};
 use zinder_core::{
-    BlockHash, BlockHeight, BlockHeightRange, ChainEpoch, CompactBlock, NetworkUpgradeActivations,
+    BlockHash, BlockHeight, BlockHeightRange, BlockId, CanonicalHistoryBounds, ChainEpoch,
+    ChainEpochId, CompactBlock, Network, NetworkUpgradeActivations,
     wire::{
         WireDecodeError, decode_internal_block_hash, encode_bip70_chain_name, encode_branch_id_hex,
         encode_internal_block_hash,
@@ -226,6 +228,12 @@ pub(crate) trait CompactBlockReads: Clone + Send + Sync + 'static {
     /// Returns the chain epoch `view` reads.
     fn view_chain_epoch(view: &Self::View) -> ChainEpoch;
 
+    /// Returns the retained history bounds of `view` when known, enabling the
+    /// settled unary block cache for heights at or below `settled_tip_height`.
+    fn view_history_bounds(&self, _view: &Self::View) -> Option<CanonicalHistoryBounds> {
+        None
+    }
+
     /// Returns the network-upgrade activations the canonical writer admitted
     /// with `view` or with a newer view.
     fn view_activations(
@@ -255,6 +263,17 @@ pub(crate) trait CompactBlockReads: Clone + Send + Sync + 'static {
         _selection: CompactBlockSpliceSelection,
     ) -> impl Future<Output = Result<Option<EncodedBlock>, Status>> + Send {
         std::future::ready(Ok(None))
+    }
+
+    /// Synchronously serves `request` from an in-memory live-tail frame cache
+    /// when available, returning `None` on any miss or when blocking I/O is
+    /// required.
+    fn try_read_cached_encoded_compact_block_chunk(
+        &self,
+        _view: Option<&Self::View>,
+        _request: EncodedCompactBlockRangeRequest,
+    ) -> Option<EncodedChunkReadOutcome<Self::View>> {
+        None
     }
 
     /// Streams encoded compact-block wire payloads directly from `ZSHRNG01`
@@ -292,12 +311,140 @@ pub(crate) trait CompactBlockReads: Clone + Send + Sync + 'static {
 type UnixClock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 /// What the block methods of one adapter and its clones share.
+const SETTLED_UNARY_BLOCK_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const SETTLED_UNARY_BLOCK_CACHE_MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct UnaryBlockCacheLineage {
+    network: Network,
+    history_bounds: CanonicalHistoryBounds,
+    last_epoch_id: ChainEpochId,
+    settled_tip: BlockId,
+}
+
+#[derive(Default)]
+struct SettledUnaryBlockCacheState {
+    lineage: Option<UnaryBlockCacheLineage>,
+    entries: HashMap<(BlockHeight, u8), (u64, EncodedBlock)>,
+    lru: BTreeMap<u64, (BlockHeight, u8)>,
+    clock: u64,
+    bytes: usize,
+}
+
+impl SettledUnaryBlockCacheState {
+    fn reconcile_lineage(&mut self, epoch: &ChainEpoch, history_bounds: CanonicalHistoryBounds) {
+        let settled_tip = BlockId::new(epoch.settled_tip_height, epoch.settled_tip_hash);
+        let compatible = self.lineage.is_some_and(|lineage| {
+            lineage.network == epoch.network
+                && lineage.history_bounds == history_bounds
+                && epoch.id >= lineage.last_epoch_id
+                && settled_tip.height >= lineage.settled_tip.height
+                && (settled_tip.height > lineage.settled_tip.height
+                    || settled_tip.hash == lineage.settled_tip.hash)
+        });
+        if !compatible {
+            self.entries.clear();
+            self.lru.clear();
+            self.bytes = 0;
+        }
+        self.lineage = Some(UnaryBlockCacheLineage {
+            network: epoch.network,
+            history_bounds,
+            last_epoch_id: epoch.id,
+            settled_tip,
+        });
+    }
+}
+
+/// Byte-bounded LRU cache for settled unary `GetBlock` / `GetBlockNullifiers`
+/// encoded frames (`16 MiB` total, `2 MiB` max entry).
+#[derive(Clone, Default)]
+struct SettledUnaryBlockCache {
+    state: Arc<parking_lot::Mutex<SettledUnaryBlockCacheState>>,
+}
+
+impl SettledUnaryBlockCache {
+    const fn selection_key(selection: CompactBlockSpliceSelection) -> u8 {
+        (selection.include_transparent as u8)
+            | ((selection.include_pq_transparent as u8) << 1)
+            | ((selection.nullifiers_only as u8) << 2)
+            | ((selection.retain_all_transactions as u8) << 3)
+    }
+
+    fn get(
+        &self,
+        height: BlockHeight,
+        selection: CompactBlockSpliceSelection,
+        epoch: &ChainEpoch,
+        history_bounds: CanonicalHistoryBounds,
+    ) -> Option<EncodedBlock> {
+        let key = (height, Self::selection_key(selection));
+        let mut state = self.state.lock();
+        state.reconcile_lineage(epoch, history_bounds);
+        if height > epoch.settled_tip_height || history_bounds.intentionally_excludes(height) {
+            return None;
+        }
+        let (old_tick, encoded) = {
+            let (tick, encoded) = state.entries.get(&key)?;
+            (*tick, encoded.clone())
+        };
+        state.lru.remove(&old_tick);
+        state.clock = state.clock.wrapping_add(1);
+        let new_tick = state.clock;
+        if let Some((tick, _)) = state.entries.get_mut(&key) {
+            *tick = new_tick;
+        }
+        state.lru.insert(new_tick, key);
+        drop(state);
+        Some(encoded)
+    }
+
+    fn insert(
+        &self,
+        key: (BlockHeight, CompactBlockSpliceSelection),
+        encoded: &EncodedBlock,
+        epoch: &ChainEpoch,
+        history_bounds: CanonicalHistoryBounds,
+    ) {
+        let (height, selection) = key;
+        let size = encoded.as_length_prefixed().len();
+        if size > SETTLED_UNARY_BLOCK_CACHE_MAX_ENTRY_BYTES
+            || height > epoch.settled_tip_height
+            || history_bounds.intentionally_excludes(height)
+        {
+            return;
+        }
+        let key = (height, Self::selection_key(selection));
+        let mut state = self.state.lock();
+        state.reconcile_lineage(epoch, history_bounds);
+        if let Some((old_tick, prev)) = state.entries.remove(&key) {
+            state.lru.remove(&old_tick);
+            state.bytes -= prev.as_length_prefixed().len();
+        }
+        while state.bytes + size > SETTLED_UNARY_BLOCK_CACHE_MAX_BYTES {
+            let Some((&oldest_tick, &evicted_key)) = state.lru.iter().next() else {
+                break;
+            };
+            state.lru.remove(&oldest_tick);
+            if let Some((_, evicted)) = state.entries.remove(&evicted_key) {
+                state.bytes -= evicted.as_length_prefixed().len();
+            }
+        }
+        state.clock = state.clock.wrapping_add(1);
+        let tick = state.clock;
+        state.bytes += size;
+        state.entries.insert(key, (tick, encoded.clone()));
+        state.lru.insert(tick, key);
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct BlockMethods {
     block_range_streams: BlockRangeStreamLimit,
     /// How old the served tip may be before the tip calls refuse it.
     pub(crate) stale_tip_limit: StaleTipLimit,
     tip_block_times: TipBlockTimeCache,
+    settled_unary_blocks: SettledUnaryBlockCache,
     node_tip_witness: NodeTipWitness,
     unix_clock: UnixClock,
     tip_wait: TipWait,
@@ -330,6 +477,7 @@ impl Default for BlockMethods {
             ),
             stale_tip_limit: StaleTipLimit::DISABLED,
             tip_block_times: TipBlockTimeCache::default(),
+            settled_unary_blocks: SettledUnaryBlockCache::default(),
             node_tip_witness: NodeTipWitness::default(),
             unix_clock: Arc::new(unix_now_seconds),
             tip_wait: TipWait::disabled(),
@@ -464,7 +612,7 @@ impl BlockMethods {
         shape: CompactBlockShape,
     ) -> Result<UnaryCompactBlock, Status> {
         self.await_block_tip(reads, method, block_id).await?;
-        compact_block(reads, block_id, shape).await
+        compact_block(reads, block_id, shape, &self.settled_unary_blocks).await
     }
 
     /// Runs [`Self::await_tip`] for a block-range request at the highest
@@ -775,6 +923,7 @@ async fn first_chunk_view<Reads: CompactBlockReads>(
     reads: &Reads,
     end: BlockHeight,
     encoded_limit: Option<&BlockRangeStreamLimit>,
+    tip_checked: bool,
 ) -> Result<(Reads::View, Option<OwnedSemaphorePermit>), Status> {
     let Some(limit) = encoded_limit else {
         return Ok((checked_first_view(reads, end).await?, None));
@@ -782,9 +931,11 @@ async fn first_chunk_view<Reads: CompactBlockReads>(
     // A request that waits for a permit holds no view, so an unadmitted
     // request never keeps a generation readable for pins. Its tip check is
     // ephemeral, and the observed capture happens once the permit is held.
-    let tip_view = reads.capture_ephemeral_view().await?;
-    reject_future_block_height(end, Reads::view_chain_epoch(&tip_view).visible_tip_height)?;
-    drop(tip_view);
+    if !tip_checked {
+        let tip_view = reads.capture_ephemeral_view().await?;
+        reject_future_block_height(end, Reads::view_chain_epoch(&tip_view).visible_tip_height)?;
+        drop(tip_view);
+    }
     let backend = range_read_backend(reads);
     let permit =
         match limit.try_encoded_range_read_permit_for(backend, LocalReadLane::SparseOrOpening) {
@@ -807,6 +958,32 @@ async fn checked_first_view<Reads: CompactBlockReads>(
     Ok(view)
 }
 
+async fn read_uncached_first_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
+    reads: &Reads,
+    block_range: BlockHeightRange,
+    chunks: BlockRangeChunks,
+    (encoded_limit, first_max_bytes, tip_checked): (Option<&BlockRangeStreamLimit>, usize, bool),
+    (stream_slot, conversion): (&crate::block_range::BlockRangeStreamSlot, Source),
+) -> Result<(ChunkMessages<Source::Message>, LaterChunks), Status> {
+    let (view, read_permit) =
+        first_chunk_view(reads, block_range.end, encoded_limit, tip_checked).await?;
+    let first_cancel = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelOnDrop(Arc::clone(&first_cancel));
+    let first_read = read_first_chunk(
+        reads.clone(),
+        view,
+        chunks,
+        (conversion, first_max_bytes, first_cancel),
+    );
+    stream_slot
+        .hold_during(async move {
+            let outcome = first_read.await;
+            drop(read_permit);
+            outcome
+        })
+        .await
+}
+
 async fn stream_range<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
     reads: &Reads,
     block_range: BlockHeightRange,
@@ -815,27 +992,57 @@ async fn stream_range<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
     conversion: Source,
 ) -> Result<BlockRangeResponse<Result<Source::Message, Status>>, Status> {
     let backend = range_read_backend(reads);
-    let chunks = BlockRangeChunks::new(block_range, is_descending);
+    let mut chunks = BlockRangeChunks::new(block_range, is_descending);
     let encoded_limit = chunks
         .next_chunk()
         .and_then(|chunk| conversion.encoded_range_read_limit(chunk, None));
-    let (view, read_permit) = first_chunk_view(reads, block_range.end, encoded_limit).await?;
-    let max_bytes = first_chunk_budget(backend, encoded_limit);
-    let first_cancel = Arc::new(AtomicBool::new(false));
-    let _cancel_on_drop = CancelOnDrop(Arc::clone(&first_cancel));
-    let first_read = read_first_chunk(
-        reads.clone(),
-        view,
-        chunks,
-        (conversion.clone(), max_bytes, first_cancel),
-    );
-    let (first_messages, later_chunks) = stream_slot
-        .hold_during(async move {
-            let outcome = first_read.await;
-            drop(read_permit);
-            outcome
-        })
-        .await?;
+    let first_max_bytes = first_chunk_budget(backend, encoded_limit);
+    let mut tip_checked = false;
+    let cached = if backend == RangeReadBackend::Local
+        && encoded_limit.is_some()
+        && let Some(first_chunk) = chunks.next_chunk()
+    {
+        let tip_view = reads.capture_ephemeral_view().await?;
+        reject_future_block_height(
+            block_range.end,
+            Reads::view_chain_epoch(&tip_view).visible_tip_height,
+        )?;
+        tip_checked = true;
+        let hit = conversion.try_read_cached(
+            reads,
+            Some(&tip_view),
+            (first_chunk, chunks.order(), first_max_bytes),
+        );
+        drop(tip_view);
+        hit.map(|hit| (first_chunk, hit))
+    } else {
+        None
+    };
+    let (first_messages, later_chunks) =
+        if let Some((first_chunk, (read_at, blocks, read_duration))) = cached {
+            let mut timings = ChunkTimings {
+                read: Some(read_duration),
+                convert: None,
+            };
+            let outcome = finalize_first_chunk(
+                &conversion,
+                &mut chunks,
+                (offered_height_count(first_chunk), first_max_bytes),
+                (read_at, blocks),
+                &mut timings,
+            );
+            timings.record();
+            outcome?
+        } else {
+            read_uncached_first_chunk(
+                reads,
+                block_range,
+                chunks,
+                (encoded_limit, first_max_bytes, tip_checked),
+                (&stream_slot, conversion.clone()),
+            )
+            .await?
+        };
     let Some(later) = later_chunks else {
         return Ok(stream_slot.hold_for(first_messages));
     };
@@ -907,17 +1114,29 @@ async fn compact_block<Reads: CompactBlockReads>(
     reads: &Reads,
     block_id: &lightwalletd::BlockId,
     shape: CompactBlockShape,
+    settled_cache: &SettledUnaryBlockCache,
 ) -> Result<UnaryCompactBlock, Status> {
     let block = requested_block(block_id, decode_internal_block_hash)?;
     let view = reads.capture_view().await?;
+    let epoch = Reads::view_chain_epoch(&view);
     if let RequestedBlock::Height(height) = block {
-        reject_future_block_height(height, Reads::view_chain_epoch(&view).visible_tip_height)?;
+        reject_future_block_height(height, epoch.visible_tip_height)?;
     }
-    let compact_block = if let Some(selection) = shape.unary_splice_selection()
+    let selection = shape.unary_splice_selection();
+    let cache_bounds = reads.view_history_bounds(&view);
+    let compact_block = if let (RequestedBlock::Height(height), Some(selection), Some(bounds)) =
+        (block, selection, cache_bounds)
+        && let Some(encoded) = settled_cache.get(height, selection, &epoch, bounds)
+    {
+        UnaryCompactBlock::Encoded(encoded)
+    } else if let Some(selection) = selection
         && let Some(encoded) = reads
             .read_encoded_compact_block(&view, block, selection)
             .await?
     {
+        if let (RequestedBlock::Height(height), Some(bounds)) = (block, cache_bounds) {
+            settled_cache.insert((height, selection), &encoded, &epoch, bounds);
+        }
         UnaryCompactBlock::Encoded(encoded)
     } else {
         let compact_block = reads.read_compact_block(&view, block).await?;
@@ -1112,6 +1331,15 @@ pub(crate) trait RangeSource<Reads: CompactBlockReads>:
 
     fn messages(&self, blocks: Self::Chunk) -> Result<ChunkMessages<Self::Message>, Status>;
 
+    fn try_read_cached(
+        &self,
+        _reads: &Reads,
+        _view: Option<&Reads::View>,
+        _params: (BlockHeightRange, HeightOrder, usize),
+    ) -> Option<(ChainEpoch, Self::Chunk, Duration)> {
+        None
+    }
+
     fn read<Output, Convert>(
         &self,
         reads: &Reads,
@@ -1208,6 +1436,42 @@ impl ChunkTimings {
 /// under [`crate::block_range::BlockRangeStreamSlot::hold_during`], because
 /// the read and its conversion finish on the blocking pool even when the
 /// client cancels the request.
+fn offered_height_count(chunk: BlockHeightRange) -> usize {
+    usize::try_from(
+        chunk
+            .end
+            .value()
+            .saturating_sub(chunk.start.value())
+            .saturating_add(1),
+    )
+    .unwrap_or(usize::MAX)
+}
+
+fn finalize_first_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
+    conversion: &Source,
+    chunks: &mut BlockRangeChunks,
+    (offered, max_bytes): (usize, usize),
+    (read_at, blocks): (ChainEpoch, Source::Chunk),
+    timings: &mut ChunkTimings,
+) -> Result<(ChunkMessages<Source::Message>, LaterChunks), Status> {
+    let kept = blocks.kept_blocks();
+    let lane = classify_local_read_lane(offered, kept, max_bytes);
+    chunks.advance(kept);
+    let later_chunks = chunks
+        .has_remaining()
+        .then(|| {
+            BlockRangeContinuity::after_first_chunk(
+                blocks.endpoints(),
+                read_at.id,
+                matches!(chunks.order(), HeightOrder::Descending),
+            )
+            .map(|continuity| (*chunks, continuity, lane))
+        })
+        .transpose()?;
+    let messages = timings.time_convert(|| conversion.messages(blocks))?;
+    Ok((messages, later_chunks))
+}
+
 async fn read_first_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
     reads: Reads,
     view: Reads::View,
@@ -1224,35 +1488,19 @@ async fn read_first_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
         view: ChunkView::Captured(view),
         cancel,
     };
-    let offered = usize::try_from(
-        chunk
-            .end
-            .value()
-            .saturating_sub(chunk.start.value())
-            .saturating_add(1),
-    )
-    .unwrap_or(usize::MAX);
+    let offered = offered_height_count(chunk);
     read_chunk(
         &reads,
         conversion.clone(),
         read,
         move |read_at, blocks, timings| {
-            let kept = blocks.kept_blocks();
-            let lane = classify_local_read_lane(offered, kept, max_bytes);
-            chunks.advance(kept);
-            let later_chunks = chunks
-                .has_remaining()
-                .then(|| {
-                    BlockRangeContinuity::after_first_chunk(
-                        blocks.endpoints(),
-                        read_at.id,
-                        matches!(chunks.order(), HeightOrder::Descending),
-                    )
-                    .map(|continuity| (chunks, continuity, lane))
-                })
-                .transpose()?;
-            let messages = timings.time_convert(|| conversion.messages(blocks))?;
-            Ok((messages, later_chunks))
+            finalize_first_chunk(
+                &conversion,
+                &mut chunks,
+                (offered, max_bytes),
+                (read_at, blocks),
+                timings,
+            )
         },
     )
     .await
@@ -1282,6 +1530,83 @@ async fn read_first_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
 /// client has dropped the response, the task
 /// finishes the read in flight and starts no other, so it holds the stream's
 /// slot only while that read runs.
+type LaterChunkStep<Message> = (
+    BlockRangeChunks,
+    BlockRangeContinuity,
+    LocalReadLane,
+    ChunkMessages<Message>,
+);
+
+fn try_cached_later_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
+    reads: &Reads,
+    conversion: &Source,
+    (chunk, mut chunks, mut continuity): (BlockHeightRange, BlockRangeChunks, BlockRangeContinuity),
+    max_bytes: usize,
+) -> Option<Result<LaterChunkStep<Source::Message>, Status>> {
+    let (read_at, blocks, read_duration) =
+        conversion.try_read_cached(reads, None, (chunk, chunks.order(), max_bytes))?;
+    let offered = offered_height_count(chunk);
+    let mut timings = ChunkTimings {
+        read: Some(read_duration),
+        convert: None,
+    };
+    let link = continuity.link(chunk, read_at.id, blocks.endpoints());
+    let kept_blocks = blocks.kept_blocks();
+    let converted = if link.continues() {
+        timings.time_convert(|| conversion.messages(blocks))
+    } else {
+        Ok(Vec::new())
+    };
+    timings.record();
+    Some(converted.and_then(|messages| {
+        continuity.accept(link)?;
+        chunks.advance(kept_blocks);
+        let next_lane = classify_local_read_lane(offered, kept_blocks, max_bytes);
+        Ok((chunks, continuity, next_lane, messages))
+    }))
+}
+
+async fn read_uncached_later_chunk_with_retry<
+    Reads: CompactBlockReads,
+    Source: RangeSource<Reads>,
+>(
+    reads: &Reads,
+    (chunk, chunks, continuity): (BlockHeightRange, BlockRangeChunks, BlockRangeContinuity),
+    checked: Option<(BlockHeightRange, BlockRangeChunks)>,
+    (conversion, max_bytes): (Source, usize),
+    sink: &BlockRangeSink<Result<Source::Message, Status>>,
+) -> Result<LaterChunkStep<Source::Message>, Status> {
+    let cancel = sink.cancellation();
+    let mut outcome = read_later_chunk(
+        reads,
+        chunk,
+        chunks,
+        continuity,
+        (
+            conversion.clone(),
+            max_bytes,
+            Arc::clone(&cancel),
+            checked.is_none() || sink.is_closed(),
+        ),
+    )
+    .await;
+    if let Err(status) = &outcome
+        && matches!(status.code(), Code::NotFound | Code::OutOfRange)
+        && !sink.is_closed()
+        && let Some((checked_range, only_checked)) = checked
+    {
+        outcome = read_later_chunk(
+            reads,
+            checked_range,
+            only_checked,
+            continuity,
+            (conversion, max_bytes, cancel, true),
+        )
+        .await;
+    }
+    outcome
+}
+
 async fn stream_later_chunks<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
     reads: Reads,
     (mut chunks, mut continuity, mut lane): (BlockRangeChunks, BlockRangeContinuity, LocalReadLane),
@@ -1289,7 +1614,6 @@ async fn stream_later_chunks<Reads: CompactBlockReads, Source: RangeSource<Reads
     sink: BlockRangeSink<Result<Source::Message, Status>>,
 ) {
     let backend = range_read_backend(&reads);
-    let cancel = sink.cancellation();
     while let Some(chunk) = chunks.next_chunk() {
         let Some(room) = BlockRangeStage::Send
             .time_async(sink.room_for_chunk())
@@ -1299,47 +1623,40 @@ async fn stream_later_chunks<Reads: CompactBlockReads, Source: RangeSource<Reads
         };
         let checked = chunks.checked_heights();
         let limit = conversion.encoded_range_read_limit(chunk, checked.map(|(range, _)| range));
-        let read_permit = tokio::select! {
-            biased;
-            () = sink.closed() => return,
-            admission = encoded_range_read_permit(limit, backend, lane) => match admission {
-                Ok(permit) => permit,
-                Err(status) => { room.fill(vec![Err(status)]); return; }
-            }
-        };
+        let max_bytes = later_chunk_budget(backend, limit);
         if sink.is_closed() {
-            drop(read_permit);
             return;
         }
-        let max_bytes = later_chunk_budget(backend, limit);
-        let mut outcome = read_later_chunk(
-            &reads,
-            chunk,
-            chunks,
-            continuity,
-            (
-                conversion.clone(),
-                max_bytes,
-                Arc::clone(&cancel),
-                checked.is_none() || sink.is_closed(),
-            ),
-        )
-        .await;
-        if let Err(status) = &outcome
-            && matches!(status.code(), Code::NotFound | Code::OutOfRange)
-            && !sink.is_closed()
-            && let Some((checked, only_checked)) = checked
+        let outcome = if backend == RangeReadBackend::Local
+            && limit.is_some()
+            && let Some(hit) =
+                try_cached_later_chunk(&reads, &conversion, (chunk, chunks, continuity), max_bytes)
         {
-            outcome = read_later_chunk(
+            hit
+        } else {
+            let read_permit = tokio::select! {
+                biased;
+                () = sink.closed() => return,
+                admission = encoded_range_read_permit(limit, backend, lane) => match admission {
+                    Ok(permit) => permit,
+                    Err(status) => { room.fill(vec![Err(status)]); return; }
+                }
+            };
+            if sink.is_closed() {
+                drop(read_permit);
+                return;
+            }
+            let outcome = read_uncached_later_chunk_with_retry(
                 &reads,
+                (chunk, chunks, continuity),
                 checked,
-                only_checked,
-                continuity,
-                (conversion.clone(), max_bytes, Arc::clone(&cancel), true),
+                (conversion.clone(), max_bytes),
+                &sink,
             )
             .await;
-        }
-        drop(read_permit);
+            drop(read_permit);
+            outcome
+        };
         match outcome {
             Ok((next_chunks, next_continuity, next_lane, messages)) => {
                 chunks = next_chunks;
@@ -1803,7 +2120,9 @@ mod tests {
             ScriptedViews::new([(700, NetworkUpgradeActivations::empty(Network::ZcashRegtest))]);
         let waiting = tokio::spawn({
             let (reads, limit) = (reads.clone(), limit.clone());
-            async move { super::first_chunk_view(&reads, BlockHeight::new(10), Some(&limit)).await }
+            async move {
+                super::first_chunk_view(&reads, BlockHeight::new(10), Some(&limit), false).await
+            }
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!waiting.is_finished(), "the request did not queue");
@@ -1851,7 +2170,9 @@ mod tests {
             ScriptedViews::new([(700, NetworkUpgradeActivations::empty(Network::ZcashRegtest))]);
         let waiting = tokio::spawn({
             let (reads, limit) = (reads.clone(), limit.clone());
-            async move { super::first_chunk_view(&reads, BlockHeight::new(10), Some(&limit)).await }
+            async move {
+                super::first_chunk_view(&reads, BlockHeight::new(10), Some(&limit), false).await
+            }
         });
         // On this current-thread runtime, the tip probe's capture shows the
         // task has started timing its wait, so the hold below lies inside it.
@@ -1897,7 +2218,8 @@ mod tests {
         let mut first = std::pin::pin!(super::first_chunk_view(
             &reads,
             BlockHeight::new(10),
-            Some(&limit)
+            Some(&limit),
+            false,
         ));
         let polled = std::future::poll_fn(|context| {
             while let std::task::Poll::Ready(progress) = tokio::task::coop::poll_proceed(context) {

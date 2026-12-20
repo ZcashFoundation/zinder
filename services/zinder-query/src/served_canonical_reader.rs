@@ -386,6 +386,16 @@ impl CanonicalReader for ServedCanonicalReader {
         delegate_served_reader!(self, encoded_compact_block_range_up_to(request, cancel)).await
     }
 
+    fn try_read_cached_encoded_compact_block_range(
+        &self,
+        request: EncodedCompactBlockRangeRequest,
+    ) -> Option<Result<EncodedCompactBlockRange, StorageReadError>> {
+        match self {
+            Self::RocksDb(reader) => reader.try_read_cached_encoded_compact_block_range(request),
+            Self::Postgres(_) => None,
+        }
+    }
+
     async fn block_blob_at(
         &self,
         height: BlockHeight,

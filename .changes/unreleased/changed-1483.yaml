@@ -1,0 +1,7 @@
+kind: changed
+body: RocksDB settled `ZSTSUP01` wire splicing now decodes only Tag 1 while preserving envelope, framing, and bounds validation, skips redundant SHA-256 verification under `ExternallyAuthenticated` or verified-cache hits while keeping full digests on portable disk reads, and enforces the 16 MiB / 1,024-entry LRU via indexed lookups. Light-wallet serving adds a 16 MiB lineage-invalidated cache for settled unary `GetBlock` and `GetBlockNullifiers` responses and eagerly caches single-page `GetSubtreeRoots` snapshots so partial and offset calls stream inline. On-disk and wire formats are unchanged, and rollback is a binary redeploy.
+time: 2026-12-20T12:16:30Z
+custom:
+    Bump: patch
+    PR: "1483"
+    Upgrade: compatible
