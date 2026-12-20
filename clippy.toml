@@ -45,6 +45,14 @@ disallowed-methods = [
   { path = "zstd::bulk::compress", reason = "Reuse a long-lived zstd Compressor context instead of allocating per call." },
   { path = "zstd::bulk::decompress", reason = "Reuse a thread-local zstd Decompressor context instead of allocating per call." },
   { path = "zstd::bulk::Decompressor::new", reason = "Centralize thread-local zstd Decompressor reuse instead of constructing per-call decompressors." },
+  { path = "zstd::bulk::Compressor::new", reason = "Reuse zinder_segments::zstd_codec or a long-lived writer-owned Compressor instead of constructing per-call compressors." },
+  { path = "zstd::stream::decode_all", reason = "Avoid unbounded one-shot zstd stream decoding; use bounded decoders or thread-local bulk decompression." },
+  { path = "zstd::stream::encode_all", reason = "Reuse a long-lived or thread-local zstd Compressor instead of allocating a fresh stream encoder per call." },
+  { path = "zstd::stream::read::Decoder::new", reason = "Avoid per-call zstd stream decoder allocations on production paths; reuse a bounded decoder or zinder_segments::zstd_codec." },
+  { path = "zstd::stream::read::Decoder::with_buffer", reason = "Avoid per-call zstd stream decoder allocations on production paths; reuse a bounded decoder or zinder_segments::zstd_codec." },
+  { path = "lru::LruCache::unbounded", reason = "Use an explicitly bounded LruCache::new(NonZeroUsize) or enforce an explicit entry and byte ceiling." },
+  { path = "lru::LruCache::unbounded_with_hasher", reason = "Use an explicitly bounded LruCache::with_hasher(NonZeroUsize, ...) or enforce an explicit entry and byte ceiling." },
+  { path = "jsonrpsee_core::middleware::RpcServiceBuilder::rpc_logger", reason = "jsonrpsee rpc_logger serializes full RPC parameters and responses even when tracing is disabled." },
   { path = "tokio::sync::mpsc::unbounded_channel", reason = "Use a bounded channel to enforce backpressure and bound in-flight memory." },
 ]
 

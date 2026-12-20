@@ -203,6 +203,10 @@ struct BoundedIndexLru<V> {
 
 impl<V> BoundedIndexLru<V> {
     fn new(max_entries: usize, budget: usize) -> Self {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "BoundedIndexLru enforces explicit max_entries and byte budgets via manual LRU eviction."
+        )]
         Self {
             max_entries,
             budget,
@@ -598,6 +602,10 @@ struct VerifiedRanges {
 
 impl Default for VerifiedRanges {
     fn default() -> Self {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "RangeCache enforces an explicit byte budget via manual LRU eviction."
+        )]
         Self {
             entries: LruCache::unbounded(),
             bytes: 0,

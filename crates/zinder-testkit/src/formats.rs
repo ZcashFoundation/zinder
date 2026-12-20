@@ -475,6 +475,10 @@ pub fn checkpoint(name: &str, version: u16, fresh: &Path, destination: &Path) ->
             files.entry("LOCK".to_owned()).or_default();
         }
         let bytes = serde_json::to_vec(&files)?;
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "Test fixture generator compresses checked-in checkpoint archives once."
+        )]
         fs::write(&path, zstd::encode_all(bytes.as_slice(), 12)?)?;
     }
     restore_checkpoint(&path, destination)
@@ -490,6 +494,10 @@ pub fn restore_v1_checkpoint(name: &str, destination: &Path) -> Result<()> {
 }
 
 fn restore_checkpoint(path: &Path, destination: &Path) -> Result<()> {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "Test fixture loader decompresses checked-in checkpoint archives."
+    )]
     let files: BTreeMap<String, String> =
         serde_json::from_reader(zstd::Decoder::new(fs::File::open(path)?)?)?;
     fs::create_dir(destination)?;
