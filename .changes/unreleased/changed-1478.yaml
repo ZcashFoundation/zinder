@@ -1,0 +1,7 @@
+kind: changed
+body: RocksDB canonical settled segment reads (`ZSHRNG01` and `ZSTSUP01`) and live-tail reads now cache 128-byte segment endpoint hashes, extract interior chunk linkage from the read slab without extra reads, pass contiguous ascending slabs through `EncodedBlockBatcher::push_preframed_batch` without an extra copy, skip `ZSTSUP01` chunk planning on shielded-only unary block reads, raise `LiveTailShieldedCache` from 5 MiB to 24 MiB with a zero-allocation prefix path, and raise the `ZSTSUP01` decoded chunk LRU from 4 MiB to 16 MiB (1,024 entries). `zinder-proto` adds the corresponding `EncodedBlockFrame` and `EncodedBlockBatcher` helpers. On-disk and wire formats are unchanged, and rollback is a zero-downtime binary redeploy.
+time: 2026-12-20T06:06:10Z
+custom:
+    Bump: minor
+    PR: "1478"
+    Upgrade: compatible
