@@ -1,0 +1,7 @@
+kind: changed
+body: Skip redundant `getblockhash` calls on unchanged tips in `fetch_transparent_address_transaction_ids`, enable `TCP_NODELAY` on `serve_http` and `with_indexer_channel_policy`, offload JSON, hex, and compressed gRPC request decoding at or above 64 KiB onto the blocking pool, inline single-page `mempool_snapshot_entries` streams, reserve permits before sending in `WireEventPump::run`, and switch sync-only `zinder-cipherscan` locks to `parking_lot`.
+time: 2026-12-20T15:01:00Z
+custom:
+    Bump: patch
+    PR: "1493"
+    Upgrade: compatible

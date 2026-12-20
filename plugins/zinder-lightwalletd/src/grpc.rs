@@ -3882,6 +3882,25 @@ async fn take_or_reserve_mempool_entry_slot<'a>(
     entry_sender.reserve().await.ok()
 }
 
+enum MempoolSnapshotEntryStream {
+    SinglePage(tokio_stream::Iter<std::vec::IntoIter<zinder_core::MempoolEntry>>),
+    Paged(tokio_stream::wrappers::ReceiverStream<Result<zinder_core::MempoolEntry, Status>>),
+}
+
+impl tonic::codegen::tokio_stream::Stream for MempoolSnapshotEntryStream {
+    type Item = Result<zinder_core::MempoolEntry, Status>;
+
+    fn poll_next(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        match self.get_mut() {
+            Self::SinglePage(stream) => Pin::new(stream).poll_next(cx).map(|opt| opt.map(Ok)),
+            Self::Paged(stream) => Pin::new(stream).poll_next(cx),
+        }
+    }
+}
+
 /// Streams live-mempool entries page by page, starting with the
 /// already-fetched first page and fetching later pages only as the consumer
 /// pulls, so the walk never materializes the whole mempool.
@@ -3889,7 +3908,10 @@ fn mempool_snapshot_entries(
     mempool_surface: SharedMempoolSurface,
     first_page: MempoolSnapshotPage,
     opening_epoch: Option<ChainEpochId>,
-) -> tokio_stream::wrappers::ReceiverStream<Result<zinder_core::MempoolEntry, Status>> {
+) -> MempoolSnapshotEntryStream {
+    if first_page.next_cursor.is_none() {
+        return MempoolSnapshotEntryStream::SinglePage(tokio_stream::iter(first_page.entries));
+    }
     let (entry_sender, entry_receiver) =
         tokio::sync::mpsc::channel(MEMPOOL_SNAPSHOT_ENTRY_CHANNEL_CAPACITY);
     tokio::spawn(async move {
@@ -3941,7 +3963,7 @@ fn mempool_snapshot_entries(
             };
         }
     });
-    tokio_stream::wrappers::ReceiverStream::new(entry_receiver)
+    MempoolSnapshotEntryStream::Paged(tokio_stream::wrappers::ReceiverStream::new(entry_receiver))
 }
 
 fn status_from_mempool_surface_error(error: MempoolSurfaceError) -> Status {
@@ -4651,6 +4673,57 @@ mod tests {
 
         drop(entry_stream);
         tokio::time::timeout(Duration::from_secs(2), dropped_rx).await??;
+        Ok(())
+    }
+
+    #[test]
+    fn single_page_mempool_snapshot_entries_runs_inline_without_spawning()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fetched_pages = Arc::new(AtomicUsize::new(0));
+        let surface: SharedMempoolSurface = Arc::new(DelayedUnitMempoolSurface {
+            fetched_pages: Arc::clone(&fetched_pages),
+            page_two_reached: Arc::new(tokio::sync::Notify::new()),
+            page_two_dropped: parking_lot::Mutex::new(None),
+        });
+        let first_page = MempoolSnapshotPage {
+            chain_epoch_id: ChainEpochId::new(1),
+            events_resume_cursor: None,
+            entries: vec![
+                unit_mempool_entry(1, Some(10))?,
+                unit_mempool_entry(2, Some(11))?,
+            ],
+            next_cursor: None,
+        };
+
+        // Constructing and draining outside a Tokio runtime proves no
+        // tokio::spawn or mpsc channel is used on the single-page path.
+        let mut entry_stream = mempool_snapshot_entries(surface, first_page, None);
+        assert!(matches!(
+            entry_stream,
+            MempoolSnapshotEntryStream::SinglePage(_)
+        ));
+        let mut collected = Vec::new();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            match tonic::codegen::tokio_stream::Stream::poll_next(
+                Pin::new(&mut entry_stream),
+                &mut cx,
+            ) {
+                std::task::Poll::Ready(Some(entry)) => collected.push(entry?.transaction_id()),
+                std::task::Poll::Ready(None) => break,
+                std::task::Poll::Pending => {
+                    return Err("single-page mempool snapshot stream yielded Pending".into());
+                }
+            }
+        }
+        assert_eq!(
+            collected,
+            vec![
+                TransactionId::from_bytes([1; 32]),
+                TransactionId::from_bytes([2; 32]),
+            ]
+        );
+        assert_eq!(fetched_pages.load(Ordering::SeqCst), 0);
         Ok(())
     }
 

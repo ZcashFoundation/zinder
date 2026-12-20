@@ -302,6 +302,7 @@ fn with_indexer_channel_policy(
         .http2_keep_alive_interval(ZEBRA_INDEXER_HTTP2_KEEPALIVE_INTERVAL)
         .keep_alive_timeout(ZEBRA_INDEXER_HTTP2_KEEPALIVE_TIMEOUT)
         .tcp_keepalive(Some(ZEBRA_INDEXER_TCP_KEEPALIVE))
+        .tcp_nodelay(true)
 }
 
 /// The crypto provider of indexer TLS clients: aws-lc-rs with
@@ -1122,5 +1123,20 @@ mod resilient_client_tests {
         tokio::task::yield_now().await;
 
         assert_eq!(invocations.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn indexer_channel_policy_enables_tcp_nodelay() -> Result<(), ZebraTransportError> {
+        let endpoint = Endpoint::from_shared("http://127.0.0.1:8138")
+            .map_err(|error| ZebraTransportError::InvalidEndpoint(error.to_string()))?;
+        let configured = with_indexer_channel_policy(
+            endpoint,
+            ZebraIndexerChannelOptions {
+                connect_timeout: Duration::from_secs(5),
+                request_timeout: Duration::from_secs(30),
+            },
+        );
+        assert!(configured.get_tcp_nodelay());
+        Ok(())
     }
 }

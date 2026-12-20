@@ -231,11 +231,15 @@ async fn transparent_address_transaction_ids_refuse_a_tip_read_below_the_require
 #[tokio::test]
 async fn transparent_address_transaction_ids_refuse_an_answer_from_a_chain_without_the_required_block()
 -> eyre::Result<()> {
-    // The node's tip reads agree, but around the request it holds another
-    // block at the required height: first before the request, then after it.
-    for (before, after) in [([0xee; 32], [0x11; 32]), ([0x11; 32], [0xee; 32])] {
+    // The node holds another block at the required height: first before the
+    // request, then after it following a tip switch to a competing branch.
+    for (after_tip_hash, before, after) in [
+        (0_u8, [0xee; 32], [0x11; 32]),
+        (1_u8, [0x11; 32], [0xee; 32]),
+    ] {
         let server = start_node([
-            method("getbestblockheightandhash").reply_with(|_| tip_reply(10)),
+            method("getbestblockheightandhash").reply(tip_reply_with_hash(10, 0)),
+            method("getbestblockheightandhash").reply(tip_reply_with_hash(10, after_tip_hash)),
             method("getblockhash").reply(RpcReply::result(json!(encode_rpc_block_hash_hex(
                 BlockHash::from_bytes(before)
             )))),
@@ -277,6 +281,31 @@ async fn transparent_address_transaction_ids_refuse_an_answer_from_a_chain_witho
             "{checked:?}"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn transparent_address_transaction_ids_skip_second_getblockhash_when_tip_is_unchanged()
+-> eyre::Result<()> {
+    let server = start_node([
+        method("getbestblockheightandhash").reply_with(|_| tip_reply(10)),
+        method("getaddresstxids").reply(RpcReply::result(json!([display_txid(5)]))),
+    ])?;
+    let source = regtest_source(server.url())?;
+
+    let transaction_ids = source
+        .fetch_transparent_address_transaction_ids(
+            &regtest_lookup()?,
+            BlockHeight::new(2),
+            BlockHeight::new(10),
+            CHAIN_BLOCK,
+        )
+        .await?;
+
+    assert_eq!(transaction_ids, [transaction_id(5)]);
+    assert_eq!(server.requests_for("getbestblockheightandhash")?.len(), 2);
+    assert_eq!(server.requests_for("getaddresstxids")?.len(), 1);
+    assert_eq!(server.requests_for("getblockhash")?.len(), 1);
     Ok(())
 }
 

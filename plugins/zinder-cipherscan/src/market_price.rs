@@ -6,10 +6,11 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
 use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::Mutex;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -25,8 +26,8 @@ pub(crate) struct MarketPriceClient {
     client: Client,
     endpoint: Url,
     historical_endpoint_template: String,
-    cache: Arc<RwLock<Option<CachedMarketPrice>>>,
-    historical_cache: Arc<Mutex<HistoricalPriceCache>>,
+    cache: Arc<SyncRwLock<Option<CachedMarketPrice>>>,
+    historical_cache: Arc<SyncMutex<HistoricalPriceCache>>,
     refresh: Arc<Mutex<()>>,
     historical_refresh: Arc<Mutex<()>>,
     fresh_cache_ttl: Duration,
@@ -184,8 +185,8 @@ impl MarketPriceClient {
             client,
             endpoint,
             historical_endpoint_template,
-            cache: Arc::new(RwLock::new(None)),
-            historical_cache: Arc::new(Mutex::new(HistoricalPriceCache::default())),
+            cache: Arc::new(SyncRwLock::new(None)),
+            historical_cache: Arc::new(SyncMutex::new(HistoricalPriceCache::default())),
             refresh: Arc::new(Mutex::new(())),
             historical_refresh: Arc::new(Mutex::new(())),
             fresh_cache_ttl,
@@ -202,12 +203,12 @@ impl MarketPriceClient {
         &self,
         requested_date: &str,
     ) -> Result<HistoricalMarketPriceLookup, MarketPriceError> {
-        if let Some(price) = self.cached_historical_price(requested_date).await {
+        if let Some(price) = self.cached_historical_price(requested_date) {
             return Ok(HistoricalMarketPriceLookup::Price(price));
         }
 
         let _refresh_guard = self.historical_refresh.lock().await;
-        if let Some(price) = self.cached_historical_price(requested_date).await {
+        if let Some(price) = self.cached_historical_price(requested_date) {
             return Ok(HistoricalMarketPriceLookup::Price(price));
         }
 
@@ -244,30 +245,29 @@ impl MarketPriceClient {
         };
         self.historical_cache
             .lock()
-            .await
             .insert(requested_date.to_owned(), price.clone());
         Ok(HistoricalMarketPriceLookup::Price(price))
     }
 
-    async fn cached_historical_price(&self, requested_date: &str) -> Option<HistoricalMarketPrice> {
-        let cache = self.historical_cache.lock().await;
+    fn cached_historical_price(&self, requested_date: &str) -> Option<HistoricalMarketPrice> {
+        let cache = self.historical_cache.lock();
         cache.get(requested_date)
     }
 
     /// Returns a fresh price, or an exact cached legacy body during a bounded outage.
     pub(crate) async fn current_price(&self) -> Result<CurrentMarketPrice, MarketPriceError> {
-        if let Some(body) = self.cached_body_younger_than(self.fresh_cache_ttl).await {
+        if let Some(body) = self.cached_body_younger_than(self.fresh_cache_ttl) {
             return Ok(body);
         }
 
         let _refresh_guard = self.refresh.lock().await;
-        if let Some(body) = self.cached_body_younger_than(self.fresh_cache_ttl).await {
+        if let Some(body) = self.cached_body_younger_than(self.fresh_cache_ttl) {
             return Ok(body);
         }
 
         match self.fetch_current_price().await {
             Ok(body) => {
-                *self.cache.write().await = Some(CachedMarketPrice {
+                *self.cache.write() = Some(CachedMarketPrice {
                     body: body.clone(),
                     fetched_at: Instant::now(),
                 });
@@ -275,13 +275,12 @@ impl MarketPriceClient {
             }
             Err(error) => self
                 .cached_body_younger_than(self.max_stale_cache_age)
-                .await
                 .ok_or(error),
         }
     }
 
-    async fn cached_body_younger_than(&self, maximum_age: Duration) -> Option<CurrentMarketPrice> {
-        let cache = self.cache.read().await;
+    fn cached_body_younger_than(&self, maximum_age: Duration) -> Option<CurrentMarketPrice> {
+        let cache = self.cache.read();
         cache
             .as_ref()
             .filter(|cached| cached.fetched_at.elapsed() < maximum_age)
@@ -374,7 +373,7 @@ mod tests {
 
     #[derive(Clone)]
     struct MockState {
-        responses: Arc<Mutex<VecDeque<MockResponse>>>,
+        responses: Arc<SyncMutex<VecDeque<MockResponse>>>,
         request_count: Arc<AtomicUsize>,
     }
 
@@ -402,7 +401,7 @@ mod tests {
             let address = listener.local_addr()?;
             let request_count = Arc::new(AtomicUsize::new(0));
             let state = MockState {
-                responses: Arc::new(Mutex::new(responses.into_iter().collect())),
+                responses: Arc::new(SyncMutex::new(responses.into_iter().collect())),
                 request_count: request_count.clone(),
             };
             let app = Router::new()
@@ -430,7 +429,7 @@ mod tests {
 
     async fn mock_price(State(state): State<MockState>) -> Response<Body> {
         state.request_count.fetch_add(1, Ordering::SeqCst);
-        let response = state.responses.lock().await.pop_front();
+        let response = state.responses.lock().pop_front();
         match response {
             Some(MockResponse::Json(body)) => Response::new(Body::from(body)),
             Some(MockResponse::Status(status)) => Response::builder()
@@ -538,7 +537,6 @@ mod tests {
         client
             .cache
             .write()
-            .await
             .as_mut()
             .ok_or("missing cached price")?
             .fetched_at = stale_fetched_at;

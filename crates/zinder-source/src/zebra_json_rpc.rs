@@ -1,5 +1,6 @@
 //! Zebra JSON-RPC source adapter.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 use std::marker::PhantomData;
@@ -980,18 +981,15 @@ impl ZebraJsonRpcSource {
     pub async fn fetch_raw_mempool_transaction_ids(
         &self,
     ) -> Result<Vec<TransactionId>, SourceError> {
-        let txid_hex_list: Vec<String> = self
-            .call_typed(
-                JsonRpcMethod::GetRawMempool,
-                ArrayParams::new(),
-                map_node_unavailable,
-            )
-            .await?;
-        let mut transaction_ids = Vec::with_capacity(txid_hex_list.len());
-        for txid_hex in txid_hex_list {
-            transaction_ids.push(decode_display_transaction_id(&txid_hex)?);
-        }
-        Ok(transaction_ids)
+        self.call_decoding_async(
+            JsonRpcMethod::GetRawMempool,
+            ArrayParams::new(),
+            map_node_unavailable,
+            |raw_result: Box<RawValue>| {
+                decode_json_on_blocking_if_large(raw_result, decode_raw_mempool_transaction_ids)
+            },
+        )
+        .await
     }
 
     /// Looks up the upstream node's view of a transaction by identifier.
@@ -1012,17 +1010,13 @@ impl ZebraJsonRpcSource {
         &self,
         transaction_id: TransactionId,
     ) -> Result<UpstreamTransactionLookup, SourceError> {
-        let Some(reply) = self.verbose_transaction::<Value>(transaction_id).await? else {
+        let Some(raw) = self
+            .verbose_transaction::<Box<RawValue>>(transaction_id)
+            .await?
+        else {
             return Ok(UpstreamTransactionLookup::NotFound);
         };
-        let Some(height) = reply["height"].as_u64() else {
-            return Ok(UpstreamTransactionLookup::InMempool);
-        };
-        let block = mined_transaction_block(height, reply["blockhash"].as_str())?;
-        Ok(UpstreamTransactionLookup::Mined {
-            mined_height: block.height,
-            block_hash: block.hash,
-        })
+        decode_json_on_blocking_if_large(raw, decode_upstream_transaction_lookup).await
     }
 
     /// Fetches a best-chain transaction's block and serialized bytes together
@@ -1043,32 +1037,10 @@ impl ZebraJsonRpcSource {
         else {
             return Ok(None);
         };
-        let JsonObject(reply): JsonObject<MinedTransactionReply<'_>> =
-            serde_json::from_str(raw.get()).map_err(|_| SourceError::SourceProtocolMismatch {
-                reason: "verbose getrawtransaction returned an invalid transaction object",
-            })?;
-        let height = match reply.height {
-            Some(-1) | None => return Ok(None),
-            Some(height) => {
-                u64::try_from(height).map_err(|_| SourceError::SourceProtocolMismatch {
-                    reason: "verbose getrawtransaction returned an invalid mined height",
-                })?
-            }
-        };
-        let block = mined_transaction_block(height, reply.blockhash)?;
-        if decode_display_transaction_id(reply.txid)? != transaction_id {
-            return Err(SourceError::SourceProtocolMismatch {
-                reason: "verbose getrawtransaction returned another transaction ID",
-            });
-        }
-        if reply.hex.is_empty() {
-            return Err(SourceError::SourceProtocolMismatch {
-                reason: "verbose getrawtransaction returned empty transaction bytes",
-            });
-        }
-        let bytes = hex::decode(reply.hex)
-            .map_err(|source| SourceError::InvalidRawTransactionHex { source })?;
-        Ok(Some((block, bytes)))
+        decode_json_on_blocking_if_large(raw, move |raw| {
+            decode_mined_transaction_bytes(raw, transaction_id)
+        })
+        .await
     }
 
     async fn verbose_transaction<Reply: for<'de> Deserialize<'de>>(
@@ -1147,8 +1119,17 @@ impl ZebraJsonRpcSource {
 
         match response {
             Ok(raw_transaction_hex) => {
-                let raw_bytes = hex::decode(raw_transaction_hex)
-                    .map_err(|source| SourceError::InvalidRawTransactionHex { source })?;
+                let raw_bytes = if raw_transaction_hex.len() < BLOCKING_JSON_DECODE_THRESHOLD_BYTES
+                {
+                    hex::decode(raw_transaction_hex)
+                        .map_err(|source| SourceError::InvalidRawTransactionHex { source })?
+                } else {
+                    run_abandonable_on_blocking_thread(move || {
+                        hex::decode(raw_transaction_hex)
+                            .map_err(|source| SourceError::InvalidRawTransactionHex { source })
+                    })
+                    .await??
+                };
                 Ok(Some(RawTransactionBytes::new(raw_bytes)))
             }
             Err(ClientError::Call(error)) => {
@@ -1295,9 +1276,9 @@ impl ZebraJsonRpcSource {
         }
         let operation = JsonRpcMethod::GetAddressTxids.as_str();
         let mut tip = self.read_wallet_tip_id(NodeCallLane::Shared).await?;
+        self.require_chain_block(tip, chain_block, operation)
+            .await?;
         for _ in 0..TRANSPARENT_ADDRESS_TIP_ATTEMPTS {
-            self.require_chain_block(tip, chain_block, operation)
-                .await?;
             let indexed_end_height = end_height.min(tip.height);
             if start_height > indexed_end_height || indexed_end_height == BlockHeight::new(0) {
                 return Ok(Vec::new());
@@ -1311,14 +1292,14 @@ impl ZebraJsonRpcSource {
                 Err(error) => return Err(error),
             };
             let tip_after_request = self.read_wallet_tip_id(NodeCallLane::Shared).await?;
-            self.require_chain_block(tip_after_request, chain_block, operation)
-                .await?;
             if tip_after_request == tip {
                 return txid_hex_list?
                     .iter()
                     .map(|txid_hex| decode_display_transaction_id(txid_hex))
                     .collect();
             }
+            self.require_chain_block(tip_after_request, chain_block, operation)
+                .await?;
             tip = tip_after_request;
         }
         Err(SourceError::ChainTipChangedDuringFetch {
@@ -2195,9 +2176,86 @@ impl TransactionBroadcaster for ZebraJsonRpcSource {
     }
 }
 
-/// Raw JSON result byte threshold at or above which `getaddressutxos`
-/// deserialization and row validation are offloaded to the blocking pool.
+/// Raw JSON or hex result byte threshold at or above which deserialization and
+/// hex decoding are offloaded to the blocking pool.
 const BLOCKING_JSON_DECODE_THRESHOLD_BYTES: usize = 64 * 1024;
+
+#[derive(Deserialize)]
+struct UpstreamTransactionLookupReply<'a> {
+    #[serde(default)]
+    height: Option<serde_json::Number>,
+    #[serde(borrow, default)]
+    blockhash: Option<Cow<'a, str>>,
+}
+
+async fn decode_json_on_blocking_if_large<T: Send + 'static>(
+    raw: Box<RawValue>,
+    decode: impl FnOnce(&RawValue) -> Result<T, SourceError> + Send + 'static,
+) -> Result<T, SourceError> {
+    if raw.get().len() < BLOCKING_JSON_DECODE_THRESHOLD_BYTES {
+        return decode(&raw);
+    }
+    run_abandonable_on_blocking_thread(move || decode(&raw)).await?
+}
+
+fn decode_raw_mempool_transaction_ids(raw: &RawValue) -> Result<Vec<TransactionId>, SourceError> {
+    let txid_hex_list: Vec<Cow<'_, str>> = decode_result_shape(
+        raw,
+        "getrawmempool returned a result that is not a list of transaction IDs",
+    )?;
+    let mut transaction_ids = Vec::with_capacity(txid_hex_list.len());
+    for txid_hex in txid_hex_list {
+        transaction_ids.push(decode_display_transaction_id(&txid_hex)?);
+    }
+    Ok(transaction_ids)
+}
+
+fn decode_upstream_transaction_lookup(
+    raw: &RawValue,
+) -> Result<UpstreamTransactionLookup, SourceError> {
+    let reply: UpstreamTransactionLookupReply<'_> =
+        serde_json::from_str(raw.get()).map_err(|_| SourceError::SourceProtocolMismatch {
+            reason: "verbose getrawtransaction returned an invalid transaction object",
+        })?;
+    let Some(height) = reply.height.and_then(|height| height.as_u64()) else {
+        return Ok(UpstreamTransactionLookup::InMempool);
+    };
+    let block = mined_transaction_block(height, reply.blockhash.as_deref())?;
+    Ok(UpstreamTransactionLookup::Mined {
+        mined_height: block.height,
+        block_hash: block.hash,
+    })
+}
+
+fn decode_mined_transaction_bytes(
+    raw: &RawValue,
+    transaction_id: TransactionId,
+) -> Result<Option<(BlockId, Vec<u8>)>, SourceError> {
+    let JsonObject(reply): JsonObject<MinedTransactionReply<'_>> = serde_json::from_str(raw.get())
+        .map_err(|_| SourceError::SourceProtocolMismatch {
+            reason: "verbose getrawtransaction returned an invalid transaction object",
+        })?;
+    let height = match reply.height {
+        Some(-1) | None => return Ok(None),
+        Some(height) => u64::try_from(height).map_err(|_| SourceError::SourceProtocolMismatch {
+            reason: "verbose getrawtransaction returned an invalid mined height",
+        })?,
+    };
+    let block = mined_transaction_block(height, reply.blockhash)?;
+    if decode_display_transaction_id(reply.txid)? != transaction_id {
+        return Err(SourceError::SourceProtocolMismatch {
+            reason: "verbose getrawtransaction returned another transaction ID",
+        });
+    }
+    if reply.hex.is_empty() {
+        return Err(SourceError::SourceProtocolMismatch {
+            reason: "verbose getrawtransaction returned empty transaction bytes",
+        });
+    }
+    let bytes = hex::decode(reply.hex)
+        .map_err(|source| SourceError::InvalidRawTransactionHex { source })?;
+    Ok(Some((block, bytes)))
+}
 
 fn decode_address_utxos_at_tip(
     raw_result: &RawValue,
@@ -2227,37 +2285,18 @@ fn decode_address_utxos_at_tip(
     })
 }
 
-type QueuedBlockingWork<T> = Arc<Mutex<Option<Box<dyn FnOnce() -> T + Send>>>>;
-
 /// Queues synchronous CPU work on the blocking pool so a cancelled caller drops
 /// unstarted work and its owned payload immediately.
 fn run_abandonable_on_blocking_thread<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> impl Future<Output = Result<T, SourceError>> + Send {
-    let queued: QueuedBlockingWork<T> = Arc::new(Mutex::new(Some(Box::new(work))));
-    let abandon = AbandonBlockingWorkOnDrop(Arc::clone(&queued));
-    let running = tokio::task::spawn_blocking(move || {
-        let started = queued.lock().take();
-        started.map(|work| work())
-    });
+    let running = crate::run_abandonable_on_blocking_thread(work);
     async move {
-        let _abandon = abandon;
         running
             .await
-            .map_err(|error| error.to_string())
-            .and_then(|outcome| outcome.ok_or_else(|| "the work was abandoned".to_owned()))
             .map_err(|reason| SourceError::NodeUnavailable {
                 reason: format!("source decode task did not finish: {reason}"),
             })
-    }
-}
-
-struct AbandonBlockingWorkOnDrop<T>(QueuedBlockingWork<T>);
-
-impl<T> Drop for AbandonBlockingWorkOnDrop<T> {
-    fn drop(&mut self) {
-        let abandoned = self.0.lock().take();
-        drop(abandoned);
     }
 }
 
