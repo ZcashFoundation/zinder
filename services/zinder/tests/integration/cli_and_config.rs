@@ -1412,6 +1412,10 @@ fn postgres_serve_presets_scrub_writer_secrets() -> eyre::Result<()> {
             Preset::LightWallet,
             &[ServiceRole::Query, ServiceRole::CompatLightwalletd][..],
         ),
+        (
+            Preset::Wallet,
+            &[ServiceRole::Query, ServiceRole::CompatLightwalletd][..],
+        ),
         (Preset::Explorer, &[ServiceRole::Explorer][..]),
     ] {
         let serve_scope = ConfigScope::serve(ConfigScopeArgs {

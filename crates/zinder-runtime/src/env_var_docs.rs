@@ -2303,11 +2303,10 @@ const POSTGRES_DOCS: &[EnvVarDoc] = &[
                       stores canonical and mempool data in PostgreSQL and settled segments in \
                       the segment store, and requires a separate `zinder index` writer and \
                       `zinder serve --readers-only` readers. It serves the `light-wallet` preset \
-                      (native `ChainIndex` plus lightwalletd), the `wallet` preset for the native \
-                      `WalletIndex` and its projector (lightwalletd wallet serving is not yet \
-                      available on PostgreSQL), and, under the `explorer` preset, canonical \
-                      `ExplorerQuery` reads only. Materialized Explorer views and Cipherscan \
-                      require `rocksdb`.",
+                      (native `ChainIndex` plus lightwalletd), the `wallet` preset (native \
+                      `WalletIndex`, its projector, and wallet-backed lightwalletd), and, under \
+                      the `explorer` preset, canonical `ExplorerQuery` reads only. Materialized \
+                      Explorer views and Cipherscan require `rocksdb`.",
     },
     EnvVarDoc {
         name: "ZINDER_STORAGE__POSTGRES__READ_URL",

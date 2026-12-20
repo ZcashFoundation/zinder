@@ -19,15 +19,21 @@
   },
   "postgres": {
     "version": 1,
-    "sha256": "794ff61e1523e9195e139f98d8778271dfb09c7538c9079588da1e96b6da8d6a",
+    "sha256": "b337dfe8cdc0567d022ad2abc29f785fe7eba2131bcdb942e7d5760d4070a6d3",
     "files": {
       "crates/zinder-testkit/tests/fixtures/v1/postgres-raw-block.zseg": "299f751b994c6515f3acc3fc57a2da00fd0352b70985e4840b7ed512cc1ac335",
       "crates/zinder-testkit/tests/fixtures/v1/postgres-rows.sql": "a647aa780562df5c0851aa16c0232b412eca4d1a39bf0a8117038b99b7dcc194",
       "crates/zinder-testkit/tests/fixtures/v1/postgres-shielded.zseg": "91184f2a3631ce7bfb424ba9f9500c8c0d3abb4ad69053388a613085122c47a8",
       "crates/zinder-testkit/tests/fixtures/v1/postgres-supplement.zseg": "96bfcccfa46c0b6e4cf1fdcf386661a7861b9a30e5e8fcdee7b2235a41fd18e4",
-      "crates/zinder-testkit/tests/fixtures/v1/postgres-wallet-rows.sql": "419ef4a4c8e731f385113c31ab6f0df64d950a71e825992d88d6564942ab7f57",
-      "crates/zinder-testkit/tests/fixtures/v1/postgres-wallet.sql": "4a04988ccb3da789dc0f1b96c7ca53f76aeed5d1c35f6be389d49b175ce5676d",
       "crates/zinder-testkit/tests/fixtures/v1/postgres.sql": "cbe071f85f92f602073e948f906ec88a0a34725cd6ecc5b81828ea2937c30873"
+    }
+  },
+  "postgres-wallet": {
+    "version": 1,
+    "sha256": "77c727f711294d1451e91b662a14ddf6cf1a53738daa1723b17ca81f4c20e481",
+    "files": {
+      "crates/zinder-testkit/tests/fixtures/v1/postgres-wallet-rows.sql": "419ef4a4c8e731f385113c31ab6f0df64d950a71e825992d88d6564942ab7f57",
+      "crates/zinder-testkit/tests/fixtures/v1/postgres-wallet.sql": "4a04988ccb3da789dc0f1b96c7ca53f76aeed5d1c35f6be389d49b175ce5676d"
     }
   },
   "recovery-archive": {

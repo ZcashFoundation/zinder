@@ -1,0 +1,845 @@
+#![allow(
+    missing_docs,
+    reason = "Integration test names describe the PostgreSQL lightwalletd wallet serving contract under test."
+)]
+
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
+
+use eyre::{ensure, eyre};
+use tempfile::TempDir;
+use tokio_stream::StreamExt as _;
+use tokio_util::sync::CancellationToken;
+use tonic::{Code, Request};
+use zebra_chain::{
+    parameters::NetworkKind as ZebraNetworkKind, transparent::Address as ZebraTransparentAddress,
+};
+use zinder_core::{
+    BlockHeight, BlockHeightRange, Network, NetworkUpgradeActivations, TransactionId,
+    TransparentLockHash, TransparentOutPoint, TransparentSpendFact, TransparentUnspentOutput,
+};
+use zinder_lightwalletd::LightwalletdGrpcAdapter;
+use zinder_postgres::{
+    PostgresCanonicalBuilder, PostgresCanonicalWriter, PostgresPoolConfig, PostgresReaderConfig,
+    PostgresSslMode, PostgresWriterConfig, upgrade_canonical_schema, upgrade_wallet_schema,
+};
+use zinder_proto::compat::lightwalletd::{
+    self, AddressList, BlockId as ProtoBlockId, BlockRange, Empty, GetAddressUtxosArg, PoolType,
+    TransparentAddressBlockFilter, compact_tx_streamer_server::CompactTxStreamer as _,
+};
+use zinder_query::{
+    EpochPinRetention, OrderedBroadcaster, PostgresWalletFollowPolicy, PostgresWalletRefresh,
+    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
+    WalletServingReadPair, WalletServingReadiness, open_postgres_wallet_serving_pair,
+    spawn_postgres_wallet_refresh,
+};
+use zinder_runtime::Readiness;
+use zinder_segment_store::{FsSegmentBlobStore, SegmentBlobStore};
+use zinder_source::{
+    DEFAULT_MAX_JSON_RPC_RESPONSE_BYTES, NodeAuth, NodeTarget, ZebraJsonRpcSource,
+};
+use zinder_store::{CanonicalReorgPolicy, RawBlobRetention};
+use zinder_testkit::{
+    CanonicalBaseline, ChainFixture, FixtureBlock, FixtureTransactionRows,
+    WalletServingStoreFixture, canonical_live_blocks, postgres::drop_test_schema,
+    sample_regtest_upgrade_activations,
+};
+use zinder_wallet_projector::{
+    postgres_build::{PostgresWalletBuildOptions, build_postgres_wallet_from_canonical},
+    postgres_follow::{
+        PostgresWalletFollowOptions, PostgresWalletFollowSession, PostgresWalletFollowStep,
+    },
+};
+
+const DATABASE_URL_ENV: &str = "ZINDER_TEST_POSTGRES_DATABASE_URL";
+const REORG_WINDOW: u32 = 2;
+const SETTLED_HEIGHT: u32 = 1;
+
+static NEXT_SCHEMA_SEQ: AtomicU32 = AtomicU32::new(0);
+
+type StorageOnlyAdapter = LightwalletdGrpcAdapter<WalletServingQuery<()>>;
+type NodeAdapter =
+    LightwalletdGrpcAdapter<WalletServingQuery<Option<OrderedBroadcaster<ZebraJsonRpcSource>>>>;
+
+struct TransparentChainSample {
+    chain: ChainFixture,
+    address_a: String,
+    address_b: String,
+    address_c: String,
+    script_a: Vec<u8>,
+    script_b: Vec<u8>,
+}
+
+struct PostgresWalletHarness {
+    database_url: String,
+    canonical_schema: String,
+    wallet_schema: String,
+    _segments: TempDir,
+    blob_store: Arc<dyn SegmentBlobStore>,
+    activations: NetworkUpgradeActivations,
+    writer: PostgresCanonicalWriter,
+}
+
+impl PostgresWalletHarness {
+    async fn build(chain: &ChainFixture) -> eyre::Result<Self> {
+        let database_url = std::env::var(DATABASE_URL_ENV).map_err(|_| {
+            eyre!("{DATABASE_URL_ENV} must point to a disposable PostgreSQL database")
+        })?;
+        let seq = NEXT_SCHEMA_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let canonical_schema = format!("zpg_lwd_w_c_{pid}_{seq}");
+        let wallet_schema = format!("zpg_lwd_w_w_{pid}_{seq}");
+        drop_schemas(&database_url, &[&canonical_schema, &wallet_schema]).await?;
+
+        let segments = TempDir::new()?;
+        let blob_store: Arc<dyn SegmentBlobStore> =
+            Arc::new(FsSegmentBlobStore::open(segments.path())?);
+        let activations = sample_regtest_upgrade_activations();
+        let canonical_pool = pool_config(&database_url, &canonical_schema);
+        let wallet_pool = pool_config(&database_url, &wallet_schema);
+        upgrade_canonical_schema(&canonical_pool, activations.network()).await?;
+        upgrade_wallet_schema(&wallet_pool, &canonical_schema, activations.network()).await?;
+
+        let writer = seed_postgres_canonical(
+            canonical_pool.clone(),
+            Arc::clone(&blob_store),
+            chain,
+            &activations,
+        )
+        .await?;
+        let reader_cfg = PostgresReaderConfig::new(
+            canonical_pool,
+            Arc::clone(&blob_store),
+            activations.network(),
+        );
+        let build_opts = PostgresWalletBuildOptions::new(
+            reader_cfg,
+            wallet_pool,
+            "lwd-pg-wallet-test-builder",
+            REORG_WINDOW,
+        );
+        let _built = build_postgres_wallet_from_canonical(build_opts).await?;
+
+        Ok(Self {
+            database_url,
+            canonical_schema,
+            wallet_schema,
+            _segments: segments,
+            blob_store,
+            activations,
+            writer,
+        })
+    }
+
+    fn canonical_pool(&self) -> PostgresPoolConfig {
+        pool_config(&self.database_url, &self.canonical_schema)
+    }
+
+    fn wallet_pool(&self) -> PostgresPoolConfig {
+        pool_config(&self.database_url, &self.wallet_schema)
+    }
+
+    fn reader_config(&self) -> PostgresReaderConfig {
+        PostgresReaderConfig::new(
+            self.canonical_pool(),
+            Arc::clone(&self.blob_store),
+            self.activations.network(),
+        )
+    }
+
+    async fn sync_wallet(&self) -> eyre::Result<()> {
+        let mut options = PostgresWalletFollowOptions::new(
+            self.reader_config(),
+            self.wallet_pool(),
+            "lwd-pg-wallet-test-follower",
+        );
+        options.secondary_catchup_interval = Duration::from_millis(10);
+        let mut session = PostgresWalletFollowSession::open(options).await?;
+        loop {
+            match session.step().await? {
+                PostgresWalletFollowStep::CaughtUp { .. } => break,
+                PostgresWalletFollowStep::Applied { .. } | PostgresWalletFollowStep::Reconverge => {
+                }
+                #[allow(
+                    clippy::wildcard_enum_match_arm,
+                    reason = "PostgresWalletFollowStep is #[non_exhaustive]"
+                )]
+                other @ (PostgresWalletFollowStep::ParkedLogicalByteLimit { .. }
+                | PostgresWalletFollowStep::Cancelled)
+                | other => return Err(eyre!("unexpected wallet follow step: {other:?}")),
+            }
+        }
+        session.close().await?;
+        Ok(())
+    }
+
+    async fn cleanup(self) -> eyre::Result<()> {
+        drop(self.writer);
+        drop_schemas(
+            &self.database_url,
+            &[&self.wallet_schema, &self.canonical_schema],
+        )
+        .await
+    }
+}
+
+struct RocksDbWalletHarness {
+    _fixture: WalletServingStoreFixture,
+    adapter: StorageOnlyAdapter,
+}
+
+impl RocksDbWalletHarness {
+    fn build(chain: &ChainFixture) -> eyre::Result<Self> {
+        let activations = sample_regtest_upgrade_activations();
+        let mut store_fixture = WalletServingStoreFixture::from_chain(chain, &activations)?;
+        let (canonical_reader, wallet_reader) = store_fixture.take_readers()?;
+        let pair = WalletServingReadPair::new(
+            Arc::new(RocksDbCanonicalReader::new(canonical_reader)?),
+            Arc::new(RocksDbWalletReader::new(wallet_reader)),
+        )?;
+        let slot = WalletServingPairSlot::new(Arc::new(pair));
+        let query = WalletServingQuery::from_serving_pair_slot(slot);
+        let adapter = LightwalletdGrpcAdapter::from_admitted_compatibility_query(query)?;
+        Ok(Self {
+            _fixture: store_fixture,
+            adapter,
+        })
+    }
+}
+
+async fn drop_schemas(database_url: &str, schemas: &[&str]) -> eyre::Result<()> {
+    let (client, connection) = tokio_postgres::connect(database_url, tokio_postgres::NoTls).await?;
+    let driver = tokio::spawn(connection);
+    for schema in schemas {
+        drop_test_schema(&client, schema).await?;
+    }
+    driver.abort();
+    Ok(())
+}
+
+fn pool_config(database_url: &str, schema: &str) -> PostgresPoolConfig {
+    let mut cfg = PostgresPoolConfig::new(database_url.to_owned().into(), schema);
+    cfg.ssl_mode = PostgresSslMode::Disable;
+    cfg
+}
+
+async fn seed_postgres_canonical(
+    pool: PostgresPoolConfig,
+    blob_store: Arc<dyn SegmentBlobStore>,
+    chain: &ChainFixture,
+    activations: &NetworkUpgradeActivations,
+) -> eyre::Result<PostgresCanonicalWriter> {
+    let baseline = CanonicalBaseline::new(chain)
+        .with_settled_tip(BlockHeight::new(SETTLED_HEIGHT))
+        .with_reorg_policy(CanonicalReorgPolicy::new(REORG_WINDOW)?);
+    let inputs = baseline.writer_inputs(activations)?;
+    let writer_cfg = PostgresWriterConfig::new(pool, blob_store, "lwd-pg-wallet-test-writer");
+    let mut builder =
+        PostgresCanonicalBuilder::begin_construction(writer_cfg, inputs.build_plan, [0x44; 32])
+            .await?;
+    builder
+        .bulk_load_blocks(inputs.blocks, inputs.subtree_roots)
+        .await?;
+    builder
+        .confirm_source_tip_checkpoint(&inputs.tip_checkpoint)
+        .await?;
+    let (writer, _) = builder
+        .finish_baseline(inputs.settled_tip, inputs.created_at, activations)
+        .await?;
+    Ok(writer)
+}
+
+fn transparent_address(seed: u8) -> ZebraTransparentAddress {
+    ZebraTransparentAddress::from_pub_key_hash(ZebraNetworkKind::Regtest, [seed; 20])
+}
+
+fn txid(tag: u8, index: u8) -> TransactionId {
+    let mut bytes = [tag; 32];
+    bytes[0] = index;
+    TransactionId::from_bytes(bytes)
+}
+
+fn fixture_block(chain: &ChainFixture, height: u32) -> eyre::Result<FixtureBlock> {
+    chain
+        .block_at(BlockHeight::new(height))
+        .cloned()
+        .ok_or_else(|| eyre!("missing block at height {height}"))
+}
+
+fn add_coinbase(chain: ChainFixture, block: &FixtureBlock, id: TransactionId) -> ChainFixture {
+    let height_byte = u8::try_from(block.height.value()).unwrap_or(u8::MAX);
+    chain.with_transaction_rows(FixtureTransactionRows::coinbase(
+        id,
+        block.height,
+        block.hash,
+        vec![0x01, 0x00, 0x00, height_byte],
+    ))
+}
+
+fn add_output_tx(
+    chain: ChainFixture,
+    block: &FixtureBlock,
+    (tx_index, id): (u32, TransactionId),
+    script: &[u8],
+    zatoshis: u64,
+) -> ChainFixture {
+    let raw_bytes = format!("tx-{}-{tx_index}-{zatoshis}", block.height.value()).into_bytes();
+    chain
+        .with_transaction_rows(FixtureTransactionRows::from_raw_transaction(
+            id,
+            block.height,
+            block.hash,
+            tx_index,
+            raw_bytes,
+        ))
+        .with_address_output_index(TransparentUnspentOutput::new(
+            script.to_vec(),
+            TransparentOutPoint::new(id, 0),
+            zatoshis,
+            block.height,
+            block.hash,
+        ))
+}
+
+fn add_prefix_blocks_1_and_2(
+    mut chain: ChainFixture,
+    script_a: &[u8],
+    script_b: &[u8],
+) -> eyre::Result<(ChainFixture, FixtureBlock, TransactionId)> {
+    let b1 = fixture_block(&chain, 1)?;
+    let b2 = fixture_block(&chain, 2)?;
+    chain = add_coinbase(chain, &b1, txid(0xc1, 1));
+    chain = add_coinbase(chain, &b2, txid(0xc2, 2));
+
+    let b1_tx1 = txid(0x11, 1);
+    let b1_tx2 = txid(0x11, 2);
+    chain = add_output_tx(chain, &b1, (1, b1_tx1), script_a, 2_500);
+    chain = add_output_tx(chain, &b1, (2, b1_tx2), script_a, 3_500);
+
+    chain = add_output_tx(chain, &b2, (1, txid(0x22, 1)), script_a, 4_000);
+    chain = add_output_tx(chain, &b2, (2, txid(0x22, 2)), script_b, 5_000);
+    Ok((chain, b1, b1_tx1))
+}
+
+fn build_transparent_chain_sample() -> eyre::Result<TransparentChainSample> {
+    let addr_a = transparent_address(0x11);
+    let addr_b = transparent_address(0x22);
+    let addr_c = transparent_address(0x33);
+    let script_a = addr_a.script().as_raw_bytes().to_vec();
+    let script_b = addr_b.script().as_raw_bytes().to_vec();
+
+    let base = ChainFixture::new(Network::ZcashRegtest)
+        .with_raw_blob_retention(RawBlobRetention::All)
+        .extend_blocks(3);
+    let (mut chain, b1, b1_tx1) = add_prefix_blocks_1_and_2(base, &script_a, &script_b)?;
+    let b3 = fixture_block(&chain, 3)?;
+    chain = add_coinbase(chain, &b3, txid(0xc3, 3));
+
+    let b3_spender = txid(0x33, 1);
+    chain = add_output_tx(chain, &b3, (1, b3_spender), &script_b, 1_500);
+    chain = chain.with_transparent_spend_fact(TransparentSpendFact::new(
+        TransparentOutPoint::new(b1_tx1, 0),
+        0,
+        b3_spender,
+        0,
+        b3.height,
+        b3.hash,
+        2_500,
+        TransparentLockHash::of_script_pub_key(&script_a),
+        b1.height,
+        b1.hash,
+    ));
+
+    Ok(TransparentChainSample {
+        chain,
+        address_a: addr_a.to_string(),
+        address_b: addr_b.to_string(),
+        address_c: addr_c.to_string(),
+        script_a,
+        script_b,
+    })
+}
+
+fn default_follow_policy() -> PostgresWalletFollowPolicy {
+    PostgresWalletFollowPolicy {
+        catchup_interval: Duration::from_millis(25),
+        replica_lag_threshold_chain_epochs: 10,
+        staleness_ceiling: Duration::from_secs(10),
+    }
+}
+
+async fn collect_utxo_stream<QueryApi>(
+    adapter: &LightwalletdGrpcAdapter<QueryApi>,
+    arg: GetAddressUtxosArg,
+) -> eyre::Result<Vec<lightwalletd::GetAddressUtxosReply>>
+where
+    QueryApi: zinder_query::WalletQueryApi + Clone + Send + Sync + 'static,
+{
+    let mut stream = adapter
+        .get_address_utxos_stream(Request::new(arg))
+        .await?
+        .into_inner();
+    let mut collected = Vec::new();
+    while let Some(reply) = stream.next().await {
+        collected.push(reply?);
+    }
+    Ok(collected)
+}
+
+async fn collect_tx_stream<QueryApi>(
+    adapter: &LightwalletdGrpcAdapter<QueryApi>,
+    address: &str,
+    start: u64,
+    end: u64,
+    use_transactions_alias: bool,
+) -> eyre::Result<Vec<lightwalletd::RawTransaction>>
+where
+    QueryApi: zinder_query::WalletQueryApi + Clone + Send + Sync + 'static,
+{
+    let filter = TransparentAddressBlockFilter {
+        address: address.to_owned(),
+        range: Some(BlockRange {
+            start: Some(ProtoBlockId {
+                height: start,
+                hash: Vec::new(),
+            }),
+            end: Some(ProtoBlockId {
+                height: end,
+                hash: Vec::new(),
+            }),
+            pool_types: Vec::new(),
+        }),
+    };
+    let mut stream = if use_transactions_alias {
+        adapter
+            .get_taddress_transactions(Request::new(filter))
+            .await?
+            .into_inner()
+    } else {
+        adapter
+            .get_taddress_txids(Request::new(filter))
+            .await?
+            .into_inner()
+    };
+    let mut collected = Vec::new();
+    while let Some(tx) = stream.next().await {
+        collected.push(tx?);
+    }
+    Ok(collected)
+}
+
+async fn assert_utxo_conformance(
+    pg_adapter: &StorageOnlyAdapter,
+    rocks_adapter: &StorageOnlyAdapter,
+    sample: &TransparentChainSample,
+) -> eyre::Result<()> {
+    for arg in [
+        GetAddressUtxosArg {
+            addresses: vec![sample.address_a.clone()],
+            start_height: 0,
+            max_entries: 0,
+        },
+        GetAddressUtxosArg {
+            addresses: vec![sample.address_a.clone()],
+            start_height: 2,
+            max_entries: 0,
+        },
+        GetAddressUtxosArg {
+            addresses: vec![sample.address_a.clone(), sample.address_b.clone()],
+            start_height: 0,
+            max_entries: 0,
+        },
+        GetAddressUtxosArg {
+            addresses: vec![sample.address_a.clone(), sample.address_b.clone()],
+            start_height: 0,
+            max_entries: 2,
+        },
+        GetAddressUtxosArg {
+            addresses: vec![sample.address_c.clone()],
+            start_height: 0,
+            max_entries: 0,
+        },
+    ] {
+        let pg_utxos = pg_adapter
+            .get_address_utxos(Request::new(arg.clone()))
+            .await?
+            .into_inner();
+        let rocks_utxos = rocks_adapter
+            .get_address_utxos(Request::new(arg.clone()))
+            .await?
+            .into_inner();
+        assert_eq!(pg_utxos, rocks_utxos);
+
+        let pg_stream = collect_utxo_stream(pg_adapter, arg.clone()).await?;
+        let rocks_stream = collect_utxo_stream(rocks_adapter, arg).await?;
+        assert_eq!(pg_stream, rocks_stream);
+    }
+
+    let invalid_arg = GetAddressUtxosArg {
+        addresses: vec!["not-a-zcash-address".to_owned()],
+        start_height: 0,
+        max_entries: 0,
+    };
+    let pg_err = pg_adapter
+        .get_address_utxos(Request::new(invalid_arg.clone()))
+        .await
+        .err()
+        .ok_or_else(|| eyre!("expected PostgreSQL invalid-address error"))?;
+    let rocks_err = rocks_adapter
+        .get_address_utxos(Request::new(invalid_arg))
+        .await
+        .err()
+        .ok_or_else(|| eyre!("expected RocksDB invalid-address error"))?;
+    assert_eq!(pg_err.code(), Code::InvalidArgument);
+    assert_eq!(pg_err.code(), rocks_err.code());
+    Ok(())
+}
+
+async fn assert_transparent_conformance(
+    pg_adapter: &StorageOnlyAdapter,
+    rocks_adapter: &StorageOnlyAdapter,
+    sample: &TransparentChainSample,
+) -> eyre::Result<()> {
+    let pg_lightd = pg_adapter
+        .get_lightd_info(Request::new(Empty {}))
+        .await?
+        .into_inner();
+    let rocks_lightd = rocks_adapter
+        .get_lightd_info(Request::new(Empty {}))
+        .await?
+        .into_inner();
+    ensure!(pg_lightd.taddr_support && rocks_lightd.taddr_support);
+    assert_eq!(pg_lightd.block_height, rocks_lightd.block_height);
+    assert_eq!(pg_lightd.chain_name, rocks_lightd.chain_name);
+
+    assert_utxo_conformance(pg_adapter, rocks_adapter, sample).await?;
+
+    for addresses in [
+        vec![sample.address_a.clone()],
+        vec![sample.address_b.clone()],
+        vec![sample.address_a.clone(), sample.address_b.clone()],
+        vec![sample.address_c.clone()],
+    ] {
+        let pg_bal = pg_adapter
+            .get_taddress_balance(Request::new(AddressList {
+                addresses: addresses.clone(),
+            }))
+            .await?
+            .into_inner();
+        let rocks_bal = rocks_adapter
+            .get_taddress_balance(Request::new(AddressList { addresses }))
+            .await?
+            .into_inner();
+        assert_eq!(pg_bal, rocks_bal);
+    }
+
+    for address in [&sample.address_a, &sample.address_b, &sample.address_c] {
+        for use_alias in [false, true] {
+            let pg_txs = collect_tx_stream(pg_adapter, address, 1, 3, use_alias).await?;
+            let rocks_txs = collect_tx_stream(rocks_adapter, address, 1, 3, use_alias).await?;
+            assert_eq!(pg_txs, rocks_txs);
+        }
+    }
+
+    let range_req = BlockRange {
+        start: Some(ProtoBlockId {
+            height: 1,
+            hash: Vec::new(),
+        }),
+        end: Some(ProtoBlockId {
+            height: 3,
+            hash: Vec::new(),
+        }),
+        pool_types: vec![PoolType::Transparent as i32],
+    };
+    let pg_blocks: Vec<_> = pg_adapter
+        .get_block_range(Request::new(range_req.clone()))
+        .await?
+        .into_inner()
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect::<Result<_, _>>()?;
+    let rocks_blocks: Vec<_> = rocks_adapter
+        .get_block_range(Request::new(range_req))
+        .await?
+        .into_inner()
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect::<Result<_, _>>()?;
+    assert_eq!(pg_blocks, rocks_blocks);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn postgres_wallet_lightwalletd_conforms_to_rocksdb_across_transparent_methods()
+-> eyre::Result<()> {
+    let sample = build_transparent_chain_sample()?;
+    let pg_harness = PostgresWalletHarness::build(&sample.chain).await?;
+    let rocks_harness = RocksDbWalletHarness::build(&sample.chain)?;
+
+    let readiness = WalletServingReadiness::for_postgres(Readiness::default());
+    let opened = open_postgres_wallet_serving_pair(
+        &pg_harness.reader_config(),
+        &pg_harness.wallet_pool(),
+        CanonicalReorgPolicy::new(REORG_WINDOW)?,
+        default_follow_policy(),
+        &readiness,
+    )
+    .await?;
+    let slot = WalletServingPairSlot::new(opened.pair);
+    let pg_query = WalletServingQuery::from_serving_pair_slot(slot);
+    let pg_adapter = LightwalletdGrpcAdapter::from_admitted_compatibility_query(pg_query)?;
+
+    assert_transparent_conformance(&pg_adapter, &rocks_harness.adapter, &sample).await?;
+
+    drop(pg_adapter);
+    drop(opened.canonical_reader);
+    drop(opened.wallet_snapshot);
+    pg_harness.cleanup().await
+}
+
+async fn assert_outage_transparent_reads(
+    adapter: &NodeAdapter,
+    sample: &TransparentChainSample,
+) -> eyre::Result<()> {
+    let balance = adapter
+        .get_taddress_balance(Request::new(AddressList {
+            addresses: vec![sample.address_a.clone()],
+        }))
+        .await?
+        .into_inner();
+    assert_eq!(balance.value_zat, 7_500);
+
+    let utxos = adapter
+        .get_address_utxos(Request::new(GetAddressUtxosArg {
+            addresses: vec![sample.address_a.clone()],
+            start_height: 0,
+            max_entries: 0,
+        }))
+        .await?
+        .into_inner();
+    assert_eq!(utxos.address_utxos.len(), 2);
+
+    let streamed = collect_utxo_stream(
+        adapter,
+        GetAddressUtxosArg {
+            addresses: vec![sample.address_b.clone()],
+            start_height: 0,
+            max_entries: 0,
+        },
+    )
+    .await?;
+    assert_eq!(streamed.len(), 2);
+
+    let txids = collect_tx_stream(adapter, &sample.address_a, 1, 3, false).await?;
+    assert_eq!(txids.len(), 4);
+    let txs = collect_tx_stream(adapter, &sample.address_b, 1, 3, true).await?;
+    assert_eq!(txs.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn postgres_wallet_lightwalletd_serves_transparent_methods_during_node_outage()
+-> eyre::Result<()> {
+    let sample = build_transparent_chain_sample()?;
+    let pg_harness = PostgresWalletHarness::build(&sample.chain).await?;
+    let runtime_readiness = Readiness::default();
+    let serving_readiness = WalletServingReadiness::for_postgres(runtime_readiness.clone());
+    let opened = open_postgres_wallet_serving_pair(
+        &pg_harness.reader_config(),
+        &pg_harness.wallet_pool(),
+        CanonicalReorgPolicy::new(REORG_WINDOW)?,
+        default_follow_policy(),
+        &serving_readiness,
+    )
+    .await?;
+
+    let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let unreachable_addr = closed_listener.local_addr()?;
+    drop(closed_listener);
+    let unreachable_node = NodeTarget::new(
+        Network::ZcashRegtest,
+        format!("http://{unreachable_addr}"),
+        NodeAuth::None,
+        Duration::from_millis(200),
+        DEFAULT_MAX_JSON_RPC_RESPONSE_BYTES,
+    );
+    let broadcaster = OrderedBroadcaster::connect(&unreachable_node, &[])?;
+
+    let slot = WalletServingPairSlot::new(opened.pair);
+    let query =
+        WalletServingQuery::from_serving_pair_slot(slot).with_node_broadcast(Some(broadcaster));
+    let cancel = CancellationToken::new();
+    let probe = query.spawn_node_readiness_probe(
+        serving_readiness.clone(),
+        Duration::from_millis(50),
+        cancel.clone(),
+    );
+    let adapter: NodeAdapter = LightwalletdGrpcAdapter::from_admitted_compatibility_query(query)?;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if runtime_readiness.report().is_ready {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    ensure!(
+        runtime_readiness.report().is_ready,
+        "ADR-0016: wallet-backed lightwalletd must remain READY during node outage"
+    );
+
+    assert_outage_transparent_reads(&adapter, &sample).await?;
+
+    cancel.cancel();
+    probe.await?;
+    drop(adapter);
+    drop(opened.canonical_reader);
+    drop(opened.wallet_snapshot);
+    pg_harness.cleanup().await
+}
+
+fn build_reorg_replacement_chain(sample: &TransparentChainSample) -> eyre::Result<ChainFixture> {
+    let forked = sample.chain.fork_at(BlockHeight::new(3))?.extend_blocks(1);
+    let (mut replacement, _, _) =
+        add_prefix_blocks_1_and_2(forked, &sample.script_a, &sample.script_b)?;
+    let b3_alt = fixture_block(&replacement, 3)?;
+    replacement = add_coinbase(replacement, &b3_alt, txid(0xd3, 3));
+    replacement = add_output_tx(
+        replacement,
+        &b3_alt,
+        (1, txid(0x44, 1)),
+        &sample.script_a,
+        9_000,
+    );
+    Ok(replacement)
+}
+
+async fn apply_live_reorg_and_wait(
+    pg_harness: &mut PostgresWalletHarness,
+    replacement: &ChainFixture,
+    slot: &WalletServingPairSlot,
+    initial_epoch: zinder_core::ChainEpochId,
+) -> eyre::Result<()> {
+    let live_blocks = canonical_live_blocks(
+        replacement,
+        BlockHeightRange::inclusive(BlockHeight::new(3), BlockHeight::new(3)),
+        &pg_harness.activations,
+    )?;
+    let created_at = live_blocks
+        .last()
+        .map(|live| live.created_at)
+        .ok_or_else(|| eyre!("expected replacement block at height 3"))?;
+    let replacement_rows = live_blocks
+        .into_iter()
+        .map(|live| (live.block, live.subtree_roots))
+        .collect();
+    let _fence = pg_harness
+        .writer
+        .commit_live_replacement(
+            BlockHeight::new(3),
+            replacement_rows,
+            &pg_harness.activations,
+            created_at,
+        )
+        .await?;
+    pg_harness.sync_wallet().await?;
+
+    let mut publications = slot.subscribe_publications();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if slot.capture_ephemeral().chain_epoch().id > initial_epoch {
+                break;
+            }
+            if publications.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await?;
+    ensure!(slot.capture_ephemeral().chain_epoch().id > initial_epoch);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn postgres_wallet_lightwalletd_reconverges_transparent_state_across_live_reorg()
+-> eyre::Result<()> {
+    let sample = build_transparent_chain_sample()?;
+    let mut pg_harness = PostgresWalletHarness::build(&sample.chain).await?;
+
+    let readiness = WalletServingReadiness::for_postgres(Readiness::default());
+    let opened = open_postgres_wallet_serving_pair(
+        &pg_harness.reader_config(),
+        &pg_harness.wallet_pool(),
+        CanonicalReorgPolicy::new(REORG_WINDOW)?,
+        default_follow_policy(),
+        &readiness,
+    )
+    .await?;
+    let initial_epoch = opened.pair.chain_epoch().id;
+    let (slot, updater) = WalletServingPairSlot::with_updater(
+        opened.pair,
+        EpochPinRetention::default().request_scoped(),
+    );
+    let cancel = CancellationToken::new();
+    let refresh_handle = spawn_postgres_wallet_refresh(
+        readiness.clone(),
+        PostgresWalletRefresh {
+            canonical_reader: opened.canonical_reader,
+            wallet_snapshot: opened.wallet_snapshot,
+            head_fence: opened.head_fence,
+            attestation_deadline: opened.attestation_deadline,
+            policy: default_follow_policy(),
+            cancel: cancel.clone(),
+            serving_slot: updater,
+        },
+    );
+    let query = WalletServingQuery::from_serving_pair_slot(slot.clone());
+    let adapter = LightwalletdGrpcAdapter::from_admitted_compatibility_query(query)?;
+
+    let before_a = adapter
+        .get_taddress_balance(Request::new(AddressList {
+            addresses: vec![sample.address_a.clone()],
+        }))
+        .await?
+        .into_inner();
+    assert_eq!(before_a.value_zat, 7_500);
+
+    let replacement = build_reorg_replacement_chain(&sample)?;
+    apply_live_reorg_and_wait(&mut pg_harness, &replacement, &slot, initial_epoch).await?;
+
+    let rocks_after = RocksDbWalletHarness::build(&replacement)?;
+    assert_transparent_conformance(&adapter, &rocks_after.adapter, &sample).await?;
+
+    let after_a = adapter
+        .get_taddress_balance(Request::new(AddressList {
+            addresses: vec![sample.address_a.clone()],
+        }))
+        .await?
+        .into_inner();
+    assert_eq!(after_a.value_zat, 19_000);
+    let after_b = adapter
+        .get_taddress_balance(Request::new(AddressList {
+            addresses: vec![sample.address_b.clone()],
+        }))
+        .await?
+        .into_inner();
+    assert_eq!(after_b.value_zat, 5_000);
+
+    cancel.cancel();
+    refresh_handle.await??;
+    drop(adapter);
+    pg_harness.cleanup().await
+}
