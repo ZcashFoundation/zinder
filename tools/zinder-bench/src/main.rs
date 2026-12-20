@@ -23,6 +23,8 @@ use zinder_source::{CookieSource, NodeAuth, ZebraJsonRpcSource, ZebraJsonRpcSour
 mod build_provenance;
 #[path = "postgres/command.rs"]
 mod postgres_command;
+#[path = "postgres/qualify_wallet_command.rs"]
+mod qualify_wallet_command;
 mod rocksdb_compact_block_range;
 mod rocksdb_storage_lifecycle;
 mod rocksdb_tip_replay;
@@ -98,6 +100,9 @@ enum Command {
     /// Run the PostgreSQL canonical + wallet build, tip-follow, mempool churn, and pooled-reader benchmark arm.
     #[command(name = "postgres")]
     Postgres(Box<postgres_command::PostgresArgs>),
+    /// Qualify the production PostgreSQL canonical + wallet path across full-blocks and lean profiles.
+    #[command(name = "qualify-postgres-wallet")]
+    QualifyPostgresWallet(Box<qualify_wallet_command::QualifyPostgresWalletArgs>),
 }
 
 #[derive(Args)]
@@ -250,6 +255,13 @@ async fn run(cli: Cli) -> Result<(), BenchError> {
         Command::RawRangeProbe(args) => run_raw_range_probe_command(args).await,
         Command::Postgres(args) => {
             let output = Box::pin(postgres_command::run_postgres_cli(*args)).await?;
+            emit_report(&output.report, output.report_path.as_deref())
+        }
+        Command::QualifyPostgresWallet(args) => {
+            let output = Box::pin(qualify_wallet_command::run_qualify_postgres_wallet_cli(
+                *args,
+            ))
+            .await?;
             emit_report(&output.report, output.report_path.as_deref())
         }
     }
