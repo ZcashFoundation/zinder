@@ -1,0 +1,7 @@
+kind: changed
+body: Wire `SourceTipWake` into the PostgreSQL writer, run async PostgreSQL wallet read transactions on the Tokio blocking pool or async-native path instead of spawning one OS thread per transaction, key the live-tail cache by `(store_id, height)` with LRU eviction and lineage tracking, promote `RangeCache::get` hits, cap default segment index entries at 4,096, and offload live-tail row encoding of 64 KiB or more.
+time: 2026-12-20T19:58:05Z
+custom:
+    Bump: patch
+    PR: "1501"
+    Upgrade: compatible

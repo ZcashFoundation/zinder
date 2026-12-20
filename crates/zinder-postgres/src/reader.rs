@@ -1,10 +1,11 @@
 //! PostgreSQL canonical store reader (`PostgresCanonicalReader`, `PostgresCanonicalSnapshot`).
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::num::NonZeroU32;
+use std::collections::{BTreeMap, HashMap};
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
+use lru::LruCache;
 use parking_lot::Mutex;
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Row, Transaction};
@@ -85,7 +86,7 @@ use zinder_store::schema_admission::AdmittedSchema;
 
 mod light_client_proofs;
 
-const DEFAULT_SEGMENT_INDEX_CACHE_ENTRIES: usize = usize::MAX;
+const DEFAULT_SEGMENT_INDEX_CACHE_ENTRIES: usize = 4_096;
 
 /// Configuration for opening [`PostgresCanonicalReader`].
 #[derive(Clone, Debug)]
@@ -112,9 +113,9 @@ pub struct PostgresReaderConfig {
     /// store built from a checkpoint after a pool completed its first
     /// subtree lacks them.
     pub require_complete_subtree_root_prefix: bool,
-    /// Optional entry ceiling per segment kind, in addition to the reader's byte budget.
+    /// Maximum entry ceiling per segment kind, in addition to the reader's byte budget.
     ///
-    /// Defaults to no entry ceiling. A value of zero retains one entry per kind.
+    /// Defaults to `4_096` entries per kind. A value of zero retains one entry per kind.
     pub index_cache_entries: usize,
 }
 
@@ -371,6 +372,10 @@ struct PostgresCanonicalShared {
     /// The header admission this reader serves on, readmitted in every
     /// refresh's snapshot and replaced only after that snapshot is served.
     header_admission: parking_lot::Mutex<AdmittedSchema>,
+    /// Last non-historical visible tip observed by this reader, used to
+    /// preserve `LiveTailCache` entries across append-only tip advances and
+    /// invalidate unsettled entries on reorgs.
+    last_live_tail_tip: parking_lot::Mutex<Option<BlockId>>,
 }
 
 /// Admitted PostgreSQL + object-storage canonical reader issuing pinned [`PostgresCanonicalSnapshot`]s.
@@ -498,6 +503,10 @@ impl PostgresCanonicalReader {
             init.history_predecessor.tip_metadata(),
         )?;
 
+        let opening_tip = BlockId::new(
+            init.fence_status.epoch.visible_tip_height,
+            init.fence_status.epoch.visible_tip_hash,
+        );
         let shared = Arc::new(PostgresCanonicalShared {
             pool,
             blob_store: config.blob_store,
@@ -514,7 +523,11 @@ impl PostgresCanonicalReader {
             reorg_halt: parking_lot::Mutex::new(init.reorg_halt),
             tip_regression: parking_lot::Mutex::new(init.tip_regression),
             header_admission: parking_lot::Mutex::new(init.header_admission),
+            last_live_tail_tip: parking_lot::Mutex::new(Some(opening_tip)),
         });
+        LIVE_TAIL_CACHE
+            .lock()
+            .follow_epoch(init.catalog.cache_id, &init.fence_status.epoch, false);
         let snapshot = PostgresCanonicalSnapshot {
             catalog: init.catalog,
             history_predecessor_digest: init.history_predecessor_digest,
@@ -529,6 +542,7 @@ impl PostgresCanonicalReader {
             oldest_retained_event_sequence: init.oldest_retained_event_sequence,
             activation_schedule: init.fence_status.activation_schedule.clone(),
             header_admission: init.header_admission,
+            historical_pin: false,
         };
         snapshot.prewarm_segment_indexes(init.sealed_tip);
         Ok((Self { shared }, snapshot, init.fence_status))
@@ -578,11 +592,20 @@ impl PostgresCanonicalReader {
         // header the previous one stored.
         let mut catalog = self.shared.catalog.lock().await;
         let held = *self.shared.header_admission.lock();
+        let prev_tip = if target_epoch.is_none() {
+            *self.shared.last_live_tail_tip.lock()
+        } else {
+            None
+        };
         let mut state = load_admitted_state_at_epoch(
             &self.shared.pool,
             &schema,
             self.shared.network,
-            CatalogRead::Refresh(Arc::clone(&catalog), Arc::clone(&self.shared.admission)),
+            CatalogRead::Refresh(
+                Arc::clone(&catalog),
+                Arc::clone(&self.shared.admission),
+                prev_tip,
+            ),
             (target_epoch, ReaderAdmission::Serving(held)),
         )
         .await?;
@@ -620,6 +643,9 @@ impl PostgresCanonicalReader {
         if target_epoch.is_none() || state.sealed_tip > catalog.sealed_tip {
             *catalog = Arc::clone(&state.catalog);
         }
+        if target_epoch.is_none() {
+            self.record_live_tail_refresh(&state);
+        }
         drop(catalog);
         let snapshot = PostgresCanonicalSnapshot {
             catalog: state.catalog,
@@ -635,9 +661,23 @@ impl PostgresCanonicalReader {
             oldest_retained_event_sequence: state.oldest_retained_event_sequence,
             activation_schedule: state.fence_status.activation_schedule.clone(),
             header_admission: state.header_admission,
+            historical_pin: target_epoch.is_some(),
         };
         snapshot.prewarm_segment_indexes(state.sealed_tip);
         Ok((snapshot, state.fence_status))
+    }
+
+    fn record_live_tail_refresh(&self, state: &AdmittedStoreState) {
+        let new_tip = BlockId::new(
+            state.fence_status.epoch.visible_tip_height,
+            state.fence_status.epoch.visible_tip_hash,
+        );
+        LIVE_TAIL_CACHE.lock().follow_epoch(
+            state.catalog.cache_id,
+            &state.fence_status.epoch,
+            !state.lineage_preserved,
+        );
+        *self.shared.last_live_tail_tip.lock() = Some(new_tip);
     }
 
     /// Creates a [`PostgresMempoolReader`] bound to the same admitted store.
@@ -673,6 +713,9 @@ pub struct PostgresCanonicalSnapshot {
     /// The header admission this snapshot was issued on, which every read of
     /// its versioned state proves still holds.
     header_admission: AdmittedSchema,
+    /// `true` when this snapshot was explicitly pinned at a historical epoch
+    /// via [`PostgresCanonicalReader::snapshot_at_epoch`].
+    historical_pin: bool,
 }
 
 impl PostgresCanonicalSnapshot {
@@ -890,9 +933,14 @@ impl PostgresCanonicalSnapshot {
             return Ok(Vec::new());
         }
         if let [height] = heights {
-            let cached = LIVE_TAIL_CACHE.lock().get(self.tail_cache_key(*height));
+            let cached =
+                LIVE_TAIL_CACHE
+                    .lock()
+                    .get(self.catalog.cache_id, *height, self.tail_cache_scope());
             if let Some(cached) = cached {
-                self.validate_pin().await?;
+                if self.needs_pin_validation_for_cached_height(*height) {
+                    self.validate_pin().await?;
+                }
                 return Ok(vec![Some(decode_block_header_bytes(&cached.header)?)]);
             }
         }
@@ -2561,13 +2609,20 @@ impl PostgresCanonicalSnapshot {
         confirmed
     }
 
-    fn tail_cache_key(&self, height: BlockHeight) -> TailCacheKey {
-        TailCacheKey {
-            store_id: self.catalog.cache_id,
-            epoch: self.chain_epoch.id,
-            tip_hash: self.pinned_tip().hash,
-            height,
+    const fn tail_cache_scope(&self) -> TailSnapshotScope {
+        TailSnapshotScope {
+            epoch_id: self.chain_epoch.id,
+            settled_tip_height: self.chain_epoch.settled_tip_height,
         }
+    }
+
+    fn needs_pin_validation_for_cached_height(&self, height: BlockHeight) -> bool {
+        needs_pin_validation_for_cached_height(
+            self.historical_pin,
+            height,
+            self.chain_epoch.settled_tip_height,
+            self.chain_epoch.visible_tip_height,
+        )
     }
 
     async fn read_compact_point(
@@ -2575,9 +2630,15 @@ impl PostgresCanonicalSnapshot {
         target: CompactReadTarget,
     ) -> Result<CompactPoint, PostgresStoreError> {
         if let CompactReadTarget::Height(height) = target {
-            let cached = LIVE_TAIL_CACHE.lock().get(self.tail_cache_key(height));
+            self.shared.pool.check_admission()?;
+            let cached =
+                LIVE_TAIL_CACHE
+                    .lock()
+                    .get(self.catalog.cache_id, height, self.tail_cache_scope());
             if let Some(cached) = cached {
-                self.validate_pin().await?;
+                if self.needs_pin_validation_for_cached_height(height) {
+                    self.validate_pin().await?;
+                }
                 return Ok(CompactPoint::Live(cached));
             }
         }
@@ -2612,9 +2673,12 @@ impl PostgresCanonicalSnapshot {
             header: header.unwrap_or_default(),
         });
         if !row.header.is_empty() {
-            LIVE_TAIL_CACHE
-                .lock()
-                .insert(self.tail_cache_key(height), Arc::clone(&row));
+            LIVE_TAIL_CACHE.lock().insert(
+                self.catalog.cache_id,
+                height,
+                Arc::clone(&row),
+                self.tail_cache_scope(),
+            );
         }
         Ok(CompactPoint::Live(row))
     }
@@ -3149,6 +3213,24 @@ impl CompactPoint {
     }
 }
 
+/// Whether a `LiveTailCache` hit at `height` requires an explicit SQL
+/// `validate_pin()` check.
+///
+/// Unpinned latest-tip reads of settled/immutable blocks (`height <= settled_tip_height`
+/// when the store has a live reorg window above `settled_tip_height`) skip the
+/// redundant `SELECT 1`, while explicitly pinned historical snapshots and
+/// unsettled live-tail reads preserve strict pin validation.
+const fn needs_pin_validation_for_cached_height(
+    historical_pin: bool,
+    height: BlockHeight,
+    settled_tip_height: BlockHeight,
+    visible_tip_height: BlockHeight,
+) -> bool {
+    historical_pin
+        || height.value() > settled_tip_height.value()
+        || settled_tip_height.value() == visible_tip_height.value()
+}
+
 const LIVE_TAIL_CACHE_BYTES: usize = 8 * 1024 * 1024;
 static NEXT_TAIL_CACHE_STORE_ID: AtomicU64 = AtomicU64::new(0);
 static LIVE_TAIL_CACHE: LazyLock<Mutex<LiveTailCache>> =
@@ -3157,9 +3239,21 @@ static LIVE_TAIL_CACHE: LazyLock<Mutex<LiveTailCache>> =
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct TailCacheKey {
     store_id: u64,
-    epoch: ChainEpochId,
-    tip_hash: BlockHash,
     height: BlockHeight,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TailSnapshotScope {
+    epoch_id: ChainEpochId,
+    settled_tip_height: BlockHeight,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TailLineage {
+    epoch_id: ChainEpochId,
+    visible_tip: BlockId,
+    settled_tip_height: BlockHeight,
+    last_reorg_epoch: ChainEpochId,
 }
 
 struct CachedTailBlock {
@@ -3168,10 +3262,11 @@ struct CachedTailBlock {
     header: Vec<u8>,
 }
 
+const LIVE_TAIL_ENTRY_OVERHEAD_BYTES: usize = 256;
+
 impl CachedTailBlock {
     fn charge(&self) -> usize {
-        const ENTRY_OVERHEAD_BYTES: usize = 256;
-        ENTRY_OVERHEAD_BYTES
+        LIVE_TAIL_ENTRY_OVERHEAD_BYTES
             + self.compact.capacity()
             + self.proto.capacity()
             + self.header.capacity()
@@ -3181,40 +3276,126 @@ impl CachedTailBlock {
 struct LiveTailCache {
     budget: usize,
     used: usize,
-    entries: HashMap<TailCacheKey, Arc<CachedTailBlock>>,
-    order: VecDeque<TailCacheKey>,
+    entries: LruCache<TailCacheKey, Arc<CachedTailBlock>>,
+    lineages: HashMap<u64, TailLineage>,
 }
 
 impl LiveTailCache {
     fn new(budget: usize) -> Self {
+        let max_entries = NonZeroUsize::new((budget / LIVE_TAIL_ENTRY_OVERHEAD_BYTES).max(1))
+            .unwrap_or(NonZeroUsize::MIN);
         Self {
             budget,
             used: 0,
-            entries: HashMap::new(),
-            order: VecDeque::new(),
+            entries: LruCache::new(max_entries),
+            lineages: HashMap::new(),
         }
     }
 
-    fn get(&self, key: TailCacheKey) -> Option<Arc<CachedTailBlock>> {
+    fn follow_epoch(&mut self, store_id: u64, epoch: &ChainEpoch, reorg_occurred: bool) {
+        let visible_tip = BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash);
+        let keep_through = if reorg_occurred {
+            epoch.settled_tip_height
+        } else {
+            visible_tip.height
+        };
+        self.follow(
+            store_id,
+            TailLineage {
+                epoch_id: epoch.id,
+                visible_tip,
+                settled_tip_height: epoch.settled_tip_height,
+                last_reorg_epoch: ChainEpochId::new(0),
+            },
+            reorg_occurred,
+            keep_through,
+        );
+    }
+
+    /// Reconciles cached entries for `store_id` against a new tip lineage,
+    /// matching `RocksDB`'s `LiveTailShieldedCache::follow`: append-only tip
+    /// advances keep all retained blocks, while a reorg invalidates only
+    /// unsettled heights above `keep_through`.
+    fn follow(
+        &mut self,
+        store_id: u64,
+        mut lineage: TailLineage,
+        reorg_occurred: bool,
+        keep_through: BlockHeight,
+    ) {
+        let prev_reorg_epoch = self
+            .lineages
+            .get(&store_id)
+            .map_or(ChainEpochId::new(0), |prev| prev.last_reorg_epoch);
+        lineage.last_reorg_epoch = if reorg_occurred {
+            lineage.epoch_id
+        } else {
+            prev_reorg_epoch
+        };
+        let ceiling = keep_through.min(lineage.visible_tip.height);
+        if reorg_occurred {
+            let stale_keys: Vec<TailCacheKey> = self
+                .entries
+                .iter()
+                .filter_map(|(&key, _)| {
+                    (key.store_id == store_id && key.height > ceiling).then_some(key)
+                })
+                .collect();
+            for key in stale_keys {
+                if let Some(removed) = self.entries.pop(&key) {
+                    self.used -= removed.charge();
+                }
+            }
+        }
+        let _ = self.lineages.insert(store_id, lineage);
+    }
+
+    fn is_unsettled_lineage_valid(&self, store_id: u64, snapshot_epoch: ChainEpochId) -> bool {
+        self.lineages
+            .get(&store_id)
+            .is_none_or(|lineage| lineage.last_reorg_epoch <= snapshot_epoch)
+    }
+
+    fn get(
+        &mut self,
+        store_id: u64,
+        height: BlockHeight,
+        scope: TailSnapshotScope,
+    ) -> Option<Arc<CachedTailBlock>> {
+        if height > scope.settled_tip_height
+            && !self.is_unsettled_lineage_valid(store_id, scope.epoch_id)
+        {
+            return None;
+        }
+        let key = TailCacheKey { store_id, height };
         self.entries.get(&key).map(Arc::clone)
     }
 
-    fn insert(&mut self, key: TailCacheKey, block: Arc<CachedTailBlock>) {
+    fn insert(
+        &mut self,
+        store_id: u64,
+        height: BlockHeight,
+        block: Arc<CachedTailBlock>,
+        scope: TailSnapshotScope,
+    ) {
+        if height > scope.settled_tip_height
+            && !self.is_unsettled_lineage_valid(store_id, scope.epoch_id)
+        {
+            return;
+        }
         let charge = block.charge();
-        if charge > self.budget || self.entries.contains_key(&key) {
+        let key = TailCacheKey { store_id, height };
+        if charge > self.budget || self.entries.contains(&key) {
             return;
         }
         while self.used > self.budget - charge {
-            let Some(oldest) = self.order.pop_front() else {
+            let Some((_, evicted)) = self.entries.pop_lru() else {
                 return;
             };
-            if let Some(evicted) = self.entries.remove(&oldest) {
-                self.used -= evicted.charge();
-            }
+            self.used -= evicted.charge();
         }
         self.used += charge;
-        self.order.push_back(key);
-        let _ = self.entries.insert(key, block);
+        let _ = self.entries.put(key, block);
     }
 }
 
@@ -3279,13 +3460,21 @@ struct AdmittedStoreState {
     tip_regression: ObservedTipRegression,
     /// The header admission decided in the same snapshot.
     header_admission: AdmittedSchema,
+    /// Whether the previously observed visible tip remains an ancestor of this
+    /// snapshot's visible tip (`true` on open or append-only advance; `false`
+    /// when a reorg replaced or rolled back the previous tip).
+    lineage_preserved: bool,
 }
 
 #[derive(Clone)]
 enum CatalogRead {
     Skip,
     Open,
-    Refresh(Arc<SettledSegmentCatalog>, Arc<StoreAdmission>),
+    Refresh(
+        Arc<SettledSegmentCatalog>,
+        Arc<StoreAdmission>,
+        Option<BlockId>,
+    ),
 }
 
 /// One stored subtree-root row and its completing header's hash, if present.
@@ -3482,7 +3671,7 @@ async fn read_admission_rows_in_txn(
     PostgresStoreError,
 > {
     let admission_lsn = match catalog_read {
-        CatalogRead::Refresh(_, admission) => Some(admission.wal_lsn.as_str()),
+        CatalogRead::Refresh(_, admission, _) => Some(admission.wal_lsn.as_str()),
         CatalogRead::Skip | CatalogRead::Open => None,
     };
     let (row, fence, upgrade_park, verification, reorg_halt, raw_freshness) = tokio::try_join!(
@@ -3514,7 +3703,7 @@ fn check_refresh_admission_row(
     (catalog_read, confirmed): (&CatalogRead, bool),
     admission_pool: &PostgresClientPool,
 ) -> Result<RefreshAdmissionOutcome, PostgresStoreError> {
-    if let CatalogRead::Refresh(_, admission) = catalog_read {
+    if let CatalogRead::Refresh(_, admission, _) = catalog_read {
         if !row.get::<_, bool>("ready") {
             return Err(PostgresStoreError::StoreNotReady {
                 schema: schema.to_owned(),
@@ -3544,7 +3733,7 @@ async fn load_admitted_state_at_epoch(
     (target_epoch, header): (Option<ChainEpochId>, ReaderAdmission),
 ) -> Result<AdmittedStoreState, PostgresStoreError> {
     let standby_admission = match &catalog_read {
-        CatalogRead::Refresh(_, admission) => Some(Arc::clone(admission)),
+        CatalogRead::Refresh(_, admission, _) => Some(Arc::clone(admission)),
         CatalogRead::Skip | CatalogRead::Open => None,
     };
     let read = |confirmed: bool| {
@@ -3647,6 +3836,17 @@ fn admitted_state_body(
                 (upgrade_park, verification, reorg_halt, tip_regression),
                 (sealed_tip, admitted),
             );
+            if target_epoch.is_none()
+                && state.ready
+                && let CatalogRead::Refresh(_, _, Some(prev_tip)) = &catalog_read
+            {
+                let new_tip = BlockId::new(
+                    state.fence_status.epoch.visible_tip_height,
+                    state.fence_status.epoch.visible_tip_hash,
+                );
+                state.lineage_preserved =
+                    check_lineage_preserved_in_txn(&txn, &schema_owned, *prev_tip, new_tip).await?;
+            }
             load_ready_catalog(
                 &txn,
                 &schema_owned,
@@ -3660,6 +3860,31 @@ fn admitted_state_body(
     })
 }
 
+async fn check_lineage_preserved_in_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+    prev_tip: BlockId,
+    new_tip: BlockId,
+) -> Result<bool, PostgresStoreError> {
+    if prev_tip == new_tip {
+        return Ok(true);
+    }
+    if new_tip.height <= prev_tip.height {
+        return Ok(false);
+    }
+    let height = i64::from(prev_tip.height.value());
+    let sql = format!("SELECT block_hash FROM {schema}.block_header WHERE height = $1");
+    let Some(row) = txn
+        .query_typed_opt(&sql, &[(&height, Type::INT8)])
+        .await
+        .map_err(|err| PostgresStoreError::sql("checking live-tail lineage continuity", &err))?
+    else {
+        return Ok(false);
+    };
+    let stored_hash: &[u8] = row.get(0);
+    Ok(stored_hash == prev_tip.hash.as_bytes().as_slice())
+}
+
 async fn load_ready_catalog(
     txn: &Transaction<'_>,
     schema: &str,
@@ -3670,7 +3895,7 @@ async fn load_ready_catalog(
     let sealed_tip = state.sealed_tip;
     if state.ready && !matches!(catalog_read, CatalogRead::Skip) {
         let epoch_id = state.fence_status.epoch.id.value();
-        state.catalog = if let CatalogRead::Refresh(catalog, _) = catalog_read {
+        state.catalog = if let CatalogRead::Refresh(catalog, _, _) = catalog_read {
             if historical {
                 // Historical epoch snapshots read the current sealed-segment
                 // catalog: sealed segments are immutable, and live-tail rows
@@ -4290,6 +4515,7 @@ fn build_admitted_store_state(
         reorg_halt,
         tip_regression,
         header_admission,
+        lineage_preserved: true,
     }
 }
 
@@ -5259,7 +5485,10 @@ async fn stream_encoded_ascending(
         if plan.cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
             return Err(PostgresStoreError::Cancelled);
         }
-        if !acc.push_live_tail_row(row.height, row.compact.as_deref(), &row.proto)? {
+        if !acc
+            .push_live_tail_row_async(row.height, row.compact.as_deref(), &row.proto)
+            .await?
+        {
             return Ok(false);
         }
     }
@@ -5275,7 +5504,10 @@ async fn stream_encoded_descending(
         if plan.cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
             return Err(PostgresStoreError::Cancelled);
         }
-        if !acc.push_live_tail_row(row.height, row.compact.as_deref(), &row.proto)? {
+        if !acc
+            .push_live_tail_row_async(row.height, row.compact.as_deref(), &row.proto)
+            .await?
+        {
             return Ok(false);
         }
     }
@@ -5973,11 +6205,10 @@ mod tests {
 
     #[test]
     fn live_tail_cache_charges_all_representations_and_evicts_by_bytes() {
-        let key = TailCacheKey {
-            store_id: 0,
-            epoch: ChainEpochId::new(1),
-            tip_hash: BlockHash::from_bytes([1; 32]),
-            height: BlockHeight::new(3),
+        let height = BlockHeight::new(3);
+        let scope = TailSnapshotScope {
+            epoch_id: ChainEpochId::new(1),
+            settled_tip_height: BlockHeight::new(10),
         };
         let block = Arc::new(CachedTailBlock {
             compact: vec![0; 128],
@@ -5992,34 +6223,23 @@ mod tests {
         .charge();
         let charge = block.charge();
         assert_eq!(charge - empty_charge, 128 + 96 + 64);
-        let other_store = TailCacheKey { store_id: 1, ..key };
-        let other_epoch = TailCacheKey {
-            epoch: ChainEpochId::new(2),
-            ..key
-        };
-        let other_tip = TailCacheKey {
-            tip_hash: BlockHash::from_bytes([2; 32]),
-            ..key
-        };
         let mut cache = LiveTailCache::new(charge * 2 - 1);
-        cache.insert(key, Arc::clone(&block));
-        cache.insert(key, Arc::clone(&block));
+        cache.insert(0, height, Arc::clone(&block), scope);
+        cache.insert(0, height, Arc::clone(&block), scope);
         assert_eq!(cache.used, charge);
-        assert!(cache.get(other_store).is_none());
-        assert!(cache.get(other_epoch).is_none());
-        assert!(cache.get(other_tip).is_none());
+        assert!(cache.get(1, height, scope).is_none());
 
-        cache.insert(other_store, Arc::clone(&block));
-        assert!(cache.get(key).is_none());
+        cache.insert(1, height, Arc::clone(&block), scope);
+        assert!(cache.get(0, height, scope).is_none());
         assert_eq!(cache.used, charge);
         let oversized = Arc::new(CachedTailBlock {
             compact: vec![0; cache.budget],
             proto: Vec::new(),
             header: Vec::new(),
         });
-        cache.insert(key, oversized);
-        assert!(cache.get(key).is_none());
-        assert!(cache.get(other_store).is_some());
+        cache.insert(0, height, oversized, scope);
+        assert!(cache.get(0, height, scope).is_none());
+        assert!(cache.get(1, height, scope).is_some());
     }
 
     const ROOT: [u8; 32] = [7; 32];
@@ -6690,5 +6910,157 @@ mod tests {
                 ));
             }
         }
+    }
+
+    fn dummy_tail_block(tag: u8, payload_len: usize) -> Arc<CachedTailBlock> {
+        Arc::new(CachedTailBlock {
+            compact: vec![tag; payload_len],
+            proto: Vec::new(),
+            header: vec![tag; 16],
+        })
+    }
+
+    fn test_lineage(epoch: u64, tip: BlockId, settled: BlockHeight) -> TailLineage {
+        TailLineage {
+            epoch_id: ChainEpochId::new(epoch),
+            visible_tip: tip,
+            settled_tip_height: settled,
+            last_reorg_epoch: ChainEpochId::new(0),
+        }
+    }
+
+    #[test]
+    fn live_tail_cache_survives_append_only_tip_advances_and_invalidates_on_reorg() {
+        let mut cache = LiveTailCache::new(64 * 1024);
+        let store_id = 77;
+        let settled = BlockHeight::new(8);
+        let scope = |epoch| TailSnapshotScope {
+            epoch_id: ChainEpochId::new(epoch),
+            settled_tip_height: settled,
+        };
+        let tip_10 = BlockId::new(BlockHeight::new(10), fixture_hash(10));
+        cache.follow(
+            store_id,
+            test_lineage(10, tip_10, settled),
+            false,
+            tip_10.height,
+        );
+
+        for h in [8, 9, 10] {
+            cache.insert(
+                store_id,
+                BlockHeight::new(h),
+                dummy_tail_block(u8::try_from(h).unwrap_or(0), 128),
+                scope(10),
+            );
+        }
+
+        // Append-only tip advance to height 11 (new epoch & tip_hash): all
+        // cached blocks at heights 8, 9, and 10 must remain cache hits.
+        let tip_11 = BlockId::new(BlockHeight::new(11), fixture_hash(11));
+        cache.follow(
+            store_id,
+            test_lineage(11, tip_11, settled),
+            false,
+            tip_11.height,
+        );
+        for h in [8, 9, 10] {
+            assert!(
+                cache
+                    .get(store_id, BlockHeight::new(h), scope(11))
+                    .is_some()
+            );
+        }
+
+        // Reorg at epoch 12: unsettled heights > settled (9, 10) are evicted
+        // and stale snapshots cannot hit unsettled entries, while settled
+        // height 8 survives.
+        let tip_12_fork = BlockId::new(BlockHeight::new(11), fixture_hash(99));
+        cache.follow(
+            store_id,
+            test_lineage(12, tip_12_fork, settled),
+            true,
+            settled,
+        );
+        assert!(
+            cache
+                .get(store_id, BlockHeight::new(8), scope(12))
+                .is_some()
+        );
+        assert!(
+            cache
+                .get(store_id, BlockHeight::new(9), scope(12))
+                .is_none()
+        );
+        assert!(
+            cache
+                .get(store_id, BlockHeight::new(10), scope(12))
+                .is_none()
+        );
+        assert!(
+            cache
+                .get(store_id, BlockHeight::new(9), scope(11))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn live_tail_cache_evicts_least_recently_used_entry() {
+        let block_a = dummy_tail_block(1, 512);
+        let block_b = dummy_tail_block(2, 512);
+        let block_c = dummy_tail_block(3, 512);
+        let single_charge = block_a.charge();
+        let mut cache = LiveTailCache::new(single_charge * 2);
+        let store_id = 42;
+        let scope = TailSnapshotScope {
+            epoch_id: ChainEpochId::new(1),
+            settled_tip_height: BlockHeight::new(100),
+        };
+
+        cache.insert(store_id, BlockHeight::new(10), Arc::clone(&block_a), scope);
+        cache.insert(store_id, BlockHeight::new(11), Arc::clone(&block_b), scope);
+        // Hit A to promote it ahead of B.
+        assert!(cache.get(store_id, BlockHeight::new(10), scope).is_some());
+        // Inserting C must evict B (LRU), keeping A and C.
+        cache.insert(store_id, BlockHeight::new(12), Arc::clone(&block_c), scope);
+
+        assert!(cache.get(store_id, BlockHeight::new(10), scope).is_some());
+        assert!(cache.get(store_id, BlockHeight::new(11), scope).is_none());
+        assert!(cache.get(store_id, BlockHeight::new(12), scope).is_some());
+        assert_eq!(cache.used, single_charge * 2);
+    }
+
+    #[test]
+    fn pin_validation_skipped_only_for_unpinned_settled_live_tail_hits() {
+        let settled = BlockHeight::new(10);
+        let visible = BlockHeight::new(15);
+        // Unpinned latest-tip read of settled height skips redundant SELECT 1.
+        assert!(!needs_pin_validation_for_cached_height(
+            false,
+            BlockHeight::new(10),
+            settled,
+            visible,
+        ));
+        // Unsettled live-tail height always validates the pin.
+        assert!(needs_pin_validation_for_cached_height(
+            false,
+            BlockHeight::new(11),
+            settled,
+            visible,
+        ));
+        // Explicitly pinned historical snapshot always validates the pin.
+        assert!(needs_pin_validation_for_cached_height(
+            true,
+            BlockHeight::new(10),
+            settled,
+            visible,
+        ));
+        // Zero-reorg-window store (settled == visible) preserves validation.
+        assert!(needs_pin_validation_for_cached_height(
+            false,
+            BlockHeight::new(10),
+            settled,
+            settled,
+        ));
     }
 }
