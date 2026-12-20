@@ -6462,6 +6462,7 @@ dependencies = [
  "eyre",
  "futures-util",
  "hex",
+ "lru",
  "parking_lot 0.13.0",
  "reqwest",
  "serde",

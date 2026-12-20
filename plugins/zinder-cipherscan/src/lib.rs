@@ -39,7 +39,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{any, delete, get, post},
 };
-use futures_util::SinkExt as _;
+use futures_util::{SinkExt as _, StreamExt as _, stream};
 use parking_lot::RwLock;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -136,6 +136,9 @@ const MAX_LIMIT: u32 = 100;
 const MAX_NON_CANONICAL_BLOCK_LIMIT: u32 = 200;
 const BLOCK_SUMMARY_PAGE_SIZE: u32 = 1_024;
 const MAX_RAW_TRANSACTION_BATCH_SIZE: usize = 1_000;
+const RAW_TRANSACTION_BATCH_CONCURRENCY: usize = 16;
+const MAX_RAW_TRANSACTION_BATCH_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const ORCHARD_CANDIDATE_CHECK_CONCURRENCY: usize = 32;
 const MAX_SCAN_RANGE_BLOCKS: u64 = 1_000_000;
 // Cost bound, not a duration: the widest height range one `/api/scan/orchard`
 // request may span, because the scan reads transaction history per block. Its
@@ -212,9 +215,20 @@ const OPTIONAL_CIPHERSCAN_VALUE_POOL_IDS: [&str; 1] = ["fdldf"];
 const VALUE_POOL_TOTALS_UNAVAILABLE: &str = "One or more monitored value-pool totals are unavailable, so incomplete supply fields are null.";
 const UNKNOWN_VALUE_POOL_SEMANTICS_UNAVAILABLE: &str = "The current value-pool response contains a non-zero pool whose shielded semantics are unknown to Cipherscan.";
 const TRANSACTION_HISTORY_COUNT_CACHE_TTL: StdDuration = StdDuration::from_secs(30);
+const MAX_TRANSACTION_HISTORY_COUNT_CACHE_ENTRIES: usize = 512;
+const EXPLORER_SERVER_INFO_CACHE_TTL: StdDuration = StdDuration::from_secs(30);
 const MINING_PRODUCTION_CACHE_TTL: StdDuration = StdDuration::from_mins(5);
 const FEE_DISTRIBUTION_CACHE_TTL: StdDuration = StdDuration::from_hours(1);
 const FLOW_ANALYTICS_CACHE_TTL: StdDuration = StdDuration::from_hours(1);
+const MAX_MINING_POOL_DISTRIBUTION_CACHE_ENTRIES: usize = 16;
+const MAX_MINING_POOL_DISTRIBUTION_CACHE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_FEE_DISTRIBUTION_CACHE_ENTRIES: usize = 16;
+const MAX_FEE_DISTRIBUTION_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ANONYMITY_SET_CACHE_ENTRIES: usize = 16;
+const MAX_ANONYMITY_SET_CACHE_BYTES: usize = 1024 * 1024;
+const MAX_SHIELDING_DISTRIBUTION_CACHE_ENTRIES: usize = 16;
+const MAX_SHIELDING_DISTRIBUTION_CACHE_BYTES: usize = 1024 * 1024;
+const BOUNDED_RESPONSE_CACHE_ENTRY_OVERHEAD_BYTES: usize = 128;
 const COMMON_AMOUNTS_CACHE_TTL: StdDuration = StdDuration::from_mins(15);
 const MAX_COMMON_AMOUNTS_CACHE_ENTRIES: usize = 256;
 const COMMON_AMOUNTS_MINIMUM_ZAT: u64 = 1_000_000;
@@ -312,14 +326,14 @@ pub struct CipherscanRestAdapter {
     realtime_tasks: TaskTracker,
     transaction_history_count_cache:
         Arc<RwLock<BTreeMap<TransactionHistoryCountCacheKey, CachedTransactionHistoryCount>>>,
+    explorer_server_info_cache: Arc<RwLock<Option<CachedExplorerServerInfo>>>,
     mining_production_cache:
         Arc<RwLock<BTreeMap<MiningProductionPeriod, CachedMiningProductionWindow>>>,
     mining_production_refresh: Arc<Mutex<()>>,
-    mining_pool_distribution_cache:
-        Arc<RwLock<BTreeMap<String, CachedMiningPoolDistributionResponse>>>,
-    fee_distribution_cache: Arc<RwLock<BTreeMap<String, CachedFeeDistributionResponse>>>,
-    anonymity_set_cache: Arc<RwLock<BTreeMap<String, CachedFlowAnalyticsResponse>>>,
-    shielding_distribution_cache: Arc<RwLock<BTreeMap<String, CachedFlowAnalyticsResponse>>>,
+    mining_pool_distribution_cache: Arc<RwLock<BoundedJsonResponseCache>>,
+    fee_distribution_cache: Arc<RwLock<BoundedJsonResponseCache>>,
+    anonymity_set_cache: Arc<RwLock<BoundedJsonResponseCache>>,
+    shielding_distribution_cache: Arc<RwLock<BoundedJsonResponseCache>>,
     common_amounts_cache: Arc<RwLock<BTreeMap<CommonAmountsCacheKey, CachedFlowAnalyticsResponse>>>,
     blend_check_cache: Arc<RwLock<BTreeMap<String, CachedFlowAnalyticsResponse>>>,
     migration_analytics_cache: Arc<RwLock<Option<CachedMigrationAnalytics>>>,
@@ -582,6 +596,36 @@ struct CachedTransactionHistoryCount {
     expires_at: Instant,
 }
 
+fn cache_transaction_history_count_into(
+    cache: &mut BTreeMap<TransactionHistoryCountCacheKey, CachedTransactionHistoryCount>,
+    cache_key: TransactionHistoryCountCacheKey,
+    total: u64,
+    now: Instant,
+) {
+    cache.retain(|existing_key, cached| {
+        cached.expires_at > now
+            && (existing_key.read_fence == cache_key.read_fence
+                || existing_key.read_fence.chain_epoch_id > cache_key.read_fence.chain_epoch_id)
+    });
+    while cache.len() >= MAX_TRANSACTION_HISTORY_COUNT_CACHE_ENTRIES {
+        let Some(oldest_key) = cache
+            .iter()
+            .min_by_key(|(_, cached)| cached.expires_at)
+            .map(|(candidate, _)| candidate.clone())
+        else {
+            break;
+        };
+        cache.remove(&oldest_key);
+    }
+    cache.insert(
+        cache_key,
+        CachedTransactionHistoryCount {
+            total,
+            expires_at: now + TRANSACTION_HISTORY_COUNT_CACHE_TTL,
+        },
+    );
+}
+
 fn require_full_transaction_history_count(
     response: &TransactionHistoryResponse,
 ) -> Result<u64, CipherscanRestError> {
@@ -726,14 +770,114 @@ struct CachedMiningProductionWindow {
     expires_at: Instant,
 }
 
-struct CachedMiningPoolDistributionResponse {
-    body: Value,
+struct CachedExplorerServerInfo {
+    response: explorer::ServerInfoResponse,
     expires_at: Instant,
 }
 
-struct CachedFeeDistributionResponse {
+struct CachedBoundedJsonResponse {
     body: Value,
+    estimated_bytes: usize,
     expires_at: Instant,
+}
+
+struct BoundedJsonResponseCache {
+    entries: BTreeMap<String, CachedBoundedJsonResponse>,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl BoundedJsonResponseCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            total_bytes: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    fn get(&self, key: &str, now: Instant) -> Option<Value> {
+        self.entries
+            .get(key)
+            .filter(|cached| cached.expires_at > now)
+            .map(|cached| cached.body.clone())
+    }
+
+    fn insert(&mut self, key: String, body: Value, ttl: StdDuration, now: Instant) {
+        self.entries.retain(|_, cached| {
+            let keep = cached.expires_at > now;
+            if !keep {
+                self.total_bytes = self.total_bytes.saturating_sub(cached.estimated_bytes);
+            }
+            keep
+        });
+
+        let estimated_bytes = key
+            .len()
+            .saturating_add(estimate_json_value_bytes(&body))
+            .saturating_add(BOUNDED_RESPONSE_CACHE_ENTRY_OVERHEAD_BYTES);
+        if self.max_entries == 0 || estimated_bytes > self.max_bytes {
+            return;
+        }
+
+        if let Some(previous) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(previous.estimated_bytes);
+        }
+
+        while self.entries.len() >= self.max_entries
+            || self.total_bytes.saturating_add(estimated_bytes) > self.max_bytes
+        {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, cached)| cached.expires_at)
+                .map(|(candidate, _)| candidate.clone())
+            else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.estimated_bytes);
+            }
+        }
+
+        self.total_bytes = self.total_bytes.saturating_add(estimated_bytes);
+        self.entries.insert(
+            key,
+            CachedBoundedJsonResponse {
+                body,
+                estimated_bytes,
+                expires_at: now + ttl,
+            },
+        );
+    }
+}
+
+fn estimate_json_value_bytes(json_body: &Value) -> usize {
+    match json_body {
+        Value::Null | Value::Bool(_) => 8,
+        Value::Number(_) => 16,
+        Value::String(text) => 24_usize.saturating_add(text.len()),
+        Value::Array(elements) => elements.iter().fold(24_usize, |acc, element| {
+            acc.saturating_add(estimate_json_value_bytes(element))
+        }),
+        Value::Object(map) => map.iter().fold(32_usize, |acc, (key, field_value)| {
+            acc.saturating_add(24)
+                .saturating_add(key.len())
+                .saturating_add(estimate_json_value_bytes(field_value))
+        }),
+    }
+}
+
+fn response_with_echoed_period(mut body: Value, echoed_period: &str) -> Value {
+    if let Value::Object(map) = &mut body {
+        map.insert(
+            String::from("period"),
+            Value::String(echoed_period.to_owned()),
+        );
+    }
+    body
 }
 
 struct CachedFlowAnalyticsResponse {
@@ -876,12 +1020,25 @@ impl CipherscanRestAdapter {
             realtime_cancel,
             realtime_tasks: TaskTracker::new(),
             transaction_history_count_cache: Arc::new(RwLock::new(BTreeMap::new())),
+            explorer_server_info_cache: Arc::new(RwLock::new(None)),
             mining_production_cache: Arc::new(RwLock::new(BTreeMap::new())),
             mining_production_refresh: Arc::new(Mutex::new(())),
-            mining_pool_distribution_cache: Arc::new(RwLock::new(BTreeMap::new())),
-            fee_distribution_cache: Arc::new(RwLock::new(BTreeMap::new())),
-            anonymity_set_cache: Arc::new(RwLock::new(BTreeMap::new())),
-            shielding_distribution_cache: Arc::new(RwLock::new(BTreeMap::new())),
+            mining_pool_distribution_cache: Arc::new(RwLock::new(BoundedJsonResponseCache::new(
+                MAX_MINING_POOL_DISTRIBUTION_CACHE_ENTRIES,
+                MAX_MINING_POOL_DISTRIBUTION_CACHE_BYTES,
+            ))),
+            fee_distribution_cache: Arc::new(RwLock::new(BoundedJsonResponseCache::new(
+                MAX_FEE_DISTRIBUTION_CACHE_ENTRIES,
+                MAX_FEE_DISTRIBUTION_CACHE_BYTES,
+            ))),
+            anonymity_set_cache: Arc::new(RwLock::new(BoundedJsonResponseCache::new(
+                MAX_ANONYMITY_SET_CACHE_ENTRIES,
+                MAX_ANONYMITY_SET_CACHE_BYTES,
+            ))),
+            shielding_distribution_cache: Arc::new(RwLock::new(BoundedJsonResponseCache::new(
+                MAX_SHIELDING_DISTRIBUTION_CACHE_ENTRIES,
+                MAX_SHIELDING_DISTRIBUTION_CACHE_BYTES,
+            ))),
             common_amounts_cache: Arc::new(RwLock::new(BTreeMap::new())),
             blend_check_cache: Arc::new(RwLock::new(BTreeMap::new())),
             migration_analytics_cache: Arc::new(RwLock::new(None)),
@@ -976,6 +1133,26 @@ impl CipherscanRestAdapter {
             .server_info(ServerInfoRequest {})
             .await?
             .into_inner())
+    }
+
+    async fn cached_explorer_server_info(
+        &self,
+    ) -> Result<explorer::ServerInfoResponse, CipherscanRestError> {
+        let now = Instant::now();
+        if let Some(cached) = self
+            .explorer_server_info_cache
+            .read()
+            .as_ref()
+            .filter(|cached| cached.expires_at > now)
+        {
+            return Ok(cached.response.clone());
+        }
+        let response = self.fetch_explorer_server_info().await?;
+        *self.explorer_server_info_cache.write() = Some(CachedExplorerServerInfo {
+            response: response.clone(),
+            expires_at: Instant::now() + EXPLORER_SERVER_INFO_CACHE_TTL,
+        });
+        Ok(response)
     }
 
     async fn fetch_coinbase_total_output_zat(
@@ -1382,82 +1559,60 @@ impl CipherscanRestAdapter {
     }
 
     fn cached_mining_pool_distribution_response(&self, cache_key: &str) -> Option<Value> {
-        let cache = self.mining_pool_distribution_cache.read();
-        cache
-            .get(cache_key)
-            .filter(|cached| cached.expires_at > Instant::now())
-            .map(|cached| cached.body.clone())
+        self.mining_pool_distribution_cache
+            .read()
+            .get(cache_key, Instant::now())
     }
 
     fn cache_mining_pool_distribution_response(&self, cache_key: String, body: Value) {
-        let mut cache = self.mining_pool_distribution_cache.write();
-        cache.retain(|_, cached| cached.expires_at > Instant::now());
-        cache.insert(
+        self.mining_pool_distribution_cache.write().insert(
             cache_key,
-            CachedMiningPoolDistributionResponse {
-                body,
-                expires_at: Instant::now() + MINING_PRODUCTION_CACHE_TTL,
-            },
+            body,
+            MINING_PRODUCTION_CACHE_TTL,
+            Instant::now(),
         );
     }
 
     fn cached_fee_distribution_response(&self, cache_key: &str) -> Option<Value> {
-        let cache = self.fee_distribution_cache.read();
-        cache
-            .get(cache_key)
-            .filter(|cached| cached.expires_at > Instant::now())
-            .map(|cached| cached.body.clone())
+        self.fee_distribution_cache
+            .read()
+            .get(cache_key, Instant::now())
     }
 
     fn cache_fee_distribution_response(&self, cache_key: String, body: Value) {
-        let mut cache = self.fee_distribution_cache.write();
-        cache.retain(|_, cached| cached.expires_at > Instant::now());
-        cache.insert(
+        self.fee_distribution_cache.write().insert(
             cache_key,
-            CachedFeeDistributionResponse {
-                body,
-                expires_at: Instant::now() + FEE_DISTRIBUTION_CACHE_TTL,
-            },
+            body,
+            FEE_DISTRIBUTION_CACHE_TTL,
+            Instant::now(),
         );
     }
 
     fn cached_anonymity_set_response(&self, period: &str) -> Option<Value> {
-        let cache = self.anonymity_set_cache.read();
-        cache
-            .get(period)
-            .filter(|cached| cached.expires_at > Instant::now())
-            .map(|cached| cached.body.clone())
+        self.anonymity_set_cache.read().get(period, Instant::now())
     }
 
     fn cache_anonymity_set_response(&self, period: String, body: Value) {
-        let mut cache = self.anonymity_set_cache.write();
-        cache.retain(|_, cached| cached.expires_at > Instant::now());
-        cache.insert(
+        self.anonymity_set_cache.write().insert(
             period,
-            CachedFlowAnalyticsResponse {
-                body,
-                expires_at: Instant::now() + FLOW_ANALYTICS_CACHE_TTL,
-            },
+            body,
+            FLOW_ANALYTICS_CACHE_TTL,
+            Instant::now(),
         );
     }
 
     fn cached_shielding_distribution_response(&self, period: &str) -> Option<Value> {
-        let cache = self.shielding_distribution_cache.read();
-        cache
-            .get(period)
-            .filter(|cached| cached.expires_at > Instant::now())
-            .map(|cached| cached.body.clone())
+        self.shielding_distribution_cache
+            .read()
+            .get(period, Instant::now())
     }
 
     fn cache_shielding_distribution_response(&self, period: String, body: Value) {
-        let mut cache = self.shielding_distribution_cache.write();
-        cache.retain(|_, cached| cached.expires_at > Instant::now());
-        cache.insert(
+        self.shielding_distribution_cache.write().insert(
             period,
-            CachedFlowAnalyticsResponse {
-                body,
-                expires_at: Instant::now() + FLOW_ANALYTICS_CACHE_TTL,
-            },
+            body,
+            FLOW_ANALYTICS_CACHE_TTL,
+            Instant::now(),
         );
     }
 
@@ -1525,7 +1680,7 @@ impl CipherscanRestAdapter {
                 MigrationAnalyticsUnavailable::ActivationUnknown,
             ));
         };
-        let server_info = self.fetch_explorer_server_info().await?;
+        let server_info = self.cached_explorer_server_info().await?;
         if !explorer_supports_capability(
             &server_info,
             EXPLORER_TRANSACTION_INTRINSIC_VALUE_BALANCES_V1,
@@ -1820,22 +1975,35 @@ impl CipherscanRestAdapter {
                 .ok_or(CipherscanRestError::MissingUpstreamField(
                     "transaction_history.read_fence",
                 ))?;
-        let mut chain_client = self.chain_client();
+        let at_epoch_id = Some(read_fence.chain_epoch_id);
+        let mut transaction_ids = Vec::with_capacity(scan.entries.len());
         for entry in &scan.entries {
-            let response = chain_client
-                .transaction(TransactionRequest {
-                    transaction_id: entry.transaction_id.clone(),
-                    at_epoch_id: Some(read_fence.chain_epoch_id),
-                    at_visible_tip: None,
-                    status_only: false,
-                })
-                .await?
-                .into_inner();
-            if raw_transaction_bytes(response.location.as_ref()).is_none_or(<[u8]>::is_empty) {
-                return Err(CipherscanRestError::CandidateScanUnavailable(
-                    "a candidate transaction lacks retained raw bytes",
-                ));
+            transaction_ids.push(entry.transaction_id.clone());
+        }
+        let mut checks = stream::iter(transaction_ids.into_iter().map(|transaction_id| {
+            let mut chain_client = self.chain_client();
+            async move {
+                let response = chain_client
+                    .transaction(TransactionRequest {
+                        transaction_id,
+                        at_epoch_id,
+                        at_visible_tip: None,
+                        status_only: false,
+                    })
+                    .await?
+                    .into_inner();
+                if raw_transaction_bytes(response.location.as_ref()).is_none_or(<[u8]>::is_empty) {
+                    return Err(CipherscanRestError::CandidateScanUnavailable(
+                        "a candidate transaction lacks retained raw bytes",
+                    ));
+                }
+                Ok(())
             }
+        }))
+        .buffer_unordered(ORCHARD_CANDIDATE_CHECK_CONCURRENCY);
+
+        while let Some(check_outcome) = checks.next().await {
+            check_outcome?;
         }
         Ok(())
     }
@@ -1844,7 +2012,7 @@ impl CipherscanRestAdapter {
         &self,
         capability: &'static str,
     ) -> Result<(), CipherscanRestError> {
-        let server_info = self.fetch_explorer_server_info().await?;
+        let server_info = self.cached_explorer_server_info().await?;
         if explorer_supports_capability(&server_info, capability) {
             return Ok(());
         }
@@ -2104,14 +2272,18 @@ impl CipherscanRestAdapter {
         request.read_fence = Some(read_fence);
         let response = self.fetch_transaction_history(request).await?;
         let total = require_full_transaction_history_count(&response)?;
-        self.transaction_history_count_cache.write().insert(
-            cache_key,
-            CachedTransactionHistoryCount {
-                total,
-                expires_at: Instant::now() + TRANSACTION_HISTORY_COUNT_CACHE_TTL,
-            },
-        );
+        self.cache_transaction_history_count(cache_key, total);
         Ok(response)
+    }
+
+    fn cache_transaction_history_count(
+        &self,
+        cache_key: TransactionHistoryCountCacheKey,
+        total: u64,
+    ) {
+        let now = Instant::now();
+        let mut cache = self.transaction_history_count_cache.write();
+        cache_transaction_history_count_into(&mut cache, cache_key, total, now);
     }
 
     async fn fetch_transaction_history_offset(
@@ -3333,7 +3505,7 @@ async fn anchor_root_search(
         .ok_or(CipherscanRestError::MissingUpstreamField(
             "commitment_root_search.coverage",
         ))?;
-    let server_info = adapter.fetch_explorer_server_info().await?;
+    let server_info = adapter.cached_explorer_server_info().await?;
     let displaced_root_capability =
         explorer_supports_capability(&server_info, EXPLORER_COMMITMENT_ROOT_DISPLACED_MATCHES_V1);
     let displaced_root_coverage = response.displaced_coverage.as_ref();
@@ -3422,7 +3594,7 @@ async fn transaction_detail(
         ),
         None => None,
     };
-    let server_info = adapter.fetch_explorer_server_info().await?;
+    let server_info = adapter.cached_explorer_server_info().await?;
     let conventional_fee_advertised =
         explorer_supports_capability(&server_info, EXPLORER_TRANSACTION_DETAIL_V1);
     let coinbase_miner_fields = if facts.is_coinbase {
@@ -3667,6 +3839,25 @@ async fn verbose_transaction(
     ))
 }
 
+fn account_raw_transaction_batch_bytes(aggregate: &mut usize, row_bytes: usize) -> bool {
+    let next = aggregate.saturating_add(row_bytes);
+    if next > MAX_RAW_TRANSACTION_BATCH_RESPONSE_BYTES {
+        return false;
+    }
+    *aggregate = next;
+    true
+}
+
+fn raw_transaction_batch_too_large_response() -> Response {
+    json_response(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        json!({
+            "error": "Batch response exceeds maximum byte limit",
+            "maxBytes": MAX_RAW_TRANSACTION_BATCH_RESPONSE_BYTES,
+        }),
+    )
+}
+
 async fn raw_transactions_batch(
     State(adapter): State<CipherscanRestAdapter>,
     Json(body): Json<Value>,
@@ -3678,35 +3869,66 @@ async fn raw_transactions_batch(
     let total = txids.len();
     let mut transactions = Vec::new();
     let mut failed = Vec::new();
-    let mut chain_client = adapter.chain_client();
+    let mut aggregate_response_bytes = 0_usize;
 
-    for transaction_id in txids {
-        let response = chain_client
-            .transaction(TransactionRequest {
-                transaction_id: transaction_id.clone(),
-                at_epoch_id: None,
-                at_visible_tip: None,
-                status_only: false,
-            })
-            .await;
+    let mut fetches = stream::iter(txids.into_iter().map(|transaction_id| {
+        let mut chain_client = adapter.chain_client();
+        async move {
+            let response = chain_client
+                .transaction(TransactionRequest {
+                    transaction_id: transaction_id.clone(),
+                    at_epoch_id: None,
+                    at_visible_tip: None,
+                    status_only: false,
+                })
+                .await;
+            (transaction_id, response)
+        }
+    }))
+    .buffered(RAW_TRANSACTION_BATCH_CONCURRENCY);
 
+    while let Some((transaction_id, response)) = fetches.next().await {
         match response {
             Ok(response) => {
                 let response = response.into_inner();
                 if let Some(raw_bytes) = raw_transaction_bytes(response.location.as_ref()) {
+                    let row_bytes = raw_bytes
+                        .len()
+                        .saturating_mul(2)
+                        .saturating_add(transaction_id.len())
+                        .saturating_add(BOUNDED_RESPONSE_CACHE_ENTRY_OVERHEAD_BYTES);
+                    if !account_raw_transaction_batch_bytes(
+                        &mut aggregate_response_bytes,
+                        row_bytes,
+                    ) {
+                        return Ok(raw_transaction_batch_too_large_response());
+                    }
                     transactions.push(raw_transaction_batch_row(&transaction_id, raw_bytes));
                 } else {
-                    failed.push(raw_transaction_batch_failure(
-                        &transaction_id,
-                        "Transaction raw bytes are unavailable",
-                    ));
+                    let message = "Transaction raw bytes are unavailable";
+                    let row_bytes = message
+                        .len()
+                        .saturating_add(transaction_id.len())
+                        .saturating_add(BOUNDED_RESPONSE_CACHE_ENTRY_OVERHEAD_BYTES);
+                    if !account_raw_transaction_batch_bytes(
+                        &mut aggregate_response_bytes,
+                        row_bytes,
+                    ) {
+                        return Ok(raw_transaction_batch_too_large_response());
+                    }
+                    failed.push(raw_transaction_batch_failure(&transaction_id, message));
                 }
             }
             Err(error) => {
-                failed.push(raw_transaction_batch_failure(
-                    &transaction_id,
-                    error.message(),
-                ));
+                let message = error.message();
+                let row_bytes = message
+                    .len()
+                    .saturating_add(transaction_id.len())
+                    .saturating_add(BOUNDED_RESPONSE_CACHE_ENTRY_OVERHEAD_BYTES);
+                if !account_raw_transaction_batch_bytes(&mut aggregate_response_bytes, row_bytes) {
+                    return Ok(raw_transaction_batch_too_large_response());
+                }
+                failed.push(raw_transaction_batch_failure(&transaction_id, message));
             }
         }
     }
@@ -5802,12 +6024,15 @@ async fn anonymity_set(
     Query(query): Query<PageQuery>,
 ) -> Result<Response, CipherscanRestError> {
     let period = flow_analytics_period(query.period.as_deref());
+    if let Some(body) = adapter.cached_anonymity_set_response(period.canonical) {
+        return Ok(json_response(
+            StatusCode::OK,
+            response_with_echoed_period(body, &period.echoed),
+        ));
+    }
     adapter
         .require_explorer_capability(EXPLORER_VALUE_POOL_FLOW_AMOUNT_THRESHOLD_SUMMARY_V1)
         .await?;
-    if let Some(body) = adapter.cached_anonymity_set_response(&period.echoed) {
-        return Ok(json_response(StatusCode::OK, body));
-    }
 
     let requested_at = OffsetDateTime::now_utc();
     let (start_time_unix_seconds, end_time_unix_seconds) =
@@ -5847,10 +6072,13 @@ async fn anonymity_set(
             )
         })
         .collect::<Vec<_>>();
-    let body = anonymity_set_json(&period.echoed, &thresholds, requested_at)?;
-    adapter.cache_anonymity_set_response(period.echoed, body.clone());
+    let body = anonymity_set_json(period.canonical, &thresholds, requested_at)?;
+    adapter.cache_anonymity_set_response(period.canonical.to_owned(), body.clone());
 
-    Ok(json_response(StatusCode::OK, body))
+    Ok(json_response(
+        StatusCode::OK,
+        response_with_echoed_period(body, &period.echoed),
+    ))
 }
 
 async fn shielding_distribution(
@@ -5858,12 +6086,15 @@ async fn shielding_distribution(
     Query(query): Query<PageQuery>,
 ) -> Result<Response, CipherscanRestError> {
     let period = flow_analytics_period(query.period.as_deref());
+    if let Some(body) = adapter.cached_shielding_distribution_response(period.canonical) {
+        return Ok(json_response(
+            StatusCode::OK,
+            response_with_echoed_period(body, &period.echoed),
+        ));
+    }
     adapter
         .require_explorer_capability(EXPLORER_VALUE_POOL_FLOW_AMOUNT_THRESHOLD_SUMMARY_V1)
         .await?;
-    if let Some(body) = adapter.cached_shielding_distribution_response(&period.echoed) {
-        return Ok(json_response(StatusCode::OK, body));
-    }
 
     let requested_at = OffsetDateTime::now_utc();
     let (start_time_unix_seconds, end_time_unix_seconds) =
@@ -5895,9 +6126,12 @@ async fn shielding_distribution(
         ))?;
     require_complete_flow_analytics_coverage(coverage.requested_range_complete)?;
 
-    let body = shielding_distribution_json(&period.echoed, &summary.thresholds, requested_at)?;
-    adapter.cache_shielding_distribution_response(period.echoed, body.clone());
-    Ok(json_response(StatusCode::OK, body))
+    let body = shielding_distribution_json(period.canonical, &summary.thresholds, requested_at)?;
+    adapter.cache_shielding_distribution_response(period.canonical.to_owned(), body.clone());
+    Ok(json_response(
+        StatusCode::OK,
+        response_with_echoed_period(body, &period.echoed),
+    ))
 }
 
 async fn fetch_value_pool_stats_anchor(
@@ -6318,8 +6552,12 @@ async fn mining_pool_distribution(
         .filter(|period| !period.is_empty())
         .unwrap_or_else(|| String::from("7d"));
     let production_period = mining_production_period(&period);
-    if let Some(body) = adapter.cached_mining_pool_distribution_response(&period) {
-        return Ok(json_response(StatusCode::OK, body));
+    let canonical_period = canonical_mining_pool_period(production_period);
+    if let Some(body) = adapter.cached_mining_pool_distribution_response(canonical_period) {
+        return Ok(json_response(
+            StatusCode::OK,
+            response_with_echoed_period(body, &period),
+        ));
     }
     adapter
         .require_explorer_capability(EXPLORER_BLOCK_PRODUCTION_TIME_RANGE_V1)
@@ -6327,9 +6565,12 @@ async fn mining_pool_distribution(
     let window = adapter
         .fetch_mining_pool_distribution_window(production_period, OffsetDateTime::now_utc())
         .await?;
-    let body = mining_pool_distribution_json(&period, &window)?;
-    adapter.cache_mining_pool_distribution_response(period, body.clone());
-    Ok(json_response(StatusCode::OK, body))
+    let body = mining_pool_distribution_json(canonical_period, &window)?;
+    adapter.cache_mining_pool_distribution_response(canonical_period.to_owned(), body.clone());
+    Ok(json_response(
+        StatusCode::OK,
+        response_with_echoed_period(body, &period),
+    ))
 }
 
 async fn mining_pool_ranking(Query(query): Query<PageQuery>) -> Response {
@@ -6521,7 +6762,7 @@ async fn fee_distribution(
     Query(query): Query<PageQuery>,
 ) -> Result<Response, CipherscanRestError> {
     let period = fee_distribution_period(query.period.as_deref());
-    let server_info = adapter.fetch_explorer_server_info().await?;
+    let server_info = adapter.cached_explorer_server_info().await?;
     let paid_fee_available =
         explorer_supports_capability(&server_info, EXPLORER_PAID_FEE_DISTRIBUTION_V1);
     let fee_basis = if paid_fee_available {
@@ -6529,9 +6770,12 @@ async fn fee_distribution(
     } else {
         "conventional"
     };
-    let cache_key = format!("{}:{fee_basis}", period.echoed);
+    let cache_key = format!("{}:{fee_basis}", period.canonical);
     if let Some(body) = adapter.cached_fee_distribution_response(&cache_key) {
-        return Ok(json_response(StatusCode::OK, body));
+        return Ok(json_response(
+            StatusCode::OK,
+            response_with_echoed_period(body, &period.echoed),
+        ));
     }
 
     let requested_at = OffsetDateTime::now_utc();
@@ -6542,16 +6786,19 @@ async fn fee_distribution(
         let distribution = adapter
             .fetch_paid_fee_distribution(start_time_unix_seconds, end_time_unix_seconds)
             .await?;
-        paid_fee_distribution_json(&period.echoed, &distribution, generated_at)?
+        paid_fee_distribution_json(period.canonical, &distribution, generated_at)?
     } else {
         let distribution = adapter
             .fetch_conventional_fee_distribution(start_time_unix_seconds, end_time_unix_seconds)
             .await?;
-        conventional_fee_distribution_json(&period.echoed, &distribution, generated_at)?
+        conventional_fee_distribution_json(period.canonical, &distribution, generated_at)?
     };
     adapter.cache_fee_distribution_response(cache_key, body.clone());
 
-    Ok(json_response(StatusCode::OK, body))
+    Ok(json_response(
+        StatusCode::OK,
+        response_with_echoed_period(body, &period.echoed),
+    ))
 }
 
 async fn protocol_stats(
@@ -11629,6 +11876,18 @@ fn mining_production_period(period: &str) -> MiningProductionPeriod {
     }
 }
 
+fn canonical_mining_pool_period(period: MiningProductionPeriod) -> &'static str {
+    match period.days {
+        Some(1) => "24h",
+        Some(3) => "3d",
+        Some(30) => "30d",
+        Some(90) => "90d",
+        Some(180) => "6m",
+        Some(365) => "1y",
+        _ => "7d",
+    }
+}
+
 struct MiningProductionWindow {
     entries: Vec<CipherscanBlockListEntry>,
     requested_cutoff_unix_seconds: Option<i64>,
@@ -12419,12 +12678,14 @@ fn chain_size_history_json(period: &str) -> Value {
 #[derive(Debug, Eq, PartialEq)]
 struct FeeDistributionPeriod {
     echoed: String,
+    canonical: &'static str,
     days: i64,
 }
 
 #[derive(Debug, Eq, PartialEq)]
 struct FlowAnalyticsPeriod {
     echoed: String,
+    canonical: &'static str,
     days: Option<i64>,
 }
 
@@ -12432,15 +12693,16 @@ fn flow_analytics_period(requested_period: Option<&str>) -> FlowAnalyticsPeriod 
     let echoed = requested_period
         .filter(|period| !period.is_empty())
         .unwrap_or("30d");
-    let days = match echoed {
-        "7d" => Some(7),
-        "90d" => Some(90),
-        "1y" => Some(365),
-        "all" => None,
-        _ => Some(30),
+    let (canonical, days) = match echoed {
+        "7d" => ("7d", Some(7)),
+        "90d" => ("90d", Some(90)),
+        "1y" => ("1y", Some(365)),
+        "all" => ("all", None),
+        _ => ("30d", Some(30)),
     };
     FlowAnalyticsPeriod {
         echoed: echoed.to_owned(),
+        canonical,
         days,
     }
 }
@@ -12593,14 +12855,15 @@ fn fee_distribution_period(requested_period: Option<&str>) -> FeeDistributionPer
     let echoed = requested_period
         .filter(|period| !period.is_empty())
         .unwrap_or("30d");
-    let days = match echoed {
-        "7d" => 7,
-        "90d" => 90,
-        "1y" => 365,
-        _ => 30,
+    let (canonical, days) = match echoed {
+        "7d" => ("7d", 7),
+        "90d" => ("90d", 90),
+        "1y" => ("1y", 365),
+        _ => ("30d", 30),
     };
     FeeDistributionPeriod {
         echoed: echoed.to_owned(),
+        canonical,
         days,
     }
 }
@@ -15818,6 +16081,7 @@ mod tests {
             fee_distribution_period(None),
             FeeDistributionPeriod {
                 echoed: String::from("30d"),
+                canonical: "30d",
                 days: 30,
             }
         );
@@ -15825,6 +16089,7 @@ mod tests {
             fee_distribution_period(Some("")),
             FeeDistributionPeriod {
                 echoed: String::from("30d"),
+                canonical: "30d",
                 days: 30,
             }
         );
@@ -15832,6 +16097,7 @@ mod tests {
             fee_distribution_period(Some("7D")),
             FeeDistributionPeriod {
                 echoed: String::from("7D"),
+                canonical: "30d",
                 days: 30,
             }
         );
@@ -15846,6 +16112,7 @@ mod tests {
             flow_analytics_period(None),
             FlowAnalyticsPeriod {
                 echoed: String::from("30d"),
+                canonical: "30d",
                 days: Some(30),
             }
         );
@@ -15853,6 +16120,7 @@ mod tests {
             flow_analytics_period(Some("")),
             FlowAnalyticsPeriod {
                 echoed: String::from("30d"),
+                canonical: "30d",
                 days: Some(30),
             }
         );
@@ -15860,6 +16128,7 @@ mod tests {
             flow_analytics_period(Some("7D")),
             FlowAnalyticsPeriod {
                 echoed: String::from("7D"),
+                canonical: "30d",
                 days: Some(30),
             }
         );
@@ -24040,5 +24309,155 @@ mod tests {
 
         assert_eq!(shielded_flow_type(&coinbase(1)), "shield");
         assert_eq!(shielded_flow_type(&coinbase(0)), "shield");
+    }
+
+    #[test]
+    fn high_cardinality_period_strings_normalize_to_canonical_cache_keys_while_echoing_input() {
+        let now = Instant::now();
+        let mut cache = BoundedJsonResponseCache::new(
+            MAX_ANONYMITY_SET_CACHE_ENTRIES,
+            MAX_ANONYMITY_SET_CACHE_BYTES,
+        );
+        let canonical_body = json!({
+            "period": "30d",
+            "thresholds": [],
+        });
+
+        for index in 0..500 {
+            let raw_period = format!("attacker-period-{index}");
+            let flow = flow_analytics_period(Some(&raw_period));
+            assert_eq!(flow.canonical, "30d");
+            assert_eq!(flow.echoed, raw_period);
+
+            let fee = fee_distribution_period(Some(&raw_period));
+            assert_eq!(fee.canonical, "30d");
+            assert_eq!(fee.echoed, raw_period);
+
+            let mining = canonical_mining_pool_period(mining_production_period(&raw_period));
+            assert_eq!(mining, "7d");
+
+            cache.insert(
+                flow.canonical.to_owned(),
+                canonical_body.clone(),
+                FLOW_ANALYTICS_CACHE_TTL,
+                now,
+            );
+            let cached = cache
+                .get(flow.canonical, now)
+                .map(|body| response_with_echoed_period(body, &flow.echoed));
+            assert_eq!(
+                cached.as_ref().and_then(|body| body["period"].as_str()),
+                Some(raw_period.as_str())
+            );
+        }
+
+        assert_eq!(cache.entries.len(), 1);
+        assert!(cache.total_bytes <= MAX_ANONYMITY_SET_CACHE_BYTES);
+    }
+
+    #[test]
+    fn bounded_json_response_cache_enforces_entry_and_byte_limits() {
+        let base = Instant::now();
+        let mut cache = BoundedJsonResponseCache::new(3, 1_024);
+
+        for index in 0..5_u64 {
+            let now = base + StdDuration::from_secs(index);
+            cache.insert(
+                format!("key-{index}"),
+                json!({ "payload": "a".repeat(120) }),
+                StdDuration::from_secs(60),
+                now,
+            );
+        }
+        assert_eq!(cache.entries.len(), 3);
+        assert!(
+            cache
+                .get("key-0", base + StdDuration::from_secs(5))
+                .is_none()
+        );
+        assert!(
+            cache
+                .get("key-1", base + StdDuration::from_secs(5))
+                .is_none()
+        );
+        assert!(
+            cache
+                .get("key-4", base + StdDuration::from_secs(5))
+                .is_some()
+        );
+
+        // A single entry exceeding the byte cap is not inserted.
+        let mut byte_capped = BoundedJsonResponseCache::new(10, 512);
+        byte_capped.insert(
+            String::from("huge"),
+            json!({ "payload": "b".repeat(1_024) }),
+            StdDuration::from_secs(60),
+            base,
+        );
+        assert!(byte_capped.entries.is_empty());
+        assert_eq!(byte_capped.total_bytes, 0);
+
+        // Smaller entries evict older entries to stay within `max_bytes`.
+        for index in 0..6_u64 {
+            let now = base + StdDuration::from_secs(index);
+            byte_capped.insert(
+                format!("small-{index}"),
+                json!({ "payload": "c".repeat(120) }),
+                StdDuration::from_secs(60),
+                now,
+            );
+            assert!(byte_capped.total_bytes <= 512);
+        }
+        assert!(byte_capped.entries.len() < 6);
+    }
+
+    #[test]
+    fn transaction_history_count_cache_evicts_stale_fences_on_tip_change_and_caps_entries() {
+        let base = Instant::now();
+        let mut cache = BTreeMap::new();
+
+        let make_key =
+            |epoch: u64, height: u32, min_shielded: u32| TransactionHistoryCountCacheKey {
+                is_coinbase: None,
+                privacy_shapes: Vec::new(),
+                contains_any_protocol: Vec::new(),
+                minimum_shielded_component_count: min_shielded,
+                read_fence: TransactionHistoryReadFenceCacheKey {
+                    chain_epoch_id: epoch,
+                    materialized_view_revision: epoch,
+                    materialized_view_tip_height: height,
+                    materialized_view_tip_hash: format!("hash-{epoch}-{height}"),
+                },
+            };
+
+        // Populate multiple filters at tip epoch 10.
+        for filter_id in 0..10_u32 {
+            cache_transaction_history_count_into(
+                &mut cache,
+                make_key(10, 100, filter_id),
+                42,
+                base,
+            );
+        }
+        assert_eq!(cache.len(), 10);
+
+        // Tip advances to epoch 11: all epoch 10 entries are immediately evicted.
+        let tip_change_time = base + StdDuration::from_secs(1);
+        cache_transaction_history_count_into(&mut cache, make_key(11, 101, 0), 43, tip_change_time);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains_key(&make_key(11, 101, 0)));
+
+        // Within a single epoch, total entries remain capped at MAX_TRANSACTION_HISTORY_COUNT_CACHE_ENTRIES.
+        for filter_id in
+            0..u32::try_from(MAX_TRANSACTION_HISTORY_COUNT_CACHE_ENTRIES + 25).unwrap_or(u32::MAX)
+        {
+            cache_transaction_history_count_into(
+                &mut cache,
+                make_key(11, 101, filter_id),
+                u64::from(filter_id),
+                tip_change_time + StdDuration::from_millis(u64::from(filter_id)),
+            );
+        }
+        assert_eq!(cache.len(), MAX_TRANSACTION_HISTORY_COUNT_CACHE_ENTRIES);
     }
 }

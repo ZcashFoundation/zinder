@@ -16,6 +16,7 @@ axum = { workspace = true, features = ["ws"] }
 clap = { workspace = true, features = ["derive"] }
 futures-util = { workspace = true, features = ["sink"] }
 hex.workspace = true
+lru.workspace = true
 parking_lot.workspace = true
 reqwest.workspace = true
 serde = { workspace = true, features = ["derive"] }
