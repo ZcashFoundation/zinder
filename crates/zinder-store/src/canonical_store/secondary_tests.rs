@@ -3214,7 +3214,7 @@ fn synthetic_settled_entry(
     end: u32,
     sha_tag: u8,
 ) -> super::settled_segments::layout::SettledSegmentIndexEntry {
-    use super::settled_segments::layout::{SettledSegmentIndexEntry, SettledSegmentModules};
+    use super::settled_segments::layout::SettledSegmentIndexEntry;
     use zinder_canonical_facts::{
         CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
     };
@@ -3236,10 +3236,7 @@ fn synthetic_settled_entry(
     SettledSegmentIndexEntry {
         start_height: BlockHeight::new(start),
         end_block,
-        modules: SettledSegmentModules {
-            supplement: false,
-            raw_bodies: false,
-        },
+        has_supplement: false,
         shielded_identity: crate::ShieldedSegmentIdentity {
             network: Network::ZcashTestnet,
             artifact_schema_version: crate::CURRENT_ARTIFACT_SCHEMA_VERSION.value(),
@@ -3250,7 +3247,6 @@ fn synthetic_settled_entry(
             fs_verity_sha256: None,
         },
         supplement_identity: None,
-        raw_block_identity: None,
         end_sequence_checkpoint,
     }
 }
@@ -3717,7 +3713,7 @@ fn settled_fixture_bytes(
     entry: &super::settled_segments::layout::SettledSegmentIndexEntry,
 ) -> Result<u64, Box<dyn std::error::Error>> {
     let paths = super::settled_segments::layout::SettledSegmentFilePaths::for_entry(root, entry)?;
-    Ok([Some(paths.shielded), paths.supplement, paths.raw_block]
+    Ok([Some(paths.shielded), paths.supplement]
         .into_iter()
         .flatten()
         .try_fold(0, |total, path| {
@@ -3750,6 +3746,7 @@ fn live_tail_reopen_records_settled_corpus_only_after_fence_validation()
     let cache = SettledSegmentReaderCache::with_corpus_budget(
         &primary,
         &secondary.sealed_segments,
+        &secondary.sealed_raw_block_segments,
         NonZeroU64::new(1),
     )?;
     assert!(cache.constrained());
@@ -3835,6 +3832,7 @@ fn secondary_catch_up_activates_scan_policy_when_newly_sealed_files_exceed_budge
     let cache = SettledSegmentReaderCache::with_corpus_budget(
         &primary,
         &secondary.sealed_segments,
+        &secondary.sealed_raw_block_segments,
         NonZeroU64::new(budget),
     )?;
     secondary.replace_settled_cache(std::sync::Arc::clone(&cache));

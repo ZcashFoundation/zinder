@@ -25,7 +25,7 @@
   ],
   "default": [
     4,
-    "8f33da4e54397bee5232f35e930f976dc67b1a81de4e47561c684daa9198f128"
+    "20537368b8876f8c7739ff8c3405cd1cbba77fe6bc82a77deb2c0b7bf59b94a2"
   ],
   "displaced_block_facts": [
     8,
@@ -47,9 +47,13 @@
     1,
     "259ac5e7b016c357f41d0a033cf1e274de559a1d7443fd32f35133556dc12b81"
   ],
+  "settled_raw_block_segment_index": [
+    1,
+    "f5b30f30d72da40d55639d2c3828bdec4e530785d71e832f2b6005985ce9d8bf"
+  ],
   "settled_segment_index": [
     1,
-    "c5cf2a89e20928999bbef26b0ebbad3622a056c42204737e6c69742ef10a4e59"
+    "17e70280e14287c1139bd6ade73e7804c72621cc8a3c81d86d9b90f7ea438b8e"
   ],
   "subtree_root": [
     1,

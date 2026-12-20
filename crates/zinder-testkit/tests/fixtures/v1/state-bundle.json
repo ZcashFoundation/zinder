@@ -30,9 +30,9 @@
     "directory": "canonical.rocksdb",
     "store_identity": "canonical",
     "schema_version": 1,
-    "database_identity_sha256": "3fb25ec68dfddfb224e7c04420c5e0d2a98f61a9656f076026c062cc018d8d55",
+    "database_identity_sha256": "77375a9f2f526b6ab15569ad96ba79cc413f1663524ba4762e7a2a80e840cea8",
     "construction_manifest_version": 1,
-    "construction_manifest_sha256": "7ddc11f3755fad991ac7db76cc5759b304bdae808c009cd59a2a34a780ee2cc1",
+    "construction_manifest_sha256": "7169a153fee058e1e4b113fb937f6fb156a4584fc4c79cca721f1c6d6328a496",
     "cold_admitted": true,
     "build_plan": {
       "activation_fingerprint_version": 1,

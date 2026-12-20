@@ -42,11 +42,14 @@ use super::{
     rocksdb::{
         BLOCK_HASH_INDEX_COLUMN_FAMILY, BLOCK_HEADER_COLUMN_FAMILY, CanonicalColumnFamilyOptions,
         LIGHT_CLIENT_PROOF_COLUMN_FAMILY, LIVE_TAIL_BLOCK_COLUMN_FAMILY,
-        LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY, SETTLED_SEGMENT_INDEX_COLUMN_FAMILY,
-        TRANSACTION_LOCATION_COLUMN_FAMILY, TREE_STATE_CHECKPOINT_COLUMN_FAMILY,
+        LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY, SETTLED_RAW_BLOCK_SEGMENT_INDEX_COLUMN_FAMILY,
+        SETTLED_SEGMENT_INDEX_COLUMN_FAMILY, TRANSACTION_LOCATION_COLUMN_FAMILY,
+        TREE_STATE_CHECKPOINT_COLUMN_FAMILY,
     },
     settled_segments::{
-        layout::{SettledSegmentIndexEntry, aligned_segment_end_height},
+        layout::{
+            SettledSegmentIndexEntry, aligned_segment_end_height, encode_raw_block_index_entry_v1,
+        },
         sealer::{
             BulkSegmentSealer, DEFAULT_SETTLED_SEGMENT_BLOCKS, SettledSegmentBlockInput,
             SettledSegmentSealerConfig,
@@ -285,6 +288,7 @@ struct CanonicalBlockSstStager<'options> {
     live_tail_block_writer: OrderedSstWriter<'options>,
     live_tail_raw_block_writer: OrderedSstWriter<'options>,
     settled_segment_index_writer: OrderedSstWriter<'options>,
+    settled_raw_block_segment_index_writer: OrderedSstWriter<'options>,
     tree_state_checkpoint_writer: OrderedSstWriter<'options>,
     light_client_proof_writer: OrderedSstWriter<'options>,
     /// Present exactly when the plan retains light-client proofs.
@@ -383,6 +387,10 @@ impl<'options> CanonicalBlockSstStager<'options> {
                 .ordered_writer("live-tail-raw-block", LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY)?,
             settled_segment_index_writer: config
                 .ordered_writer("settled-segment-index", SETTLED_SEGMENT_INDEX_COLUMN_FAMILY)?,
+            settled_raw_block_segment_index_writer: config.ordered_writer(
+                "settled-raw-block-segment-index",
+                SETTLED_RAW_BLOCK_SEGMENT_INDEX_COLUMN_FAMILY,
+            )?,
             tree_state_checkpoint_writer,
             light_client_proof_writer: config
                 .ordered_writer("light-client-proof", LIGHT_CLIENT_PROOF_COLUMN_FAMILY)?,
@@ -525,11 +533,19 @@ impl<'options> CanonicalBlockSstStager<'options> {
                     canonical_facts: block.facts,
                     raw_block,
                 };
-                for entry in self.sealer.push_block(sealer_input)? {
+                let sealed = self.sealer.push_block(sealer_input)?;
+                for entry in sealed.entries {
                     write_settled_segment_index_entry(
                         &mut self.settled_segment_index_writer,
                         self.sequence.as_mut(),
                         &entry,
+                    )?;
+                }
+                for raw_entry in sealed.raw_block_entries {
+                    write_settled_raw_block_segment_index_entry(
+                        &mut self.settled_raw_block_segment_index_writer,
+                        self.sequence.as_mut(),
+                        &raw_entry,
                     )?;
                 }
             }
@@ -595,6 +611,7 @@ impl<'options> CanonicalBlockSstStager<'options> {
             live_tail_block_writer,
             live_tail_raw_block_writer,
             mut settled_segment_index_writer,
+            mut settled_raw_block_segment_index_writer,
             tree_state_checkpoint_writer,
             light_client_proof_writer,
             block_hash_sorter,
@@ -609,11 +626,19 @@ impl<'options> CanonicalBlockSstStager<'options> {
                 "unsealed blocks remained in settled segment sealer at finish",
             ));
         }
-        for entry in sealer.finish()? {
+        let sealed = sealer.finish()?;
+        for entry in sealed.entries {
             write_settled_segment_index_entry(
                 &mut settled_segment_index_writer,
                 sequence.as_mut(),
                 &entry,
+            )?;
+        }
+        for raw_entry in sealed.raw_block_entries {
+            write_settled_raw_block_segment_index_entry(
+                &mut settled_raw_block_segment_index_writer,
+                sequence.as_mut(),
+                &raw_entry,
             )?;
         }
         let sequence = sequence.ok_or_else(|| {
@@ -653,6 +678,11 @@ impl<'options> CanonicalBlockSstStager<'options> {
                 "sst_finish",
                 SETTLED_SEGMENT_INDEX_COLUMN_FAMILY,
                 || settled_segment_index_writer.finish(),
+            )?,
+            settled_raw_block_segment_index: timed_finish_step(
+                "sst_finish",
+                SETTLED_RAW_BLOCK_SEGMENT_INDEX_COLUMN_FAMILY,
+                || settled_raw_block_segment_index_writer.finish(),
             )?,
             transaction_location: timed_finish_step(
                 "sort_merge",
@@ -699,6 +729,21 @@ fn write_settled_segment_index_entry(
     Ok(())
 }
 
+fn write_settled_raw_block_segment_index_entry(
+    writer: &mut OrderedSstWriter<'_>,
+    sequence: Option<&mut BlockSequence>,
+    entry: &crate::settled_raw_block_segment::RawBlockSegmentIdentity,
+) -> Result<(), CanonicalStoreError> {
+    let index_key = encode_block_position(entry.start_height);
+    let index_bytes = encode_raw_block_index_entry_v1(entry)?;
+    writer.put(&index_key, &index_bytes)?;
+    let index_row_bytes = checked_row_bytes(index_key.len(), index_bytes.len())?;
+    if let Some(seq) = sequence {
+        seq.record_sealed_raw_block_segment(index_row_bytes)?;
+    }
+    Ok(())
+}
+
 impl<'options> CanonicalBlockSstConfig<'options> {
     fn ordered_writer(
         self,
@@ -722,6 +767,7 @@ struct CanonicalBlockSstArtifacts {
     live_tail_block: SstFileSet,
     live_tail_raw_block: SstFileSet,
     settled_segment_index: SstFileSet,
+    settled_raw_block_segment_index: SstFileSet,
     transaction_location: SstFileSet,
     tree_state_checkpoint: SstFileSet,
     light_client_proof: SstFileSet,
@@ -741,6 +787,7 @@ fn prepare_canonical_block_load(
         live_tail_block,
         live_tail_raw_block,
         settled_segment_index,
+        settled_raw_block_segment_index,
         transaction_location,
         tree_state_checkpoint,
         light_client_proof,
@@ -753,6 +800,7 @@ fn prepare_canonical_block_load(
         live_tail_block.file_bytes,
         live_tail_raw_block.file_bytes,
         settled_segment_index.file_bytes,
+        settled_raw_block_segment_index.file_bytes,
         transaction_location.file_bytes,
         tree_state_checkpoint.file_bytes,
         light_client_proof.file_bytes,
@@ -771,6 +819,10 @@ fn prepare_canonical_block_load(
         PreparedColumnFamily::new(LIVE_TAIL_BLOCK_COLUMN_FAMILY, live_tail_block),
         PreparedColumnFamily::new(LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY, live_tail_raw_block),
         PreparedColumnFamily::new(SETTLED_SEGMENT_INDEX_COLUMN_FAMILY, settled_segment_index),
+        PreparedColumnFamily::new(
+            SETTLED_RAW_BLOCK_SEGMENT_INDEX_COLUMN_FAMILY,
+            settled_raw_block_segment_index,
+        ),
         PreparedColumnFamily::new(TRANSACTION_LOCATION_COLUMN_FAMILY, transaction_location),
         PreparedColumnFamily::new(TREE_STATE_CHECKPOINT_COLUMN_FAMILY, tree_state_checkpoint),
         PreparedColumnFamily::new(LIGHT_CLIENT_PROOF_COLUMN_FAMILY, light_client_proof),
@@ -1455,6 +1507,7 @@ struct BlockSequence {
     light_client_proof_count: u64,
     family_logical_bytes: BlockFamilyLogicalBytes,
     settled_segment_index_logical_bytes: u64,
+    settled_raw_block_segment_index_logical_bytes: u64,
     transaction_blob_logical_bytes: u64,
     block_blob_logical_bytes: u64,
     logical_replay_bytes: u64,
@@ -1683,6 +1736,7 @@ impl BlockSequence {
             light_client_proof_count: u64::from(row.has_light_client_proof),
             family_logical_bytes: row.family_logical_bytes,
             settled_segment_index_logical_bytes: 0,
+            settled_raw_block_segment_index_logical_bytes: 0,
             transaction_blob_logical_bytes: row.transaction_blob_logical_bytes,
             block_blob_logical_bytes: row.block_blob_logical_bytes,
             logical_replay_bytes: row.replay_value_bytes,
@@ -1705,6 +1759,17 @@ impl BlockSequence {
             })?;
         self.settled_segment_index_logical_bytes =
             checked_add_logical_bytes(self.settled_segment_index_logical_bytes, row_bytes)?;
+        Ok(())
+    }
+
+    fn record_sealed_raw_block_segment(
+        &mut self,
+        row_bytes: u64,
+    ) -> Result<(), CanonicalStoreError> {
+        self.settled_raw_block_segment_index_logical_bytes = checked_add_logical_bytes(
+            self.settled_raw_block_segment_index_logical_bytes,
+            row_bytes,
+        )?;
         Ok(())
     }
 
@@ -1844,8 +1909,11 @@ impl BlockSequence {
             predecessor_checkpoint_logical_bytes,
         )?;
         let logical_bytes = checked_add_logical_bytes(
-            family_logical_bytes.checked_sum()?,
-            self.settled_segment_index_logical_bytes,
+            checked_add_logical_bytes(
+                family_logical_bytes.checked_sum()?,
+                self.settled_segment_index_logical_bytes,
+            )?,
+            self.settled_raw_block_segment_index_logical_bytes,
         )?;
         let evidence = CanonicalBlockLoadEvidence {
             first_height: self.first_height,

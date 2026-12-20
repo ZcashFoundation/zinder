@@ -20,7 +20,8 @@ use zinder_core::{
 use crate::{
     ArtifactFamily, HeightOrder, RawBlobRetention,
     settled_raw_block_segment::{
-        RawBlockTransactionSlice, SettledRawBlockSegmentError, SettledRawBlockSegmentReader,
+        RawBlockSegmentIdentity, RawBlockTransactionSlice, SettledRawBlockSegmentError,
+        SettledRawBlockSegmentReader,
     },
     settled_shielded_segment::{SettledShieldedSegmentError, SettledShieldedSegmentReader},
     settled_supplement_segment::{
@@ -37,7 +38,8 @@ use super::super::{
     reader::LocatedTransactionBlob,
     rocksdb::{
         BLOCK_HEADER_COLUMN_FAMILY, LIVE_TAIL_BLOCK_COLUMN_FAMILY,
-        LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY, SETTLED_SEGMENT_INDEX_COLUMN_FAMILY,
+        LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY, SETTLED_RAW_BLOCK_SEGMENT_INDEX_COLUMN_FAMILY,
+        SETTLED_SEGMENT_INDEX_COLUMN_FAMILY,
     },
 };
 use super::{
@@ -46,7 +48,9 @@ use super::{
     index_coverage::require_segment_files_indexed,
     layout::{
         CanonicalSegmentsManifest, SettledSegmentIndexEntry, SettledSegmentModules,
-        read_segments_manifest, validate_contiguous_index_entries, write_segments_manifest_atomic,
+        decode_raw_block_index_entry_v1, decode_raw_block_index_entry_v1_unvalidated,
+        read_segments_manifest, validate_contiguous_index_entries,
+        validate_contiguous_raw_block_entries, write_segments_manifest_atomic,
     },
     snapshot::verify_pinned_segments_into_cache,
 };
@@ -66,6 +70,7 @@ pub(in crate::canonical_store) struct SegmentStoreContext<'a> {
     pub(in crate::canonical_store) db: &'a DB,
     pub(in crate::canonical_store) segment_cache: Option<&'a SettledSegmentReaderCache>,
     pub(in crate::canonical_store) sealed_segments: Option<&'a [SettledSegmentIndexEntry]>,
+    pub(in crate::canonical_store) sealed_raw_block_segments: Option<&'a [RawBlockSegmentIdentity]>,
 }
 
 /// Binary-searches `entries` in `O(log N)` for the contiguous settled segment covering `height`.
@@ -74,6 +79,18 @@ pub(in crate::canonical_store) fn find_sealed_segment_in_slice(
     entries: &[SettledSegmentIndexEntry],
     height: BlockHeight,
 ) -> Option<&SettledSegmentIndexEntry> {
+    let idx = entries.partition_point(|entry| entry.end_block.height < height);
+    let candidate = entries.get(idx)?;
+    (candidate.start_height <= height && height <= candidate.end_block.height).then_some(candidate)
+}
+
+/// Binary-searches decoupled `raw_block_entries` in `O(log N)` for the `ZSBLKB01`
+/// segment covering `height`.
+#[must_use]
+pub(in crate::canonical_store) fn find_sealed_raw_block_segment_in_slice(
+    entries: &[RawBlockSegmentIdentity],
+    height: BlockHeight,
+) -> Option<&RawBlockSegmentIdentity> {
     let idx = entries.partition_point(|entry| entry.end_block.height < height);
     let candidate = entries.get(idx)?;
     (candidate.start_height <= height && height <= candidate.end_block.height).then_some(candidate)
@@ -90,6 +107,138 @@ pub(in crate::canonical_store) fn resolve_settled_segment_for_height<'a>(
         return Ok(find_sealed_segment_in_slice(entries, height).map(Cow::Borrowed));
     }
     Ok(find_settled_segment_for_height(db, height)?.map(Cow::Owned))
+}
+
+/// Resolves the decoupled `ZSBLKB01` segment covering `height`, preferring the
+/// in-memory `O(log N)` index when supplied by an open store handle.
+pub(in crate::canonical_store) fn resolve_settled_raw_block_segment_for_height(
+    db: &DB,
+    sealed_raw_block_segments: Option<&[RawBlockSegmentIdentity]>,
+    height: BlockHeight,
+) -> Result<Option<RawBlockSegmentIdentity>, CanonicalStoreError> {
+    if let Some(entries) = sealed_raw_block_segments {
+        return Ok(find_sealed_raw_block_segment_in_slice(entries, height).copied());
+    }
+    find_settled_raw_block_segment_for_height(db, height)
+}
+
+/// Reads and validates every [`RawBlockSegmentIdentity`] from `settled_raw_block_segment_index`
+/// against the core catalog's `first_height` and `sealed_tip`.
+pub(in crate::canonical_store) fn read_all_settled_raw_block_entries(
+    db: &DB,
+    first_height: Option<BlockHeight>,
+    sealed_tip: Option<BlockId>,
+) -> Result<Vec<RawBlockSegmentIdentity>, CanonicalStoreError> {
+    let entries = read_unlinked_settled_raw_block_entries(db)?;
+    let _network = validate_contiguous_raw_block_entries(&entries, first_height, sealed_tip)?;
+    Ok(entries)
+}
+
+/// Reads every row of `settled_raw_block_segment_index` in key order without
+/// checking cross-row contiguity.
+pub(in crate::canonical_store) fn read_unlinked_settled_raw_block_entries(
+    db: &DB,
+) -> Result<Vec<RawBlockSegmentIdentity>, CanonicalStoreError> {
+    let family = db
+        .cf_handle(SETTLED_RAW_BLOCK_SEGMENT_INDEX_COLUMN_FAMILY)
+        .ok_or_else(|| CanonicalStoreError::SettledSegment {
+            reason: "settled_raw_block_segment_index column family is absent".to_owned(),
+        })?;
+    let mut entries = Vec::new();
+    for row in db.iterator_cf(&family, IteratorMode::Start) {
+        let (key, encoded) = row.map_err(|source| CanonicalStoreError::RocksDbOperation {
+            operation: "settled raw block segment index scan",
+            source,
+        })?;
+        entries.push(decode_and_check_raw_index_row(&key, &encoded)?);
+    }
+    Ok(entries)
+}
+
+/// Reads the entries of `settled_raw_block_segment_index` after `held` when
+/// the index still starts with `held`.
+pub(in crate::canonical_store) fn read_settled_raw_block_entries_after(
+    db: &DB,
+    held: &[RawBlockSegmentIdentity],
+) -> Result<Option<Vec<RawBlockSegmentIdentity>>, CanonicalStoreError> {
+    let Some(last_held) = held.last() else {
+        return Ok(None);
+    };
+    let family = db
+        .cf_handle(SETTLED_RAW_BLOCK_SEGMENT_INDEX_COLUMN_FAMILY)
+        .ok_or_else(|| CanonicalStoreError::SettledSegment {
+            reason: "settled_raw_block_segment_index column family is absent".to_owned(),
+        })?;
+    let mut rows = db.iterator_cf(&family, IteratorMode::Start);
+    for held_entry in held {
+        let Some(Ok((key, encoded))) = rows.next() else {
+            return Ok(None);
+        };
+        let matches = decode_height_key_ascending(&key)
+            .is_ok_and(|height| height == held_entry.start_height)
+            && decode_raw_block_index_entry_v1_unvalidated(&encoded)
+                .is_ok_and(|entry| entry == *held_entry);
+        if !matches {
+            return Ok(None);
+        }
+    }
+    let mut linked = vec![*last_held];
+    for row in rows {
+        let (key, encoded) = row.map_err(|source| CanonicalStoreError::RocksDbOperation {
+            operation: "settled raw block segment index scan",
+            source,
+        })?;
+        linked.push(decode_and_check_raw_index_row(&key, &encoded)?);
+    }
+    let last_tip = linked.last().map(|entry| entry.end_block);
+    let _network =
+        validate_contiguous_raw_block_entries(&linked, Some(last_held.start_height), last_tip)?;
+    linked.remove(0);
+    Ok(Some(linked))
+}
+
+/// Resolves the [`RawBlockSegmentIdentity`] covering `height` from `settled_raw_block_segment_index`.
+pub(in crate::canonical_store) fn find_settled_raw_block_segment_for_height(
+    db: &DB,
+    height: BlockHeight,
+) -> Result<Option<RawBlockSegmentIdentity>, CanonicalStoreError> {
+    let family = db
+        .cf_handle(SETTLED_RAW_BLOCK_SEGMENT_INDEX_COLUMN_FAMILY)
+        .ok_or_else(|| CanonicalStoreError::SettledSegment {
+            reason: "settled_raw_block_segment_index column family is absent".to_owned(),
+        })?;
+    let start_key = encode_height_key_ascending(height);
+    let mut rows = db.iterator_cf(&family, IteratorMode::From(&start_key, Direction::Reverse));
+    let Some(row) = rows.next() else {
+        return Ok(None);
+    };
+    let (key, encoded) = row.map_err(|source| CanonicalStoreError::RocksDbOperation {
+        operation: "settled raw block segment index lookup",
+        source,
+    })?;
+    let entry = decode_and_check_raw_index_row(&key, &encoded)?;
+    Ok((height >= entry.start_height && height <= entry.end_block.height).then_some(entry))
+}
+
+fn decode_and_check_raw_index_row(
+    key: &[u8],
+    encoded: &[u8],
+) -> Result<RawBlockSegmentIdentity, CanonicalStoreError> {
+    let key_height =
+        decode_height_key_ascending(key).map_err(|source| CanonicalStoreError::SettledSegment {
+            reason: format!("invalid settled_raw_block_segment_index key: {source}"),
+        })?;
+    let entry = decode_raw_block_index_entry_v1(encoded)?;
+    if entry.start_height != key_height {
+        return Err(CanonicalStoreError::SettledSegment {
+            reason: format!(
+                "settled_raw_block_segment_index key {} disagrees with entry start_height {}",
+                key_height.value(),
+                entry.start_height.value()
+            ),
+        });
+    }
+    Ok(entry)
 }
 
 /// Reads and validates every [`SettledSegmentIndexEntry`] from `settled_segment_index`.
@@ -485,12 +634,12 @@ pub(in crate::canonical_store) fn open_shielded_segment_reader(
     opened.map_err(map_settled_segments_read_error)
 }
 
-/// Opens only `ZSTSUP01` when `entry.modules.supplement` is enabled.
+/// Opens only `ZSTSUP01` when `entry.has_supplement` is enabled.
 pub(in crate::canonical_store) fn open_supplement_segment_reader(
     ctx: SegmentStoreContext<'_>,
     entry: &SettledSegmentIndexEntry,
 ) -> Result<Option<Arc<SettledSupplementSegmentReader>>, CanonicalStoreError> {
-    if !entry.modules.supplement {
+    if !entry.has_supplement {
         return Ok(None);
     }
     let opened = if let Some(cache) = ctx.segment_cache {
@@ -614,7 +763,7 @@ fn open_replay_from_cache(
     entry: &SettledSegmentIndexEntry,
 ) -> Result<SegmentReplayReaders, CanonicalStoreError> {
     let shielded = cache.get_or_open_shielded(entry)?;
-    let supplement = if entry.modules.supplement {
+    let supplement = if entry.has_supplement {
         cache.get_or_open_supplement(entry)?
     } else {
         None
@@ -628,16 +777,13 @@ fn open_replay_from_cache(
 fn open_raw_block_reader(
     db: &DB,
     segment_cache: Option<&SettledSegmentReaderCache>,
-    entry: &SettledSegmentIndexEntry,
-) -> Result<Option<Arc<SettledRawBlockSegmentReader>>, CanonicalStoreError> {
-    if !entry.modules.raw_bodies {
-        return Ok(None);
-    }
+    raw_id: &RawBlockSegmentIdentity,
+) -> Result<Arc<SettledRawBlockSegmentReader>, CanonicalStoreError> {
     if let Some(cache) = segment_cache {
-        return Ok(cache.get_or_open_raw_block(entry)?);
+        return Ok(cache.get_or_open_raw_block(raw_id)?);
     }
     let temp_cache = SettledSegmentReaderCache::new(db.path(), 1, false)?;
-    Ok(temp_cache.get_or_open_raw_block(entry)?)
+    Ok(temp_cache.get_or_open_raw_block(raw_id)?)
 }
 
 /// Opens the authenticated supplement required for canonical replay.
@@ -1075,10 +1221,10 @@ fn read_raw_block_section(
     if !stored_set.contains(CanonicalStoredData::BlockBodies) {
         return Ok(None);
     }
-    if let Some(entry) = resolve_settled_segment_for_height(ctx.db, ctx.sealed_segments, height)? {
-        let Some(raw_reader) = open_raw_block_reader(ctx.db, ctx.segment_cache, &entry)? else {
-            return Ok(None);
-        };
+    if let Some(raw_id) =
+        resolve_settled_raw_block_segment_for_height(ctx.db, ctx.sealed_raw_block_segments, height)?
+    {
+        let raw_reader = open_raw_block_reader(ctx.db, ctx.segment_cache, &raw_id)?;
         let raw_bytes = read_settled(&raw_reader).map_err(SettledSegmentsError::RawBlock)?;
         return Ok(Some(raw_bytes));
     }
@@ -1105,15 +1251,17 @@ pub(in crate::canonical_store) fn read_raw_blocks_in_range_split(
     let mut live_tail_heights = Vec::new();
     let mut heights = range.into_iter().enumerate().peekable();
     while let Some((idx, height)) = heights.next() {
-        let Some(entry) = resolve_settled_segment_for_height(ctx.db, ctx.sealed_segments, height)?
+        let Some(raw_id) = resolve_settled_raw_block_segment_for_height(
+            ctx.db,
+            ctx.sealed_raw_block_segments,
+            height,
+        )?
         else {
             live_tail_heights.push((idx, height));
             continue;
         };
-        let Some(reader) = open_raw_block_reader(ctx.db, ctx.segment_cache, &entry)? else {
-            continue;
-        };
-        let end = entry.end_block.height;
+        let reader = open_raw_block_reader(ctx.db, ctx.segment_cache, &raw_id)?;
+        let end = raw_id.end_block.height;
         let following = std::iter::from_fn(|| heights.next_if(|(_, next)| *next <= end));
         for (idx, height) in std::iter::once((idx, height)).chain(following) {
             out[idx] = Some(
@@ -1163,10 +1311,10 @@ pub(in crate::canonical_store) fn read_raw_transaction_split(
     if !stored_set.contains(CanonicalStoredData::TransactionBodies) {
         return Ok(None);
     }
-    if let Some(entry) = resolve_settled_segment_for_height(ctx.db, ctx.sealed_segments, height)? {
-        let Some(raw_reader) = open_raw_block_reader(ctx.db, ctx.segment_cache, &entry)? else {
-            return Ok(None);
-        };
+    if let Some(raw_id) =
+        resolve_settled_raw_block_segment_for_height(ctx.db, ctx.sealed_raw_block_segments, height)?
+    {
+        let raw_reader = open_raw_block_reader(ctx.db, ctx.segment_cache, &raw_id)?;
         return match raw_reader.read_raw_transaction(height, tx_index) {
             Ok(raw_tx) => Ok(Some(raw_tx)),
             Err(SettledRawBlockSegmentError::TransactionIndexOutOfRange { .. }) => Ok(None),
@@ -1212,20 +1360,22 @@ pub(in crate::canonical_store) fn populate_raw_transaction_blobs_batch(
 
     let mut settled_groups: BTreeMap<BlockHeight, Vec<(u32, usize)>> = BTreeMap::new();
     let mut live_groups: BTreeMap<BlockHeight, Vec<(u32, usize)>> = BTreeMap::new();
-    let mut settled_entries = Vec::<SettledSegmentIndexEntry>::new();
+    let mut settled_raw_entries = Vec::<RawBlockSegmentIdentity>::new();
 
     for &(height, tx_index, slot_idx) in &requests {
-        if find_sealed_segment_in_slice(&settled_entries, height).is_some() {
+        if find_sealed_raw_block_segment_in_slice(&settled_raw_entries, height).is_some() {
             settled_groups
                 .entry(height)
                 .or_default()
                 .push((tx_index, slot_idx));
             continue;
         }
-        if let Some(entry) =
-            resolve_settled_segment_for_height(ctx.db, ctx.sealed_segments, height)?
-        {
-            settled_entries.push(entry.into_owned());
+        if let Some(raw_id) = resolve_settled_raw_block_segment_for_height(
+            ctx.db,
+            ctx.sealed_raw_block_segments,
+            height,
+        )? {
+            settled_raw_entries.push(raw_id);
             settled_groups
                 .entry(height)
                 .or_default()
@@ -1238,13 +1388,13 @@ pub(in crate::canonical_store) fn populate_raw_transaction_blobs_batch(
         }
     }
 
-    populate_settled_raw_tx_groups(ctx, &settled_entries, settled_groups, slots)?;
+    populate_settled_raw_tx_groups(ctx, &settled_raw_entries, settled_groups, slots)?;
     populate_live_raw_tx_groups(ctx.db, live_groups, slots)
 }
 
 fn populate_settled_raw_tx_groups(
     ctx: SegmentStoreContext<'_>,
-    settled_entries: &[SettledSegmentIndexEntry],
+    settled_raw_entries: &[RawBlockSegmentIdentity],
     settled_groups: BTreeMap<BlockHeight, Vec<(u32, usize)>>,
     slots: &mut [Option<LocatedTransactionBlob>],
 ) -> Result<(), CanonicalStoreError> {
@@ -1257,15 +1407,14 @@ fn populate_settled_raw_tx_groups(
         {
             Arc::clone(cached)
         } else {
-            let Some(entry) = find_sealed_segment_in_slice(settled_entries, height) else {
+            let Some(raw_id) = find_sealed_raw_block_segment_in_slice(settled_raw_entries, height)
+            else {
                 continue;
             };
-            let Some(reader) = open_raw_block_reader(ctx.db, ctx.segment_cache, entry)? else {
-                continue;
-            };
+            let reader = open_raw_block_reader(ctx.db, ctx.segment_cache, raw_id)?;
             active_reader = Some((
-                entry.start_height,
-                entry.end_block.height,
+                raw_id.start_height,
+                raw_id.end_block.height,
                 Arc::clone(&reader),
             ));
             reader
@@ -1366,12 +1515,18 @@ pub(in crate::canonical_store) fn read_persisted_tip_metadata(
     ))
 }
 
-/// Rewrites `segments-manifest.json` atomically from `settled_segment_index`.
+/// Rewrites `segments-manifest.json` atomically from `settled_segment_index` and
+/// `settled_raw_block_segment_index`.
 pub(in crate::canonical_store) fn sync_segments_manifest_from_db(
     db: &DB,
     network: Network,
 ) -> Result<CanonicalSegmentsManifest, CanonicalStoreError> {
     let entries = read_all_settled_segment_entries(db)?;
+    let raw_block_entries = read_all_settled_raw_block_entries(
+        db,
+        entries.first().map(|entry| entry.start_height),
+        entries.last().map(|entry| entry.end_block),
+    )?;
     if let Some(entries_net) = validate_contiguous_index_entries(&entries)?
         && entries_net != network
     {
@@ -1381,39 +1536,64 @@ pub(in crate::canonical_store) fn sync_segments_manifest_from_db(
             ),
         });
     }
-    let manifest = CanonicalSegmentsManifest::from_entries(network, entries)?;
+    let manifest = CanonicalSegmentsManifest::from_entries_with_raw_blocks(
+        network,
+        entries,
+        raw_block_entries,
+    )?;
     write_segments_manifest_atomic(db.path(), &manifest)?;
     Ok(manifest)
 }
 
-/// Verifies `settled_segment_index`, `segments-manifest.json`, and every pinned segment file
-/// into one shared [`SettledSegmentReaderCache`], validating module parity against `stored_set`.
+pub(in crate::canonical_store) type VerifiedColdSegments = (
+    Vec<SettledSegmentIndexEntry>,
+    Vec<RawBlockSegmentIdentity>,
+    Arc<SettledSegmentReaderCache>,
+);
+
+/// Verifies settled segment indexes, manifest, and pinned segment files into a shared cache.
+///
+/// Checks `settled_segment_index`, `settled_raw_block_segment_index`,
+/// `segments-manifest.json`, and every pinned segment file into one shared
+/// [`SettledSegmentReaderCache`], validating module parity against `stored_set`.
 pub(in crate::canonical_store) fn verify_cold_segments_and_manifest(
     store_root: &Path,
     db: &DB,
     expected_network: Network,
     stored_set: CanonicalStoredSet,
-) -> Result<
-    (
-        Vec<SettledSegmentIndexEntry>,
-        Arc<SettledSegmentReaderCache>,
-    ),
-    CanonicalStoreError,
-> {
+) -> Result<VerifiedColdSegments, CanonicalStoreError> {
     let entries = read_all_settled_segment_entries(db)?;
+    let raw_block_entries = read_all_settled_raw_block_entries(
+        db,
+        entries.first().map(|entry| entry.start_height),
+        entries.last().map(|entry| entry.end_block),
+    )?;
     let expected_modules = segment_modules_for_stored_set(stored_set);
     for entry in &entries {
-        if entry.modules != expected_modules {
+        if entry.has_supplement != expected_modules.supplement {
             return Err(CanonicalStoreError::SettledSegment {
                 reason: format!(
-                    "settled segment {}..={} modules {:?} disagree with stored set {:?}",
+                    "settled segment {}..={} supplement flag {} disagrees with stored set {:?}",
                     entry.start_height.value(),
                     entry.end_block.height.value(),
-                    entry.modules,
+                    entry.has_supplement,
                     expected_modules
                 ),
             });
         }
+    }
+    if expected_modules.raw_bodies && !entries.is_empty() && raw_block_entries.is_empty() {
+        return Err(CanonicalStoreError::SettledSegment {
+            reason: "raw_bodies enabled on stored set but settled_raw_block_segment_index is empty"
+                .to_owned(),
+        });
+    }
+    if !expected_modules.raw_bodies && !raw_block_entries.is_empty() {
+        return Err(CanonicalStoreError::SettledSegment {
+            reason:
+                "raw_bodies disabled on stored set but settled_raw_block_segment_index is non-empty"
+                    .to_owned(),
+        });
     }
     let manifest = read_segments_manifest(store_root)?;
     if manifest.network != expected_network {
@@ -1424,7 +1604,7 @@ pub(in crate::canonical_store) fn verify_cold_segments_and_manifest(
             ),
         });
     }
-    require_segment_files_indexed(store_root, &entries)?;
+    require_segment_files_indexed(store_root, &entries, &raw_block_entries)?;
     if manifest.entries != entries {
         return Err(CanonicalStoreError::SettledSegment {
             reason: format!(
@@ -1434,9 +1614,19 @@ pub(in crate::canonical_store) fn verify_cold_segments_and_manifest(
             ),
         });
     }
-    let segment_cache = SettledSegmentReaderCache::with_admitted_corpus(store_root, &entries)?;
-    verify_pinned_segments_into_cache(&entries, false, &segment_cache)?;
-    Ok((entries, segment_cache))
+    if manifest.raw_block_entries != raw_block_entries {
+        return Err(CanonicalStoreError::SettledSegment {
+            reason: format!(
+                "segments manifest raw_block_entries ({}) disagree with settled_raw_block_segment_index ({})",
+                manifest.raw_block_entries.len(),
+                raw_block_entries.len()
+            ),
+        });
+    }
+    let segment_cache =
+        SettledSegmentReaderCache::with_admitted_corpus(store_root, &entries, &raw_block_entries)?;
+    verify_pinned_segments_into_cache(&entries, &raw_block_entries, false, &segment_cache)?;
+    Ok((entries, raw_block_entries, segment_cache))
 }
 
 fn decode_block_header_record(
@@ -1834,13 +2024,13 @@ mod tests {
             expected.push(decode_canonical_block_replay(
                 block.replay_envelope.as_bytes(),
             )?);
-            let entries = sealer.push_block(SettledSegmentBlockInput {
+            let batch = sealer.push_block(SettledSegmentBlockInput {
                 compact_block: block.compact_block,
                 native_bytes: 512,
                 canonical_facts: block.facts,
                 raw_block: None,
             })?;
-            for entry in entries {
+            for entry in batch.entries {
                 db.put_cf(
                     &index_cf,
                     encode_height_key_ascending(entry.start_height),
@@ -1867,6 +2057,7 @@ mod tests {
             db: &db,
             segment_cache: Some(&cache),
             sealed_segments: Some(&entries),
+            sealed_raw_block_segments: None,
         };
         let checkpoint = entries[1].end_sequence_checkpoint;
         let first = &expected[0].facts().block_header;
@@ -1960,6 +2151,7 @@ mod tests {
             db: &db,
             segment_cache: Some(&cache),
             sealed_segments: Some(&entries),
+            sealed_raw_block_segments: None,
         };
         let first_header = &expected[0].facts().block_header;
         let first = BlockId::new(first_header.height, first_header.block_hash);
@@ -2089,6 +2281,7 @@ mod tests {
             db: &db,
             segment_cache: None,
             sealed_segments: Some(&entries),
+            sealed_raw_block_segments: None,
         };
         let supplement = open_replay_supplement_reader(ctx, &entries[0])?;
         let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(3));
@@ -2156,6 +2349,7 @@ mod tests {
             db: &db,
             segment_cache: None,
             sealed_segments: Some(&entries),
+            sealed_raw_block_segments: None,
         };
         let entry = &entries[0];
         let height = entry.start_height;
@@ -2205,6 +2399,9 @@ mod tests {
         let index_cf = db
             .cf_handle(SETTLED_SEGMENT_INDEX_COLUMN_FAMILY)
             .ok_or("index cf missing")?;
+        let raw_index_cf = db
+            .cf_handle(SETTLED_RAW_BLOCK_SEGMENT_INDEX_COLUMN_FAMILY)
+            .ok_or("raw index cf missing")?;
         let modules = segment_modules_for_stored_set(stored_all);
         let config = SettledSegmentSealerConfig::new(
             Network::ZcashRegtest,
@@ -2228,14 +2425,21 @@ mod tests {
                 let (input, raw_bytes) = bridge_settled_input(blk)?;
                 expected_blocks.push(raw_bytes);
                 expected_txs.push(tx_raws);
-                let entries = sealer.push_block(input)?;
-                for entry in entries {
+                let batch = sealer.push_block(input)?;
+                for entry in batch.entries {
                     db.put_cf(
                         &index_cf,
                         encode_height_key_ascending(entry.start_height),
                         entry.encode_v1()?,
                     )?;
                     sealed_entries.push(entry);
+                }
+                for raw_entry in batch.raw_block_entries {
+                    db.put_cf(
+                        &raw_index_cf,
+                        encode_height_key_ascending(raw_entry.start_height),
+                        super::super::layout::encode_raw_block_index_entry_v1(&raw_entry)?,
+                    )?;
                 }
             } else {
                 let live_bytes = blk
@@ -2318,6 +2522,7 @@ mod tests {
             db: &db,
             segment_cache: Some(&cache),
             sealed_segments: Some(&entries),
+            sealed_raw_block_segments: None,
         };
         assert_split_reads_and_lazy_raw_open(
             ctx,
@@ -2356,6 +2561,7 @@ mod tests {
         let [first, second] = entries.as_slice() else {
             return Err("expected two settled segments".into());
         };
+        let raw_entries = read_unlinked_settled_raw_block_entries(&db)?;
         let recorder = PrometheusBuilder::new()
             .set_buckets_for_metric(Matcher::Suffix("_duration_seconds".to_owned()), &[1.0])?
             .build_recorder();
@@ -2366,6 +2572,7 @@ mod tests {
                 db: &db,
                 segment_cache: Some(&cache),
                 sealed_segments: None,
+                sealed_raw_block_segments: None,
             };
             let initial = metrics.render();
             assert_segment_cache_metrics(&initial, [0; 3], 0, 0)?;
@@ -2376,6 +2583,8 @@ mod tests {
             let warm = metrics.render();
 
             let readers = cache.get_or_open(first)?;
+            let raw_reader = cache
+                .get_or_open_raw_block(raw_entries.first().ok_or("expected first raw segment")?)?;
             let heap = [
                 readers.shielded.index_heap_bytes(),
                 readers
@@ -2383,11 +2592,7 @@ mod tests {
                     .as_ref()
                     .ok_or("supplement reader")?
                     .index_heap_bytes(),
-                readers
-                    .raw_block
-                    .as_ref()
-                    .ok_or("raw block reader")?
-                    .index_heap_bytes(),
+                raw_reader.index_heap_bytes(),
             ];
             assert!(heap.iter().all(|bytes| *bytes > 0));
             assert_segment_cache_metrics(&cold, heap, 0, 1)?;
@@ -2397,9 +2602,25 @@ mod tests {
 
             let second_reader = open_shielded_segment_reader(ctx, second)?;
             let evicted = metrics.render();
-            assert_segment_residency(&evicted, [second_reader.index_heap_bytes(), 0, 0], [1; 3])?;
+            assert_segment_residency(
+                &evicted,
+                [second_reader.index_heap_bytes(), 0, heap[2]],
+                [1, 1, 0],
+            )?;
             assert!(!cache.contains_start_height(first.start_height));
             assert!(cache.contains_start_height(second.start_height));
+
+            let second_raw = raw_entries.get(1).ok_or("expected second raw segment")?;
+            let second_raw_reader = cache.get_or_open_raw_block(second_raw)?;
+            assert_segment_residency(
+                &metrics.render(),
+                [
+                    second_reader.index_heap_bytes(),
+                    0,
+                    second_raw_reader.index_heap_bytes(),
+                ],
+                [1; 3],
+            )?;
 
             drop(cache);
             assert_segment_residency(&metrics.render(), [0; 3], [1; 3])?;
@@ -2436,6 +2657,7 @@ mod tests {
                 db: &db,
                 segment_cache: Some(&cache),
                 sealed_segments: None,
+                sealed_raw_block_segments: None,
             };
             for _ in 0..2 {
                 super::super::super::encoded_compact_range::encoded_compact_block_at_for_context(
@@ -2509,6 +2731,7 @@ mod tests {
                     db: &db,
                     segment_cache: Some(&cache),
                     sealed_segments: None,
+                    sealed_raw_block_segments: None,
                 },
                 first.start_height,
                 crate::settled_supplement_segment::CompactBlockSpliceSelection::FULL_BLOCK,
@@ -2555,6 +2778,7 @@ mod tests {
             db: &db,
             segment_cache: Some(&cache),
             sealed_segments: None,
+            sealed_raw_block_segments: None,
         };
         let barrier = std::sync::Barrier::new(READS);
         let reads = std::thread::scope(|scope| {
@@ -2595,6 +2819,8 @@ mod tests {
         seed_segment_and_live_tail_db(dir.path(), &db, stored_all, 4)?;
         let entries = read_all_settled_segment_entries(&db)?;
         let first = entries.first().ok_or("expected first settled segment")?;
+        let raw_entries = read_unlinked_settled_raw_block_entries(&db)?;
+        let first_raw = raw_entries.first().ok_or("expected first raw segment")?;
         let recorder = PrometheusBuilder::new()
             .set_buckets_for_metric(Matcher::Suffix("_duration_seconds".to_owned()), &[1.0])?
             .build_recorder();
@@ -2604,6 +2830,7 @@ mod tests {
             let cache_b = SettledSegmentReaderCache::new(dir.path(), 2, false)?;
 
             let readers = cache_a.get_or_open(first)?;
+            let raw_reader = cache_a.get_or_open_raw_block(first_raw)?;
             let heap = [
                 readers.shielded.index_heap_bytes(),
                 readers
@@ -2611,13 +2838,10 @@ mod tests {
                     .as_ref()
                     .ok_or("supplement reader")?
                     .index_heap_bytes(),
-                readers
-                    .raw_block
-                    .as_ref()
-                    .ok_or("raw block reader")?
-                    .index_heap_bytes(),
+                raw_reader.index_heap_bytes(),
             ];
             let _ = cache_b.get_or_open(first)?;
+            let _ = cache_b.get_or_open_raw_block(first_raw)?;
 
             let both = metrics.render();
             for (kind, bytes) in METRIC_KINDS.into_iter().zip(heap) {
@@ -2815,6 +3039,7 @@ mod tests {
                     db,
                     segment_cache: None,
                     sealed_segments: None,
+                    sealed_raw_block_segments: None,
                 },
                 tip_3
             )?,
@@ -2845,7 +3070,6 @@ mod tests {
                 "/entries/1/shielded_identity/index_sha256",
             ),
             ("supplement hash", "/entries/0/supplement_identity/sha256"),
-            ("raw block hash", "/entries/1/raw_block_identity/sha256"),
             (
                 "sequence digest",
                 "/entries/1/end_sequence_checkpoint/sequence_digest_sha256",
@@ -2888,24 +3112,19 @@ mod tests {
     fn manifest_module_tamper_cases() -> Vec<ManifestTamper> {
         vec![
             ManifestTamper {
-                name: "raw_bodies flag without raw identity",
-                edits: vec![("/entries/1/modules/raw_bodies", serde_json::json!(false))],
-                expected_reason: "raw_bodies module flag does not match raw_block_identity presence",
-            },
-            ManifestTamper {
                 name: "supplement flag without supplement identity",
                 edits: vec![("/entries/0/modules/supplement", serde_json::json!(false))],
                 expected_reason: "supplement module flag does not match supplement_identity presence",
             },
             ManifestTamper {
+                name: "raw block hash",
+                edits: vec![("/raw_block_entries/1/sha256", forged_sha256())],
+                expected_reason: "segments manifest raw_block_entries (2) disagree with settled_raw_block_segment_index (2)",
+            },
+            ManifestTamper {
                 name: "self-consistent manifest without raw bodies",
-                edits: vec![
-                    ("/entries/0/modules/raw_bodies", serde_json::json!(false)),
-                    ("/entries/0/raw_block_identity", serde_json::Value::Null),
-                    ("/entries/1/modules/raw_bodies", serde_json::json!(false)),
-                    ("/entries/1/raw_block_identity", serde_json::Value::Null),
-                ],
-                expected_reason: ENTRIES_DISAGREE,
+                edits: vec![("/raw_block_entries", serde_json::json!([]))],
+                expected_reason: "segments manifest raw_block_entries (0) disagree with settled_raw_block_segment_index (2)",
             },
         ]
     }
@@ -3011,7 +3230,7 @@ mod tests {
             stored_none,
             (
                 "admitted modules differ from the index",
-                "disagree with stored set",
+                "raw_bodies disabled on stored set but settled_raw_block_segment_index is non-empty",
             ),
         )?;
 
@@ -3033,7 +3252,14 @@ mod tests {
         let index = db
             .cf_handle(SETTLED_SEGMENT_INDEX_COLUMN_FAMILY)
             .ok_or("settled_segment_index family is absent")?;
+        let raw_index = db
+            .cf_handle(SETTLED_RAW_BLOCK_SEGMENT_INDEX_COLUMN_FAMILY)
+            .ok_or("settled_raw_block_segment_index family is absent")?;
         db.delete_cf(&index, encode_height_key_ascending(entries[1].start_height))?;
+        db.delete_cf(
+            &raw_index,
+            encode_height_key_ascending(entries[1].start_height),
+        )?;
         let refusal =
             verify_cold_segments_and_manifest(dir.path(), &db, Network::ZcashRegtest, stored_all)
                 .map(|_| ());
@@ -3079,8 +3305,9 @@ mod tests {
             CanonicalHistoryBounds::complete(),
         );
         let entries = seeded_two_segment_store(dir.path(), &db, stored_all)?;
+        let raw_entries = read_unlinked_settled_raw_block_entries(&db)?;
         let witness = SealedStrideWitness::read(dir.path());
-        witness.require_indexed(dir.path(), &entries)?;
+        witness.require_indexed(dir.path(), &entries, &raw_entries)?;
 
         let index = db
             .cf_handle(SETTLED_SEGMENT_INDEX_COLUMN_FAMILY)
@@ -3090,7 +3317,7 @@ mod tests {
         assert_eq!(shortened.len(), 1);
         assert_eq!(read_sealed_tip(&db)?, Some(entries[0].end_block));
         assert_eq!(
-            refused_stride(witness.require_indexed(dir.path(), &shortened))?,
+            refused_stride(witness.require_indexed(dir.path(), &shortened, &raw_entries[..1]))?,
             (
                 dir.path().join(crate::SEGMENTS_MANIFEST_FILE_NAME),
                 entries[1].start_height.value(),
@@ -3102,15 +3329,30 @@ mod tests {
         // A writer that crashed before rewriting the manifest leaves it
         // behind the index, and an absent or unreadable manifest proves
         // nothing: none of them refuses the index.
-        let behind =
-            CanonicalSegmentsManifest::from_entries(Network::ZcashRegtest, entries[..1].to_vec())?;
+        let behind = CanonicalSegmentsManifest::from_entries_with_raw_blocks(
+            Network::ZcashRegtest,
+            entries[..1].to_vec(),
+            raw_entries[..1].to_vec(),
+        )?;
         write_segments_manifest_atomic(dir.path(), &behind)?;
-        SealedStrideWitness::read(dir.path()).require_indexed(dir.path(), &entries)?;
+        SealedStrideWitness::read(dir.path()).require_indexed(
+            dir.path(),
+            &entries,
+            &raw_entries,
+        )?;
         let manifest = dir.path().join(crate::SEGMENTS_MANIFEST_FILE_NAME);
         std::fs::write(&manifest, b"{ not json")?;
-        SealedStrideWitness::read(dir.path()).require_indexed(dir.path(), &shortened)?;
+        SealedStrideWitness::read(dir.path()).require_indexed(
+            dir.path(),
+            &shortened,
+            &raw_entries[..1],
+        )?;
         std::fs::remove_file(&manifest)?;
-        SealedStrideWitness::read(dir.path()).require_indexed(dir.path(), &shortened)?;
+        SealedStrideWitness::read(dir.path()).require_indexed(
+            dir.path(),
+            &shortened,
+            &raw_entries[..1],
+        )?;
 
         // The same heights with different metadata is a mismatch, not a
         // missing stride.
@@ -3118,9 +3360,17 @@ mod tests {
         mismatched[0].shielded_identity.sha256 = [0xab; 32];
         write_segments_manifest_atomic(
             dir.path(),
-            &CanonicalSegmentsManifest::from_entries(Network::ZcashRegtest, mismatched)?,
+            &CanonicalSegmentsManifest::from_entries_with_raw_blocks(
+                Network::ZcashRegtest,
+                mismatched,
+                raw_entries.clone(),
+            )?,
         )?;
-        match SealedStrideWitness::read(dir.path()).require_indexed(dir.path(), &entries) {
+        match SealedStrideWitness::read(dir.path()).require_indexed(
+            dir.path(),
+            &entries,
+            &raw_entries,
+        ) {
             Err(CanonicalStoreError::SettledSegment { reason }) => assert!(
                 reason.contains("disagrees with settled_segment_index at the same heights"),
                 "{reason}"
@@ -3142,7 +3392,14 @@ mod tests {
         let index = db
             .cf_handle(SETTLED_SEGMENT_INDEX_COLUMN_FAMILY)
             .ok_or("settled_segment_index family is absent")?;
+        let raw_index = db
+            .cf_handle(SETTLED_RAW_BLOCK_SEGMENT_INDEX_COLUMN_FAMILY)
+            .ok_or("settled_raw_block_segment_index family is absent")?;
         db.delete_cf(&index, encode_height_key_ascending(entries[1].start_height))?;
+        db.delete_cf(
+            &raw_index,
+            encode_height_key_ascending(entries[1].start_height),
+        )?;
         // The manifest agrees with the shortened index; only the files remain.
         sync_segments_manifest_from_db(&db, Network::ZcashRegtest)?;
         let lost_shielded = SettledSegmentFilePaths::for_entry(dir.path(), &entries[1])?.shielded;
@@ -3217,6 +3474,7 @@ mod tests {
                 db: &db,
                 segment_cache: Some(&cache),
                 sealed_segments: Some(&entries),
+                sealed_raw_block_segments: None,
             };
             for (position, entry) in (0_u32..).zip(&entries) {
                 let span = entry.end_block.height.value() - entry.start_height.value() + 1;
@@ -3309,12 +3567,15 @@ mod tests {
                 transactions,
                 compact.chain_metadata(),
             )?;
-            for entry in sealer.push_block(SettledSegmentBlockInput {
-                compact_block,
-                native_bytes: 512,
-                canonical_facts: block.facts,
-                raw_block: None,
-            })? {
+            for entry in sealer
+                .push_block(SettledSegmentBlockInput {
+                    compact_block,
+                    native_bytes: 512,
+                    canonical_facts: block.facts,
+                    raw_block: None,
+                })?
+                .entries
+            {
                 db.put_cf(
                     &index_cf,
                     encode_height_key_ascending(entry.start_height),
@@ -3418,6 +3679,7 @@ mod tests {
             db: &db,
             segment_cache: Some(&cache),
             sealed_segments: None,
+            sealed_raw_block_segments: None,
         };
         assert_eq!(
             read_compact_block_split(live_ctx, BlockHeight::new(1))?,
@@ -3428,7 +3690,7 @@ mod tests {
         let mut sealed_entries = Vec::new();
         for blk in [blk1, blk2] {
             let (input, _) = bridge_settled_input(blk)?;
-            for entry in sealer.push_block(input)? {
+            for entry in sealer.push_block(input)?.entries {
                 db.put_cf(
                     &index_cf,
                     encode_height_key_ascending(entry.start_height),
@@ -3444,6 +3706,7 @@ mod tests {
             db: &db,
             segment_cache: Some(&cache),
             sealed_segments: Some(&sealed_entries),
+            sealed_raw_block_segments: None,
         };
         let replay = open_replay_segment_readers(&db, Some(&cache), &sealed_entries[0])?;
         let sup = replay.supplement.as_ref().ok_or("missing supplement")?;

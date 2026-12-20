@@ -64,6 +64,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "canonical_writer_fence",
     "chain_epoch",
     "settled_segment_catalog",
+    "settled_raw_block_segment_catalog",
     "block_header",
     "light_client_proof",
     "live_tail_block",
@@ -560,13 +561,20 @@ CREATE TABLE {schema}.settled_segment_catalog (
     supplement_file_sha256 BYTEA NULL,
     supplement_index_sha256 BYTEA NULL,
     supplement_byte_len INT8 NULL,
-    raw_block_content_sha256 BYTEA NULL,
-    raw_block_file_sha256 BYTEA NULL,
-    raw_block_index_sha256 BYTEA NULL,
-    raw_block_byte_len INT8 NULL,
     end_sequence_digest_version INT4 NOT NULL,
     end_sequence_block_count INT8 NOT NULL,
     end_sequence_digest BYTEA NOT NULL
+);
+
+CREATE TABLE {schema}.settled_raw_block_segment_catalog (
+    start_height INT8 PRIMARY KEY,
+    end_height INT8 NOT NULL UNIQUE,
+    end_hash BYTEA NOT NULL,
+    segment_blocks INT4 NOT NULL,
+    raw_block_content_sha256 BYTEA NOT NULL,
+    raw_block_file_sha256 BYTEA NOT NULL,
+    raw_block_index_sha256 BYTEA NOT NULL,
+    raw_block_byte_len INT8 NOT NULL
 );
 
 CREATE TABLE {schema}.block_header (

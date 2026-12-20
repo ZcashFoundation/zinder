@@ -904,8 +904,8 @@ impl CatalogSequenceCheckpoint {
     }
 }
 
-/// Unified catalog entry binding aligned `ZSHRNG01`, optional `ZSTSUP01`, and
-/// optional `ZSBLKB01` descriptors together with their cumulative checkpoint.
+/// Unified catalog entry binding aligned `ZSHRNG01` and optional `ZSTSUP01`
+/// descriptors together with their cumulative checkpoint.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SegmentCatalogEntry {
     /// Inclusive first block height covered by all modules in this entry.
@@ -916,8 +916,6 @@ pub struct SegmentCatalogEntry {
     pub shielded: SegmentFileDescriptor,
     /// Optional settled transparent and metadata supplement descriptor.
     pub supplement: Option<SegmentFileDescriptor>,
-    /// Optional settled raw-block descriptor.
-    pub raw_block: Option<SegmentFileDescriptor>,
     /// Cumulative canonical-fact checkpoint verified at `end_block`.
     pub end_sequence_checkpoint: CatalogSequenceCheckpoint,
 }
@@ -952,23 +950,38 @@ impl SegmentCatalogEntry {
                 ));
             }
         }
-        if let Some(raw_block) = &self.raw_block {
-            validate_entry_member(
-                raw_block,
-                SegmentKind::RawBlock,
-                self.start_height,
-                self.end_block,
-            )?;
-            if raw_block.network != self.shielded.network {
-                return Err(SegmentCatalogError::ChainLinkage(
-                    "raw block descriptor disagrees with shielded network".to_owned(),
-                ));
-            }
-        }
         let _ = entry_effective_first_prev_hash(self)?;
         self.end_sequence_checkpoint
             .validate(self.end_block, u64::from(span_blocks))?;
         Ok(())
+    }
+}
+
+/// Decoupled catalog entry describing one settled `ZSBLKB01` raw-block segment.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RawBlockSegmentCatalogEntry {
+    /// Inclusive first block height covered by this raw-block segment.
+    pub start_height: BlockHeight,
+    /// Inclusive final block ID covered by this raw-block segment.
+    pub end_block: BlockId,
+    /// Settled raw-block segment descriptor (`SegmentKind::RawBlock`).
+    pub raw_block: SegmentFileDescriptor,
+}
+
+impl RawBlockSegmentCatalogEntry {
+    /// Validates span consistency and `ZSBLKB01` descriptor invariants.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SegmentCatalogError`] on descriptor, kind, or span mismatch.
+    pub fn validate(&self) -> Result<(), SegmentCatalogError> {
+        let _ = inclusive_block_count(self.start_height, self.end_block.height)?;
+        validate_entry_member(
+            &self.raw_block,
+            SegmentKind::RawBlock,
+            self.start_height,
+            self.end_block,
+        )
     }
 }
 
@@ -982,12 +995,18 @@ pub struct SegmentCatalog {
     pub network: Network,
     /// Highest sealed block ID covered by `entries`, or `None` when empty.
     pub sealed_tip: Option<BlockId>,
-    /// Strictly contiguous settled segment entries ordered by ascending height.
+    /// Strictly contiguous settled core (`ZSHRNG01` + optional `ZSTSUP01`)
+    /// segment entries ordered by ascending height.
     pub entries: Vec<SegmentCatalogEntry>,
+    /// Optional strictly contiguous settled `ZSBLKB01` raw-block segment
+    /// entries ordered by ascending height. When non-empty, covers the exact
+    /// same `[first_height ..= sealed_tip]` span as `entries`.
+    pub raw_block_entries: Vec<RawBlockSegmentCatalogEntry>,
 }
 
 impl SegmentCatalog {
-    /// Constructs and validates a [`SegmentCatalog`] from ordered contiguous `entries`.
+    /// Constructs and validates a [`SegmentCatalog`] from ordered contiguous `entries`
+    /// with no raw-block segments.
     ///
     /// # Errors
     ///
@@ -997,19 +1016,37 @@ impl SegmentCatalog {
         network: Network,
         entries: Vec<SegmentCatalogEntry>,
     ) -> Result<Self, SegmentCatalogError> {
+        Self::from_entries_with_raw_blocks(network, entries, Vec::new())
+    }
+
+    /// Constructs and validates a [`SegmentCatalog`] from ordered contiguous core
+    /// `entries` and decoupled `raw_block_entries`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SegmentCatalogError`] if any entry is invalid, non-contiguous,
+    /// belongs to a different network, or `raw_block_entries` fails to cover the
+    /// exact same `[first_height ..= sealed_tip]` range as `entries`.
+    pub fn from_entries_with_raw_blocks(
+        network: Network,
+        entries: Vec<SegmentCatalogEntry>,
+        raw_block_entries: Vec<RawBlockSegmentCatalogEntry>,
+    ) -> Result<Self, SegmentCatalogError> {
         let sealed_tip = entries.last().map(|entry| entry.end_block);
         let catalog = Self {
             schema_version: SEGMENT_CATALOG_SCHEMA_VERSION,
             network,
             sealed_tip,
             entries,
+            raw_block_entries,
         };
         catalog.validate()?;
         Ok(catalog)
     }
 
     /// Validates schema version, entry invariants, height contiguity, parent-hash
-    /// linkage (when present), monotonic checkpoints, and `sealed_tip`.
+    /// linkage (when present), monotonic checkpoints, decoupled raw-block coverage,
+    /// and `sealed_tip`.
     ///
     /// # Errors
     ///
@@ -1021,7 +1058,9 @@ impl SegmentCatalog {
                 self.schema_version
             )));
         }
-        if self.entries.len() > MAX_CATALOG_ENTRIES {
+        if self.entries.len() > MAX_CATALOG_ENTRIES
+            || self.raw_block_entries.len() > MAX_CATALOG_ENTRIES
+        {
             return Err(SegmentCatalogError::InvalidFormat(
                 "segment catalog exceeds maximum entry limit".to_owned(),
             ));
@@ -1042,16 +1081,37 @@ impl SegmentCatalog {
                 validate_adjacent_entries(&self.entries[idx - 1], entry)?;
             }
         }
+        validate_raw_block_catalog_entries(
+            self.network,
+            self.entries.first().map(|entry| entry.start_height),
+            self.sealed_tip,
+            &self.raw_block_entries,
+        )?;
         Ok(())
     }
 
-    /// Returns the catalog entry whose inclusive span contains `height`, if any.
+    /// Returns the core catalog entry whose inclusive span contains `height`, if any.
     #[must_use]
     pub fn entry_for_height(&self, height: BlockHeight) -> Option<&SegmentCatalogEntry> {
         let pos = self
             .entries
             .partition_point(|entry| entry.end_block.height < height);
         self.entries
+            .get(pos)
+            .filter(|entry| entry.start_height <= height && height <= entry.end_block.height)
+    }
+
+    /// Returns the decoupled raw-block catalog entry whose inclusive span contains
+    /// `height`, if any.
+    #[must_use]
+    pub fn raw_block_entry_for_height(
+        &self,
+        height: BlockHeight,
+    ) -> Option<&RawBlockSegmentCatalogEntry> {
+        let pos = self
+            .raw_block_entries
+            .partition_point(|entry| entry.end_block.height < height);
+        self.raw_block_entries
             .get(pos)
             .filter(|entry| entry.start_height <= height && height <= entry.end_block.height)
     }
@@ -1355,14 +1415,10 @@ fn entry_effective_first_prev_hash(
     entry: &SegmentCatalogEntry,
 ) -> Result<Option<BlockHash>, SegmentCatalogError> {
     let mut agreed: Option<BlockHash> = None;
-    for candidate in [
-        Some(&entry.shielded),
-        entry.supplement.as_ref(),
-        entry.raw_block.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(|descriptor| descriptor.first_prev_hash)
+    for candidate in [Some(&entry.shielded), entry.supplement.as_ref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|descriptor| descriptor.first_prev_hash)
     {
         if let Some(expected) = agreed
             && candidate != expected
@@ -1374,6 +1430,73 @@ fn entry_effective_first_prev_hash(
         agreed = Some(candidate);
     }
     Ok(agreed)
+}
+
+fn validate_raw_block_catalog_entries(
+    network: Network,
+    first_height: Option<BlockHeight>,
+    sealed_tip: Option<BlockId>,
+    raw_block_entries: &[RawBlockSegmentCatalogEntry],
+) -> Result<(), SegmentCatalogError> {
+    if raw_block_entries.is_empty() {
+        return Ok(());
+    }
+    let (Some(expected_first), Some(expected_tip)) = (first_height, sealed_tip) else {
+        return Err(SegmentCatalogError::ChainLinkage(
+            "raw_block_entries present on an empty segment catalog".to_owned(),
+        ));
+    };
+    if raw_block_entries[0].start_height != expected_first {
+        return Err(SegmentCatalogError::ChainLinkage(format!(
+            "raw_block_entries first height {} disagrees with core first height {}",
+            raw_block_entries[0].start_height.value(),
+            expected_first.value()
+        )));
+    }
+    if let Some(last) = raw_block_entries.last()
+        && last.end_block != expected_tip
+    {
+        return Err(SegmentCatalogError::ChainLinkage(
+            "raw_block_entries trailing end_block disagrees with catalog sealed_tip".to_owned(),
+        ));
+    }
+    for (idx, entry) in raw_block_entries.iter().enumerate() {
+        entry.validate()?;
+        if entry.raw_block.network != network {
+            return Err(SegmentCatalogError::ChainLinkage(
+                "raw block catalog entry network disagrees with catalog network".to_owned(),
+            ));
+        }
+        if idx > 0 {
+            let prev = &raw_block_entries[idx - 1];
+            let expected_next_start =
+                prev.end_block
+                    .height
+                    .value()
+                    .checked_add(1)
+                    .ok_or_else(|| {
+                        SegmentCatalogError::ChainLinkage(
+                            "previous raw block segment ends at u32::MAX".to_owned(),
+                        )
+                    })?;
+            if entry.start_height.value() != expected_next_start {
+                return Err(SegmentCatalogError::ChainLinkage(format!(
+                    "non-contiguous raw block catalog entries: prev ends at {}, next starts at {}",
+                    prev.end_block.height.value(),
+                    entry.start_height.value()
+                )));
+            }
+            if let Some(next_prev_hash) = entry.raw_block.first_prev_hash
+                && next_prev_hash != prev.end_block.hash
+            {
+                return Err(SegmentCatalogError::ChainLinkage(
+                    "next raw block catalog entry first_prev_hash disagrees with prior end_block hash"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_adjacent_entries(

@@ -42,7 +42,7 @@ use zinder_store::{
 };
 
 use crate::PostgresStoreError;
-use crate::encoding::{MODULE_RAW_BLOCK, MODULE_SUPPLEMENT, slice_to_array32};
+use crate::encoding::{MODULE_SUPPLEMENT, slice_to_array32};
 use crate::range_continuity::{RangeContinuity, compact_block_link, leading_height};
 
 const HEADER_SCHEMA_V1: u16 = 1;
@@ -65,10 +65,36 @@ pub(crate) struct SettledSegmentDescriptor {
     pub(crate) supplement_file_sha256: Option<[u8; 32]>,
     pub(crate) supplement_index_sha256: Option<[u8; 32]>,
     pub(crate) supplement_byte_len: Option<u64>,
-    pub(crate) raw_block_content_key: Option<SegmentBlobKey>,
-    pub(crate) raw_block_file_sha256: Option<[u8; 32]>,
-    pub(crate) raw_block_index_sha256: Option<[u8; 32]>,
-    pub(crate) raw_block_byte_len: Option<u64>,
+}
+
+/// Catalog descriptor for one settled raw-block segment span from
+/// `settled_raw_block_segment_catalog`.
+#[derive(Clone, Debug)]
+pub(crate) struct RawBlockSegmentDescriptor {
+    pub(crate) start_height: BlockHeight,
+    pub(crate) end_height: BlockHeight,
+    pub(crate) end_hash: BlockHash,
+    pub(crate) raw_block_content_key: SegmentBlobKey,
+    pub(crate) raw_block_file_sha256: [u8; 32],
+    pub(crate) raw_block_index_sha256: [u8; 32],
+    pub(crate) raw_block_byte_len: u64,
+}
+
+impl RawBlockSegmentDescriptor {
+    pub(crate) fn end_block(&self) -> BlockId {
+        BlockId::new(self.end_height, self.end_hash)
+    }
+
+    pub(crate) fn raw_block_pin(&self) -> RawBlockSegmentPin {
+        RawBlockSegmentPin {
+            key: self.raw_block_content_key,
+            byte_len: self.raw_block_byte_len,
+            sha256: self.raw_block_file_sha256,
+            index_sha256: self.raw_block_index_sha256,
+            start_height: self.start_height,
+            end_block: self.end_block(),
+        }
+    }
 }
 
 impl SettledSegmentDescriptor {
@@ -108,24 +134,6 @@ impl SettledSegmentDescriptor {
         };
         Some((key, byte_len, identity))
     }
-
-    pub(crate) fn raw_block_pin(&self) -> Option<RawBlockSegmentPin> {
-        if (self.modules_mask & MODULE_RAW_BLOCK) == 0 {
-            return None;
-        }
-        let key = self.raw_block_content_key?;
-        let sha256 = self.raw_block_file_sha256?;
-        let index_sha256 = self.raw_block_index_sha256?;
-        let byte_len = self.raw_block_byte_len?;
-        Some(RawBlockSegmentPin {
-            key,
-            byte_len,
-            sha256,
-            index_sha256,
-            start_height: self.start_height,
-            end_block: self.end_block(),
-        })
-    }
 }
 
 pub(crate) struct RawBlockSegmentPin {
@@ -143,6 +151,14 @@ pub(crate) struct SegmentReadTarget<'a> {
     pub(crate) blob_store: &'a dyn SegmentBlobStore,
     pub(crate) network: Network,
     pub(crate) desc: &'a SettledSegmentDescriptor,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RawBlockReadTarget<'a> {
+    pub(crate) cache: &'a SegmentIndexCache,
+    pub(crate) blob_store: &'a dyn SegmentBlobStore,
+    pub(crate) network: Network,
+    pub(crate) desc: &'a RawBlockSegmentDescriptor,
 }
 
 const MIB: usize = 1024 * 1024;
@@ -474,18 +490,9 @@ impl SegmentIndexCache {
         &self,
         blob_store: &dyn SegmentBlobStore,
         network: Network,
-        desc: &SettledSegmentDescriptor,
+        desc: &RawBlockSegmentDescriptor,
     ) -> Result<Arc<ResidentIndex<SettledRawBlockSegmentIndex>>, PostgresStoreError> {
-        let Some(pin) = desc.raw_block_pin() else {
-            return Err(PostgresStoreError::corrupt(
-                ArtifactFamily::BlockBlob,
-                format!(
-                    "settled segment {}-{} has no raw-block pin",
-                    desc.start_height.value(),
-                    desc.end_height.value()
-                ),
-            ));
-        };
+        let pin = desc.raw_block_pin();
         self.raw_block
             .get_or_load(pin.key, async {
                 let header_bytes =
@@ -1778,7 +1785,7 @@ struct RawBlockFrame {
 
 impl RawBlockFrame {
     async fn plan(
-        target: SegmentReadTarget<'_>,
+        target: RawBlockReadTarget<'_>,
         height: BlockHeight,
     ) -> Result<Self, PostgresStoreError> {
         let index = target
@@ -1788,15 +1795,13 @@ impl RawBlockFrame {
         let plan = index
             .plan_block_read(height)
             .map_err(|error| raw_block_corrupt(&error))?;
-        let pin = target.desc.raw_block_pin().ok_or_else(|| {
-            PostgresStoreError::corrupt(ArtifactFamily::BlockBlob, "missing raw-block segment pin")
-        })?;
+        let pin = target.desc.raw_block_pin();
         Ok(Self { index, plan, pin })
     }
 
     async fn fetch(
         &self,
-        target: SegmentReadTarget<'_>,
+        target: RawBlockReadTarget<'_>,
         range: ByteRange,
     ) -> Result<CoalescedRuns, PostgresStoreError> {
         fetch_coalesced_ranges(
@@ -1843,7 +1848,7 @@ fn raw_block_corrupt(error: &zinder_segments::SettledRawBlockSegmentError) -> Po
 /// A header hash authenticates only the header. Never admit a fetched prefix
 /// as a verified block range, even if it happened to cover the entire frame.
 pub(crate) async fn read_settled_consensus_header(
-    target: SegmentReadTarget<'_>,
+    target: RawBlockReadTarget<'_>,
     header: &BlockHeaderArtifact,
 ) -> Result<Vec<u8>, PostgresStoreError> {
     let frame = RawBlockFrame::plan(target, header.height).await?;
@@ -1904,7 +1909,7 @@ pub(crate) async fn read_settled_consensus_header(
 
 /// Decodes one consensus raw block blob from a `ZSBLKB01` settled segment.
 pub(crate) async fn read_settled_block_blob(
-    target: SegmentReadTarget<'_>,
+    target: RawBlockReadTarget<'_>,
     header: &BlockHeaderArtifact,
 ) -> Result<BlockBlobArtifact, PostgresStoreError> {
     let frame = RawBlockFrame::plan(target, header.height).await?;
@@ -1934,7 +1939,7 @@ pub(crate) async fn read_settled_block_blob(
 /// decompressed, and verified once regardless of how many transactions are
 /// requested from it.
 pub(crate) async fn read_settled_tx_blobs_for_segment(
-    target: SegmentReadTarget<'_>,
+    target: RawBlockReadTarget<'_>,
     by_block: BTreeMap<BlockHeight, Vec<(usize, TransactionLocation)>>,
 ) -> Result<Vec<(usize, TransactionBlobArtifact)>, PostgresStoreError> {
     if by_block.is_empty() {
@@ -1944,12 +1949,7 @@ pub(crate) async fn read_settled_tx_blobs_for_segment(
         .cache
         .raw_block_index(target.blob_store, target.network, target.desc)
         .await?;
-    let Some(pin) = target.desc.raw_block_pin() else {
-        return Err(PostgresStoreError::corrupt(
-            ArtifactFamily::TransactionBlob,
-            "missing raw-block segment pin",
-        ));
-    };
+    let pin = target.desc.raw_block_pin();
 
     let mut block_plans = Vec::with_capacity(by_block.len());
     let mut ranges = Vec::with_capacity(by_block.len());
@@ -2752,9 +2752,9 @@ mod tests {
             blocks,
         )
         .await?;
-        assert_eq!(bundles.len(), 1);
+        assert_eq!(bundles.core_bundles.len(), 1);
         upload_sealed_bundles(blob_store, &bundles).await?;
-        let bundle = &bundles[0];
+        let bundle = &bundles.core_bundles[0];
         Ok(SettledSegmentDescriptor {
             start_height: bundle.start_height,
             end_height: bundle.end_block.height,
@@ -2768,10 +2768,6 @@ mod tests {
             supplement_file_sha256: Some(bundle.supplement.file_sha256),
             supplement_index_sha256: Some(bundle.supplement.index_sha256),
             supplement_byte_len: Some(bundle.supplement.byte_len),
-            raw_block_content_key: None,
-            raw_block_file_sha256: None,
-            raw_block_index_sha256: None,
-            raw_block_byte_len: None,
         })
     }
 
@@ -3124,7 +3120,7 @@ mod tests {
         backing: &std::sync::Arc<dyn zinder_segment_store::SegmentBlobStore>,
         b1_txs: [&[u8]; 3],
         b2_txs: [&[u8]; 3],
-    ) -> TestOutcome<SettledSegmentDescriptor> {
+    ) -> TestOutcome<super::RawBlockSegmentDescriptor> {
         let initial_seq = CanonicalBlockFactsSequenceDigestBuilder::new(
             CanonicalBlockFactsSequenceDigestVersion::V1,
         )
@@ -3172,28 +3168,18 @@ mod tests {
         )
         .await?;
         upload_sealed_bundles(backing, &bundles).await?;
-        let bundle = &bundles[0];
-        let raw_bundle = bundle
-            .raw_block
-            .as_ref()
+        let raw_bundle = bundles
+            .raw_bundles
+            .first()
             .ok_or("All retention must seal ZSBLKB01")?;
-        Ok(SettledSegmentDescriptor {
-            start_height: bundle.start_height,
-            end_height: bundle.end_block.height,
-            end_hash: bundle.end_block.hash,
-            modules_mask: bundle.modules_mask,
-            shielded_content_key: bundle.shielded.key,
-            shielded_file_sha256: bundle.shielded.file_sha256,
-            shielded_index_sha256: bundle.shielded.index_sha256,
-            shielded_byte_len: bundle.shielded.byte_len,
-            supplement_content_key: Some(bundle.supplement.key),
-            supplement_file_sha256: Some(bundle.supplement.file_sha256),
-            supplement_index_sha256: Some(bundle.supplement.index_sha256),
-            supplement_byte_len: Some(bundle.supplement.byte_len),
-            raw_block_content_key: Some(raw_bundle.key),
-            raw_block_file_sha256: Some(raw_bundle.file_sha256),
-            raw_block_index_sha256: Some(raw_bundle.index_sha256),
-            raw_block_byte_len: Some(raw_bundle.byte_len),
+        Ok(super::RawBlockSegmentDescriptor {
+            start_height: raw_bundle.start_height,
+            end_height: raw_bundle.end_block.height,
+            end_hash: raw_bundle.end_block.hash,
+            raw_block_content_key: raw_bundle.raw_block.key,
+            raw_block_file_sha256: raw_bundle.raw_block.file_sha256,
+            raw_block_index_sha256: raw_bundle.raw_block.index_sha256,
+            raw_block_byte_len: raw_bundle.raw_block.byte_len,
         })
     }
 
@@ -3246,7 +3232,7 @@ mod tests {
         );
 
         let decoded = super::read_settled_tx_blobs_for_segment(
-            super::SegmentReadTarget {
+            super::RawBlockReadTarget {
                 cache: &cache,
                 blob_store: &counting,
                 network: Network::ZcashTestnet,

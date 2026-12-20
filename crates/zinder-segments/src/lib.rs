@@ -19,16 +19,17 @@ use serde::{Deserialize, Serialize};
 pub mod catalog;
 pub mod raw_block;
 pub mod shielded;
+pub mod splitter;
 pub mod supplement;
 #[cfg(feature = "zstd")]
 pub mod zstd_codec;
 
 pub use catalog::{
     CatalogSequenceCheckpoint, RAW_BLOCK_SEGMENT_DIR, RAW_BLOCK_SEGMENT_EXT,
-    SEGMENT_CATALOG_BINARY_FORMAT_VERSION, SEGMENT_CATALOG_JSON_FORMAT,
-    SEGMENT_CATALOG_SCHEMA_VERSION, SHIELDED_SEGMENT_DIR, SHIELDED_SEGMENT_EXT,
-    SUPPLEMENT_SEGMENT_DIR, SUPPLEMENT_SEGMENT_EXT, SegmentByteSpan, SegmentCatalog,
-    SegmentCatalogEntry, SegmentCatalogError, SegmentCodec, SegmentFileDescriptor,
+    RawBlockSegmentCatalogEntry, SEGMENT_CATALOG_BINARY_FORMAT_VERSION,
+    SEGMENT_CATALOG_JSON_FORMAT, SEGMENT_CATALOG_SCHEMA_VERSION, SHIELDED_SEGMENT_DIR,
+    SHIELDED_SEGMENT_EXT, SUPPLEMENT_SEGMENT_DIR, SUPPLEMENT_SEGMENT_EXT, SegmentByteSpan,
+    SegmentCatalog, SegmentCatalogEntry, SegmentCatalogError, SegmentCodec, SegmentFileDescriptor,
     SegmentFormatMetadata, SegmentKind, SegmentOffsets, aligned_segment_end_height,
     format_segment_filename, is_aligned_segment_end_height, parse_segment_filename,
     validate_settled_segment_filename,
@@ -51,6 +52,13 @@ pub use shielded::{
     ShieldedReadScratch, ShieldedReadStep, ShieldedSegmentHeader, ShieldedSegmentIdentity,
     ShieldedSlabDecodeRequest, VerifiedShieldedIndexSlice, is_passthrough_shielded_block_wire,
     project_shielded_block_wire, project_shielded_block_wire_with_scratch,
+};
+pub use splitter::{
+    CoreBlockSplitMetrics, CoreSplitPolicy, CoreStrideSplitter, DEFAULT_MAX_SETTLED_SEGMENT_BYTES,
+    DEFAULT_SEGMENT_STRIDE_BLOCKS, HARD_MAX_SETTLED_SEGMENT_BYTES, RawBlockSplitMetrics,
+    RawSplitPolicy, RawStrideSplitter, SegmentSplitError, SplitSpan, SplitStep,
+    predicted_raw_segment_bytes, predicted_shielded_segment_bytes,
+    predicted_supplement_segment_bytes, shielded_frame_bytes,
 };
 pub use supplement::{
     BlockSupplementRecord, CanonicalBlockSupplement, CanonicalTransactionSupplement,

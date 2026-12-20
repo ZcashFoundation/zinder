@@ -3,144 +3,149 @@
   "format_version": 1,
   "candidate_id": "backup",
   "network": "zcash-regtest",
-  "source_state_bundle_manifest_sha256": "4f702c6cfd5a22e652d3816484619e6982d5f84ba12da0ad7862f4904819ef41",
+  "source_state_bundle_manifest_sha256": "0a436dd6c9ff7c65b5df5ba751e17fe2b0c064255ddcbbbf6a21707b338f09a4",
   "canonical_construction_manifest_version": 1,
-  "canonical_construction_manifest_sha256": "7ddc11f3755fad991ac7db76cc5759b304bdae808c009cd59a2a34a780ee2cc1",
-  "canonical_checkpoint_database_identity_sha256": "3fb25ec68dfddfb224e7c04420c5e0d2a98f61a9656f076026c062cc018d8d55",
+  "canonical_construction_manifest_sha256": "7169a153fee058e1e4b113fb937f6fb156a4584fc4c79cca721f1c6d6328a496",
+  "canonical_checkpoint_database_identity_sha256": "77375a9f2f526b6ab15569ad96ba79cc413f1663524ba4762e7a2a80e840cea8",
   "wallet_checkpoint_database_identity_sha256": "a82ae771294f525f4215ab5f4f954bafcf299a946c0488cca160687074566fd3",
-  "payload_file_count": 55,
-  "payload_byte_length": 387795,
-  "payload_sha256": "0caa2c7a88fe492b666506bb3e8d3432a965f394c231bceb4b3c7fde7e96cf0e",
+  "payload_file_count": 56,
+  "payload_byte_length": 403413,
+  "payload_sha256": "76a0d99739d7ac0b5fa103a90507166d579707090ac5a9fc1e50a247ab3233dc",
   "payload_files": [
     {
       "path": "canonical.rocksdb/000008.sst",
-      "byte_length": 1572,
-      "sha256": "0978772a87268a262556a0184b7fa2359f01894f17b051845fa477f390ef8869"
+      "byte_length": 1595,
+      "sha256": "b0c1ec8f5a34d018ece5b532445380e9fc049073b08de5786fe81381fb4db152"
     },
     {
       "path": "canonical.rocksdb/000013.sst",
-      "byte_length": 1377,
-      "sha256": "adef25c40dc68fb9ec55a84e311df6e7ba6f32a67d465a528ebce5261672726d"
+      "byte_length": 1400,
+      "sha256": "6bde26be33e96e5904bfb111c1ea95896975ba341fd82abb739ee5e7d9253e72"
     },
     {
       "path": "canonical.rocksdb/000014.sst",
-      "byte_length": 1713,
-      "sha256": "f72a429a19424ef81fa08893b66d372efe4373ba90514844b38427cec50ace10"
+      "byte_length": 1736,
+      "sha256": "60d8925a085cbfe239ed27e832b36d6d64fdb8382f22bc9f06b3051295112a0c"
     },
     {
       "path": "canonical.rocksdb/000015.sst",
-      "byte_length": 2415,
-      "sha256": "c257923c26dad59fe2964a7b9a85e9d8fadef0c015789d24852f1725c8ffe4ef"
+      "byte_length": 2438,
+      "sha256": "c51440c9be9c600fb459227c4fc5d27163bc3bd0681f6d82c3996cdbd97467ab"
     },
     {
       "path": "canonical.rocksdb/000016.sst",
-      "byte_length": 1579,
-      "sha256": "9bca81e4878e9dbf1e8391be18589d5363940496401c10ef0701600d2cdc096d"
+      "byte_length": 1602,
+      "sha256": "6fc9117c446abfee82faaf510dca313a54898f62efd1036f1b8cab35d30f5d59"
     },
     {
       "path": "canonical.rocksdb/000017.sst",
-      "byte_length": 1855,
-      "sha256": "19e60d15d0f91224d817be669fb84372026d8796c5e344d960fd4a4811abef4d"
+      "byte_length": 1878,
+      "sha256": "5972528990e8f3f0ba76fe7d84d99a9c1627bcf83ea15ccd209347dbff1b50f6"
     },
     {
       "path": "canonical.rocksdb/000018.sst",
-      "byte_length": 1800,
-      "sha256": "231809ac62657f84c7390f5035967589972d5d11c7051db271a655e4f9c58c3d"
+      "byte_length": 1823,
+      "sha256": "9484d751f03784674dc41086b86cc44863189699f7978c15b01b38e231c4792c"
     },
     {
       "path": "canonical.rocksdb/000020.sst",
       "byte_length": 1372,
-      "sha256": "d974519553393d8cae218fec48b521b96ec22fc0a365d282c02d347f6364540a"
+      "sha256": "fb2f0ea0f4aa8b474a8d05dcfde00c7337b878601a2f2552255941cd4edcbb01"
     },
     {
       "path": "canonical.rocksdb/000027.sst",
-      "byte_length": 2030,
-      "sha256": "001cc99d8cb21ef56d4eed439987681c2c3abfd04adf7003b79586b6430cae14"
+      "byte_length": 2052,
+      "sha256": "b56265c06df5fb09e4f6f83df9c0f3aa9fe564d9d787bd2cae68afc438c2f841"
     },
     {
       "path": "canonical.rocksdb/000028.sst",
-      "byte_length": 1335,
-      "sha256": "7c18b0266c2d5080f6736eb6c867016148d71be62ab03988e4dab53212fac072"
+      "byte_length": 1358,
+      "sha256": "5abc93a107530217b83da0295e0aaae31d53c7b2dc1858d6458cb178ddb39207"
     },
     {
       "path": "canonical.rocksdb/000029.sst",
-      "byte_length": 1704,
-      "sha256": "4117efbe1bc7b2d49b179d9617fa4b0b12638965e01f17d29b02167c9065cc47"
+      "byte_length": 1727,
+      "sha256": "f87e7cff8dc42d1e42e3411ae0559987ab52206d4b477b234746e5ca4f8df806"
     },
     {
       "path": "canonical.rocksdb/000030.sst",
-      "byte_length": 1900,
-      "sha256": "95857ec5980224d6499c2ca1cd51322486d5ba25fb718ba79e43facff567ff01"
+      "byte_length": 1923,
+      "sha256": "fccc7390c9e3184ce249e52c7b08aaa6a9f4dd3f65c313a7c8e846fa22706034"
     },
     {
       "path": "canonical.rocksdb/000031.sst",
-      "byte_length": 2249,
-      "sha256": "dc673e317d9a7e42b4b593b05b1a6c7272ac18fb15ac96ddbc6e6a44f321c2cd"
+      "byte_length": 2272,
+      "sha256": "3a0ac07daba427bb202109b4ce710b43a2d72679162291d2f64a0135b2adb10a"
     },
     {
       "path": "canonical.rocksdb/000032.sst",
-      "byte_length": 1570,
-      "sha256": "af5bc0fc3f56fe6ec8d21a7743b70180247efd0de3aa9d3416216e7e21abbde7"
+      "byte_length": 1593,
+      "sha256": "fb49aa000af71873370087a0701394912d019a7b8b919af6028a8f692f784c57"
     },
     {
       "path": "canonical.rocksdb/000033.sst",
-      "byte_length": 1716,
-      "sha256": "09dab685df1eb5ccaebd20ac23e95ab9ba0c383314a4a3bfc974195944f216cf"
+      "byte_length": 1637,
+      "sha256": "040c54a818608e9501817646cdb39376ca592b38aca7c36f461c9a483411f36f"
     },
     {
       "path": "canonical.rocksdb/000034.sst",
-      "byte_length": 1756,
-      "sha256": "8802ed0a01c5bf958043f596c25dad52f7805dacbd62fe5668949b4298bb3a9b"
+      "byte_length": 1467,
+      "sha256": "eac59454d08bea618d1a3dcbc11797c7b43d968fe0c849125817ed6687368a1d"
     },
     {
       "path": "canonical.rocksdb/000035.sst",
-      "byte_length": 1543,
-      "sha256": "12b4e0f0a3cf240a06771899cb6beda7fbe5527a05af6588a8aabd2b705be5f6"
+      "byte_length": 1779,
+      "sha256": "1e2c0a76ff185b851b6cc6ed08758d68cf9e7bf82ce0d8d168332b891bd863b3"
     },
     {
       "path": "canonical.rocksdb/000036.sst",
-      "byte_length": 1646,
-      "sha256": "a8ae5ae73cd30a6dbf6dc3805a6b15126a91c8648a0378611c60fa7fbbd840c5"
+      "byte_length": 1566,
+      "sha256": "0c1f1ed7938a2b686fed8da145b335396cff670b9f8ab9e4ce76a1b891a7f445"
     },
     {
       "path": "canonical.rocksdb/000037.sst",
-      "byte_length": 1382,
-      "sha256": "d4d75d872f7e1c28f17f10256143953de4401c21d98e5fdc59108583c5a2d8f0"
+      "byte_length": 1669,
+      "sha256": "9781842cb211bd070832df929fd90b68781aec336e18a8d2d5d944d6fca66d48"
     },
     {
       "path": "canonical.rocksdb/000038.sst",
-      "byte_length": 1906,
-      "sha256": "d4462f5403bf8d092788a1bdfd6f8865e7e2b24a5d06761c5db5b8dd241bac5d"
+      "byte_length": 1405,
+      "sha256": "b3de375af6f9e9a22d76a1731e58ed44ed39f8f97d6267386a724e8ece33b7bb"
     },
     {
       "path": "canonical.rocksdb/000039.sst",
-      "byte_length": 1303,
-      "sha256": "f0c0fc745715af500c0a3a6c2acd48315914eff377df05ebf10f58753a9b6b68"
+      "byte_length": 1935,
+      "sha256": "c14e82dcb504c006c57c1c3371e2c9d3b1ba8cb2608fbb5075cbc931b5864464"
     },
     {
-      "path": "canonical.rocksdb/000045.sst",
-      "byte_length": 1396,
-      "sha256": "5c128f2630c0e61674097854e03f45b7ea1071e6aec162d869086ca1e4c41935"
+      "path": "canonical.rocksdb/000040.sst",
+      "byte_length": 1326,
+      "sha256": "887c8fc121287a5965bf99d0211a54062352ad4828f555d973b58ca6ebba56bb"
     },
     {
       "path": "canonical.rocksdb/000046.sst",
-      "byte_length": 1469,
-      "sha256": "426578922f1294c410c1b2b4772b565d58e5079f51758a9bd82d7945b690dde5"
+      "byte_length": 1396,
+      "sha256": "1251e35be2a4381050565ea6d2837abfe3a1568f4addae730dd508f025179841"
     },
     {
-      "path": "canonical.rocksdb/000049.log",
+      "path": "canonical.rocksdb/000047.sst",
+      "byte_length": 1469,
+      "sha256": "759bbd799bdd94b0cf8a792cf4431a0dfddfa839dec526de9cb55945b33688d1"
+    },
+    {
+      "path": "canonical.rocksdb/000050.log",
       "byte_length": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     {
       "path": "canonical.rocksdb/CURRENT",
       "byte_length": 16,
-      "sha256": "e5504e0e769066f3af303964f1e52ede3d456dfdfba9e7bdd6f690a5b162399c"
+      "sha256": "b90a08300a15e588656f13df8249da9e234f2f6dd527e55fb987ef0e7620b11f"
     },
     {
       "path": "canonical.rocksdb/IDENTITY",
       "byte_length": 36,
-      "sha256": "3fb25ec68dfddfb224e7c04420c5e0d2a98f61a9656f076026c062cc018d8d55"
+      "sha256": "77375a9f2f526b6ab15569ad96ba79cc413f1663524ba4762e7a2a80e840cea8"
     },
     {
       "path": "canonical.rocksdb/LOCK",
@@ -148,29 +153,29 @@
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     {
-      "path": "canonical.rocksdb/MANIFEST-000050",
-      "byte_length": 3526,
-      "sha256": "d78fa72b0023adc5cde412be8ffb589bef1754c206b42727ac3af25698887feb"
+      "path": "canonical.rocksdb/MANIFEST-000051",
+      "byte_length": 4003,
+      "sha256": "39e8c94e9d9352292ee7df2dac8771a4be536282b2b08a63c886a47df53b8ebd"
     },
     {
-      "path": "canonical.rocksdb/OPTIONS-000043",
-      "byte_length": 99060,
-      "sha256": "331908eb6466f286fd15851c8517f101b8f33431a35b76e02f65124baaffcaa1"
+      "path": "canonical.rocksdb/OPTIONS-000044",
+      "byte_length": 105609,
+      "sha256": "6114c8e15f982fccde89a0f8b2e72ea577e291e0cc6516ebd1f2db0ea2c0a448"
     },
     {
-      "path": "canonical.rocksdb/OPTIONS-000052",
-      "byte_length": 99060,
-      "sha256": "331908eb6466f286fd15851c8517f101b8f33431a35b76e02f65124baaffcaa1"
+      "path": "canonical.rocksdb/OPTIONS-000053",
+      "byte_length": 105609,
+      "sha256": "6114c8e15f982fccde89a0f8b2e72ea577e291e0cc6516ebd1f2db0ea2c0a448"
     },
     {
       "path": "canonical.rocksdb/canonical-construction-manifest.v1.json",
-      "byte_length": 13279,
-      "sha256": "38b73dc67a553bfa79ad45d14a042576cd3420e42eb09e43a4c8105fef03c80c"
+      "byte_length": 13537,
+      "sha256": "80e49ea5c30d292ef3a4ad59a42d36eca52d72c7225ea5304884c38c7ff402b9"
     },
     {
       "path": "canonical.rocksdb/segments-manifest.json",
-      "byte_length": 2567,
-      "sha256": "8ac1f545cb59ac1333aaf73c9a9775b8f59a6f66b54dbcbe3ab045fa7e8128e7"
+      "byte_length": 2522,
+      "sha256": "3b1391849d70375d5f759119b182eab66e187861553749f96b5b2225e04cd9dd"
     },
     {
       "path": "canonical.rocksdb/segments/raw_block/0000004096-0000004096.zsblkb01",
@@ -195,7 +200,7 @@
     {
       "path": "state-bundle.json",
       "byte_length": 4739,
-      "sha256": "4f702c6cfd5a22e652d3816484619e6982d5f84ba12da0ad7862f4904819ef41"
+      "sha256": "0a436dd6c9ff7c65b5df5ba751e17fe2b0c064255ddcbbbf6a21707b338f09a4"
     },
     {
       "path": "wallet.rocksdb/000008.sst",

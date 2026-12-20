@@ -19,6 +19,11 @@ use crate::{
     schema_admission::{AdmissionRole, AdmittedSchema},
 };
 
+type ObservedSegmentSlices<'a> = (
+    &'a [SettledSegmentIndexEntry],
+    &'a [crate::settled_raw_block_segment::RawBlockSegmentIdentity],
+);
+
 use super::{
     CanonicalEventFence, CanonicalEventHistoryRequest, CanonicalRetainedEvent,
     CanonicalSequenceCheckpoint, CanonicalStoreBuildState, CanonicalStoreError,
@@ -108,6 +113,8 @@ pub struct RocksDbCanonicalSecondary {
     pub(super) replay_tail: AuthenticatedReplayTail,
     read_caches: Box<SecondaryReadCaches>,
     pub(super) sealed_segments: Vec<SettledSegmentIndexEntry>,
+    pub(super) sealed_raw_block_segments:
+        Vec<crate::settled_raw_block_segment::RawBlockSegmentIdentity>,
     sealed_segment_ends: Arc<[BlockId]>,
     /// Stamp of the segments manifest last checked against the index. A
     /// catch-up parses the manifest again only when its stamp changes.
@@ -286,29 +293,56 @@ impl RocksDbCanonicalSecondary {
         let reorg_policy = opened_control.effective_reorg_policy();
         admission.mark(AdmissionPhase::Control);
         let sealed_segments = store_access::read_all_settled_segment_entries(&bounded_open.db)?;
-        witness.require_indexed(&primary_path, &sealed_segments)?;
+        let sealed_raw_block_segments =
+            store_access::read_unlinked_settled_raw_block_entries(&bounded_open.db)?;
+        witness.require_indexed(&primary_path, &sealed_segments, &sealed_raw_block_segments)?;
+        let _network = super::settled_segments::layout::validate_contiguous_raw_block_entries(
+            &sealed_raw_block_segments,
+            sealed_segments.first().map(|entry| entry.start_height),
+            sealed_segments.last().map(|entry| entry.end_block),
+        )?;
         let expected_modules = store_access::segment_modules_for_stored_set(stored_set);
         for entry in &sealed_segments {
-            if entry.modules != expected_modules {
+            if entry.has_supplement != expected_modules.supplement {
                 return Err(CanonicalStoreError::SettledSegment {
                     reason: format!(
-                        "settled segment {}-{} modules {:?} do not match admitted modules {:?}",
+                        "settled segment {}-{} supplement flag {} does not match admitted modules {:?}",
                         entry.start_height.value(),
                         entry.end_block.height.value(),
-                        entry.modules,
+                        entry.has_supplement,
                         expected_modules
                     ),
                 });
             }
         }
-        let segment_cache =
-            SettledSegmentReaderCache::with_admitted_corpus(&primary_path, &sealed_segments)?;
+        if expected_modules.raw_bodies
+            && !sealed_segments.is_empty()
+            && sealed_raw_block_segments.is_empty()
+        {
+            return Err(CanonicalStoreError::SettledSegment {
+                reason:
+                    "raw_bodies enabled on stored set but settled_raw_block_segment_index is empty"
+                        .to_owned(),
+            });
+        }
+        if !expected_modules.raw_bodies && !sealed_raw_block_segments.is_empty() {
+            return Err(CanonicalStoreError::SettledSegment {
+                reason: "raw_bodies disabled on stored set but settled_raw_block_segment_index is non-empty"
+                    .to_owned(),
+            });
+        }
+        let segment_cache = SettledSegmentReaderCache::with_admitted_corpus(
+            &primary_path,
+            &sealed_segments,
+            &sealed_raw_block_segments,
+        )?;
         segment_cache.replace_payload_vouchers(recorded_payload_vouchers(segment_cache.root_dir()));
         admission.mark(AdmissionPhase::SettledSegments);
         let ctx = SegmentStoreContext {
             db: &bounded_open.db,
             segment_cache: Some(&segment_cache),
             sealed_segments: Some(&sealed_segments),
+            sealed_raw_block_segments: Some(&sealed_raw_block_segments),
         };
         let replay_tail = validate_ready_publication(
             ctx,
@@ -359,6 +393,7 @@ impl RocksDbCanonicalSecondary {
             }),
             sealed_segment_ends: segment_ends(&sealed_segments),
             sealed_segments,
+            sealed_raw_block_segments,
             witnessed_manifest: witness.stamp(),
         };
         Ok((secondary, admission))
@@ -686,17 +721,15 @@ impl RocksDbCanonicalSecondary {
         let ready_changed = ready_evidence != self.ready_evidence;
         self.validate_catch_up_identity(&opened_control, &ready_evidence, ready_changed)?;
         self.validate_catch_up_sequence(&ready_evidence, ready_changed)?;
-        let updated_sealed_segments =
+        let updated_sealed =
             self.sync_settled_segments_on_catch_up(&ready_evidence, witness.as_ref())?;
-        let corpus_growth = self.open_new_settled_segments(updated_sealed_segments.as_deref())?;
+        let corpus_growth = self.open_new_settled_segments(updated_sealed.as_ref())?;
         let activation_schedule =
             read_admitted_schedule(&self.bounded_open.db, self.primary_path(), &opened_control)?;
         // Unchanged READY evidence is still explained by the tail this reader
         // already authenticated; otherwise re-derive only what changed.
         let change = if ready_changed {
-            match self
-                .authenticate_catch_up_tail(&ready_evidence, updated_sealed_segments.as_deref())
-            {
+            match self.authenticate_catch_up_tail(&ready_evidence, updated_sealed.as_ref()) {
                 Ok(true) => ReadyViewChange::Appended,
                 Ok(false) => ReadyViewChange::Rederived,
                 Err(CanonicalStoreError::MissingLiveTailReplay { height })
@@ -721,10 +754,11 @@ impl RocksDbCanonicalSecondary {
             self.witnessed_manifest = witness.stamp();
         }
         let grew = corpus_growth.is_some();
-        if let Some((entries, growth)) = updated_sealed_segments.zip(corpus_growth) {
+        if let Some(((entries, raw_entries), growth)) = updated_sealed.zip(corpus_growth) {
             self.read_caches.settled.admit_corpus_growth(growth, role);
             self.sealed_segment_ends = segment_ends(&entries);
             self.sealed_segments = entries;
+            self.sealed_raw_block_segments = raw_entries;
         }
         self.refresh_payload_vouchers(grew);
         self.activation_schedule = activation_schedule;
@@ -753,12 +787,23 @@ impl RocksDbCanonicalSecondary {
     fn authenticate_catch_up_tail(
         &mut self,
         ready_evidence: &CanonicalStoreReadyEvidence,
-        updated_sealed_segments: Option<&[SettledSegmentIndexEntry]>,
+        updated_sealed: Option<&(
+            Vec<SettledSegmentIndexEntry>,
+            Vec<crate::settled_raw_block_segment::RawBlockSegmentIdentity>,
+        )>,
     ) -> Result<bool, CanonicalStoreError> {
+        let (entries, raw_entries) = match updated_sealed {
+            Some((entries, raw_entries)) => (entries.as_slice(), raw_entries.as_slice()),
+            None => (
+                self.sealed_segments.as_slice(),
+                self.sealed_raw_block_segments.as_slice(),
+            ),
+        };
         let ctx = SegmentStoreContext {
             db: &self.bounded_open.db,
             segment_cache: Some(&self.read_caches.settled),
-            sealed_segments: Some(updated_sealed_segments.unwrap_or(&self.sealed_segments)),
+            sealed_segments: Some(entries),
+            sealed_raw_block_segments: Some(raw_entries),
         };
         follow_ready_replay_tail(
             ctx,
@@ -794,19 +839,23 @@ impl RocksDbCanonicalSecondary {
     /// share and must not insert a pin the counted corpus contradicts.
     fn open_new_settled_segments(
         &self,
-        updated: Option<&[SettledSegmentIndexEntry]>,
+        updated: Option<&(
+            Vec<SettledSegmentIndexEntry>,
+            Vec<crate::settled_raw_block_segment::RawBlockSegmentIdentity>,
+        )>,
     ) -> Result<
         Option<super::settled_segments::page_cache::SettledSegmentPageCache>,
         CanonicalStoreError,
     > {
-        let Some(new_entries) = updated.map(|entries| &entries[self.sealed_segments.len()..])
-        else {
+        let Some((entries, raw_entries)) = updated else {
             return Ok(None);
         };
+        let new_entries = &entries[self.sealed_segments.len()..];
+        let new_raw_entries = &raw_entries[self.sealed_raw_block_segments.len()..];
         let growth = self
             .read_caches
             .settled
-            .prepare_corpus_growth(new_entries)?;
+            .prepare_corpus_growth(new_entries, new_raw_entries)?;
         for entry in new_entries {
             store_access::open_replay_segment_readers(
                 &self.bounded_open.db,
@@ -880,30 +929,77 @@ impl RocksDbCanonicalSecondary {
     fn require_witnessed_strides_indexed(
         &self,
         witness: &SealedStrideWitness,
-        read: Result<Option<&[SettledSegmentIndexEntry]>, &CanonicalStoreError>,
+        read: Result<Option<ObservedSegmentSlices<'_>>, &CanonicalStoreError>,
     ) -> Result<(), CanonicalStoreError> {
-        let Ok(entries) = read else {
-            return store_access::read_unlinked_settled_segment_entries(&self.bounded_open.db)
-                .map_or(Ok(()), |rows| {
-                    witness.require_indexed(self.primary_path(), &rows)
-                });
+        let Ok(observed) = read else {
+            let core_rows =
+                store_access::read_unlinked_settled_segment_entries(&self.bounded_open.db)
+                    .unwrap_or_default();
+            let raw_rows =
+                store_access::read_unlinked_settled_raw_block_entries(&self.bounded_open.db)
+                    .unwrap_or_default();
+            return witness.require_indexed(self.primary_path(), &core_rows, &raw_rows);
         };
-        witness.require_indexed(
-            self.primary_path(),
-            entries.unwrap_or(&self.sealed_segments),
-        )
+        let (entries, raw_entries) = observed.unwrap_or((
+            self.sealed_segments.as_slice(),
+            self.sealed_raw_block_segments.as_slice(),
+        ));
+        witness.require_indexed(self.primary_path(), entries, raw_entries)
     }
 
+    fn read_settled_raw_block_segments_on_catch_up(
+        &self,
+        entries: &[SettledSegmentIndexEntry],
+    ) -> Result<Vec<crate::settled_raw_block_segment::RawBlockSegmentIdentity>, CanonicalStoreError>
+    {
+        match store_access::read_settled_raw_block_entries_after(
+            &self.bounded_open.db,
+            &self.sealed_raw_block_segments,
+        )? {
+            Some(added) if added.is_empty() => Ok(self.sealed_raw_block_segments.clone()),
+            Some(added) => {
+                Ok([self.sealed_raw_block_segments.as_slice(), added.as_slice()].concat())
+            }
+            None => store_access::read_all_settled_raw_block_entries(
+                &self.bounded_open.db,
+                entries.first().map(|entry| entry.start_height),
+                entries.last().map(|entry| entry.end_block),
+            ),
+        }
+    }
+
+    #[allow(
+        clippy::type_complexity,
+        reason = "internal helper returns updated core and raw-block segment lists together"
+    )]
     fn sync_settled_segments_on_catch_up(
         &self,
         ready_evidence: &CanonicalStoreReadyEvidence,
         witness: Option<&SealedStrideWitness>,
-    ) -> Result<Option<Vec<SettledSegmentIndexEntry>>, CanonicalStoreError> {
-        let read = self.read_settled_segments_on_catch_up();
+    ) -> Result<
+        Option<(
+            Vec<SettledSegmentIndexEntry>,
+            Vec<crate::settled_raw_block_segment::RawBlockSegmentIdentity>,
+        )>,
+        CanonicalStoreError,
+    > {
+        let read = self
+            .read_settled_segments_on_catch_up()
+            .and_then(|maybe_entries| {
+                let Some(entries) = maybe_entries else {
+                    return Ok(None);
+                };
+                let raw_entries = self.read_settled_raw_block_segments_on_catch_up(&entries)?;
+                Ok(Some((entries, raw_entries)))
+            });
         if let Some(witness) = witness {
-            self.require_witnessed_strides_indexed(witness, read.as_ref().map(Option::as_deref))?;
+            self.require_witnessed_strides_indexed(
+                witness,
+                read.as_ref()
+                    .map(|opt| opt.as_ref().map(|(e, r)| (e.as_slice(), r.as_slice()))),
+            )?;
         }
-        let Some(entries) = read? else {
+        let Some((entries, raw_entries)) = read? else {
             self.check_settled_segments_against_ready(&self.sealed_segments, ready_evidence)?;
             return Ok(None);
         };
@@ -937,25 +1033,56 @@ impl RocksDbCanonicalSecondary {
                 "retained settled segment prefix mutated during secondary catch-up",
             ));
         }
-        if entries.len() == self.sealed_segments.len() {
+        if raw_entries.len() < self.sealed_raw_block_segments.len()
+            || !raw_entries.starts_with(&self.sealed_raw_block_segments)
+        {
+            return Err(CanonicalStoreError::admission(
+                self.primary_path(),
+                "retained raw block segment prefix mutated during secondary catch-up",
+            ));
+        }
+        if entries.len() == self.sealed_segments.len()
+            && raw_entries.len() == self.sealed_raw_block_segments.len()
+        {
             return Ok(None);
         }
+        self.validate_catch_up_segment_modules(&entries, &raw_entries)?;
+        Ok(Some((entries, raw_entries)))
+    }
+
+    fn validate_catch_up_segment_modules(
+        &self,
+        entries: &[SettledSegmentIndexEntry],
+        raw_entries: &[crate::settled_raw_block_segment::RawBlockSegmentIdentity],
+    ) -> Result<(), CanonicalStoreError> {
         let expected_modules = store_access::segment_modules_for_stored_set(self.stored_set);
         for entry in &entries[self.sealed_segments.len()..] {
-            if entry.modules != expected_modules {
+            if entry.has_supplement != expected_modules.supplement {
                 return Err(CanonicalStoreError::admission(
                     self.primary_path(),
                     format!(
-                        "newly settled segment {}-{} modules {:?} do not match admitted modules {:?}",
+                        "newly settled segment {}-{} supplement flag {} does not match admitted modules {:?}",
                         entry.start_height.value(),
                         entry.end_block.height.value(),
-                        entry.modules,
+                        entry.has_supplement,
                         expected_modules
                     ),
                 ));
             }
         }
-        Ok(Some(entries))
+        if expected_modules.raw_bodies && !entries.is_empty() && raw_entries.is_empty() {
+            return Err(CanonicalStoreError::admission(
+                self.primary_path(),
+                "raw_bodies enabled on stored set but settled_raw_block_segment_index is empty",
+            ));
+        }
+        if !expected_modules.raw_bodies && !raw_entries.is_empty() {
+            return Err(CanonicalStoreError::admission(
+                self.primary_path(),
+                "raw_bodies disabled on stored set but settled_raw_block_segment_index is non-empty",
+            ));
+        }
+        Ok(())
     }
 
     /// Returns the immutable canonical network.
@@ -1064,6 +1191,7 @@ impl RocksDbCanonicalSecondary {
             db: &self.bounded_open.db,
             segment_cache: Some(&self.read_caches.settled),
             sealed_segments: Some(&self.sealed_segments),
+            sealed_raw_block_segments: Some(&self.sealed_raw_block_segments),
         }
     }
 

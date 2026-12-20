@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 
 use zinder_core::BlockHeight;
 
+use crate::settled_raw_block_segment::RawBlockSegmentIdentity;
+
 use super::super::CanonicalStoreError;
 use super::{
     SettledSegmentsError, VerifiedDir,
@@ -23,7 +25,7 @@ use super::{
         SettledSegmentIndexEntry, SettledSegmentKind, parse_segment_filename,
         read_segments_manifest,
     },
-    store_access::find_sealed_segment_in_slice,
+    store_access::{find_sealed_raw_block_segment_in_slice, find_sealed_segment_in_slice},
     verification_record::{FileStamp, regular_file_stamp},
 };
 
@@ -81,11 +83,12 @@ impl SealedStrideWitness {
         self.stamp
     }
 
-    /// Requires `entries` to start with every stride the manifest recorded.
+    /// Requires `entries` and `raw_block_entries` to start with every stride the manifest recorded.
     pub(in crate::canonical_store) fn require_indexed(
         &self,
         store_root: &Path,
         entries: &[SettledSegmentIndexEntry],
+        raw_block_entries: &[RawBlockSegmentIdentity],
     ) -> Result<(), CanonicalStoreError> {
         let Some(manifest) = &self.manifest else {
             return Ok(());
@@ -123,6 +126,39 @@ impl SealedStrideWitness {
                 Some(_) => {}
             }
         }
+        for (position, witnessed) in manifest.raw_block_entries.iter().enumerate() {
+            match raw_block_entries.get(position) {
+                None => {
+                    return Err(not_indexed(
+                        store_root.join(SEGMENTS_MANIFEST_FILE_NAME),
+                        witnessed.start_height,
+                        witnessed.end_block.height,
+                        entries,
+                    ));
+                }
+                Some(entry)
+                    if entry.start_height != witnessed.start_height
+                        || entry.end_block.height != witnessed.end_block.height =>
+                {
+                    return Err(not_indexed(
+                        store_root.join(SEGMENTS_MANIFEST_FILE_NAME),
+                        witnessed.start_height,
+                        witnessed.end_block.height,
+                        entries,
+                    ));
+                }
+                Some(entry) if entry != witnessed => {
+                    return Err(CanonicalStoreError::SettledSegment {
+                        reason: format!(
+                            "segments manifest raw block stride {}..={} disagrees with settled_raw_block_segment_index at the same heights",
+                            witnessed.start_height.value(),
+                            witnessed.end_block.height.value()
+                        ),
+                    });
+                }
+                Some(_) => {}
+            }
+        }
         Ok(())
     }
 }
@@ -151,7 +187,8 @@ fn read_manifest(store_root: &Path) -> Option<CanonicalSegmentsManifest> {
 }
 
 /// Requires every sealed segment file under `<store_root>/segments/` to
-/// belong to an entry of `entries` that enables its module.
+/// belong to an entry of `entries` (for `shielded`/`supplement`) or
+/// `raw_block_entries` (for `raw_block`).
 ///
 /// Only for a store no writer can change: a writer's promoted but
 /// uncommitted files are not yet indexed. Names that do not parse as a
@@ -159,6 +196,7 @@ fn read_manifest(store_root: &Path) -> Option<CanonicalSegmentsManifest> {
 pub(in crate::canonical_store) fn require_segment_files_indexed(
     store_root: &Path,
     entries: &[SettledSegmentIndexEntry],
+    raw_block_entries: &[RawBlockSegmentIdentity],
 ) -> Result<(), CanonicalStoreError> {
     let Some(segments) = VerifiedDir::open_existing_optional(store_root, &[SEGMENTS_DIR_NAME])?
     else {
@@ -177,7 +215,7 @@ pub(in crate::canonical_store) fn require_segment_files_indexed(
             let Ok((start, end)) = parse_segment_filename(kind, &name) else {
                 continue;
             };
-            if is_indexed(entries, kind, start, end)
+            if is_indexed(entries, raw_block_entries, kind, start, end)
                 || lowest
                     .as_ref()
                     .is_some_and(|(_, lowest_start, _)| *lowest_start <= start)
@@ -195,19 +233,28 @@ pub(in crate::canonical_store) fn require_segment_files_indexed(
 
 fn is_indexed(
     entries: &[SettledSegmentIndexEntry],
+    raw_block_entries: &[RawBlockSegmentIdentity],
     kind: SettledSegmentKind,
     start: BlockHeight,
     end: BlockHeight,
 ) -> bool {
-    find_sealed_segment_in_slice(entries, start).is_some_and(|entry| {
-        entry.start_height == start
-            && entry.end_block.height == end
-            && match kind {
-                SettledSegmentKind::Shielded => true,
-                SettledSegmentKind::Supplement => entry.modules.supplement,
-                SettledSegmentKind::RawBlock => entry.modules.raw_bodies,
-            }
-    })
+    match kind {
+        SettledSegmentKind::Shielded | SettledSegmentKind::Supplement => {
+            find_sealed_segment_in_slice(entries, start).is_some_and(|entry| {
+                entry.start_height == start
+                    && entry.end_block.height == end
+                    && match kind {
+                        SettledSegmentKind::Shielded => true,
+                        SettledSegmentKind::Supplement => entry.has_supplement,
+                        SettledSegmentKind::RawBlock => false,
+                    }
+            })
+        }
+        SettledSegmentKind::RawBlock => {
+            find_sealed_raw_block_segment_in_slice(raw_block_entries, start)
+                .is_some_and(|entry| entry.start_height == start && entry.end_block.height == end)
+        }
+    }
 }
 
 fn not_indexed(

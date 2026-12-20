@@ -53,6 +53,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+use crate::settled_raw_block_segment::RawBlockSegmentIdentity;
+
 use super::{
     SettledSegmentsError, VerifiedDir,
     cache::SettledSegmentReaderCache,
@@ -89,12 +91,19 @@ pub(crate) enum UnvouchedPayloads {
 fn verify_segment_admission(
     database_identity: &[u8],
     entries: &[SettledSegmentIndexEntry],
+    raw_block_entries: &[RawBlockSegmentIdentity],
     cache: &SettledSegmentReaderCache,
     unvouched: UnvouchedPayloads,
 ) -> Result<(SegmentScanPlan, Vec<StrideVerification>), SettledSegmentsError> {
     let (record, _) = SegmentVerificationRecord::read(cache.root_dir(), database_identity);
     let plan = SegmentScanPlan::from_record(record, entries, unvouched);
-    let outcomes = verify_pinned_segments_into_cache_with_plan(entries, false, cache, &plan)?;
+    let outcomes = verify_pinned_segments_into_cache_with_plan(
+        entries,
+        raw_block_entries,
+        false,
+        cache,
+        &plan,
+    )?;
     Ok((plan, outcomes))
 }
 
@@ -102,9 +111,17 @@ fn verify_segment_admission(
 pub(in crate::canonical_store) fn verify_probe_segments_into_cache(
     database_identity: &[u8],
     entries: &[SettledSegmentIndexEntry],
+    raw_block_entries: &[RawBlockSegmentIdentity],
     cache: &SettledSegmentReaderCache,
 ) -> Result<(), SettledSegmentsError> {
-    verify_segment_admission(database_identity, entries, cache, UnvouchedPayloads::Stream).map(drop)
+    verify_segment_admission(
+        database_identity,
+        entries,
+        raw_block_entries,
+        cache,
+        UnvouchedPayloads::Stream,
+    )
+    .map(drop)
 }
 
 /// Verifies the pinned segments under the cache's store root and records the
@@ -119,12 +136,13 @@ pub(in crate::canonical_store) fn verify_probe_segments_into_cache(
 pub(crate) fn verify_primary_segments_into_cache(
     database_identity: &[u8],
     entries: &[SettledSegmentIndexEntry],
+    raw_block_entries: &[RawBlockSegmentIdentity],
     cache: &Arc<SettledSegmentReaderCache>,
     unvouched: UnvouchedPayloads,
 ) -> Result<(PrimarySegmentAdmission, Option<DeferredPayloadScan>), SettledSegmentsError> {
     verify_primary_segments_with_record_io(
         database_identity,
-        entries,
+        (entries, raw_block_entries),
         cache,
         unvouched,
         RecordIo::FILESYSTEM,
@@ -151,11 +169,12 @@ impl RecordIo {
 
 pub(super) fn verify_primary_segments_with_record_io(
     database_identity: &[u8],
-    entries: &[SettledSegmentIndexEntry],
+    corpus: (&[SettledSegmentIndexEntry], &[RawBlockSegmentIdentity]),
     cache: &Arc<SettledSegmentReaderCache>,
     unvouched: UnvouchedPayloads,
     record_io: RecordIo,
 ) -> Result<(PrimarySegmentAdmission, Option<DeferredPayloadScan>), SettledSegmentsError> {
+    let (entries, raw_block_entries) = corpus;
     let root_dir = cache.root_dir();
     let scan_failed = payload_scan_failed(root_dir);
     if scan_failed {
@@ -168,6 +187,7 @@ pub(super) fn verify_primary_segments_with_record_io(
     let (plan, outcomes) = verify_segment_admission(
         database_identity,
         entries,
+        raw_block_entries,
         cache,
         if scan_failed {
             UnvouchedPayloads::Stream
@@ -360,11 +380,6 @@ impl StrideFileStamps {
     /// The stamp of the stride's shielded file, which comes first.
     pub(crate) fn shielded(&self) -> Option<FileStamp> {
         self.0.as_deref().and_then(<[FileStamp]>::first).copied()
-    }
-
-    /// Whether both stamp the same files. Missing stamps match nothing.
-    pub(crate) fn same_files(&self, other: &Self) -> bool {
-        self.0.is_some() && self == other
     }
 }
 
@@ -613,7 +628,6 @@ impl SegmentVerificationRecord {
                 StridePayloads::Deferred => deferred.push(DeferredStride {
                     entry: entry.clone(),
                     expected_prev_hash,
-                    stamps: outcome.stamps,
                 }),
             }
             expected_prev_hash = Some(entry.end_block.hash);

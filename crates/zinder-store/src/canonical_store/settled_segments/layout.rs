@@ -38,8 +38,7 @@ pub(crate) const CANONICAL_SEGMENTS_MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub(crate) const SETTLED_SEGMENT_INDEX_FORMAT_V1: u16 = 1;
 
 const INDEX_FLAG_SUPPLEMENT: u8 = 1 << 0;
-const INDEX_FLAG_RAW_BODIES: u8 = 1 << 1;
-const INDEX_KNOWN_FLAGS: u8 = INDEX_FLAG_SUPPLEMENT | INDEX_FLAG_RAW_BODIES;
+const INDEX_KNOWN_FLAGS: u8 = INDEX_FLAG_SUPPLEMENT;
 const MAX_SEGMENTS_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
 
 /// Kind of external settled segment file within `<store_root>/segments/`.
@@ -119,29 +118,21 @@ pub(crate) struct SettledSegmentModules {
     pub(crate) raw_bodies: bool,
 }
 
-impl SettledSegmentModules {
-    const fn to_flag_byte(self) -> u8 {
-        let mut flags = 0_u8;
-        if self.supplement {
-            flags |= INDEX_FLAG_SUPPLEMENT;
-        }
-        if self.raw_bodies {
-            flags |= INDEX_FLAG_RAW_BODIES;
-        }
-        flags
+fn core_flag_byte(has_supplement: bool) -> u8 {
+    if has_supplement {
+        INDEX_FLAG_SUPPLEMENT
+    } else {
+        0
     }
+}
 
-    fn from_flag_byte(flags: u8) -> Result<Self, SettledSegmentsError> {
-        if (flags & !INDEX_KNOWN_FLAGS) != 0 {
-            return Err(SettledSegmentsError::InvalidFormat(format!(
-                "settled segment index entry has unknown module flags {flags:#04x}"
-            )));
-        }
-        Ok(Self {
-            supplement: (flags & INDEX_FLAG_SUPPLEMENT) != 0,
-            raw_bodies: (flags & INDEX_FLAG_RAW_BODIES) != 0,
-        })
+fn parse_core_flag_byte(flags: u8) -> Result<bool, SettledSegmentsError> {
+    if (flags & !INDEX_KNOWN_FLAGS) != 0 {
+        return Err(SettledSegmentsError::InvalidFormat(format!(
+            "settled segment index entry has unknown module flags {flags:#04x}"
+        )));
     }
+    Ok((flags & INDEX_FLAG_SUPPLEMENT) != 0)
 }
 
 /// Returns `<store_root>/segments`.
@@ -216,21 +207,19 @@ pub(crate) fn segment_file_path(
     Ok(segment_dir_path(store_root, kind).join(filename))
 }
 
-/// Concrete external segment file paths for one [`SettledSegmentIndexEntry`].
+/// Concrete external core segment file paths for one [`SettledSegmentIndexEntry`].
 #[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SettledSegmentFilePaths {
     /// Always-present `ZSHRNG01` file path.
     pub(crate) shielded: PathBuf,
-    /// Present when `modules.supplement` is `true`.
+    /// Present when `has_supplement` is `true`.
     pub(crate) supplement: Option<PathBuf>,
-    /// Present when `modules.raw_bodies` is `true`.
-    pub(crate) raw_block: Option<PathBuf>,
 }
 
 #[cfg(test)]
 impl SettledSegmentFilePaths {
-    /// Resolves and validates external file paths for `entry` under `store_root`.
+    /// Resolves and validates external core file paths for `entry` under `store_root`.
     pub(crate) fn for_entry(
         store_root: &Path,
         entry: &SettledSegmentIndexEntry,
@@ -240,38 +229,30 @@ impl SettledSegmentFilePaths {
         let end = entry.end_block.height;
         let shielded = segment_file_path(store_root, SettledSegmentKind::Shielded, start, end)?;
         let supplement = entry
-            .modules
-            .supplement
+            .has_supplement
             .then(|| segment_file_path(store_root, SettledSegmentKind::Supplement, start, end))
-            .transpose()?;
-        let raw_block = entry
-            .modules
-            .raw_bodies
-            .then(|| segment_file_path(store_root, SettledSegmentKind::RawBlock, start, end))
             .transpose()?;
         Ok(Self {
             shielded,
             supplement,
-            raw_block,
         })
     }
 }
 
-/// Authenticated metadata and checkpoint pin for one aligned settled segment.
+/// Authenticated metadata and checkpoint pin for one aligned core (`ZSHRNG01` +
+/// optional `ZSTSUP01`) settled segment.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SettledSegmentIndexEntry {
     /// First block height covered by the segment (inclusive).
     pub(crate) start_height: BlockHeight,
     /// Last block covered by the segment (inclusive).
     pub(crate) end_block: BlockId,
-    /// Enabled optional segment modules (`supplement`, `raw_bodies`).
-    pub(crate) modules: SettledSegmentModules,
+    /// Whether an aligned `ZSTSUP01` supplement segment is present.
+    pub(crate) has_supplement: bool,
     /// Authenticated identity of the mandatory `ZSHRNG01` shielded file.
     pub(crate) shielded_identity: ShieldedSegmentIdentity,
     /// Authenticated identity of the optional `ZSTSUP01` supplement file.
     pub(crate) supplement_identity: Option<SupplementSegmentIdentity>,
-    /// Authenticated identity of the optional `ZSBLKB01` raw-block file.
-    pub(crate) raw_block_identity: Option<RawBlockSegmentIdentity>,
     /// Cumulative canonical-fact sequence checkpoint at `end_block`.
     pub(crate) end_sequence_checkpoint: CanonicalSequenceCheckpoint,
 }
@@ -289,7 +270,6 @@ impl SettledSegmentIndexEntry {
         let span_blocks = self.shielded_identity.block_count()?;
         self.validate_shielded_identity()?;
         self.validate_supplement_identity()?;
-        self.validate_raw_block_identity()?;
         self.validate_checkpoint(u64::from(span_blocks))?;
         Ok(())
     }
@@ -306,7 +286,7 @@ impl SettledSegmentIndexEntry {
     }
 
     fn validate_supplement_identity(&self) -> Result<(), SettledSegmentsError> {
-        match (self.modules.supplement, &self.supplement_identity) {
+        match (self.has_supplement, &self.supplement_identity) {
             (false, None) => Ok(()),
             (true, Some(sup_id)) => {
                 sup_id.block_count()?;
@@ -328,27 +308,6 @@ impl SettledSegmentIndexEntry {
         }
     }
 
-    fn validate_raw_block_identity(&self) -> Result<(), SettledSegmentsError> {
-        match (self.modules.raw_bodies, &self.raw_block_identity) {
-            (false, None) => Ok(()),
-            (true, Some(raw_id)) => {
-                raw_id.block_count()?;
-                if raw_id.network != self.shielded_identity.network
-                    || raw_id.start_height != self.start_height
-                    || raw_id.end_block != self.end_block
-                {
-                    return Err(SettledSegmentsError::ChainLinkage(
-                        "raw block segment identity does not match shielded span".to_owned(),
-                    ));
-                }
-                Ok(())
-            }
-            (true, None) | (false, Some(_)) => Err(SettledSegmentsError::InvalidFormat(
-                "raw_bodies module flag does not match raw_block_identity presence".to_owned(),
-            )),
-        }
-    }
-
     fn validate_checkpoint(&self, span_blocks: u64) -> Result<(), SettledSegmentsError> {
         let checkpoint = segment_catalog::CatalogSequenceCheckpoint {
             through: self.end_sequence_checkpoint.through(),
@@ -364,9 +323,9 @@ impl SettledSegmentIndexEntry {
     /// Encodes `self` into the strict `V1` big-endian binary representation.
     pub(crate) fn encode_v1(&self) -> Result<Vec<u8>, SettledSegmentsError> {
         self.validate()?;
-        let mut out = Vec::with_capacity(512);
+        let mut out = Vec::with_capacity(384);
         out.extend_from_slice(&SETTLED_SEGMENT_INDEX_FORMAT_V1.to_be_bytes());
-        out.push(self.modules.to_flag_byte());
+        out.push(core_flag_byte(self.has_supplement));
         out.push(0);
         encode_span(&mut out, self.start_height, self.end_block);
         let shielded = VersionedIdentityParts::from_shielded(&self.shielded_identity);
@@ -376,13 +335,6 @@ impl SettledSegmentIndexEntry {
                 out.push(1);
                 let parts = VersionedIdentityParts::from_supplement(sup_id);
                 encode_versioned_identity(&mut out, &parts);
-            }
-            None => out.push(0),
-        }
-        match &self.raw_block_identity {
-            Some(raw_id) => {
-                out.push(1);
-                encode_raw_block_identity(&mut out, raw_id);
             }
             None => out.push(0),
         }
@@ -411,7 +363,7 @@ impl SettledSegmentIndexEntry {
             )));
         }
         let flag_byte = cursor.read_u8("index.module_flags")?;
-        let modules = SettledSegmentModules::from_flag_byte(flag_byte)?;
+        let has_supplement = parse_core_flag_byte(flag_byte)?;
         let reserved = cursor.read_u8("index.reserved")?;
         if reserved != 0 {
             return Err(SettledSegmentsError::InvalidFormat(format!(
@@ -425,24 +377,112 @@ impl SettledSegmentIndexEntry {
         } else {
             None
         };
-        let raw_block_identity = if cursor.read_bool("index.has_raw_block")? {
-            Some(decode_raw_block_identity(&mut cursor)?)
-        } else {
-            None
-        };
         let end_sequence_checkpoint = decode_sequence_checkpoint(&mut cursor)?;
         cursor.finish("SettledSegmentIndexEntry")?;
-        let entry = Self {
+        Ok(Self {
             start_height,
             end_block,
-            modules,
+            has_supplement,
             shielded_identity,
             supplement_identity,
-            raw_block_identity,
             end_sequence_checkpoint,
-        };
-        Ok(entry)
+        })
     }
+}
+
+/// Encodes one decoupled `ZSBLKB01` [`RawBlockSegmentIdentity`] into the `V1`
+/// big-endian binary format stored in `settled_raw_block_segment_index`.
+pub(crate) fn encode_raw_block_index_entry_v1(
+    id: &RawBlockSegmentIdentity,
+) -> Result<Vec<u8>, SettledSegmentsError> {
+    let _ = id.block_count()?;
+    let mut out = Vec::with_capacity(160);
+    out.extend_from_slice(&SETTLED_SEGMENT_INDEX_FORMAT_V1.to_be_bytes());
+    encode_raw_block_identity(&mut out, id);
+    Ok(out)
+}
+
+/// Decodes and validates one `V1` `settled_raw_block_segment_index` record.
+pub(crate) fn decode_raw_block_index_entry_v1(
+    bytes: &[u8],
+) -> Result<RawBlockSegmentIdentity, SettledSegmentsError> {
+    let id = decode_raw_block_index_entry_v1_unvalidated(bytes)?;
+    let _ = id.block_count()?;
+    Ok(id)
+}
+
+/// Decodes one `V1` `settled_raw_block_segment_index` record without span validation.
+pub(crate) fn decode_raw_block_index_entry_v1_unvalidated(
+    bytes: &[u8],
+) -> Result<RawBlockSegmentIdentity, SettledSegmentsError> {
+    let mut cursor = ByteReader::new(bytes);
+    let version = cursor.read_u16_be("raw_index.format_version")?;
+    if version != SETTLED_SEGMENT_INDEX_FORMAT_V1 {
+        return Err(SettledSegmentsError::InvalidFormat(format!(
+            "unsupported raw block segment index format version {version}"
+        )));
+    }
+    let id = decode_raw_block_identity(&mut cursor)?;
+    cursor.finish("RawBlockSegmentIdentity")?;
+    Ok(id)
+}
+
+/// Validates contiguity, span integrity, shared network, and boundary alignment
+/// of decoupled `raw_block_entries` against the core catalog's `first_height`
+/// and `sealed_tip`.
+pub(crate) fn validate_contiguous_raw_block_entries(
+    entries: &[RawBlockSegmentIdentity],
+    first_height: Option<BlockHeight>,
+    sealed_tip: Option<BlockId>,
+) -> Result<Option<Network>, SettledSegmentsError> {
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let (Some(expected_first), Some(expected_tip)) = (first_height, sealed_tip) else {
+        return Err(SettledSegmentsError::ChainLinkage(
+            "raw_block_entries present without core settled segments".to_owned(),
+        ));
+    };
+    if entries[0].start_height != expected_first {
+        return Err(SettledSegmentsError::ChainLinkage(format!(
+            "raw_block_entries first height {} disagrees with core first height {}",
+            entries[0].start_height.value(),
+            expected_first.value()
+        )));
+    }
+    if let Some(last) = entries.last()
+        && last.end_block != expected_tip
+    {
+        return Err(SettledSegmentsError::ChainLinkage(
+            "raw_block_entries trailing end_block disagrees with sealed_tip".to_owned(),
+        ));
+    }
+    let mut prior: Option<&RawBlockSegmentIdentity> = None;
+    let mut expected_network: Option<Network> = None;
+    for entry in entries {
+        let _ = entry.block_count()?;
+        match expected_network {
+            Some(net) if net != entry.network => {
+                return Err(SettledSegmentsError::ChainLinkage(
+                    "raw block segment entries mix distinct networks".to_owned(),
+                ));
+            }
+            Some(_) => {}
+            None => expected_network = Some(entry.network),
+        }
+        if let Some(prev) = prior {
+            let expected_start = prev.end_block.height.value().checked_add(1);
+            if expected_start != Some(entry.start_height.value()) {
+                return Err(SettledSegmentsError::ChainLinkage(format!(
+                    "non-contiguous raw block segment entries: prev end {} next start {}",
+                    prev.end_block.height.value(),
+                    entry.start_height.value()
+                )));
+            }
+        }
+        prior = Some(entry);
+    }
+    Ok(expected_network)
 }
 
 /// Validates contiguity, span integrity, and shared network across `entries`.
@@ -512,15 +552,30 @@ pub(crate) struct CanonicalSegmentsManifest {
     pub(crate) network: Network,
     /// Last block pinned in `entries`, or `None` when zero segments are sealed.
     pub(crate) sealed_tip: Option<BlockId>,
-    /// Ordered, contiguous settled segment entries up through `sealed_tip`.
+    /// Ordered, contiguous core settled segment entries up through `sealed_tip`.
     pub(crate) entries: Vec<SettledSegmentIndexEntry>,
+    /// Optional ordered, contiguous `ZSBLKB01` raw-block segment entries covering
+    /// the exact same `[first_height ..= sealed_tip]` range when retained.
+    pub(crate) raw_block_entries: Vec<RawBlockSegmentIdentity>,
 }
 
 impl CanonicalSegmentsManifest {
-    /// Builds a validated manifest from contiguous `entries` and explicit `network`.
+    /// Builds a validated manifest from contiguous core `entries` and explicit `network`
+    /// with no raw-block entries.
+    #[cfg(test)]
     pub(crate) fn from_entries(
         network: Network,
         entries: Vec<SettledSegmentIndexEntry>,
+    ) -> Result<Self, SettledSegmentsError> {
+        Self::from_entries_with_raw_blocks(network, entries, Vec::new())
+    }
+
+    /// Builds a validated manifest from contiguous core `entries`, decoupled
+    /// `raw_block_entries`, and explicit `network`.
+    pub(crate) fn from_entries_with_raw_blocks(
+        network: Network,
+        entries: Vec<SettledSegmentIndexEntry>,
+        raw_block_entries: Vec<RawBlockSegmentIdentity>,
     ) -> Result<Self, SettledSegmentsError> {
         let sealed_tip = entries.last().map(|last| last.end_block);
         let manifest = Self {
@@ -528,12 +583,14 @@ impl CanonicalSegmentsManifest {
             network,
             sealed_tip,
             entries,
+            raw_block_entries,
         };
         manifest.validate()?;
         Ok(manifest)
     }
 
-    /// Validates schema version, network uniformity, contiguity, and `sealed_tip`.
+    /// Validates schema version, network uniformity, contiguity, raw-block coverage,
+    /// and `sealed_tip`.
     pub(crate) fn validate(&self) -> Result<(), SettledSegmentsError> {
         if self.schema_version != CANONICAL_SEGMENTS_MANIFEST_SCHEMA_VERSION {
             return Err(SettledSegmentsError::InvalidFormat(format!(
@@ -553,6 +610,18 @@ impl CanonicalSegmentsManifest {
         if self.sealed_tip != expected_tip {
             return Err(SettledSegmentsError::ChainLinkage(
                 "manifest sealed_tip disagrees with trailing entry end_block".to_owned(),
+            ));
+        }
+        let raw_net = validate_contiguous_raw_block_entries(
+            &self.raw_block_entries,
+            self.entries.first().map(|entry| entry.start_height),
+            self.sealed_tip,
+        )?;
+        if let Some(net) = raw_net
+            && net != self.network
+        {
+            return Err(SettledSegmentsError::ChainLinkage(
+                "manifest network disagrees with raw block segment entries".to_owned(),
             ));
         }
         Ok(())
@@ -837,6 +906,7 @@ struct ManifestJson {
     network: String,
     sealed_tip: Option<ManifestBlockIdJson>,
     entries: Vec<ManifestSegmentEntryJson>,
+    raw_block_entries: Vec<ManifestRawBlockIdentityJson>,
 }
 
 impl ManifestJson {
@@ -849,6 +919,11 @@ impl ManifestJson {
                 .entries
                 .iter()
                 .map(ManifestSegmentEntryJson::from_domain)
+                .collect(),
+            raw_block_entries: manifest
+                .raw_block_entries
+                .iter()
+                .map(ManifestRawBlockIdentityJson::from_domain)
                 .collect(),
         }
     }
@@ -864,11 +939,17 @@ impl ManifestJson {
             .into_iter()
             .map(ManifestSegmentEntryJson::into_domain)
             .collect::<Result<Vec<_>, _>>()?;
+        let raw_block_entries = self
+            .raw_block_entries
+            .into_iter()
+            .map(ManifestRawBlockIdentityJson::into_domain)
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(CanonicalSegmentsManifest {
             schema_version: self.schema_version,
             network,
             sealed_tip,
             entries,
+            raw_block_entries,
         })
     }
 }
@@ -898,7 +979,6 @@ impl ManifestBlockIdJson {
 #[serde(deny_unknown_fields)]
 struct ManifestModulesJson {
     supplement: bool,
-    raw_bodies: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -1045,7 +1125,6 @@ struct ManifestSegmentEntryJson {
     modules: ManifestModulesJson,
     shielded_identity: ManifestVersionedIdentityJson,
     supplement_identity: Option<ManifestVersionedIdentityJson>,
-    raw_block_identity: Option<ManifestRawBlockIdentityJson>,
     end_sequence_checkpoint: ManifestSequenceCheckpointJson,
 }
 
@@ -1056,18 +1135,13 @@ impl ManifestSegmentEntryJson {
             start_height: entry.start_height.value(),
             end_block: ManifestBlockIdJson::from_domain(entry.end_block),
             modules: ManifestModulesJson {
-                supplement: entry.modules.supplement,
-                raw_bodies: entry.modules.raw_bodies,
+                supplement: entry.has_supplement,
             },
             shielded_identity: ManifestVersionedIdentityJson::from_parts(&shielded),
             supplement_identity: entry.supplement_identity.as_ref().map(|sup| {
                 let parts = VersionedIdentityParts::from_supplement(sup);
                 ManifestVersionedIdentityJson::from_parts(&parts)
             }),
-            raw_block_identity: entry
-                .raw_block_identity
-                .as_ref()
-                .map(ManifestRawBlockIdentityJson::from_domain),
             end_sequence_checkpoint: ManifestSequenceCheckpointJson::from_domain(
                 entry.end_sequence_checkpoint,
             ),
@@ -1087,16 +1161,9 @@ impl ManifestSegmentEntryJson {
         Ok(SettledSegmentIndexEntry {
             start_height: BlockHeight::new(self.start_height),
             end_block: self.end_block.into_domain()?,
-            modules: SettledSegmentModules {
-                supplement: self.modules.supplement,
-                raw_bodies: self.modules.raw_bodies,
-            },
+            has_supplement: self.modules.supplement,
             shielded_identity,
             supplement_identity,
-            raw_block_identity: self
-                .raw_block_identity
-                .map(ManifestRawBlockIdentityJson::into_domain)
-                .transpose()?,
             end_sequence_checkpoint: self.end_sequence_checkpoint.into_domain()?,
         })
     }

@@ -59,7 +59,8 @@ under `<store_root>/segments/`:
 | `transaction_location` | `72`-byte location and serialized-transaction SHA-256 digest keyed by `32`-byte txid |
 | `live_tail_block` | Versioned `ZSLVTL01` (`V1`) record for unsealed heights `> sealed_tip`: pre-encoded `DEFAULT_RANGE` shielded wire payload, `PoolPresenceMask`, optional Tag-1/Tag-2 supplement, and optional `CanonicalBlockFacts` |
 | `live_tail_raw_block` | Split versioned `ZSLVRB01` (`V1`) full block bytes and per-tx slice descriptors/SHA-256 digests for unsealed heights `> sealed_tip` when `storage.raw_blob_policy = "all"` (`0` rows when `none`) |
-| `settled_segment_index` | `SettledSegmentIndexEntry` (`V1`) keyed by segment start height BE, pinning module flags (`supplement`, `raw_bodies`), external `ZSHRNG01`/`ZSTSUP01`/`ZSBLKB01` digests (`sha256`, `index_sha256`, optional `fs_verity_sha256`), and cumulative `end_sequence_checkpoint` |
+| `settled_segment_index` | `SettledSegmentIndexEntry` (`V1`) keyed by segment start height BE, pinning core `ZSHRNG01` and optional `ZSTSUP01` digests (`sha256`, `index_sha256`, optional `fs_verity_sha256`) and cumulative `end_sequence_checkpoint` |
+| `settled_raw_block_segment_index` | Decoupled `RawBlockSegmentIdentity` (`V1`) keyed by raw-block segment start height BE, pinning `ZSBLKB01` digests (`sha256`, `index_sha256`, optional `fs_verity_sha256`) when `storage.raw_blob_policy = "all"` (`0` rows when `none`) |
 | `tree_state_checkpoint` | Commitment tree frontier checkpoints (`V1`) stored at least every `100` blocks (`TREE_STATE_CHECKPOINT_STRIDE`) |
 | `subtree_root` | Completed shielded subtree roots per pool (`Sapling`, `Orchard`, `Ironwood`) |
 | `chain_epoch` | Retained chain epochs |
@@ -234,7 +235,7 @@ RocksDB applies these codecs per data column family:
 | `tree_state_checkpoint` | LZ4 | Zstandard level 3 | Partitioned hybrid Ribbon (`10` bits/key) + two-level index (top-level blocks pinned) |
 | `block_hash_index`, `transaction_location` | None | None | Partitioned hybrid Ribbon (`10` bits/key) + two-level index (top-level blocks pinned) |
 | `chain_epoch`, `chain_event` | LZ4 | LZ4 | Full-table Bloom (`10` bits/key) |
-| `block_header`, `subtree_root`, `live_tail_block`, `settled_segment_index`, `mempool_event` | LZ4 | LZ4 | None |
+| `block_header`, `subtree_root`, `live_tail_block`, `settled_segment_index`, `settled_raw_block_segment_index`, `mempool_event` | LZ4 | LZ4 | None |
 
 A control record binds the store to its network, raw-blob retention
 (`none` or `all`), reorg window,
@@ -332,20 +333,29 @@ provide the pool roots, or answer for a different block at that height.
 
 ### External settled segments and cache
 
-Pure sans-I/O segment codecs, `ByteRange` interval planners, page-level
+Pure sans-I/O segment codecs, deterministic pre-compression stride splitters
+(`zinder_segments::splitter`), `ByteRange` interval planners, page-level
 SHA-256 authenticators, and the portable `SegmentCatalog` reside in
 `zinder-segments` (with `zstd` gated behind a host feature so `ZSHRNG01`,
-`ZSBLKB01`, `SegmentCatalog`, and `ZSTSUP01` index planning compile on
+`ZSBLKB01`, `SegmentCatalog`, `splitter`, and `ZSTSUP01` index planning compile on
 `wasm32-unknown-unknown` without C dependencies or `fs-verity`). `zinder-store`
-owns the RocksDB `settled_segment_index`, file descriptor management, `pread`
-I/O, Linux `fs-verity`, and `SettledSegmentReaderCache`.
+owns the RocksDB `settled_segment_index` and `settled_raw_block_segment_index`
+column families, file descriptor management, `pread` I/O, Linux `fs-verity`,
+and `SettledSegmentReaderCache`.
 
-Settled blocks (`height <= sealed_tip` aligned to `DEFAULT_SETTLED_SEGMENT_BLOCKS = 4,096`)
+Settled blocks (`height <= sealed_tip` snapped to the absolute
+`aligned_segment_end_height` grid with `DEFAULT_SETTLED_SEGMENT_BLOCKS = 4,096`)
 reside outside RocksDB as immutable, `fs-verity`-compatible files under
-`<store_root>/segments/` capped at `<= 256 MiB` (`DEFAULT_MAX_SETTLED_SEGMENT_BYTES`)
-per segment across all three formats so each segment also fits single-object
-PostgreSQL `BYTEA STORAGE EXTERNAL` and object-storage bounds (oversized strides
-presplit deterministically):
+`<store_root>/segments/` (and as content-addressed `SegmentBlobStore` blobs
+pinned by `settled_segment_catalog` and `settled_raw_block_segment_catalog` on
+PostgreSQL). Both engines drive core `(ZSHRNG01, ZSTSUP01)` rollovers from
+`CoreStrideSplitter` and optional `ZSBLKB01` rollovers independently from
+`RawStrideSplitter` at `DEFAULT_MAX_SETTLED_SEGMENT_BYTES = 128 MiB` while
+readers admit valid v1 segments up to `HARD_MAX_SETTLED_SEGMENT_BYTES = 256 MiB`.
+Because `RawStrideSplitter` rolls over independently and neither splitter
+depends on local spool budgets or compressed Zstd byte lengths, `ZSHRNG01` and
+`ZSTSUP01` blobs are byte-identical across RocksDB and PostgreSQL and across
+`raw_blob_policy = "none"` and `"all"`:
 
 - **`ZSHRNG01` (`segments/shielded/<start:010>-<end:010>.zshrng01`, always present):** Pre-encoded gRPC-framed `DEFAULT_RANGE` lightwalletd `CompactBlock` payloads with an `index_sha256`-authenticated per-block index (distinguishing Sapling spends/outputs, Orchard, and Ironwood) and trailer. Supports `O(index)` opening, coalesced `ByteRange` planning, nullifier slab skipping, and on-the-fly pool/nullifier projection without decoding full blocks (`crates/zinder-segments/src/shielded/`).
 - **`ZSTSUP01` (`segments/supplement/<start:010>-<end:010>.zstsup01`, supplement module):** 16-block Zstd-compressed chunks of compact transparent/post-quantum supplements (tracking script and PQ transparent presence separately) plus canonical replay metadata and version-7 explicit facts (rejecting v7 facts or PQ outputs on earlier versions). Spliced with `ZSHRNG01`, `splice_compact_block_wire` yields byte-identical transparent-inclusive `CompactBlock` frames (`crates/zinder-segments/src/supplement/`). The splice path decodes only Tag 1 while still checking envelope identity, section framing, tag uniqueness, Tag-2 bounds, and row flags. Decoded chunks stay in a `16 MiB` (`1,024`-entry) LRU keyed by monotonic reader ID and chunk index; under kernel `fs-verity` (`IndexPageIntegrity::ExternallyAuthenticated`), disk chunk and row SHA-256 digests are skipped, while portable mode checks both digests on every disk read and skips row SHA-256 only for already-validated rows served from the in-memory chunk cache.
@@ -389,11 +399,11 @@ supplement rows. Explicit full-payload verification reads the source directly.
 #### Admission and background verification
 
 Opening one segment reader authenticates its index in `O(index)`. Store
-admission also checks boundary blocks and links between strides and modules.
-For an unrecorded stride with both `ZSTSUP01` and `ZSBLKB01`, admission
-decodes every supplement chunk and cross-checks the raw-block digests before
-it returns. Each supplement or raw-block file without kernel `fs-verity`
-also needs a full payload scan.
+admission also checks boundary blocks and links between core strides, checks
+contiguous coverage of `settled_raw_block_segment_index` from `first_height` to
+the same `sealed_tip` when full blocks are retained, and verifies each
+supplement or raw-block file without kernel `fs-verity` via a full payload
+scan.
 
 The RocksDB primary stores the SHA-256 of each verified stride's pinned
 index entry and each file's inode, length, and modification time in

@@ -39,14 +39,11 @@ pub(crate) fn validate_entries(
 }
 pub use zinder_segments::shielded::ShieldedProjectionSelection;
 pub(crate) use zinder_segments::shielded::{
-    BoundedShieldedRangePlan, DEFAULT_SETTLED_SHIELDED_SEGMENT_MAX_SLAB_BYTES,
-    MAX_SHIELDED_SLAB_BYTES, PoolPresenceMask, SETTLED_SHIELDED_SEGMENT_MAX_PAYLOAD_BYTES,
-    SHIELDED_FRAME_PREFIX_LEN, SHIELDED_HEADER_LEN, SHIELDED_ROW_INDEX_ENTRY_LEN,
-    SHIELDED_TRAILER_LEN, ShieldedBatchReadRequest, ShieldedBoundedBatchReadRequest,
-    ShieldedFetchedSlab, ShieldedIndexSlice, ShieldedPlanExecution, ShieldedRangeByteBudget,
-    ShieldedRangePlan, ShieldedReadScratch, ShieldedReadStep, ShieldedSlabDecodeRequest,
-    VerifiedShieldedIndexSlice, format::HEADER_LEN,
-    wire_projection::synthesize_empty_nullifier_payload,
+    BoundedShieldedRangePlan, PoolPresenceMask, SETTLED_SHIELDED_SEGMENT_MAX_PAYLOAD_BYTES,
+    ShieldedBatchReadRequest, ShieldedBoundedBatchReadRequest, ShieldedFetchedSlab,
+    ShieldedIndexSlice, ShieldedPlanExecution, ShieldedRangeByteBudget, ShieldedRangePlan,
+    ShieldedReadScratch, ShieldedReadStep, ShieldedSlabDecodeRequest, VerifiedShieldedIndexSlice,
+    format::HEADER_LEN, wire_projection::synthesize_empty_nullifier_payload,
 };
 #[cfg(test)]
 pub(crate) use zinder_segments::shielded::{

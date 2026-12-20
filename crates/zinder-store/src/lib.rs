@@ -42,6 +42,7 @@ pub use canonical_store::settled_segments::layout::{
     SEGMENTS_STAGING_DIR_NAME, SHIELDED_SEGMENT_DIR, SUPPLEMENT_SEGMENT_DIR,
     validate_settled_segment_filename,
 };
+pub use canonical_store::settled_segments::sealer::core_block_split_metrics;
 pub use canonical_store::{
     ArchivedDisplacedBlockSummary, CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION,
     CANONICAL_STORE_IDENTITY, CANONICAL_STORE_SCHEMA_VERSION, CURRENT_ARTIFACT_SCHEMA_VERSION,

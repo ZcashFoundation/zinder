@@ -678,7 +678,7 @@ async fn proofs_reuse_checked_activation_headers_without_admitting_raw_bodies() 
     let row = client
         .query_one(
             &format!(
-                "SELECT raw_block_content_sha256 FROM {}.settled_segment_catalog \
+                "SELECT raw_block_content_sha256 FROM {}.settled_raw_block_segment_catalog \
                  WHERE start_height <= 4 AND end_height >= 4",
                 env.schema_name,
             ),

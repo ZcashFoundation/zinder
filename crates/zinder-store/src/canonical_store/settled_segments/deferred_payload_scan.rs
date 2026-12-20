@@ -24,7 +24,7 @@ use super::{
     cache::SettledSegmentReaderCache,
     layout::SettledSegmentIndexEntry,
     snapshot::StrideVerifier,
-    verification_record::{RecordIo, SegmentVerificationRecord, StrideFileStamps},
+    verification_record::{RecordIo, SegmentVerificationRecord},
 };
 
 /// Strides a live writer deferred and has yet to verify successfully.
@@ -49,9 +49,6 @@ pub(crate) struct DeferredStride {
     pub(crate) entry: SettledSegmentIndexEntry,
     /// End hash of the preceding stride, which this one must link to.
     pub(crate) expected_prev_hash: Option<BlockHash>,
-    /// Stamps of the files admission checked, whose raw blocks it already
-    /// cross-checked against their supplement.
-    pub(crate) stamps: StrideFileStamps,
 }
 
 /// The strides one admission deferred and the record it wrote.
