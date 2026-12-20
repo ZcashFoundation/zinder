@@ -164,7 +164,17 @@ fn unified_address_decomposes_per_receiver() -> Result<()> {
 
 #[test]
 fn viewing_key_prefix_classifies_as_viewing_key() {
-    for prefix in ["uivk1abc", "uviewtest1xyz", "zxviews1foo"] {
+    for prefix in [
+        "uivk1abc",
+        "uviewtest1xyz",
+        "zxviews1foo",
+        "uvf1abc",
+        "uvi1abc",
+        "uvftest1abc",
+        "uvitest1abc",
+        "uvfregtest1abc",
+        "uviregtest1abc",
+    ] {
         let candidates = classify_search_input(prefix, Network::ZcashMainnet);
         assert!(
             candidates
