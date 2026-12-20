@@ -3906,26 +3906,26 @@ async fn live_append_buffers_settled_blocks_until_full_segment_chunk() -> Result
     let env = PostgresTestEnv::setup("buffered_sealing").await?;
     let activations = sample_regtest_upgrade_activations();
     let network = activations.network();
-    let mut blocks = build_synthetic_chain(network, 11, 11, false)?;
-    let blk4_id = BlockId::new(BlockHeight::new(4), blocks[3].facts.block_header.block_hash);
+    let mut blocks = build_synthetic_chain(network, 12, 12, false)?;
     let blk5_id = BlockId::new(BlockHeight::new(5), blocks[4].facts.block_header.block_hash);
-    let initial: Vec<_> = blocks.drain(0..3).collect();
-    let tip3 = BlockId::new(
+    let blk6_id = BlockId::new(BlockHeight::new(6), blocks[5].facts.block_header.block_hash);
+    let initial: Vec<_> = blocks.drain(0..4).collect();
+    let tip4 = BlockId::new(
+        BlockHeight::new(4),
+        initial[3].facts.block_header.block_hash,
+    );
+    let settled3 = BlockId::new(
         BlockHeight::new(3),
         initial[2].facts.block_header.block_hash,
     );
-    let settled2 = BlockId::new(
-        BlockHeight::new(2),
-        initial[1].facts.block_header.block_hash,
-    );
     let mut writer =
-        build_buffered_sealing_baseline(&env, &activations, initial, tip3, settled2).await?;
-    assert_eq!(writer.sealed_tip_height(), BlockHeight::new(2));
+        build_buffered_sealing_baseline(&env, &activations, initial, tip4, settled3).await?;
+    assert_eq!(writer.sealed_tip_height(), BlockHeight::new(3));
 
-    let [blk4, blk5, blk6, blk7, blk8, blk9, blk10, blk11]: [_; 8] = blocks
+    let [blk5, blk6, blk7, blk8, blk9, blk10, blk11, blk12]: [_; 8] = blocks
         .try_into()
         .map_err(|_| eyre!("expected 8 remaining synthetic blocks"))?;
-    for (idx, (blk, settled_id)) in [(blk4, tip3), (blk5, blk4_id)].into_iter().enumerate() {
+    for (idx, (blk, settled_id)) in [(blk5, tip4), (blk6, blk5_id)].into_iter().enumerate() {
         let ts = 1_700_000_001_000 + u64::try_from(idx)? * 1_000;
         writer
             .commit_live_append(
@@ -3939,9 +3939,9 @@ async fn live_append_buffers_settled_blocks_until_full_segment_chunk() -> Result
             )
             .await?;
     }
-    assert_eq!(writer.sealed_tip_height(), BlockHeight::new(2));
-    assert_eq!(writer.sequence_digest().block_count(), 2);
-    assert_buffered_settled_state(&env, network, 1, 3, 5).await?;
+    assert_eq!(writer.sealed_tip_height(), BlockHeight::new(3));
+    assert_eq!(writer.sequence_digest().block_count(), 3);
+    assert_buffered_settled_state(&env, network, 1, 3, 6).await?;
     drop(writer);
 
     let mut reopened = PostgresCanonicalWriter::open_ready(
@@ -3952,27 +3952,27 @@ async fn live_append_buffers_settled_blocks_until_full_segment_chunk() -> Result
         &activations,
     )
     .await?;
-    assert_eq!(reopened.sealed_tip_height(), BlockHeight::new(2));
+    assert_eq!(reopened.sealed_tip_height(), BlockHeight::new(3));
     reopened
         .commit_live_append(
             LiveAppendCommit {
-                block: blk6,
+                block: blk7,
                 subtree_roots: Vec::new(),
-                settled_tip: blk5_id,
+                settled_tip: blk6_id,
                 created_at: UnixTimestampMillis::new(1_700_000_003_000),
             },
             &activations,
         )
         .await?;
-    assert_eq!(reopened.sealed_tip_height(), BlockHeight::new(5));
-    assert_eq!(reopened.sequence_digest().block_count(), 5);
-    assert_buffered_settled_state(&env, network, 2, 4, 6).await?;
-    assert_overlap_point_reads(&env, network, blk5_id).await?;
+    assert_eq!(reopened.sealed_tip_height(), BlockHeight::new(6));
+    assert_eq!(reopened.sequence_digest().block_count(), 6);
+    assert_buffered_settled_state(&env, network, 2, 4, 7).await?;
+    assert_overlap_point_reads(&env, network, blk6_id).await?;
     Box::pin(advance_overlap_with_blocked_prune(
         &env,
         &mut reopened,
         &activations,
-        [blk7, blk8, blk9, blk10, blk11],
+        [blk8, blk9, blk10, blk11, blk12],
     ))
     .await?;
     env.cleanup().await
@@ -4204,28 +4204,28 @@ async fn assert_overlap_pruned_and_falls_back(
     assert_eq!(
         env.count_query("SELECT MIN(height) FROM {schema}.live_tail_block")
             .await?,
-        6,
+        7,
     );
-    assert_buffered_settled_state(env, network, 3, 6, 11).await?;
+    assert_buffered_settled_state(env, network, 3, 6, 12).await?;
     let removed = env.count_query(
-        "WITH removed AS (DELETE FROM {schema}.live_tail_block WHERE height = 7 RETURNING height)
+        "WITH removed AS (DELETE FROM {schema}.live_tail_block WHERE height = 8 RETURNING height)
          SELECT COUNT(*) FROM removed",
     ).await?;
     assert_eq!(removed, 1);
-    assert_buffered_settled_state(env, network, 3, 5, 11).await?;
+    assert_buffered_settled_state(env, network, 3, 5, 12).await?;
     let (_, snap, _) = PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
-    assert_bounded_overlap_reads(&snap, 6, 11).await?;
+    assert_bounded_overlap_reads(&snap, 7, 12).await?;
 
-    // Both ends can fill a small page without reaching the hole at 7.
+    // Both ends can fill a small page without reaching the hole at 8.
     let empty_segments = TempDir::new()?;
     let (_, snap, _) = PostgresCanonicalReader::open(PostgresReaderConfig {
         blob_store: Arc::new(FsSegmentBlobStore::open(empty_segments.path())?),
         ..env.reader_config(network, false)
     })
     .await?;
-    for (order, expected) in [(HeightOrder::Ascending, 6), (HeightOrder::Descending, 8)] {
+    for (order, expected) in [(HeightOrder::Ascending, 7), (HeightOrder::Descending, 9)] {
         let page = snap
-            .compact_blocks_in_range_up_to(heights(6, 8), order, 1)
+            .compact_blocks_in_range_up_to(heights(7, 9), order, 1)
             .await?;
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].height().value(), expected);
@@ -4303,7 +4303,7 @@ async fn advance_overlap_with_blocked_prune(
     env: &PostgresTestEnv,
     writer: &mut PostgresCanonicalWriter,
     activations: &NetworkUpgradeActivations,
-    [blk7, blk8, blk9, blk10, blk11]: [CanonicalBuildBlock; 5],
+    [blk8, blk9, blk10, blk11, blk12]: [CanonicalBuildBlock; 5],
 ) -> Result<()> {
     let (mut client, connection) =
         tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
@@ -4311,15 +4311,15 @@ async fn advance_overlap_with_blocked_prune(
     let lock = client.transaction().await?;
     lock.query_one(
         &format!(
-            "SELECT height FROM {}.live_tail_block WHERE height = 3 FOR UPDATE",
+            "SELECT height FROM {}.live_tail_block WHERE height = 4 FOR UPDATE",
             env.schema_name
         ),
         &[],
     )
     .await?;
 
-    let mut settled = BlockId::new(BlockHeight::new(6), blk7.facts.block_header.parent_hash);
-    for block in [blk7, blk8, blk9, blk10] {
+    let mut settled = BlockId::new(BlockHeight::new(7), blk8.facts.block_header.parent_hash);
+    for block in [blk8, blk9, blk10, blk11] {
         let header = &block.facts.block_header;
         let next = BlockId::new(header.height, header.block_hash);
         writer
@@ -4337,11 +4337,11 @@ async fn advance_overlap_with_blocked_prune(
             .await?;
         settled = next;
     }
-    assert_eq!(writer.sealed_tip_height(), BlockHeight::new(8));
+    assert_eq!(writer.sealed_tip_height(), BlockHeight::new(9));
     let network = activations.network();
-    assert_buffered_settled_state(env, network, 3, 6, 10).await?;
+    assert_buffered_settled_state(env, network, 3, 6, 11).await?;
     assert_eq!(
-        env.count_query("SELECT COUNT(*) FROM {schema}.live_tail_block WHERE height < 6")
+        env.count_query("SELECT COUNT(*) FROM {schema}.live_tail_block WHERE height < 7")
             .await?,
         1
     );
@@ -4351,7 +4351,7 @@ async fn advance_overlap_with_blocked_prune(
     writer
         .commit_live_append(
             LiveAppendCommit {
-                block: blk11,
+                block: blk12,
                 subtree_roots: Vec::new(),
                 settled_tip: settled,
                 created_at: UnixTimestampMillis::new(1_700_000_005_000),
@@ -4728,7 +4728,7 @@ async fn check_suffix_change(slug: &str, shape: PageShape, change: SuffixChange)
     let env = PostgresTestEnv::setup(slug).await?;
     let activations = sample_regtest_upgrade_activations();
     let network = activations.network();
-    let mut blocks = build_synthetic_chain(network, 9, 11, false)?;
+    let mut blocks = build_synthetic_chain(network, 10, 11, false)?;
     let ids: Vec<_> = blocks
         .iter()
         .map(|block| {
@@ -4787,9 +4787,9 @@ async fn check_suffix_change(slug: &str, shape: PageShape, change: SuffixChange)
     let page = page.await;
     match change {
         SuffixChange::Seal => {
-            assert_eq!(writer.sealed_tip_height(), BlockHeight::new(8));
+            assert_eq!(writer.sealed_tip_height(), BlockHeight::new(9));
             assert_eq!(
-                env.count_query("SELECT COUNT(*) FROM {schema}.live_tail_block WHERE height < 6")
+                env.count_query("SELECT COUNT(*) FROM {schema}.live_tail_block WHERE height < 7")
                     .await?,
                 0,
                 "the writer must prune the live rows the page planned to read"

@@ -4728,7 +4728,7 @@ fn compact_read_plan_sql(schema: &str, bounds: &str, target: CompactReadTarget) 
                           AND lo <= catalog.settled_read_end AND lo >= $3
                       UNION ALL
                       SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-                             NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                             NULL, NULL, NULL, NULL,
                              2, live.height, {compact}, {live_rows}
                   )
              SELECT tagged.*, catalog.settled_read_end, bounds.lo, {replay_header} AS replay_header
