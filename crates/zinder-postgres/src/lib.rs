@@ -71,15 +71,16 @@ pub use spent_outputs::{PostgresSpentOutputSource, PostgresSpentOutputWriter};
 pub use tls::PostgresSslMode;
 pub use tree_state_verification::{PostgresTreeStateVerificationRecord, PostgresTreeStateVerifier};
 pub use wallet_schema::{
-    WALLET_ADDRESS_TX_CHUNK_ENTRIES, WALLET_PACKED_ENTRY_BYTES,
-    WALLET_READER_CANONICAL_READ_TABLES, WALLET_REQUIRED_INDEX_SUFFIXES, WALLET_REQUIRED_TABLES,
-    WALLET_ROLE_INVENTORY, WALLET_SCHEMA_FORMAT_VERSION, WALLET_SCHEMA_FORMAT_VERSION_U16,
+    WALLET_ADDRESS_TX_CHUNK_ENTRIES, WALLET_INT4_MAX_BOUND, WALLET_PACKED_ENTRY_BYTES,
+    WALLET_PACKED_SPEND_ENTRY_BYTES, WALLET_READER_CANONICAL_READ_TABLES,
+    WALLET_REQUIRED_INDEX_SUFFIXES, WALLET_REQUIRED_TABLES, WALLET_ROLE_INVENTORY,
+    WALLET_SCHEMA_FORMAT_VERSION, WALLET_SCHEMA_FORMAT_VERSION_U16, WALLET_SPEND_BUCKET_OUTPUTS,
     WALLET_WRITER_CANONICAL_READ_TABLES, WalletRolePrivilegeSpec, WalletSchemaRole,
     WalletSchemaRoles, admit_live_block_sql, displace_live_blocks_sql,
-    prune_displaced_live_blocks_sql, render_wallet_role_grants_ddl, render_wallet_schema_ddl,
-    require_empty_wallet_store, settled_outpoint_spend_status_sql,
-    settled_unspent_outputs_by_address_sql, validate_postgres_identifier,
-    wallet_required_index_names,
+    logical_transparent_spent_output_count_sql, prune_displaced_live_blocks_sql,
+    render_wallet_role_grants_ddl, render_wallet_schema_ddl, require_empty_wallet_store,
+    settled_outpoint_spend_status_sql, settled_unspent_outputs_by_address_sql,
+    validate_postgres_identifier, wallet_required_index_names,
 };
 pub use wallet_store::{
     PostgresWalletAsyncReadTxn, PostgresWalletBuildSession, PostgresWalletReadTxn,
