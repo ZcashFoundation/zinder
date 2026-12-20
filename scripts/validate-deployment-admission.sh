@@ -652,6 +652,32 @@ if [[ -n "$kubernetes_manifest" ]]; then
     fi
   done
 
+  kubernetes_probe_block() {
+    awk -v probe="$2" '
+      $0 ~ ("^          " probe ":[[:space:]]*$") { in_probe = 1; print; next }
+      in_probe && /^          [a-zA-Z]/ { exit }
+      in_probe { print }
+    ' "$1"
+  }
+
+  for liveness_probe in startupProbe livenessProbe; do
+    probe_block="$(kubernetes_probe_block "$kubernetes_manifest" "$liveness_probe")"
+    if ! grep -Eq '^[[:space:]]*-[[:space:]]*/usr/local/bin/zinder[[:space:]]*$' <<< "$probe_block" \
+      || ! grep -Eq '^[[:space:]]*-[[:space:]]*healthcheck[[:space:]]*$' <<< "$probe_block" \
+      || grep -Eq '^[[:space:]]*-[[:space:]]*--ready([[:space:]]|$)' <<< "$probe_block"; then
+      echo "release admission rejected: Kubernetes StatefulSet $liveness_probe must invoke /usr/local/bin/zinder healthcheck without --ready" >&2
+      exit 1
+    fi
+  done
+
+  readiness_probe="$(kubernetes_probe_block "$kubernetes_manifest" readinessProbe)"
+  if ! grep -Eq '^[[:space:]]*-[[:space:]]*/usr/local/bin/zinder[[:space:]]*$' <<< "$readiness_probe" \
+    || ! grep -Eq '^[[:space:]]*-[[:space:]]*healthcheck[[:space:]]*$' <<< "$readiness_probe" \
+    || ! grep -Eq '^[[:space:]]*-[[:space:]]*--ready[[:space:]]*$' <<< "$readiness_probe"; then
+    echo "release admission rejected: Kubernetes StatefulSet readinessProbe must invoke /usr/local/bin/zinder healthcheck --ready" >&2
+    exit 1
+  fi
+
   if ! grep -Fq 'kind: StatefulSet' "$kubernetes_manifest" \
     || ! grep -Fq 'kind: ConfigMap' "$kubernetes_manifest" \
     || ! grep -Fq 'name: zinder-config' "$kubernetes_manifest" \

@@ -829,6 +829,10 @@ async fn get_block_by_hash_reports_a_missing_compact_block_alike_in_both_modes()
 }
 
 /// Removes or overwrites a live-tail block row in a closed fixture primary.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test inspects or mutates raw RocksDB column families outside the bounded production open path"
+)]
 fn damage_compact_block_row(
     canonical_primary_path: &std::path::Path,
     height: BlockHeight,

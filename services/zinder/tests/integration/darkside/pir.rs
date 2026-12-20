@@ -84,6 +84,10 @@ fn display(
         ))
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test fixture serves an ephemeral loopback router without production HttpListenerLimits"
+)]
 async fn check(process: &TestProcess, routes: Router, success: bool) -> Result<Value> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let origin = format!("http://{}", listener.local_addr()?);

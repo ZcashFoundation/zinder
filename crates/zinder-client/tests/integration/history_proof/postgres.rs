@@ -262,6 +262,10 @@ impl TestSchema {
 }
 
 impl Drop for TestSchema {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test fixture runs synchronous cleanup from a multi-thread test runtime"
+    )]
     fn drop(&mut self) {
         // Blocking needs a multi-threaded runtime; the database is
         // disposable, so cleanup is best effort.

@@ -4594,6 +4594,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test inspects raw RocksDB column families in read-only mode outside the bounded production open path"
+    )]
     fn every_opener_refuses_a_header_past_this_binary_before_it_reads_the_manifest() -> Result<()> {
         let tempdir = tempdir()?;
         let secondary = tempfile::tempdir()?;
@@ -4655,6 +4659,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test inspects or mutates raw RocksDB state outside the bounded production open path"
+    )]
     fn secondary_open_waits_for_a_missing_primary_and_refuses_a_bare_database() -> Result<()> {
         let missing_primary = tempdir()?;
         let missing_secondary = tempdir()?;

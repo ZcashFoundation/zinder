@@ -188,6 +188,10 @@ fn rows(
 
 /// Flushes and fully compacts a closed store with the view store's table
 /// settings, then reads each column family's SST bytes.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test inspects or mutates raw RocksDB column families outside the bounded production open path"
+)]
 fn compacted_column_family_bytes(path: &Path) -> TestResult<ColumnFamilyBytes> {
     let cache = Cache::new_lru_cache(32 << 20);
     let mut options = Options::default();

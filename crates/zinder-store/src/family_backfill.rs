@@ -417,6 +417,10 @@ impl<S: BackfillStore> StoreUpgrade<'_, S> {
         self.record(self.header, Some(journal))?;
         S::crash_point(BackfillCrashPoint::AfterJournal);
         if self.db.cf_handle(backfill.target).is_none() {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "in-place schema backfill adds one new column family to an already-open store"
+            )]
             self.db
                 .create_cf(
                     backfill.target,

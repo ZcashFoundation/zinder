@@ -61,6 +61,10 @@ fn upgrade(path: &Path, steps: &[FamilyBackfill]) -> Result<SchemaUpgrade, Canon
 }
 
 /// Every family of the closed store with its rows.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test inspects raw RocksDB column families in read-only mode outside the bounded production open path"
+)]
 fn families(path: &Path) -> TestResult<Vec<(String, Rows)>> {
     let mut names = DB::list_cf(&Options::default(), path)?;
     names.sort();
@@ -208,6 +212,10 @@ fn a_stopped_upgrade_fences_the_store_and_continues() -> TestResult {
 }
 
 #[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test creates a raw RocksDB column family directly to exercise upgrade or corruption behavior; test inspects or mutates raw RocksDB column families outside the bounded production open path"
+)]
 fn a_store_that_cannot_be_upgraded_records_no_journal() -> TestResult {
     let temporary = TempDir::new()?;
     let steps = sample_steps()?;

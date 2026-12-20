@@ -1460,6 +1460,10 @@ mod tests {
         clippy::too_many_lines,
         reason = "one published store exercises acceptance of bound bytes and both admission failures"
     )]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test inspects or mutates raw RocksDB column families outside the bounded production open path"
+    )]
     fn ready_requires_checkpoint_policy_and_authenticates_original_manifest_bytes()
     -> Result<(), Box<dyn std::error::Error>> {
         use super::super::{

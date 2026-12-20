@@ -1159,6 +1159,10 @@ async fn interrupted_parallel_dense_construction_discards_unpublished_staging_an
     Box::pin(assert_interrupted_dense_construction_rebuilds(4)).await
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test inspects raw RocksDB column families in read-only mode outside the bounded production open path"
+)]
 async fn assert_interrupted_dense_construction_rebuilds(
     tree_hashing_workers: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1826,6 +1830,10 @@ async fn fresh_construction_with_tree_hashing_workers_and_checkpoint_advances_re
 
 type ColumnFamilyEntries = Vec<(Vec<u8>, Vec<u8>)>;
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test inspects raw RocksDB column families in read-only mode outside the bounded production open path"
+)]
 fn read_cf_entries(
     store_path: &std::path::Path,
     family_name: &str,

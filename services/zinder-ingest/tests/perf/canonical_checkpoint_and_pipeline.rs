@@ -101,6 +101,10 @@ struct LoadedStoreSnapshot {
     checkpoints_cf: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test inspects raw RocksDB column families in read-only mode outside the bounded production open path"
+)]
 fn read_raw_cf(path: &Path, family_name: &str) -> eyre::Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let options = rust_rocksdb::Options::default();
     let families = rust_rocksdb::DB::list_cf(&options, path)?;

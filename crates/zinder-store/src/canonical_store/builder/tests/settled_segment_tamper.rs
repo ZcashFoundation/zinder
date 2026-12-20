@@ -833,6 +833,10 @@ fn assert_not_indexed<Admitted>(
 /// the manifest and segment files remain, and leave that evidence in place.
 /// Restoring the row admits the store.
 #[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test inspects or mutates raw RocksDB column families outside the bounded production open path"
+)]
 fn every_open_refuses_an_index_that_lost_its_final_sealed_stride() -> TestResult {
     let temporary = TempDir::new()?;
     let store_path = temporary.path().join("canonical");

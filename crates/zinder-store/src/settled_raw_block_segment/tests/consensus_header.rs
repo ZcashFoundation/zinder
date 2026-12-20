@@ -538,6 +538,10 @@ fn consensus_header_rejects_nonstandard_or_oversized_zstd_windows_before_decode(
 }
 
 #[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test verifies raw zstd test payloads directly"
+)]
 fn consensus_header_falls_back_to_verified_frame_when_prefix_is_insufficient() -> TestOutcome {
     let fixture = header_fixture(1, block_hash(0), 1344, &[64, 200])?;
     let payload = late_content_zstd_frame(&fixture.block.raw_bytes)?;

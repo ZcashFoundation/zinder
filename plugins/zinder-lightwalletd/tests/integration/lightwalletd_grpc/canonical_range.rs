@@ -695,6 +695,10 @@ async fn damaged_settled_shielded_segment_fails_closed_with_data_loss_in_both_or
     Ok(())
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test inspects or mutates raw RocksDB column families outside the bounded production open path"
+)]
 fn pad_live_tail_shielded_payload_with_unknown_fields(
     primary: &Path,
     height: BlockHeight,

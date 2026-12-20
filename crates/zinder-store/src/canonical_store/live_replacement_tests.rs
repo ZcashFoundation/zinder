@@ -2241,6 +2241,10 @@ fn replaced_store_with_retention(
     Ok(store)
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test inspects or mutates raw RocksDB column families outside the bounded production open path"
+)]
 fn replace_archive_row(
     path: &Path,
     key: &[u8],

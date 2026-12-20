@@ -572,8 +572,10 @@ fn print_config_allows_disabled_ingest_control_for_one_shot_runs() -> Result<(),
     let tempdir = tempdir()?;
     let storage_path = tempdir.path().join("disabled-ingest-control-store");
     let config_path = tempdir.path().join("zinder-ingest.toml");
-    let config = ingest_config_toml(&storage_path)?
-        .replace("listen_addr = \"127.0.0.1:9100\"", "listen_addr = \"none\"");
+    let config = ingest_config_toml(&storage_path)?.replace(
+        "[ingest_control]\nlisten_addr = \"127.0.0.1:0\"",
+        "[ingest_control]\nlisten_addr = \"none\"",
+    );
     fs::write(&config_path, &config)?;
 
     let output = zinder_ingest_command()
@@ -585,7 +587,10 @@ fn print_config_allows_disabled_ingest_control_for_one_shot_runs() -> Result<(),
     assert!(stdout.contains("[ingest_control]"));
     assert!(stdout.contains("listen_addr = \"none\""));
 
-    let empty_config = config.replace("listen_addr = \"none\"", "listen_addr = \"\"");
+    let empty_config = config.replace(
+        "[ingest_control]\nlisten_addr = \"none\"",
+        "[ingest_control]\nlisten_addr = \"\"",
+    );
     fs::write(&config_path, empty_config)?;
     let rejected = zinder_ingest_command()
         .args(["--print-config", "--config", path_str(&config_path)?])
@@ -1582,7 +1587,10 @@ source = "zebra-json-rpc"
 reorg_window_blocks = 100
 
 [ingest_control]
-listen_addr = "127.0.0.1:9100"
+listen_addr = "127.0.0.1:0"
+
+[ops]
+listen_addr = "none"
 "#,
         path_str(storage_path)?,
     ))
@@ -1605,7 +1613,10 @@ source = "zebra-json-rpc"
 reorg_window_blocks = 100
 
 [ingest_control]
-listen_addr = "127.0.0.1:9100"
+listen_addr = "127.0.0.1:0"
+
+[ops]
+listen_addr = "none"
 "#,
         path_str(storage_path)?,
     ))
@@ -1636,7 +1647,10 @@ reorg_window_blocks = 100
 coverage = "wallet-serving"
 
 [ingest_control]
-listen_addr = "127.0.0.1:9100"
+listen_addr = "127.0.0.1:0"
+
+[ops]
+listen_addr = "none"
 "#,
         path_str(storage_path)?,
     ))
@@ -1670,7 +1684,10 @@ coverage = "wallet-serving"
 checkpoint_height = 1
 
 [ingest_control]
-listen_addr = "127.0.0.1:9100"
+listen_addr = "127.0.0.1:0"
+
+[ops]
+listen_addr = "none"
 "#,
         path_str(storage_path)?,
     ))
@@ -1700,7 +1717,10 @@ source = "zebra-json-rpc"
 reorg_window_blocks = 100
 
 [ingest_control]
-listen_addr = "127.0.0.1:9100"
+listen_addr = "127.0.0.1:0"
+
+[ops]
+listen_addr = "none"
 "#,
         path_str(cookie_path)?,
         path_str(storage_path)?,

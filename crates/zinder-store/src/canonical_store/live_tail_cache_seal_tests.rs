@@ -192,6 +192,10 @@ fn seal_behind_an_open_reader(
 
 /// Opens the closed primary at `path` directly, as a lost or restored row
 /// would reach it.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test inspects or mutates raw RocksDB column families outside the bounded production open path"
+)]
 fn open_closed_primary(path: &std::path::Path) -> TestOutcome<rust_rocksdb::DB> {
     let options = rust_rocksdb::Options::default();
     Ok(rust_rocksdb::DB::open_cf(

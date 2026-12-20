@@ -544,6 +544,10 @@ async fn light_wallet_browser_listener_streams_canonical_boundary_and_nullifiers
     Ok(())
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test inspects or mutates raw RocksDB column families outside the bounded production open path"
+)]
 fn corrupt_live_tail_block(primary: &Path, height: BlockHeight) -> Result<()> {
     let options = rust_rocksdb::Options::default();
     let families = rust_rocksdb::DB::list_cf(&options, primary)?;

@@ -2571,6 +2571,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test inspects or mutates raw RocksDB column families outside the bounded production open path"
+    )]
     fn ready_open_does_not_recreate_a_missing_required_family()
     -> Result<(), Box<dyn std::error::Error>> {
         let temporary = TempDir::new()?;
@@ -2618,6 +2622,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test inspects or mutates raw RocksDB column families outside the bounded production open path"
+    )]
     fn read_ready_summary_returns_none_for_absent_path_and_refuses_missing_family()
     -> Result<(), Box<dyn std::error::Error>> {
         let temporary = TempDir::new()?;
@@ -2673,6 +2681,10 @@ mod tests {
         assert_eq!(CANONICAL_STORE_SCHEMA_VERSION, 1);
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test inspects raw RocksDB column families in read-only mode outside the bounded production open path"
+    )]
     fn read_control(path: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         let column_families = DB::list_cf(&Options::default(), path)?;
         let db = DB::open_cf_for_read_only(&Options::default(), path, &column_families, false)?;

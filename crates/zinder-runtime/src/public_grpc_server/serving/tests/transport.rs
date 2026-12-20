@@ -273,6 +273,10 @@ async fn a_request_deadline_counts_from_when_the_service_is_ready() -> Result<()
 }
 
 #[tokio::test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test harness drives deterministic in-memory channel events without backpressure"
+)]
 async fn a_request_deadline_includes_registered_middleware() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
@@ -378,6 +382,10 @@ async fn an_http1_connection_carries_a_slow_call_after_a_finished_one() -> Resul
 /// A call the client's deadline abandons reports `DEADLINE_EXCEEDED` on the
 /// wire and in the wallet RPC metrics, which run inside the deadline.
 #[tokio::test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test harness drives deterministic in-memory channel events without backpressure"
+)]
 async fn an_expired_deadline_reaches_the_wallet_rpc_metrics() -> Result<()> {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let metrics = recorder.handle();

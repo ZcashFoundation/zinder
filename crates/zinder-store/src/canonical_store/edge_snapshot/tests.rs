@@ -677,6 +677,10 @@ fn sensitive_tables(db: &rust_rocksdb::DB) -> TestResult<BTreeSet<String>> {
         .collect())
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test inspects raw RocksDB column families in read-only mode outside the bounded production open path"
+)]
 fn inspect_exported_checkpoint(
     path: &Path,
     inherited: &BTreeSet<String>,

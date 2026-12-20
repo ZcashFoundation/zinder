@@ -3576,6 +3576,10 @@ pub(crate) mod test_support {
         Ok(())
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test inspects or mutates raw RocksDB column families outside the bounded production open path"
+    )]
     fn swap_raw_mempool_event(
         store_path: &std::path::Path,
         event_sequence: u64,

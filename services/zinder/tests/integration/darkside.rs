@@ -972,6 +972,10 @@ async fn darkside_bounds_listener_lifetime_and_refuses_implicit_remote_access() 
 }
 
 #[tokio::test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test fixture serves an ephemeral loopback router without production HttpListenerLimits"
+)]
 async fn darkside_stages_serialized_fixtures_and_preserves_active_state_on_failed_apply()
 -> Result<()> {
     let fixture: serde_json::Value =

@@ -580,6 +580,10 @@ impl Drop for KeyExchangeIndexer {
     }
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test harness drives deterministic in-memory channel events without backpressure"
+)]
 async fn start_indexer_accepting_groups(
     pki: &TestPki,
     kx_groups: Vec<&'static dyn SupportedKxGroup>,

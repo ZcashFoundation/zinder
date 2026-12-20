@@ -204,6 +204,10 @@ async fn serve() -> Result<TestServer> {
     serve_with_response_delay(Duration::ZERO).await
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test harness drives deterministic in-memory channel events without backpressure"
+)]
 async fn serve_with_response_delay(response_delay: Duration) -> Result<TestServer> {
     let (scripts_sender, scripts) = mpsc::unbounded_channel();
     let produced = Arc::new(AtomicUsize::new(0));

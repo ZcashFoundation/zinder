@@ -382,6 +382,10 @@ mod tests {
     use super::{MaterializedViewError, MaterializedViewStoreError};
 
     #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test inspects or mutates raw RocksDB state outside the bounded production open path"
+    )]
     fn a_view_refusal_is_deterministic_and_a_storage_failure_is_not()
     -> Result<(), Box<dyn std::error::Error>> {
         let refusal = MaterializedViewError::Consumer(Box::new(

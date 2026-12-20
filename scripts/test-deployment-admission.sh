@@ -1920,6 +1920,22 @@ for mutation_spec in \
     --kubernetes-manifest "$invalid_rpc_manifest"
 done
 
+for probe_case in \
+  'startupProbe with --ready:/^          startupProbe:$/,/^          livenessProbe:$/ s/                - healthcheck$/                - healthcheck\n                - --ready/:startupProbe must invoke /usr/local/bin/zinder healthcheck without --ready' \
+  'livenessProbe with --ready:/^          livenessProbe:$/,/^          readinessProbe:$/ s/                - healthcheck$/                - healthcheck\n                - --ready/:livenessProbe must invoke /usr/local/bin/zinder healthcheck without --ready' \
+  'readinessProbe without --ready:/^          readinessProbe:$/,/^          resources:$/ { /^                - --ready$/d; }:readinessProbe must invoke /usr/local/bin/zinder healthcheck --ready'; do
+  probe_desc="${probe_case%%:*}"
+  probe_rest="${probe_case#*:}"
+  probe_sed="${probe_rest%:*}"
+  probe_err="${probe_rest##*:}"
+  invalid_probe_manifest="$temporary_directory/invalid-probe-statefulset.yaml"
+  sed "$probe_sed" "$repository_root/deploy/kubernetes/statefulset.yaml" > "$invalid_probe_manifest"
+  cmp -s "$repository_root/deploy/kubernetes/statefulset.yaml" "$invalid_probe_manifest" \
+    && fail "the StatefulSet probe mutation for $probe_desc did not change the manifest"
+  expect_rejected_because "a Kubernetes StatefulSet with $probe_desc" "$probe_err" \
+    --kubernetes-manifest "$invalid_probe_manifest"
+done
+
 migrate_job_manifest="$repository_root/deploy/kubernetes/postgres-migrate-job.yaml"
 for mutation_spec in \
   'non-apply args:s/^            - apply$/            - plan/' \

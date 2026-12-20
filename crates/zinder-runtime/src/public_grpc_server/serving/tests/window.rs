@@ -18,6 +18,10 @@ struct H2Client {
 }
 
 impl H2Client {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test harness drives deterministic in-memory channel events without backpressure"
+    )]
     async fn connect(address: SocketAddr, stream_window: u32) -> Result<Self> {
         let (requests, connection) = h2::client::Builder::new()
             .initial_window_size(stream_window)

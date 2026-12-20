@@ -533,6 +533,8 @@ async fn wallet_profiles_refuse_checkpointed_canonical_history() -> eyre::Result
                 directory.path().join("wallet-secondary"),
             )
             .env("ZINDER_INGEST_CONTROL__ADDR", control.endpoint())
+            .env("ZINDER_QUERY__LISTEN_ADDR", "127.0.0.1:0")
+            .env("ZINDER_OPS__LISTEN_ADDR", "none")
             .env("ZINDER_NODE__JSON_RPC_ADDR", "http://127.0.0.1:1")
             .env(
                 "ZINDER_QUERY__REORG_WINDOW_BLOCKS",

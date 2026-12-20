@@ -3943,6 +3943,10 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test harness drives deterministic in-memory channel events without backpressure"
+    )]
     async fn activation_scale_empty_replacement_reconciles_in_bounded_batches()
     -> Result<(), Box<dyn Error>> {
         let temporary = tempfile::TempDir::new()?;
@@ -4007,6 +4011,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test harness drives deterministic in-memory channel events without backpressure"
+    )]
     async fn reconciliation_transitions_close_at_the_raw_transaction_byte_target()
     -> Result<(), Box<dyn Error>> {
         let temporary = tempfile::TempDir::new()?;
@@ -4074,6 +4082,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test harness drives deterministic in-memory channel events without backpressure"
+    )]
     async fn reconciliation_allows_an_oversized_addition_only_as_a_singleton_batch()
     -> Result<(), Box<dyn Error>> {
         let temporary = tempfile::TempDir::new()?;

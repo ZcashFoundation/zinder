@@ -34,6 +34,18 @@ disallowed-types = [
 
 disallowed-methods = [
   { path = "tokio::runtime::Handle::block_on", reason = "Nested Handle::block_on on Tokio workers or blocking threads causes double thread hops and deadlocks; keep async I/O on workers and offload only synchronous CPU work with spawn_blocking." },
+  { path = "axum::serve::serve", reason = "Use zinder_runtime::serve_http with HttpListenerLimits so public HTTP listeners enforce connection, header timeout, and TCP_NODELAY policies." },
+  { path = "tonic::transport::channel::Endpoint::http2_adaptive_window", reason = "Enabling http2_adaptive_window resets fixed HTTP/2 initial windows to 65,535 bytes on the pinned tonic and hyper versions (ADR-0015 decision 13)." },
+  { path = "tokio::task::blocking::block_in_place", reason = "block_in_place stalls multi-thread worker scheduling and panics on current_thread runtimes; offload synchronous work with spawn_blocking instead." },
+  { path = "rust_rocksdb::db::DBCommon::open_default", reason = "Open RocksDB stores through the shared bounded open path to enforce ADR-0005 memory and file-descriptor budgets." },
+  { path = "rust_rocksdb::db::DBCommon::open", reason = "Open RocksDB stores through the shared bounded open path to enforce ADR-0005 memory and file-descriptor budgets." },
+  { path = "rust_rocksdb::db::DBCommon::open_cf", reason = "Open RocksDB stores through the shared bounded open path to enforce ADR-0005 memory and file-descriptor budgets." },
+  { path = "rust_rocksdb::db::DBCommon::open_cf_for_read_only", reason = "Open RocksDB stores through the shared bounded open path to enforce ADR-0005 memory and file-descriptor budgets." },
+  { path = "rust_rocksdb::db::DBCommon::create_cf", reason = "Create all column families of a fresh RocksDB store in one create_cfs call instead of per-family create_cf calls." },
+  { path = "zstd::bulk::compress", reason = "Reuse a long-lived zstd Compressor context instead of allocating per call." },
+  { path = "zstd::bulk::decompress", reason = "Reuse a thread-local zstd Decompressor context instead of allocating per call." },
+  { path = "zstd::bulk::Decompressor::new", reason = "Centralize thread-local zstd Decompressor reuse instead of constructing per-call decompressors." },
+  { path = "tokio::sync::mpsc::unbounded_channel", reason = "Use a bounded channel to enforce backpressure and bound in-flight memory." },
 ]
 
 disallowed-names = [
