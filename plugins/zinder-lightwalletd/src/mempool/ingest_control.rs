@@ -320,6 +320,12 @@ fn mempool_surface_error_from_status(
     operation: &'static str,
     status: &tonic::Status,
 ) -> MempoolSurfaceError {
+    if let Some(regression) = zinder_proto::wire::upstream_tip_regressed_refusal(status) {
+        return MempoolSurfaceError::UpstreamTipRegressed {
+            local_tip_height: regression.local_tip_height,
+            observed_tip_height: regression.observed_tip_height,
+        };
+    }
     let details = status.get_error_details();
     if let Some(error_detail) = details.error_info()
         && error_detail.domain == ZINDER_ERROR_DOMAIN

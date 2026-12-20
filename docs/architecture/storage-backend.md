@@ -1381,6 +1381,18 @@ across a writer restart or lease takeover. A missing table refuses the open.
 The schema owner grants the writer `SELECT`, `INSERT`, and `UPDATE` on this
 table and grants each reader `SELECT`.
 
+When the node rolls back without a replacement branch, the writer records
+`AWAITING_REPLACEMENT` and the lower `upstream_committed_height` in
+`writer_freshness`. The writer stops if it cannot record the change. Grant
+`SELECT` on this table to restricted wallet writers and readers before
+upgrading. No schema migration is required.
+
+Readers check the recorded height against `store_metadata.visible_tip_height`
+even after a writer restart or lease change. They refuse disconnected blocks
+until the node confirms the stored tip or the writer commits a replacement
+or append. That commit clears the refusal in the same transaction. The
+freshness attestation in `ChainView` still applies only to the current lease.
+
 For a missing or empty schema, `zinder migrate apply` creates the tables,
 header, and migration ledger in one transaction. The schema owner then
 [grants access](../runbooks/shared-index.md#grant-access-to-the-index).

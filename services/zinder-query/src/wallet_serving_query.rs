@@ -5552,6 +5552,76 @@ mod compact_block_stream_tests {
         held_pool.await?;
         Ok(())
     }
+
+    /// Warm settled and tip `tree_state_at` hits answer without entering the
+    /// blocking pool, both unpinned and pinned to the current epoch.
+    #[test]
+    fn settled_tree_state_at_warm_hit_answers_without_the_blocking_pool()
+    -> Result<(), Box<dyn Error>> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()?
+            .block_on(read_warm_tree_state_while_the_blocking_pool_is_held())
+    }
+
+    async fn read_warm_tree_state_while_the_blocking_pool_is_held() -> Result<(), Box<dyn Error>> {
+        let (query, _store) = query_over(5)?;
+        let current_epoch = query.visible_tip_block(None).await?.chain_epoch;
+        let settled_height = current_epoch.settled_tip_height;
+        let tip_height = current_epoch.visible_tip_height;
+
+        // Cold reads populate the settled LRU cache and tip tree-state cache.
+        let expected_settled = query.tree_state_at(settled_height, None).await?;
+        let expected_tip = query.tree_state_at(tip_height, None).await?;
+
+        // Hold the sole blocking thread so any storage hop would time out.
+        let (pool_held, pool_held_receiver) = tokio::sync::oneshot::channel();
+        let (release_pool, pool_released) = tokio::sync::oneshot::channel::<()>();
+        let held_pool = tokio::task::spawn_blocking(move || {
+            let _ = pool_held.send(());
+            let _ = pool_released.blocking_recv();
+        });
+        pool_held_receiver.await?;
+
+        let warm_settled = tokio::time::timeout(
+            Duration::from_secs(1),
+            query.tree_state_at(settled_height, None),
+        )
+        .await
+        .map_err(|_| "warm unpinned settled tree_state_at waited for the blocking pool")??;
+        assert_eq!(warm_settled, expected_settled);
+
+        let warm_settled_pinned = tokio::time::timeout(
+            Duration::from_secs(1),
+            query.tree_state_at(settled_height, Some(current_epoch.id)),
+        )
+        .await
+        .map_err(|_| "warm pinned settled tree_state_at waited for the blocking pool")??;
+        assert_eq!(warm_settled_pinned, expected_settled);
+
+        let warm_tip = tokio::time::timeout(
+            Duration::from_secs(1),
+            query.tree_state_at(tip_height, None),
+        )
+        .await
+        .map_err(|_| "warm unpinned tip tree_state_at waited for the blocking pool")??;
+        assert_eq!(warm_tip, expected_tip);
+
+        let warm_tip_pinned = tokio::time::timeout(
+            Duration::from_secs(1),
+            query.tree_state_at(tip_height, Some(current_epoch.id)),
+        )
+        .await
+        .map_err(|_| "warm pinned tip tree_state_at waited for the blocking pool")??;
+        assert_eq!(warm_tip_pinned, expected_tip);
+
+        release_pool
+            .send(())
+            .map_err(|()| "the held blocking thread stopped waiting")?;
+        held_pool.await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

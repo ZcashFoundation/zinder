@@ -4683,6 +4683,9 @@ fn a_new_generation_reads_settled_blocks_through_its_predecessors_readers()
     let height = BlockHeight::new(2_048);
     let selection = CompactBlockSpliceSelection::FULL_BLOCK;
 
+    // Clear any chunk warmed during store publication so `first` performs a
+    // cold decode and proves subsequent generations and reopened readers hit.
+    crate::settled_supplement_segment::clear_chunk_cache();
     let first = open_boundary_generation(&primary, &directory.path().join("gen-0"), &shared)?;
     assert!(first.encoded_compact_block_at(height, selection)?.is_some());
     let [entry] = first.sealed_segments.as_slice() else {
@@ -4749,7 +4752,8 @@ fn a_new_generation_reads_settled_blocks_through_its_predecessors_readers()
         .get_or_open_supplement(entry)?
         .ok_or("missing supplement reader")?;
     assert!(!std::sync::Arc::ptr_eq(&supplement, &own_supplement));
-    assert_eq!(own_supplement.chunk_decodes(), decodes);
+    // Content-identity-keyed CHUNK_CACHE serves the reopened reader without re-decoding.
+    assert_eq!(own_supplement.chunk_decodes(), 0);
     drop(store);
     Ok(())
 }

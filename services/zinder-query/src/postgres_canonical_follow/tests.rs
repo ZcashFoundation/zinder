@@ -193,6 +193,7 @@ async fn writer_unavailable_past_ceiling_degrades_without_withdrawing_storage() 
         canonical_store_damaged: None,
         reorg_window_exceeded: None,
         upgrade_not_decodable: None,
+        upstream_tip_regressed: None,
     };
     let ceiling = Duration::from_secs(300);
 
@@ -255,6 +256,7 @@ async fn a_reader_without_a_heartbeat_probe_follows_the_writer_lease() {
         canonical_store_damaged: None,
         reorg_window_exceeded: None,
         upgrade_not_decodable: None,
+        upstream_tip_regressed: None,
     };
     let ceiling = Duration::from_secs(300);
 
@@ -304,6 +306,7 @@ async fn a_recorded_upgrade_park_becomes_the_reader_cause_until_the_writer_clear
             transaction_version: None,
             tip_unconfirmed: false,
         }),
+        upstream_tip_regressed: None,
     };
     let ceiling = Duration::from_secs(300);
 
@@ -365,6 +368,7 @@ async fn recorded_canonical_store_damage_refuses_traffic_until_the_writer_clears
         canonical_store_damaged: Some(damage),
         reorg_window_exceeded: None,
         upgrade_not_decodable: None,
+        upstream_tip_regressed: None,
     };
     let ceiling = Duration::from_secs(300);
 
@@ -405,6 +409,7 @@ async fn an_unconfirmed_hold_refuses_while_the_mempool_probe_is_pending() {
         canonical_store_damaged: None,
         reorg_window_exceeded: None,
         upgrade_not_decodable: None,
+        upstream_tip_regressed: None,
     };
     let ceiling = Duration::from_secs(300);
     publish_pg_readiness(&readiness, &fence, ceiling, std::future::ready(true)).await;
@@ -471,6 +476,7 @@ fn leased_fence(epoch: ChainEpoch) -> PostgresWriterFenceStatus {
         canonical_store_damaged: None,
         reorg_window_exceeded: None,
         upgrade_not_decodable: None,
+        upstream_tip_regressed: None,
     }
 }
 
@@ -630,4 +636,46 @@ async fn a_recorded_reorg_halt_outranks_damage_and_an_upgrade_hold() {
     assert!(!report.is_ready);
     assert_eq!(report.cause, halted());
     assert_eq!(report.upgrade_hold, Some(park.readiness_detail()));
+}
+
+#[tokio::test]
+async fn upstream_tip_regression_refuses_immediately_and_outranks_stale_lease() {
+    let readiness = node_observed_readiness();
+    let regression = zinder_postgres::PostgresWriterTipRegression {
+        local_tip_height: BlockHeight::new(255),
+        observed_tip_height: BlockHeight::new(252),
+    };
+    let mut fence = PostgresWriterFenceStatus {
+        upstream_tip_regressed: Some(regression),
+        lease_active: false,
+        lease_expires_in_ms: -1_000,
+        ..leased_fence(epoch(20, 255))
+    };
+    publish_pg_readiness(
+        &readiness,
+        &fence,
+        Duration::from_secs(300),
+        std::future::ready(true),
+    )
+    .await;
+    let refused = readiness.runtime_readiness().report();
+    assert!(!refused.is_ready);
+    assert_eq!(
+        refused.cause,
+        ReadinessCause::upstream_tip_regressed(regression.readiness_detail())
+    );
+    assert_eq!(refused.current_height, Some(255));
+    assert_eq!(refused.target_height, Some(252));
+
+    fence.upstream_tip_regressed = None;
+    fence.lease_active = true;
+    fence.lease_expires_in_ms = 10_000;
+    publish_pg_readiness(
+        &readiness,
+        &fence,
+        Duration::from_secs(300),
+        std::future::ready(true),
+    )
+    .await;
+    assert!(readiness.runtime_readiness().report().is_ready);
 }

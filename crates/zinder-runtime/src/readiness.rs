@@ -33,7 +33,7 @@ use zinder_proto::{
     },
     wire::{
         READINESS_CAUSE_KEY, canonical_store_damaged_pool, encode_reorg_window_exceeded_metadata,
-        encode_upgrade_not_decodable_metadata,
+        encode_upgrade_not_decodable_metadata, encode_upstream_tip_regressed_metadata,
     },
 };
 
@@ -263,6 +263,17 @@ pub enum ReadinessCause {
         #[serde(flatten, with = "UpgradeHoldFields")]
         detail: ops_proto::UpgradeNotDecodableDetail,
     },
+    /// The canonical writer observed the upstream node's tip below its stored
+    /// visible tip, or confirmed on its canonical branch at or below its
+    /// settled tip, with no replacement branch. The writer keeps its fence,
+    /// withdraws tip confirmation, and waits until the node confirms the
+    /// stored tip or serves a replacement branch.
+    UpstreamTipRegressed {
+        /// Height of the stored visible tip that the node no longer serves.
+        local_tip_height: u32,
+        /// Tip height the upstream node most recently reported.
+        observed_tip_height: u32,
+    },
     /// Service is shutting down and no longer accepting new traffic.
     ShuttingDown,
     /// Upstream node is reachable but reports it is itself behind the
@@ -475,6 +486,7 @@ impl ReadinessCause {
         "canonical_store_damaged",
         "node_retained_history_insufficient",
         "upgrade_not_decodable",
+        "upstream_tip_regressed",
         "shutting_down",
         "upstream_not_ready",
     ];
@@ -501,6 +513,7 @@ impl ReadinessCause {
             Self::CanonicalStoreDamaged { .. } => "canonical_store_damaged",
             Self::NodeRetainedHistoryInsufficient { .. } => "node_retained_history_insufficient",
             Self::UpgradeNotDecodable { .. } => "upgrade_not_decodable",
+            Self::UpstreamTipRegressed { .. } => "upstream_tip_regressed",
             Self::ShuttingDown => "shutting_down",
             Self::UpstreamNotReady(_) => "upstream_not_ready",
         }
@@ -534,6 +547,7 @@ impl ReadinessCause {
             | Self::CanonicalStoreDamaged { .. }
             | Self::NodeRetainedHistoryInsufficient { .. }
             | Self::UpgradeNotDecodable { .. }
+            | Self::UpstreamTipRegressed { .. }
             | Self::ShuttingDown
             | Self::UpstreamNotReady(_) => None,
         }
@@ -736,6 +750,7 @@ pub(crate) struct TrafficAdmission {
     /// Counts changes of `permits_traffic` alone.
     pub(crate) changes: u64,
     upgrade_hold: WriterParkHistory<ops_proto::UpgradeNotDecodableDetail>,
+    upstream_tip_regressed: WriterParkHistory<ops_proto::UpstreamTipRegressedDetail>,
     reorg_halt: WriterParkHistory<ops_proto::ReorgWindowExceededDetail>,
 }
 
@@ -790,9 +805,14 @@ impl TrafficAdmission {
                 if !method.answers_with_chain_tip() {
                     return None;
                 }
-                self.upgrade_hold
-                    .since(&opening.upgrade_hold)
-                    .map(ReadinessCause::upgrade_not_decodable)
+                self.upstream_tip_regressed
+                    .since(&opening.upstream_tip_regressed)
+                    .map(ReadinessCause::upstream_tip_regressed)
+                    .or_else(|| {
+                        self.upgrade_hold
+                            .since(&opening.upgrade_hold)
+                            .map(ReadinessCause::upgrade_not_decodable)
+                    })
             })
     }
 }
@@ -829,6 +849,9 @@ impl Readiness {
             permits_traffic,
             changes: 0,
             upgrade_hold: WriterParkHistory::new(upgrade_hold),
+            upstream_tip_regressed: WriterParkHistory::new(
+                state.cause.upstream_tip_regressed_detail(),
+            ),
             reorg_halt: WriterParkHistory::new(state.cause.reorg_window_exceeded_detail()),
         });
         Self {
@@ -872,15 +895,19 @@ impl Readiness {
             self.admission_bits.store(next_bits, Ordering::Release);
         }
         let reorg_halt = state.cause.reorg_window_exceeded_detail();
+        let upstream_tip_regressed = state.cause.upstream_tip_regressed_detail();
         self.traffic.send_if_modified(|admission| {
             let admission_changed = admission.permits_traffic != permits_traffic;
             let hold_changed = admission.upgrade_hold.observe(upgrade_hold);
+            let regression_changed = admission
+                .upstream_tip_regressed
+                .observe(upstream_tip_regressed);
             let halt_changed = admission.reorg_halt.observe(reorg_halt);
             if admission_changed {
                 admission.permits_traffic = permits_traffic;
                 admission.changes = admission.changes.wrapping_add(1);
             }
-            admission_changed || hold_changed || halt_changed
+            admission_changed || hold_changed || regression_changed || halt_changed
         });
     }
 
@@ -1219,6 +1246,18 @@ pub fn not_ready_status(cause: &ReadinessCause) -> Status {
             metadata,
         ));
     }
+    if let Some(regression) = cause.upstream_tip_regressed_detail() {
+        metadata.extend(encode_upstream_tip_regressed_metadata(regression));
+        return crate::RetryPushback::Backoff.apply(status_with_reason_and_metadata(
+            ErrorReason::ServiceNotReady,
+            format!(
+                "the upstream node tip regressed from height {} to {} without a replacement branch",
+                regression.local_tip_height, regression.observed_tip_height
+            ),
+            ErrorDetails::new(),
+            metadata,
+        ));
+    }
     let pushback = if matches!(
         cause,
         ReadinessCause::SchemaMismatch
@@ -1502,6 +1541,24 @@ impl ReadinessState {
         }
     }
 
+    /// Returns the state of a writer or reader whose upstream node tip
+    /// regressed below the stored visible tip without a replacement branch.
+    #[must_use]
+    pub const fn upstream_tip_regressed(
+        detail: ops_proto::UpstreamTipRegressedDetail,
+        current_height: Option<u32>,
+    ) -> Self {
+        Self {
+            cause: ReadinessCause::upstream_tip_regressed(detail),
+            current_height: match current_height {
+                Some(height) => Some(height),
+                None => Some(detail.local_tip_height),
+            },
+            target_height: Some(detail.observed_tip_height),
+            phase: None,
+        }
+    }
+
     /// Returns a replica-lagging state for secondary readers.
     #[must_use]
     pub const fn replica_lagging(lag_chain_epochs: u64, current_height: Option<u32>) -> Self {
@@ -1626,6 +1683,7 @@ impl From<&ReadinessCause> for ops_proto::ReadinessCause {
                 Self::NodeRetainedHistoryInsufficient
             }
             ReadinessCause::UpgradeNotDecodable { .. } => Self::UpgradeNotDecodable,
+            ReadinessCause::UpstreamTipRegressed { .. } => Self::UpstreamTipRegressed,
             ReadinessCause::ShuttingDown => Self::ShuttingDown,
             ReadinessCause::UpstreamNotReady(_) => Self::UpstreamNotReady,
         }
@@ -1695,6 +1753,36 @@ impl ReadinessCause {
     ) -> Option<ops_proto::UpgradeNotDecodableDetail> {
         if let Self::UpgradeNotDecodable { detail } = *self {
             Some(detail)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the cause of a writer whose upstream node tip regressed without
+    /// a replacement branch.
+    #[must_use]
+    pub const fn upstream_tip_regressed(detail: ops_proto::UpstreamTipRegressedDetail) -> Self {
+        Self::UpstreamTipRegressed {
+            local_tip_height: detail.local_tip_height,
+            observed_tip_height: detail.observed_tip_height,
+        }
+    }
+
+    /// Returns the regression heights reported by this cause, or `None` for
+    /// every cause other than [`ReadinessCause::UpstreamTipRegressed`].
+    #[must_use]
+    pub const fn upstream_tip_regressed_detail(
+        &self,
+    ) -> Option<ops_proto::UpstreamTipRegressedDetail> {
+        if let Self::UpstreamTipRegressed {
+            local_tip_height,
+            observed_tip_height,
+        } = *self
+        {
+            Some(ops_proto::UpstreamTipRegressedDetail {
+                local_tip_height,
+                observed_tip_height,
+            })
         } else {
             None
         }
@@ -1825,6 +1913,15 @@ impl From<&ReadinessCause> for Option<ops_proto::ReadinessCauseDetail> {
             ReadinessCause::UpgradeNotDecodable { detail } => {
                 ops_proto::readiness_cause_detail::Payload::UpgradeNotDecodable(*detail)
             }
+            ReadinessCause::UpstreamTipRegressed {
+                local_tip_height,
+                observed_tip_height,
+            } => ops_proto::readiness_cause_detail::Payload::UpstreamTipRegressed(
+                ops_proto::UpstreamTipRegressedDetail {
+                    local_tip_height: *local_tip_height,
+                    observed_tip_height: *observed_tip_height,
+                },
+            ),
             ReadinessCause::Starting
             | ReadinessCause::Ready
             | ReadinessCause::StorageUnavailable
@@ -2575,6 +2672,10 @@ mod tests {
                 required_recovery_floor: 0,
             },
             ReadinessCause::upgrade_not_decodable(ops_proto::UpgradeNotDecodableDetail::default()),
+            ReadinessCause::UpstreamTipRegressed {
+                local_tip_height: 0,
+                observed_tip_height: 0,
+            },
             ReadinessCause::ShuttingDown,
             ReadinessCause::UpstreamNotReady(UpstreamNotReadyDetail {
                 upstream_committed_height: None,
@@ -2637,6 +2738,9 @@ mod tests {
             }
             ReadinessCause::UpgradeNotDecodable { .. } => {
                 ops_proto::ReadinessCause::UpgradeNotDecodable
+            }
+            ReadinessCause::UpstreamTipRegressed { .. } => {
+                ops_proto::ReadinessCause::UpstreamTipRegressed
             }
             ReadinessCause::ShuttingDown => ops_proto::ReadinessCause::ShuttingDown,
             ReadinessCause::UpstreamNotReady(_) => ops_proto::ReadinessCause::UpstreamNotReady,
@@ -2703,6 +2807,10 @@ mod tests {
                 required_recovery_floor: 0,
             },
             ReadinessCause::upgrade_not_decodable(ops_proto::UpgradeNotDecodableDetail::default()),
+            ReadinessCause::UpstreamTipRegressed {
+                local_tip_height: 0,
+                observed_tip_height: 0,
+            },
             ReadinessCause::ShuttingDown,
             ReadinessCause::UpstreamNotReady(UpstreamNotReadyDetail {
                 upstream_committed_height: None,

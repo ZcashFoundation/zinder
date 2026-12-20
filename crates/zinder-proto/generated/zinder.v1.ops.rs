@@ -105,7 +105,7 @@ pub struct ReadinessDependency {
 pub struct ReadinessCauseDetail {
     #[prost(
         oneof = "readiness_cause_detail::Payload",
-        tags = "1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14"
+        tags = "1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15"
     )]
     pub payload: ::core::option::Option<readiness_cause_detail::Payload>,
 }
@@ -138,6 +138,8 @@ pub mod readiness_cause_detail {
         NodeRetainedHistoryInsufficient(super::NodeRetainedHistoryInsufficientDetail),
         #[prost(message, tag = "14")]
         UpgradeNotDecodable(super::UpgradeNotDecodableDetail),
+        #[prost(message, tag = "15")]
+        UpstreamTipRegressed(super::UpstreamTipRegressedDetail),
     }
 }
 /// Detail for READINESS_CAUSE_SYNCING.
@@ -287,6 +289,20 @@ pub struct UpgradeNotDecodableDetail {
     #[prost(uint32, optional, tag = "3")]
     pub transaction_version: ::core::option::Option<u32>,
 }
+/// Detail for READINESS_CAUSE_UPSTREAM_TIP_REGRESSED.
+///
+/// Compares the store's visible tip with the lower tip the upstream node
+/// reported without serving a replacement branch.
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct UpstreamTipRegressedDetail {
+    /// Height of the stored visible tip that the node no longer serves.
+    #[prost(uint32, tag = "1")]
+    pub local_tip_height: u32,
+    /// Tip height the upstream node most recently reported.
+    #[prost(uint32, tag = "2")]
+    pub observed_tip_height: u32,
+}
 /// Detail for READINESS_CAUSE_NODE_UNAVAILABLE.
 ///
 /// Carries the narrative the operator needs to triage from /readyz alone:
@@ -425,6 +441,13 @@ pub enum ReadinessCause {
     /// again until the block decodes or the node no longer serves it. Readers
     /// keep admitting traffic but refuse calls that answer with the chain tip.
     UpgradeNotDecodable = 23,
+    /// The canonical writer observed the upstream node's tip below its stored
+    /// visible tip, or confirmed on its canonical branch at or below its settled
+    /// tip, with no replacement branch. The writer keeps its fence, withdraws
+    /// tip confirmation, and waits until the node confirms the stored tip or
+    /// serves a replacement branch. Readers refuse chain-tip traffic with this
+    /// cause and end open mempool streams until the writer clears it.
+    UpstreamTipRegressed = 24,
 }
 impl ReadinessCause {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -460,6 +483,7 @@ impl ReadinessCause {
                 "READINESS_CAUSE_NODE_RETAINED_HISTORY_INSUFFICIENT"
             }
             Self::UpgradeNotDecodable => "READINESS_CAUSE_UPGRADE_NOT_DECODABLE",
+            Self::UpstreamTipRegressed => "READINESS_CAUSE_UPSTREAM_TIP_REGRESSED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -500,6 +524,7 @@ impl ReadinessCause {
                 Some(Self::NodeRetainedHistoryInsufficient)
             }
             "READINESS_CAUSE_UPGRADE_NOT_DECODABLE" => Some(Self::UpgradeNotDecodable),
+            "READINESS_CAUSE_UPSTREAM_TIP_REGRESSED" => Some(Self::UpstreamTipRegressed),
             _ => None,
         }
     }

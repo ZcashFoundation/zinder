@@ -732,6 +732,9 @@ async fn read_exposition(url: &str, max_bytes: u64) -> Result<Vec<MetricSample>,
     let mut stream = TcpStream::connect(authority)
         .await
         .map_err(|error| format!("{url}: {error}"))?;
+    stream
+        .set_nodelay(true)
+        .map_err(|error| format!("{url}: {error}"))?;
     // An HTTP/1.0 request rules out a chunked response, so the body is
     // every byte after the headers until the server closes the connection.
     stream

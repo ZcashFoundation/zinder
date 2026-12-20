@@ -416,6 +416,8 @@ struct FollowStatus {
     /// reference, so those reads see the change before the preparation ends.
     tip_confirmed: AtomicBool,
     upgrade_park: UpgradePark,
+    upstream_tip_regressed:
+        parking_lot::Mutex<Option<zinder_proto::v1::ops::UpstreamTipRegressedDetail>>,
 }
 
 impl FollowStatus {
@@ -423,6 +425,7 @@ impl FollowStatus {
         WriterStatusContext {
             tip_confirmation: self.tip_confirmation(),
             upgrade_hold: self.upgrade_park.holding().map(UndecodableUpgrade::detail),
+            upstream_tip_regressed: *self.upstream_tip_regressed.lock(),
         }
     }
 
@@ -445,6 +448,35 @@ impl FollowStatus {
     /// replacement that follows its branch is prepared.
     fn withdraw_tip(&self) {
         self.set_tip_confirmation(TipConfirmation::Unconfirmed);
+    }
+
+    fn record_tip_regression(
+        &self,
+        detail: zinder_proto::v1::ops::UpstreamTipRegressedDetail,
+    ) -> Option<zinder_proto::v1::ops::UpstreamTipRegressedDetail> {
+        self.withdraw_tip();
+        self.upstream_tip_regressed.lock().replace(detail)
+    }
+
+    fn clear_tip_regression(
+        &self,
+        mempool_ready_gate: Option<&MempoolReadyGate>,
+        visible_tip_height: BlockHeight,
+    ) {
+        let previous = self.upstream_tip_regressed.lock().take();
+        if let Some(previous) = previous {
+            tracing::info!(
+                target: "zinder::ingest",
+                event = "canonical_upstream_tip_regression_cleared",
+                previous_local_tip_height = previous.local_tip_height,
+                previous_observed_tip_height = previous.observed_tip_height,
+                visible_tip_height = visible_tip_height.value(),
+                "upstream node confirmed or replaced the stored tip; cleared upstream_tip_regressed"
+            );
+        }
+        if let Some(gate) = mempool_ready_gate {
+            gate.set_upstream_tip_regressed(None);
+        }
     }
 }
 
@@ -742,6 +774,7 @@ where
     let mut status = FollowStatus {
         tip_confirmed: AtomicBool::new(false),
         upgrade_park: UpgradePark::default(),
+        upstream_tip_regressed: parking_lot::Mutex::new(None),
     };
     let mut skip_top_control_drain = false;
     let mut retained_history = follower
@@ -777,9 +810,15 @@ where
                 SourceRecovery::Switched(switch) => {
                     // Failures on the new endpoint start a new outage.
                     source_outage = None;
-                    status.set_tip_confirmation(
-                        follower.after_endpoint_switch(&switch, store.event_fence().visible_tip()),
-                    );
+                    let visible_tip = store.event_fence().visible_tip();
+                    let confirmation = follower.after_endpoint_switch(&switch, visible_tip);
+                    status.set_tip_confirmation(confirmation);
+                    if confirmation == TipConfirmation::Confirmed {
+                        status.clear_tip_regression(
+                            follower.config.mempool_ready_gate.as_ref(),
+                            visible_tip.height,
+                        );
+                    }
                     if let Some(check) = retained_history.as_mut() {
                         check.require_now();
                     }
@@ -814,9 +853,15 @@ where
             }
             if let Some(switch) = switch {
                 source_outage = None;
-                status.set_tip_confirmation(
-                    follower.after_endpoint_switch(&switch, store.event_fence().visible_tip()),
-                );
+                let visible_tip = store.event_fence().visible_tip();
+                let confirmation = follower.after_endpoint_switch(&switch, visible_tip);
+                status.set_tip_confirmation(confirmation);
+                if confirmation == TipConfirmation::Confirmed {
+                    status.clear_tip_regression(
+                        follower.config.mempool_ready_gate.as_ref(),
+                        visible_tip.height,
+                    );
+                }
                 if let Some(check) = retained_history.as_mut() {
                     check.require_now();
                 }
@@ -867,6 +912,10 @@ where
                 recover_from_source_failure!(source_error);
             }
             Err(CanonicalFollowError::ReorgWindowExceeded(evidence)) => {
+                status.clear_tip_regression(
+                    follower.config.mempool_ready_gate.as_ref(),
+                    store.event_fence().visible_tip().height,
+                );
                 follower
                     .readiness
                     .park_admission(evidence.parked_readiness());
@@ -951,6 +1000,7 @@ where
             }
             iteration @ (FollowIteration::RetainedHistoryShortfall(_)
             | FollowIteration::UpgradeNotDecodable { .. }
+            | FollowIteration::UpstreamTipRegressed { .. }
             | FollowIteration::AtTip { .. }
             | FollowIteration::Append { .. }
             | FollowIteration::Replacement { .. }) => iteration,
@@ -985,6 +1035,12 @@ where
                 recheck_now,
             } => {
                 status.set_tip_confirmation(confirmation);
+                if confirmation == TipConfirmation::Confirmed {
+                    status.clear_tip_regression(
+                        follower.config.mempool_ready_gate.as_ref(),
+                        store.event_fence().visible_tip().height,
+                    );
+                }
                 status.upgrade_park.hold(
                     upgrade,
                     follower.readiness,
@@ -1003,9 +1059,49 @@ where
                     return Ok(store);
                 }
             }
+            FollowIteration::UpstreamTipRegressed {
+                local_tip_height,
+                observed_tip_height,
+            } => {
+                let detail = zinder_proto::v1::ops::UpstreamTipRegressedDetail {
+                    local_tip_height: local_tip_height.value(),
+                    observed_tip_height: observed_tip_height.value(),
+                };
+                if status.record_tip_regression(detail) != Some(detail) {
+                    tracing::warn!(
+                        target: "zinder::ingest",
+                        event = "canonical_upstream_tip_regressed",
+                        local_tip_height = detail.local_tip_height,
+                        observed_tip_height = detail.observed_tip_height,
+                        "upstream node tip regressed without a replacement branch; keeping canonical fence and refusing chain-tip traffic"
+                    );
+                }
+                if let Some(gate) = follower.config.mempool_ready_gate.as_ref() {
+                    gate.set_upstream_tip_regressed(Some(detail));
+                }
+                follower.readiness.publish_admission(
+                    ReadinessState::upstream_tip_regressed(detail, Some(local_tip_height.value()))
+                        .with_phase(IngestPhase::FollowingTip),
+                );
+                if follower
+                    .wait_while_holding(
+                        &mut store,
+                        &mut control,
+                        status.context(),
+                        follower.config.poll_interval,
+                    )
+                    .await
+                {
+                    return Ok(store);
+                }
+            }
             FollowIteration::AtTip { observed_tip } => {
                 if observed_tip == store.event_fence().visible_tip() {
                     status.set_tip_confirmation(TipConfirmation::Confirmed);
+                    status.clear_tip_regression(
+                        follower.config.mempool_ready_gate.as_ref(),
+                        observed_tip.height,
+                    );
                 }
                 record_fence_metrics(&store, observed_tip);
                 follower
@@ -1040,6 +1136,10 @@ where
                 // committed store extends the node's branch.
                 store = follower.commit_append(store, *append, (observed_tip, tip_polled_at))?;
                 status.set_tip_confirmation(TipConfirmation::Confirmed);
+                status.clear_tip_regression(
+                    follower.config.mempool_ready_gate.as_ref(),
+                    store.event_fence().visible_tip().height,
+                );
                 status
                     .upgrade_park
                     .release_after_commit(follower.readiness, store.event_fence().visible_tip());
@@ -1057,6 +1157,10 @@ where
                     (observed_tip, tip_polled_at),
                 )?;
                 status.set_tip_confirmation(TipConfirmation::Confirmed);
+                status.clear_tip_regression(
+                    follower.config.mempool_ready_gate.as_ref(),
+                    store.event_fence().visible_tip().height,
+                );
                 status
                     .upgrade_park
                     .release_after_commit(follower.readiness, store.event_fence().visible_tip());
@@ -1522,6 +1626,12 @@ enum FollowIteration {
         /// stopped a replacement that the next iteration bounds below it.
         recheck_now: bool,
     },
+    /// The node's tip regressed below the stored visible tip, or sits on a
+    /// canonical block at or below settlement, without a replacement branch.
+    UpstreamTipRegressed {
+        local_tip_height: BlockHeight,
+        observed_tip_height: BlockHeight,
+    },
     AtTip {
         observed_tip: BlockId,
     },
@@ -1780,7 +1890,10 @@ where
     let settled_tip = anchor.settled_tip();
     let configured_window_blocks = store.reorg_policy().reorg_window_blocks();
     if observed_tip.height <= settled_tip.height && is_local_canonical_block(store, observed_tip)? {
-        return Err(source_behind_settled_tip(observed_tip));
+        return Ok(FollowIteration::UpstreamTipRegressed {
+            local_tip_height: local_tip.height,
+            observed_tip_height: observed_tip.height,
+        });
     }
     let below_boundary =
         boundary.map(|boundary| BlockHeight::new(boundary.height.value().saturating_sub(1)));
@@ -1893,6 +2006,12 @@ where
             upgrade: UndecodableUpgrade::scheduled(boundary),
             tip_confirmation: TipConfirmation::Unconfirmed,
             recheck_now: false,
+        });
+    }
+    if observed_tip.height < local_tip.height && common_parent.height == observed_tip.height {
+        return Ok(FollowIteration::UpstreamTipRegressed {
+            local_tip_height: local_tip.height,
+            observed_tip_height: observed_tip.height,
         });
     }
     require_nonempty_replacement(
@@ -2052,18 +2171,6 @@ pub(crate) fn require_nonempty_replacement(
         ));
     }
     Ok(())
-}
-
-/// Refuses a source tip that is the store's own block at or below the settled tip.
-///
-/// That node is behind, not forked below settlement, so the refusal is a
-/// retryable source error and the follower reads the node again instead of
-/// parking with `reorg_window_exceeded`.
-pub(crate) fn source_behind_settled_tip(observed_tip: BlockId) -> CanonicalFollowError {
-    CanonicalFollowError::Source(SourceError::BlockReorgDuringFetch {
-        height: observed_tip.height,
-        reason: "source tip is a canonical block at or below the settled tip",
-    })
 }
 
 /// Refuses a fork whose common parent lies at or below the settled tip.

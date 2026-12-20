@@ -20,7 +20,6 @@ use std::{
 
 use clap::{Parser, Subcommand};
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
 use zinder_canonical_facts::CanonicalBlockFactsSequenceDigest;
 use zinder_core::{
@@ -802,7 +801,7 @@ impl ProjectorControlTasks {
             tonic::transport::Server::builder()
                 .add_service(adapter.into_server())
                 .serve_with_incoming_shutdown(
-                    TcpListenerStream::new(listener),
+                    tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true)),
                     server_cancel.cancelled_owned(),
                 )
                 .await
@@ -3675,6 +3674,7 @@ mod tests {
             tip_unconfirmed: false,
             canonical_store_damaged: None,
             upgrade_not_decodable: None,
+            upstream_tip_regressed: None,
         }
     }
 

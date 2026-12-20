@@ -183,6 +183,9 @@ jobs:
       - name: Check storage and RPC hygiene
         run: python3 -B scripts/check-storage-rpc-hygiene.py
 
+      - name: Check stored format version lock
+        run: scripts/check-format-version-bump.sh
+
       - name: Check hermetic protobuf consumer build
         run: cargo check --locked -p zinder-proto
 
@@ -557,6 +560,11 @@ jobs:
 
       - name: Test storage and RPC hygiene policy
         run: python3 -B scripts/test-storage-rpc-hygiene.py
+
+      - name: Check stored format version lock
+        run: |
+          scripts/check-format-version-bump.sh
+          scripts/test-format-version-bump.sh
 
       - name: Test read conformance selection policy
         shell: bash

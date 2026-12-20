@@ -1075,7 +1075,7 @@ fn validate_persisted_tree_state_checkpoints(
     let mut previous_height: Option<BlockHeight> = None;
     let mut row_count = 0_u64;
     let mut tip_frontiers = None;
-    for row in db.iterator_cf(&family, IteratorMode::Start) {
+    for row in db.iterator_cf_opt(&family, super::uncached_read_options(), IteratorMode::Start) {
         let (key, encoded_checkpoint) =
             row.map_err(|source| CanonicalStoreError::RocksDbOperation {
                 operation: "tree-state checkpoint persisted readback",

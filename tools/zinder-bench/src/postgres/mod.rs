@@ -7,6 +7,7 @@ pub mod loader;
 pub mod phase_log;
 pub mod pooler;
 pub mod preparation;
+pub mod qualify_wallet;
 pub mod range_reader;
 pub mod reader;
 pub mod schema;

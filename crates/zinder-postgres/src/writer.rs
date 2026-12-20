@@ -1615,6 +1615,31 @@ impl PostgresCanonicalWriter {
         crate::reorg_halt::read_reorg_halt(&self.pool).await
     }
 
+    /// Returns any tip regression recorded in `writer_freshness`, whatever
+    /// lease term recorded it, so a restarted writer preserves the refusal
+    /// until its node confirms the stored tip or serves a replacement branch.
+    pub async fn stored_tip_regression(
+        &self,
+    ) -> Result<Option<crate::PostgresWriterTipRegression>, PostgresStoreError> {
+        let schema = self.pool.schema_name().to_owned();
+        let epoch_id = self.visible_epoch.id.value();
+        let visible_tip = self.visible_epoch.visible_tip_height;
+        self.pool
+            .with_read_transaction("reading postgres writer tip regression", move |txn| {
+                Box::pin(async move {
+                    let raw =
+                        crate::writer_freshness::read_raw_writer_freshness(&txn, &schema).await?;
+                    let observed = crate::writer_freshness::decode_observed_tip_regression(
+                        raw,
+                        epoch_id,
+                        visible_tip,
+                    )?;
+                    Ok((txn, observed.regression))
+                })
+            })
+            .await
+    }
+
     /// Records that this writer stopped on a node fork deeper than its reorg
     /// window, so that readers refuse traffic over it after this writer
     /// releases its lease.
@@ -1990,6 +2015,7 @@ impl PostgresCanonicalWriter {
                         },
                     )
                     .await?;
+                    crate::writer_freshness::clear_tip_regression_in_txn(&txn, &schema).await?;
                     Ok((txn, ()))
                 })
             })
@@ -2154,6 +2180,7 @@ impl PostgresCanonicalWriter {
                         insert_prepared_block_batches(&txn, &schema, &prepared_blocks, &all_roots)
                             .await?;
                         insert_epoch_and_event_txn(&txn, &schema, epoch_event).await?;
+                        crate::writer_freshness::clear_tip_regression_in_txn(&txn, &schema).await?;
                         Ok((txn, ()))
                     })
                 },

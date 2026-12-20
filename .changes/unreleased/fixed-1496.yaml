@@ -1,0 +1,12 @@
+kind: fixed
+body: |-
+    Wallets no longer see confirmations for disconnected blocks when a node rewinds without a replacement branch. Zinder refuses reads and ends mempool streams with `SERVICE_NOT_READY` and `readiness_cause=upstream_tip_regressed`. Retry with backoff until the node confirms the stored tip or Zinder commits a replacement. The affected role on `/readyz` shows `local_tip_height` and `observed_tip_height`.
+
+    Before upgrading PostgreSQL deployments with table-specific grants, give wallet writers and readers `SELECT` on `writer_freshness`. This fix requires no schema migration or rebuild. Rolling back restores the previous behavior, so keep older readers out of rotation during a rewind.
+
+    In Rust, handle `UpstreamTipRegressed` in exhaustive matches on `ReadinessCause` and `readiness_cause_detail::Payload`. When constructing `WriterStatusResponse` or `CanonicalWriterStatusResponse`, set `upstream_tip_regressed` to `None` if the writer has observed no rewind.
+time: 2026-12-20T18:46:42.785247677Z
+custom:
+    Bump: major
+    PR: "1496"
+    Upgrade: compatible

@@ -2,7 +2,7 @@
 
 use std::{
     fs::File,
-    io::Write as _,
+    io::{BufWriter, Write as _},
     path::{Path, PathBuf},
 };
 
@@ -433,11 +433,15 @@ impl SettledSupplementSegmentWriter {
                 SettledSupplementSegmentError::InvalidFormat("trailer offset overflow".to_owned())
             })?;
 
-        for entry in &self.chunk_index {
-            file.write_all(&entry.encode())?;
-        }
-        for entry in &self.row_index {
-            file.write_all(&entry.encode())?;
+        {
+            let mut buffered = BufWriter::new(&mut *file);
+            for entry in &self.chunk_index {
+                buffered.write_all(&entry.encode())?;
+            }
+            for entry in &self.row_index {
+                buffered.write_all(&entry.encode())?;
+            }
+            buffered.flush()?;
         }
 
         let header_bytes = SupplementSegmentHeader::new(SupplementSegmentHeaderFields {

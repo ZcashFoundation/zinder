@@ -945,12 +945,14 @@ pub(crate) enum TipConfirmation {
 pub(crate) struct WriterStatusContext {
     pub(crate) tip_confirmation: TipConfirmation,
     pub(crate) upgrade_hold: Option<ops::UpgradeNotDecodableDetail>,
+    pub(crate) upstream_tip_regressed: Option<ops::UpstreamTipRegressedDetail>,
 }
 
 impl WriterStatusContext {
     pub(crate) const CONFIRMED: Self = Self {
         tip_confirmation: TipConfirmation::Confirmed,
         upgrade_hold: None,
+        upstream_tip_regressed: None,
     };
 }
 
@@ -1183,6 +1185,7 @@ pub(crate) fn apply_parked_canonical_control_command(
                     WriterStatusContext {
                         tip_confirmation: TipConfirmation::Unconfirmed,
                         upgrade_hold: halt.upgrade_hold,
+                        upstream_tip_regressed: None,
                     },
                 )
                 .map(|mut status| {
@@ -1529,6 +1532,7 @@ fn writer_status_response(
         tip_unconfirmed: status_context.tip_confirmation == TipConfirmation::Unconfirmed,
         canonical_store_damaged: None,
         upgrade_not_decodable: status_context.upgrade_hold,
+        upstream_tip_regressed: status_context.upstream_tip_regressed,
     })
 }
 

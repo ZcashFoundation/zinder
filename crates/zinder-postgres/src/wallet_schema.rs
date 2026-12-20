@@ -1,8 +1,7 @@
 //! PostgreSQL wallet projection schema definition, invariants, and least-privilege setup.
 //!
 //! This module defines the physical PostgreSQL schema for wallet projections
-//! alongside the canonical schema in [`crate::schema`]. It does not wire into
-//! runtime startup, projector construction, or query serving yet.
+//! alongside the canonical schema in [`crate::schema`].
 //!
 //! # Lease Table and `WALLET_REQUIRED_TABLES` Decision
 //!
@@ -224,6 +223,7 @@ pub const WALLET_WRITER_CANONICAL_READ_TABLES: &[&str] = &[
     "canonical_writer_fence",
     "canonical_writer_park",
     "canonical_writer_reorg_halt",
+    "writer_freshness",
     "tree_state_verification",
     "chain_epoch",
     "settled_segment_catalog",
@@ -243,6 +243,7 @@ pub const WALLET_READER_CANONICAL_READ_TABLES: &[&str] = &[
     "canonical_writer_fence",
     "canonical_writer_park",
     "canonical_writer_reorg_halt",
+    "writer_freshness",
     "tree_state_verification",
     "chain_epoch",
     "block_header",

@@ -40,10 +40,10 @@ use super::{
     settled_segments::{
         layout::{SettledSegmentIndexEntry, SettledSegmentKind},
         store_access::{
-            SegmentStoreContext, fetch_live_tail_batch_pinned, map_settled_segments_read_error,
-            map_shielded_read_error, map_supplement_read_error, open_shielded_segment_reader,
-            open_supplement_segment_reader, read_sealed_tip, resolve_settled_segment_for_height,
-            verified_read_options,
+            SegmentStoreContext, cached_read_options, fetch_live_tail_batch_pinned,
+            map_settled_segments_read_error, map_shielded_read_error, map_supplement_read_error,
+            open_shielded_segment_reader, open_supplement_segment_reader, read_sealed_tip,
+            resolve_settled_segment_for_height,
         },
     },
 };
@@ -156,7 +156,7 @@ pub(in crate::canonical_store) fn encoded_compact_block_at_for_context(
         crate::canonical_store::settled_segments::store_access::read_live_tail_raw_bytes_with_options(
             ctx.db,
             height,
-            &verified_read_options(),
+            &cached_read_options(),
         )?
         .ok_or(CanonicalStoreError::ArtifactUnavailable {
             family: ArtifactFamily::CompactBlock,
@@ -819,7 +819,7 @@ fn read_live_tail_span(
         let mut rows = if misses.is_empty() {
             Vec::new()
         } else {
-            fetch_live_tail_batch_pinned(ctx.db, &misses, &verified_read_options())?
+            fetch_live_tail_batch_pinned(ctx.db, &misses, &cached_read_options())?
         }
         .into_iter();
         for (height, hit) in heights.into_iter().zip(cached) {
@@ -837,7 +837,7 @@ fn read_live_tail_span(
                 // MultiGet. Retry each height only when its row is needed.
                 let row = match rows.next().transpose() {
                     Err(error) if multiple_misses && error.is_missing_table_file() => {
-                        fetch_live_tail_batch_pinned(ctx.db, &[height], &verified_read_options())?
+                        fetch_live_tail_batch_pinned(ctx.db, &[height], &cached_read_options())?
                             .into_iter()
                             .next()
                             .transpose()

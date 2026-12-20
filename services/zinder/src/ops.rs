@@ -9,7 +9,7 @@ use std::{
 };
 
 use axum::{Json, Router, body::Bytes, extract::State, http::StatusCode, routing::get};
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Empty, LengthLimitError, Limited};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
 use parking_lot::RwLock;
@@ -24,12 +24,26 @@ use zinder_runtime::{
     BUILD_GIT_COMMIT, HttpListenerLimits, MetricsHandle, MetricsInstallError, OpsServer, OpsStatus,
     ServedChainStatus, install_metrics_recorder, serve_http,
 };
+use zinder_segments::SETTLED_SHIELDED_SEGMENT_MAGIC;
+use zinder_store::CANONICAL_STORE_SCHEMA_VERSION;
+use zinder_wallet_rocksdb::WALLET_ROCKSDB_SCHEMA_VERSION;
 
-use crate::roles::ServiceRole;
+use crate::{cli::BUILD_GIT_SHA, roles::ServiceRole};
+
+const SHIELDED_SEGMENT_MAGIC_LABEL: &str = match std::str::from_utf8(SETTLED_SHIELDED_SEGMENT_MAGIC)
+{
+    Ok(magic) => magic,
+    Err(_) => "invalid",
+};
 
 const OPS_MAX_REQUEST_BODY_BYTES: usize = 4 * 1024;
 const OPS_MAX_CONNECTIONS: usize = 64;
 const CHILD_SCRAPE_TIMEOUT: Duration = Duration::from_millis(750);
+const MAX_CHILD_READYZ_BODY_BYTES: usize = 64 * 1024;
+const MAX_CHILD_HEALTHZ_BODY_BYTES: usize = 64 * 1024;
+const MAX_CHILD_STATUS_BODY_BYTES: usize = 256 * 1024;
+const MAX_CHILD_METRICS_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CHILD_DEFAULT_BODY_BYTES: usize = 256 * 1024;
 
 /// High-level startup and readiness stage reported by the supervisor `/readyz` endpoint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -512,11 +526,17 @@ async fn handle_readyz(
 async fn handle_metrics(State(state): State<SupervisorHttpState>) -> (StatusCode, String) {
     let summary = state.shared.ready_summary();
     let ready_gauge = if summary.status == "ready" { 1.0 } else { 0.0 };
+    let canonical_schema_version = CANONICAL_STORE_SCHEMA_VERSION.to_string();
+    let wallet_schema_version = WALLET_ROCKSDB_SCHEMA_VERSION.to_string();
     metrics::gauge!(
         "zinder_build_info",
         "service" => "zinder",
         "version" => env!("CARGO_PKG_VERSION"),
         "git_commit" => BUILD_GIT_COMMIT,
+        "git_sha" => BUILD_GIT_SHA,
+        "canonical_schema_version" => canonical_schema_version,
+        "wallet_schema_version" => wallet_schema_version,
+        "shielded_segment_magic" => SHIELDED_SEGMENT_MAGIC_LABEL,
         "network" => summary.network
     )
     .set(1.0);
@@ -754,11 +774,37 @@ pub async fn fetch_child_capabilities(addr: SocketAddr) -> Option<Vec<String>> {
     Some(payload.capabilities)
 }
 
+fn max_child_response_bytes(path: &str) -> usize {
+    match path {
+        "/readyz" => MAX_CHILD_READYZ_BODY_BYTES,
+        "/healthz" => MAX_CHILD_HEALTHZ_BODY_BYTES,
+        "/status" => MAX_CHILD_STATUS_BODY_BYTES,
+        "/metrics" => MAX_CHILD_METRICS_BODY_BYTES,
+        _ => MAX_CHILD_DEFAULT_BODY_BYTES,
+    }
+}
+
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 pub(crate) async fn http_get_localhost(
     addr: SocketAddr,
     path: &str,
 ) -> Result<(StatusCode, String), &'static str> {
-    tokio::time::timeout(CHILD_SCRAPE_TIMEOUT, http_get_inner(addr, path))
+    http_get_localhost_with_limit(addr, path, max_child_response_bytes(path)).await
+}
+
+async fn http_get_localhost_with_limit(
+    addr: SocketAddr,
+    path: &str,
+    max_bytes: usize,
+) -> Result<(StatusCode, String), &'static str> {
+    tokio::time::timeout(CHILD_SCRAPE_TIMEOUT, http_get_inner(addr, path, max_bytes))
         .await
         .map_err(|_| "scrape timed out")?
 }
@@ -766,17 +812,19 @@ pub(crate) async fn http_get_localhost(
 async fn http_get_inner(
     addr: SocketAddr,
     path: &str,
+    max_bytes: usize,
 ) -> Result<(StatusCode, String), &'static str> {
     let stream = TcpStream::connect(addr)
         .await
         .map_err(|_| "connect failed")?;
+    stream.set_nodelay(true).map_err(|_| "set_nodelay failed")?;
     let io = TokioIo::new(stream);
     let (mut sender, connection) = hyper::client::conn::http1::handshake(io)
         .await
         .map_err(|_| "handshake failed")?;
-    let conn_task = tokio::spawn(async move {
+    let _conn_task = AbortOnDrop(tokio::spawn(async move {
         let _ = connection.await;
-    });
+    }));
 
     let request = Request::builder()
         .method("GET")
@@ -791,13 +839,17 @@ async fn http_get_inner(
         .await
         .map_err(|_| "send request failed")?;
     let status = response.status();
-    let collected = response
-        .into_body()
+    let collected = Limited::new(response.into_body(), max_bytes)
         .collect()
         .await
-        .map_err(|_| "body collect failed")?
+        .map_err(|error| {
+            if error.downcast_ref::<LengthLimitError>().is_some() {
+                "body exceeded size limit"
+            } else {
+                "body collect failed"
+            }
+        })?
         .to_bytes();
-    conn_task.abort();
     let text = String::from_utf8_lossy(&collected).into_owned();
     Ok((status, text))
 }
@@ -917,5 +969,97 @@ mod tests {
                 "wallet.read.address_txids_v1".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn max_child_response_bytes_assigns_distinct_caps_per_endpoint() {
+        assert_eq!(
+            max_child_response_bytes("/readyz"),
+            MAX_CHILD_READYZ_BODY_BYTES
+        );
+        assert_eq!(
+            max_child_response_bytes("/healthz"),
+            MAX_CHILD_HEALTHZ_BODY_BYTES
+        );
+        assert_eq!(
+            max_child_response_bytes("/status"),
+            MAX_CHILD_STATUS_BODY_BYTES
+        );
+        assert_eq!(
+            max_child_response_bytes("/metrics"),
+            MAX_CHILD_METRICS_BODY_BYTES
+        );
+        assert!(max_child_response_bytes("/readyz") < max_child_response_bytes("/status"));
+        assert!(max_child_response_bytes("/status") < max_child_response_bytes("/metrics"));
+    }
+
+    async fn spawn_raw_http_once(raw_response: Vec<u8>) -> Result<SocketAddr, std::io::Error> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut request_buf = [0_u8; 512];
+                let _ = socket.read(&mut request_buf).await;
+                let _ = socket.write_all(&raw_response).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        Ok(addr)
+    }
+
+    #[tokio::test]
+    async fn http_get_rejects_oversized_content_length_body()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let body = "x".repeat(128);
+        let raw_response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let addr = spawn_raw_http_once(raw_response.into_bytes()).await?;
+
+        let error = http_get_localhost_with_limit(addr, "/readyz", 64)
+            .await
+            .err()
+            .ok_or("expected oversized Content-Length response to fail")?;
+        assert_eq!(error, "body exceeded size limit");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn http_get_rejects_oversized_chunked_body() -> Result<(), Box<dyn std::error::Error>> {
+        let chunk = "y".repeat(48);
+        let raw_response = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+             {:x}\r\n{chunk}\r\n{:x}\r\n{chunk}\r\n0\r\n\r\n",
+            chunk.len(),
+            chunk.len()
+        );
+        let addr = spawn_raw_http_once(raw_response.into_bytes()).await?;
+
+        let error = http_get_localhost_with_limit(addr, "/status", 64)
+            .await
+            .err()
+            .ok_or("expected oversized chunked response to fail")?;
+        assert_eq!(error, "body exceeded size limit");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn http_get_accepts_body_at_exact_limit() -> Result<(), Box<dyn std::error::Error>> {
+        let body = "z".repeat(64);
+        let raw_response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let addr = spawn_raw_http_once(raw_response.into_bytes()).await?;
+
+        let (status, received) = http_get_localhost_with_limit(addr, "/readyz", 64)
+            .await
+            .map_err(|error| format!("expected bounded body to succeed: {error}"))?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(received, body);
+        Ok(())
     }
 }

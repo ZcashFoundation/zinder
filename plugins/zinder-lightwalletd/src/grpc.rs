@@ -2092,13 +2092,13 @@ where
             )));
         }
         let total = epoch.tip_metadata.completed_subtree_count(protocol);
-        let eager_cap = self
+        let one_page_eager_cap = self
             .response_limits
             .max_subtree_roots
             .min(MAX_SUBTREE_ROOT_PAGE_SIZE)
             .get()
             .min(EAGER_SUBTREE_ROOT_CACHE_MAX_ENTRIES);
-        if total > 0 && total <= eager_cap && request.start_index < total {
+        if total > 0 && total <= one_page_eager_cap && request.start_index < total {
             let roots = load_all_subtree_roots(
                 &self.query_api,
                 epoch,
@@ -2401,10 +2401,7 @@ where
         pq_end: Option<BlockId>,
         canonical_writer_status: Option<CanonicalWriterStatusClient>,
     ) -> Result<GrpcStream<lightwalletd::RawTransaction>, Status> {
-        let (messages, rows) =
-            tokio::sync::mpsc::channel(TRANSPARENT_HISTORY_STREAM_CHANNEL_CAPACITY);
-        let mut producer = None;
-        if let Some(request) = request {
+        let mut history = if let Some(request) = request {
             let mut history = Self {
                 query_api: query_api.clone(),
                 request,
@@ -2415,12 +2412,33 @@ where
                 has_later_pages: true,
             };
             history.read_page().await?;
-            if history.transactions.has_remaining() || history.has_later_pages {
-                producer = Some(tokio::spawn(async move {
-                    history.stream_into(messages).await;
-                }));
-            }
-        }
+            (history.transactions.has_remaining() || history.has_later_pages).then_some(history)
+        } else {
+            None
+        };
+
+        let Some(active) = history.take() else {
+            let Some(end) = pq_end else {
+                return Ok(Box::pin(stream::iter(std::iter::empty())));
+            };
+            return Ok(Box::pin(futures_util::stream::try_unfold(
+                Some((query_api, canonical_writer_status)),
+                move |state| async move {
+                    if let Some((query, writer_status)) = state {
+                        verify_post_quantum_end(&query, writer_status, end).await?;
+                    }
+                    Ok(None)
+                },
+            )));
+        };
+
+        let (messages, rows) =
+            tokio::sync::mpsc::channel(TRANSPARENT_HISTORY_STREAM_CHANNEL_CAPACITY);
+        let producer = tokio::spawn(async move {
+            let mut active = active;
+            active.stream_into(messages).await;
+        });
+
         let Some(end) = pq_end else {
             return Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rows)));
         };
@@ -2429,7 +2447,7 @@ where
         // even for an empty index page. An extension above H is harmless when
         // verified against the current canonical chain.
         Ok(Box::pin(futures_util::stream::try_unfold(
-            (rows, producer, query_api, canonical_writer_status),
+            (rows, Some(producer), query_api, canonical_writer_status),
             move |(mut rows, producer, query, writer_status)| async move {
                 if let Some(row) = rows.recv().await {
                     return Ok(Some((row?, (rows, producer, query, writer_status))));
@@ -2655,14 +2673,23 @@ impl<Query: WalletQueryApi> SubtreeRootReads for Query {
 }
 
 struct CachedSubtreeRoots {
-    epoch_id: ChainEpochId,
-    pin: VisibleTipPin,
+    network: Network,
+    last_epoch_id: ChainEpochId,
+    settled_tip: BlockId,
+    populated_epoch_id: ChainEpochId,
+    populated_pin: VisibleTipPin,
+    all_settled_when_cached: bool,
     roots: Arc<[lightwalletd::SubtreeRoot]>,
 }
 
-/// Bounded cache of completed subtree roots, keeping at most one epoch per
-/// shielded protocol so stale epochs are evicted automatically on advance or
-/// reorg.
+/// Bounded cache of completed subtree roots, keeping at most one entry per
+/// shielded protocol.
+///
+/// When every cached root completed at or below the settled tip, the entry
+/// survives forward tip advances on the same settled lineage and invalidates
+/// only on lineage or reorg mismatch or when a new subtree completes. Entries
+/// containing an unsettled root are served only for their opening epoch and
+/// visible tip pin.
 #[derive(Clone, Default)]
 struct SubtreeRootsCache {
     entries: Arc<parking_lot::Mutex<HashMap<ShieldedProtocol, CachedSubtreeRoots>>>,
@@ -2674,11 +2701,51 @@ impl SubtreeRootsCache {
         epoch: &ChainEpoch,
         protocol: ShieldedProtocol,
     ) -> Option<Arc<[lightwalletd::SubtreeRoot]>> {
-        self.entries
-            .lock()
-            .get(&protocol)
-            .filter(|entry| entry.epoch_id == epoch.id && entry.pin == epoch.pin())
-            .map(|entry| Arc::clone(&entry.roots))
+        let total = usize::try_from(epoch.tip_metadata.completed_subtree_count(protocol))
+            .unwrap_or(usize::MAX);
+        let settled_tip = BlockId::new(epoch.settled_tip_height, epoch.settled_tip_hash);
+        let mut entries = self.entries.lock();
+        let entry = entries.get_mut(&protocol)?;
+
+        let exact_match = (entry.network, entry.populated_epoch_id, entry.populated_pin)
+            == (epoch.network, epoch.id, epoch.pin());
+        if exact_match {
+            let roots = (entry.roots.len() == total).then(|| Arc::clone(&entry.roots));
+            drop(entries);
+            return roots;
+        }
+
+        if entry.network != epoch.network {
+            entries.remove(&protocol);
+            drop(entries);
+            return None;
+        }
+
+        if epoch.id < entry.last_epoch_id {
+            // Concurrent reader holding an older epoch: never wipe or regress
+            // the newer cache entry.
+            drop(entries);
+            return None;
+        }
+
+        let settled_advanced = settled_tip.height > entry.settled_tip.height
+            || (settled_tip.height == entry.settled_tip.height
+                && settled_tip.hash == entry.settled_tip.hash);
+        let same_epoch_different_pin =
+            epoch.id == entry.populated_epoch_id && epoch.pin() != entry.populated_pin;
+        if !settled_advanced || same_epoch_different_pin {
+            entries.remove(&protocol);
+            drop(entries);
+            return None;
+        }
+
+        entry.last_epoch_id = epoch.id;
+        entry.settled_tip = settled_tip;
+
+        let roots = (entry.all_settled_when_cached && entry.roots.len() == total)
+            .then(|| Arc::clone(&entry.roots));
+        drop(entries);
+        roots
     }
 
     fn insert(
@@ -2687,20 +2754,44 @@ impl SubtreeRootsCache {
         protocol: ShieldedProtocol,
         roots: Arc<[lightwalletd::SubtreeRoot]>,
     ) {
-        self.entries.lock().insert(
+        if roots.len() > usize::try_from(EAGER_SUBTREE_ROOT_CACHE_MAX_ENTRIES).unwrap_or(usize::MAX)
+        {
+            return;
+        }
+        let settled_tip = BlockId::new(epoch.settled_tip_height, epoch.settled_tip_hash);
+        let max_completing_height = roots
+            .iter()
+            .map(|root| root.completing_block_height)
+            .max()
+            .unwrap_or(0);
+        let all_settled_when_cached =
+            max_completing_height <= u64::from(epoch.settled_tip_height.value());
+        let mut entries = self.entries.lock();
+        if let Some(existing) = entries.get(&protocol)
+            && existing.network == epoch.network
+            && epoch.id < existing.last_epoch_id
+            && settled_tip.height <= existing.settled_tip.height
+        {
+            return;
+        }
+        entries.insert(
             protocol,
             CachedSubtreeRoots {
-                epoch_id: epoch.id,
-                pin: epoch.pin(),
+                network: epoch.network,
+                last_epoch_id: epoch.id,
+                settled_tip,
+                populated_epoch_id: epoch.id,
+                populated_pin: epoch.pin(),
+                all_settled_when_cached,
                 roots,
             },
         );
     }
 }
 
-/// Maximum completed subtree roots eagerly loaded to populate
-/// [`SubtreeRootsCache`] within one page read on a partial or offset request.
-const EAGER_SUBTREE_ROOT_CACHE_MAX_ENTRIES: u32 = MAX_SUBTREE_ROOT_PAGE_SIZE.get();
+/// Maximum completed subtree roots retained in [`SubtreeRootsCache`] per
+/// shielded protocol, sized above Mainnet Sapling's subtree count.
+const EAGER_SUBTREE_ROOT_CACHE_MAX_ENTRIES: u32 = 16_384;
 
 async fn load_all_subtree_roots<QueryApi: SubtreeRootReads>(
     query_api: &QueryApi,
@@ -2801,10 +2892,13 @@ where
         } else {
             request.max_entries.min(available)
         };
-        let full_collection = (request.start_index == 0 && remaining == total).then(|| {
-            let expected = usize::try_from(total).unwrap_or(0);
-            (expected, Vec::with_capacity(expected))
-        });
+        let full_collection = (request.start_index == 0
+            && remaining == total
+            && total <= EAGER_SUBTREE_ROOT_CACHE_MAX_ENTRIES)
+            .then(|| {
+                let expected = usize::try_from(total).unwrap_or(0);
+                (expected, Vec::with_capacity(expected))
+            });
         let mut stream = Self {
             query_api,
             protocol,
@@ -3971,6 +4065,15 @@ fn status_from_mempool_surface_error(error: MempoolSurfaceError) -> Status {
         MempoolSurfaceError::Unavailable { reason } => {
             RetryPushback::Backoff.apply(Status::unavailable(reason))
         }
+        MempoolSurfaceError::UpstreamTipRegressed {
+            local_tip_height,
+            observed_tip_height,
+        } => zinder_runtime::not_ready_status(
+            &zinder_runtime::ReadinessCause::UpstreamTipRegressed {
+                local_tip_height,
+                observed_tip_height,
+            },
+        ),
         MempoolSurfaceError::UnsupportedEncoding { reason } => zinder_proto::status_for_reason(
             zinder_proto::v1::ops::ErrorReason::UnsupportedWalletEncoding,
             reason,

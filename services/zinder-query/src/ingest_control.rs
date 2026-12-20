@@ -242,6 +242,17 @@ impl AdmittedIngestControl {
                 return Ok(());
             }
             Err(status)
+                if zinder_proto::wire::upstream_tip_regressed_refusal(&status).is_some() =>
+            {
+                let Some(regression) = zinder_proto::wire::upstream_tip_regressed_refusal(&status)
+                else {
+                    return Err(IngestControlHealthError::MempoolSnapshotRpc(status));
+                };
+                return Err(IngestControlHealthError::WriterUpstreamTipRegressed(
+                    regression,
+                ));
+            }
+            Err(status)
                 if is_writer_refusal(&status, Code::Unavailable, ErrorReason::NodeUnavailable) =>
             {
                 return Err(IngestControlHealthError::WriterMempoolNodeUnavailable(
@@ -302,6 +313,14 @@ fn validate_writer_status(
         .filter(|_| writer_status.network_name == expected_network)
     {
         return Err(IngestControlHealthError::WriterReorgWindowExceeded(halt));
+    }
+    if let Some(regression) = writer_status
+        .upstream_tip_regressed
+        .filter(|_| writer_status.network_name == expected_network)
+    {
+        return Err(IngestControlHealthError::WriterUpstreamTipRegressed(
+            regression,
+        ));
     }
     let writer_epoch_message = writer_status
         .chain_view
@@ -423,6 +442,12 @@ pub(crate) enum IngestControlHealthError {
         .0.configured
     )]
     WriterReorgWindowExceeded(ReorgWindowExceededDetail),
+    #[error(
+        "canonical writer observed upstream tip regression from height {} to {} without a replacement branch",
+        .0.local_tip_height,
+        .0.observed_tip_height
+    )]
+    WriterUpstreamTipRegressed(zinder_proto::v1::ops::UpstreamTipRegressedDetail),
     #[error("ingest-control MempoolSnapshot failed: {0}")]
     MempoolSnapshotRpc(tonic::Status),
     #[error("the writer's live mempool waits on its node: {}", .0.message())]
@@ -444,6 +469,9 @@ impl IngestControlHealthError {
     pub(crate) fn readiness_cause(&self) -> ReadinessCause {
         match self {
             Self::WriterReorgWindowExceeded(halt) => ReadinessCause::from(*halt),
+            Self::WriterUpstreamTipRegressed(detail) => {
+                ReadinessCause::upstream_tip_regressed(*detail)
+            }
             Self::WriterUpstreamNotReady(detail) => ReadinessCause::UpstreamNotReady(
                 zinder_runtime::UpstreamNotReadyDetail::from(detail),
             ),
@@ -468,6 +496,7 @@ impl IngestControlHealthError {
             Self::WriterStatusInvalid => "writer_status_invalid",
             Self::WriterUpstreamNotReady(_) => "writer_upstream_not_ready",
             Self::WriterReorgWindowExceeded(_) => "writer_reorg_window_exceeded",
+            Self::WriterUpstreamTipRegressed(_) => "writer_upstream_tip_regressed",
             Self::MempoolSnapshotRpc(_) => "mempool_snapshot_rpc",
             Self::WriterMempoolNodeUnavailable(_) => "writer_mempool_node_unavailable",
             Self::MempoolSnapshotInvalid => "mempool_snapshot_invalid",
@@ -992,6 +1021,46 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn writer_status_and_snapshot_propagate_upstream_tip_regressed() -> eyre::Result<()> {
+        let regression = zinder_proto::v1::ops::UpstreamTipRegressedDetail {
+            local_tip_height: 255,
+            observed_tip_height: 252,
+        };
+        let mut regressed_status = writer_status(7, 255, "aa");
+        regressed_status.upstream_tip_regressed = Some(regression);
+        let err = super::validate_writer_status(&regressed_status, NETWORK)
+            .err()
+            .ok_or_else(|| eyre::eyre!("expected regression error"))?;
+        assert!(matches!(
+            err,
+            IngestControlHealthError::WriterUpstreamTipRegressed(detail) if detail == regression
+        ));
+        assert_eq!(err.class(), "writer_upstream_tip_regressed");
+        assert_eq!(
+            err.readiness_cause(),
+            zinder_runtime::ReadinessCause::upstream_tip_regressed(regression)
+        );
+
+        let fixture = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
+        let admitted =
+            AdmittedIngestControl::connect(fixture.endpoint(), None, Network::ZcashRegtest).await?;
+        fixture.set_mempool_snapshot_error(Some(zinder_runtime::not_ready_status(
+            &zinder_runtime::ReadinessCause::upstream_tip_regressed(regression),
+        )));
+        let snapshot_err = admitted
+            .probe_health()
+            .await
+            .err()
+            .ok_or_else(|| eyre::eyre!("expected probe_health regression error"))?;
+        assert!(matches!(
+            snapshot_err,
+            IngestControlHealthError::WriterUpstreamTipRegressed(detail) if detail == regression
+        ));
+        fixture.shutdown().await?;
+        Ok(())
+    }
+
     fn writer_status(epoch_id: u64, height: u32, hash_byte: &str) -> WriterStatusResponse {
         WriterStatusResponse {
             chain_view: Some(chain_view(epoch_id, height, hash_byte)),
@@ -1003,6 +1072,7 @@ mod tests {
             freshness: None,
             network_upgrade_schedule_revision: None,
             network_upgrade_schedule_fingerprint: Vec::new(),
+            upstream_tip_regressed: None,
         }
     }
 

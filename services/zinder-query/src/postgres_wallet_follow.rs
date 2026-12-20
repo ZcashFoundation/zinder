@@ -1134,6 +1134,12 @@ fn hard_writer_refusal(
             ))
         });
     }
+    if let Some(regression) = head_fence.upstream_tip_regressed {
+        return Some(ReadinessState::upstream_tip_regressed(
+            regression.readiness_detail(),
+            visible_height,
+        ));
+    }
     if head_fence
         .upgrade_not_decodable
         .is_some_and(|park| park.tip_unconfirmed)

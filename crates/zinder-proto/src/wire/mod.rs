@@ -30,6 +30,7 @@ mod reorg_window_exceeded;
 mod transaction_lookup;
 mod transparent_delta_kind;
 mod upgrade_not_decodable;
+mod upstream_tip_regressed;
 mod wallet;
 
 pub use activation_schedule::{
@@ -87,6 +88,12 @@ pub use upgrade_not_decodable::upgrade_not_decodable_refusal;
 pub use upgrade_not_decodable::{
     READINESS_CAUSE_KEY, UPGRADE_NOT_DECODABLE_READINESS_CAUSE,
     decode_upgrade_not_decodable_metadata, encode_upgrade_not_decodable_metadata,
+};
+#[cfg(feature = "grpc")]
+pub use upstream_tip_regressed::upstream_tip_regressed_refusal;
+pub use upstream_tip_regressed::{
+    UPSTREAM_TIP_REGRESSED_READINESS_CAUSE, decode_upstream_tip_regressed_metadata,
+    encode_upstream_tip_regressed_metadata,
 };
 pub use wallet::{
     WalletWireDecodeError, chain_epoch_from_message, chain_epoch_message,

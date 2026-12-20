@@ -73,6 +73,16 @@ pub enum MempoolSurfaceError {
         /// Stable diagnostic reason.
         reason: String,
     },
+    /// The upstream node tip regressed without serving a replacement branch.
+    #[error(
+        "upstream node tip regressed from height {local_tip_height} to {observed_tip_height} without a replacement branch"
+    )]
+    UpstreamTipRegressed {
+        /// Stored visible tip height.
+        local_tip_height: u32,
+        /// Lower tip height reported by the upstream node.
+        observed_tip_height: u32,
+    },
     /// An admitted mempool entry cannot be encoded within the gRPC response budget.
     #[error("mempool entry cannot be encoded within the gRPC response budget: {reason}")]
     UnsupportedEncoding {
