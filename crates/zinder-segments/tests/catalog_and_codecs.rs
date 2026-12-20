@@ -15,14 +15,15 @@ use zinder_core::{
 use zinder_proto::compat::lightwalletd;
 use zinder_segments::{
     ByteRange, CatalogSequenceCheckpoint, HeightOrder, IndexPageIntegrity, RawBlockCodec,
-    RawBlockRowIndexSlice, RawBlockSegmentHeader, RawBlockSegmentIdentity, RawBlockTxTableSlice,
-    SegmentCatalog, SegmentCatalogEntry, SegmentCatalogError, SegmentFileDescriptor,
-    SettledRawBlockSegmentError, SettledRawBlockSegmentIndex, SettledShieldedSegmentError,
-    SettledShieldedSegmentIndex, SettledSupplementSegmentError, SettledSupplementSegmentIndex,
-    ShieldedFetchedSlab, ShieldedFrameCheck, ShieldedFrameCheckTimer, ShieldedIndexSlice,
-    ShieldedProjectionSelection, ShieldedRangeByteBudget, ShieldedSegmentHeader,
-    ShieldedSegmentIdentity, SupplementCompressionCodec, SupplementRowIndexSlice,
-    SupplementSegmentHeader, SupplementSegmentIdentity,
+    RawBlockRowIndexSlice, RawBlockSegmentCatalogEntry, RawBlockSegmentHeader,
+    RawBlockSegmentIdentity, RawBlockTxTableSlice, SegmentCatalog, SegmentCatalogEntry,
+    SegmentCatalogError, SegmentFileDescriptor, SettledRawBlockSegmentError,
+    SettledRawBlockSegmentIndex, SettledShieldedSegmentError, SettledShieldedSegmentIndex,
+    SettledSupplementSegmentError, SettledSupplementSegmentIndex, ShieldedFetchedSlab,
+    ShieldedFrameCheck, ShieldedFrameCheckTimer, ShieldedIndexSlice, ShieldedProjectionSelection,
+    ShieldedRangeByteBudget, ShieldedSegmentHeader, ShieldedSegmentIdentity,
+    SupplementCompressionCodec, SupplementRowIndexSlice, SupplementSegmentHeader,
+    SupplementSegmentIdentity,
     raw_block::format::{
         DecodedRowIndexEntry as RawRowEntry, HEADER_LEN as RAW_HEADER_LEN,
         ROW_INDEX_ENTRY_LEN as RAW_ROW_INDEX_ENTRY_LEN, RawBlockSegmentHeaderFields,
@@ -402,16 +403,19 @@ fn build_two_entry_catalog(network: Network) -> Result<(SegmentCatalog, Vec<Comp
     let b4 = make_shielded_and_transparent_block(4)?;
     let (sh1, _) = build_shielded_segment(network, &[b1.clone(), b2.clone()])?;
     let (sup1, _) = build_uncompressed_supplement_segment(network, &[b1.clone(), b2.clone()])?;
-    let (raw1, _, _) = build_uncompressed_raw_segment(network, &[b1.clone(), b2.clone()])?;
+    let (raw1, _, _) = build_uncompressed_raw_segment(network, std::slice::from_ref(&b1))?;
+    let (raw2, _, _) = build_uncompressed_raw_segment(network, &[b2.clone(), b3.clone()])?;
+    let (raw3, _, _) = build_uncompressed_raw_segment(network, std::slice::from_ref(&b4))?;
     let (sh2, _) = build_shielded_segment(network, &[b3.clone(), b4.clone()])?;
+    let b1_id = BlockId::new(b1.height(), b1.block_hash());
     let b2_id = BlockId::new(b2.height(), b2.block_hash());
+    let b3_id = BlockId::new(b3.height(), b3.block_hash());
     let b4_id = BlockId::new(b4.height(), b4.block_hash());
     let entry1 = SegmentCatalogEntry {
         start_height: BlockHeight::new(1),
         end_block: b2_id,
         shielded: descriptor_from_shielded_fixture(&sh1)?,
         supplement: Some(descriptor_from_supplement_fixture(&sup1)?),
-        raw_block: Some(descriptor_from_raw_fixture(&raw1)?),
         end_sequence_checkpoint: make_checkpoint(b2_id, 2, 1_024, 0x11),
     };
     let entry2 = SegmentCatalogEntry {
@@ -419,10 +423,27 @@ fn build_two_entry_catalog(network: Network) -> Result<(SegmentCatalog, Vec<Comp
         end_block: b4_id,
         shielded: descriptor_from_shielded_fixture(&sh2)?,
         supplement: None,
-        raw_block: None,
         end_sequence_checkpoint: make_checkpoint(b4_id, 4, 2_048, 0x22),
     };
-    let catalog = SegmentCatalog::from_entries(network, vec![entry1, entry2])?;
+    let raw_entries = vec![
+        RawBlockSegmentCatalogEntry {
+            start_height: BlockHeight::new(1),
+            end_block: b1_id,
+            raw_block: descriptor_from_raw_fixture(&raw1)?,
+        },
+        RawBlockSegmentCatalogEntry {
+            start_height: BlockHeight::new(2),
+            end_block: b3_id,
+            raw_block: descriptor_from_raw_fixture(&raw2)?,
+        },
+        RawBlockSegmentCatalogEntry {
+            start_height: BlockHeight::new(4),
+            end_block: b4_id,
+            raw_block: descriptor_from_raw_fixture(&raw3)?,
+        },
+    ];
+    let catalog =
+        SegmentCatalog::from_entries_with_raw_blocks(network, vec![entry1, entry2], raw_entries)?;
     Ok((catalog, vec![b1, b2, b3, b4]))
 }
 
@@ -1385,16 +1406,35 @@ fn row_lookup_overflow_and_partial_chunk_bounds_fail_closed() -> Result<()> {
 
 #[test]
 fn catalog_rejects_disagreeing_companion_prev_hashes_and_bad_chunk_layouts() -> Result<()> {
-    let (mut catalog, _) = build_two_entry_catalog(Network::ZcashMainnet)?;
-    catalog.entries[0].shielded.first_prev_hash = None;
+    let (catalog, _) = build_two_entry_catalog(Network::ZcashMainnet)?;
+    ensure!(
+        catalog
+            .raw_block_entry_for_height(BlockHeight::new(2))
+            .is_some_and(|entry| entry.start_height == BlockHeight::new(2)
+                && entry.end_block.height == BlockHeight::new(3))
+    );
     let mut bad_companion = catalog.clone();
     bad_companion.entries[0]
-        .raw_block
+        .supplement
         .as_mut()
-        .context("raw_block missing")?
+        .context("supplement missing")?
         .first_prev_hash = Some(det_block_hash(9999));
     ensure!(matches!(
         bad_companion.validate(),
+        Err(SegmentCatalogError::ChainLinkage(_))
+    ));
+
+    let mut truncated_raw = catalog.clone();
+    truncated_raw.raw_block_entries.pop();
+    ensure!(matches!(
+        truncated_raw.validate(),
+        Err(SegmentCatalogError::ChainLinkage(_))
+    ));
+
+    let mut bad_raw_prev = catalog.clone();
+    bad_raw_prev.raw_block_entries[1].raw_block.first_prev_hash = Some(det_block_hash(7777));
+    ensure!(matches!(
+        bad_raw_prev.validate(),
         Err(SegmentCatalogError::ChainLinkage(_))
     ));
 
@@ -1433,7 +1473,7 @@ fn catalog_rejects_disagreeing_companion_prev_hashes_and_bad_chunk_layouts() -> 
         Err(SegmentCatalogError::InvalidFormat(_))
     ));
 
-    let mut bad_raw = catalog.entries[0].raw_block.clone().context("raw")?;
+    let mut bad_raw = catalog.raw_block_entries[0].raw_block.clone();
     bad_raw
         .offsets
         .secondary_table_range

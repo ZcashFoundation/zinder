@@ -16,13 +16,13 @@ use zinder_store::light_client_proofs::{
 };
 
 use super::{
-    PostgresCanonicalSnapshot, SEGMENT_DESCRIPTOR_COLUMNS, load_headers_map_for_heights,
-    parse_segment_descriptor_row, verify_pinned_branch_in_txn,
+    PostgresCanonicalSnapshot, RAW_BLOCK_SEGMENT_DESCRIPTOR_COLUMNS, load_headers_map_for_heights,
+    parse_raw_block_segment_descriptor_row, verify_pinned_branch_in_txn,
 };
 use crate::PostgresStoreError;
 use crate::encoding::i64_to_u32;
 use crate::reader_segments::{
-    SegmentReadTarget, SettledSegmentDescriptor, read_settled_consensus_header,
+    RawBlockReadTarget, RawBlockSegmentDescriptor, read_settled_consensus_header,
 };
 
 /// Longest consensus header: 140 fixed bytes, a 3-byte solution length, and
@@ -51,7 +51,7 @@ struct RawHeaderSources {
     /// Consensus header prefixes of raw blocks still in the live tail.
     live_prefixes: HashMap<BlockHeight, Vec<u8>>,
     /// Settled segments holding the other raw blocks.
-    descriptors: Vec<SettledSegmentDescriptor>,
+    descriptors: Vec<RawBlockSegmentDescriptor>,
 }
 
 impl PostgresCanonicalSnapshot {
@@ -118,7 +118,8 @@ impl PostgresCanonicalSnapshot {
             if let Some(prefix) = row.get::<_, Option<Vec<u8>>>("prefix") {
                 let _ = raw.live_prefixes.insert(header.height, prefix);
             } else if row.get::<_, Option<i64>>("start_height").is_some() {
-                raw.descriptors.push(parse_segment_descriptor_row(row)?);
+                raw.descriptors
+                    .push(parse_raw_block_segment_descriptor_row(row)?);
             }
         }
         let bytes = self.checked_header_bytes(&header, proof_row, &raw).await?;
@@ -340,7 +341,7 @@ impl PostgresCanonicalSnapshot {
             .find(|desc| header.height >= desc.start_height && header.height <= desc.end_height)
             .ok_or_else(|| missing(ArtifactFamily::BlockBlob, header.height, "raw block"))?;
         read_settled_consensus_header(
-            SegmentReadTarget {
+            RawBlockReadTarget {
                 cache: &self.shared.index_cache,
                 blob_store: self.shared.blob_store.as_ref(),
                 network: self.shared.network,
@@ -363,7 +364,7 @@ fn header_point_sql(schema: &str, predicate: &str, full: bool) -> String {
             format!(
                 "LEFT JOIN {schema}.live_tail_block tail ON tail.height = b.height
                  LEFT JOIN LATERAL (
-                    SELECT {SEGMENT_DESCRIPTOR_COLUMNS} FROM {schema}.settled_segment_catalog
+                    SELECT {RAW_BLOCK_SEGMENT_DESCRIPTOR_COLUMNS} FROM {schema}.settled_raw_block_segment_catalog
                     WHERE start_height <= b.height AND tail.raw_block_bytes IS NULL
                     ORDER BY start_height DESC LIMIT 1
                  ) segment ON segment.end_height >= b.height"
@@ -468,7 +469,7 @@ async fn load_raw_header_sources(
     let segment_sql = format!(
         "SELECT segment.* FROM unnest($1::int8[]) AS wanted(height) \
          CROSS JOIN LATERAL ( \
-             SELECT {SEGMENT_DESCRIPTOR_COLUMNS} FROM {schema}.settled_segment_catalog \
+             SELECT {RAW_BLOCK_SEGMENT_DESCRIPTOR_COLUMNS} FROM {schema}.settled_raw_block_segment_catalog \
              WHERE start_height <= wanted.height ORDER BY start_height DESC LIMIT 1 \
          ) segment \
          WHERE segment.end_height >= wanted.height AND {}",
@@ -511,7 +512,7 @@ async fn load_raw_header_sources(
     }
     let mut descriptors = segment_rows
         .iter()
-        .map(parse_segment_descriptor_row)
+        .map(parse_raw_block_segment_descriptor_row)
         .collect::<Result<Vec<_>, _>>()?;
     descriptors.sort_unstable_by_key(|desc| desc.start_height);
     descriptors.dedup_by_key(|desc| desc.start_height);

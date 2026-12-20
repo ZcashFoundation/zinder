@@ -19,7 +19,7 @@ use crate::encoding::{
     encode_raw_tx_slices_bytes, i64_to_u32, protocol_to_i16, u32_to_i32, u64_to_i64,
 };
 use crate::segment_sealer::{
-    SealBatchParams, SealedSegmentBundle, SettledSegmentBlock, seal_settled_segments,
+    SealBatchParams, SealedSegmentBatches, SettledSegmentBlock, seal_settled_segments,
     upload_sealed_bundles,
 };
 
@@ -691,13 +691,13 @@ pub(crate) async fn insert_subtree_roots(
     Ok(())
 }
 
-/// Inserts settled segment catalog entries returned by `seal_settled_segments`.
+/// Inserts settled core and raw-block segment catalog entries returned by `seal_settled_segments`.
 pub(crate) async fn insert_settled_segment_bundles(
     txn: &Transaction<'_>,
     schema: &str,
-    bundles: &[SealedSegmentBundle],
+    batches: &SealedSegmentBatches,
 ) -> Result<(), PostgresStoreError> {
-    for bundle in bundles {
+    for bundle in &batches.core_bundles {
         let start_h = i64::from(bundle.start_height.value());
         let end_h = i64::from(bundle.end_block.height.value());
         let end_hash = bundle.end_block.hash.as_bytes();
@@ -706,17 +706,6 @@ pub(crate) async fn insert_settled_segment_bundles(
         let sh_len = u64_to_i64(bundle.shielded.byte_len, "shielded_byte_len")?;
         let sup_key = bundle.supplement.key.as_bytes();
         let sup_len = u64_to_i64(bundle.supplement.byte_len, "supplement_byte_len")?;
-        let raw_key: Option<&[u8]> = bundle
-            .raw_block
-            .as_ref()
-            .map(|r| r.key.as_bytes().as_slice());
-        let raw_file: Option<&[u8]> = bundle.raw_block.as_ref().map(|r| r.file_sha256.as_slice());
-        let raw_index: Option<&[u8]> = bundle.raw_block.as_ref().map(|r| r.index_sha256.as_slice());
-        let raw_len: Option<i64> = bundle
-            .raw_block
-            .as_ref()
-            .map(|r| u64_to_i64(r.byte_len, "raw_block_byte_len"))
-            .transpose()?;
         let seq_ver = i32::from(bundle.end_sequence_digest.version().value());
         let seq_cnt = u64_to_i64(
             bundle.end_sequence_digest.block_count(),
@@ -729,9 +718,8 @@ pub(crate) async fn insert_settled_segment_bundles(
                 start_height, end_height, end_hash, segment_blocks, modules_mask, \
                 shielded_content_sha256, shielded_file_sha256, shielded_index_sha256, shielded_byte_len, \
                 supplement_content_sha256, supplement_file_sha256, supplement_index_sha256, supplement_byte_len, \
-                raw_block_content_sha256, raw_block_file_sha256, raw_block_index_sha256, raw_block_byte_len, \
                 end_sequence_digest_version, end_sequence_block_count, end_sequence_digest \
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)"
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)"
         );
         txn.execute_typed(
             &sql,
@@ -749,10 +737,6 @@ pub(crate) async fn insert_settled_segment_bundles(
                 (&bundle.supplement.file_sha256.as_slice(), Type::BYTEA),
                 (&bundle.supplement.index_sha256.as_slice(), Type::BYTEA),
                 (&sup_len, Type::INT8),
-                (&raw_key, Type::BYTEA),
-                (&raw_file, Type::BYTEA),
-                (&raw_index, Type::BYTEA),
-                (&raw_len, Type::INT8),
                 (&seq_ver, Type::INT4),
                 (&seq_cnt, Type::INT8),
                 (&seq_digest.as_slice(), Type::BYTEA),
@@ -761,20 +745,62 @@ pub(crate) async fn insert_settled_segment_bundles(
         .await
         .map_err(|err| PostgresStoreError::sql("inserting settled_segment_catalog row", &err))?;
     }
+    insert_settled_raw_block_bundles(txn, schema, &batches.raw_bundles).await
+}
+
+async fn insert_settled_raw_block_bundles(
+    txn: &Transaction<'_>,
+    schema: &str,
+    raw_bundles: &[crate::segment_sealer::SealedRawBlockBundle],
+) -> Result<(), PostgresStoreError> {
+    for raw_bundle in raw_bundles {
+        let start_h = i64::from(raw_bundle.start_height.value());
+        let end_h = i64::from(raw_bundle.end_block.height.value());
+        let end_hash = raw_bundle.end_block.hash.as_bytes();
+        let span_blocks = u32_to_i32(raw_bundle.segment_blocks, "segment_blocks")?;
+        let raw_key = raw_bundle.raw_block.key.as_bytes();
+        let raw_len = u64_to_i64(raw_bundle.raw_block.byte_len, "raw_block_byte_len")?;
+        let sql = format!(
+            "INSERT INTO {schema}.settled_raw_block_segment_catalog ( \
+                start_height, end_height, end_hash, segment_blocks, \
+                raw_block_content_sha256, raw_block_file_sha256, raw_block_index_sha256, raw_block_byte_len \
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)"
+        );
+        txn.execute_typed(
+            &sql,
+            &[
+                (&start_h, Type::INT8),
+                (&end_h, Type::INT8),
+                (&end_hash.as_slice(), Type::BYTEA),
+                (&span_blocks, Type::INT4),
+                (&raw_key.as_slice(), Type::BYTEA),
+                (&raw_bundle.raw_block.file_sha256.as_slice(), Type::BYTEA),
+                (&raw_bundle.raw_block.index_sha256.as_slice(), Type::BYTEA),
+                (&raw_len, Type::INT8),
+            ],
+        )
+        .await
+        .map_err(|err| {
+            PostgresStoreError::sql("inserting settled_raw_block_segment_catalog row", &err)
+        })?;
+    }
     Ok(())
 }
 
 /// Reads `[start_height, end_height]` blocks from `live_tail_block`, seals segments, uploads blobs,
-/// and returns prepared `(SealedSegmentBundle, next_sequence_digest)`.
+/// and returns prepared `(SealedSegmentBatches, next_sequence_digest)`.
 pub(crate) async fn seal_live_tail_range(
     pool: &crate::connection::PostgresClientPool,
     blob_store: &std::sync::Arc<dyn zinder_segment_store::SegmentBlobStore>,
     seal_params: SealBatchParams,
     start_height: BlockHeight,
     end_height: BlockHeight,
-) -> Result<(Vec<SealedSegmentBundle>, CanonicalBlockFactsSequenceDigest), PostgresStoreError> {
+) -> Result<(SealedSegmentBatches, CanonicalBlockFactsSequenceDigest), PostgresStoreError> {
     if end_height < start_height {
-        return Ok((Vec::new(), seal_params.preceding_sequence_digest));
+        return Ok((
+            SealedSegmentBatches::default(),
+            seal_params.preceding_sequence_digest,
+        ));
     }
     let schema = pool.schema_name();
     let sql = format!(

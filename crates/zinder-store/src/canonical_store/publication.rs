@@ -53,8 +53,9 @@ use super::{
         cache::SettledSegmentReaderCache,
         layout::SettledSegmentIndexEntry,
         store_access::{
-            SegmentStoreContext, cached_read_options, read_all_settled_segment_entries,
-            segment_modules_for_stored_set, verify_cold_segments_and_manifest,
+            SegmentStoreContext, cached_read_options, read_all_settled_raw_block_entries,
+            read_all_settled_segment_entries, segment_modules_for_stored_set,
+            verify_cold_segments_and_manifest,
         },
     },
     stored_set::{CANONICAL_DATA_COLUMN_FAMILIES, CANONICAL_PRE_PUBLICATION_EMPTY_FAMILIES},
@@ -105,6 +106,7 @@ pub struct ValidatedRocksDbCanonicalBuild {
     retained_sequence_checkpoints: VecDeque<CanonicalSequenceCheckpoint>,
     tip_metadata: ChainTipMetadata,
     sealed_segments: Vec<SettledSegmentIndexEntry>,
+    sealed_raw_block_segments: Vec<crate::settled_raw_block_segment::RawBlockSegmentIdentity>,
     segment_cache: Arc<SettledSegmentReaderCache>,
     admitted_schema: AdmittedSchema,
     _build_lock: CanonicalBuildLock,
@@ -253,31 +255,63 @@ impl PublicationContext {
         })
     }
 
+    fn read_and_check_trusted_fresh_segments(
+        &self,
+        db: &DB,
+    ) -> Result<super::settled_segments::store_access::VerifiedColdSegments, CanonicalStoreError>
+    {
+        let stored_set = self.build_plan.stored_set();
+        let sealed_segments = read_all_settled_segment_entries(db)?;
+        let sealed_raw_block_segments = read_all_settled_raw_block_entries(
+            db,
+            sealed_segments.first().map(|entry| entry.start_height),
+            sealed_segments.last().map(|entry| entry.end_block),
+        )?;
+        let expected_modules = segment_modules_for_stored_set(stored_set);
+        for entry in &sealed_segments {
+            if entry.has_supplement != expected_modules.supplement {
+                return Err(CanonicalStoreError::publication(format!(
+                    "settled segment {}..={} supplement flag {} differs from admitted modules {:?}",
+                    entry.start_height.value(),
+                    entry.end_block.height.value(),
+                    entry.has_supplement,
+                    expected_modules,
+                )));
+            }
+        }
+        if expected_modules.raw_bodies
+            && !sealed_segments.is_empty()
+            && sealed_raw_block_segments.is_empty()
+        {
+            return Err(CanonicalStoreError::publication(
+                "raw_bodies enabled on stored set but settled_raw_block_segment_index is empty",
+            ));
+        }
+        if !expected_modules.raw_bodies && !sealed_raw_block_segments.is_empty() {
+            return Err(CanonicalStoreError::publication(
+                "raw_bodies disabled on stored set but settled_raw_block_segment_index is non-empty",
+            ));
+        }
+        let segment_cache = SettledSegmentReaderCache::with_admitted_corpus(
+            &self.store_path,
+            &sealed_segments,
+            &sealed_raw_block_segments,
+        )?;
+        Ok((sealed_segments, sealed_raw_block_segments, segment_cache))
+    }
+
     fn prepare_trusted_fresh_reopen(
         self,
         built_database_identity: &[u8],
     ) -> Result<ValidatedRocksDbCanonicalBuild, CanonicalStoreError> {
         let bounded_open = self.reopen_complete_build(built_database_identity)?;
-        let stored_set = self.build_plan.stored_set();
-        let sealed_segments = read_all_settled_segment_entries(&bounded_open.db)?;
-        let expected_modules = segment_modules_for_stored_set(stored_set);
-        for entry in &sealed_segments {
-            if entry.modules != expected_modules {
-                return Err(CanonicalStoreError::publication(format!(
-                    "settled segment {}..={} modules {:?} differ from admitted modules {:?}",
-                    entry.start_height.value(),
-                    entry.end_block.height.value(),
-                    entry.modules,
-                    expected_modules,
-                )));
-            }
-        }
-        let segment_cache =
-            SettledSegmentReaderCache::with_admitted_corpus(&self.store_path, &sealed_segments)?;
+        let (sealed_segments, sealed_raw_block_segments, segment_cache) =
+            self.read_and_check_trusted_fresh_segments(&bounded_open.db)?;
         let ctx = SegmentStoreContext {
             db: &bounded_open.db,
             segment_cache: Some(&segment_cache),
             sealed_segments: Some(&sealed_segments),
+            sealed_raw_block_segments: Some(&sealed_raw_block_segments),
         };
         validate_source_tip_checkpoint(
             &bounded_open.db,
@@ -326,6 +360,7 @@ impl PublicationContext {
             retained_sequence_checkpoints,
             tip_metadata: self.block_evidence.tip_metadata,
             sealed_segments,
+            sealed_raw_block_segments,
             segment_cache,
             admitted_schema: self.admitted_schema,
             _build_lock: self.build_lock,
@@ -337,17 +372,18 @@ impl PublicationContext {
         built_database_identity: &[u8],
     ) -> Result<ValidatedRocksDbCanonicalBuild, CanonicalStoreError> {
         let bounded_open = self.reopen_complete_build(built_database_identity)?;
-        let stored_set = self.build_plan.stored_set();
-        let (sealed_segments, segment_cache) = verify_cold_segments_and_manifest(
-            &self.store_path,
-            &bounded_open.db,
-            self.network,
-            stored_set,
-        )?;
+        let (sealed_segments, sealed_raw_block_segments, segment_cache) =
+            verify_cold_segments_and_manifest(
+                &self.store_path,
+                &bounded_open.db,
+                self.network,
+                self.build_plan.stored_set(),
+            )?;
         let ctx = SegmentStoreContext {
             db: &bounded_open.db,
             segment_cache: Some(&segment_cache),
             sealed_segments: Some(&sealed_segments),
+            sealed_raw_block_segments: Some(&sealed_raw_block_segments),
         };
         let cold_validation = validate_cold_block_families(
             ctx,
@@ -365,8 +401,7 @@ impl PublicationContext {
             &self.block_evidence,
             self.subtree_root_evidence,
         )?;
-        let persisted_subtree_evidence = persisted_subtree_validation.evidence;
-        if persisted_subtree_evidence != self.subtree_root_evidence {
+        if persisted_subtree_validation.evidence != self.subtree_root_evidence {
             return Err(CanonicalStoreError::publication(
                 "cold subtree-root evidence differs from the authenticated source load",
             ));
@@ -410,6 +445,7 @@ impl PublicationContext {
             retained_sequence_checkpoints: cold_validation.replay.retained_sequence_checkpoints,
             tip_metadata: self.block_evidence.tip_metadata,
             sealed_segments,
+            sealed_raw_block_segments,
             segment_cache,
             admitted_schema: self.admitted_schema,
             _build_lock: self.build_lock,
@@ -767,6 +803,7 @@ impl ValidatedRocksDbCanonicalBuild {
             db: &self.bounded_open.db,
             segment_cache: Some(&self.segment_cache),
             sealed_segments: Some(&self.sealed_segments),
+            sealed_raw_block_segments: Some(&self.sealed_raw_block_segments),
         };
         let replay_tail = validate_exact_publication_readback(
             ctx,
@@ -791,7 +828,7 @@ impl ValidatedRocksDbCanonicalBuild {
             manifest_details,
             self.activation_schedule,
             replay_tail,
-            self.sealed_segments,
+            (self.sealed_segments, self.sealed_raw_block_segments),
             self.segment_cache,
             self.admitted_schema,
         ))
@@ -1758,6 +1795,12 @@ fn validate_cold_block_families(
             + usize::from(cfg!(zinder_migration_rehearsal)),
     );
     family_evidence.push(replay.evidence.settled_segment_index_evidence.clone());
+    family_evidence.push(
+        replay
+            .evidence
+            .settled_raw_block_segment_index_evidence
+            .clone(),
+    );
     family_evidence.push(replay.evidence.live_tail_block_evidence.clone());
     record_cold_family_scan(&ColdFamilyScanEvidence::from_replay(
         &replay.evidence.settled_segment_index_evidence,
@@ -2521,7 +2564,6 @@ mod tests {
     use super::*;
     use crate::{
         CanonicalReorgPolicy, CanonicalStoreBuildPlan, RawBlobRetention, RocksDbResourceBudget,
-        canonical_store::settled_segments::layout::SettledSegmentModules,
     };
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -3195,6 +3237,7 @@ mod tests {
                 db: &self.builder.bounded_open.db,
                 segment_cache: None,
                 sealed_segments: Some(sealed_segments),
+                sealed_raw_block_segments: None,
             }
         }
 
@@ -3245,10 +3288,7 @@ mod tests {
         SettledSegmentIndexEntry {
             start_height: BlockHeight::new(span.start),
             end_block,
-            modules: SettledSegmentModules {
-                supplement: false,
-                raw_bodies: false,
-            },
+            has_supplement: false,
             shielded_identity: crate::ShieldedSegmentIdentity {
                 network: Network::ZcashTestnet,
                 artifact_schema_version: crate::CURRENT_ARTIFACT_SCHEMA_VERSION.value(),
@@ -3259,7 +3299,6 @@ mod tests {
                 fs_verity_sha256: None,
             },
             supplement_identity: None,
-            raw_block_identity: None,
             end_sequence_checkpoint,
         }
     }

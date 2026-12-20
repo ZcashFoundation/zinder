@@ -1,5 +1,6 @@
-//! Aligned stride accumulator, `<= 256 MiB` segment presplitting, atomic
-//! multi-module segment sealing under `.staging/`, and crash-recovery cleanup.
+//! Aligned stride accumulator, unified `CoreStrideSplitter`/`RawStrideSplitter`
+//! presplitting, atomic multi-module segment sealing under `.staging/`, and
+//! crash-recovery cleanup.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -19,26 +20,22 @@ use zinder_canonical_facts::{
     encode_canonical_block_replay,
 };
 use zinder_core::{BlockHeight, BlockId, CompactBlock, Network, wire::encode_internal_block_hash};
+use zinder_segments::{
+    CoreBlockSplitMetrics, CoreSplitPolicy, CoreStrideSplitter,
+    DEFAULT_MAX_SETTLED_SEGMENT_BYTES as SEGMENTS_DEFAULT_MAX_BYTES, DEFAULT_SEGMENT_STRIDE_BLOCKS,
+    RawBlockSplitMetrics, RawSplitPolicy, RawStrideSplitter, SegmentSplitError, SplitStep,
+};
 
 use crate::{
     segment_verity,
     settled_raw_block_segment::{
-        DEFAULT_SETTLED_RAW_BLOCK_SEGMENT_MAX_SLAB_BYTES, MAX_RAW_COMPRESSED_PAYLOAD_BYTES,
-        MAX_RAW_SEGMENT_TX_ENTRIES, MAX_RAW_SLAB_BYTES, RAW_FRAME_PREFIX_LEN, RAW_HEADER_LEN,
-        RAW_ROW_INDEX_ENTRY_LEN, RAW_TRAILER_LEN, RAW_TX_SLICE_ENTRY_LEN, RawBlockCodec,
-        RawBlockSegmentIdentity, SettledRawBlockSegmentWriter,
+        MAX_RAW_SEGMENT_TX_ENTRIES, RawBlockCodec, RawBlockSegmentIdentity,
+        SettledRawBlockSegmentWriter,
     },
-    settled_shielded_segment::{
-        DEFAULT_SETTLED_SHIELDED_SEGMENT_MAX_SLAB_BYTES, MAX_SHIELDED_SLAB_BYTES,
-        SHIELDED_FRAME_PREFIX_LEN, SHIELDED_HEADER_LEN, SHIELDED_ROW_INDEX_ENTRY_LEN,
-        SHIELDED_TRAILER_LEN, SettledShieldedSegmentWriter, ShieldedSegmentIdentity,
-    },
+    settled_shielded_segment::{SettledShieldedSegmentWriter, ShieldedSegmentIdentity},
     settled_supplement_segment::{
-        BlockEnvelopeIdentity, DEFAULT_SETTLED_SUPPLEMENT_SEGMENT_MAX_BYTES,
-        SUPPLEMENT_CHUNK_INDEX_ENTRY_LEN, SUPPLEMENT_HEADER_LEN, SUPPLEMENT_ROW_INDEX_ENTRY_LEN,
-        SUPPLEMENT_TRAILER_LEN, SettledSupplementSegmentWriteOptions,
-        SettledSupplementSegmentWriter, SupplementCompressionCodec, SupplementSegmentIdentity,
-        encode_block_record,
+        BlockEnvelopeIdentity, SettledSupplementSegmentWriteOptions,
+        SettledSupplementSegmentWriter, SupplementSegmentIdentity, encode_block_record,
     },
 };
 
@@ -50,25 +47,36 @@ use super::{
     EntryKind, SettledSegmentsError, VerifiedDir,
     layout::{
         SEGMENTS_DIR_NAME, SEGMENTS_STAGING_DIR_NAME, SettledSegmentIndexEntry, SettledSegmentKind,
-        SettledSegmentModules, aligned_segment_end_height, format_segment_filename,
+        SettledSegmentModules, format_segment_filename,
     },
 };
 
 /// Default number of contiguous blocks sealed per aligned settled segment stride.
-pub const DEFAULT_SETTLED_SEGMENT_BLOCKS: u32 = 4_096;
-/// Default sealed segment byte cap (`256 MiB`) across `ZSHRNG01`, `ZSTSUP01`, and `ZSBLKB01`.
-pub(crate) const DEFAULT_MAX_SETTLED_SEGMENT_BYTES: u64 = 256 * 1024 * 1024;
+pub const DEFAULT_SETTLED_SEGMENT_BLOCKS: u32 = DEFAULT_SEGMENT_STRIDE_BLOCKS;
+/// Default sealed segment byte cap (`128 MiB`) across `ZSHRNG01`, `ZSTSUP01`, and `ZSBLKB01`.
+pub(crate) const DEFAULT_MAX_SETTLED_SEGMENT_BYTES: u64 = SEGMENTS_DEFAULT_MAX_BYTES;
 const DEFAULT_MAX_STAGING_SPOOL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_SPOOL_RECORD_BYTES: usize = 64 * 1024 * 1024;
-const SPOOL_FRAME_HEADER_LEN: usize = 16;
-const ZSTD_BOUND_PER_FRAME_HEADROOM: usize = 64;
+const CORE_SPOOL_HEADER_LEN: usize = 12;
+const RAW_SPOOL_HEADER_LEN: usize = 4 + 32 + 32 + 4;
+const SPOOL_HASH_CHUNK_BYTES: usize = 64 * 1024;
+const TRAILER_DIGEST_LEN: usize = 32;
 
-const _: () =
-    assert!(DEFAULT_MAX_SETTLED_SEGMENT_BYTES == DEFAULT_SETTLED_SHIELDED_SEGMENT_MAX_SLAB_BYTES);
-const _: () =
-    assert!(DEFAULT_MAX_SETTLED_SEGMENT_BYTES == DEFAULT_SETTLED_SUPPLEMENT_SEGMENT_MAX_BYTES);
-const _: () =
-    assert!(DEFAULT_MAX_SETTLED_SEGMENT_BYTES == DEFAULT_SETTLED_RAW_BLOCK_SEGMENT_MAX_SLAB_BYTES);
+/// Sealed core and decoupled raw-block segment entries produced by a sealer step.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SealedSegmentBatch {
+    /// Sealed core `(ZSHRNG01, optional ZSTSUP01)` entries in ascending height order.
+    pub(crate) entries: Vec<SettledSegmentIndexEntry>,
+    /// Sealed decoupled `ZSBLKB01` raw-block entries in ascending height order.
+    pub(crate) raw_block_entries: Vec<RawBlockSegmentIdentity>,
+}
+
+impl SealedSegmentBatch {
+    pub(crate) fn extend(&mut self, other: Self) {
+        self.entries.extend(other.entries);
+        self.raw_block_entries.extend(other.raw_block_entries);
+    }
+}
 
 /// Sealer configuration controlling stride alignment, compression, and optional modules.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -85,13 +93,13 @@ pub(crate) struct SettledSegmentSealerConfig {
     pub(crate) supplement_options: SettledSupplementSegmentWriteOptions,
     /// Payload codec for `ZSBLKB01` when `modules.raw_bodies` is `true`.
     pub(crate) raw_block_codec: RawBlockCodec,
-    /// Explicit byte ceiling enforced across one active `.staging/` spool.
+    /// Hard byte ceiling enforced across one active `.staging/` spool (never triggers a split).
     pub(crate) max_spool_bytes: u64,
-    /// Maximum total `ZSHRNG01` segment byte size before presplitting (default `256 MiB`).
+    /// Maximum total `ZSHRNG01` segment byte size before presplitting (default `128 MiB`).
     pub(crate) max_shielded_segment_bytes: u64,
-    /// Maximum total `ZSTSUP01` segment byte size before presplitting (default `256 MiB`).
+    /// Maximum total `ZSTSUP01` segment byte size before presplitting (default `128 MiB`).
     pub(crate) max_supplement_segment_bytes: u64,
-    /// Maximum total `ZSBLKB01` segment byte size before presplitting (default `256 MiB`).
+    /// Maximum total `ZSBLKB01` segment byte size before presplitting (default `128 MiB`).
     pub(crate) max_raw_segment_bytes: u64,
     /// Explicit ceiling on `ZSBLKB01` transaction slice entries before presplitting.
     pub(crate) max_raw_tx_entries: usize,
@@ -99,7 +107,7 @@ pub(crate) struct SettledSegmentSealerConfig {
 
 impl SettledSegmentSealerConfig {
     /// Creates a sealer configuration using the default 4,096-block stride, `Zstd`,
-    /// and `256 MiB` total segment byte caps.
+    /// and `128 MiB` total segment byte caps.
     #[must_use]
     pub(crate) fn new(
         network: Network,
@@ -121,7 +129,6 @@ impl SettledSegmentSealerConfig {
         }
     }
 
-    /// Overrides the aligned `segment_blocks` stride (useful for compact tests).
     #[cfg(test)]
     #[must_use]
     pub(crate) const fn with_segment_blocks(mut self, segment_blocks: u32) -> Self {
@@ -129,7 +136,6 @@ impl SettledSegmentSealerConfig {
         self
     }
 
-    /// Overrides `ZSTSUP01` chunking/compression options.
     #[cfg(test)]
     #[must_use]
     pub(crate) const fn with_supplement_options(
@@ -140,7 +146,6 @@ impl SettledSegmentSealerConfig {
         self
     }
 
-    /// Overrides `ZSBLKB01` compression codec.
     #[cfg(test)]
     #[must_use]
     pub(crate) const fn with_raw_block_codec(mut self, raw_block_codec: RawBlockCodec) -> Self {
@@ -148,7 +153,6 @@ impl SettledSegmentSealerConfig {
         self
     }
 
-    /// Overrides the maximum `.staging/` spool byte budget in unit tests.
     #[cfg(test)]
     #[must_use]
     pub(crate) const fn with_max_spool_bytes(mut self, max_spool_bytes: u64) -> Self {
@@ -156,7 +160,6 @@ impl SettledSegmentSealerConfig {
         self
     }
 
-    /// Overrides the `ZSHRNG01` segment byte rollover cap in unit tests.
     #[cfg(test)]
     #[must_use]
     pub(crate) const fn with_max_shielded_segment_bytes(
@@ -167,7 +170,6 @@ impl SettledSegmentSealerConfig {
         self
     }
 
-    /// Overrides the `ZSTSUP01` segment byte rollover cap in unit tests.
     #[cfg(test)]
     #[must_use]
     pub(crate) const fn with_max_supplement_segment_bytes(
@@ -178,7 +180,6 @@ impl SettledSegmentSealerConfig {
         self
     }
 
-    /// Overrides the `ZSBLKB01` segment byte rollover cap in unit tests.
     #[cfg(test)]
     #[must_use]
     pub(crate) const fn with_max_raw_segment_bytes(mut self, max_raw_segment_bytes: u64) -> Self {
@@ -186,7 +187,6 @@ impl SettledSegmentSealerConfig {
         self
     }
 
-    /// Overrides the `ZSBLKB01` transaction slice rollover cap in unit tests.
     #[cfg(test)]
     #[must_use]
     pub(crate) const fn with_max_raw_tx_entries(mut self, max_raw_tx_entries: usize) -> Self {
@@ -194,42 +194,52 @@ impl SettledSegmentSealerConfig {
         self
     }
 
-    fn validate(&self) -> Result<(), SettledSegmentsError> {
-        if self.segment_blocks == 0 {
-            return Err(SettledSegmentsError::InvalidLayout(
-                "sealer segment_blocks stride must be positive".to_owned(),
-            ));
+    const fn core_split_policy(&self) -> CoreSplitPolicy {
+        CoreSplitPolicy {
+            segment_blocks: self.segment_blocks,
+            max_shielded_segment_bytes: self.max_shielded_segment_bytes,
+            max_supplement_segment_bytes: self.max_supplement_segment_bytes,
+            include_supplement: self.modules.supplement,
+            supplement_codec: self.supplement_options.codec,
+            supplement_chunk_blocks: self.supplement_options.chunk_blocks,
         }
+    }
+
+    const fn raw_split_policy(&self) -> RawSplitPolicy {
+        RawSplitPolicy {
+            segment_blocks: self.segment_blocks,
+            max_raw_segment_bytes: self.max_raw_segment_bytes,
+            max_raw_tx_entries: self.max_raw_tx_entries as u64,
+            raw_codec: self.raw_block_codec,
+        }
+    }
+
+    fn validate(&self) -> Result<(), SettledSegmentsError> {
         if self.max_spool_bytes == 0 {
             return Err(SettledSegmentsError::InvalidLayout(
                 "sealer max_spool_bytes budget must be positive".to_owned(),
             ));
         }
-        if self.max_shielded_segment_bytes == 0
-            || self.max_shielded_segment_bytes > MAX_SHIELDED_SLAB_BYTES
-        {
-            return Err(SettledSegmentsError::InvalidLayout(
-                "sealer max_shielded_segment_bytes is outside format limits".to_owned(),
-            ));
-        }
-        if self.max_supplement_segment_bytes == 0
-            || self.max_supplement_segment_bytes > u64::from(u32::MAX)
-        {
-            return Err(SettledSegmentsError::InvalidLayout(
-                "sealer max_supplement_segment_bytes is outside format limits".to_owned(),
-            ));
-        }
-        if self.max_raw_segment_bytes == 0 || self.max_raw_segment_bytes > MAX_RAW_SLAB_BYTES {
-            return Err(SettledSegmentsError::InvalidLayout(
-                "sealer max_raw_segment_bytes is outside format limits".to_owned(),
-            ));
-        }
-        if self.max_raw_tx_entries == 0 || self.max_raw_tx_entries > MAX_RAW_SEGMENT_TX_ENTRIES {
-            return Err(SettledSegmentsError::InvalidLayout(
-                "sealer max_raw_tx_entries is outside format limits".to_owned(),
-            ));
-        }
+        self.core_split_policy()
+            .validate()
+            .map_err(map_split_error)?;
+        self.raw_split_policy()
+            .validate()
+            .map_err(map_split_error)?;
         Ok(())
+    }
+}
+
+fn map_split_error(err: SegmentSplitError) -> SettledSegmentsError {
+    match err {
+        SegmentSplitError::InvalidPolicy(reason) => SettledSegmentsError::InvalidLayout(reason),
+        SegmentSplitError::NonContiguousHeight { .. }
+        | SegmentSplitError::HeightOverflow { .. } => {
+            SettledSegmentsError::ChainLinkage(err.to_string())
+        }
+        SegmentSplitError::SingleBlockExceedsLimit { .. } => {
+            SettledSegmentsError::InvalidFormat(err.to_string())
+        }
     }
 }
 
@@ -246,88 +256,31 @@ pub(crate) struct SettledSegmentBlockInput {
     pub(crate) raw_block: Option<LiveTailRawBlock>,
 }
 
-/// Accumulates contiguous canonical blocks into a bounded `.staging/` spool,
-/// advances `CanonicalSequenceCheckpoint` incrementally, presplits before
-/// `<= 256 MiB` segment caps, and seals/commits atomically.
+/// Accumulates contiguous canonical blocks into bounded `.staging/` spools and seals settled segments.
+///
+/// Advances `CanonicalSequenceCheckpoint` incrementally, presplits core and raw
+/// modules independently via [`CoreStrideSplitter`] and [`RawStrideSplitter`],
+/// and commits sealed files atomically.
 #[derive(Debug)]
 pub(crate) struct SettledSegmentSealer {
     accumulator: StrideAccumulator,
 }
 
-struct ActiveStrideState {
+struct ActiveCoreStrideState {
     start_height: BlockHeight,
-    target_end: BlockHeight,
     last_block_id: BlockId,
     block_count: usize,
-    shielded_slab_bytes: u64,
-    supplement_uncompressed_bytes: u64,
-    raw_slab_bytes: u64,
-    raw_tx_entries: usize,
-    spool: StagingBlockSpool,
+    spool: CoreStagingSpool,
     digest_builder: CanonicalBlockFactsSequenceDigestBuilder,
     retained_count: u64,
     logical_replay_bytes: u64,
 }
 
-impl ActiveStrideState {
-    fn should_presplit_for(
-        &self,
-        spooled: &SpooledBlockRecord,
-        config: &SettledSegmentSealerConfig,
-    ) -> bool {
-        let Some(next_blocks) = self
-            .block_count
-            .checked_add(1)
-            .and_then(|count| u64::try_from(count).ok())
-        else {
-            return true;
-        };
-        let next_shielded_slab = self
-            .shielded_slab_bytes
-            .saturating_add(spooled.shielded_frame_bytes);
-        if next_shielded_slab > MAX_SHIELDED_SLAB_BYTES
-            || predicted_shielded_segment_bytes(next_blocks, next_shielded_slab)
-                > config.max_shielded_segment_bytes
-        {
-            return true;
-        }
-        if config.modules.supplement {
-            let next_sup_uncompressed = self
-                .supplement_uncompressed_bytes
-                .saturating_add(spooled.supplement_uncompressed_bytes);
-            if predicted_supplement_segment_bytes(
-                next_blocks,
-                next_sup_uncompressed,
-                config.supplement_options,
-            ) > config.max_supplement_segment_bytes
-            {
-                return true;
-            }
-        }
-        if config.modules.raw_bodies {
-            let next_raw_slab = self.raw_slab_bytes.saturating_add(spooled.raw_frame_bytes);
-            let next_raw_txs = self.raw_tx_entries.saturating_add(spooled.raw_tx_entries);
-            if next_raw_slab > MAX_RAW_SLAB_BYTES
-                || next_raw_txs > config.max_raw_tx_entries
-                || predicted_raw_segment_bytes(next_blocks, next_raw_slab, next_raw_txs)
-                    > config.max_raw_segment_bytes
-            {
-                return true;
-            }
-        }
-        self.spool.would_exceed_budget(
-            spooled.encoded_record.len(),
-            spooled.encoded_raw_block.as_deref().map_or(0, <[u8]>::len),
-        )
-    }
-}
-
-impl fmt::Debug for ActiveStrideState {
+impl fmt::Debug for ActiveCoreStrideState {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("ActiveStrideState")
+            .debug_struct("ActiveCoreStrideState")
             .field("start_height", &self.start_height)
-            .field("target_end", &self.target_end)
             .field("last_block_id", &self.last_block_id)
             .field("block_count", &self.block_count)
             .field("retained_count", &self.retained_count)
@@ -336,12 +289,32 @@ impl fmt::Debug for ActiveStrideState {
     }
 }
 
-/// Shared stride accumulation, presplitting, and sequence-checkpoint state machine.
+struct ActiveRawStrideState {
+    start_height: BlockHeight,
+    last_block_id: BlockId,
+    block_count: usize,
+    spool: RawStagingSpool,
+}
+
+impl fmt::Debug for ActiveRawStrideState {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ActiveRawStrideState")
+            .field("start_height", &self.start_height)
+            .field("last_block_id", &self.last_block_id)
+            .field("block_count", &self.block_count)
+            .finish_non_exhaustive()
+    }
+}
+
 struct StrideAccumulator {
     store_root: PathBuf,
     config: SettledSegmentSealerConfig,
     prior_checkpoint: Option<CanonicalSequenceCheckpoint>,
-    active_stride: Option<ActiveStrideState>,
+    core_splitter: CoreStrideSplitter,
+    raw_splitter: Option<RawStrideSplitter>,
+    active_core: Option<ActiveCoreStrideState>,
+    active_raw: Option<ActiveRawStrideState>,
     poisoned: bool,
 }
 
@@ -352,9 +325,10 @@ impl fmt::Debug for StrideAccumulator {
             .field("store_root", &self.store_root)
             .field("config", &self.config)
             .field("prior_checkpoint", &self.prior_checkpoint)
-            .field("active_stride", &self.active_stride)
+            .field("active_core", &self.active_core)
+            .field("active_raw", &self.active_raw)
             .field("poisoned", &self.poisoned)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -368,37 +342,61 @@ impl StrideAccumulator {
         if let Some(cp) = prior_checkpoint {
             validate_prior_checkpoint(cp)?;
         }
+        let core_splitter =
+            CoreStrideSplitter::new(config.core_split_policy()).map_err(map_split_error)?;
+        let raw_splitter = config
+            .modules
+            .raw_bodies
+            .then(|| RawStrideSplitter::new(config.raw_split_policy()).map_err(map_split_error))
+            .transpose()?;
         let root_path = store_root.as_ref().to_path_buf();
         let _ = VerifiedDir::open_existing_optional(&root_path, &[])?;
         Ok(Self {
             store_root: root_path,
             config,
             prior_checkpoint,
-            active_stride: None,
+            core_splitter,
+            raw_splitter,
+            active_core: None,
+            active_raw: None,
             poisoned: false,
         })
     }
 
     const fn pending_len(&self) -> usize {
-        match &self.active_stride {
+        let core_pending = match &self.active_core {
             Some(active) => active.block_count,
             None => 0,
+        };
+        let raw_pending = match &self.active_raw {
+            Some(active) => active.block_count,
+            None => 0,
+        };
+        if core_pending >= raw_pending {
+            core_pending
+        } else {
+            raw_pending
         }
     }
 
     fn poison(&mut self) {
-        self.active_stride = None;
+        self.active_core = None;
+        self.active_raw = None;
         self.poisoned = true;
     }
 
-    fn push_block_with<F>(
+    fn push_block_with<FCore, FRaw>(
         &mut self,
         block: &SettledSegmentBlockInput,
         fail_append_for_test: bool,
-        mut on_stride_ready: F,
+        mut on_core_ready: FCore,
+        mut on_raw_ready: FRaw,
     ) -> Result<(), SettledSegmentsError>
     where
-        F: FnMut(ActiveStrideState) -> Result<CanonicalSequenceCheckpoint, SettledSegmentsError>,
+        FCore: FnMut(
+            ActiveCoreStrideState,
+        ) -> Result<CanonicalSequenceCheckpoint, SettledSegmentsError>,
+        FRaw: FnMut(ActiveRawStrideState) -> Result<(), SettledSegmentsError>,
     {
         if self.poisoned {
             return Err(SettledSegmentsError::ChainLinkage(
@@ -411,72 +409,194 @@ impl StrideAccumulator {
             block.compact_block.height(),
             block.compact_block.block_hash(),
         );
+        let prev_hash = block.compact_block.previous_block_hash();
         let checkpoint_step = self.next_incremental_checkpoint(&block.canonical_facts)?;
         let spooled = encode_spool_record(block, &self.config)?;
-        validate_single_block_fits_segment_caps(&spooled, &self.config)?;
 
-        if let Some(active) = &self.active_stride
-            && active.should_presplit_for(&spooled, &self.config)
-        {
-            let prior_active = self.active_stride.take().ok_or_else(|| {
-                SettledSegmentsError::ChainLinkage(
-                    "missing active stride state on cap presplit".to_owned(),
-                )
-            })?;
-            match on_stride_ready(prior_active) {
-                Ok(checkpoint) => self.prior_checkpoint = Some(checkpoint),
-                Err(err) => {
-                    self.poison();
-                    return Err(err);
-                }
-            }
+        let (next_core_splitter, core_step, next_raw_splitter, raw_step) =
+            self.plan_split_steps(&spooled)?;
+        self.check_spool_budgets(&spooled, core_step, raw_step)?;
+        self.core_splitter = next_core_splitter;
+        self.raw_splitter = next_raw_splitter;
+
+        let core_outcome = self.apply_core_step(
+            block_id,
+            checkpoint_step,
+            &spooled,
+            core_step,
+            fail_append_for_test,
+            &mut on_core_ready,
+        );
+        if let Err(err) = core_outcome {
+            self.poison();
+            return Err(err);
         }
-        #[cfg(test)]
-        let outcome = if fail_append_for_test {
-            Err(SettledSegmentsError::Io(io::Error::other(
-                "injected post-rollover append failure",
-            )))
-        } else {
-            self.push_into_current_or_seal(
-                block_id,
-                checkpoint_step,
-                &spooled,
-                &mut on_stride_ready,
-            )
-        };
-        #[cfg(not(test))]
-        let outcome = {
-            let _ = fail_append_for_test;
-            self.push_into_current_or_seal(
-                block_id,
-                checkpoint_step,
-                &spooled,
-                &mut on_stride_ready,
-            )
-        };
-        if let Err(err) = outcome {
+        if let Some(raw_step) = raw_step
+            && let Err(err) =
+                self.apply_raw_step((block_id, prev_hash), &spooled, raw_step, &mut on_raw_ready)
+        {
             self.poison();
             return Err(err);
         }
         Ok(())
     }
 
-    fn push_into_current_or_seal<F>(
+    fn check_spool_budgets(
+        &self,
+        spooled: &SpooledBlockRecord,
+        core_step: SplitStep,
+        raw_step: Option<SplitStep>,
+    ) -> Result<(), SettledSegmentsError> {
+        let core_frame =
+            16_u64.saturating_add(u64::try_from(spooled.encoded_record.len()).unwrap_or(u64::MAX));
+        let core_base = if core_step.rollover.is_some() {
+            0
+        } else {
+            self.active_core
+                .as_ref()
+                .map_or(0, |active| active.spool.bytes_written)
+        };
+        if core_base.saturating_add(core_frame) > self.config.max_spool_bytes {
+            return Err(SettledSegmentsError::InvalidFormat(format!(
+                "settled segment core staging spool would exceed budget ({} + {} > {})",
+                core_base, core_frame, self.config.max_spool_bytes
+            )));
+        }
+        if let Some(raw_step) = raw_step {
+            let encoded_raw = spooled.encoded_raw_block.as_deref().ok_or_else(|| {
+                SettledSegmentsError::ChainLinkage(
+                    "raw_bodies module is active but encoded raw block is absent".to_owned(),
+                )
+            })?;
+            let raw_frame =
+                4_u64.saturating_add(u64::try_from(encoded_raw.len()).unwrap_or(u64::MAX));
+            let raw_base = if raw_step.rollover.is_some() {
+                0
+            } else {
+                self.active_raw
+                    .as_ref()
+                    .map_or(0, |active| active.spool.bytes_written)
+            };
+            if raw_base.saturating_add(raw_frame) > self.config.max_spool_bytes {
+                return Err(SettledSegmentsError::InvalidFormat(format!(
+                    "settled segment raw staging spool would exceed budget ({} + {} > {})",
+                    raw_base, raw_frame, self.config.max_spool_bytes
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn plan_split_steps(
+        &self,
+        spooled: &SpooledBlockRecord,
+    ) -> Result<
+        (
+            CoreStrideSplitter,
+            SplitStep,
+            Option<RawStrideSplitter>,
+            Option<SplitStep>,
+        ),
+        SettledSegmentsError,
+    > {
+        let mut next_core = self.core_splitter.clone();
+        let core_step = next_core
+            .push_block(spooled.core_metrics)
+            .map_err(map_split_error)?;
+        let (next_raw, raw_step) = if let Some(raw_splitter) = &self.raw_splitter {
+            let raw_metrics = spooled.raw_metrics.ok_or_else(|| {
+                SettledSegmentsError::ChainLinkage(
+                    "raw_bodies module is active but raw split metrics are absent".to_owned(),
+                )
+            })?;
+            let mut cloned = raw_splitter.clone();
+            let step = cloned.push_block(raw_metrics).map_err(map_split_error)?;
+            (Some(cloned), Some(step))
+        } else {
+            (None, None)
+        };
+        Ok((next_core, core_step, next_raw, raw_step))
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper threads core step state and test-injection flag cleanly"
+    )]
+    fn apply_core_step<FCore>(
         &mut self,
         block_id: BlockId,
         checkpoint_step: IncrementalCheckpointStep,
         spooled: &SpooledBlockRecord,
-        on_stride_ready: &mut F,
+        step: SplitStep,
+        fail_append_for_test: bool,
+        on_core_ready: &mut FCore,
     ) -> Result<(), SettledSegmentsError>
     where
-        F: FnMut(ActiveStrideState) -> Result<CanonicalSequenceCheckpoint, SettledSegmentsError>,
+        FCore: FnMut(
+            ActiveCoreStrideState,
+        ) -> Result<CanonicalSequenceCheckpoint, SettledSegmentsError>,
     {
-        let target_end = self.append_to_active_stride(block_id, checkpoint_step, spooled)?;
-        if block_id.height >= target_end {
-            let active = self.active_stride.take().ok_or_else(|| {
-                SettledSegmentsError::ChainLinkage("missing active stride state on seal".to_owned())
+        if step.rollover.is_some() {
+            let prior_active = self.active_core.take().ok_or_else(|| {
+                SettledSegmentsError::ChainLinkage(
+                    "missing active core stride state on cap presplit".to_owned(),
+                )
             })?;
-            self.prior_checkpoint = Some(on_stride_ready(active)?);
+            self.prior_checkpoint = Some(on_core_ready(prior_active)?);
+        }
+        #[cfg(test)]
+        if fail_append_for_test {
+            return Err(SettledSegmentsError::Io(io::Error::other(
+                "injected post-rollover append failure",
+            )));
+        }
+        #[cfg(not(test))]
+        let _ = fail_append_for_test;
+
+        self.append_to_active_core(block_id, checkpoint_step, spooled)?;
+        if step.completed.is_some() {
+            let active = self.active_core.take().ok_or_else(|| {
+                SettledSegmentsError::ChainLinkage(
+                    "missing active core stride state on seal".to_owned(),
+                )
+            })?;
+            self.prior_checkpoint = Some(on_core_ready(active)?);
+        }
+        Ok(())
+    }
+
+    fn apply_raw_step<FRaw>(
+        &mut self,
+        block_link: (BlockId, zinder_core::BlockHash),
+        spooled: &SpooledBlockRecord,
+        step: SplitStep,
+        on_raw_ready: &mut FRaw,
+    ) -> Result<(), SettledSegmentsError>
+    where
+        FRaw: FnMut(ActiveRawStrideState) -> Result<(), SettledSegmentsError>,
+    {
+        let (block_id, prev_hash) = block_link;
+        if step.rollover.is_some() {
+            let prior_active = self.active_raw.take().ok_or_else(|| {
+                SettledSegmentsError::ChainLinkage(
+                    "missing active raw stride state on cap presplit".to_owned(),
+                )
+            })?;
+            on_raw_ready(prior_active)?;
+        }
+        let encoded_raw = spooled.encoded_raw_block.as_deref().ok_or_else(|| {
+            SettledSegmentsError::ChainLinkage(
+                "raw_bodies module is active but encoded raw block is absent".to_owned(),
+            )
+        })?;
+        self.append_to_active_raw(block_id, prev_hash, encoded_raw)?;
+        if step.completed.is_some() {
+            let active = self.active_raw.take().ok_or_else(|| {
+                SettledSegmentsError::ChainLinkage(
+                    "missing active raw stride state on seal".to_owned(),
+                )
+            })?;
+            on_raw_ready(active)?;
         }
         Ok(())
     }
@@ -486,7 +606,7 @@ impl StrideAccumulator {
         facts: &CanonicalBlockFacts,
     ) -> Result<IncrementalCheckpointStep, SettledSegmentsError> {
         let (mut builder, retained_count, logical_replay_bytes) =
-            self.active_stride.as_ref().map_or_else(
+            self.active_core.as_ref().map_or_else(
                 || init_sequence_accumulator(self.prior_checkpoint),
                 |active| {
                     (
@@ -526,63 +646,75 @@ impl StrideAccumulator {
         })
     }
 
-    fn append_to_active_stride(
+    fn append_to_active_core(
         &mut self,
         block_id: BlockId,
         checkpoint_step: IncrementalCheckpointStep,
         spooled: &SpooledBlockRecord,
-    ) -> Result<BlockHeight, SettledSegmentsError> {
-        if self.active_stride.is_none() {
+    ) -> Result<(), SettledSegmentsError> {
+        if self.active_core.is_none() {
             let dirs = prepare_segment_directories(&self.store_root, self.config.modules)?;
-            let target_end =
-                aligned_segment_end_height(block_id.height, self.config.segment_blocks)?;
-            let spool = StagingBlockSpool::create(&dirs.staging, self.config.max_spool_bytes)?;
+            let spool = CoreStagingSpool::create(&dirs.staging, self.config.max_spool_bytes)?;
             let (base_builder, base_retained, base_bytes) =
                 init_sequence_accumulator(self.prior_checkpoint);
-            self.active_stride = Some(ActiveStrideState {
+            self.active_core = Some(ActiveCoreStrideState {
                 start_height: block_id.height,
-                target_end,
                 last_block_id: block_id,
                 block_count: 0,
-                shielded_slab_bytes: 0,
-                supplement_uncompressed_bytes: 0,
-                raw_slab_bytes: 0,
-                raw_tx_entries: 0,
                 spool,
                 digest_builder: base_builder,
                 retained_count: base_retained,
                 logical_replay_bytes: base_bytes,
             });
         }
-        let Some(active) = self.active_stride.as_mut() else {
+        let Some(active) = self.active_core.as_mut() else {
             return Err(SettledSegmentsError::ChainLinkage(
-                "missing active stride after initialization".to_owned(),
+                "missing active core stride after initialization".to_owned(),
             ));
         };
-        if let Err(err) = active.spool.push_frame(
-            spooled.native_bytes,
-            &spooled.encoded_record,
-            spooled.encoded_raw_block.as_deref(),
-        ) {
-            self.active_stride = None;
+        if let Err(err) = active
+            .spool
+            .push_frame(spooled.native_bytes, &spooled.encoded_record)
+        {
+            self.active_core = None;
             return Err(err);
         }
         active.last_block_id = block_id;
         active.block_count += 1;
-        active.shielded_slab_bytes = active
-            .shielded_slab_bytes
-            .saturating_add(spooled.shielded_frame_bytes);
-        active.supplement_uncompressed_bytes = active
-            .supplement_uncompressed_bytes
-            .saturating_add(spooled.supplement_uncompressed_bytes);
-        active.raw_slab_bytes = active
-            .raw_slab_bytes
-            .saturating_add(spooled.raw_frame_bytes);
-        active.raw_tx_entries = active.raw_tx_entries.saturating_add(spooled.raw_tx_entries);
         active.digest_builder = checkpoint_step.digest_builder;
         active.retained_count = checkpoint_step.retained_count;
         active.logical_replay_bytes = checkpoint_step.logical_replay_bytes;
-        Ok(active.target_end)
+        Ok(())
+    }
+
+    fn append_to_active_raw(
+        &mut self,
+        block_id: BlockId,
+        prev_hash: zinder_core::BlockHash,
+        encoded_raw: &[u8],
+    ) -> Result<(), SettledSegmentsError> {
+        if self.active_raw.is_none() {
+            let dirs = prepare_segment_directories(&self.store_root, self.config.modules)?;
+            let spool = RawStagingSpool::create(&dirs.staging, self.config.max_spool_bytes)?;
+            self.active_raw = Some(ActiveRawStrideState {
+                start_height: block_id.height,
+                last_block_id: block_id,
+                block_count: 0,
+                spool,
+            });
+        }
+        let Some(active) = self.active_raw.as_mut() else {
+            return Err(SettledSegmentsError::ChainLinkage(
+                "missing active raw stride after initialization".to_owned(),
+            ));
+        };
+        if let Err(err) = active.spool.push_frame(block_id, prev_hash, encoded_raw) {
+            self.active_raw = None;
+            return Err(err);
+        }
+        active.last_block_id = block_id;
+        active.block_count += 1;
+        Ok(())
     }
 
     fn validate_incoming_block(
@@ -624,7 +756,7 @@ impl StrideAccumulator {
     }
 
     fn last_committed_or_pending_block_id(&self) -> Option<BlockId> {
-        self.active_stride
+        self.active_core
             .as_ref()
             .map(|active| active.last_block_id)
             .or_else(|| {
@@ -652,14 +784,12 @@ impl SettledSegmentSealer {
         self.accumulator.pending_len()
     }
 
-    /// Returns the latest committed checkpoint, if at least one stride has been sealed.
     #[cfg(test)]
     #[must_use]
     pub(crate) const fn prior_checkpoint(&self) -> Option<CanonicalSequenceCheckpoint> {
         self.accumulator.prior_checkpoint
     }
 
-    /// Returns whether the sealer is poisoned after a post-seal or append failure.
     #[cfg(test)]
     #[must_use]
     pub(crate) const fn is_poisoned(&self) -> bool {
@@ -667,8 +797,8 @@ impl SettledSegmentSealer {
     }
 
     /// Pushes the next contiguous canonical block. Returns zero or more sealed
-    /// segment entries whenever the block completes its aligned stride or forces a
-    /// size/transaction presplit of the prior active segment.
+    /// core and decoupled raw-block segment entries whenever the block completes
+    /// an aligned stride or triggers a deterministic cap rollover.
     #[allow(
         clippy::needless_pass_by_value,
         reason = "Ingest API accepts SettledSegmentBlockInput by value."
@@ -676,11 +806,10 @@ impl SettledSegmentSealer {
     pub(crate) fn push_block(
         &mut self,
         block: SettledSegmentBlockInput,
-    ) -> Result<Vec<SettledSegmentIndexEntry>, SettledSegmentsError> {
+    ) -> Result<SealedSegmentBatch, SettledSegmentsError> {
         self.push_block_internal(&block, false)
     }
 
-    /// Test helper simulating an I/O or budget failure immediately after a cap rollover seals.
     #[cfg(test)]
     #[allow(
         clippy::needless_pass_by_value,
@@ -689,7 +818,7 @@ impl SettledSegmentSealer {
     pub(crate) fn push_block_with_injected_append_failure(
         &mut self,
         block: SettledSegmentBlockInput,
-    ) -> Result<Vec<SettledSegmentIndexEntry>, SettledSegmentsError> {
+    ) -> Result<SealedSegmentBatch, SettledSegmentsError> {
         self.push_block_internal(&block, true)
     }
 
@@ -697,42 +826,62 @@ impl SettledSegmentSealer {
         &mut self,
         block: &SettledSegmentBlockInput,
         fail_append_for_test: bool,
-    ) -> Result<Vec<SettledSegmentIndexEntry>, SettledSegmentsError> {
+    ) -> Result<SealedSegmentBatch, SettledSegmentsError> {
         let store_root = self.accumulator.store_root.clone();
         let config = self.accumulator.config;
-        let mut sealed = Vec::new();
-        self.accumulator
-            .push_block_with(block, fail_append_for_test, |active| {
-                let entry = seal_active_stride_in_root(&store_root, &config, active)?;
+        let mut sealed = SealedSegmentBatch::default();
+        self.accumulator.push_block_with(
+            block,
+            fail_append_for_test,
+            |active| {
+                let entry = seal_core_stride_in_root(&store_root, &config, active)?;
                 let checkpoint = entry.end_sequence_checkpoint;
-                sealed.push(entry);
+                sealed.entries.push(entry);
                 Ok(checkpoint)
-            })?;
+            },
+            |active| {
+                let raw_id = seal_raw_stride_in_root(&store_root, &config, active)?;
+                sealed.raw_block_entries.push(raw_id);
+                Ok(())
+            },
+        )?;
         Ok(sealed)
     }
 }
 
-struct BulkSealJob {
-    seq: usize,
-    active: ActiveStrideState,
+enum BulkSealJob {
+    Core {
+        seq: usize,
+        active: ActiveCoreStrideState,
+    },
+    Raw {
+        seq: usize,
+        active: ActiveRawStrideState,
+    },
 }
 
-type BulkSealOutcome = (
-    usize,
-    Result<SettledSegmentIndexEntry, SettledSegmentsError>,
-);
+enum BulkSealOutcome {
+    Core(
+        usize,
+        Result<Box<SettledSegmentIndexEntry>, SettledSegmentsError>,
+    ),
+    Raw(usize, Result<RawBlockSegmentIdentity, SettledSegmentsError>),
+}
 
 /// Bounded multi-threaded settled-segment sealer (`2..=4` workers) preserving strict
-/// ascending height ordering and deterministic earliest-stride error propagation.
+/// ascending height ordering across both core and decoupled raw-block streams.
 #[derive(Debug)]
 pub(crate) struct BulkSegmentSealer {
     accumulator: StrideAccumulator,
     dispatch_tx: Option<mpsc::SyncSender<BulkSealJob>>,
     result_rx: mpsc::Receiver<BulkSealOutcome>,
     workers: Vec<thread::JoinHandle<()>>,
-    next_dispatch_seq: usize,
-    next_emit_seq: usize,
-    completed: BTreeMap<usize, Result<SettledSegmentIndexEntry, SettledSegmentsError>>,
+    next_core_dispatch_seq: usize,
+    next_core_emit_seq: usize,
+    completed_core: BTreeMap<usize, Result<SettledSegmentIndexEntry, SettledSegmentsError>>,
+    next_raw_dispatch_seq: usize,
+    next_raw_emit_seq: usize,
+    completed_raw: BTreeMap<usize, Result<RawBlockSegmentIdentity, SettledSegmentsError>>,
     worker_panic: bool,
 }
 
@@ -779,14 +928,16 @@ impl BulkSegmentSealer {
             dispatch_tx: Some(dispatch_tx),
             result_rx,
             workers,
-            next_dispatch_seq: 0,
-            next_emit_seq: 0,
-            completed: BTreeMap::new(),
+            next_core_dispatch_seq: 0,
+            next_core_emit_seq: 0,
+            completed_core: BTreeMap::new(),
+            next_raw_dispatch_seq: 0,
+            next_raw_emit_seq: 0,
+            completed_raw: BTreeMap::new(),
             worker_panic: false,
         })
     }
 
-    /// Returns the active bounded worker thread count (`2..=4`).
     #[cfg(test)]
     #[must_use]
     pub(crate) fn worker_count(&self) -> usize {
@@ -799,8 +950,8 @@ impl BulkSegmentSealer {
         self.accumulator.pending_len()
     }
 
-    /// Pushes one contiguous block, dispatching completed strides to workers under backpressure
-    /// and returning any contiguous prefix of newly completed sorted index entries.
+    /// Pushes one contiguous block, dispatching completed core/raw spans to workers
+    /// under backpressure and returning any contiguous prefix of newly completed entries.
     #[allow(
         clippy::needless_pass_by_value,
         reason = "Bulk ingest API takes ownership matching SettledSegmentSealer::push_block."
@@ -808,25 +959,45 @@ impl BulkSegmentSealer {
     pub(crate) fn push_block(
         &mut self,
         block: SettledSegmentBlockInput,
-    ) -> Result<Vec<SettledSegmentIndexEntry>, SettledSegmentsError> {
-        let mut emitted = Vec::new();
+    ) -> Result<SealedSegmentBatch, SettledSegmentsError> {
+        let mut emitted = SealedSegmentBatch::default();
         self.poll_ready(&mut emitted)?;
-        // Shutdown must drop the last sender before joining workers on either error path.
         let dispatch_tx = self.dispatch_tx.as_ref().ok_or_else(|| {
             SettledSegmentsError::ChainLinkage(
                 "bulk segment sealer channel closed after failure or finish".to_owned(),
             )
         })?;
-        let next_seq = &mut self.next_dispatch_seq;
-        let outcome = self.accumulator.push_block_with(&block, false, |active| {
-            let checkpoint = checkpoint_from_active(&active);
-            let seq = *next_seq;
-            *next_seq += 1;
-            dispatch_tx.send(BulkSealJob { seq, active }).map_err(|_| {
-                SettledSegmentsError::Io(io::Error::other("bulk segment sealer worker exited"))
-            })?;
-            Ok(checkpoint)
-        });
+        let next_core_seq = &mut self.next_core_dispatch_seq;
+        let next_raw_seq = &mut self.next_raw_dispatch_seq;
+        let outcome = self.accumulator.push_block_with(
+            &block,
+            false,
+            |active| {
+                let checkpoint = checkpoint_from_active(&active);
+                let seq = *next_core_seq;
+                *next_core_seq += 1;
+                dispatch_tx
+                    .send(BulkSealJob::Core { seq, active })
+                    .map_err(|_| {
+                        SettledSegmentsError::Io(io::Error::other(
+                            "bulk segment sealer worker exited",
+                        ))
+                    })?;
+                Ok(checkpoint)
+            },
+            |active| {
+                let seq = *next_raw_seq;
+                *next_raw_seq += 1;
+                dispatch_tx
+                    .send(BulkSealJob::Raw { seq, active })
+                    .map_err(|_| {
+                        SettledSegmentsError::Io(io::Error::other(
+                            "bulk segment sealer worker exited",
+                        ))
+                    })?;
+                Ok(())
+            },
+        );
         if let Err(err) = outcome {
             self.shutdown_workers();
             return Err(err);
@@ -837,19 +1008,25 @@ impl BulkSegmentSealer {
 
     /// Drains all in-flight sealing jobs, joins all worker threads cleanly, and returns
     /// remaining sorted entries (or the earliest-stride failure).
-    pub(crate) fn finish(mut self) -> Result<Vec<SettledSegmentIndexEntry>, SettledSegmentsError> {
+    pub(crate) fn finish(mut self) -> Result<SealedSegmentBatch, SettledSegmentsError> {
         self.shutdown_workers();
-        let mut emitted = Vec::new();
+        let mut emitted = SealedSegmentBatch::default();
         self.poll_ready(&mut emitted)?;
         if self.worker_panic {
             return Err(SettledSegmentsError::Io(io::Error::other(
                 "bulk segment sealer worker panicked",
             )));
         }
-        if self.next_emit_seq < self.next_dispatch_seq {
+        if self.next_core_emit_seq < self.next_core_dispatch_seq {
             return Err(SettledSegmentsError::Io(io::Error::other(format!(
-                "bulk segment sealer missing completion for stride {}",
-                self.next_emit_seq
+                "bulk segment sealer missing completion for core stride {}",
+                self.next_core_emit_seq
+            ))));
+        }
+        if self.next_raw_emit_seq < self.next_raw_dispatch_seq {
+            return Err(SettledSegmentsError::Io(io::Error::other(format!(
+                "bulk segment sealer missing completion for raw stride {}",
+                self.next_raw_emit_seq
             ))));
         }
         if self.accumulator.poisoned {
@@ -865,17 +1042,32 @@ impl BulkSegmentSealer {
         Ok(emitted)
     }
 
-    fn poll_ready(
-        &mut self,
-        emitted: &mut Vec<SettledSegmentIndexEntry>,
-    ) -> Result<(), SettledSegmentsError> {
-        for (seq, outcome) in self.result_rx.try_iter() {
-            self.completed.insert(seq, outcome);
-        }
-        while let Some(outcome) = self.completed.remove(&self.next_emit_seq) {
-            self.next_emit_seq += 1;
+    fn poll_ready(&mut self, emitted: &mut SealedSegmentBatch) -> Result<(), SettledSegmentsError> {
+        for outcome in self.result_rx.try_iter() {
             match outcome {
-                Ok(entry) => emitted.push(entry),
+                BulkSealOutcome::Core(seq, res) => {
+                    self.completed_core.insert(seq, res.map(|boxed| *boxed));
+                }
+                BulkSealOutcome::Raw(seq, res) => {
+                    self.completed_raw.insert(seq, res);
+                }
+            }
+        }
+        while let Some(outcome) = self.completed_core.remove(&self.next_core_emit_seq) {
+            self.next_core_emit_seq += 1;
+            match outcome {
+                Ok(entry) => emitted.entries.push(entry),
+                Err(err) => {
+                    self.accumulator.poison();
+                    self.shutdown_workers();
+                    return Err(err);
+                }
+            }
+        }
+        while let Some(outcome) = self.completed_raw.remove(&self.next_raw_emit_seq) {
+            self.next_raw_emit_seq += 1;
+            match outcome {
+                Ok(raw_id) => emitted.raw_block_entries.push(raw_id),
                 Err(err) => {
                     self.accumulator.poison();
                     self.shutdown_workers();
@@ -916,14 +1108,22 @@ fn run_bulk_worker(
         let Ok(job) = maybe_job else {
             break;
         };
-        let outcome = seal_active_stride_in_root(store_root, config, job.active);
-        if result_tx.send((job.seq, outcome)).is_err() {
+        let outcome = match job {
+            BulkSealJob::Core { seq, active } => BulkSealOutcome::Core(
+                seq,
+                seal_core_stride_in_root(store_root, config, active).map(Box::new),
+            ),
+            BulkSealJob::Raw { seq, active } => {
+                BulkSealOutcome::Raw(seq, seal_raw_stride_in_root(store_root, config, active))
+            }
+        };
+        if result_tx.send(outcome).is_err() {
             break;
         }
     }
 }
 
-fn checkpoint_from_active(active: &ActiveStrideState) -> CanonicalSequenceCheckpoint {
+fn checkpoint_from_active(active: &ActiveCoreStrideState) -> CanonicalSequenceCheckpoint {
     CanonicalSequenceCheckpoint::from_admitted_parts(
         active.last_block_id,
         active.retained_count,
@@ -932,26 +1132,62 @@ fn checkpoint_from_active(active: &ActiveStrideState) -> CanonicalSequenceCheckp
     )
 }
 
-fn seal_active_stride_in_root(
+fn seal_core_stride_in_root(
     store_root: &Path,
     config: &SettledSegmentSealerConfig,
-    active: ActiveStrideState,
+    active: ActiveCoreStrideState,
 ) -> Result<SettledSegmentIndexEntry, SettledSegmentsError> {
     if active.block_count == 0 {
         return Err(SettledSegmentsError::ChainLinkage(
-            "cannot seal empty pending stride".to_owned(),
+            "cannot seal empty pending core stride".to_owned(),
         ));
     }
     let dirs = prepare_segment_directories(store_root, config.modules)?;
-    let staged = stage_stride_files(&dirs.staging, config, active)?;
+    let staged = stage_core_stride_files(&dirs.staging, config, active)?;
     let end_checkpoint = staged.end_checkpoint;
-    promote_staged_stride(
+    promote_staged_core_stride(
         &dirs,
         staged.start_height,
         staged.end_block,
         &staged,
         end_checkpoint,
     )
+}
+
+fn seal_raw_stride_in_root(
+    store_root: &Path,
+    config: &SettledSegmentSealerConfig,
+    active: ActiveRawStrideState,
+) -> Result<RawBlockSegmentIdentity, SettledSegmentsError> {
+    if active.block_count == 0 {
+        return Err(SettledSegmentsError::ChainLinkage(
+            "cannot seal empty pending raw stride".to_owned(),
+        ));
+    }
+    let dirs = prepare_segment_directories(store_root, config.modules)?;
+    let raw_dir = dirs.raw_block.as_ref().ok_or_else(|| {
+        SettledSegmentsError::InvalidLayout(
+            "raw_block directory missing while sealing raw block segment".to_owned(),
+        )
+    })?;
+    let staged = stage_raw_stride_file(&dirs.staging, config, active)?;
+    let mut cleanup = StagingCleanupGuard::new();
+    cleanup.track(&dirs.staging, staged.staged_name.clone())?;
+    let final_name = format_segment_filename(
+        SettledSegmentKind::RawBlock,
+        staged.identity.start_height,
+        staged.identity.end_block.height,
+    )?;
+    promote_single_file(
+        &dirs.staging,
+        raw_dir,
+        &staged.staged_name,
+        &final_name,
+        staged.identity.sha256,
+    )?;
+    cleanup.disarm();
+    dirs.staging.sync()?;
+    Ok(staged.identity)
 }
 
 /// Removes orphaned temporary files in `<store_root>/segments/.staging/` on reopen recovery,
@@ -985,10 +1221,12 @@ pub(crate) fn cleanup_stale_staging_files(
 }
 
 /// Removes orphaned segment files inside `<store_root>/segments/{shielded,supplement,raw_block}`
-/// that are not present in `admitted_entries`, refusing symlinks or non-regular entries.
+/// that are not present in `admitted_entries` or `admitted_raw_entries`, refusing symlinks or
+/// non-regular entries.
 pub(crate) fn cleanup_unreferenced_segment_files(
     store_root: &Path,
     admitted_entries: &[SettledSegmentIndexEntry],
+    admitted_raw_entries: &[RawBlockSegmentIdentity],
 ) -> Result<usize, SettledSegmentsError> {
     let Some(root_dir) = VerifiedDir::open_existing_optional(store_root, &[])? else {
         return Ok(0);
@@ -996,7 +1234,8 @@ pub(crate) fn cleanup_unreferenced_segment_files(
     let Some(segments_dir) = root_dir.open_child_dir_optional(SEGMENTS_DIR_NAME)? else {
         return Ok(0);
     };
-    let [keep_shielded, keep_supplement, keep_raw] = collect_admitted_filenames(admitted_entries)?;
+    let [keep_shielded, keep_supplement, keep_raw] =
+        collect_admitted_filenames(admitted_entries, admitted_raw_entries)?;
     let dirs = [
         (SettledSegmentKind::Shielded, &keep_shielded),
         (SettledSegmentKind::Supplement, &keep_supplement),
@@ -1031,6 +1270,7 @@ pub(crate) fn cleanup_unreferenced_segment_files(
 
 fn collect_admitted_filenames(
     admitted_entries: &[SettledSegmentIndexEntry],
+    admitted_raw_entries: &[RawBlockSegmentIdentity],
 ) -> Result<[BTreeSet<String>; 3], SettledSegmentsError> {
     let mut shielded = BTreeSet::new();
     let mut supplement = BTreeSet::new();
@@ -1044,75 +1284,23 @@ fn collect_admitted_filenames(
             start,
             end,
         )?);
-        if entry.modules.supplement {
+        if entry.has_supplement {
             supplement.insert(format_segment_filename(
                 SettledSegmentKind::Supplement,
                 start,
                 end,
             )?);
         }
-        if entry.modules.raw_bodies {
-            raw_block.insert(format_segment_filename(
-                SettledSegmentKind::RawBlock,
-                start,
-                end,
-            )?);
-        }
+    }
+    for raw_entry in admitted_raw_entries {
+        let _ = raw_entry.block_count()?;
+        raw_block.insert(format_segment_filename(
+            SettledSegmentKind::RawBlock,
+            raw_entry.start_height,
+            raw_entry.end_block.height,
+        )?);
     }
     Ok([shielded, supplement, raw_block])
-}
-
-fn predicted_shielded_segment_bytes(block_count: u64, slab_bytes: u64) -> u64 {
-    let fixed = u64::try_from(SHIELDED_HEADER_LEN + SHIELDED_TRAILER_LEN).unwrap_or(u64::MAX);
-    let row_bytes =
-        block_count.saturating_mul(u64::try_from(SHIELDED_ROW_INDEX_ENTRY_LEN).unwrap_or(u64::MAX));
-    fixed.saturating_add(slab_bytes).saturating_add(row_bytes)
-}
-
-#[allow(
-    clippy::wildcard_enum_match_arm,
-    reason = "SupplementCompressionCodec is #[non_exhaustive] across crate boundaries."
-)]
-fn predicted_supplement_segment_bytes(
-    block_count: u64,
-    uncompressed_bytes: u64,
-    options: SettledSupplementSegmentWriteOptions,
-) -> u64 {
-    let chunks = block_count.div_ceil(u64::from(options.chunk_blocks));
-    let payload_bound = match options.codec {
-        SupplementCompressionCodec::None => uncompressed_bytes,
-        SupplementCompressionCodec::Zstd | _ => uncompressed_bytes
-            .saturating_add(uncompressed_bytes >> 8)
-            .saturating_add(
-                chunks.saturating_mul(u64::try_from(ZSTD_BOUND_PER_FRAME_HEADROOM).unwrap_or(64)),
-            ),
-    };
-    let fixed = u64::try_from(SUPPLEMENT_HEADER_LEN + SUPPLEMENT_TRAILER_LEN).unwrap_or(u64::MAX);
-    let chunk_index_bytes =
-        chunks.saturating_mul(u64::try_from(SUPPLEMENT_CHUNK_INDEX_ENTRY_LEN).unwrap_or(u64::MAX));
-    let row_index_bytes = block_count
-        .saturating_mul(u64::try_from(SUPPLEMENT_ROW_INDEX_ENTRY_LEN).unwrap_or(u64::MAX));
-    fixed
-        .saturating_add(payload_bound)
-        .saturating_add(chunk_index_bytes)
-        .saturating_add(row_index_bytes)
-}
-
-fn predicted_raw_segment_bytes(
-    block_count: u64,
-    raw_slab_bytes: u64,
-    raw_tx_entries: usize,
-) -> u64 {
-    let fixed = u64::try_from(RAW_HEADER_LEN + RAW_TRAILER_LEN).unwrap_or(u64::MAX);
-    let tx_bytes = u64::try_from(raw_tx_entries)
-        .unwrap_or(u64::MAX)
-        .saturating_mul(u64::try_from(RAW_TX_SLICE_ENTRY_LEN).unwrap_or(u64::MAX));
-    let row_bytes =
-        block_count.saturating_mul(u64::try_from(RAW_ROW_INDEX_ENTRY_LEN).unwrap_or(u64::MAX));
-    fixed
-        .saturating_add(raw_slab_bytes)
-        .saturating_add(tx_bytes)
-        .saturating_add(row_bytes)
 }
 
 struct IncrementalCheckpointStep {
@@ -1121,7 +1309,7 @@ struct IncrementalCheckpointStep {
     logical_replay_bytes: u64,
 }
 
-struct StagingBlockSpool {
+struct CoreStagingSpool {
     staging_dir: VerifiedDir,
     temp_name: String,
     writer: Option<BufWriter<File>>,
@@ -1129,18 +1317,9 @@ struct StagingBlockSpool {
     max_bytes: u64,
 }
 
-impl StagingBlockSpool {
-    fn would_exceed_budget(&self, encoded_record_len: usize, encoded_raw_len: usize) -> bool {
-        let Some(frame_bytes) = spool_frame_total_bytes(encoded_record_len, encoded_raw_len) else {
-            return true;
-        };
-        self.bytes_written
-            .checked_add(frame_bytes)
-            .is_none_or(|next_bytes| next_bytes > self.max_bytes)
-    }
-
+impl CoreStagingSpool {
     fn create(staging_dir: &VerifiedDir, max_bytes: u64) -> Result<Self, SettledSegmentsError> {
-        let (temp_name, temp_file) = staging_dir.create_temp_file("spool")?;
+        let (temp_name, temp_file) = staging_dir.create_temp_file("core-spool")?;
         Ok(Self {
             staging_dir: staging_dir.try_clone()?,
             temp_name,
@@ -1154,24 +1333,23 @@ impl StagingBlockSpool {
         &mut self,
         native_bytes: usize,
         encoded_record: &[u8],
-        encoded_raw_block: Option<&[u8]>,
     ) -> Result<(), SettledSegmentsError> {
         let record_len_u32 = u32::try_from(encoded_record.len()).map_err(|_| {
             SettledSegmentsError::InvalidFormat("spool record length exceeds u32".to_owned())
         })?;
-        let raw_slice = encoded_raw_block.unwrap_or(&[]);
-        let raw_len_u32 = u32::try_from(raw_slice.len()).map_err(|_| {
-            SettledSegmentsError::InvalidFormat("spool raw block length exceeds u32".to_owned())
-        })?;
         let native_u64 = u64::try_from(native_bytes).map_err(|_| {
             SettledSegmentsError::InvalidFormat("native_bytes exceeds u64".to_owned())
         })?;
-        let frame_bytes = spool_frame_total_bytes(encoded_record.len(), raw_slice.len())
+        let frame_bytes = u64::try_from(CORE_SPOOL_HEADER_LEN)
+            .ok()
+            .and_then(|hdr| hdr.checked_add(u64::from(record_len_u32)))
             .ok_or_else(|| {
-                SettledSegmentsError::InvalidFormat("spool frame byte count overflow".to_owned())
+                SettledSegmentsError::InvalidFormat(
+                    "core spool frame byte count overflow".to_owned(),
+                )
             })?;
         let next_bytes = self.bytes_written.checked_add(frame_bytes).ok_or_else(|| {
-            SettledSegmentsError::InvalidFormat("staging spool byte total overflow".to_owned())
+            SettledSegmentsError::InvalidFormat("core staging spool byte total overflow".to_owned())
         })?;
         if next_bytes > self.max_bytes {
             return Err(SettledSegmentsError::InvalidFormat(format!(
@@ -1180,23 +1358,19 @@ impl StagingBlockSpool {
             )));
         }
         let mut writer = self.writer.take().ok_or_else(|| {
-            SettledSegmentsError::Io(io::Error::other("staging spool writer poisoned"))
+            SettledSegmentsError::Io(io::Error::other("core staging spool writer poisoned"))
         })?;
         writer.write_all(&record_len_u32.to_be_bytes())?;
-        writer.write_all(&raw_len_u32.to_be_bytes())?;
         writer.write_all(&native_u64.to_be_bytes())?;
         writer.write_all(encoded_record)?;
-        if !raw_slice.is_empty() {
-            writer.write_all(raw_slice)?;
-        }
         self.writer = Some(writer);
         self.bytes_written = next_bytes;
         Ok(())
     }
 
-    fn into_reader(mut self) -> Result<SpoolStreamReader, SettledSegmentsError> {
+    fn into_reader(mut self) -> Result<CoreSpoolReader, SettledSegmentsError> {
         let writer = self.writer.take().ok_or_else(|| {
-            SettledSegmentsError::Io(io::Error::other("staging spool writer poisoned"))
+            SettledSegmentsError::Io(io::Error::other("core staging spool writer poisoned"))
         })?;
         let mut file = writer
             .into_inner()
@@ -1204,7 +1378,7 @@ impl StagingBlockSpool {
         file.seek(SeekFrom::Start(0))?;
         let staging_dir = self.staging_dir.try_clone()?;
         let temp_name = std::mem::take(&mut self.temp_name);
-        Ok(SpoolStreamReader {
+        Ok(CoreSpoolReader {
             staging_dir,
             temp_name,
             reader: Some(BufReader::new(file)),
@@ -1212,7 +1386,7 @@ impl StagingBlockSpool {
     }
 }
 
-impl Drop for StagingBlockSpool {
+impl Drop for CoreStagingSpool {
     fn drop(&mut self) {
         drop(self.writer.take());
         if !self.temp_name.is_empty() {
@@ -1221,49 +1395,32 @@ impl Drop for StagingBlockSpool {
     }
 }
 
-fn spool_frame_total_bytes(encoded_record_len: usize, encoded_raw_len: usize) -> Option<u64> {
-    let rec_u32 = u32::try_from(encoded_record_len).ok()?;
-    let raw_u32 = u32::try_from(encoded_raw_len).ok()?;
-    u64::try_from(SPOOL_FRAME_HEADER_LEN)
-        .ok()?
-        .checked_add(u64::from(rec_u32))?
-        .checked_add(u64::from(raw_u32))
-}
-
-struct SpoolStreamReader {
+struct CoreSpoolReader {
     staging_dir: VerifiedDir,
     temp_name: String,
     reader: Option<BufReader<File>>,
 }
 
-impl SpoolStreamReader {
-    fn read_next_frame(
-        &mut self,
-    ) -> Result<(usize, LiveTailBlockRecord, Option<LiveTailRawBlock>), SettledSegmentsError> {
+impl CoreSpoolReader {
+    fn read_next_frame(&mut self) -> Result<(usize, LiveTailBlockRecord), SettledSegmentsError> {
         let Some(reader) = self.reader.as_mut() else {
             return Err(SettledSegmentsError::Io(io::Error::other(
-                "spool stream reader already closed",
+                "core spool stream reader already closed",
             )));
         };
-        let mut hdr = [0_u8; SPOOL_FRAME_HEADER_LEN];
+        let mut hdr = [0_u8; CORE_SPOOL_HEADER_LEN];
         reader.read_exact(&mut hdr)?;
         let record_len = usize::try_from(u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]))
             .map_err(|_| {
                 SettledSegmentsError::InvalidFormat("spool record length exceeds usize".to_owned())
             })?;
-        let raw_len = usize::try_from(u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]))
-            .map_err(|_| {
-                SettledSegmentsError::InvalidFormat(
-                    "spool raw block length exceeds usize".to_owned(),
-                )
-            })?;
-        if record_len > MAX_SPOOL_RECORD_BYTES || raw_len > MAX_SPOOL_RECORD_BYTES {
+        if record_len > MAX_SPOOL_RECORD_BYTES {
             return Err(SettledSegmentsError::InvalidFormat(format!(
-                "spool frame lengths ({record_len}, {raw_len}) exceed limit {MAX_SPOOL_RECORD_BYTES}"
+                "core spool frame length ({record_len}) exceeds limit {MAX_SPOOL_RECORD_BYTES}"
             )));
         }
         let native_u64 = u64::from_be_bytes([
-            hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+            hdr[4], hdr[5], hdr[6], hdr[7], hdr[8], hdr[9], hdr[10], hdr[11],
         ]);
         let native_bytes = usize::try_from(native_u64).map_err(|_| {
             SettledSegmentsError::InvalidFormat("spooled native_bytes exceeds usize".to_owned())
@@ -1271,26 +1428,19 @@ impl SpoolStreamReader {
         let mut payload = vec![0_u8; record_len];
         reader.read_exact(&mut payload)?;
         let record = LiveTailBlockRecord::decode_v1(&payload)?;
-        let raw_block = if raw_len > 0 {
-            let mut raw_payload = vec![0_u8; raw_len];
-            reader.read_exact(&mut raw_payload)?;
-            Some(LiveTailRawBlock::decode_v1(&raw_payload)?)
-        } else {
-            None
-        };
-        Ok((native_bytes, record, raw_block))
+        Ok((native_bytes, record))
     }
 
     fn finish_eof(mut self) -> Result<(), SettledSegmentsError> {
         let Some(reader) = self.reader.as_mut() else {
             return Err(SettledSegmentsError::Io(io::Error::other(
-                "spool stream reader already closed",
+                "core spool stream reader already closed",
             )));
         };
         let mut extra = [0_u8; 1];
         if reader.read(&mut extra)? != 0 {
             return Err(SettledSegmentsError::InvalidFormat(
-                "staging spool contains unexpected trailing bytes".to_owned(),
+                "core staging spool contains unexpected trailing bytes".to_owned(),
             ));
         }
         drop(self.reader.take());
@@ -1302,7 +1452,7 @@ impl SpoolStreamReader {
     }
 }
 
-impl Drop for SpoolStreamReader {
+impl Drop for CoreSpoolReader {
     fn drop(&mut self) {
         drop(self.reader.take());
         if !self.temp_name.is_empty() {
@@ -1311,17 +1461,179 @@ impl Drop for SpoolStreamReader {
     }
 }
 
-struct StagedStrideArtifacts {
+struct RawStagingSpool {
+    staging_dir: VerifiedDir,
+    temp_name: String,
+    writer: Option<BufWriter<File>>,
+    bytes_written: u64,
+    max_bytes: u64,
+}
+
+impl RawStagingSpool {
+    fn create(staging_dir: &VerifiedDir, max_bytes: u64) -> Result<Self, SettledSegmentsError> {
+        let (temp_name, temp_file) = staging_dir.create_temp_file("raw-spool")?;
+        Ok(Self {
+            staging_dir: staging_dir.try_clone()?,
+            temp_name,
+            writer: Some(BufWriter::new(temp_file)),
+            bytes_written: 0,
+            max_bytes,
+        })
+    }
+
+    fn push_frame(
+        &mut self,
+        block_id: BlockId,
+        prev_hash: zinder_core::BlockHash,
+        encoded_raw: &[u8],
+    ) -> Result<(), SettledSegmentsError> {
+        let raw_len_u32 = u32::try_from(encoded_raw.len()).map_err(|_| {
+            SettledSegmentsError::InvalidFormat("spool raw block length exceeds u32".to_owned())
+        })?;
+        let frame_bytes = u64::try_from(RAW_SPOOL_HEADER_LEN)
+            .ok()
+            .and_then(|hdr| hdr.checked_add(u64::from(raw_len_u32)))
+            .ok_or_else(|| {
+                SettledSegmentsError::InvalidFormat(
+                    "raw spool frame byte count overflow".to_owned(),
+                )
+            })?;
+        let next_bytes = self.bytes_written.checked_add(frame_bytes).ok_or_else(|| {
+            SettledSegmentsError::InvalidFormat("raw staging spool byte total overflow".to_owned())
+        })?;
+        if next_bytes > self.max_bytes {
+            return Err(SettledSegmentsError::InvalidFormat(format!(
+                "raw staging spool bytes ({next_bytes}) exceed configured budget ({})",
+                self.max_bytes
+            )));
+        }
+        let mut writer = self.writer.take().ok_or_else(|| {
+            SettledSegmentsError::Io(io::Error::other("raw staging spool writer poisoned"))
+        })?;
+        writer.write_all(&block_id.height.value().to_be_bytes())?;
+        writer.write_all(&encode_internal_block_hash(block_id.hash))?;
+        writer.write_all(&encode_internal_block_hash(prev_hash))?;
+        writer.write_all(&raw_len_u32.to_be_bytes())?;
+        writer.write_all(encoded_raw)?;
+        self.writer = Some(writer);
+        self.bytes_written = next_bytes;
+        Ok(())
+    }
+
+    fn into_reader(mut self) -> Result<RawSpoolReader, SettledSegmentsError> {
+        let writer = self.writer.take().ok_or_else(|| {
+            SettledSegmentsError::Io(io::Error::other("raw staging spool writer poisoned"))
+        })?;
+        let mut file = writer
+            .into_inner()
+            .map_err(io::IntoInnerError::into_error)?;
+        file.seek(SeekFrom::Start(0))?;
+        let staging_dir = self.staging_dir.try_clone()?;
+        let temp_name = std::mem::take(&mut self.temp_name);
+        Ok(RawSpoolReader {
+            staging_dir,
+            temp_name,
+            reader: Some(BufReader::new(file)),
+        })
+    }
+}
+
+impl Drop for RawStagingSpool {
+    fn drop(&mut self) {
+        drop(self.writer.take());
+        if !self.temp_name.is_empty() {
+            let _ = self.staging_dir.unlink_file(&self.temp_name);
+        }
+    }
+}
+
+struct RawSpoolReader {
+    staging_dir: VerifiedDir,
+    temp_name: String,
+    reader: Option<BufReader<File>>,
+}
+
+impl RawSpoolReader {
+    fn read_next_frame(
+        &mut self,
+    ) -> Result<(BlockId, zinder_core::BlockHash, LiveTailRawBlock), SettledSegmentsError> {
+        let Some(reader) = self.reader.as_mut() else {
+            return Err(SettledSegmentsError::Io(io::Error::other(
+                "raw spool stream reader already closed",
+            )));
+        };
+        let mut hdr = [0_u8; RAW_SPOOL_HEADER_LEN];
+        reader.read_exact(&mut hdr)?;
+        let height = BlockHeight::new(u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]));
+        let mut hash_bytes = [0_u8; 32];
+        hash_bytes.copy_from_slice(&hdr[4..36]);
+        let mut prev_bytes = [0_u8; 32];
+        prev_bytes.copy_from_slice(&hdr[36..68]);
+        let raw_len = usize::try_from(u32::from_be_bytes([hdr[68], hdr[69], hdr[70], hdr[71]]))
+            .map_err(|_| {
+                SettledSegmentsError::InvalidFormat(
+                    "spool raw block length exceeds usize".to_owned(),
+                )
+            })?;
+        if raw_len > MAX_SPOOL_RECORD_BYTES {
+            return Err(SettledSegmentsError::InvalidFormat(format!(
+                "raw spool frame length ({raw_len}) exceeds limit {MAX_SPOOL_RECORD_BYTES}"
+            )));
+        }
+        let mut payload = vec![0_u8; raw_len];
+        reader.read_exact(&mut payload)?;
+        let raw_block = LiveTailRawBlock::decode_v1(&payload)?;
+        Ok((
+            BlockId::new(height, zinder_core::BlockHash::from_bytes(hash_bytes)),
+            zinder_core::BlockHash::from_bytes(prev_bytes),
+            raw_block,
+        ))
+    }
+
+    fn finish_eof(mut self) -> Result<(), SettledSegmentsError> {
+        let Some(reader) = self.reader.as_mut() else {
+            return Err(SettledSegmentsError::Io(io::Error::other(
+                "raw spool stream reader already closed",
+            )));
+        };
+        let mut extra = [0_u8; 1];
+        if reader.read(&mut extra)? != 0 {
+            return Err(SettledSegmentsError::InvalidFormat(
+                "raw staging spool contains unexpected trailing bytes".to_owned(),
+            ));
+        }
+        drop(self.reader.take());
+        if !self.temp_name.is_empty() {
+            let name = std::mem::take(&mut self.temp_name);
+            let _ = self.staging_dir.unlink_file(&name);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RawSpoolReader {
+    fn drop(&mut self) {
+        drop(self.reader.take());
+        if !self.temp_name.is_empty() {
+            let _ = self.staging_dir.unlink_file(&self.temp_name);
+        }
+    }
+}
+
+struct StagedCoreStrideArtifacts {
     start_height: BlockHeight,
     end_block: BlockId,
-    modules: SettledSegmentModules,
+    has_supplement: bool,
     shielded_staged_name: String,
     shielded_identity: ShieldedSegmentIdentity,
     supplement_staged_name: Option<String>,
     supplement_identity: Option<SupplementSegmentIdentity>,
-    raw_block_staged_name: Option<String>,
-    raw_block_identity: Option<RawBlockSegmentIdentity>,
     end_checkpoint: CanonicalSequenceCheckpoint,
+}
+
+struct StagedRawStrideArtifact {
+    staged_name: String,
+    identity: RawBlockSegmentIdentity,
 }
 
 struct StagingCleanupGuard {
@@ -1440,30 +1752,39 @@ struct SpooledBlockRecord {
     native_bytes: usize,
     encoded_record: Vec<u8>,
     encoded_raw_block: Option<Vec<u8>>,
-    shielded_frame_bytes: u64,
-    supplement_uncompressed_bytes: u64,
-    raw_frame_bytes: u64,
-    raw_tx_entries: usize,
+    core_metrics: CoreBlockSplitMetrics,
+    raw_metrics: Option<RawBlockSplitMetrics>,
 }
 
-fn encode_spool_record(
-    block: &SettledSegmentBlockInput,
-    config: &SettledSegmentSealerConfig,
-) -> Result<SpooledBlockRecord, SettledSegmentsError> {
-    let mut record = LiveTailBlockRecord::from_compact_block(
-        &block.compact_block,
-        config.modules.supplement,
-        config
-            .modules
-            .supplement
-            .then(|| block.canonical_facts.clone()),
+/// Computes the deterministic [`CoreBlockSplitMetrics`] for one canonical block
+/// using the exact `ZSHRNG01` shielded payload and `ZSTSUP01` supplement record
+/// encoders shared across `RocksDB` and `PostgreSQL`.
+///
+/// # Errors
+///
+/// Returns [`super::super::CanonicalStoreError`] if encoding the compact block
+/// or supplement record fails.
+pub fn core_block_split_metrics(
+    compact_block: &CompactBlock,
+    canonical_facts: Option<&CanonicalBlockFacts>,
+    include_supplement: bool,
+) -> Result<CoreBlockSplitMetrics, super::super::CanonicalStoreError> {
+    let record = LiveTailBlockRecord::from_compact_block(
+        compact_block,
+        include_supplement,
+        include_supplement
+            .then(|| canonical_facts.cloned())
+            .flatten(),
     )?;
-    record.canonical_facts = None;
-    let shielded_frame_bytes =
-        u64::try_from(SHIELDED_FRAME_PREFIX_LEN.saturating_add(record.shielded_payload.len()))
-            .map_err(|_| {
-                SettledSegmentsError::InvalidFormat("shielded frame length exceeds u64".to_owned())
-            })?;
+    core_metrics_from_record(&record).map_err(super::super::CanonicalStoreError::from)
+}
+
+fn core_metrics_from_record(
+    record: &LiveTailBlockRecord,
+) -> Result<CoreBlockSplitMetrics, SettledSegmentsError> {
+    let shielded_payload_bytes = u64::try_from(record.shielded_payload.len()).map_err(|_| {
+        SettledSegmentsError::InvalidFormat("shielded payload length exceeds u64".to_owned())
+    })?;
     let supplement_uncompressed_bytes = match &record.supplement {
         Some(sup) => {
             let identity = BlockEnvelopeIdentity {
@@ -1481,98 +1802,55 @@ fn encode_spool_record(
         }
         None => 0,
     };
-    let (encoded_raw_block, raw_frame_bytes, raw_tx_entries) = match &block.raw_block {
+    Ok(CoreBlockSplitMetrics {
+        height: record.block_id.height,
+        shielded_payload_bytes,
+        supplement_uncompressed_bytes,
+    })
+}
+
+fn encode_spool_record(
+    block: &SettledSegmentBlockInput,
+    config: &SettledSegmentSealerConfig,
+) -> Result<SpooledBlockRecord, SettledSegmentsError> {
+    let mut record = LiveTailBlockRecord::from_compact_block(
+        &block.compact_block,
+        config.modules.supplement,
+        config
+            .modules
+            .supplement
+            .then(|| block.canonical_facts.clone()),
+    )?;
+    record.canonical_facts = None;
+    let core_metrics = core_metrics_from_record(&record)?;
+    let (encoded_raw_block, raw_metrics) = match &block.raw_block {
         Some(raw) if config.modules.raw_bodies => {
-            let raw_len = raw.raw_block_bytes.len();
-            #[allow(
-                clippy::wildcard_enum_match_arm,
-                reason = "RawBlockCodec is #[non_exhaustive] across crate boundaries."
-            )]
-            let stored_bound = match config.raw_block_codec {
-                RawBlockCodec::None => raw_len,
-                RawBlockCodec::Zstd | _ => raw_len
-                    .saturating_add(raw_len >> 8)
-                    .saturating_add(ZSTD_BOUND_PER_FRAME_HEADROOM)
-                    .min(MAX_RAW_COMPRESSED_PAYLOAD_BYTES),
-            };
-            let frame_bytes = u64::try_from(RAW_FRAME_PREFIX_LEN.saturating_add(stored_bound))
-                .map_err(|_| {
-                    SettledSegmentsError::InvalidFormat("raw frame length exceeds u64".to_owned())
-                })?;
+            let raw_block_bytes = u64::try_from(raw.raw_block_bytes.len()).map_err(|_| {
+                SettledSegmentsError::InvalidFormat("raw block length exceeds u64".to_owned())
+            })?;
+            let raw_tx_entries = u64::try_from(raw.tx_slices.len()).map_err(|_| {
+                SettledSegmentsError::InvalidFormat("raw tx entry count exceeds u64".to_owned())
+            })?;
             let encoded_raw = raw.encode_v1()?;
-            (Some(encoded_raw), frame_bytes, raw.tx_slices.len())
+            (
+                Some(encoded_raw),
+                Some(RawBlockSplitMetrics {
+                    height: record.block_id.height,
+                    raw_block_bytes,
+                    raw_tx_entries,
+                }),
+            )
         }
-        _ => (None, 0, 0),
+        _ => (None, None),
     };
     let encoded_record = record.encode_v1()?;
     Ok(SpooledBlockRecord {
         native_bytes: block.native_bytes,
         encoded_record,
         encoded_raw_block,
-        shielded_frame_bytes,
-        supplement_uncompressed_bytes,
-        raw_frame_bytes,
-        raw_tx_entries,
+        core_metrics,
+        raw_metrics,
     })
-}
-
-fn validate_single_block_fits_segment_caps(
-    spooled: &SpooledBlockRecord,
-    config: &SettledSegmentSealerConfig,
-) -> Result<(), SettledSegmentsError> {
-    let raw_len = spooled.encoded_raw_block.as_deref().map_or(0, <[u8]>::len);
-    let Some(spool_frame_bytes) = spool_frame_total_bytes(spooled.encoded_record.len(), raw_len)
-    else {
-        return Err(SettledSegmentsError::InvalidFormat(
-            "spool frame byte count overflow".to_owned(),
-        ));
-    };
-    if spool_frame_bytes > config.max_spool_bytes {
-        return Err(SettledSegmentsError::InvalidFormat(format!(
-            "single block spool frame ({spool_frame_bytes} bytes) exceeds configured budget ({})",
-            config.max_spool_bytes
-        )));
-    }
-    let shielded_total = predicted_shielded_segment_bytes(1, spooled.shielded_frame_bytes);
-    if spooled.shielded_frame_bytes > MAX_SHIELDED_SLAB_BYTES
-        || shielded_total > config.max_shielded_segment_bytes
-    {
-        return Err(SettledSegmentsError::InvalidFormat(format!(
-            "single block shielded segment ({shielded_total} bytes) exceeds segment cap ({})",
-            config.max_shielded_segment_bytes
-        )));
-    }
-    if config.modules.supplement {
-        let sup_total = predicted_supplement_segment_bytes(
-            1,
-            spooled.supplement_uncompressed_bytes,
-            config.supplement_options,
-        );
-        if sup_total > config.max_supplement_segment_bytes {
-            return Err(SettledSegmentsError::InvalidFormat(format!(
-                "single block supplement segment ({sup_total} bytes) exceeds segment cap ({})",
-                config.max_supplement_segment_bytes
-            )));
-        }
-    }
-    if config.modules.raw_bodies {
-        let raw_total =
-            predicted_raw_segment_bytes(1, spooled.raw_frame_bytes, spooled.raw_tx_entries);
-        if spooled.raw_frame_bytes > MAX_RAW_SLAB_BYTES || raw_total > config.max_raw_segment_bytes
-        {
-            return Err(SettledSegmentsError::InvalidFormat(format!(
-                "single block raw segment ({raw_total} bytes) exceeds segment cap ({})",
-                config.max_raw_segment_bytes
-            )));
-        }
-        if spooled.raw_tx_entries > config.max_raw_tx_entries {
-            return Err(SettledSegmentsError::InvalidFormat(format!(
-                "single block raw tx count ({}) exceeds segment cap ({})",
-                spooled.raw_tx_entries, config.max_raw_tx_entries
-            )));
-        }
-    }
-    Ok(())
 }
 
 fn validate_raw_input(
@@ -1624,16 +1902,14 @@ fn prepare_segment_directories(
     })
 }
 
-struct StagedWriters {
+struct StagedCoreWriters {
     shielded_name: String,
     shielded_writer: SettledShieldedSegmentWriter,
     supplement_name: Option<String>,
     supplement_writer: Option<SettledSupplementSegmentWriter>,
-    raw_block_name: Option<String>,
-    raw_block_writer: Option<SettledRawBlockSegmentWriter>,
 }
 
-impl StagedWriters {
+impl StagedCoreWriters {
     fn open(
         staging_dir: &VerifiedDir,
         config: &SettledSegmentSealerConfig,
@@ -1655,26 +1931,11 @@ impl StagedWriters {
         } else {
             (None, None)
         };
-        let (raw_block_name, raw_block_writer) = if config.modules.raw_bodies {
-            let (name, writer) = open_staged_raw_block_writer(
-                staging_dir,
-                config,
-                start_height,
-                end_block,
-                cleanup,
-            )?;
-            (Some(name), Some(writer))
-        } else {
-            (None, None)
-        };
-
         Ok(Self {
             shielded_name,
             shielded_writer,
             supplement_name,
             supplement_writer,
-            raw_block_name,
-            raw_block_writer,
         })
     }
 
@@ -1682,7 +1943,6 @@ impl StagedWriters {
         &mut self,
         native_bytes: usize,
         record: &LiveTailBlockRecord,
-        raw_block: Option<&LiveTailRawBlock>,
     ) -> Result<(), SettledSegmentsError> {
         let compact = record.reconstruct_compact_block()?;
         if self.supplement_writer.is_some() {
@@ -1704,20 +1964,6 @@ impl StagedWriters {
                 sup_record,
             )?;
         }
-        if let Some(raw_writer) = &mut self.raw_block_writer {
-            let raw = raw_block.ok_or_else(|| {
-                SettledSegmentsError::ChainLinkage(
-                    "raw_block disappeared from staging spool while sealing".to_owned(),
-                )
-            })?;
-            let slices = raw.raw_slices();
-            raw_writer.push(
-                record.block_id,
-                record.previous_block_hash,
-                &raw.raw_block_bytes,
-                &slices,
-            )?;
-        }
         Ok(())
     }
 
@@ -1725,7 +1971,7 @@ impl StagedWriters {
         self,
         staging_dir: &VerifiedDir,
         config: &SettledSegmentSealerConfig,
-    ) -> Result<StagedIdentities, SettledSegmentsError> {
+    ) -> Result<StagedCoreIdentities, SettledSegmentsError> {
         let (shielded_dev_ino, shielded_identity) = self.shielded_writer.finish_staged_file()?;
         let shielded_ro =
             staging_dir.open_regular_matching_inode(&self.shielded_name, shielded_dev_ino)?;
@@ -1757,29 +2003,11 @@ impl StagedWriters {
             _ => None,
         };
 
-        let raw_block_identity = match (self.raw_block_name.as_deref(), self.raw_block_writer) {
-            (Some(name), Some(writer)) => {
-                let (dev_ino, raw_id) = writer.finish_staged_file()?;
-                let raw_ro = staging_dir.open_regular_matching_inode(name, dev_ino)?;
-                enforce_staged_segment_size(&raw_ro, config.max_raw_segment_bytes, "raw block")?;
-                segment_verity::protect_new_segment(
-                    &raw_ro,
-                    raw_id.fs_verity_sha256,
-                    "raw block segment",
-                )?;
-                drop(raw_ro);
-                Some(raw_id)
-            }
-            _ => None,
-        };
-
-        Ok(StagedIdentities {
+        Ok(StagedCoreIdentities {
             shielded_name: self.shielded_name,
             shielded_identity,
             supplement_name: self.supplement_name,
             supplement_identity,
-            raw_block_name: self.raw_block_name,
-            raw_block_identity,
         })
     }
 }
@@ -1798,13 +2026,11 @@ fn enforce_staged_segment_size(
     Ok(())
 }
 
-struct StagedIdentities {
+struct StagedCoreIdentities {
     shielded_name: String,
     shielded_identity: ShieldedSegmentIdentity,
     supplement_name: Option<String>,
     supplement_identity: Option<SupplementSegmentIdentity>,
-    raw_block_name: Option<String>,
-    raw_block_identity: Option<RawBlockSegmentIdentity>,
 }
 
 fn prepare_staged_file(
@@ -1895,14 +2121,14 @@ fn open_staged_raw_block_writer(
     Ok((staged_name, writer))
 }
 
-fn stage_stride_files(
+fn stage_core_stride_files(
     staging_dir: &VerifiedDir,
     config: &SettledSegmentSealerConfig,
-    active: ActiveStrideState,
-) -> Result<StagedStrideArtifacts, SettledSegmentsError> {
+    active: ActiveCoreStrideState,
+) -> Result<StagedCoreStrideArtifacts, SettledSegmentsError> {
     let mut cleanup = StagingCleanupGuard::new();
     let mut spool_reader = active.spool.into_reader()?;
-    let mut writers = StagedWriters::open(
+    let mut writers = StagedCoreWriters::open(
         staging_dir,
         config,
         active.start_height,
@@ -1911,8 +2137,8 @@ fn stage_stride_files(
     )?;
 
     for _ in 0..active.block_count {
-        let (native_bytes, record, raw_block) = spool_reader.read_next_frame()?;
-        writers.push_spooled_block(native_bytes, &record, raw_block.as_ref())?;
+        let (native_bytes, record) = spool_reader.read_next_frame()?;
+        writers.push_spooled_block(native_bytes, &record)?;
     }
     spool_reader.finish_eof()?;
 
@@ -1925,34 +2151,62 @@ fn stage_stride_files(
     );
     staging_dir.sync()?;
     cleanup.disarm();
-    Ok(StagedStrideArtifacts {
+    Ok(StagedCoreStrideArtifacts {
         start_height: active.start_height,
         end_block: active.last_block_id,
-        modules: config.modules,
+        has_supplement: config.modules.supplement,
         shielded_staged_name: identities.shielded_name,
         shielded_identity: identities.shielded_identity,
         supplement_staged_name: identities.supplement_name,
         supplement_identity: identities.supplement_identity,
-        raw_block_staged_name: identities.raw_block_name,
-        raw_block_identity: identities.raw_block_identity,
         end_checkpoint,
     })
 }
 
-fn promote_staged_stride(
+fn stage_raw_stride_file(
+    staging_dir: &VerifiedDir,
+    config: &SettledSegmentSealerConfig,
+    active: ActiveRawStrideState,
+) -> Result<StagedRawStrideArtifact, SettledSegmentsError> {
+    let mut cleanup = StagingCleanupGuard::new();
+    let mut spool_reader = active.spool.into_reader()?;
+    let (staged_name, mut raw_writer) = open_staged_raw_block_writer(
+        staging_dir,
+        config,
+        active.start_height,
+        active.last_block_id,
+        &mut cleanup,
+    )?;
+    for _ in 0..active.block_count {
+        let (block_id, prev_hash, raw_block) = spool_reader.read_next_frame()?;
+        let slices = raw_block.raw_slices();
+        raw_writer.push(block_id, prev_hash, &raw_block.raw_block_bytes, &slices)?;
+    }
+    spool_reader.finish_eof()?;
+    let (dev_ino, identity) = raw_writer.finish_staged_file()?;
+    let raw_ro = staging_dir.open_regular_matching_inode(&staged_name, dev_ino)?;
+    enforce_staged_segment_size(&raw_ro, config.max_raw_segment_bytes, "raw block")?;
+    segment_verity::protect_new_segment(&raw_ro, identity.fs_verity_sha256, "raw block segment")?;
+    drop(raw_ro);
+    staging_dir.sync()?;
+    cleanup.disarm();
+    Ok(StagedRawStrideArtifact {
+        staged_name,
+        identity,
+    })
+}
+
+fn promote_staged_core_stride(
     dirs: &PreparedDirs,
     start_height: BlockHeight,
     end_block: BlockId,
-    staged: &StagedStrideArtifacts,
+    staged: &StagedCoreStrideArtifacts,
     end_sequence_checkpoint: CanonicalSequenceCheckpoint,
 ) -> Result<SettledSegmentIndexEntry, SettledSegmentsError> {
     let mut cleanup = StagingCleanupGuard::new();
     cleanup.track(&dirs.staging, staged.shielded_staged_name.clone())?;
     if let Some(sup_name) = &staged.supplement_staged_name {
         cleanup.track(&dirs.staging, sup_name.clone())?;
-    }
-    if let Some(raw_name) = &staged.raw_block_staged_name {
-        cleanup.track(&dirs.staging, raw_name.clone())?;
     }
 
     let range = (start_height, end_block.height);
@@ -1980,39 +2234,20 @@ fn promote_staged_stride(
         )?;
     }
 
-    if let (Some(raw_dir), Some(raw_staged), Some(raw_id)) = (
-        dirs.raw_block.as_ref(),
-        staged.raw_block_staged_name.as_deref(),
-        staged.raw_block_identity.as_ref(),
-    ) {
-        let raw_final = format_segment_filename(SettledSegmentKind::RawBlock, range.0, range.1)?;
-        promote_single_file(
-            &dirs.staging,
-            raw_dir,
-            raw_staged,
-            &raw_final,
-            raw_id.sha256,
-        )?;
-    }
-
     cleanup.disarm();
     dirs.staging.sync()?;
 
     let entry = SettledSegmentIndexEntry {
         start_height,
         end_block,
-        modules: staged.modules,
+        has_supplement: staged.has_supplement,
         shielded_identity: staged.shielded_identity,
         supplement_identity: staged.supplement_identity,
-        raw_block_identity: staged.raw_block_identity,
         end_sequence_checkpoint,
     };
     entry.validate()?;
     Ok(entry)
 }
-
-const SPOOL_HASH_CHUNK_BYTES: usize = 64 * 1024;
-const TRAILER_DIGEST_LEN: usize = 32;
 
 fn promote_single_file(
     staging_dir: &VerifiedDir,

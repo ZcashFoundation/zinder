@@ -462,6 +462,7 @@ impl PreparedLiveReplacement {
             db: &store.bounded_open.db,
             segment_cache: Some(&store.segment_cache),
             sealed_segments: Some(&store.sealed_segments),
+            sealed_raw_block_segments: Some(&store.sealed_raw_block_segments),
         };
         advance_ready_replay_tail(
             ctx,

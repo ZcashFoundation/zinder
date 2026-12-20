@@ -58,9 +58,13 @@ pub use schema_upgrade::{
     wallet_schema_support,
 };
 
-/// Checks the canonical inventory inside a transaction the caller holds,
-/// after its admission and before its first versioned read.
-pub(crate) use schema::verify_required_tables_present_in_txn;
+/// Checks the canonical inventory and split catalog layout inside a
+/// transaction the caller holds, or on a pool, after admission and before the
+/// first versioned read or write.
+pub(crate) use schema::{
+    verify_canonical_layout_in_txn, verify_canonical_layout_with_pool,
+    verify_required_tables_present_in_txn,
+};
 
 // ADR-0028 decision 6 requires reviewing both versions when shared records
 // change. An engine-specific table can advance just one version.

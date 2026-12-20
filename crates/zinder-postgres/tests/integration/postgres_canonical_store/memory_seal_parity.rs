@@ -5,6 +5,7 @@ use super::*;
 
 const TABLES: &[(&str, &str)] = &[
     ("settled_segment_catalog", "start_height"),
+    ("settled_raw_block_segment_catalog", "start_height"),
     ("block_header", "height"),
     ("live_tail_block", "height"),
     ("transaction_location", "transaction_id"),
@@ -426,4 +427,97 @@ async fn failed_overlapping_seal_stays_unready_and_rebuilds_identically() -> Res
         env.cleanup().await?;
     }
     fresh_env.cleanup().await
+}
+
+type SealedCoreDigestRow = (i64, i64, Vec<u8>, Option<Vec<u8>>);
+
+async fn seal_retention_parity_digests(
+    slug: &str,
+    retention: RawBlobRetention,
+) -> Result<Vec<SealedCoreDigestRow>> {
+    let activations = sample_regtest_upgrade_activations();
+    let network = activations.network();
+    let env = PostgresTestEnv::setup(slug).await?;
+    let mut blocks = build_synthetic_chain(network, 9, 8, true)?;
+    if retention == RawBlobRetention::None {
+        for block in &mut blocks {
+            block.block_blob = None;
+            block.transaction_blobs.clear();
+        }
+    }
+    let tip = BlockId::new(
+        blocks[8].facts.block_header.height,
+        blocks[8].facts.block_header.block_hash,
+    );
+    let settled_tip = BlockId::new(
+        blocks[7].facts.block_header.height,
+        blocks[7].facts.block_header.block_hash,
+    );
+    let plan = CanonicalStoreBuildPlan::complete(
+        &activations,
+        0,
+        tip,
+        retention,
+        CanonicalReorgPolicy::new(1)?,
+    )?;
+    let cfg = env.writer_config("xeng", 4, Duration::from_secs(30));
+    zinder_postgres::upgrade_canonical_schema(&cfg.pool, network).await?;
+    let mut builder =
+        PostgresCanonicalBuilder::begin_construction(cfg, plan, CURSOR_AUTH_KEY).await?;
+    builder.bulk_load_blocks(blocks, Vec::new()).await?;
+    let (_writer, _fence) = builder
+        .finish_baseline(
+            settled_tip,
+            UnixTimestampMillis::new(1_700_000_010_000),
+            &activations,
+        )
+        .await?;
+
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let core_rows = client
+        .query(
+            &format!(
+                "SELECT start_height, end_height, shielded_file_sha256, supplement_file_sha256 \
+                 FROM {}.settled_segment_catalog ORDER BY start_height",
+                env.schema_name
+            ),
+            &[],
+        )
+        .await?;
+    let raw_count = env
+        .count_query("SELECT COUNT(*) FROM {schema}.settled_raw_block_segment_catalog")
+        .await?;
+    let digests: Vec<SealedCoreDigestRow> = core_rows
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+        .collect();
+    assert_eq!(digests.len(), 2);
+    assert_eq!(
+        raw_count,
+        if retention == RawBlobRetention::All {
+            2
+        } else {
+            0
+        }
+    );
+    drop(client);
+    driver.abort();
+    env.cleanup().await?;
+    Ok(digests)
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn cross_engine_sealing_matches_rocksdb_catalog_across_retention_modes() -> Result<()> {
+    let none_digests = seal_retention_parity_digests("xeng_none", RawBlobRetention::None).await?;
+    let all_digests = seal_retention_parity_digests("xeng_all", RawBlobRetention::All).await?;
+    assert_eq!(
+        none_digests, all_digests,
+        "ZSHRNG01 and ZSTSUP01 SHA-256 digests must match across RawBlobRetention::None and All"
+    );
+    Ok(())
 }

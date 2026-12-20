@@ -64,11 +64,12 @@ use crate::reader_archive::{
 };
 use crate::reader_segments::{
     DEFAULT_SETTLED_RANGE_CACHE_BYTES, EncodedRangeAccumulator, PlannedEncodedSection, RangeTier,
-    ReplayBlockCommitments, SegmentIndexCache, SegmentReadTarget, SettledSegmentDescriptor,
-    count_range_blocks_loaded, encode_live_compact_block, read_settled_block_blob,
-    read_settled_commitments, read_settled_compact_blocks_bounded,
-    read_settled_compact_blocks_section, read_settled_encoded_compact_block,
-    read_settled_replay_facts_section, read_settled_tx_blobs_for_segment,
+    RawBlockReadTarget, RawBlockSegmentDescriptor, ReplayBlockCommitments, SegmentIndexCache,
+    SegmentReadTarget, SettledSegmentDescriptor, count_range_blocks_loaded,
+    encode_live_compact_block, read_settled_block_blob, read_settled_commitments,
+    read_settled_compact_blocks_bounded, read_settled_compact_blocks_section,
+    read_settled_encoded_compact_block, read_settled_replay_facts_section,
+    read_settled_tx_blobs_for_segment,
 };
 use crate::reorg_halt::{ObservedReorgHalt, PostgresWriterReorgHalt, read_observed_reorg_halt};
 use crate::schema::{CANONICAL_SCHEMA_FORMAT_VERSION_U16, validate_schema_name};
@@ -1499,7 +1500,7 @@ impl PostgresCanonicalSnapshot {
                 .find(|d| h >= d.start_height && h <= d.end_height)
             {
                 let blob = read_settled_block_blob(
-                    SegmentReadTarget {
+                    RawBlockReadTarget {
                         cache: &self.shared.index_cache,
                         blob_store: self.shared.blob_store.as_ref(),
                         network: self.shared.network,
@@ -1530,7 +1531,7 @@ impl PostgresCanonicalSnapshot {
                 );
                 let ((), descriptors, hdrs, lt_rows) = tokio::try_join!(
                     verify_pinned_branch_in_txn(&txn, &schema, &pin),
-                    load_segment_descriptors(&txn, &schema, overlap),
+                    load_raw_block_segment_descriptors(&txn, &schema, overlap),
                     load_headers_map_for_range(&txn, &schema, overlap),
                     async {
                         txn.query_typed(&lt_sql, &[(&s_i64, Type::INT8), (&e_i64, Type::INT8)])
@@ -1683,7 +1684,7 @@ impl PostgresCanonicalSnapshot {
         }
         for (segment_idx, by_block) in settled_by_segment {
             let decoded = read_settled_tx_blobs_for_segment(
-                SegmentReadTarget {
+                RawBlockReadTarget {
                     cache: &self.shared.index_cache,
                     blob_store: self.shared.blob_store.as_ref(),
                     network: self.shared.network,
@@ -1724,7 +1725,8 @@ impl PostgresCanonicalSnapshot {
                 if body_read == TransactionBodyRead::Include
                     && let Some(range) = rows.settled_range()
                 {
-                    rows.segments = load_segment_descriptors(&txn, &schema, range).await?;
+                    rows.segments =
+                        load_raw_block_segment_descriptors(&txn, &schema, range).await?;
                 }
                 Ok((txn, rows))
             })
@@ -2903,12 +2905,6 @@ impl PostgresCanonicalSnapshot {
             async {
                 if desc.supplement_pin(network).is_some() {
                     let _ = cache.supplement_index(store, network, desc).await?;
-                }
-                Ok(())
-            },
-            async {
-                if desc.raw_block_pin().is_some() {
-                    let _ = cache.raw_block_index(store, network, desc).await?;
                 }
                 Ok(())
             },
@@ -4887,7 +4883,9 @@ type CompactReadPlan = (
 const SEGMENT_DESCRIPTOR_COLUMNS: &str =
     "start_height, end_height, end_hash, modules_mask,
      shielded_content_sha256, shielded_file_sha256, shielded_index_sha256, shielded_byte_len,
-     supplement_content_sha256, supplement_file_sha256, supplement_index_sha256, supplement_byte_len,
+     supplement_content_sha256, supplement_file_sha256, supplement_index_sha256, supplement_byte_len";
+
+pub(super) const RAW_BLOCK_SEGMENT_DESCRIPTOR_COLUMNS: &str = "start_height, end_height, end_hash,
      raw_block_content_sha256, raw_block_file_sha256, raw_block_index_sha256, raw_block_byte_len";
 
 fn compact_read_plan_sql(schema: &str, bounds: &str, target: CompactReadTarget) -> String {
@@ -4929,7 +4927,7 @@ fn compact_read_plan_sql(schema: &str, bounds: &str, target: CompactReadTarget) 
                           AND lo <= catalog.settled_read_end AND lo >= $3
                       UNION ALL
                       SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-                             NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                             NULL, NULL, NULL, NULL,
                              2, live.height, {compact}, {live_rows}
                   )
              SELECT tagged.*, catalog.settled_read_end, bounds.lo, {replay_header} AS replay_header
@@ -5103,31 +5101,6 @@ async fn read_sealed_tip_in_txn(
     )?))
 }
 
-async fn load_segment_descriptors(
-    txn: &Transaction<'_>,
-    schema: &str,
-    range: BlockHeightRange,
-) -> Result<Vec<SettledSegmentDescriptor>, PostgresStoreError> {
-    let start_i64 = i64::from(range.start.value());
-    let end_i64 = i64::from(range.end.value());
-    let sql = format!(
-        "SELECT {SEGMENT_DESCRIPTOR_COLUMNS}
-         FROM {schema}.settled_segment_catalog \
-         WHERE end_height >= $1 AND start_height <= $2 \
-         ORDER BY start_height ASC"
-    );
-    let rows = txn
-        .query_typed(&sql, &[(&start_i64, Type::INT8), (&end_i64, Type::INT8)])
-        .await
-        .map_err(|err| PostgresStoreError::sql("querying settled_segment_catalog", &err))?;
-
-    let mut descriptors = Vec::with_capacity(rows.len());
-    for row in rows {
-        descriptors.push(parse_segment_descriptor_row(&row)?);
-    }
-    Ok(descriptors)
-}
-
 /// Loads the descriptors of the settled segments that hold any of
 /// `heights`, in height order, without reading the segments between them.
 async fn load_segment_descriptors_holding(
@@ -5152,6 +5125,59 @@ async fn load_segment_descriptors_holding(
         .await
         .map_err(|err| PostgresStoreError::sql("querying settled_segment_catalog", &err))?;
     rows.iter().map(parse_segment_descriptor_row).collect()
+}
+
+async fn load_raw_block_segment_descriptors(
+    txn: &Transaction<'_>,
+    schema: &str,
+    range: BlockHeightRange,
+) -> Result<Vec<RawBlockSegmentDescriptor>, PostgresStoreError> {
+    let start_i64 = i64::from(range.start.value());
+    let end_i64 = i64::from(range.end.value());
+    let sql = format!(
+        "SELECT {RAW_BLOCK_SEGMENT_DESCRIPTOR_COLUMNS}
+         FROM {schema}.settled_raw_block_segment_catalog \
+         WHERE end_height >= $1 AND start_height <= $2 \
+         ORDER BY start_height ASC"
+    );
+    let rows = txn
+        .query_typed(&sql, &[(&start_i64, Type::INT8), (&end_i64, Type::INT8)])
+        .await
+        .map_err(|err| {
+            PostgresStoreError::sql("querying settled_raw_block_segment_catalog", &err)
+        })?;
+
+    let mut descriptors = Vec::with_capacity(rows.len());
+    for row in rows {
+        descriptors.push(parse_raw_block_segment_descriptor_row(&row)?);
+    }
+    Ok(descriptors)
+}
+
+pub(super) fn parse_raw_block_segment_descriptor_row(
+    row: &tokio_postgres::Row,
+) -> Result<RawBlockSegmentDescriptor, PostgresStoreError> {
+    let fam = ArtifactFamily::BlockBlob;
+    let start_height = BlockHeight::new(i64_to_u32(row.get(0), fam, "start_height")?);
+    let end_height = BlockHeight::new(i64_to_u32(row.get(1), fam, "end_height")?);
+    let end_hash = BlockHash::from_bytes(slice_to_array32(row.get(2), fam, "end_hash")?);
+    let raw_block_content_key = SegmentBlobKey::from_sha256(slice_to_array32(
+        row.get(3),
+        fam,
+        "raw_block_content_sha256",
+    )?);
+    let raw_block_file_sha256 = slice_to_array32(row.get(4), fam, "raw_block_file_sha256")?;
+    let raw_block_index_sha256 = slice_to_array32(row.get(5), fam, "raw_block_index_sha256")?;
+    let raw_block_byte_len = i64_to_u64(row.get(6), fam, "raw_block_byte_len")?;
+    Ok(RawBlockSegmentDescriptor {
+        start_height,
+        end_height,
+        end_hash,
+        raw_block_content_key,
+        raw_block_file_sha256,
+        raw_block_index_sha256,
+        raw_block_byte_len,
+    })
 }
 
 fn parse_segment_descriptor_row(
@@ -5182,15 +5208,6 @@ fn parse_segment_descriptor_row(
         .map(|val| i64_to_u64(val, fam, "supplement_byte_len"))
         .transpose()?;
 
-    let raw_block_content_key = slice_to_opt_array32(row.get(12), fam, "raw_block_content_sha256")?
-        .map(SegmentBlobKey::from_sha256);
-    let raw_block_file_sha256 = slice_to_opt_array32(row.get(13), fam, "raw_block_file_sha256")?;
-    let raw_block_index_sha256 = slice_to_opt_array32(row.get(14), fam, "raw_block_index_sha256")?;
-    let raw_block_byte_len = row
-        .get::<_, Option<i64>>(15)
-        .map(|val| i64_to_u64(val, fam, "raw_block_byte_len"))
-        .transpose()?;
-
     Ok(SettledSegmentDescriptor {
         start_height,
         end_height,
@@ -5204,10 +5221,6 @@ fn parse_segment_descriptor_row(
         supplement_file_sha256,
         supplement_index_sha256,
         supplement_byte_len,
-        raw_block_content_key,
-        raw_block_file_sha256,
-        raw_block_index_sha256,
-        raw_block_byte_len,
     })
 }
 
@@ -5220,7 +5233,7 @@ struct LiveTailCompactRow {
 }
 
 type BlockBlobSources = (
-    Vec<SettledSegmentDescriptor>,
+    Vec<RawBlockSegmentDescriptor>,
     HashMap<BlockHeight, BlockHeaderArtifact>,
     HashMap<BlockHeight, Vec<u8>>,
 );
@@ -5919,7 +5932,7 @@ fn parse_tx_location_row(
 struct MinedTransactionRows {
     by_id: HashMap<TransactionId, ResolvedTxRow>,
     live_blocks: HashMap<BlockHeight, Vec<u8>>,
-    segments: Vec<SettledSegmentDescriptor>,
+    segments: Vec<RawBlockSegmentDescriptor>,
 }
 
 impl MinedTransactionRows {
@@ -6284,10 +6297,6 @@ mod tests {
             supplement_file_sha256: None,
             supplement_index_sha256: None,
             supplement_byte_len: None,
-            raw_block_content_key: None,
-            raw_block_file_sha256: None,
-            raw_block_index_sha256: None,
-            raw_block_byte_len: None,
         }
     }
 
@@ -7397,10 +7406,6 @@ mod pin_policy_tests {
             supplement_file_sha256: Some(bundle.supplement.file_sha256),
             supplement_index_sha256: Some(bundle.supplement.index_sha256),
             supplement_byte_len: Some(bundle.supplement.byte_len),
-            raw_block_content_key: None,
-            raw_block_file_sha256: None,
-            raw_block_index_sha256: None,
-            raw_block_byte_len: None,
         }
     }
 
@@ -7621,9 +7626,13 @@ mod pin_policy_tests {
             vec![block_fixture(1), block_fixture(2)],
         )
         .await?;
-        assert_eq!(bundles.len(), 2);
+        assert_eq!(bundles.core_bundles.len(), 2);
         upload_sealed_bundles(backing, &bundles).await?;
-        Ok(bundles.iter().map(descriptor_from_bundle).collect())
+        Ok(bundles
+            .core_bundles
+            .iter()
+            .map(descriptor_from_bundle)
+            .collect())
     }
 
     #[tokio::test]

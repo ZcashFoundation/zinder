@@ -19,6 +19,7 @@ use zinder_core::{
     UnixTimestampMillis,
 };
 use zinder_segment_store::SegmentBlobStore;
+use zinder_segments::aligned_segment_end_height;
 use zinder_store::schema_admission::AdmittedSchema;
 use zinder_store::{
     ArtifactFamily, CanonicalActivationSchedule, CanonicalBuildBlock, CanonicalBuildSubtreeRoot,
@@ -40,7 +41,7 @@ use crate::reader::PostgresWriterUpgradePark;
 use crate::reorg_halt::{PostgresWriterReorgHalt, ReorgHaltFence};
 use crate::schema::{require_empty_store, validate_schema_name};
 use crate::segment_sealer::{
-    DEFAULT_MAX_SETTLED_SEGMENT_BYTES, SealBatchParams, SealedSegmentBundle, SettledSegmentBlock,
+    DEFAULT_MAX_SETTLED_SEGMENT_BYTES, SealBatchParams, SealedSegmentBatches, SettledSegmentBlock,
     seal_settled_segments, upload_sealed_bundles,
 };
 use crate::writer_mempool::PostgresMempoolWriter;
@@ -71,9 +72,10 @@ const DELETE_SEALED_LIVE_TAIL: &str = "pruning sealed live_tail_block";
 // server-side statement timeout ends.
 const WRITER_LEASE_RELEASE_TIMEOUT: Duration =
     MAX_PRUNE_STATEMENT_TIME.saturating_add(Duration::from_secs(1));
-const CONSTRUCTION_RESET_TABLES: [&str; 14] = [
+const CONSTRUCTION_RESET_TABLES: [&str; 15] = [
     "chain_epoch",
     "settled_segment_catalog",
+    "settled_raw_block_segment_catalog",
     "block_header",
     "light_client_proof",
     "live_tail_block",
@@ -323,24 +325,36 @@ async fn defer_construction_commit_flush(txn: &Transaction<'_>) -> Result<(), Po
         .map_err(|err| PostgresStoreError::sql("deferring construction commit flush", &err))
 }
 
-/// End height of the last full segment chunk that lies at or below `build_tip - reorg_window`.
+/// End height of the last `aligned_segment_end_height` stride at or below `settled_floor`.
+fn aligned_seal_end_for(
+    seal_start: BlockHeight,
+    settled_floor: BlockHeight,
+    segment_blocks: u32,
+) -> Option<BlockHeight> {
+    let stride = segment_blocks.max(1);
+    if settled_floor < seal_start {
+        return None;
+    }
+    let first_end = aligned_segment_end_height(seal_start, stride).ok()?;
+    if first_end > settled_floor {
+        return None;
+    }
+    let extra_strides = (settled_floor.value() - first_end.value()) / stride;
+    let seal_end = first_end
+        .value()
+        .checked_add(extra_strides.checked_mul(stride)?)?;
+    Some(BlockHeight::new(seal_end))
+}
+
+/// End height of the last aligned segment stride that lies at or below `build_tip - reorg_window`.
 fn memory_seal_limit_for(
     first_height: BlockHeight,
     build_tip: BlockHeight,
     reorg_window_blocks: u32,
     segment_blocks: u32,
 ) -> Option<BlockHeight> {
-    let settled_floor = build_tip.value().checked_sub(reorg_window_blocks)?;
-    let span = settled_floor
-        .checked_sub(first_height.value())?
-        .checked_add(1)?;
-    let chunks = span / segment_blocks.max(1);
-    if chunks == 0 {
-        return None;
-    }
-    Some(BlockHeight::new(
-        first_height.value() + chunks * segment_blocks.max(1) - 1,
-    ))
+    let settled_floor = BlockHeight::new(build_tip.value().checked_sub(reorg_window_blocks)?);
+    aligned_seal_end_for(first_height, settled_floor, segment_blocks)
 }
 
 /// Admits the writer's light-client proof selection against the build plan.
@@ -656,10 +670,24 @@ impl PostgresCanonicalBuilder {
     }
 
     async fn seal_pending_memory_chunks(&mut self) -> Result<(), PostgresStoreError> {
-        let chunk = usize::try_from(self.segment_blocks).unwrap_or(usize::MAX);
-        while self.pending_seal.len() >= chunk {
+        let stride = self.segment_blocks.max(1);
+        loop {
+            let stride_end = aligned_segment_end_height(self.next_unsealed_height, stride)
+                .map_err(|err| PostgresStoreError::SegmentCodec {
+                    reason: format!("computing aligned memory seal boundary: {err}"),
+                })?;
+            let needed = usize::try_from(
+                stride_end
+                    .value()
+                    .saturating_sub(self.next_unsealed_height.value())
+                    .saturating_add(1),
+            )
+            .unwrap_or(usize::MAX);
+            if self.pending_seal.len() < needed {
+                break;
+            }
             self.join_in_flight_seal().await?;
-            let blocks: Vec<SettledSegmentBlock> = self.pending_seal.drain(..chunk).collect();
+            let blocks: Vec<SettledSegmentBlock> = self.pending_seal.drain(..needed).collect();
             let first = blocks
                 .first()
                 .map(|block| block.facts.block_header.height)
@@ -710,16 +738,14 @@ impl PostgresCanonicalBuilder {
             .reorg_policy
             .reorg_window_blocks()
             .saturating_add(self.segment_blocks);
-        let safe_seal_limit = tip_h.value().saturating_sub(keep_tail);
-        if safe_seal_limit < self.next_unsealed_height.value() {
+        let safe_seal_limit = BlockHeight::new(tip_h.value().saturating_sub(keep_tail));
+        let Some(seal_end) = aligned_seal_end_for(
+            self.next_unsealed_height,
+            safe_seal_limit,
+            self.segment_blocks,
+        ) else {
             return Ok(());
-        }
-        let available = safe_seal_limit - self.next_unsealed_height.value() + 1;
-        let full_chunks = (available / self.segment_blocks) * self.segment_blocks;
-        if full_chunks == 0 {
-            return Ok(());
-        }
-        let seal_end = BlockHeight::new(self.next_unsealed_height.value() + full_chunks - 1);
+        };
         self.seal_up_to_height(seal_end).await
     }
 
@@ -1235,9 +1261,8 @@ impl PostgresCanonicalWriter {
         network: Network,
     ) -> Result<(), PostgresStoreError> {
         let pool = PostgresClientPool::new_async(pool_config.clone()).await?;
-        canonical_admission::admit_writer(&pool, network)
-            .await
-            .map(drop)
+        let _ = canonical_admission::admit_writer(&pool, network).await?;
+        crate::verify_canonical_layout_with_pool(&pool).await
     }
 
     /// Opens an already READY PostgreSQL canonical store as its fenced active writer.
@@ -1756,7 +1781,7 @@ impl PostgresCanonicalWriter {
 
         let (sealed_end, bundles, next_seq_digest) = match sealed_outcome {
             Some((end_h, bundles, digest)) => (Some(end_h), bundles, digest),
-            None => (None, Vec::new(), self.sequence_digest),
+            None => (None, SealedSegmentBatches::default(), self.sequence_digest),
         };
         let next_visible_seq_digest = fold_sequence_digests(
             self.visible_sequence_digest,
@@ -1876,7 +1901,7 @@ impl PostgresCanonicalWriter {
     ) -> Result<
         Option<(
             BlockHeight,
-            Vec<SealedSegmentBundle>,
+            SealedSegmentBatches,
             CanonicalBlockFactsSequenceDigest,
         )>,
         PostgresStoreError,
@@ -1884,17 +1909,14 @@ impl PostgresCanonicalWriter {
         let Some(seal_start) = self.sealed_tip_height.next() else {
             return Ok(None);
         };
-        if settled_tip.height < seal_start {
+        // Buffer unsealed settled blocks in `live_tail_block` until an aligned stride boundary
+        // completes so live tip following does not emit 1-block `.zseg` fragments in R2 and
+        // `settled_segment_catalog`.
+        let Some(seal_end) =
+            aligned_seal_end_for(seal_start, settled_tip.height, self.segment_blocks)
+        else {
             return Ok(None);
-        }
-        // Buffer unsealed settled blocks in `live_tail_block` until a full `segment_blocks` span accumulates
-        // so live tip following does not emit 1-block `.zseg` fragments in R2 and `settled_segment_catalog`.
-        let available = settled_tip.height.value() - seal_start.value() + 1;
-        let full_chunks = (available / self.segment_blocks) * self.segment_blocks;
-        if full_chunks == 0 {
-            return Ok(None);
-        }
-        let seal_end = BlockHeight::new(seal_start.value() + full_chunks - 1);
+        };
 
         let _heartbeat = spawn_lease_heartbeat(
             self.pool.clone(),
@@ -2471,7 +2493,7 @@ async fn verify_replacement_parent_txn(
 struct LiveAppendTxnInput {
     prepared: PreparedBlockRows,
     subtree_roots: Vec<CanonicalBuildSubtreeRoot>,
-    bundles: Vec<SealedSegmentBundle>,
+    bundles: SealedSegmentBatches,
     next_epoch: ChainEpoch,
     next_event_seq: u64,
     next_frontiers_bytes: Vec<u8>,
@@ -4644,6 +4666,6 @@ mod tests {
         assert_eq!(limit(1, 8, 5, 4), None);
         assert_eq!(limit(1, 23, 100, 4), None);
         assert_eq!(limit(1, 3_588_047, 1_000, 4_096), Some(3_584_000));
-        assert_eq!(limit(1_000_001, 1_010_000, 1_000, 4_096), Some(1_008_192));
+        assert_eq!(limit(1_000_001, 1_010_000, 1_000, 4_096), Some(1_007_616));
     }
 }

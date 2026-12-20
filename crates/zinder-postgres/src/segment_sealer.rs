@@ -1,4 +1,5 @@
-//! Settled segment builder (`ZSHRNG01`, `ZSTSUP01`, `ZSBLKB01`) and blob-store uploader.
+//! Settled segment builder (`ZSHRNG01`, `ZSTSUP01`, decoupled `ZSBLKB01`) and
+//! concurrent blob-store uploader.
 
 use std::fs;
 use std::path::Path;
@@ -13,21 +14,23 @@ use zinder_canonical_facts::{
 use zinder_core::{BlockHeight, BlockId, CompactBlock, Network};
 use zinder_segment_store::{SegmentBlobKey, SegmentBlobStore};
 use zinder_segments::{
-    RawBlockCodec, RawBlockTransactionSlice, SETTLED_SUPPLEMENT_DEFAULT_CHUNK_BLOCKS,
-    SupplementCompressionCodec,
+    CoreSplitPolicy, CoreStrideSplitter,
+    DEFAULT_MAX_SETTLED_SEGMENT_BYTES as SEGMENTS_DEFAULT_MAX_BYTES, RawBlockCodec,
+    RawBlockSplitMetrics, RawBlockTransactionSlice, RawSplitPolicy, RawStrideSplitter,
+    SETTLED_SUPPLEMENT_DEFAULT_CHUNK_BLOCKS, SplitSpan, SupplementCompressionCodec,
 };
 use zinder_store::{
     RawBlobRetention, RawBlockSegmentIdentity, SettledRawBlockSegmentWriter,
     SettledShieldedSegmentWriter, SettledSupplementSegmentWriteOptions,
     SettledSupplementSegmentWriter, ShieldedSegmentIdentity, SupplementSegmentIdentity,
-    encode_compact_block_artifact,
+    core_block_split_metrics, encode_compact_block_artifact,
 };
 
 use crate::PostgresStoreError;
-use crate::encoding::{MODULE_RAW_BLOCK, MODULE_SHIELDED, MODULE_SUPPLEMENT};
+use crate::encoding::{MODULE_SHIELDED, MODULE_SUPPLEMENT};
 
-/// Default per-blob size cap (`128 MiB`) before splitting a settled segment span.
-pub const DEFAULT_MAX_SETTLED_SEGMENT_BYTES: u64 = 128 * 1024 * 1024;
+/// Default per-blob size cap (`128 MiB`) before rolling over a settled segment span.
+pub const DEFAULT_MAX_SETTLED_SEGMENT_BYTES: u64 = SEGMENTS_DEFAULT_MAX_BYTES;
 
 /// One verified settled block ready for sealing into immutable segment blobs.
 #[derive(Clone, Debug)]
@@ -49,7 +52,7 @@ pub(crate) struct SealedBlobArtifact {
     pub(crate) bytes: Bytes,
 }
 
-/// One sealed settled segment interval (`[start_height, end_height]`).
+/// One sealed core settled segment interval (`[start_height, end_height]`).
 #[derive(Clone, Debug)]
 pub(crate) struct SealedSegmentBundle {
     pub(crate) start_height: BlockHeight,
@@ -58,18 +61,29 @@ pub(crate) struct SealedSegmentBundle {
     pub(crate) modules_mask: i32,
     pub(crate) shielded: SealedBlobArtifact,
     pub(crate) supplement: SealedBlobArtifact,
-    pub(crate) raw_block: Option<SealedBlobArtifact>,
     pub(crate) end_sequence_digest: CanonicalBlockFactsSequenceDigest,
 }
 
-struct UnsequencedSpan {
-    start_height: BlockHeight,
-    end_block: BlockId,
-    segment_blocks: u32,
-    modules_mask: i32,
-    shielded: SealedBlobArtifact,
-    supplement: SealedBlobArtifact,
-    raw_block: Option<SealedBlobArtifact>,
+/// One sealed decoupled `ZSBLKB01` raw-block segment interval.
+#[derive(Clone, Debug)]
+pub(crate) struct SealedRawBlockBundle {
+    pub(crate) start_height: BlockHeight,
+    pub(crate) end_block: BlockId,
+    pub(crate) segment_blocks: u32,
+    pub(crate) raw_block: SealedBlobArtifact,
+}
+
+/// Paired core and decoupled raw-block segment batches returned by [`seal_settled_segments`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SealedSegmentBatches {
+    pub(crate) core_bundles: Vec<SealedSegmentBundle>,
+    pub(crate) raw_bundles: Vec<SealedRawBlockBundle>,
+}
+
+impl SealedSegmentBatches {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.core_bundles.is_empty() && self.raw_bundles.is_empty()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -81,13 +95,17 @@ pub(crate) struct SealBatchParams {
     pub(crate) preceding_sequence_digest: CanonicalBlockFactsSequenceDigest,
 }
 
-/// Seals `blocks` on a blocking worker into size-bounded immutable segment blobs.
+/// Seals `blocks` on a blocking worker using the shared deterministic
+/// [`CoreStrideSplitter`] and [`RawStrideSplitter`].
 pub(crate) async fn seal_settled_segments(
     params: SealBatchParams,
     blocks: Vec<SettledSegmentBlock>,
-) -> Result<(Vec<SealedSegmentBundle>, CanonicalBlockFactsSequenceDigest), PostgresStoreError> {
+) -> Result<(SealedSegmentBatches, CanonicalBlockFactsSequenceDigest), PostgresStoreError> {
     if blocks.is_empty() {
-        return Ok((Vec::new(), params.preceding_sequence_digest));
+        return Ok((
+            SealedSegmentBatches::default(),
+            params.preceding_sequence_digest,
+        ));
     }
     tokio::task::spawn_blocking(move || seal_batches_sync(params, &blocks))
         .await
@@ -96,18 +114,28 @@ pub(crate) async fn seal_settled_segments(
         })?
 }
 
-/// Uploads every blob in `bundles` idempotently before Postgres catalog rows commit.
+/// Uploads every core (`ZSHRNG01`, `ZSTSUP01`) and decoupled raw-block (`ZSBLKB01`)
+/// blob concurrently and idempotently before Postgres catalog rows commit.
 pub(crate) async fn upload_sealed_bundles(
     blob_store: &Arc<dyn SegmentBlobStore>,
-    bundles: &[SealedSegmentBundle],
+    batches: &SealedSegmentBatches,
 ) -> Result<(), PostgresStoreError> {
-    for bundle in bundles {
-        upload_one_blob(blob_store, &bundle.shielded).await?;
-        upload_one_blob(blob_store, &bundle.supplement).await?;
-        if let Some(raw_blob) = &bundle.raw_block {
-            upload_one_blob(blob_store, raw_blob).await?;
+    let upload_core = async {
+        for bundle in &batches.core_bundles {
+            tokio::try_join!(
+                upload_one_blob(blob_store, &bundle.shielded),
+                upload_one_blob(blob_store, &bundle.supplement),
+            )?;
         }
-    }
+        Ok::<(), PostgresStoreError>(())
+    };
+    let upload_raw = async {
+        for raw_bundle in &batches.raw_bundles {
+            upload_one_blob(blob_store, &raw_bundle.raw_block).await?;
+        }
+        Ok::<(), PostgresStoreError>(())
+    };
+    tokio::try_join!(upload_core, upload_raw)?;
     Ok(())
 }
 
@@ -127,93 +155,238 @@ async fn upload_one_blob(
 fn seal_batches_sync(
     params: SealBatchParams,
     blocks: &[SettledSegmentBlock],
-) -> Result<(Vec<SealedSegmentBundle>, CanonicalBlockFactsSequenceDigest), PostgresStoreError> {
-    let chunk_cap = usize::try_from(params.segment_blocks.max(1)).map_err(|_| {
-        PostgresStoreError::InvalidRequest {
-            reason: "segment_blocks exceeds usize".to_owned(),
-        }
-    })?;
+) -> Result<(SealedSegmentBatches, CanonicalBlockFactsSequenceDigest), PostgresStoreError> {
+    let first_height = blocks
+        .first()
+        .map(|blk| blk.facts.block_header.height)
+        .ok_or_else(|| PostgresStoreError::SegmentCodec {
+            reason: "cannot seal empty settled block batch".to_owned(),
+        })?;
+    let core_spans = plan_core_spans(params, blocks)?;
+    let raw_spans = match params.raw_blob_retention {
+        RawBlobRetention::All => plan_raw_spans(params, blocks)?,
+        RawBlobRetention::None => Vec::new(),
+    };
+
     let scratch_dir = TempDir::new().map_err(|err| PostgresStoreError::SegmentCodec {
         reason: format!("creating segment staging directory failed: {err}"),
     })?;
     let mut seq_builder = CanonicalBlockFactsSequenceDigestBuilder::resume_from_prefix(
         params.preceding_sequence_digest,
     );
-    let mut bundles = Vec::new();
-    for chunk in blocks.chunks(chunk_cap) {
-        seal_recursive_split(
+    let mut core_bundles = Vec::with_capacity(core_spans.len());
+    for span in core_spans {
+        let slice = slice_for_span(blocks, first_height, span)?;
+        core_bundles.push(seal_core_span(
             scratch_dir.path(),
             params,
-            chunk,
+            slice,
             &mut seq_builder,
-            &mut bundles,
-        )?;
+        )?);
     }
-    Ok((bundles, seq_builder.finish()))
+
+    let mut raw_bundles = Vec::with_capacity(raw_spans.len());
+    for span in raw_spans {
+        let slice = slice_for_span(blocks, first_height, span)?;
+        raw_bundles.push(seal_raw_span(scratch_dir.path(), params, slice)?);
+    }
+
+    Ok((
+        SealedSegmentBatches {
+            core_bundles,
+            raw_bundles,
+        },
+        seq_builder.finish(),
+    ))
 }
 
-fn seal_recursive_split(
+fn plan_core_spans(
+    params: SealBatchParams,
+    blocks: &[SettledSegmentBlock],
+) -> Result<Vec<SplitSpan>, PostgresStoreError> {
+    let policy = CoreSplitPolicy {
+        segment_blocks: params.segment_blocks.max(1),
+        max_shielded_segment_bytes: params.max_segment_bytes,
+        max_supplement_segment_bytes: params.max_segment_bytes,
+        include_supplement: true,
+        supplement_codec: SupplementCompressionCodec::Zstd,
+        supplement_chunk_blocks: SETTLED_SUPPLEMENT_DEFAULT_CHUNK_BLOCKS,
+    };
+    let mut splitter =
+        CoreStrideSplitter::new(policy).map_err(|err| PostgresStoreError::SegmentCodec {
+            reason: err.to_string(),
+        })?;
+    let mut spans = Vec::new();
+    for blk in blocks {
+        let metrics = core_block_split_metrics(&blk.compact_block, Some(&blk.facts), true)
+            .map_err(|err| PostgresStoreError::SegmentCodec {
+                reason: format!("computing core split metrics: {err}"),
+            })?;
+        let step =
+            splitter
+                .push_block(metrics)
+                .map_err(|err| PostgresStoreError::SegmentCodec {
+                    reason: err.to_string(),
+                })?;
+        if let Some(rollover) = step.rollover {
+            spans.push(rollover);
+        }
+        if let Some(completed) = step.completed {
+            spans.push(completed);
+        }
+    }
+    if let Some(partial) = splitter.finish_partial() {
+        spans.push(partial);
+    }
+    Ok(spans)
+}
+
+fn plan_raw_spans(
+    params: SealBatchParams,
+    blocks: &[SettledSegmentBlock],
+) -> Result<Vec<SplitSpan>, PostgresStoreError> {
+    let policy = RawSplitPolicy {
+        segment_blocks: params.segment_blocks.max(1),
+        max_raw_segment_bytes: params.max_segment_bytes,
+        ..RawSplitPolicy::default()
+    };
+    let mut splitter =
+        RawStrideSplitter::new(policy).map_err(|err| PostgresStoreError::SegmentCodec {
+            reason: err.to_string(),
+        })?;
+    let mut spans = Vec::new();
+    for blk in blocks {
+        let height = blk.facts.block_header.height;
+        let raw_bytes =
+            blk.raw_block_bytes
+                .as_deref()
+                .ok_or_else(|| PostgresStoreError::SegmentCodec {
+                    reason: format!(
+                        "missing raw block bytes at height {} under RawBlobRetention::All",
+                        height.value()
+                    ),
+                })?;
+        let tx_slices =
+            blk.raw_tx_slices
+                .as_deref()
+                .ok_or_else(|| PostgresStoreError::SegmentCodec {
+                    reason: format!(
+                        "missing raw tx slices at height {} under RawBlobRetention::All",
+                        height.value()
+                    ),
+                })?;
+        let metrics = RawBlockSplitMetrics {
+            height,
+            raw_block_bytes: u64::try_from(raw_bytes.len()).map_err(|_| {
+                PostgresStoreError::SegmentCodec {
+                    reason: "raw block length exceeds u64".to_owned(),
+                }
+            })?,
+            raw_tx_entries: u64::try_from(tx_slices.len()).map_err(|_| {
+                PostgresStoreError::SegmentCodec {
+                    reason: "raw tx slice count exceeds u64".to_owned(),
+                }
+            })?,
+        };
+        let step =
+            splitter
+                .push_block(metrics)
+                .map_err(|err| PostgresStoreError::SegmentCodec {
+                    reason: err.to_string(),
+                })?;
+        if let Some(rollover) = step.rollover {
+            spans.push(rollover);
+        }
+        if let Some(completed) = step.completed {
+            spans.push(completed);
+        }
+    }
+    if let Some(partial) = splitter.finish_partial() {
+        spans.push(partial);
+    }
+    Ok(spans)
+}
+
+fn slice_for_span(
+    blocks: &[SettledSegmentBlock],
+    first_height: BlockHeight,
+    span: SplitSpan,
+) -> Result<&[SettledSegmentBlock], PostgresStoreError> {
+    let start_idx = usize::try_from(
+        span.start_height
+            .value()
+            .checked_sub(first_height.value())
+            .ok_or_else(|| PostgresStoreError::SegmentCodec {
+                reason: "split span precedes batch start height".to_owned(),
+            })?,
+    )
+    .map_err(|_| PostgresStoreError::SegmentCodec {
+        reason: "split span start index overflows usize".to_owned(),
+    })?;
+    let end_exclusive = usize::try_from(
+        span.end_height
+            .value()
+            .checked_sub(first_height.value())
+            .and_then(|offset| offset.checked_add(1))
+            .ok_or_else(|| PostgresStoreError::SegmentCodec {
+                reason: "split span end index overflow".to_owned(),
+            })?,
+    )
+    .map_err(|_| PostgresStoreError::SegmentCodec {
+        reason: "split span end index overflows usize".to_owned(),
+    })?;
+    blocks
+        .get(start_idx..end_exclusive)
+        .ok_or_else(|| PostgresStoreError::SegmentCodec {
+            reason: "split span exceeds settled block batch bounds".to_owned(),
+        })
+}
+
+fn seal_core_span(
     scratch_root: &Path,
     params: SealBatchParams,
     slice: &[SettledSegmentBlock],
     seq_builder: &mut CanonicalBlockFactsSequenceDigestBuilder,
-    out_bundles: &mut Vec<SealedSegmentBundle>,
-) -> Result<(), PostgresStoreError> {
-    let candidate = seal_single_span_unsequenced(
-        scratch_root,
-        params.network,
-        params.raw_blob_retention,
-        slice,
-    )?;
-    let max_bytes = candidate
-        .shielded
-        .byte_len
-        .max(candidate.supplement.byte_len)
-        .max(candidate.raw_block.as_ref().map_or(0, |b| b.byte_len));
-    if max_bytes <= params.max_segment_bytes || slice.len() <= 1 {
-        if max_bytes > params.max_segment_bytes {
-            let height = slice
-                .first()
-                .map_or(0, |blk| blk.facts.block_header.height.value());
-            return Err(PostgresStoreError::SegmentCodec {
-                reason: format!(
-                    "single block at height {height} exceeds max_segment_bytes ({max_bytes} > {})",
-                    params.max_segment_bytes
-                ),
-            });
-        }
-        for blk in slice {
-            seq_builder.try_append(blk.block_digest).map_err(|err| {
-                PostgresStoreError::SegmentCodec {
-                    reason: format!("sequence digest length overflow: {err}"),
-                }
-            })?;
-        }
-        out_bundles.push(SealedSegmentBundle {
-            start_height: candidate.start_height,
-            end_block: candidate.end_block,
-            segment_blocks: candidate.segment_blocks,
-            modules_mask: candidate.modules_mask,
-            shielded: candidate.shielded,
-            supplement: candidate.supplement,
-            raw_block: candidate.raw_block,
-            end_sequence_digest: seq_builder.clone().finish(),
-        });
-        return Ok(());
+) -> Result<SealedSegmentBundle, PostgresStoreError> {
+    let (start_height, end_block, span_blocks) = span_bounds(slice)?;
+    let shielded = seal_shielded(scratch_root, params.network, start_height, end_block, slice)?;
+    let supplement = seal_supplement(scratch_root, params.network, start_height, end_block, slice)?;
+    for blk in slice {
+        seq_builder.try_append(blk.block_digest).map_err(|err| {
+            PostgresStoreError::SegmentCodec {
+                reason: format!("sequence digest length overflow: {err}"),
+            }
+        })?;
     }
-
-    let mid = slice.len() / 2;
-    let (left, right) = slice.split_at(mid);
-    seal_recursive_split(scratch_root, params, left, seq_builder, out_bundles)?;
-    seal_recursive_split(scratch_root, params, right, seq_builder, out_bundles)
+    Ok(SealedSegmentBundle {
+        start_height,
+        end_block,
+        segment_blocks: span_blocks,
+        modules_mask: MODULE_SHIELDED | MODULE_SUPPLEMENT,
+        shielded,
+        supplement,
+        end_sequence_digest: seq_builder.clone().finish(),
+    })
 }
 
-fn seal_single_span_unsequenced(
+fn seal_raw_span(
     scratch_root: &Path,
-    network: Network,
-    raw_blob_retention: RawBlobRetention,
+    params: SealBatchParams,
     slice: &[SettledSegmentBlock],
-) -> Result<UnsequencedSpan, PostgresStoreError> {
+) -> Result<SealedRawBlockBundle, PostgresStoreError> {
+    let (start_height, end_block, span_blocks) = span_bounds(slice)?;
+    let raw_block = seal_raw_block(scratch_root, params.network, start_height, end_block, slice)?;
+    Ok(SealedRawBlockBundle {
+        start_height,
+        end_block,
+        segment_blocks: span_blocks,
+        raw_block,
+    })
+}
+
+fn span_bounds(
+    slice: &[SettledSegmentBlock],
+) -> Result<(BlockHeight, BlockId, u32), PostgresStoreError> {
     let first = slice
         .first()
         .ok_or_else(|| PostgresStoreError::SegmentCodec {
@@ -232,33 +405,7 @@ fn seal_single_span_unsequenced(
     let span_blocks = u32::try_from(slice.len()).map_err(|_| PostgresStoreError::SegmentCodec {
         reason: "segment block count overflows u32".to_owned(),
     })?;
-
-    let shielded = seal_shielded(scratch_root, network, start_height, end_block, slice)?;
-    let supplement = seal_supplement(scratch_root, network, start_height, end_block, slice)?;
-    let mut modules_mask = MODULE_SHIELDED | MODULE_SUPPLEMENT;
-    let raw_block = match raw_blob_retention {
-        RawBlobRetention::All => {
-            modules_mask |= MODULE_RAW_BLOCK;
-            Some(seal_raw_block(
-                scratch_root,
-                network,
-                start_height,
-                end_block,
-                slice,
-            )?)
-        }
-        RawBlobRetention::None => None,
-    };
-
-    Ok(UnsequencedSpan {
-        start_height,
-        end_block,
-        segment_blocks: span_blocks,
-        modules_mask,
-        shielded,
-        supplement,
-        raw_block,
-    })
+    Ok((start_height, end_block, span_blocks))
 }
 
 struct RemoveOnDrop(std::path::PathBuf);
@@ -433,3 +580,7 @@ fn read_and_remove_sealed_file(
         bytes: Bytes::from(raw),
     })
 }
+
+#[cfg(test)]
+#[path = "segment_sealer_tests.rs"]
+mod tests;

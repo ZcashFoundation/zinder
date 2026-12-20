@@ -26,7 +26,6 @@ pub(crate) const RAW_RETENTION_ALL: &str = "all";
 
 pub(crate) const MODULE_SHIELDED: i32 = 1 << 0;
 pub(crate) const MODULE_SUPPLEMENT: i32 = 1 << 1;
-pub(crate) const MODULE_RAW_BLOCK: i32 = 1 << 2;
 
 const HEADER_RECORD_LEN: usize = 188;
 

@@ -22,7 +22,7 @@ use super::{
     construction_manifest::CanonicalConstructionFamilyEvidence,
     rocksdb::{
         LIVE_TAIL_BLOCK_COLUMN_FAMILY, LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY,
-        SETTLED_SEGMENT_INDEX_COLUMN_FAMILY,
+        SETTLED_RAW_BLOCK_SEGMENT_INDEX_COLUMN_FAMILY, SETTLED_SEGMENT_INDEX_COLUMN_FAMILY,
     },
     settled_segments::{
         layout::SettledSegmentIndexEntry,
@@ -722,6 +722,7 @@ pub(super) struct PersistedBlockReplayEvidence {
     pub(super) sequence_digest_version: CanonicalBlockFactsSequenceDigestVersion,
     pub(super) sequence_digest: CanonicalBlockFactsSequenceDigest,
     pub(super) settled_segment_index_evidence: CanonicalConstructionFamilyEvidence,
+    pub(super) settled_raw_block_segment_index_evidence: CanonicalConstructionFamilyEvidence,
     pub(super) live_tail_block_evidence: CanonicalConstructionFamilyEvidence,
     pub(super) elapsed: Duration,
 }
@@ -750,6 +751,7 @@ pub(super) fn validate_persisted_block_replays_with_checkpoints(
         settled_segment_index_logical_bytes,
         settled_segment_index_evidence,
     ) = validate_settled_segments_replay(ctx, &mut state)?;
+    let settled_raw_block_segment_index_evidence = validate_settled_raw_block_segments_replay(ctx)?;
     let (live_tail_block_count, live_tail_block_logical_bytes, live_tail_block_evidence) =
         validate_live_tail_replay(ctx.db, &mut state)?;
     let finished = state.sequence.map(ReplaySequence::finish).ok_or_else(|| {
@@ -774,6 +776,7 @@ pub(super) fn validate_persisted_block_replays_with_checkpoints(
         sequence_digest_version: CanonicalBlockFactsSequenceDigestVersion::V1,
         sequence_digest: finished.sequence_digest,
         settled_segment_index_evidence,
+        settled_raw_block_segment_index_evidence,
         live_tail_block_evidence,
         elapsed: started_at.elapsed(),
     };
@@ -837,6 +840,53 @@ fn validate_settled_segments_replay(
         validate_single_settled_segment_replay(ctx, entry, state)?;
     }
     Ok((count, logical_bytes, family_evidence.finish()))
+}
+
+fn validate_settled_raw_block_segments_replay(
+    ctx: SegmentStoreContext<'_>,
+) -> Result<CanonicalConstructionFamilyEvidence, CanonicalStoreError> {
+    let raw_family = ctx
+        .db
+        .cf_handle(SETTLED_RAW_BLOCK_SEGMENT_INDEX_COLUMN_FAMILY)
+        .ok_or_else(|| {
+            CanonicalStoreError::block_replay_sequence(
+                "settled_raw_block_segment_index column family is absent",
+            )
+        })?;
+    let mut iterator = ctx
+        .db
+        .raw_iterator_cf_opt(&raw_family, store_access::uncached_read_options());
+    iterator.seek_to_first();
+    let mut family_evidence = CanonicalConstructionFamilyEvidence::accumulator(
+        SETTLED_RAW_BLOCK_SEGMENT_INDEX_COLUMN_FAMILY,
+    );
+    while iterator.valid() {
+        let Some((key, encoded)) = iterator.item() else {
+            break;
+        };
+        family_evidence.observe(key, encoded)?;
+        iterator.next();
+    }
+    iterator
+        .status()
+        .map_err(|source| CanonicalStoreError::RocksDbOperation {
+            operation: "settled_raw_block_segment_index readback iteration",
+            source,
+        })?;
+    let entries = store_access::read_all_settled_segment_entries(ctx.db)?;
+    let raw_entries = store_access::read_all_settled_raw_block_entries(
+        ctx.db,
+        entries.first().map(|entry| entry.start_height),
+        entries.last().map(|entry| entry.end_block),
+    )?;
+    if let Some(expected) = ctx.sealed_raw_block_segments
+        && expected != raw_entries.as_slice()
+    {
+        return Err(CanonicalStoreError::block_replay_sequence(
+            "settled_raw_block_segment_index differs from cold-admitted raw block segment list",
+        ));
+    }
+    Ok(family_evidence.finish())
 }
 
 fn validate_single_settled_segment_replay(

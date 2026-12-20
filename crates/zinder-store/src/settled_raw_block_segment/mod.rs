@@ -9,6 +9,8 @@ mod reader;
 #[cfg(test)]
 mod tests;
 mod writer;
+#[cfg(test)]
+pub(crate) use zinder_segments::raw_block::DEFAULT_SETTLED_RAW_BLOCK_SEGMENT_MAX_SLAB_BYTES;
 
 use std::{io, ops::Deref, path::Path};
 
@@ -26,12 +28,11 @@ use crate::{
 #[cfg(test)]
 pub(crate) use zinder_segments::raw_block::format::{self, RawBlockSegmentHeaderFields};
 pub(crate) use zinder_segments::raw_block::{
-    DEFAULT_SETTLED_RAW_BLOCK_SEGMENT_MAX_SLAB_BYTES, MAX_RAW_COMPRESSED_PAYLOAD_BYTES,
-    MAX_RAW_SEGMENT_TX_ENTRIES, MAX_RAW_SLAB_BYTES, RAW_FRAME_PREFIX_LEN, RAW_HEADER_LEN,
-    RAW_ROW_INDEX_ENTRY_LEN, RAW_TRAILER_LEN, RAW_TX_SLICE_ENTRY_LEN, RawBlockCodec,
-    RawBlockReadPlan, RawBlockRowIndexSlice, RawBlockTransactionSlice, RawBlockTxDigestsPlan,
-    RawBlockTxTableSlice, RawTransactionReadPlan, SETTLED_RAW_BLOCK_SEGMENT_MAX_BLOCK_BYTES,
-    VerifiedRawBlockRowIndexSlice, VerifiedRawBlockTxTableSlice,
+    MAX_RAW_SEGMENT_TX_ENTRIES, RAW_HEADER_LEN, RAW_ROW_INDEX_ENTRY_LEN, RAW_TRAILER_LEN,
+    RAW_TX_SLICE_ENTRY_LEN, RawBlockCodec, RawBlockReadPlan, RawBlockRowIndexSlice,
+    RawBlockTransactionSlice, RawBlockTxDigestsPlan, RawBlockTxTableSlice, RawTransactionReadPlan,
+    SETTLED_RAW_BLOCK_SEGMENT_MAX_BLOCK_BYTES, VerifiedRawBlockRowIndexSlice,
+    VerifiedRawBlockTxTableSlice,
 };
 
 pub use reader::{

@@ -4,7 +4,7 @@ use std::{num::NonZeroU64, sync::Arc};
 
 use zinder_core::BlockHeight;
 
-use crate::StoreRole;
+use crate::{StoreRole, settled_raw_block_segment::RawBlockSegmentIdentity};
 
 use super::{
     EntryKind, SettledSegmentsError, VerifiedDir,
@@ -19,50 +19,67 @@ pub(in crate::canonical_store) struct SettledSegmentPageCache {
     memory_budget: Option<NonZeroU64>,
     /// A stride stays pinned even when none of its readers are resident.
     measured: Arc<[SettledSegmentIndexEntry]>,
+    measured_raw: Arc<[RawBlockSegmentIdentity]>,
 }
 
 impl SettledSegmentPageCache {
     pub(super) fn measure(
         root: &VerifiedDir,
         entries: &[SettledSegmentIndexEntry],
+        raw_block_entries: &[RawBlockSegmentIdentity],
         memory_budget: Option<NonZeroU64>,
     ) -> Result<Self, SettledSegmentsError> {
         Ok(Self {
-            corpus_bytes: corpus_bytes(root, entries)?,
+            corpus_bytes: corpus_bytes(root, entries, raw_block_entries)?,
             memory_budget,
             measured: entries.into(),
+            measured_raw: raw_block_entries.into(),
         })
     }
 
-    /// Counts the strides of `entries` past the ones already counted, so
-    /// readers sharing this corpus can each report the same growth.
+    /// Counts the strides of `entries` and `raw_block_entries` past the ones already
+    /// counted, so readers sharing this corpus can each report the same growth.
     pub(super) fn with_new_entries(
         self,
         root: &VerifiedDir,
         entries: &[SettledSegmentIndexEntry],
+        raw_block_entries: &[RawBlockSegmentIdentity],
     ) -> Result<Self, SettledSegmentsError> {
         let through = self.measured_through();
         let unmeasured = entries.partition_point(|entry| {
             through.is_some_and(|height| entry.end_block.height <= height)
         });
-        // A stride another generation already counted still needs this
-        // generation's inventory check, and must carry the pin it was counted
-        // with; only its bytes are not counted twice.
+        let unmeasured_raw = raw_block_entries.partition_point(|entry| {
+            through.is_some_and(|height| entry.end_block.height <= height)
+        });
         let (counted, entries) = entries.split_at(unmeasured);
-        corpus_bytes(root, counted)?;
+        let (counted_raw, raw_entries) = raw_block_entries.split_at(unmeasured_raw);
+        corpus_bytes(root, counted, counted_raw)?;
         if let Some(conflict) = counted.iter().find(|entry| !self.contains(entry)) {
             return Err(SettledSegmentsError::ChainLinkage(format!(
                 "settled segment at start_height {} does not match the counted corpus",
                 conflict.start_height.value()
             )));
         }
-        if entries.is_empty() {
+        if let Some(conflict) = counted_raw.iter().find(|entry| !self.contains_raw(entry)) {
+            return Err(SettledSegmentsError::ChainLinkage(format!(
+                "raw block segment at start_height {} does not match the counted corpus",
+                conflict.start_height.value()
+            )));
+        }
+        if entries.is_empty() && raw_entries.is_empty() {
             return Ok(self);
         }
-        let added = corpus_bytes(root, entries)?;
+        let added = corpus_bytes(root, entries, raw_entries)?;
         Ok(Self {
             corpus_bytes: add_bytes(self.corpus_bytes, added)?,
             measured: self.measured.iter().chain(entries).cloned().collect(),
+            measured_raw: self
+                .measured_raw
+                .iter()
+                .chain(raw_entries)
+                .copied()
+                .collect(),
             ..self
         })
     }
@@ -74,12 +91,19 @@ impl SettledSegmentPageCache {
     pub(super) fn extends(&self, previous: &Self) -> bool {
         self.memory_budget == previous.memory_budget
             && self.measured.starts_with(&previous.measured)
+            && self.measured_raw.starts_with(&previous.measured_raw)
     }
 
     pub(super) fn contains(&self, pin: &SettledSegmentIndexEntry) -> bool {
         self.measured
             .binary_search_by_key(&pin.start_height, |entry| entry.start_height)
             .is_ok_and(|position| self.measured[position] == *pin)
+    }
+
+    pub(super) fn contains_raw(&self, pin: &RawBlockSegmentIdentity) -> bool {
+        self.measured_raw
+            .binary_search_by_key(&pin.start_height, |entry| entry.start_height)
+            .is_ok_and(|position| self.measured_raw[position] == *pin)
     }
 
     fn constrained_budget(&self) -> Option<NonZeroU64> {
@@ -123,21 +147,22 @@ impl SettledSegmentPageCache {
 fn corpus_bytes(
     root: &VerifiedDir,
     entries: &[SettledSegmentIndexEntry],
+    raw_block_entries: &[RawBlockSegmentIdentity],
 ) -> Result<u64, SettledSegmentsError> {
     use SettledSegmentKind::{RawBlock, Shielded, Supplement};
 
-    if entries.is_empty() {
+    if entries.is_empty() && raw_block_entries.is_empty() {
         return Ok(0);
     }
     let segments = root.open_child_dir_existing(SEGMENTS_DIR_NAME)?;
     let mut total = 0_u64;
-    for kind in [Shielded, Supplement, RawBlock] {
+    for kind in [Shielded, Supplement] {
         let mut admitted = entries
             .iter()
             .filter(|entry| match kind {
                 Shielded => true,
-                Supplement => entry.modules.supplement,
-                RawBlock => entry.modules.raw_bodies,
+                Supplement => entry.has_supplement,
+                RawBlock => false,
             })
             .peekable();
         if admitted.peek().is_none() {
@@ -147,6 +172,21 @@ fn corpus_bytes(
         for entry in admitted {
             let filename =
                 format_segment_filename(kind, entry.start_height, entry.end_block.height)?;
+            let Some((EntryKind::RegularFile, len)) = dir.stat_entry_and_len_nofollow(&filename)?
+            else {
+                return Err(SettledSegmentsError::InvalidLayout(format!(
+                    "expected admitted regular segment file at {}",
+                    dir.display_path().join(filename).display()
+                )));
+            };
+            total = add_bytes(total, len)?;
+        }
+    }
+    if !raw_block_entries.is_empty() {
+        let dir = segments.open_child_dir_existing(RawBlock.subdir_name())?;
+        for entry in raw_block_entries {
+            let filename =
+                format_segment_filename(RawBlock, entry.start_height, entry.end_block.height)?;
             let Some((EntryKind::RegularFile, len)) = dir.stat_entry_and_len_nofollow(&filename)?
             else {
                 return Err(SettledSegmentsError::InvalidLayout(format!(
@@ -179,6 +219,7 @@ fn scan_cache_is_constrained_only_when_the_corpus_exceeds_a_finite_budget() {
             corpus_bytes: 1024,
             memory_budget: budget,
             measured: Arc::default(),
+            measured_raw: Arc::default(),
         };
         assert_eq!(page_cache.constrained(), expected);
     }

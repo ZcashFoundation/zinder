@@ -175,6 +175,16 @@ CREATE TABLE @schema@.schema_migrations_v1 (
     CONSTRAINT schema_migrations_v1_step_checksum_check CHECK ((octet_length(step_checksum) = 32)),
     CONSTRAINT schema_migrations_v1_step_compatibility_check CHECK ((step_compatibility = ANY (ARRAY['blocking'::text, 'online'::text])))
 );
+CREATE TABLE @schema@.settled_raw_block_segment_catalog (
+    start_height bigint NOT NULL,
+    end_height bigint NOT NULL,
+    end_hash bytea NOT NULL,
+    segment_blocks integer NOT NULL,
+    raw_block_content_sha256 bytea CONSTRAINT settled_raw_block_segment_cat_raw_block_content_sha256_not_null NOT NULL,
+    raw_block_file_sha256 bytea CONSTRAINT settled_raw_block_segment_catalo_raw_block_file_sha256_not_null NOT NULL,
+    raw_block_index_sha256 bytea CONSTRAINT settled_raw_block_segment_catal_raw_block_index_sha256_not_null NOT NULL,
+    raw_block_byte_len bigint NOT NULL
+);
 CREATE TABLE @schema@.settled_segment_catalog (
     start_height bigint NOT NULL,
     end_height bigint NOT NULL,
@@ -189,10 +199,6 @@ CREATE TABLE @schema@.settled_segment_catalog (
     supplement_file_sha256 bytea,
     supplement_index_sha256 bytea,
     supplement_byte_len bigint,
-    raw_block_content_sha256 bytea,
-    raw_block_file_sha256 bytea,
-    raw_block_index_sha256 bytea,
-    raw_block_byte_len bigint,
     end_sequence_digest_version integer NOT NULL,
     end_sequence_block_count bigint NOT NULL,
     end_sequence_digest bytea NOT NULL
@@ -339,6 +345,10 @@ ALTER TABLE ONLY @schema@.mempool_writer_state
     ADD CONSTRAINT mempool_writer_state_pkey PRIMARY KEY (id);
 ALTER TABLE ONLY @schema@.schema_migrations_v1
     ADD CONSTRAINT schema_migrations_v1_pkey PRIMARY KEY (to_schema);
+ALTER TABLE ONLY @schema@.settled_raw_block_segment_catalog
+    ADD CONSTRAINT settled_raw_block_segment_catalog_end_height_key UNIQUE (end_height);
+ALTER TABLE ONLY @schema@.settled_raw_block_segment_catalog
+    ADD CONSTRAINT settled_raw_block_segment_catalog_pkey PRIMARY KEY (start_height);
 ALTER TABLE ONLY @schema@.settled_segment_catalog
     ADD CONSTRAINT settled_segment_catalog_end_height_key UNIQUE (end_height);
 ALTER TABLE ONLY @schema@.settled_segment_catalog

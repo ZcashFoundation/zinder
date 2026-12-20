@@ -31,19 +31,14 @@ pub use zinder_segments::supplement::CompactBlockSpliceSelection;
 pub(crate) use zinder_segments::supplement::SETTLED_SUPPLEMENT_SEGMENT_MAGIC;
 pub(crate) use zinder_segments::supplement::{
     BlockEnvelopeIdentity, BlockSupplementRecord, CanonicalBlockSupplement,
-    CanonicalTransactionSupplement, CompactTransparentSupplementTx,
-    DEFAULT_SETTLED_SUPPLEMENT_SEGMENT_MAX_BYTES, ExplicitTransparentFacts,
+    CanonicalTransactionSupplement, CompactTransparentSupplementTx, ExplicitTransparentFacts,
     SETTLED_SUPPLEMENT_DEFAULT_CHUNK_BLOCKS, SETTLED_SUPPLEMENT_MAX_CHUNK_BLOCKS,
     SETTLED_SUPPLEMENT_SEGMENT_MAX_BLOCK_BYTES, SupplementChunkReadStep,
     SupplementCompressionCodec, SupplementRangePlan, SupplementRowIndexSlice,
     SupplementShieldedAnchors, SupplementSpliceChunkStep, SupplementSplicePlan,
     SupplementTxFeeAndBurn, VerifiedSupplementRowIndexSlice, Version7TransactionFacts,
     encode_block_record,
-    format::{
-        CHUNK_INDEX_ENTRY_LEN as SUPPLEMENT_CHUNK_INDEX_ENTRY_LEN,
-        HEADER_LEN as SUPPLEMENT_HEADER_LEN, ROW_INDEX_ENTRY_LEN as SUPPLEMENT_ROW_INDEX_ENTRY_LEN,
-        TRAILER_LEN as SUPPLEMENT_TRAILER_LEN,
-    },
+    format::{HEADER_LEN as SUPPLEMENT_HEADER_LEN, TRAILER_LEN as SUPPLEMENT_TRAILER_LEN},
     reconstruct_compact_block_from_proto, transparent_supplement_from_compact,
     validate_and_inspect_shielded_block_wire, validate_shielded_block_wire,
 };

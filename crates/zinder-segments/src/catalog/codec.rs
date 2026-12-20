@@ -11,9 +11,10 @@ use zinder_core::{
 };
 
 use super::{
-    CatalogSequenceCheckpoint, MAX_CATALOG_ENTRIES, SEGMENT_CATALOG_BINARY_FORMAT_VERSION,
-    SEGMENT_CATALOG_JSON_FORMAT, SegmentByteSpan, SegmentCatalog, SegmentCatalogEntry,
-    SegmentCatalogError, SegmentCodec, SegmentFileDescriptor, SegmentKind, SegmentOffsets,
+    CatalogSequenceCheckpoint, MAX_CATALOG_ENTRIES, RawBlockSegmentCatalogEntry,
+    SEGMENT_CATALOG_BINARY_FORMAT_VERSION, SEGMENT_CATALOG_JSON_FORMAT, SegmentByteSpan,
+    SegmentCatalog, SegmentCatalogEntry, SegmentCatalogError, SegmentCodec, SegmentFileDescriptor,
+    SegmentKind, SegmentOffsets,
 };
 
 const CATALOG_BINARY_MAGIC: &[u8; 8] = b"ZNDRCAT1";
@@ -25,7 +26,12 @@ pub(super) fn encode_catalog_binary(
     let entry_count = u32::try_from(catalog.entries.len()).map_err(|_| {
         SegmentCatalogError::InvalidFormat("catalog entry count exceeds u32".to_owned())
     })?;
-    let mut out = Vec::with_capacity(64 + catalog.entries.len() * 512);
+    let raw_entry_count = u32::try_from(catalog.raw_block_entries.len()).map_err(|_| {
+        SegmentCatalogError::InvalidFormat("catalog raw block entry count exceeds u32".to_owned())
+    })?;
+    let mut out = Vec::with_capacity(
+        64 + catalog.entries.len() * 512 + catalog.raw_block_entries.len() * 256,
+    );
     out.extend_from_slice(CATALOG_BINARY_MAGIC);
     out.extend_from_slice(&SEGMENT_CATALOG_BINARY_FORMAT_VERSION.to_be_bytes());
     out.extend_from_slice(&catalog.schema_version.to_be_bytes());
@@ -34,6 +40,10 @@ pub(super) fn encode_catalog_binary(
     out.extend_from_slice(&entry_count.to_be_bytes());
     for entry in &catalog.entries {
         encode_entry(&mut out, entry);
+    }
+    out.extend_from_slice(&raw_entry_count.to_be_bytes());
+    for raw_entry in &catalog.raw_block_entries {
+        encode_raw_block_entry(&mut out, raw_entry);
     }
     Ok(out)
 }
@@ -48,9 +58,10 @@ pub(super) fn decode_catalog_binary(bytes: &[u8]) -> Result<SegmentCatalog, Segm
     }
     let format_ver = cursor.read_u16("catalog.format_version")?;
     if format_ver != SEGMENT_CATALOG_BINARY_FORMAT_VERSION {
-        return Err(SegmentCatalogError::InvalidFormat(format!(
-            "unsupported binary catalog format version {format_ver}"
-        )));
+        return Err(SegmentCatalogError::UnsupportedBinaryVersion {
+            found: format_ver,
+            expected: SEGMENT_CATALOG_BINARY_FORMAT_VERSION,
+        });
     }
     let schema_version = cursor.read_u32("catalog.schema_version")?;
     let network_id = cursor.read_u32("catalog.network_id")?;
@@ -58,18 +69,15 @@ pub(super) fn decode_catalog_binary(bytes: &[u8]) -> Result<SegmentCatalog, Segm
         SegmentCatalogError::InvalidFormat(format!("unknown catalog network id {network_id}"))
     })?;
     let sealed_tip = decode_optional_block_id(&mut cursor, "catalog.sealed_tip")?;
-    let entry_count_u32 = cursor.read_u32("catalog.entry_count")?;
-    let entry_count = usize::try_from(entry_count_u32).map_err(|_| {
-        SegmentCatalogError::InvalidFormat("entry count overflows usize".to_owned())
-    })?;
-    if entry_count > MAX_CATALOG_ENTRIES {
-        return Err(SegmentCatalogError::InvalidFormat(
-            "catalog entry count exceeds hard maximum".to_owned(),
-        ));
-    }
+    let entry_count = read_bounded_entry_count(&mut cursor, "catalog.entry_count")?;
     let mut entries = Vec::with_capacity(entry_count.min(1024));
     for _ in 0..entry_count {
         entries.push(decode_entry(&mut cursor)?);
+    }
+    let raw_entry_count = read_bounded_entry_count(&mut cursor, "catalog.raw_block_entry_count")?;
+    let mut raw_block_entries = Vec::with_capacity(raw_entry_count.min(1024));
+    for _ in 0..raw_entry_count {
+        raw_block_entries.push(decode_raw_block_entry(&mut cursor)?);
     }
     cursor.finish()?;
     Ok(SegmentCatalog {
@@ -77,7 +85,24 @@ pub(super) fn decode_catalog_binary(bytes: &[u8]) -> Result<SegmentCatalog, Segm
         network,
         sealed_tip,
         entries,
+        raw_block_entries,
     })
+}
+
+fn read_bounded_entry_count(
+    cursor: &mut BinaryReader<'_>,
+    label: &str,
+) -> Result<usize, SegmentCatalogError> {
+    let count_u32 = cursor.read_u32(label)?;
+    let count = usize::try_from(count_u32).map_err(|_| {
+        SegmentCatalogError::InvalidFormat("entry count overflows usize".to_owned())
+    })?;
+    if count > MAX_CATALOG_ENTRIES {
+        return Err(SegmentCatalogError::InvalidFormat(
+            "catalog entry count exceeds hard maximum".to_owned(),
+        ));
+    }
+    Ok(count)
 }
 
 fn encode_entry(out: &mut Vec<u8>, entry: &SegmentCatalogEntry) {
@@ -85,7 +110,6 @@ fn encode_entry(out: &mut Vec<u8>, entry: &SegmentCatalogEntry) {
     encode_block_id(out, entry.end_block);
     encode_descriptor(out, &entry.shielded);
     encode_optional_descriptor(out, entry.supplement.as_ref());
-    encode_optional_descriptor(out, entry.raw_block.as_ref());
     encode_checkpoint(out, entry.end_sequence_checkpoint);
 }
 
@@ -94,15 +118,32 @@ fn decode_entry(cursor: &mut BinaryReader<'_>) -> Result<SegmentCatalogEntry, Se
     let end_block = decode_block_id(cursor, "entry.end_block")?;
     let shielded = decode_descriptor(cursor)?;
     let supplement = decode_optional_descriptor(cursor, "entry.supplement")?;
-    let raw_block = decode_optional_descriptor(cursor, "entry.raw_block")?;
     let end_sequence_checkpoint = decode_checkpoint(cursor)?;
     Ok(SegmentCatalogEntry {
         start_height,
         end_block,
         shielded,
         supplement,
-        raw_block,
         end_sequence_checkpoint,
+    })
+}
+
+fn encode_raw_block_entry(out: &mut Vec<u8>, entry: &RawBlockSegmentCatalogEntry) {
+    out.extend_from_slice(&entry.start_height.value().to_be_bytes());
+    encode_block_id(out, entry.end_block);
+    encode_descriptor(out, &entry.raw_block);
+}
+
+fn decode_raw_block_entry(
+    cursor: &mut BinaryReader<'_>,
+) -> Result<RawBlockSegmentCatalogEntry, SegmentCatalogError> {
+    let start_height = BlockHeight::new(cursor.read_u32("raw_entry.start_height")?);
+    let end_block = decode_block_id(cursor, "raw_entry.end_block")?;
+    let raw_block = decode_descriptor(cursor)?;
+    Ok(RawBlockSegmentCatalogEntry {
+        start_height,
+        end_block,
+        raw_block,
     })
 }
 
@@ -342,6 +383,7 @@ struct CatalogJson {
     network: String,
     sealed_tip: Option<BlockIdJson>,
     entries: Vec<CatalogEntryJson>,
+    raw_block_entries: Vec<RawBlockCatalogEntryJson>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -404,8 +446,15 @@ struct CatalogEntryJson {
     end_block: BlockIdJson,
     shielded: DescriptorJson,
     supplement: Option<DescriptorJson>,
-    raw_block: Option<DescriptorJson>,
     end_sequence_checkpoint: CheckpointJson,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawBlockCatalogEntryJson {
+    start_height: u32,
+    end_block: BlockIdJson,
+    raw_block: DescriptorJson,
 }
 
 pub(super) fn encode_catalog_json(
@@ -423,12 +472,18 @@ fn encode_catalog_json_with_limit(
         .iter()
         .map(entry_to_json)
         .collect::<Vec<_>>();
+    let raw_block_entries = catalog
+        .raw_block_entries
+        .iter()
+        .map(raw_block_entry_to_json)
+        .collect::<Vec<_>>();
     let dto = CatalogJson {
         format: SEGMENT_CATALOG_JSON_FORMAT.to_owned(),
         schema_version: catalog.schema_version,
         network: encode_zinder_native_chain_name(catalog.network).to_owned(),
         sealed_tip: catalog.sealed_tip.map(block_id_to_json),
         entries,
+        raw_block_entries,
     };
     let encoded = serde_json::to_vec_pretty(&dto).map_err(|err| {
         SegmentCatalogError::InvalidFormat(format!("failed to serialize catalog JSON: {err}"))
@@ -471,11 +526,16 @@ pub(super) fn decode_catalog_json(bytes: &[u8]) -> Result<SegmentCatalog, Segmen
     for entry_dto in &dto.entries {
         entries.push(entry_from_json(entry_dto)?);
     }
+    let mut raw_block_entries = Vec::with_capacity(dto.raw_block_entries.len());
+    for raw_dto in &dto.raw_block_entries {
+        raw_block_entries.push(raw_block_entry_from_json(raw_dto)?);
+    }
     Ok(SegmentCatalog {
         schema_version: dto.schema_version,
         network,
         sealed_tip,
         entries,
+        raw_block_entries,
     })
 }
 
@@ -485,7 +545,6 @@ fn entry_to_json(entry: &SegmentCatalogEntry) -> CatalogEntryJson {
         end_block: block_id_to_json(entry.end_block),
         shielded: descriptor_to_json(&entry.shielded),
         supplement: entry.supplement.as_ref().map(descriptor_to_json),
-        raw_block: entry.raw_block.as_ref().map(descriptor_to_json),
         end_sequence_checkpoint: checkpoint_to_json(entry.end_sequence_checkpoint),
     }
 }
@@ -500,12 +559,25 @@ fn entry_from_json(dto: &CatalogEntryJson) -> Result<SegmentCatalogEntry, Segmen
             .as_ref()
             .map(descriptor_from_json)
             .transpose()?,
-        raw_block: dto
-            .raw_block
-            .as_ref()
-            .map(descriptor_from_json)
-            .transpose()?,
         end_sequence_checkpoint: checkpoint_from_json(&dto.end_sequence_checkpoint)?,
+    })
+}
+
+fn raw_block_entry_to_json(entry: &RawBlockSegmentCatalogEntry) -> RawBlockCatalogEntryJson {
+    RawBlockCatalogEntryJson {
+        start_height: entry.start_height.value(),
+        end_block: block_id_to_json(entry.end_block),
+        raw_block: descriptor_to_json(&entry.raw_block),
+    }
+}
+
+fn raw_block_entry_from_json(
+    dto: &RawBlockCatalogEntryJson,
+) -> Result<RawBlockSegmentCatalogEntry, SegmentCatalogError> {
+    Ok(RawBlockSegmentCatalogEntry {
+        start_height: BlockHeight::new(dto.start_height),
+        end_block: block_id_from_json(&dto.end_block)?,
+        raw_block: descriptor_from_json(&dto.raw_block)?,
     })
 }
 
@@ -807,7 +879,6 @@ mod tests {
             end_block: block_id,
             shielded: desc,
             supplement: None,
-            raw_block: None,
             end_sequence_checkpoint: checkpoint,
         };
         let catalog = SegmentCatalog::from_entries(Network::ZcashMainnet, vec![entry])?;
@@ -818,5 +889,105 @@ mod tests {
             Err(SegmentCatalogError::InvalidFormat(_))
         ));
         Ok(())
+    }
+
+    fn sample_legacy_v1_descriptor(
+        kind: SegmentKind,
+        block_id: BlockId,
+        prev_hash: BlockHash,
+    ) -> SegmentFileDescriptor {
+        let is_raw = kind == SegmentKind::RawBlock;
+        let payload_len = if is_raw { 32 } else { 16 };
+        let secondary_len = if is_raw { 64 } else { 0 };
+        let index_offset = 128 + payload_len + secondary_len;
+        let trailer_offset = index_offset + 80;
+        let total = trailer_offset + 32;
+        SegmentFileDescriptor {
+            kind,
+            network: Network::ZcashMainnet,
+            artifact_schema_version: if is_raw { 1 } else { 2 },
+            codec: is_raw.then_some(SegmentCodec::Zstd),
+            chunk_blocks: None,
+            start_height: BlockHeight::new(1),
+            end_block: block_id,
+            first_prev_hash: Some(prev_hash),
+            byte_len: total,
+            content_sha256: if is_raw { [0x66; 32] } else { [0x33; 32] },
+            index_sha256: if is_raw { [0x77; 32] } else { [0x44; 32] },
+            offsets: SegmentOffsets {
+                header_range: SegmentByteSpan {
+                    offset: 0,
+                    len: 128,
+                },
+                payload_range: SegmentByteSpan {
+                    offset: 128,
+                    len: payload_len,
+                },
+                secondary_table_range: is_raw.then_some(SegmentByteSpan {
+                    offset: 128 + payload_len,
+                    len: secondary_len,
+                }),
+                index_range: SegmentByteSpan {
+                    offset: index_offset,
+                    len: 80,
+                },
+                trailer_range: SegmentByteSpan {
+                    offset: trailer_offset,
+                    len: 32,
+                },
+                total_bytes: total,
+            },
+        }
+    }
+
+    #[test]
+    fn decode_catalog_binary_rejects_legacy_v1_with_and_without_raw_retention() {
+        let block_id = BlockId::new(BlockHeight::new(1), BlockHash::from_bytes([0x11; 32]));
+        let prev_hash = BlockHash::from_bytes([0x22; 32]);
+        let shielded = sample_legacy_v1_descriptor(SegmentKind::Shielded, block_id, prev_hash);
+        let raw_block = sample_legacy_v1_descriptor(SegmentKind::RawBlock, block_id, prev_hash);
+        let checkpoint = CatalogSequenceCheckpoint {
+            through: block_id,
+            retained_block_count: 1,
+            sequence_digest: CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+                CanonicalBlockFactsSequenceDigestVersion::V1,
+                1,
+                [0x55; 32],
+            ),
+            logical_replay_bytes: 64,
+        };
+
+        let encode_legacy_v1 = |raw: Option<&SegmentFileDescriptor>| {
+            let mut out = Vec::new();
+            out.extend_from_slice(CATALOG_BINARY_MAGIC);
+            out.extend_from_slice(&1_u16.to_be_bytes());
+            out.extend_from_slice(&1_u32.to_be_bytes());
+            out.extend_from_slice(&Network::ZcashMainnet.id().to_be_bytes());
+            encode_optional_block_id(&mut out, Some(block_id));
+            out.extend_from_slice(&1_u32.to_be_bytes());
+            out.extend_from_slice(&1_u32.to_be_bytes());
+            encode_block_id(&mut out, block_id);
+            encode_descriptor(&mut out, &shielded);
+            encode_optional_descriptor(&mut out, None);
+            encode_optional_descriptor(&mut out, raw);
+            encode_checkpoint(&mut out, checkpoint);
+            out
+        };
+
+        for raw in [None, Some(&raw_block)] {
+            let v1_bytes = encode_legacy_v1(raw);
+            let err = decode_catalog_binary(&v1_bytes);
+            assert!(
+                matches!(
+                    err,
+                    Err(SegmentCatalogError::UnsupportedBinaryVersion {
+                        found: 1,
+                        expected: SEGMENT_CATALOG_BINARY_FORMAT_VERSION,
+                    })
+                ),
+                "expected UnsupportedBinaryVersion for legacy v1 bytes (raw={}): {err:?}",
+                raw.is_some()
+            );
+        }
     }
 }

@@ -64,6 +64,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "canonical_writer_fence",
     "chain_epoch",
     "settled_segment_catalog",
+    "settled_raw_block_segment_catalog",
     "block_header",
     "light_client_proof",
     "live_tail_block",
@@ -192,15 +193,40 @@ pub(crate) async fn require_empty_store(
 const REQUIRED_TABLES_OPERATION: &str = "verifying pre-created postgres canonical tables";
 const REQUIRED_TABLES_SQL: &str =
     "SELECT req, to_regclass(req)::text FROM unnest($1::text[]) AS req";
+const REQUIRED_RAW_BLOCK_CATALOG_COLUMNS: &[&str] = &[
+    "start_height",
+    "end_height",
+    "end_hash",
+    "segment_blocks",
+    "raw_block_content_sha256",
+    "raw_block_file_sha256",
+    "raw_block_index_sha256",
+    "raw_block_byte_len",
+];
+const OBSOLETE_SETTLED_SEGMENT_CATALOG_COLUMNS: &[&str] = &[
+    "raw_block_content_sha256",
+    "raw_block_file_sha256",
+    "raw_block_index_sha256",
+    "raw_block_byte_len",
+];
+const TABLE_COLUMNS_SQL: &str = "SELECT attname \
+    FROM pg_catalog.pg_attribute \
+    WHERE attrelid = to_regclass($1) \
+      AND attnum > 0 \
+      AND NOT attisdropped \
+    ORDER BY attname";
 
-/// Requires every canonical table, in a transaction the caller holds, such
-/// as the snapshot that just admitted the store, so the inventory is checked
-/// after the admission and before any versioned read.
+/// Verifies the full PostgreSQL canonical table and column layout inside a
+/// transaction the caller holds:
+/// 1. Every table in [`REQUIRED_TABLES`] exists (including
+///    `settled_raw_block_segment_catalog`).
+/// 2. `settled_raw_block_segment_catalog` carries all required columns.
+/// 3. `settled_segment_catalog` does not carry the obsolete pre-split
+///    `raw_block_*` columns.
 ///
-/// `to_regclass` resolves each name against the current catalog, not the
-/// transaction's snapshot, so the inventory reports the tables as they
-/// exist when it runs.
-pub(crate) async fn verify_required_tables_present_in_txn(
+/// `to_regclass` and `pg_catalog.pg_attribute` resolve against the current
+/// catalog, so the check reflects the schema layout as it exists when it runs.
+pub(crate) async fn verify_canonical_layout_in_txn(
     txn: &Transaction<'_>,
     schema: &str,
 ) -> Result<(), PostgresStoreError> {
@@ -209,7 +235,84 @@ pub(crate) async fn verify_required_tables_present_in_txn(
         .query_typed(REQUIRED_TABLES_SQL, &[(&qualified, Type::TEXT_ARRAY)])
         .await
         .map_err(|err| PostgresStoreError::sql(REQUIRED_TABLES_OPERATION, &err))?;
-    require_listed_tables(rows, schema)
+    require_listed_tables(rows, schema)?;
+
+    let raw_catalog_table = format!("{schema}.settled_raw_block_segment_catalog");
+    let raw_column_rows = txn
+        .query_typed(TABLE_COLUMNS_SQL, &[(&raw_catalog_table, Type::TEXT)])
+        .await
+        .map_err(|err| PostgresStoreError::sql(REQUIRED_TABLES_OPERATION, &err))?;
+    let present_raw_columns: Vec<String> = raw_column_rows
+        .into_iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect();
+    let missing_raw_columns: Vec<&str> = REQUIRED_RAW_BLOCK_CATALOG_COLUMNS
+        .iter()
+        .copied()
+        .filter(|col| !present_raw_columns.iter().any(|present| present == col))
+        .collect();
+    if !missing_raw_columns.is_empty() {
+        return Err(PostgresStoreError::AdmissionRefused {
+            reason: format!(
+                "incompatible pre-split canonical layout in schema '{schema}': \
+                 table {raw_catalog_table} is missing required column(s) [{}]; \
+                 a canonical rebuild is required",
+                missing_raw_columns.join(", ")
+            ),
+        });
+    }
+
+    let settled_catalog_table = format!("{schema}.settled_segment_catalog");
+    let settled_column_rows = txn
+        .query_typed(TABLE_COLUMNS_SQL, &[(&settled_catalog_table, Type::TEXT)])
+        .await
+        .map_err(|err| PostgresStoreError::sql(REQUIRED_TABLES_OPERATION, &err))?;
+    let obsolete_columns: Vec<String> = settled_column_rows
+        .into_iter()
+        .map(|row| row.get::<_, String>(0))
+        .filter(|col| {
+            OBSOLETE_SETTLED_SEGMENT_CATALOG_COLUMNS
+                .iter()
+                .any(|obsolete| col == obsolete)
+        })
+        .collect();
+    if !obsolete_columns.is_empty() {
+        return Err(PostgresStoreError::AdmissionRefused {
+            reason: format!(
+                "incompatible pre-split canonical layout in schema '{schema}': \
+                 table {settled_catalog_table} still has obsolete pre-split raw-block column(s) [{}]; \
+                 a canonical rebuild is required",
+                obsolete_columns.join(", ")
+            ),
+        });
+    }
+
+    Ok(())
+}
+
+/// Verifies the full PostgreSQL canonical table and column layout on `pool`
+/// inside a read transaction.
+pub(crate) async fn verify_canonical_layout_with_pool(
+    pool: &PostgresClientPool,
+) -> Result<(), PostgresStoreError> {
+    let schema = validate_schema_name(pool.schema_name())?.to_owned();
+    pool.with_read_transaction(REQUIRED_TABLES_OPERATION, move |txn| {
+        Box::pin(async move {
+            verify_canonical_layout_in_txn(&txn, &schema).await?;
+            Ok((txn, ()))
+        })
+    })
+    .await
+}
+
+/// Requires every canonical table and its split catalog layout inside `txn`.
+///
+/// Checked after admission and before the first versioned read or write.
+pub(crate) async fn verify_required_tables_present_in_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+) -> Result<(), PostgresStoreError> {
+    verify_canonical_layout_in_txn(txn, schema).await
 }
 
 fn required_table_names(schema: &str) -> Vec<String> {
@@ -220,10 +323,19 @@ fn required_table_names(schema: &str) -> Vec<String> {
 }
 
 fn require_listed_tables(rows: Vec<Row>, schema: &str) -> Result<(), PostgresStoreError> {
+    let raw_catalog_qualified = format!("{schema}.settled_raw_block_segment_catalog");
     for row in rows {
         let name: String = row.get(0);
         let regclass: Option<String> = row.get(1);
         if regclass.is_none() {
+            if name == raw_catalog_qualified {
+                return Err(PostgresStoreError::AdmissionRefused {
+                    reason: format!(
+                        "incompatible pre-split canonical layout in schema '{schema}': \
+                         required table {name} is missing; a canonical rebuild is required"
+                    ),
+                });
+            }
             return Err(PostgresStoreError::AdmissionRefused {
                 reason: format!(
                     "required table {name} is missing in pre-created schema '{schema}'"
@@ -560,13 +672,20 @@ CREATE TABLE {schema}.settled_segment_catalog (
     supplement_file_sha256 BYTEA NULL,
     supplement_index_sha256 BYTEA NULL,
     supplement_byte_len INT8 NULL,
-    raw_block_content_sha256 BYTEA NULL,
-    raw_block_file_sha256 BYTEA NULL,
-    raw_block_index_sha256 BYTEA NULL,
-    raw_block_byte_len INT8 NULL,
     end_sequence_digest_version INT4 NOT NULL,
     end_sequence_block_count INT8 NOT NULL,
     end_sequence_digest BYTEA NOT NULL
+);
+
+CREATE TABLE {schema}.settled_raw_block_segment_catalog (
+    start_height INT8 PRIMARY KEY,
+    end_height INT8 NOT NULL UNIQUE,
+    end_hash BYTEA NOT NULL,
+    segment_blocks INT4 NOT NULL,
+    raw_block_content_sha256 BYTEA NOT NULL,
+    raw_block_file_sha256 BYTEA NOT NULL,
+    raw_block_index_sha256 BYTEA NOT NULL,
+    raw_block_byte_len INT8 NOT NULL
 );
 
 CREATE TABLE {schema}.block_header (

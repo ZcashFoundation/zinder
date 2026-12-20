@@ -32,14 +32,17 @@ use super::{
     rocksdb::{
         BLOCK_HASH_INDEX_COLUMN_FAMILY, BLOCK_HEADER_COLUMN_FAMILY, CHAIN_EPOCH_COLUMN_FAMILY,
         CHAIN_EVENT_COLUMN_FAMILY, LIGHT_CLIENT_PROOF_COLUMN_FAMILY, LIVE_TAIL_BLOCK_COLUMN_FAMILY,
-        LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY, SETTLED_SEGMENT_INDEX_COLUMN_FAMILY, STORE_CONTROL_KEY,
-        TRANSACTION_LOCATION_COLUMN_FAMILY, TREE_STATE_CHECKPOINT_COLUMN_FAMILY,
+        LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY, SETTLED_RAW_BLOCK_SEGMENT_INDEX_COLUMN_FAMILY,
+        SETTLED_SEGMENT_INDEX_COLUMN_FAMILY, STORE_CONTROL_KEY, TRANSACTION_LOCATION_COLUMN_FAMILY,
+        TREE_STATE_CHECKPOINT_COLUMN_FAMILY,
     },
     settled_segments::{
-        layout::{SettledSegmentIndexEntry, aligned_segment_end_height},
+        layout::{
+            SettledSegmentIndexEntry, aligned_segment_end_height, encode_raw_block_index_entry_v1,
+        },
         sealer::{
-            DEFAULT_SETTLED_SEGMENT_BLOCKS, SettledSegmentBlockInput, SettledSegmentSealer,
-            SettledSegmentSealerConfig,
+            DEFAULT_SETTLED_SEGMENT_BLOCKS, SealedSegmentBatch, SettledSegmentBlockInput,
+            SettledSegmentSealer, SettledSegmentSealerConfig,
         },
         store_access::{
             self, SegmentStoreContext, encode_live_tail_from_build_block,
@@ -240,8 +243,10 @@ impl RocksDbCanonicalStore {
         let prepared = PreparedLiveAppendCommit::new(&self, append, network_upgrade_activations)?;
         let corpus_growth = (!prepared.newly_sealed_entries.is_empty())
             .then(|| {
-                self.segment_cache
-                    .prepare_corpus_growth(&prepared.newly_sealed_entries)
+                self.segment_cache.prepare_corpus_growth(
+                    &prepared.newly_sealed_entries,
+                    &prepared.newly_sealed_raw_entries,
+                )
             })
             .transpose()?;
         let mut batch = WriteBatch::default();
@@ -276,11 +281,14 @@ impl RocksDbCanonicalStore {
         super::crash_point("canonical.live_commit.after_atomic_write");
         let mut candidate_sealed_segments = self.sealed_segments.clone();
         candidate_sealed_segments.extend(prepared.newly_sealed_entries.iter().cloned());
+        let mut candidate_sealed_raw_segments = self.sealed_raw_block_segments.clone();
+        candidate_sealed_raw_segments.extend(prepared.newly_sealed_raw_entries.iter().copied());
         let reorg_policy = self.reorg_policy();
         let ctx = SegmentStoreContext {
             db: &self.bounded_open.db,
             segment_cache: Some(&self.segment_cache),
             sealed_segments: Some(&candidate_sealed_segments),
+            sealed_raw_block_segments: Some(&candidate_sealed_raw_segments),
         };
         validate_live_commit_readback(ctx, reorg_policy, &mut self.replay_tail, &prepared)
             .map_err(
@@ -295,6 +303,7 @@ impl RocksDbCanonicalStore {
             .map(|tree| (self.ready_evidence.visible_tip, tree));
         self.announce_canonical_event_head();
         self.sealed_segments = candidate_sealed_segments;
+        self.sealed_raw_block_segments = candidate_sealed_raw_segments;
         if let Some(growth) = corpus_growth {
             store_access::sync_segments_manifest_from_db(&self.bounded_open.db, self.network())
                 .map_err(
@@ -344,6 +353,7 @@ impl RocksDbCanonicalStore {
 struct PreparedLiveAppendCommit {
     block_rows: PreparedLiveBlockRows,
     newly_sealed_entries: Vec<SettledSegmentIndexEntry>,
+    newly_sealed_raw_entries: Vec<crate::settled_raw_block_segment::RawBlockSegmentIdentity>,
     deleted_live_tail_heights: Vec<BlockHeight>,
     encoded_epoch: Vec<u8>,
     encoded_event: Vec<u8>,
@@ -421,7 +431,7 @@ impl PreparedLiveAppendCommit {
             &append.block,
             store.stored_set,
         )?;
-        let (mut block_rows, newly_sealed_entries, deleted_live_tail_heights) =
+        let (mut block_rows, newly_sealed, deleted_live_tail_heights) =
             prepare_live_rows_and_staging(
                 store,
                 append.block,
@@ -435,7 +445,8 @@ impl PreparedLiveAppendCommit {
         Ok(Self {
             history_tree,
             block_rows,
-            newly_sealed_entries,
+            newly_sealed_entries: newly_sealed.entries,
+            newly_sealed_raw_entries: newly_sealed.raw_block_entries,
             deleted_live_tail_heights,
             encoded_epoch: encode_live_chain_epoch(
                 visible_tip,
@@ -769,14 +780,7 @@ fn prepare_live_rows_and_staging(
     previous_tip_metadata: zinder_core::ChainTipMetadata,
     subtree_roots: Vec<CanonicalBuildSubtreeRoot>,
     new_settled_height: BlockHeight,
-) -> Result<
-    (
-        PreparedLiveBlockRows,
-        Vec<SettledSegmentIndexEntry>,
-        Vec<BlockHeight>,
-    ),
-    CanonicalStoreError,
-> {
+) -> Result<(PreparedLiveBlockRows, SealedSegmentBatch, Vec<BlockHeight>), CanonicalStoreError> {
     let seal_plan =
         compute_live_seal_plan(store, new_settled_height, block.facts.block_header.height)?;
     let write_live_tail_for_new_block = seal_plan
@@ -794,9 +798,9 @@ fn prepare_live_rows_and_staging(
         subtree_roots,
         write_live_tail_for_new_block,
     )?;
-    let (newly_sealed_entries, deleted_live_tail_heights) =
+    let (newly_sealed, deleted_live_tail_heights) =
         stage_newly_settled_strides(store, seal_plan, new_block_sealer_input)?;
-    Ok((block_rows, newly_sealed_entries, deleted_live_tail_heights))
+    Ok((block_rows, newly_sealed, deleted_live_tail_heights))
 }
 
 struct LiveSealPlan {
@@ -846,9 +850,9 @@ fn stage_newly_settled_strides(
     store: &RocksDbCanonicalStore,
     seal_plan: Option<LiveSealPlan>,
     mut new_block_sealer_input: Option<SettledSegmentBlockInput>,
-) -> Result<(Vec<SettledSegmentIndexEntry>, Vec<BlockHeight>), CanonicalStoreError> {
+) -> Result<(SealedSegmentBatch, Vec<BlockHeight>), CanonicalStoreError> {
     let Some(plan) = seal_plan else {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((SealedSegmentBatch::default(), Vec::new()));
     };
     let config = SettledSegmentSealerConfig::new(
         store.network(),
@@ -861,7 +865,7 @@ fn stage_newly_settled_strides(
         .map(|entry| entry.end_sequence_checkpoint);
     let mut sealer =
         SettledSegmentSealer::new(store.bounded_open.db.path(), config, prior_checkpoint)?;
-    let mut newly_sealed = Vec::new();
+    let mut newly_sealed = SealedSegmentBatch::default();
     let mut deleted_heights = Vec::new();
     for raw_height in plan.unsealed_start.value()..=plan.ceiling.value() {
         let height = BlockHeight::new(raw_height);
@@ -946,7 +950,10 @@ fn write_newly_sealed_entries_and_deletions(
     batch: &mut WriteBatch,
     prepared: &PreparedLiveAppendCommit,
 ) -> Result<(), CanonicalStoreError> {
-    if prepared.newly_sealed_entries.is_empty() && prepared.deleted_live_tail_heights.is_empty() {
+    if prepared.newly_sealed_entries.is_empty()
+        && prepared.newly_sealed_raw_entries.is_empty()
+        && prepared.deleted_live_tail_heights.is_empty()
+    {
         return Ok(());
     }
     let settled_index_cf = column_family(db, SETTLED_SEGMENT_INDEX_COLUMN_FAMILY)?;
@@ -956,6 +963,16 @@ fn write_newly_sealed_entries_and_deletions(
             encode_block_position(entry.start_height),
             entry.encode_v1()?,
         );
+    }
+    if !prepared.newly_sealed_raw_entries.is_empty() {
+        let raw_index_cf = column_family(db, SETTLED_RAW_BLOCK_SEGMENT_INDEX_COLUMN_FAMILY)?;
+        for raw_entry in &prepared.newly_sealed_raw_entries {
+            batch.put_cf(
+                &raw_index_cf,
+                encode_block_position(raw_entry.start_height),
+                encode_raw_block_index_entry_v1(raw_entry)?,
+            );
+        }
     }
     let live_tail_cf = column_family(db, LIVE_TAIL_BLOCK_COLUMN_FAMILY)?;
     let live_raw_cf = column_family(db, LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY)?;
@@ -1290,6 +1307,23 @@ fn validate_sealed_entries_and_pruned_tail_readback(
             if observed.as_deref() != Some(expected.as_slice()) {
                 return Err(CanonicalStoreError::live_commit(
                     "settled_segment_index entry differs after atomic live write",
+                ));
+            }
+        }
+    }
+    if !prepared.newly_sealed_raw_entries.is_empty() {
+        let raw_index_cf = column_family(db, SETTLED_RAW_BLOCK_SEGMENT_INDEX_COLUMN_FAMILY)?;
+        for raw_entry in &prepared.newly_sealed_raw_entries {
+            let expected = encode_raw_block_index_entry_v1(raw_entry)?;
+            let observed = db
+                .get_cf(&raw_index_cf, encode_block_position(raw_entry.start_height))
+                .map_err(|source| CanonicalStoreError::RocksDbOperation {
+                    operation: "settled_raw_block_segment_index live readback",
+                    source,
+                })?;
+            if observed.as_deref() != Some(expected.as_slice()) {
+                return Err(CanonicalStoreError::live_commit(
+                    "settled_raw_block_segment_index entry differs after atomic live write",
                 ));
             }
         }

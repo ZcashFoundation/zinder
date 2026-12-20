@@ -370,6 +370,27 @@ async fn segment_blobs(
             blobs.push((file, key, len));
         }
     }
+    let raw_catalog = client
+        .query(
+            &format!(
+                "SELECT start_height, raw_block_content_sha256, raw_block_byte_len \
+                 FROM {schema}.settled_raw_block_segment_catalog ORDER BY start_height"
+            ),
+            &[],
+        )
+        .await?;
+    for row in &raw_catalog {
+        let start: i64 = row.try_get("start_height")?;
+        let digest: &[u8] = row.try_get("raw_block_content_sha256")?;
+        let key = SegmentBlobKey::from_sha256(digest.try_into()?);
+        let len = u64::try_from(row.try_get::<_, i64>("raw_block_byte_len")?)?;
+        let file = if raw_catalog.len() == 1 {
+            "postgres-raw-block.zseg".to_owned()
+        } else {
+            format!("postgres-raw-block-{start}.zseg")
+        };
+        blobs.push((file, key, len));
+    }
     Ok(blobs)
 }
 

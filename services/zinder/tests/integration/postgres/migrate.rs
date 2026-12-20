@@ -114,6 +114,17 @@ impl Inspection {
         self.grant_reader().await
     }
 
+    /// Creates the canonical schema as its owner does, and lets the reader
+    /// inspect it.
+    async fn provision_canonical(&self) -> Result<()> {
+        let _ = zinder_postgres::upgrade_canonical_schema(
+            &self.harness.canonical_pool(),
+            zinder_core::Network::ZcashRegtest,
+        )
+        .await?;
+        self.grant_reader().await
+    }
+
     /// Creates the wallet schema as its projector does, and lets the reader
     /// inspect it.
     async fn provision_wallet(&self) -> Result<()> {
@@ -901,7 +912,7 @@ async fn status_and_plan_report_the_wallet_schema_after_the_canonical_store() ->
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_deployment_without_a_wallet_store_leaves_the_wallet_schema_alone() -> Result<()> {
     let inspection = Inspection::setup().await?;
-    inspection.provision_header(REGTEST, 1, 1).await?;
+    inspection.provision_canonical().await?;
     let text = |output: Output| -> Result<String> { Ok(String::from_utf8(succeeded(output)?)?) };
     let profiles: [(&[&str], Option<&str>); 3] = [
         (&[], Some("light-wallet")),

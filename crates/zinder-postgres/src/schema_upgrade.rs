@@ -335,6 +335,9 @@ async fn upgrade_with(
     }
     let observation = inspect_canonical_store_with_pool(&pool).await?;
     let Some(work) = pending_owner_work(store, &observation, network, steps)? else {
+        if store == UpgradedStore::Canonical {
+            crate::verify_canonical_layout_with_pool(&pool).await?;
+        }
         return Ok(SchemaUpgrade::NotNeeded);
     };
     let plan = match work {

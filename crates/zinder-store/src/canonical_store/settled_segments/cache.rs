@@ -10,7 +10,7 @@ use zinder_core::BlockHeight;
 use crate::{
     StoreRole, container_memory_budget_bytes,
     settled_raw_block_segment::{
-        SettledRawBlockSegmentError, SettledRawBlockSegmentOpenOptions,
+        RawBlockSegmentIdentity, SettledRawBlockSegmentError, SettledRawBlockSegmentOpenOptions,
         SettledRawBlockSegmentReader,
     },
     settled_segment_metrics::{
@@ -88,6 +88,14 @@ impl SharedSettledSegmentReaders {
                     .inflight
                     .values()
                     .all(|load| measured.contains(&load.pin))
+                && inner
+                    .raw_slots
+                    .iter()
+                    .all(|(_, slot)| measured.contains_raw(&slot.pin))
+                && inner
+                    .raw_inflight
+                    .values()
+                    .all(|load| measured.contains_raw(&load.pin))
             {
                 SettledSegmentReaderCache::adopt_corpus_locked(
                     &mut inner,
@@ -116,8 +124,13 @@ impl SharedSettledSegmentReaders {
         store_root: &Path,
         store_key: &[u8; 32],
         entries: &[SettledSegmentIndexEntry],
+        raw_block_entries: &[RawBlockSegmentIdentity],
     ) -> Result<Arc<SettledSegmentReaderCache>, SettledSegmentsError> {
-        let mut candidate = SettledSegmentReaderCache::with_admitted_corpus(store_root, entries)?;
+        let mut candidate = SettledSegmentReaderCache::with_admitted_corpus(
+            store_root,
+            entries,
+            raw_block_entries,
+        )?;
         self.commit(
             store_key,
             &mut candidate,
@@ -128,7 +141,7 @@ impl SharedSettledSegmentReaders {
     }
 }
 
-/// Bundle of shared authenticated readers for one settled segment stride.
+/// Bundle of shared authenticated core readers for one settled segment stride.
 #[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct CachedSettledSegmentReaders {
@@ -136,8 +149,6 @@ pub(crate) struct CachedSettledSegmentReaders {
     pub(crate) shielded: Arc<SettledShieldedSegmentReader>,
     /// Authenticated `ZSTSUP01` supplement reader when enabled for this segment.
     pub(crate) supplement: Option<Arc<SettledSupplementSegmentReader>>,
-    /// Authenticated `ZSBLKB01` raw-block reader when enabled for this segment.
-    pub(crate) raw_block: Option<Arc<SettledRawBlockSegmentReader>>,
 }
 
 #[cfg(test)]
@@ -147,7 +158,6 @@ impl fmt::Debug for CachedSettledSegmentReaders {
             .debug_struct("CachedSettledSegmentReaders")
             .field("shielded_identity", &self.shielded.identity())
             .field("has_supplement", &self.supplement.is_some())
-            .field("has_raw_block", &self.raw_block.is_some())
             .finish()
     }
 }
@@ -158,7 +168,6 @@ type CacheIdentityPin = SettledSegmentIndexEntry;
 enum LoadedModuleReader {
     Shielded(Arc<SettledShieldedSegmentReader>),
     Supplement(Arc<SettledSupplementSegmentReader>),
-    RawBlock(Arc<SettledRawBlockSegmentReader>),
 }
 
 impl LoadedModuleReader {
@@ -166,7 +175,6 @@ impl LoadedModuleReader {
         match self {
             Self::Shielded(_) => SettledSegmentKind::Shielded,
             Self::Supplement(_) => SettledSegmentKind::Supplement,
-            Self::RawBlock(_) => SettledSegmentKind::RawBlock,
         }
     }
 
@@ -174,7 +182,6 @@ impl LoadedModuleReader {
         match self {
             Self::Shielded(reader) => reader.kernel_verified(),
             Self::Supplement(reader) => reader.kernel_verified(),
-            Self::RawBlock(reader) => reader.kernel_verified(),
         }
     }
 
@@ -186,7 +193,6 @@ impl LoadedModuleReader {
         (match self {
             Self::Shielded(reader) => reader.index_heap_bytes(),
             Self::Supplement(reader) => reader.index_heap_bytes(),
-            Self::RawBlock(reader) => reader.index_heap_bytes(),
         }) as f64
     }
 }
@@ -251,7 +257,7 @@ impl CacheMetrics {
     }
 
     fn remove_slot(&self, slot: &CachedSlot, evicted: bool) {
-        for kind in SEGMENT_KINDS {
+        for kind in [SettledSegmentKind::Shielded, SettledSegmentKind::Supplement] {
             if let Some(reader) = slot.module(kind) {
                 let metrics = self.for_kind(kind);
                 metrics.open_readers.decrement(1.0);
@@ -262,6 +268,21 @@ impl CacheMetrics {
                     metrics.evictions.increment(1);
                 }
             }
+        }
+    }
+
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "Prometheus gauges use f64 and segment indexes fit within its exact integer range"
+    )]
+    fn remove_raw_slot(&self, slot: &CachedRawSlot, evicted: bool) {
+        let metrics = self.for_kind(SettledSegmentKind::RawBlock);
+        metrics.open_readers.decrement(1.0);
+        metrics
+            .index_heap_bytes
+            .decrement(slot.reader.index_heap_bytes() as f64);
+        if evicted {
+            metrics.evictions.increment(1);
         }
     }
 }
@@ -405,7 +426,6 @@ struct CachedSlot {
     pin: CacheIdentityPin,
     shielded: Option<Arc<SettledShieldedSegmentReader>>,
     supplement: Option<Arc<SettledSupplementSegmentReader>>,
-    raw_block: Option<Arc<SettledRawBlockSegmentReader>>,
 }
 
 impl CachedSlot {
@@ -424,7 +444,6 @@ impl CachedSlot {
             pin,
             shielded: None,
             supplement: None,
-            raw_block: None,
         }
     }
 
@@ -434,9 +453,7 @@ impl CachedSlot {
             SettledSegmentKind::Supplement => {
                 self.supplement.clone().map(LoadedModuleReader::Supplement)
             }
-            SettledSegmentKind::RawBlock => {
-                self.raw_block.clone().map(LoadedModuleReader::RawBlock)
-            }
+            SettledSegmentKind::RawBlock => None,
         }
     }
 
@@ -456,7 +473,41 @@ impl CachedSlot {
         match reader {
             LoadedModuleReader::Shielded(inner) => self.shielded = Some(inner),
             LoadedModuleReader::Supplement(inner) => self.supplement = Some(inner),
-            LoadedModuleReader::RawBlock(inner) => self.raw_block = Some(inner),
+        }
+    }
+}
+
+struct CachedRawSlot {
+    pin: RawBlockSegmentIdentity,
+    reader: Arc<SettledRawBlockSegmentReader>,
+}
+
+impl CachedRawSlot {
+    fn check_pin(&self, expected: &RawBlockSegmentIdentity) -> Result<(), SettledSegmentsError> {
+        if self.pin != *expected {
+            return Err(SettledSegmentsError::ChainLinkage(format!(
+                "cached raw block segment at start_height {} does not match requested identity",
+                expected.start_height.value()
+            )));
+        }
+        Ok(())
+    }
+}
+
+struct RawInflightLoad {
+    pin: RawBlockSegmentIdentity,
+    generation: u64,
+    state: Mutex<Option<Result<Arc<SettledRawBlockSegmentReader>, CachedOpenFailure>>>,
+    ready: Condvar,
+}
+
+impl RawInflightLoad {
+    const fn new(pin: RawBlockSegmentIdentity, generation: u64) -> Self {
+        Self {
+            pin,
+            generation,
+            state: Mutex::new(None),
+            ready: Condvar::new(),
         }
     }
 }
@@ -464,6 +515,8 @@ impl CachedSlot {
 struct LruReaderState {
     slots: LruCache<BlockHeight, CachedSlot>,
     inflight: HashMap<InflightKey, Arc<InflightLoad>>,
+    raw_slots: LruCache<BlockHeight, CachedRawSlot>,
+    raw_inflight: HashMap<BlockHeight, Arc<RawInflightLoad>>,
     generation: u64,
     page_cache: SettledSegmentPageCache,
 }
@@ -477,6 +530,8 @@ impl LruReaderState {
         Self {
             slots: LruCache::unbounded(),
             inflight: HashMap::new(),
+            raw_slots: LruCache::unbounded(),
+            raw_inflight: HashMap::new(),
             generation: 0,
             page_cache: SettledSegmentPageCache::default(),
         }
@@ -485,6 +540,9 @@ impl LruReaderState {
     fn clear_resident_readers(&mut self, metrics: &CacheMetrics) {
         while let Some((_, slot)) = self.slots.pop_lru() {
             metrics.remove_slot(&slot, false);
+        }
+        while let Some((_, slot)) = self.raw_slots.pop_lru() {
+            metrics.remove_raw_slot(&slot, false);
         }
     }
 }
@@ -518,8 +576,12 @@ pub(crate) struct SettledSegmentReaderCache {
 
 impl Drop for SettledSegmentReaderCache {
     fn drop(&mut self) {
-        for (_, slot) in &self.inner.get_mut().slots {
+        let state = self.inner.get_mut();
+        for (_, slot) in &state.slots {
             self.metrics.remove_slot(slot, false);
+        }
+        for (_, slot) in &state.raw_slots {
+            self.metrics.remove_raw_slot(slot, false);
         }
     }
 }
@@ -563,11 +625,9 @@ impl SupplementOpenClaim<'_> {
         drop(leader);
         match cache.execute_leader_open(entry, SettledSegmentKind::Supplement, &inflight)? {
             LoadedModuleReader::Supplement(reader) => Ok(reader),
-            LoadedModuleReader::Shielded(_) | LoadedModuleReader::RawBlock(_) => {
-                Err(SettledSegmentsError::ChainLinkage(
-                    "unexpected reader kind returned for supplement module".to_owned(),
-                ))
-            }
+            LoadedModuleReader::Shielded(_) => Err(SettledSegmentsError::ChainLinkage(
+                "unexpected reader kind returned for supplement module".to_owned(),
+            )),
         }
     }
 }
@@ -659,10 +719,12 @@ impl SettledSegmentReaderCache {
     pub(in crate::canonical_store) fn with_admitted_corpus(
         store_root: &Path,
         entries: &[SettledSegmentIndexEntry],
+        raw_block_entries: &[RawBlockSegmentIdentity],
     ) -> Result<Arc<Self>, SettledSegmentsError> {
         Self::with_corpus_budget(
             store_root,
             entries,
+            raw_block_entries,
             container_memory_budget_bytes().and_then(NonZeroU64::new),
         )
     }
@@ -670,6 +732,7 @@ impl SettledSegmentReaderCache {
     pub(in crate::canonical_store) fn with_corpus_budget(
         store_root: &Path,
         entries: &[SettledSegmentIndexEntry],
+        raw_block_entries: &[RawBlockSegmentIdentity],
         memory_budget: Option<NonZeroU64>,
     ) -> Result<Arc<Self>, SettledSegmentsError> {
         let mut cache = Self::new(
@@ -677,8 +740,12 @@ impl SettledSegmentReaderCache {
             DEFAULT_SETTLED_SEGMENT_READER_CACHE_CAPACITY,
             false,
         )?;
-        cache.inner.get_mut().page_cache =
-            SettledSegmentPageCache::measure(&cache.root_dir, entries, memory_budget)?;
+        cache.inner.get_mut().page_cache = SettledSegmentPageCache::measure(
+            &cache.root_dir,
+            entries,
+            raw_block_entries,
+            memory_budget,
+        )?;
         Ok(Arc::new(cache))
     }
 
@@ -700,9 +767,10 @@ impl SettledSegmentReaderCache {
     pub(in crate::canonical_store) fn prepare_corpus_growth(
         &self,
         entries: &[SettledSegmentIndexEntry],
+        raw_block_entries: &[RawBlockSegmentIdentity],
     ) -> Result<SettledSegmentPageCache, SettledSegmentsError> {
         let page_cache = self.inner.lock().page_cache.clone();
-        page_cache.with_new_entries(&self.root_dir, entries)
+        page_cache.with_new_entries(&self.root_dir, entries, raw_block_entries)
     }
 
     pub(in crate::canonical_store) fn admit_corpus_growth(
@@ -734,6 +802,7 @@ impl SettledSegmentReaderCache {
             inner.generation = inner.generation.wrapping_add(1);
             inner.clear_resident_readers(metrics);
             inner.inflight.clear();
+            inner.raw_inflight.clear();
         }
         changed
     }
@@ -804,11 +873,14 @@ impl SettledSegmentReaderCache {
         start_height: BlockHeight,
         kind: SettledSegmentKind,
     ) -> bool {
-        self.inner
-            .lock()
-            .slots
-            .peek(&start_height)
-            .is_some_and(|slot| slot.module(kind).is_some())
+        let guard = self.inner.lock();
+        match kind {
+            SettledSegmentKind::Shielded | SettledSegmentKind::Supplement => guard
+                .slots
+                .peek(&start_height)
+                .is_some_and(|slot| slot.module(kind).is_some()),
+            SettledSegmentKind::RawBlock => guard.raw_slots.peek(&start_height).is_some(),
+        }
     }
 
     /// Claims the open of `entry`'s supplement reader when it is neither
@@ -821,7 +893,7 @@ impl SettledSegmentReaderCache {
         entry: &'a SettledSegmentIndexEntry,
     ) -> Result<Option<SupplementOpenClaim<'a>>, SettledSegmentsError> {
         entry.validate()?;
-        if !entry.modules.supplement {
+        if !entry.has_supplement {
             return Ok(None);
         }
         let kind = SettledSegmentKind::Supplement;
@@ -888,12 +960,16 @@ impl SettledSegmentReaderCache {
     pub(crate) fn evict(&self, start_height: BlockHeight) -> bool {
         let mut guard = self.inner.lock();
         guard.generation = guard.generation.wrapping_add(1);
-        let removed = guard.slots.pop(&start_height);
-        if let Some(slot) = &removed {
+        let removed_core = guard.slots.pop(&start_height);
+        if let Some(slot) = &removed_core {
             self.metrics.remove_slot(slot, false);
         }
+        let removed_raw = guard.raw_slots.pop(&start_height);
+        if let Some(slot) = &removed_raw {
+            self.metrics.remove_raw_slot(slot, false);
+        }
         drop(guard);
-        removed.is_some()
+        removed_core.is_some() || removed_raw.is_some()
     }
 
     /// Drops all cached open readers.
@@ -913,57 +989,69 @@ impl SettledSegmentReaderCache {
     ) -> Result<Arc<SettledShieldedSegmentReader>, SettledSegmentsError> {
         match self.acquire_module(entry, SettledSegmentKind::Shielded)? {
             LoadedModuleReader::Shielded(reader) => Ok(reader),
-            LoadedModuleReader::Supplement(_) | LoadedModuleReader::RawBlock(_) => {
-                Err(SettledSegmentsError::ChainLinkage(
-                    "unexpected reader kind returned for shielded module".to_owned(),
-                ))
-            }
+            LoadedModuleReader::Supplement(_) => Err(SettledSegmentsError::ChainLinkage(
+                "unexpected reader kind returned for shielded module".to_owned(),
+            )),
         }
     }
 
     /// Lazily opens (or returns cached) ONLY the `ZSTSUP01` supplement reader
-    /// when `entry.modules.supplement` is set, returning `Ok(None)` otherwise.
+    /// when `entry.has_supplement` is set, returning `Ok(None)` otherwise.
     pub(crate) fn get_or_open_supplement(
         &self,
         entry: &SettledSegmentIndexEntry,
     ) -> Result<Option<Arc<SettledSupplementSegmentReader>>, SettledSegmentsError> {
         entry.validate()?;
-        if !entry.modules.supplement {
+        if !entry.has_supplement {
             self.verify_existing_slot_pin(entry)?;
             return Ok(None);
         }
         match self.acquire_module(entry, SettledSegmentKind::Supplement)? {
             LoadedModuleReader::Supplement(reader) => Ok(Some(reader)),
-            LoadedModuleReader::Shielded(_) | LoadedModuleReader::RawBlock(_) => {
-                Err(SettledSegmentsError::ChainLinkage(
-                    "unexpected reader kind returned for supplement module".to_owned(),
-                ))
-            }
+            LoadedModuleReader::Shielded(_) => Err(SettledSegmentsError::ChainLinkage(
+                "unexpected reader kind returned for supplement module".to_owned(),
+            )),
         }
     }
 
-    /// Lazily opens (or returns cached) ONLY the `ZSBLKB01` raw-block reader
-    /// when `entry.modules.raw_bodies` is set, returning `Ok(None)` otherwise.
+    /// Lazily opens (or returns cached) a decoupled `ZSBLKB01` raw-block reader
+    /// pinned by `raw_id`.
     pub(crate) fn get_or_open_raw_block(
         &self,
-        entry: &SettledSegmentIndexEntry,
-    ) -> Result<Option<Arc<SettledRawBlockSegmentReader>>, SettledSegmentsError> {
-        entry.validate()?;
-        if !entry.modules.raw_bodies {
-            self.verify_existing_slot_pin(entry)?;
-            return Ok(None);
-        }
-        match self.acquire_module(entry, SettledSegmentKind::RawBlock)? {
-            LoadedModuleReader::RawBlock(reader) => Ok(Some(reader)),
-            LoadedModuleReader::Shielded(_) | LoadedModuleReader::Supplement(_) => {
-                Err(SettledSegmentsError::ChainLinkage(
-                    "unexpected reader kind returned for raw_block module".to_owned(),
-                ))
+        raw_id: &RawBlockSegmentIdentity,
+    ) -> Result<Arc<SettledRawBlockSegmentReader>, SettledSegmentsError> {
+        let _ = raw_id.block_count()?;
+        let acquisition = self.lookup_or_claim_raw_miss(raw_id)?;
+        let kind_metrics = self.metrics.for_kind(SettledSegmentKind::RawBlock);
+        match acquisition {
+            RawMissAcquisition::Hit(reader) => {
+                kind_metrics.hits.increment(1);
+                Ok(reader)
+            }
+            RawMissAcquisition::Wait(inflight) => {
+                kind_metrics.misses.increment(1);
+                let mut state_guard = inflight.state.lock();
+                while state_guard.is_none() {
+                    inflight.ready.wait(&mut state_guard);
+                }
+                let outcome = match state_guard.as_ref() {
+                    Some(Ok(reader)) => Ok(Arc::clone(reader)),
+                    Some(Err(failure)) => Err(failure.to_error()),
+                    None => Err(SettledSegmentsError::ChainLinkage(
+                        "concurrent raw block segment load exited without status".to_owned(),
+                    )),
+                };
+                drop(state_guard);
+                outcome
+            }
+            RawMissAcquisition::Lead(inflight) => {
+                kind_metrics.misses.increment(1);
+                self.execute_raw_leader_open(raw_id, &inflight)
             }
         }
     }
 
-    /// Opens or returns all enabled authenticated module readers for `entry`
+    /// Opens or returns all enabled authenticated core module readers for `entry`
     /// using the lazy singleflight path per enabled module.
     #[cfg(test)]
     pub(crate) fn get_or_open(
@@ -972,22 +1060,19 @@ impl SettledSegmentReaderCache {
     ) -> Result<CachedSettledSegmentReaders, SettledSegmentsError> {
         let shielded = self.get_or_open_shielded(entry)?;
         let supplement = self.get_or_open_supplement(entry)?;
-        let raw_block = self.get_or_open_raw_block(entry)?;
         Ok(CachedSettledSegmentReaders {
             shielded,
             supplement,
-            raw_block,
         })
     }
 
-    /// Inserts already-verified readers opened during cold admission so
+    /// Inserts already-verified core readers opened during cold admission so
     /// subsequent replay validation reuses them without reopening segment files.
     pub(crate) fn insert_verified_readers(
         &self,
         entry: &SettledSegmentIndexEntry,
         shielded: Arc<SettledShieldedSegmentReader>,
         supplement: Option<Arc<SettledSupplementSegmentReader>>,
-        raw_block: Option<Arc<SettledRawBlockSegmentReader>>,
     ) -> Result<(), SettledSegmentsError> {
         entry.validate()?;
         let mut guard = self.inner.lock();
@@ -1007,16 +1092,19 @@ impl SettledSegmentReaderCache {
             )
             .map_err(|failure| failure.to_error())?;
         }
-        if let Some(raw_reader) = raw_block {
-            self.insert_module_into_slot(
-                &mut guard,
-                entry.start_height,
-                entry,
-                LoadedModuleReader::RawBlock(raw_reader),
-            )
-            .map_err(|failure| failure.to_error())?;
-        }
         Ok(())
+    }
+
+    /// Inserts an already-verified decoupled raw-block reader opened during cold admission.
+    pub(crate) fn insert_verified_raw_block_reader(
+        &self,
+        raw_id: &RawBlockSegmentIdentity,
+        raw_reader: Arc<SettledRawBlockSegmentReader>,
+    ) -> Result<(), SettledSegmentsError> {
+        let _ = raw_id.block_count()?;
+        let mut guard = self.inner.lock();
+        self.insert_raw_reader_into_slot(&mut guard, raw_id, raw_reader)
+            .map_err(|failure| failure.to_error())
     }
 
     /// A sequential background scan must not evict readers or promote a
@@ -1186,6 +1274,138 @@ impl SettledSegmentReaderCache {
         Ok(reader)
     }
 
+    fn lookup_or_claim_raw_miss(
+        &self,
+        raw_id: &RawBlockSegmentIdentity,
+    ) -> Result<RawMissAcquisition, SettledSegmentsError> {
+        let start_height = raw_id.start_height;
+        let mut guard = self.inner.lock();
+        if let Some(slot) = guard.raw_slots.peek(&start_height) {
+            slot.check_pin(raw_id)?;
+            let reader = Arc::clone(&slot.reader);
+            guard.raw_slots.promote(&start_height);
+            return Ok(RawMissAcquisition::Hit(reader));
+        }
+        if let Some(existing) = guard.raw_inflight.get(&start_height) {
+            if existing.pin != *raw_id {
+                drop(guard);
+                return Err(SettledSegmentsError::ChainLinkage(format!(
+                    "inflight raw block segment at start_height {} does not match requested identity",
+                    start_height.value()
+                )));
+            }
+            return Ok(RawMissAcquisition::Wait(Arc::clone(existing)));
+        }
+        let inflight = Arc::new(RawInflightLoad::new(*raw_id, guard.generation));
+        guard
+            .raw_inflight
+            .insert(start_height, Arc::clone(&inflight));
+        drop(guard);
+        Ok(RawMissAcquisition::Lead(inflight))
+    }
+
+    fn execute_raw_leader_open(
+        &self,
+        raw_id: &RawBlockSegmentIdentity,
+        inflight: &Arc<RawInflightLoad>,
+    ) -> Result<Arc<SettledRawBlockSegmentReader>, SettledSegmentsError> {
+        let mut leader_guard = RawInflightLeaderGuard {
+            cache: self,
+            start_height: raw_id.start_height,
+            inflight: Arc::clone(inflight),
+            active: true,
+        };
+        #[cfg(test)]
+        {
+            self.record_test_open(SettledSegmentKind::RawBlock);
+            let open_hook = self.test_hooks.on_disk_open.lock().clone();
+            if let Some(hook) = open_hook {
+                hook(SettledSegmentKind::RawBlock);
+            }
+        }
+        let open_started = std::time::Instant::now();
+        let loaded =
+            open_raw_block_module(self, raw_id).map_err(|err| CachedOpenFailure::from_error(&err));
+        let final_result = self.commit_raw_leader_outcome(raw_id, inflight, loaded);
+        if let Ok(reader) = &final_result {
+            self.metrics
+                .for_kind(SettledSegmentKind::RawBlock)
+                .record_open(reader.kernel_verified(), open_started.elapsed());
+        }
+        let mut state_guard = inflight.state.lock();
+        *state_guard = Some(final_result.clone());
+        drop(state_guard);
+        inflight.ready.notify_all();
+        leader_guard.active = false;
+        final_result.map_err(|failure| failure.to_error())
+    }
+
+    fn commit_raw_leader_outcome(
+        &self,
+        raw_id: &RawBlockSegmentIdentity,
+        inflight: &Arc<RawInflightLoad>,
+        loaded: Result<Arc<SettledRawBlockSegmentReader>, CachedOpenFailure>,
+    ) -> Result<Arc<SettledRawBlockSegmentReader>, CachedOpenFailure> {
+        let mut guard = self.inner.lock();
+        if guard
+            .raw_inflight
+            .get(&raw_id.start_height)
+            .is_some_and(|existing| Arc::ptr_eq(existing, inflight))
+        {
+            guard.raw_inflight.remove(&raw_id.start_height);
+        }
+        let reader = loaded?;
+        if guard.generation == inflight.generation {
+            self.insert_raw_reader_into_slot(&mut guard, raw_id, Arc::clone(&reader))?;
+        }
+        drop(guard);
+        Ok(reader)
+    }
+
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "Prometheus gauges use f64 and segment indexes fit within its exact integer range"
+    )]
+    fn insert_raw_reader_into_slot(
+        &self,
+        guard: &mut LruReaderState,
+        raw_id: &RawBlockSegmentIdentity,
+        reader: Arc<SettledRawBlockSegmentReader>,
+    ) -> Result<(), CachedOpenFailure> {
+        let metrics = self.metrics.for_kind(SettledSegmentKind::RawBlock);
+        if let Some(existing) = guard.raw_slots.get_mut(&raw_id.start_height) {
+            if existing.pin != *raw_id {
+                return Err(CachedOpenFailure::ChainLinkage(format!(
+                    "cached raw block segment at start_height {} changed identity concurrently",
+                    raw_id.start_height.value()
+                )));
+            }
+            let prior_bytes = existing.reader.index_heap_bytes() as f64;
+            let next_bytes = reader.index_heap_bytes() as f64;
+            metrics.index_heap_bytes.increment(next_bytes - prior_bytes);
+            existing.reader = reader;
+            return Ok(());
+        }
+        while guard.raw_slots.len() >= self.max_open_segments {
+            let Some((_, slot)) = guard.raw_slots.pop_lru() else {
+                break;
+            };
+            self.metrics.remove_raw_slot(&slot, true);
+        }
+        metrics.open_readers.increment(1.0);
+        metrics
+            .index_heap_bytes
+            .increment(reader.index_heap_bytes() as f64);
+        let _ = guard.raw_slots.put(
+            raw_id.start_height,
+            CachedRawSlot {
+                pin: *raw_id,
+                reader,
+            },
+        );
+        Ok(())
+    }
+
     fn insert_module_into_slot(
         &self,
         guard: &mut LruReaderState,
@@ -1290,23 +1510,74 @@ fn open_single_module(
                 )?,
             )))
         }
-        SettledSegmentKind::RawBlock => {
-            let raw_id = entry.raw_block_identity.as_ref().ok_or_else(|| {
-                SettledSegmentsError::InvalidFormat(
-                    "raw_block_identity missing for active raw_bodies module".to_owned(),
-                )
-            })?;
-            Ok(LoadedModuleReader::RawBlock(Arc::new(
-                SettledRawBlockSegmentReader::open_file_with_scan_policy(
-                    file,
-                    raw_id,
-                    SettledRawBlockSegmentOpenOptions {
-                        require_fs_verity,
-                        verify_full_payload: false,
-                    },
-                    constrained,
-                )?,
-            )))
+        SettledSegmentKind::RawBlock => Err(SettledSegmentsError::ChainLinkage(
+            "raw_block segments must be opened via get_or_open_raw_block".to_owned(),
+        )),
+    }
+}
+
+enum RawMissAcquisition {
+    Hit(Arc<SettledRawBlockSegmentReader>),
+    Wait(Arc<RawInflightLoad>),
+    Lead(Arc<RawInflightLoad>),
+}
+
+struct RawInflightLeaderGuard<'a> {
+    cache: &'a SettledSegmentReaderCache,
+    start_height: BlockHeight,
+    inflight: Arc<RawInflightLoad>,
+    active: bool,
+}
+
+impl Drop for RawInflightLeaderGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut guard = self.cache.inner.lock();
+        if guard
+            .raw_inflight
+            .get(&self.start_height)
+            .is_some_and(|existing| Arc::ptr_eq(existing, &self.inflight))
+        {
+            guard.raw_inflight.remove(&self.start_height);
+        }
+        drop(guard);
+
+        let mut state_guard = self.inflight.state.lock();
+        if state_guard.is_none() {
+            *state_guard = Some(Err(CachedOpenFailure::ChainLinkage(
+                "concurrent raw block segment open cancelled before completion".to_owned(),
+            )));
+            drop(state_guard);
+            self.inflight.ready.notify_all();
+        } else {
+            drop(state_guard);
         }
     }
+}
+
+fn open_raw_block_module(
+    cache: &SettledSegmentReaderCache,
+    raw_id: &RawBlockSegmentIdentity,
+) -> Result<Arc<SettledRawBlockSegmentReader>, SettledSegmentsError> {
+    let segments_dir = cache.root_dir.open_child_dir_existing(SEGMENTS_DIR_NAME)?;
+    let filename = format_segment_filename(
+        SettledSegmentKind::RawBlock,
+        raw_id.start_height,
+        raw_id.end_block.height,
+    )?;
+    let file = segments_dir
+        .open_child_dir_existing(SettledSegmentKind::RawBlock.subdir_name())?
+        .open_regular_file_nofollow(&filename)?;
+    let reader = SettledRawBlockSegmentReader::open_file_with_scan_policy(
+        file,
+        raw_id,
+        SettledRawBlockSegmentOpenOptions {
+            require_fs_verity: cache.require_fs_verity,
+            verify_full_payload: false,
+        },
+        cache.constrained(),
+    )?;
+    Ok(Arc::new(reader))
 }

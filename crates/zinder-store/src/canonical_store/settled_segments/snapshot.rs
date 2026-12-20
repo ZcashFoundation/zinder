@@ -23,7 +23,9 @@ use zinder_proto::compat::lightwalletd;
 
 use crate::{
     HeightOrder, segment_verity,
-    settled_raw_block_segment::{SettledRawBlockSegmentOpenOptions, SettledRawBlockSegmentReader},
+    settled_raw_block_segment::{
+        RawBlockSegmentIdentity, SettledRawBlockSegmentOpenOptions, SettledRawBlockSegmentReader,
+    },
     settled_shielded_segment::{SettledShieldedSegmentOpenOptions, SettledShieldedSegmentReader},
     settled_supplement_segment::{
         SettledSupplementSegmentOpenOptions, SettledSupplementSegmentReader,
@@ -39,7 +41,7 @@ use super::{
         CanonicalSegmentsManifest, SEGMENTS_DIR_NAME, SEGMENTS_STAGING_DIR_NAME,
         SettledSegmentIndexEntry, SettledSegmentKind, format_segment_filename,
         read_segments_manifest, segment_file_path, validate_contiguous_index_entries,
-        write_segments_manifest_atomic_in_dir,
+        validate_contiguous_raw_block_entries, write_segments_manifest_atomic_in_dir,
     },
     verification_record::{SegmentScanPlan, StrideFileStamps, StridePayloads, StrideVerification},
 };
@@ -50,17 +52,20 @@ const MAX_VERIFY_WORKERS: usize = 8;
 
 /// Hard-links (or copies with SHA-256 and fs-verity protection on `EXDEV`) pinned segments.
 ///
-/// Only the pinned segment files enumerated by `entries` are linked or copied (ignoring newer
-/// unpinned segments in `source_root`), then `segments-manifest.json` is written atomically.
+/// Only the pinned segment files enumerated by `entries` and `raw_block_entries` are linked
+/// or copied (ignoring newer unpinned segments in `source_root`), then `segments-manifest.json`
+/// is written atomically.
 pub(crate) fn snapshot_pinned_segments(
     source_root: &Path,
     target_root: &Path,
     entries: &[SettledSegmentIndexEntry],
+    raw_block_entries: &[RawBlockSegmentIdentity],
 ) -> Result<CanonicalSegmentsManifest, SettledSegmentsError> {
     snapshot_pinned_segments_internal::<fn(&Path, &Path) -> io::Result<()>>(
         source_root,
         target_root,
         entries,
+        raw_block_entries,
         None,
     )
 }
@@ -71,18 +76,26 @@ pub(crate) fn snapshot_pinned_segments_with_linker<F>(
     source_root: &Path,
     target_root: &Path,
     entries: &[SettledSegmentIndexEntry],
+    raw_block_entries: &[RawBlockSegmentIdentity],
     mut link_fn: F,
 ) -> Result<CanonicalSegmentsManifest, SettledSegmentsError>
 where
     F: FnMut(&Path, &Path) -> io::Result<()>,
 {
-    snapshot_pinned_segments_internal(source_root, target_root, entries, Some(&mut link_fn))
+    snapshot_pinned_segments_internal(
+        source_root,
+        target_root,
+        entries,
+        raw_block_entries,
+        Some(&mut link_fn),
+    )
 }
 
 fn snapshot_pinned_segments_internal<F>(
     source_root: &Path,
     target_root: &Path,
     entries: &[SettledSegmentIndexEntry],
+    raw_block_entries: &[RawBlockSegmentIdentity],
     link_override: Option<&mut F>,
 ) -> Result<CanonicalSegmentsManifest, SettledSegmentsError>
 where
@@ -90,6 +103,11 @@ where
 {
     let source_root_dir = VerifiedDir::open_existing(source_root, &[])?;
     let network = resolve_snapshot_network(source_root, entries)?;
+    let _ = validate_contiguous_raw_block_entries(
+        raw_block_entries,
+        entries.first().map(|entry| entry.start_height),
+        entries.last().map(|entry| entry.end_block),
+    )?;
     let target_root_dir = VerifiedDir::create_or_open(target_root, &[])?;
 
     if !entries.is_empty() {
@@ -101,31 +119,41 @@ where
                 target_dir: &target_root_dir,
             },
             entries,
+            raw_block_entries,
             link_override,
         )?;
         for entry in entries {
             snapshot_single_entry(&mut ctx, entry)?;
         }
+        for raw_id in raw_block_entries {
+            snapshot_single_raw_entry(&mut ctx, raw_id)?;
+        }
         sync_snapshot_target_dirs(&mut ctx, entries)?;
     }
 
-    let manifest = CanonicalSegmentsManifest::from_entries(network, entries.to_vec())?;
+    let manifest = CanonicalSegmentsManifest::from_entries_with_raw_blocks(
+        network,
+        entries.to_vec(),
+        raw_block_entries.to_vec(),
+    )?;
     write_segments_manifest_atomic_in_dir(&target_root_dir, &manifest)?;
     Ok(manifest)
 }
 
-/// Opens and authenticates every pinned segment file referenced by `entries`
-/// in parallel across workers against its committed hashes, consecutive-stride
-/// parent linkage, and optional `fs-verity`.
+/// Opens and authenticates every pinned segment file in parallel across workers.
+///
+/// Checks committed hashes, consecutive-stride parent linkage, and optional `fs-verity`
+/// for both `entries` and `raw_block_entries`.
 #[cfg(test)]
 pub(crate) fn verify_pinned_segments(
     store_root: &Path,
     entries: &[SettledSegmentIndexEntry],
+    raw_block_entries: &[RawBlockSegmentIdentity],
     require_fs_verity: bool,
 ) -> Result<(), SettledSegmentsError> {
     verify_pinned_segments_internal(
         &VerifiedDir::open_existing(store_root, &[])?,
-        entries,
+        (entries, raw_block_entries),
         require_fs_verity,
         None,
         &SegmentScanPlan::scan_all(),
@@ -134,14 +162,17 @@ pub(crate) fn verify_pinned_segments(
 }
 
 /// Opens, authenticates, and populates `cache` with every verified reader opened
-/// for `entries` so subsequent cold replay avoids reopening segment files.
+/// for `entries` and `raw_block_entries` so subsequent cold replay avoids reopening
+/// segment files.
 pub(crate) fn verify_pinned_segments_into_cache(
     entries: &[SettledSegmentIndexEntry],
+    raw_block_entries: &[RawBlockSegmentIdentity],
     require_fs_verity: bool,
     cache: &SettledSegmentReaderCache,
 ) -> Result<(), SettledSegmentsError> {
     verify_pinned_segments_into_cache_with_plan(
         entries,
+        raw_block_entries,
         require_fs_verity,
         cache,
         &SegmentScanPlan::scan_all(),
@@ -152,20 +183,16 @@ pub(crate) fn verify_pinned_segments_into_cache(
 /// Like [`verify_pinned_segments_into_cache`], but streams the payloads of
 /// only the strides `plan` selects, and reports how it verified each entry,
 /// in entry order.
-///
-/// Every other check runs for every stride: header, index, and pin
-/// authentication, block hashes, boundary blocks, and stride and module
-/// linkage. A stride whose payloads it defers still gets the raw-block
-/// cross-check against its supplement.
 pub(super) fn verify_pinned_segments_into_cache_with_plan(
     entries: &[SettledSegmentIndexEntry],
+    raw_block_entries: &[RawBlockSegmentIdentity],
     require_fs_verity: bool,
     cache: &SettledSegmentReaderCache,
     plan: &SegmentScanPlan,
 ) -> Result<Vec<StrideVerification>, SettledSegmentsError> {
     verify_pinned_segments_internal(
         cache.root_dir(),
-        entries,
+        (entries, raw_block_entries),
         require_fs_verity,
         Some(cache),
         plan,
@@ -174,17 +201,27 @@ pub(super) fn verify_pinned_segments_into_cache_with_plan(
 
 fn verify_pinned_segments_internal(
     root_dir: &VerifiedDir,
-    entries: &[SettledSegmentIndexEntry],
+    segments: (&[SettledSegmentIndexEntry], &[RawBlockSegmentIdentity]),
     require_fs_verity: bool,
     cache: Option<&SettledSegmentReaderCache>,
     plan: &SegmentScanPlan,
 ) -> Result<Vec<StrideVerification>, SettledSegmentsError> {
+    let (entries, raw_block_entries) = segments;
     validate_contiguous_index_entries(entries)?;
+    let _ = validate_contiguous_raw_block_entries(
+        raw_block_entries,
+        entries.first().map(|entry| entry.start_height),
+        entries.last().map(|entry| entry.end_block),
+    )?;
     if entries.is_empty() {
         return Ok(Vec::new());
     }
+    let dirs = open_verification_dirs(root_dir, entries.iter(), !raw_block_entries.is_empty())?;
+    if !raw_block_entries.is_empty() {
+        verify_pinned_raw_block_entries(&dirs, raw_block_entries, require_fs_verity, cache, true)?;
+    }
     let verifier = StrideVerifier {
-        dirs: open_verification_dirs(root_dir, entries.iter())?,
+        dirs,
         require_fs_verity,
         cache,
     };
@@ -212,7 +249,6 @@ fn verify_pinned_segments_internal(
 enum VerificationPass<'a> {
     Admission(&'a SegmentScanPlan),
     Deferred {
-        cross_checked: &'a StrideFileStamps,
         pace: &'a mut dyn FnMut(u64) -> ControlFlow<()>,
     },
 }
@@ -228,8 +264,11 @@ impl<'a> StrideVerifier<'a> {
         strides: &[DeferredStride],
         cache: &'a SettledSegmentReaderCache,
     ) -> Result<Self, SettledSegmentsError> {
-        let dirs =
-            open_verification_dirs(cache.root_dir(), strides.iter().map(|stride| &stride.entry))?;
+        let dirs = open_verification_dirs(
+            cache.root_dir(),
+            strides.iter().map(|stride| &stride.entry),
+            false,
+        )?;
         Ok(Self {
             dirs,
             require_fs_verity: false,
@@ -246,10 +285,7 @@ impl<'a> StrideVerifier<'a> {
             self,
             &stride.entry,
             stride.expected_prev_hash,
-            VerificationPass::Deferred {
-                cross_checked: &stride.stamps,
-                pace,
-            },
+            VerificationPass::Deferred { pace },
         )
         .map(|outcome| outcome.stamps)
     }
@@ -328,7 +364,12 @@ pub(crate) fn verify_pinned_manifest_and_segments(
     require_fs_verity: bool,
 ) -> Result<CanonicalSegmentsManifest, SettledSegmentsError> {
     let manifest = read_segments_manifest(store_root)?;
-    verify_pinned_segments(store_root, &manifest.entries, require_fs_verity)?;
+    verify_pinned_segments(
+        store_root,
+        &manifest.entries,
+        &manifest.raw_block_entries,
+        require_fs_verity,
+    )?;
     Ok(manifest)
 }
 
@@ -386,14 +427,15 @@ struct SnapshotRoots<'a> {
 fn build_snapshot_context<'a, F>(
     roots: SnapshotRoots<'a>,
     entries: &[SettledSegmentIndexEntry],
+    raw_block_entries: &[RawBlockSegmentIdentity],
     link_override: Option<&'a mut F>,
 ) -> Result<SnapshotContext<'a, F>, SettledSegmentsError> {
     let source_root = roots.source_path;
     let target_root = roots.target_path;
     let source_root_dir = roots.source_dir;
     let target_root_dir = roots.target_dir;
-    let need_sup = entries.iter().any(|entry| entry.modules.supplement);
-    let need_raw = entries.iter().any(|entry| entry.modules.raw_bodies);
+    let need_sup = entries.iter().any(|entry| entry.has_supplement);
+    let need_raw = !raw_block_entries.is_empty();
 
     let source_segments = source_root_dir.open_child_dir_existing(SEGMENTS_DIR_NAME)?;
     let source_shielded =
@@ -441,10 +483,10 @@ fn build_snapshot_context<'a, F>(
 fn open_verification_dirs<'a>(
     root_dir: &VerifiedDir,
     mut entries: impl Iterator<Item = &'a SettledSegmentIndexEntry> + Clone,
+    need_raw: bool,
 ) -> Result<VerificationDirs, SettledSegmentsError> {
     let segments_dir = root_dir.open_child_dir_existing(SEGMENTS_DIR_NAME)?;
-    let need_sup = entries.clone().any(|entry| entry.modules.supplement);
-    let need_raw = entries.any(|entry| entry.modules.raw_bodies);
+    let need_sup = entries.any(|entry| entry.has_supplement);
     let shielded =
         segments_dir.open_child_dir_existing(SettledSegmentKind::Shielded.subdir_name())?;
     let supplement = need_sup
@@ -542,34 +584,55 @@ where
         )?;
     }
 
-    if let (Some(src_raw_dir), Some(dst_raw_dir), Some(raw_id)) = (
-        ctx.source_raw_block
-            .as_ref()
-            .map(VerifiedDir::try_clone)
-            .transpose()?,
-        ctx.target_raw_block
-            .as_ref()
-            .map(VerifiedDir::try_clone)
-            .transpose()?,
-        entry.raw_block_identity,
-    ) {
-        let raw_name = format_segment_filename(SettledSegmentKind::RawBlock, start, end)?;
-        verify_source_raw_block(&src_raw_dir, &raw_name, &raw_id, false)?;
-        place_segment_file(
-            ctx,
-            PinnedFileSpec {
-                kind: SettledSegmentKind::RawBlock,
-                filename: &raw_name,
-                src_dir: &src_raw_dir,
-                dst_dir: &dst_raw_dir,
-                expected_sha256: raw_id.sha256,
-                expected_fs_verity: raw_id.fs_verity_sha256,
-                start_height: start,
-                end_height: end,
-            },
-            |dir, name| verify_source_raw_block(dir, name, &raw_id, false),
-        )?;
-    }
+    Ok(())
+}
+
+fn snapshot_single_raw_entry<F>(
+    ctx: &mut SnapshotContext<'_, F>,
+    raw_id: &RawBlockSegmentIdentity,
+) -> Result<(), SettledSegmentsError>
+where
+    F: FnMut(&Path, &Path) -> io::Result<()>,
+{
+    let _ = raw_id.block_count()?;
+    let start = raw_id.start_height;
+    let end = raw_id.end_block.height;
+    let Some(src_raw_dir) = ctx
+        .source_raw_block
+        .as_ref()
+        .map(VerifiedDir::try_clone)
+        .transpose()?
+    else {
+        return Err(SettledSegmentsError::InvalidLayout(
+            "source raw_block directory missing while snapshotting raw block entry".to_owned(),
+        ));
+    };
+    let Some(dst_raw_dir) = ctx
+        .target_raw_block
+        .as_ref()
+        .map(VerifiedDir::try_clone)
+        .transpose()?
+    else {
+        return Err(SettledSegmentsError::InvalidLayout(
+            "target raw_block directory missing while snapshotting raw block entry".to_owned(),
+        ));
+    };
+    let raw_name = format_segment_filename(SettledSegmentKind::RawBlock, start, end)?;
+    verify_source_raw_block(&src_raw_dir, &raw_name, raw_id, false)?;
+    place_segment_file(
+        ctx,
+        PinnedFileSpec {
+            kind: SettledSegmentKind::RawBlock,
+            filename: &raw_name,
+            src_dir: &src_raw_dir,
+            dst_dir: &dst_raw_dir,
+            expected_sha256: raw_id.sha256,
+            expected_fs_verity: raw_id.fs_verity_sha256,
+            start_height: start,
+            end_height: end,
+        },
+        |dir, name| verify_source_raw_block(dir, name, raw_id, false),
+    )?;
     Ok(())
 }
 
@@ -739,8 +802,6 @@ struct ShieldedEntryContext<'a> {
     last_shielded: Option<&'a AuthenticatedShieldedBoundary>,
     /// Whether this admission streams the stride's payloads.
     scan_payloads: bool,
-    /// Whether it cross-checks every supplement chunk against the raw blocks.
-    cross_check: bool,
 }
 
 fn verify_single_entry_files(
@@ -758,20 +819,17 @@ fn verify_single_entry_files(
             .is_some_and(SettledSegmentReaderCache::constrained),
     )?;
     let shielded_reader = &readers.shielded;
-    let (payloads, cross_check) = match &mut pass {
+    let payloads = match &mut pass {
         VerificationPass::Admission(plan) => {
             let payloads = plan.payload_scan(entry, &stamps, readers.kernel_verified());
             if payloads == StridePayloads::Streamed {
                 shielded_reader.verify_full_payload()?;
             }
-            (payloads, !matches!(payloads, StridePayloads::Recorded(_)))
+            payloads
         }
-        VerificationPass::Deferred {
-            cross_checked,
-            pace,
-        } => {
+        VerificationPass::Deferred { pace, .. } => {
             shielded_reader.verify_full_payload_paced(pace)?;
-            (StridePayloads::Streamed, !cross_checked.same_files(&stamps))
+            StridePayloads::Streamed
         }
     };
     let first_prev_hash = shielded_reader.first_previous_block_hash()?;
@@ -791,20 +849,15 @@ fn verify_single_entry_files(
         first_shielded: &first_shielded,
         last_shielded: last_shielded.as_ref(),
         scan_payloads: payloads == StridePayloads::Streamed,
-        cross_check,
     };
     if let (Some(sup_reader), Some(sup_id)) = (&readers.supplement, &entry.supplement_identity) {
         verify_supplement_linkage(&ctx, sup_reader, sup_id)?;
-    }
-    if let (Some(raw_reader), Some(raw_id)) = (&readers.raw_block, &entry.raw_block_identity) {
-        verify_raw_block_linkage(&ctx, raw_reader, raw_id, readers.supplement.as_ref())?;
     }
 
     if let Some(target_cache) = verifier.cache {
         let EntryReaders {
             mut shielded,
             supplement,
-            raw_block,
         } = readers;
         // A deferred stride's reads keep the first-read payload digest and
         // cannot skip slabs on unvalidated rows until the background scan
@@ -819,7 +872,6 @@ fn verify_single_entry_files(
                 entry,
                 Arc::new(shielded),
                 supplement.map(Arc::new),
-                raw_block.map(Arc::new),
             )?,
             VerificationPass::Deferred { .. } => {
                 target_cache.refresh_resident_shielded(entry, shielded)?;
@@ -834,11 +886,10 @@ fn verify_single_entry_files(
     Ok(StrideVerification { stamps, payloads })
 }
 
-/// The opened readers of one stride, before any payload or linkage check.
+/// The opened readers of one core stride, before any payload or linkage check.
 struct EntryReaders {
     shielded: SettledShieldedSegmentReader,
     supplement: Option<SettledSupplementSegmentReader>,
-    raw_block: Option<SettledRawBlockSegmentReader>,
 }
 
 impl EntryReaders {
@@ -849,14 +900,10 @@ impl EntryReaders {
                 .supplement
                 .as_ref()
                 .is_none_or(SettledSupplementSegmentReader::kernel_verified)
-            && self
-                .raw_block
-                .as_ref()
-                .is_none_or(SettledRawBlockSegmentReader::kernel_verified)
     }
 }
 
-/// Opens the readers of `entry` over `files`, returning them with the files'
+/// Opens the core readers of `entry` over `files`, returning them with the files'
 /// stamps.
 fn open_entry_readers(
     entry: &SettledSegmentIndexEntry,
@@ -887,39 +934,23 @@ fn open_entry_readers(
         }
         _ => None,
     };
-    let raw_block = match (files.raw_block, entry.raw_block_identity.as_ref()) {
-        (Some(file), Some(identity)) => {
-            Some(SettledRawBlockSegmentReader::open_file_with_scan_policy(
-                file,
-                identity,
-                SettledRawBlockSegmentOpenOptions {
-                    require_fs_verity,
-                    verify_full_payload: false,
-                },
-                constrained,
-            )?)
-        }
-        _ => None,
-    };
     Ok((
         EntryReaders {
             shielded,
             supplement,
-            raw_block,
         },
         files.stamps,
     ))
 }
 
-/// The opened files of one stride and their stamps.
+/// The opened core files of one stride and their stamps.
 struct EntryFiles {
     shielded: File,
     supplement: Option<File>,
-    raw_block: Option<File>,
     stamps: StrideFileStamps,
 }
 
-/// Opens every file of `entry`, stamped from the opened descriptors so the
+/// Opens every core file of `entry`, stamped from the opened descriptors so the
 /// stamps describe exactly the files admission reads.
 fn open_entry_files(
     dirs: &VerificationDirs,
@@ -945,22 +976,64 @@ fn open_entry_files(
         entry.supplement_identity.is_some(),
         SettledSegmentKind::Supplement,
     )?;
-    let raw_block = open(
-        dirs.raw_block.as_ref(),
-        entry.raw_block_identity.is_some(),
-        SettledSegmentKind::RawBlock,
-    )?;
-    let stamps = StrideFileStamps::of(
-        std::iter::once(&shielded)
-            .chain(supplement.as_ref())
-            .chain(raw_block.as_ref()),
-    );
+    let stamps = StrideFileStamps::of(std::iter::once(&shielded).chain(supplement.as_ref()));
     Ok(EntryFiles {
         shielded,
         supplement,
-        raw_block,
         stamps,
     })
+}
+
+fn verify_pinned_raw_block_entries(
+    dirs: &VerificationDirs,
+    raw_block_entries: &[RawBlockSegmentIdentity],
+    require_fs_verity: bool,
+    cache: Option<&SettledSegmentReaderCache>,
+    scan_payloads: bool,
+) -> Result<(), SettledSegmentsError> {
+    let raw_dir = dirs.raw_block.as_ref().ok_or_else(|| {
+        SettledSegmentsError::InvalidLayout(
+            "raw_block directory missing while verifying decoupled raw block segments".to_owned(),
+        )
+    })?;
+    let constrained = cache.is_some_and(SettledSegmentReaderCache::constrained);
+    let mut prev_end_hash: Option<BlockHash> = None;
+    for raw_id in raw_block_entries {
+        let filename = format_segment_filename(
+            SettledSegmentKind::RawBlock,
+            raw_id.start_height,
+            raw_id.end_block.height,
+        )?;
+        let file = raw_dir.open_regular_file_nofollow(&filename)?;
+        let reader = SettledRawBlockSegmentReader::open_file_with_scan_policy(
+            file,
+            raw_id,
+            SettledRawBlockSegmentOpenOptions {
+                require_fs_verity,
+                verify_full_payload: false,
+            },
+            constrained,
+        )?;
+        if scan_payloads && !reader.kernel_verified() {
+            reader.verify_full_payload()?;
+        }
+        if let Some(expected_prev) = prev_end_hash
+            && reader.first_previous_block_hash()? != expected_prev
+        {
+            return Err(SettledSegmentsError::ChainLinkage(format!(
+                "ZSBLKB01 segment {}..={} first_previous_block_hash disagrees with prior segment end",
+                raw_id.start_height.value(),
+                raw_id.end_block.height.value()
+            )));
+        }
+        let raw_rows = reader.read_all_row_hashes_and_digests()?;
+        verify_raw_boundary_digests(&reader, raw_id, &raw_rows)?;
+        if let Some(target_cache) = cache {
+            target_cache.insert_verified_raw_block_reader(raw_id, Arc::new(reader))?;
+        }
+        prev_end_hash = Some(raw_id.end_block.hash);
+    }
+    Ok(())
 }
 
 fn check_stride_first_linkage(
@@ -1100,54 +1173,6 @@ fn verify_supplement_linkage(
     Ok(())
 }
 
-fn verify_raw_block_linkage(
-    ctx: &ShieldedEntryContext<'_>,
-    raw_reader: &SettledRawBlockSegmentReader,
-    raw_id: &crate::settled_raw_block_segment::RawBlockSegmentIdentity,
-    sup_reader: Option<&SettledSupplementSegmentReader>,
-) -> Result<(), SettledSegmentsError> {
-    if ctx.scan_payloads && !raw_reader.kernel_verified() {
-        raw_reader.verify_full_payload()?;
-    }
-    if raw_reader.first_previous_block_hash()? != ctx.first_prev_hash {
-        return Err(SettledSegmentsError::ChainLinkage(format!(
-            "ZSBLKB01 first_previous_block_hash at {}..={} disagrees with ZSHRNG01",
-            raw_id.start_height.value(),
-            raw_id.end_block.height.value()
-        )));
-    }
-    let raw_rows = raw_reader.read_all_row_hashes_and_digests()?;
-    if raw_rows.len() != ctx.shielded_hashes.len() {
-        return Err(SettledSegmentsError::ChainLinkage(
-            "ZSBLKB01 block count disagrees with ZSHRNG01".to_owned(),
-        ));
-    }
-    for (idx, ((raw_hash, _), &shielded_hash)) in
-        raw_rows.iter().zip(ctx.shielded_hashes).enumerate()
-    {
-        if *raw_hash != shielded_hash {
-            return Err(SettledSegmentsError::ChainLinkage(format!(
-                "ZSBLKB01 block hash at height {} disagrees with ZSHRNG01",
-                ctx.entry.start_height.value() + u32::try_from(idx).unwrap_or(0)
-            )));
-        }
-    }
-
-    verify_raw_boundary_digests(raw_reader, raw_id, &raw_rows)?;
-    if let Some(sup) = sup_reader
-        && ctx.cross_check
-    {
-        verify_raw_against_supplement_range(
-            sup,
-            raw_reader,
-            ctx.entry.start_height,
-            ctx.entry.end_block.height,
-            &raw_rows,
-        )?;
-    }
-    Ok(())
-}
-
 fn verify_raw_boundary_digests(
     raw_reader: &SettledRawBlockSegmentReader,
     raw_id: &crate::settled_raw_block_segment::RawBlockSegmentIdentity,
@@ -1173,73 +1198,6 @@ fn verify_raw_boundary_digests(
         }
     }
     Ok(())
-}
-
-fn verify_raw_against_supplement_range(
-    sup: &SettledSupplementSegmentReader,
-    raw_reader: &SettledRawBlockSegmentReader,
-    start_height: BlockHeight,
-    end_height: BlockHeight,
-    raw_rows: &[(BlockHash, SerializedBytesDigest)],
-) -> Result<(), SettledSegmentsError> {
-    sup.visit_canonical_metadata_range::<SettledSegmentsError, _>(
-        start_height,
-        end_height,
-        |height, maybe_meta| {
-            let Some(canonical_meta) = maybe_meta else {
-                return Ok(());
-            };
-            let row_idx = usize::try_from(height.value() - start_height.value()).map_err(|_| {
-                SettledSegmentsError::InvalidFormat("height offset exceeds usize".to_owned())
-            })?;
-            let (_, raw_digest) = raw_rows.get(row_idx).ok_or_else(|| {
-                SettledSegmentsError::ChainLinkage("ZSBLKB01 row missing for height".to_owned())
-            })?;
-            if *raw_digest != canonical_meta.serialized_bytes_digest {
-                return Err(SettledSegmentsError::Integrity(format!(
-                    "ZSBLKB01 raw block digest at height {} disagrees with ZSTSUP01",
-                    height.value()
-                )));
-            }
-            let expected_count =
-                u32::try_from(canonical_meta.transactions.len()).map_err(|_| {
-                    SettledSegmentsError::InvalidFormat(
-                        "ZSTSUP01 transaction count exceeds u32".to_owned(),
-                    )
-                })?;
-            let indexed_count = raw_reader
-                .visit_indexed_transaction_digests::<SettledSegmentsError, _>(
-                    height,
-                    |tx_idx, tx_digest| {
-                        let idx = usize::try_from(tx_idx).map_err(|_| {
-                            SettledSegmentsError::InvalidFormat(
-                                "ZSBLKB01 transaction index exceeds usize".to_owned(),
-                            )
-                        })?;
-                        let Some(meta_tx) = canonical_meta.transactions.get(idx) else {
-                            return Err(SettledSegmentsError::Integrity(format!(
-                                "ZSBLKB01 raw block tx {tx_idx} at height {} missing from ZSTSUP01",
-                                height.value()
-                            )));
-                        };
-                        if meta_tx.serialized_bytes_digest != tx_digest {
-                            return Err(SettledSegmentsError::Integrity(format!(
-                                "ZSBLKB01 raw tx {tx_idx} digest at height {} disagrees with ZSTSUP01",
-                                height.value()
-                            )));
-                        }
-                        Ok(())
-                    },
-                )?;
-            if indexed_count != expected_count {
-                return Err(SettledSegmentsError::Integrity(format!(
-                    "ZSBLKB01 raw block tx count ({indexed_count}) at height {} disagrees with ZSTSUP01 ({expected_count})",
-                    height.value()
-                )));
-            }
-            Ok(())
-        },
-    )
 }
 
 fn verify_source_shielded(

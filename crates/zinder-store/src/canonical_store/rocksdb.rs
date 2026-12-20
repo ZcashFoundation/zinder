@@ -215,6 +215,8 @@ pub(super) const TRANSACTION_LOCATION_COLUMN_FAMILY: &str = "transaction_locatio
 pub(super) const LIVE_TAIL_BLOCK_COLUMN_FAMILY: &str = "live_tail_block";
 pub(super) const LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY: &str = "live_tail_raw_block";
 pub(super) const SETTLED_SEGMENT_INDEX_COLUMN_FAMILY: &str = "settled_segment_index";
+pub(super) const SETTLED_RAW_BLOCK_SEGMENT_INDEX_COLUMN_FAMILY: &str =
+    "settled_raw_block_segment_index";
 pub(super) const TREE_STATE_CHECKPOINT_COLUMN_FAMILY: &str = "tree_state_checkpoint";
 pub(super) const SUBTREE_ROOT_COLUMN_FAMILY: &str = "subtree_root";
 pub(super) const CHAIN_EPOCH_COLUMN_FAMILY: &str = "chain_epoch";
@@ -408,6 +410,9 @@ pub struct RocksDbCanonicalStore {
     pub(super) segment_cache: Arc<SettledSegmentReaderCache>,
     /// Contiguous ascending settled-segment entries cached in memory for `O(log N)` routing.
     pub(super) sealed_segments: Vec<SettledSegmentIndexEntry>,
+    /// Contiguous ascending decoupled `ZSBLKB01` raw-block segment entries cached in memory.
+    pub(super) sealed_raw_block_segments:
+        Vec<crate::settled_raw_block_segment::RawBlockSegmentIdentity>,
     /// The ZIP 221 tree through the visible tip, kept by the last verified
     /// live commit so the next append does not reread its peaks. Valid only
     /// while its block is still the visible tip.
@@ -460,10 +465,14 @@ impl RocksDbCanonicalStore {
         manifest_details: ConstructionManifestDetails,
         activation_schedule: CanonicalActivationSchedule,
         replay_tail: AuthenticatedReplayTail,
-        sealed_segments: Vec<SettledSegmentIndexEntry>,
+        sealed_corpus: (
+            Vec<SettledSegmentIndexEntry>,
+            Vec<crate::settled_raw_block_segment::RawBlockSegmentIdentity>,
+        ),
         segment_cache: Arc<SettledSegmentReaderCache>,
         admitted_schema: AdmittedSchema,
     ) -> Self {
+        let (sealed_segments, sealed_raw_block_segments) = sealed_corpus;
         let stored_set = build_plan.admitted_stored_set(manifest_details.subtree_root_coverage);
         segment_cache.record_corpus_admission(StoreRole::CanonicalPrimary);
         Self {
@@ -487,6 +496,7 @@ impl RocksDbCanonicalStore {
             replay_tail,
             segment_cache,
             sealed_segments,
+            sealed_raw_block_segments,
             admitted_schema,
             pending_admission: None,
             payload_scan: None,
@@ -503,6 +513,7 @@ impl RocksDbCanonicalStore {
             db: &self.bounded_open.db,
             segment_cache: Some(&self.segment_cache),
             sealed_segments: Some(&self.sealed_segments),
+            sealed_raw_block_segments: Some(&self.sealed_raw_block_segments),
         }
     }
 
@@ -955,41 +966,53 @@ impl RocksDbCanonicalStore {
         let stored_set = build_plan.admitted_stored_set(manifest_details.subtree_root_coverage);
         admission.mark(AdmissionPhase::Control);
         let is_heal_primary = matches!(mode, PrimarySegmentOpenMode::HealPrimary(_));
-        let (sealed_segments, segment_cache, deferred_payload_scan) = match mode {
-            PrimarySegmentOpenMode::HealPrimary(unvouched) => {
-                cleanup_primary_segments_and_build_cache(
-                    &store_path,
-                    &bounded_open.db,
-                    build_plan.network(),
-                    stored_set,
-                    unvouched,
-                )?
-            }
-            PrimarySegmentOpenMode::VerifyImmutableCold => {
-                let (entries, cache) = verify_cold_segments_and_manifest(
-                    &store_path,
-                    &bounded_open.db,
-                    build_plan.network(),
-                    stored_set,
-                )?;
-                (entries, cache, None)
-            }
-            PrimarySegmentOpenMode::ReuseVerifiedCold { entries, cache } => {
-                let current_entries = read_admitted_segment_entries(&bounded_open.db, stored_set)?;
-                if current_entries != entries {
-                    return Err(CanonicalStoreError::admission(
+        let (sealed_segments, sealed_raw_block_segments, segment_cache, deferred_payload_scan) =
+            match mode {
+                PrimarySegmentOpenMode::HealPrimary(unvouched) => {
+                    cleanup_primary_segments_and_build_cache(
                         &store_path,
-                        "settled segment index changed before re-admitting restored store",
-                    ));
+                        &bounded_open.db,
+                        build_plan.network(),
+                        stored_set,
+                        unvouched,
+                    )?
                 }
-                (entries, cache, None)
-            }
-        };
+                PrimarySegmentOpenMode::VerifyImmutableCold => {
+                    let (entries, raw_entries, cache) = verify_cold_segments_and_manifest(
+                        &store_path,
+                        &bounded_open.db,
+                        build_plan.network(),
+                        stored_set,
+                    )?;
+                    (entries, raw_entries, cache, None)
+                }
+                PrimarySegmentOpenMode::ReuseVerifiedCold {
+                    entries,
+                    raw_entries,
+                    cache,
+                } => {
+                    let witness = SealedStrideWitness::read(&store_path);
+                    let (current_entries, current_raw_entries) = read_admitted_segment_entries(
+                        &bounded_open.db,
+                        stored_set,
+                        &witness,
+                        &store_path,
+                    )?;
+                    if current_entries != entries || current_raw_entries != raw_entries {
+                        return Err(CanonicalStoreError::admission(
+                            &store_path,
+                            "settled segment index changed before re-admitting restored store",
+                        ));
+                    }
+                    (entries, raw_entries, cache, None)
+                }
+            };
         admission.mark(AdmissionPhase::SettledSegments);
         let ctx = SegmentStoreContext {
             db: &bounded_open.db,
             segment_cache: Some(&segment_cache),
             sealed_segments: Some(&sealed_segments),
+            sealed_raw_block_segments: Some(&sealed_raw_block_segments),
         };
         let replay_tail =
             validate_ready_publication(ctx, &build_plan, reorg_policy, &opened_ready_evidence)?;
@@ -1017,6 +1040,7 @@ impl RocksDbCanonicalStore {
             replay_tail,
             segment_cache,
             sealed_segments,
+            sealed_raw_block_segments,
             light_client_history: None,
             admitted_schema,
             pending_admission: is_heal_primary.then(|| {
@@ -1073,7 +1097,12 @@ impl RocksDbCanonicalStore {
             }
         })?;
         copy_construction_manifest(self.bounded_open.db.path(), target)?;
-        snapshot_pinned_segments(self.bounded_open.db.path(), target, &self.sealed_segments)?;
+        snapshot_pinned_segments(
+            self.bounded_open.db.path(),
+            target,
+            &self.sealed_segments,
+            &self.sealed_raw_block_segments,
+        )?;
         // Without its header the copy is refused, so an interrupted copy is
         // never opened.
         record_header(target, self.admitted_schema.store())?;
@@ -1196,12 +1225,13 @@ impl RocksDbCanonicalStore {
         let stored_set = control
             .build_plan
             .admitted_stored_set(manifest_details.subtree_root_coverage);
-        let (sealed_segments, segment_cache) =
+        let (sealed_segments, sealed_raw_block_segments, segment_cache) =
             verify_cold_segments_and_manifest(target, &opened.db, control.network, stored_set)?;
         let ctx = SegmentStoreContext {
             db: &opened.db,
             segment_cache: Some(&segment_cache),
             sealed_segments: Some(&sealed_segments),
+            sealed_raw_block_segments: Some(&sealed_raw_block_segments),
         };
         validate_ready_publication(ctx, &control.build_plan, reorg_policy, &ready_evidence)?;
         let activation_schedule = read_admitted_schedule(&opened.db, target, &control)?;
@@ -1254,6 +1284,7 @@ impl RocksDbCanonicalStore {
         let previous_cursor_auth_key = store.cursor_auth_key;
         store.reset_restored_local_state()?;
         let verified_segments = store.sealed_segments.clone();
+        let verified_raw_segments = store.sealed_raw_block_segments.clone();
         let verified_cache = Arc::clone(&store.segment_cache);
         drop(store);
         let reopened = Self::open_ready_with_mode(
@@ -1262,6 +1293,7 @@ impl RocksDbCanonicalStore {
             RocksDbResourceBudget::read_only_probe_defaults(),
             PrimarySegmentOpenMode::ReuseVerifiedCold {
                 entries: verified_segments,
+                raw_entries: verified_raw_segments,
                 cache: verified_cache,
             },
         )?;
@@ -1408,14 +1440,15 @@ impl RocksDbCanonicalStore {
         let stored_set = control
             .build_plan
             .admitted_stored_set(manifest.subtree_root_coverage);
-        let entries = read_admitted_segment_entries(&opened.db, stored_set)?;
-        witness.require_indexed(&path, &entries)?;
-        let cache = SettledSegmentReaderCache::with_admitted_corpus(&path, &entries)?;
-        verify_probe_segments_into_cache(&database_identity, &entries, &cache)?;
+        let (entries, raw_entries) =
+            read_admitted_segment_entries(&opened.db, stored_set, &witness, &path)?;
+        let cache = SettledSegmentReaderCache::with_admitted_corpus(&path, &entries, &raw_entries)?;
+        verify_probe_segments_into_cache(&database_identity, &entries, &raw_entries, &cache)?;
         let ctx = SegmentStoreContext {
             db: &opened.db,
             segment_cache: Some(&cache),
             sealed_segments: Some(&entries),
+            sealed_raw_block_segments: Some(&raw_entries),
         };
         validate_ready_publication(ctx, &control.build_plan, policy, &ready)?;
         Ok(ready.visible_tip)
@@ -1737,6 +1770,7 @@ enum PrimarySegmentOpenMode {
     VerifyImmutableCold,
     ReuseVerifiedCold {
         entries: Vec<SettledSegmentIndexEntry>,
+        raw_entries: Vec<crate::settled_raw_block_segment::RawBlockSegmentIdentity>,
         cache: Arc<SettledSegmentReaderCache>,
     },
 }
@@ -1778,29 +1812,59 @@ fn verify_opened_primary_control(
 fn read_admitted_segment_entries(
     db: &DB,
     stored_set: super::CanonicalStoredSet,
-) -> Result<Vec<SettledSegmentIndexEntry>, CanonicalStoreError> {
+    witness: &SealedStrideWitness,
+    store_path: &Path,
+) -> Result<
+    (
+        Vec<SettledSegmentIndexEntry>,
+        Vec<crate::settled_raw_block_segment::RawBlockSegmentIdentity>,
+    ),
+    CanonicalStoreError,
+> {
     let entries = read_all_settled_segment_entries(db)?;
+    let raw_entries =
+        super::settled_segments::store_access::read_unlinked_settled_raw_block_entries(db)?;
+    witness.require_indexed(store_path, &entries, &raw_entries)?;
+    let _network = super::settled_segments::layout::validate_contiguous_raw_block_entries(
+        &raw_entries,
+        entries.first().map(|entry| entry.start_height),
+        entries.last().map(|entry| entry.end_block),
+    )?;
     let expected_modules = segment_modules_for_stored_set(stored_set);
     for entry in &entries {
-        if entry.modules != expected_modules {
+        if entry.has_supplement != expected_modules.supplement {
             return Err(CanonicalStoreError::SettledSegment {
                 reason: format!(
-                    "settled segment {}-{} modules {:?} do not match admitted modules {:?}",
+                    "settled segment {}-{} supplement flag {} does not match admitted modules {:?}",
                     entry.start_height.value(),
                     entry.end_block.height.value(),
-                    entry.modules,
+                    entry.has_supplement,
                     expected_modules
                 ),
             });
         }
     }
-    Ok(entries)
+    if expected_modules.raw_bodies && !entries.is_empty() && raw_entries.is_empty() {
+        return Err(CanonicalStoreError::SettledSegment {
+            reason: "raw_bodies enabled on stored set but settled_raw_block_segment_index is empty"
+                .to_owned(),
+        });
+    }
+    if !expected_modules.raw_bodies && !raw_entries.is_empty() {
+        return Err(CanonicalStoreError::SettledSegment {
+            reason:
+                "raw_bodies disabled on stored set but settled_raw_block_segment_index is non-empty"
+                    .to_owned(),
+        });
+    }
+    Ok((entries, raw_entries))
 }
 
 /// Settled segments a primary admitted, their reader cache, and the payloads
 /// left to the background scan.
 type AdmittedPrimarySegments = (
     Vec<SettledSegmentIndexEntry>,
+    Vec<crate::settled_raw_block_segment::RawBlockSegmentIdentity>,
     Arc<SettledSegmentReaderCache>,
     Option<DeferredPayloadScan>,
 );
@@ -1816,21 +1880,27 @@ fn cleanup_primary_segments_and_build_cache(
     // proves a lost index row. Check before cleanup and the manifest rewrite
     // destroy that evidence.
     let witness = SealedStrideWitness::read(store_path);
-    let entries = read_admitted_segment_entries(db, stored_set)?;
-    witness.require_indexed(store_path, &entries)?;
+    let (entries, raw_entries) =
+        read_admitted_segment_entries(db, stored_set, &witness, store_path)?;
     cleanup_stale_staging_files(store_path)?;
-    cleanup_unreferenced_segment_files(store_path, &entries)?;
-    let cache = SettledSegmentReaderCache::with_admitted_corpus(store_path, &entries)?;
+    cleanup_unreferenced_segment_files(store_path, &entries, &raw_entries)?;
+    let cache =
+        SettledSegmentReaderCache::with_admitted_corpus(store_path, &entries, &raw_entries)?;
     let database_identity =
         db.get_db_identity()
             .map_err(|source| CanonicalStoreError::RocksDbOperation {
                 operation: "segment admission database identity read",
                 source,
             })?;
-    let (_, deferred) =
-        verify_primary_segments_into_cache(&database_identity, &entries, &cache, unvouched)?;
+    let (_, deferred) = verify_primary_segments_into_cache(
+        &database_identity,
+        &entries,
+        &raw_entries,
+        &cache,
+        unvouched,
+    )?;
     let _ = sync_segments_manifest_from_db(db, network)?;
-    Ok((entries, cache, deferred))
+    Ok((entries, raw_entries, cache, deferred))
 }
 
 fn canonical_data_options(block_cache: &Cache, resource_budget: RocksDbResourceBudget) -> Options {
@@ -2303,6 +2373,7 @@ mod tests {
             (SUBTREE_ROOT_COLUMN_FAMILY, Lz4, None),
             (LIVE_TAIL_BLOCK_COLUMN_FAMILY, Lz4, None),
             (SETTLED_SEGMENT_INDEX_COLUMN_FAMILY, Lz4, None),
+            (SETTLED_RAW_BLOCK_SEGMENT_INDEX_COLUMN_FAMILY, Lz4, None),
             (LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY, Lz4, Some(Zstd)),
             (TREE_STATE_CHECKPOINT_COLUMN_FAMILY, Lz4, Some(Zstd)),
             (DISPLACED_BLOCK_FACTS_COLUMN_FAMILY, Lz4, Some(Zstd)),
@@ -2354,6 +2425,7 @@ mod tests {
             "live_tail_block",
             "live_tail_raw_block",
             "mempool_event",
+            "settled_raw_block_segment_index",
             "settled_segment_index",
             "subtree_root",
             "transaction_location",

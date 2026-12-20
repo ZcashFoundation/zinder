@@ -670,6 +670,7 @@ impl<S: PositionalByteSource> SettledRawBlockSegmentReader<S> {
         Ok(txs)
     }
 
+    #[cfg(test)]
     pub(crate) fn visit_indexed_transaction_digests<E, F>(
         &self,
         height: BlockHeight,

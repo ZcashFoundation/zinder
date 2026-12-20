@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
-  "fingerprint_sha256": "9c090fd3adc06231d84ad8748208ae2bfe5d9816097d498db5fa606cc8b63d1e",
+  "fingerprint_sha256": "9287959a8b6c79746924b6a160c707d2e6bf53b8cd320313c0dc2526cf84f6de",
   "constants": {
     "crates/zinder-postgres/src/schema.rs::CANONICAL_SCHEMA_FORMAT_VERSION": "1",
     "crates/zinder-postgres/src/wallet_schema.rs::WALLET_SCHEMA_FORMAT_VERSION": "if cfg!(zinder_migration_rehearsal) { 2 } else { 1 }",
     "crates/zinder-postgres/src/wallet_schema.rs::WALLET_SCHEMA_FORMAT_VERSION_U16": "if cfg!(zinder_migration_rehearsal) { 2 } else { WALLET_PROJECTION_SCHEMA_VERSION }",
     "crates/zinder-segments/src/catalog/codec.rs::CATALOG_BINARY_MAGIC": "b\"ZNDRCAT1\"",
-    "crates/zinder-segments/src/catalog/mod.rs::SEGMENT_CATALOG_BINARY_FORMAT_VERSION": "1",
+    "crates/zinder-segments/src/catalog/mod.rs::SEGMENT_CATALOG_BINARY_FORMAT_VERSION": "2",
     "crates/zinder-segments/src/catalog/mod.rs::SEGMENT_CATALOG_SCHEMA_VERSION": "1",
     "crates/zinder-segments/src/raw_block/mod.rs::SETTLED_RAW_BLOCK_SEGMENT_MAGIC": "b\"ZSBLKB01\"",
     "crates/zinder-segments/src/shielded/mod.rs::SETTLED_SHIELDED_SEGMENT_MAGIC": "b\"ZSHRNG01\"",
