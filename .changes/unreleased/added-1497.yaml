@@ -1,0 +1,7 @@
+kind: added
+body: Embed build-time Git SHA provenance in `zinder --version`, container and archive build workflows, and `zinder_build_info` (alongside `canonical_schema_version`, `wallet_schema_version`, and `shielded_segment_magic`), and enforce a CI format-version lock (`scripts/check-format-version-bump.sh`) over persisted magic and schema constants.
+time: 2026-12-20T19:38:19Z
+custom:
+    Bump: patch
+    PR: "1497"
+    Upgrade: compatible
