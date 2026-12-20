@@ -238,7 +238,7 @@ impl<S: CanonicalServingRead> SpentOutputSource for ServingSource<'_, S> {
             self.0.serving_context(),
             &ready,
             heights,
-            &store_access::verified_read_options(),
+            &store_access::cached_read_options(),
             |index, block| visit(index, block.as_ref()),
         )
     }

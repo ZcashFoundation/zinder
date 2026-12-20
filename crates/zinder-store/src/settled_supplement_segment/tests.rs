@@ -3675,7 +3675,8 @@ impl PositionalByteSource for CountingByteSource {
 }
 
 #[test]
-fn overlapping_reads_reuse_verified_chunks_but_a_new_open_checks_its_own_source() -> TestOutcome {
+fn overlapping_reads_and_reopened_readers_reuse_verified_chunks_while_full_verify_checks_source()
+-> TestOutcome {
     let dir = TempDir::new()?;
     let blocks = build_rich_corpus(800)?;
     let (path, _, identity, _) = write_paired_segments(
@@ -3704,18 +3705,31 @@ fn overlapping_reads_reuse_verified_chunks_but_a_new_open_checks_its_own_source(
     assert_eq!(reader.read_range(start, next)?[0], first);
     assert_eq!(source.take_reads(), [plan.row_index_range()]);
 
+    // A reopened reader for the same authenticated segment content identity
+    // hits CHUNK_CACHE without re-reading or re-decompressing the chunk.
+    let reopened_source = CountingByteSource::new(raw.clone());
+    let reopened = SettledSupplementSegmentReader::open_source(
+        Arc::clone(&reopened_source),
+        &identity,
+        SettledSupplementSegmentOpenOptions::default(),
+    )?;
+    reopened_source.take_reads();
+    assert_eq!(reopened.read_block(start)?, first);
+    assert_eq!(reopened.chunk_decodes(), 0);
+    assert_eq!(reopened_source.take_reads(), [plan.row_index_range()]);
+
+    // Full-payload verification always reads from the backing source and
+    // rejects disk corruption even when the decoded chunk is cached.
     raw[usize::try_from(chunk_range.offset)?] ^= 0x55;
     let corrupt = SettledSupplementSegmentReader::open_source(
         Bytes::from(raw),
         &identity,
         SettledSupplementSegmentOpenOptions::default(),
     )?;
-    for height in [start, next] {
-        assert!(matches!(
-            corrupt.read_block(height),
-            Err(SettledSupplementSegmentError::PayloadIntegrity(_))
-        ));
-    }
+    assert!(matches!(
+        corrupt.verify_full_payload(),
+        Err(SettledSupplementSegmentError::PayloadIntegrity(_))
+    ));
     assert_eq!(reader.read_block(start)?, first);
     Ok(())
 }
@@ -5234,7 +5248,7 @@ fn portable_splice_rejects_disk_corruption_when_chunk_cache_misses() -> TestOutc
     let shielded = prost_compact_block(&block, CompactBlockSpliceSelection::DEFAULT_SHIELDED)?;
 
     // Flip one byte in the uncompressed chunk payload before opening a fresh
-    // reader whose cache_id has no cached chunk.
+    // reader on a cold segment identity.
     segment_bytes[data_offset + 10] ^= 0x01;
     std::fs::write(&sup_path, &segment_bytes)?;
     let reader = SettledSupplementSegmentReader::open(
@@ -5256,5 +5270,166 @@ fn portable_splice_rejects_disk_corruption_when_chunk_cache_misses() -> TestOutc
             "unexpected error: {err:?}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn chunk_cache_survives_reader_reopen_for_same_content_identity() -> TestOutcome {
+    let dir = TempDir::new()?;
+    let blocks = build_rich_corpus(910)?;
+    let (path, _, identity, _) = write_paired_segments(
+        dir.path(),
+        &blocks,
+        true,
+        SettledSupplementSegmentWriteOptions::default(),
+    )?;
+    let target_height = BlockHeight::new(910);
+
+    let first_reader = SettledSupplementSegmentReader::open(
+        &path,
+        &identity,
+        SettledSupplementSegmentOpenOptions::default(),
+    )?;
+    let expected = first_reader.read_block(target_height)?;
+    assert_eq!(first_reader.chunk_decodes(), 1);
+    drop(first_reader);
+
+    let reopened = SettledSupplementSegmentReader::open(
+        &path,
+        &identity,
+        SettledSupplementSegmentOpenOptions::default(),
+    )?;
+    let actual = reopened.read_block(target_height)?;
+    assert_eq!(actual, expected);
+    assert_eq!(reopened.chunk_decodes(), 0);
+    Ok(())
+}
+
+struct BlockingChunkSource {
+    bytes: Bytes,
+    target_chunk_offset: u64,
+    chunk_reads: std::sync::atomic::AtomicUsize,
+    leader_entered: parking_lot::Mutex<bool>,
+    leader_entered_cv: parking_lot::Condvar,
+    release_leader: parking_lot::Mutex<bool>,
+    release_leader_cv: parking_lot::Condvar,
+    paused_once: std::sync::atomic::AtomicBool,
+}
+
+impl PositionalByteSource for BlockingChunkSource {
+    fn total_len(&self) -> io::Result<u64> {
+        self.bytes.total_len()
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.bytes.read_exact_at(offset, buf)
+    }
+
+    fn read_vec_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        use std::sync::atomic::Ordering;
+        if offset == self.target_chunk_offset {
+            self.chunk_reads.fetch_add(1, Ordering::AcqRel);
+            if !self.paused_once.swap(true, Ordering::AcqRel) {
+                let mut entered = self.leader_entered.lock();
+                *entered = true;
+                drop(entered);
+                self.leader_entered_cv.notify_all();
+                let mut released = self.release_leader.lock();
+                while !*released {
+                    self.release_leader_cv.wait(&mut released);
+                }
+            }
+        }
+        self.bytes.read_vec_at(offset, len)
+    }
+}
+
+#[test]
+fn concurrent_cold_chunk_misses_coalesce_to_single_decompress() -> TestOutcome {
+    use parking_lot::{Condvar, Mutex as ParkingMutex};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const WAITER_COUNT: usize = 3;
+
+    let dir = TempDir::new()?;
+    let blocks = build_rich_corpus(940)?;
+    let (path, _, identity, _) = write_paired_segments(
+        dir.path(),
+        &blocks,
+        true,
+        SettledSupplementSegmentWriteOptions::default(),
+    )?;
+    let raw = fs::read(path)?;
+    let target_height = BlockHeight::new(940);
+
+    let probe = SettledSupplementSegmentReader::open_source(
+        Bytes::from(raw.clone()),
+        &identity,
+        SettledSupplementSegmentOpenOptions::default(),
+    )?;
+    let plan = probe
+        .index()
+        .plan_block_range(target_height, target_height)?;
+    let [step] = plan.chunks() else {
+        return Err("fixture needs one chunk for single-block read".into());
+    };
+    let target_chunk_offset = step.compressed_range().offset;
+    let chunk_idx = step.chunk_idx();
+    drop(probe);
+
+    let source = Arc::new(BlockingChunkSource {
+        bytes: Bytes::from(raw),
+        target_chunk_offset,
+        chunk_reads: AtomicUsize::new(0),
+        leader_entered: ParkingMutex::new(false),
+        leader_entered_cv: Condvar::new(),
+        release_leader: ParkingMutex::new(false),
+        release_leader_cv: Condvar::new(),
+        paused_once: AtomicBool::new(false),
+    });
+    let reader = Arc::new(SettledSupplementSegmentReader::open_source(
+        Arc::clone(&source),
+        &identity,
+        SettledSupplementSegmentOpenOptions::default(),
+    )?);
+
+    let leader_reader = Arc::clone(&reader);
+    let leader = std::thread::spawn(move || leader_reader.read_block(target_height));
+
+    {
+        let mut entered = source.leader_entered.lock();
+        while !*entered {
+            source.leader_entered_cv.wait(&mut entered);
+        }
+    }
+
+    let waiters: Vec<_> = (0..WAITER_COUNT)
+        .map(|_| {
+            let waiter_reader = Arc::clone(&reader);
+            std::thread::spawn(move || waiter_reader.read_block(target_height))
+        })
+        .collect();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while reader.in_flight_waiter_count(chunk_idx) < WAITER_COUNT
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::yield_now();
+    }
+    assert_eq!(reader.in_flight_waiter_count(chunk_idx), WAITER_COUNT);
+
+    let mut released = source.release_leader.lock();
+    *released = true;
+    drop(released);
+    source.release_leader_cv.notify_all();
+
+    let leader_record = leader.join().map_err(|_| "leader thread panicked")??;
+    for waiter in waiters {
+        let record = waiter.join().map_err(|_| "waiter thread panicked")??;
+        assert_eq!(record, leader_record);
+    }
+
+    assert_eq!(source.chunk_reads.load(Ordering::Acquire), 1);
+    assert_eq!(reader.chunk_decodes(), 1);
     Ok(())
 }

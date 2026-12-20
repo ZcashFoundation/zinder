@@ -8,6 +8,7 @@ use std::{
 
 use zinder_core::{
     BlockHeight, BlockHeightRange, Network, TransparentLockHash, TransparentOutPoint,
+    TransparentOutpointSpendStatus,
 };
 use zinder_store::{
     RocksDbInstanceMemory, RocksDbIoMode, RocksDbOpenResources, RocksDbOpenRole,
@@ -251,6 +252,17 @@ impl RocksDbWalletSecondary {
         self.store.find_spent_output(outpoint)
     }
 
+    /// Returns spend statuses for `outpoints` in input order using batched
+    /// `RocksDB` `MultiGet` lookups.
+    pub fn outpoint_spend_statuses(
+        &self,
+        outpoints: &[TransparentOutPoint],
+        stop_at_first_not_found: bool,
+    ) -> Result<Vec<TransparentOutpointSpendStatus>, RocksDbWalletError> {
+        self.store
+            .outpoint_spend_statuses(outpoints, stop_at_first_not_found)
+    }
+
     /// Returns one bounded page of current outputs for an address.
     pub fn address_unspent_outputs_page(
         &self,
@@ -309,6 +321,15 @@ impl RocksDbWalletSecondary {
         lock_hash: TransparentLockHash,
     ) -> Result<u64, RocksDbWalletError> {
         self.store.address_balance(lock_hash)
+    }
+
+    /// Returns current balances for `lock_hashes` in input order using one
+    /// batched `RocksDB` `MultiGet` lookup, with absent rows represented as zero.
+    pub fn address_balances(
+        &self,
+        lock_hashes: &[TransparentLockHash],
+    ) -> Result<Vec<u64>, RocksDbWalletError> {
+        self.store.address_balances(lock_hashes)
     }
 
     /// Returns the filesystem I/O mode selected for this secondary.
