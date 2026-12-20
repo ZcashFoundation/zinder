@@ -448,8 +448,7 @@ impl NodeBackedLightWallet {
     async fn balance(
         &self,
         mut addresses: impl Stream<Item = Result<String, Status>> + Unpin,
-        method: &'static str,
-        tip_wait: &TipWait,
+        wait: ForwardedWait<'_>,
     ) -> Result<lightwalletd::Balance, Status> {
         let network = self.slot.capture().network();
         let mut distinct = HashMap::new();
@@ -469,28 +468,21 @@ impl NodeBackedLightWallet {
         if distinct.is_empty() {
             return Err(Status::invalid_argument(super::EMPTY_BALANCE_ADDRESSES));
         }
-        let lookup = TransparentAddressLookup::new(network, distinct.into_values())
+        let lookup = &TransparentAddressLookup::new(network, distinct.into_values())
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         // The node's balance RPC does not report the tip it answered at, so
         // the balance is summed from outputs the node attests at the served tip.
-        let deadline = self.reads.deadline();
-        let retry = TipRetry {
-            method,
-            tip_wait,
-            deadline,
-            long_list: None,
-        };
         let unspent = self
-            .run_with_tip_wait(retry, || async {
+            .run_with_tip_wait(wait, None, |deadline| async move {
                 let view = self
-                    .lookup_view(&self.slot.capture(), &lookup)
+                    .lookup_view(&self.slot.capture(), lookup)
                     .map_err(UtxoAttemptError::Status)?;
                 let reads = NodeReads {
                     node: self
                         .schedule_node(&view)
                         .await
                         .map_err(UtxoAttemptError::Status)?,
-                    lookup: &lookup,
+                    lookup,
                     limit: &self.reads,
                     response_permit: None,
                     deadline,
@@ -513,8 +505,7 @@ impl NodeBackedLightWallet {
         &self,
         admitted: AdmittedUtxoRequest,
         response_limit: NonZeroU32,
-        method: &'static str,
-        tip_wait: &TipWait,
+        wait: ForwardedWait<'_>,
     ) -> Result<
         Option<(
             Vec<lightwalletd::GetAddressUtxosReply>,
@@ -545,7 +536,7 @@ impl NodeBackedLightWallet {
         if post_quantum {
             require_post_quantum_support(self.forwards_post_quantum_addresses())?;
         }
-        let lookup = lookup
+        let lookup = &lookup
             .build()
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let height = BlockHeight::new(
@@ -558,15 +549,9 @@ impl NodeBackedLightWallet {
         // The response slot is taken before any node-call slot, so this
         // request never holds a node-call slot while it waits, and it is
         // dropped before TipWait waits on a mismatch.
-        let deadline = self.reads.deadline();
-        let retry = TipRetry {
-            method,
-            tip_wait,
-            deadline,
-            long_list: Some((&list_slots, lookup.address_count())),
-        };
+        let long_list = Some((&list_slots, lookup.address_count()));
         let (rows, response_permit) = self
-            .run_with_tip_wait(retry, || async {
+            .run_with_tip_wait(wait, long_list, |deadline| async move {
                 let response_permit = self
                     .reads
                     .admit_response(ForwardedResponseKind::UtxoResponse, deadline)
@@ -575,14 +560,14 @@ impl NodeBackedLightWallet {
                     .map_err(forwarded_read_refused)
                     .map_err(UtxoAttemptError::Status)?;
                 let view = self
-                    .lookup_view(&self.slot.capture(), &lookup)
+                    .lookup_view(&self.slot.capture(), lookup)
                     .map_err(UtxoAttemptError::Status)?;
                 let reads = NodeReads {
                     node: self
                         .schedule_node(&view)
                         .await
                         .map_err(UtxoAttemptError::Status)?,
-                    lookup: &lookup,
+                    lookup,
                     limit: &self.reads,
                     response_permit: Some(&response_permit),
                     deadline,
@@ -613,32 +598,35 @@ impl NodeBackedLightWallet {
     /// run has returned its response slot. A long list therefore takes a list
     /// slot for the wait, or is refused at once. Taking it never waits, so
     /// waiting requests cannot block each other.
-    async fn run_with_tip_wait<T, Attempt, Fut>(
+    async fn run_with_tip_wait<T, Fut>(
         &self,
-        retry: TipRetry<'_>,
-        mut attempt: Attempt,
+        wait: ForwardedWait<'_>,
+        long_list: Option<(&Arc<Semaphore>, usize)>,
+        attempt: impl Fn(Instant) -> Fut,
     ) -> Result<T, Status>
     where
-        Attempt: FnMut() -> Fut,
         Fut: Future<Output = Result<T, UtxoAttemptError>> + Send,
     {
-        match attempt().await {
+        let configured = self.reads.deadline();
+        let deadline = wait
+            .request_deadline
+            .map_or(configured, |limit| configured.min(limit));
+        match attempt(deadline).await {
             Ok(answer) => Ok(answer),
             Err(UtxoAttemptError::TipMismatch {
                 served_tip,
                 answered_tip,
             }) if answered_tip.height > served_tip.height => {
-                let list_slot = retry
-                    .long_list
+                let list_slot = long_list
                     .map(|(slots, address_count)| long_address_list_slot(slots, address_count))
                     .transpose()?;
-                let progress = retry
+                let progress = wait
                     .tip_wait
                     .await_height_until(
                         &self.slot,
-                        retry.method,
+                        wait.method,
                         answered_tip.height,
-                        Some(retry.deadline),
+                        Some(deadline),
                     )
                     .await?;
                 if progress != TipWaitProgress::Reached {
@@ -647,7 +635,9 @@ impl NodeBackedLightWallet {
                 // The second run takes a response slot or a waiting place
                 // without an await in between.
                 drop(list_slot);
-                attempt().await.map_err(UtxoAttemptError::into_status)
+                attempt(deadline)
+                    .await
+                    .map_err(UtxoAttemptError::into_status)
             }
             Err(error) => Err(error.into_status()),
         }
@@ -853,14 +843,11 @@ fn served_view_with(
     })
 }
 
-/// How a forwarded lookup waits for the served tip to reach the node's.
-struct TipRetry<'a> {
+/// How a forwarded UTXO or balance lookup bounds its admission and tip waits.
+struct ForwardedWait<'a> {
     method: &'static str,
     tip_wait: &'a TipWait,
-    deadline: Instant,
-    /// The slots for long address lists and this request's address count. A
-    /// balance names at most 256 addresses, so it has none.
-    long_list: Option<(&'a Arc<Semaphore>, usize)>,
+    request_deadline: Option<Instant>,
 }
 
 /// One request's unspent-output lookups, each run under its own node-call
@@ -1667,8 +1654,9 @@ impl CompatBackend for NodeBackedLightWallet {
 
     async fn transparent_balance(
         adapter: &LightwalletdGrpcAdapter<Self>,
-        addresses: Vec<String>,
+        request: Request<lightwalletd::AddressList>,
     ) -> Result<lightwalletd::Balance, Status> {
+        let deadline = super::UnaryResponseDeadline::work_deadline(&request);
         // The node answers at its own tip, above the block the writer holds
         // below, so the answer would not match the served chain view.
         adapter
@@ -1677,9 +1665,12 @@ impl CompatBackend for NodeBackedLightWallet {
         adapter
             .query_api
             .balance(
-                stream::iter(addresses.into_iter().map(Ok)),
-                "get_taddress_balance",
-                adapter.block_methods.tip_wait(),
+                stream::iter(request.into_inner().addresses.into_iter().map(Ok)),
+                ForwardedWait {
+                    method: "get_taddress_balance",
+                    tip_wait: adapter.block_methods.tip_wait(),
+                    request_deadline: Some(deadline),
+                },
             )
             .await
     }
@@ -1695,8 +1686,11 @@ impl CompatBackend for NodeBackedLightWallet {
             .query_api
             .balance(
                 streamed_addresses(stream),
-                "get_taddress_balance_stream",
-                adapter.block_methods.tip_wait(),
+                ForwardedWait {
+                    method: "get_taddress_balance_stream",
+                    tip_wait: adapter.block_methods.tip_wait(),
+                    request_deadline: None,
+                },
             )
             .await
     }
@@ -1750,18 +1744,22 @@ impl CompatBackend for NodeBackedLightWallet {
 
     async fn address_utxos(
         adapter: &LightwalletdGrpcAdapter<Self>,
-        request: lightwalletd::GetAddressUtxosArg,
+        request: Request<lightwalletd::GetAddressUtxosArg>,
     ) -> Result<Response<lightwalletd::GetAddressUtxosReplyList>, Status> {
+        let deadline = super::UnaryResponseDeadline::work_deadline(&request);
         adapter
             .block_methods
             .admit_chain_tip_answer("GetAddressUtxos")?;
         let outputs = adapter
             .query_api
             .utxos(
-                adapter.admit_utxo_request(request)?,
+                adapter.admit_utxo_request(request.into_inner())?,
                 adapter.response_limits.max_address_utxos,
-                "get_address_utxos",
-                adapter.block_methods.tip_wait(),
+                ForwardedWait {
+                    method: "get_address_utxos",
+                    tip_wait: adapter.block_methods.tip_wait(),
+                    request_deadline: Some(deadline),
+                },
             )
             .await?;
         let Some((rows, permit)) = outputs else {
@@ -1790,8 +1788,11 @@ impl CompatBackend for NodeBackedLightWallet {
             .utxos(
                 adapter.admit_utxo_request(request)?,
                 adapter.response_limits.max_address_utxos,
-                "get_address_utxos_stream",
-                adapter.block_methods.tip_wait(),
+                ForwardedWait {
+                    method: "get_address_utxos_stream",
+                    tip_wait: adapter.block_methods.tip_wait(),
+                    request_deadline: None,
+                },
             )
             .await?;
         Ok(match outputs {
@@ -2038,8 +2039,11 @@ mod tests {
                     ..Default::default()
                 })?,
             crate::DEFAULT_MAX_LIGHTWALLETD_ADDRESS_UTXOS,
-            "get_address_utxos",
-            refresh.adapter.block_methods.tip_wait(),
+            ForwardedWait {
+                method: "get_address_utxos",
+                tip_wait: refresh.adapter.block_methods.tip_wait(),
+                request_deadline: None,
+            },
         );
         // The lookup is polled first, so it waits for a slot before the
         // refresh frees one.

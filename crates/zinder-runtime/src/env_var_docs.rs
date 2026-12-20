@@ -1288,9 +1288,10 @@ const FORWARDED_READS_DOCS: &[EnvVarDoc] = &[
         used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Milliseconds a forwarded read waits for a slot before it fails with `UNAVAILABLE`. \
-                      Applies to wallet and light-wallet serving. Accepts 0 to 30000 and defaults to 8000. A value of 0 refuses at once \
-                      when every slot is taken.",
+        description: "Maximum wait in milliseconds for a forwarded read slot in wallet and light-wallet serving. \
+                      Forwarded `GetAddressUtxos` and `GetTaddressBalance` share this wait with tip catch-up. \
+                      A shorter unary deadline reduces the available time. Accepts 0 to 30000 and defaults to 8000. \
+                      A value of 0 returns `UNAVAILABLE` immediately when every slot is taken.",
     },
     EnvVarDoc {
         name: "ZINDER_LIGHTWALLETD__FORWARDED_READ_WAITERS_PER_SLOT",
