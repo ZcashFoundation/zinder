@@ -755,6 +755,10 @@ fn rejected_before_reading(
             .envs(engine_environment.iter().copied())
             .arg("migrate")
             .args(rendering);
+        // LLVM otherwise writes its profile into the directory checked below.
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            command.env("LLVM_PROFILE_FILE", profile);
+        }
         match source {
             Source::Environment(variable) => {
                 command.env(variable, rejected);
