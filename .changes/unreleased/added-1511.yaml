@@ -1,0 +1,7 @@
+kind: added
+body: Support `lightwalletd.serving = "wallet"` on PostgreSQL by wiring `run_postgres_wallet` to `WalletServingReadPair` and enabling `CompatLightwalletd` under the PostgreSQL `wallet` preset, preserving single-port `zinder run` role invocations and ADR-0016 node-outage serving.
+time: 2026-12-20T21:26:51Z
+custom:
+    Bump: minor
+    PR: "1511"
+    Upgrade: compatible
