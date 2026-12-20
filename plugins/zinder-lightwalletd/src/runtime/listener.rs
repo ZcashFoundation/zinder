@@ -1,10 +1,18 @@
-use std::{convert::Infallible, future::Future, net::SocketAddr, pin::Pin, sync::Arc};
+use std::{
+    convert::Infallible,
+    future::Future,
+    marker::PhantomData,
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
 
+use futures_util::future::Either;
 use http::{Request, Response};
 use tokio::net::TcpListener;
 use tonic::{Status, body::Body, server::NamedService};
 use tower::{Layer, Service, ServiceBuilder};
-use tower_http::validate_request::{ValidateRequest, ValidateRequestHeaderLayer};
 use zinder_proto::compat::lightwalletd::compact_tx_streamer_server::SERVICE_NAME;
 
 use zinder_core::{Network, wire::encode_zinder_native_chain_name};
@@ -153,29 +161,64 @@ where
     ServiceBuilder::new()
         .layer(WalletRpcMetricsLayer::Lightwalletd.with_range_admission(policy, source))
         .layer(tower::layer::layer_fn(unary_deadline::UnaryDeadline))
-        .layer(ValidateRequestHeaderLayer::custom(UnsupportedBrowserCall))
+        .layer(tower::layer::layer_fn(UnsupportedBrowserCall))
         .into_inner()
 }
 
 // Reject the client-streaming method inside the translator so the browser
 // receives its negotiated gRPC-Web status, including on a trailers-only reply.
-#[derive(Clone, Copy)]
-struct UnsupportedBrowserCall;
+// Native HTTP/2 requests skip the path check and go straight to the inner
+// service.
+struct UnsupportedBrowserResponse<E> {
+    response: Option<Response<Body>>,
+    _error: PhantomData<fn() -> E>,
+}
 
-impl ValidateRequest<Body> for UnsupportedBrowserCall {
-    type ResponseBody = Body;
+impl<E> Unpin for UnsupportedBrowserResponse<E> {}
 
-    fn validate(&mut self, request: &mut Request<Body>) -> Result<(), Response<Body>> {
-        if is_grpc_web_request(request)
-            && request.uri().path().ends_with("/GetTaddressBalanceStream")
-        {
-            Err(Status::unimplemented(
-                "use GetTaddressBalance for a unary balance request over gRPC-Web",
-            )
-            .into_http())
-        } else {
-            Ok(())
+impl<E> Future for UnsupportedBrowserResponse<E> {
+    type Output = Result<Response<Body>, E>;
+
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let response = self.response.take().unwrap_or_else(|| {
+            Status::unimplemented("unsupported browser gRPC-Web call").into_http()
+        });
+        Poll::Ready(Ok(response))
+    }
+}
+
+#[derive(Clone)]
+struct UnsupportedBrowserCall<S>(S);
+
+impl<S> Service<Request<Body>> for UnsupportedBrowserCall<S>
+where
+    S: Service<Request<Body>, Response = Response<Body>>,
+    S::Future: Send + 'static,
+{
+    type Response = Response<Body>;
+    type Error = S::Error;
+    type Future = Either<S::Future, UnsupportedBrowserResponse<S::Error>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.0.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: Request<Body>) -> Self::Future {
+        if !is_grpc_web_request(&request) {
+            return Either::Left(self.0.call(request));
         }
+        if request.uri().path().ends_with("/GetTaddressBalanceStream") {
+            return Either::Right(UnsupportedBrowserResponse {
+                response: Some(
+                    Status::unimplemented(
+                        "use GetTaddressBalance for a unary balance request over gRPC-Web",
+                    )
+                    .into_http(),
+                ),
+                _error: PhantomData,
+            });
+        }
+        Either::Left(self.0.call(request))
     }
 }
 

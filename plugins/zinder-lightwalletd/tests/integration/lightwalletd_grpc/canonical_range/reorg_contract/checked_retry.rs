@@ -27,10 +27,10 @@ use super::{
 use crate::integration::lightwalletd_grpc::{DrainedBlockRange, GatedChunkRead};
 
 /// The original chain's tip, past the heights the second chunk is offered.
-const ORIGINAL_TIP: u32 = CHUNK_END + 40;
+const ORIGINAL_TIP: u32 = CHUNK_END + 20;
 /// The lowered tip: past every height the second chunk is offered, and
 /// below the heights the third is offered.
-const LOWERED_TIP: u32 = CHUNK_END + 20;
+const LOWERED_TIP: u32 = CHUNK_END + 1;
 /// Bounds each test below the test runner's own timeout, so a read that
 /// never reaches its gate fails with this test's error.
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -212,24 +212,29 @@ async fn range_sends_checked_heights_and_records_one_tip_lowered_ending_after_a_
     let _local = metrics::set_default_local_recorder(&metrics);
     let fixture = LoweredDenseRange::new()?;
     let (mut endpoint, recorder, mut reads) = fixture.gated_endpoint().await?;
-    let (drained, checked_end) = tokio::time::timeout(TEST_TIMEOUT, async {
+    let (drained, checked_end, retry_reads) = tokio::time::timeout(TEST_TIMEOUT, async {
         let (stream, checked_end) =
             open_past_a_byte_limited_chunk(&mut endpoint, &mut reads).await?;
         let mut drain = tokio::spawn(drain_slowly(stream));
 
         // The third read finds the lowered tip, so the stream reads the
-        // checked heights alone, then the heights past them, which the
-        // lowered tip no longer reaches.
+        // checked heights alone (in one or more byte-bounded chunks), then the
+        // heights past them, which the lowered tip no longer reaches.
         let lowered = lowered_tip_read(&mut reads, checked_end).await?;
         let checked = heights(lowered.range.start.value(), checked_end);
         release(lowered)?;
-        let retry = next_read_before_end(&mut reads, &mut drain).await?;
-        assert_eq!(retry.range, checked);
-        release(retry)?;
-        let past_checked = next_read_before_end(&mut reads, &mut drain).await?;
-        assert_eq!(past_checked.range, heights(checked_end + 1, ORIGINAL_TIP));
-        release(past_checked)?;
-        Ok::<_, eyre::Report>((drain.await?, checked_end))
+        let mut next = next_read_before_end(&mut reads, &mut drain).await?;
+        assert_eq!(next.range, checked);
+        let mut retry_reads = 0_usize;
+        while next.range.end.value() == checked_end {
+            retry_reads += 1;
+            release(next)?;
+            next = next_read_before_end(&mut reads, &mut drain).await?;
+        }
+        assert!(retry_reads >= 1);
+        assert_eq!(next.range, heights(checked_end + 1, ORIGINAL_TIP));
+        release(next)?;
+        Ok::<_, eyre::Report>((drain.await?, checked_end, retry_reads))
     })
     .await??;
 
@@ -246,7 +251,10 @@ async fn range_sends_checked_heights_and_records_one_tip_lowered_ending_after_a_
     );
     assert_branch(&drained.blocks, &fixture.original, 1, checked_end)?;
     assert_eq!(tip_lowered_endings(&handle), 1);
-    assert_eq!(recorder.recorded_encoded_ranges.lock().len(), 5);
+    assert_eq!(
+        recorder.recorded_encoded_ranges.lock().len(),
+        4 + retry_reads
+    );
     assert!(reads.try_recv().is_err(), "the ended stream read again");
     Ok(())
 }

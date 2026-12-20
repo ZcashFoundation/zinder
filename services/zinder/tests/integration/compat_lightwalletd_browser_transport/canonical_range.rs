@@ -225,7 +225,12 @@ fn assert_decoded_chain(encoded: &[Vec<u8>], first: u64, last: u64) -> Result<()
     } else {
         (last..=first).rev().collect()
     };
-    ensure!(encoded.len() == expected_heights.len());
+    ensure!(
+        encoded.len() == expected_heights.len(),
+        "decoded {} blocks, expected {} ({first}..={last})",
+        encoded.len(),
+        expected_heights.len()
+    );
     let descending = first > last;
     let mut prior: Option<LwdCompactBlock> = None;
     for (bytes, expected_height) in encoded.iter().zip(expected_heights) {
@@ -572,6 +577,10 @@ fn in_process_web_request(
 #[tokio::test]
 async fn browser_canonical_streams_report_mid_stream_data_loss_at_live_tail_boundary() -> Result<()>
 {
+    // Align the 32 KiB local opening chunk (229 fixture blocks) ahead of
+    // a full 1,000-block steady-state chunk so chunk 3 starts at corrupt 4,097.
+    const OPENING_CHUNK_BLOCKS: u64 = 229;
+    const BOUNDARY_START: u64 = 4_096 - (1_000 + OPENING_CHUNK_BLOCKS) + 1;
     let writer = build_boundary_writer(RawBlobRetention::None)?;
     let primary = writer.canonical_primary_path().to_path_buf();
     let mut paths = writer.into_serving_store_fixture()?;
@@ -587,7 +596,7 @@ async fn browser_canonical_streams_report_mid_stream_data_loss_at_live_tail_boun
         .layer(GrpcWebLayer::new())
         .service(LightwalletdGrpcAdapter::new(query).into_server());
 
-    let request = range_request(3_097, 4_099, &[]);
+    let request = range_request(BOUNDARY_START, 4_099, &[]);
     for rpc in [RangeRpc::BlockRange, RangeRpc::BlockRangeNullifiers] {
         for encoding in [CONTENT_TYPE, TEXT_CONTENT_TYPE] {
             let response = server
@@ -611,7 +620,7 @@ async fn browser_canonical_streams_report_mid_stream_data_loss_at_live_tail_boun
             let body = response.into_body().collect().await?.to_bytes();
             let messages =
                 super::decode_web_frames(&body, encoding, header_status, Code::DataLoss as i32)?;
-            assert_decoded_chain(&messages, 3_097, 4_096)?;
+            assert_decoded_chain(&messages, BOUNDARY_START, 4_096)?;
         }
     }
     Ok(())

@@ -39,10 +39,36 @@ const SEALED_SEGMENT_BLOCKS: u32 = 4_096;
 const SETTLED_BLOCKS: u32 = 4_150;
 const TOTAL_BLOCKS: u32 = 4_250;
 
+const MIXED_SPARSE_END: u32 = 600;
+const MIXED_DENSE_START: u32 = 601;
+const MIXED_TOTAL_BLOCKS: u32 = 720;
+const MIXED_SETTLED_BLOCKS: u32 = 700;
+/// 4,400 Sapling spends (~34 B each on wire) yields ~150 KiB per dense block.
+const MIXED_DENSE_SPENDS_PER_BLOCK: usize = 4_400;
+
 #[cfg(debug_assertions)]
 const MAX_BURST_MS: u128 = 30_000;
 #[cfg(not(debug_assertions))]
 const MAX_BURST_MS: u128 = 10_000;
+
+/// Deterministic upper bounds on server-side read syscalls (~2x slab-aligned
+/// local baseline) to catch syscall regressions while allowing OS variance.
+#[cfg(target_os = "linux")]
+const MAX_BURST_PREADS: u64 = 3_000;
+#[cfg(target_os = "linux")]
+const MAX_BURST_SYSCR: u64 = 3_500;
+#[cfg(target_os = "linux")]
+const MAX_WIDE_PREADS: u64 = 4_500;
+#[cfg(target_os = "linux")]
+const MAX_WIDE_SYSCR: u64 = 5_000;
+
+/// Maximum allowed ratio of contended sparse p50 to uncontended sparse p50
+/// (floored at 5 ms so sub-millisecond uncontended variance stays stable).
+#[cfg(debug_assertions)]
+const MAX_CONTENDED_SPARSE_P50_MULTIPLIER: u32 = 16;
+#[cfg(not(debug_assertions))]
+const MAX_CONTENDED_SPARSE_P50_MULTIPLIER: u32 = 8;
+const SPARSE_P50_RATIO_FLOOR: Duration = Duration::from_millis(5);
 
 struct BenchFixture {
     _store: WalletServingStoreFixture,
@@ -391,6 +417,229 @@ async fn two_worker_canonical_block_ranges_scale_under_high_concurrency() -> Res
     assert!(
         burst_elapsed.as_millis() <= MAX_BURST_MS,
         "200x1000 burst took {burst_elapsed:?} (budget {MAX_BURST_MS} ms)"
+    );
+    #[cfg(target_os = "linux")]
+    {
+        assert!(
+            burst_io.preads <= MAX_BURST_PREADS,
+            "200x1000 burst preads {} exceeded budget {MAX_BURST_PREADS}",
+            burst_io.preads
+        );
+        assert!(
+            burst_io.reads <= MAX_BURST_SYSCR,
+            "200x1000 burst syscr {} exceeded budget {MAX_BURST_SYSCR}",
+            burst_io.reads
+        );
+        assert!(
+            wide_io.preads <= MAX_WIDE_PREADS,
+            "100x4k wide preads {} exceeded budget {MAX_WIDE_PREADS}",
+            wide_io.preads
+        );
+        assert!(
+            wide_io.reads <= MAX_WIDE_SYSCR,
+            "100x4k wide syscr {} exceeded budget {MAX_WIDE_SYSCR}",
+            wide_io.reads
+        );
+    }
+    server.stop()
+}
+
+fn build_sparse_and_dense_fixture() -> Result<BenchFixture> {
+    let mut chain = ChainFixture::new(Network::ZcashRegtest)
+        .with_raw_blob_retention(RawBlobRetention::None)
+        .extend_blocks(MIXED_TOTAL_BLOCKS);
+    let metadata = CompactChainMetadata {
+        sapling_commitment_tree_size: 0,
+        orchard_commitment_tree_size: 0,
+        ironwood_commitment_tree_size: 0,
+    };
+    for height_num in 2..=MIXED_TOTAL_BLOCKS {
+        let spends = if height_num <= MIXED_SPARSE_END {
+            1
+        } else {
+            MIXED_DENSE_SPENDS_PER_BLOCK
+        };
+        let seed = height_num.to_le_bytes()[0];
+        let mut txid_bytes = [seed; 32];
+        txid_bytes[..4].copy_from_slice(&height_num.to_le_bytes());
+        let txid = TransactionId::from_bytes(txid_bytes);
+        let height = BlockHeight::new(height_num);
+        let block = chain
+            .block_at(height)
+            .ok_or_else(|| eyre!("missing fixture block at {height_num}"))?;
+        let mut rows =
+            FixtureTransactionRows::from_raw_transaction(txid, height, block.hash, 0, [seed]);
+        rows.facts.public_facts.counts.sapling_spend_count = u32::try_from(spends)?;
+        let compact = CompactBlock::new(
+            BlockId::new(height, block.hash),
+            block.parent_hash,
+            block.block_time_seconds,
+            vec![CompactTransaction {
+                index: 0,
+                transaction_id: txid,
+                data: CompactTransactionData {
+                    fee_zat: Some(5_000),
+                    sapling_spends: vec![sapling_spend(seed); spends],
+                    ..CompactTransactionData::default()
+                },
+            }],
+            metadata,
+        )?;
+        chain = chain
+            .with_transaction_rows(rows)
+            .with_compact_block_artifact(compact);
+    }
+    let writer = CanonicalWriterFixture::publish(
+        &CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(MIXED_SETTLED_BLOCKS)),
+        &sample_regtest_upgrade_activations(),
+    )?;
+    let mut store = writer.into_serving_store_fixture()?;
+    let (mut canonical, wallet) = store.take_readers()?;
+    canonical.try_catch_up()?;
+    let reader = Arc::new(RocksDbCanonicalReader::new(canonical)?);
+    let pair = WalletServingReadPair::new(reader, Arc::new(RocksDbWalletReader::new(wallet)))?;
+    let query =
+        WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(Arc::new(pair)));
+    Ok(BenchFixture {
+        _store: store,
+        query,
+    })
+}
+
+async fn measure_sparse_p50(
+    clients: &[CompactTxStreamerClient<Channel>],
+    samples: usize,
+    (start, end): (u64, u64),
+) -> Result<Duration> {
+    let expected = usize::try_from(end - start + 1)?;
+    let mut durations = Vec::with_capacity(samples);
+    for idx in 0..samples {
+        let mut client = clients[idx % clients.len()].clone();
+        let started = Instant::now();
+        let mut stream = client
+            .get_block_range(range_request(start, end))
+            .await?
+            .into_inner();
+        let mut count = 0_usize;
+        while let Some(block) = stream.message().await? {
+            ensure!(block.height >= start && block.height <= end);
+            count += 1;
+        }
+        ensure!(count == expected, "expected {expected} blocks, got {count}");
+        durations.push(started.elapsed());
+    }
+    durations.sort_unstable();
+    durations
+        .get(durations.len() / 2)
+        .copied()
+        .ok_or_else(|| eyre!("empty sparse latency samples"))
+}
+
+fn spawn_dense_load(
+    dense_clients: Vec<CompactTxStreamerClient<Channel>>,
+    dense_range: (u64, u64),
+    stop_dense: &CancellationToken,
+    active_dense: &Arc<std::sync::atomic::AtomicUsize>,
+) -> tokio::task::JoinSet<Result<usize>> {
+    let mut dense_tasks = tokio::task::JoinSet::new();
+    for client in dense_clients {
+        let stop = stop_dense.clone();
+        let active = Arc::clone(active_dense);
+        dense_tasks.spawn(async move {
+            let mut client = client;
+            let mut delivered = 0_usize;
+            let mut announced = false;
+            while !stop.is_cancelled() {
+                let mut stream = match client
+                    .get_block_range(range_request(dense_range.0, dense_range.1))
+                    .await
+                {
+                    Ok(response) => response.into_inner(),
+                    Err(_) if stop.is_cancelled() => break,
+                    Err(status) => return Err(eyre!("dense stream failed: {status}")),
+                };
+                while !stop.is_cancelled() {
+                    match stream.message().await {
+                        Ok(Some(_block)) => {
+                            delivered += 1;
+                            if !announced {
+                                announced = true;
+                                active.fetch_add(1, std::sync::atomic::Ordering::Release);
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(_) if stop.is_cancelled() => break,
+                        Err(status) => return Err(eyre!("dense stream item failed: {status}")),
+                    }
+                }
+            }
+            Ok(delivered)
+        });
+    }
+    dense_tasks
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_worker_sparse_block_range_p50_stays_fair_under_concurrent_dense_load() -> Result<()> {
+    let fixture = build_sparse_and_dense_fixture()?;
+    let server = TwoWorkerServer::start(fixture.query)?;
+    let dense_clients = connect_clients(server.addr, 24).await?;
+    let sparse_clients = connect_clients(server.addr, 4).await?;
+
+    let sparse_range = (1_u64, 500_u64);
+    let dense_range = (u64::from(MIXED_DENSE_START), u64::from(MIXED_TOTAL_BLOCKS));
+
+    // Warm up both sparse and dense regions before timing.
+    let _ = run_concurrent_ranges(&sparse_clients, 1, sparse_range).await?;
+    let _ = run_concurrent_ranges(&dense_clients, 1, dense_range).await?;
+
+    let uncontended_p50 = measure_sparse_p50(&sparse_clients, 25, sparse_range).await?;
+
+    let stop_dense = CancellationToken::new();
+    let active_dense = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut dense_tasks = spawn_dense_load(dense_clients, dense_range, &stop_dense, &active_dense);
+
+    // Wait until at least 8 dense streams are actively receiving dense blocks.
+    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    while active_dense.load(std::sync::atomic::Ordering::Acquire) < 8 {
+        ensure!(
+            Instant::now() < wait_deadline,
+            "timed out waiting for concurrent dense streams to become active"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let contended_p50 = measure_sparse_p50(&sparse_clients, 25, sparse_range).await?;
+
+    stop_dense.cancel();
+    let mut dense_blocks = 0_usize;
+    while let Some(joined) = dense_tasks.join_next().await {
+        dense_blocks += joined??;
+    }
+    ensure!(
+        dense_blocks > 0,
+        "expected concurrent dense streams to deliver blocks"
+    );
+
+    let budget = uncontended_p50.max(SPARSE_P50_RATIO_FLOOR) * MAX_CONTENDED_SPARSE_P50_MULTIPLIER;
+
+    #[allow(
+        clippy::print_stderr,
+        reason = "perf gate reports sparse vs dense fairness latency"
+    )]
+    {
+        eprintln!(
+            "canonical_range_2w_mixed_fairness uncontended_p50_us={} contended_p50_us={} budget_us={} dense_blocks={}",
+            uncontended_p50.as_micros(),
+            contended_p50.as_micros(),
+            budget.as_micros(),
+            dense_blocks,
+        );
+    }
+
+    assert!(
+        contended_p50 <= budget,
+        "sparse p50 under 24 concurrent dense streams was {contended_p50:?}, exceeding budget {budget:?} (uncontended p50 {uncontended_p50:?})"
     );
     server.stop()
 }

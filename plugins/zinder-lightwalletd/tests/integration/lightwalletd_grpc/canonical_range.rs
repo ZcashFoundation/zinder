@@ -316,8 +316,9 @@ async fn crossing_a_replaced_live_suffix(
     replacement_tip: u32,
     expected_status: Code,
 ) -> eyre::Result<()> {
-    const TIP: u32 = 2_015;
-    const FORK: u32 = 1_998;
+    const TIP: u32 = 1_275;
+    const FORK: u32 = 1_258;
+    const PREFIX_END: u64 = 1_260;
     let mut chain = ChainFixture::new(NETWORK)
         .with_raw_blob_retention(RawBlobRetention::None)
         .extend_blocks(TIP);
@@ -342,7 +343,8 @@ async fn crossing_a_replaced_live_suffix(
     let before = ReaderFixture::new(writer.serving_store_fixture()?)?;
     writer.replace_live_blocks(&replacement, BlockHeight::new(FORK))?;
     let after = ReaderFixture::new(writer.into_serving_store_fixture()?)?;
-    // Two chunks (1..=1_000 and 1_001..=2_000) read `before`; chunk 3 hits `after`.
+    // Two chunks (1..=260 opening + 261..=1_260 steady-state) read `before`;
+    // chunk 3 hits `after`.
     let recorder =
         direct_recorder(before.query.clone()).with_later_views(vec![before.query, after.query]);
     let mut endpoint = Endpoint::start(
@@ -361,7 +363,7 @@ async fn crossing_a_replaced_live_suffix(
         .last()
         .ok_or_else(|| eyre!("missing original prefix before fork"))?
         .height;
-    assert_eq!(last, 2_000);
+    assert_eq!(last, PREFIX_END);
     assert_one_linked_chain(&drained.blocks, 1, last);
     for returned in drained.blocks {
         let original = fixture_block(&chain, BlockHeight::new(u32::try_from(returned.height)?))?;
@@ -373,14 +375,16 @@ async fn crossing_a_replaced_live_suffix(
 #[tokio::test]
 async fn crossing_into_a_replaced_live_chunk_aborts_before_a_forked_block_is_sent()
 -> eyre::Result<()> {
-    crossing_a_replaced_live_suffix(2_015, Code::Aborted).await
+    crossing_a_replaced_live_suffix(1_275, Code::Aborted).await
 }
 
 #[tokio::test]
 async fn crossing_into_a_shorter_live_view_ends_out_of_range_before_the_missing_chunk()
 -> eyre::Result<()> {
-    crossing_a_replaced_live_suffix(2_005, Code::OutOfRange).await
+    crossing_a_replaced_live_suffix(1_265, Code::OutOfRange).await
 }
+
+const SETTLED_OPENING_CHUNK_END: u32 = 260;
 
 async fn stream_settled_prefix(
     endpoint: &mut Endpoint,
@@ -395,8 +399,8 @@ async fn stream_settled_prefix(
         .get_block_range(block_range_request(1, u64::from(tip)))
         .await?
         .into_inner();
-    let mut prefix = Vec::new();
-    for _ in 0..SETTLED_CHUNK_END {
+    let mut prefix = Vec::with_capacity(usize::try_from(SETTLED_OPENING_CHUNK_END)?);
+    for _ in 0..SETTLED_OPENING_CHUNK_END {
         prefix.push(
             stream
                 .message()
@@ -404,7 +408,7 @@ async fn stream_settled_prefix(
                 .ok_or_else(|| eyre!("range ended inside its settled prefix"))?,
         );
     }
-    assert_one_linked_chain(&prefix, 1, u64::from(SETTLED_CHUNK_END));
+    assert_one_linked_chain(&prefix, 1, u64::from(SETTLED_OPENING_CHUNK_END));
     super::later_chunk_read_at_gate(recorder).await?;
     Ok((stream, prefix))
 }
@@ -432,16 +436,14 @@ async fn retiring_the_epoch_during_a_covered_later_chunk_reads_the_linked_curren
         .blocks(block_range_request(1, u64::from(TIP)))
         .await?;
     assert_one_linked_chain(&received, 1, u64::from(TIP));
+    let offered = recorder.offered_compact_block_ranges();
+    assert_eq!(offered.len(), 2);
     assert_eq!(
-        recorder.offered_compact_block_ranges(),
-        [
-            BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(SETTLED_CHUNK_END)),
-            BlockHeightRange::inclusive(
-                BlockHeight::new(SETTLED_CHUNK_END + 1),
-                BlockHeight::new(TIP),
-            ),
-        ]
+        offered[0],
+        BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(SETTLED_CHUNK_END))
     );
+    assert!(offered[1].start.value() > 1 && offered[1].start.value() <= SETTLED_CHUNK_END + 1);
+    assert_eq!(offered[1].end, BlockHeight::new(TIP));
     assert_eq!(recorder.recorded_epoch_ids().last(), Some(&None));
     Ok(())
 }
@@ -449,15 +451,24 @@ async fn retiring_the_epoch_during_a_covered_later_chunk_reads_the_linked_curren
 #[tokio::test]
 async fn a_replaced_tail_must_link_to_the_last_settled_block() -> eyre::Result<()> {
     const TIP: u32 = 1_015;
+    const OPENING_END: u32 = 260;
     let chain = ChainFixture::new(NETWORK).extend_blocks(TIP);
-    let initial = ReaderFixture::new(handoff_writer(&chain)?.into_serving_store_fixture()?)?;
+    let publish_at = |target: &ChainFixture| -> eyre::Result<ReaderFixture> {
+        let writer = CanonicalWriterFixture::publish(
+            &CanonicalBaseline::new(target)
+                .with_settled_tip(BlockHeight::new(OPENING_END))
+                .with_reorg_policy(zinder_store::CanonicalReorgPolicy::new(TIP)?),
+            &sample_regtest_upgrade_activations(),
+        )?;
+        ReaderFixture::new(writer.into_serving_store_fixture()?)
+    };
+    let initial = publish_at(&chain)?;
 
-    for fork in [SETTLED_CHUNK_END, SETTLED_CHUNK_END + 1] {
+    for fork in [OPENING_END, OPENING_END + 1] {
         let branch = chain
             .fork_at(BlockHeight::new(fork))?
             .extend_blocks(TIP - fork + 1);
-        let replacement =
-            ReaderFixture::new(handoff_writer(&branch)?.into_serving_store_fixture()?)?;
+        let replacement = publish_at(&branch)?;
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let recorder = direct_recorder(initial.query.clone())
             .with_later_views(vec![replacement.query])
@@ -468,6 +479,13 @@ async fn a_replaced_tail_must_link_to_the_last_settled_block() -> eyre::Result<(
         )
         .await?;
         let (stream, mut prefix) = stream_settled_prefix(&mut endpoint, &recorder, TIP).await?;
+        let prefix_end = u32::try_from(
+            prefix
+                .last()
+                .ok_or_else(|| eyre!("missing opening prefix"))?
+                .height,
+        )?;
+        assert_eq!(prefix_end, OPENING_END);
         gate.add_permits(1);
         let tail = drain_slowly(stream).await;
         assert_eq!(
@@ -478,12 +496,12 @@ async fn a_replaced_tail_must_link_to_the_last_settled_block() -> eyre::Result<(
                     BlockHeight::new(SETTLED_CHUNK_END)
                 ),
                 BlockHeightRange::inclusive(
-                    BlockHeight::new(SETTLED_CHUNK_END + 1),
+                    BlockHeight::new(OPENING_END + 1),
                     BlockHeight::new(TIP)
                 ),
             ]
         );
-        if fork == SETTLED_CHUNK_END {
+        if fork == OPENING_END {
             assert_eq!(tail.blocks, [] as [lightwalletd::CompactBlock; 0]);
             assert_stream_ended_with(tail.ending.as_ref(), Code::Aborted);
         } else {

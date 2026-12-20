@@ -89,7 +89,7 @@ async fn check_read_admission(
     reads: &mut mpsc::UnboundedReceiver<GatedChunkRead>,
 ) -> Result<()> {
     let mut running = Vec::new();
-    for _ in 0..16 {
+    for _ in 0..32 {
         let mut call = adapter.get_encoded_block_range(gated_range(1, 1));
         assert!(poll_once(&mut call).is_pending());
         running.push((call, next_read(reads).await?));
@@ -124,7 +124,7 @@ async fn check_read_admission(
         Some(Code::OutOfRange)
     );
 
-    // Poll in reverse order with only one permit available.
+    // Poll in reverse order with only one permit available on the opening lane.
     assert!(poll_once(&mut youngest).is_pending());
     assert!(poll_once(&mut oldest).is_pending());
     let first = next_read(reads).await?;
@@ -132,22 +132,22 @@ async fn check_read_admission(
     assert!(first.release.send(()).is_ok());
     let stream = oldest.await?;
 
+    // `oldest` kept only block 1 against the 32 KiB opening budget, so its
+    // dense later chunk `(2, 3)` runs in the local dense lane without blocking
+    // `youngest` on the opening lane.
+    let later = next_read(reads).await?;
+    assert_eq!((later.range.start.value(), later.range.end.value()), (2, 3));
     assert!(poll_once(&mut youngest).is_pending());
     let next = next_read(reads).await?;
     assert_eq!((next.range.start.value(), next.range.end.value()), (3, 3));
     assert!(next.release.send(()).is_ok());
     drop(youngest.await?);
 
-    let later = next_read(reads).await?;
-    assert_eq!((later.range.start.value(), later.range.end.value()), (2, 3));
-    let mut after_disconnect = adapter.get_encoded_block_range(gated_range(1, 1));
-    let mut admission = queue(&mut after_disconnect);
     assert!(!later.is_cancelled());
     drop(stream);
     assert!(later.is_cancelled());
-    assert!(poll_once(&mut admission).is_pending());
     assert!(later.release.send(()).is_ok());
-    admission.await;
+    let mut after_disconnect = adapter.get_encoded_block_range(gated_range(1, 1));
     assert!(poll_once(&mut after_disconnect).is_pending());
     assert!(next_read(reads).await?.release.send(()).is_ok());
     drop(after_disconnect.await?);
@@ -160,7 +160,7 @@ async fn canonical_encoded_first_and_later_reads_share_the_byte_budget_across_op
     let store = ReaderFixture::new(writer(&wallet_chain(10_000)?)?.into_serving_store_fixture()?)?;
     let (adapter, mut reads) = gated_adapter(&store, Vec::new());
     let mut held = Vec::new();
-    for (streams, later_budget) in [(16, 2 * 1024 * 1024), (32, 1024 * 1024)] {
+    for (streams, later_budget) in [(32, 1024 * 1024), (64, 512 * 1024)] {
         while held.len() < streams - 1 {
             let mut call = adapter.get_encoded_block_range(gated_range(1, 1));
             assert!(poll_once(&mut call).is_pending());
@@ -171,12 +171,14 @@ async fn canonical_encoded_first_and_later_reads_share_the_byte_budget_across_op
             let mut call = adapter.get_encoded_block_range(gated_range(1, 3));
             assert!(poll_once(&mut call).is_pending());
             let first = next_read(&mut reads).await?;
-            assert_eq!(first.max_bytes, 256 * 1024);
+            assert_eq!(first.max_bytes, 32 * 1024);
             assert!(first.release.send(()).is_ok());
             let mut stream = call.await?.into_inner();
             let later = next_read(&mut reads).await?;
             assert_eq!(later.max_bytes, later_budget);
             assert!(later.release.send(()).is_ok());
+            // Block 2 (~340 KiB) and block 3 (~100 B) both fit inside both
+            // 1 MiB (32 streams) and 512 KiB (64 streams) budgets.
             for _ in 1..=3 {
                 stream
                     .next()

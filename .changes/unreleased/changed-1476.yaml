@@ -1,0 +1,7 @@
+kind: changed
+body: Light-wallet `GetBlockRange` on local `RocksDB` storage now opens with at most 32 KiB chunks, targets 512 KiB to 1 MiB steady-state chunks aligned to 512 KiB `ZSHRNG01` slabs, and splits direct encoded-range reads into 32 sparse/opening and 8 dense permits so dense scans no longer stall sparse streams. PostgreSQL keeps its 256 KiB opening chunk, 512 KiB to 2 MiB steady-state target, and 16-permit pool. Native HTTP/2 `application/grpc` calls without an `Origin` header now bypass gRPC-Web and CORS middleware while browser requests keep full policy checks. Stored data and wire contracts are unchanged, and rollback is a binary redeploy.
+time: 2026-12-20T06:03:00Z
+custom:
+    Bump: patch
+    PR: "1476"
+    Upgrade: compatible
