@@ -22,8 +22,8 @@ mod batch_ids;
 use std::future::Future;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -31,7 +31,9 @@ use arc_swap::ArcSwap;
 use futures_util::future::BoxFuture;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioIo;
-use jsonrpsee::http_client::{HeaderMap, HttpClient, HttpClientBuilder, RpcServiceBuilder};
+use jsonrpsee::http_client::{
+    HeaderMap, HttpBackend, HttpClient, HttpClientBuilder, RpcService, RpcServiceBuilder,
+};
 use rustls::crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
@@ -142,8 +144,9 @@ pub fn build_zebra_json_rpc_client(
     request_timeout: Duration,
     max_response_bytes: NonZeroU64,
     headers: HeaderMap,
-) -> Result<HttpClient, ZebraTransportError> {
+) -> Result<HttpClient<RpcService<HttpBackend>>, ZebraTransportError> {
     zebra_json_rpc_client_builder(request_timeout, max_response_bytes, headers)
+        .set_rpc_middleware(RpcServiceBuilder::new())
         .build(json_rpc_addr)
         .map_err(|error| ZebraTransportError::ClientBuildFailed(error.to_string()))
 }
@@ -156,9 +159,7 @@ pub(crate) fn build_zebra_source_client(
     max_response_bytes: NonZeroU64,
     headers: HeaderMap,
 ) -> Result<ZebraSourceClient, ZebraTransportError> {
-    let middleware = RpcServiceBuilder::new()
-        .layer_fn(batch_ids::CheckBatchIds)
-        .rpc_logger(1024);
+    let middleware = RpcServiceBuilder::new().layer_fn(batch_ids::CheckBatchIds);
     zebra_json_rpc_client_builder(request_timeout, max_response_bytes, headers)
         .set_rpc_middleware(middleware)
         .build(json_rpc_addr)
@@ -202,7 +203,18 @@ pub async fn connect_zebra_indexer_channel(
     target: &ZebraIndexerSourceTarget,
     options: ZebraIndexerChannelOptions,
 ) -> Result<Channel, ZebraTransportError> {
-    let endpoint = zebra_indexer_endpoint(target, options)?;
+    let endpoint = if target.endpoint_url.starts_with("https://") {
+        let target = target.clone();
+        crate::run_abandonable_on_blocking_thread(move || zebra_indexer_endpoint(&target, options))
+            .await
+            .map_err(|reason| {
+                ZebraTransportError::ConnectFailed(format!(
+                    "indexer TLS initialization task did not finish: {reason}"
+                ))
+            })??
+    } else {
+        zebra_indexer_endpoint(target, options)?
+    };
     let connected = match endpoint.tls {
         Some(tls) => endpoint.channel.connect_with_connector(tls).await,
         None => endpoint.channel.connect().await,
@@ -314,6 +326,18 @@ fn zebra_indexer_crypto_provider() -> CryptoProvider {
     }
 }
 
+/// Process-wide cache of host OS root certificates so reconnects do not re-scan
+/// the platform certificate store on every subscription.
+static NATIVE_ROOT_CERTS: OnceLock<RootCertStore> = OnceLock::new();
+
+fn native_root_certs() -> &'static RootCertStore {
+    NATIVE_ROOT_CERTS.get_or_init(|| {
+        let mut roots = RootCertStore::empty();
+        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+        roots
+    })
+}
+
 /// Builds the rustls client configuration for an `https://` indexer.
 ///
 /// `None` verifies the node against the system roots and presents no client
@@ -321,23 +345,25 @@ fn zebra_indexer_crypto_provider() -> CryptoProvider {
 fn zebra_indexer_client_config(
     tls: Option<&NodeIndexerTls>,
 ) -> Result<ClientConfig, ZebraTransportError> {
-    let mut roots = RootCertStore::empty();
-    if let Some(ca_cert) = tls.and_then(|tls| tls.ca_cert.as_ref()) {
+    let roots = if let Some(ca_cert) = tls.and_then(|tls| tls.ca_cert.as_ref()) {
         // A configured CA is the only trust root, so a certificate it holds
         // that does not parse is an error, never a silently smaller store.
+        let mut roots = RootCertStore::empty();
         for certificate in load_pem_certificates(ca_cert, "CA certificate")? {
             roots.add(certificate).map_err(|error| {
                 tls_material_error(ca_cert, "CA certificate", error.to_string())
             })?;
         }
+        roots
     } else {
-        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+        let roots = native_root_certs().clone();
         if roots.is_empty() {
             return Err(ZebraTransportError::TlsConfigRejected(
                 "no trusted root certificates were found on this host".to_owned(),
             ));
         }
-    }
+        roots
+    };
     let builder = ClientConfig::builder_with_provider(Arc::new(zebra_indexer_crypto_provider()))
         .with_safe_default_protocol_versions()
         .map_err(|error| ZebraTransportError::TlsConfigRejected(error.to_string()))?
@@ -558,9 +584,20 @@ struct ResilientState<C> {
     inner: ArcSwap<C>,
     consecutive_transport_failures: AtomicU32,
     rebuild_threshold: NonZeroU32,
+    rebuild_in_flight: AtomicBool,
     rebuilder: ClientRebuilder<C>,
     rebuild_lock: Mutex<()>,
     peer_label: String,
+}
+
+/// Resets `rebuild_in_flight` when a spawned rebuild task finishes, fails, or
+/// is cancelled.
+struct RebuildInFlightGuard<C>(Arc<ResilientState<C>>);
+
+impl<C> Drop for RebuildInFlightGuard<C> {
+    fn drop(&mut self) {
+        self.0.rebuild_in_flight.store(false, Ordering::Release);
+    }
 }
 
 impl<C> ResilientClient<C>
@@ -597,6 +634,7 @@ where
                 inner: ArcSwap::from_pointee(initial),
                 consecutive_transport_failures: AtomicU32::new(0),
                 rebuild_threshold,
+                rebuild_in_flight: AtomicBool::new(false),
                 rebuilder: erased,
                 rebuild_lock: Mutex::new(()),
                 peer_label: peer_label.into(),
@@ -650,10 +688,18 @@ where
                     .consecutive_transport_failures
                     .fetch_add(1, Ordering::Relaxed);
                 let crossed = previous.saturating_add(1);
-                if crossed >= self.state.rebuild_threshold.get() {
+                if crossed >= self.state.rebuild_threshold.get()
+                    && self
+                        .state
+                        .rebuild_in_flight
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
                     let this = self.clone();
+                    let guard = RebuildInFlightGuard(Arc::clone(&self.state));
                     let reason = error.upstream_classification().label();
                     tokio::spawn(async move {
+                        let _guard = guard;
                         let _ = this.rebuild_now(reason).await;
                     });
                 }
@@ -1138,5 +1184,66 @@ mod resilient_client_tests {
         );
         assert!(configured.get_tcp_nodelay());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_transport_errors_spawn_at_most_one_rebuild() {
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let fail_first = Arc::new(AtomicBool::new(true));
+
+        let client = ResilientClient::new(0_u32, "test", ZEBRA_REBUILD_THRESHOLD, {
+            let invocations = Arc::clone(&invocations);
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            let fail_first = Arc::clone(&fail_first);
+            move || {
+                let invocations = Arc::clone(&invocations);
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                let fail_first = Arc::clone(&fail_first);
+                Box::pin(async move {
+                    let attempt = invocations.fetch_add(1, Ordering::SeqCst) + 1;
+                    entered.notify_one();
+                    release.notified().await;
+                    if fail_first.swap(false, Ordering::SeqCst) {
+                        Err(ZebraTransportError::ConnectFailed(
+                            "simulated failure".to_owned(),
+                        ))
+                    } else {
+                        Ok(u32::try_from(attempt).unwrap_or(u32::MAX))
+                    }
+                })
+            }
+        });
+
+        // Fire a burst of errors well past threshold while the first rebuild is
+        // parked; only one rebuild task may be spawned.
+        for _ in 0..32 {
+            client.record_outcome::<()>(&Err(transport_failure()));
+        }
+        entered.notified().await;
+        assert!(client.state.rebuild_in_flight.load(Ordering::Acquire));
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+
+        // Release the first (failing) rebuild and wait for the RAII guard to clear.
+        release.notify_waiters();
+        while client.state.rebuild_in_flight.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+        assert_eq!(*client.snapshot(), 0);
+
+        // A subsequent transport error must be able to trigger a retry now that
+        // the guard has reset.
+        client.record_outcome::<()>(&Err(transport_failure()));
+        entered.notified().await;
+        release.notify_waiters();
+        while client.state.rebuild_in_flight.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(invocations.load(Ordering::SeqCst), 2);
+        assert_eq!(*client.snapshot(), 2);
     }
 }
