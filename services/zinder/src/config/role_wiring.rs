@@ -600,4 +600,45 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn postgres_compat_lightwalletd_wallet_wiring_scrubs_write_secrets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut config = ZinderConfig::default();
+        config.storage.engine = Some(StorageEngine::Postgres);
+        config.storage.postgres.read_url = Some(SecretInput::new(
+            "postgres://canon_ro@127.0.0.1:5432/zinder",
+        )?);
+        config.storage.postgres.write_url = Some(SecretInput::new(
+            "postgres://canon_rw@127.0.0.1:5432/zinder",
+        )?);
+        config.wallet.postgres.read_url = Some(SecretInput::new(
+            "postgres://wallet_ro@127.0.0.1:5432/zinder",
+        )?);
+        config.wallet.postgres.write_url = Some(SecretInput::new(
+            "postgres://wallet_rw@127.0.0.1:5432/zinder",
+        )?);
+        config.wallet.postgres.writer_id = Some("projector-slot-1".to_owned());
+        config.wallet.postgres.schema = Some("wallet_custom".to_owned());
+
+        compat_lightwalletd(&mut config, &postgres_wiring(DeploymentProfile::Wallet))?;
+
+        assert!(config.storage.postgres.write_url.is_none());
+        assert!(config.wallet.postgres.write_url.is_none());
+        assert!(config.wallet.postgres.writer_id.is_none());
+        assert_eq!(
+            config
+                .wallet
+                .postgres
+                .read_url
+                .as_ref()
+                .map(SecretInput::expose_secret),
+            Some("postgres://wallet_ro@127.0.0.1:5432/zinder")
+        );
+        assert_eq!(
+            config.wallet.postgres.schema.as_deref(),
+            Some("wallet_custom")
+        );
+        Ok(())
+    }
 }

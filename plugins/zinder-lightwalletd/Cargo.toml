@@ -75,6 +75,7 @@ zinder-ingest.workspace = true
 zinder-store.workspace = true
 zinder-testkit.workspace = true
 zinder-wallet-projection.workspace = true
+zinder-wallet-projector.workspace = true
 
 [lints]
 workspace = true

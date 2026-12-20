@@ -222,12 +222,9 @@ fn active_roles_for(
             (SupervisorMode::Index, DeploymentProfile::Wallet) => {
                 Ok(vec![ServiceRole::Ingest, ServiceRole::Projector])
             }
-            (SupervisorMode::Serve, DeploymentProfile::LightWallet) => {
+            (SupervisorMode::Serve, DeploymentProfile::LightWallet | DeploymentProfile::Wallet) => {
                 Ok(vec![ServiceRole::Query, ServiceRole::CompatLightwalletd])
             }
-            // lightwalletd wallet serving is not available on PostgreSQL yet,
-            // so the wallet preset serves the native WalletIndex alone.
-            (SupervisorMode::Serve, DeploymentProfile::Wallet) => Ok(vec![ServiceRole::Query]),
             (SupervisorMode::Serve, DeploymentProfile::Explorer) => Ok(vec![ServiceRole::Explorer]),
             _ => Err(UnifiedConfigError::Invalid(format!(
                 "storage.engine = \"postgres\" does not support preset `{}` in this mode",
@@ -623,7 +620,10 @@ mod tests {
             true,
             StorageEngine::Postgres,
         )?;
-        assert_eq!(serve_roles, vec![ServiceRole::Query]);
+        assert_eq!(
+            serve_roles,
+            vec![ServiceRole::Query, ServiceRole::CompatLightwalletd]
+        );
         Ok(())
     }
 }
