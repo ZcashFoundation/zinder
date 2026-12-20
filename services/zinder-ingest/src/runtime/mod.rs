@@ -426,10 +426,10 @@ async fn execute_ingest(
             worker_cancel.clone(),
         ),
         node_endpoint_monitor: None,
-        memory_metrics: spawn_runtime_memory_metrics_task(
+        memory_metrics: Some(spawn_runtime_memory_metrics_task(
             DEFAULT_RUNTIME_MEMORY_METRICS_INTERVAL,
             worker_cancel.clone(),
-        ),
+        )),
         tree_state_densification: None,
         spent_output_recording: None,
         // The PostgreSQL pass runs under the writer, which holds the store.
@@ -453,21 +453,35 @@ async fn execute_ingest(
     writer_config.follow.node_failover = node_failover;
     if on_postgres {
         log_canonical_writer_start(&command_config, &writer_config);
-        let (writer_outcome, monitor_handle) =
-            Box::pin(crate::writer::postgres_writer::run_postgres_ingest(
-                crate::writer::postgres_writer::PostgresRunParams {
-                    command_config: &command_config,
-                    nodes: &nodes,
-                    activations: network_upgrade_activations,
-                    writer_config,
-                    readiness: &writer_readiness,
-                    cancel: &worker_cancel,
-                    endpoint_monitor: node_endpoint_monitor,
-                    verification: (historical_work_gate, store_damage),
-                },
-            ))
-            .await;
-        worker_tasks.node_endpoint_monitor = monitor_handle;
+        let writer_outcome = supervise_ingest_workers(
+            async {
+                let (outcome, monitor_handle) =
+                    Box::pin(crate::writer::postgres_writer::run_postgres_ingest(
+                        crate::writer::postgres_writer::PostgresRunParams {
+                            command_config: &command_config,
+                            nodes: &nodes,
+                            activations: network_upgrade_activations,
+                            writer_config,
+                            readiness: &writer_readiness,
+                            cancel: &worker_cancel,
+                            endpoint_monitor: node_endpoint_monitor,
+                            verification: (historical_work_gate, store_damage),
+                        },
+                    ))
+                    .await;
+                outcome.map(|()| monitor_handle)
+            },
+            &worker_cancel,
+            &mut worker_tasks,
+        )
+        .await;
+        let writer_outcome = match writer_outcome {
+            Ok(monitor_handle) => {
+                worker_tasks.node_endpoint_monitor = monitor_handle;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        };
         let empty_control_tasks = control_tasks_without_listener(false, false);
         return coordinate_canonical_writer_lifecycle(
             writer_outcome,
@@ -530,17 +544,21 @@ async fn execute_ingest(
         )
         .into());
     };
-    let admission = Box::pin(supervise_canonical_writer(
-        crate::writer::admit_canonical_store_with_lock(
-            &nodes,
-            network_upgrade_activations,
-            &writer_config,
-            &writer_readiness,
+    let admission = Box::pin(supervise_ingest_workers(
+        supervise_canonical_writer(
+            crate::writer::admit_canonical_store_with_lock(
+                &nodes,
+                network_upgrade_activations,
+                &writer_config,
+                &writer_readiness,
+                &worker_cancel,
+                &build_lock,
+            ),
             &worker_cancel,
-            &build_lock,
+            &mut canonical_control_tasks,
         ),
         &worker_cancel,
-        &mut canonical_control_tasks,
+        &mut worker_tasks,
     ))
     .await;
     let writer_outcome = match admission {
@@ -569,10 +587,10 @@ async fn execute_ingest(
                 &worker_cancel,
                 control_commands,
             );
-            let followed = Box::pin(supervise_canonical_writer(
-                writer,
+            let followed = Box::pin(supervise_ingest_workers(
+                supervise_canonical_writer(writer, &worker_cancel, &mut canonical_control_tasks),
                 &worker_cancel,
-                &mut canonical_control_tasks,
+                &mut worker_tasks,
             ))
             .await
             .map(drop);
@@ -935,14 +953,89 @@ async fn drain_readiness_on_termination(
     readiness.publish_shutting_down();
 }
 
-/// Background tasks the ingest runtime drains before the ops endpoint closes.
+/// Background tasks the ingest runtime supervises and drains before the ops
+/// endpoint closes.
 struct IngestWorkerTaskHandles {
-    memory_metrics: JoinHandle<()>,
+    memory_metrics: Option<JoinHandle<()>>,
     upstream_health_probe: Option<JoinHandle<()>>,
     node_endpoint_monitor: Option<JoinHandle<()>>,
     tree_state_densification: Option<JoinHandle<()>>,
     spent_output_recording: Option<JoinHandle<()>>,
     tree_state_verification: Option<JoinHandle<()>>,
+}
+
+async fn await_optional_worker_handle(
+    handle: &mut Option<JoinHandle<()>>,
+) -> Result<(), tokio::task::JoinError> {
+    match handle {
+        Some(task) => task.await,
+        None => std::future::pending().await,
+    }
+}
+
+impl IngestWorkerTaskHandles {
+    /// Waits until a required background worker exits or any background worker
+    /// panics or aborts.
+    async fn await_unexpected_exit(
+        &mut self,
+    ) -> (&'static str, Result<(), tokio::task::JoinError>) {
+        loop {
+            tokio::select! {
+                outcome = await_optional_worker_handle(&mut self.memory_metrics) => {
+                    self.memory_metrics = None;
+                    return ("runtime_memory_metrics", outcome);
+                }
+                outcome = await_optional_worker_handle(&mut self.upstream_health_probe) => {
+                    self.upstream_health_probe = None;
+                    return ("upstream_health_probe", outcome);
+                }
+                outcome = await_optional_worker_handle(&mut self.node_endpoint_monitor) => {
+                    self.node_endpoint_monitor = None;
+                    return ("node_endpoint_monitor", outcome);
+                }
+                outcome = await_optional_worker_handle(&mut self.spent_output_recording) => {
+                    self.spent_output_recording = None;
+                    return ("spent_output_recording", outcome);
+                }
+                outcome = await_optional_worker_handle(&mut self.tree_state_densification) => {
+                    self.tree_state_densification = None;
+                    if outcome.is_err() {
+                        return ("tree_state_densification", outcome);
+                    }
+                }
+                outcome = await_optional_worker_handle(&mut self.tree_state_verification) => {
+                    self.tree_state_verification = None;
+                    if outcome.is_err() {
+                        return ("tree_state_verification", outcome);
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn supervise_ingest_workers<Output>(
+    primary: impl std::future::Future<Output = Result<Output, crate::CanonicalWriterError>>,
+    cancel: &CancellationToken,
+    worker_tasks: &mut IngestWorkerTaskHandles,
+) -> Result<Output, crate::CanonicalWriterError> {
+    tokio::pin!(primary);
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => primary.await,
+        outcome = &mut primary => outcome,
+        (worker, exit) = worker_tasks.await_unexpected_exit() => {
+            if cancel.is_cancelled() {
+                return primary.await;
+            }
+            cancel.cancel();
+            let reason = match exit {
+                Ok(()) => "exited unexpectedly".to_owned(),
+                Err(join_error) => format!("panicked or aborted: {join_error}"),
+            };
+            Err(crate::CanonicalWriterError::BackgroundWorker { worker, reason })
+        }
+    }
 }
 
 async fn shutdown_ingest_worker_tasks(
@@ -957,7 +1050,9 @@ async fn shutdown_ingest_worker_tasks(
     if let Some(mempool_retention_task) = control_tasks.mempool_retention.take() {
         await_worker_task("mempool_retention", mempool_retention_task).await;
     }
-    await_worker_task("runtime_memory_metrics", worker_tasks.memory_metrics).await;
+    if let Some(memory_metrics) = worker_tasks.memory_metrics {
+        await_worker_task("runtime_memory_metrics", memory_metrics).await;
+    }
     if let Some(upstream_health_probe) = worker_tasks.upstream_health_probe {
         await_worker_task("upstream_health_probe", upstream_health_probe).await;
     }
@@ -2660,6 +2755,127 @@ source = "zebra-json-rpc"
         assert!(control_tasks.mempool_retention.is_none());
         stop_test_control_tasks(&mut control_tasks).await;
 
+        Ok(())
+    }
+
+    #[test]
+    fn rocksdb_and_postgres_agree_on_spent_output_recording_gate()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = tempdir()?;
+        for enabled in [false, true] {
+            let config_path = temporary.path().join(format!("spent-{enabled}.toml"));
+            fs::write(
+                &config_path,
+                format!(
+                    r#"[network]
+name = "zcash-regtest"
+
+[node]
+json_rpc_addr = "http://127.0.0.1:39232"
+
+[storage]
+path = "{}"
+
+[ingest.spent_output_recording]
+enabled = {enabled}
+"#,
+                    temporary.path().join("store").display()
+                ),
+            )?;
+            let config = super::load_ingest_config(
+                Some(config_path),
+                super::IngestConfigOverrides::default(),
+            )?;
+            let rocksdb_spawns =
+                super::control_tasks_without_listener(false, config.spent_output_recording_enabled)
+                    .spent_output_writer
+                    .is_some();
+            let postgres_spawns =
+                crate::writer::postgres_writer::should_spawn_spent_output_recording(&config);
+            assert_eq!(rocksdb_spawns, enabled);
+            assert_eq!(
+                postgres_spawns, rocksdb_spawns,
+                "PostgreSQL and RocksDB must agree on spent_output_recording_enabled={enabled}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ingest_worker_supervisor_fails_loudly_on_required_worker_exit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cancel = CancellationToken::new();
+        let mut workers = super::IngestWorkerTaskHandles {
+            memory_metrics: Some(tokio::spawn(std::future::pending())),
+            upstream_health_probe: None,
+            node_endpoint_monitor: None,
+            tree_state_densification: None,
+            spent_output_recording: Some(tokio::spawn(async {})),
+            tree_state_verification: Some(tokio::spawn(async {})),
+        };
+
+        let error = super::supervise_ingest_workers(
+            std::future::pending::<Result<(), CanonicalWriterError>>(),
+            &cancel,
+            &mut workers,
+        )
+        .await
+        .err()
+        .ok_or("required worker exit must fail ingest")?;
+
+        assert!(matches!(
+            error,
+            CanonicalWriterError::BackgroundWorker {
+                worker: "spent_output_recording",
+                ..
+            }
+        ));
+        assert!(cancel.is_cancelled());
+        if let Some(handle) = workers.memory_metrics.take() {
+            handle.abort();
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::panic,
+        reason = "the supervisor test must inject a panicked verification task"
+    )]
+    async fn ingest_worker_supervisor_fails_on_verification_panic_not_clean_exit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cancel = CancellationToken::new();
+        let mut workers = super::IngestWorkerTaskHandles {
+            memory_metrics: Some(tokio::spawn(std::future::pending())),
+            upstream_health_probe: None,
+            node_endpoint_monitor: None,
+            tree_state_densification: Some(tokio::spawn(async {})),
+            spent_output_recording: None,
+            tree_state_verification: Some(tokio::spawn(async {
+                std::panic::panic_any("verification panic test fault");
+            })),
+        };
+
+        let error = super::supervise_ingest_workers(
+            std::future::pending::<Result<(), CanonicalWriterError>>(),
+            &cancel,
+            &mut workers,
+        )
+        .await
+        .err()
+        .ok_or("panicked verification worker must fail ingest")?;
+
+        assert!(matches!(
+            error,
+            CanonicalWriterError::BackgroundWorker {
+                worker: "tree_state_verification",
+                ..
+            }
+        ));
+        assert!(cancel.is_cancelled());
+        if let Some(handle) = workers.memory_metrics.take() {
+            handle.abort();
+        }
         Ok(())
     }
 

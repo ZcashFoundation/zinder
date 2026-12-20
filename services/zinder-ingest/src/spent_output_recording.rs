@@ -24,9 +24,8 @@ use std::{
     time::Duration,
 };
 
-use parking_lot::Mutex;
 use thiserror::Error;
-use tokio::{runtime::Handle, task::JoinHandle};
+use tokio::{runtime::Handle, sync::oneshot, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use zinder_core::{BlockHeight, NetworkUpgradeActivations};
 use zinder_postgres::{
@@ -179,7 +178,6 @@ pub(crate) fn spawn_postgres_spent_output_recording_task(
         let source = PostgresRuns {
             config: context.reader_config,
             reader: None,
-            runtime: Handle::current(),
         };
         record_spent_outputs(
             source,
@@ -238,12 +236,17 @@ async fn record_spent_outputs<Source: RunSource>(
     let resolver = source
         .resolver(cache_max_outputs)
         .with_stop_signal(Arc::clone(&stop));
-    let pass = Arc::new(Mutex::new(RecordingPass { source, resolver }));
+    let mut pass = RecordingPass { source, resolver };
     loop {
         if wait_until_historical_work_or_cancelled(gate, cancel).await {
             return;
         }
-        let pause = match record_next_run(&pass, writer, (cancel, &stop)).await {
+        let Some((next_pass, outcome)) = record_next_run(pass, writer, (cancel, &stop)).await
+        else {
+            return;
+        };
+        pass = next_pass;
+        let pause = match outcome {
             Ok(StepOutcome::Cancelled) => return,
             Ok(StepOutcome::Recorded) => continue,
             Ok(StepOutcome::CaughtUp) => CAUGHT_UP_POLL_INTERVAL,
@@ -289,26 +292,26 @@ struct RecordingPass<Source> {
     resolver: SpentOutputResolver,
 }
 
-impl<Source: RunSource> RecordingPass<Source> {
-    /// Resolves the next run and counts the outputs the resolver keeps.
-    fn resolve_next_run(&mut self) -> (Result<NextRun, SpentOutputRunWriteError>, usize) {
-        let run = self.source.resolve_next_run(&mut self.resolver);
-        (run, self.resolver.cached_outputs())
-    }
-}
-
 /// A view of the canonical store the pass resolves runs from.
-trait RunSource: Send + 'static {
+trait RunSource: Send + Sized + 'static {
     fn resolver(&self, cache_max_outputs: usize) -> SpentOutputResolver {
         SpentOutputResolver::new(cache_max_outputs)
     }
 
     /// Brings the view up to the store's visible chain and resolves the next
-    /// run above the recorded heights, blocking the calling thread.
+    /// run above the recorded heights, returning `None` when cancelled.
     fn resolve_next_run(
-        &mut self,
-        resolver: &mut SpentOutputResolver,
-    ) -> Result<NextRun, SpentOutputRunWriteError>;
+        self,
+        resolver: SpentOutputResolver,
+        cancel: &CancellationToken,
+        stop: &AtomicBool,
+    ) -> impl Future<
+        Output = Option<(
+            Self,
+            SpentOutputResolver,
+            Result<NextRun, SpentOutputRunWriteError>,
+        )>,
+    > + Send;
 }
 
 /// The heights the store had recorded when the pass looked, and the next run
@@ -345,14 +348,41 @@ impl RunSource for SecondaryRuns {
         SpentOutputResolver::new(cache_max_outputs).with_background_pacing()
     }
 
-    fn resolve_next_run(
-        &mut self,
-        resolver: &mut SpentOutputResolver,
-    ) -> Result<NextRun, SpentOutputRunWriteError> {
-        // Charge the catch-up to the run's CPU share as well, and end the
-        // step however it returns, so a caught-up or failed step leaves no
-        // baseline for the next.
-        resolver.paced_step(|resolver| self.resolve_paced_run(resolver))
+    async fn resolve_next_run(
+        mut self,
+        mut resolver: SpentOutputResolver,
+        cancel: &CancellationToken,
+        stop: &AtomicBool,
+    ) -> Option<(
+        Self,
+        SpentOutputResolver,
+        Result<NextRun, SpentOutputRunWriteError>,
+    )> {
+        let resolve = tokio::task::spawn_blocking(move || {
+            // Charge the catch-up to the run's CPU share as well, and end the
+            // step however it returns, so a caught-up or failed step leaves no
+            // baseline for the next.
+            let next = resolver.paced_step(|resolver| self.resolve_paced_run(resolver));
+            (self, resolver, next)
+        });
+        tokio::select! {
+            join_outcome = resolve => match join_outcome {
+                Ok(outcome) => Some(outcome),
+                Err(error) => {
+                    tracing::error!(
+                        target: "zinder::ingest",
+                        event = "spent_output_recording_worker_failed",
+                        %error,
+                        "RocksDB spent-output resolution blocking task panicked or aborted"
+                    );
+                    None
+                }
+            },
+            () = cancel.cancelled() => {
+                stop.store(true, Ordering::Relaxed);
+                None
+            }
+        }
     }
 }
 
@@ -400,67 +430,117 @@ impl SecondaryRuns {
 struct PostgresRuns {
     config: PostgresReaderConfig,
     reader: Option<PostgresCanonicalReader>,
-    runtime: Handle,
 }
 
 impl PostgresRuns {
-    fn read_next_run(
-        &self,
-        reader: &PostgresCanonicalReader,
-        resolver: &mut SpentOutputResolver,
-    ) -> Result<NextRun, PostgresStoreError> {
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "spent-output recording runs on a dedicated OS thread outside Tokio workers"
-        )]
-        let (snapshot, _) = self.runtime.block_on(reader.refresh_snapshot())?;
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "spent-output recording runs on a dedicated OS thread outside Tokio workers"
-        )]
-        let recorded_through = self
-            .runtime
-            .block_on(snapshot.spent_outputs_recorded_through())?;
+    async fn resolve_range_on_os_thread(
+        snapshot: zinder_postgres::PostgresCanonicalSnapshot,
+        mut resolver: SpentOutputResolver,
+        range: zinder_core::BlockHeightRange,
+        cancel: &CancellationToken,
+        stop: &AtomicBool,
+    ) -> Option<(
+        SpentOutputResolver,
+        Result<SpentOutputRun, PostgresStoreError>,
+    )> {
+        // Isolate the synchronous SpentOutputSource bridge on a dedicated OS
+        // thread outside Tokio worker and blocking pools.
+        let runtime = Handle::current();
+        let (tx, rx) = oneshot::channel();
+        let spawned = std::thread::Builder::new()
+            .name("zinder-pg-spent-output".to_owned())
+            .spawn(move || {
+                let source = PostgresSpentOutputSource::new(&snapshot, runtime);
+                let run_outcome = resolver.resolve_run(&source, range);
+                let _ = tx.send((resolver, run_outcome));
+            });
+        if let Err(error) = spawned {
+            tracing::error!(
+                target: "zinder::ingest",
+                event = "spent_output_recording_worker_failed",
+                %error,
+                "failed to spawn dedicated PostgreSQL spent-output resolution thread"
+            );
+            return None;
+        }
+        let thread_outcome = tokio::select! {
+            outcome = rx => outcome,
+            () = cancel.cancelled() => {
+                stop.store(true, Ordering::Relaxed);
+                return None;
+            }
+        };
+        thread_outcome.ok()
+    }
+}
+
+impl RunSource for PostgresRuns {
+    async fn resolve_next_run(
+        mut self,
+        resolver: SpentOutputResolver,
+        cancel: &CancellationToken,
+        stop: &AtomicBool,
+    ) -> Option<(
+        Self,
+        SpentOutputResolver,
+        Result<NextRun, SpentOutputRunWriteError>,
+    )> {
+        let reader = if let Some(reader) = self.reader.take() {
+            reader
+        } else {
+            let opened = cancel
+                .run_until_cancelled(PostgresCanonicalReader::open(self.config.clone()))
+                .await?;
+            match opened {
+                Ok((reader, _, _)) => reader,
+                Err(error) => return Some((self, resolver, Err(unavailable(error)))),
+            }
+        };
+        let refreshed = cancel
+            .run_until_cancelled(reader.refresh_snapshot())
+            .await?;
+        let (snapshot, _) = match refreshed {
+            Ok(outcome) => outcome,
+            Err(error) => return Some((self, resolver, Err(unavailable(error)))),
+        };
+        let recorded = cancel
+            .run_until_cancelled(snapshot.spent_outputs_recorded_through())
+            .await?;
+        let recorded_through = match recorded {
+            Ok(height) => height,
+            Err(error) => return Some((self, resolver, Err(unavailable(error)))),
+        };
         let Some(range) = next_spent_output_run_range(
             recorded_through,
             snapshot.history_bounds().first_available_height(),
             snapshot.chain_epoch().visible_tip_height,
         ) else {
-            return Ok(NextRun {
-                recorded_through,
-                run: None,
-            });
+            self.reader = Some(reader);
+            return Some((
+                self,
+                resolver,
+                Ok(NextRun {
+                    recorded_through,
+                    run: None,
+                }),
+            ));
         };
-        let source = PostgresSpentOutputSource::new(&snapshot, self.runtime.clone());
-        let run = resolver.resolve_run(&source, range)?;
-        Ok(NextRun {
-            recorded_through,
-            run: Some(run),
-        })
-    }
-}
-
-impl RunSource for PostgresRuns {
-    fn resolve_next_run(
-        &mut self,
-        resolver: &mut SpentOutputResolver,
-    ) -> Result<NextRun, SpentOutputRunWriteError> {
-        let reader = if let Some(reader) = self.reader.take() {
-            reader
-        } else {
-            #[allow(
-                clippy::disallowed_methods,
-                reason = "spent-output recording runs on a dedicated OS thread outside Tokio workers"
-            )]
-            let (reader, _, _) = self
-                .runtime
-                .block_on(PostgresCanonicalReader::open(self.config.clone()))
-                .map_err(unavailable)?;
-            reader
-        };
-        let next = self.read_next_run(&reader, resolver).map_err(unavailable)?;
-        self.reader = Some(reader);
-        Ok(next)
+        let (resolver, run_outcome) =
+            Self::resolve_range_on_os_thread(snapshot, resolver, range, cancel, stop).await?;
+        match run_outcome {
+            Ok(run) => {
+                self.reader = Some(reader);
+                Some((
+                    self,
+                    resolver,
+                    Ok(NextRun {
+                        recorded_through,
+                        run: Some(run),
+                    }),
+                ))
+            }
+            Err(error) => Some((self, resolver, Err(unavailable(error)))),
+        }
     }
 }
 
@@ -471,31 +551,26 @@ fn set_recorded_height(height: Option<BlockHeight>) {
         .set(height.map_or(0.0, |height| f64::from(height.value())));
 }
 
-/// Resolves and commits the next run, returning
-/// [`StepOutcome::Cancelled`] as soon as `cancel` fires.
+/// Resolves and commits the next run, returning `None` as soon as `cancel`
+/// fires.
 ///
-/// Cancellation during resolution sets `stop`, so the blocking resolution
-/// ends after the block it is reading instead of finishing the run.
-/// Cancellation during a commit leaves the commit whole: the writer applies
-/// a queued run in one batch, and PostgreSQL rolls back a transaction whose
-/// connection closes before COMMIT.
+/// Cancellation during resolution sets `stop`, so the resolution ends after
+/// the block it is reading instead of finishing the run. Cancellation during
+/// a commit leaves the commit whole: the writer applies a queued run in one
+/// batch, and PostgreSQL rolls back a transaction whose connection closes
+/// before COMMIT.
 async fn record_next_run<Source: RunSource>(
-    pass: &Arc<Mutex<RecordingPass<Source>>>,
+    pass: RecordingPass<Source>,
     writer: &impl SpentOutputRunWriter,
     (cancel, stop): (&CancellationToken, &AtomicBool),
-) -> Result<StepOutcome, SpentOutputRunWriteError> {
-    let resolving = Arc::clone(pass);
-    let resolve = tokio::task::spawn_blocking(move || resolving.lock().resolve_next_run());
-    let resolved = tokio::select! {
-        resolved = resolve => resolved.map_err(|error| SpentOutputRunWriteError::Unavailable {
-            reason: error.to_string(),
-        })?,
-        () = cancel.cancelled() => {
-            stop.store(true, Ordering::Relaxed);
-            return Ok(StepOutcome::Cancelled);
-        }
-    };
-    let (next, cached_outputs) = resolved;
+) -> Option<(
+    RecordingPass<Source>,
+    Result<StepOutcome, SpentOutputRunWriteError>,
+)> {
+    let RecordingPass { source, resolver } = pass;
+    let (source, resolver, next) = source.resolve_next_run(resolver, cancel, stop).await?;
+    let cached_outputs = resolver.cached_outputs();
+    let pass = RecordingPass { source, resolver };
     #[allow(
         clippy::cast_precision_loss,
         reason = "the cached output count is a gauge; f64 precision suffices"
@@ -504,19 +579,25 @@ async fn record_next_run<Source: RunSource>(
     let NextRun {
         recorded_through,
         run,
-    } = next?;
+    } = match next {
+        Ok(next) => next,
+        Err(error) => return Some((pass, Err(error))),
+    };
     set_recorded_height(recorded_through);
     let Some(run) = run else {
-        return Ok(StepOutcome::CaughtUp);
+        return Some((pass, Ok(StepOutcome::CaughtUp)));
     };
     let counts = run.resolution_counts();
     let row_bytes = u64::try_from(run.row_bytes()).unwrap_or(u64::MAX);
     let committed = tokio::select! {
-        committed = writer.commit_spent_outputs(run) => committed?,
-        () = cancel.cancelled() => return Ok(StepOutcome::Cancelled),
+        committed = writer.commit_spent_outputs(run) => match committed {
+            Ok(commit) => commit,
+            Err(error) => return Some((pass, Err(error))),
+        },
+        () = cancel.cancelled() => return Some((pass, Ok(StepOutcome::Cancelled))),
     };
     let Some(commit) = committed else {
-        return Ok(StepOutcome::CaughtUp);
+        return Some((pass, Ok(StepOutcome::CaughtUp)));
     };
     for (source, resolved) in [
         ("run", counts.in_run),
@@ -531,7 +612,7 @@ async fn record_next_run<Source: RunSource>(
         .increment(counts.creating_block_reads);
     metrics::counter!("zinder_ingest_spent_output_recorded_bytes_total").increment(row_bytes);
     set_recorded_height(Some(commit.recorded_through));
-    Ok(StepOutcome::Recorded)
+    Some((pass, Ok(StepOutcome::Recorded)))
 }
 
 #[cfg(test)]

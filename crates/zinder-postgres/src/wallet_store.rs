@@ -35,7 +35,7 @@ use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
 
 use tokio::runtime::Handle;
-use tokio::sync::mpsc as tokio_mpsc;
+use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 use tokio_postgres::Transaction;
 use zinder_core::{
     BlockHeight, BlockHeightRange, BlockId, Network, TransactionId, TransparentLockHash,
@@ -216,7 +216,7 @@ impl PostgresWalletSnapshot {
         };
         target
             .run_read_transaction(
-                (&self.pool, &self.runtime),
+                &self.pool,
                 &self.admitted_control,
                 "executing wallet read transaction",
                 body,
@@ -226,8 +226,10 @@ impl PostgresWalletSnapshot {
 
     /// Synchronous equivalent of [`Self::read_transaction_async`].
     ///
-    /// Call from a blocking thread (`tokio::task::spawn_blocking`) when inside
-    /// an async Tokio context.
+    /// Call outside async Tokio worker threads (for example from a dedicated OS
+    /// thread). The inner read-transaction bridge runs on its own dedicated OS
+    /// thread rather than `spawn_blocking`, avoiding re-entrant blocking-pool
+    /// deadlocks.
     pub fn read_transaction<T, F>(&self, body: F) -> Result<T, PostgresStoreError>
     where
         T: Send + 'static,
@@ -238,7 +240,7 @@ impl PostgresWalletSnapshot {
     {
         #[allow(
             clippy::disallowed_methods,
-            reason = "synchronous PostgresWalletSnapshot bridge is documented to run outside async Tokio contexts"
+            reason = "synchronous PostgresWalletSnapshot bridge runs outside Tokio async workers and isolates its inner read transaction on a dedicated OS thread"
         )]
         self.runtime.block_on(self.read_transaction_async(body))
     }
@@ -540,6 +542,11 @@ impl WalletTransitionRead for PostgresWalletSnapshot {
     }
 }
 
+/// Bounded command channel capacity between the dedicated OS thread running a
+/// synchronous [`PostgresWalletReadTxn`] closure and the async task driving the
+/// PostgreSQL read transaction.
+const WALLET_READ_TXN_COMMAND_CAPACITY: usize = 8;
+
 /// Single-transaction [`WalletTransitionRead`] view bound to one active
 /// `REPEATABLE READ READ ONLY` [`Transaction`].
 ///
@@ -547,7 +554,7 @@ impl WalletTransitionRead for PostgresWalletSnapshot {
 /// continuing to validate `wallet_control` and `pinned_tip` in every SQL
 /// statement.
 pub struct PostgresWalletReadTxn<'txn> {
-    cmd_tx: tokio_mpsc::UnboundedSender<TxnReadCommand>,
+    cmd_tx: tokio_mpsc::Sender<TxnReadCommand>,
     pinned_tip: BlockId,
     statement_count: Arc<AtomicU64>,
     _lifetime: PhantomData<fn(&'txn ()) -> &'txn ()>,
@@ -668,7 +675,6 @@ impl BridgedTxnState<'_> {
 async fn run_bridged_read_txn<T, F>(
     txn: &Transaction<'_>,
     target: &ForkTarget,
-    runtime: &Handle,
     control: &WalletStoreControlRecord,
     body: F,
 ) -> Result<T, PostgresStoreError>
@@ -676,19 +682,30 @@ where
     T: Send + 'static,
     F: FnOnce(&PostgresWalletReadTxn<'_>) -> Result<T, PostgresStoreError> + Send + 'static,
 {
-    let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel();
+    let (cmd_tx, mut cmd_rx) = tokio_mpsc::channel(WALLET_READ_TXN_COMMAND_CAPACITY);
+    let (result_tx, result_rx) = oneshot::channel();
     let pinned_tip = target.pinned_tip;
     let statement_count = Arc::new(AtomicU64::new(0));
     let view_statement_count = Arc::clone(&statement_count);
-    let body_task = runtime.spawn_blocking(move || {
-        let view = PostgresWalletReadTxn {
-            cmd_tx,
-            pinned_tip,
-            statement_count: view_statement_count,
-            _lifetime: PhantomData,
-        };
-        body(&view)
-    });
+    // Isolate the synchronous closure on a dedicated OS thread rather than
+    // `Handle::spawn_blocking`, so synchronous callers using `block_on` can
+    // never exhaust or deadlock the Tokio blocking pool.
+    std::thread::Builder::new()
+        .name("zinder-pg-wallet-read-txn".to_owned())
+        .spawn(move || {
+            let view = PostgresWalletReadTxn {
+                cmd_tx,
+                pinned_tip,
+                statement_count: view_statement_count,
+                _lifetime: PhantomData,
+            };
+            let outcome = body(&view);
+            drop(view);
+            let _ = result_tx.send(outcome);
+        })
+        .map_err(|err| PostgresStoreError::Config {
+            reason: format!("failed to spawn wallet read transaction thread: {err}"),
+        })?;
     let mut state = BridgedTxnState {
         ctx: target.read_ctx(txn, Some(&statement_count)),
         control,
@@ -697,7 +714,7 @@ where
     while let Some(cmd) = cmd_rx.recv().await {
         dispatch_txn_command(&mut state, cmd).await;
     }
-    body_task
+    result_rx
         .await
         .map_err(|join_err| PostgresStoreError::Config {
             reason: format!("wallet read transaction worker failed: {join_err}"),
@@ -931,12 +948,12 @@ async fn dispatch_serving_read_command(
 }
 
 fn send_txn_query<T, E>(
-    tx: &tokio_mpsc::UnboundedSender<TxnReadCommand>,
+    tx: &tokio_mpsc::Sender<TxnReadCommand>,
     make_cmd: impl FnOnce(std_mpsc::SyncSender<Result<T, E>>) -> TxnReadCommand,
     map_closed: impl FnOnce(&'static str) -> E,
 ) -> Result<T, E> {
     let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
-    if tx.send(make_cmd(reply_tx)).is_err() {
+    if tx.blocking_send(make_cmd(reply_tx)).is_err() {
         return Err(map_closed("wallet read transaction command channel closed"));
     }
     reply_rx
@@ -1388,7 +1405,7 @@ impl PostgresWalletBuildSession {
         };
         target
             .run_read_transaction(
-                (&self.pool, &self.runtime),
+                &self.pool,
                 &self.control,
                 "executing wallet cold-build read transaction",
                 body,
@@ -1398,8 +1415,10 @@ impl PostgresWalletBuildSession {
 
     /// Synchronous equivalent of [`Self::read_transaction_async`].
     ///
-    /// Call from a blocking thread (`tokio::task::spawn_blocking`) when inside
-    /// an async Tokio context.
+    /// Call outside async Tokio worker threads (for example from a dedicated OS
+    /// thread). The inner read-transaction bridge runs on its own dedicated OS
+    /// thread rather than `spawn_blocking`, avoiding re-entrant blocking-pool
+    /// deadlocks.
     pub fn read_transaction<T, F>(&self, body: F) -> Result<T, PostgresStoreError>
     where
         T: Send + 'static,
@@ -1410,7 +1429,7 @@ impl PostgresWalletBuildSession {
     {
         #[allow(
             clippy::disallowed_methods,
-            reason = "synchronous PostgresWalletSnapshot bridge is documented to run outside async Tokio contexts"
+            reason = "synchronous PostgresWalletBuildSession bridge runs outside Tokio async workers and isolates its inner read transaction on a dedicated OS thread"
         )]
         self.runtime.block_on(self.read_transaction_async(body))
     }
@@ -1929,7 +1948,7 @@ struct ForkTarget {
 impl ForkTarget {
     async fn run_read_transaction<T, F>(
         &self,
-        (pool, runtime): (&PostgresClientPool, &Handle),
+        pool: &PostgresClientPool,
         control: &WalletStoreControlRecord,
         operation: &'static str,
         body: F,
@@ -1942,14 +1961,12 @@ impl ForkTarget {
             + 'static,
     {
         let target = self.clone();
-        let runtime = runtime.clone();
         let control = control.clone();
         pool.with_read_transaction(operation, move |txn| {
             let body = body.clone();
             let target = target.clone();
-            let runtime = runtime.clone();
             Box::pin(async move {
-                let outcome = run_bridged_read_txn(&txn, &target, &runtime, &control, body).await?;
+                let outcome = run_bridged_read_txn(&txn, &target, &control, body).await?;
                 Ok((txn, outcome))
             })
         })

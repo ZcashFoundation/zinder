@@ -58,7 +58,8 @@ use crate::{
         PostgresSpentOutputRecordingContext, spawn_postgres_spent_output_recording_task,
     },
     tree_state_verification::{
-        CanonicalStoreDamageSignal, PassSettings, run_postgres_tree_state_verification,
+        CanonicalStoreDamageSignal, PassSettings, record_postgres_construction_verification,
+        run_postgres_tree_state_verification,
     },
     writer::{
         construction::{
@@ -91,6 +92,9 @@ const MEMPOOL_TIP_RESTART_MIN_INTERVAL: Duration = Duration::from_millis(100);
 /// attestation older than two follow idle intervals as unknown, so this
 /// stays well below that bound.
 const POSTGRES_FRESHNESS_CADENCE: Duration = Duration::from_secs(1);
+/// Retry delay after a failed or skipped standard-fee refresh before trying
+/// again for the same chain epoch.
+const POSTGRES_STANDARD_FEE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 pub(crate) fn build_postgres_pool_config(
     settings: &ResolvedPostgresPoolSettings,
@@ -380,15 +384,17 @@ async fn run_postgres_live_loop(
             .source_admission_limits,
     );
     let mempool_cancel = params.cancel.child_token();
-    let mut mempool_handle = AbortOnDropHandle::new(tokio::spawn(run_postgres_mempool_worker(
+    let mempool_handle = AbortOnDropHandle::new(tokio::spawn(run_postgres_mempool_worker(
         mempool_source,
         mempool_writer,
         mempool_ready_signal,
         epoch_rx.clone(),
         mempool_cancel.clone(),
     )));
-    let verification = spawn_tree_state_verification(writer, params);
-    let recording = spawn_spent_output_recording(writer, params)?;
+    let mut passes = PostgresLiveBackgroundPasses {
+        verification: Some(spawn_tree_state_verification(writer, params)),
+        recording: spawn_spent_output_recording(writer, params)?,
+    };
     let mut follow_cfg = params.writer_config.follow.clone();
     follow_cfg.mempool_ready_gate = Some(mempool_ready_gate);
     let freshness = publish_postgres_freshness(
@@ -414,26 +420,143 @@ async fn run_postgres_live_loop(
         ),
         tip_evidence,
     );
-    let follow_outcome = tokio::select! {
-        outcome = async { tokio::select! {
-            outcome = follow => outcome,
-            () = fees => Ok(()),
-            () = freshness => Ok(()),
-        } } => {
-            mempool_cancel.cancel();
-            let _ = mempool_handle.await;
-            Ok(outcome)
-        }
-        mempool_exit = &mut mempool_handle => {
-            finish_early_mempool_exit(mempool_exit, params.cancel)
-        }
-    };
-    stop_background_pass(verification, "tree_state_verification").await;
-    stop_background_pass(recording, "spent_output_recording").await;
+    let follow_outcome = Box::pin(drive_postgres_live_loop(
+        (follow, fees, freshness),
+        (mempool_handle, mempool_cancel),
+        &mut passes,
+        params.cancel,
+    ))
+    .await;
+    passes.stop_all().await;
     match follow_outcome? {
         Ok(()) | Err(CanonicalFollowError::Cancelled) => Ok(()),
         Err(error) => Err(CanonicalWriterError::from(error)),
     }
+}
+
+struct PostgresLiveBackgroundPasses {
+    verification: Option<(AbortOnDropHandle<()>, CancellationToken)>,
+    recording: Option<(AbortOnDropHandle<()>, CancellationToken)>,
+}
+
+impl PostgresLiveBackgroundPasses {
+    async fn stop_all(self) {
+        if let Some(verification) = self.verification {
+            stop_background_pass(verification, "tree_state_verification").await;
+        }
+        if let Some(recording) = self.recording {
+            stop_background_pass(recording, "spent_output_recording").await;
+        }
+    }
+}
+
+async fn drive_postgres_live_loop(
+    (follow, fees, freshness): (
+        impl Future<Output = Result<(), CanonicalFollowError>>,
+        impl Future<Output = ()>,
+        impl Future<Output = ()>,
+    ),
+    (mut mempool_handle, mempool_cancel): (
+        AbortOnDropHandle<Result<(), PostgresStoreError>>,
+        CancellationToken,
+    ),
+    passes: &mut PostgresLiveBackgroundPasses,
+    cancel: &CancellationToken,
+) -> Result<Result<(), CanonicalFollowError>, CanonicalWriterError> {
+    tokio::pin!(follow, fees, freshness);
+    loop {
+        tokio::select! {
+            outcome = &mut follow => {
+                mempool_cancel.cancel();
+                let _ = mempool_handle.await;
+                return Ok(outcome);
+            }
+            () = &mut fees => {
+                mempool_cancel.cancel();
+                let _ = mempool_handle.await;
+                return finish_early_inline_worker_exit("postgres_standard_fees", cancel);
+            }
+            () = &mut freshness => {
+                mempool_cancel.cancel();
+                let _ = mempool_handle.await;
+                return finish_early_inline_worker_exit("postgres_freshness", cancel);
+            }
+            mempool_exit = &mut mempool_handle => {
+                return finish_early_mempool_exit(mempool_exit, cancel);
+            }
+            recording_exit = await_optional_background_pass(&mut passes.recording) => {
+                passes.recording = None;
+                mempool_cancel.cancel();
+                let _ = mempool_handle.await;
+                return finish_early_required_worker_exit(
+                    "spent_output_recording",
+                    recording_exit,
+                    cancel,
+                );
+            }
+            verification_exit = await_optional_background_pass(&mut passes.verification) => {
+                passes.verification = None;
+                if let Err(join_err) = verification_exit
+                    && !cancel.is_cancelled()
+                {
+                    cancel.cancel();
+                    mempool_cancel.cancel();
+                    let _ = mempool_handle.await;
+                    return Err(CanonicalWriterError::BackgroundWorker {
+                        worker: "tree_state_verification",
+                        reason: format!("panicked or aborted: {join_err}"),
+                    });
+                }
+            }
+        }
+    }
+}
+
+async fn await_optional_background_pass(
+    pass: &mut Option<(AbortOnDropHandle<()>, CancellationToken)>,
+) -> Result<(), tokio::task::JoinError> {
+    match pass {
+        Some((handle, _)) => handle.await,
+        None => std::future::pending().await,
+    }
+}
+
+fn finish_early_inline_worker_exit(
+    worker: &'static str,
+    cancel: &CancellationToken,
+) -> Result<Result<(), CanonicalFollowError>, CanonicalWriterError> {
+    if cancel.is_cancelled() {
+        return Ok(Ok(()));
+    }
+    cancel.cancel();
+    Err(CanonicalWriterError::BackgroundWorker {
+        worker,
+        reason: "exited unexpectedly".to_owned(),
+    })
+}
+
+fn finish_early_required_worker_exit(
+    worker: &'static str,
+    exit: Result<(), tokio::task::JoinError>,
+    cancel: &CancellationToken,
+) -> Result<Result<(), CanonicalFollowError>, CanonicalWriterError> {
+    if cancel.is_cancelled() {
+        return Ok(Ok(()));
+    }
+    cancel.cancel();
+    let reason = match exit {
+        Ok(()) => "exited unexpectedly".to_owned(),
+        Err(join_err) => format!("panicked or aborted: {join_err}"),
+    };
+    Err(CanonicalWriterError::BackgroundWorker { worker, reason })
+}
+
+/// Returns whether PostgreSQL ingest should spawn the background spent-output
+/// recording pass for `command_config`.
+pub(crate) const fn should_spawn_spent_output_recording(
+    command_config: &IngestCommandConfig,
+) -> bool {
+    command_config.spent_output_recording_enabled
 }
 
 /// Starts the background tree-state verification pass for the writer's
@@ -457,12 +580,15 @@ fn spawn_tree_state_verification(
     (handle, cancel)
 }
 
-/// Starts recording the outputs each block spends for the writer's store,
-/// cancelled with the live loop.
+/// Starts recording the outputs each block spends for the writer's store
+/// when enabled, cancelled with the live loop.
 fn spawn_spent_output_recording(
     writer: &PostgresCanonicalWriter,
     params: &PostgresRunParams<'_>,
-) -> Result<(AbortOnDropHandle<()>, CancellationToken), CanonicalWriterError> {
+) -> Result<Option<(AbortOnDropHandle<()>, CancellationToken)>, CanonicalWriterError> {
+    if !should_spawn_spent_output_recording(params.command_config) {
+        return Ok(None);
+    }
     let (pool, blob_store) = resolve_postgres_store_settings(params.command_config)?;
     let network = params.command_config.runtime_config.node.network;
     let cancel = params.cancel.child_token();
@@ -475,7 +601,7 @@ fn spawn_spent_output_recording(
         },
         cancel.clone(),
     ));
-    Ok((handle, cancel))
+    Ok(Some((handle, cancel)))
 }
 
 async fn stop_background_pass(
@@ -612,36 +738,58 @@ async fn refresh_postgres_standard_fees(
     mut epochs: watch::Receiver<ChainEpoch>,
     request_timeout: Duration,
 ) {
-    let cadence = Duration::from_secs(5);
-    let mut refresh = tokio::time::interval_at(TokioInstant::now() + cadence, cadence);
-    refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut switches = nodes.subscribe_switches();
     loop {
         let epoch = *epochs.borrow_and_update();
         let tip = BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash);
         let deadline = TokioInstant::now() + request_timeout;
-        if let Err(error) = publisher.resolve_unknown_commit(deadline).await {
+        let fee_updated = if let Err(error) = publisher.resolve_unknown_commit(deadline).await {
             tracing::warn!(%error, "could not invalidate an unacknowledged postgres standard fee");
+            false
         } else {
-            refresh_postgres_standard_fee(&publisher, nodes, &mut switches, (tip, epoch), deadline)
-                .await;
+            let refreshed = refresh_postgres_standard_fee(
+                &publisher,
+                nodes,
+                &mut switches,
+                (tip, epoch),
+                deadline,
+            )
+            .await;
             if let Err(error) = publisher
                 .resolve_unknown_commit(TokioInstant::now() + request_timeout)
                 .await
             {
                 tracing::warn!(%error, "could not invalidate an unacknowledged postgres standard fee");
+                false
+            } else {
+                refreshed
             }
-        }
-        tokio::select! {
-            _ = refresh.tick() => {}
-            changed = switches.changed() => {
-                if changed.is_err() {
-                    return;
+        };
+        if fee_updated {
+            tokio::select! {
+                changed = switches.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                changed = epochs.wait_for(|current| *current != epoch) => {
+                    if changed.is_err() {
+                        return;
+                    }
                 }
             }
-            changed = epochs.wait_for(|current| *current != epoch) => {
-                if changed.is_err() {
-                    return;
+        } else {
+            tokio::select! {
+                () = tokio::time::sleep(POSTGRES_STANDARD_FEE_RETRY_INTERVAL) => {}
+                changed = switches.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                changed = epochs.wait_for(|current| *current != epoch) => {
+                    if changed.is_err() {
+                        return;
+                    }
                 }
             }
         }
@@ -654,7 +802,7 @@ async fn refresh_postgres_standard_fee(
     switches: &mut watch::Receiver<usize>,
     (tip, epoch): (BlockId, ChainEpoch),
     deadline: TokioInstant,
-) {
+) -> bool {
     let observation = observe_active_standard_fee(nodes, switches, tip);
     match tokio::time::timeout_at(deadline, observation).await {
         Ok(Ok(Some((fee, observed_at)))) => {
@@ -672,16 +820,26 @@ async fn refresh_postgres_standard_fee(
                 )
                 .await
             {
-                Err(error) => tracing::warn!(%error, "could not publish postgres standard fee"),
+                Err(error) => {
+                    tracing::warn!(%error, "could not publish postgres standard fee");
+                    false
+                }
                 Ok(false) if TokioInstant::now() >= deadline => {
                     tracing::warn!("postgres standard fee refresh timed out");
+                    false
                 }
-                Ok(_) => {}
+                Ok(updated) => updated,
             }
         }
-        Ok(Ok(None)) => {}
-        Ok(Err(error)) => tracing::warn!(%error, "could not observe postgres standard fee"),
-        Err(error) => tracing::warn!(%error, "postgres standard fee refresh timed out"),
+        Ok(Ok(None)) => false,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "could not observe postgres standard fee");
+            false
+        }
+        Err(error) => {
+            tracing::warn!(%error, "postgres standard fee refresh timed out");
+            false
+        }
     }
 }
 
@@ -726,17 +884,21 @@ fn finish_early_mempool_exit(
 ) -> Result<Result<(), CanonicalFollowError>, CanonicalWriterError> {
     match mempool_exit {
         Ok(Ok(())) if cancel.is_cancelled() => Ok(Ok(())),
-        Ok(Ok(())) => Err(CanonicalWriterError::PostgresStore(
-            PostgresStoreError::Config {
-                reason: "postgres mempool worker exited unexpectedly".to_owned(),
-            },
-        )),
+        Ok(Ok(())) => {
+            cancel.cancel();
+            Err(CanonicalWriterError::BackgroundWorker {
+                worker: "postgres_mempool",
+                reason: "exited unexpectedly".to_owned(),
+            })
+        }
         Ok(Err(error)) => Err(CanonicalWriterError::PostgresStore(error)),
-        Err(join_err) => Err(CanonicalWriterError::PostgresStore(
-            PostgresStoreError::Config {
-                reason: format!("postgres mempool worker panicked or aborted: {join_err}"),
-            },
-        )),
+        Err(join_err) => {
+            cancel.cancel();
+            Err(CanonicalWriterError::BackgroundWorker {
+                worker: "postgres_mempool",
+                reason: format!("panicked or aborted: {join_err}"),
+            })
+        }
     }
 }
 
@@ -916,6 +1078,7 @@ async fn publish_postgres_baseline(
     let (writer, fence) = builder
         .finish_baseline(range.build_tip, UnixTimestampMillis::now(), activations)
         .await?;
+    record_postgres_construction_verification(&writer.tree_state_verifier()).await;
     readiness
         .runtime_readiness()
         .set_served_chain_epoch(&writer.visible_epoch());
@@ -3025,5 +3188,42 @@ mod tests {
         evidence.confirm();
         evidence.withdraw();
         assert!(!confirmation.tip_confirmed());
+    }
+
+    #[test]
+    fn early_postgres_worker_exit_fails_loudly_and_names_the_task() -> eyre::Result<()> {
+        let cancel = CancellationToken::new();
+        let err = finish_early_inline_worker_exit("postgres_standard_fees", &cancel)
+            .err()
+            .ok_or_else(|| eyre::eyre!("uncancelled inline worker exit must fail"))?;
+        assert!(matches!(
+            err,
+            CanonicalWriterError::BackgroundWorker {
+                worker: "postgres_standard_fees",
+                ..
+            }
+        ));
+        assert!(cancel.is_cancelled());
+
+        let cancel = CancellationToken::new();
+        let err = finish_early_required_worker_exit("spent_output_recording", Ok(()), &cancel)
+            .err()
+            .ok_or_else(|| eyre::eyre!("uncancelled required worker exit must fail"))?;
+        assert!(matches!(
+            err,
+            CanonicalWriterError::BackgroundWorker {
+                worker: "spent_output_recording",
+                ..
+            }
+        ));
+        assert!(cancel.is_cancelled());
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(finish_early_inline_worker_exit("postgres_freshness", &cancel).is_ok());
+        assert!(
+            finish_early_required_worker_exit("spent_output_recording", Ok(()), &cancel).is_ok()
+        );
+        Ok(())
     }
 }

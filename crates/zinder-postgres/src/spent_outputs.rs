@@ -412,10 +412,10 @@ async fn insert_run(
 /// [`zinder_store::SpentOutputResolver`] resolves PostgreSQL runs by the
 /// rules it resolves `RocksDB` runs by.
 ///
-/// Each read runs on `runtime` and blocks until it finishes, so resolve on
-/// a blocking thread, such as one [`tokio::task::spawn_blocking`] starts.
-/// A replacement of the snapshot's tip fails the next read, and the
-/// resolver resolves the run again from a fresh snapshot.
+/// Each read runs on `runtime` and blocks until it finishes, so resolve on a
+/// dedicated OS thread started with [`std::thread::Builder`] outside Tokio
+/// worker and blocking pools. A replacement of the snapshot's tip fails the
+/// next read, and the resolver resolves the run again from a fresh snapshot.
 pub struct PostgresSpentOutputSource<'snapshot> {
     snapshot: &'snapshot PostgresCanonicalSnapshot,
     runtime: Handle,

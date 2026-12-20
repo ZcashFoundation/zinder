@@ -149,6 +149,14 @@ pub enum CanonicalWriterError {
         /// Bounded task-completion diagnostic.
         reason: String,
     },
+    /// A required ingest background worker stopped while the canonical writer was still running.
+    #[error("ingest background worker '{worker}' failed: {reason}")]
+    BackgroundWorker {
+        /// Name of the background worker task that stopped.
+        worker: &'static str,
+        /// Why the worker stopped or panicked.
+        reason: String,
+    },
     /// The blocking task that publishes a freshly constructed store failed.
     #[error("canonical publication task failed: {reason}")]
     PublicationTaskFailed {
