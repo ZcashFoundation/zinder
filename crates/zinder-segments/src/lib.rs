@@ -17,6 +17,8 @@
 use serde::{Deserialize, Serialize};
 
 pub mod catalog;
+pub mod pool_availability;
+pub mod pool_catalog;
 pub mod raw_block;
 pub mod shielded;
 pub mod splitter;
@@ -33,6 +35,22 @@ pub use catalog::{
     SegmentFormatMetadata, SegmentKind, SegmentOffsets, aligned_segment_end_height,
     format_segment_filename, is_aligned_segment_end_height, parse_segment_filename,
     validate_settled_segment_filename,
+};
+pub use pool_availability::{
+    AvailabilityArtifactRef, AvailabilityEnvelopeV1, AvailabilityRecordV1, AvailabilitySignatureV1,
+    AvailabilityStatus, DEFAULT_AVAILABILITY_TTL_SECONDS, MAX_AVAILABILITY_CLOCK_SKEW_SECONDS,
+    MAX_AVAILABILITY_ENVELOPE_BYTES, MAX_AVAILABILITY_LIFETIME_SECONDS,
+    POOL_AVAILABILITY_ENVELOPE_FORMAT, POOL_AVAILABILITY_RECORD_FORMAT,
+    POOL_AVAILABILITY_SIGNATURE_DOMAIN, PoolAvailabilityError, VerifiedAvailability,
+    availability_signing_message,
+};
+pub use pool_catalog::{
+    MAX_POOL_CATALOG_BYTES, POOL_AVAILABILITY_FILE_NAME, POOL_CATALOG_FORMAT,
+    POOL_CATALOG_SCHEMA_VERSION, POOL_CATALOGS_PREFIX, POOL_CHECKPOINTS_PREFIX,
+    POOL_OBJECTS_PREFIX, POOL_TRACKS_PREFIX, PoolCatalogError, PoolCatalogV1, PoolCoreSegmentEntry,
+    PoolRawBlockSegmentEntry, PoolSegmentPin, pool_catalog_relative_path,
+    pool_checkpoint_file_relative_path, pool_object_relative_path,
+    pool_track_availability_relative_path, validate_safe_relative_path, validate_track_id,
 };
 pub use raw_block::{
     DEFAULT_SETTLED_RAW_BLOCK_SEGMENT_MAX_SLAB_BYTES, RawBlockCodec, RawBlockReadPlan,

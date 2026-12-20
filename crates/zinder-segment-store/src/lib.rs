@@ -26,6 +26,10 @@ mod s3;
 mod sigv4;
 
 pub use fs::{FsSegmentBlobStore, create_dir_all_durable};
+pub use http_common::{
+    ResumableDownloadOptions, ResumableDownloadOutcome, ResumableDownloadRequest,
+    download_resumable_to_file, parse_strong_etag,
+};
 pub use http_range::{HttpRangeSegmentBlobStore, HttpRangeSegmentBlobStoreConfig};
 pub use s3::{S3AddressingStyle, S3SegmentBlobStore, S3SegmentBlobStoreConfig};
 pub use sigv4::EMPTY_SHA256_HEX;
@@ -35,6 +39,9 @@ pub const SEGMENT_BLOB_EXTENSION: &str = "zseg";
 
 /// HTTP `Cache-Control` metadata written with immutable content-addressed blobs.
 pub const IMMUTABLE_SEGMENT_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+
+/// HTTP `Cache-Control` metadata written with mutable availability envelopes.
+pub const MUTABLE_NO_STORE_CACHE_CONTROL: &str = "no-store, no-cache, max-age=0, must-revalidate";
 
 /// SHA-256 of a segment blob's exact bytes, which also names the stored object.
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]

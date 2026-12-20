@@ -95,7 +95,7 @@ struct SnapshotFile {
     sha256: [u8; 32],
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ManifestAnchors {
     canonical_schema_version: u16,
@@ -110,7 +110,7 @@ struct ManifestAnchors {
     trees: [Option<ManifestTree>; 3],
 }
 
-#[derive(Deserialize, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Debug, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ManifestBlock {
     height: u32,
@@ -126,7 +126,7 @@ impl From<BlockId> for ManifestBlock {
     }
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ManifestTree {
     size: u32,
@@ -134,7 +134,7 @@ struct ManifestTree {
     terminal_subtree: Option<ManifestSubtree>,
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ManifestSubtree {
     index: u32,
@@ -615,6 +615,35 @@ impl EdgeSnapshotDestination {
         self.download
             .as_ref()
             .map(|workspace| workspace.path.as_path())
+    }
+
+    /// Reserves or resumes `<target>.bootstrap.staging` for direct-to-stage pool
+    /// bootstrap without creating `.bootstrap.download/`.
+    pub fn reserve_direct_stage(target: &Path) -> Result<Self, EdgeSnapshotError> {
+        let target = resolve_destination_path(target)?;
+        let build_lock = CanonicalBuildLock::acquire(&target)?;
+        require_empty_or_absent(&target)?;
+        let stage = sibling_path(&target, ".bootstrap.staging")?;
+        require_disjoint(&[target.as_path(), stage.as_path()])?;
+        let workspace = Workspace::create_or_resume_marked(stage)?;
+        Ok(Self {
+            target,
+            stage: workspace,
+            download: None,
+            _build_lock: build_lock,
+        })
+    }
+
+    /// Returns the private `<target>.bootstrap.staging` directory path.
+    #[must_use]
+    pub fn stage_path(&self) -> &Path {
+        self.stage.path.as_path()
+    }
+
+    /// Controls whether dropping this reservation keeps `<target>.bootstrap.staging`
+    /// on disk (used so interrupted pool downloads can resume on the next run).
+    pub fn set_preserve_stage_on_drop(&mut self, preserve: bool) {
+        self.stage.preserve_on_drop = preserve;
     }
 }
 
@@ -1100,6 +1129,7 @@ struct Workspace {
     name: OsString,
     // Keep the directory inode alive if the workspace is removed or replaced.
     directory: File,
+    preserve_on_drop: bool,
 }
 
 fn resolve_destination_path(path: &Path) -> Result<PathBuf, EdgeSnapshotError> {
@@ -1288,6 +1318,43 @@ impl Workspace {
         Self::create_with_marker(path, create_workspace_marker)
     }
 
+    fn create_or_resume_marked(path: PathBuf) -> Result<Self, EdgeSnapshotError> {
+        match Self::create(path.clone()) {
+            Ok(mut ws) => {
+                ws.preserve_on_drop = true;
+                Ok(ws)
+            }
+            Err(EdgeSnapshotError::Io(err)) if err.kind() == io::ErrorKind::AlreadyExists => {
+                Self::open_existing_marked(path)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn open_existing_marked(path: PathBuf) -> Result<Self, EdgeSnapshotError> {
+        use rustix::fs::{AtFlags, fstat, statat};
+
+        let parent_dir = open_directory(rustix::fs::CWD, parent(&path).as_os_str())?;
+        let name = destination_name(&path)?.to_os_string();
+        let reserved =
+            statat(&parent_dir, &name, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
+        let identity = directory_stat_identity(&reserved)?;
+        let directory = open_directory(&parent_dir, &name)?;
+        let opened = fstat(&directory).map_err(io::Error::from)?;
+        if directory_stat_identity(&opened).ok() != Some(identity) {
+            return Err(refused("snapshot staging directory changed during resume"));
+        }
+        let _ = open_regular_at(&directory, OsStr::new(WORKSPACE_MARKER))?;
+        Ok(Self {
+            path,
+            identity,
+            parent_dir,
+            name,
+            directory,
+            preserve_on_drop: true,
+        })
+    }
+
     fn create_with_marker(
         path: PathBuf,
         mark: impl FnOnce(&File) -> io::Result<()>,
@@ -1343,6 +1410,7 @@ impl Workspace {
             parent_dir,
             name,
             directory,
+            preserve_on_drop: false,
         })
     }
 }
@@ -1362,6 +1430,9 @@ fn create_workspace_marker(directory: &File) -> io::Result<()> {
 
 impl Drop for Workspace {
     fn drop(&mut self) {
+        if self.preserve_on_drop {
+            return;
+        }
         if let Err(error) =
             remove_owned_directory(&self.parent_dir, &self.name, &self.directory, self.identity)
         {
@@ -1369,6 +1440,14 @@ impl Drop for Workspace {
         }
     }
 }
+
+pub mod pool;
+pub use pool::{
+    POOL_CHECKPOINT_MANIFEST_FILE, POOL_CHECKPOINT_MANIFEST_FORMAT, POOL_TRUST_STATE_FILE,
+    PoolCheckpointFile, PoolCheckpointManifestV1, PoolExportSummary, PoolTrackTrustRecord,
+    PoolTrustState, export_pool_snapshot, finalize_bootstrapped_pool_store,
+    sign_availability_payload_with_key_file, verify_pool_availability_envelope,
+};
 
 #[cfg(test)]
 mod tests;

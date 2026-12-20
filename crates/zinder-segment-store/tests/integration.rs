@@ -509,3 +509,69 @@ async fn encoded_base_path_is_not_double_encoded_and_write_only_put_allows_403_h
     ));
     Ok(())
 }
+
+#[tokio::test]
+async fn s3_put_mutable_no_store_sets_cache_control_and_overwrites()
+-> Result<(), Box<dyn std::error::Error>> {
+    use zinder_segment_store::{
+        MUTABLE_NO_STORE_CACHE_CONTROL, ResumableDownloadOptions, ResumableDownloadRequest,
+        download_resumable_to_file, parse_strong_etag,
+    };
+
+    let server = MockServer::start().await?;
+    let s3 = S3SegmentBlobStore::new(r2_test_config(server.base_url()?, ""))?;
+    let rel_path = "v1/tracks/mainnet-wallet-v1/availability.v1.json";
+
+    s3.put_mutable_no_store(
+        rel_path,
+        "application/json",
+        Bytes::from_static(b"{\"rev\":1}"),
+    )
+    .await?;
+    s3.put_mutable_no_store(
+        rel_path,
+        "application/json",
+        Bytes::from_static(b"{\"rev\":2}"),
+    )
+    .await?;
+
+    let stored = server
+        .state
+        .lock()
+        .objects
+        .get("/zinder-testnet-segments/v1/tracks/mainnet-wallet-v1/availability.v1.json")
+        .cloned()
+        .ok_or("missing stored availability object")?;
+    assert_eq!(stored.bytes.as_ref(), b"{\"rev\":2}");
+    assert_eq!(
+        stored.cache_control.as_deref(),
+        Some(MUTABLE_NO_STORE_CACHE_CONTROL)
+    );
+    assert_eq!(stored.content_type.as_deref(), Some("application/json"));
+
+    // Strong ETag validation rejects weak W/ tags
+    assert_eq!(
+        parse_strong_etag("\"abc-123\"").as_deref(),
+        Some("\"abc-123\"")
+    );
+    assert_eq!(parse_strong_etag("W/\"abc-123\""), None);
+    assert_eq!(parse_strong_etag("unquoted"), None);
+
+    // Resumable download enforces HTTPS-only by default
+    let dir = tempfile::tempdir()?;
+    let http_url = server.base_url()?.join("test.bin")?;
+    let err = download_resumable_to_file(
+        &ResumableDownloadRequest {
+            url: &http_url,
+            destination: &dir.path().join("test.bin"),
+            expected_len: 3,
+            expected_sha256: [0; 32],
+            resume_etag: None,
+            allow_insecure_http: false,
+        },
+        &ResumableDownloadOptions::default(),
+    )
+    .await;
+    assert!(matches!(err, Err(SegmentBlobError::Config { .. })));
+    Ok(())
+}

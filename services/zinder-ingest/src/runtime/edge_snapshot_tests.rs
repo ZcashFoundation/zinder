@@ -373,9 +373,12 @@ async fn serve_bundle(bundle: PathBuf) -> TestResult<BundleServer> {
 
 fn bootstrap_args(source: String, keys: [[u8; 32]; 1]) -> BootstrapArgs {
     BootstrapArgs {
-        source,
+        source: Some(source),
+        availability_url: None,
         public_key: keys.to_vec(),
         spot_check_blocks: NonZeroU32::MIN,
+        min_revision: None,
+        allow_insecure_http: false,
     }
 }
 

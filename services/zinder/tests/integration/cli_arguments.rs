@@ -184,6 +184,37 @@ fn snapshot_subcommands_read_network_whether_given_or_omitted() -> eyre::Result<
         "--signing-key",
         "/run/key",
     ];
+    let export_pool = [
+        "snapshot",
+        "export-pool-snapshot",
+        "--output-dir",
+        ARCHIVE,
+        "--track-id",
+        "regtest-wallet-v1",
+        "--revision",
+        "1",
+    ];
+    let sign_avail = [
+        "snapshot",
+        "sign-availability",
+        "--track-id",
+        "regtest-wallet-v1",
+        "--revision",
+        "2",
+        "--withdraw",
+        "--signing-key",
+        "/run/key",
+        "--output",
+        "/run/envelope.json",
+    ];
+    let publish_avail = [
+        "snapshot",
+        "publish-availability",
+        "--envelope",
+        "/run/envelope.json",
+        "--pool-dir",
+        ARCHIVE,
+    ];
     let import = [
         "snapshot",
         "bootstrap-from-snapshot",
@@ -192,7 +223,24 @@ fn snapshot_subcommands_read_network_whether_given_or_omitted() -> eyre::Result<
         "--public-key",
         PUBLIC_KEY_HEX,
     ];
-    for base in [&export[..], &import[..]] {
+    let import_pool = [
+        "snapshot",
+        "bootstrap-from-snapshot",
+        "--availability-url",
+        "https://segments.example.org/v1/tracks/regtest-wallet-v1/availability.v1.json",
+        "--public-key",
+        PUBLIC_KEY_HEX,
+        "--min-revision",
+        "1",
+    ];
+    for base in [
+        &export[..],
+        &export_pool[..],
+        &sign_avail[..],
+        &publish_avail[..],
+        &import[..],
+        &import_pool[..],
+    ] {
         assert_eq!(parse_snapshot_network(base)?, None);
         let args: Vec<&str> = base
             .iter()
