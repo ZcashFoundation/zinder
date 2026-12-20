@@ -5173,3 +5173,80 @@ fn unknown_pq_supplement_row_flag_fails_closed() -> TestOutcome {
     );
     Ok(())
 }
+
+#[test]
+fn decode_tag1_only_record_matches_full_decode_and_rejects_bad_framing() -> TestOutcome {
+    use zinder_segments::supplement::decode_tag1_only_record;
+
+    let block = transparent_only_block(201)?;
+    let facts = make_canonical_facts(&block);
+    let identity = BlockEnvelopeIdentity {
+        height: block.height(),
+        block_hash_wire: encode_internal_block_hash(block.block_hash()),
+        prev_hash_wire: encode_internal_block_hash(block.previous_block_hash()),
+        block_time: block.time(),
+    };
+    let canonical_metadata = CanonicalBlockSupplement::from_canonical_facts(&facts, Some(&block))?;
+    let record = BlockSupplementRecord {
+        transparent_transactions: transparent_supplement_from_compact(&block),
+        canonical_metadata: Some(canonical_metadata),
+    };
+    let (encoded, row_flags) = encode_block_record(identity, &record)?;
+    let full = decode_block_record(&encoded, identity, row_flags)?;
+    let tag1 = decode_tag1_only_record(&encoded, identity, row_flags)?;
+    assert_eq!(tag1, full.transparent_transactions);
+
+    // Wrong envelope, bad row flags, and truncated Tag-2 payload must fail closed.
+    let mut wrong_env = identity;
+    wrong_env.block_time = wrong_env.block_time.wrapping_add(1);
+    assert!(decode_tag1_only_record(&encoded, wrong_env, row_flags).is_err());
+    assert!(decode_tag1_only_record(&encoded, identity, row_flags ^ 0x02).is_err());
+    assert!(decode_tag1_only_record(&encoded[..encoded.len() - 1], identity, row_flags).is_err());
+    Ok(())
+}
+
+#[test]
+fn portable_splice_rejects_disk_corruption_when_chunk_cache_misses() -> TestOutcome {
+    let dir = TempDir::new()?;
+    let block = transparent_only_block(210)?;
+    let record = BlockSupplementRecord {
+        transparent_transactions: transparent_supplement_from_compact(&block),
+        canonical_metadata: None,
+    };
+    let (mut segment_bytes, seg_identity) = build_synthetic_segment_bytes(
+        210,
+        &[(block.clone(), record)],
+        SupplementCompressionCodec::None,
+        16,
+    )?;
+    let header = SegmentHeader::decode_unchecked(segment_bytes[..HEADER_LEN].try_into()?)?;
+    let data_offset = usize::try_from(header.data_offset())?;
+    let sup_path = dir.path().join("portable-corrupt.zstsup01");
+    std::fs::write(&sup_path, &segment_bytes)?;
+    let shielded = prost_compact_block(&block, CompactBlockSpliceSelection::DEFAULT_SHIELDED)?;
+
+    // Flip one byte in the uncompressed chunk payload before opening a fresh
+    // reader whose cache_id has no cached chunk.
+    segment_bytes[data_offset + 10] ^= 0x01;
+    std::fs::write(&sup_path, &segment_bytes)?;
+    let reader = SettledSupplementSegmentReader::open(
+        &sup_path,
+        &seg_identity,
+        SettledSupplementSegmentOpenOptions::default(),
+    )?;
+    if !reader.kernel_verified() {
+        let err = reader
+            .splice_block_wire(
+                block.height(),
+                &shielded.payload(),
+                CompactBlockSpliceSelection::FULL_BLOCK,
+            )
+            .err()
+            .ok_or("portable reader must detect corrupted disk chunk on cache miss")?;
+        assert!(
+            matches!(err, SettledSupplementSegmentError::PayloadIntegrity(_)),
+            "unexpected error: {err:?}"
+        );
+    }
+    Ok(())
+}

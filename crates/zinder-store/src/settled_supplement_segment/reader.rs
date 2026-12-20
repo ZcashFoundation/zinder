@@ -2,13 +2,13 @@
 
 use std::{
     cell::RefCell,
-    collections::VecDeque,
+    collections::{BTreeMap, HashMap},
     fs::File,
     ops::Deref,
     path::Path,
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -20,9 +20,9 @@ use zinder_proto::compat::lightwalletd::EncodedBlock;
 use zinder_segments::supplement::SUPPLEMENT_VALIDATION_UNVALIDATED;
 use zinder_segments::supplement::{
     SUPPLEMENT_CHUNK_INDEX_ENTRY_LEN, SUPPLEMENT_HEADER_LEN, SUPPLEMENT_ROW_INDEX_ENTRY_LEN,
-    SUPPLEMENT_STAGING_CHUNK, SUPPLEMENT_TRAILER_LEN, SpliceChunkRowsParams, SpliceScratch,
+    SUPPLEMENT_STAGING_CHUNK, SUPPLEMENT_TRAILER_LEN, SpliceChunkTag1RowsParams, SpliceScratch,
     block_hash_wire_to_domain, index::verify_header_identity, index::verify_reconstructed_identity,
-    reconstruct_compact_block_artifact, splice_chunk_rows_ordered, verify_index_digest,
+    reconstruct_compact_block_artifact, splice_chunk_tag1_rows_ordered, verify_index_digest,
 };
 use zstd::bulk::Decompressor;
 
@@ -224,59 +224,76 @@ impl SettledSupplementSegmentIndex {
 const CHUNK_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const CHUNK_CACHE_MAX_ENTRIES: usize = 1_024;
 
+static NEXT_READER_CACHE_ID: AtomicU64 = AtomicU64::new(1);
+
 thread_local! {
     static ZSTD_DECOMPRESSOR: RefCell<Option<Decompressor<'static>>> = const { RefCell::new(None) };
 }
 
-static CHUNK_CACHE: Mutex<ChunkCache> = Mutex::new(ChunkCache {
-    entries: VecDeque::new(),
-    bytes: 0,
-});
+static CHUNK_CACHE: LazyLock<Mutex<ChunkCache>> =
+    LazyLock::new(|| Mutex::new(ChunkCache::default()));
 
-struct CachedChunk {
-    reader_id: Arc<()>,
-    chunk_idx: usize,
+type ChunkCacheKey = (u64, usize);
+
+struct CachedChunkEntry {
+    tick: u64,
     bytes: Arc<Vec<u8>>,
 }
 
+#[derive(Default)]
 struct ChunkCache {
-    entries: VecDeque<CachedChunk>,
+    entries: HashMap<ChunkCacheKey, CachedChunkEntry>,
+    lru: BTreeMap<u64, ChunkCacheKey>,
+    clock: u64,
     bytes: usize,
 }
 
 impl ChunkCache {
-    fn get(&mut self, reader_id: &Arc<()>, chunk_idx: usize) -> Option<Arc<Vec<u8>>> {
-        let position = self.entries.iter().rposition(|entry| {
-            Arc::ptr_eq(&entry.reader_id, reader_id) && entry.chunk_idx == chunk_idx
-        })?;
-        let entry = self.entries.remove(position)?;
-        let bytes = Arc::clone(&entry.bytes);
-        self.entries.push_back(entry);
+    fn get(&mut self, reader_id: u64, chunk_idx: usize) -> Option<Arc<Vec<u8>>> {
+        let key = (reader_id, chunk_idx);
+        let (old_tick, bytes) = {
+            let entry = self.entries.get(&key)?;
+            (entry.tick, Arc::clone(&entry.bytes))
+        };
+        self.lru.remove(&old_tick);
+        self.clock = self.clock.wrapping_add(1);
+        let new_tick = self.clock;
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.tick = new_tick;
+        }
+        self.lru.insert(new_tick, key);
         Some(bytes)
     }
 
-    fn contains(&self, reader_id: &Arc<()>, chunk_idx: usize) -> bool {
-        self.entries
-            .iter()
-            .any(|entry| Arc::ptr_eq(&entry.reader_id, reader_id) && entry.chunk_idx == chunk_idx)
+    fn contains(&self, reader_id: u64, chunk_idx: usize) -> bool {
+        self.entries.contains_key(&(reader_id, chunk_idx))
     }
 
-    fn insert(&mut self, entry: CachedChunk) {
-        if self.get(&entry.reader_id, entry.chunk_idx).is_some() {
+    fn insert(&mut self, reader_id: u64, chunk_idx: usize, bytes: Arc<Vec<u8>>) {
+        let key = (reader_id, chunk_idx);
+        if self.get(reader_id, chunk_idx).is_some() {
             return;
         }
-        let size = entry.bytes.capacity();
-        if size <= CHUNK_CACHE_MAX_BYTES {
-            while self.bytes + size > CHUNK_CACHE_MAX_BYTES
-                || self.entries.len() == CHUNK_CACHE_MAX_ENTRIES
-            {
-                if let Some(evicted) = self.entries.pop_front() {
-                    self.bytes -= evicted.bytes.capacity();
-                }
-            }
-            self.bytes += size;
-            self.entries.push_back(entry);
+        let size = bytes.capacity();
+        if size > CHUNK_CACHE_MAX_BYTES {
+            return;
         }
+        while self.bytes + size > CHUNK_CACHE_MAX_BYTES
+            || self.entries.len() >= CHUNK_CACHE_MAX_ENTRIES
+        {
+            let Some((&oldest_tick, &evicted_key)) = self.lru.iter().next() else {
+                break;
+            };
+            self.lru.remove(&oldest_tick);
+            if let Some(evicted) = self.entries.remove(&evicted_key) {
+                self.bytes -= evicted.bytes.capacity();
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        self.bytes += size;
+        self.entries.insert(key, CachedChunkEntry { tick, bytes });
+        self.lru.insert(tick, key);
     }
 }
 
@@ -284,7 +301,7 @@ impl ChunkCache {
 pub struct SettledSupplementSegmentReader<S = File> {
     source: SegmentSource<S>,
     index: SettledSupplementSegmentIndex,
-    cache_id: Arc<()>,
+    cache_id: u64,
     #[cfg(test)]
     chunk_decodes: std::sync::atomic::AtomicUsize,
 }
@@ -393,7 +410,7 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         let reader = Self {
             source,
             index,
-            cache_id: Arc::new(()),
+            cache_id: NEXT_READER_CACHE_ID.fetch_add(1, Ordering::Relaxed),
             #[cfg(test)]
             chunk_decodes: std::sync::atomic::AtomicUsize::new(0),
         };
@@ -747,10 +764,7 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
     /// Starts fetching `step`'s compressed chunk unless the shared chunk
     /// cache already holds it decoded.
     fn prefetch_chunk(&self, step: &SupplementChunkReadStep) {
-        if !CHUNK_CACHE
-            .lock()
-            .contains(&self.cache_id, step.chunk_idx())
-        {
+        if !CHUNK_CACHE.lock().contains(self.cache_id, step.chunk_idx()) {
             self.source.prefetch(step.compressed_range());
         }
     }
@@ -789,19 +803,15 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         }
     }
 
-    fn read_chunk_rows(
+    fn read_chunk_bytes(
         &self,
         step: &SupplementChunkReadStep,
-        verified_rows: VerifiedSupplementRowIndexSlice<'_>,
         drop_behind: Option<&mut ScanDropBehind<'_, S>>,
-    ) -> Result<Vec<BlockSupplementRecord>, SettledSupplementSegmentError> {
+    ) -> Result<(Arc<Vec<u8>>, bool), SettledSupplementSegmentError> {
         let chunk_idx = step.chunk_idx();
-        let cached = CHUNK_CACHE.lock().get(&self.cache_id, chunk_idx);
+        let cached = CHUNK_CACHE.lock().get(self.cache_id, chunk_idx);
         if let Some(bytes) = cached {
-            return self
-                .index
-                .decode_chunk_rows(step, &bytes, verified_rows)
-                .map_err(Into::into);
+            return Ok((bytes, true));
         }
         let range = step.compressed_range();
         #[cfg(test)]
@@ -825,14 +835,43 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
             other => return Err(SettledSupplementSegmentError::InvalidCodecId(other.id())),
         };
         self.index.mark_chunk_valid(chunk_idx);
-        let records = self.index.decode_chunk_rows(step, &bytes, verified_rows)?;
-        CHUNK_CACHE.lock().insert(CachedChunk {
-            reader_id: Arc::clone(&self.cache_id),
-            chunk_idx,
-            bytes: Arc::new(bytes),
-        });
+        let shared = Arc::new(bytes);
         if let Some(scan) = drop_behind {
             scan.consumed(range);
+        }
+        Ok((shared, false))
+    }
+
+    fn read_chunk_rows(
+        &self,
+        step: &SupplementChunkReadStep,
+        verified_rows: VerifiedSupplementRowIndexSlice<'_>,
+        drop_behind: Option<&mut ScanDropBehind<'_, S>>,
+    ) -> Result<Vec<BlockSupplementRecord>, SettledSupplementSegmentError> {
+        let (bytes, from_cache) = self.read_chunk_bytes(step, drop_behind)?;
+        let records = self.index.decode_chunk_rows(step, &bytes, verified_rows)?;
+        if !from_cache {
+            CHUNK_CACHE
+                .lock()
+                .insert(self.cache_id, step.chunk_idx(), bytes);
+        }
+        Ok(records)
+    }
+
+    fn read_chunk_tag1_rows(
+        &self,
+        step: &SupplementChunkReadStep,
+        verified_rows: VerifiedSupplementRowIndexSlice<'_>,
+        drop_behind: Option<&mut ScanDropBehind<'_, S>>,
+    ) -> Result<Vec<Vec<CompactTransparentSupplementTx>>, SettledSupplementSegmentError> {
+        let (bytes, from_cache) = self.read_chunk_bytes(step, drop_behind)?;
+        let records = self
+            .index
+            .decode_chunk_tag1_rows(step, &bytes, verified_rows, from_cache)?;
+        if !from_cache {
+            CHUNK_CACHE
+                .lock()
+                .insert(self.cache_id, step.chunk_idx(), bytes);
         }
         Ok(records)
     }
@@ -1118,7 +1157,7 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         }
         let decode_step = splice_step.decode_step();
         let decoded_chunk = if splice_step.compressed_range().is_some() {
-            Some(self.read_chunk_rows(decode_step, ctx.verified_rows, None)?)
+            Some(self.read_chunk_tag1_rows(decode_step, ctx.verified_rows, None)?)
         } else {
             None
         };
@@ -1135,14 +1174,14 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
             }
             Ok(())
         };
-        let splice_outcome = splice_chunk_rows_ordered(
-            SpliceChunkRowsParams {
+        let splice_outcome = splice_chunk_tag1_rows_ordered(
+            SpliceChunkTag1RowsParams {
                 header: &header,
                 verified_rows: ctx.verified_rows,
                 row_range: decode_step.row_range(),
                 first_row: ctx.plan.first_row(),
                 shielded_payloads: ctx.shielded_payloads,
-                decoded_chunk: decoded_chunk.as_deref(),
+                decoded_tag1_chunk: decoded_chunk.as_deref(),
                 selection: ctx.selection,
                 order: ctx.order,
             },
@@ -1374,28 +1413,36 @@ mod cache_tests {
 
     #[test]
     fn cache_evicts_least_recently_used_by_bytes_and_skips_oversized_chunks() {
-        let reader_id = Arc::new(());
-        let mut cache = ChunkCache {
-            entries: VecDeque::new(),
-            bytes: 0,
-        };
-        let chunk = |chunk_idx, len| CachedChunk {
-            reader_id: Arc::clone(&reader_id),
-            chunk_idx,
-            bytes: Arc::new(vec![0; len]),
-        };
+        let reader_id = 42_u64;
+        let mut cache = ChunkCache::default();
         let half = CHUNK_CACHE_MAX_BYTES / 2;
-        cache.insert(chunk(0, half));
-        cache.insert(chunk(1, half));
+        cache.insert(reader_id, 0, Arc::new(vec![0; half]));
+        cache.insert(reader_id, 1, Arc::new(vec![0; half]));
         assert_eq!(cache.bytes, CHUNK_CACHE_MAX_BYTES);
-        assert!(cache.get(&reader_id, 0).is_some());
-        cache.insert(chunk(2, half / 2));
-        assert!(cache.get(&reader_id, 1).is_none());
-        assert!(cache.get(&reader_id, 0).is_some());
-        assert!(cache.get(&reader_id, 2).is_some());
+        assert!(cache.get(reader_id, 0).is_some());
+        cache.insert(reader_id, 2, Arc::new(vec![0; half / 2]));
+        assert!(cache.get(reader_id, 1).is_none());
+        assert!(cache.get(reader_id, 0).is_some());
+        assert!(cache.get(reader_id, 2).is_some());
         assert_eq!(cache.bytes, half + half / 2);
-        cache.insert(chunk(3, CHUNK_CACHE_MAX_BYTES + 1));
-        assert!(cache.get(&reader_id, 3).is_none());
+        cache.insert(reader_id, 3, Arc::new(vec![0; CHUNK_CACHE_MAX_BYTES + 1]));
+        assert!(cache.get(reader_id, 3).is_none());
         assert_eq!(cache.bytes, half + half / 2);
+    }
+
+    #[test]
+    fn cache_enforces_entry_cap_in_lru_order() {
+        let reader_id = 7_u64;
+        let mut cache = ChunkCache::default();
+        for idx in 0..CHUNK_CACHE_MAX_ENTRIES {
+            cache.insert(reader_id, idx, Arc::new(vec![1; 16]));
+        }
+        assert_eq!(cache.entries.len(), CHUNK_CACHE_MAX_ENTRIES);
+        assert!(cache.get(reader_id, 0).is_some());
+        cache.insert(reader_id, CHUNK_CACHE_MAX_ENTRIES, Arc::new(vec![1; 16]));
+        assert_eq!(cache.entries.len(), CHUNK_CACHE_MAX_ENTRIES);
+        assert!(cache.get(reader_id, 1).is_none());
+        assert!(cache.get(reader_id, 0).is_some());
+        assert!(cache.get(reader_id, CHUNK_CACHE_MAX_ENTRIES).is_some());
     }
 }

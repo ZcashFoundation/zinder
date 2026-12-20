@@ -727,6 +727,47 @@ fn append_section(
     Ok(())
 }
 
+/// Decodes only the Tag-1 transparent supplement section from a `ZSTSUP01`
+/// block record.
+///
+/// Still validates envelope identity, section framing, tag ordering and
+/// uniqueness, Tag-2 section bounds, and row-flag consistency.
+///
+/// # Errors
+///
+/// Returns [`SettledSupplementSegmentError`] on malformed framing, envelope
+/// disagreement, duplicate or unknown mandatory tags, or flag mismatch.
+pub fn decode_tag1_only_record(
+    raw: &[u8],
+    expected: BlockEnvelopeIdentity,
+    expected_row_flags: u8,
+) -> Result<Vec<CompactTransparentSupplementTx>, SettledSupplementSegmentError> {
+    if (expected_row_flags & !ROW_KNOWN_FLAGS) != 0 {
+        return Err(SettledSupplementSegmentError::InvalidFormat(format!(
+            "unknown row flags {expected_row_flags:#04x}"
+        )));
+    }
+    let mut cursor = raw;
+    check_block_envelope_header(&mut cursor, expected)?;
+    let (transparent_transactions, saw_tag2) = decode_tag1_section_only(&mut cursor)?;
+    let has_transparent = (expected_row_flags & ROW_FLAG_HAS_TRANSPARENT) != 0;
+    let has_canonical = (expected_row_flags & ROW_FLAG_HAS_CANONICAL_METADATA) != 0;
+    let has_wide_fee = (expected_row_flags & ROW_FLAG_HAS_WIDE_FEE) != 0;
+    let has_pq = (expected_row_flags & ROW_FLAG_HAS_PQ_TRANSPARENT) != 0;
+    let tag1_has_wide_fee = record_has_wide_fee(&transparent_transactions, None);
+    if record_has_transparent(&transparent_transactions) != has_transparent
+        || record_has_pq(&transparent_transactions) != has_pq
+        || saw_tag2 != has_canonical
+        || (!saw_tag2 && tag1_has_wide_fee != has_wide_fee)
+        || (saw_tag2 && tag1_has_wide_fee && !has_wide_fee)
+    {
+        return Err(SettledSupplementSegmentError::PayloadIntegrity(
+            "supplement block sections disagree with row index flags".to_owned(),
+        ));
+    }
+    Ok(transparent_transactions)
+}
+
 /// Decodes and validates one decompressed `ZSTSUP01` block record against
 /// `expected` envelope identity and `expected_row_flags`.
 ///
@@ -790,6 +831,74 @@ fn check_block_envelope_header(
     Ok(())
 }
 
+fn decode_tag1_section_only(
+    cursor: &mut &[u8],
+) -> Result<(Vec<CompactTransparentSupplementTx>, bool), SettledSupplementSegmentError> {
+    let mut tag1: Option<Vec<CompactTransparentSupplementTx>> = None;
+    let mut saw_tag2 = false;
+    while !cursor.is_empty() {
+        let (tag, section_version, payload) = read_section_frame(cursor)?;
+        match tag {
+            SECTION_TAG_TRANSPARENT_SUPPLEMENT => {
+                if tag1.is_some() {
+                    return Err(SettledSupplementSegmentError::PayloadIntegrity(
+                        "duplicate Tag 1 section in block record".to_owned(),
+                    ));
+                }
+                if section_version != TAG1_SECTION_VERSION {
+                    return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
+                        "unsupported Tag 1 section version {section_version}"
+                    )));
+                }
+                tag1 = Some(decode_tag1_section(payload)?);
+            }
+            SECTION_TAG_CANONICAL_METADATA => {
+                if saw_tag2 {
+                    return Err(SettledSupplementSegmentError::PayloadIntegrity(
+                        "duplicate Tag 2 section in block record".to_owned(),
+                    ));
+                }
+                if section_version != TAG2_SECTION_VERSION {
+                    return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
+                        "unsupported Tag 2 section version {section_version}"
+                    )));
+                }
+                saw_tag2 = true;
+            }
+            unknown if (unknown & SECTION_TAG_OPTIONAL_MASK) != 0 => {}
+            mandatory => {
+                return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
+                    "unknown mandatory supplement section tag {mandatory}"
+                )));
+            }
+        }
+    }
+    let transparent = tag1.ok_or_else(|| {
+        SettledSupplementSegmentError::PayloadIntegrity(
+            "supplement block record is missing mandatory Tag 1 section".to_owned(),
+        )
+    })?;
+    Ok((transparent, saw_tag2))
+}
+
+fn read_section_frame<'a>(
+    cursor: &mut &'a [u8],
+) -> Result<(u16, u16, &'a [u8]), SettledSupplementSegmentError> {
+    let tag = read_u16(cursor, "section tag")?;
+    let section_version = read_u16(cursor, "section version")?;
+    let section_flags = read_u8(cursor, "section flags")?;
+    if section_flags != 0 {
+        return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
+            "unsupported supplement section flags {section_flags:#04x}"
+        )));
+    }
+    let payload_len = usize::try_from(read_u32(cursor, "section length")?).map_err(|_| {
+        SettledSupplementSegmentError::PayloadIntegrity("section length overflow".to_owned())
+    })?;
+    let payload = take_slice(cursor, payload_len, "section payload")?;
+    Ok((tag, section_version, payload))
+}
+
 fn decode_sections(
     cursor: &mut &[u8],
 ) -> Result<
@@ -802,18 +911,7 @@ fn decode_sections(
     let mut tag1: Option<Vec<CompactTransparentSupplementTx>> = None;
     let mut tag2: Option<CanonicalBlockSupplement> = None;
     while !cursor.is_empty() {
-        let tag = read_u16(cursor, "section tag")?;
-        let section_version = read_u16(cursor, "section version")?;
-        let section_flags = read_u8(cursor, "section flags")?;
-        if section_flags != 0 {
-            return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
-                "unsupported supplement section flags {section_flags:#04x}"
-            )));
-        }
-        let payload_len = usize::try_from(read_u32(cursor, "section length")?).map_err(|_| {
-            SettledSupplementSegmentError::PayloadIntegrity("section length overflow".to_owned())
-        })?;
-        let payload = take_slice(cursor, payload_len, "section payload")?;
+        let (tag, section_version, payload) = read_section_frame(cursor)?;
         dispatch_section(tag, section_version, payload, &mut tag1, &mut tag2)?;
     }
     let transparent = tag1.ok_or_else(|| {
