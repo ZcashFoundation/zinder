@@ -74,6 +74,67 @@ pub const BLOCK_RANGE_CHUNK_MAX_BYTES: usize = 2 * 1024 * 1024;
 /// few blocks, and the server reads on while it sends them.
 pub const BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES: usize = 256 * 1024;
 
+/// Stored compact-block bytes one local canonical block-range chunk keeps at
+/// most in steady state.
+///
+/// Aligned to two `512 KiB` `ZSHRNG01` slabs so dense streams never re-read
+/// the same slab across multiple `64-128 KiB` chunk calls, while keeping
+/// steady-state hold times half of PostgreSQL's `2 MiB` ceiling.
+pub(crate) const LOCAL_BLOCK_RANGE_CHUNK_MAX_BYTES: usize = 1024 * 1024;
+
+/// Stored compact-block bytes the opening chunk of a local canonical
+/// block-range stream keeps at most, so a response opens after a small read.
+pub(crate) const LOCAL_BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES: usize = 32 * 1024;
+
+/// Storage backend characteristics that govern block-range chunk sizing and
+/// concurrent encoded-range read scheduling.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RangeReadBackend {
+    /// Local `RocksDB` and settled-segment storage where fine-grained chunks
+    /// avoid head-of-line blocking and bound in-flight memory.
+    Local,
+    /// Remote PostgreSQL storage where SQL round-trip amortization requires a
+    /// `512 KiB` to `2 MiB` chunk floor.
+    Postgres,
+}
+
+/// Read-scheduling lane for a local encoded-range chunk read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LocalReadLane {
+    /// Opening chunk or a stream whose recent blocks are sparse (`< 4 KiB`
+    /// per block on average), which never queues behind dense reads.
+    SparseOrOpening,
+    /// Later chunk of a stream whose previous chunk saturated its byte budget
+    /// with dense blocks (`>= 4 KiB` per block on average).
+    Dense,
+}
+
+/// Average stored bytes per block above which a byte-capped local chunk
+/// classifies the stream's next chunk as dense.
+const LOCAL_DENSE_BLOCK_BYTES_THRESHOLD: usize = 4 * 1024;
+
+/// Classifies a local stream's next chunk lane from the chunk just read.
+///
+/// When a chunk kept fewer blocks than offered (hitting `max_bytes`) and its
+/// average stored size per block is at least
+/// [`LOCAL_DENSE_BLOCK_BYTES_THRESHOLD`], the stream moves to
+/// [`LocalReadLane::Dense`] so dense reads cannot stall sparse streams.
+#[must_use]
+pub(crate) const fn classify_local_read_lane(
+    offered_heights: usize,
+    kept_blocks: usize,
+    max_bytes: usize,
+) -> LocalReadLane {
+    if kept_blocks > 0
+        && kept_blocks < offered_heights
+        && kept_blocks.saturating_mul(LOCAL_DENSE_BLOCK_BYTES_THRESHOLD) <= max_bytes
+    {
+        LocalReadLane::Dense
+    } else {
+        LocalReadLane::SparseOrOpening
+    }
+}
+
 /// Default for the process-wide limit on concurrent `GetBlockRange` and
 /// `GetBlockRangeNullifiers` streams.
 pub const DEFAULT_MAX_CONCURRENT_BLOCK_RANGE_STREAMS: NonZeroU32 =
@@ -323,6 +384,8 @@ impl BlockRangeStage {
 #[derive(Clone, Debug)]
 pub(crate) struct BlockRangeStreamLimit {
     encoded_range_reads: Arc<Semaphore>,
+    local_sparse_range_reads: Arc<Semaphore>,
+    local_dense_range_reads: Arc<Semaphore>,
     /// The `reader_wait` stage histogram, bound once so a chunk records its
     /// wait without a registry lookup.
     reader_wait: metrics::Histogram,
@@ -334,37 +397,99 @@ pub(crate) struct BlockRangeStreamLimit {
 
 const ENCODED_RANGE_READERS: usize = 16;
 const ENCODED_RANGE_CHUNK_MIN_BYTES: usize = 512 * 1024;
+const LOCAL_ENCODED_RANGE_CHUNK_MIN_BYTES: usize = 512 * 1024;
+const LOCAL_SPARSE_ENCODED_RANGE_READERS: usize = 32;
+const LOCAL_DENSE_ENCODED_RANGE_READERS: usize = 8;
 
 impl BlockRangeStreamLimit {
-    pub(crate) fn encoded_range_chunk_budget(&self, offered: usize) -> usize {
+    /// Returns the byte budget for one encoded-range chunk on `backend`.
+    ///
+    /// PostgreSQL preserves its `512 KiB` to `2 MiB` SQL amortization floor.
+    /// Local `RocksDB` and settled-segment storage scales from `1 MiB` down to
+    /// a `512 KiB` floor (one full `ZSHRNG01` slab) under high concurrency
+    /// while honoring `32 KiB` opening chunks.
+    pub(crate) fn encoded_range_chunk_budget_for(
+        &self,
+        backend: RangeReadBackend,
+        offered: usize,
+    ) -> usize {
         let capacity = (self.max_streams.get() as usize).min(Semaphore::MAX_PERMITS);
         let active = capacity.saturating_sub(self.slots.available_permits());
-        offered.min(
-            ((ENCODED_RANGE_READERS * BLOCK_RANGE_CHUNK_MAX_BYTES)
-                / active.max(ENCODED_RANGE_READERS))
-            .max(ENCODED_RANGE_CHUNK_MIN_BYTES),
-        )
+        match backend {
+            RangeReadBackend::Postgres => offered.min(
+                ((ENCODED_RANGE_READERS * BLOCK_RANGE_CHUNK_MAX_BYTES)
+                    / active.max(ENCODED_RANGE_READERS))
+                .max(ENCODED_RANGE_CHUNK_MIN_BYTES),
+            ),
+            RangeReadBackend::Local => offered.min(
+                ((LOCAL_SPARSE_ENCODED_RANGE_READERS * LOCAL_BLOCK_RANGE_CHUNK_MAX_BYTES)
+                    / active.max(LOCAL_SPARSE_ENCODED_RANGE_READERS))
+                .max(LOCAL_ENCODED_RANGE_CHUNK_MIN_BYTES),
+            ),
+        }
     }
 
-    /// Takes a free encoded range reader permit without waiting or yielding,
-    /// and records a zero `reader_wait`.
-    pub(crate) fn try_encoded_range_read_permit(&self) -> Option<OwnedSemaphorePermit> {
-        let permit = self.encoded_range_reads.clone().try_acquire_owned().ok()?;
+    fn semaphore_for(&self, backend: RangeReadBackend, lane: LocalReadLane) -> &Arc<Semaphore> {
+        match (backend, lane) {
+            (RangeReadBackend::Postgres, _) => &self.encoded_range_reads,
+            (RangeReadBackend::Local, LocalReadLane::SparseOrOpening) => {
+                &self.local_sparse_range_reads
+            }
+            (RangeReadBackend::Local, LocalReadLane::Dense) => &self.local_dense_range_reads,
+        }
+    }
+
+    /// Takes a free encoded range reader permit for `backend` and `lane`
+    /// without waiting or yielding, and records a zero `reader_wait`.
+    pub(crate) fn try_encoded_range_read_permit_for(
+        &self,
+        backend: RangeReadBackend,
+        lane: LocalReadLane,
+    ) -> Option<OwnedSemaphorePermit> {
+        let permit = self
+            .semaphore_for(backend, lane)
+            .clone()
+            .try_acquire_owned()
+            .ok()?;
         self.reader_wait.record(Duration::ZERO);
         Some(permit)
     }
 
-    /// Takes every free encoded range reader permit without recording any.
+    /// Takes every free local opening encoded range reader permit without
+    /// recording any.
     #[cfg(test)]
     pub(crate) fn hold_free_encoded_range_read_permits(&self) -> Vec<OwnedSemaphorePermit> {
-        std::iter::from_fn(|| self.encoded_range_reads.clone().try_acquire_owned().ok()).collect()
+        self.hold_free_encoded_range_read_permits_for(
+            RangeReadBackend::Local,
+            LocalReadLane::SparseOrOpening,
+        )
     }
 
-    /// Waits for an encoded range reader permit and records the wait as the
-    /// `reader_wait` stage.
-    pub(crate) async fn encoded_range_read_permit(&self) -> Result<OwnedSemaphorePermit, Status> {
+    /// Takes every free encoded range reader permit for `backend` and `lane`
+    /// without recording any.
+    #[cfg(test)]
+    pub(crate) fn hold_free_encoded_range_read_permits_for(
+        &self,
+        backend: RangeReadBackend,
+        lane: LocalReadLane,
+    ) -> Vec<OwnedSemaphorePermit> {
+        let semaphore = self.semaphore_for(backend, lane);
+        std::iter::from_fn(|| semaphore.clone().try_acquire_owned().ok()).collect()
+    }
+
+    /// Waits for an encoded range reader permit for `backend` and `lane` and
+    /// records the wait as the `reader_wait` stage.
+    pub(crate) async fn encoded_range_read_permit_for(
+        &self,
+        backend: RangeReadBackend,
+        lane: LocalReadLane,
+    ) -> Result<OwnedSemaphorePermit, Status> {
         let started_at = Instant::now();
-        let permit = self.encoded_range_reads.clone().acquire_owned().await;
+        let permit = self
+            .semaphore_for(backend, lane)
+            .clone()
+            .acquire_owned()
+            .await;
         let waited = started_at.elapsed();
         self.reader_wait.record(waited);
         permit.map_err(|_| Status::unavailable("encoded range reader closed"))
@@ -383,6 +508,8 @@ impl BlockRangeStreamLimit {
         register_refusal_counter();
         Self {
             encoded_range_reads: Arc::new(Semaphore::new(ENCODED_RANGE_READERS)),
+            local_sparse_range_reads: Arc::new(Semaphore::new(LOCAL_SPARSE_ENCODED_RANGE_READERS)),
+            local_dense_range_reads: Arc::new(Semaphore::new(LOCAL_DENSE_ENCODED_RANGE_READERS)),
             reader_wait: BlockRangeStage::ReaderWait.histogram(),
             slots: Arc::new(Semaphore::new(permits)),
             waiters: Arc::new(AtomicUsize::new(0)),
@@ -1303,12 +1430,78 @@ mod tests {
         let capacity = NonZeroU32::new(1024).ok_or_else(|| eyre::eyre!("invalid capacity"))?;
         let limit = BlockRangeStreamLimit::new(capacity);
         assert_eq!(
-            limit.encoded_range_chunk_budget(usize::MAX),
+            limit.encoded_range_chunk_budget_for(super::RangeReadBackend::Postgres, usize::MAX),
             BLOCK_RANGE_CHUNK_MAX_BYTES
         );
+        assert_eq!(
+            limit.encoded_range_chunk_budget_for(super::RangeReadBackend::Local, usize::MAX),
+            super::LOCAL_BLOCK_RANGE_CHUNK_MAX_BYTES
+        );
         let _busy = limit.slots.try_acquire_many(capacity.get())?;
-        assert_eq!(limit.encoded_range_chunk_budget(usize::MAX), 512 * 1024);
-        assert_eq!(limit.encoded_range_chunk_budget(256 * 1024), 256 * 1024);
+        // PostgreSQL preserves its 512 KiB SQL amortization floor.
+        assert_eq!(
+            limit.encoded_range_chunk_budget_for(super::RangeReadBackend::Postgres, usize::MAX),
+            512 * 1024
+        );
+        assert_eq!(
+            limit.encoded_range_chunk_budget_for(super::RangeReadBackend::Postgres, 256 * 1024),
+            256 * 1024
+        );
+        // Local storage scales down to one 512 KiB slab floor and honors 32 KiB opening chunks.
+        assert_eq!(
+            limit.encoded_range_chunk_budget_for(super::RangeReadBackend::Local, usize::MAX),
+            512 * 1024
+        );
+        assert_eq!(
+            limit.encoded_range_chunk_budget_for(
+                super::RangeReadBackend::Local,
+                super::LOCAL_BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES,
+            ),
+            32 * 1024
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn local_sparse_reads_never_queue_behind_saturated_dense_lane() -> eyre::Result<()> {
+        let capacity = NonZeroU32::new(64).ok_or_else(|| eyre::eyre!("invalid capacity"))?;
+        let limit = BlockRangeStreamLimit::new(capacity);
+        let _dense_held = limit.hold_free_encoded_range_read_permits_for(
+            super::RangeReadBackend::Local,
+            super::LocalReadLane::Dense,
+        );
+        assert!(
+            limit
+                .try_encoded_range_read_permit_for(
+                    super::RangeReadBackend::Local,
+                    super::LocalReadLane::Dense,
+                )
+                .is_none()
+        );
+        assert!(
+            limit
+                .try_encoded_range_read_permit_for(
+                    super::RangeReadBackend::Local,
+                    super::LocalReadLane::SparseOrOpening,
+                )
+                .is_some()
+        );
+        assert_eq!(
+            super::classify_local_read_lane(1_000, 320, 32 * 1024),
+            super::LocalReadLane::SparseOrOpening
+        );
+        assert_eq!(
+            super::classify_local_read_lane(1_000, 1, 32 * 1024),
+            super::LocalReadLane::Dense
+        );
+        assert_eq!(
+            super::classify_local_read_lane(1_000, 1, 128 * 1024),
+            super::LocalReadLane::Dense
+        );
+        assert_eq!(
+            super::classify_local_read_lane(1_000, 1_000, 128 * 1024),
+            super::LocalReadLane::SparseOrOpening
+        );
         Ok(())
     }
 

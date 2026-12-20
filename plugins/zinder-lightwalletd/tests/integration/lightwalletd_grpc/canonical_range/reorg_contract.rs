@@ -71,17 +71,21 @@ fn assert_branch(
     Ok(())
 }
 
+const OPENING_FORK_INSIDE_PREFIX: u32 = 200;
+
 async fn stream_through_replacement(
     fork: u32,
     replacement_tip: u32,
     expected_ending: Option<Code>,
 ) -> Result<()> {
-    let chain = chain_with_coinbases(CHUNK_END, TIP)?;
+    let chain = chain_with_coinbases(OPENING_FORK_INSIDE_PREFIX, TIP)?;
     let replacement = chain
         .fork_at(BlockHeight::new(fork))?
         .extend_blocks(replacement_tip - fork + 1);
     let mut writer = CanonicalWriterFixture::publish(
-        &CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(CHUNK_END - 1)),
+        &CanonicalBaseline::new(&chain)
+            .with_settled_tip(BlockHeight::new(OPENING_FORK_INSIDE_PREFIX - 1))
+            .with_reorg_policy(CanonicalReorgPolicy::new(TIP)?),
         &sample_regtest_upgrade_activations(),
     )?;
     let before = ReaderFixture::new(writer.serving_store_fixture()?)?;
@@ -100,7 +104,21 @@ async fn stream_through_replacement(
 
     if let Some(code) = expected_ending {
         assert_stream_ended_with(drained.ending.as_ref(), code);
-        assert_branch(&drained.blocks, &chain, 1, CHUNK_END)?;
+        let delivered_end = u32::try_from(
+            drained
+                .blocks
+                .last()
+                .ok_or_else(|| eyre!("missing prefix before reorg ending"))?
+                .height,
+        )?;
+        assert!((1..=CHUNK_END).contains(&delivered_end));
+        if code == Code::Aborted {
+            assert_branch(&drained.blocks, &chain, 1, delivered_end)?;
+        } else {
+            // A fork above the opening prefix links through the checked
+            // heights on the replacement branch before ending OUT_OF_RANGE.
+            assert_branch(&drained.blocks, &replacement, 1, delivered_end)?;
+        }
     } else {
         assert!(drained.ending.is_none(), "{:?}", drained.ending);
         assert_branch(&drained.blocks, &replacement, 1, TIP)?;
@@ -115,7 +133,7 @@ async fn range_continues_through_last_requested_height_after_an_unsent_fork() ->
 
 #[tokio::test]
 async fn range_aborts_with_an_exact_prefix_when_its_last_sent_block_is_replaced() -> Result<()> {
-    stream_through_replacement(CHUNK_END, TIP, Some(Code::Aborted)).await
+    stream_through_replacement(OPENING_FORK_INSIDE_PREFIX, TIP, Some(Code::Aborted)).await
 }
 
 #[tokio::test]
@@ -237,7 +255,15 @@ async fn missing_retained_row_ends_range_unavailable_after_an_exact_prefix() -> 
     let stream = endpoint.client.get_block_range(request).await?.into_inner();
     let drained = drain_slowly(stream).await;
     assert_stream_ended_with(drained.ending.as_ref(), Code::Unavailable);
-    assert_branch(&drained.blocks, &chain, 1, CHUNK_END)
+    let prefix_end = u32::try_from(
+        drained
+            .blocks
+            .last()
+            .ok_or_else(|| eyre!("missing prefix before unavailable later chunk"))?
+            .height,
+    )?;
+    assert!((1..=CHUNK_END).contains(&prefix_end));
+    assert_branch(&drained.blocks, &chain, 1, prefix_end)
 }
 
 #[tokio::test]
@@ -435,14 +461,19 @@ async fn a_dense_prefix_aborts_without_skipping_heights_when_replaced() -> Resul
     };
     let before = reader(&original)?;
     let mut endpoint = ReorgEndpoint::start(before.query.clone()).await?;
-    let held = endpoint.hold_range(1, tip).await?;
+    let held = endpoint.hold_range(fork.value(), tip).await?;
     let prefix_end = held
         .prefix
         .last()
         .ok_or_else(|| eyre!("missing first chunk"))?
         .height;
     assert!((u64::from(fork.value())..u64::from(CHUNK_END)).contains(&prefix_end));
-    assert_branch(&held.prefix, &original, 1, u32::try_from(prefix_end)?)?;
+    assert_branch(
+        &held.prefix,
+        &original,
+        fork.value(),
+        u32::try_from(prefix_end)?,
+    )?;
 
     let after = reader(&replacement)?;
     endpoint.publish(after.query.clone());
@@ -584,7 +615,10 @@ async fn assert_interleaved_reorg(settled: u32) -> Result<()> {
         old_tree
     );
     let held = endpoint.hold_range(start, tip).await?;
-    assert_branch(&held.prefix, &original, start, settled)?;
+    let last_prefix = held.prefix.last().ok_or_else(|| eyre!("missing prefix"))?;
+    let prefix_end = u32::try_from(last_prefix.height)?;
+    assert!((start..=settled).contains(&prefix_end));
+    assert_branch(&held.prefix, &original, start, prefix_end)?;
 
     let mut replacement_commitment = FIXTURE_NOTE_COMMITMENT;
     replacement_commitment[0] += 1;

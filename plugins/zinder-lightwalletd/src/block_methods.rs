@@ -45,7 +45,9 @@ use zinder_store::{
 use crate::block_range::{
     BLOCK_RANGE_CHUNK_MAX_BYTES, BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES, BlockRangeChunks,
     BlockRangeContinuity, BlockRangeResponse, BlockRangeSink, BlockRangeStage,
-    BlockRangeStreamLimit, DEFAULT_MAX_CONCURRENT_BLOCK_RANGE_STREAMS, RangeBlock,
+    BlockRangeStreamLimit, DEFAULT_MAX_CONCURRENT_BLOCK_RANGE_STREAMS,
+    LOCAL_BLOCK_RANGE_CHUNK_MAX_BYTES, LOCAL_BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES, LocalReadLane,
+    RangeBlock, RangeReadBackend, classify_local_read_lane,
 };
 use crate::compact_block_messages::{CompactBlockShape, ironwood_active_at_or_below};
 use crate::encoded_range::{EncodedFrameRangeRead, EncodedRangeRead};
@@ -161,6 +163,14 @@ pub(crate) trait CompactBlockReads: Clone + Send + Sync + 'static {
 
     /// Captures the chain view current now, without a storage read.
     fn capture_view(&self) -> impl Future<Output = Result<Self::View, Status>> + Send;
+
+    /// Returns whether this reader serves block ranges from remote PostgreSQL
+    /// SQL queries rather than local `RocksDB` and settled-segment storage.
+    fn is_postgres(&self) -> bool {
+        (self as &dyn std::any::Any)
+            .downcast_ref::<crate::canonical_reader_slot::CanonicalReaderSlot>()
+            .is_some_and(|slot| slot.capture().is_postgres())
+    }
 
     /// Captures the chain view current now for a probe that exposes no epoch
     /// and reads nothing again by it, such as a tip check or a staleness
@@ -671,17 +681,50 @@ impl BlockMethods {
     }
 }
 
-fn chunk_budget(limit: Option<&BlockRangeStreamLimit>, max_bytes: usize) -> usize {
+fn range_read_backend<Reads: CompactBlockReads>(reads: &Reads) -> RangeReadBackend {
+    if reads.is_postgres() {
+        RangeReadBackend::Postgres
+    } else {
+        RangeReadBackend::Local
+    }
+}
+
+fn chunk_budget(
+    backend: RangeReadBackend,
+    limit: Option<&BlockRangeStreamLimit>,
+    max_bytes: usize,
+) -> usize {
     limit.map_or(max_bytes, |limit| {
-        limit.encoded_range_chunk_budget(max_bytes)
+        limit.encoded_range_chunk_budget_for(backend, max_bytes)
     })
+}
+
+fn first_chunk_budget(backend: RangeReadBackend, limit: Option<&BlockRangeStreamLimit>) -> usize {
+    let offered = match (backend, limit.is_some()) {
+        (RangeReadBackend::Local, true) => LOCAL_BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES,
+        _ => BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES,
+    };
+    chunk_budget(backend, limit, offered)
+}
+
+fn later_chunk_budget(backend: RangeReadBackend, limit: Option<&BlockRangeStreamLimit>) -> usize {
+    let offered = match (backend, limit.is_some()) {
+        (RangeReadBackend::Local, true) => LOCAL_BLOCK_RANGE_CHUNK_MAX_BYTES,
+        _ => BLOCK_RANGE_CHUNK_MAX_BYTES,
+    };
+    chunk_budget(backend, limit, offered)
 }
 
 async fn encoded_range_read_permit(
     limit: Option<&BlockRangeStreamLimit>,
+    backend: RangeReadBackend,
+    lane: LocalReadLane,
 ) -> Result<Option<OwnedSemaphorePermit>, Status> {
     match limit {
-        Some(limit) => limit.encoded_range_read_permit().await.map(Some),
+        Some(limit) => limit
+            .encoded_range_read_permit_for(backend, lane)
+            .await
+            .map(Some),
         None => Ok(None),
     }
 }
@@ -742,10 +785,16 @@ async fn first_chunk_view<Reads: CompactBlockReads>(
     let tip_view = reads.capture_ephemeral_view().await?;
     reject_future_block_height(end, Reads::view_chain_epoch(&tip_view).visible_tip_height)?;
     drop(tip_view);
-    let permit = match limit.try_encoded_range_read_permit() {
-        Some(permit) => permit,
-        None => limit.encoded_range_read_permit().await?,
-    };
+    let backend = range_read_backend(reads);
+    let permit =
+        match limit.try_encoded_range_read_permit_for(backend, LocalReadLane::SparseOrOpening) {
+            Some(permit) => permit,
+            None => {
+                limit
+                    .encoded_range_read_permit_for(backend, LocalReadLane::SparseOrOpening)
+                    .await?
+            }
+        };
     Ok((checked_first_view(reads, end).await?, Some(permit)))
 }
 
@@ -765,12 +814,13 @@ async fn stream_range<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
     stream_slot: crate::block_range::BlockRangeStreamSlot,
     conversion: Source,
 ) -> Result<BlockRangeResponse<Result<Source::Message, Status>>, Status> {
+    let backend = range_read_backend(reads);
     let chunks = BlockRangeChunks::new(block_range, is_descending);
     let encoded_limit = chunks
         .next_chunk()
         .and_then(|chunk| conversion.encoded_range_read_limit(chunk, None));
     let (view, read_permit) = first_chunk_view(reads, block_range.end, encoded_limit).await?;
-    let max_bytes = chunk_budget(encoded_limit, BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES);
+    let max_bytes = first_chunk_budget(backend, encoded_limit);
     let first_cancel = Arc::new(AtomicBool::new(false));
     let _cancel_on_drop = CancelOnDrop(Arc::clone(&first_cancel));
     let first_read = read_first_chunk(
@@ -786,12 +836,12 @@ async fn stream_range<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
             outcome
         })
         .await?;
-    let Some((chunks, continuity)) = later_chunks else {
+    let Some(later) = later_chunks else {
         return Ok(stream_slot.hold_for(first_messages));
     };
     let reads = reads.clone();
     Ok(stream_slot.hold_with_reader(first_messages, |sink| {
-        stream_later_chunks(reads, chunks, continuity, conversion, sink)
+        stream_later_chunks(reads, later, conversion, sink)
     }))
 }
 
@@ -1073,8 +1123,9 @@ pub(crate) trait RangeSource<Reads: CompactBlockReads>:
         Convert: FnOnce(ChainEpoch, Self::Chunk) -> Output + Send + 'static;
 }
 
-/// The chunks after the first, and the continuity the next must follow.
-type LaterChunks = Option<(BlockRangeChunks, BlockRangeContinuity)>;
+/// The chunks after the first, the continuity the next must follow, and the
+/// local read lane classified from the first chunk.
+type LaterChunks = Option<(BlockRangeChunks, BlockRangeContinuity, LocalReadLane)>;
 
 impl<Reads: CompactBlockReads> RangeSource<Reads> for ChunkConversion {
     type Chunk = Vec<CompactBlock>;
@@ -1173,12 +1224,22 @@ async fn read_first_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
         view: ChunkView::Captured(view),
         cancel,
     };
+    let offered = usize::try_from(
+        chunk
+            .end
+            .value()
+            .saturating_sub(chunk.start.value())
+            .saturating_add(1),
+    )
+    .unwrap_or(usize::MAX);
     read_chunk(
         &reads,
         conversion.clone(),
         read,
         move |read_at, blocks, timings| {
-            chunks.advance(blocks.kept_blocks());
+            let kept = blocks.kept_blocks();
+            let lane = classify_local_read_lane(offered, kept, max_bytes);
+            chunks.advance(kept);
             let later_chunks = chunks
                 .has_remaining()
                 .then(|| {
@@ -1187,7 +1248,7 @@ async fn read_first_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
                         read_at.id,
                         matches!(chunks.order(), HeightOrder::Descending),
                     )
-                    .map(|continuity| (chunks, continuity))
+                    .map(|continuity| (chunks, continuity, lane))
                 })
                 .transpose()?;
             let messages = timings.time_convert(|| conversion.messages(blocks))?;
@@ -1223,11 +1284,11 @@ async fn read_first_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
 /// slot only while that read runs.
 async fn stream_later_chunks<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
     reads: Reads,
-    mut chunks: BlockRangeChunks,
-    mut continuity: BlockRangeContinuity,
+    (mut chunks, mut continuity, mut lane): (BlockRangeChunks, BlockRangeContinuity, LocalReadLane),
     conversion: Source,
     sink: BlockRangeSink<Result<Source::Message, Status>>,
 ) {
+    let backend = range_read_backend(&reads);
     let cancel = sink.cancellation();
     while let Some(chunk) = chunks.next_chunk() {
         let Some(room) = BlockRangeStage::Send
@@ -1241,7 +1302,7 @@ async fn stream_later_chunks<Reads: CompactBlockReads, Source: RangeSource<Reads
         let read_permit = tokio::select! {
             biased;
             () = sink.closed() => return,
-            admission = encoded_range_read_permit(limit) => match admission {
+            admission = encoded_range_read_permit(limit, backend, lane) => match admission {
                 Ok(permit) => permit,
                 Err(status) => { room.fill(vec![Err(status)]); return; }
             }
@@ -1250,7 +1311,7 @@ async fn stream_later_chunks<Reads: CompactBlockReads, Source: RangeSource<Reads
             drop(read_permit);
             return;
         }
-        let max_bytes = chunk_budget(limit, BLOCK_RANGE_CHUNK_MAX_BYTES);
+        let max_bytes = later_chunk_budget(backend, limit);
         let mut outcome = read_later_chunk(
             &reads,
             chunk,
@@ -1280,9 +1341,10 @@ async fn stream_later_chunks<Reads: CompactBlockReads, Source: RangeSource<Reads
         }
         drop(read_permit);
         match outcome {
-            Ok((next_chunks, next_continuity, messages)) => {
+            Ok((next_chunks, next_continuity, next_lane, messages)) => {
                 chunks = next_chunks;
                 continuity = next_continuity;
+                lane = next_lane;
                 room.fill(messages);
             }
             Err(status) => {
@@ -1311,10 +1373,19 @@ async fn read_later_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
     (
         BlockRangeChunks,
         BlockRangeContinuity,
+        LocalReadLane,
         ChunkMessages<Source::Message>,
     ),
     Status,
 > {
+    let offered = usize::try_from(
+        chunk
+            .end
+            .value()
+            .saturating_sub(chunk.start.value())
+            .saturating_add(1),
+    )
+    .unwrap_or(usize::MAX);
     let read = ChunkRead {
         chunk,
         order: chunks.order(),
@@ -1351,7 +1422,8 @@ async fn read_later_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
     })?;
     continuity.accept(link)?;
     chunks.advance(kept_blocks);
-    Ok((chunks, continuity, messages))
+    let next_lane = classify_local_read_lane(offered, kept_blocks, max_bytes);
+    Ok((chunks, continuity, next_lane, messages))
 }
 
 /// Reads one chunk and hands its blocks to `convert` on the blocking pool,

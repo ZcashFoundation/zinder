@@ -1,16 +1,21 @@
 //! gRPC-Web admission, translation, and CORS for public gRPC listeners.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    marker::PhantomData,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 
+use futures_util::future::Either;
 use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode, Version, header};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use tonic::{Status, body::Body};
-use tonic_web::GrpcWebLayer;
-use tower::{Layer, Service, ServiceBuilder, layer::util::Stack};
-use tower_http::{
-    cors::{AllowOrigin, CorsLayer},
-    validate_request::{ValidateRequest, ValidateRequestHeaderLayer},
-};
+use tonic_web::{GrpcWebLayer, GrpcWebService};
+use tower::{Layer, Service, layer::util::Stack};
+use tower_http::cors::{AllowOrigin, Cors, CorsLayer};
 use url::Url;
 use zinder_proto::wire::CHAIN_EVENT_FAMILY_HEADER;
 
@@ -148,6 +153,9 @@ impl CorsOrigins {
 /// `grpc.health.v1.Health` when `grpc_web` is set, and applies `cors_origins`
 /// to browser requests.
 ///
+/// Native HTTP/2 `application/grpc` POST requests without an `Origin` header
+/// bypass validation, CORS, and `GrpcWebLayer` directly to the inner service.
+///
 /// Add this outside middleware that consumes native gRPC bodies.
 /// Use [`PublicGrpcServer::with_grpc_web_transport`] to configure a listener.
 #[must_use]
@@ -171,16 +179,146 @@ where
     S: Service<Request<Body>, Response = Response<Body>> + Clone + Send + 'static,
     S::Future: Send + 'static,
 {
-    let cors = grpc_web && !cors_origins.is_empty();
-    ServiceBuilder::new()
-        .layer(ValidateRequestHeaderLayer::custom(GrpcWebRequestPolicy {
+    let mode = if !grpc_web {
+        BrowserMode::Disabled
+    } else if cors_origins.is_empty() {
+        BrowserMode::GrpcWebOnly(GrpcWebLayer::new())
+    } else {
+        BrowserMode::CorsAndGrpcWeb(Arc::new(browser_cors(&cors_origins.0)), GrpcWebLayer::new())
+    };
+    BrowserTransportLayer {
+        policy: GrpcWebRequestPolicy {
             grpc_web,
             service_names,
             cors_origins: cors_origins.clone(),
-        }))
-        .option_layer(cors.then(|| browser_cors(&cors_origins.0)))
-        .option_layer(grpc_web.then(GrpcWebLayer::new))
-        .into_inner()
+        },
+        mode,
+    }
+}
+
+#[derive(Clone)]
+enum BrowserMode {
+    Disabled,
+    GrpcWebOnly(GrpcWebLayer),
+    CorsAndGrpcWeb(Arc<CorsLayer>, GrpcWebLayer),
+}
+
+#[derive(Clone)]
+struct BrowserTransportLayer {
+    policy: GrpcWebRequestPolicy,
+    mode: BrowserMode,
+}
+
+impl<S> Layer<S> for BrowserTransportLayer {
+    type Service = BrowserTransportService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        BrowserTransportService {
+            inner,
+            policy: self.policy.clone(),
+            mode: self.mode.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct BrowserTransportService<S> {
+    inner: S,
+    policy: GrpcWebRequestPolicy,
+    mode: BrowserMode,
+}
+
+struct ReadyResponse<E> {
+    response: Option<Response<Body>>,
+    _error: PhantomData<fn() -> E>,
+}
+
+impl<E> ReadyResponse<E> {
+    const fn new(response: Response<Body>) -> Self {
+        Self {
+            response: Some(response),
+            _error: PhantomData,
+        }
+    }
+}
+
+impl<E> Unpin for ReadyResponse<E> {}
+
+impl<E> Future for ReadyResponse<E> {
+    type Output = Result<Response<Body>, E>;
+
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let response = self
+            .response
+            .take()
+            .unwrap_or_else(|| rejection(StatusCode::INTERNAL_SERVER_ERROR));
+        Poll::Ready(Ok(response))
+    }
+}
+
+type BrowserCallFuture<S> = Either<
+    <GrpcWebService<S> as Service<Request<Body>>>::Future,
+    <Cors<GrpcWebService<S>> as Service<Request<Body>>>::Future,
+>;
+
+type BrowserSlowFuture<S> =
+    Either<ReadyResponse<<S as Service<Request<Body>>>::Error>, BrowserCallFuture<S>>;
+
+#[inline]
+fn is_native_grpc_content_type(mime: &[u8]) -> bool {
+    mime == b"application/grpc" || mime.starts_with(b"application/grpc+")
+}
+
+#[inline]
+fn is_native_http2_grpc_without_origin(request: &Request<Body>) -> bool {
+    if request.version() != Version::HTTP_2 || request.method() != Method::POST {
+        return false;
+    }
+    let headers = request.headers();
+    if headers.contains_key(header::ORIGIN) {
+        return false;
+    }
+    headers
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|content_type| is_native_grpc_content_type(content_type.as_bytes()))
+}
+
+impl<S> Service<Request<Body>> for BrowserTransportService<S>
+where
+    S: Service<Request<Body>, Response = Response<Body>> + Clone + Send + 'static,
+    S::Future: Send + 'static,
+{
+    type Response = Response<Body>;
+    type Error = S::Error;
+    type Future = Either<S::Future, BrowserSlowFuture<S>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, mut request: Request<Body>) -> Self::Future {
+        if is_native_http2_grpc_without_origin(&request) {
+            return Either::Left(self.inner.call(request));
+        }
+        if let Err(response) = self.policy.validate(&mut request) {
+            return Either::Right(Either::Left(ReadyResponse::new(response)));
+        }
+        match &self.mode {
+            BrowserMode::Disabled => Either::Left(self.inner.call(request)),
+            BrowserMode::GrpcWebOnly(grpc_web) => {
+                let replacement = self.inner.clone();
+                let ready_inner = std::mem::replace(&mut self.inner, replacement);
+                let mut service = grpc_web.layer(ready_inner);
+                Either::Right(Either::Right(Either::Left(service.call(request))))
+            }
+            BrowserMode::CorsAndGrpcWeb(cors, grpc_web) => {
+                let replacement = self.inner.clone();
+                let ready_inner = std::mem::replace(&mut self.inner, replacement);
+                let mut service = cors.layer(grpc_web.layer(ready_inner));
+                Either::Right(Either::Right(Either::Right(service.call(request))))
+            }
+        }
+    }
 }
 
 impl<L, T> PublicGrpcServer<L, T> {
@@ -275,19 +413,15 @@ struct GrpcWebRequestPolicy {
     cors_origins: CorsOrigins,
 }
 
-impl ValidateRequest<Body> for GrpcWebRequestPolicy {
-    type ResponseBody = Body;
-
-    fn validate(&mut self, request: &mut Request<Body>) -> Result<(), Response<Body>> {
+impl GrpcWebRequestPolicy {
+    fn validate(&self, request: &mut Request<Body>) -> Result<(), Response<Body>> {
         let content_type = request
             .headers()
             .get(header::CONTENT_TYPE)
             .and_then(|content_type| content_type.to_str().ok());
         if request.version() == Version::HTTP_2
             && request.method() == Method::POST
-            && content_type.is_some_and(|mime| {
-                mime == "application/grpc" || mime.starts_with("application/grpc+")
-            })
+            && content_type.is_some_and(|mime| is_native_grpc_content_type(mime.as_bytes()))
         {
             return Ok(());
         }
@@ -530,7 +664,7 @@ mod tests {
 
     #[test]
     fn only_native_http2_requests_reach_reflection() -> eyre::Result<()> {
-        let mut policy = GrpcWebRequestPolicy {
+        let policy = GrpcWebRequestPolicy {
             grpc_web: true,
             service_names: &["wallet.Query"],
             cors_origins: cors_origins(&["*"])?,
@@ -550,6 +684,48 @@ mod tests {
                 assert_eq!(policy.validate(&mut request).is_ok(), admitted);
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_http2_without_origin_bypasses_cors_and_grpc_web() -> eyre::Result<()> {
+        let service = grpc_web_transport_layer(true, &cors_origins(&["*"])?, &["wallet.Query"])
+            .layer(service_fn(|request: Request<Body>| async move {
+                assert!(
+                    !is_grpc_web_request(&request),
+                    "native HTTP/2 gRPC must not be tagged as gRPC-Web"
+                );
+                Ok::<_, Infallible>(Response::new(Body::empty()))
+            }));
+
+        // Native HTTP/2 application/grpc without Origin takes the fast path
+        // directly to the inner service, skipping CORS headers and GrpcWebLayer.
+        let native = Request::post("/wallet.Query/ServerInfo")
+            .version(Version::HTTP_2)
+            .header(header::CONTENT_TYPE, "application/grpc")
+            .body(Body::empty())?;
+        let response = service.clone().oneshot(native).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            !response
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        );
+        assert!(
+            !response
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+        );
+
+        // Native HTTP/2 with Origin still runs through the CORS layer.
+        let with_origin = Request::post("/wallet.Query/ServerInfo")
+            .version(Version::HTTP_2)
+            .header(header::CONTENT_TYPE, "application/grpc+proto")
+            .header(header::ORIGIN, ALLOWED_ORIGIN)
+            .body(Body::empty())?;
+        let response = service.oneshot(with_origin).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
         Ok(())
     }
 }

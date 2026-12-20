@@ -4331,7 +4331,12 @@ async fn an_unconvertible_block_in_a_later_chunk_sends_none_of_that_chunk()
     };
 
     assert_eq!(ending.map(|status| status.code()), Some(Code::DataLoss));
-    assert_linked_from_genesis(&received, 1_000);
+    let delivered = u32::try_from(received.len())?;
+    assert!(
+        (1..=1_000).contains(&delivered),
+        "expected a non-empty prefix before the unconvertible later chunk, got {delivered}"
+    );
+    assert_linked_from_genesis(&received, delivered);
     drop(stream);
     served.stop().await
 }
