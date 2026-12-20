@@ -25,7 +25,7 @@ use super::{
     block_replay::validate_incremental_replay_range_bound,
     encoded_compact_range::{
         EncodedCompactBlockRange, EncodedCompactBlockRangeRequest, encoded_compact_block_at,
-        encoded_compact_block_range_up_to,
+        encoded_compact_block_range_up_to, try_read_cached_encoded_compact_block_range,
     },
     live_tail::LiveTailBlockRecord,
     pool_presence_mismatch,
@@ -348,6 +348,21 @@ macro_rules! impl_canonical_typed_reads {
                 cancel: Option<&AtomicBool>,
             ) -> Result<Option<EncodedCompactBlockRange>, CanonicalStoreError> {
                 encoded_compact_block_range_up_to(self, request, cancel)
+            }
+
+            /// Serves `request` without disk or `RocksDB` I/O when it lies
+            /// strictly above the sealed tip, needs no transparent splice, and
+            /// hits the generation's in-memory `LiveTailShieldedCache` in full.
+            ///
+            /// Returns `None` on any cache miss, error, or range that needs
+            /// storage reads so the caller falls back to
+            /// [`Self::encoded_compact_block_range_up_to`].
+            #[must_use]
+            pub fn try_read_cached_encoded_compact_block_range(
+                &self,
+                request: EncodedCompactBlockRangeRequest,
+            ) -> Option<Result<EncodedCompactBlockRange, CanonicalStoreError>> {
+                try_read_cached_encoded_compact_block_range(self, request)
             }
 
             /// Reads one encoded lightwalletd `CompactBlock` wire message at `height`

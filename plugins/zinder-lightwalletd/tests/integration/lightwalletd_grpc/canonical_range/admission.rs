@@ -132,7 +132,7 @@ async fn check_read_admission(
     assert!(first.release.send(()).is_ok());
     let stream = oldest.await?;
 
-    // `oldest` kept only block 1 against the 32 KiB opening budget, so its
+    // `oldest` kept only block 1 against the 256 KiB opening budget, so its
     // dense later chunk `(2, 3)` runs in the local dense lane without blocking
     // `youngest` on the opening lane.
     let later = next_read(reads).await?;
@@ -171,7 +171,7 @@ async fn canonical_encoded_first_and_later_reads_share_the_byte_budget_across_op
             let mut call = adapter.get_encoded_block_range(gated_range(1, 3));
             assert!(poll_once(&mut call).is_pending());
             let first = next_read(&mut reads).await?;
-            assert_eq!(first.max_bytes, 32 * 1024);
+            assert_eq!(first.max_bytes, 256 * 1024);
             assert!(first.release.send(()).is_ok());
             let mut stream = call.await?.into_inner();
             let later = next_read(&mut reads).await?;
