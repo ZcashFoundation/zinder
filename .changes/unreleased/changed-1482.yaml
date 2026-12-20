@@ -1,0 +1,7 @@
+kind: changed
+body: Light-wallet `GetBlockRange` on local `RocksDB` storage now uses a 256 KiB opening chunk budget while keeping the 512 KiB to 1 MiB steady-state ceiling, 32 MiB scaling target, and separate 32 sparse/opening and 8 dense read permits, and serves full `LiveTailShieldedCache` hits inline on the async worker without blocking-pool hops. PostgreSQL range sizing and limits, on-disk formats, and wire contracts are unchanged, and rollback is a binary redeploy.
+time: 2026-12-20T12:16:00Z
+custom:
+    Bump: patch
+    PR: "1482"
+    Upgrade: compatible
