@@ -1,0 +1,7 @@
+kind: changed
+body: Split `formats.lock`'s `postgres` entry into `postgres` (canonical DDL, rows, and `.zseg` blobs) and `postgres-wallet` (derived wallet DDL and rows), and permit in-place `v1` baseline repinning with an explicit rebuild fragment while the workspace remains on `0.x` with no `v1*` release tag. The gate freezes permanently once `[workspace.package].version` reaches `1.x` or any `v1*` tag exists.
+time: 2026-12-20T22:01:30Z
+custom:
+    Bump: patch
+    PR: "1515"
+    Upgrade: compatible
