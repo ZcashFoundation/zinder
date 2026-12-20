@@ -438,6 +438,12 @@ pub(crate) enum TransitionLifecycle {
     BuildingToReady,
 }
 
+impl TransitionLifecycle {
+    pub(crate) const fn defers_commit_flush(self) -> bool {
+        matches!(self, Self::BuildingToBuilding { .. })
+    }
+}
+
 pub(crate) struct WriteContext<'a> {
     pub(crate) schema: &'a str,
     pub(crate) expected_network: Network,
@@ -451,6 +457,11 @@ pub(crate) async fn apply_transition_batch_in_txn(
     ctx: &WriteContext<'_>,
     publication: &WalletTransitionPublication,
 ) -> Result<(), PostgresStoreError> {
+    if ctx.lifecycle.defers_commit_flush() {
+        txn.batch_execute("SET LOCAL synchronous_commit = off")
+            .await
+            .map_err(|err| PostgresStoreError::sql("deferring cold-build commit flush", &err))?;
+    }
     let schema = ctx.schema;
     let fence = ctx
         .fence
@@ -2251,4 +2262,22 @@ fn new_instance_uuid() -> Result<String, PostgresStoreError> {
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     Ok(hex::encode(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TransitionLifecycle;
+    use zinder_core::BlockHeight;
+
+    #[test]
+    fn only_building_to_building_defers_commit_flush() {
+        assert!(
+            TransitionLifecycle::BuildingToBuilding {
+                next_tip_height: BlockHeight::new(100),
+            }
+            .defers_commit_flush()
+        );
+        assert!(!TransitionLifecycle::BuildingToReady.defers_commit_flush());
+        assert!(!TransitionLifecycle::ReadyToReady.defers_commit_flush());
+    }
 }

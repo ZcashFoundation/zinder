@@ -28,6 +28,7 @@ runs:
         DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
         MACOSX_DEPLOYMENT_TARGET: "11.0"
         ZINDER_BUILD_GIT_COMMIT: ${{ inputs.commit }}
+        ZINDER_BUILD_GIT_SHA: ${{ inputs.commit }}
         ZERO_AR_DATE: "1"
       run: |
         set -euo pipefail

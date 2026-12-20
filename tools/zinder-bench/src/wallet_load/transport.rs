@@ -16,6 +16,12 @@ use rustls::{
 };
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Uri};
 
+// Mirror `zinder-client`'s fixed HTTP/2 flow-control windows and frame size
+// without enabling adaptive windowing (which resets initial windows to 64 KiB).
+const HTTP2_INITIAL_STREAM_WINDOW: u32 = 4 * 1024 * 1024;
+const HTTP2_INITIAL_CONNECTION_WINDOW: u32 = 16 * 1024 * 1024;
+const HTTP2_MAX_FRAME_SIZE: u32 = 64 * 1024;
+
 /// Optional TLS overrides for an `https` endpoint behind a private CA or
 /// reached through a name other than its certificate's.
 #[derive(Clone, Debug, Default)]
@@ -41,7 +47,10 @@ pub(super) fn wallet_endpoint(
 ) -> Result<Endpoint, String> {
     let mut endpoint = Endpoint::from_shared(url.to_owned())
         .map_err(|error| error.to_string())?
-        .connect_timeout(connect_timeout);
+        .connect_timeout(connect_timeout)
+        .initial_stream_window_size(HTTP2_INITIAL_STREAM_WINDOW)
+        .initial_connection_window_size(HTTP2_INITIAL_CONNECTION_WINDOW)
+        .max_frame_size(HTTP2_MAX_FRAME_SIZE);
     let is_https = endpoint.uri().scheme_str() == Some("https");
     if !is_https && (tls_options.ca_cert_pem.is_some() || tls_options.domain_name.is_some()) {
         return Err("--tls-ca-cert and --tls-domain-name require an https:// endpoint".to_owned());

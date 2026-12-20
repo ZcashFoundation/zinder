@@ -23,6 +23,7 @@ prost.workspace = true
 rust-rocksdb.workspace = true
 rustix = { workspace = true, features = ["param", "time"] }
 rustls.workspace = true
+secrecy.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true
@@ -40,6 +41,7 @@ zinder-canonical-facts.workspace = true
 zinder-lightwalletd.workspace = true
 zinder-core.workspace = true
 zinder-ingest.workspace = true
+zinder-postgres.workspace = true
 zinder-proto.workspace = true
 zinder-query.workspace = true
 zinder-rocksdb-bulk-load.workspace = true
@@ -49,6 +51,7 @@ zinder-segments.workspace = true
 zinder-source.workspace = true
 zinder-store.workspace = true
 zinder-wallet-projection.workspace = true
+zinder-wallet-projector.workspace = true
 zinder-wallet-rocksdb.workspace = true
 
 [lints]

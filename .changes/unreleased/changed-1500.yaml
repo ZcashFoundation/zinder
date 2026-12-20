@@ -1,0 +1,7 @@
+kind: changed
+body: Remove `RpcLogger` from Zebra JSON-RPC builders, cache OS TLS root certificates while offloading HTTPS initialization, gate gRPC decompression and large block/batch decodes onto blocking workers with a thread-local zstd `DCtx` and `const_hex`, and hydrate mempool entries with bounded concurrency (16). Also add `ByteBoundedLru` and `SharedFlights` in `zinder-runtime`, re-export `run_abandonable_on_blocking_thread`, and guard `ResilientClient` rebuilds against concurrent re-entry.
+time: 2026-12-20T19:57:44Z
+custom:
+    Bump: patch
+    PR: "1500"
+    Upgrade: compatible

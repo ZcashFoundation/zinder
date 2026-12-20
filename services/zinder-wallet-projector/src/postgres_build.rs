@@ -77,14 +77,14 @@ use self::chunk_prefetch::{
 mod chunk_prefetch;
 
 /// Default maximum canonical blocks fetched and planned per cold-build batch.
-pub const DEFAULT_POSTGRES_BUILD_CHUNK_BLOCKS: NonZeroU32 = match NonZeroU32::new(256) {
+pub const DEFAULT_POSTGRES_BUILD_CHUNK_BLOCKS: NonZeroU32 = match NonZeroU32::new(1_024) {
     Some(blocks) => blocks,
     None => NonZeroU32::MIN,
 };
 
 /// Default logical-byte ceiling enforced on each planned transition batch.
 pub const DEFAULT_POSTGRES_BUILD_MAX_LOGICAL_BYTES: NonZeroU64 =
-    match NonZeroU64::new(16 * 1024 * 1024) {
+    match NonZeroU64::new(64 * 1024 * 1024) {
         Some(bytes) => bytes,
         None => NonZeroU64::MIN,
     };
@@ -118,8 +118,8 @@ pub struct PostgresWalletBuildOptions {
 }
 
 impl PostgresWalletBuildOptions {
-    /// Constructs cold-build options with bounded defaults (`256` blocks per
-    /// chunk, `16 MiB` transition ceiling, `30s` writer lease).
+    /// Constructs cold-build options with bounded defaults (`1_024` blocks per
+    /// chunk, `64 MiB` transition ceiling, `30s` writer lease).
     #[must_use]
     pub fn new(
         canonical_reader: PostgresReaderConfig,
@@ -139,6 +139,20 @@ impl PostgresWalletBuildOptions {
             max_accounted_reorg_undo_bytes: None,
             remember_durable_reads: true,
         }
+    }
+
+    /// Overrides the maximum canonical blocks fetched and planned per cold-build batch.
+    #[must_use]
+    pub const fn with_chunk_blocks(mut self, chunk_blocks: NonZeroU32) -> Self {
+        self.chunk_blocks = chunk_blocks;
+        self
+    }
+
+    /// Overrides the logical-byte ceiling enforced on each planned transition batch.
+    #[must_use]
+    pub const fn with_max_transition_logical_bytes(mut self, max_bytes: NonZeroU64) -> Self {
+        self.max_transition_logical_bytes = max_bytes;
+        self
     }
 }
 

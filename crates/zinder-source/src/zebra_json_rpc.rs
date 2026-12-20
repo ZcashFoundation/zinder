@@ -962,13 +962,10 @@ impl ZebraJsonRpcSource {
             .collect();
 
         let network = self.network;
-        tokio::task::spawn_blocking(move || {
+        run_abandonable_on_blocking_thread(move || {
             decode_batch_block_entries(network, heights, batch_response)
         })
-        .await
-        .map_err(|join_error| SourceError::NodeUnavailable {
-            reason: format!("source block decode task failed: {join_error}"),
-        })?
+        .await?
     }
 
     /// Fetches the upstream node's current mempool transaction identifiers.
@@ -1121,12 +1118,10 @@ impl ZebraJsonRpcSource {
             Ok(raw_transaction_hex) => {
                 let raw_bytes = if raw_transaction_hex.len() < BLOCKING_JSON_DECODE_THRESHOLD_BYTES
                 {
-                    hex::decode(raw_transaction_hex)
-                        .map_err(|source| SourceError::InvalidRawTransactionHex { source })?
+                    decode_raw_transaction_hex(&raw_transaction_hex)?
                 } else {
                     run_abandonable_on_blocking_thread(move || {
-                        hex::decode(raw_transaction_hex)
-                            .map_err(|source| SourceError::InvalidRawTransactionHex { source })
+                        decode_raw_transaction_hex(&raw_transaction_hex)
                     })
                     .await??
                 };
@@ -1694,9 +1689,17 @@ impl NodeSource for ZebraJsonRpcSource {
             )
             .await?;
 
-        let raw_block_bytes = decode_raw_block_hex(&raw_block_hex)?;
+        if raw_block_hex.len() < BLOCKING_JSON_DECODE_THRESHOLD_BYTES {
+            let raw_block_bytes = decode_raw_block_hex(&raw_block_hex)?;
+            return SourceBlock::from_raw_block_bytes(self.network, height, raw_block_bytes);
+        }
 
-        SourceBlock::from_raw_block_bytes(self.network, height, raw_block_bytes)
+        let network = self.network;
+        run_abandonable_on_blocking_thread(move || {
+            let raw_block_bytes = decode_raw_block_hex(&raw_block_hex)?;
+            SourceBlock::from_raw_block_bytes(network, height, raw_block_bytes)
+        })
+        .await?
     }
 
     async fn fetch_chain_checkpoint(
@@ -2252,8 +2255,7 @@ fn decode_mined_transaction_bytes(
             reason: "verbose getrawtransaction returned empty transaction bytes",
         });
     }
-    let bytes = hex::decode(reply.hex)
-        .map_err(|source| SourceError::InvalidRawTransactionHex { source })?;
+    let bytes = decode_raw_transaction_hex(reply.hex)?;
     Ok(Some((block, bytes)))
 }
 
@@ -2621,6 +2623,19 @@ fn decode_raw_block_hex(raw_block_hex: &str) -> Result<Vec<u8>, SourceError> {
     }
     const_hex::decode(raw_bytes).or_else(|_| {
         hex::decode(raw_bytes).map_err(|source| SourceError::InvalidRawBlockHex { source })
+    })
+}
+
+fn decode_raw_transaction_hex(raw_transaction_hex: &str) -> Result<Vec<u8>, SourceError> {
+    let raw_bytes = raw_transaction_hex.as_bytes();
+    // `const-hex` strips leading `0x`/`0X` before decoding; route prefixed
+    // strings and any error path through `hex::decode` for exact error parity.
+    if raw_bytes.starts_with(b"0x") || raw_bytes.starts_with(b"0X") {
+        return hex::decode(raw_bytes)
+            .map_err(|source| SourceError::InvalidRawTransactionHex { source });
+    }
+    const_hex::decode(raw_bytes).or_else(|_| {
+        hex::decode(raw_bytes).map_err(|source| SourceError::InvalidRawTransactionHex { source })
     })
 }
 
@@ -4534,6 +4549,47 @@ mod tests {
                 (
                     Err(SourceError::InvalidRawBlockHex { source: actual_err }),
                     Err(SourceError::InvalidRawBlockHex {
+                        source: expected_err,
+                    }),
+                ) => {
+                    assert_eq!(actual_err, expected_err, "error mismatch on {sample}");
+                }
+                (actual_other, expected_other) => {
+                    assert_eq!(
+                        actual_other.is_ok(),
+                        expected_other.is_ok(),
+                        "outcome variant mismatch on {sample}: actual={actual_other:?}, expected={expected_other:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decode_raw_transaction_hex_matches_hex_decode_across_valid_prefixes_and_errors() {
+        for sample in [
+            "",
+            "04000000",
+            "deadbeefCAFE",
+            "0x",
+            "0x00",
+            "0X00",
+            "0x1",
+            "0xdeadbeef",
+            "abc",
+            "00zz",
+            "01020g",
+        ] {
+            let expected = hex::decode(sample)
+                .map_err(|source| SourceError::InvalidRawTransactionHex { source });
+            let actual = decode_raw_transaction_hex(sample);
+            match (actual, expected) {
+                (Ok(actual_bytes), Ok(expected_bytes)) => {
+                    assert_eq!(actual_bytes, expected_bytes, "mismatch on {sample}");
+                }
+                (
+                    Err(SourceError::InvalidRawTransactionHex { source: actual_err }),
+                    Err(SourceError::InvalidRawTransactionHex {
                         source: expected_err,
                     }),
                 ) => {

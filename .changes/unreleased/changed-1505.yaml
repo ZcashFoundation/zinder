@@ -1,0 +1,7 @@
+kind: changed
+body: Add the production-path `qualify-postgres-wallet` subcommand to `zinder-bench`, defer WAL flush (`SET LOCAL synchronous_commit = off`) on `BuildingToBuilding` PostgreSQL wallet cold-build batches while preserving synchronous commits on `BuildingToReady` and `ReadyToReady`, and raise default cold-build batch ceilings to `1,024` blocks and `64 MiB`.
+time: 2026-12-20T20:00:20Z
+custom:
+    Bump: patch
+    PR: "1505"
+    Upgrade: compatible

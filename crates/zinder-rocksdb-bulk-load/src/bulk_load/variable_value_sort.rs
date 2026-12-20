@@ -239,9 +239,14 @@ impl<const KEY_LEN: usize> VariableValueSorter<KEY_LEN> {
                 required_bytes: record_bytes,
             });
         }
+        let (min_rec_growth, min_val_growth) =
+            self.min_growth_bytes_split(1, encoded_value.len())?;
+        let min_growth = min_rec_growth
+            .checked_add(min_val_growth)
+            .ok_or_else(|| BulkLoadError::invalid("accounted record bytes exceed u64::MAX"))?;
         let current_bytes = self.current_accounted_memory_bytes()?;
         let required_bytes = current_bytes
-            .checked_add(record_bytes)
+            .checked_add(min_growth)
             .ok_or_else(|| BulkLoadError::invalid("accounted record bytes exceed u64::MAX"))?;
         if required_bytes > self.max_accounted_memory_bytes {
             let spill_started = Instant::now();
@@ -253,18 +258,32 @@ impl<const KEY_LEN: usize> VariableValueSorter<KEY_LEN> {
                 .saturating_add(spill_started.elapsed());
         }
 
-        self.staged_records.try_reserve_exact(1).map_err(|source| {
-            BulkLoadError::MemoryAllocation {
+        let (_, min_val_growth) = self.min_growth_bytes_split(1, encoded_value.len())?;
+        let remaining_before_rec = self
+            .max_accounted_memory_bytes
+            .saturating_sub(self.current_accounted_memory_bytes()?);
+        let rec_max_growth = remaining_before_rec.saturating_sub(min_val_growth);
+        reserve_vec_within_budget(
+            &mut self.staged_records,
+            VecReserveSpec {
+                additional: 1,
+                max_growth_bytes: rec_max_growth,
+                min_initial_elems: 16,
                 operation: "variable-value record index",
-                source,
-            }
-        })?;
-        self.encoded_values
-            .try_reserve_exact(encoded_value.len())
-            .map_err(|source| BulkLoadError::MemoryAllocation {
+            },
+        )?;
+        let val_max_growth = self
+            .max_accounted_memory_bytes
+            .saturating_sub(self.current_accounted_memory_bytes()?);
+        reserve_vec_within_budget(
+            &mut self.encoded_values,
+            VecReserveSpec {
+                additional: encoded_value.len(),
+                max_growth_bytes: val_max_growth,
+                min_initial_elems: 256,
                 operation: "variable-value record bytes",
-                source,
-            })?;
+            },
+        )?;
         let value_start = self.encoded_values.len();
         self.encoded_values.extend_from_slice(encoded_value);
         let value_end = self.encoded_values.len();
@@ -343,14 +362,42 @@ impl<const KEY_LEN: usize> VariableValueSorter<KEY_LEN> {
     fn current_accounted_memory_bytes(&self) -> Result<u64, BulkLoadError> {
         let index_bytes = self
             .staged_records
-            .len()
+            .capacity()
             .checked_mul(size_of::<StagedVariableValue<KEY_LEN>>())
-            .ok_or_else(|| BulkLoadError::invalid("record index bytes exceed usize::MAX"))?;
+            .ok_or_else(|| BulkLoadError::invalid("record index capacity exceeds usize::MAX"))?;
         let total_bytes = index_bytes
-            .checked_add(self.encoded_values.len())
+            .checked_add(self.encoded_values.capacity())
             .ok_or_else(|| BulkLoadError::invalid("record bytes exceed usize::MAX"))?;
         u64::try_from(total_bytes)
             .map_err(|_| BulkLoadError::invalid("record bytes exceed u64::MAX"))
+    }
+
+    fn min_growth_bytes_split(
+        &self,
+        additional_records: usize,
+        additional_value_bytes: usize,
+    ) -> Result<(u64, u64), BulkLoadError> {
+        let needed_rec = self
+            .staged_records
+            .len()
+            .checked_add(additional_records)
+            .ok_or_else(|| BulkLoadError::invalid("staged record count exceeds usize::MAX"))?;
+        let extra_rec = needed_rec.saturating_sub(self.staged_records.capacity());
+        let rec_bytes_usize = extra_rec
+            .checked_mul(size_of::<StagedVariableValue<KEY_LEN>>())
+            .ok_or_else(|| BulkLoadError::invalid("record growth bytes exceed usize::MAX"))?;
+        let rec_bytes = u64::try_from(rec_bytes_usize)
+            .map_err(|_| BulkLoadError::invalid("record growth bytes exceed u64::MAX"))?;
+
+        let needed_val = self
+            .encoded_values
+            .len()
+            .checked_add(additional_value_bytes)
+            .ok_or_else(|| BulkLoadError::invalid("staged encoded buffer exceeds usize::MAX"))?;
+        let extra_val = needed_val.saturating_sub(self.encoded_values.capacity());
+        let val_bytes = u64::try_from(extra_val)
+            .map_err(|_| BulkLoadError::invalid("record growth bytes exceed u64::MAX"))?;
+        Ok((rec_bytes, val_bytes))
     }
 
     fn flush_run(&mut self) -> Result<(), BulkLoadError> {
@@ -4837,6 +4884,86 @@ mod tests {
                 [0xc0, 0x02, 0x00, 0x01],
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn variable_value_sorter_grows_geometrically_with_capacity_honest_memory_accounting()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let max_memory_bytes = 4 * 1024 * 1024;
+        let mut sorter = VariableValueSorter::<4>::new(
+            dir.path(),
+            "geometric",
+            max_memory_bytes,
+            64 * 1024 * 1024,
+        )?;
+
+        let mut last_rec_cap = 0_usize;
+        let mut last_val_cap = 0_usize;
+        let mut rec_reallocs = 0_usize;
+        let mut val_reallocs = 0_usize;
+        let payload = [0xAB_u8; 64];
+
+        for i in 0_u32..4_096 {
+            sorter.push(i.to_be_bytes(), &payload)?;
+            let rec_cap = sorter.staged_records.capacity();
+            let val_cap = sorter.encoded_values.capacity();
+            if rec_cap != last_rec_cap {
+                rec_reallocs += 1;
+                last_rec_cap = rec_cap;
+            }
+            if val_cap != last_val_cap {
+                val_reallocs += 1;
+                last_val_cap = val_cap;
+            }
+            let expected_accounted =
+                u64::try_from(rec_cap * size_of::<StagedVariableValue<4>>() + val_cap)?;
+            assert_eq!(sorter.current_accounted_memory_bytes()?, expected_accounted);
+            assert!(expected_accounted <= max_memory_bytes);
+        }
+
+        // Geometric doubling keeps reallocations logarithmic rather than O(N).
+        assert!(
+            rec_reallocs <= 16,
+            "expected logarithmic record reallocs, got {rec_reallocs}"
+        );
+        assert!(
+            val_reallocs <= 16,
+            "expected logarithmic value reallocs, got {val_reallocs}"
+        );
+        assert_eq!(sorter.initial_run_count, 0);
+        let output = sorter.finish()?;
+        assert_eq!(output.evidence().record_count, 4_096);
+        assert!(output.evidence().peak_accounted_memory_bytes <= max_memory_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn variable_value_sorter_respects_tight_exact_record_budget_without_exceeding_cap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let payload = [0x55_u8; 32];
+        let exact_one_record = accounted_record_bytes::<4>(payload.len())?;
+        let mut sorter =
+            VariableValueSorter::<4>::new(dir.path(), "tight", exact_one_record, 1024 * 1024)?;
+
+        for i in (0_u32..8).rev() {
+            sorter.push(i.to_be_bytes(), &payload)?;
+            assert!(sorter.current_accounted_memory_bytes()? <= exact_one_record);
+        }
+
+        let mut output = sorter.finish()?;
+        assert!(output.evidence().peak_accounted_memory_bytes <= exact_one_record);
+        assert_eq!(output.evidence().record_count, 8);
+        for expected in 0_u32..8 {
+            let record = output
+                .next_record()?
+                .ok_or("expected sorted record in tight-budget test")?;
+            assert_eq!(record.key, expected.to_be_bytes());
+            assert_eq!(record.encoded_value, payload);
+        }
+        assert!(output.next_record()?.is_none());
         Ok(())
     }
 }

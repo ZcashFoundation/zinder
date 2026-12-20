@@ -287,11 +287,57 @@ impl CompactBlockReads for CanonicalReaderSlot {
     }
 }
 
-async fn read_chunk_async<Output>(
+const INLINE_CHUNK_CONVERT_BYTES_THRESHOLD: usize = 64 * 1024;
+
+fn estimated_compact_blocks_bytes(blocks: &[CompactBlock]) -> usize {
+    blocks.iter().fold(0_usize, |acc, block| {
+        let tx_bytes = block.transactions().iter().fold(0_usize, |tx_acc, tx| {
+            let body = &tx.data;
+            let fields = body.sapling_spends.len().saturating_mul(32)
+                + body.sapling_outputs.len().saturating_mul(116)
+                + body.orchard_actions.len().saturating_mul(148)
+                + body.ironwood_actions.len().saturating_mul(148)
+                + body.transparent_inputs.len().saturating_mul(40)
+                + body.transparent_outputs.len().saturating_mul(48)
+                + body.post_quantum_inputs.len().saturating_mul(40)
+                + body.post_quantum_outputs.len().saturating_mul(48);
+            tx_acc.saturating_add(48).saturating_add(fields)
+        });
+        acc.saturating_add(96).saturating_add(tx_bytes)
+    })
+}
+
+async fn convert_chunk_blocks<Output, Convert>(
+    read_at: ChainEpoch,
+    blocks: Vec<CompactBlock>,
+    convert: Convert,
+) -> Result<Output, ChunkReadFailure>
+where
+    Output: Send + 'static,
+    Convert: FnOnce(ChainEpoch, Vec<CompactBlock>) -> Output + Send + 'static,
+{
+    if estimated_compact_blocks_bytes(&blocks) < INLINE_CHUNK_CONVERT_BYTES_THRESHOLD {
+        return Ok(convert(read_at, blocks));
+    }
+    let span = tracing::Span::current();
+    tokio::task::spawn_blocking(move || span.in_scope(|| convert(read_at, blocks)))
+        .await
+        .map_err(|error| {
+            ChunkReadFailure::Failed(status_from_query_error(&QueryError::BlockingTaskFailed {
+                reason: error.to_string(),
+            }))
+        })
+}
+
+async fn read_chunk_async<Output, Convert>(
     slot: &CanonicalReaderSlot,
     read: ChunkRead<Arc<ServedCanonicalReader>>,
-    convert: impl FnOnce(ChainEpoch, Vec<CompactBlock>) -> Output,
-) -> ChunkReadOutcome<Output> {
+    convert: Convert,
+) -> ChunkReadOutcome<Output>
+where
+    Output: Send + 'static,
+    Convert: FnOnce(ChainEpoch, Vec<CompactBlock>) -> Output + Send + 'static,
+{
     let ChunkRead {
         chunk,
         order,
@@ -332,11 +378,13 @@ async fn read_chunk_async<Output>(
             ))),
         };
     }
+    let converted = match blocks {
+        Ok(blocks) => convert_chunk_blocks(read_at, blocks, convert).await,
+        Err(error) => Err(ChunkReadFailure::Failed(storage_status(error))),
+    };
     ChunkReadOutcome {
         read_duration: Some(read_duration),
-        converted: blocks
-            .map(|blocks| convert(read_at, blocks))
-            .map_err(|error| ChunkReadFailure::Failed(storage_status(error))),
+        converted,
     }
 }
 
@@ -569,4 +617,60 @@ pub(crate) fn light_wallet_adapter_for_test(
         zinder_query::DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
         zinder_query::ForwardedReadLimit::default(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use zinder_core::{
+        ArtifactSchemaVersion, BlockHash, BlockHeight, BlockId, ChainEpoch, ChainEpochId,
+        ChainTipMetadata, CompactBlock, CompactChainMetadata, Network, UnixTimestampMillis,
+    };
+
+    use super::{
+        INLINE_CHUNK_CONVERT_BYTES_THRESHOLD, convert_chunk_blocks, estimated_compact_blocks_bytes,
+    };
+
+    #[tokio::test]
+    async fn convert_chunk_blocks_runs_inline_below_threshold_and_offloads_above() {
+        let epoch = ChainEpoch {
+            id: ChainEpochId::new(1),
+            network: Network::ZcashRegtest,
+            visible_tip_height: BlockHeight::new(1),
+            visible_tip_hash: BlockHash::from_bytes([1; 32]),
+            settled_tip_height: BlockHeight::new(1),
+            settled_tip_hash: BlockHash::from_bytes([1; 32]),
+            artifact_schema_version: ArtifactSchemaVersion::new(1),
+            tip_metadata: ChainTipMetadata::empty(),
+            created_at: UnixTimestampMillis::new(0),
+        };
+        let empty_block = |height: u32| {
+            CompactBlock::empty(
+                BlockId::new(BlockHeight::new(height), BlockHash::from_bytes([1; 32])),
+                BlockHash::from_bytes([0; 32]),
+                0,
+                CompactChainMetadata {
+                    sapling_commitment_tree_size: 0,
+                    orchard_commitment_tree_size: 0,
+                    ironwood_commitment_tree_size: 0,
+                },
+            )
+        };
+
+        let caller_thread = std::thread::current().id();
+        let small = vec![empty_block(1)];
+        assert!(estimated_compact_blocks_bytes(&small) < INLINE_CHUNK_CONVERT_BYTES_THRESHOLD);
+        let inline_thread = convert_chunk_blocks(epoch, small, |_, _| std::thread::current().id())
+            .await
+            .ok();
+        assert_eq!(inline_thread, Some(caller_thread));
+
+        let large: Vec<CompactBlock> = (1..=800).map(empty_block).collect();
+        assert!(estimated_compact_blocks_bytes(&large) >= INLINE_CHUNK_CONVERT_BYTES_THRESHOLD);
+        let offloaded_thread =
+            convert_chunk_blocks(epoch, large, |_, _| std::thread::current().id())
+                .await
+                .ok();
+        assert!(offloaded_thread.is_some());
+        assert_ne!(offloaded_thread, Some(caller_thread));
+    }
 }

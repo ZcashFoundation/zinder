@@ -1,0 +1,7 @@
+kind: changed
+body: Rekey `SubtreeRootsCache` on monotonic settled lineage with a 16,384-entry cap, reconcile settled lineage with LRU eviction across `zinder-lightwalletd` and `zinder-query`, switch `TreeState::encode_json_payload` to typed `Serialize`, offload large `read_chunk_async` conversions, inline single-page transparent history starts, and wire batched `address_balances` and `outpoint_spend_statuses` reads into `zinder-query`.
+time: 2026-12-20T19:58:59Z
+custom:
+    Bump: patch
+    PR: "1503"
+    Upgrade: compatible

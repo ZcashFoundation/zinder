@@ -233,7 +233,10 @@ while IFS= read -r binary_name; do
       exit 1
     }
   fi
-  [[ "$("$binary_path" --version)" == "$binary_name $version" ]]
+  version_output="$("$binary_path" --version)"
+  [[ "$version_output" == "$binary_name $version" \
+    || "$version_output" == "$binary_name $version ($commit)" \
+    || "$version_output" == "$binary_name $version (${commit:0:12})" ]]
   "$binary_path" --help >/dev/null
   # PostgreSQL operators upgrade a store with this command.
   if [[ "$binary_name" == zinder ]]; then

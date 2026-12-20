@@ -58,7 +58,9 @@ const MAX_PENDING_BATCHES: usize = 64;
 pub(crate) struct ConstructionAccumulators {
     network: Network,
     digest: WalletProjectionDigestBuilder,
+    digest_batcher: WalletProjectionDigestBatcher,
     commitment: TransparentUtxoSetCommitment,
+    commitment_batcher: TransparentUtxoSetCommitmentBatcher,
     workers: Option<HashingWorkers>,
 }
 
@@ -77,7 +79,9 @@ impl ConstructionAccumulators {
         Ok(Self {
             network,
             digest: WalletProjectionDigestBuilder::new(),
+            digest_batcher: WalletProjectionDigestBatcher::new(),
             commitment: TransparentUtxoSetCommitment::empty(),
+            commitment_batcher: TransparentUtxoSetCommitmentBatcher::new(),
             workers: HashingWorkers::start(workers, network, payload_capacity)?,
         })
     }
@@ -90,7 +94,8 @@ impl ConstructionAccumulators {
         encoded_value: &[u8],
     ) -> Result<(), RocksDbWalletError> {
         let Some(workers) = self.workers.as_mut() else {
-            self.digest.append_row(family, key, encoded_value)?;
+            self.digest_batcher
+                .push(&mut self.digest, family, key, encoded_value)?;
             return Ok(());
         };
         let payload_bytes = key.len().saturating_add(encoded_value.len());
@@ -102,7 +107,8 @@ impl ConstructionAccumulators {
         )? {
             workers.filling.push_row(family, key, encoded_value);
         } else {
-            self.digest.append_row(family, key, encoded_value)?;
+            self.digest_batcher
+                .push(&mut self.digest, family, key, encoded_value)?;
         }
         Ok(())
     }
@@ -150,7 +156,7 @@ impl ConstructionAccumulators {
         {
             workers.filling.push_commitment_element(element, lock_len);
         } else {
-            self.commitment.insert(&element);
+            self.commitment_batcher.push(&mut self.commitment, &element);
         }
         Ok(())
     }
@@ -160,6 +166,8 @@ impl ConstructionAccumulators {
     /// The build settles at the end of each drain, so a drain's stage time
     /// includes its own hashing.
     pub(crate) fn settle(&mut self) -> Result<(), RocksDbWalletError> {
+        self.digest_batcher.flush(&mut self.digest);
+        self.commitment_batcher.flush(&mut self.commitment);
         if let Some(workers) = self.workers.as_mut() {
             workers.submit(&mut self.digest, &mut self.commitment)?;
             workers.drain(&mut self.digest, &mut self.commitment)?;
@@ -186,7 +194,9 @@ impl ConstructionAccumulators {
         Self {
             network,
             digest: WalletProjectionDigestBuilder::new(),
+            digest_batcher: WalletProjectionDigestBatcher::new(),
             commitment: TransparentUtxoSetCommitment::empty(),
+            commitment_batcher: TransparentUtxoSetCommitmentBatcher::new(),
             workers: branch_config
                 .map(|config| HashingWorkers::from_branch_config(network, config)),
         }

@@ -681,6 +681,11 @@ async fn read_blob_range(
 }
 
 type PageKey = (SegmentBlobKey, u32);
+const PAGE_CACHE_ENTRY_OVERHEAD_BYTES: usize = 128;
+
+fn page_entry_charge(bytes: &Bytes) -> usize {
+    bytes.len().saturating_add(PAGE_CACHE_ENTRY_OVERHEAD_BYTES)
+}
 
 struct VerifiedPages {
     entries: LruCache<PageKey, Bytes>,
@@ -716,20 +721,21 @@ impl AlignedSlabPageCache {
     }
 
     fn admit(&self, key: PageKey, page: Bytes) {
-        if page.len() > self.budget {
+        let charge = page_entry_charge(&page);
+        if charge > self.budget {
             return;
         }
         let mut ready = self.ready.lock();
         if ready.entries.contains(&key) {
             return;
         }
-        while ready.bytes > self.budget - page.len() {
+        while ready.bytes > self.budget - charge {
             let Some((_, removed)) = ready.entries.pop_lru() else {
                 return;
             };
-            ready.bytes -= removed.len();
+            ready.bytes -= page_entry_charge(&removed);
         }
-        ready.bytes += page.len();
+        ready.bytes += charge;
         let _ = ready.entries.put(key, page);
     }
 
@@ -2357,6 +2363,7 @@ impl EncodedRangeAccumulator {
     /// Appends the live-tail row stored at `height` unless the budget stops
     /// the read first. Once the budget is spent, the read does not look at
     /// the row, so a missing height past that point fails the next read.
+    #[cfg(test)]
     pub(crate) fn push_live_tail_row(
         &mut self,
         height: BlockHeight,
@@ -2373,22 +2380,72 @@ impl EncodedRangeAccumulator {
         if self.would_exceed_budget(approx_bytes) {
             return Ok(false);
         }
-        let cb =
-            zinder_store::decode_compact_block_artifact(compact_block_bytes).map_err(|err| {
-                PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
-            })?;
-        let link = compact_block_link(&cb);
-        self.continuity.push(link, link)?;
-        let encoded = encode_live_compact_block(
-            &cb,
+        let (link, encoded) = decode_and_encode_live_tail_row(
+            compact_block_bytes,
             compact_block_proto,
-            self.request.selection,
-            CompactBlockSpliceSelection::range(
+            self.live_tail_encode_options(),
+        )?;
+        self.record_live_tail_block(link, encoded, approx_bytes)
+    }
+
+    /// Async counterpart to [`Self::push_live_tail_row`] that offloads decoding
+    /// and wire splicing onto `spawn_blocking` once the combined input exceeds
+    /// `64 KiB`, matching `RocksDB`'s Tokio worker-fairness discipline.
+    pub(crate) async fn push_live_tail_row_async(
+        &mut self,
+        height: BlockHeight,
+        compact_block_bytes: Option<&[u8]>,
+        compact_block_proto: &[u8],
+    ) -> Result<bool, PostgresStoreError> {
+        const LIVE_TAIL_DECODE_OFFLOAD_THRESHOLD_BYTES: usize = 64 * 1024;
+        if !self.reaches(BlockHeightRange::inclusive(height, height))? {
+            return Ok(false);
+        }
+        let Some(compact_block_bytes) = compact_block_bytes else {
+            return Ok(false);
+        };
+        let approx_bytes = compact_block_bytes.len();
+        if self.would_exceed_budget(approx_bytes) {
+            return Ok(false);
+        }
+        let options = self.live_tail_encode_options();
+        let total_input_bytes = compact_block_bytes
+            .len()
+            .saturating_add(compact_block_proto.len());
+        let (link, encoded) = if total_input_bytes > LIVE_TAIL_DECODE_OFFLOAD_THRESHOLD_BYTES {
+            let cb_owned = compact_block_bytes.to_vec();
+            let proto_owned = compact_block_proto.to_vec();
+            tokio::task::spawn_blocking(move || {
+                decode_and_encode_live_tail_row(&cb_owned, &proto_owned, options)
+            })
+            .await
+            .map_err(|err| PostgresStoreError::Config {
+                reason: format!("live-tail compact block decode task failed: {err}"),
+            })??
+        } else {
+            decode_and_encode_live_tail_row(compact_block_bytes, compact_block_proto, options)?
+        };
+        self.record_live_tail_block(link, encoded, approx_bytes)
+    }
+
+    fn live_tail_encode_options(&self) -> LiveTailEncodeOptions {
+        LiveTailEncodeOptions {
+            selection: self.request.selection,
+            splice_selection: CompactBlockSpliceSelection::range(
                 self.request.include_transparent,
                 self.request.include_pq_transparent,
             ),
-            self.request.enforce_wire_fee_limit,
-        )?;
+            enforce_wire_fee_limit: self.request.enforce_wire_fee_limit,
+        }
+    }
+
+    fn record_live_tail_block(
+        &mut self,
+        link: EncodedCompactBlockLink,
+        encoded: EncodedBlock,
+        approx_bytes: usize,
+    ) -> Result<bool, PostgresStoreError> {
+        self.continuity.push(link, link)?;
         if self.first_link.is_none() {
             self.first_link = Some(link);
         }
@@ -2419,6 +2476,32 @@ impl EncodedRangeAccumulator {
             block_count: self.block_count,
         })
     }
+}
+
+#[derive(Clone, Copy)]
+struct LiveTailEncodeOptions {
+    selection: ShieldedProjectionSelection,
+    splice_selection: CompactBlockSpliceSelection,
+    enforce_wire_fee_limit: bool,
+}
+
+fn decode_and_encode_live_tail_row(
+    compact_block_bytes: &[u8],
+    compact_block_proto: &[u8],
+    options: LiveTailEncodeOptions,
+) -> Result<(EncodedCompactBlockLink, EncodedBlock), PostgresStoreError> {
+    let cb = zinder_store::decode_compact_block_artifact(compact_block_bytes).map_err(|err| {
+        PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+    })?;
+    let link = compact_block_link(&cb);
+    let encoded = encode_live_compact_block(
+        &cb,
+        compact_block_proto,
+        options.selection,
+        options.splice_selection,
+        options.enforce_wire_fee_limit,
+    )?;
+    Ok((link, encoded))
 }
 
 /// Produces one gRPC-framed `EncodedBlock` from stored live-tail bytes matching projection/splice options.
@@ -2632,7 +2715,8 @@ mod tests {
 
     #[test]
     fn verified_page_cache_evicts_by_bytes_with_true_lru_and_skips_oversized_entries() {
-        let cache = super::AlignedSlabPageCache::new(5);
+        let overhead = super::PAGE_CACHE_ENTRY_OVERHEAD_BYTES;
+        let cache = super::AlignedSlabPageCache::new(2 * overhead + 5);
         let object = zinder_segment_store::SegmentBlobKey::of_content(b"123456789");
         let first = (object, 0);
         let second = (object, 1);
@@ -2642,18 +2726,21 @@ mod tests {
         // Touching `first` promotes it to MRU, so admitting `third` evicts `second`.
         assert!(cache.get(first).is_some());
         cache.admit(third, bytes::Bytes::from_static(b"67"));
-        cache.admit((object, 3), bytes::Bytes::from_static(b"123456789"));
+        cache.admit(
+            (object, 3),
+            bytes::Bytes::from(vec![b'x'; 2 * overhead + 9]),
+        );
         assert_eq!(cache.get(first).as_deref(), Some(b"123".as_slice()));
         assert!(cache.get(second).is_none());
         assert_eq!(cache.get(third).as_deref(), Some(b"67".as_slice()));
-        assert_eq!(cache.ready.lock().bytes, 5);
+        assert_eq!(cache.ready.lock().bytes, 2 * overhead + 5);
     }
 
     #[tokio::test]
     async fn concurrent_identical_page_fills_share_bytes_until_validation() -> TestOutcome {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let cache = super::AlignedSlabPageCache::new(8);
+        let cache = super::AlignedSlabPageCache::new(super::PAGE_CACHE_ENTRY_OVERHEAD_BYTES + 8);
         let key = (zinder_segment_store::SegmentBlobKey::of_content(b"abcd"), 0);
         let fetches = AtomicUsize::new(0);
         let fetch = || async {
@@ -3126,6 +3213,51 @@ mod tests {
         Ok(acc.finish())
     }
 
+    #[tokio::test]
+    async fn push_live_tail_row_async_handles_inline_and_offloaded_rows() -> TestOutcome {
+        let small = live_rows(&[2])?;
+        let (height, compact, proto) = &small[0];
+        let mut acc = EncodedRangeAccumulator::new(
+            live_request(HeightOrder::Ascending, usize::MAX),
+            BlockHeight::new(0),
+        );
+        assert!(
+            acc.push_live_tail_row_async(*height, Some(compact), proto)
+                .await?
+        );
+        let finished = acc
+            .finish()
+            .ok_or("small live row should produce a range")?;
+        assert_eq!(finished.block_count, 1);
+
+        // Append an unknown length-delimited field so total_input_bytes exceeds
+        // the 64 KiB offload threshold while remaining valid protobuf.
+        let mut large_proto = proto.clone();
+        let padding_len = 65 * 1024;
+        prost::encoding::encode_key(
+            99,
+            prost::encoding::WireType::LengthDelimited,
+            &mut large_proto,
+        );
+        prost::encoding::encode_varint(padding_len as u64, &mut large_proto);
+        large_proto.resize(large_proto.len() + padding_len, 0u8);
+
+        let mut large_acc = EncodedRangeAccumulator::new(
+            live_request(HeightOrder::Ascending, usize::MAX),
+            BlockHeight::new(0),
+        );
+        assert!(
+            large_acc
+                .push_live_tail_row_async(*height, Some(compact), &large_proto)
+                .await?
+        );
+        let large_finished = large_acc
+            .finish()
+            .ok_or("offloaded >64 KiB live row should produce a range")?;
+        assert_eq!(large_finished.block_count, 1);
+        Ok(())
+    }
+
     #[test]
     fn live_tail_range_names_the_first_missing_height() -> TestOutcome {
         let healthy = live_rows(&[2, 3, 4])?;
@@ -3495,6 +3627,42 @@ mod index_cache_tests {
         assert_eq!(index.decoded, 42);
         Ok(())
     }
+
+    #[test]
+    fn page_cache_get_promotes_lru_and_charges_per_entry_overhead() {
+        let payload_len = 256;
+        let entry_charge = payload_len + PAGE_CACHE_ENTRY_OVERHEAD_BYTES;
+        // Budget fits exactly 2 entries (including per-entry overhead).
+        let cache = AlignedSlabPageCache::new(entry_charge * 2);
+        let key_a = (SegmentBlobKey::from_sha256([1; 32]), 0);
+        let key_b = (SegmentBlobKey::from_sha256([2; 32]), 0);
+        let key_c = (SegmentBlobKey::from_sha256([3; 32]), 0);
+
+        cache.admit(key_a, Bytes::from(vec![0xaa; payload_len]));
+        cache.admit(key_b, Bytes::from(vec![0xbb; payload_len]));
+        assert_eq!(cache.ready.lock().bytes, entry_charge * 2);
+
+        // Hitting A must promote it to MRU so inserting C evicts B, not A.
+        assert!(cache.get(key_a).is_some());
+        cache.admit(key_c, Bytes::from(vec![0xcc; payload_len]));
+
+        assert!(cache.get(key_a).is_some(), "promoted key A must remain");
+        assert!(
+            cache.get(key_b).is_none(),
+            "least-recently-used key B must be evicted"
+        );
+        assert!(
+            cache.get(key_c).is_some(),
+            "newly admitted key C must remain"
+        );
+        assert_eq!(cache.ready.lock().bytes, entry_charge * 2);
+
+        // Verify per-entry overhead rejects an entry whose payload alone fits
+        // the budget but payload + overhead exceeds it.
+        let tight_cache = AlignedSlabPageCache::new(PAGE_CACHE_ENTRY_OVERHEAD_BYTES);
+        tight_cache.admit(key_a, Bytes::from_static(b"x"));
+        assert!(tight_cache.get(key_a).is_none());
+    }
 }
 
 #[cfg(test)]
@@ -3621,7 +3789,8 @@ mod aligned_page_cache_tests {
     #[test]
     fn aligned_page_cache_promotes_hits_with_true_lru_recency() {
         let key = SegmentBlobKey::from_sha256([0xaa; 32]);
-        let cache = AlignedSlabPageCache::new(2 * SLAB_PAGE_BYTES);
+        let cache =
+            AlignedSlabPageCache::new(2 * (SLAB_PAGE_BYTES + PAGE_CACHE_ENTRY_OVERHEAD_BYTES));
         let page = |tag: u8| Bytes::from(vec![tag; SLAB_PAGE_BYTES]);
 
         cache.admit((key, 0), page(1));

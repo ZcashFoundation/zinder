@@ -20,7 +20,7 @@ use super::{
     reader::{CanonicalServingRead, decode_block_header, retained_compact_block_span},
     rocksdb::{BLOCK_HEADER_COLUMN_FAMILY, LIGHT_CLIENT_PROOF_COLUMN_FAMILY},
     settled_segments::store_access::{
-        read_raw_header_source, uncached_read_options, verified_read_options,
+        cached_read_options, read_raw_header_source, uncached_read_options,
     },
 };
 use crate::{
@@ -276,7 +276,7 @@ fn read_path_rows(
     if shared.is_empty() {
         return read_proof_rows(&open.db, &other, &uncached);
     }
-    let mut rows = read_proof_rows(&open.db, &shared, &verified_read_options())?;
+    let mut rows = read_proof_rows(&open.db, &shared, &cached_read_options())?;
     rows.extend(read_proof_rows(&open.db, &other, &uncached)?);
     Ok(rows)
 }

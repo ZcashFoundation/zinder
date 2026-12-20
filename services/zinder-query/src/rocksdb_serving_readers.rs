@@ -1356,9 +1356,10 @@ impl WalletProjectionReader for RocksDbWalletReader {
         addresses: Vec<TransparentLockHash>,
     ) -> Result<u64, StorageReadError> {
         self.read(move |secondary| {
-            addresses.into_iter().try_fold(0_u64, |total, address| {
-                Ok(total.saturating_add(secondary.address_balance(address)?))
-            })
+            Ok(secondary
+                .address_balances(&addresses)?
+                .into_iter()
+                .fold(0_u64, u64::saturating_add))
         })
         .await
     }
@@ -1369,39 +1370,10 @@ impl WalletProjectionReader for RocksDbWalletReader {
         end: SpendStatusReadEnd,
     ) -> Result<Vec<TransparentOutpointSpendStatus>, StorageReadError> {
         self.read(move |secondary| {
-            let mut statuses = Vec::with_capacity(outpoints.len());
-            for outpoint in outpoints {
-                let status = outpoint_spend_status(secondary, outpoint)?;
-                statuses.push(status);
-                if end == SpendStatusReadEnd::FirstNotFound
-                    && status == TransparentOutpointSpendStatus::NotFound
-                {
-                    break;
-                }
-            }
-            Ok(statuses)
+            secondary.outpoint_spend_statuses(&outpoints, end == SpendStatusReadEnd::FirstNotFound)
         })
         .await
     }
-}
-
-/// Reads how `secondary` holds `outpoint`: unspent, spent, or not at all.
-fn outpoint_spend_status(
-    secondary: &RocksDbWalletSecondary,
-    outpoint: TransparentOutPoint,
-) -> Result<TransparentOutpointSpendStatus, RocksDbWalletError> {
-    if secondary.find_unspent_output(outpoint)?.is_some() {
-        return Ok(TransparentOutpointSpendStatus::Unspent);
-    }
-    Ok(secondary.find_spent_output(outpoint)?.map_or(
-        TransparentOutpointSpendStatus::NotFound,
-        |spent| TransparentOutpointSpendStatus::SpentBy {
-            transaction_id: spent.spent_at.transaction_id,
-            input_kind: spent.input_kind,
-            input_index: spent.input_index,
-            block: spent.spent_at.block,
-        },
-    ))
 }
 
 /// Runs `read` on the blocking pool inside the caller's tracing span, or on
@@ -1655,6 +1627,126 @@ mod tests {
                 Err(StorageReadError::ReaderInvalidated { .. })
             ),
             "an exact reader refuses reads after catch-up, got {exact_answer:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "exercises batched balance and spend-status semantics on one published fixture"
+    )]
+    async fn batched_wallet_reader_balances_and_spend_statuses_preserve_semantics()
+    -> eyre::Result<()> {
+        use zinder_core::{
+            BlockId, TransactionId, TransparentInputKind, TransparentLockHash, TransparentOutPoint,
+            TransparentOutpointSpendStatus, TransparentSpendFact, TransparentUnspentOutput,
+        };
+        use zinder_testkit::FixtureTransactionRows;
+
+        use super::{RocksDbWalletReader, SpendStatusReadEnd, WalletProjectionReader};
+
+        let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(2);
+        let b1 = chain
+            .block_at(BlockHeight::new(1))
+            .cloned()
+            .ok_or_else(|| eyre::eyre!("missing block 1"))?;
+        let b2 = chain
+            .block_at(BlockHeight::new(2))
+            .cloned()
+            .ok_or_else(|| eyre::eyre!("missing block 2"))?;
+        let (addr_a, addr_b, addr_missing) = (
+            TransparentLockHash::of_script_pub_key(&[0x51]),
+            TransparentLockHash::of_script_pub_key(&[0x52]),
+            TransparentLockHash::of_script_pub_key(&[0x53]),
+        );
+        let (tx_create, tx_spend) = (
+            TransactionId::from_bytes([1; 32]),
+            TransactionId::from_bytes([2; 32]),
+        );
+        let (out_unspent, out_spent, out_missing) = (
+            TransparentOutPoint::new(tx_create, 0),
+            TransparentOutPoint::new(tx_create, 1),
+            TransparentOutPoint::new(TransactionId::from_bytes([9; 32]), 0),
+        );
+        let large_value = (u64::MAX / 2) + 10;
+        let chain = chain
+            .with_transaction_rows(FixtureTransactionRows::from_raw_transaction(
+                tx_create,
+                b1.height,
+                b1.hash,
+                0,
+                vec![1],
+            ))
+            .with_address_output_index(TransparentUnspentOutput::new(
+                vec![0x51],
+                out_unspent,
+                large_value,
+                b1.height,
+                b1.hash,
+            ))
+            .with_address_output_index(TransparentUnspentOutput::new(
+                vec![0x52],
+                out_spent,
+                750,
+                b1.height,
+                b1.hash,
+            ))
+            .with_transaction_rows(FixtureTransactionRows::from_raw_transaction(
+                tx_spend,
+                b2.height,
+                b2.hash,
+                0,
+                vec![2],
+            ))
+            .with_transparent_spend_fact(TransparentSpendFact::new(
+                out_spent, 0, tx_spend, 0, b2.height, b2.hash, 750, addr_b, b1.height, b1.hash,
+            ));
+        let mut writer = CanonicalWriterFixture::publish(
+            &CanonicalBaseline::new(&chain),
+            &sample_regtest_upgrade_activations(),
+        )?;
+        let (_canonical, wallet_secondary) = writer.serving_store_fixture()?.take_readers()?;
+        let wallet = RocksDbWalletReader::new(wallet_secondary);
+
+        assert_eq!(wallet.total_address_balance(Vec::new()).await?, 0);
+        assert_eq!(wallet.total_address_balance(vec![addr_missing]).await?, 0);
+        assert_eq!(
+            wallet
+                .total_address_balance(vec![addr_a, addr_b, addr_missing])
+                .await?,
+            large_value
+        );
+        assert_eq!(
+            wallet.total_address_balance(vec![addr_a, addr_a]).await?,
+            u64::MAX
+        );
+
+        let spent = TransparentOutpointSpendStatus::SpentBy {
+            transaction_id: tx_spend,
+            input_kind: TransparentInputKind::Script,
+            input_index: 0,
+            block: BlockId::new(b2.height, b2.hash),
+        };
+        let query = vec![out_unspent, out_missing, out_spent];
+        assert_eq!(
+            wallet
+                .outpoint_spend_statuses(query.clone(), SpendStatusReadEnd::AllOutpoints)
+                .await?,
+            vec![
+                TransparentOutpointSpendStatus::Unspent,
+                TransparentOutpointSpendStatus::NotFound,
+                spent,
+            ]
+        );
+        assert_eq!(
+            wallet
+                .outpoint_spend_statuses(query, SpendStatusReadEnd::FirstNotFound)
+                .await?,
+            vec![
+                TransparentOutpointSpendStatus::Unspent,
+                TransparentOutpointSpendStatus::NotFound,
+            ]
         );
         Ok(())
     }

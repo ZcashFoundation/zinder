@@ -418,6 +418,7 @@ pub struct WalletTransitionPlanner<'store, S> {
     peak_undo_bytes: u64,
     accumulator: WalletProjectionDigestBuilder,
     accumulator_row_counts: WalletProjectionFamilyRowCounts,
+    hash_scratch: Vec<u8>,
     initial_balances: BTreeMap<[u8; 32], u64>,
     utxo_summary: WalletUtxoSetSummary,
     current_tip: BlockId,
@@ -475,6 +476,7 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
                 base.row_counts,
             ),
             accumulator_row_counts: base.row_counts,
+            hash_scratch: Vec::new(),
             initial_balances: BTreeMap::new(),
             utxo_summary: base.utxo_summary.clone(),
             current_tip: base.source_position.tip,
@@ -1549,17 +1551,19 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
     fn commit_add_unspent(&mut self, output: &StoredWalletUnspentOutput) {
         self.utxo_summary.utxo_count += 1;
         self.utxo_summary.total_value_zat += output.value_zat;
-        self.utxo_summary
-            .commitment
-            .insert(&output.commitment_element(self.network));
+        self.utxo_summary.commitment.insert_into(
+            &output.commitment_element(self.network),
+            &mut self.hash_scratch,
+        );
     }
 
     fn commit_remove_unspent(&mut self, output: &StoredWalletUnspentOutput) {
         self.utxo_summary.utxo_count -= 1;
         self.utxo_summary.total_value_zat -= output.value_zat;
-        self.utxo_summary
-            .commitment
-            .subtract(&output.commitment_element(self.network));
+        self.utxo_summary.commitment.subtract_into(
+            &output.commitment_element(self.network),
+            &mut self.hash_scratch,
+        );
     }
 
     fn add_balance(
@@ -1685,10 +1689,11 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
                     lock_hash: address,
                     balance_zat: initial,
                 };
-                self.accumulator.remove_row(
+                self.accumulator.remove_row_into(
                     WalletProjectionRowFamily::TransparentAddressBalance,
                     &key,
                     &previous.encode_value(),
+                    &mut self.hash_scratch,
                 )?;
             }
             if final_balance > 0 {
@@ -1696,10 +1701,11 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
                     lock_hash: address,
                     balance_zat: final_balance,
                 };
-                self.accumulator.append_row(
+                self.accumulator.append_row_into(
                     WalletProjectionRowFamily::TransparentAddressBalance,
                     &key,
                     &replacement.encode_value(),
+                    &mut self.hash_scratch,
                 )?;
             }
         }
@@ -1727,7 +1733,8 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
         key: &[u8],
         encoded_bytes: Vec<u8>,
     ) -> Result<(), WalletTransitionError<S::Error>> {
-        self.accumulator.append_row(family, key, &encoded_bytes)?;
+        self.accumulator
+            .append_row_into(family, key, &encoded_bytes, &mut self.hash_scratch)?;
         self.accumulator_row_counts = self.accumulator.row_counts();
         self.put_raw(family, key, encoded_bytes)
     }
@@ -1738,7 +1745,8 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
         key: &[u8],
         observed_bytes: &[u8],
     ) -> Result<(), WalletTransitionError<S::Error>> {
-        self.accumulator.remove_row(family, key, observed_bytes)?;
+        self.accumulator
+            .remove_row_into(family, key, observed_bytes, &mut self.hash_scratch)?;
         self.accumulator_row_counts = self.accumulator.row_counts();
         self.delete_raw(family, key)
     }

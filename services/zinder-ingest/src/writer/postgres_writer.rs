@@ -53,6 +53,7 @@ use crate::{
     source_recovery::{
         SourceOutage, SourceRecoveryDecision, decide_recovery, default_recovery_backoff,
     },
+    source_tip_wake::{SourceTipWake, source_tip_announced},
     spawn_node_endpoint_monitor,
     spent_output_recording::{
         PostgresSpentOutputRecordingContext, spawn_postgres_spent_output_recording_task,
@@ -1650,7 +1651,7 @@ async fn step_or_park_postgres_follow_iteration(
     }
     wait_postgres_tip_or_cancel(
         || writer.renew_lease(),
-        DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL,
+        (DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL, None),
         state.lease_renew_interval,
         &mut state.last_lease_renewal,
         cancel,
@@ -1695,7 +1696,7 @@ async fn record_and_wait_postgres_regression(
     }
     wait_postgres_tip_or_cancel(
         || writer.renew_lease(),
-        poll_interval,
+        (poll_interval, None),
         state.lease_renew_interval,
         &mut state.last_lease_renewal,
         cancel,
@@ -1858,7 +1859,7 @@ async fn step_postgres_follow_iteration(
     if effective_target.min(observed_tip.height) <= visible_tip.height {
         let context = (&*writer, readiness, epoch_tx);
         confirm_postgres_at_tip(state, observed_tip, visible_tip, config, context).await;
-        return wait_postgres_at_tip(writer, config.poll_interval, state, cancel).await;
+        return wait_postgres_at_tip(writer, config, state, cancel).await;
     }
     if let Some(boundary) = boundary.filter(|boundary| {
         visible_tip
@@ -1949,16 +1950,17 @@ async fn hold_on_postgres_refusal(
     })
 }
 
-/// Waits one poll interval at the node's tip.
+/// Waits at the node's tip until a source tip wake arrives or the poll
+/// interval elapses.
 async fn wait_postgres_at_tip(
     writer: &PostgresCanonicalWriter,
-    poll_interval: Duration,
+    config: &crate::CanonicalFollowConfig,
     state: &mut PostgresFollowState,
     cancel: &CancellationToken,
 ) -> Result<PostgresStep, CanonicalFollowError> {
     let proceed = wait_postgres_tip_or_cancel(
         || writer.renew_lease(),
-        poll_interval,
+        (config.poll_interval, config.source_tip_wake.as_ref()),
         state.lease_renew_interval,
         &mut state.last_lease_renewal,
         cancel,
@@ -2701,7 +2703,7 @@ async fn recover_postgres_source_failure(
     }
     wait_postgres_tip_or_cancel(
         || writer.renew_lease(),
-        backoff,
+        (backoff, None),
         lease_renewal_cadence(writer.lease_ttl()),
         last_lease_renewal,
         cancel,
@@ -2711,7 +2713,7 @@ async fn recover_postgres_source_failure(
 
 async fn wait_postgres_tip_or_cancel<Renew, Renewed>(
     renew: Renew,
-    wait_duration: Duration,
+    (wait_duration, source_tip_wake): (Duration, Option<&SourceTipWake>),
     renew_cadence: Duration,
     last_renewal: &mut TokioInstant,
     cancel: &CancellationToken,
@@ -2723,8 +2725,10 @@ where
     let deadline = TokioInstant::now() + wait_duration;
     let wait = async {
         tokio::select! {
+            biased;
             () = cancel.cancelled() => Ok(false),
             () = tokio::time::sleep_until(deadline) => Ok(true),
+            () = source_tip_announced(source_tip_wake) => Ok(true),
         }
     };
     renew_lease_while(wait, renew, renew_cadence, last_renewal).await
@@ -3277,7 +3281,7 @@ mod tests {
                 renewals += 1;
                 std::future::ready(Ok(()))
             },
-            Duration::from_secs(2),
+            (Duration::from_secs(2), None),
             cadence,
             &mut last_renewal,
             &CancellationToken::new(),
@@ -3289,6 +3293,75 @@ mod tests {
             "a short recovery backoff must renew a lease that falls due during it"
         );
         assert_eq!(last_renewal.elapsed(), Duration::from_secs(1));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn source_tip_wake_ends_postgres_tip_wait_immediately() -> eyre::Result<()> {
+        let wake = SourceTipWake::new();
+        let started = TokioInstant::now();
+        let mut last_renewal = started;
+        let cancel = CancellationToken::new();
+        let mut renewals = 0_u32;
+
+        let announcer = {
+            let wake = wake.clone();
+            tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                wake.announce();
+            })
+        };
+
+        let waited = wait_postgres_tip_or_cancel(
+            || {
+                renewals += 1;
+                std::future::ready(Ok(()))
+            },
+            (Duration::from_hours(1), Some(&wake)),
+            Duration::from_secs(10),
+            &mut last_renewal,
+            &cancel,
+        )
+        .await?;
+        announcer.await?;
+
+        assert!(waited);
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "an announced tip must end the Postgres tip wait before poll_interval elapses"
+        );
+        assert_eq!(renewals, 0);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn postgres_tip_wait_falls_back_to_poll_interval_without_announcement() -> eyre::Result<()>
+    {
+        let wake = SourceTipWake::new();
+        let started = TokioInstant::now();
+        let mut last_renewal = started;
+        let cancel = CancellationToken::new();
+        let mut renewals = 0_u32;
+
+        let waited = wait_postgres_tip_or_cancel(
+            || {
+                renewals += 1;
+                std::future::ready(Ok(()))
+            },
+            (Duration::from_secs(25), Some(&wake)),
+            Duration::from_secs(10),
+            &mut last_renewal,
+            &cancel,
+        )
+        .await?;
+
+        assert!(waited);
+        assert_eq!(started.elapsed(), Duration::from_secs(25));
+        assert_eq!(
+            renewals, 2,
+            "waiting for the poll_interval fallback must still renew the lease on cadence"
+        );
         Ok(())
     }
 

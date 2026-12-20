@@ -10,7 +10,7 @@ use futures_util::{
     FutureExt as _,
     future::{BoxFuture, Shared},
 };
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use tokio::{
     sync::{OwnedSemaphorePermit, watch},
     time::Instant,
@@ -203,7 +203,7 @@ impl ReplayedState {
 }
 
 fn spawn_anchor_verify_task(
-    (flights, settled): (Arc<Mutex<Flights>>, Arc<RwLock<SettledStates>>),
+    (flights, settled): (Arc<Mutex<Flights>>, Arc<Mutex<SettledStates>>),
     (prior, target): (SettledChainAnchor, SettledChainAnchor),
     task_generation: ReaderGeneration,
     reader: Arc<dyn CanonicalReader>,
@@ -228,7 +228,7 @@ fn spawn_anchor_verify_task(
             {
                 let mut state = flights.lock();
                 if let Ok(extends_prior) = outcome {
-                    settled.write().apply_extension_result(
+                    settled.lock().apply_extension_result(
                         (prior, target),
                         &task_generation,
                         extends_prior,
@@ -284,7 +284,7 @@ impl TreeStateReplayLimit {
         let mut state = self.flights.lock();
         let step = self
             .settled
-            .write()
+            .lock()
             .classify_lookup(target, generation, height);
         match step {
             LookupStep::Hit(cached) => {
@@ -406,7 +406,7 @@ impl TreeStateReplayLimit {
             Some(Ok(false)) => Ok(None),
             Some(Ok(true)) => Ok(self
                 .settled
-                .write()
+                .lock()
                 .cached_after_extension(target, generation, key.height)),
             None => Err(QueryError::BlockingTaskFailed {
                 reason: "settled anchor verification ended early".to_owned(),
@@ -433,7 +433,7 @@ impl TreeStateReplayLimit {
             return None;
         }
         self.settled
-            .read()
+            .lock()
             .cached_for_tracked_generation(generation_addr, height)
             .map(ReadyState::Cached)
     }
@@ -471,7 +471,7 @@ impl TreeStateReplayLimit {
             {
                 let remembered = self
                     .settled
-                    .write()
+                    .lock()
                     .remember_owned(anchor, generation, state);
                 let stored_state = match remembered {
                     Ok(cached) => StoredTreeState::Shared(cached),
@@ -498,7 +498,7 @@ impl TreeStateReplayLimit {
         let mut flights = self.flights.lock();
         let cached = self
             .settled
-            .read()
+            .lock()
             .cached_at_anchor(key.settled_anchor(), key.height);
         if let Some(state) = cached {
             return Ok(Selection::Ready(ReadyState::Cached(state)));
@@ -709,7 +709,7 @@ struct Flight {
     key: ReplayKey,
     // Keep the allocation address and ownership context without pinning its storage reader.
     generation: ReaderGeneration,
-    settled: Arc<RwLock<SettledStates>>,
+    settled: Arc<Mutex<SettledStates>>,
     cancelled: Arc<AtomicBool>,
     cancellation: CancellationToken,
     admission: Admission,
@@ -897,7 +897,7 @@ impl Subscription {
         if state.block_id().height != flight.key.height {
             return ReplayedState::Uncached(state);
         }
-        let remembered = flight.settled.write().remember_owned(
+        let remembered = flight.settled.lock().remember_owned(
             flight.key.settled_anchor(),
             &flight.generation,
             state,
