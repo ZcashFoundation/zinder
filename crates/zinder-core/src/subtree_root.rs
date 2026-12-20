@@ -171,6 +171,11 @@ impl Iterator for SubtreeRootRangeIter {
         self.remaining = self.remaining.saturating_sub(1);
         Some(current)
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.len();
+        (remaining, Some(remaining))
+    }
 }
 
 impl ExactSizeIterator for SubtreeRootRangeIter {
@@ -253,5 +258,23 @@ impl SubtreeRootArtifact {
             completing_block_height,
             completing_block_hash,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn range_iterator_reports_its_exact_size() {
+        let indexes = SubtreeRootRange::new(
+            ShieldedProtocol::Sapling,
+            SubtreeRootIndex::new(5),
+            NonZeroU32::MIN.saturating_add(2),
+        )
+        .into_iter();
+        assert_eq!(indexes.size_hint(), (3, Some(3)));
+        // Adapters such as skip take their length from size_hint.
+        assert_eq!(indexes.skip(1).len(), 2);
     }
 }
