@@ -471,16 +471,18 @@ Every gauge and refusal series starts at zero when the process starts.
 | `zinder_forwarded_read_active` | gauge | `kind` | Reads holding a slot of the kind now. |
 | `zinder_forwarded_read_queued` | gauge | `kind` | Reads waiting for a slot of the kind now. |
 | `zinder_forwarded_read_wait_duration_seconds` | histogram | `kind`, `outcome` | Time a read waited before it took a slot (`admitted`), was refused (`refused`), or its client went away (`cancelled`). |
-| `zinder_forwarded_read_refusals_total` | counter | `kind`, `reason` | Reads refused: `waiters_full` when every waiting place was taken, `wait_timeout` when no slot freed within `forwarded_read_wait_ms`, and `node_rate_limited` when the node refused the call with HTTP 429. |
+| `zinder_forwarded_read_refusals_total` | counter | `kind`, `reason` | Reads refused: `waiters_full` when every waiting place was taken, `wait_timeout` when no slot freed before the request's admission deadline, and `node_rate_limited` when the node refused the call with HTTP 429. |
 | `zinder_forwarded_transaction_cache_lookups_total` | counter | `outcome` | Mined transaction body lookups: `hit` from the verified cache, `coalesced` onto a node call already running for the same transaction, or `miss` starting a node call. |
 
 Every 30 seconds (and at shutdown), refusals emit one `forwarded_read_refused`
 warning per `(kind, reason)` with `count` and `config_key`
-(`waiters_full` -> `forwarded_read_waiters_per_slot`,
+(`waiters_full` points to `forwarded_read_waiters_per_slot`,
 `forwarded_utxo_response_max_waiters`, or
-`forwarded_history_stream_max_waiters`; `wait_timeout` ->
-`forwarded_read_wait_ms`). Tune `forwarded_read_max_concurrent` only within
-the node's connection limit; see
+`forwarded_history_stream_max_waiters`). For `wait_timeout`, the warning names
+`forwarded_read_wait_ms`. Check the [RPC wait budgets](lightwalletd-compatibility.md#rpc-wait-budgets)
+before raising it. A shorter unary deadline or time spent waiting for the
+tip can leave less time for admission. Keep `forwarded_read_max_concurrent`
+within the node's connection limit. See
 [Response pools](lightwalletd-compatibility.md#response-pools).
 
 ### Serving pair
