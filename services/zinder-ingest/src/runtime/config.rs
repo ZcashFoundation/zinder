@@ -17,15 +17,16 @@ use zinder_runtime::{
     ConfigError, ConfigLoader, DEFAULT_ALLOW_PUBLIC_BIND, DEFAULT_EPOCH_PIN_RETENTION_SECONDS,
     DeploymentProfile, DeploymentSection, IngestConstructionSection, IngestControlSection,
     IngestFollowSection, IngestMempoolSection, IngestPhaseClassificationSection,
-    IngestRunOverridesSection, IngestSection, IngestTreeStateDensificationSection,
-    IngestTreeStateVerificationSection, NetworkSection, OpsSection, OpsServerError,
-    PostgresStorageSection, ResolvedIngestControlWriter, ResolvedRetention, RetentionSection,
-    SecuritySection, SegmentStoreSection, StorageEngine, StorageRoleSection, StorageSection,
-    Toggle, TreeStateSelectionName, ZinderConfig, derive_canonical_path, duration_as_millis_u64,
-    guard_optional_serving_bind, require_field, resolve_allow_public_bind,
-    resolve_canonical_writer_rocksdb_budget, resolve_ingest_control_writer_with_data_dir,
-    resolve_manual_raw_blob_retention, resolve_ops_listen_addr, resolve_postgres_writer_storage,
-    resolve_retention, resolve_segment_store_settings, section_defaults::DEFAULT_DATA_DIR,
+    IngestRunOverridesSection, IngestSection, IngestSpentOutputRecordingSection,
+    IngestTreeStateDensificationSection, IngestTreeStateVerificationSection, NetworkSection,
+    OpsSection, OpsServerError, PostgresStorageSection, ResolvedIngestControlWriter,
+    ResolvedRetention, RetentionSection, SecuritySection, SegmentStoreSection, StorageEngine,
+    StorageRoleSection, StorageSection, Toggle, TreeStateSelectionName, ZinderConfig,
+    derive_canonical_path, duration_as_millis_u64, guard_optional_serving_bind, require_field,
+    resolve_allow_public_bind, resolve_canonical_writer_rocksdb_budget,
+    resolve_ingest_control_writer_with_data_dir, resolve_manual_raw_blob_retention,
+    resolve_ops_listen_addr, resolve_postgres_writer_storage, resolve_retention,
+    resolve_segment_store_settings, section_defaults::DEFAULT_DATA_DIR,
     validate_chain_event_retention_covers_serving_window, validate_optional_data_dir,
     validate_optional_path,
 };
@@ -93,6 +94,8 @@ pub struct IngestCommandConfig {
     pub tree_state_densification: TreeStateDensificationConfig,
     /// Background tree-state checkpoint verification settings.
     pub tree_state_verification: TreeStateVerificationConfig,
+    /// Whether ingest records spent transparent outputs in the background.
+    pub spent_output_recording_enabled: bool,
 }
 
 /// Command-line overrides for the phase-driven ingest invocation.
@@ -484,6 +487,9 @@ pub fn redacted_ingest_config_toml(
             tree_state_verification: IngestTreeStateVerificationSection {
                 enabled: Some(config.tree_state_verification.enabled),
                 max_rows_per_second: Some(config.tree_state_verification.max_rows_per_second.get()),
+            },
+            spent_output_recording: IngestSpentOutputRecordingSection {
+                enabled: Some(config.spent_output_recording_enabled),
             },
         },
         ingest_control: IngestControlSection::from_writer(&ResolvedIngestControlWriter {
@@ -879,6 +885,10 @@ pub fn resolve_ingest_config_from_raw(
     )?;
     let tree_state_verification =
         resolve_tree_state_verification(config.ingest.tree_state_verification)?;
+    let spent_output_recording_enabled = resolve_spent_output_recording_enabled(
+        config.deployment.preset,
+        config.ingest.spent_output_recording,
+    );
     let ops_listen_addr = resolve_ops_listen_addr(config.ops)?;
     let allow_public_bind = resolve_allow_public_bind(SecuritySection {
         allow_public_bind: Some(
@@ -962,7 +972,18 @@ pub fn resolve_ingest_config_from_raw(
         retention,
         tree_state_densification,
         tree_state_verification,
+        spent_output_recording_enabled,
     })
+}
+
+fn resolve_spent_output_recording_enabled(
+    profile: Option<DeploymentProfile>,
+    section: IngestSpentOutputRecordingSection,
+) -> bool {
+    section.enabled.unwrap_or(!matches!(
+        profile,
+        Some(DeploymentProfile::LightWallet | DeploymentProfile::Wallet)
+    ))
 }
 
 fn resolve_tree_state_verification(
@@ -1253,6 +1274,36 @@ mod tests {
                 .map_or_default(|error| error.to_string());
             assert!(error.contains(field), "{field}: {error}");
         }
+    }
+
+    #[test]
+    fn spent_output_recording_defaults_off_for_wallet_presets_and_allows_override() {
+        let default = IngestSpentOutputRecordingSection::default();
+        assert!(!resolve_spent_output_recording_enabled(
+            Some(DeploymentProfile::LightWallet),
+            default
+        ));
+        assert!(!resolve_spent_output_recording_enabled(
+            Some(DeploymentProfile::Wallet),
+            default
+        ));
+        assert!(resolve_spent_output_recording_enabled(
+            Some(DeploymentProfile::Explorer),
+            default
+        ));
+        assert!(resolve_spent_output_recording_enabled(None, default));
+        assert!(resolve_spent_output_recording_enabled(
+            Some(DeploymentProfile::LightWallet),
+            IngestSpentOutputRecordingSection {
+                enabled: Some(true)
+            }
+        ));
+        assert!(!resolve_spent_output_recording_enabled(
+            Some(DeploymentProfile::Explorer),
+            IngestSpentOutputRecordingSection {
+                enabled: Some(false)
+            }
+        ));
     }
 
     #[test]

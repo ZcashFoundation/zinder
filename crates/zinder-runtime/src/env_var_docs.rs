@@ -1966,6 +1966,17 @@ const CHECKPOINTS_DOCS: &[EnvVarDoc] = &[
                       and verifies about 2.2 million rows a day. Must be greater than zero. \
                       Defaults to 25.",
     },
+    EnvVarDoc {
+        name: "ZINDER_INGEST__SPENT_OUTPUT_RECORDING__ENABLED",
+        toml_path: "ingest.spent_output_recording.enabled",
+        used_by: &["zinder-ingest"],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Whether ingest records spent transparent output values and scripts in \
+                      the background for Explorer fee and input queries. Defaults to `false` \
+                      on the `light-wallet` and `wallet` deployment presets and `true` on \
+                      `explorer` and standalone ingest.",
+    },
 ];
 
 const RUN_OVERRIDES_DOCS: &[EnvVarDoc] = &[

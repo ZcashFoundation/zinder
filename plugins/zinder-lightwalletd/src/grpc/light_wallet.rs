@@ -98,7 +98,7 @@ struct SettledCacheLineage {
 #[derive(Default)]
 struct SettledTransactionCacheState {
     lineage: Option<SettledCacheLineage>,
-    entries: HashMap<TransactionId, (u64, BlockHeight, Arc<[u8]>)>,
+    entries: HashMap<TransactionId, (u64, TransactionLocation, Arc<[u8]>)>,
     lru: BTreeMap<u64, TransactionId>,
     clock: u64,
     bytes: usize,
@@ -129,7 +129,8 @@ impl SettledTransactionCacheState {
     }
 }
 
-/// Byte-bounded LRU cache mapping settled `TransactionId`s to `(BlockHeight, Bytes)`.
+/// Byte-bounded LRU cache mapping settled `TransactionId`s to
+/// `(TransactionLocation, Bytes)`.
 ///
 /// Only transactions at or below `epoch.settled_tip_height` and within the
 /// store's retained history bounds are cached, so unsettled heights remain
@@ -153,19 +154,20 @@ impl SettledTransactionCache {
         id: TransactionId,
         epoch: &ChainEpoch,
         history_bounds: CanonicalHistoryBounds,
-    ) -> Option<(BlockHeight, Arc<[u8]>)> {
+    ) -> Option<(TransactionLocation, Arc<[u8]>)> {
         if self.capacity == 0 {
             return None;
         }
         let mut state = self.state.lock();
         state.reconcile_lineage(epoch, history_bounds);
-        let (old_tick, height, bytes) = {
-            let (tick, height, bytes) = state.entries.get(&id)?;
-            if *height > epoch.settled_tip_height || history_bounds.intentionally_excludes(*height)
+        let (old_tick, location, bytes) = {
+            let (tick, location, bytes) = state.entries.get(&id)?;
+            if location.block_height > epoch.settled_tip_height
+                || history_bounds.intentionally_excludes(location.block_height)
             {
                 return None;
             }
-            (*tick, *height, Arc::clone(bytes))
+            (*tick, *location, Arc::clone(bytes))
         };
         state.lru.remove(&old_tick);
         state.clock += 1;
@@ -175,17 +177,18 @@ impl SettledTransactionCache {
         }
         state.lru.insert(new_tick, id);
         drop(state);
-        Some((height, bytes))
+        Some((location, bytes))
     }
 
     fn insert(
         &self,
         id: TransactionId,
-        height: BlockHeight,
+        location: TransactionLocation,
         bytes: Arc<[u8]>,
         lineage: (&ChainEpoch, CanonicalHistoryBounds),
     ) {
         let (epoch, history_bounds) = lineage;
+        let height = location.block_height;
         if self.capacity == 0
             || bytes.is_empty()
             || bytes.len() > self.capacity
@@ -197,9 +200,9 @@ impl SettledTransactionCache {
         let mut state = self.state.lock();
         state.reconcile_lineage(epoch, history_bounds);
         let new_len = bytes.len();
-        if let Some((tick, existing_height, existing_bytes)) = state.entries.get_mut(&id) {
+        if let Some((tick, existing_location, existing_bytes)) = state.entries.get_mut(&id) {
             let old_tick = *tick;
-            *existing_height = height;
+            *existing_location = location;
             let old_len = existing_bytes.len();
             *existing_bytes = bytes;
             state.bytes = state.bytes.saturating_sub(old_len).saturating_add(new_len);
@@ -224,7 +227,7 @@ impl SettledTransactionCache {
         let tick = state.clock;
         state.bytes = state.bytes.saturating_add(bytes.len());
         state.lru.insert(tick, id);
-        state.entries.insert(id, (tick, height, bytes));
+        state.entries.insert(id, (tick, location, bytes));
     }
 }
 
@@ -470,7 +473,7 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
         let view = served_view(&reader)?;
         let epoch = reader.chain_epoch();
         let history_bounds = reader.history_bounds();
-        if let Some((height, bytes)) =
+        if let Some((location, bytes)) =
             self.query_api
                 .settled_transactions
                 .get(id, &epoch, history_bounds)
@@ -483,7 +486,7 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
             return Ok(Some(CanonicalTransactionRead::Found(
                 lightwalletd::RawTransaction {
                     data: bytes.to_vec(),
-                    height: u64::from(height.value()),
+                    height: u64::from(location.block_height.value()),
                 },
             )));
         }
@@ -532,7 +535,7 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
                 })??;
                 self.query_api.settled_transactions.insert(
                     id,
-                    block_height,
+                    mined.location,
                     Arc::clone(&bytes),
                     (&epoch, history_bounds),
                 );
@@ -875,6 +878,7 @@ impl NodeBackedLightWallet {
                 query: self.query.clone(),
                 reads: self.reads.clone(),
                 slot: self.slot.clone(),
+                settled_transactions: self.settled_transactions.clone(),
                 lookup,
                 pending: vec![range],
                 served: view.tip,
@@ -1352,6 +1356,7 @@ struct NodeAddressHistory {
     query: LightWalletNodeQuery,
     reads: ForwardedReadLimit,
     slot: CanonicalReaderSlot,
+    settled_transactions: SettledTransactionCache,
     lookup: TransparentAddressLookup,
     pending: Vec<(BlockHeight, BlockHeight)>,
     served: BlockId,
@@ -1522,8 +1527,28 @@ impl NodeAddressHistory {
             .by_ref()
             .take(HISTORY_LOCATION_BATCH_SIZE)
             .collect::<Vec<_>>();
-        let permit = admission.reserve_evidence()?;
         let reader = self.slot.capture();
+        let epoch = reader.chain_epoch();
+        if !reader.is_postgres()
+            && BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash) == self.served
+        {
+            let bounds = reader.history_bounds();
+            let mut cached = Vec::with_capacity(ids.len());
+            let mut all_hit = true;
+            for &id in &ids {
+                if let Some((location, _)) = self.settled_transactions.get(id, &epoch, bounds) {
+                    cached.push(Some(location));
+                } else {
+                    all_hit = false;
+                    break;
+                }
+            }
+            if all_hit {
+                self.locations = cached.into_iter();
+                return Ok(());
+            }
+        }
+        let permit = admission.reserve_evidence()?;
         let served = self.served;
         self.locations = tokio::spawn(
             async move {
@@ -1584,6 +1609,14 @@ impl NodeAddressHistory {
                     )
                     .await
                     .map_err(history_transaction_status)?;
+                let reader = self.slot.capture();
+                let epoch = reader.chain_epoch();
+                self.settled_transactions.insert(
+                    mined.location.transaction_id,
+                    mined.location,
+                    Arc::clone(&bytes),
+                    (&epoch, reader.history_bounds()),
+                );
                 self.last_position = Some(position);
                 self.page_range.0 = position.0;
                 return Ok(Some(lightwalletd::RawTransaction {

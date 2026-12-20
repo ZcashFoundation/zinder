@@ -86,6 +86,12 @@ pub struct IngestSection {
         skip_serializing_if = "IngestTreeStateVerificationSection::is_empty"
     )]
     pub tree_state_verification: IngestTreeStateVerificationSection,
+    /// Background recording of spent transparent outputs for Explorer queries.
+    #[serde(
+        default,
+        skip_serializing_if = "IngestSpentOutputRecordingSection::is_empty"
+    )]
+    pub spent_output_recording: IngestSpentOutputRecordingSection,
 }
 
 impl IngestSection {
@@ -101,6 +107,7 @@ impl IngestSection {
             && self.run_overrides.is_empty()
             && self.tree_state_densification.is_empty()
             && self.tree_state_verification.is_empty()
+            && self.spent_output_recording.is_empty()
     }
 }
 
@@ -138,6 +145,23 @@ impl IngestTreeStateDensificationSection {
             && self.commitment_budget.is_none()
             && self.workers.is_none()
             && self.max_blocks_per_second.is_none()
+    }
+}
+
+/// Raw `[ingest.spent_output_recording]` configuration subsection.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IngestSpentOutputRecordingSection {
+    /// Enable background recording of spent transparent output values and scripts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+impl IngestSpentOutputRecordingSection {
+    /// Reports whether every field in `[ingest.spent_output_recording]` is unset.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.enabled.is_none()
     }
 }
 

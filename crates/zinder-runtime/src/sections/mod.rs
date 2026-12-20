@@ -35,9 +35,10 @@ pub use retention::{
 pub use roles::{
     CipherscanSection, CompatSection, CompatServing, ExplorerSection, IngestConstructionSection,
     IngestCoverage, IngestFollowSection, IngestMempoolSection, IngestPhaseClassificationSection,
-    IngestRunOverridesSection, IngestSection, IngestTreeStateDensificationSection,
-    IngestTreeStateVerificationSection, MaterializerSection, ProjectorBuildSection,
-    ProjectorFollowSection, ProjectorSection, QuerySection, TreeStateSelectionName,
+    IngestRunOverridesSection, IngestSection, IngestSpentOutputRecordingSection,
+    IngestTreeStateDensificationSection, IngestTreeStateVerificationSection, MaterializerSection,
+    ProjectorBuildSection, ProjectorFollowSection, ProjectorSection, QuerySection,
+    TreeStateSelectionName,
 };
 mod postgres_storage;
 

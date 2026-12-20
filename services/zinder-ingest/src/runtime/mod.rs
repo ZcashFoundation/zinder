@@ -468,7 +468,7 @@ async fn execute_ingest(
             ))
             .await;
         worker_tasks.node_endpoint_monitor = monitor_handle;
-        let empty_control_tasks = control_tasks_without_listener(false);
+        let empty_control_tasks = control_tasks_without_listener(false, false);
         return coordinate_canonical_writer_lifecycle(
             writer_outcome,
             &termination,
@@ -661,10 +661,12 @@ fn spawn_canonical_control_tasks(
     writer_config: &mut CanonicalWriterConfig,
 ) -> CanonicalControlTasks {
     let densification_enabled = command_config.tree_state_densification.enabled;
+    let spent_output_recording_enabled = command_config.spent_output_recording_enabled;
     if let Some(listen_addr) = command_config.ingest_control_listen_addr {
         let (canonical_control_handle, canonical_control_commands) = canonical_control_channel();
         let densification_writer = densification_enabled.then(|| canonical_control_handle.clone());
-        let spent_output_writer = Some(canonical_control_handle.clone());
+        let spent_output_writer =
+            spent_output_recording_enabled.then(|| canonical_control_handle.clone());
         let mempool = command_config.runtime_config.mempool;
         let mempool_owner =
             LiveMempoolOwner::with_reconciliation_batch_target_raw_transaction_bytes(
@@ -734,7 +736,7 @@ fn spawn_canonical_control_tasks(
             server_completed: false,
         }
     } else {
-        control_tasks_without_listener(densification_enabled)
+        control_tasks_without_listener(densification_enabled, spent_output_recording_enabled)
     }
 }
 
@@ -743,10 +745,12 @@ fn spawn_canonical_control_tasks(
 /// The background tree-state densification pass needs a control listener, so
 /// it does not run here. Fresh construction still writes per-block
 /// checkpoints directly when every-block construction is explicitly enabled.
-/// Materialized views read the outputs each block spends, so the writer
-/// still serves a command queue that only the spent-output recording pass
-/// reaches.
-fn control_tasks_without_listener(densification_enabled: bool) -> CanonicalControlTasks {
+/// When spent-output recording is enabled, the writer still serves a command
+/// queue that only that pass reaches.
+fn control_tasks_without_listener(
+    densification_enabled: bool,
+    spent_output_recording_enabled: bool,
+) -> CanonicalControlTasks {
     if densification_enabled {
         tracing::info!(
             target: "zinder::ingest",
@@ -754,12 +758,17 @@ fn control_tasks_without_listener(densification_enabled: bool) -> CanonicalContr
             "tree-state densification needs ingest_control.listen_addr, so it does not run"
         );
     }
-    let (spent_output_writer, commands) = canonical_control_channel();
+    let (commands, spent_output_writer) = if spent_output_recording_enabled {
+        let (writer, commands) = canonical_control_channel();
+        (Some(commands), Some(writer))
+    } else {
+        (None, None)
+    };
     CanonicalControlTasks {
         server: None,
-        commands: Some(commands),
+        commands,
         densification_writer: None,
-        spent_output_writer: Some(spent_output_writer),
+        spent_output_writer,
         pending_mempool: None,
         mempool_owner: None,
         mempool_retention: None,

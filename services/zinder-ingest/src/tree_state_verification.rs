@@ -83,7 +83,7 @@ const STEP_ROWS: NonZeroU32 = match NonZeroU32::new(TREE_STATE_CHECKPOINT_STRIDE
     None => NonZeroU32::MIN,
 };
 /// How long the pass waits after a cycle before it starts the next.
-const CYCLE_INTERVAL: Duration = Duration::from_mins(5);
+const CYCLE_INTERVAL: Duration = Duration::from_hours(1);
 /// How long the pass waits before retrying after a store error, and the
 /// longest it waits before writing a damage record again.
 const RETRY_INTERVAL: Duration = Duration::from_secs(30);
@@ -338,6 +338,7 @@ impl From<PostgresTreeStateVerificationRecord> for RecordedProgress {
             } => Self::ThisStore {
                 next_height,
                 damage,
+                last_completed_at_unix_secs: None,
             },
         }
     }
@@ -381,10 +382,57 @@ fn log_unreadable_record(record: &str, reason: &str) {
     );
 }
 
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Returns how long to defer the next cycle after one completed at
+/// `completed_at_unix_secs`, capping backwards clock jumps at `interval`.
+fn remaining_cycle_delay(
+    completed_at_unix_secs: u64,
+    now_unix_secs: u64,
+    interval: Duration,
+) -> Duration {
+    if now_unix_secs < completed_at_unix_secs {
+        return interval;
+    }
+    let elapsed = Duration::from_secs(now_unix_secs.saturating_sub(completed_at_unix_secs));
+    interval.saturating_sub(elapsed)
+}
+
+/// Records that a freshly constructed store has already verified all
+/// checkpoints written during construction so restart waits one
+/// [`CYCLE_INTERVAL`] before beginning its first background verification sweep.
+pub(crate) fn record_construction_verification(
+    staging_path: &Path,
+    store: &zinder_store::RocksDbCanonicalStore,
+) {
+    let file = WatermarkFile::new(
+        staging_path,
+        store.ready_evidence().construction_manifest_sha256,
+    );
+    if let Err(reason) = file.write(BlockHeight::new(0), None, Some(unix_now_secs())) {
+        tracing::warn!(
+            target: "zinder::ingest",
+            event = "tree_state_verification_watermark_write_failed",
+            reason = %reason,
+            "could not record construction verification watermark, so verification will start immediately on restart"
+        );
+    }
+}
+
 /// Where a pass reads checkpoint rows and records its progress.
 trait CheckpointStore: Send + Sync + 'static {
     /// Names the progress record in logs.
     fn record_location(&self) -> String;
+
+    /// Synchronizes the reader once before starting a verification cycle.
+    fn prepare_cycle(&self) -> impl Future<Output = Result<(), String>> + Send {
+        std::future::ready(Ok(()))
+    }
 
     /// Verifies up to [`STEP_ROWS`] settled rows from `from`.
     fn verify_from(
@@ -400,11 +448,13 @@ trait CheckpointStore: Send + Sync + 'static {
         activations: &Arc<NetworkUpgradeActivations>,
     ) -> impl Future<Output = Result<TreeStateCheckpointRowVerification, String>> + Send;
 
-    /// Records that the cycle continues from `next_from`, with `damage`.
+    /// Records that the cycle continues from `next_from`, with `damage` and
+    /// optional completion timestamp.
     fn write_record(
         &self,
         next_from: BlockHeight,
         damage: Option<CanonicalStoreDamage>,
+        last_completed_at_unix_secs: Option<u64>,
     ) -> impl Future<Output = Result<(), String>> + Send;
 }
 
@@ -419,6 +469,19 @@ impl CheckpointStore for RocksDbCheckpointStore {
         self.watermark_file.path.display().to_string()
     }
 
+    async fn prepare_cycle(&self) -> Result<(), String> {
+        let verifier = Arc::clone(&self.verifier);
+        tokio::task::spawn_blocking(move || {
+            let mut verifier = verifier.lock();
+            verifier
+                .try_catch_up()
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
     async fn verify_from(
         &self,
         from: BlockHeight,
@@ -428,10 +491,13 @@ impl CheckpointStore for RocksDbCheckpointStore {
         let activations = Arc::clone(activations);
         tokio::task::spawn_blocking(move || {
             let mut verifier = verifier.lock();
-            verifier
-                .try_catch_up()
-                .map_err(StepFailure::before_any_row)?;
-            let checked = verifier.verify_tree_state_checkpoints(from, STEP_ROWS, &activations);
+            let mut checked = verifier.verify_tree_state_checkpoints(from, STEP_ROWS, &activations);
+            if matches!(&checked, Err(error) if error.verified_rows == 0) {
+                verifier
+                    .try_catch_up()
+                    .map_err(StepFailure::before_any_row)?;
+                checked = verifier.verify_tree_state_checkpoints(from, STEP_ROWS, &activations);
+            }
             verifier.record_resource_gauges();
             drop(verifier);
             checked.map_err(|error| StepFailure {
@@ -467,12 +533,15 @@ impl CheckpointStore for RocksDbCheckpointStore {
         &self,
         next_from: BlockHeight,
         damage: Option<CanonicalStoreDamage>,
+        last_completed_at_unix_secs: Option<u64>,
     ) -> Result<(), String> {
         let watermark_file = self.watermark_file.clone();
-        tokio::task::spawn_blocking(move || watermark_file.write(next_from, damage))
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(|written| written.map_err(|error| error.to_string()))
+        tokio::task::spawn_blocking(move || {
+            watermark_file.write(next_from, damage, last_completed_at_unix_secs)
+        })
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|written| written.map_err(|error| error.to_string()))
     }
 }
 
@@ -505,6 +574,7 @@ impl CheckpointStore for PostgresTreeStateVerifier {
         &self,
         next_from: BlockHeight,
         damage: Option<CanonicalStoreDamage>,
+        _last_completed_at_unix_secs: Option<u64>,
     ) -> Result<(), String> {
         self.record(next_from, damage)
             .await
@@ -590,6 +660,10 @@ struct VerificationPass<Store> {
     recorded_damage: Option<CanonicalStoreDamage>,
     /// Height the progress record holds.
     recorded: Option<BlockHeight>,
+    /// Unix timestamp when the last completed cycle finished.
+    last_completed_at_unix_secs: Option<u64>,
+    /// Remaining delay before the initial cycle starts on restart.
+    initial_cycle_delay: Option<Duration>,
     last_watermark_write: Instant,
     cycle_started_at: Instant,
 }
@@ -600,8 +674,8 @@ impl<Store: CheckpointStore> VerificationPass<Store> {
     /// is damage at an unknown height, checked by a cycle from the start.
     /// Damage reported from a record that names another store is cleared.
     fn resume(store: Store, recorded: RecordedProgress, settings: PassSettings) -> Self {
-        let (next_from, recorded, recorded_damage) = match recorded {
-            RecordedProgress::Absent => (BlockHeight::new(0), None, None),
+        let (next_from, recorded, recorded_damage, last_completed_at_unix_secs) = match recorded {
+            RecordedProgress::Absent => (BlockHeight::new(0), None, None, None),
             RecordedProgress::Unreadable(reason) => {
                 // `recorded_in` has logged the record it could not read.
                 if settings.store_damage.current() != Some(CanonicalStoreDamage::UNKNOWN) {
@@ -611,6 +685,7 @@ impl<Store: CheckpointStore> VerificationPass<Store> {
                     BlockHeight::new(0),
                     None,
                     Some(CanonicalStoreDamage::UNKNOWN),
+                    None,
                 )
             }
             RecordedProgress::OtherStore => {
@@ -620,12 +695,25 @@ impl<Store: CheckpointStore> VerificationPass<Store> {
                     path = %store.record_location(),
                     "tree-state verification ignores progress recorded for another store and starts a new cycle"
                 );
-                (BlockHeight::new(0), None, None)
+                (BlockHeight::new(0), None, None, None)
             }
             RecordedProgress::ThisStore {
                 next_height,
                 damage,
-            } => (next_height, Some(next_height), damage),
+                last_completed_at_unix_secs,
+            } => (
+                next_height,
+                Some(next_height),
+                damage,
+                last_completed_at_unix_secs,
+            ),
+        };
+        let initial_cycle_delay = if recorded_damage.is_none() && next_from == BlockHeight::new(0) {
+            last_completed_at_unix_secs.map(|completed_at| {
+                remaining_cycle_delay(completed_at, unix_now_secs(), CYCLE_INTERVAL)
+            })
+        } else {
+            None
         };
         match recorded_damage {
             Some(damage) => settings.store_damage.report(damage),
@@ -646,6 +734,8 @@ impl<Store: CheckpointStore> VerificationPass<Store> {
             progress: CycleProgress::starting_at(next_from),
             recorded_damage,
             recorded,
+            last_completed_at_unix_secs,
+            initial_cycle_delay,
             last_watermark_write: Instant::now(),
             cycle_started_at: Instant::now(),
         }
@@ -661,20 +751,39 @@ impl<Store: CheckpointStore> VerificationPass<Store> {
             max_rows_per_second = self.settings.config.max_rows_per_second.get(),
             "tree-state verification started"
         );
-        if let Some(damage) = self.recorded_damage
-            && !self.recheck_recorded_damage(damage, cancel).await
+        if let Some(damage) = self.recorded_damage {
+            if !self.recheck_recorded_damage(damage, cancel).await {
+                return;
+            }
+        } else if let Some(delay) = self.initial_cycle_delay.take()
+            && !delay.is_zero()
+            && sleep_or_cancel(delay, cancel).await
         {
             return;
         }
+        let mut prepare_cycle = true;
         loop {
             if wait_for_work_or_cancelled(|| self.settings.gate.record_open_metric(), cancel).await
             {
                 return;
             }
+            if prepare_cycle {
+                if let Err(reason) = self.store.prepare_cycle().await {
+                    log_retry(&reason);
+                    if sleep_or_cancel(RETRY_INTERVAL, cancel).await {
+                        return;
+                    }
+                    continue;
+                }
+                prepare_cycle = false;
+            }
             let pause = match self.step(cancel).await {
                 StepOutcome::Progressed => continue,
                 StepOutcome::Cancelled => return,
-                StepOutcome::CycleCompleted => CYCLE_INTERVAL,
+                StepOutcome::CycleCompleted => {
+                    prepare_cycle = true;
+                    CYCLE_INTERVAL
+                }
                 StepOutcome::Damaged(mismatch) => {
                     self.record_damage(&mismatch, cancel).await;
                     return;
@@ -827,6 +936,7 @@ impl<Store: CheckpointStore> VerificationPass<Store> {
         );
         self.progress = CycleProgress::starting_at(BlockHeight::new(0));
         self.cycle_started_at = Instant::now();
+        self.last_completed_at_unix_secs = Some(unix_now_secs());
         if self.recorded_damage == Some(CanonicalStoreDamage::UNKNOWN) {
             self.recorded_damage = None;
         }
@@ -894,7 +1004,11 @@ impl<Store: CheckpointStore> VerificationPass<Store> {
         let next_from = self.progress.next_from;
         record_watermark_metric(next_from);
         self.store
-            .write_record(next_from, self.recorded_damage)
+            .write_record(
+                next_from,
+                self.recorded_damage,
+                self.last_completed_at_unix_secs,
+            )
             .await?;
         self.recorded = Some(next_from);
         self.last_watermark_write = Instant::now();
@@ -949,6 +1063,9 @@ struct WatermarkRecord {
     /// The damage the pass found, absent while it has found none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     damaged: Option<RecordedDamage>,
+    /// Unix seconds when the last full verification cycle completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_completed_at_unix_secs: Option<u64>,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -1011,6 +1128,7 @@ struct ReadableWatermark {
     construction_manifest_sha256: String,
     next_height: BlockHeight,
     damage: Option<CanonicalStoreDamage>,
+    last_completed_at_unix_secs: Option<u64>,
 }
 
 /// What reading the watermark file found.
@@ -1053,6 +1171,7 @@ fn read_watermark_record(path: &Path) -> WatermarkRead {
         construction_manifest_sha256: record.construction_manifest_sha256,
         next_height: BlockHeight::new(record.next_height),
         damage,
+        last_completed_at_unix_secs: record.last_completed_at_unix_secs,
     })
 }
 
@@ -1068,6 +1187,7 @@ enum RecordedProgress {
     ThisStore {
         next_height: BlockHeight,
         damage: Option<CanonicalStoreDamage>,
+        last_completed_at_unix_secs: Option<u64>,
     },
 }
 
@@ -1090,6 +1210,7 @@ impl WatermarkFile {
                 RecordedProgress::ThisStore {
                     next_height: record.next_height,
                     damage: record.damage,
+                    last_completed_at_unix_secs: record.last_completed_at_unix_secs,
                 }
             }
             WatermarkRead::Recorded(_) => RecordedProgress::OtherStore,
@@ -1100,6 +1221,7 @@ impl WatermarkFile {
         &self,
         next_height: BlockHeight,
         damage: Option<CanonicalStoreDamage>,
+        last_completed_at_unix_secs: Option<u64>,
     ) -> std::io::Result<()> {
         write_progress_record(
             &self.path,
@@ -1108,6 +1230,7 @@ impl WatermarkFile {
                 construction_manifest_sha256: self.construction_manifest_sha256.clone(),
                 next_height: next_height.value(),
                 damaged: damage.map(RecordedDamage::new),
+                last_completed_at_unix_secs,
             },
         )
     }
@@ -1202,19 +1325,35 @@ mod tests {
             },
             CanonicalStoreDamage::UNKNOWN,
         ] {
-            file.write(BlockHeight::new(41), Some(damage))?;
+            file.write(BlockHeight::new(41), Some(damage), Some(1_700_000_000))?;
             let RecordedProgress::ThisStore {
                 next_height,
                 damage: recorded,
+                last_completed_at_unix_secs,
             } = file.recorded()
             else {
                 return Err("a record written for this store must read back".into());
             };
             assert_eq!(
-                (next_height, recorded),
-                (BlockHeight::new(41), Some(damage))
+                (next_height, recorded, last_completed_at_unix_secs),
+                (BlockHeight::new(41), Some(damage), Some(1_700_000_000))
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn remaining_cycle_delay_clamps_elapsed_and_backwards_clocks() {
+        let interval = Duration::from_hours(1);
+        assert_eq!(remaining_cycle_delay(1_000, 1_000, interval), interval);
+        assert_eq!(
+            remaining_cycle_delay(1_000, 1_600, interval),
+            Duration::from_mins(50)
+        );
+        assert_eq!(
+            remaining_cycle_delay(1_000, 5_000, interval),
+            Duration::ZERO
+        );
+        assert_eq!(remaining_cycle_delay(2_000, 1_500, interval), interval);
     }
 }
