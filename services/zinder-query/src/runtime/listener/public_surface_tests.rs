@@ -126,11 +126,8 @@ struct HttpOutcome {
     body: Vec<u8>,
 }
 
-fn h1_client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .http1_only()
-        .timeout(CALL_LIMIT)
-        .build()?)
+fn h1_client() -> reqwest::Client {
+    reqwest::Client::new()
 }
 
 async fn send(
@@ -140,8 +137,12 @@ async fn send(
     path: &str,
 ) -> Result<HttpOutcome> {
     if protocol == "HTTP/1.1" {
-        let client = h1_client()?;
-        let response = client.request(method, listener.url(path)).send().await?;
+        let client = h1_client();
+        let response = client
+            .request(method, listener.url(path))
+            .timeout(CALL_LIMIT)
+            .send()
+            .await?;
         let status = response.status();
         let headers = response.headers().clone();
         let body = response.bytes().await?.to_vec();
@@ -189,8 +190,9 @@ async fn get_json(
 }
 
 async fn get_ops_json(address: SocketAddr, path: &str) -> Result<serde_json::Value> {
-    let response = h1_client()?
+    let response = h1_client()
         .get(format!("http://{address}{path}"))
+        .timeout(CALL_LIMIT)
         .send()
         .await?;
     let status = response.status();
@@ -336,7 +338,7 @@ async fn public_status_without_grpc_web_opens_http1_only_for_status() -> Result<
         let status = get_json(&listener, protocol, "/status").await?;
         ensure!(status["status"] == "ready", "{protocol}: {status}");
     }
-    let http1 = h1_client()?;
+    let http1 = h1_client();
     let refused = [
         ("/status".to_owned(), "application/json"),
         (
@@ -353,6 +355,7 @@ async fn public_status_without_grpc_web_opens_http1_only_for_status() -> Result<
             .post(listener.url(&path))
             .header(reqwest::header::CONTENT_TYPE, content_type)
             .body(grpc_frame(&ServerInfoRequest::default())?)
+            .timeout(CALL_LIMIT)
             .send()
             .await?;
         ensure!(
