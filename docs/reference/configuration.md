@@ -400,6 +400,8 @@ Each setting has an environment variable and a TOML field. The usage column show
 | `ZINDER_QUERY__GRPC_WEB`<br>`query.grpc_web` | Whether the native query listener accepts gRPC-Web over HTTP/1.1 and HTTP/2 for its own services and `grpc.health.v1.Health`. Defaults to `true`; set `false` to serve native HTTP/2 gRPC only. See [Browser access](#browser-access).<br><small>Optional · zinder-query</small> |
 | `ZINDER_QUERY__CORS_ORIGINS`<br>`query.cors_origins` | Browser origins granted CORS access to gRPC-Web on the native query listener. Use comma-separated HTTP or HTTPS origins in the environment, or an array in TOML, or `*` alone for every origin. Omit or set to `"none"` (or `[]` in TOML) to grant no origin (the default); empty environment values are rejected. See [Browser access](#browser-access).<br><small>Optional · zinder-query</small> |
 | `ZINDER_QUERY__RESPONSE_COMPRESSION`<br>`query.response_compression` | Response encodings the native query listener may send to clients that accept them: `zstd`, `gzip`, or both. Use a comma-separated list in the environment, or an array in TOML. Omit or set to `"none"` (or `[]` in TOML) to send every response uncompressed (the default); empty environment values are rejected. Compression costs server CPU on every response. See [Response compression](#response-compression).<br><small>Optional · zinder-query</small> |
+| `ZINDER_QUERY__PUBLIC_STATUS`<br>`query.public_status` | Whether the native query listener also answers `GET /status` with the same JSON as the operational endpoint, over HTTP/1.1 and HTTP/2, for a platform that exposes one port. No other operational route becomes public. Defaults to false. See [Public status and reflection](#public-status-and-reflection).<br><small>Optional · zinder-query</small> |
+| `ZINDER_QUERY__GRPC_REFLECTION`<br>`query.grpc_reflection` | Whether the native query listener serves gRPC reflection v1. Defaults to `true`; set `false` to stop clients from discovering the schema through the listener. See [Public status and reflection](#public-status-and-reflection).<br><small>Optional · zinder-query</small> |
 | `ZINDER_QUERY__REORG_WINDOW_BLOCKS`<br>`query.reorg_window_blocks` | The native query reader requires a positive reorg window that exactly matches the canonical store on both RocksDB and PostgreSQL. `ServerInfo` reports the admitted window. The default is 1000. With the `light-wallet` profile, `zinder serve` inherits `lightwalletd.reorg_window_blocks` when you omit the query setting. A standalone `zinder run query` uses its own setting.<br><small>Optional · zinder-query</small> |
 | `ZINDER_QUERY__PAIR_CONVERGENCE_ATTEMPTS`<br>`query.pair_convergence_attempts` | Maximum bounded attempts to converge and admit native query's canonical and wallet secondary pair. Must be in 1..=64; defaults to 12.<br><small>Optional · zinder-query</small> |
 | `ZINDER_QUERY__EPOCH_PIN_RETENTION_SECONDS`<br>`query.epoch_pin_retention_seconds` | Seconds an exposed epoch can still answer pins after replacement. Must be in 60..=300. Defaults to 60. A longer window can delay publication when all four serving generation slots are occupied.<br><small>Optional · zinder-query</small> |
@@ -690,21 +692,21 @@ for the response headers used by browser clients.
 
 A platform that exposes a single container port, such as Google Cloud Run,
 cannot route a public request to the private `ops.listen_addr`. Set
-`lightwalletd.public_status = true` to have the lightwalletd-compatible listener
-answer `GET /status` itself, with the same JSON and HTTP 200 as the operational
-endpoint's [public status](readiness.md#public-status). It reports the
-compatibility runtime's own status, so it omits `mode` and `preset` even under
-`zinder serve`. The listener answers
-it over HTTP/1.1 and HTTP/2 before any gRPC handling, and also accepts
-HTTP/1.1 connections for it when `grpc_web` is `false`; every other HTTP/1.1
-request on such a listener still receives HTTP 415. `/healthz`, `/readyz`, and
-`/metrics` stay on the operational endpoint only. The setting defaults to
-`false`.
+`query.public_status = true` or `lightwalletd.public_status = true` to have the
+corresponding listener answer `GET /status` itself, with the same JSON and
+HTTP 200 as the operational endpoint's [public status](readiness.md#public-status).
+It reports that runtime's own status, so it omits `mode` and `preset` even under
+`zinder serve`. The listener answers it over HTTP/1.1 and HTTP/2 before any gRPC
+handling, and also accepts HTTP/1.1 connections for it when `grpc_web` is
+`false`; every other HTTP/1.1 request on such a listener still receives HTTP
+415. `/healthz`, `/readyz`, and `/metrics` stay on the operational endpoint
+only. Both settings default to `false`.
 
-`lightwalletd.grpc_reflection` defaults to `true`, so `grpcurl` and similar tools can
-discover `CompactTxStreamer` through gRPC reflection v1 and v1alpha, as they
-can with reference lightwalletd. Set it to `false` to remove both reflection
-services from the listener; a reflection call then receives `UNIMPLEMENTED`.
+`query.grpc_reflection` and `lightwalletd.grpc_reflection` default to `true`, so
+`grpcurl` and similar tools can discover the listener's services through gRPC
+reflection (`v1` on the native query listener, `v1` and `v1alpha` on
+`CompactTxStreamer`). Set either setting to `false` to remove reflection from
+that listener; a reflection call then receives `UNIMPLEMENTED`.
 
 ### Response compression
 

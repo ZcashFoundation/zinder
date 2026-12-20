@@ -28,8 +28,9 @@ use crate::{
 };
 
 pub use config::{
-    QueryConfig, QueryConfigError, QueryConfigOverrides, QueryPostgresStorage, load_query_config,
-    load_query_config_with_env, query_config_toml, resolve_query_config_from_raw,
+    PublicRoutes, QueryConfig, QueryConfigError, QueryConfigOverrides, QueryPostgresStorage,
+    load_query_config, load_query_config_with_env, query_config_toml,
+    resolve_query_config_from_raw,
 };
 
 /// Command-line interface for the native `ChainIndex` and `WalletIndex` gRPC server.
@@ -357,7 +358,7 @@ async fn serve_query(
         &runtime,
         (servers.chain, Some(servers.wallet)),
         listener,
-        &QueryListener::new(&query_config),
+        &QueryListener::new(&query_config, &readiness),
         &readiness,
     )?;
     let (forwarded_read_warnings, _stop_forwarded_read_warnings) = forwarded_reads

@@ -155,7 +155,31 @@ fn expected_env_var_name(toml_path: &str) -> String {
     format!("ZINDER_{encoded}")
 }
 
+fn is_bool_path(toml_path: &str) -> bool {
+    matches!(
+        toml_path,
+        "security.allow_public_bind"
+            | "storage.full_blocks"
+            | "storage.light_client_proofs"
+            | "ingest.tree_state_densification.enabled"
+            | "ingest.tree_state_densification.during_construction"
+            | "ingest.tree_state_verification.enabled"
+            | "ingest.spent_output_recording.enabled"
+            | "lightwalletd.ping_very_insecure"
+    ) || [
+        ".grpc_web",
+        ".public_status",
+        ".grpc_reflection",
+        ".trust_proxy_client_address",
+    ]
+    .iter()
+    .any(|suffix| toml_path.ends_with(suffix))
+}
+
 fn dummy_value_for(toml_path: &str) -> &'static str {
+    if is_bool_path(toml_path) {
+        return "false";
+    }
     match toml_path {
         "observability.otlp_endpoint" => "https://collector.internal:4317",
         "observability.sampling_rate"
@@ -170,19 +194,6 @@ fn dummy_value_for(toml_path: &str) -> &'static str {
         | "lightwalletd.listen_addr"
         | "explorer_query.listen_addr"
         | "cipherscan.listen_addr" => "127.0.0.1:9100",
-        "security.allow_public_bind"
-        | "storage.full_blocks"
-        | "storage.light_client_proofs"
-        | "ingest.tree_state_densification.enabled"
-        | "ingest.tree_state_densification.during_construction"
-        | "ingest.tree_state_verification.enabled"
-        | "ingest.spent_output_recording.enabled"
-        | "query.trust_proxy_client_address"
-        | "lightwalletd.ping_very_insecure"
-        | "lightwalletd.public_status"
-        | "lightwalletd.grpc_reflection"
-        | "lightwalletd.trust_proxy_client_address"
-        | "explorer_query.trust_proxy_client_address" => "false",
         "storage.raw_blob_policy" => "none",
         "storage.engine" => "rocksdb",
         "storage.postgres.ssl_mode" => "verify-full",
@@ -197,7 +208,6 @@ fn dummy_value_for(toml_path: &str) -> &'static str {
         path if path.ends_with(".range_admission.client_key") => "connection",
         path if path.ends_with(".method") => "none",
         path if path.ends_with(".cors_origins") => "https://wallet.example",
-        path if path.ends_with(".grpc_web") => "false",
         path if path.ends_with(".response_compression") => "zstd",
         path if path.ends_with("proxy_protocol_trusted_cidrs")
             || path.ends_with("trusted_aggregator_cidrs") =>
