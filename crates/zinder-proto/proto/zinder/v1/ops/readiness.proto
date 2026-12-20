@@ -87,6 +87,13 @@ enum ReadinessCause {
   // again until the block decodes or the node no longer serves it. Readers
   // keep admitting traffic but refuse calls that answer with the chain tip.
   READINESS_CAUSE_UPGRADE_NOT_DECODABLE = 23;
+  // The canonical writer observed the upstream node's tip below its stored
+  // visible tip, or confirmed on its canonical branch at or below its settled
+  // tip, with no replacement branch. The writer keeps its fence, withdraws
+  // tip confirmation, and waits until the node confirms the stored tip or
+  // serves a replacement branch. Readers refuse chain-tip traffic with this
+  // cause and end open mempool streams until the writer clears it.
+  READINESS_CAUSE_UPSTREAM_TIP_REGRESSED = 24;
 }
 
 // Snapshot of the current readiness state surfaced to operators and orchestrators.
@@ -158,6 +165,7 @@ message ReadinessCauseDetail {
     CanonicalStoreDamagedDetail canonical_store_damaged = 12;
     NodeRetainedHistoryInsufficientDetail node_retained_history_insufficient = 13;
     UpgradeNotDecodableDetail upgrade_not_decodable = 14;
+    UpstreamTipRegressedDetail upstream_tip_regressed = 15;
   }
 }
 
@@ -285,6 +293,17 @@ message UpgradeNotDecodableDetail {
   // refused its format or one of its bundles rather than its consensus
   // branch.
   optional uint32 transaction_version = 3;
+}
+
+// Detail for READINESS_CAUSE_UPSTREAM_TIP_REGRESSED.
+//
+// Compares the store's visible tip with the lower tip the upstream node
+// reported without serving a replacement branch.
+message UpstreamTipRegressedDetail {
+  // Height of the stored visible tip that the node no longer serves.
+  uint32 local_tip_height = 1;
+  // Tip height the upstream node most recently reported.
+  uint32 observed_tip_height = 2;
 }
 
 // Detail for READINESS_CAUSE_NODE_UNAVAILABLE.

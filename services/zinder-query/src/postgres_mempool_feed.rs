@@ -352,6 +352,7 @@ where
                         | PostgresStoreError::EventCursorInvalid { .. }
                         | PostgresStoreError::MempoolUnavailable
                         | PostgresStoreError::MempoolTipCertificationPending
+                        | PostgresStoreError::UpstreamTipRegressed { .. }
                         | PostgresStoreError::MempoolStreamEpochChanged
                         | PostgresStoreError::InvalidRequest { .. }
                         // The pool owns the serialization retry and read deadline.

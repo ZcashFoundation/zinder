@@ -250,6 +250,7 @@ pub fn node_tip_from_writer_status(
     network: Network,
 ) -> Option<BlockHeight> {
     if writer_status.reorg_window_exceeded.is_some()
+        || writer_status.upstream_tip_regressed.is_some()
         || writer_status
             .upstream_not_ready
             .as_ref()
@@ -760,5 +761,25 @@ mod tests {
             NodeTipWitness::for_poll_interval(Duration::from_mins(1)).max_age,
             Duration::from_mins(3)
         );
+    }
+
+    #[test]
+    fn a_writer_reporting_upstream_tip_regressed_vouches_for_no_tip() {
+        let status = WriterStatusResponse {
+            network_name: encode_zinder_native_chain_name(NETWORK).to_owned(),
+            upstream_tip_regressed: Some(zinder_proto::v1::ops::UpstreamTipRegressedDetail {
+                local_tip_height: 255,
+                observed_tip_height: 252,
+            }),
+            chain_view: Some(zinder_proto::v1::chain::ChainView {
+                upstream_tip: Some(zinder_proto::v1::chain::UpstreamTip {
+                    committed_height: Some(252),
+                    estimated_height: None,
+                }),
+                ..zinder_proto::v1::chain::ChainView::default()
+            }),
+            ..WriterStatusResponse::default()
+        };
+        assert_eq!(node_tip_from_writer_status(&status, NETWORK), None);
     }
 }

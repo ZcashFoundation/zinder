@@ -351,7 +351,10 @@ async fn refresh_slot_once(
     let outcome = match snapshot {
         Ok((snapshot, fence)) => {
             let cause = state.observe_writer_lease(slot, fence.lease_active, Instant::now());
-            if fence.reorg_window_exceeded.is_none() && cause.permits_traffic() {
+            if fence.reorg_window_exceeded.is_none()
+                && fence.upstream_tip_regressed.is_none()
+                && cause.permits_traffic()
+            {
                 publish_snapshot_into_slot(slot, &mut state, composed_readiness, snapshot);
             }
             publish_catch_up(composed_readiness, &fence, cause);
@@ -406,12 +409,19 @@ fn publish_catch_up(
     fence: &PostgresWriterFenceStatus,
     lease_cause: ReadinessCause,
 ) {
-    let cause = match (fence.reorg_window_exceeded, fence.canonical_store_damaged) {
-        (Some(halt), _) => ReadinessCause::from(halt.readiness_detail()),
-        (None, Some(damage)) => {
+    let cause = match (
+        fence.reorg_window_exceeded,
+        fence.canonical_store_damaged,
+        fence.upstream_tip_regressed,
+    ) {
+        (Some(halt), _, _) => ReadinessCause::from(halt.readiness_detail()),
+        (None, Some(damage), _) => {
             ReadinessCause::canonical_store_damaged(damage.height(), damage.pool)
         }
-        (None, None)
+        (None, None, Some(regression)) => {
+            ReadinessCause::upstream_tip_regressed(regression.readiness_detail())
+        }
+        (None, None, None)
             if lease_cause.permits_traffic()
                 && fence
                     .upgrade_not_decodable
@@ -419,7 +429,7 @@ fn publish_catch_up(
         {
             ReadinessCause::CanonicalTipUnconfirmed
         }
-        (None, None) => lease_cause,
+        (None, None, None) => lease_cause,
     };
     composed_readiness.publish_input_and_writer_upgrade_park(
         ReadinessInput::CanonicalCatchup,
@@ -580,6 +590,7 @@ mod tests {
             canonical_store_damaged: None,
             reorg_window_exceeded: None,
             upgrade_not_decodable: park,
+            upstream_tip_regressed: None,
         }
     }
 
@@ -709,6 +720,41 @@ mod tests {
         );
 
         fence.canonical_store_damaged = None;
+        publish_catch_up(&composed, &fence, ReadinessCause::Ready);
+        assert_eq!(readiness.report().cause, ReadinessCause::Ready);
+    }
+
+    #[test]
+    fn upstream_tip_regression_refuses_explorer_calls_until_cleared() {
+        let readiness = Readiness::default();
+        let composed =
+            ComposedReadiness::new(readiness.clone(), &[ReadinessInput::CanonicalCatchup]);
+        composed.publish_admission(ReadinessState::ready(None));
+        let regression = zinder_postgres::PostgresWriterTipRegression {
+            local_tip_height: zinder_core::BlockHeight::new(255),
+            observed_tip_height: zinder_core::BlockHeight::new(252),
+        };
+        let mut fence = fence_holding_at(None);
+        fence.upstream_tip_regressed = Some(regression);
+
+        publish_catch_up(&composed, &fence, ReadinessCause::Ready);
+        let refused = readiness.report();
+        assert!(!refused.is_ready);
+        assert_eq!(
+            refused.cause,
+            ReadinessCause::upstream_tip_regressed(regression.readiness_detail())
+        );
+        assert_eq!(refused.target_height, Some(252));
+
+        fence.canonical_store_damaged = Some(zinder_store::CanonicalStoreDamage::UNKNOWN);
+        publish_catch_up(&composed, &fence, ReadinessCause::Ready);
+        assert_eq!(
+            readiness.report().cause,
+            ReadinessCause::canonical_store_damaged(None, None)
+        );
+
+        fence.canonical_store_damaged = None;
+        fence.upstream_tip_regressed = None;
         publish_catch_up(&composed, &fence, ReadinessCause::Ready);
         assert_eq!(readiness.report().cause, ReadinessCause::Ready);
     }

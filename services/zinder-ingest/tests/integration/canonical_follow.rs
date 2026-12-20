@@ -1618,9 +1618,10 @@ async fn node_behind_the_settled_tip_on_the_canonical_branch_waits_instead_of_pa
         let observe = async {
             while !matches!(
                 readiness.runtime_readiness().report().cause,
-                ReadinessCause::NodeUnavailable(ref detail)
-                    if detail.failure_class == "upstream_view_changed"
-                        && detail.last_reason.contains("at or below the settled tip")
+                ReadinessCause::UpstreamTipRegressed {
+                    local_tip_height: 4,
+                    observed_tip_height,
+                } if observed_tip_height == behind_tip.value()
             ) {
                 if matches!(
                     readiness.runtime_readiness().report().cause,
@@ -1633,6 +1634,8 @@ async fn node_behind_the_settled_tip_on_the_canonical_branch_waits_instead_of_pa
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
+            let report = readiness.runtime_readiness().report();
+            assert_eq!(report.target_height, Some(behind_tip.value()));
             let while_behind = canonical.writer_status().await?;
             source.set_tip_height(BlockHeight::new(4));
             while !readiness.runtime_readiness().report().is_ready {
@@ -1651,7 +1654,15 @@ async fn node_behind_the_settled_tip_on_the_canonical_branch_waits_instead_of_pa
 
         assert!(while_behind.tip_unconfirmed);
         assert!(while_behind.reorg_window_exceeded.is_none());
+        assert_eq!(
+            while_behind.upstream_tip_regressed,
+            Some(zinder_proto::v1::ops::UpstreamTipRegressedDetail {
+                local_tip_height: 4,
+                observed_tip_height: behind_tip.value(),
+            })
+        );
         assert!(!after_catch_up.tip_unconfirmed);
+        assert!(after_catch_up.upstream_tip_regressed.is_none());
         assert_eq!(store.event_fence(), original_fence);
         assert_eq!(store.displaced_block_count()?, 0);
     }
@@ -5341,5 +5352,94 @@ async fn sustained_concurrent_reads_do_not_starve_at_tip_poll_or_shutdown()
     stop_reads.store(true, Ordering::Relaxed);
     drop(command_sender);
     let _ = tokio::time::timeout(Duration::from_secs(2), reader_task).await?;
+    Ok(())
+}
+
+/// Rewinding below the visible tip and then below settlement updates
+/// `observed_tip_height`, survives an intervening source outage, and clears
+/// once the node confirms the stored tip again.
+#[tokio::test]
+async fn rewind_below_tip_then_below_settlement_tracks_regression_survives_outage_and_recovers()
+-> Result<(), Box<dyn std::error::Error>> {
+    let activations = Arc::new(sample_regtest_upgrade_activations());
+    let original = parseable_multi_block_chain()?;
+    let source = RecordingParseableSource::new(
+        original.clone(),
+        checkpoints_for_parseable_chain(&original, &activations)?,
+        BlockHeight::new(4),
+    );
+    let temporary = tempdir()?;
+    let store = publish_parseable_store(
+        &source,
+        &original,
+        Arc::clone(&activations),
+        &temporary.path().join("canonical"),
+        2,
+        BlockHeight::new(2),
+    )
+    .await?;
+    source.set_tip_height(BlockHeight::new(3));
+    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+    let cancel = CancellationToken::new();
+    let (canonical, commands) = zinder_ingest::canonical_control_channel();
+    let follower = single_pass_follower(&source, &activations, &readiness, &cancel);
+    let observe = async {
+        let wait_regressed = |observed: u32| {
+            let readiness = readiness.clone();
+            async move {
+                while readiness.runtime_readiness().report().cause
+                    != (ReadinessCause::UpstreamTipRegressed {
+                        local_tip_height: 4,
+                        observed_tip_height: observed,
+                    })
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        };
+        wait_regressed(3).await;
+        assert_eq!(
+            readiness.runtime_readiness().report().target_height,
+            Some(3)
+        );
+        assert_eq!(
+            canonical.writer_status().await?.upstream_tip_regressed,
+            Some(zinder_proto::v1::ops::UpstreamTipRegressedDetail {
+                local_tip_height: 4,
+                observed_tip_height: 3,
+            })
+        );
+
+        source.set_tip_height(BlockHeight::new(2));
+        wait_regressed(2).await;
+        assert_eq!(
+            readiness.runtime_readiness().report().target_height,
+            Some(2)
+        );
+        assert_eq!(
+            canonical.writer_status().await?.upstream_tip_regressed,
+            Some(zinder_proto::v1::ops::UpstreamTipRegressedDetail {
+                local_tip_height: 4,
+                observed_tip_height: 2,
+            })
+        );
+
+        source.set_tip_height(BlockHeight::new(4));
+        while !readiness.runtime_readiness().report().is_ready {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let recovered = canonical.writer_status().await?;
+        assert!(!recovered.tip_unconfirmed);
+        assert_eq!(recovered.upstream_tip_regressed, None);
+        cancel.cancel();
+        Ok::<_, tonic::Status>(())
+    };
+    let (observed, store) = tokio::join!(
+        observe,
+        follow_canonical_tip_with_control(store, follower, commands),
+    );
+    observed?;
+    let store = store?;
+    assert_eq!(store.displaced_block_count()?, 0);
     Ok(())
 }

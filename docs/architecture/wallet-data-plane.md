@@ -340,7 +340,14 @@ Every native `ChainView`, every chain event, and every `Idle` step of `FollowBlo
 | `PARKED` | The writer stopped committing and needs an operator, as after a reorg deeper than its window or below an upgrade this build cannot decode. |
 | `UNKNOWN` | No writer observation, or one older than 20 seconds, twice the `Idle` interval. |
 
-Only `CURRENT` and `CATCHING_UP` carry the confirmed block. When conditions overlap, `PARKED` comes first, then `DISCONNECTED`, then `AWAITING_REPLACEMENT`. A node that only reports an old tip does not make the writer `CATCHING_UP`, because a quiet chain reports the same.
+Only `CURRENT` and `CATCHING_UP` carry the confirmed block. Ordinarily,
+`PARKED` takes precedence over `DISCONNECTED`, which takes precedence over
+`AWAITING_REPLACEMENT`. An old tip alone can mean a quiet chain.
+
+After a [tip regression](chain-ingestion.md#reorgs-and-the-reorg-window),
+the writer reports `AWAITING_REPLACEMENT` with the lower committed height.
+A subsequent node outage or upgrade hold cannot clear the refusal.
+A fork that would rewrite settled blocks takes precedence and parks the writer.
 
 Over `rocksdb` storage, the reader takes the attestation from the writer's ingest-control `WriterStatus`. A status without a usable attestation keeps the last one, which keeps aging, only while the writer reports the same schedule; a status with another revision or table makes the reader forget it. Over `postgres` storage, the writer publishes it to the `writer_freshness` table every second while it holds the writer lease, and the reader measures its age with the database clock, so the two hosts' clocks do not need to agree. The reader reuses one read of the table for 500 milliseconds and ages it from the moment it sent the query, so the database round trip always counts toward the age. It refreshes the read one request at a time, so a slower earlier read never replaces a later one. The reader counts an attestation only while its lease term is the current one, so a writer that takes the lease, including a release that publishes no attestation, never inherits its predecessor's. Clients decide whether to accept a stale tip from its freshness state.
 

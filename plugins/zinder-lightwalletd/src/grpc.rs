@@ -3971,6 +3971,15 @@ fn status_from_mempool_surface_error(error: MempoolSurfaceError) -> Status {
         MempoolSurfaceError::Unavailable { reason } => {
             RetryPushback::Backoff.apply(Status::unavailable(reason))
         }
+        MempoolSurfaceError::UpstreamTipRegressed {
+            local_tip_height,
+            observed_tip_height,
+        } => zinder_runtime::not_ready_status(
+            &zinder_runtime::ReadinessCause::UpstreamTipRegressed {
+                local_tip_height,
+                observed_tip_height,
+            },
+        ),
         MempoolSurfaceError::UnsupportedEncoding { reason } => zinder_proto::status_for_reason(
             zinder_proto::v1::ops::ErrorReason::UnsupportedWalletEncoding,
             reason,

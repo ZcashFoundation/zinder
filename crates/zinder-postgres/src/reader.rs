@@ -74,6 +74,10 @@ use crate::spent_outputs::{ReadRecord, ScriptChunkRead, chunk_at, read_complete_
 use crate::tree_state_verification::{
     ObservedVerification, read_checkpoint_rows_in_txn, verified_final_roots_blocking,
 };
+use crate::writer_freshness::{
+    ObservedTipRegression, PostgresWriterTipRegression, RawWriterFreshness,
+    decode_observed_tip_regression, read_raw_writer_freshness,
+};
 use crate::{
     PostgresSnapshotInvalidation, PostgresStoreError, verify_required_tables_present_in_txn,
 };
@@ -168,6 +172,10 @@ pub struct PostgresWriterFenceStatus {
     /// record that clears it, so an endpoint that has not replayed the clear
     /// cannot end it.
     pub reorg_window_exceeded: Option<PostgresWriterReorgHalt>,
+    /// The canonical writer's observation that the upstream node tip regressed
+    /// below the store's visible tip without a replacement branch, read
+    /// across lease terms from `writer_freshness`.
+    pub upstream_tip_regressed: Option<PostgresWriterTipRegression>,
 }
 
 /// The first block a PostgreSQL canonical writer's build cannot decode.
@@ -358,6 +366,8 @@ struct PostgresCanonicalShared {
     verification: parking_lot::Mutex<ObservedVerification>,
     /// Newest writer reorg halt record this reader has observed.
     reorg_halt: parking_lot::Mutex<ObservedReorgHalt>,
+    /// Newest writer tip regression observation this reader has seen.
+    tip_regression: parking_lot::Mutex<ObservedTipRegression>,
     /// The header admission this reader serves on, readmitted in every
     /// refresh's snapshot and replaced only after that snapshot is served.
     header_admission: parking_lot::Mutex<AdmittedSchema>,
@@ -502,6 +512,7 @@ impl PostgresCanonicalReader {
             })?,
             verification: parking_lot::Mutex::new(init.verification),
             reorg_halt: parking_lot::Mutex::new(init.reorg_halt),
+            tip_regression: parking_lot::Mutex::new(init.tip_regression),
             header_admission: parking_lot::Mutex::new(init.header_admission),
         });
         let snapshot = PostgresCanonicalSnapshot {
@@ -588,6 +599,11 @@ impl PostgresCanonicalReader {
             let mut newest = self.shared.reorg_halt.lock();
             *newest = newest.newer(state.reorg_halt);
             newest.reported_with(state.reorg_halt)
+        };
+        state.fence_status.upstream_tip_regressed = {
+            let mut newest = self.shared.tip_regression.lock();
+            *newest = newest.newer(state.tip_regression);
+            newest.reported_with(state.tip_regression)
         };
         if self.shared.require_raw_blobs && state.raw_blob_retention == RawBlobRetention::None {
             return Err(PostgresStoreError::admission(
@@ -3260,6 +3276,7 @@ struct AdmittedStoreState {
     fence_status: PostgresWriterFenceStatus,
     verification: ObservedVerification,
     reorg_halt: ObservedReorgHalt,
+    tip_regression: ObservedTipRegression,
     /// The header admission decided in the same snapshot.
     header_admission: AdmittedSchema,
 }
@@ -3460,6 +3477,7 @@ async fn read_admission_rows_in_txn(
         Option<PostgresWriterUpgradePark>,
         ObservedVerification,
         ObservedReorgHalt,
+        RawWriterFreshness,
     ),
     PostgresStoreError,
 > {
@@ -3467,14 +3485,22 @@ async fn read_admission_rows_in_txn(
         CatalogRead::Refresh(_, admission) => Some(admission.wal_lsn.as_str()),
         CatalogRead::Skip | CatalogRead::Open => None,
     };
-    let (row, fence, upgrade_park, verification, reorg_halt) = tokio::try_join!(
+    let (row, fence, upgrade_park, verification, reorg_halt, raw_freshness) = tokio::try_join!(
         read_admission_metadata(txn, schema, admission_lsn),
         read_writer_fence_row(txn, schema),
         read_writer_upgrade_park_row(txn, schema),
         crate::tree_state_verification::read_observed_verification(txn, schema),
         read_observed_reorg_halt(txn, schema),
+        read_raw_writer_freshness(txn, schema),
     )?;
-    Ok((row, fence, upgrade_park, verification, reorg_halt))
+    Ok((
+        row,
+        fence,
+        upgrade_park,
+        verification,
+        reorg_halt,
+        raw_freshness,
+    ))
 }
 
 /// Checks a refresh's admission row against the reader's admission.
@@ -3573,7 +3599,7 @@ fn admitted_state_body(
         Box::pin(async move {
             let admitted = admit_header_in_txn(&txn, &schema_owned, expected_network, header);
             let admitted = admitted.await?;
-            let (row, fence, upgrade_park, verification, reorg_halt) =
+            let (row, fence, upgrade_park, verification, reorg_halt, raw_freshness) =
                 read_admission_rows_in_txn(&txn, &schema_owned, &catalog_read).await?;
             if matches!(
                 check_refresh_admission_row(
@@ -3588,6 +3614,11 @@ fn admitted_state_body(
             }
             let mut decoded =
                 decode_admitted_metadata_row(&row, expected_network, expected_net_name)?;
+            let tip_regression = decode_observed_tip_regression(
+                raw_freshness,
+                decoded.epoch.id.value(),
+                decoded.epoch.visible_tip_height,
+            )?;
             if let Some(target_epoch_id) = target_epoch {
                 if !decoded.ready || target_epoch_id > decoded.epoch.id {
                     return Err(PostgresStoreError::StoreNotReady {
@@ -3613,7 +3644,7 @@ fn admitted_state_body(
             let mut state = build_admitted_store_state(
                 decoded,
                 fence,
-                (upgrade_park, verification, reorg_halt),
+                (upgrade_park, verification, reorg_halt, tip_regression),
                 (sealed_tip, admitted),
             );
             load_ready_catalog(
@@ -4211,10 +4242,11 @@ async fn read_writer_fence_row(
 fn build_admitted_store_state(
     meta: DecodedAdmittedMetadata,
     fence_tuple: (Option<String>, Option<u64>, bool, i64),
-    (upgrade_not_decodable, verification, reorg_halt): (
+    (upgrade_not_decodable, verification, reorg_halt, tip_regression): (
         Option<PostgresWriterUpgradePark>,
         ObservedVerification,
         ObservedReorgHalt,
+        ObservedTipRegression,
     ),
     (sealed_tip, header_admission): (i64, AdmittedSchema),
 ) -> AdmittedStoreState {
@@ -4252,9 +4284,11 @@ fn build_admitted_store_state(
             upgrade_not_decodable,
             canonical_store_damaged: verification.damage,
             reorg_window_exceeded: reorg_halt.halt,
+            upstream_tip_regressed: tip_regression.regression,
         },
         verification,
         reorg_halt,
+        tip_regression,
         header_admission,
     }
 }
@@ -6211,6 +6245,7 @@ mod tests {
                 None,
                 ObservedVerification::default(),
                 ObservedReorgHalt::default(),
+                ObservedTipRegression::default(),
             ),
             (8, baseline_admission()?),
         );

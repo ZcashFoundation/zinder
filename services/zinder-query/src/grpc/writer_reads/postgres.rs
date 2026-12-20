@@ -422,6 +422,15 @@ where
             ErrorReason::ChainEpochPinUnavailable,
             "the live mempool did not certify the visible tip within the read bound",
         ),
+        PostgresStoreError::UpstreamTipRegressed {
+            local_tip_height,
+            observed_tip_height,
+        } => zinder_runtime::not_ready_status(
+            &zinder_runtime::ReadinessCause::UpstreamTipRegressed {
+                local_tip_height: local_tip_height.value(),
+                observed_tip_height: observed_tip_height.value(),
+            },
+        ),
         PostgresStoreError::SnapshotCursorExpired => status_for_reason(
             ErrorReason::SnapshotPageCursorExpired,
             "mempool snapshot page cursor has expired",

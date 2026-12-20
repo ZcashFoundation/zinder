@@ -32,8 +32,12 @@ use zinder_core::{
 };
 use zinder_proto::{
     status_for_reason,
-    v1::{chain, ops::ErrorReason},
+    v1::{
+        chain,
+        ops::{self, ErrorReason},
+    },
 };
+use zinder_runtime::{ReadinessCause, not_ready_status};
 use zinder_source::{
     MempoolHydrationFailureReason, MempoolSource, MempoolSourceEvent, SourceError,
 };
@@ -316,6 +320,10 @@ pub struct LiveMempoolOwner {
     pinned_snapshots: Arc<ParkingMutex<PinnedSnapshotWalks>>,
     /// Set when an append or apply failure leaves durable/index coherence uncertain.
     durable_replay_required: Arc<AtomicBool>,
+    /// Canonical writer's active upstream tip regression signal, attached by
+    /// `run_live_mempool_owner`.
+    upstream_tip_regressed:
+        Arc<ParkingMutex<Option<watch::Receiver<Option<ops::UpstreamTipRegressedDetail>>>>>,
 }
 
 impl LiveMempoolOwner {
@@ -344,13 +352,34 @@ impl LiveMempoolOwner {
             staged_generation: Arc::new(ParkingMutex::new(Some(StagedMempoolGeneration::new()))),
             pinned_snapshots: Arc::new(ParkingMutex::new(PinnedSnapshotWalks::default())),
             durable_replay_required: Arc::new(AtomicBool::new(false)),
+            upstream_tip_regressed: Arc::new(ParkingMutex::new(None)),
         };
         record_mempool_lifecycle_status(&MempoolOwnerStatus::Hydrating);
         owner
     }
 
+    fn attach_upstream_tip_regression(
+        &self,
+        receiver: watch::Receiver<Option<ops::UpstreamTipRegressedDetail>>,
+    ) {
+        *self.upstream_tip_regressed.lock() = Some(receiver);
+    }
+
+    fn upstream_tip_regressed_status(&self) -> Option<Status> {
+        let detail = (*self.upstream_tip_regressed.lock().as_ref()?.borrow())?;
+        Some(not_ready_status(&ReadinessCause::upstream_tip_regressed(
+            detail,
+        )))
+    }
+
+    fn require_not_regressed(&self) -> Result<(), Status> {
+        self.upstream_tip_regressed_status().map_or(Ok(()), Err)
+    }
+
     /// Returns a durable/index consistency error while a source reseed is required.
     pub(crate) fn require_serving(&self) -> Result<(), Status> {
+        self.require_not_halted()?;
+        self.require_not_regressed()?;
         self.status.read().serving_anchor().map(|_| ())
     }
 
@@ -359,8 +388,18 @@ impl LiveMempoolOwner {
     pub(crate) fn live_tail_withdrawn(&self) -> impl Future<Output = Status> + '_ {
         let mut changes = self.status_changes.subscribe();
         let initial_withdrawals = *changes.borrow_and_update();
+        let mut regression_rx = self.upstream_tip_regressed.lock().clone();
         async move {
             loop {
+                if let Err(halted) = self.require_not_halted() {
+                    return halted;
+                }
+                if let Some(detail) = regression_rx
+                    .as_mut()
+                    .and_then(|rx| *rx.borrow_and_update())
+                {
+                    return not_ready_status(&ReadinessCause::upstream_tip_regressed(detail));
+                }
                 // Observe withdrawal count before cloning status so any status
                 // transition published after the read marks `changes` dirty.
                 let observed_withdrawals = *changes.borrow_and_update();
@@ -383,6 +422,11 @@ impl LiveMempoolOwner {
                                     break;
                                 }
                             }
+                            reg_update = wait_regression_changed(regression_rx.as_mut()) => {
+                                if reg_update.is_err() {
+                                    break;
+                                }
+                            }
                             () = endpoint.deactivated() => break,
                             () = tokio::time::sleep_until(deadline) => {},
                         }
@@ -398,6 +442,11 @@ impl LiveMempoolOwner {
                                     break;
                                 }
                             }
+                            reg_update = wait_regression_changed(regression_rx.as_mut()) => {
+                                if reg_update.is_err() {
+                                    break;
+                                }
+                            }
                             () = endpoint.deactivated() => break,
                         }
                     }
@@ -405,12 +454,15 @@ impl LiveMempoolOwner {
                     MempoolOwnerStatus::Hydrating | MempoolOwnerStatus::RebuildRequired => break,
                 }
             }
-            self.require_not_halted().err().unwrap_or_else(|| {
-                status_for_reason(
-                    ErrorReason::NodeUnavailable,
-                    "live mempool observation was withdrawn",
-                )
-            })
+            self.require_not_halted()
+                .and_then(|()| self.require_not_regressed())
+                .err()
+                .unwrap_or_else(|| {
+                    status_for_reason(
+                        ErrorReason::NodeUnavailable,
+                        "live mempool observation was withdrawn",
+                    )
+                })
         }
     }
 
@@ -432,6 +484,8 @@ impl LiveMempoolOwner {
         &self,
         chain_epoch: ChainEpoch,
     ) -> Result<(BlockId, UnixTimestampMillis), Status> {
+        self.require_not_halted()?;
+        self.require_not_regressed()?;
         let (source_tip, snapshot_certified_at) = self.status.read().serving_anchor()?;
         let visible_tip =
             BlockId::new(chain_epoch.visible_tip_height, chain_epoch.visible_tip_hash);
@@ -1278,6 +1332,7 @@ pub async fn run_live_mempool_owner(
     mempool_ready_signal: MempoolReadySignal,
     cancel: CancellationToken,
 ) {
+    owner.attach_upstream_tip_regression(mempool_ready_signal.upstream_tip_regressed_receiver());
     let halt = tokio::select! {
         () = follow_mempool_source(source, &canonical, &owner, &mempool_ready_signal, &cancel) => {
             return;
@@ -1296,6 +1351,15 @@ pub async fn run_live_mempool_owner(
     // The task stays alive so its supervisor does not mistake the halt for
     // an unexpected exit and replace the typed halt with a restart.
     cancel.cancelled().await;
+}
+
+async fn wait_regression_changed(
+    receiver: Option<&mut watch::Receiver<Option<ops::UpstreamTipRegressedDetail>>>,
+) -> Result<(), watch::error::RecvError> {
+    match receiver {
+        Some(receiver) => receiver.changed().await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn follow_mempool_source(
@@ -5388,6 +5452,79 @@ mod tests {
             "ordinary source disconnects must preserve the coherent index without replaying retained history"
         );
 
+        cancel.cancel();
+        owner_task.await?;
+        command_task.abort();
+        let _ = command_task.await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_mempool_refuses_reads_ends_open_stream_and_recovers_on_tip_regression()
+    -> Result<(), Box<dyn Error>> {
+        let temporary = tempfile::TempDir::new()?;
+        let mut store = published_fixture_store(&temporary.path().join("canonical"))?;
+        let (canonical, mut commands) = canonical_control_channel();
+        let command_task = tokio::spawn(async move {
+            while let Some(command) = commands.recv().await {
+                let _ = apply_canonical_control_command(&mut store, command);
+            }
+        });
+        let serving_tip = fixture_source_tip();
+        let (source, source_control) = MockMempoolSource::streaming();
+        let owner = LiveMempoolOwner::default();
+        let (ready_signal, ready_gate) = mempool_ready_channel();
+        let cancel = CancellationToken::new();
+        let owner_task = tokio::spawn(run_live_mempool_owner(
+            Arc::new(source),
+            canonical.clone(),
+            owner.clone(),
+            ready_signal,
+            cancel.clone(),
+        ));
+        wait_for_source_open(&source_control, 1).await?;
+        source_control.push_added(source_entry(0x52)?)?;
+        source_control.complete_initial_snapshot(serving_tip)?;
+        wait_for_serving(&owner, true).await?;
+
+        let regression = zinder_proto::v1::ops::UpstreamTipRegressedDetail {
+            local_tip_height: 255,
+            observed_tip_height: 252,
+        };
+        let mut withdrawn = std::pin::pin!(owner.live_tail_withdrawn());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), withdrawn.as_mut())
+                .await
+                .is_err()
+        );
+
+        ready_gate.set_upstream_tip_regressed(Some(regression));
+        let stream_end = tokio::time::timeout(Duration::from_secs(2), withdrawn).await?;
+        assert_eq!(stream_end.code(), Code::Unavailable);
+        assert_eq!(
+            zinder_proto::wire::upstream_tip_regressed_refusal(&stream_end),
+            Some(regression)
+        );
+        let unary_err = owner
+            .require_serving()
+            .err()
+            .ok_or("require_serving admitted traffic during regression")?;
+        assert_eq!(
+            zinder_proto::wire::upstream_tip_regressed_refusal(&unary_err),
+            Some(regression)
+        );
+        let snapshot_err = owner
+            .snapshot_page_at_canonical_tip(&canonical, 1, Vec::new())
+            .await
+            .err()
+            .ok_or("snapshot_page admitted traffic during regression")?;
+        assert_eq!(
+            zinder_proto::wire::upstream_tip_regressed_refusal(&snapshot_err),
+            Some(regression)
+        );
+
+        ready_gate.set_upstream_tip_regressed(None);
+        owner.require_serving()?;
         cancel.cancel();
         owner_task.await?;
         command_task.abort();

@@ -93,6 +93,14 @@ pub struct WriterStatusResponse {
     /// them apart. A reader treats anything but 32 bytes as a mismatch.
     #[prost(bytes = "vec", tag = "12")]
     pub network_upgrade_schedule_fingerprint: ::prost::alloc::vec::Vec<u8>,
+    /// Set while the canonical writer observed the upstream node's tip below its
+    /// stored visible tip, or confirmed on its canonical branch at or below its
+    /// settled tip, with no replacement branch. Carries the same payload
+    /// `ReadinessReport` surfaces under `cause=upstream_tip_regressed`.
+    #[prost(message, optional, tag = "13")]
+    pub upstream_tip_regressed: ::core::option::Option<
+        super::ops::UpstreamTipRegressedDetail,
+    >,
 }
 /// Private point lookup for one transaction in the writer's live mempool
 /// index. Transaction ids use canonical RPC byte order.
@@ -181,6 +189,16 @@ pub struct CanonicalWriterStatusResponse {
     #[prost(message, optional, tag = "8")]
     pub upgrade_not_decodable: ::core::option::Option<
         super::ops::UpgradeNotDecodableDetail,
+    >,
+    /// Set while the canonical writer observed the upstream node's tip below its
+    /// stored visible tip, or confirmed on its canonical branch at or below its
+    /// settled tip, with no replacement branch. `fence` stays the writer's
+    /// persisted fence and `tip_unconfirmed` is true, so wallet-serving readers
+    /// must refuse traffic with this typed cause instead of serving disconnected
+    /// blocks. Writers that predate this field never set it.
+    #[prost(message, optional, tag = "9")]
+    pub upstream_tip_regressed: ::core::option::Option<
+        super::ops::UpstreamTipRegressedDetail,
     >,
 }
 /// One node-advertised network-upgrade activation in an admitted schedule.

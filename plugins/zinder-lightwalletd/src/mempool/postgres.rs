@@ -196,6 +196,13 @@ fn map_pg_mempool_error(error: &PostgresStoreError) -> MempoolSurfaceError {
         PostgresStoreError::EventCursorInvalid { .. } => MempoolSurfaceError::CursorInvalid,
         PostgresStoreError::EventCursorExpired { .. }
         | PostgresStoreError::SnapshotCursorExpired => MempoolSurfaceError::CursorExpired,
+        PostgresStoreError::UpstreamTipRegressed {
+            local_tip_height,
+            observed_tip_height,
+        } => MempoolSurfaceError::UpstreamTipRegressed {
+            local_tip_height: local_tip_height.value(),
+            observed_tip_height: observed_tip_height.value(),
+        },
         _ => MempoolSurfaceError::Unavailable {
             reason: error.to_string(),
         },

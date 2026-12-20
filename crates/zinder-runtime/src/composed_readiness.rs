@@ -23,7 +23,7 @@ use tonic_types::StatusExt as _;
 use zinder_proto::{
     ZINDER_ERROR_DOMAIN,
     v1::ops::{ErrorReason, UpgradeNotDecodableDetail},
-    wire::{READINESS_CAUSE_KEY, upgrade_not_decodable_refusal},
+    wire::{READINESS_CAUSE_KEY, upgrade_not_decodable_refusal, upstream_tip_regressed_refusal},
 };
 
 use crate::readiness::{Readiness, ReadinessCause, ReadinessDependency, ReadinessState};
@@ -501,8 +501,10 @@ fn project(composition: &Composition) -> ReadinessState {
             .map(|(_, cause)| cause.clone())
     };
     if let Some(cause) = overriding_cause {
+        projected.target_height = cause
+            .upstream_tip_regressed_detail()
+            .map(|detail| detail.observed_tip_height);
         projected.cause = cause;
-        projected.target_height = None;
     } else if let Some(park) = composition.writer_upgrade_park
         && projected.cause.permits_traffic()
     {
@@ -576,6 +578,11 @@ pub async fn follow_wallet_upgrade_hold<Probe, Answer>(
                         ReadinessInput::WalletQueryTip,
                         ReadinessCause::Ready,
                         Some(park),
+                    );
+                } else if let Some(regression) = upstream_tip_regressed_refusal(&status) {
+                    readiness.publish_input(
+                        ReadinessInput::WalletQueryTip,
+                        ReadinessCause::upstream_tip_regressed(regression),
                     );
                 } else if refuses_with_unconfirmed_tip(&status) {
                     readiness.publish_input(
@@ -1548,5 +1555,47 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn follow_wallet_upgrade_hold_propagates_upstream_tip_regressed_and_target() {
+        let regression = zinder_proto::v1::ops::UpstreamTipRegressedDetail {
+            local_tip_height: 255,
+            observed_tip_height: 252,
+        };
+        let runtime = Readiness::default();
+        let composed = ComposedReadiness::new(runtime.clone(), &[]);
+        composed.publish_admission(ReadinessState::ready(Some(255)));
+        let answers = Arc::new(Mutex::new(vec![
+            Ok(()),
+            Err(crate::not_ready_status(
+                &ReadinessCause::upstream_tip_regressed(regression),
+            )),
+        ]));
+        let stopping = CancellationToken::new();
+        let follower = tokio::spawn(follow_wallet_upgrade_hold(
+            composed.clone(),
+            WALLET_UPGRADE_HOLD_POLL_INTERVAL,
+            stopping.clone(),
+            move || {
+                let answer = answers.lock().pop().unwrap_or(Ok(()));
+                async move { answer }
+            },
+        ));
+        tokio::task::yield_now().await;
+        let report = runtime.report();
+        assert!(!report.is_ready);
+        assert_eq!(
+            report.cause,
+            ReadinessCause::upstream_tip_regressed(regression)
+        );
+        assert_eq!(report.target_height, Some(252));
+
+        tokio::time::sleep(WALLET_UPGRADE_HOLD_POLL_INTERVAL).await;
+        tokio::task::yield_now().await;
+        assert!(runtime.report().is_ready);
+        assert_eq!(runtime.report().cause, ReadinessCause::Ready);
+        stopping.cancel();
+        assert!(follower.await.is_ok());
     }
 }

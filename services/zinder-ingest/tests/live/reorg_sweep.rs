@@ -212,6 +212,140 @@ async fn observe_reorg(
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "live test; see CLAUDE.md §Live Node Tests"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one live proof keeps Zebra invalidation without replacement, typed writer status, and reconsideration recovery together"
+)]
+async fn canonical_writer_reports_upstream_tip_regression_without_replacement_and_recovers()
+-> Result<()> {
+    let _guard = init();
+    let Some(env) = require_live_for(&[Network::ZcashRegtest])? else {
+        return Ok(());
+    };
+    let source = zebra_source_for_live_env(&env)?;
+    let activations = fetch_live_network_upgrade_activations(&env).await?;
+    let checkpoint_height = fetch_live_tip_height(&env).await?;
+    regtest_generate_blocks(&env, REORG_DEPTH.saturating_add(2)).await?;
+    let pre_reorg_tip = BlockHeight::new(checkpoint_height.value().saturating_add(REORG_DEPTH + 2));
+
+    let temporary = tempfile::tempdir()?;
+    let cancel = CancellationToken::new();
+    let readiness = Readiness::default();
+    let writer_readiness = ComposedReadiness::new(readiness.clone(), &[]);
+    let writer_config = CanonicalWriterConfig {
+        storage_path: temporary.path().join("canonical"),
+        resource_budget: RocksDbResourceBudget::for_local_tests(),
+        construction: CanonicalConstructionConfig {
+            request_timeout: env.target.request_timeout,
+            pipeline_limits: CanonicalPipelineLimits::resolve(
+                None,
+                NonZeroU32::new(2).ok_or_else(|| eyre!("invalid test core count"))?,
+                env.target.max_response_bytes,
+            ),
+            network_upgrade_activations: Arc::clone(&activations),
+        },
+        checkpoint_height: Some(checkpoint_height),
+        raw_blob_retention: zinder_store::RawBlobRetention::None,
+        light_client_proofs: false,
+        reorg_window_blocks: REORG_WINDOW_BLOCKS,
+        tree_state_checkpoint_selection: None,
+        follow: CanonicalFollowConfig {
+            request_timeout: env.target.request_timeout,
+            poll_interval: TIP_FOLLOW_POLL_INTERVAL,
+            lag_threshold_blocks: 1,
+            target_height: None,
+            event_retention_window: None,
+            event_retention_check_interval: Duration::from_secs(1),
+            mempool_ready_gate: None,
+            max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
+            node_failover: None,
+            retained_history_check_interval: None,
+            source_tip_wake: None,
+        },
+    };
+    let (canonical, commands) = canonical_control_channel();
+    let writer = tokio::spawn({
+        let writer_source = source.clone();
+        let writer_activations = Arc::clone(&activations);
+        let writer_readiness = writer_readiness.clone();
+        let writer_cancel = cancel.clone();
+        async move {
+            run_canonical_writer_with_control(
+                &writer_source,
+                writer_activations,
+                writer_config,
+                &writer_readiness,
+                &writer_cancel,
+                Some(commands),
+            )
+            .await
+        }
+    });
+    wait_for_writer(&canonical).await?;
+    tokio::time::timeout(OBSERVE_TIMEOUT, async {
+        while readiness.report().current_height < Some(pre_reorg_tip.value()) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await?;
+
+    let invalidated_height = pre_reorg_tip.value().saturating_sub(REORG_DEPTH - 1);
+    let invalidated_hash = rpc_block_hash_at_height(&env, invalidated_height).await?;
+    let expected_observed = invalidated_height.saturating_sub(1);
+    rpc_invalidate_block(&env, &invalidated_hash).await?;
+    let outcome = async {
+        tokio::time::timeout(OBSERVE_TIMEOUT, async {
+            loop {
+                let report = readiness.report();
+                if report.cause
+                    == (zinder_runtime::ReadinessCause::UpstreamTipRegressed {
+                        local_tip_height: pre_reorg_tip.value(),
+                        observed_tip_height: expected_observed,
+                    })
+                {
+                    assert_eq!(report.target_height, Some(expected_observed));
+                    let status = canonical.writer_status().await?;
+                    assert!(status.tip_unconfirmed);
+                    assert_eq!(
+                        status.upstream_tip_regressed,
+                        Some(zinder_proto::v1::ops::UpstreamTipRegressedDetail {
+                            local_tip_height: pre_reorg_tip.value(),
+                            observed_tip_height: expected_observed,
+                        })
+                    );
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            eyre::Ok(())
+        })
+        .await??;
+        rpc_reconsider_block(&env, &invalidated_hash).await?;
+        tokio::time::timeout(OBSERVE_TIMEOUT, async {
+            loop {
+                let status = canonical.writer_status().await?;
+                if readiness.report().is_ready
+                    && !status.tip_unconfirmed
+                    && status.upstream_tip_regressed.is_none()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            eyre::Ok(())
+        })
+        .await??;
+        eyre::Ok(())
+    }
+    .await;
+    let _ = rpc_reconsider_block(&env, &invalidated_hash).await;
+    cancel.cancel();
+    writer.await??;
+    outcome
+}
+
 async fn wait_for_visible_height(
     events: &mut tonic::Streaming<ChainEventEnvelope>,
     target: BlockHeight,

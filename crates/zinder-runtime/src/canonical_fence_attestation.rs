@@ -541,6 +541,11 @@ impl WriterAttestation {
             self.remembered_halt = Some(damage.clone());
             return Some(damage);
         }
+        if let Some(regression) = status.upstream_tip_regressed {
+            return Some(self.remembered_halt.clone().unwrap_or_else(|| {
+                ReadinessState::upstream_tip_regressed(regression, visible_height)
+            }));
+        }
         if status.tip_unconfirmed {
             return Some(self.remembered_halt.clone().unwrap_or_else(|| {
                 refusing(ReadinessCause::CanonicalTipUnconfirmed, visible_height)
@@ -2150,5 +2155,59 @@ mod tests {
         assert_eq!(attestation.stale_allowance(), None);
         attestation.attest();
         assert_eq!(attestation.stale_allowance(), None);
+    }
+
+    #[test]
+    fn upstream_tip_regression_ranks_below_halt_and_damage_and_above_unconfirmed_tip() {
+        let first = zinder_proto::v1::ops::UpstreamTipRegressedDetail {
+            local_tip_height: 255,
+            observed_tip_height: 252,
+        };
+        let lower = zinder_proto::v1::ops::UpstreamTipRegressedDetail {
+            local_tip_height: 255,
+            observed_tip_height: 249,
+        };
+        let mut attestation = WriterAttestation::new(NETWORK, Duration::from_mins(1));
+        attestation.attest();
+        let regressed = CanonicalWriterStatusResponse {
+            tip_unconfirmed: true,
+            upstream_tip_regressed: Some(first),
+            ..following_writer_status()
+        };
+        let observed = attestation.observe(&regressed, Some(255));
+        assert_eq!(
+            observed
+                .as_ref()
+                .map(|state| (&state.cause, state.target_height)),
+            Some((&ReadinessCause::upstream_tip_regressed(first), Some(252)))
+        );
+        assert_eq!(attestation.stale_allowance(), None);
+
+        let deeper = CanonicalWriterStatusResponse {
+            upstream_tip_regressed: Some(lower),
+            ..regressed
+        };
+        let observed_lower = attestation.observe(&deeper, Some(255));
+        assert_eq!(
+            observed_lower
+                .as_ref()
+                .map(|state| (&state.cause, state.target_height)),
+            Some((&ReadinessCause::upstream_tip_regressed(lower), Some(249)))
+        );
+
+        let halted = CanonicalWriterStatusResponse {
+            reorg_window_exceeded: Some(ReorgWindowExceededDetail {
+                depth: 5,
+                configured: 4,
+                covered: Some(4),
+            }),
+            ..deeper
+        };
+        assert!(matches!(
+            attestation
+                .observe(&halted, Some(255))
+                .map(|state| state.cause),
+            Some(ReadinessCause::ReorgWindowExceeded { .. })
+        ));
     }
 }
