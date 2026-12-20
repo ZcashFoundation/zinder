@@ -148,6 +148,7 @@ async fn a_live_block_below_settled_blocks_leaves_their_sections_readable() -> R
             )
             .await?;
     }
+    writer.flush_background_sealer().await?;
     assert_eq!(writer.sealed_tip_height(), BlockHeight::new(224));
     execute(
         &env,
