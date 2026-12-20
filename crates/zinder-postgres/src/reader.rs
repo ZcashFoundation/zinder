@@ -7089,6 +7089,7 @@ mod pin_policy_tests {
             }),
             verification: parking_lot::Mutex::new(ObservedVerification::default()),
             reorg_halt: parking_lot::Mutex::new(ObservedReorgHalt::default()),
+            tip_regression: parking_lot::Mutex::new(ObservedTipRegression::default()),
             header_admission: parking_lot::Mutex::new(header_admission),
         });
         let predecessor = CommitmentTreeCheckpoint::new(

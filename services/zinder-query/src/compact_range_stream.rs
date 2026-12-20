@@ -89,6 +89,7 @@ pub(crate) struct CompactRangeRead {
     range: BlockHeightRange,
     order: HeightOrder,
     max_bytes: usize,
+    use_current_snapshot: bool,
 }
 
 impl CompactRangeRead {
@@ -97,6 +98,14 @@ impl CompactRangeRead {
             range,
             order,
             max_bytes,
+            use_current_snapshot: false,
+        }
+    }
+
+    const fn with_current_snapshot(self, use_current_snapshot: bool) -> Self {
+        Self {
+            use_current_snapshot,
+            ..self
         }
     }
 
@@ -295,9 +304,12 @@ where
             async move {
                 let _stream_slot = first_read_slot;
                 let pin = serving_read::SlotPin::new(&first_pair_slot, at_epoch_id);
+                let unpinned_opening =
+                    matches!(binding, RangeBinding::OpeningView) && at_epoch_id.is_none();
                 serving_read::read_at(pin, move |pair| async move {
                     let chain_epoch = WalletServingQuery::<()>::chain_epoch(&pair, at_epoch_id)?;
-                    let page = read_page(Arc::clone(&pair), first).await?;
+                    let first_read = first.with_current_snapshot(unpinned_opening);
+                    let page = read_page(Arc::clone(&pair), first_read).await?;
                     let opened = match binding {
                         RangeBinding::PinnedPair(_) => Opened::Pair(pair),
                         RangeBinding::OpeningView => Opened::View(
@@ -334,6 +346,7 @@ where
                         Continuation {
                             slot,
                             opening,
+                            unpinned: at_epoch_id.is_none(),
                             read_page,
                         }
                         .drive(first, page, blocks)
@@ -426,6 +439,7 @@ async fn fail_revoked_pair<Block>(
 struct Continuation<Read> {
     slot: WalletServingPairSlot,
     opening: OpeningView,
+    unpinned: bool,
     read_page: Read,
 }
 
@@ -471,6 +485,7 @@ impl<Read> Continuation<Read> {
         PageFuture: Future<Output = Result<CompactRangePage<Block>, QueryError>> + Send,
     {
         let (read, part) = remaining.first_part(self.opening.settled_tip());
+        let read = read.with_current_snapshot(self.unpinned && part == RangePart::Settled);
         let opening = self.opening.clone();
         let read_page = self.read_page;
         let pair = self.slot.capture_ephemeral();
@@ -502,11 +517,17 @@ pub(crate) async fn read_blocks(
     pair: Arc<WalletServingReadPair>,
     read: CompactRangeRead,
 ) -> Result<CompactRangePage<CompactBlock>, QueryError> {
-    let mut blocks = pair
-        .canonical()
-        .compact_blocks_in_range_up_to(read.range, read.order, read.max_bytes)
-        .await
-        .map_err(QueryError::canonical_read)?;
+    let mut blocks = if read.use_current_snapshot {
+        pair.canonical()
+            .compact_blocks_in_range_up_to_current(read.range, read.order, read.max_bytes)
+            .await
+            .map_err(QueryError::canonical_read)?
+    } else {
+        pair.canonical()
+            .compact_blocks_in_range_up_to(read.range, read.order, read.max_bytes)
+            .await
+            .map_err(QueryError::canonical_read)?
+    };
     if read.order == HeightOrder::Descending {
         blocks.reverse();
     }
@@ -534,23 +555,27 @@ pub(crate) async fn read_nullifiers(
     read: CompactRangeRead,
     selection: ShieldedProjectionSelection,
 ) -> Result<CompactRangePage<CompactBlockNullifiers>, QueryError> {
-    let encoded = pair
-        .canonical()
-        .encoded_compact_block_range_up_to(
-            EncodedCompactBlockRangeRequest {
-                range: read.range,
-                order: read.order,
-                selection,
-                output: EncodedCompactBlockOutput::Blocks,
-                max_bytes: read.max_bytes,
-                enforce_wire_fee_limit: false,
-                include_transparent: false,
-                include_pq_transparent: false,
-            },
-            None,
-        )
-        .await
-        .map_err(QueryError::canonical_read)?;
+    let request = EncodedCompactBlockRangeRequest {
+        range: read.range,
+        order: read.order,
+        selection,
+        output: EncodedCompactBlockOutput::Blocks,
+        max_bytes: read.max_bytes,
+        enforce_wire_fee_limit: false,
+        include_transparent: false,
+        include_pq_transparent: false,
+    };
+    let encoded = if read.use_current_snapshot {
+        pair.canonical()
+            .encoded_compact_block_range_up_to_current(request, None)
+            .await
+            .map_err(QueryError::canonical_read)?
+    } else {
+        pair.canonical()
+            .encoded_compact_block_range_up_to(request, None)
+            .await
+            .map_err(QueryError::canonical_read)?
+    };
     let Some(encoded) = encoded else {
         let page = read_blocks(pair, read).await?;
         return Ok(CompactRangePage {

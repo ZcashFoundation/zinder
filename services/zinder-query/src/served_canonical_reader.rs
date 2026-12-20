@@ -378,12 +378,37 @@ impl CanonicalReader for ServedCanonicalReader {
         delegate_served_reader!(self, compact_blocks_in_range_up_to(range, order, max_bytes)).await
     }
 
+    async fn compact_blocks_in_range_up_to_current(
+        &self,
+        range: BlockHeightRange,
+        order: HeightOrder,
+        max_bytes: usize,
+    ) -> Result<Vec<CompactBlock>, StorageReadError> {
+        delegate_served_reader!(
+            self,
+            compact_blocks_in_range_up_to_current(range, order, max_bytes)
+        )
+        .await
+    }
+
     async fn encoded_compact_block_range_up_to(
         &self,
         request: EncodedCompactBlockRangeRequest,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Option<EncodedCompactBlockRange>, StorageReadError> {
         delegate_served_reader!(self, encoded_compact_block_range_up_to(request, cancel)).await
+    }
+
+    async fn encoded_compact_block_range_up_to_current(
+        &self,
+        request: EncodedCompactBlockRangeRequest,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Option<EncodedCompactBlockRange>, StorageReadError> {
+        delegate_served_reader!(
+            self,
+            encoded_compact_block_range_up_to_current(request, cancel)
+        )
+        .await
     }
 
     fn try_read_cached_encoded_compact_block_range(
