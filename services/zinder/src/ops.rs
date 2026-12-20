@@ -24,8 +24,17 @@ use zinder_runtime::{
     BUILD_GIT_COMMIT, HttpListenerLimits, MetricsHandle, MetricsInstallError, OpsServer, OpsStatus,
     ServedChainStatus, install_metrics_recorder, serve_http,
 };
+use zinder_segments::SETTLED_SHIELDED_SEGMENT_MAGIC;
+use zinder_store::CANONICAL_STORE_SCHEMA_VERSION;
+use zinder_wallet_rocksdb::WALLET_ROCKSDB_SCHEMA_VERSION;
 
-use crate::roles::ServiceRole;
+use crate::{cli::BUILD_GIT_SHA, roles::ServiceRole};
+
+const SHIELDED_SEGMENT_MAGIC_LABEL: &str = match std::str::from_utf8(SETTLED_SHIELDED_SEGMENT_MAGIC)
+{
+    Ok(magic) => magic,
+    Err(_) => "invalid",
+};
 
 const OPS_MAX_REQUEST_BODY_BYTES: usize = 4 * 1024;
 const OPS_MAX_CONNECTIONS: usize = 64;
@@ -512,11 +521,17 @@ async fn handle_readyz(
 async fn handle_metrics(State(state): State<SupervisorHttpState>) -> (StatusCode, String) {
     let summary = state.shared.ready_summary();
     let ready_gauge = if summary.status == "ready" { 1.0 } else { 0.0 };
+    let canonical_schema_version = CANONICAL_STORE_SCHEMA_VERSION.to_string();
+    let wallet_schema_version = WALLET_ROCKSDB_SCHEMA_VERSION.to_string();
     metrics::gauge!(
         "zinder_build_info",
         "service" => "zinder",
         "version" => env!("CARGO_PKG_VERSION"),
         "git_commit" => BUILD_GIT_COMMIT,
+        "git_sha" => BUILD_GIT_SHA,
+        "canonical_schema_version" => canonical_schema_version,
+        "wallet_schema_version" => wallet_schema_version,
+        "shielded_segment_magic" => SHIELDED_SEGMENT_MAGIC_LABEL,
         "network" => summary.network
     )
     .set(1.0);

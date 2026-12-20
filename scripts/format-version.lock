@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "fingerprint_sha256": "9c090fd3adc06231d84ad8748208ae2bfe5d9816097d498db5fa606cc8b63d1e",
+  "constants": {
+    "crates/zinder-postgres/src/schema.rs::CANONICAL_SCHEMA_FORMAT_VERSION": "1",
+    "crates/zinder-postgres/src/wallet_schema.rs::WALLET_SCHEMA_FORMAT_VERSION": "if cfg!(zinder_migration_rehearsal) { 2 } else { 1 }",
+    "crates/zinder-postgres/src/wallet_schema.rs::WALLET_SCHEMA_FORMAT_VERSION_U16": "if cfg!(zinder_migration_rehearsal) { 2 } else { WALLET_PROJECTION_SCHEMA_VERSION }",
+    "crates/zinder-segments/src/catalog/codec.rs::CATALOG_BINARY_MAGIC": "b\"ZNDRCAT1\"",
+    "crates/zinder-segments/src/catalog/mod.rs::SEGMENT_CATALOG_BINARY_FORMAT_VERSION": "1",
+    "crates/zinder-segments/src/catalog/mod.rs::SEGMENT_CATALOG_SCHEMA_VERSION": "1",
+    "crates/zinder-segments/src/raw_block/mod.rs::SETTLED_RAW_BLOCK_SEGMENT_MAGIC": "b\"ZSBLKB01\"",
+    "crates/zinder-segments/src/shielded/mod.rs::SETTLED_SHIELDED_SEGMENT_MAGIC": "b\"ZSHRNG01\"",
+    "crates/zinder-segments/src/supplement/mod.rs::SETTLED_SUPPLEMENT_SEGMENT_MAGIC": "b\"ZSTSUP01\"",
+    "crates/zinder-store/src/canonical_store/construction_manifest.rs::CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION": "1",
+    "crates/zinder-store/src/canonical_store/mod.rs::CANONICAL_STORE_SCHEMA_VERSION": "1",
+    "crates/zinder-store/src/canonical_store/mod.rs::CURRENT_ARTIFACT_SCHEMA_VERSION": "ArtifactSchemaVersion::new(1)",
+    "crates/zinder-store/src/schema_admission/header.rs::STORE_HEADER_MAGIC": "*b\"ZNDRSH01\"",
+    "crates/zinder-wallet-projection/src/lib.rs::WALLET_PROJECTION_SCHEMA_VERSION": "1",
+    "crates/zinder-wallet-projection/src/lib.rs::WALLET_PROJECTION_VALUE_ENCODING_VERSION": "1",
+    "crates/zinder-wallet-rocksdb/src/store.rs::WALLET_ROCKSDB_SCHEMA_VERSION": "WALLET_PROJECTION_SCHEMA_VERSION",
+    "services/zinder-wallet-projector/src/recovery_archive.rs::RECOVERY_ARCHIVE_FORMAT_VERSION": "1",
+    "services/zinder-wallet-projector/src/state_bundle.rs::STATE_BUNDLE_FORMAT_VERSION": "1"
+  }
+}
