@@ -312,8 +312,7 @@ fn verify_tree_state_checkpoints(
         .map_err(|source| interrupted(&verification, source))?;
     let header_family = column_family(db, BLOCK_HEADER_COLUMN_FAMILY)
         .map_err(|source| interrupted(&verification, source))?;
-    let mut checkpoint_read_options = ReadOptions::default();
-    checkpoint_read_options.set_verify_checksums(true);
+    let mut checkpoint_read_options = super::uncached_read_options();
     // A scan of heights through the settled tip ends where a scan from the
     // height above it starts, so it never reads an entry above settlement,
     // a key that extends the settled tip's key included.
@@ -406,8 +405,7 @@ fn verify_checkpoint_batch(
         .filter(|(height, _)| *height != predecessor.block_id.height)
         .map(|(height, _)| encode_block_position(*height))
         .collect();
-    let mut options = ReadOptions::default();
-    options.set_verify_checksums(true);
+    let options = super::uncached_read_options();
     let mut headers = store
         .serving_open()
         .db

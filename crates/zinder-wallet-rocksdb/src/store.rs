@@ -1,10 +1,11 @@
 //! Exact `RocksDB` wallet layout, admission, and reads.
 
+use lru::LruCache;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     fs,
     mem::size_of,
-    num::{NonZeroU16, NonZeroU32, NonZeroU64},
+    num::{NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize},
     ops::Range,
     path::Path,
     sync::{
@@ -24,7 +25,7 @@ use rust_rocksdb::{
 use zinder_canonical_facts::ValidatedCanonicalBlockReplay;
 use zinder_core::{
     BlockHash, BlockHeight, BlockHeightRange, BlockId, Network, TransparentLockHash,
-    TransparentOutPoint,
+    TransparentOutPoint, TransparentOutpointSpendStatus,
 };
 use zinder_store::{
     BoundedRocksDbOpen, CanonicalEventFence, CanonicalRetainedEvent, CanonicalStoreError,
@@ -272,17 +273,10 @@ impl BlockHashChunk {
     }
 }
 
-#[derive(Debug, Default)]
-struct BlockHashChunkCacheState {
-    chunks: HashMap<u32, Box<BlockHashChunk>>,
-    fifo: VecDeque<u32>,
-}
-
-/// Bounded FIFO-evicting chunk cache of `block_hash_by_height` rows.
+/// Bounded LRU-evicting chunk cache of `block_hash_by_height` rows.
 #[derive(Debug)]
 pub(crate) struct BlockHashChunkCache {
-    max_chunks: usize,
-    state: parking_lot::RwLock<BlockHashChunkCacheState>,
+    state: parking_lot::Mutex<LruCache<u32, Box<BlockHashChunk>>>,
 }
 
 impl BlockHashChunkCache {
@@ -291,63 +285,43 @@ impl BlockHashChunkCache {
         let cache_capacity = bounded_open.block_cache.get_capacity();
         let budget_bytes = (cache_capacity / 4).clamp(1024 * 1024, 128 * 1024 * 1024);
         let max_chunks = (budget_bytes / chunk_bytes).max(16);
+        let capacity = NonZeroUsize::new(max_chunks).unwrap_or(NonZeroUsize::MIN);
         Self {
-            max_chunks,
-            state: parking_lot::RwLock::new(BlockHashChunkCacheState::default()),
+            state: parking_lot::Mutex::new(LruCache::new(capacity)),
         }
     }
 
     #[cfg(test)]
     fn with_max_chunks(max_chunks: usize) -> Self {
+        let capacity = NonZeroUsize::new(max_chunks.max(1)).unwrap_or(NonZeroUsize::MIN);
         Self {
-            max_chunks: max_chunks.max(1),
-            state: parking_lot::RwLock::new(BlockHashChunkCacheState::default()),
+            state: parking_lot::Mutex::new(LruCache::new(capacity)),
         }
     }
 
     pub(crate) fn invalidate_from(&self, min_height: BlockHeight) {
         let first_invalid_chunk = BlockHashChunk::chunk_id(min_height);
-        let mut guard = self.state.write();
-        guard
-            .chunks
-            .retain(|chunk_id, _| *chunk_id < first_invalid_chunk);
-        guard
-            .fifo
-            .retain(|chunk_id| *chunk_id < first_invalid_chunk);
+        let mut guard = self.state.lock();
+        let stale: Vec<u32> = guard
+            .iter()
+            .filter_map(|(&chunk_id, _)| (chunk_id >= first_invalid_chunk).then_some(chunk_id))
+            .collect();
+        for chunk_id in stale {
+            let _ = guard.pop(&chunk_id);
+        }
     }
 
     fn insert_chunk(&self, chunk_id: u32, chunk: Box<BlockHashChunk>) {
-        let mut guard = self.state.write();
-        if let Some(existing) = guard.chunks.get_mut(&chunk_id) {
-            *existing = chunk;
-            return;
-        }
-        while guard.chunks.len() >= self.max_chunks {
-            let Some(oldest_id) = guard.fifo.pop_front() else {
-                guard.chunks.clear();
-                break;
-            };
-            guard.chunks.remove(&oldest_id);
-        }
-        guard.chunks.insert(chunk_id, chunk);
-        guard.fifo.push_back(chunk_id);
+        let _ = self.state.lock().put(chunk_id, chunk);
     }
 }
 
-fn lookup_cached_block_hash<'cache>(
-    cache: &'cache BlockHashChunkCacheState,
-    last_chunk: &mut Option<(u32, &'cache BlockHashChunk)>,
+fn lookup_cached_block_hash(
+    cache: &mut LruCache<u32, Box<BlockHashChunk>>,
     height: BlockHeight,
 ) -> Option<BlockHash> {
     let chunk_id = BlockHashChunk::chunk_id(height);
-    if let Some((cached_id, chunk)) = *last_chunk
-        && cached_id == chunk_id
-    {
-        return chunk.get(height);
-    }
-    let chunk = cache.chunks.get(&chunk_id)?;
-    *last_chunk = Some((chunk_id, chunk.as_ref()));
-    chunk.get(height)
+    cache.get(&chunk_id).and_then(|chunk| chunk.get(height))
 }
 
 /// One admitted READY wallet `RocksDB` store.
@@ -944,6 +918,133 @@ impl RocksDbWalletStore {
         Ok(Some(stored.into_spent(spent_hash)))
     }
 
+    /// Returns spend statuses for `outpoints` in input order using batched
+    /// `RocksDB` `MultiGet` lookups.
+    ///
+    /// Unspent rows are validated without looking up `block_hash_by_height`.
+    /// When `stop_at_first_not_found` is `true`, evaluation stops at the first
+    /// absent outpoint (inclusive), preserving serial first-not-found and
+    /// error-ordering semantics.
+    pub fn outpoint_spend_statuses(
+        &self,
+        outpoints: &[TransparentOutPoint],
+        stop_at_first_not_found: bool,
+    ) -> Result<Vec<TransparentOutpointSpendStatus>, RocksDbWalletError> {
+        if outpoints.is_empty() {
+            return Ok(Vec::new());
+        }
+        let unspent_family =
+            column_family(&self.bounded_open, TRANSPARENT_UNSPENT_OUTPUT_COLUMN_FAMILY)?;
+        let keys: Vec<WalletOutpointKey> = outpoints
+            .iter()
+            .copied()
+            .map(WalletOutpointKey::new)
+            .collect();
+        let unspent_rows = self.bounded_open.db.batched_multi_get_cf(
+            &unspent_family,
+            keys.iter().map(WalletOutpointKey::as_bytes),
+            false,
+        );
+        let mut not_unspent_indices = Vec::new();
+        for (index, row) in unspent_rows.iter().enumerate() {
+            if matches!(row, Ok(None)) {
+                not_unspent_indices.push(index);
+            }
+        }
+        let spent_rows = if not_unspent_indices.is_empty() {
+            Vec::new()
+        } else {
+            let spent_family =
+                column_family(&self.bounded_open, TRANSPARENT_SPENT_OUTPUT_COLUMN_FAMILY)?;
+            self.bounded_open.db.batched_multi_get_cf(
+                &spent_family,
+                not_unspent_indices
+                    .iter()
+                    .map(|&index| keys[index].as_bytes()),
+                false,
+            )
+        };
+        let mut spent_iter = spent_rows.into_iter();
+        let mut statuses = Vec::with_capacity(outpoints.len());
+        let mut spent_heights = Vec::new();
+
+        for (index, unspent_row) in unspent_rows.into_iter().enumerate() {
+            let unspent_encoded = unspent_row.map_err(|source| {
+                RocksDbWalletError::rocksdb("batched unspent spend-status read", source)
+            })?;
+            if let Some(encoded) = unspent_encoded {
+                let _ = StoredWalletUnspentOutput::decode_value(keys[index], &encoded)?;
+                statuses.push(TransparentOutpointSpendStatus::Unspent);
+                continue;
+            }
+            let spent_encoded = spent_iter
+                .next()
+                .ok_or(RocksDbWalletError::AdmissionChanged {
+                    reason: "batched spent spend-status result count mismatch",
+                })?
+                .map_err(|source| {
+                    RocksDbWalletError::rocksdb("batched spent spend-status read", source)
+                })?;
+            if let Some(encoded) = spent_encoded {
+                let stored = StoredWalletSpentOutput::decode_value(&encoded)?;
+                let status_index = statuses.len();
+                spent_heights.push((status_index, stored.spent_at.block_height));
+                statuses.push(TransparentOutpointSpendStatus::SpentBy {
+                    transaction_id: stored.spent_at.transaction_id,
+                    input_kind: stored.input_kind,
+                    input_index: stored.input_index,
+                    block: BlockId::new(
+                        stored.spent_at.block_height,
+                        BlockHash::from_bytes([0_u8; 32]),
+                    ),
+                });
+            } else {
+                statuses.push(TransparentOutpointSpendStatus::NotFound);
+                if stop_at_first_not_found {
+                    break;
+                }
+            }
+        }
+
+        if !spent_heights.is_empty() {
+            self.resolve_spent_status_block_hashes(&mut statuses, &spent_heights)?;
+        }
+
+        Ok(statuses)
+    }
+
+    fn resolve_spent_status_block_hashes(
+        &self,
+        statuses: &mut [TransparentOutpointSpendStatus],
+        spent_heights: &[(usize, BlockHeight)],
+    ) -> Result<(), RocksDbWalletError> {
+        let mut unresolved = Vec::new();
+        {
+            let mut cache_guard = self.block_hash_cache.state.lock();
+            for &(status_index, height) in spent_heights {
+                if let Some(block_hash) = lookup_cached_block_hash(&mut cache_guard, height) {
+                    if let TransparentOutpointSpendStatus::SpentBy { block, .. } =
+                        &mut statuses[status_index]
+                    {
+                        block.hash = block_hash;
+                    }
+                } else {
+                    unresolved.push((status_index, height));
+                }
+            }
+        }
+        if !unresolved.is_empty() {
+            self.resolve_missing_block_hashes(&mut unresolved, |status_index, hash| {
+                if let TransparentOutpointSpendStatus::SpentBy { block, .. } =
+                    &mut statuses[status_index]
+                {
+                    block.hash = hash;
+                }
+            })?;
+        }
+        Ok(())
+    }
+
     /// Returns one bounded page of current outputs for an address.
     ///
     /// Rows are ordered by creation height and outpoint. `after` is exclusive:
@@ -1082,8 +1183,7 @@ impl RocksDbWalletStore {
         let mut outputs = Vec::with_capacity(index_keys.len());
         let mut unresolved = Vec::new();
         {
-            let cache_guard = self.block_hash_cache.state.read();
-            let mut last_chunk = None;
+            let mut cache_guard = self.block_hash_cache.state.lock();
             for ((index_key, outpoint_key), row) in index_keys.iter().zip(&outpoint_keys).zip(rows)
             {
                 let encoded = row
@@ -1102,8 +1202,8 @@ impl RocksDbWalletStore {
                     });
                 }
                 let height = output.created_at.block_height;
-                let block_hash = lookup_cached_block_hash(&cache_guard, &mut last_chunk, height)
-                    .unwrap_or_else(|| {
+                let block_hash =
+                    lookup_cached_block_hash(&mut cache_guard, height).unwrap_or_else(|| {
                         unresolved.push((outputs.len(), height));
                         BlockHash::from_bytes([0_u8; 32])
                     });
@@ -1173,44 +1273,45 @@ impl RocksDbWalletStore {
         let mut unresolved = Vec::new();
         let mut last_key = None;
         let mut has_more = false;
-        {
-            let cache_guard = self.block_hash_cache.state.read();
-            let mut last_chunk = None;
-            for row in self.bounded_open.db.iterator_cf_opt(
-                &family,
-                address_prefix_read_options(),
-                IteratorMode::From(start, Direction::Forward),
-            ) {
-                let (key_bytes, encoded_transaction) = row.map_err(|source| {
-                    RocksDbWalletError::rocksdb("address transaction history page scan", source)
-                })?;
-                if !key_bytes.starts_with(&address_prefix)
-                    || key_bytes.as_ref() > upper_bound.as_bytes().as_slice()
-                {
-                    break;
+        for row in self.bounded_open.db.iterator_cf_opt(
+            &family,
+            address_prefix_read_options(),
+            IteratorMode::From(start, Direction::Forward),
+        ) {
+            let (key_bytes, encoded_transaction) = row.map_err(|source| {
+                RocksDbWalletError::rocksdb("address transaction history page scan", source)
+            })?;
+            if !key_bytes.starts_with(&address_prefix)
+                || key_bytes.as_ref() > upper_bound.as_bytes().as_slice()
+            {
+                break;
+            }
+            if after.is_some_and(|key| key_bytes.as_ref() <= key.as_bytes().as_slice()) {
+                continue;
+            }
+            if transactions.len() == usize::from(page_size.get()) {
+                has_more = true;
+                break;
+            }
+            let key = WalletAddressTransactionKey::decode(&key_bytes)?;
+            let transaction_id =
+                WalletAddressTransaction::decode_stored_value(key, &encoded_transaction)?;
+            transactions.push(WalletAddressTransaction::new(
+                key,
+                transaction_id,
+                BlockHash::from_bytes([0_u8; 32]),
+            ));
+            last_key = Some(key);
+        }
+        if !transactions.is_empty() {
+            let mut cache_guard = self.block_hash_cache.state.lock();
+            for (index, tx) in transactions.iter_mut().enumerate() {
+                let height = tx.key.block_height();
+                if let Some(block_hash) = lookup_cached_block_hash(&mut cache_guard, height) {
+                    tx.block_hash = block_hash;
+                } else {
+                    unresolved.push((index, height));
                 }
-                if after.is_some_and(|key| key_bytes.as_ref() <= key.as_bytes().as_slice()) {
-                    continue;
-                }
-                if transactions.len() == usize::from(page_size.get()) {
-                    has_more = true;
-                    break;
-                }
-                let key = WalletAddressTransactionKey::decode(&key_bytes)?;
-                let transaction_id =
-                    WalletAddressTransaction::decode_stored_value(key, &encoded_transaction)?;
-                let height = key.block_height();
-                let block_hash = lookup_cached_block_hash(&cache_guard, &mut last_chunk, height)
-                    .unwrap_or_else(|| {
-                        unresolved.push((transactions.len(), height));
-                        BlockHash::from_bytes([0_u8; 32])
-                    });
-                transactions.push(WalletAddressTransaction::new(
-                    key,
-                    transaction_id,
-                    block_hash,
-                ));
-                last_key = Some(key);
             }
         }
         if !unresolved.is_empty() {
@@ -1255,6 +1356,43 @@ impl RocksDbWalletStore {
             .map_or(0, |balance| balance.balance_zat))
     }
 
+    /// Returns current balances for `lock_hashes` in input order using one
+    /// batched `RocksDB` `MultiGet` lookup, with absent rows represented as zero.
+    pub fn address_balances(
+        &self,
+        lock_hashes: &[TransparentLockHash],
+    ) -> Result<Vec<u64>, RocksDbWalletError> {
+        if lock_hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let family = column_family(
+            &self.bounded_open,
+            TRANSPARENT_ADDRESS_BALANCE_COLUMN_FAMILY,
+        )?;
+        let keys: Vec<[u8; 32]> = lock_hashes
+            .iter()
+            .copied()
+            .map(TransparentLockHash::as_bytes)
+            .collect();
+        let rows = self.bounded_open.db.batched_multi_get_cf(
+            &family,
+            keys.iter().map(<[u8; 32]>::as_slice),
+            false,
+        );
+        let mut balances = Vec::with_capacity(lock_hashes.len());
+        for (key, row) in keys.iter().zip(rows) {
+            let encoded = row.map_err(|source| {
+                RocksDbWalletError::rocksdb("batched address balance read", source)
+            })?;
+            let balance_zat = match encoded {
+                Some(bytes) => WalletAddressBalance::decode(key, &bytes)?.balance_zat,
+                None => 0,
+            };
+            balances.push(balance_zat);
+        }
+        Ok(balances)
+    }
+
     /// Returns the complete current UTXO aggregate committed by READY.
     #[must_use]
     pub const fn utxo_summary(&self) -> &WalletUtxoSetSummary {
@@ -1287,9 +1425,13 @@ impl RocksDbWalletStore {
 
     fn require_block_hash(&self, height: BlockHeight) -> Result<BlockHash, RocksDbWalletError> {
         let chunk_id = BlockHashChunk::chunk_id(height);
-        if let Some(chunk) = self.block_hash_cache.state.read().chunks.get(&chunk_id)
-            && let Some(hash) = chunk.get(height)
-        {
+        let cached = self
+            .block_hash_cache
+            .state
+            .lock()
+            .get(&chunk_id)
+            .and_then(|chunk| chunk.get(height));
+        if let Some(hash) = cached {
             return Ok(hash);
         }
         let chunk = self.load_block_hash_chunk(chunk_id)?;
@@ -1310,12 +1452,16 @@ impl RocksDbWalletStore {
         let end_height = start_height.saturating_add((1_u32 << BLOCK_HASH_CACHE_CHUNK_SHIFT) - 1);
         let family = column_family(&self.bounded_open, BLOCK_HASH_BY_HEIGHT_COLUMN_FAMILY)?;
         let start_key = start_height.to_be_bytes();
+        let mut read_options = ReadOptions::default();
+        if let Some(upper_height) = end_height.checked_add(1) {
+            read_options.set_iterate_upper_bound(upper_height.to_be_bytes());
+        }
         let mut chunk = Box::new(BlockHashChunk::empty());
-        for row in self
-            .bounded_open
-            .db
-            .iterator_cf(&family, IteratorMode::From(&start_key, Direction::Forward))
-        {
+        for row in self.bounded_open.db.iterator_cf_opt(
+            &family,
+            read_options,
+            IteratorMode::From(&start_key, Direction::Forward),
+        ) {
             let (key_bytes, value_bytes) =
                 row.map_err(|source| RocksDbWalletError::rocksdb("block hash chunk scan", source))?;
             let decoded = WalletBlockHash::decode(&key_bytes, &value_bytes)?;
@@ -1359,7 +1505,7 @@ impl RocksDbWalletStore {
 
     #[allow(
         clippy::significant_drop_tightening,
-        reason = "holds one shared read lock across all heights in the cached chunk group"
+        reason = "holds one short mutex lock across all heights in the cached chunk group"
     )]
     fn resolve_group_from_cache(
         &self,
@@ -1367,8 +1513,8 @@ impl RocksDbWalletStore {
         group: &[(usize, BlockHeight)],
         assign: &mut impl FnMut(usize, BlockHash),
     ) -> Result<bool, RocksDbWalletError> {
-        let guard = self.block_hash_cache.state.read();
-        let Some(chunk) = guard.chunks.get(&chunk_id) else {
+        let mut guard = self.block_hash_cache.state.lock();
+        let Some(chunk) = guard.get(&chunk_id) else {
             return Ok(false);
         };
         for &(index, height) in group {
@@ -3650,6 +3796,7 @@ fn validate_address_index_and_balance_rows(
     let mut balance_count = 0u64;
     let mut current_address = None;
     let mut current_balance_zat = 0u64;
+    let mut digest_batcher = WalletProjectionDigestBatcher::new();
     while let Some(expected) = expected_rows.next_record()? {
         let (key_bytes, value_bytes) = next_validation_row(
             &mut address_rows,
@@ -3675,10 +3822,13 @@ fn validate_address_index_and_balance_rows(
             validate_expected_balance(
                 &mut balance_rows,
                 digest,
-                current_address.ok_or(RocksDbWalletError::AdmissionChanged {
-                    reason: "address unspent validation group disappeared",
-                })?,
-                current_balance_zat,
+                &mut digest_batcher,
+                WalletAddressBalance {
+                    lock_hash: current_address.ok_or(RocksDbWalletError::AdmissionChanged {
+                        reason: "address unspent validation group disappeared",
+                    })?,
+                    balance_zat: current_balance_zat,
+                },
                 &mut balance_count,
             )?;
             current_balance_zat = 0;
@@ -3689,7 +3839,8 @@ fn validate_address_index_and_balance_rows(
                 reason: "address unspent value total overflow",
             },
         )?;
-        digest.append_row(
+        digest_batcher.push(
+            digest,
             WalletProjectionRowFamily::TransparentUnspentOutputByAddress,
             &key_bytes,
             &value_bytes,
@@ -3708,11 +3859,15 @@ fn validate_address_index_and_balance_rows(
         validate_expected_balance(
             &mut balance_rows,
             digest,
-            address,
-            current_balance_zat,
+            &mut digest_batcher,
+            WalletAddressBalance {
+                lock_hash: address,
+                balance_zat: current_balance_zat,
+            },
             &mut balance_count,
         )?;
     }
+    digest_batcher.flush(digest);
     if next_validation_row(&mut balance_rows, "address balance validation scan")?.is_some()
         || balance_count != counts.transparent_address_balance_count
     {
@@ -3726,8 +3881,8 @@ fn validate_address_index_and_balance_rows(
 fn validate_expected_balance<I, Key, Value>(
     balance_rows: &mut I,
     digest: &mut WalletProjectionDigestBuilder,
-    lock_hash: TransparentLockHash,
-    balance_zat: u64,
+    digest_batcher: &mut WalletProjectionDigestBatcher,
+    expected: WalletAddressBalance,
     balance_count: &mut u64,
 ) -> Result<(), RocksDbWalletError>
 where
@@ -3735,13 +3890,9 @@ where
     Key: AsRef<[u8]>,
     Value: AsRef<[u8]>,
 {
-    if balance_zat == 0 {
+    if expected.balance_zat == 0 {
         return Ok(());
     }
-    let expected = WalletAddressBalance {
-        lock_hash,
-        balance_zat,
-    };
     let (key_bytes, value_bytes) =
         next_validation_row(balance_rows, "address balance validation scan")?.ok_or(
             RocksDbWalletError::AdmissionChanged {
@@ -3754,7 +3905,8 @@ where
             reason: "address balance rows differ from indexed unspent-output sums",
         });
     }
-    digest.append_row(
+    digest_batcher.push(
+        digest,
         WalletProjectionRowFamily::TransparentAddressBalance,
         key_bytes.as_ref(),
         value_bytes.as_ref(),
@@ -3799,6 +3951,7 @@ fn validate_reorg_undo_rows(
     let mut next_block = evidence.source_position.tip;
     let mut next_digest = evidence.source_sequence_digest;
     let mut count = 0;
+    let mut digest_batcher = WalletProjectionDigestBatcher::new();
     for row in
         bounded_open
             .db
@@ -3822,7 +3975,7 @@ fn validate_reorg_undo_rows(
             });
         }
         validate_undo_effects(expected, context, &undo)?;
-        digest.append_row(WalletProjectionRowFamily::ReorgUndo, &key, &encoded)?;
+        digest_batcher.push(digest, WalletProjectionRowFamily::ReorgUndo, &key, &encoded)?;
         count = increment_validation_count(count, "reorg undo row count overflow")?;
         next_block = BlockId::new(
             BlockHeight::new(undo.block.height.value() - 1),
@@ -3830,6 +3983,7 @@ fn validate_reorg_undo_rows(
         );
         next_digest = undo.source_sequence_digest_before;
     }
+    digest_batcher.flush(digest);
     if count != evidence.row_counts.reorg_undo_count || next_block != settled_tip {
         return Err(RocksDbWalletError::AdmissionChanged {
             reason: "reorg undo rows do not chain from the READY settled tip",
@@ -6700,11 +6854,12 @@ mod tests {
         chunk_one.insert(BlockHeight::new(129), BlockHash::from_bytes([0x22; 32]));
         bounded.insert_chunk(1, chunk_one);
         {
-            let guard = bounded.state.read();
-            assert_eq!(guard.chunks.len(), 1);
-            assert!(!guard.chunks.contains_key(&0));
-            assert!(guard.chunks.contains_key(&1));
-            assert_eq!(guard.fifo.iter().copied().collect::<Vec<_>>(), vec![1]);
+            let guard = bounded.state.lock();
+            let (len, has_zero, has_one) = (guard.len(), guard.contains(&0), guard.contains(&1));
+            drop(guard);
+            assert_eq!(len, 1);
+            assert!(!has_zero);
+            assert!(has_one);
         }
 
         let two_chunks = BlockHashChunkCache::with_max_chunks(2);
@@ -6716,10 +6871,12 @@ mod tests {
         two_chunks.insert_chunk(1, c1);
         two_chunks.invalidate_from(BlockHeight::new(128));
         {
-            let guard = two_chunks.state.read();
-            assert!(guard.chunks.contains_key(&0));
-            assert!(!guard.chunks.contains_key(&1));
-            assert_eq!(guard.fifo.iter().copied().collect::<Vec<_>>(), vec![0]);
+            let guard = two_chunks.state.lock();
+            let (len, has_zero, has_one) = (guard.len(), guard.contains(&0), guard.contains(&1));
+            drop(guard);
+            assert!(has_zero);
+            assert!(!has_one);
+            assert_eq!(len, 1);
         }
 
         let temporary = TempDir::new()?;
@@ -6751,7 +6908,193 @@ mod tests {
         })?;
         assert_eq!(resolved[0], source_position().tip.hash);
         assert_eq!(resolved[1], extra_row.block.hash);
-        assert_eq!(store.block_hash_cache.state.read().chunks.len(), 1);
+        assert_eq!(store.block_hash_cache.state.lock().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn block_hash_chunk_cache_evicts_least_recently_used_chunk() {
+        let cache = BlockHashChunkCache::with_max_chunks(2);
+        let mut chunk_a = Box::new(BlockHashChunk::empty());
+        let height_a = BlockHeight::new(1);
+        let hash_a = BlockHash::from_bytes([0x11; 32]);
+        chunk_a.insert(height_a, hash_a);
+        let mut chunk_b = Box::new(BlockHashChunk::empty());
+        let height_b = BlockHeight::new(1 << BLOCK_HASH_CACHE_CHUNK_SHIFT);
+        let hash_b = BlockHash::from_bytes([0x22; 32]);
+        chunk_b.insert(height_b, hash_b);
+        let mut chunk_c = Box::new(BlockHashChunk::empty());
+        let height_c = BlockHeight::new(2 << BLOCK_HASH_CACHE_CHUNK_SHIFT);
+        let hash_c = BlockHash::from_bytes([0x33; 32]);
+        chunk_c.insert(height_c, hash_c);
+
+        cache.insert_chunk(BlockHashChunk::chunk_id(height_a), chunk_a);
+        cache.insert_chunk(BlockHashChunk::chunk_id(height_b), chunk_b);
+        // Promote chunk A on read so chunk B becomes least recently used.
+        assert_eq!(
+            lookup_cached_block_hash(&mut cache.state.lock(), height_a),
+            Some(hash_a)
+        );
+        cache.insert_chunk(BlockHashChunk::chunk_id(height_c), chunk_c);
+
+        let mut guard = cache.state.lock();
+        assert_eq!(guard.len(), 2);
+        assert_eq!(lookup_cached_block_hash(&mut guard, height_a), Some(hash_a));
+        assert_eq!(lookup_cached_block_hash(&mut guard, height_b), None);
+        assert_eq!(lookup_cached_block_hash(&mut guard, height_c), Some(hash_c));
+    }
+
+    #[test]
+    fn batched_address_balances_handles_present_absent_and_corrupt_rows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let wallet_path = temporary.path().join("wallet-batched-balances");
+        publish_minimal_ready_wallet(&wallet_path)?;
+        let store = RocksDbWalletStore::open_ready(
+            &wallet_path,
+            Network::ZcashRegtest,
+            source_identity(),
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+
+        assert_eq!(store.address_balances(&[])?, Vec::<u64>::new());
+
+        let addr_a = TransparentLockHash::from_bytes([0x11; 32]);
+        let addr_b = TransparentLockHash::from_bytes([0x22; 32]);
+        let addr_c = TransparentLockHash::from_bytes([0x33; 32]);
+        let balance_family = column_family(
+            &store.bounded_open,
+            TRANSPARENT_ADDRESS_BALANCE_COLUMN_FAMILY,
+        )?;
+        let row_a = WalletAddressBalance {
+            lock_hash: addr_a,
+            balance_zat: 123_456,
+        };
+        let row_c = WalletAddressBalance {
+            lock_hash: addr_c,
+            balance_zat: 987_654,
+        };
+        store
+            .bounded_open
+            .db
+            .put_cf(&balance_family, row_a.encode_key(), row_a.encode_value())?;
+        store
+            .bounded_open
+            .db
+            .put_cf(&balance_family, row_c.encode_key(), row_c.encode_value())?;
+
+        assert_eq!(
+            store.address_balances(&[addr_a, addr_b, addr_c, addr_a])?,
+            vec![123_456, 0, 987_654, 123_456]
+        );
+
+        let corrupt_addr = TransparentLockHash::from_bytes([0x44; 32]);
+        store
+            .bounded_open
+            .db
+            .put_cf(&balance_family, corrupt_addr.as_bytes(), [0xFF; 3])?;
+        assert!(store.address_balances(&[addr_a, corrupt_addr]).is_err());
+        Ok(())
+    }
+
+    fn seed_spend_status_fixture(
+        store: &RocksDbWalletStore,
+    ) -> Result<
+        ([TransparentOutPoint; 4], TransparentOutpointSpendStatus),
+        Box<dyn std::error::Error>,
+    > {
+        use zinder_core::{TransactionId, TransparentInputKind, TransparentLock};
+        use zinder_wallet_projection::WalletStoredTransactionPosition;
+
+        let unspent = TransparentOutPoint::new(TransactionId::from_bytes([0xAA; 32]), 0);
+        let unspent_row = StoredWalletUnspentOutput {
+            outpoint: unspent,
+            lock: TransparentLock::script(vec![0x51]),
+            value_zat: 50_000,
+            created_at: WalletStoredTransactionPosition {
+                block_height: BlockHeight::new(999),
+                transaction_id: TransactionId::from_bytes([0xAA; 32]),
+                tx_index_in_block: 0,
+            },
+        };
+        let spent = TransparentOutPoint::new(TransactionId::from_bytes([0xBB; 32]), 1);
+        let spending_txid = TransactionId::from_bytes([0xCC; 32]);
+        let spent_row = StoredWalletSpentOutput {
+            spent_at: WalletStoredTransactionPosition {
+                block_height: BlockHeight::new(1),
+                transaction_id: spending_txid,
+                tx_index_in_block: 2,
+            },
+            input_kind: TransparentInputKind::Script,
+            input_index: 3,
+        };
+        let missing = TransparentOutPoint::new(TransactionId::from_bytes([0xDD; 32]), 0);
+        let corrupt = TransparentOutPoint::new(TransactionId::from_bytes([0xEE; 32]), 0);
+        let unspent_cf = column_family(
+            &store.bounded_open,
+            TRANSPARENT_UNSPENT_OUTPUT_COLUMN_FAMILY,
+        )?;
+        let spent_cf = column_family(&store.bounded_open, TRANSPARENT_SPENT_OUTPUT_COLUMN_FAMILY)?;
+        store.bounded_open.db.put_cf(
+            &unspent_cf,
+            WalletOutpointKey::new(unspent).as_bytes(),
+            unspent_row.encode_value()?,
+        )?;
+        store.bounded_open.db.put_cf(
+            &spent_cf,
+            WalletOutpointKey::new(spent).as_bytes(),
+            spent_row.encode_value(),
+        )?;
+        store.bounded_open.db.put_cf(
+            &unspent_cf,
+            WalletOutpointKey::new(corrupt).as_bytes(),
+            [0xFF; 2],
+        )?;
+        let expected_spent = TransparentOutpointSpendStatus::SpentBy {
+            transaction_id: spending_txid,
+            input_kind: TransparentInputKind::Script,
+            input_index: 3,
+            block: source_position().tip,
+        };
+        Ok(([unspent, spent, missing, corrupt], expected_spent))
+    }
+
+    #[test]
+    fn batched_outpoint_spend_statuses_preserves_semantics_and_skips_unspent_block_hash_lookup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let wallet_path = temporary.path().join("wallet-batched-spend-statuses");
+        publish_minimal_ready_wallet(&wallet_path)?;
+        let store = RocksDbWalletStore::open_ready(
+            &wallet_path,
+            Network::ZcashRegtest,
+            source_identity(),
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+        assert_eq!(store.outpoint_spend_statuses(&[], false)?, Vec::new());
+
+        let ([unspent, spent, missing, corrupt], expected_spent) =
+            seed_spend_status_fixture(&store)?;
+        assert_eq!(
+            store.outpoint_spend_statuses(&[unspent, missing, spent], false)?,
+            vec![
+                TransparentOutpointSpendStatus::Unspent,
+                TransparentOutpointSpendStatus::NotFound,
+                expected_spent,
+            ],
+        );
+        assert_eq!(
+            store.outpoint_spend_statuses(&[unspent, missing, corrupt], true)?,
+            vec![
+                TransparentOutpointSpendStatus::Unspent,
+                TransparentOutpointSpendStatus::NotFound,
+            ],
+        );
+        assert!(
+            store
+                .outpoint_spend_statuses(&[unspent, corrupt], true)
+                .is_err()
+        );
         Ok(())
     }
 

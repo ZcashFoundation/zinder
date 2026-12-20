@@ -878,8 +878,8 @@ pub(super) fn validate_permanent_reorg_archive(
     let family = db
         .cf_handle(DISPLACED_BLOCK_FACTS_COLUMN_FAMILY)
         .ok_or_else(|| CanonicalStoreError::displaced_archive("archive column family is absent"))?;
-    let mut options = ReadOptions::default();
-    options.fill_cache(true);
+    let mut options = super::uncached_read_options();
+    options.set_iterate_upper_bound([EVENT_CONTEXT_KEY_TAG + 1]);
     let mut rows = db.raw_iterator_cf_opt(&family, options);
     rows.seek([EVENT_CONTEXT_KEY_TAG]);
 
@@ -1200,8 +1200,7 @@ fn validate_latest_event_rows(
     let family = db
         .cf_handle(DISPLACED_BLOCK_FACTS_COLUMN_FAMILY)
         .ok_or_else(|| CanonicalStoreError::displaced_archive("archive column family is absent"))?;
-    let mut options = ReadOptions::default();
-    options.fill_cache(true);
+    let options = super::uncached_read_options();
     let mut rows = db.raw_iterator_cf_opt(&family, options);
     rows.seek_for_prev(encode_order_key(ArchivePosition {
         event_sequence: context.event_sequence,
@@ -1320,8 +1319,7 @@ fn archive_has_any_row(db: &rust_rocksdb::DB) -> Result<bool, CanonicalStoreErro
     let family = db
         .cf_handle(DISPLACED_BLOCK_FACTS_COLUMN_FAMILY)
         .ok_or_else(|| CanonicalStoreError::displaced_archive("archive column family is absent"))?;
-    let mut options = ReadOptions::default();
-    options.fill_cache(true);
+    let options = super::uncached_read_options();
     let mut rows = db.raw_iterator_cf_opt(&family, options);
     rows.seek_to_first();
     let has_row = rows.valid();

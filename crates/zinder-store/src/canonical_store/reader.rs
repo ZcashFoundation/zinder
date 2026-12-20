@@ -1177,7 +1177,7 @@ where
     let rows = store_access::fetch_live_tail_batch_pinned(
         db,
         &asc_heights,
-        &store_access::verified_read_options(),
+        &store_access::cached_read_options(),
     )?;
     let mut pairs: Vec<_> = asc_heights.into_iter().zip(rows).collect();
     if order == HeightOrder::Descending {
@@ -1366,7 +1366,7 @@ fn fetch_live_tail_compact_run(
     let rows = store_access::fetch_live_tail_batch_pinned(
         db,
         heights,
-        &store_access::verified_read_options(),
+        &store_access::cached_read_options(),
     )?;
     for (height, row) in heights.iter().copied().zip(rows) {
         let slice = row?.ok_or_else(|| missing_compact_block_row(height))?;

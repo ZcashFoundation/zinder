@@ -53,8 +53,8 @@ use super::{
         cache::SettledSegmentReaderCache,
         layout::SettledSegmentIndexEntry,
         store_access::{
-            SegmentStoreContext, read_all_settled_segment_entries, segment_modules_for_stored_set,
-            verified_read_options, verify_cold_segments_and_manifest,
+            SegmentStoreContext, cached_read_options, read_all_settled_segment_entries,
+            segment_modules_for_stored_set, verify_cold_segments_and_manifest,
         },
     },
     stored_set::{CANONICAL_DATA_COLUMN_FAMILIES, CANONICAL_PRE_PUBLICATION_EMPTY_FAMILIES},
@@ -935,7 +935,7 @@ fn has_forbidden_tail_entry(
     bound: TailKeyBound,
     operation: &'static str,
 ) -> Result<bool, CanonicalStoreError> {
-    let mut options = verified_read_options();
+    let mut options = cached_read_options();
     match bound {
         TailKeyBound::Unbounded => {}
         TailKeyBound::Lower(lower) => options.set_iterate_lower_bound(lower),

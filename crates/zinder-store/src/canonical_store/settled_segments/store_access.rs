@@ -238,15 +238,19 @@ fn decode_and_check_index_row(
     Ok(entry)
 }
 
-pub(in crate::canonical_store) fn verified_read_options() -> ReadOptions {
-    let mut read_options = ReadOptions::default();
-    read_options.set_verify_checksums(true);
-    read_options
+/// Standard `RocksDB` read options for serving point reads that populate the block cache.
+///
+/// `RocksDB` verifies block checksums by default (`verify_checksums = true`).
+pub(in crate::canonical_store) fn cached_read_options() -> ReadOptions {
+    ReadOptions::default()
 }
 
-pub(in crate::canonical_store) fn uncached_read_options() -> ReadOptions {
-    let mut read_options = verified_read_options();
+/// `RocksDB` read options for one-pass, verification, backfill, and archive scans
+/// that must not pollute the block cache, with 2 MiB sequential readahead.
+pub(crate) fn uncached_read_options() -> ReadOptions {
+    let mut read_options = ReadOptions::default();
     read_options.fill_cache(false);
+    read_options.set_readahead_size(2 * 1024 * 1024);
     read_options
 }
 
@@ -330,8 +334,7 @@ pub(in crate::canonical_store) fn read_live_tail_record(
     db: &DB,
     height: BlockHeight,
 ) -> Result<Option<LiveTailBlockRecord>, CanonicalStoreError> {
-    let Some(encoded) =
-        read_live_tail_raw_bytes_with_options(db, height, &verified_read_options())?
+    let Some(encoded) = read_live_tail_raw_bytes_with_options(db, height, &cached_read_options())?
     else {
         return Ok(None);
     };
@@ -355,7 +358,7 @@ pub(in crate::canonical_store) fn read_live_tail_raw_block(
 ) -> Result<Option<LiveTailRawBlock>, CanonicalStoreError> {
     let (family, key) = live_tail_family_and_key(db, LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY, height)?;
     let Some(encoded) = db
-        .get_cf_opt(&family, key, &verified_read_options())
+        .get_cf_opt(&family, key, &cached_read_options())
         .map_err(|source| CanonicalStoreError::RocksDbOperation {
             operation: "live tail raw block read",
             source,
@@ -920,7 +923,7 @@ pub(in crate::canonical_store) fn read_compact_block_split(
     ctx: SegmentStoreContext<'_>,
     height: BlockHeight,
 ) -> Result<Option<CompactBlock>, CanonicalStoreError> {
-    read_compact_block_split_with_options(ctx, height, &verified_read_options())
+    read_compact_block_split_with_options(ctx, height, &cached_read_options())
 }
 
 fn read_compact_block_split_with_options(
@@ -1140,7 +1143,7 @@ fn populate_live_tail_raw_blocks(
         db,
         LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY,
         &keys_heights,
-        &verified_read_options(),
+        &cached_read_options(),
         "block blob batch read",
     )?;
     for ((out_idx, _), row) in heights.iter().zip(rows) {
@@ -1313,7 +1316,7 @@ fn populate_live_raw_tx_groups(
         db,
         LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY,
         &heights,
-        &verified_read_options(),
+        &cached_read_options(),
         "transaction blob batch read",
     )?;
     for ((_, items), row) in live_groups.into_iter().zip(rows) {
