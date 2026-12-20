@@ -24,14 +24,14 @@ use zinder_runtime::{
     PublicGrpcTls, RangeAdmissionPolicy, RedactedCidrs, ResolvedCanonicalSecondaryStorage,
     ResolvedIngestControlReader, ResolvedPostgresPoolSettings, ResolvedSegmentStoreSettings,
     ResponseCompression, SecuritySection, SegmentStoreSection, StorageEngine, StorageRoleSection,
-    StorageSection, WalletSection, ZinderConfig, derive_canonical_path,
+    StorageSection, WalletPostgresSection, WalletSection, ZinderConfig, derive_canonical_path,
     derive_canonical_secondary_path, derive_wallet_path, derive_wallet_secondary_path,
     guard_optional_serving_bind, guard_public_grpc_bind, parse_socket_addr, require_field,
     resolve_allow_public_bind, resolve_canonical_secondary_storage,
     resolve_engine_ingest_control_reader, resolve_ops_listen_addr, resolve_postgres_reader_storage,
-    resolve_postgres_reader_timing, resolve_segment_store_settings,
-    resolve_wallet_projection_reader_rocksdb_budget, section_defaults::DEFAULT_DATA_DIR,
-    validate_optional_data_dir, validate_optional_path,
+    resolve_postgres_reader_timing, resolve_postgres_wallet_reader_storage,
+    resolve_segment_store_settings, resolve_wallet_projection_reader_rocksdb_budget,
+    section_defaults::DEFAULT_DATA_DIR, validate_optional_data_dir, validate_optional_path,
 };
 use zinder_source::{NodeFallbackSections, NodeSection, NodeTarget};
 use zinder_store::{
@@ -72,9 +72,13 @@ pub struct LightwalletdConfig {
     pub storage: ResolvedCanonicalSecondaryStorage,
     /// PostgreSQL read pool settings when `storage_engine == StorageEngine::Postgres`.
     pub postgres_reader: Option<ResolvedPostgresPoolSettings>,
+    /// PostgreSQL wallet projection read pool settings when
+    /// `storage_engine == StorageEngine::Postgres` and `serving == CompatServing::Wallet`.
+    pub postgres_wallet_reader: Option<ResolvedPostgresPoolSettings>,
     /// External settled-segment store settings when `storage_engine == StorageEngine::Postgres`.
     pub segment_store: Option<ResolvedSegmentStoreSettings>,
     postgres_section: PostgresStorageSection,
+    wallet_postgres_section: WalletPostgresSection,
     segment_store_section: SegmentStoreSection,
     /// Wallet primary store path when serving full wallet reads.
     pub wallet_primary_path: Option<PathBuf>,
@@ -221,6 +225,10 @@ pub enum LightwalletdConfigError {
     /// PostgreSQL canonical or mempool store failure.
     #[error(transparent)]
     PostgresStore(#[from] zinder_postgres::PostgresStoreError),
+
+    /// Opening or following the converged `PostgreSQL` wallet pair failed.
+    #[error(transparent)]
+    PostgresWallet(#[from] zinder_query::PostgresWalletFollowError),
 
     /// External segment object store failure.
     #[error(transparent)]
@@ -405,14 +413,32 @@ pub fn lightwalletd_config_toml(
         observability: config.observability.clone(),
         security: SecuritySection::from_resolved(config.allow_public_bind),
         storage,
-        wallet: config
-            .wallet_primary_path
-            .as_ref()
-            .zip(config.wallet_secondary_root.as_ref())
-            .zip(config.wallet_rocksdb_budget)
-            .map_or_default(|((path, secondary_path), rocksdb)| {
-                WalletSection::from_resolved_reader(path.clone(), secondary_path.clone(), rocksdb)
-            }),
+        wallet: if config.storage_engine == StorageEngine::Postgres {
+            config
+                .postgres_wallet_reader
+                .as_ref()
+                .map_or_default(|resolved| WalletSection {
+                    postgres: WalletPostgresSection::from_resolved_redacted(
+                        resolved,
+                        &config.wallet_postgres_section,
+                        false,
+                    ),
+                    ..WalletSection::default()
+                })
+        } else {
+            config
+                .wallet_primary_path
+                .as_ref()
+                .zip(config.wallet_secondary_root.as_ref())
+                .zip(config.wallet_rocksdb_budget)
+                .map_or_default(|((path, secondary_path), rocksdb)| {
+                    WalletSection::from_resolved_reader(
+                        path.clone(),
+                        secondary_path.clone(),
+                        rocksdb,
+                    )
+                })
+        },
         ingest_control,
         lightwalletd: build_compat_section(config),
         node: config
@@ -550,12 +576,6 @@ pub fn resolve_lightwalletd_config_from_raw(
 ) -> Result<LightwalletdConfig, LightwalletdConfigError> {
     let serving = resolve_serving(&mut config)?;
     let storage_engine = config.storage.engine.unwrap_or_default();
-    if storage_engine == StorageEngine::Postgres && serving == CompatServing::Wallet {
-        return Err(ConfigError::invalid(
-            "storage.engine = \"postgres\" does not support lightwalletd.serving = \"wallet\"; select \"light-wallet\"",
-        )
-        .into());
-    }
     let wallet_present = !config.wallet.is_empty();
     if serving != CompatServing::Wallet && wallet_present {
         return Err(ConfigError::invalid(format!(
@@ -565,15 +585,22 @@ pub fn resolve_lightwalletd_config_from_raw(
     }
     let mut wallet = config.wallet;
     let network = config.network.resolve()?;
-    let (storage, postgres_reader, segment_store, postgres_section, segment_store_section) =
-        resolve_compat_storage_backend(
-            storage_engine,
-            serving,
-            &mut config.storage,
-            (serving == CompatServing::Wallet).then_some(&mut wallet),
-        )?;
+    let ResolvedCompatStorageBackend {
+        storage,
+        postgres_reader,
+        postgres_wallet_reader,
+        segment_store,
+        postgres_section,
+        wallet_postgres_section,
+        segment_store_section,
+    } = resolve_compat_storage_backend(
+        storage_engine,
+        serving,
+        &mut config.storage,
+        (serving == CompatServing::Wallet).then_some(&mut wallet),
+    )?;
     let (wallet_primary_path, wallet_secondary_root, wallet_rocksdb_budget) =
-        resolve_wallet_storage(serving, wallet, &storage)?;
+        resolve_wallet_storage(storage_engine, serving, wallet, &storage)?;
     let (tree_state_replay_wait, tree_state_replay_waiters_per_slot) =
         resolve_tree_state_replay(&config.lightwalletd)?;
     let forwarded_reads = resolve_forwarded_reads(&config.lightwalletd)?;
@@ -667,8 +694,10 @@ pub fn resolve_lightwalletd_config_from_raw(
         storage_engine,
         storage,
         postgres_reader,
+        postgres_wallet_reader,
         segment_store,
         postgres_section,
+        wallet_postgres_section,
         segment_store_section,
         wallet_primary_path,
         wallet_secondary_root,
@@ -800,11 +829,12 @@ type WalletStorage = (
 );
 
 fn resolve_wallet_storage(
+    storage_engine: StorageEngine,
     serving: CompatServing,
     wallet: WalletSection,
     storage: &ResolvedCanonicalSecondaryStorage,
 ) -> Result<WalletStorage, LightwalletdConfigError> {
-    if serving != CompatServing::Wallet {
+    if storage_engine == StorageEngine::Postgres || serving != CompatServing::Wallet {
         return Ok((None, None, None));
     }
     let wallet_primary_path = require_field(wallet.path, "wallet.path")?;
@@ -1079,13 +1109,15 @@ fn normalized_storage_path_identity(path: &Path) -> Result<PathBuf, ConfigError>
     Ok(normalized)
 }
 
-type ResolvedCompatStorageBackend = (
-    ResolvedCanonicalSecondaryStorage,
-    Option<ResolvedPostgresPoolSettings>,
-    Option<ResolvedSegmentStoreSettings>,
-    PostgresStorageSection,
-    SegmentStoreSection,
-);
+struct ResolvedCompatStorageBackend {
+    storage: ResolvedCanonicalSecondaryStorage,
+    postgres_reader: Option<ResolvedPostgresPoolSettings>,
+    postgres_wallet_reader: Option<ResolvedPostgresPoolSettings>,
+    segment_store: Option<ResolvedSegmentStoreSettings>,
+    postgres_section: PostgresStorageSection,
+    wallet_postgres_section: WalletPostgresSection,
+    segment_store_section: SegmentStoreSection,
+}
 
 fn resolve_compat_storage_backend(
     storage_engine: StorageEngine,
@@ -1097,27 +1129,50 @@ fn resolve_compat_storage_backend(
         let taken = std::mem::take(storage_section);
         let mut owned = taken;
         derive_storage_paths(serving, &mut owned, wallet_section)?;
-        let resolved = resolve_canonical_secondary_storage(owned)?;
-        return Ok((
-            resolved,
-            None,
-            None,
-            PostgresStorageSection::default(),
-            SegmentStoreSection::default(),
-        ));
+        let storage = resolve_canonical_secondary_storage(owned)?;
+        return Ok(ResolvedCompatStorageBackend {
+            storage,
+            postgres_reader: None,
+            postgres_wallet_reader: None,
+            segment_store: None,
+            postgres_section: PostgresStorageSection::default(),
+            wallet_postgres_section: WalletPostgresSection::default(),
+            segment_store_section: SegmentStoreSection::default(),
+        });
     }
     let postgres_section = std::mem::take(&mut storage_section.postgres);
     let segment_store_section = std::mem::take(&mut storage_section.segment_store);
+    let (postgres_wallet_reader, wallet_postgres_section) = if serving == CompatServing::Wallet {
+        let wallet_sec = wallet_section.ok_or_else(|| {
+            ConfigError::invalid("wallet serving requires [wallet.postgres] configuration")
+        })?;
+        if wallet_sec.path.is_some()
+            || wallet_sec.secondary_path.is_some()
+            || !wallet_sec.rocksdb.is_empty()
+        {
+            return Err(ConfigError::invalid(
+                "storage.engine = \"postgres\" reads the wallet from [wallet.postgres]; remove wallet.path, wallet.secondary_path, and [wallet.rocksdb]",
+            ));
+        }
+        let wallet_pg = std::mem::take(&mut wallet_sec.postgres);
+        let resolved_wallet =
+            resolve_postgres_wallet_reader_storage(&postgres_section, &wallet_pg)?;
+        (Some(resolved_wallet), wallet_pg)
+    } else {
+        (None, WalletPostgresSection::default())
+    };
     let postgres_reader = resolve_postgres_reader_storage(&postgres_section)?;
     let segment_store = resolve_segment_store_settings(&segment_store_section, false)?;
-    let resolved = resolve_postgres_reader_timing(storage_section)?;
-    Ok((
-        resolved,
-        Some(postgres_reader),
-        Some(segment_store),
+    let storage = resolve_postgres_reader_timing(storage_section)?;
+    Ok(ResolvedCompatStorageBackend {
+        storage,
+        postgres_reader: Some(postgres_reader),
+        postgres_wallet_reader,
+        segment_store: Some(segment_store),
         postgres_section,
+        wallet_postgres_section,
         segment_store_section,
-    ))
+    })
 }
 
 #[cfg(test)]
@@ -1224,7 +1279,56 @@ mod tests {
     }
 
     #[test]
-    fn postgres_storage_rejects_wallet_serving_and_explicit_ingest_control() {
+    fn postgres_storage_resolves_wallet_serving_and_redacts_secrets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let env = [
+            ("ZINDER_DEPLOYMENT__PRESET", "wallet"),
+            ("ZINDER_NETWORK__NAME", "zcash-testnet"),
+            ("ZINDER_STORAGE__ENGINE", "postgres"),
+            ("ZINDER_STORAGE__FULL_BLOCKS", "true"),
+            (
+                "ZINDER_STORAGE__POSTGRES__READ_URL",
+                "postgres://canon_ro:canonsecret@127.0.0.1:5432/zinder",
+            ),
+            (
+                "ZINDER_WALLET__POSTGRES__READ_URL",
+                "postgres://wallet_ro:walletsecret@127.0.0.1:5432/zinder",
+            ),
+            ("ZINDER_WALLET__POSTGRES__SCHEMA", "wallet_custom"),
+            ("ZINDER_STORAGE__SEGMENT_STORE__BACKEND", "http"),
+            (
+                "ZINDER_STORAGE__SEGMENT_STORE__PUBLIC_BASE_URL",
+                "https://pub-r2.example.invalid",
+            ),
+        ]
+        .map(|(key, setting)| (key.to_owned(), setting.to_owned()));
+        let loaded =
+            load_lightwalletd_config_with_env(None, LightwalletdConfigOverrides::default(), env)?;
+        assert_eq!(loaded.storage_engine, StorageEngine::Postgres);
+        assert_eq!(loaded.serving, CompatServing::Wallet);
+        assert!(loaded.postgres_reader.is_some());
+        let wallet_reader = loaded
+            .postgres_wallet_reader
+            .as_ref()
+            .ok_or("expected resolved postgres_wallet_reader")?;
+        assert_eq!(wallet_reader.schema_name, "wallet_custom");
+        assert!(loaded.wallet_primary_path.is_none());
+        assert!(loaded.wallet_secondary_root.is_none());
+        assert!(loaded.wallet_rocksdb_budget.is_none());
+        assert!(loaded.broadcaster.is_none());
+
+        let rendered = lightwalletd_config_toml(&loaded)?;
+        assert!(!rendered.contains("canonsecret"), "{rendered}");
+        assert!(!rendered.contains("walletsecret"), "{rendered}");
+        assert!(
+            rendered.contains("schema = \"wallet_custom\""),
+            "{rendered}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn postgres_storage_rejects_rocksdb_wallet_settings_and_explicit_ingest_control() {
         let base_env = [
             (
                 "ZINDER_NETWORK__NAME".to_owned(),
@@ -1245,19 +1349,38 @@ mod tests {
             ),
         ];
 
-        let mut wallet_env = base_env.to_vec();
-        wallet_env.push((
+        let mut rocksdb_wallet_env = base_env.to_vec();
+        rocksdb_wallet_env.push((
             "ZINDER_LIGHTWALLETD__SERVING".to_owned(),
             "wallet".to_owned(),
         ));
+        rocksdb_wallet_env.push(("ZINDER_WALLET__PATH".to_owned(), "/tmp/wallet".to_owned()));
         let wallet_err = load_lightwalletd_config_with_env(
             None,
             LightwalletdConfigOverrides::default(),
-            wallet_env,
+            rocksdb_wallet_env,
         )
         .err()
         .map_or_default(|error| error.to_string());
-        assert!(wallet_err.contains("light-wallet"), "{wallet_err}");
+        assert!(wallet_err.contains("[wallet.postgres]"), "{wallet_err}");
+
+        let mut same_schema_env = base_env.to_vec();
+        same_schema_env.push((
+            "ZINDER_LIGHTWALLETD__SERVING".to_owned(),
+            "wallet".to_owned(),
+        ));
+        same_schema_env.push((
+            "ZINDER_WALLET__POSTGRES__SCHEMA".to_owned(),
+            "zinder_canonical".to_owned(),
+        ));
+        let schema_err = load_lightwalletd_config_with_env(
+            None,
+            LightwalletdConfigOverrides::default(),
+            same_schema_env,
+        )
+        .err()
+        .map_or_default(|error| error.to_string());
+        assert!(schema_err.contains("schema"), "{schema_err}");
 
         let mut ic_env = base_env.to_vec();
         ic_env.push((
