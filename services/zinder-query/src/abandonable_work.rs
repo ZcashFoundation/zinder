@@ -1,14 +1,6 @@
 //! Blocking-pool work that a cancelled caller takes back before it starts.
 
-use std::sync::Arc;
-
-use parking_lot::Mutex;
-
 use crate::QueryError;
-
-/// Work that has not started. Boxed, so that work taken back leaves only an
-/// empty pointer in the blocking pool's queue.
-type QueuedWork<T> = Arc<Mutex<Option<Box<dyn FnOnce() -> T + Send>>>>;
 
 /// Queues `work` on the blocking pool at once and returns its outcome.
 ///
@@ -29,37 +21,17 @@ type QueuedWork<T> = Arc<Mutex<Option<Box<dyn FnOnce() -> T + Send>>>>;
 pub fn run_abandonable_on_blocking_thread<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> impl Future<Output = Result<T, QueryError>> + Send {
-    let queued: QueuedWork<T> = Arc::new(Mutex::new(Some(Box::new(work))));
-    let abandon = AbandonOnDrop(Arc::clone(&queued));
-    let running = tokio::task::spawn_blocking(move || {
-        // The lock is released before the work runs, so a caller that leaves
-        // never waits for it.
-        let started = queued.lock().take();
-        started.map(|work| work())
-    });
+    let running = zinder_source::run_abandonable_on_blocking_thread(work);
     async move {
-        let _abandon = abandon;
         running
             .await
-            .map_err(|error| error.to_string())
-            .and_then(|outcome| outcome.ok_or_else(|| "the work was abandoned".to_owned()))
             .map_err(|reason| QueryError::BlockingTaskFailed { reason })
-    }
-}
-
-/// Drops work that has not started when the caller stops waiting.
-struct AbandonOnDrop<T>(QueuedWork<T>);
-
-impl<T> Drop for AbandonOnDrop<T> {
-    fn drop(&mut self) {
-        let abandoned = self.0.lock().take();
-        drop(abandoned);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{sync::Arc, time::Duration};
 
     use eyre::Result;
 

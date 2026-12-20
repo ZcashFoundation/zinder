@@ -351,12 +351,15 @@ impl WireEventPump {
         WireStream: Stream<Item = Result<MempoolChangeMessage, tonic::Status>> + Send,
     {
         let mut wire_stream = std::pin::pin!(wire_stream);
+        let mut pending_boundary: Option<PrefixBoundary> = None;
+        let mut pending_certification: Option<oneshot::Receiver<()>> = None;
         let mut burst = 0usize;
         loop {
+            let fence_pending = pending_boundary.is_some() || pending_certification.is_some();
             let due = self.pending.values().map(|pending| pending.due).min();
             // Start one due RPC under continuous traffic. Its result must
             // still wait behind every already-ready wire change.
-            if burst >= MAX_READY_WIRE_MESSAGES_PER_RETRY {
+            if !fence_pending && burst >= MAX_READY_WIRE_MESSAGES_PER_RETRY {
                 burst = 0;
                 tokio::task::yield_now().await;
                 if self.retry.is_empty() && due.is_some_and(|time| time <= Instant::now()) {
@@ -366,17 +369,29 @@ impl WireEventPump {
             let outcome = tokio::select! {
                 biased;
                 () = self.wire_sender.closed() => return,
-                finish = async { boundary.as_mut()?.await.ok() }, if boundary.is_some() => {
-                    let Some(finish) = finish else { return };
+                permit = self.wire_sender.clone().reserve_owned(), if pending_boundary.is_some() => {
+                    let Ok(permit) = permit else { return };
+                    let Some(finish) = pending_boundary.take() else { continue };
                     // This fence follows every in-flight prefix lookup in the same FIFO.
                     let marker = MempoolSourceEvent::InitialSnapshotComplete { source_tip: finish.source_tip };
-                    if self.wire_sender.send(Ok(marker)).await.is_err() || finish.certified.await.is_err() {
-                        return;
-                    }
-                    boundary = None;
+                    permit.send(Ok(marker));
+                    pending_certification = Some(finish.certified);
                     continue;
                 }
-                message = wire_stream.next() => {
+                certified = async { pending_certification.as_mut()?.await.ok() }, if pending_certification.is_some() => {
+                    if certified.is_none() {
+                        return;
+                    }
+                    pending_certification = None;
+                    continue;
+                }
+                finish = async { boundary.as_mut()?.await.ok() }, if boundary.is_some() => {
+                    let Some(finish) = finish else { return };
+                    boundary = None;
+                    pending_boundary = Some(finish);
+                    continue;
+                }
+                message = wire_stream.next(), if !fence_pending => {
                     burst += 1;
                     match message {
                         None => {
@@ -399,11 +414,11 @@ impl WireEventPump {
                         }
                     }
                 }
-                Some(done) = self.retry.join_next(), if !self.retry.is_empty() => {
+                Some(done) = self.retry.join_next(), if !fence_pending && !self.retry.is_empty() => {
                     burst = 0;
                     self.finish_retry(done).await
                 }
-                () = sleep_until_due(due), if self.retry.is_empty() => {
+                () = sleep_until_due(due), if !fence_pending && self.retry.is_empty() => {
                     self.start_retry();
                     continue;
                 }

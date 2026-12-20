@@ -40,11 +40,12 @@ use axum::{
     routing::{any, delete, get, post},
 };
 use futures_util::SinkExt as _;
+use parking_lot::RwLock;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use thiserror::Error;
 use time::{Date, Duration, Month, OffsetDateTime, format_description::well_known::Rfc3339};
-use tokio::sync::{Mutex, RwLock, broadcast};
+use tokio::sync::{Mutex, broadcast};
 use tokio::task::JoinHandle;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tonic::Code;
@@ -1268,12 +1269,12 @@ impl CipherscanRestAdapter {
         &self,
         period: MiningProductionPeriod,
     ) -> Result<Arc<MiningProductionWindow>, CipherscanRestError> {
-        if let Some(window) = self.cached_mining_production_window(period).await {
+        if let Some(window) = self.cached_mining_production_window(period) {
             return Ok(window);
         }
 
         let _refresh_guard = self.mining_production_refresh.lock().await;
-        if let Some(window) = self.cached_mining_production_window(period).await {
+        if let Some(window) = self.cached_mining_production_window(period) {
             return Ok(window);
         }
         let window = Arc::new(
@@ -1281,29 +1282,28 @@ impl CipherscanRestAdapter {
                 .await?,
         );
         if window.coverage_complete {
-            self.cache_mining_production_window(period, Arc::clone(&window))
-                .await;
+            self.cache_mining_production_window(period, Arc::clone(&window));
         }
         Ok(window)
     }
 
-    async fn cached_mining_production_window(
+    fn cached_mining_production_window(
         &self,
         period: MiningProductionPeriod,
     ) -> Option<Arc<MiningProductionWindow>> {
-        let cache = self.mining_production_cache.read().await;
+        let cache = self.mining_production_cache.read();
         cache
             .get(&period)
             .filter(|cached| cached.expires_at > Instant::now())
             .map(|cached| Arc::clone(&cached.window))
     }
 
-    async fn cache_mining_production_window(
+    fn cache_mining_production_window(
         &self,
         period: MiningProductionPeriod,
         window: Arc<MiningProductionWindow>,
     ) {
-        let mut cache = self.mining_production_cache.write().await;
+        let mut cache = self.mining_production_cache.write();
         cache.retain(|_, cached| cached.expires_at > Instant::now());
         cache.insert(
             period,
@@ -1381,16 +1381,16 @@ impl CipherscanRestAdapter {
         })
     }
 
-    async fn cached_mining_pool_distribution_response(&self, cache_key: &str) -> Option<Value> {
-        let cache = self.mining_pool_distribution_cache.read().await;
+    fn cached_mining_pool_distribution_response(&self, cache_key: &str) -> Option<Value> {
+        let cache = self.mining_pool_distribution_cache.read();
         cache
             .get(cache_key)
             .filter(|cached| cached.expires_at > Instant::now())
             .map(|cached| cached.body.clone())
     }
 
-    async fn cache_mining_pool_distribution_response(&self, cache_key: String, body: Value) {
-        let mut cache = self.mining_pool_distribution_cache.write().await;
+    fn cache_mining_pool_distribution_response(&self, cache_key: String, body: Value) {
+        let mut cache = self.mining_pool_distribution_cache.write();
         cache.retain(|_, cached| cached.expires_at > Instant::now());
         cache.insert(
             cache_key,
@@ -1401,16 +1401,16 @@ impl CipherscanRestAdapter {
         );
     }
 
-    async fn cached_fee_distribution_response(&self, cache_key: &str) -> Option<Value> {
-        let cache = self.fee_distribution_cache.read().await;
+    fn cached_fee_distribution_response(&self, cache_key: &str) -> Option<Value> {
+        let cache = self.fee_distribution_cache.read();
         cache
             .get(cache_key)
             .filter(|cached| cached.expires_at > Instant::now())
             .map(|cached| cached.body.clone())
     }
 
-    async fn cache_fee_distribution_response(&self, cache_key: String, body: Value) {
-        let mut cache = self.fee_distribution_cache.write().await;
+    fn cache_fee_distribution_response(&self, cache_key: String, body: Value) {
+        let mut cache = self.fee_distribution_cache.write();
         cache.retain(|_, cached| cached.expires_at > Instant::now());
         cache.insert(
             cache_key,
@@ -1421,16 +1421,16 @@ impl CipherscanRestAdapter {
         );
     }
 
-    async fn cached_anonymity_set_response(&self, period: &str) -> Option<Value> {
-        let cache = self.anonymity_set_cache.read().await;
+    fn cached_anonymity_set_response(&self, period: &str) -> Option<Value> {
+        let cache = self.anonymity_set_cache.read();
         cache
             .get(period)
             .filter(|cached| cached.expires_at > Instant::now())
             .map(|cached| cached.body.clone())
     }
 
-    async fn cache_anonymity_set_response(&self, period: String, body: Value) {
-        let mut cache = self.anonymity_set_cache.write().await;
+    fn cache_anonymity_set_response(&self, period: String, body: Value) {
+        let mut cache = self.anonymity_set_cache.write();
         cache.retain(|_, cached| cached.expires_at > Instant::now());
         cache.insert(
             period,
@@ -1441,16 +1441,16 @@ impl CipherscanRestAdapter {
         );
     }
 
-    async fn cached_shielding_distribution_response(&self, period: &str) -> Option<Value> {
-        let cache = self.shielding_distribution_cache.read().await;
+    fn cached_shielding_distribution_response(&self, period: &str) -> Option<Value> {
+        let cache = self.shielding_distribution_cache.read();
         cache
             .get(period)
             .filter(|cached| cached.expires_at > Instant::now())
             .map(|cached| cached.body.clone())
     }
 
-    async fn cache_shielding_distribution_response(&self, period: String, body: Value) {
-        let mut cache = self.shielding_distribution_cache.write().await;
+    fn cache_shielding_distribution_response(&self, period: String, body: Value) {
+        let mut cache = self.shielding_distribution_cache.write();
         cache.retain(|_, cached| cached.expires_at > Instant::now());
         cache.insert(
             period,
@@ -1461,17 +1461,16 @@ impl CipherscanRestAdapter {
         );
     }
 
-    async fn cached_common_amounts_response(&self, key: &CommonAmountsCacheKey) -> Option<Value> {
+    fn cached_common_amounts_response(&self, key: &CommonAmountsCacheKey) -> Option<Value> {
         self.common_amounts_cache
             .read()
-            .await
             .get(key)
             .filter(|cached| cached.expires_at > Instant::now())
             .map(|cached| cached.body.clone())
     }
 
-    async fn cache_common_amounts_response(&self, key: CommonAmountsCacheKey, body: Value) {
-        let mut cache = self.common_amounts_cache.write().await;
+    fn cache_common_amounts_response(&self, key: CommonAmountsCacheKey, body: Value) {
+        let mut cache = self.common_amounts_cache.write();
         cache.retain(|_, cached| cached.expires_at > Instant::now());
         if cache.len() >= MAX_COMMON_AMOUNTS_CACHE_ENTRIES
             && let Some(oldest_key) = cache
@@ -1490,16 +1489,16 @@ impl CipherscanRestAdapter {
         );
     }
 
-    async fn cached_blend_check_response(&self, cache_key: &str) -> Option<Value> {
-        let cache = self.blend_check_cache.read().await;
+    fn cached_blend_check_response(&self, cache_key: &str) -> Option<Value> {
+        let cache = self.blend_check_cache.read();
         cache
             .get(cache_key)
             .filter(|cached| cached.expires_at > Instant::now())
             .map(|cached| cached.body.clone())
     }
 
-    async fn cache_blend_check_response(&self, cache_key: String, body: Value) {
-        let mut cache = self.blend_check_cache.write().await;
+    fn cache_blend_check_response(&self, cache_key: String, body: Value) {
+        let mut cache = self.blend_check_cache.write();
         cache.retain(|_, cached| cached.expires_at > Instant::now());
         if cache.len() >= MAX_BLEND_CHECK_CACHE_ENTRIES
             && let Some(oldest_key) = cache
@@ -1537,18 +1536,18 @@ impl CipherscanRestAdapter {
             ));
         }
 
-        if let Some(analytics) = self.cached_migration_analytics().await {
+        if let Some(analytics) = self.cached_migration_analytics() {
             return Ok(MigrationAnalyticsState::Available(analytics));
         }
 
         let _refresh_guard = self.migration_analytics_refresh.lock().await;
-        if let Some(analytics) = self.cached_migration_analytics().await {
+        if let Some(analytics) = self.cached_migration_analytics() {
             return Ok(MigrationAnalyticsState::Available(analytics));
         }
 
         let state = self.scan_migration_analytics(activation_height).await?;
         if let MigrationAnalyticsState::Available(analytics) = &state {
-            *self.migration_analytics_cache.write().await = Some(CachedMigrationAnalytics {
+            *self.migration_analytics_cache.write() = Some(CachedMigrationAnalytics {
                 analytics: analytics.clone(),
                 expires_at: Instant::now() + MIGRATION_ANALYTICS_CACHE_TTL,
             });
@@ -1556,10 +1555,9 @@ impl CipherscanRestAdapter {
         Ok(state)
     }
 
-    async fn cached_migration_analytics(&self) -> Option<MigrationAnalytics> {
+    fn cached_migration_analytics(&self) -> Option<MigrationAnalytics> {
         self.migration_analytics_cache
             .read()
-            .await
             .as_ref()
             .filter(|cached| cached.expires_at > Instant::now())
             .map(|cached| cached.analytics.clone())
@@ -2090,7 +2088,7 @@ impl CipherscanRestAdapter {
                 ))?;
         let cache_key = TransactionHistoryCountCacheKey::new(&filter, &read_fence);
         let cached_total = {
-            let cache = self.transaction_history_count_cache.read().await;
+            let cache = self.transaction_history_count_cache.read();
             cache
                 .get(&cache_key)
                 .filter(|cached| cached.expires_at > Instant::now())
@@ -2106,7 +2104,7 @@ impl CipherscanRestAdapter {
         request.read_fence = Some(read_fence);
         let response = self.fetch_transaction_history(request).await?;
         let total = require_full_transaction_history_count(&response)?;
-        self.transaction_history_count_cache.write().await.insert(
+        self.transaction_history_count_cache.write().insert(
             cache_key,
             CachedTransactionHistoryCount {
                 total,
@@ -5501,7 +5499,7 @@ async fn privacy_common_amounts(
         period: period.echoed.clone(),
         limit,
     };
-    if let Some(body) = adapter.cached_common_amounts_response(&cache_key).await {
+    if let Some(body) = adapter.cached_common_amounts_response(&cache_key) {
         return Ok(json_response(StatusCode::OK, body));
     }
     require_blend_check_capabilities(&adapter).await?;
@@ -5532,9 +5530,7 @@ async fn privacy_common_amounts(
         .await?;
     require_common_amounts_context(&rounded, &threshold)?;
     let body = common_amounts_json(&period.echoed, &rounded.rows, &threshold.thresholds)?;
-    adapter
-        .cache_common_amounts_response(cache_key, body.clone())
-        .await;
+    adapter.cache_common_amounts_response(cache_key, body.clone());
     Ok(json_response(StatusCode::OK, body))
 }
 
@@ -5564,7 +5560,7 @@ async fn blend_check(
         return Ok(blend_check_invalid_amount_response());
     };
     let cache_key = format!("blend:{amount_zat}");
-    if let Some(body) = adapter.cached_blend_check_response(&cache_key).await {
+    if let Some(body) = adapter.cached_blend_check_response(&cache_key) {
         return Ok(json_response(StatusCode::OK, body));
     }
     require_blend_check_capabilities(&adapter).await?;
@@ -5626,9 +5622,7 @@ async fn blend_check(
         "blendLabel": blend_label(blend_score),
         "nearbyPopular": nearby_popular,
     });
-    adapter
-        .cache_blend_check_response(cache_key, body.clone())
-        .await;
+    adapter.cache_blend_check_response(cache_key, body.clone());
     Ok(json_response(StatusCode::OK, body))
 }
 
@@ -5640,7 +5634,7 @@ async fn blend_check_split(
         return Ok(blend_check_invalid_amount_response());
     };
     let cache_key = format!("split:{amount_zat}");
-    if let Some(body) = adapter.cached_blend_check_response(&cache_key).await {
+    if let Some(body) = adapter.cached_blend_check_response(&cache_key) {
         return Ok(json_response(StatusCode::OK, body));
     }
     require_blend_check_capabilities(&adapter).await?;
@@ -5710,9 +5704,7 @@ async fn blend_check_split(
         "originalScore": compute_blend_score(original_count_30d),
         "plans": plans,
     });
-    adapter
-        .cache_blend_check_response(cache_key, body.clone())
-        .await;
+    adapter.cache_blend_check_response(cache_key, body.clone());
     Ok(json_response(StatusCode::OK, body))
 }
 
@@ -5813,7 +5805,7 @@ async fn anonymity_set(
     adapter
         .require_explorer_capability(EXPLORER_VALUE_POOL_FLOW_AMOUNT_THRESHOLD_SUMMARY_V1)
         .await?;
-    if let Some(body) = adapter.cached_anonymity_set_response(&period.echoed).await {
+    if let Some(body) = adapter.cached_anonymity_set_response(&period.echoed) {
         return Ok(json_response(StatusCode::OK, body));
     }
 
@@ -5856,9 +5848,7 @@ async fn anonymity_set(
         })
         .collect::<Vec<_>>();
     let body = anonymity_set_json(&period.echoed, &thresholds, requested_at)?;
-    adapter
-        .cache_anonymity_set_response(period.echoed, body.clone())
-        .await;
+    adapter.cache_anonymity_set_response(period.echoed, body.clone());
 
     Ok(json_response(StatusCode::OK, body))
 }
@@ -5871,10 +5861,7 @@ async fn shielding_distribution(
     adapter
         .require_explorer_capability(EXPLORER_VALUE_POOL_FLOW_AMOUNT_THRESHOLD_SUMMARY_V1)
         .await?;
-    if let Some(body) = adapter
-        .cached_shielding_distribution_response(&period.echoed)
-        .await
-    {
+    if let Some(body) = adapter.cached_shielding_distribution_response(&period.echoed) {
         return Ok(json_response(StatusCode::OK, body));
     }
 
@@ -5909,9 +5896,7 @@ async fn shielding_distribution(
     require_complete_flow_analytics_coverage(coverage.requested_range_complete)?;
 
     let body = shielding_distribution_json(&period.echoed, &summary.thresholds, requested_at)?;
-    adapter
-        .cache_shielding_distribution_response(period.echoed, body.clone())
-        .await;
+    adapter.cache_shielding_distribution_response(period.echoed, body.clone());
     Ok(json_response(StatusCode::OK, body))
 }
 
@@ -6333,10 +6318,7 @@ async fn mining_pool_distribution(
         .filter(|period| !period.is_empty())
         .unwrap_or_else(|| String::from("7d"));
     let production_period = mining_production_period(&period);
-    if let Some(body) = adapter
-        .cached_mining_pool_distribution_response(&period)
-        .await
-    {
+    if let Some(body) = adapter.cached_mining_pool_distribution_response(&period) {
         return Ok(json_response(StatusCode::OK, body));
     }
     adapter
@@ -6346,9 +6328,7 @@ async fn mining_pool_distribution(
         .fetch_mining_pool_distribution_window(production_period, OffsetDateTime::now_utc())
         .await?;
     let body = mining_pool_distribution_json(&period, &window)?;
-    adapter
-        .cache_mining_pool_distribution_response(period, body.clone())
-        .await;
+    adapter.cache_mining_pool_distribution_response(period, body.clone());
     Ok(json_response(StatusCode::OK, body))
 }
 
@@ -6550,7 +6530,7 @@ async fn fee_distribution(
         "conventional"
     };
     let cache_key = format!("{}:{fee_basis}", period.echoed);
-    if let Some(body) = adapter.cached_fee_distribution_response(&cache_key).await {
+    if let Some(body) = adapter.cached_fee_distribution_response(&cache_key) {
         return Ok(json_response(StatusCode::OK, body));
     }
 
@@ -6569,9 +6549,7 @@ async fn fee_distribution(
             .await?;
         conventional_fee_distribution_json(&period.echoed, &distribution, generated_at)?
     };
-    adapter
-        .cache_fee_distribution_response(cache_key, body.clone())
-        .await;
+    adapter.cache_fee_distribution_response(cache_key, body.clone());
 
     Ok(json_response(StatusCode::OK, body))
 }

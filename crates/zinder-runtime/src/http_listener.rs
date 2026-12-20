@@ -150,6 +150,14 @@ where
             drop(stream);
             continue;
         };
+        if let Err(error) = stream.set_nodelay(true) {
+            tracing::debug!(
+                target: "zinder::runtime",
+                event = "http_nodelay_failed",
+                error = %error,
+                "failed to disable Nagle's algorithm on an HTTP connection"
+            );
+        }
 
         let service = hyper_service(&router, limits.request_body_read_timeout);
         let io = ConnectionIo::new(TokioIo::new(stream), limits.write_stall_timeout, Some(slot));

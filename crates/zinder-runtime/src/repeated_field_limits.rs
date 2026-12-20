@@ -355,6 +355,12 @@ fn invalid_compressed_message() -> Status {
     Status::invalid_argument("invalid or unsupported compressed gRPC message")
 }
 
+/// Compressed gRPC frame payload threshold at or above which decompression and
+/// repeated-field scanning are offloaded to the blocking pool.
+const BLOCKING_DECOMPRESSION_THRESHOLD_BYTES: usize = 64 * 1024;
+
+type PendingDecompression = Pin<Box<dyn Future<Output = Result<Bytes, Status>> + Send>>;
+
 /// Request body that releases each gRPC frame only after its bounded repeated
 /// fields pass their limits.
 struct BoundedRequestBody {
@@ -369,6 +375,9 @@ struct BoundedRequestBody {
 enum BodyState {
     /// Each complete frame is scanned before it is released.
     Scanning,
+    /// A large compressed frame is decompressing and scanning on the blocking
+    /// pool.
+    Decompressing(PendingDecompression),
     /// `pending` and then the rest of the body are released unscanned. tonic
     /// refuses the frame that caused this, so it decodes nothing after it.
     PassThrough(Tail),
@@ -476,6 +485,26 @@ impl BoundedRequestBody {
         match self.pending_frame() {
             PendingFrame::Complete(frame_bytes) => {
                 let frame = self.pending.split_to(frame_bytes).freeze();
+                if let (Some(1), Some(compression)) = (frame.first(), self.compression)
+                    && frame.len().saturating_sub(GRPC_FRAME_HEADER_BYTES)
+                        >= BLOCKING_DECOMPRESSION_THRESHOLD_BYTES
+                {
+                    let limits = self.limits;
+                    let limit_status = self.limit_status;
+                    let work = zinder_source::run_abandonable_on_blocking_thread(move || {
+                        let decoded = compression.decode(&frame[GRPC_FRAME_HEADER_BYTES..])?;
+                        if let Some(limits) = limits {
+                            limits.check(&decoded[GRPC_FRAME_HEADER_BYTES..], limit_status)?;
+                        }
+                        Ok(decoded)
+                    });
+                    self.state = BodyState::Decompressing(Box::pin(async move {
+                        work.await.map_err(|_| {
+                            Status::internal("compressed request decompression task did not finish")
+                        })?
+                    }));
+                    return Poll::Ready(ScanStep::Continue);
+                }
                 let checked = self.scan_frame(frame).map(Frame::data);
                 if checked.is_err() {
                     self.pending = BytesMut::new();
@@ -556,6 +585,16 @@ impl HttpBody for BoundedRequestBody {
                     ScanStep::Release(released) => return Poll::Ready(Some(released)),
                     ScanStep::Continue => {}
                 },
+                BodyState::Decompressing(future) => {
+                    let checked = ready!(future.as_mut().poll(context)).map(Frame::data);
+                    if checked.is_err() {
+                        this.pending = BytesMut::new();
+                        this.state = BodyState::Refused;
+                    } else {
+                        this.state = BodyState::Scanning;
+                    }
+                    return Poll::Ready(Some(checked));
+                }
                 BodyState::PassThrough(tail) => {
                     if !this.pending.is_empty() {
                         return Poll::Ready(Some(Ok(Frame::data(this.pending.split().freeze()))));
@@ -579,7 +618,7 @@ impl HttpBody for BoundedRequestBody {
             BodyState::Scanning | BodyState::PassThrough(Tail::Inner) => {
                 self.pending.is_empty() && self.inner.is_end_stream()
             }
-            BodyState::PassThrough(Tail::Held(_)) => false,
+            BodyState::Decompressing(_) | BodyState::PassThrough(Tail::Held(_)) => false,
             BodyState::PassThrough(Tail::Ended) => self.pending.is_empty(),
         }
     }
@@ -1173,5 +1212,79 @@ mod tests {
             "unexpected refusal: {:?}",
             drained.refusal
         );
+    }
+
+    #[test]
+    fn large_compressed_frame_decompression_offloads_off_single_async_worker() -> eyre::Result<()> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()?;
+
+        // Deterministic pseudo-random bytes so both gzip and zstd produce a
+        // compressed frame well above BLOCKING_DECOMPRESSION_THRESHOLD_BYTES.
+        let mut payload = Vec::with_capacity(96 * 1024);
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..(96 * 1024) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            payload.push((state & 0xff) as u8);
+        }
+        let mut message = Vec::with_capacity(payload.len() + 8);
+        message.push(key(1, 2));
+        prost::encoding::encode_varint(payload.len() as u64, &mut message);
+        message.extend_from_slice(&payload);
+        let expected_frame = grpc_frame(&message);
+
+        runtime.block_on(async {
+            for compression in [RequestCompression::Gzip, RequestCompression::Zstd] {
+                let encoded = compressed_grpc_frame(&message, compression)?;
+                assert!(
+                    encoded.len() - GRPC_FRAME_HEADER_BYTES
+                        >= BLOCKING_DECOMPRESSION_THRESHOLD_BYTES,
+                    "compressed payload must exceed blocking threshold"
+                );
+
+                let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+                let occupy_blocking = tokio::task::spawn_blocking(move || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                });
+                entered_rx.await?;
+
+                let decode_task = tokio::spawn({
+                    let encoded = encoded.clone();
+                    async move { drain(&[&encoded], Some(compression)).await }
+                });
+
+                // While the single blocking thread is occupied, the single
+                // async worker must remain responsive to sibling tasks.
+                let sibling_completed = tokio::spawn(async {
+                    tokio::task::yield_now().await;
+                    42_u32
+                })
+                .await?;
+                assert_eq!(sibling_completed, 42);
+                assert!(
+                    !decode_task.is_finished(),
+                    "large compressed frame should wait on the blocking pool"
+                );
+
+                release_tx.send(())?;
+                occupy_blocking.await?;
+
+                let drained = decode_task.await?;
+                assert_eq!(drained.bytes, expected_frame);
+                assert!(
+                    drained.refusal.is_none(),
+                    "unexpected refusal: {:?}",
+                    drained.refusal
+                );
+            }
+            Ok(())
+        })
     }
 }

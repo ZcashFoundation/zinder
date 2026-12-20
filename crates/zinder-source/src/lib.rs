@@ -5,6 +5,7 @@
 //! Its [`decode`] module is the workspace's one decoder of serialized blocks
 //! and transactions.
 
+mod abandonable_work;
 pub mod decode;
 mod diagnostic_redaction;
 mod json_rpc_mempool;
@@ -31,6 +32,7 @@ mod zebra_indexer_mempool;
 mod zebra_json_rpc;
 mod zebra_ready_endpoint;
 
+pub use abandonable_work::run_abandonable_on_blocking_thread;
 pub use decode::TransactionPublicFactSet;
 pub use diagnostic_redaction::{REDACTED_UNTRUSTED_TEXT, redact_diagnostic, redact_untrusted_text};
 pub use json_rpc_mempool::{
