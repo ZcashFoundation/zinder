@@ -6383,6 +6383,7 @@ dependencies = [
  "zinder-query",
  "zinder-runtime",
  "zinder-segment-store",
+ "zinder-segments",
  "zinder-source",
  "zinder-store",
  "zinder-testkit",

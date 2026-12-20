@@ -149,9 +149,41 @@ async fn t0_ops_and_healthcheck_track_readiness_transitions() -> eyre::Result<()
 
     let (metrics_code, metrics_body) = http_get(ops_addr, "/metrics").await?;
     assert_eq!(metrics_code, 200);
-    assert!(metrics_body.contains("zinder_build_info"), "{metrics_body}");
+    assert_build_info_metric(&metrics_body)?;
 
     handle.shutdown().await?;
+    Ok(())
+}
+
+fn assert_build_info_metric(metrics_body: &str) -> eyre::Result<()> {
+    let build_info_line = metrics_body
+        .lines()
+        .find(|line| {
+            line.starts_with("zinder_build_info{") && line.contains("shielded_segment_magic=")
+        })
+        .ok_or_else(|| eyre::eyre!("missing provenance zinder_build_info line:\n{metrics_body}"))?;
+    for expected_label in [
+        format!("version=\"{}\"", env!("CARGO_PKG_VERSION")),
+        format!("git_sha=\"{}\"", zinder::cli::BUILD_GIT_SHA),
+        format!(
+            "canonical_schema_version=\"{}\"",
+            zinder_store::CANONICAL_STORE_SCHEMA_VERSION
+        ),
+        format!(
+            "wallet_schema_version=\"{}\"",
+            zinder_wallet_rocksdb::WALLET_ROCKSDB_SCHEMA_VERSION
+        ),
+        "shielded_segment_magic=\"ZSHRNG01\"".to_owned(),
+    ] {
+        assert!(
+            build_info_line.contains(&expected_label),
+            "expected {expected_label} in {build_info_line}"
+        );
+    }
+    assert!(
+        build_info_line.ends_with("} 1"),
+        "expected gauge value 1 in {build_info_line}"
+    );
     Ok(())
 }
 

@@ -22,11 +22,17 @@ use zinder_wallet_projector::{
 
 use crate::roles::ServiceRole;
 
+/// Git SHA embedded at build time by `services/zinder/build.rs`.
+pub const BUILD_GIT_SHA: &str = env!("BUILD_GIT_SHA");
+
+/// Version string reported by `zinder --version`, including Git provenance.
+pub const CLI_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("BUILD_GIT_SHA"), ")");
+
 /// Top-level command-line interface for the unified `zinder` runtime.
 #[derive(Debug, Parser)]
 #[command(name = "zinder")]
 #[command(about = "Unified Zinder Zcash indexing, projection, and wallet serving runtime")]
-#[command(version)]
+#[command(version = CLI_VERSION)]
 pub struct Cli {
     /// Subcommand to run.
     #[command(subcommand)]

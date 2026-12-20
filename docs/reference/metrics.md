@@ -88,7 +88,7 @@ topology). Readers can return 200 on `/readyz` during a node outage
 | `zinder_process_start_time_seconds` | gauge | | Linux process start in Unix seconds from kernel boot time and start ticks. Compare within one target to detect observed restarts. |
 | `zinder_process_rss_bytes` | gauge | | Resident bytes at scrape time from Linux `VmRSS`. |
 | `zinder_process_rss_anon_bytes` | gauge | | Anonymous resident bytes at scrape time from Linux `RssAnon`. |
-| `zinder_build_info` | gauge | `service`, `version`, `git_commit`, `network` | Always 1. Identifies the build. |
+| `zinder_build_info` | gauge | `service`, `version`, `git_commit`, `network` (plus `git_sha`, `canonical_schema_version`, `wallet_schema_version`, `shielded_segment_magic` on `zinder`) | Always 1. Identifies the build and stored format profile. |
 | `zinder_readiness_state` | gauge | `service`, `network`, `cause` | 1 for the current [readiness cause](readiness.md#readiness-causes), 0 for the others. |
 | `zinder_readiness_dependency_state` | gauge | `service`, `network`, `input`, `cause` | 1 for each dependency's current cause. Includes a writer halt read through a dependency. `input` is `node_source`, `ingest_control`, `materialized_view_catchup`, or `wallet_query_tip`. |
 | `zinder_readiness_node_failure_class` | gauge | `service`, `network`, `class` | 1 for the failure class of a current `node_unavailable` cause. `class` is a [node failure class](../architecture/node-source-boundary.md#errors). |
