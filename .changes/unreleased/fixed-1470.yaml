@@ -1,0 +1,7 @@
+kind: fixed
+body: After a fresh RocksDB build with tree-state densification enabled during construction, ingest skips rescanning completed checkpoint ranges. Existing stores keep their current progress.
+time: 2026-12-19T23:34:01.202290401Z
+custom:
+    Bump: patch
+    PR: "1470"
+    Upgrade: compatible

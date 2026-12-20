@@ -407,11 +407,19 @@ starts on fewer than 8.
 [Bulk-catchup resource tuning](../runbooks/bulk-catchup-resource-tuning.md#first-sync-on-fewer-than-8-logical-cpus)
 gives estimates and faster settings for smaller hosts.
 
-Live following already stores one checkpoint per block. Once ingest follows
-the tip, and Explorer views have caught up when they are enabled, the
-background pass runs for existing sparse stores, `commitment-budget` stores,
-and to check checkpoint-height coverage and advance the watermark on freshly
-constructed stores.
+After publishing a fresh RocksDB baseline with the selected checkpoints,
+ingest records coverage through the last settled multiple of 100 above the
+history predecessor. It writes the watermark in the staged store before
+installation, so a restart that installs the same store keeps its progress.
+A sparse build or a build without a complete stride has no initial watermark.
+If the write fails, ingest logs a warning and the background pass scans from
+the start.
+
+Live following stores one checkpoint per block. Once the writer follows the
+tip, the background pass checks the stride ending at the watermark and scans
+newly settled strides. The pass scans from the start if the store has no
+usable watermark, the selection changes, or the selected budget changes.
+
 Heights in a sparse store's stride that the settled tip has not yet passed,
 such as 301 to 359 while the tip is settled at 360, still replay from the
 nearest checkpoint until the tip crosses the stride's end.
@@ -445,15 +453,12 @@ directory, together with the store's construction manifest digest and the
 selection, and never past a stride it has not committed or found satisfied,
 or one it skipped as damaged.
 
-When ingest starts, the pass resumes at that height if the file names this
-store and the configured selection and the stride that ends at it still holds
-the selected checkpoints; otherwise it ignores the file, logs
-`tree_state_densification_watermark_discarded`, and scans from the start, as
-it does after a change of selection. The file is written only after the
-commits it covers are durable. Only the stride that ends at the recorded
-height is checked again on start, so the pass does not look for damage below
-it; the [verification pass](#tree-state-verification) does. A read there
-serves its stored row as written, as every stored read does
+The pass accepts the record only when the manifest digest, selection, and
+budget match and the final recorded stride still satisfies the selection.
+It logs `tree_state_densification_watermark_discarded` for a mismatched
+record. The [verification pass](#tree-state-verification) still checks
+stored rows below the watermark. A read there serves its stored row as
+written, as every stored read does
 ([Wallet data plane](wallet-data-plane.md#tree-states-and-subtree-roots)). A
 missing densification row only makes that read replay, but a missing cadence
 checkpoint is store damage: a read at its height is refused, as is any read

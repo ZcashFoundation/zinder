@@ -27,8 +27,9 @@ use zinder_core::{
 };
 use zinder_ingest::{
     CanonicalBlockLoadOutcome, CanonicalConstructionConfig, CanonicalConstructionError,
-    CanonicalWriterConfig, CanonicalWriterError, IngestError, admit_canonical_store,
-    load_fresh_canonical, load_fresh_canonical_blocks,
+    CanonicalWriterConfig, CanonicalWriterError, IngestError,
+    TREE_STATE_DENSIFICATION_WATERMARK_FILE, admit_canonical_store, load_fresh_canonical,
+    load_fresh_canonical_blocks,
 };
 use zinder_runtime::{
     ComposedReadiness, IngestPhase, OpsServer, Readiness, ReadinessCause, emit_runtime_error,
@@ -896,6 +897,12 @@ async fn every_block_construction_stores_every_height_while_sparse_construction_
         dense_store.event_fence().visible_tip().height,
         BlockHeight::new(5)
     );
+    assert!(
+        !dense_config
+            .storage_path
+            .join(TREE_STATE_DENSIFICATION_WATERMARK_FILE)
+            .exists()
+    );
     for height in 0_u32..=5 {
         let lookup = dense_store.tree_state_lookup(BlockHeight::new(height), &activations)?;
         assert!(
@@ -960,6 +967,17 @@ async fn commitment_budget_construction_serves_the_same_tree_states_as_every_blo
     Ok(())
 }
 
+fn construction_watermark(
+    path: &std::path::Path,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let watermark: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        path.join(TREE_STATE_DENSIFICATION_WATERMARK_FILE),
+    )?)?;
+    assert_eq!(watermark["version"], 1);
+    assert_eq!(watermark["complete"], true);
+    Ok(watermark)
+}
+
 async fn assert_commitment_budget_matches_every_block(
     tree_hashing_workers: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -977,7 +995,7 @@ async fn assert_commitment_budget_matches_every_block(
     );
     dense.construction.pipeline_limits.tree_hashing_workers =
         NonZeroU32::new(tree_hashing_workers).ok_or("tree hashing workers must be non-zero")?;
-    let budgeted = CanonicalWriterConfig {
+    let budget_config = CanonicalWriterConfig {
         storage_path: directory.path().join("commitment-budget"),
         tree_state_checkpoint_selection: Some(CommitmentBudget(budget)),
         ..dense.clone()
@@ -994,11 +1012,15 @@ async fn assert_commitment_budget_matches_every_block(
     let budgeted = admit_canonical_store(
         &source,
         Arc::clone(&activations),
-        &budgeted,
+        &budget_config,
         &readiness,
         &cancel,
     )
     .await?;
+    let watermark = construction_watermark(&budget_config.storage_path)?;
+    assert_eq!(watermark["selection"], "commitment-budget");
+    assert_eq!(watermark["commitment_budget"], budget.get());
+    assert_eq!(watermark["through_height"], 100);
     for height in 0..=104 {
         let at = BlockHeight::new(height);
         let lookup = budgeted.tree_state_lookup(at, &activations)?;
@@ -1224,8 +1246,8 @@ async fn staged_ready_dense_store_installs_on_restart_even_if_config_switches_to
 -> Result<(), Box<dyn std::error::Error>> {
     let activations = regtest_activations();
     let cancel = CancellationToken::new();
-    let source = MultiBlockConstructionSource::build(6, &activations)?
-        .cancelling_at_checkpoint(BlockHeight::new(5), cancel.clone());
+    let source = MultiBlockConstructionSource::build(205, &activations)?
+        .cancelling_at_checkpoint(BlockHeight::new(204), cancel.clone());
     let temporary = TempDir::new()?;
     let dense_config = multi_block_writer_config(
         temporary.path().join("canonical"),
@@ -1244,7 +1266,7 @@ async fn staged_ready_dense_store_installs_on_restart_even_if_config_switches_to
     .await;
     assert!(matches!(stopped, Err(CanonicalWriterError::Cancelled)));
     assert!(!dense_config.storage_path.exists());
-    assert!(temporary.path().join("canonical.building").exists());
+    let staged = construction_watermark(&temporary.path().join("canonical.building"))?;
     let segment_requests_before_restart = source.chain_segment_requests.load(Ordering::SeqCst);
 
     let sparse_config = multi_block_writer_config(
@@ -1264,7 +1286,15 @@ async fn staged_ready_dense_store_installs_on_restart_even_if_config_switches_to
         source.chain_segment_requests.load(Ordering::SeqCst),
         segment_requests_before_restart
     );
-    for height in 0_u32..=5 {
+    let watermark = construction_watermark(&sparse_config.storage_path)?;
+    assert_eq!(watermark, staged);
+    assert_eq!(
+        watermark["construction_manifest_sha256"],
+        hex::encode(store.ready_evidence().construction_manifest_sha256)
+    );
+    assert_eq!(watermark["selection"], "every-block");
+    assert_eq!(watermark["through_height"], 200);
+    for height in [0_u32, 1, 99, 100, 101, 200, 204] {
         assert!(matches!(
             store.tree_state_lookup(BlockHeight::new(height), &activations)?,
             Some(TreeStateLookup::Stored(_))
@@ -1277,7 +1307,7 @@ async fn staged_ready_dense_store_installs_on_restart_even_if_config_switches_to
 async fn prior_sparse_store_reopens_with_dense_construction_enabled_without_rebuilding()
 -> Result<(), Box<dyn std::error::Error>> {
     let activations = regtest_activations();
-    let source = MultiBlockConstructionSource::build(6, &activations)?;
+    let source = MultiBlockConstructionSource::build(101, &activations)?;
     let temporary = TempDir::new()?;
     let readiness = ComposedReadiness::new(Readiness::default(), &[]);
 
@@ -1312,6 +1342,12 @@ async fn prior_sparse_store_reopens_with_dense_construction_enabled_without_rebu
     )
     .await?;
     assert_eq!(reopened.event_fence(), expected_fence);
+    assert!(
+        !dense_config
+            .storage_path
+            .join(TREE_STATE_DENSIFICATION_WATERMARK_FILE)
+            .exists()
+    );
     assert_eq!(
         source.chain_segment_requests.load(Ordering::SeqCst),
         segment_requests_after_build
