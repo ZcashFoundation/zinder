@@ -176,6 +176,7 @@ fn dummy_value_for(toml_path: &str) -> &'static str {
         | "ingest.tree_state_densification.enabled"
         | "ingest.tree_state_densification.during_construction"
         | "ingest.tree_state_verification.enabled"
+        | "ingest.spent_output_recording.enabled"
         | "query.trust_proxy_client_address"
         | "lightwalletd.ping_very_insecure"
         | "lightwalletd.public_status"

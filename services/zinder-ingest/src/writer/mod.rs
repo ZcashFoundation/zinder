@@ -738,6 +738,10 @@ async fn publish_constructed_baseline(
                 selection,
             );
         }
+        crate::tree_state_verification::record_construction_verification(
+            &staging_path,
+            &staged_ready,
+        );
         record_construction_phase("publication", started_at);
         Ok::<_, CanonicalStoreError>(staged_ready.event_fence())
     });

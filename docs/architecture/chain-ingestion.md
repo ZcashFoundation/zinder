@@ -514,8 +514,10 @@ attests the store, and ingest readiness alone reports the damage.
 
 The pass works in cycles. A cycle checks every row from the history
 predecessor through the settled tip, including rows that densification or
-live following added since the previous cycle. The next cycle starts 5
-minutes after one ends. The pass never reads an entry above the settled tip,
+live following added since the previous cycle. The next cycle starts 1
+hour after one ends. A freshly constructed store writes a completion
+watermark during publication so the first background cycle waits one hour
+after restart. The pass never reads an entry above the settled tip,
 including a key that is not a height just past it, so a row above the tip is
 checked in the first cycle that starts after the tip passes it.
 
@@ -529,8 +531,8 @@ rows a day.
 
 The rate also sets the detection bound: a damaged row is found within one
 cycle after it is written or damaged. The waits alone take the settled row
-count divided by the rate, plus 5 minutes between cycles, so a Mainnet store
-with a row for each of about 3.5 million blocks needs an idealized 39 hours
+count divided by the rate, plus 1 hour between cycles, so a Mainnet store
+with a row for each of about 3.5 million blocks needs an idealized 40 hours
 per cycle at the default rate. A real cycle takes longer: checking adds up to
 4.3 ms per row, the pass waits while historical work is closed, a store error
 costs a 30-second retry, and a restart can check up to a minute of rows again.
@@ -541,20 +543,25 @@ time with `MultiGet`, skipping the predecessor and gaps in sparse history.
 This lets nearby headers share a table read. Each read checks the data
 block's checksum again.
 
-The verifier checks rows in height order and reports the first mismatch.
+The verifier catches up once at the start of each cycle rather than before
+every 100-row step, retrying catch-up only if a step fails before verifying
+any row. It checks rows in height order and reports the first mismatch.
 If a block fails its checksum, the verifier reports damage at the first
 height it may hold. If compaction removed a table file, the secondary
 catches up and resumes from the first unchecked position.
 
 The pass records the height its current cycle continues from in
 `tree-state-verification-watermark.json` inside the canonical store
-directory, together with the store's construction manifest digest and any
-damage it found. It writes the file at most once a minute and at the end of
-each cycle, so a restart checks again at most a minute of rows. When ingest
-starts, the pass resumes at that height if the file names this store.
-Otherwise it logs `tree_state_verification_watermark_discarded` and starts a
-new cycle. A resumed scan starts just after the row below that height, so it
-also reaches a key that is not a height and sorts between the two.
+directory, together with the store's construction manifest digest, any
+damage it found, and the completion timestamp of the last full cycle
+(`last_completed_at_unix_secs`). It writes the file at most once a minute and
+at the end of each cycle, so a restart checks again at most a minute of rows.
+When ingest starts, it defers a fresh cycle until one hour has passed since
+`last_completed_at_unix_secs` (preserving immediate damage rechecks and
+mid-cycle resumption). If the file names another store, it logs
+`tree_state_verification_watermark_discarded` and starts a new cycle. A
+resumed scan starts just after the row below that height, so it also reaches
+a key that is not a height and sorts between the two.
 
 A row that fails a check is store damage. The pass then does five things, in
 this order:

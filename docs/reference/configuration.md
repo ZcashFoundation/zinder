@@ -108,7 +108,7 @@ Use the role name in `zinder run <role>`, logs, and health checks. In a TOML sec
 
 Keep shared settings such as `[network]`, `[storage]`, and `[ops]` at the top level. The wallet store uses `[wallet]` and the projector’s control listener uses `[projector_control]`. See [environment variables](#environment-variables) for the complete list by package.
 
-`[ingest]` has the subsections `construction`, `follow`, `mempool`, `phase_classification`, `run_overrides`, `tree_state_densification`, and `tree_state_verification`. `[wallet_projector]` has `build` and `follow`.
+`[ingest]` has the subsections `construction`, `follow`, `mempool`, `phase_classification`, `run_overrides`, `spent_output_recording`, `tree_state_densification`, and `tree_state_verification`. `[wallet_projector]` has `build` and `follow`.
 
 ### The node sections
 
@@ -533,6 +533,7 @@ Each setting has an environment variable and a TOML field. The usage column show
 | `ZINDER_INGEST__TREE_STATE_DENSIFICATION__MAX_BLOCKS_PER_SECOND`<br>`ingest.tree_state_densification.max_blocks_per_second` | Average ceiling on stored blocks the tree-state densification pass replays per second, with a scan charged one block for every two reads it makes, counting each checkpoint row it visits and each compact block it reads as one read. Each block costs about two reads and adds at most one row, so this bounds the pass's reads and writes. Must be greater than zero. Defaults to 500.<br><small>Optional · zinder-ingest</small> |
 | `ZINDER_INGEST__TREE_STATE_VERIFICATION__ENABLED`<br>`ingest.tree_state_verification.enabled` | Whether ingest verifies its stored tree-state checkpoints in the background, in repeated cycles over every settled row: each row must derive the roots stored in it, carry a frontier for exactly the pools active at its height, and carry the block time of the canonical block at that height. A row that fails parks ingest readiness with `canonical_store_damaged` and makes the store's wallet-serving readers refuse traffic, until the store is rebuilt. With the pass disabled, damage it recorded before stays reported. Defaults to `true`.<br><small>Optional · zinder-ingest</small> |
 | `ZINDER_INGEST__TREE_STATE_VERIFICATION__MAX_ROWS_PER_SECOND`<br>`ingest.tree_state_verification.max_rows_per_second` | Average ceiling on stored tree-state checkpoint rows the verification pass checks per second, which sets both its cost and how long one cycle over settled history takes. A row with three pools costs about 4.3 ms of CPU, so the default holds the pass near a tenth of one CPU and verifies about 2.2 million rows a day. Must be greater than zero. Defaults to 25.<br><small>Optional · zinder-ingest</small> |
+| `ZINDER_INGEST__SPENT_OUTPUT_RECORDING__ENABLED`<br>`ingest.spent_output_recording.enabled` | Whether ingest records spent transparent output values and scripts in the background for Explorer fee and input queries. Defaults to `false` on the `light-wallet` and `wallet` deployment presets and `true` on `explorer` and standalone ingest.<br><small>Optional · zinder-ingest</small> |
 
 ### Indexing range
 

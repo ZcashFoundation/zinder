@@ -2845,3 +2845,122 @@ fn settled_unary_block_and_nullifiers_hit_cache_without_blocking_pool() -> Resul
             Ok(())
         })
 }
+
+async fn warm_and_verify_inline_taddress_txids(
+    adapter: &LightwalletdGrpcAdapter<zinder_lightwalletd::NodeBackedLightWallet>,
+    settled_bytes: &[u8],
+) -> Result<()> {
+    let mut warm_stream = adapter
+        .get_taddress_txids(super::history_request(1, 1))
+        .await?
+        .into_inner();
+    let warm_row = warm_stream
+        .next()
+        .await
+        .transpose()?
+        .ok_or_else(|| eyre!("missing warm settled history row"))?;
+    assert_eq!(warm_row.data, settled_bytes);
+    assert!(warm_stream.next().await.is_none());
+
+    let (occupied, entered_blocking_pool) = tokio::sync::oneshot::channel();
+    let (release, blocked) = tokio::sync::oneshot::channel();
+    let blocking_slot = tokio::task::spawn_blocking(move || {
+        let _ = occupied.send(());
+        let _ = blocked.blocking_recv();
+    });
+    entered_blocking_pool.await?;
+
+    let mut hot_stream = tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.get_taddress_txids(super::history_request(1, 1)),
+    )
+    .await??
+    .into_inner();
+    let hot_row = tokio::time::timeout(Duration::from_secs(5), hot_stream.next())
+        .await?
+        .transpose()?
+        .ok_or_else(|| eyre!("missing hot settled history row"))?;
+    assert_eq!(hot_row.data, settled_bytes);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), hot_stream.next())
+            .await?
+            .is_none()
+    );
+    release
+        .send(())
+        .map_err(|()| eyre!("blocking pool gate closed early"))?;
+    blocking_slot.await?;
+    Ok(())
+}
+
+#[test]
+fn warm_settled_taddress_txids_reuses_locations_without_blocking_pool() -> Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(async {
+            let mut chain = ChainFixture::new(Network::ZcashRegtest)
+                .with_raw_blob_retention(RawBlobRetention::None)
+                .extend_blocks(4);
+            let block_one = chain.blocks()[0].clone();
+            let block_two = chain.blocks()[1].clone();
+            let block_four = chain.blocks()[3].clone();
+            let settled_tx_id = TransactionId::from_bytes([0x61; 32]);
+            let settled_bytes = vec![0x61, 0x01, 0x02];
+            chain = chain.with_transaction_rows(FixtureTransactionRows::coinbase(
+                settled_tx_id,
+                block_one.height,
+                block_one.hash,
+                settled_bytes.clone(),
+            ));
+            let activations = crate::common::verified_node::one_upgrade_per_height()?;
+            let mut writer = zinder_testkit::CanonicalWriterFixture::publish(
+                &zinder_testkit::CanonicalBaseline::new(&chain).with_settled_tip(block_two.height),
+                &activations,
+            )?;
+            let mut store = writer.serving_store_fixture()?;
+            let (canonical_reader, _) = store.take_readers()?;
+            let reader = Arc::new(RocksDbCanonicalReader::new(canonical_reader)?);
+            let tx_hex = encode_rpc_transaction_id_hex(settled_tx_id);
+            let tx_hex_list = tx_hex.clone();
+            let block_one_hash = encode_rpc_block_hash_hex(block_one.hash);
+            let settled_hex = hex::encode(&settled_bytes);
+            let node = crate::common::verified_node::verifiable_node(
+                &activations,
+                block_four.hash,
+                [
+                    method("getbestblockheightandhash").reply_with(move |_| {
+                        RpcReply::result(json!({
+                            "height": block_four.height.value(),
+                            "hash": block_four.hash.as_bytes(),
+                        }))
+                    }),
+                    method("getaddresstxids")
+                        .reply_with(move |_| RpcReply::result(json!([tx_hex_list]))),
+                    method("getrawtransaction").reply_with(move |_| {
+                        RpcReply::result(json!({
+                            "hex": settled_hex,
+                            "txid": tx_hex,
+                            "blockhash": block_one_hash,
+                            "height": block_one.height.value(),
+                        }))
+                    }),
+                ],
+            )?;
+            let source = ZebraJsonRpcSource::new(
+                Network::ZcashRegtest,
+                node.url(),
+                NodeAuth::None,
+                Duration::from_secs(2),
+            )?;
+            let adapter = LightwalletdGrpcAdapter::for_light_wallet(
+                zinder_lightwalletd::CanonicalReaderSlot::new(reader),
+                source,
+                zinder_query::DEFAULT_TREE_STATE_REPLAY_WAIT,
+                zinder_query::DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
+                zinder_query::ForwardedReadLimit::default(),
+            );
+            warm_and_verify_inline_taddress_txids(&adapter, &settled_bytes).await
+        })
+}

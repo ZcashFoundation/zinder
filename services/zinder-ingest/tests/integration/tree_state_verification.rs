@@ -712,3 +712,35 @@ fn rewrite_row(
     db.flush_cf(&family)?;
     Ok(())
 }
+
+/// A completion watermark written within the last hour defers the next cycle
+/// on restart so freshly constructed stores stay quiescent at startup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recent_completion_watermark_defers_first_cycle_on_restart() -> eyre::Result<()> {
+    let store = PublishedStore::new()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let watermark = serde_json::json!({
+        "version": 1,
+        "construction_manifest_sha256": store.manifest_sha256,
+        "next_height": 0,
+        "last_completed_at_unix_secs": now,
+    });
+    store.write_watermark(&watermark)?;
+    store.flip_first_root_byte(DAMAGED_HEIGHT)?;
+    let gate = following_tip_gate();
+    let store_damage = CanonicalStoreDamageSignal::recorded_in(&store.primary_path);
+    let cancel = CancellationToken::new();
+    let task = store.spawn_pass(&gate, &store_damage, cancel.clone())?;
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    eyre::ensure!(
+        store_damage.current().is_none(),
+        "a recent completion watermark must defer verification instead of sweeping on startup"
+    );
+    cancel.cancel();
+    tokio::time::timeout(PASS_DEADLINE, task).await??;
+    Ok(())
+}
