@@ -24,6 +24,20 @@ Paste the address for your network into your wallet’s custom server field.
 
 If your wallet asks for a host and port, omit `https://`, use port `443`, and enable TLS. After connecting, check that your wallet shows the intended network and that its sync height is advancing or already current.
 
+<a id="native-hosts"></a>
+
+### Native API (`ChainIndex` and `WalletIndex`)
+
+Apps and backends that use `zinder-client` or the native gRPC API can connect directly to the Foundation’s public native endpoints on port `443` with TLS.
+
+**Mainnet**
+
+<pre data-copy-label="Copy Mainnet native address"><code class="language-text">https://wallet.zfnd.org</code></pre>
+
+**Testnet**
+
+<pre data-copy-label="Copy Testnet native address"><code class="language-text">https://testnet.wallet.zfnd.org</code></pre>
+
 Your keys stay in your wallet. When you connect directly, the server sees your IP address and any transparent addresses you look up. [See what PIR and OHTTP can hide](wallet-privacy.md).
 
 <a id="confirm-what-a-host-runs"></a>
@@ -54,13 +68,22 @@ The reply contains a block `height` and `hash`. The height may have advanced sin
 
 If `grpcurl` cannot find `service.proto`, check your working directory. You can also use the [protocol archive from a release](generating-bindings.md) and set `-import-path proto/compat/lightwalletd` from its extracted root.
 
+On the native Testnet endpoint, gRPC reflection is enabled, so you can call `ServerInfo` without local protocol files.
+
+```sh
+grpcurl -d '{}' testnet.wallet.zfnd.org:443 \
+  zinder.v1.chain.ChainIndex/ServerInfo
+```
+
+Look for `network` set to `zcash-testnet` and `serviceName` set to `query`.
+
 <a id="transports"></a>
 
 ## Supported connections
 
-Both hosts serve `CompactTxStreamer` over gRPC and [gRPC-Web](integration-surfaces.md#browser-wallets). They allow cross-origin gRPC-Web requests from any browser origin. Use HTTP/2 unless the host advertises HTTP/3 with `Alt-Svc`.
+Both `lwd.zfnd.org` and `testnet.lwd.zfnd.org` serve `CompactTxStreamer` over gRPC and [gRPC-Web](integration-surfaces.md#browser-wallets). Both `wallet.zfnd.org` and `testnet.wallet.zfnd.org` serve `ChainIndex` and `WalletIndex` over gRPC and [gRPC-Web](integration-surfaces.md#browser-clients-for-the-native-apis). All four hosts allow cross-origin gRPC-Web requests from any browser origin. Use HTTP/2 unless the host advertises HTTP/3 with `Alt-Svc`.
 
-The public servers offer lightwalletd only. For native queries or an explorer, [run your own server](integration-surfaces.md#choose-a-protocol).
+For an explorer, [run your own server](integration-surfaces.md#choose-a-protocol).
 
 For [post-quantum payments](post-quantum.md), check `pqCompactSupport` before scanning blocks. Check `pqTransparentSupport` separately before sharing an address.
 
