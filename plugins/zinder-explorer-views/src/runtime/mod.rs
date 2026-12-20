@@ -290,7 +290,7 @@ async fn materialize(
         VolumeSpaceGuard::new(&config.storage_path, config.min_free_bytes).map(Arc::new);
     // Pruning only deletes undo below the reorg window and frees space, so it
     // is exempt from the view-work gates and starts before the wait below.
-    workers.register(
+    workers.register_finite(
         UNDO_INDEX_PRUNING_WORKER,
         spawn_undo_index_pruning_task(materialized_view_store.clone(), cancel.clone()),
     );
@@ -413,16 +413,39 @@ fn register_view_workers(inputs: ViewWorkerInputs<'_>, workers: &mut Materialize
     );
 }
 
-/// Supervises the materializer's long-lived background tasks so any unexpected
-/// early exit or panic cancels sibling tasks and returns a typed error.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum WorkerLifetime {
+    Persistent,
+    Finite,
+}
+
+type SupervisedWorkerOutcome = (&'static str, WorkerLifetime, Result<(), JoinError>);
+
+/// Supervises the materializer's background tasks so an unexpected early exit
+/// or panic cancels sibling tasks and returns a typed error, while finite
+/// one-shot tasks may complete cleanly.
 #[derive(Default)]
 struct MaterializerWorkers {
-    tasks: JoinSet<(&'static str, Result<(), JoinError>)>,
+    tasks: JoinSet<SupervisedWorkerOutcome>,
 }
 
 impl MaterializerWorkers {
     fn register(&mut self, worker: &'static str, handle: JoinHandle<()>) {
-        self.tasks.spawn(async move { (worker, handle.await) });
+        self.register_with_lifetime(worker, WorkerLifetime::Persistent, handle);
+    }
+
+    fn register_finite(&mut self, worker: &'static str, handle: JoinHandle<()>) {
+        self.register_with_lifetime(worker, WorkerLifetime::Finite, handle);
+    }
+
+    fn register_with_lifetime(
+        &mut self,
+        worker: &'static str,
+        lifetime: WorkerLifetime,
+        handle: JoinHandle<()>,
+    ) {
+        self.tasks
+            .spawn(async move { (worker, lifetime, handle.await) });
     }
 
     /// Runs a startup future while watching already-registered workers for an
@@ -437,11 +460,7 @@ impl MaterializerWorkers {
             tokio::select! {
                 outcome = &mut startup => return Ok(outcome),
                 Some(exited) = self.tasks.join_next() => {
-                    if !cancel.is_cancelled() {
-                        let error = unexpected_worker_exit(exited);
-                        cancel.cancel();
-                        return Err(error);
-                    }
+                    check_worker_exit(exited, cancel)?;
                 }
             }
         }
@@ -449,18 +468,15 @@ impl MaterializerWorkers {
 
     /// Waits until shutdown is requested or any supervised worker exits early.
     async fn supervise(&mut self, cancel: &CancellationToken) -> Result<(), MaterializerRunError> {
-        tokio::select! {
-            () = cancel.cancelled() => Ok(()),
-            exited = self.tasks.join_next() => {
-                let Some(outcome) = exited else {
-                    return Ok(());
-                };
-                if cancel.is_cancelled() {
-                    return Ok(());
+        loop {
+            tokio::select! {
+                () = cancel.cancelled() => return Ok(()),
+                exited = self.tasks.join_next() => {
+                    let Some(outcome) = exited else {
+                        return Ok(());
+                    };
+                    check_worker_exit(outcome, cancel)?;
                 }
-                let error = unexpected_worker_exit(outcome);
-                cancel.cancel();
-                Err(error)
             }
         }
     }
@@ -469,8 +485,8 @@ impl MaterializerWorkers {
     async fn shutdown(mut self) {
         while let Some(outcome) = self.tasks.join_next().await {
             match outcome {
-                Ok((_worker, Ok(()))) => {}
-                Ok((worker, Err(join_error))) => {
+                Ok((_worker, _lifetime, Ok(()))) => {}
+                Ok((worker, _lifetime, Err(join_error))) => {
                     tracing::warn!(
                         target: "zinder::materializer",
                         event = "materializer_worker_join_failed",
@@ -493,12 +509,29 @@ impl MaterializerWorkers {
     }
 }
 
+fn check_worker_exit(
+    outcome: Result<SupervisedWorkerOutcome, JoinError>,
+    cancel: &CancellationToken,
+) -> Result<(), MaterializerRunError> {
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
+    if matches!(outcome, Ok((_worker, WorkerLifetime::Finite, Ok(())))) {
+        return Ok(());
+    }
+    let error = unexpected_worker_exit(outcome);
+    cancel.cancel();
+    Err(error)
+}
+
 fn unexpected_worker_exit(
-    outcome: Result<(&'static str, Result<(), JoinError>), JoinError>,
+    outcome: Result<SupervisedWorkerOutcome, JoinError>,
 ) -> MaterializerRunError {
     let (worker, reason) = match outcome {
-        Ok((worker, Ok(()))) => (worker, "exited before shutdown was requested".to_owned()),
-        Ok((worker, Err(join_error))) => (worker, join_error.to_string()),
+        Ok((worker, _lifetime, Ok(()))) => {
+            (worker, "exited before shutdown was requested".to_owned())
+        }
+        Ok((worker, _lifetime, Err(join_error))) => (worker, join_error.to_string()),
         Err(wrapper_error) => ("supervisor_wrapper", wrapper_error.to_string()),
     };
     tracing::error!(
@@ -733,5 +766,66 @@ mod tests {
         workers.supervise(&cancel).await?;
         workers.shutdown().await;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn supervisor_allows_finite_worker_to_complete_cleanly()
+    -> Result<(), MaterializerRunError> {
+        let cancel = CancellationToken::new();
+        let mut workers = MaterializerWorkers::default();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        workers.register_finite(
+            "materialized_view_undo_index_pruning",
+            tokio::spawn(async move {
+                let _ = done_tx.send(());
+            }),
+        );
+        let sibling_cancel = cancel.clone();
+        workers.register(
+            "materialized_view_tailer",
+            tokio::spawn(async move {
+                sibling_cancel.cancelled().await;
+            }),
+        );
+
+        let cancel_for_test = cancel.clone();
+        let stopper = tokio::spawn(async move {
+            let _ = done_rx.await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!cancel_for_test.is_cancelled());
+            cancel_for_test.cancel();
+        });
+
+        workers.supervise(&cancel).await?;
+        let _ = stopper.await;
+        workers.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn supervisor_cancels_siblings_when_finite_worker_aborts() {
+        let cancel = CancellationToken::new();
+        let mut workers = MaterializerWorkers::default();
+        let sibling_cancel = cancel.clone();
+        workers.register(
+            "materialized_view_tailer",
+            tokio::spawn(async move { sibling_cancel.cancelled().await }),
+        );
+        let aborted = tokio::spawn(std::future::pending::<()>());
+        aborted.abort();
+        workers.register_finite("materialized_view_undo_index_pruning", aborted);
+
+        let err = workers.supervise(&cancel).await;
+        assert!(cancel.is_cancelled());
+        assert!(matches!(
+            err,
+            Err(MaterializerRunError::WorkerExitedUnexpectedly {
+                worker: "materialized_view_undo_index_pruning",
+                ..
+            })
+        ));
+        workers.shutdown().await;
     }
 }
