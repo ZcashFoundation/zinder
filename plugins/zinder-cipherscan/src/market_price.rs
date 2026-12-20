@@ -1,10 +1,13 @@
 //! External market-price transport for the Cipherscan compatibility service.
 
 use std::{
-    collections::{HashMap, VecDeque},
-    sync::Arc,
+    collections::HashMap,
+    num::NonZeroUsize,
+    sync::{Arc, Weak},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+use lru::LruCache;
 
 use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
 use reqwest::{Client, StatusCode, Url};
@@ -17,7 +20,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_BYTES: usize = 16 * 1_024;
 const FRESH_CACHE_TTL: Duration = Duration::from_mins(1);
 const MAX_STALE_CACHE_AGE: Duration = Duration::from_mins(15);
+const HISTORICAL_NO_PRICE_CACHE_TTL: Duration = Duration::from_mins(1);
 const MAX_HISTORICAL_CACHE_ENTRIES: usize = 1_024;
+const MAX_HISTORICAL_CACHE_CAPACITY: NonZeroUsize =
+    NonZeroUsize::MIN.saturating_add(MAX_HISTORICAL_CACHE_ENTRIES - 1);
 const HISTORICAL_DATE_PLACEHOLDER: &str = "{date}";
 
 /// Reusable client for the external ZEC/USD market-price endpoints.
@@ -29,9 +35,10 @@ pub(crate) struct MarketPriceClient {
     cache: Arc<SyncRwLock<Option<CachedMarketPrice>>>,
     historical_cache: Arc<SyncMutex<HistoricalPriceCache>>,
     refresh: Arc<Mutex<()>>,
-    historical_refresh: Arc<Mutex<()>>,
+    historical_inflight: Arc<SyncMutex<HashMap<String, Weak<Mutex<()>>>>>,
     fresh_cache_ttl: Duration,
     max_stale_cache_age: Duration,
+    historical_no_price_ttl: Duration,
 }
 
 /// Exact successful body of the legacy Cipherscan `/api/price` route.
@@ -66,29 +73,45 @@ struct CachedMarketPrice {
     fetched_at: Instant,
 }
 
-#[derive(Default)]
+#[derive(Clone)]
+enum CachedHistoricalEntry {
+    Price(HistoricalMarketPrice),
+    NoPrice { expires_at: Instant },
+}
+
 struct HistoricalPriceCache {
-    prices_by_requested_date: HashMap<String, HistoricalMarketPrice>,
-    insertion_order: VecDeque<String>,
+    entries: LruCache<String, CachedHistoricalEntry>,
+}
+
+impl Default for HistoricalPriceCache {
+    fn default() -> Self {
+        Self {
+            entries: LruCache::new(MAX_HISTORICAL_CACHE_CAPACITY),
+        }
+    }
 }
 
 impl HistoricalPriceCache {
-    fn get(&self, requested_date: &str) -> Option<HistoricalMarketPrice> {
-        self.prices_by_requested_date.get(requested_date).cloned()
+    fn get(&mut self, requested_date: &str, now: Instant) -> Option<HistoricalMarketPriceLookup> {
+        let is_expired_no_price = matches!(
+            self.entries.peek(requested_date),
+            Some(CachedHistoricalEntry::NoPrice { expires_at }) if *expires_at <= now
+        );
+        if is_expired_no_price {
+            self.entries.pop(requested_date);
+            return None;
+        }
+
+        self.entries.get(requested_date).map(|entry| match entry {
+            CachedHistoricalEntry::Price(price) => {
+                HistoricalMarketPriceLookup::Price(price.clone())
+            }
+            CachedHistoricalEntry::NoPrice { .. } => HistoricalMarketPriceLookup::NoPrice,
+        })
     }
 
-    fn insert(&mut self, requested_date: String, price: HistoricalMarketPrice) {
-        if self.prices_by_requested_date.contains_key(&requested_date) {
-            return;
-        }
-
-        if self.prices_by_requested_date.len() == MAX_HISTORICAL_CACHE_ENTRIES
-            && let Some(oldest_requested_date) = self.insertion_order.pop_front()
-        {
-            self.prices_by_requested_date.remove(&oldest_requested_date);
-        }
-        self.insertion_order.push_back(requested_date.clone());
-        self.prices_by_requested_date.insert(requested_date, price);
+    fn insert(&mut self, requested_date: String, entry: CachedHistoricalEntry) {
+        self.entries.put(requested_date, entry);
     }
 }
 
@@ -188,9 +211,10 @@ impl MarketPriceClient {
             cache: Arc::new(SyncRwLock::new(None)),
             historical_cache: Arc::new(SyncMutex::new(HistoricalPriceCache::default())),
             refresh: Arc::new(Mutex::new(())),
-            historical_refresh: Arc::new(Mutex::new(())),
+            historical_inflight: Arc::new(SyncMutex::new(HashMap::new())),
             fresh_cache_ttl,
             max_stale_cache_age,
+            historical_no_price_ttl: HISTORICAL_NO_PRICE_CACHE_TTL,
         })
     }
 
@@ -203,13 +227,14 @@ impl MarketPriceClient {
         &self,
         requested_date: &str,
     ) -> Result<HistoricalMarketPriceLookup, MarketPriceError> {
-        if let Some(price) = self.cached_historical_price(requested_date) {
-            return Ok(HistoricalMarketPriceLookup::Price(price));
+        if let Some(lookup) = self.cached_historical_lookup(requested_date) {
+            return Ok(lookup);
         }
 
-        let _refresh_guard = self.historical_refresh.lock().await;
-        if let Some(price) = self.cached_historical_price(requested_date) {
-            return Ok(HistoricalMarketPriceLookup::Price(price));
+        let date_lock = self.historical_date_lock(requested_date);
+        let _refresh_guard = date_lock.lock().await;
+        if let Some(lookup) = self.cached_historical_lookup(requested_date) {
+            return Ok(lookup);
         }
 
         let endpoint = self
@@ -227,6 +252,14 @@ impl MarketPriceClient {
             .and_then(|market_data| market_data.current_price)
             .and_then(|current_price| current_price.usd)
         else {
+            if !self.historical_no_price_ttl.is_zero() {
+                self.historical_cache.lock().insert(
+                    requested_date.to_owned(),
+                    CachedHistoricalEntry::NoPrice {
+                        expires_at: Instant::now() + self.historical_no_price_ttl,
+                    },
+                );
+            }
             return Ok(HistoricalMarketPriceLookup::NoPrice);
         };
         if !price_usd.is_finite() || price_usd <= 0.0 {
@@ -243,15 +276,30 @@ impl MarketPriceClient {
             exact: true,
             actual_date: None,
         };
-        self.historical_cache
-            .lock()
-            .insert(requested_date.to_owned(), price.clone());
+        self.historical_cache.lock().insert(
+            requested_date.to_owned(),
+            CachedHistoricalEntry::Price(price.clone()),
+        );
         Ok(HistoricalMarketPriceLookup::Price(price))
     }
 
-    fn cached_historical_price(&self, requested_date: &str) -> Option<HistoricalMarketPrice> {
-        let cache = self.historical_cache.lock();
-        cache.get(requested_date)
+    fn historical_date_lock(&self, requested_date: &str) -> Arc<Mutex<()>> {
+        let mut inflight = self.historical_inflight.lock();
+        inflight.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = inflight.get(requested_date).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        inflight.insert(requested_date.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+
+    fn cached_historical_lookup(
+        &self,
+        requested_date: &str,
+    ) -> Option<HistoricalMarketPriceLookup> {
+        let mut cache = self.historical_cache.lock();
+        cache.get(requested_date, Instant::now())
     }
 
     /// Returns a fresh price, or an exact cached legacy body during a bounded outage.
@@ -679,28 +727,41 @@ mod tests {
     }
 
     #[test]
-    fn bounds_historical_cache_and_evicts_oldest_price() {
+    fn bounds_historical_cache_and_evicts_least_recently_used_price() {
+        let now = Instant::now();
         let mut cache = HistoricalPriceCache::default();
-        for index in 0..=MAX_HISTORICAL_CACHE_ENTRIES {
+        for index in 0..MAX_HISTORICAL_CACHE_ENTRIES {
             let requested_date = format!("date-{index}");
             cache.insert(
                 requested_date.clone(),
-                HistoricalMarketPrice {
+                CachedHistoricalEntry::Price(HistoricalMarketPrice {
                     date: requested_date,
                     price_usd: 1.0,
                     exact: true,
                     actual_date: None,
-                },
+                }),
             );
         }
+        // Promote `date-0` so `date-1` becomes the least recently used entry.
+        assert!(cache.get("date-0", now).is_some());
+        cache.insert(
+            String::from("date-1024"),
+            CachedHistoricalEntry::Price(HistoricalMarketPrice {
+                date: String::from("date-1024"),
+                price_usd: 1.0,
+                exact: true,
+                actual_date: None,
+            }),
+        );
 
-        assert_eq!(cache.prices_by_requested_date.len(), 1_024);
-        assert!(cache.get("date-0").is_none());
-        assert!(cache.get("date-1024").is_some());
+        assert_eq!(cache.entries.len(), MAX_HISTORICAL_CACHE_ENTRIES);
+        assert!(cache.get("date-0", now).is_some());
+        assert!(cache.get("date-1", now).is_none());
+        assert!(cache.get("date-1024", now).is_some());
     }
 
     #[tokio::test]
-    async fn returns_typed_no_price_without_caching_it() -> TestResult {
+    async fn caches_typed_no_price_for_short_ttl_and_refetches_after_expiry() -> TestResult {
         let server = MockServer::start([
             MockResponse::Json(r#"{"market_data":{}}"#),
             MockResponse::Json(r#"{"market_data":{"current_price":{"usd":20.0}}}"#),
@@ -711,12 +772,98 @@ mod tests {
             server.historical_endpoint_template(),
         )?;
 
-        let missing = client.historical_price("10-07-2026").await?;
-        let available = client.historical_price("10-07-2026").await?;
+        let first_missing = client.historical_price("10-07-2026").await?;
+        let cached_missing = client.historical_price("10-07-2026").await?;
+        assert_eq!(first_missing, HistoricalMarketPriceLookup::NoPrice);
+        assert_eq!(cached_missing, HistoricalMarketPriceLookup::NoPrice);
+        assert_eq!(server.request_count(), 1);
 
-        assert_eq!(missing, HistoricalMarketPriceLookup::NoPrice);
+        // Expire the negative cache entry and confirm the next lookup refetches.
+        let expired_at = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .ok_or("test instant underflow")?;
+        if let Some(CachedHistoricalEntry::NoPrice { expires_at }) =
+            client.historical_cache.lock().entries.get_mut("10-07-2026")
+        {
+            *expires_at = expired_at;
+        }
+        let available = client.historical_price("10-07-2026").await?;
         assert!(matches!(available, HistoricalMarketPriceLookup::Price(_)));
         assert_eq!(server.request_count(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test fixture serves an ephemeral loopback router without production HttpListenerLimits"
+    )]
+    async fn fetches_distinct_historical_dates_concurrently() -> TestResult {
+        use axum::extract::Query;
+        use tokio::sync::Barrier;
+
+        #[derive(Clone)]
+        struct ConcurrentState {
+            barrier: Arc<Barrier>,
+            request_count: Arc<AtomicUsize>,
+        }
+
+        async fn barrier_history(
+            State(state): State<ConcurrentState>,
+            Query(params): Query<HashMap<String, String>>,
+        ) -> Response<Body> {
+            state.request_count.fetch_add(1, Ordering::SeqCst);
+            state.barrier.wait().await;
+            let usd = match params.get("date").map(String::as_str) {
+                Some("11-07-2026") => 41.0,
+                Some("12-07-2026") => 42.0,
+                _ => 1.0,
+            };
+            Response::new(Body::from(format!(
+                r#"{{"market_data":{{"current_price":{{"usd":{usd}}}}}}}"#
+            )))
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let state = ConcurrentState {
+            barrier: Arc::new(Barrier::new(2)),
+            request_count: request_count.clone(),
+        };
+        let app = Router::new()
+            .route("/history", get(barrier_history))
+            .with_state(state);
+        let server_task = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let client = MarketPriceClient::new(
+            format!("http://{address}/price").parse()?,
+            format!("http://{address}/history?date={{date}}"),
+        )?;
+
+        let (first, second) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                client.historical_price("11-07-2026"),
+                client.historical_price("12-07-2026"),
+            )
+        })
+        .await
+        .map_err(
+            |_| "distinct historical date fetches serialized instead of running concurrently",
+        )?;
+        server_task.abort();
+
+        let HistoricalMarketPriceLookup::Price(first) = first? else {
+            return Err("missing first historical price".into());
+        };
+        let HistoricalMarketPriceLookup::Price(second) = second? else {
+            return Err("missing second historical price".into());
+        };
+        assert_eq!(first.date, "11-07-2026");
+        assert!((first.price_usd - 41.0).abs() < f64::EPSILON);
+        assert_eq!(second.date, "12-07-2026");
+        assert!((second.price_usd - 42.0).abs() < f64::EPSILON);
+        assert_eq!(request_count.load(Ordering::SeqCst), 2);
         Ok(())
     }
 

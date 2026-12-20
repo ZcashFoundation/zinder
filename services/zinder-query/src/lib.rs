@@ -1363,28 +1363,46 @@ pub struct TreeState {
 impl TreeState {
     /// Encodes the native `z_gettreestate`-compatible JSON payload bytes.
     pub fn encode_json_payload(&self) -> Result<Vec<u8>, QueryError> {
-        let mut payload = serde_json::Map::new();
-        for (name, bytes) in [
-            ("sapling", self.frontiers.sapling_final_state.as_deref()),
-            ("orchard", self.frontiers.orchard_final_state.as_deref()),
-            ("ironwood", self.frontiers.ironwood_final_state.as_deref()),
-        ] {
-            if let Some(bytes) = bytes {
-                payload.insert(
-                    name.to_owned(),
-                    serde_json::json!({
-                        "commitments": {
-                            "finalState": hex::encode(bytes)
-                        }
-                    }),
-                );
-            }
+        #[derive(serde::Serialize)]
+        struct CommitmentsPayload {
+            #[serde(rename = "finalState")]
+            final_state: String,
         }
-        serde_json::to_vec(&serde_json::Value::Object(payload)).map_err(|source| {
-            QueryError::ArtifactCorrupt {
-                family: ArtifactFamily::TreeState,
-                reason: source.to_string(),
-            }
+
+        #[derive(serde::Serialize)]
+        struct PoolPayload {
+            commitments: CommitmentsPayload,
+        }
+
+        // Field order matches the ascending alphabetical wire key order
+        // (`ironwood`, `orchard`, `sapling`).
+        #[derive(serde::Serialize)]
+        struct TreeStateJsonPayload {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            ironwood: Option<PoolPayload>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            orchard: Option<PoolPayload>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            sapling: Option<PoolPayload>,
+        }
+
+        let encode_pool = |bytes: Option<&[u8]>| {
+            bytes.map(|raw| PoolPayload {
+                commitments: CommitmentsPayload {
+                    final_state: hex::encode(raw),
+                },
+            })
+        };
+
+        let payload = TreeStateJsonPayload {
+            ironwood: encode_pool(self.frontiers.ironwood_final_state.as_deref()),
+            orchard: encode_pool(self.frontiers.orchard_final_state.as_deref()),
+            sapling: encode_pool(self.frontiers.sapling_final_state.as_deref()),
+        };
+
+        serde_json::to_vec(&payload).map_err(|source| QueryError::ArtifactCorrupt {
+            family: ArtifactFamily::TreeState,
+            reason: source.to_string(),
         })
     }
 }

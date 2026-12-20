@@ -14,6 +14,7 @@
 //! reframed as identity before tonic decodes the protobuf.
 
 use std::{
+    cell::RefCell,
     io,
     pin::Pin,
     task::{Context, Poll, ready},
@@ -292,22 +293,119 @@ impl RequestCompression {
     fn decode(self, payload: &[u8]) -> Result<Bytes, Status> {
         match self {
             Self::Gzip => decode_frame(flate2::bufread::MultiGzDecoder::new(payload)),
-            Self::Zstd => {
-                validate_zstd_frames(payload)?;
-                #[allow(
-                    clippy::disallowed_methods,
-                    reason = "Legacy bounded request-frame stream decoder pending resettable decoder reuse."
-                )]
-                let mut decoder = zstd::stream::read::Decoder::with_buffer(payload)
-                    .map_err(|error| compression_status(error.kind()))?;
-                // A small frame can declare a much larger decoder window.
-                decoder
-                    .window_log_max(MAX_DECODING_MESSAGE_BYTES.ilog2())
-                    .map_err(|error| compression_status(error.kind()))?;
-                decode_frame(decoder)
-            }
+            Self::Zstd => decode_zstd_frames(payload),
         }
     }
+
+    fn should_offload(self, payload: &[u8]) -> bool {
+        if payload.len() >= BLOCKING_DECOMPRESSION_THRESHOLD_BYTES {
+            return true;
+        }
+        match self {
+            Self::Gzip => {
+                payload.len().saturating_mul(MAX_DEFLATE_EXPANSION_RATIO)
+                    >= BLOCKING_DECOMPRESSION_THRESHOLD_BYTES
+            }
+            Self::Zstd => provable_zstd_decoded_bytes(payload).is_none(),
+        }
+    }
+}
+
+/// Theoretical upper bound on deflate/gzip expansion ratio (RFC 1951: 258
+/// bytes per 2-bit symbol, ~1032:1).
+const MAX_DEFLATE_EXPANSION_RATIO: usize = 1032;
+
+thread_local! {
+    static ZSTD_STREAM_DCTX: RefCell<Option<zstd::zstd_safe::DCtx<'static>>> =
+        const { RefCell::new(None) };
+}
+
+/// Returns the total decoded byte count when every frame in `payload` declares
+/// a known content size below [`BLOCKING_DECOMPRESSION_THRESHOLD_BYTES`].
+///
+/// Returns `None` whenever the decoded size cannot be proven small, forcing
+/// blocking-pool offload.
+fn provable_zstd_decoded_bytes(mut payload: &[u8]) -> Option<usize> {
+    use zstd::zstd_safe::{
+        CONTENTSIZE_ERROR, CONTENTSIZE_UNKNOWN, FrameHeaderStatus, find_frame_compressed_size,
+        get_frame_header,
+    };
+
+    let mut total_decoded: u64 = 0;
+    while !payload.is_empty() {
+        let FrameHeaderStatus::Complete(header) = get_frame_header(payload).ok()? else {
+            return None;
+        };
+        if header.frameContentSize == CONTENTSIZE_UNKNOWN
+            || header.frameContentSize == CONTENTSIZE_ERROR
+        {
+            return None;
+        }
+        total_decoded = total_decoded.saturating_add(header.frameContentSize);
+        if total_decoded >= BLOCKING_DECOMPRESSION_THRESHOLD_BYTES as u64 {
+            return None;
+        }
+        let frame_bytes = find_frame_compressed_size(payload).ok()?;
+        payload = payload.get(frame_bytes..)?;
+    }
+    usize::try_from(total_decoded).ok()
+}
+
+fn decode_zstd_frames(payload: &[u8]) -> Result<Bytes, Status> {
+    validate_zstd_frames(payload)?;
+    ZSTD_STREAM_DCTX.with(|slot| {
+        let Ok(mut slot) = slot.try_borrow_mut() else {
+            let mut fallback = zstd::zstd_safe::DCtx::create();
+            return decompress_zstd_with_dctx(&mut fallback, payload);
+        };
+        let dctx = slot.get_or_insert_with(zstd::zstd_safe::DCtx::create);
+        decompress_zstd_with_dctx(dctx, payload)
+    })
+}
+
+fn decompress_zstd_with_dctx(
+    dctx: &mut zstd::zstd_safe::DCtx<'_>,
+    payload: &[u8],
+) -> Result<Bytes, Status> {
+    use zstd::zstd_safe::{DParameter, InBuffer, OutBuffer, ResetDirective};
+
+    dctx.reset(ResetDirective::SessionAndParameters)
+        .map_err(|_| invalid_compressed_message())?;
+    // A small frame can declare a much larger decoder window.
+    dctx.set_parameter(DParameter::WindowLogMax(MAX_DECODING_MESSAGE_BYTES.ilog2()))
+        .map_err(|_| invalid_compressed_message())?;
+
+    let mut frame = BytesMut::with_capacity(GRPC_FRAME_HEADER_BYTES + 8 * 1024);
+    frame.put_bytes(0, GRPC_FRAME_HEADER_BYTES);
+
+    let mut in_buf = InBuffer::around(payload);
+    let mut scratch = [0_u8; 8 * 1024];
+    let mut frame_finished = true;
+    while in_buf.pos < payload.len() || !frame_finished {
+        let mut out_buf = OutBuffer::around(&mut scratch);
+        let before_in = in_buf.pos;
+        let remaining = dctx
+            .decompress_stream(&mut out_buf, &mut in_buf)
+            .map_err(|_| invalid_compressed_message())?;
+        let produced = out_buf.as_slice();
+        let current_decoded = frame.len() - GRPC_FRAME_HEADER_BYTES;
+        if current_decoded.saturating_add(produced.len()) > MAX_DECODING_MESSAGE_BYTES {
+            return Err(Status::resource_exhausted(
+                "decompressed request exceeds the gRPC message size limit",
+            ));
+        }
+        frame.extend_from_slice(produced);
+        frame_finished = remaining == 0;
+        if !frame_finished && in_buf.pos == before_in && produced.is_empty() {
+            return Err(invalid_compressed_message());
+        }
+    }
+
+    let length = u32::try_from(frame.len() - GRPC_FRAME_HEADER_BYTES).map_err(|_| {
+        Status::resource_exhausted("decompressed request exceeds the gRPC frame size")
+    })?;
+    frame[1..GRPC_FRAME_HEADER_BYTES].copy_from_slice(&length.to_be_bytes());
+    Ok(frame.freeze())
 }
 
 fn validate_zstd_frames(mut payload: &[u8]) -> Result<(), Status> {
@@ -359,7 +457,7 @@ fn invalid_compressed_message() -> Status {
     Status::invalid_argument("invalid or unsupported compressed gRPC message")
 }
 
-/// Compressed gRPC frame payload threshold at or above which decompression and
+/// Decoded gRPC frame payload threshold at or above which decompression and
 /// repeated-field scanning are offloaded to the blocking pool.
 const BLOCKING_DECOMPRESSION_THRESHOLD_BYTES: usize = 64 * 1024;
 
@@ -490,12 +588,11 @@ impl BoundedRequestBody {
             PendingFrame::Complete(frame_bytes) => {
                 let frame = self.pending.split_to(frame_bytes).freeze();
                 if let (Some(1), Some(compression)) = (frame.first(), self.compression)
-                    && frame.len().saturating_sub(GRPC_FRAME_HEADER_BYTES)
-                        >= BLOCKING_DECOMPRESSION_THRESHOLD_BYTES
+                    && compression.should_offload(&frame[GRPC_FRAME_HEADER_BYTES..])
                 {
                     let limits = self.limits;
                     let limit_status = self.limit_status;
-                    let work = zinder_source::run_abandonable_on_blocking_thread(move || {
+                    let work = crate::run_abandonable_on_blocking_thread(move || {
                         let decoded = compression.decode(&frame[GRPC_FRAME_HEADER_BYTES..])?;
                         if let Some(limits) = limits {
                             limits.check(&decoded[GRPC_FRAME_HEADER_BYTES..], limit_status)?;
@@ -1306,5 +1403,112 @@ mod tests {
             }
             Ok(())
         })
+    }
+
+    #[test]
+    fn high_ratio_small_compressed_frame_offloads_off_single_async_worker() -> eyre::Result<()> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()?;
+
+        // 256 KiB of zeroes compresses to well under 64 KiB on the wire,
+        // proving the offload gate checks decoded size rather than compressed
+        // input size alone.
+        let payload = vec![0_u8; 256 * 1024];
+        let mut message = Vec::with_capacity(payload.len() + 8);
+        message.push(key(1, 2));
+        prost::encoding::encode_varint(payload.len() as u64, &mut message);
+        message.extend_from_slice(&payload);
+        let expected_frame = grpc_frame(&message);
+
+        runtime.block_on(async {
+            for compression in [RequestCompression::Gzip, RequestCompression::Zstd] {
+                let encoded = compressed_grpc_frame(&message, compression)?;
+                assert!(
+                    encoded.len() - GRPC_FRAME_HEADER_BYTES
+                        < BLOCKING_DECOMPRESSION_THRESHOLD_BYTES,
+                    "high-ratio compressed payload must stay below 64 KiB on the wire"
+                );
+
+                let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+                let occupy_blocking = tokio::task::spawn_blocking(move || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                });
+                entered_rx.await?;
+
+                let decode_task = tokio::spawn({
+                    let encoded = encoded.clone();
+                    async move { drain(&[&encoded], Some(compression)).await }
+                });
+
+                let sibling = tokio::spawn(async {
+                    tokio::task::yield_now().await;
+                    7_u32
+                })
+                .await?;
+                assert_eq!(sibling, 7);
+                assert!(
+                    !decode_task.is_finished(),
+                    "high-ratio frame must wait on the blocking pool"
+                );
+
+                release_tx.send(())?;
+                occupy_blocking.await?;
+
+                let drained = decode_task.await?;
+                assert_eq!(drained.bytes, expected_frame);
+                assert!(
+                    drained.refusal.is_none(),
+                    "unexpected refusal: {:?}",
+                    drained.refusal
+                );
+            }
+            Ok(())
+        })
+    }
+
+    #[tokio::test]
+    async fn oversized_high_ratio_frame_returns_resource_exhausted_and_reusable_dctx_recovers()
+    -> eyre::Result<()> {
+        let oversized = vec![0_u8; MAX_DECODING_MESSAGE_BYTES + 1];
+        for compression in [RequestCompression::Gzip, RequestCompression::Zstd] {
+            let encoded = compressed_grpc_frame(&oversized, compression)?;
+            assert!(
+                encoded.len() - GRPC_FRAME_HEADER_BYTES < BLOCKING_DECOMPRESSION_THRESHOLD_BYTES
+            );
+            let drained = drain(&[&encoded], Some(compression)).await;
+            assert_eq!(drained.bytes, [] as [u8; 0]);
+            assert_eq!(
+                drained.refusal.as_ref().map(Status::code),
+                Some(tonic::Code::ResourceExhausted)
+            );
+        }
+
+        // Verify the thread-local zstd DCtx recovers cleanly after both an
+        // oversized error and a corrupt frame on the same thread.
+        let valid = [key(1, 2), 1, b'z'];
+        let oversized_zstd = compressed_grpc_frame(&oversized, RequestCompression::Zstd)?;
+        assert_eq!(
+            RequestCompression::Zstd
+                .decode(&oversized_zstd[GRPC_FRAME_HEADER_BYTES..])
+                .err()
+                .map(|status| status.code()),
+            Some(tonic::Code::ResourceExhausted)
+        );
+        assert_eq!(
+            RequestCompression::Zstd
+                .decode(b"not-a-zstd-frame")
+                .err()
+                .map(|status| status.code()),
+            Some(tonic::Code::InvalidArgument)
+        );
+        let valid_zstd = compressed_grpc_frame(&valid, RequestCompression::Zstd)?;
+        let decoded = RequestCompression::Zstd.decode(&valid_zstd[GRPC_FRAME_HEADER_BYTES..])?;
+        assert_eq!(decoded, grpc_frame(&valid));
+        Ok(())
     }
 }

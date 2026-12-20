@@ -227,6 +227,7 @@ jobs:
           platforms: ${{ matrix.platform.ref }}
           build-args: |
             ZINDER_BUILD_GIT_COMMIT=${{ needs.resolve.outputs.commit }}
+            ZINDER_BUILD_GIT_SHA=${{ needs.resolve.outputs.commit }}
             SOURCE_DATE_EPOCH=${{ needs.resolve.outputs.source_date_epoch }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=zinder-build-base-${{ matrix.platform.name }}
@@ -312,6 +313,7 @@ jobs:
           platforms: ${{ matrix.platform.ref }}
           build-args: |
             ZINDER_BUILD_GIT_COMMIT=${{ needs.resolve.outputs.commit }}
+            ZINDER_BUILD_GIT_SHA=${{ needs.resolve.outputs.commit }}
             SOURCE_DATE_EPOCH=${{ needs.resolve.outputs.source_date_epoch }}
           labels: ${{ steps.bench_meta.outputs.labels }}
           cache-from: type=gha,scope=zinder-build-base-${{ matrix.platform.name }}

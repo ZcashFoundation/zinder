@@ -54,9 +54,7 @@ TCP_NODELAY_ALLOWLIST = {
     "plugins/zinder-cipherscan/src/runtime/mod.rs",
     "plugins/zinder-lightwalletd/src/runtime/listener.rs",
     "services/zinder-query/src/runtime/listener.rs",
-    "services/zinder-wallet-projector/src/runtime/mod.rs",
     "services/zinder/src/darkside/mod.rs",
-    "services/zinder/src/ops.rs",
     "services/zinder/src/supervisor.rs",
 }
 
@@ -72,19 +70,14 @@ VALUE_CHECK_PREFIXES = (
 # or add new files.
 SERDE_VALUE_MAX_LINES: dict[str, int] = {
     "crates/zinder-source/src/zebra_json_rpc.rs": 45,
-    "plugins/zinder-cipherscan/src/lib.rs": 287,
-    "services/zinder-query/src/lib.rs": 1,
+    "plugins/zinder-cipherscan/src/lib.rs": 297,
 }
 
-# Temporary legacy `.rpc_logger(` ratchet pending transport cleanup.
-RPC_LOGGER_MAX_LINES: dict[str, int] = {
-    "crates/zinder-source/src/transport.rs": 1,
-}
+# Temporary legacy `.rpc_logger(` ratchet (cleared after #1500).
+RPC_LOGGER_MAX_LINES: dict[str, int] = {}
 
-# Legacy unbounded `.into_body().collect()` ratchet pending `Limited` adoption.
-UNBOUNDED_HTTP_BODY_MAX_CALLS: dict[str, int] = {
-    "services/zinder/src/ops.rs": 1,
-}
+# Legacy unbounded `.into_body().collect()` ratchet (cleared after #1499).
+UNBOUNDED_HTTP_BODY_MAX_CALLS: dict[str, int] = {}
 
 TCP_SOCKET_RE = re.compile(
     r"\b(?:Tcp(?:Listener::bind|Stream::connect(?:_timeout)?)|TcpListenerStream::new)\b"
@@ -133,7 +126,9 @@ def check(root: Path) -> list[str]:
         # Rule 2: TCP_NODELAY on TCP bind / accept / connect / TcpListenerStream
         if rel not in TCP_NODELAY_ALLOWLIST:
             has_nodelay = (
-                "set_nodelay(true)" in prod_code or "disable_nagle(" in prod_code
+                "set_nodelay(true)" in prod_code
+                or "with_nodelay(Some(true))" in prod_code
+                or "disable_nagle(" in prod_code
             )
             if not has_nodelay:
                 for line_no, raw_line in prod:

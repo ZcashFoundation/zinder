@@ -429,3 +429,106 @@ fn partial_subtree_root_request_populates_cache_and_serves_inline() -> eyre::Res
             Ok(())
         })
 }
+
+/// Proves settled subtree-root collections larger than one native page
+/// (`> 1,024` roots) stay cached across forward tip advances with `0`
+/// `spawn_blocking` hops on warm hits.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "advances past the reorg window, populates > 1,024 roots, advances the tip, and proves inline hits under an occupied blocking pool"
+)]
+fn settled_subtree_roots_above_one_page_survive_tip_advances_without_blocking() -> eyre::Result<()>
+{
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(async {
+            let (mut writer, mut chain) = writer_with_sapling_subtree_roots(OPENING_SAPLING_ROOTS)?;
+            let metadata = tip_metadata(&chain)?;
+            let (_opening_store, opening_pair) = serving_pair(&mut writer)?;
+            let opening_epoch = opening_pair.chain_epoch();
+            let completing_height = opening_epoch.visible_tip_height;
+            let reorg_depth = opening_epoch
+                .visible_tip_height
+                .value()
+                .saturating_sub(opening_epoch.settled_tip_height.value());
+            for _ in 0..reorg_depth {
+                chain = extend_without_commitments(chain, metadata)?;
+                writer.append_live_block(&chain)?;
+            }
+            let (_settled_store, settled_pair) = serving_pair(&mut writer)?;
+            assert!(
+                settled_pair.chain_epoch().settled_tip_height >= completing_height,
+                "all {OPENING_SAPLING_ROOTS} roots must be settled before warming cache"
+            );
+            let settled_epoch = settled_pair.chain_epoch();
+            let (slot, updater) =
+                WalletServingPairSlot::with_updater(settled_pair, EpochPinRetention::default());
+            let query = WalletServingQuery::from_serving_pair_slot(slot);
+            let adapter = LightwalletdGrpcAdapter::new(query);
+
+            // Cold call streams > 1,024 roots across multiple native pages and caches them.
+            let (cold_roots, status) = drain_subtree_roots(
+                adapter
+                    .get_subtree_roots(Request::new(sapling_subtree_roots_request(0, 0)))
+                    .await?
+                    .into_inner(),
+            )
+            .await;
+            assert!(status.is_none(), "cold call ended with {status:?}");
+            assert_eq!(cold_roots.len(), usize::try_from(OPENING_SAPLING_ROOTS)?);
+
+            // Advance the tip without completing a new subtree root.
+            chain = extend_without_commitments(chain, metadata)?;
+            writer.append_live_block(&chain)?;
+            let (_advanced_store, advanced_pair) = serving_pair(&mut writer)?;
+            let advanced_epoch = advanced_pair.chain_epoch();
+            assert_ne!(advanced_epoch.id, settled_epoch.id);
+            assert_ne!(advanced_epoch.pin(), settled_epoch.pin());
+            let _released = updater.publish(advanced_pair)?;
+
+            // Occupy the sole blocking thread: warm hits at the new epoch must run inline.
+            let (occupied, entered_blocking_pool) = tokio::sync::oneshot::channel();
+            let (release, blocked) = tokio::sync::oneshot::channel();
+            let blocking_slot = tokio::task::spawn_blocking(move || {
+                let _ = occupied.send(());
+                let _ = blocked.blocking_recv();
+            });
+            entered_blocking_pool.await?;
+
+            for (start_index, max_entries, expected_len) in
+                [(0, 0, 1_030), (500, 100, 100), (1_020, 0, 10)]
+            {
+                let stream = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    adapter.get_subtree_roots(Request::new(sapling_subtree_roots_request(
+                        start_index,
+                        max_entries,
+                    ))),
+                )
+                .await??
+                .into_inner();
+                let (roots, status) = drain_subtree_roots(stream).await;
+                assert!(
+                    status.is_none(),
+                    "warm hit after tip advance ended with {status:?}"
+                );
+                assert_eq!(roots.len(), expected_len);
+                for (offset, root) in roots.iter().enumerate() {
+                    let expected_index = start_index + u32::try_from(offset)?;
+                    assert_eq!(
+                        root.root_hash,
+                        fixture_subtree_root_hash(expected_index).as_bytes()
+                    );
+                }
+            }
+
+            release
+                .send(())
+                .map_err(|()| eyre!("blocking pool gate closed early"))?;
+            blocking_slot.await?;
+            Ok(())
+        })
+}

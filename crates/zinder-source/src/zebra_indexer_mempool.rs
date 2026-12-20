@@ -68,6 +68,10 @@ const ZEBRA_INDEXER_STREAMING_BACKEND_LABEL: &str = "zebra_indexer_streaming";
 /// (`json_rpc_mempool::MEMPOOL_POLL_HYDRATION_CONCURRENCY`).
 const MEMPOOL_RESNAPSHOT_HYDRATION_CONCURRENCY: usize = 16;
 
+/// Bounds concurrent `getrawtransaction` / `getrawtransaction(verbose)` lookups
+/// spawned by [`WireEventPump`] while draining `Indexer.MempoolChange`.
+const STREAMING_HYDRATION_CONCURRENCY: usize = MEMPOOL_RESNAPSHOT_HYDRATION_CONCURRENCY;
+
 /// Bounded retry schedule for a streamed `ADDED` notification whose bytes
 /// the node does not return yet.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -315,6 +319,9 @@ fn spawn_wire_event_pump<WireStream>(
             retry_policy,
             pending: HashMap::new(),
             wire_sender,
+            in_flight: JoinSet::new(),
+            in_flight_sequence: HashMap::new(),
+            next_sequence: 0,
             retry: JoinSet::new(),
             retrying: None,
         };
@@ -333,16 +340,46 @@ fn record_mempool_stream_end(code: Option<tonic::Code>) {
     metrics::counter!("zinder_mempool_stream_terminations_total", "status" => status).increment(1);
 }
 
+struct InFlightHydration {
+    sequence: u64,
+    transaction_id: TransactionId,
+    kind: InFlightHydrationKind,
+}
+
+enum StreamStep {
+    Continue,
+    EndOfStream,
+    Stop,
+}
+
+enum InFlightHydrationKind {
+    UncertifiedAdded(Result<MempoolSourceEvent, SourceError>),
+    CertifiedAdded {
+        announced: AnnouncedTransaction,
+        fetched: Hydration,
+    },
+    Mined(Result<MempoolSourceEvent, SourceError>),
+}
+
 struct WireEventPump {
     hydration_json_rpc: ZebraJsonRpcSource,
     retry_policy: HydrationRetryPolicy,
     pending: HashMap<TransactionId, PendingHydration>,
     wire_sender: mpsc::Sender<Result<MempoolSourceEvent, SourceError>>,
+    in_flight: JoinSet<InFlightHydration>,
+    in_flight_sequence: HashMap<TransactionId, u64>,
+    next_sequence: u64,
     retry: JoinSet<Hydration>,
     retrying: Option<TransactionId>,
 }
 
 impl WireEventPump {
+    fn allocate_sequence(&mut self) -> u64 {
+        let sequence = self.next_sequence;
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        sequence
+    }
+
     async fn run<WireStream>(
         &mut self,
         wire_stream: WireStream,
@@ -353,9 +390,13 @@ impl WireEventPump {
         let mut wire_stream = std::pin::pin!(wire_stream);
         let mut pending_boundary: Option<PrefixBoundary> = None;
         let mut pending_certification: Option<oneshot::Receiver<()>> = None;
+        let mut wire_stream_ended = false;
         let mut burst = 0usize;
         loop {
             let fence_pending = pending_boundary.is_some() || pending_certification.is_some();
+            if wire_stream_ended && self.in_flight.is_empty() && !fence_pending {
+                return;
+            }
             let due = self.pending.values().map(|pending| pending.due).min();
             // Start one due RPC under continuous traffic. Its result must
             // still wait behind every already-ready wire change.
@@ -369,7 +410,7 @@ impl WireEventPump {
             let outcome = tokio::select! {
                 biased;
                 () = self.wire_sender.closed() => return,
-                permit = self.wire_sender.clone().reserve_owned(), if pending_boundary.is_some() => {
+                permit = self.wire_sender.clone().reserve_owned(), if pending_boundary.is_some() && self.in_flight.is_empty() => {
                     let Ok(permit) = permit else { return };
                     let Some(finish) = pending_boundary.take() else { continue };
                     // This fence follows every in-flight prefix lookup in the same FIFO.
@@ -391,40 +432,114 @@ impl WireEventPump {
                     pending_boundary = Some(finish);
                     continue;
                 }
-                message = wire_stream.next(), if !fence_pending => {
+                Some(done) = self.in_flight.join_next(), if !self.in_flight.is_empty() => {
+                    self.finish_in_flight(done).await
+                }
+                message = wire_stream.next(), if !wire_stream_ended && !fence_pending && self.in_flight.len() < STREAMING_HYDRATION_CONCURRENCY => {
                     burst += 1;
-                    match message {
-                        None => {
-                            record_mempool_stream_end(None);
-                            return;
+                    match self.handle_stream_item(message, boundary.is_none()).await {
+                        StreamStep::Continue => continue,
+                        StreamStep::EndOfStream => {
+                            wire_stream_ended = true;
+                            continue;
                         }
-                        Some(Ok(change)) => {
-                            let sender = self.wire_sender.clone();
-                            tokio::select! {
-                                () = sender.closed() => return,
-                                outcome = self.forward_wire_message(change, boundary.is_none()) => outcome,
-                            }
-                        }
-                        Some(Err(status)) => {
-                            record_mempool_stream_end(Some(status.code()));
-                            let _ = forward_error(SourceError::MempoolStreamUnavailable {
-                                reason: format!("indexer mempool_change stream ended: {}", grpc_status_diagnostic(&status)),
-                            }, &self.wire_sender).await;
-                            return;
-                        }
+                        StreamStep::Stop => return,
                     }
                 }
                 Some(done) = self.retry.join_next(), if !fence_pending && !self.retry.is_empty() => {
                     burst = 0;
                     self.finish_retry(done).await
                 }
-                () = sleep_until_due(due), if !fence_pending && self.retry.is_empty() => {
+                () = sleep_until_due(due), if !wire_stream_ended && !fence_pending && self.retry.is_empty() => {
                     self.start_retry();
                     continue;
                 }
             };
             if matches!(outcome, ForwardOutcome::ChannelClosed) {
                 return;
+            }
+        }
+    }
+
+    async fn handle_stream_item(
+        &mut self,
+        message: Option<Result<MempoolChangeMessage, tonic::Status>>,
+        certified: bool,
+    ) -> StreamStep {
+        match message {
+            None => {
+                record_mempool_stream_end(None);
+                StreamStep::EndOfStream
+            }
+            Some(Ok(change)) => {
+                let sender = self.wire_sender.clone();
+                let outcome = tokio::select! {
+                    () = sender.closed() => return StreamStep::Stop,
+                    outcome = self.forward_wire_message(change, certified) => outcome,
+                };
+                match outcome {
+                    ForwardOutcome::Continue => StreamStep::Continue,
+                    ForwardOutcome::ChannelClosed => StreamStep::Stop,
+                }
+            }
+            Some(Err(status)) => {
+                record_mempool_stream_end(Some(status.code()));
+                let _ = forward_error(
+                    SourceError::MempoolStreamUnavailable {
+                        reason: format!(
+                            "indexer mempool_change stream ended: {}",
+                            grpc_status_diagnostic(&status)
+                        ),
+                    },
+                    &self.wire_sender,
+                )
+                .await;
+                StreamStep::Stop
+            }
+        }
+    }
+
+    fn spawn_in_flight_hydration<Fut>(&mut self, transaction_id: TransactionId, task: Fut)
+    where
+        Fut: std::future::Future<Output = InFlightHydrationKind> + Send + 'static,
+    {
+        let sequence = self.allocate_sequence();
+        self.in_flight_sequence.insert(transaction_id, sequence);
+        self.in_flight.spawn(async move {
+            InFlightHydration {
+                sequence,
+                transaction_id,
+                kind: task.await,
+            }
+        });
+    }
+
+    async fn finish_in_flight(
+        &mut self,
+        done: Result<InFlightHydration, tokio::task::JoinError>,
+    ) -> ForwardOutcome {
+        let Ok(completed) = done else {
+            return forward_error(
+                SourceError::MempoolStreamUnavailable {
+                    reason: "mempool hydration task stopped".to_owned(),
+                },
+                &self.wire_sender,
+            )
+            .await;
+        };
+        if self.in_flight_sequence.get(&completed.transaction_id) != Some(&completed.sequence) {
+            return ForwardOutcome::Continue;
+        }
+        self.in_flight_sequence.remove(&completed.transaction_id);
+        match completed.kind {
+            InFlightHydrationKind::UncertifiedAdded(outcome)
+            | InFlightHydrationKind::Mined(outcome) => match outcome {
+                Ok(source_event) => forward_event(source_event, &self.wire_sender).await,
+                Err(source_error) => forward_error(source_error, &self.wire_sender).await,
+            },
+            InFlightHydrationKind::CertifiedAdded { announced, fetched } => {
+                self.forward_hydration(completed.transaction_id, announced, fetched)
+                    .await
             }
         }
     }
@@ -478,59 +593,64 @@ impl WireEventPump {
             Ok(auth_digest) => auth_digest,
             Err(decode_error) => return forward_error(decode_error, &self.wire_sender).await,
         };
-        // A later change for the transaction supersedes its pending retry:
-        // the stream either withdrew it or announced it again.
+        // A later change for the transaction supersedes its pending retry or
+        // in-flight hydration: the stream either withdrew it or announced it
+        // again.
         self.pending.remove(&transaction_id);
         if self.retrying == Some(transaction_id) {
             self.retrying = None;
             self.retry.abort_all();
         }
+        self.in_flight_sequence.remove(&transaction_id);
 
-        let outcome = match ChangeType::try_from(wire_message.change_type) {
+        match ChangeType::try_from(wire_message.change_type) {
             Ok(ChangeType::Added) if !certified => {
-                build_added_event(
-                    &self.hydration_json_rpc,
-                    transaction_id,
+                let rpc = self.hydration_json_rpc.clone();
+                self.spawn_in_flight_hydration(transaction_id, async move {
+                    let outcome =
+                        build_added_event(&rpc, transaction_id, auth_digest, observed_at).await;
+                    InFlightHydrationKind::UncertifiedAdded(outcome)
+                });
+                ForwardOutcome::Continue
+            }
+            Ok(ChangeType::Added) => {
+                let rpc = self.hydration_json_rpc.clone();
+                let announced = AnnouncedTransaction {
                     auth_digest,
                     observed_at,
+                    retries: 0,
+                };
+                self.spawn_in_flight_hydration(transaction_id, async move {
+                    let fetched =
+                        fetch_added_event(&rpc, transaction_id, auth_digest, observed_at).await;
+                    InFlightHydrationKind::CertifiedAdded { announced, fetched }
+                });
+                ForwardOutcome::Continue
+            }
+            Ok(ChangeType::Invalidated) => {
+                forward_event(
+                    MempoolSourceEvent::Invalidated {
+                        transaction_id,
+                        reason: MempoolEvictionReason::Unknown,
+                    },
+                    &self.wire_sender,
                 )
                 .await
             }
-            Ok(ChangeType::Added) => {
-                let fetched = fetch_added_event(
-                    &self.hydration_json_rpc,
-                    transaction_id,
-                    auth_digest,
-                    observed_at,
-                )
-                .await;
-                return self
-                    .forward_hydration(
-                        transaction_id,
-                        AnnouncedTransaction {
-                            auth_digest,
-                            observed_at,
-                            retries: 0,
-                        },
-                        fetched,
-                    )
-                    .await;
-            }
-            Ok(ChangeType::Invalidated) => Ok(MempoolSourceEvent::Invalidated {
-                transaction_id,
-                reason: MempoolEvictionReason::Unknown,
-            }),
             Ok(ChangeType::Mined) => {
-                build_mined_event(&self.hydration_json_rpc, transaction_id).await
+                let rpc = self.hydration_json_rpc.clone();
+                self.spawn_in_flight_hydration(transaction_id, async move {
+                    InFlightHydrationKind::Mined(build_mined_event(&rpc, transaction_id).await)
+                });
+                ForwardOutcome::Continue
             }
-            Err(_) => Err(SourceError::SourceProtocolMismatch {
-                reason: "Zebra indexer mempool_change wire reported unrecognized ChangeType",
-            }),
-        };
-
-        match outcome {
-            Ok(source_event) => forward_event(source_event, &self.wire_sender).await,
-            Err(source_error) => forward_error(source_error, &self.wire_sender).await,
+            Err(_) => forward_error(
+                SourceError::SourceProtocolMismatch {
+                    reason: "Zebra indexer mempool_change wire reported unrecognized ChangeType",
+                },
+                &self.wire_sender,
+            )
+            .await,
         }
     }
 
@@ -2479,23 +2599,26 @@ mod tests {
                 .send(Ok(change(ChangeType::Invalidated, 0x11)))
                 .await?;
 
-            let event = next_event(&mut event_receiver).await??;
+            // With concurrent hydration, `INVALIDATED(0x11)` drains immediately
+            // without stalling behind `0x22`'s slow hydration and cancels
+            // `0x11`'s pending retry before it can fire.
+            let first = next_event(&mut event_receiver).await??;
             assert!(
                 matches!(
-                    &event,
-                    MempoolSourceEvent::Added(entry)
-                        if entry.transaction_id == TransactionId::from_bytes([0x22; 32])
-                ),
-                "{event:?}"
-            );
-            let event = next_event(&mut event_receiver).await??;
-            assert!(
-                matches!(
-                    event,
+                    first,
                     MempoolSourceEvent::Invalidated { transaction_id, .. }
                         if transaction_id == TransactionId::from_bytes([0x11; 32])
                 ),
-                "{event:?}"
+                "{first:?}"
+            );
+            let second = next_event(&mut event_receiver).await??;
+            assert!(
+                matches!(
+                    &second,
+                    MempoolSourceEvent::Added(entry)
+                        if entry.transaction_id == TransactionId::from_bytes([0x22; 32])
+                ),
+                "{second:?}"
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
             assert!(event_receiver.try_recv().is_err());

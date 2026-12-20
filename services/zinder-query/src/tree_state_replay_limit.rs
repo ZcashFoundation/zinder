@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use parking_lot::RwLock;
+use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use zinder_core::ChainTipMetadata;
 use zinder_store::{ServedTreeState, TreeStateReplayOutcome};
@@ -95,9 +95,9 @@ pub(crate) struct TreeStateReplayLimit {
     /// Lock order: whenever both `flights` and `settled` are locked, always
     /// acquire `flights` before `settled`.
     flights: Arc<parking_lot::Mutex<flights::Flights>>,
-    /// Bounded LRU cache of settled replayed tree states; read-locked on warm
-    /// cache hits without contending on `flights`.
-    settled: Arc<RwLock<settled_cache::SettledStates>>,
+    /// Bounded LRU cache of settled replayed tree states, accessed without
+    /// contending on `flights`.
+    settled: Arc<Mutex<settled_cache::SettledStates>>,
     anchor_verify_slot: Arc<Semaphore>,
     slots: Arc<Semaphore>,
     preparation_slots: Arc<Semaphore>,

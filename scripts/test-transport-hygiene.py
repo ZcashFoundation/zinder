@@ -132,12 +132,12 @@ class TransportHygieneTests(unittest.TestCase):
             root = Path(tmp)
             write_file(
                 root,
-                "services/zinder-query/src/lib.rs",
-                "fn a(v: serde_json::Value) {}\nfn b(v: serde_json::Value) {}\n",
+                "crates/zinder-source/src/zebra_json_rpc.rs",
+                "".join(f"fn f{i}(v: serde_json::Value) {{}}\n" for i in range(46)),
             )
             errors = hygiene.check(root)
             self.assertEqual(len(errors), 1)
-            self.assertIn("exceeding ratchet of 1", errors[0])
+            self.assertIn("exceeding ratchet of 45", errors[0])
 
     def test_allows_serde_json_value_in_tests_and_comments(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

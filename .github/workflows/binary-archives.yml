@@ -95,6 +95,7 @@ jobs:
             --build-arg "ZINDER_PASTA_ASM=1" \
             --cache-from "type=gha,scope=${BUILD_BASE_CACHE}" \
             --build-arg "ZINDER_BUILD_GIT_COMMIT=${commit}" \
+            --build-arg "ZINDER_BUILD_GIT_SHA=${commit}" \
             --output "type=local,dest=${RUNNER_TEMP}/binary-export" \
             --file deploy/Dockerfile \
             .
@@ -220,6 +221,7 @@ jobs:
               --build-arg "ZINDER_PASTA_ASM=${PASTA_ASM}" \
               --cache-from "type=gha,scope=${BUILD_BASE_CACHE}" \
               --build-arg "ZINDER_BUILD_GIT_COMMIT=${commit}" \
+              --build-arg "ZINDER_BUILD_GIT_SHA=${commit}" \
               --output "type=local,dest=${RUNNER_TEMP}/binary-export" \
               --file deploy/Dockerfile \
               .

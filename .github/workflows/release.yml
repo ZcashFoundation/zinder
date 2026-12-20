@@ -309,6 +309,7 @@ jobs:
               --build-arg "RELEASE_CACHE_SCOPE=${RELEASE_CACHE_SCOPE}" \
               --build-arg "SOURCE_DATE_EPOCH=${source_date_epoch}" \
               --build-arg "ZINDER_BUILD_GIT_COMMIT=${RELEASE_COMMIT}" \
+              --build-arg "ZINDER_BUILD_GIT_SHA=${RELEASE_COMMIT}" \
               --output "type=local,dest=${export_root}" \
               --file deploy/Dockerfile \
               .
@@ -450,6 +451,7 @@ jobs:
               --build-arg "RELEASE_CACHE_SCOPE=release-${RELEASE_COMMIT}-${PLATFORM_NAME}-2" \
               --build-arg "SOURCE_DATE_EPOCH=${source_date_epoch}" \
               --build-arg "ZINDER_BUILD_GIT_COMMIT=${RELEASE_COMMIT}" \
+              --build-arg "ZINDER_BUILD_GIT_SHA=${RELEASE_COMMIT}" \
               --output "type=local,dest=${export_root}" \
               --file deploy/Dockerfile \
               .

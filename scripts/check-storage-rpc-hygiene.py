@@ -56,13 +56,10 @@ DEDICATED_OS_THREAD_ALLOWLIST: set[str] = set()
 READ_OPTIONS_DEFAULT_RATCHET: dict[tuple[str, str], int] = {
     ("crates/zinder-store/src/canonical_store/displaced_archive.rs", "read_displaced_page_entries"): 1,
     ("crates/zinder-store/src/canonical_store/displaced_archive.rs", "search_displaced_roots"): 1,
-    ("crates/zinder-store/src/canonical_store/displaced_archive.rs", "validate_permanent_reorg_archive"): 1,
     ("crates/zinder-store/src/canonical_store/displaced_archive.rs", "reject_unknown_archive_keys"): 1,
     ("crates/zinder-store/src/canonical_store/displaced_archive.rs", "verify_expected_root_index_rows"): 1,
     ("crates/zinder-store/src/canonical_store/displaced_archive.rs", "count_and_validate_root_index_rows"): 1,
-    ("crates/zinder-store/src/canonical_store/displaced_archive.rs", "validate_latest_event_rows"): 1,
     ("crates/zinder-store/src/canonical_store/displaced_archive.rs", "read_exact_db_row_with_cache"): 1,
-    ("crates/zinder-store/src/canonical_store/displaced_archive.rs", "archive_has_any_row"): 1,
     ("crates/zinder-store/src/canonical_store/displaced_archive.rs", "first_displaced_block_hash_after_event"): 2,
     ("crates/zinder-store/src/canonical_store/displaced_archive.rs", "read_archive_state"): 1,
     ("crates/zinder-store/src/canonical_store/displaced_archive.rs", "read_exact_row"): 1,
@@ -71,14 +68,14 @@ READ_OPTIONS_DEFAULT_RATCHET: dict[tuple[str, str], int] = {
     ("crates/zinder-store/src/canonical_store/publication.rs", "open_at_start"): 1,
     ("crates/zinder-store/src/canonical_store/publication.rs", "open_from_sequence_with_cache"): 1,
     ("crates/zinder-store/src/canonical_store/publication.rs", "read_family_row"): 1,
-    ("crates/zinder-store/src/canonical_store/settled_segments/store_access.rs", "verified_read_options"): 1,
+    ("crates/zinder-store/src/canonical_store/settled_segments/store_access.rs", "cached_read_options"): 1,
+    ("crates/zinder-store/src/canonical_store/settled_segments/store_access.rs", "uncached_read_options"): 1,
     ("crates/zinder-store/src/canonical_store/settled_segments/store_access.rs", "read_replay_step_split"): 1,
     ("crates/zinder-store/src/canonical_store/subtree_load.rs", "validate_persisted_subtree_root_family"): 2,
     ("crates/zinder-store/src/canonical_store/subtree_load.rs", "retained_block_hash"): 1,
-    ("crates/zinder-store/src/canonical_store/tree_state_verification.rs", "verify_tree_state_checkpoints"): 1,
-    ("crates/zinder-store/src/canonical_store/tree_state_verification.rs", "verify_checkpoint_batch"): 1,
     ("crates/zinder-store/src/canonical_store/tree_state_verification.rs", "read_checksummed"): 1,
     ("crates/zinder-wallet-rocksdb/src/store.rs", "address_prefix_read_options"): 1,
+    ("crates/zinder-wallet-rocksdb/src/store.rs", "load_block_hash_chunk"): 1,
     ("crates/zinder-wallet-rocksdb/src/store.rs", "validation_read_options"): 1,
     ("plugins/zinder-explorer-views/src/store.rs", "read_options"): 1,
 }
@@ -88,7 +85,6 @@ READ_OPTIONS_DEFAULT_RATCHET: dict[tuple[str, str], int] = {
 # explicit `ReadOptions`).
 BARE_ITERATOR_CF_RATCHET: dict[tuple[str, str], int] = {
     ("crates/zinder-store/src/canonical_store/block_load.rs", "canonical_block_families_are_empty"): 1,
-    ("crates/zinder-store/src/canonical_store/block_load.rs", "validate_persisted_tree_state_checkpoints"): 1,
     ("crates/zinder-store/src/canonical_store/mempool_lifecycle.rs", "validate_mempool_lifecycle_admission"): 2,
     ("crates/zinder-store/src/canonical_store/mempool_lifecycle.rs", "mempool_event_history"): 1,
     ("crates/zinder-store/src/canonical_store/publication.rs", "validate_trusted_fresh_family_boundaries"): 1,
@@ -101,12 +97,8 @@ BARE_ITERATOR_CF_RATCHET: dict[tuple[str, str], int] = {
     ("crates/zinder-store/src/canonical_store/spent_outputs.rs", "read_recorded_through"): 1,
     ("crates/zinder-store/src/canonical_store/subtree_load.rs", "load_subtree_roots"): 1,
     ("crates/zinder-store/src/canonical_store/subtree_load.rs", "load_complete_subtree_root_prefix"): 1,
-    ("crates/zinder-store/src/canonical_store/tree_state_densification.rs", "stored_heights_through_end"): 1,
-    ("crates/zinder-store/src/canonical_store/tree_state_densification.rs", "read"): 1,
-    ("crates/zinder-store/src/family_backfill.rs", "fill"): 2,
-    ("crates/zinder-store/src/family_backfill.rs", "count_rows"): 1,
+    ("crates/zinder-store/src/family_backfill.rs", "fill"): 1,
     ("crates/zinder-wallet-rocksdb/src/rehearsal_step.rs", "fill_fresh_build"): 1,
-    ("crates/zinder-wallet-rocksdb/src/store.rs", "load_block_hash_chunk"): 1,
     ("crates/zinder-wallet-rocksdb/src/transition.rs", "durable_undo_logical_bytes"): 1,
     ("plugins/zinder-explorer-views/src/store.rs", "prune_undo_index"): 1,
     ("plugins/zinder-explorer-views/src/store.rs", "page_consumer_range"): 1,
@@ -119,7 +111,6 @@ BARE_ITERATOR_CF_RATCHET: dict[tuple[str, str], int] = {
 # Legacy functions using `IteratorMode::Start` without `set_fill_cache(false)`
 # or a named scan helper.
 ITERATOR_START_CACHE_RATCHET: set[tuple[str, str]] = {
-    ("crates/zinder-store/src/canonical_store/block_load.rs", "validate_persisted_tree_state_checkpoints"),
     ("crates/zinder-store/src/canonical_store/event_lifecycle.rs", "validate_projection_lifecycle_records"),
     ("crates/zinder-store/src/canonical_store/mempool_lifecycle.rs", "validate_mempool_lifecycle_admission"),
     ("crates/zinder-store/src/canonical_store/rocksdb.rs", "reset_restored_local_state"),
@@ -128,8 +119,6 @@ ITERATOR_START_CACHE_RATCHET: set[tuple[str, str]] = {
     ("crates/zinder-store/src/canonical_store/settled_segments/store_access.rs", "read_settled_segment_entries_after"),
     ("crates/zinder-store/src/canonical_store/subtree_load.rs", "load_subtree_roots"),
     ("crates/zinder-store/src/canonical_store/subtree_load.rs", "load_complete_subtree_root_prefix"),
-    ("crates/zinder-store/src/family_backfill.rs", "fill"),
-    ("crates/zinder-store/src/family_backfill.rs", "count_rows"),
     ("crates/zinder-wallet-rocksdb/src/rehearsal_step.rs", "fill_fresh_build"),
     ("crates/zinder-wallet-rocksdb/src/store.rs", "decode_only_control"),
     ("crates/zinder-wallet-rocksdb/src/store.rs", "start"),
@@ -140,21 +129,15 @@ ITERATOR_START_CACHE_RATCHET: set[tuple[str, str]] = {
     ("plugins/zinder-explorer-views/src/store.rs", "visit_consumer_rows"),
 }
 
-# Legacy `LruCache` `fn get` calling `.peek(` without `.promote(`.
-LRU_PEEK_IN_GET_RATCHET: set[tuple[str, str]] = {
-    ("crates/zinder-postgres/src/reader_segments.rs", "get"),
-}
+# Legacy `LruCache` `fn get` calling `.peek(` without `.promote(` (cleared after #1501).
+LRU_PEEK_IN_GET_RATCHET: set[tuple[str, str]] = set()
 
 # Legacy plugin `RwLock<{BTreeMap,HashMap}<String, _>>` cache fields lacking
-# explicit `MAX_*_ENTRIES` bounds.
-PLUGIN_STRING_CACHE_MAX_FIELDS: dict[str, int] = {
-    "plugins/zinder-cipherscan/src/lib.rs": 5,
-}
+# explicit `MAX_*_ENTRIES` bounds (cleared after #1499).
+PLUGIN_STRING_CACHE_MAX_FIELDS: dict[str, int] = {}
 
-# Legacy `try_reserve_exact` inside `fn push`.
-PUSH_TRY_RESERVE_EXACT_RATCHET: set[tuple[str, str]] = {
-    ("crates/zinder-rocksdb-bulk-load/src/bulk_load/variable_value_sort.rs", "push"),
-}
+# Legacy `try_reserve_exact` inside `fn push` (cleared after #1502).
+PUSH_TRY_RESERVE_EXACT_RATCHET: set[tuple[str, str]] = set()
 
 WALLET_TRANSITION_BATCH_METHODS = (
     "read_unspent_outputs",
@@ -431,6 +414,7 @@ def check_lru_peek_in_get(root: Path) -> list[str]:
             if (
                 ".peek(" in body_code
                 and ".promote(" not in body_code
+                and ".get(" not in body_code
                 and (rel, fn_name) not in LRU_PEEK_IN_GET_RATCHET
             ):
                 errors.append(

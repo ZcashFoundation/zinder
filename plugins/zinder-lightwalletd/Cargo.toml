@@ -19,6 +19,7 @@ futures-util.workspace = true
 hex.workspace = true
 http.workspace = true
 http-body.workspace = true
+lru.workspace = true
 parking_lot.workspace = true
 prost.workspace = true
 metrics.workspace = true

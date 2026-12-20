@@ -193,6 +193,26 @@ class StorageRpcHygieneTests(unittest.TestCase):
             )
             self.assertEqual(hygiene.check(root), [])
 
+    def test_allows_lru_peek_before_promoting_get(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_file(
+                root,
+                "crates/zinder-runtime/src/expiring_cache.rs",
+                "struct ExpiringCache { entries: LruCache<u64, Vec<u8>> }\n"
+                "impl ExpiringCache {\n"
+                "    fn get(&mut self, key: &u64) -> Option<&Vec<u8>> {\n"
+                "        let expired = self.entries.peek(key).is_some_and(Vec::is_empty);\n"
+                "        if expired {\n"
+                "            self.entries.pop(key);\n"
+                "            return None;\n"
+                "        }\n"
+                "        self.entries.get(key)\n"
+                "    }\n"
+                "}\n",
+            )
+            self.assertEqual(hygiene.check(root), [])
+
     def test_rejects_wallet_transition_batched_impl_missing_overrides(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -16,14 +16,16 @@
 //! encodes the messages to protobuf on the async runtime as it sends them.
 
 use std::{
-    collections::{BTreeMap, HashMap},
-    num::NonZeroU32,
+    mem::size_of,
+    num::{NonZeroU32, NonZeroUsize},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
+
+use lru::LruCache;
 
 use prost::Message as _;
 use tokio::sync::OwnedSemaphorePermit;
@@ -313,57 +315,157 @@ type UnixClock = Arc<dyn Fn() -> i64 + Send + Sync>;
 /// What the block methods of one adapter and its clones share.
 const SETTLED_UNARY_BLOCK_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const SETTLED_UNARY_BLOCK_CACHE_MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
+const SETTLED_UNARY_BLOCK_CACHE_MAX_ENTRIES: NonZeroUsize =
+    NonZeroUsize::MIN.saturating_add(16_383);
+const SETTLED_UNARY_BLOCK_CACHE_ENTRY_OVERHEAD: usize =
+    size_of::<(BlockHeight, u8)>() + size_of::<(usize, EncodedBlock)>() + 64;
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-struct UnaryBlockCacheLineage {
+/// Monotonic lineage watermark shared by settled lightwalletd caches.
+///
+/// Advances forward with `(epoch.id, settled_tip)`. A concurrent reader holding
+/// an older `ChainEpochId` on the same chain never wipes or regresses the
+/// cache; it either reads below `min(reader_settled_tip, cached_settled_tip)`
+/// or bypasses the cache. Only a network or history-bounds change, or a
+/// settled-tip regression or hash mismatch at `epoch.id >= last_epoch_id`,
+/// invalidates cached entries.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SettledCacheLineage {
     network: Network,
     history_bounds: CanonicalHistoryBounds,
     last_epoch_id: ChainEpochId,
     settled_tip: BlockId,
 }
 
-#[derive(Default)]
-struct SettledUnaryBlockCacheState {
-    lineage: Option<UnaryBlockCacheLineage>,
-    entries: HashMap<(BlockHeight, u8), (u64, EncodedBlock)>,
-    lru: BTreeMap<u64, (BlockHeight, u8)>,
-    clock: u64,
-    bytes: usize,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LineageDisposition {
+    /// Epoch matches or monotonically advances the lineage; reads and writes
+    /// are allowed up to `epoch.settled_tip_height`.
+    Current,
+    /// Concurrent reader holds an older epoch on the same chain; do not wipe
+    /// or regress the cache. Reads are allowed up to `readable_through` and
+    /// writes are skipped.
+    StaleReadOnly { readable_through: BlockHeight },
+    /// Concurrent reader holds an older epoch whose settled tip cannot be
+    /// reconciled with the newer lineage; bypass reads and writes without
+    /// wiping the newer cache.
+    Bypass,
 }
 
-impl SettledUnaryBlockCacheState {
-    fn reconcile_lineage(&mut self, epoch: &ChainEpoch, history_bounds: CanonicalHistoryBounds) {
+impl SettledCacheLineage {
+    pub(crate) fn reconcile(
+        slot: &mut Option<Self>,
+        epoch: &ChainEpoch,
+        history_bounds: CanonicalHistoryBounds,
+        clear: impl FnOnce(),
+    ) -> LineageDisposition {
         let settled_tip = BlockId::new(epoch.settled_tip_height, epoch.settled_tip_hash);
-        let compatible = self.lineage.is_some_and(|lineage| {
-            lineage.network == epoch.network
-                && lineage.history_bounds == history_bounds
-                && epoch.id >= lineage.last_epoch_id
-                && settled_tip.height >= lineage.settled_tip.height
-                && (settled_tip.height > lineage.settled_tip.height
-                    || settled_tip.hash == lineage.settled_tip.hash)
-        });
-        if !compatible {
-            self.entries.clear();
-            self.lru.clear();
-            self.bytes = 0;
-        }
-        self.lineage = Some(UnaryBlockCacheLineage {
+        let next = Self {
             network: epoch.network,
             history_bounds,
             last_epoch_id: epoch.id,
             settled_tip,
-        });
+        };
+        match *slot {
+            None => {
+                *slot = Some(next);
+                LineageDisposition::Current
+            }
+            Some(lineage)
+                if lineage.network != epoch.network || lineage.history_bounds != history_bounds =>
+            {
+                clear();
+                *slot = Some(next);
+                LineageDisposition::Current
+            }
+            Some(lineage) if epoch.id < lineage.last_epoch_id => {
+                if settled_tip.height < lineage.settled_tip.height
+                    || (settled_tip.height == lineage.settled_tip.height
+                        && settled_tip.hash == lineage.settled_tip.hash)
+                {
+                    LineageDisposition::StaleReadOnly {
+                        readable_through: settled_tip.height.min(lineage.settled_tip.height),
+                    }
+                } else {
+                    LineageDisposition::Bypass
+                }
+            }
+            Some(lineage)
+                if settled_tip.height > lineage.settled_tip.height
+                    || (settled_tip.height == lineage.settled_tip.height
+                        && settled_tip.hash == lineage.settled_tip.hash) =>
+            {
+                *slot = Some(next);
+                LineageDisposition::Current
+            }
+            Some(_) => {
+                clear();
+                *slot = Some(next);
+                LineageDisposition::Current
+            }
+        }
     }
 }
 
-/// Byte-bounded LRU cache for settled unary `GetBlock` / `GetBlockNullifiers`
-/// encoded frames (`16 MiB` total, `2 MiB` max entry).
+struct SettledUnaryBlockCacheState {
+    lineage: Option<SettledCacheLineage>,
+    entries: LruCache<(BlockHeight, u8), (usize, EncodedBlock)>,
+    max_entries: NonZeroUsize,
+    max_bytes: usize,
+    bytes: usize,
+}
+
+impl Default for SettledUnaryBlockCacheState {
+    fn default() -> Self {
+        Self::new(
+            SETTLED_UNARY_BLOCK_CACHE_MAX_ENTRIES,
+            SETTLED_UNARY_BLOCK_CACHE_MAX_BYTES,
+        )
+    }
+}
+
+impl SettledUnaryBlockCacheState {
+    fn new(max_entries: NonZeroUsize, max_bytes: usize) -> Self {
+        Self {
+            lineage: None,
+            entries: LruCache::new(max_entries),
+            max_entries,
+            max_bytes,
+            bytes: 0,
+        }
+    }
+
+    fn reconcile_lineage(
+        &mut self,
+        epoch: &ChainEpoch,
+        history_bounds: CanonicalHistoryBounds,
+    ) -> LineageDisposition {
+        let entries = &mut self.entries;
+        let bytes = &mut self.bytes;
+        SettledCacheLineage::reconcile(&mut self.lineage, epoch, history_bounds, || {
+            entries.clear();
+            *bytes = 0;
+        })
+    }
+}
+
+/// Entry- and byte-bounded LRU cache for settled unary `GetBlock` /
+/// `GetBlockNullifiers` encoded frames (`16 MiB` total, `2 MiB` max entry).
 #[derive(Clone, Default)]
 struct SettledUnaryBlockCache {
     state: Arc<parking_lot::Mutex<SettledUnaryBlockCacheState>>,
 }
 
 impl SettledUnaryBlockCache {
+    #[cfg(test)]
+    fn with_limits(max_entries: NonZeroUsize, max_bytes: usize) -> Self {
+        Self {
+            state: Arc::new(parking_lot::Mutex::new(SettledUnaryBlockCacheState::new(
+                max_entries,
+                max_bytes,
+            ))),
+        }
+    }
+
     const fn selection_key(selection: CompactBlockSpliceSelection) -> u8 {
         (selection.include_transparent as u8)
             | ((selection.include_pq_transparent as u8) << 1)
@@ -380,23 +482,15 @@ impl SettledUnaryBlockCache {
     ) -> Option<EncodedBlock> {
         let key = (height, Self::selection_key(selection));
         let mut state = self.state.lock();
-        state.reconcile_lineage(epoch, history_bounds);
-        if height > epoch.settled_tip_height || history_bounds.intentionally_excludes(height) {
+        let readable_through = match state.reconcile_lineage(epoch, history_bounds) {
+            LineageDisposition::Current => epoch.settled_tip_height,
+            LineageDisposition::StaleReadOnly { readable_through } => readable_through,
+            LineageDisposition::Bypass => return None,
+        };
+        if height > readable_through || history_bounds.intentionally_excludes(height) {
             return None;
         }
-        let (old_tick, encoded) = {
-            let (tick, encoded) = state.entries.get(&key)?;
-            (*tick, encoded.clone())
-        };
-        state.lru.remove(&old_tick);
-        state.clock = state.clock.wrapping_add(1);
-        let new_tick = state.clock;
-        if let Some((tick, _)) = state.entries.get_mut(&key) {
-            *tick = new_tick;
-        }
-        state.lru.insert(new_tick, key);
-        drop(state);
-        Some(encoded)
+        state.entries.get(&key).map(|(_, encoded)| encoded.clone())
     }
 
     fn insert(
@@ -407,8 +501,9 @@ impl SettledUnaryBlockCache {
         history_bounds: CanonicalHistoryBounds,
     ) {
         let (height, selection) = key;
-        let size = encoded.as_length_prefixed().len();
-        if size > SETTLED_UNARY_BLOCK_CACHE_MAX_ENTRY_BYTES
+        let payload_bytes = encoded.as_length_prefixed().len();
+        let entry_bytes = payload_bytes.saturating_add(SETTLED_UNARY_BLOCK_CACHE_ENTRY_OVERHEAD);
+        if payload_bytes > SETTLED_UNARY_BLOCK_CACHE_MAX_ENTRY_BYTES
             || height > epoch.settled_tip_height
             || history_bounds.intentionally_excludes(height)
         {
@@ -416,25 +511,26 @@ impl SettledUnaryBlockCache {
         }
         let key = (height, Self::selection_key(selection));
         let mut state = self.state.lock();
-        state.reconcile_lineage(epoch, history_bounds);
-        if let Some((old_tick, prev)) = state.entries.remove(&key) {
-            state.lru.remove(&old_tick);
-            state.bytes -= prev.as_length_prefixed().len();
+        if entry_bytes > state.max_bytes
+            || state.reconcile_lineage(epoch, history_bounds) != LineageDisposition::Current
+        {
+            return;
         }
-        while state.bytes + size > SETTLED_UNARY_BLOCK_CACHE_MAX_BYTES {
-            let Some((&oldest_tick, &evicted_key)) = state.lru.iter().next() else {
+        if let Some((old_bytes, _)) = state.entries.pop(&key) {
+            state.bytes = state.bytes.saturating_sub(old_bytes);
+        }
+        let max_entries = state.max_entries.get();
+        let max_bytes = state.max_bytes;
+        while state.entries.len() >= max_entries
+            || state.bytes.saturating_add(entry_bytes) > max_bytes
+        {
+            let Some((_, (evicted_bytes, _))) = state.entries.pop_lru() else {
                 break;
             };
-            state.lru.remove(&oldest_tick);
-            if let Some((_, evicted)) = state.entries.remove(&evicted_key) {
-                state.bytes -= evicted.as_length_prefixed().len();
-            }
+            state.bytes = state.bytes.saturating_sub(evicted_bytes);
         }
-        state.clock = state.clock.wrapping_add(1);
-        let tick = state.clock;
-        state.bytes += size;
-        state.entries.insert(key, (tick, encoded.clone()));
-        state.lru.insert(tick, key);
+        state.bytes = state.bytes.saturating_add(entry_bytes);
+        let _ = state.entries.put(key, (entry_bytes, encoded.clone()));
     }
 }
 
@@ -2399,5 +2495,105 @@ mod tests {
                 Some(Code::InvalidArgument)
             );
         }
+    }
+
+    fn test_settled_epoch(id: u64, settled: u32, hash_byte: u8) -> ChainEpoch {
+        ChainEpoch {
+            id: ChainEpochId::new(id),
+            network: Network::ZcashRegtest,
+            visible_tip_height: BlockHeight::new(settled + 5),
+            visible_tip_hash: BlockHash::from_bytes([hash_byte.wrapping_add(1); 32]),
+            settled_tip_height: BlockHeight::new(settled),
+            settled_tip_hash: BlockHash::from_bytes([hash_byte; 32]),
+            artifact_schema_version: zinder_core::ArtifactSchemaVersion::new(1),
+            tip_metadata: zinder_core::ChainTipMetadata::empty(),
+            created_at: zinder_core::UnixTimestampMillis::new(0),
+        }
+    }
+
+    #[test]
+    fn settled_unary_block_cache_advances_monotonically_and_evicts_lru_with_overhead()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{SETTLED_UNARY_BLOCK_CACHE_ENTRY_OVERHEAD, SettledUnaryBlockCache};
+        use std::num::NonZeroUsize;
+        use zinder_core::CanonicalHistoryBounds;
+        use zinder_proto::compat::lightwalletd::EncodedBlock;
+        use zinder_store::CompactBlockSpliceSelection;
+
+        let bounds = CanonicalHistoryBounds::complete();
+        let sel = CompactBlockSpliceSelection {
+            include_transparent: false,
+            include_pq_transparent: false,
+            nullifiers_only: false,
+            retain_all_transactions: false,
+        };
+        let block = |byte: u8| -> Result<EncodedBlock, Box<dyn std::error::Error>> {
+            Ok(EncodedBlock::encode(&lightwalletd::CompactBlock {
+                height: u64::from(byte),
+                hash: vec![byte; 32],
+                ..Default::default()
+            })?)
+        };
+        let (b1, b2, b3, b5) = (block(1)?, block(2)?, block(3)?, block(5)?);
+        let entry_cost = b1
+            .as_length_prefixed()
+            .len()
+            .saturating_add(SETTLED_UNARY_BLOCK_CACHE_ENTRY_OVERHEAD);
+        let cache = SettledUnaryBlockCache::with_limits(
+            NonZeroUsize::MIN.saturating_add(1),
+            entry_cost * 2,
+        );
+
+        let (epoch_old, epoch_new, epoch_next, epoch_reorg) = (
+            test_settled_epoch(1, 10, 0x10),
+            test_settled_epoch(2, 20, 0x20),
+            test_settled_epoch(3, 25, 0x25),
+            test_settled_epoch(4, 25, 0x99),
+        );
+
+        cache.insert((BlockHeight::new(10), sel), &b1, &epoch_new, bounds);
+        cache.insert((BlockHeight::new(20), sel), &b2, &epoch_new, bounds);
+
+        // Concurrent reader with an older epoch reads <= min(settled_tip) without
+        // wiping the cache or regressing last_epoch_id; stale inserts are skipped.
+        assert_eq!(
+            cache.get(BlockHeight::new(10), sel, &epoch_old, bounds),
+            Some(b1)
+        );
+        assert_eq!(
+            cache.get(BlockHeight::new(20), sel, &epoch_old, bounds),
+            None
+        );
+        cache.insert((BlockHeight::new(5), sel), &b5, &epoch_old, bounds);
+        assert_eq!(
+            cache.get(BlockHeight::new(5), sel, &epoch_new, bounds),
+            None
+        );
+        assert_eq!(
+            cache.get(BlockHeight::new(20), sel, &epoch_new, bounds),
+            Some(b2.clone())
+        );
+
+        // Forward advance preserves entries; LRU evicts height 10 (height 20 promoted).
+        cache.insert((BlockHeight::new(25), sel), &b3, &epoch_next, bounds);
+        assert_eq!(
+            cache.get(BlockHeight::new(10), sel, &epoch_next, bounds),
+            None
+        );
+        assert_eq!(
+            cache.get(BlockHeight::new(20), sel, &epoch_next, bounds),
+            Some(b2)
+        );
+        assert_eq!(
+            cache.get(BlockHeight::new(25), sel, &epoch_next, bounds),
+            Some(b3)
+        );
+
+        // Genuine reorg at epoch.id >= last_epoch_id clears cached entries.
+        assert_eq!(
+            cache.get(BlockHeight::new(20), sel, &epoch_reorg, bounds),
+            None
+        );
+        Ok(())
     }
 }

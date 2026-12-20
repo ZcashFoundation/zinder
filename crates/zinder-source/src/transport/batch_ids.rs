@@ -3,12 +3,12 @@ use std::collections::HashMap;
 
 use jsonrpsee::core::ClientError;
 use jsonrpsee::core::middleware::{Batch, BatchEntry, Notification, Request, RpcServiceT};
-use jsonrpsee::http_client::{HttpBackend, RpcLogger, RpcService};
+use jsonrpsee::http_client::{HttpBackend, RpcService};
 use jsonrpsee::types::InvalidRequestId;
 
 use crate::SourceError;
 
-type Inner = RpcLogger<RpcService<HttpBackend>>;
+type Inner = RpcService<HttpBackend>;
 
 /// Checks the reply IDs before jsonrpsee reorders the replies and discards their IDs.
 #[derive(Clone, Debug)]

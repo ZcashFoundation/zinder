@@ -53,6 +53,25 @@ fn subcommand_help_and_version_succeed() -> eyre::Result<()> {
 }
 
 #[test]
+fn version_surfaces_package_version_and_git_sha() -> eyre::Result<()> {
+    assert_ne!(zinder::cli::BUILD_GIT_SHA, "");
+    let output = zinder_command(&["--version"]).output()?;
+    assert!(
+        output.status.success(),
+        "zinder --version failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout)?;
+    let expected = format!(
+        "zinder {} ({})",
+        env!("CARGO_PKG_VERSION"),
+        zinder::cli::BUILD_GIT_SHA
+    );
+    assert_eq!(stdout.trim(), expected);
+    Ok(())
+}
+
+#[test]
 fn pir_check_reports_invalid_origins_without_echoing_them() -> eyre::Result<()> {
     for (flag, url, expected) in [
         (

@@ -490,7 +490,11 @@ impl<S: BackfillStore> StoreUpgrade<'_, S> {
         });
         let mut rows = self
             .db
-            .iterator_cf(&source, start)
+            .iterator_cf_opt(
+                &source,
+                crate::canonical_store::uncached_read_options(),
+                start,
+            )
             .skip_while(|row| matches!(row, Ok((key, _)) if Some(key) == last_key.as_ref()));
         let mut durable = WriteOptions::default();
         durable.set_sync(true);
@@ -534,7 +538,11 @@ impl<S: BackfillStore> StoreUpgrade<'_, S> {
     fn count_rows(&self, family: &str) -> Result<u64, FamilyBackfillError> {
         let family = self.family(family)?;
         self.db
-            .iterator_cf(&family, IteratorMode::Start)
+            .iterator_cf_opt(
+                &family,
+                crate::canonical_store::uncached_read_options(),
+                IteratorMode::Start,
+            )
             .try_fold(0_u64, |rows, row| row.map(|_| rows.saturating_add(1)))
             .map_err(rocksdb("upgrade row count"))
     }

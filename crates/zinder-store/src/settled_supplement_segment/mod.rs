@@ -8,6 +8,8 @@
 
 mod reader;
 #[cfg(test)]
+pub(crate) use reader::clear_chunk_cache;
+#[cfg(test)]
 mod tests;
 mod writer;
 

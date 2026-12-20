@@ -452,6 +452,11 @@ async fn execute_ingest(
         canonical_writer_config(&command_config, Arc::clone(&network_upgrade_activations));
     writer_config.follow.node_failover = node_failover;
     if on_postgres {
+        let source_tip_subscription = start_source_tip_wake(
+            &command_config.runtime_config.node,
+            &mut writer_config.follow,
+            &worker_cancel,
+        );
         log_canonical_writer_start(&command_config, &writer_config);
         let writer_outcome = supervise_ingest_workers(
             async {
@@ -475,6 +480,9 @@ async fn execute_ingest(
             &mut worker_tasks,
         )
         .await;
+        if let Some(subscription) = source_tip_subscription {
+            subscription.abort();
+        }
         let writer_outcome = match writer_outcome {
             Ok(monitor_handle) => {
                 worker_tasks.node_endpoint_monitor = monitor_handle;
@@ -1244,7 +1252,6 @@ fn canonical_writer_config(
 ///
 /// Returns the subscription task when that node's indexer endpoint is
 /// configured. Without the endpoint the follow poll alone finds new tips.
-/// The PostgreSQL writer keeps its own poll and does not use the wake.
 fn start_source_tip_wake(
     node: &NodeTarget,
     follow: &mut CanonicalFollowConfig,

@@ -52,6 +52,7 @@ mod allocator;
 mod auth;
 mod bind_guard;
 mod browser_transport;
+mod byte_bounded_lru;
 mod canonical_fence_attestation;
 mod canonical_writer_status;
 mod chain_event_wake;
@@ -79,6 +80,7 @@ mod rpc_metrics;
 mod runtime_supervision;
 mod sections;
 mod service_identity;
+mod shared_flights;
 mod startup_phase;
 mod transport;
 mod writer_park_stream;
@@ -92,6 +94,7 @@ pub use bind_guard::{
     BindAddressClass, classify_bind_address, guard_optional_serving_bind, guard_serving_bind,
 };
 pub use browser_transport::{CorsOrigins, grpc_web_transport_layer, is_grpc_web_request};
+pub use byte_bounded_lru::ByteBoundedLru;
 pub use canonical_fence_attestation::{
     CanonicalFenceConvergence, CanonicalFenceConvergenceError, CanonicalFenceConvergencePolicy,
     CanonicalFenceDivergence, CanonicalFenceLag, CanonicalFenceProbe, CanonicalFenceRelation,
@@ -219,6 +222,7 @@ pub use sections::{
     validate_chain_event_retention_covers_serving_window, validate_optional_data_dir,
 };
 pub use service_identity::{INGEST_SERVICE_NAME, ServiceIdentity};
+pub use shared_flights::SharedFlights;
 pub use startup_phase::{StartupPhase, StartupPhaseGuard};
 pub use transport::{
     DEFAULT_ZINDER_GRPC_CONNECT_TIMEOUT, InvalidZinderGrpcEndpoint, LazyZinderGrpcChannel,
@@ -226,6 +230,7 @@ pub use transport::{
     validate_zinder_grpc_endpoint,
 };
 pub use writer_park_stream::WriterParkWatch;
+pub use zinder_source::run_abandonable_on_blocking_thread;
 pub use zinder_store::{
     CgroupMemorySnapshot, container_memory_budget_bytes, container_memory_snapshot,
 };
