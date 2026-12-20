@@ -107,5 +107,6 @@ pub(crate) fn writer_status_for_fence(
         tip_unconfirmed: false,
         canonical_store_damaged: None,
         upgrade_not_decodable: None,
+        upstream_tip_regressed: None,
     }
 }

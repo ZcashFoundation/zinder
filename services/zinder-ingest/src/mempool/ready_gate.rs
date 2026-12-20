@@ -40,6 +40,7 @@ use std::{
 use parking_lot::Mutex;
 use tokio::sync::watch;
 use zinder_core::BlockId;
+use zinder_proto::v1::ops;
 
 use crate::writer::control::ParkedWriterHalt;
 
@@ -104,6 +105,7 @@ impl ObservedNodeEndpoint {
 pub struct MempoolReadyGate {
     source_readiness: watch::Receiver<SourceReadiness>,
     writer_halt: watch::Sender<Option<ParkedWriterHalt>>,
+    upstream_tip_regressed: watch::Sender<Option<ops::UpstreamTipRegressedDetail>>,
     /// When the certified source tip and the canonical tip began to disagree.
     tip_disagreement_since: Arc<Mutex<Option<Instant>>>,
 }
@@ -180,6 +182,22 @@ impl MempoolReadyGate {
     pub(crate) fn halt_owner(&self, halt: ParkedWriterHalt) {
         let _ = self.writer_halt.send_replace(Some(halt));
     }
+
+    /// Publishes or clears the canonical writer's upstream tip regression so
+    /// the live mempool owner refuses unary calls and ends open streams with
+    /// the same typed cause without stopping recovery.
+    pub(crate) fn set_upstream_tip_regressed(
+        &self,
+        detail: Option<ops::UpstreamTipRegressedDetail>,
+    ) {
+        self.upstream_tip_regressed.send_if_modified(|current| {
+            if *current == detail {
+                return false;
+            }
+            *current = detail;
+            true
+        });
+    }
 }
 
 /// Write-side handle owned by the live mempool owner's source loop. Cloning is
@@ -188,6 +206,7 @@ impl MempoolReadyGate {
 pub struct MempoolReadySignal {
     source_readiness: watch::Sender<SourceReadiness>,
     writer_halt: watch::Receiver<Option<ParkedWriterHalt>>,
+    upstream_tip_regressed: watch::Receiver<Option<ops::UpstreamTipRegressedDetail>>,
     endpoint_switches: Option<watch::Receiver<usize>>,
 }
 
@@ -278,6 +297,13 @@ impl MempoolReadySignal {
             None => std::future::pending().await,
         }
     }
+
+    /// Subscribes to the canonical writer's upstream tip regression state.
+    pub(crate) fn upstream_tip_regressed_receiver(
+        &self,
+    ) -> watch::Receiver<Option<ops::UpstreamTipRegressedDetail>> {
+        self.upstream_tip_regressed.clone()
+    }
 }
 
 /// Constructs a fresh, unhydrated gate plus its sender.
@@ -285,15 +311,18 @@ impl MempoolReadySignal {
 pub fn mempool_ready_channel() -> (MempoolReadySignal, MempoolReadyGate) {
     let (tx, rx) = watch::channel(SourceReadiness::Uncertified);
     let (halt_tx, halt_rx) = watch::channel(None);
+    let (regression_tx, regression_rx) = watch::channel(None);
     (
         MempoolReadySignal {
             source_readiness: tx,
             writer_halt: halt_rx,
+            upstream_tip_regressed: regression_rx,
             endpoint_switches: None,
         },
         MempoolReadyGate {
             source_readiness: rx,
             writer_halt: halt_tx,
+            upstream_tip_regressed: regression_tx,
             tip_disagreement_since: Arc::new(Mutex::new(None)),
         },
     )

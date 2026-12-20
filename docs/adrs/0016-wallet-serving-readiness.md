@@ -30,6 +30,14 @@ The Explorer and the Cipherscan adapter already keep serving through upstream ou
     defines which calls need the chain tip and how they fail. The hold stays
     visible if the node leaves the held tip. The writer then reports the tip
     unconfirmed, which closes the traffic gate until it confirms a tip.
+12. **Refuse reads when the node rewinds without a replacement branch.**
+    Once readers observe the rewind, they refuse new requests without a
+    staleness allowance. Mempool reads skip the wait for tip certification.
+    Open mempool streams end with the same `SERVICE_NOT_READY` status and
+    `readiness_cause=upstream_tip_regressed`. A node outage alone still
+    follows decisions 1 through 5. On PostgreSQL, the refusal survives
+    restarts until the node confirms the stored tip or the writer commits a
+    replacement branch.
 
 [Readiness](../reference/readiness.md#readiness-causes) lists the causes and report fields. [Service operations](../architecture/service-operations.md#recovery) describes recovery.
 
@@ -83,3 +91,7 @@ The Explorer and the Cipherscan adapter already keep serving through upstream ou
 - **Bound `upstream_not_ready` the same way.** A node that answers with its sync state rules out a stuck client, so a restart during a long resync only turns a serving container into a full outage.
 - **A hard block-lag readiness withdrawal bound on wallet-serving readers ([#243](https://github.com/ZcashFoundation/zinder/issues/243)).** Withdrawing readiness once a served tip trails the writer by a configured block count pulls every reader sharing one store out of rotation together whenever the projector lags briefly, causing cluster-wide `503`/`NOT_SERVING` flaps. `TipWait` covers short skew for requests just past a reader's tip, and routing by connection keeps a wallet's calls on one reader.
 - **Reporting incomplete historical tree-state checkpoint coverage as `degraded` on readiness ([#500](https://github.com/ZcashFoundation/zinder/issues/500)).** Decisions 7 and 10 keep `/readyz` at 200 and gRPC health at `SERVING` even when `degraded` is non-empty, and operators alert on `degraded` for upstream dependency outages (`node_source`, `ingest_control`) under decisions 2 and 7; placing expected local densification warmup on upgraded or sparse stores under `degraded` conflates a dependency outage with restore-latency warmup rather than exposing a dedicated completion signal.
+
+## Revision history
+
+- On 2026-12-20, decision 12 specified how both storage engines handle a node rewind without a replacement branch.

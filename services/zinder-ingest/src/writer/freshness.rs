@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 use zinder_core::{
     BlockHeight, BlockId, ChainEpoch, ChainFreshness, ChainFreshnessState, UpstreamHeights,
 };
+use zinder_proto::v1::ops;
 use zinder_runtime::{ComposedReadiness, ReadinessCause, ReadinessInput, ReadinessState};
 use zinder_source::upstream_health_shows_node_behind_peers;
 
@@ -29,16 +30,37 @@ impl WriterAttestation {
     ///
     /// `tip_confirmed` is false while the writer has not confirmed that its
     /// node still holds the visible tip, such as after switching to a node
-    /// that diverged from it. A writer held below an undecodable upgrade is
-    /// parked whatever its admission says. A parked writer stops observing
-    /// its node but is alive to answer, so its observation is dated now.
+    /// that diverged from it. A recorded `upstream_tip_regressed` outranks
+    /// outages and upgrade parks so a subsequent outage never clears the
+    /// regression row on PostgreSQL readers. A reorg halt outranks everything.
     pub(crate) fn observe(
         readiness: &ComposedReadiness,
         chain_epoch: Option<ChainEpoch>,
         upstream: UpstreamHeights,
-        tip_confirmed: bool,
+        (tip_confirmed, upstream_tip_regressed): (bool, Option<ops::UpstreamTipRegressedDetail>),
     ) -> Option<Self> {
         let (admission, written_at) = readiness.admission_observation();
+        if matches!(admission.cause, ReadinessCause::ReorgWindowExceeded { .. }) {
+            return Some(Self {
+                state: ChainFreshnessState::Parked,
+                observed: written_at.unwrap_or_else(Instant::now),
+                confirmed_block: chain_epoch.map(|chain_epoch| {
+                    BlockId::new(chain_epoch.visible_tip_height, chain_epoch.visible_tip_hash)
+                }),
+                upstream,
+            });
+        }
+        if let Some(detail) = upstream_tip_regressed {
+            return Some(Self {
+                state: ChainFreshnessState::AwaitingReplacement,
+                observed: written_at.unwrap_or_else(Instant::now),
+                confirmed_block: None,
+                upstream: UpstreamHeights {
+                    committed_height: Some(BlockHeight::new(detail.observed_tip_height)),
+                    estimated_height: None,
+                },
+            });
+        }
         let state = if readiness.writer_upgrade_park().is_some() {
             ChainFreshnessState::Parked
         } else {
@@ -151,7 +173,9 @@ fn admission_state(
             ChainFreshnessState::CatchingUp
         }
         cause if node_unreachable(cause) => ChainFreshnessState::Disconnected,
-        ReadinessCause::CanonicalTipUnconfirmed => ChainFreshnessState::AwaitingReplacement,
+        ReadinessCause::CanonicalTipUnconfirmed | ReadinessCause::UpstreamTipRegressed { .. } => {
+            ChainFreshnessState::AwaitingReplacement
+        }
         ReadinessCause::ReorgWindowExceeded { .. }
         | ReadinessCause::UpgradeNotDecodable { .. }
         | ReadinessCause::NodeRetainedHistoryInsufficient { .. } => ChainFreshnessState::Parked,
@@ -350,7 +374,7 @@ mod tests {
                 &readiness,
                 Some(epoch_at(10)),
                 UpstreamHeights::default(),
-                tip_confirmed,
+                (tip_confirmed, None),
             )
             .map(|attestation| attestation.state)
         };
@@ -366,6 +390,51 @@ mod tests {
             transaction_version: None,
         }));
         assert_eq!(attested(false), Some(ChainFreshnessState::Parked));
+    }
+
+    #[test]
+    fn upstream_tip_regression_outranks_outage_and_upgrade_park_but_not_reorg_halt() {
+        let regression = ops::UpstreamTipRegressedDetail {
+            local_tip_height: 255,
+            observed_tip_height: 252,
+        };
+        let readiness = ComposedReadiness::new(Readiness::default(), &[ReadinessInput::NodeSource]);
+        readiness.publish_input(ReadinessInput::NodeSource, node_unavailable());
+        readiness.publish_admission(ReadinessState::not_ready(node_unavailable()));
+        readiness.publish_writer_upgrade_park(Some(UpgradeNotDecodableDetail {
+            height: 256,
+            consensus_branch_id: 0xFFFF_FFF0,
+            transaction_version: None,
+        }));
+        let attested = WriterAttestation::observe(
+            &readiness,
+            Some(epoch_at(255)),
+            UpstreamHeights::default(),
+            (false, Some(regression)),
+        );
+        let freshness = attested.map(|obs| obs.freshness());
+        assert_eq!(
+            freshness
+                .as_ref()
+                .map(|f| (f.state, f.confirmed_block, f.upstream.committed_height)),
+            Some((
+                ChainFreshnessState::AwaitingReplacement,
+                None,
+                Some(BlockHeight::new(252)),
+            ))
+        );
+
+        readiness.publish_admission(reorg_window_exceeded());
+        let halted = WriterAttestation::observe(
+            &readiness,
+            Some(epoch_at(255)),
+            UpstreamHeights::default(),
+            (false, Some(regression)),
+        );
+        assert_eq!(
+            halted.map(|obs| obs.state),
+            Some(ChainFreshnessState::Parked)
+        );
     }
 
     #[test]

@@ -21,7 +21,7 @@ When a replacement commits, the best-chain indexes no longer hold the displaced 
 2. **The window can be raised in place.** The settled tip holds still until the visible tip is a full new window above it, so no history is rewritten, the settled tip never moves backward, and the projector backfills no undo rows.
 3. **The window is never lowered in place.** The writer and the projector refuse a smaller window without changing the store. Lowering requires a rebuild.
 4. **Readers require the exact effective window.** A reader configured with a different window refuses to open the store, and an open reader refuses to catch up past a raise until it restarts with the new window.
-5. **Ingest parks only on evidence of a fork.** A node that is merely behind Zinder's chain, as after a node restart loses its unfinalized blocks, makes ingest wait instead of park.
+5. **Ingest parks only on evidence of a fork.** If the node returns to an older canonical block, even below settlement, ingest keeps its fence and polls for a replacement. Readers refuse requests with `upstream_tip_regressed` until the node confirms the stored tip or the writer commits a replacement. PostgreSQL readers honor this refusal across lease terms. A competing branch that would rewrite a settled block parks the writer with `REORG_WINDOW_EXCEEDED`.
 6. **A parked writer stays up and refuses wallet traffic.** It keeps its control plane, so readers refuse requests with the typed `REORG_WINDOW_EXCEEDED` instead of failing to connect. The halt is sticky: a later writer-status failure does not replace it with a cause that admits traffic. PostgreSQL has no writer control plane, so a parked PostgreSQL writer records the halt in the store under its lease before it releases the lease. The record outlives the lease, a takeover, and a restart, and only a writer whose node confirms the stored tip, or that commits a replacement within the window, clears it.
 7. **A restarted writer does not vouch for its fence until the node confirms it.** Wallet-serving readers refuse traffic until then, because Zinder fails closed rather than serve a fence nobody has confirmed.
 8. **A deep replacement has its own memory budget.** A replacement holds its whole suffix in memory before its atomic commit. `ingest.follow.max_replacement_bytes` bounds it, and exceeding the bound ends ingest with a typed error before any write. A fork that discovery has already shown leaves the settled tip parks instead, because no budget makes it replaceable.
@@ -46,3 +46,7 @@ When a replacement commits, the best-chain indexes no longer hold the displaced 
 - **A smaller default, such as 300 blocks.** Any value below the node's bound still parks on reorgs the node can produce.
 - **Restart the container after a park.** The restarted writer parks on the same reorg, and clients get refused connections instead of a typed refusal.
 - **Capture displaced blocks later in the Explorer.** It races the atomic replacement and can mix epochs.
+
+## Revision history
+
+- On 2026-12-20, decision 5 introduced `upstream_tip_regressed` for a rewind without a replacement branch.

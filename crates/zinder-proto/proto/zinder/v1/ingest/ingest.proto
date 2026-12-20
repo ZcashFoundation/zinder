@@ -114,6 +114,12 @@ message WriterStatusResponse {
   // reader's older pair holds for a different table; the fingerprint tells
   // them apart. A reader treats anything but 32 bytes as a mismatch.
   bytes network_upgrade_schedule_fingerprint = 12;
+
+  // Set while the canonical writer observed the upstream node's tip below its
+  // stored visible tip, or confirmed on its canonical branch at or below its
+  // settled tip, with no replacement branch. Carries the same payload
+  // `ReadinessReport` surfaces under `cause=upstream_tip_regressed`.
+  optional zinder.v1.ops.UpstreamTipRegressedDetail upstream_tip_regressed = 13;
 }
 
 // Private point lookup for one transaction in the writer's live mempool
@@ -176,6 +182,13 @@ message CanonicalWriterStatusResponse {
   // ranges below it, but they report the typed cause and refuse calls that
   // answer with the chain tip. Writers that predate this field never set it.
   optional zinder.v1.ops.UpgradeNotDecodableDetail upgrade_not_decodable = 8;
+  // Set while the canonical writer observed the upstream node's tip below its
+  // stored visible tip, or confirmed on its canonical branch at or below its
+  // settled tip, with no replacement branch. `fence` stays the writer's
+  // persisted fence and `tip_unconfirmed` is true, so wallet-serving readers
+  // must refuse traffic with this typed cause instead of serving disconnected
+  // blocks. Writers that predate this field never set it.
+  optional zinder.v1.ops.UpstreamTipRegressedDetail upstream_tip_regressed = 9;
 }
 
 // One node-advertised network-upgrade activation in an admitted schedule.

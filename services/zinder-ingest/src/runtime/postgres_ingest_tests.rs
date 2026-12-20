@@ -190,10 +190,8 @@ fn counting_baseline_node() -> eyre::Result<(
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn postgres_follower_waits_when_the_node_rewinds_before_it_reorgs() -> eyre::Result<()> {
     // The node reports block 2 of the store's chain, below the visible tip.
-    Box::pin(check_postgres_follower_waits_on_rewind(
-        2,
-        "rewind",
-        "nonempty replacement suffix",
+    Box::pin(check_postgres_follower_reports_regression_on_rewind(
+        2, "rewind",
     ))
     .await
 }
@@ -202,12 +200,52 @@ async fn postgres_follower_waits_when_the_node_rewinds_before_it_reorgs() -> eyr
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn postgres_follower_waits_when_the_node_tip_is_the_settled_tip() -> eyre::Result<()> {
     // The node is behind on the store's own chain, not on a deeper fork.
-    Box::pin(check_postgres_follower_waits_on_rewind(
+    Box::pin(check_postgres_follower_reports_regression_on_rewind(
         1,
         "settled_rewind",
-        "at or below the settled tip",
     ))
     .await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_follower_stops_when_it_cannot_record_a_tip_regression() -> eyre::Result<()> {
+    let (chain, _) = rewind_test_chain()?;
+    let [_, lower_tip, _] = chain.as_slice() else {
+        return Err(eyre::eyre!("the test chain has three blocks"));
+    };
+    let follower = RewoundFollower::start(*lower_tip, "regression_write").await?;
+    let pool = &follower.config.pool;
+    let (client, connection) =
+        tokio_postgres::connect(pool.database_url.expose_secret(), tokio_postgres::NoTls).await?;
+    let driver = tokio::spawn(connection);
+    client
+        .batch_execute(&format!(
+            "ALTER TABLE {}.writer_freshness ADD CONSTRAINT refuse_regression
+             CHECK (confirmed_height IS NOT NULL OR upstream_committed_height IS NULL) NOT VALID",
+            pool.schema_name
+        ))
+        .await?;
+    driver.abort();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(8),
+        Box::pin(follower.fixture.run(Arc::clone(&follower.activations))),
+    )
+    .await;
+    let error = outcome
+        .map_err(|_| eyre::eyre!("writer kept renewing its lease after a failed regression write"))?
+        .err()
+        .ok_or_else(|| eyre::eyre!("expected a storage error"))?;
+    assert!(
+        matches!(
+            error.downcast_ref::<crate::CanonicalWriterError>(),
+            Some(crate::CanonicalWriterError::Follow(
+                crate::CanonicalFollowError::PostgresStore(_)
+            ))
+        ),
+        "{error:?}"
+    );
+    follower.assert_tip_intact().await
 }
 
 #[tokio::test]
@@ -261,8 +299,10 @@ async fn postgres_reorg_halt_lasts_until_the_node_confirms_the_stored_tip() -> e
         || async {
             Ok(matches!(
                 lagging.runtime_readiness().report().cause,
-                ReadinessCause::NodeUnavailable(detail)
-                    if detail.last_reason.contains("nonempty replacement suffix")
+                ReadinessCause::UpstreamTipRegressed {
+                    local_tip_height: 3,
+                    observed_tip_height,
+                } if observed_tip_height == behind_tip.height.value()
             ))
         },
     )
@@ -514,19 +554,20 @@ async fn postgres_follower_withdraws_its_tip_confirmation_when_the_node_rewinds(
     .await?;
     let (tip_evidence, tip_confirmation) =
         crate::writer::postgres_writer::PostgresTipEvidence::new(&follower.fixture.nodes);
+    let observed_confirmation = tip_confirmation.clone();
     let observe = async {
-        while !tip_confirmation.tip_confirmed() {
+        while !observed_confirmation.tip_confirmed() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         *node_tip.lock() = *lower_tip;
-        while tip_confirmation.tip_confirmed() {
+        while observed_confirmation.tip_confirmed() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         follower.fixture.cancel.cancel();
     };
     let (follow_outcome, ()) = tokio::time::timeout(Duration::from_secs(8), async {
         tokio::join!(
-            Box::pin(follower.follow(&mut writer, tip_evidence)),
+            Box::pin(follower.follow(&mut writer, (tip_evidence, tip_confirmation))),
             observe
         )
     })
@@ -832,9 +873,15 @@ impl SlowNodeFollower {
         follow.request_timeout = Self::REQUEST_TIMEOUT;
         follow.target_height = Some(self.next_tip.height);
         let readiness = ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
-        let (epoch_tx, _epochs) = tokio::sync::watch::channel(writer.visible_epoch());
-        let (tip_evidence, _tip_confirmation) =
+        let (epoch_tx, epoch_rx) = tokio::sync::watch::channel(writer.visible_epoch());
+        let (tip_evidence, tip_confirmation) =
             crate::writer::postgres_writer::PostgresTipEvidence::new(&self.fixture.nodes);
+        let freshness_sync = crate::writer::postgres_writer::PostgresFreshnessSync::new(
+            writer.writer_freshness_publisher(),
+            readiness.clone(),
+            epoch_rx,
+            tip_confirmation,
+        );
         crate::writer::postgres_writer::follow_postgres_writer(
             writer,
             &self.fixture.nodes,
@@ -845,7 +892,7 @@ impl SlowNodeFollower {
                 &self.fixture.cancel,
                 &epoch_tx,
             ),
-            tip_evidence,
+            (tip_evidence, freshness_sync),
         )
         .await
     }
@@ -898,12 +945,12 @@ impl HeldReply {
 
 /// Follows a node whose tip is `node_tip_height`, an older block of the store's chain.
 ///
-/// The check passes once the writer reports the node unavailable for
-/// `expected_reason` and stops cleanly on cancellation with its tip intact.
-async fn check_postgres_follower_waits_on_rewind(
+/// The check passes once the writer reports `upstream_tip_regressed`, a
+/// freshly opened reader observes it in `writer_freshness`, and the writer
+/// stops cleanly on cancellation with its tip intact and no reorg halt.
+async fn check_postgres_follower_reports_regression_on_rewind(
     node_tip_height: u32,
     label: &str,
-    expected_reason: &str,
 ) -> eyre::Result<()> {
     use zinder_runtime::ReadinessCause;
 
@@ -913,15 +960,21 @@ async fn check_postgres_follower_waits_on_rewind(
         .find(|block| block.height.value() == node_tip_height)
         .ok_or_else(|| eyre::eyre!("the node tip is not in the test chain"))?;
     let follower = RewoundFollower::start(node_tip, label).await?;
+    let reader = follower.open_reader().await?;
     let readiness = ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
+    let expected = ReadinessCause::UpstreamTipRegressed {
+        local_tip_height: 3,
+        observed_tip_height: node_tip_height,
+    };
     let waiting_on_node = async {
         loop {
-            if matches!(
-                readiness.runtime_readiness().report().cause,
-                ReadinessCause::NodeUnavailable(detail) if detail.last_reason.contains(expected_reason)
-            ) {
-                follower.fixture.cancel.cancel();
-                return eyre::Ok(());
+            let report = readiness.runtime_readiness().report();
+            if report.cause == expected && report.target_height == Some(node_tip_height) {
+                let (_, fence) = reader.refresh_snapshot().await?;
+                if fence.upstream_tip_regressed.is_some() {
+                    follower.fixture.cancel.cancel();
+                    return eyre::Ok(());
+                }
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -940,7 +993,161 @@ async fn check_postgres_follower_waits_on_rewind(
     let readiness_cause = readiness.runtime_readiness().report().cause;
     run_outcome.map_err(|_| eyre::eyre!("the writer kept reporting {readiness_cause:?}"))??;
     assert_eq!(follower.recorded_reorg_halt().await?, None);
+    let (_, fence) = reader.refresh_snapshot().await?;
+    assert_eq!(
+        fence.upstream_tip_regressed,
+        Some(zinder_postgres::PostgresWriterTipRegression {
+            local_tip_height: zinder_core::BlockHeight::new(3),
+            observed_tip_height: zinder_core::BlockHeight::new(node_tip_height),
+        })
+    );
+    drop(reader);
     follower.assert_tip_intact().await
+}
+
+/// A second rewind to a canonical tip at or below settlement updates
+/// `observed_tip_height` without parking, survives a writer and reader
+/// restart, and clears once the node confirms the stored tip again.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_follower_tracks_second_rewind_below_settlement_across_restarts_and_recovers()
+-> eyre::Result<()> {
+    let (chain, served_block) = rewind_test_chain()?;
+    let [settled_tip, above_settled_tip, stored_tip] = chain.as_slice() else {
+        return Err(eyre::eyre!("the test chain has three blocks"));
+    };
+    let node_tip = Arc::new(parking_lot::Mutex::new(*above_settled_tip));
+    let reported_tip = Arc::clone(&node_tip);
+    let tip_reply = zinder_testkit::method("getbestblockheightandhash").reply_with(move |_| {
+        let tip = *reported_tip.lock();
+        zinder_testkit::RpcReply::result(serde_json::json!({
+            "height": tip.height.value(),
+            "hash": tip.hash.as_bytes(),
+        }))
+    });
+    let follower =
+        RewoundFollower::start_serving(tip_reply, &served_block, "rewind_twice_restart").await?;
+    let reader = follower.open_reader().await?;
+    let readiness = ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
+    let driver = async {
+        wait_for_pg_regression(&readiness, &reader, 2).await?;
+        *node_tip.lock() = *settled_tip;
+        wait_for_pg_regression(&readiness, &reader, 1).await?;
+        follower.fixture.cancel.cancel();
+        eyre::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::try_join!(
+            Box::pin(
+                follower
+                    .fixture
+                    .run_with_readiness(Arc::clone(&follower.activations), &readiness)
+            ),
+            driver,
+        )
+    })
+    .await??;
+    assert_eq!(follower.recorded_reorg_halt().await?, None);
+    verify_pg_regression_across_restarts(&follower, &served_block, *settled_tip, *stored_tip)
+        .await?;
+    drop(reader);
+    follower.assert_tip_intact().await
+}
+
+async fn wait_for_pg_regression(
+    readiness: &ComposedReadiness,
+    reader: &zinder_postgres::PostgresCanonicalReader,
+    expected_height: u32,
+) -> eyre::Result<()> {
+    use zinder_runtime::ReadinessCause;
+
+    loop {
+        let report = readiness.runtime_readiness().report();
+        if matches!(
+            report.cause,
+            ReadinessCause::UpstreamTipRegressed {
+                local_tip_height: 3,
+                observed_tip_height,
+            } if observed_tip_height == expected_height
+        ) && reader
+            .refresh_snapshot()
+            .await?
+            .1
+            .upstream_tip_regressed
+            .is_some_and(|reg| reg.observed_tip_height.value() == expected_height)
+        {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn verify_pg_regression_across_restarts(
+    follower: &RewoundFollower,
+    served_block: &[u8],
+    settled_tip: zinder_core::BlockId,
+    stored_tip: zinder_core::BlockId,
+) -> eyre::Result<()> {
+    use zinder_runtime::ReadinessCause;
+
+    let restarted_reader = follower.open_reader().await?;
+    assert_eq!(
+        restarted_reader
+            .refresh_snapshot()
+            .await?
+            .1
+            .upstream_tip_regressed,
+        Some(zinder_postgres::PostgresWriterTipRegression {
+            local_tip_height: zinder_core::BlockHeight::new(3),
+            observed_tip_height: zinder_core::BlockHeight::new(1),
+        })
+    );
+
+    let still_low = zinder_testkit::JsonRpcTestServer::start([
+        tip_stub(settled_tip),
+        block_stub(served_block),
+    ])?;
+    let restarted_readiness = ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
+    run_until(
+        &follower.fixture,
+        &json_rpc_nodes(&still_low)?,
+        &follower.activations,
+        &restarted_readiness,
+        || async {
+            let report = restarted_readiness.runtime_readiness().report();
+            Ok(report.cause
+                == ReadinessCause::UpstreamTipRegressed {
+                    local_tip_height: 3,
+                    observed_tip_height: 1,
+                }
+                && restarted_reader
+                    .refresh_snapshot()
+                    .await?
+                    .1
+                    .upstream_tip_regressed
+                    .is_some())
+        },
+    )
+    .await?;
+
+    let restored =
+        zinder_testkit::JsonRpcTestServer::start([tip_stub(stored_tip), block_stub(served_block)])?;
+    let restored_readiness = ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
+    run_until(
+        &follower.fixture,
+        &json_rpc_nodes(&restored)?,
+        &follower.activations,
+        &restored_readiness,
+        || async {
+            Ok(restarted_reader
+                .refresh_snapshot()
+                .await?
+                .1
+                .upstream_tip_regressed
+                .is_none())
+        },
+    )
+    .await
 }
 
 /// A writer over a store that holds [`rewind_test_chain`] settled at block 1,
@@ -1010,7 +1217,10 @@ impl RewoundFollower {
     async fn follow(
         &self,
         writer: &mut zinder_postgres::PostgresCanonicalWriter,
-        tip_evidence: crate::writer::postgres_writer::PostgresTipEvidence,
+        (tip_evidence, tip_confirmation): (
+            crate::writer::postgres_writer::PostgresTipEvidence,
+            crate::writer::postgres_writer::PostgresTipConfirmation,
+        ),
     ) -> Result<(), crate::CanonicalFollowError> {
         let follow = super::canonical_writer_config(
             &self.fixture.command_config,
@@ -1018,7 +1228,13 @@ impl RewoundFollower {
         )
         .follow;
         let readiness = ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
-        let (epoch_tx, _epochs) = tokio::sync::watch::channel(writer.visible_epoch());
+        let (epoch_tx, epoch_rx) = tokio::sync::watch::channel(writer.visible_epoch());
+        let freshness_sync = crate::writer::postgres_writer::PostgresFreshnessSync::new(
+            writer.writer_freshness_publisher(),
+            readiness.clone(),
+            epoch_rx,
+            tip_confirmation,
+        );
         crate::writer::postgres_writer::follow_postgres_writer(
             writer,
             &self.fixture.nodes,
@@ -1029,7 +1245,7 @@ impl RewoundFollower {
                 &self.fixture.cancel,
                 &epoch_tx,
             ),
-            tip_evidence,
+            (tip_evidence, freshness_sync),
         )
         .await
     }

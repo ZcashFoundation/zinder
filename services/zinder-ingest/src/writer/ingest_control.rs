@@ -155,6 +155,7 @@ impl CanonicalIngestControlGrpcAdapter {
             network_upgrade_schedule: status
                 .network_upgrade_schedule
                 .map(|schedule| (schedule.revision, schedule.fingerprint)),
+            upstream_tip_regressed: status.upstream_tip_regressed,
         })
     }
 }
@@ -170,6 +171,8 @@ struct AttestedStatus {
     /// The revision the owner had admitted and the current-version
     /// fingerprint of its activation table.
     network_upgrade_schedule: Option<(u64, Vec<u8>)>,
+    /// Reported when the writer observed a tip regression without a replacement branch.
+    upstream_tip_regressed: Option<ops::UpstreamTipRegressedDetail>,
 }
 
 impl Default for AttestedStatus {
@@ -178,6 +181,7 @@ impl Default for AttestedStatus {
             chain_epoch: None,
             tip_confirmed: true,
             network_upgrade_schedule: None,
+            upstream_tip_regressed: None,
         }
     }
 }
@@ -623,7 +627,10 @@ fn writer_status_response(
         chain_epoch,
         tip_confirmed,
         network_upgrade_schedule,
+        upstream_tip_regressed,
     } = attested;
+    let upstream_tip_regressed =
+        upstream_tip_regressed.or_else(|| readiness_report.cause.upstream_tip_regressed_detail());
     let (network_upgrade_schedule_revision, network_upgrade_schedule_fingerprint) =
         network_upgrade_schedule.map_or((None, Vec::new()), |(revision, fingerprint)| {
             (Some(revision), fingerprint)
@@ -645,7 +652,7 @@ fn writer_status_response(
         upstream_tip.as_ref().map_or_default(|upstream_tip| {
             upstream_heights(upstream_tip.committed_height, upstream_tip.estimated_height)
         }),
-        tip_confirmed,
+        (tip_confirmed, upstream_tip_regressed),
     )
     .map(|attestation| chain_freshness_message(&attestation.freshness()));
     let chain_view = chain_epoch.map(|chain_epoch| {
@@ -666,6 +673,7 @@ fn writer_status_response(
         freshness,
         network_upgrade_schedule_revision,
         network_upgrade_schedule_fingerprint,
+        upstream_tip_regressed,
     }
 }
 
@@ -680,6 +688,17 @@ pub(crate) fn writer_upstream_tip(
         || matches!(readiness_report.cause, ReadinessCause::NodeUnavailable(_))
     {
         return None;
+    }
+    if let Some(detail) = readiness
+        .admission_state()
+        .cause
+        .upstream_tip_regressed_detail()
+        .or_else(|| readiness_report.cause.upstream_tip_regressed_detail())
+    {
+        return Some(chain::UpstreamTip {
+            committed_height: Some(detail.observed_tip_height),
+            estimated_height: None,
+        });
     }
     let node_source_observation = readiness.input_cause(ReadinessInput::NodeSource);
     upstream_tip_from_readiness(

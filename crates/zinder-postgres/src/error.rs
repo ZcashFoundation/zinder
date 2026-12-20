@@ -319,6 +319,20 @@ pub enum PostgresStoreError {
     #[error("mempool snapshot is awaiting certification at the visible tip")]
     MempoolTipCertificationPending,
 
+    /// The canonical writer observed the upstream node's tip below its stored
+    /// visible tip without serving a replacement branch.
+    #[error(
+        "upstream node tip regressed from height {} to {} without a replacement branch",
+        .local_tip_height.value(),
+        .observed_tip_height.value()
+    )]
+    UpstreamTipRegressed {
+        /// Stored visible tip height that the node no longer serves.
+        local_tip_height: BlockHeight,
+        /// Lower tip height most recently reported by the node.
+        observed_tip_height: BlockHeight,
+    },
+
     /// The canonical tip changed after a compatibility mempool stream opened.
     #[error("postgres mempool stream opening epoch has changed")]
     MempoolStreamEpochChanged,

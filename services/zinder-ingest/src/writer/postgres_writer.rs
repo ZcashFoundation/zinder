@@ -71,8 +71,7 @@ use crate::{
             ReplacementMemory, confirm_live_subtree_roots, follow_readiness, next_settled_height,
             prepare_live_block, prepared_replacement_bytes, publish_follow_readiness,
             reorg_window_exceeded, replacement_window_tip, require_nonempty_replacement,
-            source_behind_settled_tip, source_block_bytes, source_forks_below_settlement,
-            source_request,
+            source_block_bytes, source_forks_below_settlement, source_request,
         },
         freshness::{WriterAttestation, upstream_heights},
         ingest_control::writer_upstream_tip,
@@ -397,11 +396,13 @@ async fn run_postgres_live_loop(
     };
     let mut follow_cfg = params.writer_config.follow.clone();
     follow_cfg.mempool_ready_gate = Some(mempool_ready_gate);
-    let freshness = publish_postgres_freshness(
+    let freshness_sync = PostgresFreshnessSync::new(
         writer.writer_freshness_publisher(),
-        params.readiness,
-        (epoch_rx.clone(), tip_confirmation),
+        params.readiness.clone(),
+        epoch_rx.clone(),
+        tip_confirmation,
     );
+    let freshness = publish_postgres_freshness(freshness_sync.clone());
     let fees = refresh_postgres_standard_fees(
         fee_publisher,
         params.nodes,
@@ -418,7 +419,7 @@ async fn run_postgres_live_loop(
             params.cancel,
             &epoch_tx,
         ),
-        tip_evidence,
+        (tip_evidence, freshness_sync),
     );
     let follow_outcome = Box::pin(drive_postgres_live_loop(
         (follow, fees, freshness),
@@ -624,6 +625,7 @@ async fn stop_background_pass(
 /// the visible tip.
 pub(crate) struct PostgresTipEvidence {
     confirmed: watch::Sender<Option<watch::Receiver<usize>>>,
+    regressed: Arc<parking_lot::Mutex<Option<zinder_proto::v1::ops::UpstreamTipRegressedDetail>>>,
     switches: watch::Receiver<usize>,
 }
 
@@ -635,12 +637,17 @@ impl PostgresTipEvidence {
 
     fn observing(switches: watch::Receiver<usize>) -> (Self, PostgresTipConfirmation) {
         let (confirmed, evidence) = watch::channel(None);
+        let regressed = Arc::new(parking_lot::Mutex::new(None));
         (
             Self {
                 confirmed,
+                regressed: Arc::clone(&regressed),
                 switches,
             },
-            PostgresTipConfirmation { evidence },
+            PostgresTipConfirmation {
+                evidence,
+                regressed,
+            },
         )
     }
 
@@ -650,31 +657,55 @@ impl PostgresTipEvidence {
         self.switches.mark_unchanged();
     }
 
-    /// Records that the observed endpoint holds the visible tip.
+    /// Records that the observed endpoint holds the visible tip, returning
+    /// whether a recorded tip regression was cleared.
     ///
     /// The confirmation carries the switch generation the observation
     /// started at, so it lapses once the node set switches endpoints after
     /// that, including a switch before this call.
-    fn confirm(&self) {
+    fn confirm(&self) -> bool {
         self.confirmed.send_replace(Some(self.switches.clone()));
+        self.clear_regression()
     }
 
-    /// Confirms the visible tip when the node reported it as its tip.
-    fn confirm_if_at(&self, observed_tip: BlockId, visible_tip: BlockId) {
+    /// Confirms the visible tip when the node reported it as its tip,
+    /// returning whether a recorded tip regression was cleared.
+    fn confirm_if_at(&self, observed_tip: BlockId, visible_tip: BlockId) -> bool {
         if observed_tip == visible_tip {
-            self.confirm();
+            self.confirm()
+        } else {
+            false
         }
     }
 
+    /// Records a tip regression without a replacement branch and withdraws
+    /// confirmation, returning whether the regression was newly entered or
+    /// its observed height changed.
+    fn record_regression(&self, detail: zinder_proto::v1::ops::UpstreamTipRegressedDetail) -> bool {
+        self.withdraw();
+        let mut regressed = self.regressed.lock();
+        let changed = *regressed != Some(detail);
+        *regressed = Some(detail);
+        changed
+    }
+
+    /// Clears any recorded tip regression, returning whether one was set.
+    fn clear_regression(&self) -> bool {
+        self.regressed.lock().take().is_some()
+    }
+
     /// Records that the node's best chain may have abandoned the visible tip.
+    /// Preserves any recorded tip regression so outages never overwrite it.
     fn withdraw(&self) {
         self.confirmed.send_replace(None);
     }
 }
 
 /// The freshness publisher's view of [`PostgresTipEvidence`].
+#[derive(Clone)]
 pub(crate) struct PostgresTipConfirmation {
     evidence: watch::Receiver<Option<watch::Receiver<usize>>>,
+    regressed: Arc<parking_lot::Mutex<Option<zinder_proto::v1::ops::UpstreamTipRegressedDetail>>>,
 }
 
 impl PostgresTipConfirmation {
@@ -686,41 +717,86 @@ impl PostgresTipConfirmation {
             .as_ref()
             .is_some_and(|observed| matches!(observed.has_changed(), Ok(false)))
     }
+
+    /// Active upstream tip regression detail, if any.
+    pub(crate) fn upstream_tip_regressed(
+        &self,
+    ) -> Option<zinder_proto::v1::ops::UpstreamTipRegressedDetail> {
+        *self.regressed.lock()
+    }
 }
 
-/// Publishes the writer's freshness attestation for its readers once per
-/// cadence, so a running writer's attestation never ages past one cadence
-/// plus a database round trip.
-async fn publish_postgres_freshness(
-    publisher: PostgresWriterFreshnessPublisher,
-    readiness: &ComposedReadiness,
-    (epochs, tip_confirmation): (watch::Receiver<ChainEpoch>, PostgresTipConfirmation),
-) {
-    let mut cadence = tokio::time::interval(POSTGRES_FRESHNESS_CADENCE);
-    cadence.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    loop {
-        cadence.tick().await;
-        let chain_epoch = *epochs.borrow();
-        let upstream_tip = writer_upstream_tip(readiness, &readiness.runtime_readiness().report());
-        let Some(attestation) = WriterAttestation::observe(
+/// Serializes cadence ticks and immediate freshness publications so a slow
+/// tick never overwrites a newer regression or recovery transition.
+#[derive(Clone)]
+pub(crate) struct PostgresFreshnessSync {
+    publisher: Arc<tokio::sync::Mutex<PostgresWriterFreshnessPublisher>>,
+    readiness: ComposedReadiness,
+    epochs: watch::Receiver<ChainEpoch>,
+    tip_confirmation: Arc<PostgresTipConfirmation>,
+    initialized_tx: Arc<watch::Sender<bool>>,
+    initialized_rx: watch::Receiver<bool>,
+}
+
+impl PostgresFreshnessSync {
+    pub(crate) fn new(
+        publisher: PostgresWriterFreshnessPublisher,
+        readiness: ComposedReadiness,
+        epochs: watch::Receiver<ChainEpoch>,
+        tip_confirmation: PostgresTipConfirmation,
+    ) -> Self {
+        let (initialized_tx, initialized_rx) = watch::channel(false);
+        Self {
+            publisher: Arc::new(tokio::sync::Mutex::new(publisher)),
             readiness,
+            epochs,
+            tip_confirmation: Arc::new(tip_confirmation),
+            initialized_tx: Arc::new(initialized_tx),
+            initialized_rx,
+        }
+    }
+
+    fn mark_initialized(&self) {
+        self.initialized_tx.send_replace(true);
+    }
+
+    async fn wait_initialized(&self) -> bool {
+        let mut rx = self.initialized_rx.clone();
+        rx.wait_for(|ready| *ready).await.is_ok()
+    }
+
+    async fn publish(&self) -> Result<bool, PostgresStoreError> {
+        let publisher = self.publisher.lock().await;
+        let chain_epoch = *self.epochs.borrow();
+        let upstream_tip = writer_upstream_tip(
+            &self.readiness,
+            &self.readiness.runtime_readiness().report(),
+        );
+        let Some(attestation) = WriterAttestation::observe(
+            &self.readiness,
             Some(chain_epoch),
             upstream_tip.as_ref().map_or_default(|upstream_tip| {
                 upstream_heights(upstream_tip.committed_height, upstream_tip.estimated_height)
             }),
-            tip_confirmation.tip_confirmed(),
+            (
+                self.tip_confirmation.tip_confirmed(),
+                self.tip_confirmation.upstream_tip_regressed(),
+            ),
         ) else {
-            continue;
+            return Ok(false);
         };
-        match publisher
+        publisher
             .publish(&attestation.freshness(), attestation.age())
             .await
-        {
+    }
+
+    async fn publish_now(&self) {
+        match self.publish().await {
             Ok(true) => {}
             Ok(false) => tracing::debug!(
                 target: "zinder::ingest",
                 event = "postgres_writer_freshness_not_published",
-                "this writer no longer holds a live lease, so it did not publish its freshness"
+                "no current writer observation to publish under a live lease"
             ),
             Err(error) => tracing::warn!(
                 target: "zinder::ingest",
@@ -729,6 +805,21 @@ async fn publish_postgres_freshness(
                 "could not publish the postgres writer's freshness"
             ),
         }
+    }
+}
+
+/// Publishes the writer's freshness attestation for its readers once per
+/// cadence, so a running writer's attestation never ages past one cadence
+/// plus a database round trip.
+async fn publish_postgres_freshness(sync: PostgresFreshnessSync) {
+    if !sync.wait_initialized().await {
+        return;
+    }
+    let mut cadence = tokio::time::interval(POSTGRES_FRESHNESS_CADENCE);
+    cadence.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        cadence.tick().await;
+        sync.publish_now().await;
     }
 }
 
@@ -1139,6 +1230,7 @@ struct PostgresFollowState {
     /// Whether this writer's lease term wrote `stored_park`.
     stored_park_is_ours: bool,
     tip_evidence: PostgresTipEvidence,
+    freshness_sync: PostgresFreshnessSync,
     /// The reorg halt the store holds, as this writer last read or wrote it.
     stored_reorg_halt: Option<PostgresWriterReorgHalt>,
 }
@@ -1148,8 +1240,10 @@ impl PostgresFollowState {
         writer: &PostgresCanonicalWriter,
         activations: &NetworkUpgradeActivations,
         readiness: &ComposedReadiness,
-        tip_evidence: PostgresTipEvidence,
+        (tip_evidence, freshness_sync): (PostgresTipEvidence, PostgresFreshnessSync),
     ) -> Result<Self, CanonicalFollowError> {
+        let stored_reorg_halt = writer.reorg_halt().await?;
+        let stored_regression = writer.stored_tip_regression().await?;
         let mut state = Self {
             tip_checkpoint: resolve_writer_tip_checkpoint(writer).await?,
             source_outage: None,
@@ -1161,8 +1255,24 @@ impl PostgresFollowState {
             stored_park: writer.upgrade_park().await?,
             stored_park_is_ours: false,
             tip_evidence,
-            stored_reorg_halt: writer.reorg_halt().await?,
+            freshness_sync,
+            stored_reorg_halt,
         };
+        if let Some(regression) = stored_regression {
+            let detail = regression.readiness_detail();
+            state.tip_evidence.record_regression(detail);
+            if state.stored_reorg_halt.is_none() {
+                readiness.publish_admission(
+                    ReadinessState::upstream_tip_regressed(
+                        detail,
+                        Some(writer.event_fence().visible_tip().height.value()),
+                    )
+                    .with_phase(IngestPhase::FollowingTip),
+                );
+            }
+            state.freshness_sync.publish_now().await;
+        }
+        state.freshness_sync.mark_initialized();
         if let Some(halt) = state.stored_reorg_halt {
             // Taking the fence confirms nothing: the halt stays until this
             // writer's node confirms the stored tip.
@@ -1228,29 +1338,25 @@ pub(crate) async fn follow_postgres_writer(
         &CancellationToken,
         &watch::Sender<ChainEpoch>,
     ),
-    tip_evidence: PostgresTipEvidence,
+    (tip_evidence, freshness_sync): (PostgresTipEvidence, PostgresFreshnessSync),
 ) -> Result<(), CanonicalFollowError> {
     readiness.update_admission(|admission| admission.phase = Some(IngestPhase::FollowingTip));
     if postgres_target_reached(writer, &config, readiness, epoch_tx) {
         return Ok(());
     }
     observe_postgres_failover_fence(writer, config.node_failover.as_ref());
-    let mut state = PostgresFollowState::open(writer, activations, readiness, tip_evidence).await?;
+    let mut state = PostgresFollowState::open(
+        writer,
+        activations,
+        readiness,
+        (tip_evidence, freshness_sync),
+    )
+    .await?;
     while !cancel.is_cancelled() {
         if postgres_target_reached(writer, &config, readiness, epoch_tx) {
             return Ok(());
         }
-        maybe_prune_postgres_events(writer, &config, &mut state.next_event_retention_check).await?;
-        renew_postgres_lease_if_due(
-            &mut state.last_lease_renewal,
-            state.lease_renew_interval,
-            writer.renew_lease(),
-        )
-        .await?;
-        state
-            .refresh_upgrade_schedule(writer, nodes, (config.request_timeout, cancel))
-            .await?;
-        state.tip_evidence.observe();
+        prepare_postgres_follow_iteration(writer, nodes, &config, &mut state, cancel).await?;
         let tip_read = renew_lease_while(
             source_request(config.request_timeout, cancel, nodes.tip_id()),
             || writer.renew_lease(),
@@ -1303,7 +1409,7 @@ pub(crate) async fn follow_postgres_writer(
                 .await?
             }
             Err(CanonicalFollowError::ReorgWindowExceeded(evidence)) => {
-                return Err(record_postgres_reorg_halt(writer, evidence).await);
+                return Err(record_postgres_reorg_halt(writer, evidence, &state).await);
             }
             Err(error) => return Err(error),
         };
@@ -1311,6 +1417,29 @@ pub(crate) async fn follow_postgres_writer(
             return Ok(());
         }
     }
+    Ok(())
+}
+
+/// Runs periodic maintenance, refreshes the upgrade schedule, and begins a new
+/// node tip observation on the active endpoint.
+async fn prepare_postgres_follow_iteration(
+    writer: &mut PostgresCanonicalWriter,
+    nodes: &NodeSet<IngestNodeEndpoint>,
+    config: &crate::CanonicalFollowConfig,
+    state: &mut PostgresFollowState,
+    cancel: &CancellationToken,
+) -> Result<(), CanonicalFollowError> {
+    maybe_prune_postgres_events(writer, config, &mut state.next_event_retention_check).await?;
+    renew_postgres_lease_if_due(
+        &mut state.last_lease_renewal,
+        state.lease_renew_interval,
+        writer.renew_lease(),
+    )
+    .await?;
+    state
+        .refresh_upgrade_schedule(writer, nodes, (config.request_timeout, cancel))
+        .await?;
+    state.tip_evidence.observe();
     Ok(())
 }
 
@@ -1323,6 +1452,7 @@ pub(crate) async fn follow_postgres_writer(
 async fn record_postgres_reorg_halt(
     writer: &PostgresCanonicalWriter,
     evidence: Box<CanonicalReorgWindowExceeded>,
+    state: &PostgresFollowState,
 ) -> CanonicalFollowError {
     let halt = PostgresWriterReorgHalt {
         required_depth: evidence.required_depth,
@@ -1330,6 +1460,13 @@ async fn record_postgres_reorg_halt(
         covered_depth_blocks: evidence.covered_depth_blocks,
     };
     let Err(error) = writer.record_reorg_halt(halt).await else {
+        // Keep the refusal visible until the durable halt takes over.
+        state
+            .freshness_sync
+            .readiness
+            .park_admission(evidence.parked_readiness());
+        state.tip_evidence.clear_regression();
+        state.freshness_sync.publish_now().await;
         return CanonicalFollowError::ReorgWindowExceeded(evidence);
     };
     tracing::error!(
@@ -1417,6 +1554,12 @@ enum PostgresStep {
     TipConfirmed,
     /// Shutdown began.
     Stopped,
+    /// The node's tip regressed below the stored visible tip, or sits on a
+    /// canonical block at or below settlement, without a replacement branch.
+    UpstreamTipRegressed {
+        local_tip_height: BlockHeight,
+        observed_tip_height: BlockHeight,
+    },
     /// The writer holds below an upgrade this build cannot decode.
     Held {
         upgrade: UndecodableUpgrade,
@@ -1474,6 +1617,19 @@ async fn step_or_park_postgres_follow_iteration(
             return Ok(true);
         }
         PostgresStep::Stopped => return Ok(false),
+        PostgresStep::UpstreamTipRegressed {
+            local_tip_height,
+            observed_tip_height,
+        } => {
+            return record_and_wait_postgres_regression(
+                writer,
+                state,
+                readiness,
+                (local_tip_height, observed_tip_height),
+                (config.poll_interval, cancel),
+            )
+            .await;
+        }
         PostgresStep::Held {
             upgrade,
             tip_unconfirmed,
@@ -1500,6 +1656,125 @@ async fn step_or_park_postgres_follow_iteration(
         cancel,
     )
     .await
+}
+
+async fn record_and_wait_postgres_regression(
+    writer: &PostgresCanonicalWriter,
+    state: &mut PostgresFollowState,
+    readiness: &ComposedReadiness,
+    (local_tip_height, observed_tip_height): (BlockHeight, BlockHeight),
+    (poll_interval, cancel): (Duration, &CancellationToken),
+) -> Result<bool, CanonicalFollowError> {
+    let detail = zinder_proto::v1::ops::UpstreamTipRegressedDetail {
+        local_tip_height: local_tip_height.value(),
+        observed_tip_height: observed_tip_height.value(),
+    };
+    let changed = state.tip_evidence.record_regression(detail);
+    if changed {
+        tracing::warn!(
+            target: "zinder::ingest",
+            event = "canonical_upstream_tip_regressed",
+            local_tip_height = detail.local_tip_height,
+            observed_tip_height = detail.observed_tip_height,
+            "upstream node tip regressed without a replacement branch; keeping canonical fence and refusing readers"
+        );
+    }
+    readiness.publish_admission(
+        ReadinessState::upstream_tip_regressed(detail, Some(local_tip_height.value()))
+            .with_phase(IngestPhase::FollowingTip),
+    );
+    // Readers depend on this transition. A periodic retry cannot safely
+    // replace a failed write while we continue to renew the lease.
+    if changed && !state.freshness_sync.publish().await? {
+        return Err(PostgresStoreError::WriterFenceLost {
+            expected_term: writer.lease_term(),
+            reason: "could not record the upstream tip regression under the writer lease"
+                .to_owned(),
+        }
+        .into());
+    }
+    wait_postgres_tip_or_cancel(
+        || writer.renew_lease(),
+        poll_interval,
+        state.lease_renew_interval,
+        &mut state.last_lease_renewal,
+        cancel,
+    )
+    .await
+}
+
+async fn confirm_postgres_at_tip(
+    state: &PostgresFollowState,
+    observed_tip: BlockId,
+    visible_tip: BlockId,
+    config: &crate::CanonicalFollowConfig,
+    (writer, readiness, epoch_tx): (
+        &PostgresCanonicalWriter,
+        &ComposedReadiness,
+        &watch::Sender<ChainEpoch>,
+    ),
+) {
+    let cleared = state.tip_evidence.confirm_if_at(observed_tip, visible_tip);
+    publish_postgres_follow_epoch(writer, Some(observed_tip), config, readiness, epoch_tx);
+    if cleared {
+        tracing::info!(
+            target: "zinder::ingest",
+            event = "canonical_upstream_tip_regression_cleared",
+            visible_tip_height = visible_tip.height.value(),
+            "upstream node confirmed the stored tip again; cleared upstream_tip_regressed"
+        );
+        state.freshness_sync.publish_now().await;
+    }
+}
+
+enum PostgresReplacementBounds {
+    ForkAtOrAbove(UndecodableActivation),
+    UpstreamTipRegressed,
+    Replace {
+        first: BlockHeight,
+        tip: BlockHeight,
+    },
+}
+
+fn postgres_replacement_bounds(
+    writer: &PostgresCanonicalWriter,
+    config: &crate::CanonicalFollowConfig,
+    (local_tip, observed_tip, common_parent_height): (BlockId, BlockId, BlockHeight),
+    (boundary, below_boundary): (Option<UndecodableActivation>, Option<BlockHeight>),
+) -> Result<PostgresReplacementBounds, CanonicalFollowError> {
+    let first_replaced_height =
+        common_parent_height
+            .next()
+            .ok_or(CanonicalFollowError::ReorgRequired {
+                local_tip,
+                source_tip: observed_tip,
+            })?;
+    if let Some(boundary) = boundary.filter(|boundary| first_replaced_height >= boundary.height) {
+        return Ok(PostgresReplacementBounds::ForkAtOrAbove(boundary));
+    }
+    let replacement_tip_height = config
+        .target_height
+        .map_or(observed_tip.height, |target| {
+            target.min(observed_tip.height)
+        })
+        .min(replacement_window_tip(
+            writer.visible_epoch().settled_tip_height,
+            writer.reorg_policy().reorg_window_blocks(),
+        ))
+        .min(below_boundary.unwrap_or(BlockHeight::new(u32::MAX)));
+    if observed_tip.height < local_tip.height && common_parent_height == observed_tip.height {
+        return Ok(PostgresReplacementBounds::UpstreamTipRegressed);
+    }
+    require_nonempty_replacement(
+        first_replaced_height,
+        replacement_tip_height,
+        local_tip.height,
+        observed_tip.height,
+    )?;
+    Ok(PostgresReplacementBounds::Replace {
+        first: first_replaced_height,
+        tip: replacement_tip_height,
+    })
 }
 
 /// Records the local hold and tip evidence from this follow step together.
@@ -1579,12 +1854,10 @@ async fn step_postgres_follow_iteration(
         )
         .await;
     }
-    let effective_target = config.target_height.map_or(observed_tip.height, |target| {
-        target.min(observed_tip.height)
-    });
-    if effective_target <= visible_tip.height {
-        state.tip_evidence.confirm_if_at(observed_tip, visible_tip);
-        publish_postgres_follow_epoch(writer, Some(observed_tip), config, readiness, epoch_tx);
+    let effective_target = config.target_height.unwrap_or(observed_tip.height);
+    if effective_target.min(observed_tip.height) <= visible_tip.height {
+        let context = (&*writer, readiness, epoch_tx);
+        confirm_postgres_at_tip(state, observed_tip, visible_tip, config, context).await;
         return wait_postgres_at_tip(writer, config.poll_interval, state, cancel).await;
     }
     if let Some(boundary) = boundary.filter(|boundary| {
@@ -1737,7 +2010,9 @@ async fn hold_postgres_at_upgrade(
         std::cmp::Ordering::Less => false,
     };
     if holds_visible_tip {
-        state.tip_evidence.confirm();
+        if state.tip_evidence.confirm() {
+            state.freshness_sync.publish_now().await;
+        }
         return Ok(PostgresStep::Held {
             upgrade: UndecodableUpgrade::scheduled(boundary),
             tip_unconfirmed: false,
@@ -1808,11 +2083,27 @@ async fn follow_postgres_replacement(
     match replaced {
         PostgresReplacement::Committed(tip_checkpoint) => {
             state.tip_checkpoint = tip_checkpoint;
-            state.tip_evidence.confirm();
+            let cleared = state.tip_evidence.confirm();
             publish_postgres_follow_epoch(writer, Some(observed_tip), config, readiness, epoch_tx);
+            if cleared {
+                tracing::info!(
+                    target: "zinder::ingest",
+                    event = "canonical_upstream_tip_regression_cleared",
+                    visible_tip_height = writer.event_fence().visible_tip().height.value(),
+                    "committed replacement branch; cleared upstream_tip_regressed"
+                );
+                state.freshness_sync.publish_now().await;
+            }
             state.last_lease_renewal = TokioInstant::now();
             Ok(PostgresStep::TipConfirmed)
         }
+        PostgresReplacement::UpstreamTipRegressed {
+            local_tip_height,
+            observed_tip_height,
+        } => Ok(PostgresStep::UpstreamTipRegressed {
+            local_tip_height,
+            observed_tip_height,
+        }),
         PostgresReplacement::ForkAtOrAbove(boundary) => Ok(PostgresStep::Held {
             upgrade: UndecodableUpgrade::scheduled(boundary),
             tip_unconfirmed: true,
@@ -1950,8 +2241,17 @@ async fn commit_postgres_live_append(
     .await?;
     state.tip_checkpoint = source_checkpoint;
     // The appended block's parent was the visible tip on the node's branch.
-    state.tip_evidence.confirm();
+    let cleared = state.tip_evidence.confirm();
     publish_postgres_follow_epoch(writer, Some(observed_tip), config, readiness, epoch_tx);
+    if cleared {
+        tracing::info!(
+            target: "zinder::ingest",
+            event = "canonical_upstream_tip_regression_cleared",
+            visible_tip_height = writer.event_fence().visible_tip().height.value(),
+            "committed live append; cleared upstream_tip_regressed"
+        );
+        state.freshness_sync.publish_now().await;
+    }
     Ok(())
 }
 
@@ -2031,10 +2331,25 @@ async fn resolve_append_settled_tip(
     Ok(BlockId::new(selected_h, hash))
 }
 
+/// The outcome of discovering the fork against a node's branch.
+enum PostgresForkDiscovery {
+    CommonParent {
+        common_parent: BlockId,
+        source_blocks: BTreeMap<BlockHeight, SourceBlock>,
+    },
+    UpstreamTipRegressed,
+}
+
 /// The outcome of following a node's branch that abandoned the visible tip.
 enum PostgresReplacement {
     /// The replacement committed; the new tip's tree-state checkpoint.
     Committed(CommitmentTreeCheckpoint),
+    /// The node's tip regressed below the visible tip, or sits on a canonical
+    /// block at or below settlement, with no replacement branch.
+    UpstreamTipRegressed {
+        local_tip_height: BlockHeight,
+        observed_tip_height: BlockHeight,
+    },
     /// The fork lies at or above an undecodable activation, so nothing the
     /// node serves can replace the visible tip.
     ForkAtOrAbove(UndecodableActivation),
@@ -2058,42 +2373,36 @@ async fn apply_postgres_replacement(
     let mut memory = ReplacementMemory::new(config.max_replacement_bytes);
     let below_boundary =
         boundary.map(|boundary| BlockHeight::new(boundary.height.value().saturating_sub(1)));
-    let (common_parent, mut source_blocks) = discover_postgres_fork(
-        writer,
-        nodes,
-        config,
-        (cancel, (renew_cadence, &mut *last_renewal)),
-        (observed_tip, prefetched, below_boundary, &mut memory),
-    )
-    .await?;
+    let discovery_args = (cancel, (renew_cadence, &mut *last_renewal));
+    let fork_args = (observed_tip, prefetched, below_boundary, &mut memory);
+    let PostgresForkDiscovery::CommonParent {
+        common_parent,
+        mut source_blocks,
+    } = discover_postgres_fork(writer, nodes, config, discovery_args, fork_args).await?
+    else {
+        return Ok(PostgresReplacement::UpstreamTipRegressed {
+            local_tip_height: writer.event_fence().visible_tip().height,
+            observed_tip_height: observed_tip.height,
+        });
+    };
     let local_tip = writer.event_fence().visible_tip();
-    let first_replaced_height =
-        common_parent
-            .height
-            .next()
-            .ok_or(CanonicalFollowError::ReorgRequired {
-                local_tip,
-                source_tip: observed_tip,
-            })?;
-    if let Some(boundary) = boundary.filter(|boundary| first_replaced_height >= boundary.height) {
-        return Ok(PostgresReplacement::ForkAtOrAbove(boundary));
-    }
-    let replacement_tip_height = config
-        .target_height
-        .map_or(observed_tip.height, |target| {
-            target.min(observed_tip.height)
-        })
-        .min(replacement_window_tip(
-            writer.visible_epoch().settled_tip_height,
-            writer.reorg_policy().reorg_window_blocks(),
-        ))
-        .min(below_boundary.unwrap_or(BlockHeight::new(u32::MAX)));
-    require_nonempty_replacement(
-        first_replaced_height,
-        replacement_tip_height,
-        local_tip.height,
-        observed_tip.height,
-    )?;
+    let (first_replaced_height, replacement_tip_height) = match postgres_replacement_bounds(
+        writer,
+        config,
+        (local_tip, observed_tip, common_parent.height),
+        (boundary, below_boundary),
+    )? {
+        PostgresReplacementBounds::ForkAtOrAbove(boundary) => {
+            return Ok(PostgresReplacement::ForkAtOrAbove(boundary));
+        }
+        PostgresReplacementBounds::UpstreamTipRegressed => {
+            return Ok(PostgresReplacement::UpstreamTipRegressed {
+                local_tip_height: local_tip.height,
+                observed_tip_height: observed_tip.height,
+            });
+        }
+        PostgresReplacementBounds::Replace { first, tip } => (first, tip),
+    };
     let mut predecessor_cp = writer
         .tree_state_checkpoint_at_or_before(common_parent.height)
         .await?
@@ -2145,7 +2454,7 @@ async fn discover_postgres_fork(
         Option<BlockHeight>,
         &mut ReplacementMemory,
     ),
-) -> Result<(BlockId, BTreeMap<BlockHeight, SourceBlock>), CanonicalFollowError> {
+) -> Result<PostgresForkDiscovery, CanonicalFollowError> {
     let epoch = writer.visible_epoch();
     let settled_tip = BlockId::new(epoch.settled_tip_height, epoch.settled_tip_hash);
     let local_tip = writer.event_fence().visible_tip();
@@ -2153,7 +2462,7 @@ async fn discover_postgres_fork(
     if observed_tip.height <= settled_tip.height
         && writer.block_hash_at_height(observed_tip.height).await? == Some(observed_tip.hash)
     {
-        return Err(source_behind_settled_tip(observed_tip));
+        return Ok(PostgresForkDiscovery::UpstreamTipRegressed);
     }
     let mut source_blocks = BTreeMap::new();
     if let Some(block) = prefetched {
@@ -2217,7 +2526,10 @@ async fn discover_postgres_fork(
     let common_parent = common_parent.ok_or_else(|| {
         reorg_window_exceeded(local_tip, observed_tip, settled_tip, configured_window)
     })?;
-    Ok((common_parent, source_blocks))
+    Ok(PostgresForkDiscovery::CommonParent {
+        common_parent,
+        source_blocks,
+    })
 }
 
 /// Stops fork discovery once the blocks it holds exceed the replacement

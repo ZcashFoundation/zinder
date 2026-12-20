@@ -9454,6 +9454,7 @@ mod tests {
             tip_unconfirmed: false,
             canonical_store_damaged: None,
             upgrade_not_decodable: None,
+            upstream_tip_regressed: None,
         }
     }
 
@@ -9691,6 +9692,7 @@ mod tests {
             tip_unconfirmed: false,
             canonical_store_damaged: None,
             upgrade_not_decodable: None,
+            upstream_tip_regressed: None,
         }
     }
 
