@@ -1,0 +1,7 @@
+kind: fixed
+body: Bound Cipherscan period, history-count, and market-price caches, cap batch and Orchard fan-out, and enforce per-endpoint body limits, `TCP_NODELAY`, and abort-on-drop cleanup on the ops HTTP listener. Also mirror HTTP/2 flow-control windows and `TCP_NODELAY` in `zinder-bench` and enable `TCP_NODELAY` in `zinder-wallet-projector`.
+time: 2026-12-20T19:56:56Z
+custom:
+    Bump: patch
+    PR: "1499"
+    Upgrade: compatible
