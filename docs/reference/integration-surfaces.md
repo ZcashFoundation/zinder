@@ -21,7 +21,7 @@ Browsers can use [lightwalletd](#browser-wallets) and [native APIs](#browser-cli
 
 <a id="endpoints"></a>
 
-The ports above are local to the [two-container Compose deployment](../runbooks/deploying.md#processes-and-canonical-ports). Add 10000 on Testnet or 20000 on Regtest. The public servers and the personal wallet server offer lightwalletd only. For a native client, [try the Rust quickstart](#quickstart) or [send two requests with grpcurl](#native-grpc-clients).
+The ports above are local to the [two-container Compose deployment](../runbooks/deploying.md#processes-and-canonical-ports). Add 10000 on Testnet or 20000 on Regtest. The Foundation’s [public servers](public-endpoints.md#hosts) offer both lightwalletd (`lwd.zfnd.org` and `testnet.lwd.zfnd.org`) and native `ChainIndex` and `WalletIndex` ([`wallet.zfnd.org` and `testnet.wallet.zfnd.org`](public-endpoints.md#native-hosts)). The personal wallet server offers lightwalletd only. For a native client, [try the Rust quickstart](#quickstart) or [send two requests with grpcurl](#native-grpc-clients).
 
 <a id="choose-a-network"></a>
 
@@ -80,7 +80,7 @@ The `zinder-client` crate gives you typed access to [native queries](#native-grp
 
 ### Quickstart
 
-This program checks the server’s network and prints the chain tip from one snapshot. You need Rust 1.100 or later and a native server built from the same checkout. The personal Compose file and public servers expose only lightwalletd.
+This program checks the server’s network and prints the chain tip from one snapshot. You need Rust 1.100 or later and a native server such as the [public native endpoints](public-endpoints.md#native-hosts) or a server built from the same checkout. The personal Compose file exposes only lightwalletd.
 
 Start in the directory containing your `zinder` checkout. Use the local client so the example and server share the same protocol.
 

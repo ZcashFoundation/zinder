@@ -19,7 +19,7 @@ Zinder serves wallets, payment apps, and explorers from one Zcash index. You can
 
 ## Build an app
 
-The public servers offer lightwalletd. For native queries, [choose an API](reference/integration-surfaces.md) and connect to a self-hosted server. The [Rust quickstart](reference/integration-surfaces.md#quickstart) reads the chain tip.
+For native queries, [choose an API](reference/integration-surfaces.md) and connect to a [public native server](reference/public-endpoints.md#native-hosts) or a self-hosted server. The [Rust quickstart](reference/integration-surfaces.md#quickstart) reads the chain tip.
 
 - **Wallets** can [verify a shielded scan](reference/verified-scans.md) or [scan for post-quantum payments](reference/post-quantum.md).
 - **Payment apps** can [import deposits and keep up with new blocks](use-cases.md#payment-and-deposit-tracking).
