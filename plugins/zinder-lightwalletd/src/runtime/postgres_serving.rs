@@ -2,17 +2,21 @@
 
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
+use async_trait::async_trait;
 use tokio::{net::TcpListener, sync::watch, time::Instant};
 use tokio_util::sync::{CancellationToken, DropGuard};
-use zinder_core::wire::encode_zinder_native_chain_name;
+use zinder_core::{ChainEpochId, wire::encode_zinder_native_chain_name};
 use zinder_postgres::{
     PostgresCanonicalReader, PostgresCanonicalSnapshot, PostgresWriterFenceStatus,
 };
 use zinder_query::{
-    ForwardedReadConfigSection, ForwardedReadLimit, PostgresCanonicalFollowError,
-    PostgresCanonicalRefresh, PostgresSnapshotReader, ServedCanonicalReader,
-    open_postgres_canonical, postgres_reader_config, publish_postgres_storage_readiness,
-    spawn_postgres_canonical_refresh,
+    EpochPinRetention, ForwardedReadConfigSection, ForwardedReadLimit, OpenedPostgresWalletPair,
+    OrderedBroadcaster, PostgresCanonicalFollowError, PostgresCanonicalRefresh,
+    PostgresSnapshotReader, PostgresWalletFollowPolicy, PostgresWalletRefresh,
+    ServedCanonicalReader, WalletServingPairSlot, WalletServingQuery, WalletServingReadiness,
+    build_postgres_pool_config, open_postgres_canonical, open_postgres_wallet_serving_pair,
+    postgres_reader_config, publish_postgres_storage_readiness, spawn_postgres_canonical_refresh,
+    spawn_postgres_wallet_refresh,
 };
 use zinder_runtime::{
     ConfigError, Readiness, StartupPhase, SupervisedRuntime, SupervisedTasks,
@@ -21,16 +25,232 @@ use zinder_runtime::{
 use zinder_source::{DEFAULT_NODE_HEALTH_POLL_INTERVAL_MS, ZebraJsonRpcSource};
 
 use super::{
-    LightwalletdConfig, LightwalletdConfigError, configured_ping, configured_tip_wait,
+    CompatServing, LightwalletdConfig, LightwalletdConfigError, build_node_broadcast,
+    configured_ping, configured_tip_wait,
     light_wallet_serving::{LightWalletServingError, LightWalletServingReadiness},
     listener,
 };
 use crate::{
-    CanonicalReaderSlot, LightwalletdGrpcAdapter, NodeTipWitness, WatchTipChangeWatcher,
-    mempool::PostgresMempoolSurface,
+    CanonicalReaderSlot, LightwalletdGrpcAdapter, NodeTipWitness, TipChangeWatcher,
+    TipChangeWatcherError, WatchTipChangeWatcher, mempool::PostgresMempoolSurface,
 };
 
 type GrpcServer = Pin<Box<dyn Future<Output = Result<(), std::io::Error>> + Send>>;
+
+/// Runs wallet-backed compatibility serving against PostgreSQL + object storage.
+pub(super) async fn run_postgres_wallet(
+    config: LightwalletdConfig,
+    runtime: SupervisedRuntime,
+    readiness: Readiness,
+    handle_signals: bool,
+) -> Result<(), LightwalletdConfigError> {
+    if config.serving != CompatServing::Wallet {
+        return Err(ConfigError::invalid(
+            "PostgreSQL wallet compatibility serving requires lightwalletd.serving = \"wallet\"",
+        )
+        .into());
+    }
+    let serving_readiness = WalletServingReadiness::for_postgres(readiness.clone());
+    let start_api_phase = StartupPhase::StartApi.start();
+    let open_storage_phase = StartupPhase::OpenStorage.start();
+    let cancel = runtime.stopping();
+    let mut ops_handle = spawn_ops_endpoint_for(
+        crate::runtime::SERVICE.name,
+        config.ops_listen_addr,
+        env!("CARGO_PKG_VERSION"),
+        encode_zinder_native_chain_name(config.network),
+        serving_readiness.runtime_readiness(),
+        Arc::from([]),
+    )
+    .await?;
+    let _signal_handle = handle_signals.then(|| runtime.request_shutdown_on_terminating_signal());
+    let node_broadcast = build_node_broadcast(config.broadcaster.as_ref(), &config.node_fallbacks)?;
+    let opening = open_initial_postgres_wallet_pair(&config, &serving_readiness);
+    let opened = tokio::select! {
+        () = cancel.cancelled() => return Ok(()),
+        opened = opening => opened?,
+        stopped = wait_for_ops_endpoint(ops_handle.as_mut()) => {
+            stopped?;
+            return Err(LightwalletdConfigError::LightWalletServing(
+                LightWalletServingError::Runtime("operations endpoint stopped during startup".to_owned()),
+            ));
+        }
+    };
+    let visible_height = opened.pair.chain_epoch().visible_tip_height.value();
+    open_storage_phase.complete();
+
+    let (incoming, listen_addr) = listener::bind(config.listen_addr)?;
+    let (server, tasks, _stop_forwarded_read_warnings) = build_wallet_server_and_tasks(
+        &config,
+        (&runtime, &readiness, &serving_readiness, incoming),
+        opened,
+        node_broadcast,
+        (ops_handle, cancel),
+    )?;
+    metrics::gauge!("zinder_lightwalletd_serving_info", "serving" => "wallet").set(1.0);
+    log_postgres_compat_started(&config, listen_addr, visible_height);
+    start_api_phase.complete();
+    StartupPhase::Ready.start().complete();
+    let outcome = runtime
+        .supervise(server, tasks, || serving_readiness.publish_shutting_down())
+        .await;
+    tracing::info!(
+        target: "zinder::compat_lightwalletd",
+        event = "compat_stopped",
+        serving = config.serving.as_str(),
+        storage_engine = "postgres",
+        "lightwalletd-compatible gRPC server stopped"
+    );
+    Ok(outcome?)
+}
+
+fn build_wallet_server_and_tasks(
+    config: &LightwalletdConfig,
+    (runtime, readiness, serving_readiness, incoming): (
+        &SupervisedRuntime,
+        &Readiness,
+        &WalletServingReadiness,
+        TcpListener,
+    ),
+    opened: OpenedPostgresWalletPair,
+    node_broadcast: Option<OrderedBroadcaster<ZebraJsonRpcSource>>,
+    (ops_handle, cancel): (Option<zinder_runtime::OpsEndpointHandle>, CancellationToken),
+) -> Result<(GrpcServer, SupervisedTasks, DropGuard), LightwalletdConfigError> {
+    let (pair_slot, pair_updater) = WalletServingPairSlot::with_updater(
+        opened.pair,
+        EpochPinRetention::default().request_scoped(),
+    );
+    let forwarded_reads = ForwardedReadLimit::new(config.forwarded_reads);
+    let (mempool, mempool_poller) =
+        PostgresMempoolSurface::spawn(opened.canonical_reader.mempool_reader(), cancel.clone());
+    let publisher_handle = spawn_postgres_wallet_refresh(
+        serving_readiness.clone(),
+        PostgresWalletRefresh {
+            canonical_reader: opened.canonical_reader,
+            wallet_snapshot: opened.wallet_snapshot,
+            head_fence: opened.head_fence,
+            attestation_deadline: opened.attestation_deadline,
+            policy: postgres_wallet_follow_policy(config),
+            cancel: cancel.clone(),
+            serving_slot: pair_updater,
+        },
+    );
+    let wallet_query = WalletServingQuery::from_serving_pair_slot(pair_slot.clone())
+        .with_node_broadcast(node_broadcast)
+        .with_verified_cold_transactions(forwarded_reads.clone())
+        .with_tree_state_replay_wait(config.tree_state_replay_wait)
+        .with_tree_state_replay_waiters_per_slot(config.tree_state_replay_waiters_per_slot);
+    let adapter = LightwalletdGrpcAdapter::from_admitted_compatibility_query(wallet_query.clone())?
+        .with_max_concurrent_block_range_streams(config.max_concurrent_block_range_streams)
+        .with_stale_tip_limit(config.stale_tip_limit)
+        .with_tip_wait(configured_tip_wait(config, &cancel))
+        .with_serving_readiness(serving_readiness.runtime_readiness())
+        .with_donation_address(config.donation_address.as_deref())
+        .with_ping(configured_ping(config, &cancel))
+        .with_response_compression(config.response_compression)
+        .with_mempool_surface(Arc::new(mempool))
+        .with_tip_change_watcher(Arc::new(PairSlotTipChangeWatcher::new(pair_slot)));
+    let node_probe = wallet_query.spawn_node_readiness_probe(
+        serving_readiness.clone(),
+        node_poll_interval(config),
+        cancel,
+    );
+    drop(wallet_query);
+    let server = listener::serve(runtime, adapter.into_server(), incoming, config, readiness)?;
+    let (forwarded_read_warnings, stop_forwarded_read_warnings) = forwarded_reads
+        .spawn_refusal_warnings(
+            ForwardedReadConfigSection::Compat,
+            &runtime.serving_drained(),
+        );
+    let tasks = SupervisedTasks::new()
+        .with_fallible("postgres-wallet-pair publisher", publisher_handle)
+        .with("postgres mempool poller", mempool_poller)
+        .with("node-readiness probe", node_probe)
+        .with("forwarded-read refusal warnings", forwarded_read_warnings)
+        .with_operations_endpoint(ops_handle);
+    Ok((server, tasks, stop_forwarded_read_warnings))
+}
+
+async fn open_initial_postgres_wallet_pair(
+    config: &LightwalletdConfig,
+    serving_readiness: &WalletServingReadiness,
+) -> Result<OpenedPostgresWalletPair, LightwalletdConfigError> {
+    let pg_settings = config
+        .postgres_reader
+        .as_ref()
+        .ok_or(ConfigError::MissingField {
+            field: "storage.postgres.read_url",
+        })?;
+    let wallet_settings =
+        config
+            .postgres_wallet_reader
+            .as_ref()
+            .ok_or(ConfigError::MissingField {
+                field: "wallet.postgres.read_url",
+            })?;
+    let seg_settings = config
+        .segment_store
+        .as_ref()
+        .ok_or(ConfigError::MissingField {
+            field: "storage.segment_store.backend",
+        })?;
+    let reader_cfg = postgres_reader_config(
+        config.network,
+        pg_settings,
+        seg_settings,
+        &config.canonical_requirements(),
+    )?;
+    let wallet_pool = build_postgres_pool_config(wallet_settings);
+    let policy = postgres_wallet_follow_policy(config);
+    open_postgres_wallet_serving_pair(
+        &reader_cfg,
+        &wallet_pool,
+        config.canonical_reorg_policy,
+        policy,
+        serving_readiness,
+    )
+    .await
+    .map_err(LightwalletdConfigError::PostgresWallet)
+}
+
+const fn postgres_wallet_follow_policy(config: &LightwalletdConfig) -> PostgresWalletFollowPolicy {
+    PostgresWalletFollowPolicy {
+        catchup_interval: config.storage.secondary_catchup_interval,
+        replica_lag_threshold_chain_epochs: config
+            .storage
+            .secondary_replica_lag_threshold_chain_epochs,
+        staleness_ceiling: config.storage.serving_pair_staleness_ceiling,
+    }
+}
+
+struct PairSlotTipChangeWatcher {
+    slot: WalletServingPairSlot,
+}
+
+impl PairSlotTipChangeWatcher {
+    const fn new(slot: WalletServingPairSlot) -> Self {
+        Self { slot }
+    }
+}
+
+#[async_trait]
+impl TipChangeWatcher for PairSlotTipChangeWatcher {
+    async fn await_tip_change_after(
+        &self,
+        chain_epoch_id: ChainEpochId,
+    ) -> Result<(), TipChangeWatcherError> {
+        let mut publications = self.slot.subscribe_publications();
+        loop {
+            if self.slot.capture_ephemeral().chain_epoch().id > chain_epoch_id {
+                return Ok(());
+            }
+            publications
+                .changed()
+                .await
+                .map_err(|_| TipChangeWatcherError::SignalClosed)?;
+        }
+    }
+}
 
 /// Runs light-wallet compatibility serving against PostgreSQL + object storage.
 pub(super) async fn run_postgres_canonical(

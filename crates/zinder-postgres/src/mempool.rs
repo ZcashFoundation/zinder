@@ -112,6 +112,7 @@ impl PostgresMempoolReader {
             .with_read_transaction("admitting postgres mempool reader metadata", move |txn| {
                 Box::pin(async move {
                     admit_reader_in_txn(&txn, &schema, network, ReaderAdmission::Open).await?;
+                    crate::verify_canonical_layout_in_txn(&txn, &schema).await?;
                     let sql = format!(
                         "SELECT network, cursor_auth_key, canonical_identity
                          FROM {schema}.store_metadata WHERE id = 1 AND ready"

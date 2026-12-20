@@ -8,6 +8,7 @@ Task-specific checklists live in `.agents/skills/`:
 - [zinder-release](.agents/skills/zinder-release/SKILL.md): persisted-data upgrade classes, PR-equivalent release checks, CPU feature gating, and OCI attestation verification.
 - [zinder-node-upgrade](.agents/skills/zinder-node-upgrade/SKILL.md): consensus crate cohort pins, historical vectors, `SourceError` refusals, and `rust-rocksdb` bumps.
 - [zinder-bench](.agents/skills/zinder-bench/SKILL.md): derived-limit exports, stage timers, alternating same-host comparisons, and investigation artifact placement.
+- [zinder-perf](.agents/skills/zinder-perf/SKILL.md): cache bounds and MRU lineage, single-flight coalescing, lock discipline, 64 KiB decoded-size offload, RocksDB `ReadOptions` and batchers, `jsonrpsee` hygiene, and PostgreSQL/RocksDB parity with warm-hit proofs.
 
 ## Project Structure
 
@@ -57,8 +58,9 @@ Each rule below is tied to a real regression or ADR; follow the linked doc befor
 
 ### Choosing Primitives
 
-- **Use the lowest transport layer**: Check whether `tonic`, `hyper`, or `jsonrpsee` exposes a knob before building custom wrappers ([ADR-0007](docs/adrs/0007-node-failure-recovery-and-transport-policy.md#decision), #283, #342, #528, #562).
-- **Sockets and async boundaries**: Set `TCP_NODELAY` on accepted/dialed sockets, keep hex decoding and RocksDB reads off async workers, and stream batched JSON-RPC responses instead of `serde_json::Value` ([Read interfaces](docs/architecture/storage-backend.md#read-interfaces), #605, #346).
+- **Use the lowest transport layer**: Check whether `tonic`, `hyper`, or `jsonrpsee` exposes a knob before building custom wrappers, and inspect pinned dependency defaults before overriding or relying on them ([ADR-0007](docs/adrs/0007-node-failure-recovery-and-transport-policy.md#decision), #283, #342, #528, #562). Always call `.set_rpc_middleware(` on `HttpClientBuilder` without `.rpc_logger(`, which serializes full RPC bodies even when tracing is disabled.
+- **Sockets, bodies, and async boundaries**: Set `TCP_NODELAY` on accepted/dialed sockets, wrap collected HTTP bodies in `http_body_util::Limited`, gate blocking offload at 64 KiB **decoded** size with `run_abandonable_on_blocking_thread`, keep hex decoding and RocksDB reads off async workers, and stream batched JSON-RPC responses instead of `serde_json::Value` ([Read interfaces](docs/architecture/storage-backend.md#read-interfaces), #605, #346).
+- **Bounded caches and single-flight**: Give every in-memory cache explicit entry and byte ceilings, promote on hit (`get`, never `peek` without `promote`), key only on invalidating identity, and coalesce cold misses with keyed single-flight rather than holding a lock across I/O. Never add caller-keyed unbounded maps.
 - **Never block inside `tokio::select!`**: Reserve bounded output permits as their own `select!` branch so tip changes, shutdown, and `closed()` stay responsive (`close_mempool_stream_on_tip_change` in `plugins/zinder-lightwalletd/src/grpc.rs`, #653).
 - **Thread-local memoization**: Memoize pure derivations with a thread-local memo rather than a shared lock, and name the surviving check when removing a cross-check (`crates/zinder-core/src/commitment_tree_codec.rs`, #213, #219, #606).
 
@@ -70,6 +72,7 @@ Each rule below is tied to a real regression or ADR; follow the linked doc befor
 - **Single settled compact history**: Store settled compact history once and project new request shapes from the stored wire frame instead of decoding and re-encoding ([ADR-0014 decision 8](docs/adrs/0014-consumer-neutral-wallet-data-plane.md#decision), #630, #689).
 - **Proportional publication and secondary work**: Keep work on every publication or secondary open proportional to what changed using cached forward scans with Bloom filters, ordered indexes, and watch signals instead of polling (#628, #720).
 - **Deterministic materialized-view bytes**: Make block-derived view rows produce identical bytes after a reorg and back as a fresh apply (no `HashMap` iteration order or batch-dependent aggregates) ([ADR-0020 decision 9](docs/adrs/0020-materialized-views.md#decision), #119).
+- **Named RocksDB `ReadOptions` and batch parity**: Use named per-store `ReadOptions` constructors (point reads, upper-bounded ranges, and `set_fill_cache(false)` on scans) instead of `ReadOptions::default()` or bare `iterator_cf`. Override all 8 batched `WalletTransitionRead` methods whenever `prefers_batched_reads()` returns `true`, and ship tip wakeups, live-tail cache keying, and offload policy on PostgreSQL and RocksDB in the same change.
 - **Secondary parent directories**: Create a secondary's parent directories before opening it only when a primary exists, returning a typed error naming the path (`ensure_secondary_directory` in `plugins/zinder-explorer-query/src/runtime/mod.rs`, #789).
 
 ### gRPC, Protocol, and Compatibility

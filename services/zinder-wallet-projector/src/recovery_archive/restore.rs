@@ -1079,4 +1079,65 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn restore_refuses_legacy_v1_canonical_checkpoint_missing_raw_block_segment_index_cf()
+    -> eyre::Result<()> {
+        let copy = RecoveryCopyOptions::default();
+        let temporary = TempDir::new()?;
+        let root = temporary.path();
+        let network = Network::ZcashRegtest;
+        let (staging, capture_digest) = capture_fixture(root)?;
+        let archive = root.join("backup");
+        export_private_backup(&staging, &archive, network, &capture_digest, copy)?;
+
+        // Simulate a legacy v1 canonical checkpoint missing settled_raw_block_segment_index.
+        let canonical = archive.join(CANONICAL_CHECKPOINT_DIRECTORY_NAME);
+        let opts = rust_rocksdb::Options::default();
+        let cfs = rust_rocksdb::DB::list_cf(&opts, &canonical)?;
+        let descriptors: Vec<rust_rocksdb::ColumnFamilyDescriptor> = cfs
+            .into_iter()
+            .map(|name| {
+                rust_rocksdb::ColumnFamilyDescriptor::new(name, rust_rocksdb::Options::default())
+            })
+            .collect();
+        let db = rust_rocksdb::DB::open_cf_descriptors(&opts, &canonical, descriptors)?;
+        db.drop_cf("settled_raw_block_segment_index")?;
+        drop(db);
+        let legacy_cfs = rust_rocksdb::DB::list_cf(&rust_rocksdb::Options::default(), &canonical)?;
+        assert!(
+            !legacy_cfs
+                .iter()
+                .any(|name| name == "settled_raw_block_segment_index")
+        );
+
+        // Re-seal the outer archive manifest so restore reaches cold admission of the checkpoint.
+        let (inner, inner_digest) =
+            StateBundleManifest::read_with_sha256(staging.join("backup"), network)?;
+        let outer = RecoveryArchiveManifest::from_state_bundle(
+            &inner,
+            hex::encode(inner_digest),
+            collect_payload_files(&archive, PayloadLayout::SealedArchive)?,
+        )?;
+        let encoded = serde_json::to_vec_pretty(&outer)?;
+        let digest: [u8; 32] = Sha256::digest(&encoded).into();
+        fs::write(archive.join(RECOVERY_ARCHIVE_MANIFEST_FILE_NAME), encoded)?;
+
+        let destination = root.join("restored-legacy");
+        let outcome = restore_private_backup(&archive, &destination, network, &digest, copy);
+        assert!(
+            outcome.is_err(),
+            "recovery archive restore must refuse legacy v1 canonical checkpoint"
+        );
+        assert!(
+            !destination.exists(),
+            "refused recovery archive restore must not publish destination"
+        );
+        assert_eq!(
+            rust_rocksdb::DB::list_cf(&rust_rocksdb::Options::default(), &canonical)?,
+            legacy_cfs,
+            "refused recovery archive restore must not mutate source archive CFs"
+        );
+        Ok(())
+    }
 }

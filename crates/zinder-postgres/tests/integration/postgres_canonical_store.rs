@@ -47,6 +47,7 @@ mod chain_event_retention;
 mod fee_commit_proxy;
 mod formats;
 mod historical_snapshot;
+mod legacy_v1_admission;
 mod light_client_proofs;
 mod memory_seal_parity;
 mod mempool_membership;
@@ -132,16 +133,14 @@ impl PostgresTestEnv {
     }
 
     fn reader_config(&self, network: Network, require_raw_blobs: bool) -> PostgresReaderConfig {
-        PostgresReaderConfig {
-            pool: self.read_pool_config(),
-            blob_store: Arc::clone(&self.blob_store),
-            expected_network: network,
-            require_raw_blobs,
-            min_reorg_window_blocks: 1,
-            required_history_from: None,
-            require_complete_subtree_root_prefix: false,
-            index_cache_entries: 64,
-        }
+        let mut config = PostgresReaderConfig::new(
+            self.read_pool_config(),
+            Arc::clone(&self.blob_store),
+            network,
+        );
+        config.require_raw_blobs = require_raw_blobs;
+        config.index_cache_entries = 64;
+        config
     }
 
     /// Returns the direct `PostgreSQL` URL with `statement_timeout` set for
@@ -5044,7 +5043,7 @@ impl SegmentBlobStore for SegmentRangeProbe {
     ) -> Result<Bytes, SegmentBlobError> {
         if let Some(position) = self.keys.iter().position(|candidate| *candidate == key) {
             let previous = self.calls[position].fetch_add(1, Ordering::SeqCst);
-            if (position == 0 && previous >= 2) || position == 1 {
+            if (position == 0 && previous >= 1) || position == 1 {
                 self.waiting.fetch_add(1, Ordering::SeqCst);
                 let _pending = PendingRange(&self.waiting);
                 self.started.notify_one();
@@ -5181,7 +5180,7 @@ async fn settled_prefetch_is_bounded_cancellable_ordered_and_cached() -> Result<
     };
     let (_reader, snap, _) = PostgresCanonicalReader::open(config).await?;
     tokio::time::timeout(Duration::from_secs(5), async {
-        while probe.calls[3].load(Ordering::SeqCst) < 2 {
+        while probe.calls[3].load(Ordering::SeqCst) < 1 {
             probe.started.notified().await;
         }
     })
@@ -5245,6 +5244,10 @@ async fn reader_refresh_requires_readmission_after_store_rebuilds() -> Result<()
     client
         .batch_execute(&format!("UPDATE {meta} SET ready = FALSE"))
         .await?;
+    tokio::time::sleep(
+        zinder_postgres::DEFAULT_PIN_VALIDATION_COALESCE_WINDOW + Duration::from_millis(10),
+    )
+    .await;
     assert_snapshot_reads_invalidated(&opening).await;
     assert!(matches!(
         reader.refresh_snapshot().await,
@@ -5256,6 +5259,10 @@ async fn reader_refresh_requires_readmission_after_store_rebuilds() -> Result<()
 
     for (tip, salt) in [(8, 21), (8, 22), (6, 23), (10, 24)] {
         let _ = rebuild_catalog_fixture(&env, tip, salt, 1, CURSOR_AUTH_KEY).await?;
+        tokio::time::sleep(
+            zinder_postgres::DEFAULT_PIN_VALIDATION_COALESCE_WINDOW + Duration::from_millis(10),
+        )
+        .await;
         assert_snapshot_reads_invalidated(&opening).await;
         assert!(matches!(
             reader.refresh_snapshot().await,
@@ -5716,7 +5723,7 @@ async fn assert_prefetch_cancels(
             }
         }) => overlap?,
     }
-    assert_eq!(probe.calls[0].load(Ordering::SeqCst), 3);
+    assert_eq!(probe.calls[0].load(Ordering::SeqCst), 2);
     assert_eq!(probe.calls[1].load(Ordering::SeqCst), 1);
     assert_eq!(probe.calls[2].load(Ordering::SeqCst), 0);
     cancel.store(true, Ordering::SeqCst);

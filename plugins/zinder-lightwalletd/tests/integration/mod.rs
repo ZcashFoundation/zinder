@@ -8,6 +8,7 @@ mod lightwalletd_scan_contract;
 mod mempool_compat;
 mod mempool_snapshot_budget;
 mod nu7_scanner_contract;
+mod postgres;
 mod reflection;
 mod repeated_field_limits;
 mod standard_fee_node_replies;

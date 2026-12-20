@@ -58,9 +58,10 @@ pub(super) fn decode_catalog_binary(bytes: &[u8]) -> Result<SegmentCatalog, Segm
     }
     let format_ver = cursor.read_u16("catalog.format_version")?;
     if format_ver != SEGMENT_CATALOG_BINARY_FORMAT_VERSION {
-        return Err(SegmentCatalogError::InvalidFormat(format!(
-            "unsupported binary catalog format version {format_ver}"
-        )));
+        return Err(SegmentCatalogError::UnsupportedBinaryVersion {
+            found: format_ver,
+            expected: SEGMENT_CATALOG_BINARY_FORMAT_VERSION,
+        });
     }
     let schema_version = cursor.read_u32("catalog.schema_version")?;
     let network_id = cursor.read_u32("catalog.network_id")?;
@@ -888,5 +889,105 @@ mod tests {
             Err(SegmentCatalogError::InvalidFormat(_))
         ));
         Ok(())
+    }
+
+    fn sample_legacy_v1_descriptor(
+        kind: SegmentKind,
+        block_id: BlockId,
+        prev_hash: BlockHash,
+    ) -> SegmentFileDescriptor {
+        let is_raw = kind == SegmentKind::RawBlock;
+        let payload_len = if is_raw { 32 } else { 16 };
+        let secondary_len = if is_raw { 64 } else { 0 };
+        let index_offset = 128 + payload_len + secondary_len;
+        let trailer_offset = index_offset + 80;
+        let total = trailer_offset + 32;
+        SegmentFileDescriptor {
+            kind,
+            network: Network::ZcashMainnet,
+            artifact_schema_version: if is_raw { 1 } else { 2 },
+            codec: is_raw.then_some(SegmentCodec::Zstd),
+            chunk_blocks: None,
+            start_height: BlockHeight::new(1),
+            end_block: block_id,
+            first_prev_hash: Some(prev_hash),
+            byte_len: total,
+            content_sha256: if is_raw { [0x66; 32] } else { [0x33; 32] },
+            index_sha256: if is_raw { [0x77; 32] } else { [0x44; 32] },
+            offsets: SegmentOffsets {
+                header_range: SegmentByteSpan {
+                    offset: 0,
+                    len: 128,
+                },
+                payload_range: SegmentByteSpan {
+                    offset: 128,
+                    len: payload_len,
+                },
+                secondary_table_range: is_raw.then_some(SegmentByteSpan {
+                    offset: 128 + payload_len,
+                    len: secondary_len,
+                }),
+                index_range: SegmentByteSpan {
+                    offset: index_offset,
+                    len: 80,
+                },
+                trailer_range: SegmentByteSpan {
+                    offset: trailer_offset,
+                    len: 32,
+                },
+                total_bytes: total,
+            },
+        }
+    }
+
+    #[test]
+    fn decode_catalog_binary_rejects_legacy_v1_with_and_without_raw_retention() {
+        let block_id = BlockId::new(BlockHeight::new(1), BlockHash::from_bytes([0x11; 32]));
+        let prev_hash = BlockHash::from_bytes([0x22; 32]);
+        let shielded = sample_legacy_v1_descriptor(SegmentKind::Shielded, block_id, prev_hash);
+        let raw_block = sample_legacy_v1_descriptor(SegmentKind::RawBlock, block_id, prev_hash);
+        let checkpoint = CatalogSequenceCheckpoint {
+            through: block_id,
+            retained_block_count: 1,
+            sequence_digest: CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+                CanonicalBlockFactsSequenceDigestVersion::V1,
+                1,
+                [0x55; 32],
+            ),
+            logical_replay_bytes: 64,
+        };
+
+        let encode_legacy_v1 = |raw: Option<&SegmentFileDescriptor>| {
+            let mut out = Vec::new();
+            out.extend_from_slice(CATALOG_BINARY_MAGIC);
+            out.extend_from_slice(&1_u16.to_be_bytes());
+            out.extend_from_slice(&1_u32.to_be_bytes());
+            out.extend_from_slice(&Network::ZcashMainnet.id().to_be_bytes());
+            encode_optional_block_id(&mut out, Some(block_id));
+            out.extend_from_slice(&1_u32.to_be_bytes());
+            out.extend_from_slice(&1_u32.to_be_bytes());
+            encode_block_id(&mut out, block_id);
+            encode_descriptor(&mut out, &shielded);
+            encode_optional_descriptor(&mut out, None);
+            encode_optional_descriptor(&mut out, raw);
+            encode_checkpoint(&mut out, checkpoint);
+            out
+        };
+
+        for raw in [None, Some(&raw_block)] {
+            let v1_bytes = encode_legacy_v1(raw);
+            let err = decode_catalog_binary(&v1_bytes);
+            assert!(
+                matches!(
+                    err,
+                    Err(SegmentCatalogError::UnsupportedBinaryVersion {
+                        found: 1,
+                        expected: SEGMENT_CATALOG_BINARY_FORMAT_VERSION,
+                    })
+                ),
+                "expected UnsupportedBinaryVersion for legacy v1 bytes (raw={}): {err:?}",
+                raw.is_some()
+            );
+        }
     }
 }

@@ -12,12 +12,13 @@ use super::{
 
 async fn restore_dump(
     client: &tokio_postgres::Client,
+    store: &str,
     schema: &str,
     files: [&str; 2],
 ) -> eyre::Result<()> {
     zinder_testkit::postgres::drop_test_schema(client, schema).await?;
     for file in files {
-        formats::verify_fixture_sha256("postgres", 1, file)?;
+        formats::verify_fixture_sha256(store, 1, file)?;
         let sql = String::from_utf8(formats::read_fixture(1, file)?)?;
         client
             .batch_execute(&sql.replace("@schema@", schema))
@@ -109,12 +110,14 @@ async fn pinned_postgres_v1_upgrade_skips_version_chain() -> eyre::Result<()> {
     let wallet_schema = format!("zpg_pin_w_{pid}");
     restore_dump(
         &client,
+        "postgres",
         &canonical_schema,
         ["postgres.sql", "postgres-rows.sql"],
     )
     .await?;
     restore_dump(
         &client,
+        "postgres-wallet",
         &wallet_schema,
         ["postgres-wallet.sql", "postgres-wallet-rows.sql"],
     )
@@ -175,12 +178,14 @@ async fn pinned_postgres_v1_rehearsal_upgrade() -> eyre::Result<()> {
     let wallet_schema = format!("zpg_pin_rw_{pid}");
     restore_dump(
         &client,
+        "postgres",
         &canonical_schema,
         ["postgres.sql", "postgres-rows.sql"],
     )
     .await?;
     restore_dump(
         &client,
+        "postgres-wallet",
         &wallet_schema,
         ["postgres-wallet.sql", "postgres-wallet-rows.sql"],
     )

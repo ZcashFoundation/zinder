@@ -6,10 +6,16 @@ Rules enforced over non-test Rust code:
    `crates/zinder-runtime/src/public_grpc_server/response_compression.rs` and
    generated protobuf modules (`crates/zinder-proto/generated/`).
 2. Require `set_nodelay(true)` (or `disable_nagle(`) in files that call
-   `TcpListener::bind` or `TcpStream::connect` outside an explicit allowlist.
-3. Reject `serde_json::Value` in production `crates/zinder-source/src/` and
-   `plugins/zinder-cipherscan/src/` outside an explicit allowlist of legacy
-   sites pending follow-up refactors.
+   `TcpListener::bind`, `TcpStream::connect`, `TcpStream::connect_timeout`,
+   `TcpListenerStream::new`, or zero-arg `.accept()` outside an explicit
+   allowlist.
+3. Enforce per-file line-count ratchets on `serde_json::Value` in production
+   `crates/zinder-source/src/`, `plugins/zinder-cipherscan/src/`,
+   `services/zinder-query/src/`, and `plugins/zinder-explorer-query/src/`.
+4. Require `.set_rpc_middleware(` in files that construct `HttpClientBuilder`,
+   and reject `.rpc_logger(` outside an explicit legacy ratchet.
+5. Reject unbounded `.into_body().collect()` chains (without `Limited`) in
+   production HTTP client / child scrape helpers outside an explicit ratchet.
 """
 
 from __future__ import annotations
@@ -19,9 +25,16 @@ from pathlib import Path
 import re
 import sys
 
-REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 
-SOURCE_ROOTS = ("crates", "services", "plugins")
+from _rust_hygiene import (  # noqa: E402
+    REPOSITORY_ROOT,
+    iter_production_rust_files,
+    production_lines,
+    strip_comment,
+)
 
 SEND_COMPRESSED_ALLOWED_FILES = {
     "crates/zinder-runtime/src/public_grpc_server/response_compression.rs",
@@ -30,134 +43,65 @@ SEND_COMPRESSED_ALLOWED_PREFIXES = (
     "crates/zinder-proto/generated/",
 )
 
-# Production files that bind or dial TCP sockets without calling
+# Production files that bind, accept, or dial TCP sockets without calling
 # `set_nodelay(true)` directly in the same file (for example, listeners passed
 # into `public_grpc_server::serving`, `serve_http`, probe dials, or dev-only
 # fixtures). Add new entries only with a concrete reason.
 TCP_NODELAY_ALLOWLIST = {
     "crates/zinder-runtime/src/ops_endpoint.rs",
+    "crates/zinder-runtime/src/ops_healthcheck.rs",
     "crates/zinder-source/src/zebra_ready_endpoint.rs",
     "plugins/zinder-cipherscan/src/runtime/mod.rs",
     "plugins/zinder-lightwalletd/src/runtime/listener.rs",
     "services/zinder-query/src/runtime/listener.rs",
-    "services/zinder-wallet-projector/src/runtime/mod.rs",
     "services/zinder/src/darkside/mod.rs",
-    "services/zinder/src/ops.rs",
     "services/zinder/src/supervisor.rs",
 }
 
 VALUE_CHECK_PREFIXES = (
     "crates/zinder-source/src/",
     "plugins/zinder-cipherscan/src/",
+    "services/zinder-query/src/",
+    "plugins/zinder-explorer-query/src/",
 )
 
-# Legacy production files that still reference `serde_json::Value` pending a
-# sibling refactor PR. Do not add new files here.
-SERDE_VALUE_ALLOWLIST = {
-    "crates/zinder-source/src/zebra_json_rpc.rs",
-    "plugins/zinder-cipherscan/src/lib.rs",
+# Legacy production files that still reference `serde_json::Value`, ratcheted by
+# production line count. Lower these numbers as sites migrate; never raise them
+# or add new files.
+SERDE_VALUE_MAX_LINES: dict[str, int] = {
+    "crates/zinder-source/src/zebra_json_rpc.rs": 45,
+    "plugins/zinder-cipherscan/src/lib.rs": 297,
 }
 
-TCP_SOCKET_RE = re.compile(r"\bTcp(?:Listener::bind|Stream::connect)\b")
-SERDE_VALUE_RE = re.compile(
-    r"\bserde_json::Value\b|\buse\s+serde_json::[^;]*\bValue\b"
+# Temporary legacy `.rpc_logger(` ratchet (cleared after #1500).
+RPC_LOGGER_MAX_LINES: dict[str, int] = {}
+
+# Legacy unbounded `.into_body().collect()` ratchet (cleared after #1499).
+UNBOUNDED_HTTP_BODY_MAX_CALLS: dict[str, int] = {}
+
+TCP_SOCKET_RE = re.compile(
+    r"\b(?:Tcp(?:Listener::bind|Stream::connect(?:_timeout)?)|TcpListenerStream::new)\b"
+    r"|\.accept\s*\(\s*\)"
 )
+SERDE_VALUE_IMPORT_RE = re.compile(r"\buse\s+serde_json::[^;]*\bValue\b")
+SERDE_VALUE_QUALIFIED_RE = re.compile(r"\bserde_json::Value\b")
+BARE_VALUE_RE = re.compile(r"\bValue\b")
+HTTP_CLIENT_BUILDER_RE = re.compile(r"\bHttpClientBuilder::(?:default|new)\s*\(")
+UNBOUNDED_BODY_COLLECT_RE = re.compile(r"\.into_body\s*\(\s*\)\s*\.collect\s*\(\s*\)")
 
 
-def is_test_or_example_path(rel_posix: str) -> bool:
-    parts = rel_posix.split("/")
-    if "tests" in parts or "examples" in parts or "benches" in parts:
-        return True
-    if rel_posix.startswith("crates/zinder-testkit/"):
-        return True
-    name = parts[-1]
-    return name == "tests.rs" or name.endswith("_tests.rs")
-
-
-def strip_comment(line: str) -> str:
-    in_str = False
-    escaped = False
-    for idx, ch in enumerate(line):
-        if escaped:
-            escaped = False
-            continue
-        if ch == "\\" and in_str:
-            escaped = True
-            continue
-        if ch == '"':
-            in_str = not in_str
-            continue
-        if not in_str and ch == "/" and idx + 1 < len(line) and line[idx + 1] == "/":
-            return line[:idx]
-    return line
-
-
-def production_lines(text: str) -> list[tuple[int, str]]:
-    """Return `(line_no, line)` pairs outside `#[cfg(test)]` items/modules."""
-    lines = text.splitlines()
-    result: list[tuple[int, str]] = []
-    in_test_item = False
-    waiting_for_test_body = False
-    brace_depth = 0
-    saw_open_brace = False
-
-    for line_no, raw_line in enumerate(lines, 1):
-        code = strip_comment(raw_line)
-        stripped = code.strip()
-
-        if in_test_item:
-            opens = code.count("{")
-            closes = code.count("}")
-            if opens > 0:
-                saw_open_brace = True
-            brace_depth += opens - closes
-            if saw_open_brace and brace_depth <= 0:
-                in_test_item = False
-                saw_open_brace = False
-                brace_depth = 0
-            continue
-
-        if waiting_for_test_body:
-            if stripped == "" or stripped.startswith("#["):
-                continue
-            if stripped.endswith(";") and "{" not in stripped:
-                waiting_for_test_body = False
-                continue
-            opens = code.count("{")
-            closes = code.count("}")
-            if opens > 0:
-                brace_depth = opens - closes
-                waiting_for_test_body = False
-                if brace_depth > 0:
-                    in_test_item = True
-                    saw_open_brace = True
-                continue
-            # Multi-line signature before `{` (for example `fn foo() -> ...`)
-            in_test_item = True
-            saw_open_brace = False
-            brace_depth = 0
-            continue
-
-        if re.match(r"^#\[cfg\((?:.*\b)?test(?:\b.*)?\)\]$", stripped):
-            waiting_for_test_body = True
-            continue
-
-        result.append((line_no, raw_line))
-
-    return result
-
-
-def iter_production_rust_files(root: Path) -> list[Path]:
-    files: list[Path] = []
-    for base in SOURCE_ROOTS:
-        base_dir = root / base
-        if not base_dir.is_dir():
-            continue
-        for path in sorted(base_dir.rglob("*.rs")):
-            rel = path.relative_to(root).as_posix()
-            if not is_test_or_example_path(rel):
-                files.append(path)
-    return files
+def _count_serde_value_lines(prod: list[tuple[int, str]]) -> list[int]:
+    code_lines = [(ln, strip_comment(line)) for ln, line in prod]
+    imports_value = any(SERDE_VALUE_IMPORT_RE.search(code) for _, code in code_lines)
+    if imports_value:
+        return [
+            ln
+            for ln, code in code_lines
+            if SERDE_VALUE_IMPORT_RE.search(code)
+            or SERDE_VALUE_QUALIFIED_RE.search(code)
+            or BARE_VALUE_RE.search(code)
+        ]
+    return [ln for ln, code in code_lines if SERDE_VALUE_QUALIFIED_RE.search(code)]
 
 
 def check(root: Path) -> list[str]:
@@ -179,29 +123,78 @@ def check(root: Path) -> list[str]:
                         "`crates/zinder-runtime/src/public_grpc_server/response_compression.rs`"
                     )
 
-        # Rule 2: TCP_NODELAY on TcpListener::bind / TcpStream::connect
+        # Rule 2: TCP_NODELAY on TCP bind / accept / connect / TcpListenerStream
         if rel not in TCP_NODELAY_ALLOWLIST:
             has_nodelay = (
-                "set_nodelay(true)" in prod_code or "disable_nagle(" in prod_code
+                "set_nodelay(true)" in prod_code
+                or "with_nodelay(Some(true))" in prod_code
+                or "disable_nagle(" in prod_code
             )
             if not has_nodelay:
                 for line_no, raw_line in prod:
                     if TCP_SOCKET_RE.search(strip_comment(raw_line)):
                         errors.append(
                             f"tcp-nodelay: {rel}:{line_no}: "
-                            "non-test `TcpListener::bind` or `TcpStream::connect` "
-                            "must set `set_nodelay(true)` (or use `disable_nagle`)"
+                            "non-test TCP listener/stream socket must set "
+                            "`set_nodelay(true)` (or use `disable_nagle`)"
                         )
 
-        # Rule 3: serde_json::Value in zinder-source and zinder-cipherscan
-        if rel.startswith(VALUE_CHECK_PREFIXES) and rel not in SERDE_VALUE_ALLOWLIST:
-            for line_no, raw_line in prod:
-                if SERDE_VALUE_RE.search(strip_comment(raw_line)):
+        # Rule 3: serde_json::Value line-count ratchet
+        if rel.startswith(VALUE_CHECK_PREFIXES):
+            hit_lines = _count_serde_value_lines(prod)
+            max_allowed = SERDE_VALUE_MAX_LINES.get(rel, 0)
+            if len(hit_lines) > max_allowed:
+                first_line = hit_lines[0]
+                if max_allowed == 0:
                     errors.append(
-                        f"serde-json-value: {rel}:{line_no}: "
-                        "avoid `serde_json::Value` in production source/cipherscan code; "
-                        "use typed structs or streaming serde visitors"
+                        f"serde-json-value: {rel}:{first_line}: "
+                        f"found {len(hit_lines)} `serde_json::Value` line(s) in "
+                        "production code; use typed structs or streaming serde visitors"
                     )
+                else:
+                    errors.append(
+                        f"serde-json-value: {rel}:{first_line}: "
+                        f"found {len(hit_lines)} `serde_json::Value` line(s), "
+                        f"exceeding ratchet of {max_allowed}"
+                    )
+
+        # Rule 4: HttpClientBuilder middleware and .rpc_logger(
+        if HTTP_CLIENT_BUILDER_RE.search(prod_code) and ".set_rpc_middleware(" not in prod_code:
+            for line_no, raw_line in prod:
+                if HTTP_CLIENT_BUILDER_RE.search(strip_comment(raw_line)):
+                    errors.append(
+                        f"jsonrpsee-middleware: {rel}:{line_no}: "
+                        "`HttpClientBuilder` must call `.set_rpc_middleware(` so the "
+                        "default builder does not install `rpc_logger`"
+                    )
+
+        rpc_logger_lines = [
+            line_no
+            for line_no, raw_line in prod
+            if ".rpc_logger(" in strip_comment(raw_line)
+        ]
+        max_rpc_logger = RPC_LOGGER_MAX_LINES.get(rel, 0)
+        if len(rpc_logger_lines) > max_rpc_logger:
+            errors.append(
+                f"jsonrpsee-rpc-logger: {rel}:{rpc_logger_lines[0]}: "
+                f"found {len(rpc_logger_lines)} `.rpc_logger(` call(s) "
+                f"(ratchet: {max_rpc_logger}); `rpc_logger` serializes full RPC "
+                "bodies even with tracing disabled"
+            )
+
+        # Rule 5: Unbounded `.into_body().collect()` in HTTP helpers
+        body_collect_matches = list(UNBOUNDED_BODY_COLLECT_RE.finditer(prod_code))
+        max_body_collect = UNBOUNDED_HTTP_BODY_MAX_CALLS.get(rel, 0)
+        if len(body_collect_matches) > max_body_collect:
+            first_offset = body_collect_matches[0].start()
+            prod_idx = prod_code[:first_offset].count("\n")
+            line_no = prod[prod_idx][0] if prod_idx < len(prod) else 1
+            errors.append(
+                f"unbounded-http-body: {rel}:{line_no}: "
+                f"found {len(body_collect_matches)} unbounded `.into_body().collect()` "
+                f"call(s) (ratchet: {max_body_collect}); wrap the body in "
+                "`http_body_util::Limited::new` before collecting"
+            )
 
     return errors
 

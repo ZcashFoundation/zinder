@@ -221,6 +221,15 @@ async fn execute_wallet(
     readiness: Readiness,
     handle_signals: bool,
 ) -> Result<(), LightwalletdConfigError> {
+    if lightwalletd_config.storage_engine == zinder_runtime::StorageEngine::Postgres {
+        return Box::pin(postgres_serving::run_postgres_wallet(
+            lightwalletd_config,
+            runtime,
+            readiness,
+            handle_signals,
+        ))
+        .await;
+    }
     let Some(wallet_primary_path) = lightwalletd_config.wallet_primary_path.clone() else {
         return Err(LightwalletdConfigError::Config(
             zinder_runtime::ConfigError::invalid("wallet serving requires wallet.path"),
@@ -657,7 +666,7 @@ async fn execute_light_wallet(
 
 /// Builds the broadcast endpoints from `[node]` and `[node_fallbacks.N]`
 /// without contacting any node, or `None` when no node is configured.
-fn build_node_broadcast(
+pub(super) fn build_node_broadcast(
     node_target: Option<&NodeTarget>,
     node_fallbacks: &[NodeTarget],
 ) -> Result<Option<OrderedBroadcaster<ZebraJsonRpcSource>>, LightwalletdConfigError> {

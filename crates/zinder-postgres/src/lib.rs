@@ -41,10 +41,12 @@ pub use mempool::{
     PostgresMempoolReaderConfig, PostgresMempoolSnapshotPage, PostgresMempoolTransactionLookup,
 };
 pub use reader::{
-    LocatedMinedTransaction, PostgresCanonicalReader, PostgresCanonicalSnapshot,
-    PostgresReaderConfig, PostgresWriterFenceStatus, PostgresWriterUpgradePark, PreparedTreeState,
+    DEFAULT_PIN_VALIDATION_COALESCE_WINDOW, LocatedMinedTransaction, PinCheckPolicy,
+    PostgresCanonicalReader, PostgresCanonicalSnapshot, PostgresReaderConfig,
+    PostgresWriterFenceStatus, PostgresWriterUpgradePark, PreparedTreeState,
     PreparedTreeStateReplay, probe_ready_store, probe_ready_store_summary,
 };
+pub use reader_segments::DEFAULT_SETTLED_RANGE_CACHE_BYTES;
 pub use reorg_halt::PostgresWriterReorgHalt;
 pub use schema::{
     CANONICAL_SCHEMA_FORMAT_VERSION, CANONICAL_SCHEMA_FORMAT_VERSION_U16,
@@ -56,9 +58,13 @@ pub use schema_upgrade::{
     wallet_schema_support,
 };
 
-/// Checks the canonical inventory inside a transaction the caller holds,
-/// after its admission and before its first versioned read.
-pub(crate) use schema::verify_required_tables_present_in_txn;
+/// Checks the canonical inventory and split catalog layout inside a
+/// transaction the caller holds, or on a pool, after admission and before the
+/// first versioned read or write.
+pub(crate) use schema::{
+    verify_canonical_layout_in_txn, verify_canonical_layout_with_pool,
+    verify_required_tables_present_in_txn,
+};
 
 // ADR-0028 decision 6 requires reviewing both versions when shared records
 // change. An engine-specific table can advance just one version.

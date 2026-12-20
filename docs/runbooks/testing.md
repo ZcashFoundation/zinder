@@ -1124,20 +1124,31 @@ RUSTFLAGS='--cfg zinder_migration_rehearsal' CARGO_TARGET_DIR=target/rehearsal \
 ### Stored-format gate
 
 `formats.lock` pins the SHA-256 digest of every v1 stored-format vector under
-`crates/zinder-testkit/tests/fixtures/v1/`. Run the lock verifier and its
-self-test locally:
+`crates/zinder-testkit/tests/fixtures/v1/`, keeping PostgreSQL canonical
+fixtures (`postgres`) separate from PostgreSQL wallet projection fixtures
+(`postgres-wallet`). Run the lock verifier and its self-test locally:
 
 ```bash
 python3 scripts/test-check-formats.py
 python3 scripts/check-formats.py --base origin/main
 ```
 
-Any change to a pinned vector fails until its format version increments by 1
-alongside the preserved previous version, plus a forward migration step (for
-`canonical` and `postgres`), a `projection-rebuild` release fragment naming the
-projection (for `wallet`, `views`, and `view:*`), or `"upgrade": "rebuild"` in
-`formats.lock` (for exported artifacts). `.github/workflows/format-gate.yml`
-runs the Python checks, golden tests, version-skipping upgrade chains, and
+While the workspace version is `0.x` on both base and head with no `v1*` Git
+tag (before `1.0.0-beta.0`), `v1` baselines may be finalized in place without
+bumping to `v2`: changing `canonical`, `postgres`, `store-headers`,
+`state-bundle`, `recovery-archive`, or `edge-snapshot` requires a
+`canonical-rebuild` release fragment, and changing `wallet`, `postgres-wallet`,
+`views`, or `view:*` requires a `projection-rebuild` fragment naming the
+projection.
+
+Once `1.x` preparation begins or any `v1*` tag exists, the `v1` baseline
+freezes permanently. Any change to a pinned vector then fails until its format
+version increments by 1 alongside the preserved previous version, plus a
+forward migration step (for `canonical` and `postgres`), a `projection-rebuild`
+release fragment naming the projection (for `wallet`, `postgres-wallet`,
+`views`, and `view:*`), or `"upgrade": "rebuild"` in `formats.lock` (for
+exported artifacts). `.github/workflows/format-gate.yml` runs the Python
+checks, golden tests, version-skipping upgrade chains, and
 `--cfg zinder_migration_rehearsal` upgrade tests.
 
 ### Reorg sweep

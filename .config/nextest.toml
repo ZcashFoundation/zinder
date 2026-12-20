@@ -135,6 +135,13 @@ slow-timeout = { period = "60s", terminate-after = 2 }
 filter = "package(=zinder-explorer-views) & test(=integration::canonical_block_context::transaction_fee_rows_match_after_sealing_and_rebuilding)"
 slow-timeout = { period = "60s", terminate-after = 2 }
 
+[[profile.default.overrides]]
+# These cross-engine parity tests seal >128 MiB dense chains on both RocksDB
+# and PostgreSQL for RawBlobRetention::None and RawBlobRetention::All. Under
+# debug builds on 4-vCPU CI shards, they can exceed the 20s default kill window.
+filter = "package(=zinder-postgres) & test(/^segment_sealer::tests::cross_engine_sealing_matches_on_dense_/)"
+slow-timeout = { period = "30s", terminate-after = 3 }
+
 [[profile.ci.overrides]]
 # These qualification tests pass 100,000 UTXOs through JSON-RPC to exercise
 # the node's actual page limit. The cutoff proof can read a full page more

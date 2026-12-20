@@ -977,6 +977,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "Unit test verifies a fixed 15-byte legacy zstd frame fixture."
+    )]
     fn zstd_rejects_legacy_frames() -> eyre::Result<()> {
         // A v0.7 single-segment frame with one raw block and an end block.
         let legacy = [

@@ -106,6 +106,9 @@ fn map_catalog_error(error: SegmentCatalogError) -> SettledSegmentsError {
         | SegmentCatalogError::Authentication(reason) => {
             SettledSegmentsError::InvalidFormat(reason)
         }
+        err @ SegmentCatalogError::UnsupportedBinaryVersion { .. } => {
+            SettledSegmentsError::InvalidFormat(err.to_string())
+        }
     }
 }
 

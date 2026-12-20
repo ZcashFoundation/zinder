@@ -51,7 +51,7 @@ pub const RAW_BLOCK_SEGMENT_EXT: &str = "zsblkb01";
 /// Schema revision emitted in portable [`SegmentCatalog`] manifests.
 pub const SEGMENT_CATALOG_SCHEMA_VERSION: u32 = 1;
 /// Binary encoding format tag for [`SegmentCatalog::to_binary_vec`].
-pub const SEGMENT_CATALOG_BINARY_FORMAT_VERSION: u16 = 1;
+pub const SEGMENT_CATALOG_BINARY_FORMAT_VERSION: u16 = 2;
 /// Format identifier emitted in JSON [`SegmentCatalog`] manifests.
 pub const SEGMENT_CATALOG_JSON_FORMAT: &str = "zinder.segment-catalog.v1";
 
@@ -67,6 +67,14 @@ pub enum SegmentCatalogError {
     /// Invalid binary or JSON structure, unsupported tag, or range overflow.
     #[error("invalid segment catalog format: {0}")]
     InvalidFormat(String),
+    /// Binary catalog format version is not supported by this build.
+    #[error("unsupported binary catalog format version {found} (expected {expected})")]
+    UnsupportedBinaryVersion {
+        /// Binary format version decoded from the payload header.
+        found: u16,
+        /// Binary format version required by this build.
+        expected: u16,
+    },
     /// Non-contiguous heights, mismatched network/parent hashes, or invalid checkpoint.
     #[error("segment catalog linkage error: {0}")]
     ChainLinkage(String),

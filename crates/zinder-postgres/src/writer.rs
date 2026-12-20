@@ -1261,9 +1261,8 @@ impl PostgresCanonicalWriter {
         network: Network,
     ) -> Result<(), PostgresStoreError> {
         let pool = PostgresClientPool::new_async(pool_config.clone()).await?;
-        canonical_admission::admit_writer(&pool, network)
-            .await
-            .map(drop)
+        let _ = canonical_admission::admit_writer(&pool, network).await?;
+        crate::verify_canonical_layout_with_pool(&pool).await
     }
 
     /// Opens an already READY PostgreSQL canonical store as its fenced active writer.

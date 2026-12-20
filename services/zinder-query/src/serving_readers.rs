@@ -329,6 +329,22 @@ pub trait CanonicalReader: Send + Sync + 'static {
         max_bytes: usize,
     ) -> Result<Vec<CompactBlock>, StorageReadError>;
 
+    /// Reads compact blocks like [`Self::compact_blocks_in_range_up_to`] for an
+    /// unpinned read against the reader's current published snapshot.
+    ///
+    /// Backends whose historical settled segments are immutable may skip
+    /// per-chunk tip-pin SQL checks when `range` lies completely within settled
+    /// historical segments.
+    async fn compact_blocks_in_range_up_to_current(
+        &self,
+        range: BlockHeightRange,
+        order: HeightOrder,
+        max_bytes: usize,
+    ) -> Result<Vec<CompactBlock>, StorageReadError> {
+        self.compact_blocks_in_range_up_to(range, order, max_bytes)
+            .await
+    }
+
     /// Reads encoded compact-block wire payloads or pre-batched frames directly from canonical
     /// `ZSHRNG01` settled segments and `live_tail_block` up to `request.max_bytes`, keeping at
     /// least one block.
@@ -341,6 +357,18 @@ pub trait CanonicalReader: Send + Sync + 'static {
         _cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Option<EncodedCompactBlockRange>, StorageReadError> {
         Ok(None)
+    }
+
+    /// Reads encoded compact-block payloads like
+    /// [`Self::encoded_compact_block_range_up_to`] for an unpinned read against
+    /// the reader's current published snapshot.
+    async fn encoded_compact_block_range_up_to_current(
+        &self,
+        request: EncodedCompactBlockRangeRequest,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Option<EncodedCompactBlockRange>, StorageReadError> {
+        self.encoded_compact_block_range_up_to(request, cancel)
+            .await
     }
 
     /// Synchronously serves `request` from an in-memory live-tail frame cache

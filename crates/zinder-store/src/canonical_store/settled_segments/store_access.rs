@@ -145,7 +145,7 @@ pub(in crate::canonical_store) fn read_unlinked_settled_raw_block_entries(
             reason: "settled_raw_block_segment_index column family is absent".to_owned(),
         })?;
     let mut entries = Vec::new();
-    for row in db.iterator_cf(&family, IteratorMode::Start) {
+    for row in db.iterator_cf_opt(&family, uncached_read_options(), IteratorMode::Start) {
         let (key, encoded) = row.map_err(|source| CanonicalStoreError::RocksDbOperation {
             operation: "settled raw block segment index scan",
             source,
@@ -169,7 +169,7 @@ pub(in crate::canonical_store) fn read_settled_raw_block_entries_after(
         .ok_or_else(|| CanonicalStoreError::SettledSegment {
             reason: "settled_raw_block_segment_index column family is absent".to_owned(),
         })?;
-    let mut rows = db.iterator_cf(&family, IteratorMode::Start);
+    let mut rows = db.iterator_cf_opt(&family, uncached_read_options(), IteratorMode::Start);
     for held_entry in held {
         let Some(Ok((key, encoded))) = rows.next() else {
             return Ok(None);
@@ -208,7 +208,11 @@ pub(in crate::canonical_store) fn find_settled_raw_block_segment_for_height(
             reason: "settled_raw_block_segment_index column family is absent".to_owned(),
         })?;
     let start_key = encode_height_key_ascending(height);
-    let mut rows = db.iterator_cf(&family, IteratorMode::From(&start_key, Direction::Reverse));
+    let mut rows = db.iterator_cf_opt(
+        &family,
+        cached_read_options(),
+        IteratorMode::From(&start_key, Direction::Reverse),
+    );
     let Some(row) = rows.next() else {
         return Ok(None);
     };
