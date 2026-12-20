@@ -10,6 +10,7 @@ use std::{
     },
 };
 
+use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use zinder_core::{BlockHash, BlockHeight, BlockHeightRange, BlockId};
 use zinder_proto::compat::lightwalletd::{EncodedBlock, EncodedBlockBatcher};
@@ -125,6 +126,20 @@ impl SettledShieldedSegmentIndex {
     /// Returns [`SettledShieldedSegmentError::PayloadIntegrity`] if invalid.
     pub fn first_previous_block_hash(&self) -> Result<BlockHash, SettledShieldedSegmentError> {
         self.inner.first_previous_block_hash().map_err(Into::into)
+    }
+
+    /// Returns the cached `(BlockId, previous_block_hash)` pair when `height`
+    /// is the segment's first or last block, avoiding on-disk index reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledShieldedSegmentError`] if `height` is out of bounds or
+    /// previously failed validation.
+    pub fn cached_endpoint_link(
+        &self,
+        height: BlockHeight,
+    ) -> Result<Option<ShieldedBlockLink>, SettledShieldedSegmentError> {
+        self.inner.cached_endpoint_link(height).map_err(Into::into)
     }
 
     /// Returns the uncompressed canonical byte budget recorded in memory for `height`.
@@ -542,10 +557,8 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
         &self,
         height: BlockHeight,
     ) -> Result<(BlockId, BlockHash), SettledShieldedSegmentError> {
-        if height == self.index.identity().start_height {
-            let block_hash = self.block_hash_at(height)?;
-            let previous_block_hash = self.first_previous_block_hash()?;
-            return Ok((BlockId::new(height, block_hash), previous_block_hash));
+        if let Some(link) = self.index.cached_endpoint_link(height)? {
+            return Ok(link);
         }
         let prev_height = BlockHeight::new(height.value().saturating_sub(1));
         let hashes = self.block_hashes_coalesced(&[prev_height, height])?;
@@ -560,9 +573,11 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
     }
 
     /// Returns the authenticated `(BlockId, previous_block_hash)` pairs for both
-    /// `low` and `high` (`low <= high`), deduplicating shared index pages in
-    /// portable mode and coalescing adjacent index entries in externally
-    /// authenticated mode without spanning gaps between distant endpoints.
+    /// `low` and `high` (`low <= high`), serving segment endpoints from memory,
+    /// deduplicating shared index pages in portable mode, and coalescing
+    /// adjacent index entries in externally authenticated mode without
+    /// spanning gaps between distant endpoints.
+    #[cfg(test)]
     pub(crate) fn block_link_pair(
         &self,
         low: BlockHeight,
@@ -576,6 +591,15 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
         if low == high {
             let link = self.block_link_at(low)?;
             return Ok((link, link));
+        }
+        match (
+            self.index.cached_endpoint_link(low)?,
+            self.index.cached_endpoint_link(high)?,
+        ) {
+            (Some(low_link), Some(high_link)) => return Ok((low_link, high_link)),
+            (Some(low_link), None) => return Ok((low_link, self.block_link_at(high)?)),
+            (None, Some(high_link)) => return Ok((self.block_link_at(low)?, high_link)),
+            (None, None) => {}
         }
         let start_height = self.index.identity().start_height;
         let need_low_prev = low > start_height;
@@ -926,6 +950,66 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
         self.collect_blocks_for_plan(&plan.plan, plan.kept_blocks, execution, scratch)
     }
 
+    /// Reads encoded wire blocks for a precomputed `plan` and extracts the
+    /// authenticated `(low_link, high_link)` boundary pairs from cached segment
+    /// endpoints or the already-fetched slab bytes without extra index `pread`s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledShieldedSegmentError`] on I/O, integrity, or cancellation.
+    pub(crate) fn read_bounded_projected_blocks_for_plan_with_links(
+        &self,
+        plan: &BoundedShieldedRangePlan,
+        execution: ShieldedPlanExecution<'_>,
+        scratch: &mut ShieldedReadScratch,
+    ) -> Result<
+        (Vec<EncodedBlock>, (ShieldedBlockLink, ShieldedBlockLink)),
+        SettledShieldedSegmentError,
+    > {
+        let mut tracker = BoundaryLinkTracker::new(&self.index, plan)?;
+        let mut accumulator = ShieldedBlocksAccumulator::with_capacity(plan.kept_blocks);
+        self.walk_plan_steps(
+            &plan.plan,
+            execution.order,
+            execution.cancel,
+            |step, verified_index, slab| {
+                let (shared_slab, backing_bytes) = slab.map_or_else(
+                    || (None, 0),
+                    |vec| {
+                        let capacity = vec.capacity();
+                        (Some(Bytes::from(vec)), capacity)
+                    },
+                );
+                self.index
+                    .as_portable()
+                    .verify_and_decode_shared_slab_into_blocks(
+                        ShieldedSlabDecodeRequest {
+                            step,
+                            fetched: ShieldedFetchedSlab::from_shared(
+                                shared_slab.clone(),
+                                verified_index,
+                            ),
+                            selection: execution.selection,
+                            order: execution.order,
+                        },
+                        backing_bytes,
+                        scratch,
+                        &mut accumulator,
+                    )?;
+                tracker.observe_verified_step(
+                    &self.index,
+                    step,
+                    shared_slab.as_deref(),
+                    verified_index,
+                )?;
+                Ok(())
+            },
+        )?;
+        let blocks = accumulator.finish()?;
+        let links = tracker.finish()?;
+        Ok((blocks, links))
+    }
+
     /// Appends projected wire frames for a precomputed `plan` directly into
     /// `batcher`, polling cooperative cancellation between read steps.
     ///
@@ -940,6 +1024,62 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
         batcher: &mut EncodedBlockBatcher,
     ) -> Result<(), SettledShieldedSegmentError> {
         self.stream_plan_into_batcher(&plan.plan, execution, scratch, batcher)
+    }
+
+    /// Appends projected wire frames for a precomputed `plan` directly into
+    /// `batcher` and extracts the authenticated `(low_link, high_link)`
+    /// boundary pairs from cached segment endpoints or the already-fetched slab
+    /// bytes without extra index `pread`s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledShieldedSegmentError`] on I/O, integrity, or cancellation.
+    pub(crate) fn append_bounded_projected_frames_for_plan_with_links(
+        &self,
+        plan: &BoundedShieldedRangePlan,
+        execution: ShieldedPlanExecution<'_>,
+        scratch: &mut ShieldedReadScratch,
+        batcher: &mut EncodedBlockBatcher,
+    ) -> Result<(ShieldedBlockLink, ShieldedBlockLink), SettledShieldedSegmentError> {
+        let mut tracker = BoundaryLinkTracker::new(&self.index, plan)?;
+        self.walk_plan_steps(
+            &plan.plan,
+            execution.order,
+            execution.cancel,
+            |step, verified_index, slab| {
+                let (shared_slab, backing_bytes) = slab.map_or_else(
+                    || (None, 0),
+                    |vec| {
+                        let capacity = vec.capacity();
+                        (Some(Bytes::from(vec)), capacity)
+                    },
+                );
+                self.index
+                    .as_portable()
+                    .verify_and_decode_shared_slab_into_batcher(
+                        ShieldedSlabDecodeRequest {
+                            step,
+                            fetched: ShieldedFetchedSlab::from_shared(
+                                shared_slab.clone(),
+                                verified_index,
+                            ),
+                            selection: execution.selection,
+                            order: execution.order,
+                        },
+                        backing_bytes,
+                        scratch,
+                        batcher,
+                    )?;
+                tracker.observe_verified_step(
+                    &self.index,
+                    step,
+                    shared_slab.as_deref(),
+                    verified_index,
+                )?;
+                Ok(())
+            },
+        )?;
+        tracker.finish()
     }
 
     fn collect_blocks_for_plan(
@@ -1122,4 +1262,121 @@ const fn container_open_flags(
     SegmentContainerOpenFlags {
         require_fs_verity: options.require_fs_verity,
     }
+}
+
+struct BoundaryLinkTracker {
+    low_row: usize,
+    high_row: usize,
+    low_link: Option<ShieldedBlockLink>,
+    high_link: Option<ShieldedBlockLink>,
+}
+
+impl BoundaryLinkTracker {
+    fn new(
+        index: &SettledShieldedSegmentIndex,
+        plan: &BoundedShieldedRangePlan,
+    ) -> Result<Self, SettledShieldedSegmentError> {
+        let start = index.identity().start_height.value();
+        let low_row = usize::try_from(plan.lowest_height.value().checked_sub(start).ok_or_else(
+            || {
+                SettledShieldedSegmentError::InvalidFormat(
+                    "bounded plan lowest height precedes segment start".to_owned(),
+                )
+            },
+        )?)
+        .map_err(|_| {
+            SettledShieldedSegmentError::InvalidFormat("boundary row index overflow".to_owned())
+        })?;
+        let high_row = usize::try_from(plan.highest_height.value().checked_sub(start).ok_or_else(
+            || {
+                SettledShieldedSegmentError::InvalidFormat(
+                    "bounded plan highest height precedes segment start".to_owned(),
+                )
+            },
+        )?)
+        .map_err(|_| {
+            SettledShieldedSegmentError::InvalidFormat("boundary row index overflow".to_owned())
+        })?;
+        let low_link = index.cached_endpoint_link(plan.lowest_height)?;
+        let high_link = if plan.highest_height == plan.lowest_height {
+            low_link
+        } else {
+            index.cached_endpoint_link(plan.highest_height)?
+        };
+        Ok(Self {
+            low_row,
+            high_row,
+            low_link,
+            high_link,
+        })
+    }
+
+    fn observe_verified_step(
+        &mut self,
+        index: &SettledShieldedSegmentIndex,
+        step: &ShieldedReadStep,
+        slab_bytes: Option<&[u8]>,
+        verified_index: Option<VerifiedShieldedIndexSlice<'_>>,
+    ) -> Result<(), SettledShieldedSegmentError> {
+        if self.low_link.is_none() && step.row_range().contains(&self.low_row) {
+            self.low_link = Some(extract_step_row_link(
+                index,
+                step,
+                self.low_row,
+                slab_bytes,
+                verified_index,
+            )?);
+            if self.high_row == self.low_row {
+                self.high_link = self.low_link;
+            }
+        }
+        if self.high_link.is_none() && step.row_range().contains(&self.high_row) {
+            self.high_link = Some(extract_step_row_link(
+                index,
+                step,
+                self.high_row,
+                slab_bytes,
+                verified_index,
+            )?);
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(ShieldedBlockLink, ShieldedBlockLink), SettledShieldedSegmentError> {
+        let low = self.low_link.ok_or_else(|| {
+            SettledShieldedSegmentError::InvalidFormat(
+                "missing low boundary link after executing shielded range plan".to_owned(),
+            )
+        })?;
+        let high = self.high_link.ok_or_else(|| {
+            SettledShieldedSegmentError::InvalidFormat(
+                "missing high boundary link after executing shielded range plan".to_owned(),
+            )
+        })?;
+        Ok((low, high))
+    }
+}
+
+fn extract_step_row_link(
+    index: &SettledShieldedSegmentIndex,
+    step: &ShieldedReadStep,
+    row_idx: usize,
+    slab_bytes: Option<&[u8]>,
+    verified_index: Option<VerifiedShieldedIndexSlice<'_>>,
+) -> Result<ShieldedBlockLink, SettledShieldedSegmentError> {
+    if let Some(bytes) = slab_bytes {
+        return index
+            .as_portable()
+            .extract_block_link_from_slab_step(step, row_idx, bytes)
+            .map_err(Into::into);
+    }
+    let verified = verified_index.ok_or_else(|| {
+        SettledShieldedSegmentError::InvalidFormat(
+            "missing verified index for synthesized boundary link".to_owned(),
+        )
+    })?;
+    index
+        .as_portable()
+        .extract_block_link_from_verified_index(row_idx, verified)
+        .map_err(Into::into)
 }

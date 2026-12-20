@@ -3,8 +3,11 @@
 use std::{ops::Range, sync::Arc, time::Duration};
 
 use bytes::Bytes;
+use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
 use sha2::{Digest, Sha256};
-use zinder_core::{BlockHash, BlockHeight, BlockHeightRange, wire::decode_internal_block_hash};
+use zinder_core::{
+    BlockHash, BlockHeight, BlockHeightRange, BlockId, wire::decode_internal_block_hash,
+};
 use zinder_proto::compat::lightwalletd::{EncodedBlock, EncodedBlockBatcher};
 
 use crate::{ByteRange, HeightOrder, IndexPageIntegrity};
@@ -360,7 +363,11 @@ pub struct SettledShieldedSegmentIndex {
     slab_offset: u64,
     slab_len: u32,
     index_offset: u64,
+    // Segment endpoint hashes (128 B/segment, ~112 KiB across 877 Mainnet segments).
     first_prev_hash_wire: [u8; 32],
+    first_block_hash_wire: [u8; 32],
+    last_prev_hash_wire: [u8; 32],
+    last_block_hash_wire: [u8; 32],
     rows: Box<[CompactShieldedRow]>,
     index_page_digests: Option<Box<[[u8; 32]]>>,
     frame_check_timer: Option<Arc<dyn ShieldedFrameCheckTimer>>,
@@ -444,7 +451,7 @@ impl SettledShieldedSegmentIndex {
         }
         verify_index_digest(header_bytes, raw_index, trailer, &expected.index_sha256)?;
         let slab_len = header.slab_len()?;
-        let rows = decode_and_validate_rows(raw_index, slab_len, &header)?;
+        let decoded = decode_and_validate_rows(raw_index, slab_len, &header)?;
         let index_page_digests = matches!(integrity, IndexPageIntegrity::PortablePageDigests)
             .then(|| compute_index_page_digests(raw_index));
         Ok(Self {
@@ -457,7 +464,10 @@ impl SettledShieldedSegmentIndex {
             slab_len,
             index_offset: header.index_offset,
             first_prev_hash_wire: header.first_prev_hash_wire,
-            rows,
+            first_block_hash_wire: decoded.first_block_hash_wire,
+            last_prev_hash_wire: decoded.last_prev_hash_wire,
+            last_block_hash_wire: header.last_block_hash_wire,
+            rows: decoded.rows,
             index_page_digests,
             frame_check_timer: None,
         })
@@ -567,6 +577,114 @@ impl SettledShieldedSegmentIndex {
     /// header hash is not a valid internal block hash.
     pub fn first_previous_block_hash(&self) -> Result<BlockHash, SettledShieldedSegmentError> {
         decode_wire_hash(&self.first_prev_hash_wire, "first_prev_hash")
+    }
+
+    /// Returns the cached `(BlockId, previous_block_hash)` pair when `height`
+    /// is the first or last block of this segment, avoiding on-disk index reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledShieldedSegmentError`] if `height` is out of range,
+    /// its row previously failed validation, or a stored hash is non-canonical.
+    pub fn cached_endpoint_link(
+        &self,
+        height: BlockHeight,
+    ) -> Result<Option<(BlockId, BlockHash)>, SettledShieldedSegmentError> {
+        let range = self.resolve_index_range(BlockHeightRange::inclusive(height, height))?;
+        let row_idx = range.start;
+        if self.rows[row_idx].validation_state() == VALIDATION_INVALID {
+            return Err(SettledShieldedSegmentError::PayloadIntegrity(
+                "shielded segment frame previously failed validation".to_owned(),
+            ));
+        }
+        if row_idx == 0 {
+            let block_hash = decode_wire_hash(&self.first_block_hash_wire, "first_block_hash")?;
+            let prev_hash = decode_wire_hash(&self.first_prev_hash_wire, "first_prev_hash")?;
+            return Ok(Some((BlockId::new(height, block_hash), prev_hash)));
+        }
+        if row_idx + 1 == self.rows.len() {
+            let block_hash = decode_wire_hash(&self.last_block_hash_wire, "last_block_hash")?;
+            let prev_hash = decode_wire_hash(&self.last_prev_hash_wire, "last_prev_hash")?;
+            return Ok(Some((BlockId::new(height, block_hash), prev_hash)));
+        }
+        Ok(None)
+    }
+
+    /// Extracts `(BlockId, previous_block_hash)` for `row_idx` directly from
+    /// an already-fetched and verified `Slab 0` buffer for `step`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledShieldedSegmentError`] if `row_idx` is outside `step`,
+    /// its row is invalid, or the wire frame lacks canonical hash fields.
+    pub fn extract_block_link_from_slab_step(
+        &self,
+        step: &ShieldedReadStep,
+        row_idx: usize,
+        slab_bytes: &[u8],
+    ) -> Result<(BlockId, BlockHash), SettledShieldedSegmentError> {
+        if step.segment_sha256 != self.identity.sha256 || !step.row_range.contains(&row_idx) {
+            return Err(SettledShieldedSegmentError::InvalidFormat(
+                "row index is outside shielded read step".to_owned(),
+            ));
+        }
+        if self.rows[row_idx].validation_state() == VALIDATION_INVALID {
+            return Err(SettledShieldedSegmentError::PayloadIntegrity(
+                "shielded segment frame previously failed validation".to_owned(),
+            ));
+        }
+        let first_rel = self.rows[step.row_range.start].slab_rel_offset;
+        let (rel, frame_len) = frame_span(&self.rows, self.slab_len, row_idx)?;
+        let (local_start, local_end) = frame_bounds(rel, first_rel, frame_len)?;
+        let payload = slab_bytes
+            .get(local_start + FRAME_PREFIX_LEN..local_end)
+            .ok_or_else(|| {
+                SettledShieldedSegmentError::InvalidFormat(
+                    "slab frame bounds exceed slice".to_owned(),
+                )
+            })?;
+        extract_block_link_from_wire(self.height_at(row_idx)?, payload)
+    }
+
+    /// Extracts `(BlockId, previous_block_hash)` for `row_idx` from a
+    /// previously authenticated index slice (for synthesized empty steps).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledShieldedSegmentError`] if `verified_index` belongs to
+    /// another segment, `row_idx` is out of range or invalid, or a hash fails
+    /// canonical decoding.
+    pub fn extract_block_link_from_verified_index(
+        &self,
+        row_idx: usize,
+        verified_index: VerifiedShieldedIndexSlice<'_>,
+    ) -> Result<(BlockId, BlockHash), SettledShieldedSegmentError> {
+        if verified_index.segment_sha256 != self.identity.sha256 {
+            return Err(SettledShieldedSegmentError::InvalidFormat(
+                "verified shielded index slice belongs to a different segment".to_owned(),
+            ));
+        }
+        let Some(row) = self.rows.get(row_idx) else {
+            return Err(SettledShieldedSegmentError::InvalidFormat(
+                "row index out of bounds".to_owned(),
+            ));
+        };
+        if row.validation_state() == VALIDATION_INVALID {
+            return Err(SettledShieldedSegmentError::PayloadIntegrity(
+                "shielded segment frame previously failed validation".to_owned(),
+            ));
+        }
+        let block_hash = decode_wire_hash(&verified_index.block_hash_wire(row_idx)?, "block_hash")?;
+        let prev_hash_wire = if row_idx == 0 {
+            self.first_prev_hash_wire
+        } else {
+            verified_index.block_hash_wire(row_idx - 1)?
+        };
+        let prev_hash = decode_wire_hash(&prev_hash_wire, "prev_hash")?;
+        Ok((
+            BlockId::new(self.height_at(row_idx)?, block_hash),
+            prev_hash,
+        ))
     }
 
     /// Returns the heap bytes retained by compact in-memory row tables alone.
@@ -1252,8 +1370,8 @@ impl SettledShieldedSegmentIndex {
     }
 
     /// Verifies and streams one sans-I/O [`ShieldedReadStep`] into `batcher`
-    /// (`8 KiB` opening / `32 KiB` subsequent batches, zero-copy for isolated
-    /// large passthrough blocks).
+    /// (`8 KiB` opening / `32 KiB` subsequent batches, zero-copy for ascending
+    /// passthrough slabs and isolated large passthrough blocks).
     ///
     /// # Errors
     ///
@@ -1265,13 +1383,47 @@ impl SettledShieldedSegmentIndex {
         scratch: &mut ShieldedReadScratch,
         batcher: &mut EncodedBlockBatcher,
     ) -> Result<(), SettledShieldedSegmentError> {
+        let backing_bytes = request.fetched.slab_bytes.as_ref().map_or(0, Vec::capacity);
+        self.verify_and_decode_shared_slab_into_batcher(
+            ShieldedSlabDecodeRequest {
+                step: request.step,
+                fetched: ShieldedFetchedSlab::from_shared(
+                    request.fetched.slab_bytes.map(Bytes::from),
+                    request.fetched.verified_index,
+                ),
+                selection: request.selection,
+                order: request.order,
+            },
+            backing_bytes,
+            scratch,
+            batcher,
+        )
+    }
+
+    /// Verifies and streams a slab backed by shared [`Bytes`] into `batcher`
+    /// without copying it. Pass the full backing allocation size in
+    /// `backing_bytes` for [`BoundedChunkRetention`] accounting.
+    ///
+    /// [`BoundedChunkRetention`]: zinder_proto::compat::lightwalletd::BoundedChunkRetention
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledShieldedSegmentError`] on slice mismatch, integrity
+    /// error, or malformed protobuf framing, latching sticky `VALIDATION_INVALID`.
+    pub fn verify_and_decode_shared_slab_into_batcher(
+        &self,
+        request: ShieldedSlabDecodeRequest<'_, Bytes>,
+        backing_bytes: usize,
+        scratch: &mut ShieldedReadScratch,
+        batcher: &mut EncodedBlockBatcher,
+    ) -> Result<(), SettledShieldedSegmentError> {
         let mut sink = StepOutputSink::Batcher(batcher);
         let params = StepEmitParams {
             step: request.step,
-            slab: request.fetched.slab_bytes.map(|bytes| {
-                let capacity = bytes.capacity();
-                (Bytes::from(bytes), capacity)
-            }),
+            slab: request
+                .fetched
+                .slab_bytes
+                .map(|bytes| (bytes, backing_bytes)),
             verified_index: request.fetched.verified_index,
             selection: request.selection,
             order: request.order,
@@ -1672,11 +1824,17 @@ fn compute_index_page_digests(raw_index: &[u8]) -> Box<[[u8; 32]]> {
         .into_boxed_slice()
 }
 
+struct DecodedSegmentRows {
+    rows: Box<[CompactShieldedRow]>,
+    first_block_hash_wire: [u8; 32],
+    last_prev_hash_wire: [u8; 32],
+}
+
 fn decode_and_validate_rows(
     raw_index: &[u8],
     slab_len: u32,
     header: &ShieldedSegmentHeader,
-) -> Result<Box<[CompactShieldedRow]>, SettledShieldedSegmentError> {
+) -> Result<DecodedSegmentRows, SettledShieldedSegmentError> {
     let (raw_entries, rem) = raw_index.as_chunks::<ROW_INDEX_ENTRY_LEN>();
     if !rem.is_empty() || raw_entries.is_empty() {
         return Err(SettledShieldedSegmentError::InvalidFormat(
@@ -1687,8 +1845,18 @@ fn decode_and_validate_rows(
     for fixed in raw_entries {
         entries.push(DecodedRowIndexEntry::decode(fixed)?);
     }
+    let first_block_hash_wire = entries[0].block_hash_wire;
+    let last_prev_hash_wire = if entries.len() == 1 {
+        header.first_prev_hash_wire
+    } else {
+        entries[entries.len() - 2].block_hash_wire
+    };
     let compact = validate_entries(&entries, slab_len, header)?;
-    Ok(compact.into_boxed_slice())
+    Ok(DecodedSegmentRows {
+        rows: compact.into_boxed_slice(),
+        first_block_hash_wire,
+        last_prev_hash_wire,
+    })
 }
 
 struct EmitBuffers<'s, 'b> {
@@ -1770,6 +1938,18 @@ fn emit_verified_slab_rows(
             return emit_zero_copy_isolated_row(slab_bytes, alloc_len, buffers.sink);
         }
     }
+    if buffers.order == HeightOrder::Ascending
+        && let StepOutputSink::Batcher(batcher) = buffers.sink
+        && emit_ascending_passthrough_slab_into_batcher(
+            index,
+            step,
+            (&slab_bytes, alloc_len),
+            selection,
+            batcher,
+        )?
+    {
+        return Ok(());
+    }
     let first_rel = index.rows[step.row_range.start].slab_rel_offset;
     let mut emit_row = |row_idx: usize| -> Result<(), SettledShieldedSegmentError> {
         let (rel, frame_len) = frame_span(&index.rows, index.slab_len, row_idx)?;
@@ -1800,6 +1980,218 @@ fn emit_verified_slab_rows(
         }
     }
     Ok(())
+}
+
+fn max_payload_len_in_rows(
+    index: &SettledShieldedSegmentIndex,
+    rows: Range<usize>,
+) -> Result<usize, SettledShieldedSegmentError> {
+    let mut max_payload_len = 0_usize;
+    for row_idx in rows {
+        let (_, frame_len) = frame_span(&index.rows, index.slab_len, row_idx)?;
+        let payload_len = usize::try_from(frame_len - FRAME_PREFIX_U32).map_err(|_| {
+            SettledShieldedSegmentError::InvalidFormat(
+                "frame payload length exceeds usize".to_owned(),
+            )
+        })?;
+        max_payload_len = max_payload_len.max(payload_len);
+    }
+    Ok(max_payload_len)
+}
+
+fn push_preframed_slab_slice(
+    batcher: &mut EncodedBlockBatcher,
+    bytes: Bytes,
+    alloc_len: usize,
+    max_payload_len: usize,
+) -> Result<(), SettledShieldedSegmentError> {
+    batcher
+        .push_preframed_batch(bytes, alloc_len, max_payload_len)
+        .map_err(|_| {
+            SettledShieldedSegmentError::InvalidFormat(
+                "shielded slab slice is not a valid preframed gRPC batch".to_owned(),
+            )
+        })
+}
+
+fn emit_ascending_passthrough_slab_into_batcher(
+    index: &SettledShieldedSegmentIndex,
+    step: &ShieldedReadStep,
+    (slab_bytes, alloc_len): (&Bytes, usize),
+    selection: ShieldedProjectionSelection,
+    batcher: &mut EncodedBlockBatcher,
+) -> Result<bool, SettledShieldedSegmentError> {
+    if !step
+        .row_range
+        .clone()
+        .all(|row_idx| can_pass_through_zero_copy(index.rows[row_idx].pool_presence, selection))
+    {
+        return Ok(false);
+    }
+    if !batcher.is_opening_frame() {
+        let max_payload_len = max_payload_len_in_rows(index, step.row_range.clone())?;
+        push_preframed_slab_slice(batcher, slab_bytes.clone(), alloc_len, max_payload_len)?;
+        return Ok(true);
+    }
+    emit_opening_passthrough_slab(index, step, (slab_bytes, alloc_len), batcher)
+}
+
+fn emit_opening_passthrough_slab(
+    index: &SettledShieldedSegmentIndex,
+    step: &ShieldedReadStep,
+    (slab_bytes, alloc_len): (&Bytes, usize),
+    batcher: &mut EncodedBlockBatcher,
+) -> Result<bool, SettledShieldedSegmentError> {
+    let first_rel = index.rows[step.row_range.start].slab_rel_offset;
+    if !batcher.has_staged_bytes() {
+        if slab_bytes.len() < EncodedBlockBatcher::FIRST_BATCH_BYTES {
+            return Ok(false);
+        }
+        if slab_bytes.len() < EncodedBlockBatcher::BATCH_BYTES {
+            let max_payload_len = max_payload_len_in_rows(index, step.row_range.clone())?;
+            push_preframed_slab_slice(batcher, slab_bytes.clone(), alloc_len, max_payload_len)?;
+            return Ok(true);
+        }
+        let mut opening_max = 0_usize;
+        let mut split_offset = slab_bytes.len();
+        let mut split_next_row = step.row_range.end;
+        for row_idx in step.row_range.clone() {
+            let (rel, frame_len) = frame_span(&index.rows, index.slab_len, row_idx)?;
+            let (_, local_end) = frame_bounds(rel, first_rel, frame_len)?;
+            let payload_len = usize::try_from(frame_len - FRAME_PREFIX_U32).map_err(|_| {
+                SettledShieldedSegmentError::InvalidFormat(
+                    "frame payload length exceeds usize".to_owned(),
+                )
+            })?;
+            opening_max = opening_max.max(payload_len);
+            if local_end >= EncodedBlockBatcher::FIRST_BATCH_BYTES {
+                split_offset = local_end;
+                split_next_row = row_idx + 1;
+                break;
+            }
+        }
+        push_preframed_slab_slice(
+            batcher,
+            slab_bytes.slice(0..split_offset),
+            alloc_len,
+            opening_max,
+        )?;
+        if split_offset < slab_bytes.len() {
+            let rest_max = max_payload_len_in_rows(index, split_next_row..step.row_range.end)?;
+            push_preframed_slab_slice(
+                batcher,
+                slab_bytes.slice(split_offset..),
+                alloc_len,
+                rest_max,
+            )?;
+        }
+        return Ok(true);
+    }
+
+    let mut next_row = step.row_range.start;
+    let mut rest_offset = 0_usize;
+    for row_idx in step.row_range.clone() {
+        let (rel, frame_len) = frame_span(&index.rows, index.slab_len, row_idx)?;
+        let (local_start, local_end) = frame_bounds(rel, first_rel, frame_len)?;
+        batcher
+            .push_payload(&slab_bytes[local_start + FRAME_PREFIX_LEN..local_end])
+            .map_err(|_| {
+                SettledShieldedSegmentError::InvalidFormat(
+                    "shielded frame is not valid gRPC message".to_owned(),
+                )
+            })?;
+        next_row = row_idx + 1;
+        rest_offset = local_end;
+        if !batcher.is_opening_frame() {
+            break;
+        }
+    }
+    if rest_offset < slab_bytes.len() {
+        let rest_max = max_payload_len_in_rows(index, next_row..step.row_range.end)?;
+        push_preframed_slab_slice(
+            batcher,
+            slab_bytes.slice(rest_offset..),
+            alloc_len,
+            rest_max,
+        )?;
+    }
+    Ok(true)
+}
+
+fn extract_block_link_from_wire(
+    height: BlockHeight,
+    raw_payload: &[u8],
+) -> Result<(BlockId, BlockHash), SettledShieldedSegmentError> {
+    const COMPACT_BLOCK_TAG_HASH: u32 = 3;
+    const COMPACT_BLOCK_TAG_PREV_HASH: u32 = 4;
+
+    let mut cursor = raw_payload;
+    let mut block_hash: Option<[u8; 32]> = None;
+    let mut prev_hash: Option<[u8; 32]> = None;
+    while !cursor.is_empty() && (block_hash.is_none() || prev_hash.is_none()) {
+        let (tag, wire_type) = decode_key(&mut cursor).map_err(|err| {
+            SettledShieldedSegmentError::PayloadIntegrity(format!(
+                "invalid CompactBlock wire key: {err}"
+            ))
+        })?;
+        match tag {
+            COMPACT_BLOCK_TAG_HASH | COMPACT_BLOCK_TAG_PREV_HASH => {
+                if wire_type != WireType::LengthDelimited {
+                    return Err(SettledShieldedSegmentError::PayloadIntegrity(
+                        "unexpected CompactBlock hash wire type".to_owned(),
+                    ));
+                }
+                let len = decode_varint(&mut cursor).map_err(|err| {
+                    SettledShieldedSegmentError::PayloadIntegrity(format!(
+                        "invalid CompactBlock hash length: {err}"
+                    ))
+                })?;
+                let len = usize::try_from(len).map_err(|_| {
+                    SettledShieldedSegmentError::PayloadIntegrity(
+                        "CompactBlock hash length exceeds usize".to_owned(),
+                    )
+                })?;
+                let (bytes, rest) = cursor.split_at_checked(len).ok_or_else(|| {
+                    SettledShieldedSegmentError::PayloadIntegrity(
+                        "truncated CompactBlock hash field".to_owned(),
+                    )
+                })?;
+                cursor = rest;
+                let fixed: [u8; 32] = bytes.try_into().map_err(|_| {
+                    SettledShieldedSegmentError::PayloadIntegrity(
+                        "CompactBlock hash field is not 32 bytes".to_owned(),
+                    )
+                })?;
+                if tag == COMPACT_BLOCK_TAG_HASH {
+                    block_hash = Some(fixed);
+                } else {
+                    prev_hash = Some(fixed);
+                }
+            }
+            _ => {
+                skip_field(wire_type, tag, &mut cursor, DecodeContext::default()).map_err(
+                    |err| {
+                        SettledShieldedSegmentError::PayloadIntegrity(format!(
+                            "invalid CompactBlock wire field: {err}"
+                        ))
+                    },
+                )?;
+            }
+        }
+    }
+    let block_hash_wire = block_hash.ok_or_else(|| {
+        SettledShieldedSegmentError::PayloadIntegrity(
+            "CompactBlock wire payload missing hash field".to_owned(),
+        )
+    })?;
+    let prev_hash_wire = prev_hash.ok_or_else(|| {
+        SettledShieldedSegmentError::PayloadIntegrity(
+            "CompactBlock wire payload missing prev_hash field".to_owned(),
+        )
+    })?;
+    let hash = decode_wire_hash(&block_hash_wire, "wire.block_hash")?;
+    let prev = decode_wire_hash(&prev_hash_wire, "wire.prev_hash")?;
+    Ok((BlockId::new(height, hash), prev))
 }
 
 fn emit_zero_copy_isolated_row(

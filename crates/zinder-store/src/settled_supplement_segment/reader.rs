@@ -215,8 +215,14 @@ impl SettledSupplementSegmentIndex {
     }
 }
 
-const CHUNK_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
-const CHUNK_CACHE_MAX_ENTRIES: usize = 256;
+/// Maximum memory retained by the shared decoded `ZSTSUP01` supplement chunk
+/// LRU cache (`16 MiB`).
+///
+/// Under ADR-0005, this bounded process-wide budget keeps warm unary `GetBlock`
+/// transparent and post-quantum supplement splices off disk and out of zstd
+/// decompression without unbounded heap growth.
+const CHUNK_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const CHUNK_CACHE_MAX_ENTRIES: usize = 1_024;
 
 thread_local! {
     static ZSTD_DECOMPRESSOR: RefCell<Option<Decompressor<'static>>> = const { RefCell::new(None) };
@@ -760,6 +766,12 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         height: BlockHeight,
         selection: CompactBlockSpliceSelection,
     ) {
+        let Ok((has_wide_fee, needs_tag1)) = self.unary_splice_flags_at(height, selection) else {
+            return;
+        };
+        if has_wide_fee || !needs_tag1 {
+            return;
+        }
         let Ok(plan) = self.index.plan_splice_range(height, height, selection) else {
             return;
         };

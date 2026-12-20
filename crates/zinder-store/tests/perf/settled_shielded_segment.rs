@@ -1,16 +1,24 @@
 //! Performance gate for `ZSHRNG01` range projection over `#554`-shaped Mainnet ranges.
 
-use std::{error::Error, path::PathBuf, time::Instant};
+use std::{error::Error, fs, io, path::PathBuf, sync::Arc, time::Instant};
 
+use bytes::Bytes;
+use parking_lot::Mutex;
 use tempfile::{NamedTempFile, TempDir};
 use zinder_core::{
     BlockHash, BlockHeight, BlockHeightRange, BlockId, CompactBlock, CompactChainMetadata,
     CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction, CompactTransaction,
     CompactTransactionData, Network, TransactionId,
 };
+use zinder_proto::compat::lightwalletd::EncodedBlockBatcher;
+use zinder_segments::shielded::{
+    ShieldedBoundedBatchReadRequest, ShieldedFetchedSlab, ShieldedIndexSlice,
+    ShieldedRangeByteBudget, ShieldedReadScratch, ShieldedSlabDecodeRequest,
+};
 use zinder_store::{
-    HeightOrder, SettledShieldedSegmentOpenOptions, SettledShieldedSegmentReader,
-    SettledShieldedSegmentWriter, ShieldedProjectionSelection, ShieldedSegmentIdentity,
+    ByteRange, HeightOrder, PositionalByteSource, SettledShieldedSegmentOpenOptions,
+    SettledShieldedSegmentReader, SettledShieldedSegmentWriter, ShieldedProjectionSelection,
+    ShieldedSegmentIdentity,
 };
 
 type TestOutcome<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -360,4 +368,221 @@ fn sample_corpus_pages(
         total.total += sample.total;
     }
     Ok(Some(total))
+}
+
+struct CountingByteSource {
+    bytes: Bytes,
+    reads: Mutex<Vec<ByteRange>>,
+}
+
+impl CountingByteSource {
+    fn new(raw: Vec<u8>) -> Arc<Self> {
+        Arc::new(Self {
+            bytes: Bytes::from(raw),
+            reads: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn take_reads(&self) -> Vec<ByteRange> {
+        std::mem::take(&mut *self.reads.lock())
+    }
+}
+
+impl PositionalByteSource for CountingByteSource {
+    fn total_len(&self) -> io::Result<u64> {
+        self.bytes.total_len()
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.reads.lock().push(ByteRange::new(offset, buf.len()));
+        self.bytes.read_exact_at(offset, buf)
+    }
+
+    fn read_vec_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        self.reads.lock().push(ByteRange::new(offset, len));
+        self.bytes.read_vec_at(offset, len)
+    }
+}
+
+fn assert_zero_copy_slab_batching(
+    reader: &SettledShieldedSegmentReader<Arc<CountingByteSource>>,
+    step: &zinder_segments::shielded::ShieldedReadStep,
+    verified_index: zinder_segments::shielded::VerifiedShieldedIndexSlice<'_>,
+    slab_bytes: &Bytes,
+    backing_bytes: usize,
+) -> TestOutcome {
+    let slab_start_addr = slab_bytes.as_ptr() as usize;
+    let slab_end_addr = slab_start_addr + slab_bytes.len();
+    let mut scratch = ShieldedReadScratch::default();
+
+    // Steady-state batcher emits the entire slab zero-copy (no Copy #2).
+    let mut steady_batcher = EncodedBlockBatcher::new(false);
+    reader
+        .index()
+        .as_portable()
+        .verify_and_decode_shared_slab_into_batcher(
+            ShieldedSlabDecodeRequest {
+                step,
+                fetched: ShieldedFetchedSlab::from_shared(
+                    Some(slab_bytes.clone()),
+                    Some(verified_index),
+                ),
+                selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
+                order: HeightOrder::Ascending,
+            },
+            backing_bytes,
+            &mut scratch,
+            &mut steady_batcher,
+        )?;
+    let steady_frames = steady_batcher.finish();
+    assert_eq!(steady_frames.len(), 1);
+    assert_eq!(
+        steady_frames[0].as_bytes().as_ptr() as usize,
+        slab_start_addr,
+        "steady-state ascending passthrough slab must emit zero-copy without Copy #2"
+    );
+    assert_eq!(steady_frames[0].as_bytes().len(), slab_bytes.len());
+
+    // Opening-frame batcher splits an 8-32 KiB first frame and slices the remainder zero-copy.
+    let mut opening_batcher = EncodedBlockBatcher::new(true);
+    reader
+        .index()
+        .as_portable()
+        .verify_and_decode_shared_slab_into_batcher(
+            ShieldedSlabDecodeRequest {
+                step,
+                fetched: ShieldedFetchedSlab::from_shared(
+                    Some(slab_bytes.clone()),
+                    Some(verified_index),
+                ),
+                selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
+                order: HeightOrder::Ascending,
+            },
+            backing_bytes,
+            &mut scratch,
+            &mut opening_batcher,
+        )?;
+    let opening_frames = opening_batcher.finish();
+    assert_eq!(opening_frames.len(), 2);
+    assert!(
+        (EncodedBlockBatcher::FIRST_BATCH_BYTES..EncodedBlockBatcher::BATCH_BYTES)
+            .contains(&opening_frames[0].as_bytes().len())
+    );
+    let rest_addr = opening_frames[1].as_bytes().as_ptr() as usize;
+    assert!(
+        rest_addr > slab_start_addr && rest_addr < slab_end_addr,
+        "remainder after opening split must slice slab_bytes zero-copy"
+    );
+    Ok(())
+}
+
+fn assert_interior_boundary_links_and_pread_count(
+    reader: &SettledShieldedSegmentReader<Arc<CountingByteSource>>,
+    source: &CountingByteSource,
+    step: &zinder_segments::shielded::ShieldedReadStep,
+    interior: BlockHeightRange,
+    slab_bytes: &Bytes,
+) -> TestOutcome {
+    let low_link = reader
+        .index()
+        .as_portable()
+        .extract_block_link_from_slab_step(step, 64, slab_bytes)?;
+    let high_link = reader
+        .index()
+        .as_portable()
+        .extract_block_link_from_slab_step(step, 191, slab_bytes)?;
+    assert_eq!(low_link.0.height, interior.start);
+    assert_eq!(low_link.0.hash, deterministic_hash(FIRST_HEIGHT + 64));
+    assert_eq!(low_link.1, deterministic_hash(FIRST_HEIGHT + 63));
+    assert_eq!(high_link.0.height, interior.end);
+    assert_eq!(high_link.0.hash, deterministic_hash(FIRST_HEIGHT + 191));
+    assert_eq!(high_link.1, deterministic_hash(FIRST_HEIGHT + 190));
+    assert_eq!(source.take_reads().len(), 0);
+
+    let mut scratch = ShieldedReadScratch::default();
+    let mut bounded_batcher = EncodedBlockBatcher::new(false);
+    let bounded = reader
+        .append_bounded_projected_frames(
+            ShieldedBoundedBatchReadRequest {
+                range: interior,
+                order: HeightOrder::Ascending,
+                budget: ShieldedRangeByteBudget {
+                    max_bytes: usize::MAX,
+                    allow_oversized_first: true,
+                    enforce_wire_fee_limit: true,
+                },
+                selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
+            },
+            &mut scratch,
+            &mut bounded_batcher,
+        )?
+        .ok_or("expected bounded interior plan")?;
+    let reads = source.take_reads();
+    let expected_reads =
+        bounded.plan.steps().len() + usize::from(bounded.plan.needed_index_byte_range().is_some());
+    assert_eq!(
+        reads.len(),
+        expected_reads,
+        "interior chunk read must perform 0 extra boundary-link preads"
+    );
+    Ok(())
+}
+
+#[test]
+fn interior_chunk_reads_emit_zero_copy_frames_with_zero_extra_boundary_link_preads() -> TestOutcome
+{
+    let dir = TempDir::new()?;
+    let mut orchard_written = 0_usize;
+    let file_reader = write_perf_segment(&dir, 0, 0, 256, &mut orchard_written)?;
+    let identity = file_reader.identity();
+    let raw = fs::read(segment_path(&dir, 0))?;
+    let source = CountingByteSource::new(raw);
+    let reader = SettledShieldedSegmentReader::open_source(
+        Arc::clone(&source),
+        &identity,
+        SettledShieldedSegmentOpenOptions::default(),
+    )?;
+    let _ = source.take_reads();
+
+    assert!(
+        reader
+            .index()
+            .cached_endpoint_link(identity.start_height)?
+            .is_some()
+    );
+    assert!(
+        reader
+            .index()
+            .cached_endpoint_link(identity.end_block.height)?
+            .is_some()
+    );
+    assert_eq!(source.take_reads().len(), 0);
+
+    let interior = BlockHeightRange::inclusive(
+        BlockHeight::new(FIRST_HEIGHT + 64),
+        BlockHeight::new(FIRST_HEIGHT + 191),
+    );
+    let plan = reader
+        .index()
+        .plan_block_range(interior, ShieldedProjectionSelection::DEFAULT_SHIELDED)?;
+    assert_eq!(plan.steps().len(), 1);
+    let step = &plan.steps()[0];
+    let slab_range = step
+        .slab_byte_range()
+        .ok_or("interior shielded step missing slab range")?;
+    let index_range = plan
+        .needed_index_byte_range()
+        .ok_or("portable interior step missing index range")?;
+
+    let raw_index = source.read_vec_at(index_range.offset, index_range.len)?;
+    let verified_index = reader
+        .index()
+        .authenticate_index_slice(ShieldedIndexSlice::new(index_range.offset, &raw_index))?;
+    let slab_vec = source.read_vec_at(slab_range.offset, slab_range.len)?;
+    let backing_bytes = slab_vec.capacity();
+    let slab_bytes = Bytes::from(slab_vec);
+    let _ = source.take_reads();
+
+    assert_zero_copy_slab_batching(&reader, step, verified_index, &slab_bytes, backing_bytes)?;
+    assert_interior_boundary_links_and_pread_count(&reader, &source, step, interior, &slab_bytes)
 }

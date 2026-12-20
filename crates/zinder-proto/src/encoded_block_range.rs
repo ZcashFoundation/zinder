@@ -826,6 +826,17 @@ pub struct EncodedBlockFrame {
     kind: FrameKind,
 }
 
+impl EncodedBlockFrame {
+    /// Returns the wire-ready gRPC frame bytes carried by this frame.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &Bytes {
+        match &self.kind {
+            FrameKind::Batch { bytes, .. } => bytes,
+            FrameKind::Large(block) => block.as_length_prefixed(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum FrameKind {
     Batch {
@@ -884,6 +895,12 @@ pub struct EncodedBlockBatcher {
 }
 
 impl EncodedBlockBatcher {
+    /// Target byte threshold for flushing the opening frame of a stream (`8 KiB`).
+    pub const FIRST_BATCH_BYTES: usize = FIRST_BATCH_BYTES;
+
+    /// Target byte threshold for flushing subsequent frames (`32 KiB`).
+    pub const BATCH_BYTES: usize = BATCH_BYTES;
+
     /// Starts batching one chunk of a range stream.
     ///
     /// Pass `is_first_chunk = true` for the stream's opening chunk so its
@@ -897,6 +914,72 @@ impl EncodedBlockBatcher {
             sent_data: !is_first_chunk,
             sent_of_batch: 0,
         }
+    }
+
+    /// Returns whether this batcher has not yet emitted its opening frame.
+    #[must_use]
+    pub const fn is_opening_frame(&self) -> bool {
+        !self.sent_data
+    }
+
+    /// Returns whether short messages are currently staged awaiting a flush.
+    #[must_use]
+    pub const fn has_staged_bytes(&self) -> bool {
+        !self.staged.is_empty()
+    }
+
+    /// Emits a contiguous slice of already gRPC length-prefixed `CompactBlock`
+    /// messages without copying when its backing `allocation_len` satisfies
+    /// [`BoundedChunkRetention`] (`allocation_len <= 512 KiB` and
+    /// `allocation_len <= 2 * bytes.len()`).
+    ///
+    /// Callers vouch that `bytes` consists of complete, uncompressed gRPC
+    /// length-prefixed `CompactBlock` messages whose largest protobuf payload
+    /// is `max_payload_len` bytes, and that `allocation_len` is the true size
+    /// of the backing allocation kept alive by `bytes`. When `allocation_len`
+    /// exceeds the retention bound, `bytes` is copied into a tight allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidEncodedBlock`] when `allocation_len < bytes.len()` or
+    /// when `bytes.len()` exceeds [`BoundedChunkRetention::MAX_ALLOCATION_BYTES`].
+    pub fn push_preframed_batch(
+        &mut self,
+        bytes: Bytes,
+        allocation_len: usize,
+        max_payload_len: usize,
+    ) -> Result<(), InvalidEncodedBlock> {
+        if allocation_len < bytes.len() || bytes.len() > BoundedChunkRetention::MAX_ALLOCATION_BYTES
+        {
+            return Err(InvalidEncodedBlock);
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.flush_staged(false);
+        let was_opening = !self.sent_data;
+        let len = bytes.len();
+        let fits_retention = allocation_len <= BoundedChunkRetention::MAX_ALLOCATION_BYTES
+            && allocation_len <= len.saturating_mul(2);
+        let owned = if fits_retention {
+            bytes
+        } else {
+            Bytes::copy_from_slice(&bytes)
+        };
+        self.sent_data = true;
+        self.sent_of_batch = if was_opening && (FIRST_BATCH_BYTES..BATCH_BYTES).contains(&len) {
+            len
+        } else {
+            0
+        };
+        self.frames.push(EncodedBlockFrame {
+            kind: FrameKind::Batch {
+                bytes: owned,
+                max_payload_len,
+                open_batch: false,
+            },
+        });
+        Ok(())
     }
 
     /// Appends one raw `CompactBlock` protobuf payload (without the 5-byte
