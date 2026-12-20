@@ -9,7 +9,7 @@ Use this runbook for two distinct recovery and bootstrap workflows:
 | **Coherent private backup** (`zinder backup` / `zinder-wallet-projector`) | Canonical + wallet RocksDB stores together | Private disaster recovery or replacing an existing wallet-serving host without rebuilding | Generates a fresh `cursor_auth_key` (new store lineage) and clears leases/mempool on restore; requires matching schemas and private archive/pin storage |
 | **Verified edge snapshot** ([ADR-0024](../adrs/0024-verified-edge-snapshot-bootstrap.md); `zinder snapshot` / `zinder-ingest`) | Canonical store at a settled height divisible by 4,096 | Initializing a new independent single-host `rocksdb` writer from a publisher checkpoint | Publisher-signed (Ed25519) + validator-attested; generates a fresh `cursor_auth_key` and clears leases/mempool |
 
-Explorer views rebuild separately from the canonical store in both workflows. Never copy live RocksDB directories with `cp` or `rsync` — copies taken across non-quiesced files or different timestamps are inconsistent.
+Explorer views rebuild separately from the canonical store in both workflows. Never copy live RocksDB directories with `cp` or `rsync`, because copies taken across non-quiesced files or different timestamps are inconsistent.
 
 ## Coherent private backups (`zinder backup`)
 
