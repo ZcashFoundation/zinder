@@ -1,0 +1,7 @@
+kind: changed
+body: Background tree-state verification on RocksDB reads nearby block headers together to reduce repeated table reads while still checking each checkpoint and each data block checksum.
+time: 2026-12-19T23:56:21.456669335Z
+custom:
+    Bump: patch
+    PR: "1472"
+    Upgrade: compatible

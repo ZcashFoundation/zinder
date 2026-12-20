@@ -10,6 +10,7 @@
 
 use std::num::NonZeroU32;
 
+use rust_rocksdb::statistics::Ticker;
 use tempfile::TempDir;
 use zinder_core::{
     BlockHeight, BlockHeightRange, CommitmentTreeFrontier, CommitmentTreeFrontiers, Network,
@@ -92,13 +93,7 @@ fn a_row_whose_frontier_does_not_derive_its_stored_root_is_a_mismatch_of_that_po
     let temporary = TempDir::new()?;
     let store = densified_store(&temporary)?;
     let height = BlockHeight::new(50);
-    let mut row = stored_row(&store, height)?;
-    // The Sapling root follows the block time and the presence bitmap.
-    let root_byte = row
-        .get_mut(5)
-        .ok_or("checkpoint row holds no Sapling root")?;
-    *root_byte ^= 0xff;
-    replace_row(&store, height, &row)?;
+    corrupt_sapling_root(&store, height)?;
 
     let verification = verify_all(&temporary)?;
 
@@ -350,6 +345,9 @@ fn a_key_extending_a_height_key_is_found_again_from_its_reported_height() -> Tes
 
     let first =
         verifier.verify_tree_state_checkpoints(BlockHeight::new(0), rows(1_000)?, &activations)?;
+    let at_limit =
+        verifier.verify_tree_state_checkpoints(BlockHeight::new(0), rows(41)?, &activations)?;
+    assert_eq!(at_limit, first);
     let mismatch = first
         .mismatch
         .ok_or("a key that is not a height must fail")?;
@@ -856,11 +854,336 @@ fn corrupt_table_file_holding(
         })
         .map(|file| table_file_path(&file))
         .ok_or("the row must have a table file of its own")?;
-    let mut table_bytes = std::fs::read(&file)?;
+    corrupt_first_block(&file)
+}
+
+fn corrupt_first_block(file: &std::path::Path) -> TestResult {
+    let mut table_bytes = std::fs::read(file)?;
     let first_byte = table_bytes
         .first_mut()
         .ok_or("a table file is never empty")?;
     *first_byte ^= 0xff;
-    std::fs::write(&file, table_bytes)?;
+    std::fs::write(file, table_bytes)?;
+    Ok(())
+}
+
+fn corrupt_sapling_root(store: &RocksDbCanonicalStore, height: BlockHeight) -> TestResult {
+    let mut row = stored_row(store, height)?;
+    // The Sapling root follows the block time and the presence bitmap.
+    let root_byte = row
+        .get_mut(5)
+        .ok_or("checkpoint row holds no Sapling root")?;
+    *root_byte ^= 0xff;
+    replace_row(store, height, &row)
+}
+
+fn rewrite_headers(
+    store: &RocksDbCanonicalStore,
+    heights: std::ops::RangeInclusive<u32>,
+) -> TestResult {
+    let db = &store.bounded_open.db;
+    let family = column_family(db, BLOCK_HEADER_COLUMN_FAMILY)?;
+    for height in heights {
+        let key = encode_block_position(BlockHeight::new(height));
+        let encoded = db.get_cf(&family, key)?.ok_or("block header is absent")?;
+        db.put_cf(&family, key, encoded)?;
+    }
+    db.flush_cf(&family)?;
+    Ok(())
+}
+
+#[test]
+fn dense_verification_batches_header_reads_without_caching() -> TestResult {
+    let temporary = TempDir::new()?;
+    let _store = densified_store(&temporary)?;
+    let verifier = open_verifier(&temporary)?;
+    let opened = &verifier.secondary.bounded_open;
+    let count = |ticker| opened.statistics.get_ticker_count(ticker);
+    let reads = || count(Ticker::LastLevelReadCount) + count(Ticker::NonLastLevelReadCount);
+    let before = reads();
+    let cache_usage = opened.block_cache.get_usage();
+    let hits = count(Ticker::BlockCacheDataHit);
+    let keys = count(Ticker::NumberMultigetKeysRead);
+
+    let verification =
+        verifier.verify_tree_state_checkpoints(BlockHeight::new(0), rows(100)?, &activations()?)?;
+
+    assert_eq!(verification.mismatch, None);
+    assert_eq!(verification.verified_rows, 100);
+    assert!(!verification.reached_settled_tip);
+    let headers = count(Ticker::NumberMultigetKeysRead) - keys;
+    assert_eq!(headers, 99);
+    let table_reads = reads() - before;
+    assert!(
+        (1..headers).contains(&table_reads),
+        "{table_reads} table reads"
+    );
+    assert_eq!(count(Ticker::BlockCacheDataHit), hits);
+    assert_eq!(opened.block_cache.get_usage(), cache_usage);
+    Ok(())
+}
+
+#[test]
+fn sparse_verification_reads_only_checkpoint_headers_without_scanning_gaps() -> TestResult {
+    let temporary = TempDir::new()?;
+    let _store = sparse_store(&temporary)?;
+    let verifier = open_verifier(&temporary)?;
+    let count = |ticker| {
+        verifier
+            .secondary
+            .bounded_open
+            .statistics
+            .get_ticker_count(ticker)
+    };
+    let keys = count(Ticker::NumberMultigetKeysRead);
+    let seeks = count(Ticker::NumberDbSeek);
+    let point_reads = count(Ticker::NumberKeysRead);
+
+    let verification = verifier.verify_tree_state_checkpoints(
+        BlockHeight::new(0),
+        rows(1_000)?,
+        &activations()?,
+    )?;
+
+    assert_eq!(verification.mismatch, None);
+    assert_eq!(verification.verified_rows, 3);
+    assert!(verification.reached_settled_tip);
+    assert_eq!(count(Ticker::NumberMultigetKeysRead) - keys, 2);
+    assert_eq!(count(Ticker::NumberDbSeek) - seeks, 1);
+    assert_eq!(count(Ticker::NumberKeysRead), point_reads);
+    Ok(())
+}
+
+fn sparse_store(temporary: &TempDir) -> Result<RocksDbCanonicalStore, Box<dyn std::error::Error>> {
+    published_store(
+        &temporary.path().join("canonical"),
+        100,
+        BlockHeight::new(250),
+        BlockHeight::new(200),
+    )
+}
+
+#[test]
+fn a_corrupt_multi_row_header_block_fails_even_after_an_intact_pass() -> TestResult {
+    let temporary = TempDir::new()?;
+    let store = densified_store(&temporary)?;
+    let verifier = open_verifier(&temporary)?;
+    let activations = activations()?;
+    let intact =
+        verifier.verify_tree_state_checkpoints(BlockHeight::new(0), rows(1_000)?, &activations)?;
+    assert_eq!(intact.mismatch, None);
+
+    let key_1 = encode_block_position(BlockHeight::new(1));
+    let key_100 = encode_block_position(BlockHeight::new(100));
+    let table_file = store
+        .bounded_open
+        .db
+        .live_files()?
+        .into_iter()
+        .find(|file| {
+            file.column_family_name == BLOCK_HEADER_COLUMN_FAMILY
+                && file.start_key.as_deref() <= Some(key_1.as_slice())
+                && file.end_key.as_deref() >= Some(key_100.as_slice())
+        })
+        .ok_or("a multi-row block_header SST must cover 1..=100")?;
+    corrupt_first_block(&table_file_path(&table_file))?;
+
+    let from_zero =
+        verifier.verify_tree_state_checkpoints(BlockHeight::new(0), rows(1_000)?, &activations)?;
+    let first = from_zero.mismatch.ok_or("height 1 must fail")?;
+    assert_eq!(from_zero.verified_rows, 1);
+    assert_eq!(from_zero.next_from, BlockHeight::new(1));
+    assert_eq!(first.height, from_zero.next_from);
+    assert_eq!(first.kind, TreeStateCheckpointMismatchKind::Row);
+    assert_eq!(first.pool, None);
+    assert!(
+        first.reason.contains("block_header block"),
+        "{}",
+        first.reason
+    );
+
+    let resumed = verifier.verify_tree_state_checkpoints(first.height, rows(32)?, &activations)?;
+    assert_eq!(resumed.verified_rows, 0);
+    assert_eq!(resumed.mismatch, Some(first));
+    Ok(())
+}
+
+#[test]
+fn a_compacted_away_header_table_file_stops_verification_with_its_progress() -> TestResult {
+    let temporary = TempDir::new()?;
+    let store = densified_store(&temporary)?;
+    let db = &store.bounded_open.db;
+    split_rows_into_bottom_level_files(db, BLOCK_HEADER_COLUMN_FAMILY)?;
+    let activations = activations()?;
+    let mut verifier = open_verifier(&temporary)?;
+    rewrite_headers(&store, 60..=100)?;
+    compact_away_rows_in(
+        db,
+        BLOCK_HEADER_COLUMN_FAMILY,
+        BlockHeightRange::inclusive(BlockHeight::new(60), BlockHeight::new(100)),
+    )?;
+
+    let interrupted = verifier
+        .verify_tree_state_checkpoints(BlockHeight::new(0), rows(1_000)?, &activations)
+        .err()
+        .ok_or("a deleted header table file must stop verification")?;
+    assert!(
+        interrupted.source.is_missing_table_file(),
+        "{:?}",
+        interrupted.source
+    );
+    assert_eq!(
+        (interrupted.verified_rows, interrupted.next_from),
+        (60, BlockHeight::new(60))
+    );
+
+    verifier.try_catch_up()?;
+    let resumed = verifier.verify_tree_state_checkpoints(
+        interrupted.next_from,
+        rows(1_000)?,
+        &activations,
+    )?;
+    assert_eq!(resumed.mismatch, None);
+    assert_eq!(resumed.verified_rows, SETTLED_ROWS - 60);
+    assert!(resumed.reached_settled_tip);
+    Ok(())
+}
+
+#[test]
+fn compacting_an_unrelated_header_l0_file_does_not_invalidate_verification() -> TestResult {
+    let temporary = TempDir::new()?;
+    let store = densified_store(&temporary)?;
+    let db = &store.bounded_open.db;
+    rewrite_headers(&store, 130..=150)?;
+    let verifier = open_verifier(&temporary)?;
+    let activations = activations()?;
+    compact_away_rows_in(
+        db,
+        BLOCK_HEADER_COLUMN_FAMILY,
+        BlockHeightRange::inclusive(BlockHeight::new(130), BlockHeight::new(150)),
+    )?;
+
+    let verification =
+        verifier.verify_tree_state_checkpoints(BlockHeight::new(0), rows(1_000)?, &activations)?;
+    assert_eq!(verification.mismatch, None);
+    assert_eq!(verification.verified_rows, SETTLED_ROWS);
+    assert!(verification.reached_settled_tip);
+    Ok(())
+}
+
+#[test]
+fn exact_row_bounds_and_single_row_batches_preserve_tip_and_read_semantics() -> TestResult {
+    let temporary = TempDir::new()?;
+    let _store = densified_store(&temporary)?;
+    let verifier = open_verifier(&temporary)?;
+    let activations = activations()?;
+
+    for (start, count, at_tip) in [(0, 1, false), (1, 1, false), (0, SETTLED_ROWS, true)] {
+        let verification = verifier.verify_tree_state_checkpoints(
+            BlockHeight::new(start),
+            rows(count)?,
+            &activations,
+        )?;
+        assert_eq!(verification.mismatch, None);
+        assert_eq!(verification.verified_rows, count);
+        assert_eq!(verification.next_from, BlockHeight::new(start + count));
+        assert_eq!(verification.reached_settled_tip, at_tip);
+    }
+    Ok(())
+}
+
+#[test]
+fn frontier_mismatch_takes_precedence_over_header_errors_in_same_batch() -> TestResult {
+    let temporary = TempDir::new()?;
+    let store = densified_store(&temporary)?;
+    let db = &store.bounded_open.db;
+    split_rows_into_bottom_level_files(db, BLOCK_HEADER_COLUMN_FAMILY)?;
+    let height = BlockHeight::new(50);
+    corrupt_sapling_root(&store, height)?;
+    let header_family = column_family(db, BLOCK_HEADER_COLUMN_FAMILY)?;
+    db.delete_cf(&header_family, encode_block_position(height))?;
+
+    let verifier = open_verifier(&temporary)?;
+    rewrite_headers(&store, 60..=100)?;
+    compact_away_rows_in(
+        db,
+        BLOCK_HEADER_COLUMN_FAMILY,
+        BlockHeightRange::inclusive(BlockHeight::new(60), BlockHeight::new(100)),
+    )?;
+
+    let verification = verifier.verify_tree_state_checkpoints(
+        BlockHeight::new(0),
+        rows(1_000)?,
+        &activations()?,
+    )?;
+    let mismatch = verification
+        .mismatch
+        .ok_or("frontier mismatch must take precedence over header failures")?;
+    assert_eq!(
+        (
+            verification.verified_rows,
+            verification.next_from,
+            mismatch.height,
+            mismatch.kind,
+            mismatch.pool,
+        ),
+        (
+            50,
+            height,
+            height,
+            TreeStateCheckpointMismatchKind::Row,
+            Some(ShieldedProtocol::Sapling),
+        )
+    );
+    assert!(mismatch.reason.contains("root does not match"));
+    Ok(())
+}
+
+#[test]
+fn absent_header_error_is_isolated_from_later_corrupt_header_in_same_batch() -> TestResult {
+    let temporary = TempDir::new()?;
+    let store = densified_store(&temporary)?;
+    let db = &store.bounded_open.db;
+    split_rows_into_bottom_level_files(db, BLOCK_HEADER_COLUMN_FAMILY)?;
+    let absent_height = BlockHeight::new(30);
+    let corrupt_height = BlockHeight::new(31);
+    let header_family = column_family(db, BLOCK_HEADER_COLUMN_FAMILY)?;
+    db.delete_cf(&header_family, encode_block_position(absent_height))?;
+    corrupt_table_file_holding(&store, BLOCK_HEADER_COLUMN_FAMILY, corrupt_height)?;
+
+    assert_header_damage_at(
+        &temporary,
+        absent_height,
+        "no canonical block header is stored",
+    )
+}
+
+#[test]
+fn sparse_store_compacted_header_error_preserves_progress_after_predecessor() -> TestResult {
+    let temporary = TempDir::new()?;
+    let store = sparse_store(&temporary)?;
+    let db = &store.bounded_open.db;
+    split_rows_into_bottom_level_files(db, BLOCK_HEADER_COLUMN_FAMILY)?;
+    let verifier = open_verifier(&temporary)?;
+    rewrite_headers(&store, 100..=100)?;
+    compact_away_rows_in(
+        db,
+        BLOCK_HEADER_COLUMN_FAMILY,
+        BlockHeightRange::inclusive(BlockHeight::new(100), BlockHeight::new(100)),
+    )?;
+
+    let interrupted = verifier
+        .verify_tree_state_checkpoints(BlockHeight::new(0), rows(1_000)?, &activations()?)
+        .err()
+        .ok_or("compacted sparse header must stop verification")?;
+    assert!(
+        interrupted.source.is_missing_table_file(),
+        "{:?}",
+        interrupted.source
+    );
+    assert_eq!(
+        (interrupted.verified_rows, interrupted.next_from),
+        (1, BlockHeight::new(1))
+    );
     Ok(())
 }
