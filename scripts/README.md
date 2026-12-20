@@ -6,6 +6,8 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 
 | File | Purpose |
 | --- | --- |
+| [check-agent-docs-budget.py](check-agent-docs-budget.py) | Fails if `AGENTS.md` or `CLAUDE.md` exceeds the 22,000-byte always-on instruction budget |
+| [test-agent-docs-budget.py](test-agent-docs-budget.py) | Unit-tests `check-agent-docs-budget.py` against in-budget, boundary, oversized, and missing files |
 | [check-crate-file-boundary.py](check-crate-file-boundary.py) | Runs `cargo check --workspace --all-targets --all-features` with JSON messages, reads each reported unit's dep-info, rejects any target that compiled or included another workspace crate's file, and fails when a target was not compiled normally and, with tests, under `cfg(test)` |
 | [check-dependency-boundary.py](check-dependency-boundary.py) | Rejects dependency edges that cross the plugin boundary |
 | [check-read-conformance-selection.py](check-read-conformance-selection.py) | Lists each read conformance lane with the arguments of the `ci-pr` step that runs it, and rejects a shared case an engine lacks, an empty required family, or a case its lane omits or another lane selects |

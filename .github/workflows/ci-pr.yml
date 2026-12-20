@@ -538,6 +538,11 @@ jobs:
       - name: Test dependency boundary policy
         run: python3 -B scripts/test-dependency-boundary.py
 
+      - name: Test agent instruction budget policy
+        run: |
+          python3 -B scripts/check-agent-docs-budget.py
+          python3 -B scripts/test-agent-docs-budget.py
+
       - name: Test crate file boundary policy
         run: python3 -B scripts/test-crate-file-boundary.py
 
