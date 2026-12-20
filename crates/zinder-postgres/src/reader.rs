@@ -13,13 +13,14 @@ use zinder_canonical_facts::{
     CanonicalBlockFactsSequenceDigest,
 };
 use zinder_core::{
-    ArtifactSchemaVersion, BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash,
-    BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, CanonicalHistoryBounds,
-    ChainEpoch, ChainEpochId, ChainTipMetadata, CommitmentTreeAccumulator,
-    CommitmentTreeCheckpoint, CompactBlock, ConsensusBranchId, DisplacedBlockArchiveCoverage,
-    FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations, ShieldedProtocol, StandardFee,
-    SubtreeRootArtifact, SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange,
-    TransactionBlobArtifact, TransactionId, TransactionLocation, UnixTimestampMillis,
+    ArtifactSchemaVersion, BlockBlobArtifact, BlockCommitmentBatchInput,
+    BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange,
+    BlockId, CanonicalHistoryBounds, ChainEpoch, ChainEpochId, ChainTipMetadata,
+    CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CompactBlock, ConsensusBranchId,
+    DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations,
+    ShieldedProtocol, StandardFee, SubtreeRootArtifact, SubtreeRootHash, SubtreeRootIndex,
+    SubtreeRootRange, TransactionBlobArtifact, TransactionId, TransactionLocation,
+    UnixTimestampMillis,
 };
 use zinder_proto::compat::lightwalletd::EncodedBlock;
 use zinder_segment_store::{SegmentBlobKey, SegmentBlobStore};
@@ -5653,6 +5654,8 @@ fn replay_compact_blocks_sync(
     target_header: &BlockHeaderArtifact,
     cancel: Option<&AtomicBool>,
 ) -> Result<ServedTreeState, PostgresStoreError> {
+    const REPLAY_PARALLEL_BATCH_BLOCKS: usize = 64;
+
     let mut acc = CommitmentTreeAccumulator::from_validated_frontiers(
         seed.block_id.height,
         &seed.frontiers,
@@ -5660,23 +5663,18 @@ fn replay_compact_blocks_sync(
     )
     .map_err(|err| PostgresStoreError::tree_state_unavailable(err.to_string()))?;
     let mut expected_prev = seed.block_id.hash;
-    for cb in blocks {
+    for chunk in blocks.chunks(REPLAY_PARALLEL_BATCH_BLOCKS) {
         check_read_cancellation(cancel)?;
-        if cb.previous_hash != expected_prev {
-            return Err(PostgresStoreError::tree_state_unavailable(format!(
-                "replayed compact block {} does not link to previous block",
-                cb.block.height.value()
-            )));
+        for cb in chunk {
+            if cb.previous_hash != expected_prev {
+                return Err(PostgresStoreError::tree_state_unavailable(format!(
+                    "replayed compact block {} does not link to previous block",
+                    cb.block.height.value()
+                )));
+            }
+            expected_prev = cb.block.hash;
         }
-        acc.append_block_commitments(cb.block.height, &cb.sapling, &cb.orchard, &cb.ironwood)
-            .map_err(|err| PostgresStoreError::tree_state_unavailable(err.to_string()))?;
-        if acc.tip_metadata() != cb.tree_sizes {
-            return Err(PostgresStoreError::tree_state_unavailable(format!(
-                "replayed compact block at height {} does not reach its recorded tree sizes",
-                cb.block.height.value()
-            )));
-        }
-        expected_prev = cb.block.hash;
+        append_replay_chunk(&mut acc, chunk)?;
     }
     if expected_prev != target_header.block_hash
         || blocks.last().map(|block| block.block.height) != Some(target_header.height)
@@ -5701,6 +5699,49 @@ fn replay_compact_blocks_sync(
         frontiers.ironwood().map(|f| f.final_state_bytes().to_vec()),
     )
     .map_err(|err| PostgresStoreError::tree_state_unavailable(err.to_string()))
+}
+
+fn append_replay_chunk(
+    acc: &mut CommitmentTreeAccumulator,
+    chunk: &[ReplayBlockCommitments],
+) -> Result<(), PostgresStoreError> {
+    match chunk {
+        [] => Ok(()),
+        [cb] => {
+            acc.append_block_commitments(cb.block.height, &cb.sapling, &cb.orchard, &cb.ironwood)
+                .map_err(|err| PostgresStoreError::tree_state_unavailable(err.to_string()))?;
+            if acc.tip_metadata() != cb.tree_sizes {
+                return Err(PostgresStoreError::tree_state_unavailable(format!(
+                    "replayed compact block at height {} does not reach its recorded tree sizes",
+                    cb.block.height.value()
+                )));
+            }
+            Ok(())
+        }
+        many => {
+            let inputs: Vec<BlockCommitmentBatchInput<'_>> = many
+                .iter()
+                .map(|cb| BlockCommitmentBatchInput {
+                    block_height: cb.block.height,
+                    sapling_cmus: &cb.sapling,
+                    orchard_cmxs: &cb.orchard,
+                    ironwood_cmxs: &cb.ironwood,
+                })
+                .collect();
+            let outcome = acc
+                .append_block_batch_in_parallel(&inputs)
+                .map_err(|err| PostgresStoreError::tree_state_unavailable(err.to_string()))?;
+            for (cb, appended) in many.iter().zip(&outcome.blocks) {
+                if appended.snapshot.tip_metadata() != cb.tree_sizes {
+                    return Err(PostgresStoreError::tree_state_unavailable(format!(
+                        "replayed compact block at height {} does not reach its recorded tree sizes",
+                        cb.block.height.value()
+                    )));
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]

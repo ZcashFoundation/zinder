@@ -6,6 +6,13 @@
 //! tree node is hashed exactly once, as in a serial append, so the frontier and
 //! the subtree roots it completes are those of appending the leaves one at a
 //! time.
+//!
+//! # Rayon pool ownership
+//!
+//! This module never creates a `rayon::ThreadPool`. Callers that bound worker
+//! concurrency own the pool and enter via `pool.install(...)`; this module
+//! schedules work-stealing `rayon::join` and `par_iter` tasks onto that
+//! current pool only when the work exceeds [`SEQUENTIAL_SUBTREE_LEVEL`].
 
 use incrementalmerkletree::{Hashable, Level, Position, frontier::Frontier};
 use rayon::prelude::*;
@@ -146,22 +153,29 @@ fn hash_aligned_chunks<Node>(
 where
     Node: Hashable + Clone + Send + Sync,
 {
-    chunks
-        .par_iter()
-        .map(|chunk| {
-            let offset = usize::try_from(chunk.position - first_position).ok()?;
-            let chunk_size = 1_usize << chunk.level;
-            let leaves = before_tip.get(offset..offset + chunk_size)?;
-            let chunk_end = chunk.position + u64::try_from(chunk_size).ok()?;
-            let tips_inside = tips_strictly_inside(intermediate_tips, chunk.position, chunk_end);
-            Some(subtree_root_with_tips(
-                chunk.position,
-                leaves,
-                chunk.level,
-                tips_inside,
-            ))
-        })
-        .collect::<Option<Vec<_>>>()
+    let hash_chunk = |chunk: &AlignedChunk| {
+        let offset = usize::try_from(chunk.position - first_position).ok()?;
+        let chunk_size = 1_usize << chunk.level;
+        let leaves = before_tip.get(offset..offset + chunk_size)?;
+        let chunk_end = chunk.position + u64::try_from(chunk_size).ok()?;
+        let tips_inside = tips_strictly_inside(intermediate_tips, chunk.position, chunk_end);
+        Some(subtree_root_with_tips(
+            chunk.position,
+            leaves,
+            chunk.level,
+            tips_inside,
+        ))
+    };
+
+    // Avoid rayon `par_iter` bridge overhead when there is at most one chunk
+    // (large single chunks still fan out via `rayon::join` inside
+    // `subtree_root_with_tips`) or when the entire range fits within one
+    // sequential subtree.
+    if chunks.len() <= 1 || before_tip.len() < (1_usize << SEQUENTIAL_SUBTREE_LEVEL) {
+        chunks.iter().map(hash_chunk).collect()
+    } else {
+        chunks.par_iter().map(hash_chunk).collect()
+    }
 }
 
 fn merge_hashed_chunks<Node>(

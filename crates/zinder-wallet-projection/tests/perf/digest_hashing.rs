@@ -212,3 +212,126 @@ fn lthash16_batched_vs_single_reports_nanoseconds_per_element() {
         );
     }
 }
+
+#[test]
+#[ignore = "manual report-only benchmark; run in release on an idle host"]
+fn digest_batcher_vs_append_row_reports_nanoseconds_per_row()
+-> Result<(), WalletProjectionContractError> {
+    let output = representative_output()?;
+    let unspent_key = WalletOutpointKey::new(output.outpoint);
+    let unspent_value = output.encode_value()?;
+    let element = UtxoSetCommitmentElement {
+        network_id: Network::ZcashTestnet.id(),
+        outpoint: output.outpoint,
+        value_zat: output.value_zat,
+        lock: (&output.lock).into(),
+        block_height: output.created_at.block.height,
+    };
+
+    let (serial_row_ns, into_row_ns, batcher_row_ns) =
+        measure_row_batching_ns(unspent_key.as_bytes(), &unspent_value)?;
+    let (serial_utxo_ns, batcher_utxo_ns) = measure_utxo_batching_ns(&element);
+
+    #[allow(
+        clippy::print_stderr,
+        reason = "report-only benchmark prints its measurements for operator review"
+    )]
+    {
+        eprintln!(
+            "wallet_batcher_bench row_serial_ns={serial_row_ns} row_into_ns={into_row_ns} \
+             row_4way_ns={batcher_row_ns} utxo_serial_ns={serial_utxo_ns} \
+             utxo_4way_ns={batcher_utxo_ns} (calls_per_round={CALLS_PER_ROUND} rounds={ROUNDS} median)"
+        );
+    }
+    Ok(())
+}
+
+fn measure_row_batching_ns(
+    key: &[u8],
+    encoded_value: &[u8],
+) -> Result<(u128, u128, u128), WalletProjectionContractError> {
+    use zinder_wallet_projection::WalletProjectionDigestBatcher;
+
+    let mut serial_rounds = Vec::with_capacity(ROUNDS);
+    let mut into_rounds = Vec::with_capacity(ROUNDS);
+    let mut batcher_rounds = Vec::with_capacity(ROUNDS);
+    for _ in 0..ROUNDS {
+        let mut serial_digest = WalletProjectionDigestBuilder::new();
+        let started = Instant::now();
+        for _ in 0..CALLS_PER_ROUND {
+            serial_digest.append_row(
+                WalletProjectionRowFamily::TransparentUnspentOutput,
+                black_box(key),
+                black_box(encoded_value),
+            )?;
+        }
+        serial_rounds.push(started.elapsed());
+
+        let mut into_digest = WalletProjectionDigestBuilder::new();
+        let mut scratch = Vec::with_capacity(256);
+        let started = Instant::now();
+        for _ in 0..CALLS_PER_ROUND {
+            into_digest.append_row_into(
+                WalletProjectionRowFamily::TransparentUnspentOutput,
+                black_box(key),
+                black_box(encoded_value),
+                &mut scratch,
+            )?;
+        }
+        into_rounds.push(started.elapsed());
+
+        let mut batched_digest = WalletProjectionDigestBuilder::new();
+        let mut batcher = WalletProjectionDigestBatcher::new();
+        let started = Instant::now();
+        for _ in 0..CALLS_PER_ROUND {
+            batcher.push(
+                &mut batched_digest,
+                WalletProjectionRowFamily::TransparentUnspentOutput,
+                black_box(key),
+                black_box(encoded_value),
+            )?;
+        }
+        batcher.flush(&mut batched_digest);
+        batcher_rounds.push(started.elapsed());
+
+        assert_eq!(into_digest.accumulator(), serial_digest.accumulator());
+        assert_eq!(batched_digest.accumulator(), serial_digest.accumulator());
+        black_box(batched_digest.finish());
+    }
+    Ok((
+        median_nanos_per_call(serial_rounds),
+        median_nanos_per_call(into_rounds),
+        median_nanos_per_call(batcher_rounds),
+    ))
+}
+
+fn measure_utxo_batching_ns(element: &UtxoSetCommitmentElement<'_>) -> (u128, u128) {
+    use zinder_wallet_projection::TransparentUtxoSetCommitmentBatcher;
+
+    let mut serial_rounds = Vec::with_capacity(ROUNDS);
+    let mut batcher_rounds = Vec::with_capacity(ROUNDS);
+    for _ in 0..ROUNDS {
+        let mut serial_utxo = TransparentUtxoSetCommitment::empty();
+        let started = Instant::now();
+        for _ in 0..CALLS_PER_ROUND {
+            serial_utxo.insert(black_box(element));
+        }
+        serial_rounds.push(started.elapsed());
+
+        let mut batched_utxo = TransparentUtxoSetCommitment::empty();
+        let mut utxo_batcher = TransparentUtxoSetCommitmentBatcher::new();
+        let started = Instant::now();
+        for _ in 0..CALLS_PER_ROUND {
+            utxo_batcher.push(&mut batched_utxo, black_box(element));
+        }
+        utxo_batcher.flush(&mut batched_utxo);
+        batcher_rounds.push(started.elapsed());
+
+        assert_eq!(batched_utxo, serial_utxo);
+        black_box(batched_utxo.display_digest());
+    }
+    (
+        median_nanos_per_call(serial_rounds),
+        median_nanos_per_call(batcher_rounds),
+    )
+}

@@ -30,11 +30,11 @@ use zinder_core::{
     BlockHeight, Network, TransparentOutPoint,
     wire::{UtxoSetCommitmentElement, UtxoSetCommitmentLock},
 };
-use zinder_wallet_projection::TransparentUtxoSetCommitment;
 #[cfg(test)]
 use zinder_wallet_projection::WalletUnspentOutput;
 use zinder_wallet_projection::{
-    StoredWalletUnspentOutput, WalletProjectionDigestBuilder, WalletProjectionRowFamily,
+    StoredWalletUnspentOutput, TransparentUtxoSetCommitment, TransparentUtxoSetCommitmentBatcher,
+    WalletProjectionDigestBatcher, WalletProjectionDigestBuilder, WalletProjectionRowFamily,
 };
 
 use crate::RocksDbWalletError;
@@ -670,15 +670,20 @@ impl RowBatch {
 
     fn hash_partial(&self, network: Network) -> Result<PartialAccumulators, RocksDbWalletError> {
         let mut digest = WalletProjectionDigestBuilder::new();
+        let mut digest_batcher = WalletProjectionDigestBatcher::new();
         for row in &self.rows {
             let key_end = row.start + row.key_len;
-            digest.append_row(
+            digest_batcher.push(
+                &mut digest,
                 row.family,
                 &self.bytes[row.start..key_end],
                 &self.bytes[key_end..key_end + row.value_len],
             )?;
         }
+        digest_batcher.flush(&mut digest);
+
         let mut commitment = TransparentUtxoSetCommitment::empty();
+        let mut commitment_batcher = TransparentUtxoSetCommitmentBatcher::new();
         for output in &self.unspent_outputs {
             let lock_bytes =
                 &self.bytes[output.lock_start..output.lock_start + output.lock_len as usize];
@@ -694,14 +699,18 @@ impl RowBatch {
                     })?,
                 },
             };
-            commitment.insert(&UtxoSetCommitmentElement {
-                network_id: network.id(),
-                outpoint: output.outpoint,
-                value_zat: output.value_zat,
-                lock,
-                block_height: output.block_height,
-            });
+            commitment_batcher.push(
+                &mut commitment,
+                &UtxoSetCommitmentElement {
+                    network_id: network.id(),
+                    outpoint: output.outpoint,
+                    value_zat: output.value_zat,
+                    lock,
+                    block_height: output.block_height,
+                },
+            );
         }
+        commitment_batcher.flush(&mut commitment);
         Ok(PartialAccumulators { digest, commitment })
     }
 }
@@ -1230,6 +1239,43 @@ mod tests {
         assert_eq!(digest.row_counts(), reference_digest.row_counts());
         assert_eq!(digest.accumulator(), reference_digest.accumulator());
         assert_eq!(commitment, reference_commitment);
+        Ok(())
+    }
+
+    #[test]
+    fn row_batch_hash_partial_matches_serial_across_batch_sizes_and_tails()
+    -> Result<(), RocksDbWalletError> {
+        let (all_rows, all_outputs) = sample_input();
+        for count in [0_usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 33] {
+            let rows = &all_rows[..count.min(all_rows.len())];
+            let outputs = &all_outputs[..count.min(all_outputs.len())];
+            let (expected_digest, expected_commitment) = serial_reference(rows, outputs)?;
+
+            let mut batch = RowBatch::with_capacity(BATCH_PAYLOAD_BYTES);
+            for (family, key, encoded_value) in rows {
+                batch.push_row(*family, key, encoded_value);
+            }
+            for output in outputs {
+                let element = utxo_element(NETWORK, output);
+                let lock_len = u32::try_from(batched_lock_bytes(element.lock).len()).unwrap_or(0);
+                batch.push_commitment_element(element, lock_len);
+            }
+            let partial = batch.hash_partial(NETWORK)?;
+            assert_eq!(
+                partial.digest.row_counts(),
+                expected_digest.row_counts(),
+                "row counts mismatch for batch size {count}"
+            );
+            assert_eq!(
+                partial.digest.accumulator(),
+                expected_digest.accumulator(),
+                "digest accumulator mismatch for batch size {count}"
+            );
+            assert_eq!(
+                partial.commitment, expected_commitment,
+                "utxo commitment mismatch for batch size {count}"
+            );
+        }
         Ok(())
     }
 }

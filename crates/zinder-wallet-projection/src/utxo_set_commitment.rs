@@ -12,10 +12,14 @@
 use blake2b_simd::Params;
 use thiserror::Error;
 
-use crate::lthash16::{LTHASH16_EXPANSION_LEN, expand_lthash16_element};
+use crate::lthash16::{LTHASH16_EXPANSION_LEN, expand_lthash16_element, fold_lthash16_elements};
 use zinder_core::wire::{
-    UTXO_SET_COMMITMENT_PERSONAL, UtxoSetCommitmentElement, encode_utxo_set_commitment_element,
+    UTXO_SET_COMMITMENT_PERSONAL, UtxoSetCommitmentElement, encode_utxo_set_commitment_element_into,
 };
+
+/// Number of UTXO commitment preimages buffered before flushing one 4-way SIMD
+/// `BLAKE2b` batch through [`fold_lthash16_elements`].
+const UTXO_BATCH_LANES: usize = 4;
 
 /// Length in bytes of the accumulator: 1,024 `u16` lanes.
 pub const UTXO_SET_COMMITMENT_LEN: usize = LTHASH16_EXPANSION_LEN;
@@ -125,7 +129,30 @@ impl TransparentUtxoSetCommitment {
     /// Expands the element and adds its 1,024 lanes to the accumulator
     /// componentwise modulo `2^16`.
     pub fn insert(&mut self, element: &UtxoSetCommitmentElement<'_>) {
-        self.combine_lanes(element, u16::wrapping_add);
+        let mut scratch = Vec::new();
+        self.insert_into(element, &mut scratch);
+    }
+
+    /// Folds one transparent output into the accumulator, reusing `scratch`
+    /// for the element preimage to avoid per-element allocations.
+    pub fn insert_into(&mut self, element: &UtxoSetCommitmentElement<'_>, scratch: &mut Vec<u8>) {
+        self.combine_lanes_into(element, scratch, u16::wrapping_add);
+    }
+
+    /// Folds a batch of transparent outputs into the accumulator using 4-way
+    /// batched `LtHash16` hashing.
+    ///
+    /// Produces an accumulator bit-for-bit identical to calling [`Self::insert`]
+    /// on each element.
+    pub fn insert_batch<'a, I>(&mut self, elements: I)
+    where
+        I: IntoIterator<Item = UtxoSetCommitmentElement<'a>>,
+    {
+        let mut batcher = TransparentUtxoSetCommitmentBatcher::new();
+        for element in elements {
+            batcher.push(self, &element);
+        }
+        batcher.flush(self);
     }
 
     /// Removes one transparent output from the accumulator.
@@ -135,7 +162,14 @@ impl TransparentUtxoSetCommitment {
     /// inserted yields a well-defined accumulator (the additive inverse of its
     /// lanes) rather than an error.
     pub fn subtract(&mut self, element: &UtxoSetCommitmentElement<'_>) {
-        self.combine_lanes(element, u16::wrapping_sub);
+        let mut scratch = Vec::new();
+        self.subtract_into(element, &mut scratch);
+    }
+
+    /// Removes one transparent output from the accumulator, reusing `scratch`
+    /// for the element preimage to avoid per-element allocations.
+    pub fn subtract_into(&mut self, element: &UtxoSetCommitmentElement<'_>, scratch: &mut Vec<u8>) {
+        self.combine_lanes_into(element, scratch, u16::wrapping_sub);
     }
 
     /// Adds every element folded into `other` to this commitment.
@@ -172,17 +206,79 @@ impl TransparentUtxoSetCommitment {
         digest
     }
 
-    fn combine_lanes(
+    fn combine_lanes_into(
         &mut self,
         element: &UtxoSetCommitmentElement<'_>,
+        scratch: &mut Vec<u8>,
         combine: impl Fn(u16, u16) -> u16,
     ) {
-        let preimage = encode_utxo_set_commitment_element(element);
+        encode_utxo_set_commitment_element_into(element, scratch);
         fold_lanes(
             &mut self.accumulator,
-            &expand_lthash16_element(&UTXO_SET_COMMITMENT_PERSONAL, &preimage),
+            &expand_lthash16_element(&UTXO_SET_COMMITMENT_PERSONAL, scratch),
             combine,
         );
+    }
+}
+
+/// Streaming 4-way SIMD batcher for [`TransparentUtxoSetCommitment`].
+///
+/// Encodes incoming commitment elements into four reusable scratch buffers and
+/// folds them into the target commitment through [`fold_lthash16_elements`]
+/// every four elements and on [`Self::flush`], eliminating per-element
+/// allocations while staying bit-for-bit identical to
+/// [`TransparentUtxoSetCommitment::insert`].
+pub struct TransparentUtxoSetCommitmentBatcher {
+    preimages: [Vec<u8>; UTXO_BATCH_LANES],
+    len: usize,
+}
+
+impl Default for TransparentUtxoSetCommitmentBatcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TransparentUtxoSetCommitmentBatcher {
+    /// Creates an empty batcher with four reusable preimage scratch buffers.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            preimages: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            len: 0,
+        }
+    }
+
+    /// Encodes one transparent output into the batch, flushing a 4-way
+    /// `LtHash16` batch whenever four elements are buffered.
+    ///
+    /// Callers must call [`Self::flush`] after the last element so any
+    /// buffered tail (`1..=3` elements) is folded into `commitment`.
+    pub fn push(
+        &mut self,
+        commitment: &mut TransparentUtxoSetCommitment,
+        element: &UtxoSetCommitmentElement<'_>,
+    ) {
+        encode_utxo_set_commitment_element_into(element, &mut self.preimages[self.len]);
+        self.len += 1;
+        if self.len == UTXO_BATCH_LANES {
+            self.flush(commitment);
+        }
+    }
+
+    /// Folds any buffered tail (`1..=3` elements) into `commitment` and resets
+    /// the buffered count to zero while keeping scratch capacities for reuse.
+    pub fn flush(&mut self, commitment: &mut TransparentUtxoSetCommitment) {
+        if self.len == 0 {
+            return;
+        }
+        fold_lthash16_elements(
+            &mut commitment.accumulator,
+            &UTXO_SET_COMMITMENT_PERSONAL,
+            &self.preimages[..self.len],
+            u16::wrapping_add,
+        );
+        self.len = 0;
     }
 }
 
@@ -467,5 +563,82 @@ mod tests {
         );
         assert_eq!(UtxoSetCommitmentScheme::from_id(2), None);
         assert_eq!(UtxoSetCommitmentScheme::LtHash16ChaCha12Locks.id(), 1);
+    }
+
+    #[test]
+    fn batched_insert_matches_serial_bit_for_bit_across_all_tails() {
+        let pq_commitments: Vec<[u8; 32]> = (0..40u8).map(|i| [i; 32]).collect();
+        for count in [0_usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 33] {
+            let scripts: Vec<Vec<u8>> = (0..count).map(|i| vec![0x76; (i * 7) % 40]).collect();
+            let elements: Vec<UtxoSetCommitmentElement<'_>> = (0..count)
+                .map(|i| {
+                    let seed = u8::try_from(i & 0xff).unwrap_or(0);
+                    let index_u32 = u32::try_from(i).unwrap_or(0);
+                    let lock = if i % 5 == 4 {
+                        UtxoSetCommitmentLock::PostQuantum {
+                            format: 0,
+                            scheme: seed % 4,
+                            commitment: &pq_commitments[i % pq_commitments.len()],
+                        }
+                    } else {
+                        UtxoSetCommitmentLock::Script(&scripts[i])
+                    };
+                    UtxoSetCommitmentElement {
+                        network_id: 1,
+                        outpoint: TransparentOutPoint::new(
+                            TransactionId::from_bytes([seed; 32]),
+                            index_u32,
+                        ),
+                        value_zat: u64::from(index_u32) * 1_000 + 1,
+                        lock,
+                        block_height: BlockHeight::new(index_u32 + 1),
+                    }
+                })
+                .collect();
+
+            let mut serial = TransparentUtxoSetCommitment::empty();
+            for element in &elements {
+                serial.insert(element);
+            }
+
+            let mut via_batch = TransparentUtxoSetCommitment::empty();
+            via_batch.insert_batch(elements.iter().copied());
+            assert_eq!(via_batch, serial, "insert_batch mismatch for count {count}");
+
+            let mut via_batcher = TransparentUtxoSetCommitment::empty();
+            let mut batcher = TransparentUtxoSetCommitmentBatcher::new();
+            for element in &elements {
+                batcher.push(&mut via_batcher, element);
+            }
+            batcher.flush(&mut via_batcher);
+            assert_eq!(via_batcher, serial, "batcher mismatch for count {count}");
+        }
+    }
+
+    #[test]
+    fn insert_into_and_subtract_into_reuse_scratch_without_reallocation() {
+        let script = vec![0x76; 25];
+        let mut scratch = Vec::with_capacity(128);
+        let ptr_before = scratch.as_ptr();
+        let cap_before = scratch.capacity();
+
+        let mut commitment = TransparentUtxoSetCommitment::empty();
+        for i in 0..32u32 {
+            let element = UtxoSetCommitmentElement {
+                network_id: 1,
+                outpoint: TransparentOutPoint::new(
+                    TransactionId::from_bytes([u8::try_from(i).unwrap_or(0); 32]),
+                    i,
+                ),
+                value_zat: u64::from(i) * 500,
+                lock: UtxoSetCommitmentLock::Script(&script),
+                block_height: BlockHeight::new(i + 1),
+            };
+            commitment.insert_into(&element, &mut scratch);
+            commitment.subtract_into(&element, &mut scratch);
+        }
+        assert_eq!(commitment, TransparentUtxoSetCommitment::empty());
+        assert_eq!(scratch.as_ptr(), ptr_before);
+        assert_eq!(scratch.capacity(), cap_before);
     }
 }

@@ -1260,14 +1260,8 @@ fn decompress_zstd_chunk(
     uncompressed_len: usize,
 ) -> Result<Vec<u8>, SettledSupplementSegmentError> {
     let mut decompressed = vec![0_u8; uncompressed_len];
-    let mut decompressor = zstd::bulk::Decompressor::new().map_err(|err| {
-        SettledSupplementSegmentError::InvalidFormat(format!(
-            "failed to create zstd decompressor: {err}"
-        ))
-    })?;
-    let written = decompressor
-        .decompress_to_buffer(compressed, &mut decompressed)
-        .map_err(|err| {
+    let written =
+        crate::zstd_codec::decompress_to_buffer(compressed, &mut decompressed).map_err(|err| {
             chunk.mark_invalid();
             SettledSupplementSegmentError::PayloadIntegrity(format!(
                 "supplement chunk {chunk_idx} zstd decompression failed: {err}"

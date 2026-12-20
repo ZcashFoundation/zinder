@@ -34,16 +34,16 @@ use zinder_store::{
     schema_admission::{AdmissionRole, AdmittedSchema, SchemaVersion},
     store_header_file::{Rebuild, STORE_HEADER_FILE_NAME},
 };
-use zinder_wallet_projection::TransparentUtxoSetCommitment;
 use zinder_wallet_projection::{
-    StoredWalletSpentOutput, StoredWalletUnspentOutput, WALLET_PROJECTION_SCHEMA_VERSION,
+    StoredWalletSpentOutput, StoredWalletUnspentOutput, TransparentUtxoSetCommitment,
+    TransparentUtxoSetCommitmentBatcher, WALLET_PROJECTION_SCHEMA_VERSION,
     WALLET_PROJECTION_STORE_IDENTITY, WALLET_STORE_CONTROL_KEY, WalletAddressBalance,
     WalletAddressTransaction, WalletAddressTransactionHistoryPage, WalletAddressTransactionKey,
     WalletAddressUnspentOutputKey, WalletAddressUnspentOutputsPage, WalletBlockHash,
     WalletCanonicalSourceIdentity, WalletOutpointKey, WalletProjectionBuildPlan,
-    WalletProjectionBuildState, WalletProjectionDigestBuilder, WalletProjectionReadyEvidence,
-    WalletProjectionRowFamily, WalletReorgUndo, WalletSpentOutput, WalletStoreControlRecord,
-    WalletUnspentOutput, WalletUtxoSetSummary,
+    WalletProjectionBuildState, WalletProjectionDigestBatcher, WalletProjectionDigestBuilder,
+    WalletProjectionReadyEvidence, WalletProjectionRowFamily, WalletReorgUndo, WalletSpentOutput,
+    WalletStoreControlRecord, WalletUnspentOutput, WalletUtxoSetSummary,
 };
 
 use crate::{
@@ -2582,6 +2582,7 @@ fn validate_block_hash_rows(
     let projected_tip = evidence.source_position.tip;
     let family = column_family(bounded_open, BLOCK_HASH_BY_HEIGHT_COLUMN_FAMILY)?;
     let mut digest = WalletProjectionDigestBuilder::new();
+    let mut digest_batcher = WalletProjectionDigestBatcher::new();
     let mut count = 0_u64;
     let mut first_height: Option<BlockHeight> = None;
     let mut previous_height: Option<BlockHeight> = None;
@@ -2621,7 +2622,8 @@ fn validate_block_hash_rows(
             }
             unsettled_hashes.insert(height, decoded.block.hash);
         }
-        digest.append_row(
+        digest_batcher.push(
+            &mut digest,
             WalletProjectionRowFamily::BlockHashByHeight,
             &key_bytes,
             &value_bytes,
@@ -2629,6 +2631,7 @@ fn validate_block_hash_rows(
         count = increment_validation_count(count, "block hash row count overflow")?;
         record_progress_every_interval(progress, count);
     }
+    digest_batcher.flush(&mut digest);
     let Some(first_h) = first_height else {
         return Err(RocksDbWalletError::AdmissionChanged {
             reason: "block hash row count differs from READY evidence",
@@ -2953,6 +2956,7 @@ fn read_back_address_index_and_balance_rows(
         bounded_open,
         TRANSPARENT_UNSPENT_OUTPUT_BY_ADDRESS_COLUMN_FAMILY,
     )?;
+    let mut digest_batcher = WalletProjectionDigestBatcher::new();
     let mut address_count = 0u64;
     for row in bounded_open.db.iterator_cf_opt(
         &address_family,
@@ -2968,7 +2972,8 @@ fn read_back_address_index_and_balance_rows(
                 reason: "address unspent index does not exactly cover every primary unspent output",
             });
         }
-        digest.append_row(
+        digest_batcher.push(
+            digest,
             WalletProjectionRowFamily::TransparentUnspentOutputByAddress,
             &key_bytes,
             &value_bytes,
@@ -3005,7 +3010,8 @@ fn read_back_address_index_and_balance_rows(
                 reason: "address balance total overflow",
             },
         )?;
-        digest.append_row(
+        digest_batcher.push(
+            digest,
             WalletProjectionRowFamily::TransparentAddressBalance,
             &key_bytes,
             &value_bytes,
@@ -3014,6 +3020,7 @@ fn read_back_address_index_and_balance_rows(
             increment_validation_count(balance_count, "address balance row count overflow")?;
         record_progress_every_interval(progress, balance_count);
     }
+    digest_batcher.flush(digest);
     if balance_count != counts.transparent_address_balance_count {
         return Err(RocksDbWalletError::AdmissionChanged {
             reason: "address balance rows do not exactly cover positive indexed addresses",
@@ -3199,6 +3206,7 @@ fn scan_address_transaction_range(
 ) -> Result<Option<AddressTransactionTotals>, RocksDbWalletError> {
     let family = column_family(bounded_open, TRANSPARENT_ADDRESS_TRANSACTION_COLUMN_FAMILY)?;
     let mut totals = AddressTransactionTotals::new();
+    let mut digest_batcher = WalletProjectionDigestBatcher::new();
     for row in bounded_open
         .db
         .iterator_cf_opt(&family, keys.read_options(), keys.start())
@@ -3224,7 +3232,8 @@ fn scan_address_transaction_range(
             key.block_height(),
             context.unsettled_hashes,
         )?;
-        totals.digest.append_row(
+        digest_batcher.push(
+            &mut totals.digest,
             WalletProjectionRowFamily::TransparentAddressTransaction,
             &key_bytes,
             &value_bytes,
@@ -3233,6 +3242,7 @@ fn scan_address_transaction_range(
             increment_validation_count(totals.row_count, "address transaction row count overflow")?;
         record_progress_every_interval(context.progress, totals.row_count);
     }
+    digest_batcher.flush(&mut totals.digest);
     Ok(Some(totals))
 }
 
@@ -3499,6 +3509,8 @@ fn scan_primary_output_range(
         mut commitment,
     } = PrimaryOutputTotals::new();
     let digest = &mut range_digest;
+    let mut digest_batcher = WalletProjectionDigestBatcher::new();
+    let mut commitment_batcher = TransparentUtxoSetCommitmentBatcher::new();
     while next_unspent.is_some() || next_spent.is_some() {
         check_build_cancelled(range.context.progress)?;
         if range.stopped() {
@@ -3544,7 +3556,8 @@ fn scan_primary_output_range(
                 output.created_at.block_height,
                 range.context.unsettled_hashes,
             )?;
-            digest.append_row(
+            digest_batcher.push(
+                digest,
                 WalletProjectionRowFamily::TransparentUnspentOutput,
                 &key_bytes,
                 &value_bytes,
@@ -3557,7 +3570,7 @@ fn scan_primary_output_range(
                     reason: "unspent value total overflow",
                 },
             )?;
-            commitment.insert(&output.commitment_element(network));
+            commitment_batcher.push(&mut commitment, &output.commitment_element(network));
             next_unspent = next_validation_row(&mut unspent_rows, "unspent validation scan")?;
         } else {
             let (key_bytes, value_bytes) =
@@ -3574,7 +3587,8 @@ fn scan_primary_output_range(
                 spent.spent_at.block_height,
                 range.context.unsettled_hashes,
             )?;
-            digest.append_row(
+            digest_batcher.push(
+                digest,
                 WalletProjectionRowFamily::TransparentSpentOutput,
                 &key_bytes,
                 &value_bytes,
@@ -3584,6 +3598,8 @@ fn scan_primary_output_range(
             next_spent = next_validation_row(&mut spent_rows, "spent validation scan")?;
         }
     }
+    digest_batcher.flush(digest);
+    commitment_batcher.flush(&mut commitment);
     Ok(Some(PrimaryOutputTotals {
         digest: range_digest,
         unspent_count,

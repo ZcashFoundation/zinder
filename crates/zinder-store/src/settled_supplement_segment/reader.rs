@@ -1,7 +1,6 @@
 //! Host `fs-verity` admission, chunk caching, and streaming reader for `ZSTSUP01`.
 
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, HashMap},
     fs::File,
     ops::Deref,
@@ -24,7 +23,6 @@ use zinder_segments::supplement::{
     block_hash_wire_to_domain, index::verify_header_identity, index::verify_reconstructed_identity,
     reconstruct_compact_block_artifact, splice_chunk_tag1_rows_ordered, verify_index_digest,
 };
-use zstd::bulk::Decompressor;
 
 use crate::{
     HeightOrder,
@@ -225,10 +223,6 @@ const CHUNK_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const CHUNK_CACHE_MAX_ENTRIES: usize = 1_024;
 
 static NEXT_READER_CACHE_ID: AtomicU64 = AtomicU64::new(1);
-
-thread_local! {
-    static ZSTD_DECOMPRESSOR: RefCell<Option<Decompressor<'static>>> = const { RefCell::new(None) };
-}
 
 static CHUNK_CACHE: LazyLock<Mutex<ChunkCache>> =
     LazyLock::new(|| Mutex::new(ChunkCache::default()));
@@ -1327,17 +1321,7 @@ fn decompress_exact_chunk_with_tl(
     uncompressed_len: usize,
 ) -> Result<Vec<u8>, SettledSupplementSegmentError> {
     let mut decompressed = vec![0_u8; uncompressed_len];
-    let written = ZSTD_DECOMPRESSOR
-        .with(|slot| {
-            let Ok(mut slot) = slot.try_borrow_mut() else {
-                return Decompressor::new()?.decompress_to_buffer(compressed, &mut decompressed);
-            };
-            let decompressor = match slot.as_mut() {
-                Some(decompressor) => decompressor,
-                None => slot.insert(Decompressor::new()?),
-            };
-            decompressor.decompress_to_buffer(compressed, &mut decompressed)
-        })
+    let written = zinder_segments::zstd_codec::decompress_to_buffer(compressed, &mut decompressed)
         .map_err(|err| {
             index.mark_chunk_invalid(chunk_idx);
             SettledSupplementSegmentError::PayloadIntegrity(format!(
