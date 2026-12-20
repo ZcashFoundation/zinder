@@ -112,9 +112,15 @@ def read_campaign(path):
         raise ValueError("arms must contain two named objects")
     if not isinstance(cases, dict) or not cases:
         raise ValueError("cases must contain at least one named case")
-    for name in (*arms, *cases):
-        if not NAME.fullmatch(name):
-            raise ValueError(f"invalid arm or case name {name!r}")
+    for kind, names in (("arm", arms), ("case", cases)):
+        seen = {}
+        for name in names:
+            if not NAME.fullmatch(name):
+                raise ValueError(f"invalid arm or case name {name!r}")
+            folded = name.casefold()
+            if folded in seen:
+                raise ValueError(f"{kind} names {seen[folded]!r} and {name!r} differ only by case")
+            seen[folded] = name
 
     commands = {}
     executables = {}

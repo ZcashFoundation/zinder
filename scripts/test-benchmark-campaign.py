@@ -160,6 +160,24 @@ class BenchmarkCampaignTests(unittest.TestCase):
         self.assertIn("reserved for campaign metadata", completed.stderr)
         self.assertFalse(self.output.exists())
 
+    def test_case_names_that_differ_only_by_case_fail_preflight(self):
+        command = [sys.executable, "-c", "print('{\"blocks\": 1}')"]
+        self.campaign["repeats"] = 1
+        self.campaign["cases"] = {"Range": {"command": command}, "range": {"command": command}}
+
+        completed = self.run_campaign(2)
+        self.assertIn("case names 'Range' and 'range' differ only by case", completed.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_arm_names_that_differ_only_by_case_fail_preflight(self):
+        self.campaign["repeats"] = 1
+        self.campaign["arms"] = {"Before": {}, "before": {}}
+        self.campaign["cases"]["range"] = {"command": [sys.executable, "-c", "print('{\"blocks\": 1}')"]}
+
+        completed = self.run_campaign(2)
+        self.assertIn("arm names 'Before' and 'before' differ only by case", completed.stderr)
+        self.assertFalse(self.output.exists())
+
     def test_nonfinite_reports_are_failed_trials(self):
         self.campaign["repeats"] = 1
         for name, number in [("nan", "NaN"), ("overflow", "1e400")]:
