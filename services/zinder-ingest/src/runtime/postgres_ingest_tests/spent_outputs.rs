@@ -47,6 +47,7 @@ async fn postgres_records_the_spent_outputs_rocksdb_records() -> eyre::Result<()
         CancellationToken::new(),
         nu8_node(&chain, tip)?,
     )?;
+    fixture.command_config.spent_output_recording_enabled = true;
     fixture.command_config.runtime_config.reorg_window_blocks =
         tip.height.value() - (NU8_ACTIVATION_HEIGHT.value() - 1);
     let config = fixture_writer_config(&fixture)?;
