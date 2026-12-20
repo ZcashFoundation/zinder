@@ -221,9 +221,32 @@ async fn check_attestation(
         .await?
         .ok_or_else(|| eyre!("the current writer's attestation stays readable"))?;
     assert_eq!(kept.state, ChainFreshnessState::Current);
+    check_outage_age(&writer.writer_freshness_publisher(), &mempool).await?;
     check_tip_regression(&writer, &reader, &mempool, epoch).await?;
     writer.release_lease().await?;
     check_successor_term(env, roles, epoch, &mempool).await
+}
+
+async fn check_outage_age(
+    publisher: &PostgresWriterFreshnessPublisher,
+    mempool: &zinder_postgres::PostgresMempoolReader,
+) -> Result<()> {
+    let outage_age = Duration::from_secs(30);
+    let disconnected = attestation(
+        ChainFreshnessState::Disconnected,
+        None,
+        UpstreamHeights::default(),
+    );
+    assert!(publisher.publish(&disconnected, outage_age).await?);
+    let observation = mempool
+        .writer_freshness()
+        .await?
+        .ok_or_else(|| eyre!("missing outage observation"))?;
+    assert!(
+        observation.age.is_some_and(|age| age >= outage_age),
+        "a state transition must not make an older observation look fresh"
+    );
+    Ok(())
 }
 
 async fn check_tip_regression(

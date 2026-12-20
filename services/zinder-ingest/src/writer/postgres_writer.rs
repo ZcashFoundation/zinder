@@ -756,16 +756,16 @@ impl PostgresFreshnessSync {
         }
     }
 
-    pub(crate) fn mark_initialized(&self) {
+    fn mark_initialized(&self) {
         self.initialized_tx.send_replace(true);
     }
 
-    pub(crate) async fn wait_initialized(&self) -> bool {
+    async fn wait_initialized(&self) -> bool {
         let mut rx = self.initialized_rx.clone();
         rx.wait_for(|ready| *ready).await.is_ok()
     }
 
-    pub(crate) async fn publish_now(&self) {
+    async fn publish(&self) -> Result<bool, PostgresStoreError> {
         let publisher = self.publisher.lock().await;
         let chain_epoch = *self.epochs.borrow();
         let upstream_tip = writer_upstream_tip(
@@ -783,17 +783,20 @@ impl PostgresFreshnessSync {
                 self.tip_confirmation.upstream_tip_regressed(),
             ),
         ) else {
-            return;
+            return Ok(false);
         };
-        match publisher
+        publisher
             .publish(&attestation.freshness(), attestation.age())
             .await
-        {
+    }
+
+    async fn publish_now(&self) {
+        match self.publish().await {
             Ok(true) => {}
             Ok(false) => tracing::debug!(
                 target: "zinder::ingest",
                 event = "postgres_writer_freshness_not_published",
-                "this writer no longer holds a live lease, so it did not publish its freshness"
+                "no current writer observation to publish under a live lease"
             ),
             Err(error) => tracing::warn!(
                 target: "zinder::ingest",
@@ -1406,10 +1409,7 @@ pub(crate) async fn follow_postgres_writer(
                 .await?
             }
             Err(CanonicalFollowError::ReorgWindowExceeded(evidence)) => {
-                state.tip_evidence.clear_regression();
-                readiness.park_admission(evidence.parked_readiness());
-                state.freshness_sync.publish_now().await;
-                return Err(record_postgres_reorg_halt(writer, evidence).await);
+                return Err(record_postgres_reorg_halt(writer, evidence, &state).await);
             }
             Err(error) => return Err(error),
         };
@@ -1452,6 +1452,7 @@ async fn prepare_postgres_follow_iteration(
 async fn record_postgres_reorg_halt(
     writer: &PostgresCanonicalWriter,
     evidence: Box<CanonicalReorgWindowExceeded>,
+    state: &PostgresFollowState,
 ) -> CanonicalFollowError {
     let halt = PostgresWriterReorgHalt {
         required_depth: evidence.required_depth,
@@ -1459,6 +1460,13 @@ async fn record_postgres_reorg_halt(
         covered_depth_blocks: evidence.covered_depth_blocks,
     };
     let Err(error) = writer.record_reorg_halt(halt).await else {
+        // Keep the refusal visible until the durable halt takes over.
+        state
+            .freshness_sync
+            .readiness
+            .park_admission(evidence.parked_readiness());
+        state.tip_evidence.clear_regression();
+        state.freshness_sync.publish_now().await;
         return CanonicalFollowError::ReorgWindowExceeded(evidence);
     };
     tracing::error!(
@@ -1675,8 +1683,15 @@ async fn record_and_wait_postgres_regression(
         ReadinessState::upstream_tip_regressed(detail, Some(local_tip_height.value()))
             .with_phase(IngestPhase::FollowingTip),
     );
-    if changed {
-        state.freshness_sync.publish_now().await;
+    // Readers depend on this transition. A periodic retry cannot safely
+    // replace a failed write while we continue to renew the lease.
+    if changed && !state.freshness_sync.publish().await? {
+        return Err(PostgresStoreError::WriterFenceLost {
+            expected_term: writer.lease_term(),
+            reason: "could not record the upstream tip regression under the writer lease"
+                .to_owned(),
+        }
+        .into());
     }
     wait_postgres_tip_or_cancel(
         || writer.renew_lease(),

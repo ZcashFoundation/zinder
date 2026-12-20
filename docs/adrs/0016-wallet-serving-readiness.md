@@ -30,16 +30,14 @@ The Explorer and the Cipherscan adapter already keep serving through upstream ou
     defines which calls need the chain tip and how they fail. The hold stays
     visible if the node leaves the held tip. The writer then reports the tip
     unconfirmed, which closes the traffic gate until it confirms a tip.
-12. **Tip regression without replacement closes the traffic gate immediately.**
-    Normal upstream outages (`DISCONNECTED`) still follow decisions 1 through
-    5 so readers keep serving stored data. When the canonical writer observes
-    the node's tip below its stored visible tip without a replacement branch,
-    readers on both engines immediately refuse chain-tip and stored reads with
-    `SERVICE_NOT_READY` (`readiness_cause=upstream_tip_regressed`), refuse
-    mempool reads without waiting for tip certification, and end open mempool
-    streams with the same typed status. On PostgreSQL, the regression stays
-    enforced across writer and reader restarts until the node confirms the
-    stored tip or the writer commits a replacement branch.
+12. **Refuse reads when the node rewinds without a replacement branch.**
+    Once readers observe the rewind, they refuse new requests without a
+    staleness allowance. Mempool reads skip the wait for tip certification.
+    Open mempool streams end with the same `SERVICE_NOT_READY` status and
+    `readiness_cause=upstream_tip_regressed`. A node outage alone still
+    follows decisions 1 through 5. On PostgreSQL, the refusal survives
+    restarts until the node confirms the stored tip or the writer commits a
+    replacement branch.
 
 [Readiness](../reference/readiness.md#readiness-causes) lists the causes and report fields. [Service operations](../architecture/service-operations.md#recovery) describes recovery.
 
@@ -96,4 +94,4 @@ The Explorer and the Cipherscan adapter already keep serving through upstream ou
 
 ## Revision history
 
-- 2026-12-20: Added decision 12 so an upstream tip regression without a replacement branch refuses traffic and ends open mempool streams on both storage engines while preserving outage serving behavior under decisions 1 through 5.
+- On 2026-12-20, decision 12 specified how both storage engines handle a node rewind without a replacement branch.

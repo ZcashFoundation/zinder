@@ -61,13 +61,7 @@ impl PostgresWriterFreshnessPublisher {
                 confirmed_hash = EXCLUDED.confirmed_hash,
                 upstream_committed_height = EXCLUDED.upstream_committed_height,
                 upstream_estimated_height = EXCLUDED.upstream_estimated_height,
-                lease_term = EXCLUDED.lease_term,
-                observed_at = CASE
-                    WHEN previous.state IS DISTINCT FROM EXCLUDED.state
-                      OR previous.upstream_committed_height IS DISTINCT FROM EXCLUDED.upstream_committed_height
-                    THEN GREATEST(EXCLUDED.observed_at, previous.observed_at + interval '1 microsecond')
-                    ELSE EXCLUDED.observed_at
-                END
+                lease_term = EXCLUDED.lease_term, observed_at = EXCLUDED.observed_at
              WHERE previous.lease_term <= EXCLUDED.lease_term"
         );
         let state =

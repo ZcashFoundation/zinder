@@ -209,6 +209,47 @@ async fn postgres_follower_waits_when_the_node_tip_is_the_settled_tip() -> eyre:
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_follower_stops_when_it_cannot_record_a_tip_regression() -> eyre::Result<()> {
+    let (chain, _) = rewind_test_chain()?;
+    let [_, lower_tip, _] = chain.as_slice() else {
+        return Err(eyre::eyre!("the test chain has three blocks"));
+    };
+    let follower = RewoundFollower::start(*lower_tip, "regression_write").await?;
+    let pool = &follower.config.pool;
+    let (client, connection) =
+        tokio_postgres::connect(pool.database_url.expose_secret(), tokio_postgres::NoTls).await?;
+    let driver = tokio::spawn(connection);
+    client
+        .batch_execute(&format!(
+            "ALTER TABLE {}.writer_freshness ADD CONSTRAINT refuse_regression
+             CHECK (confirmed_height IS NOT NULL OR upstream_committed_height IS NULL) NOT VALID",
+            pool.schema_name
+        ))
+        .await?;
+    driver.abort();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(8),
+        Box::pin(follower.fixture.run(Arc::clone(&follower.activations))),
+    )
+    .await;
+    let error = outcome
+        .map_err(|_| eyre::eyre!("writer kept renewing its lease after a failed regression write"))?
+        .err()
+        .ok_or_else(|| eyre::eyre!("expected a storage error"))?;
+    assert!(
+        matches!(
+            error.downcast_ref::<crate::CanonicalWriterError>(),
+            Some(crate::CanonicalWriterError::Follow(
+                crate::CanonicalFollowError::PostgresStore(_)
+            ))
+        ),
+        "{error:?}"
+    );
+    follower.assert_tip_intact().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn postgres_follower_stops_when_the_node_forks_at_the_settled_tip() -> eyre::Result<()> {
     use zinder_core::{BlockHash, BlockHeight, BlockId};
 

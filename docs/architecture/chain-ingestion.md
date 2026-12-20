@@ -214,23 +214,26 @@ parks: it stops following, keeps its control API open, and reports
 `reorg_window_exceeded`. Readers refuse requests with `REORG_WINDOW_EXCEEDED`.
 A parked writer needs an operator.
 
-If the node's tip drops below the store's visible tip, or moves to an older
-block of the store's own chain at or below the settled tip, without serving a
-replacement branch, ingest keeps its canonical fence, withdraws tip
-confirmation, and reports `upstream_tip_regressed` with `local_tip_height` and
-`observed_tip_height` (and `target_height` set to the observed lower height).
-Ingest keeps polling the node instead of parking, so a subsequent rewind to an
-even older canonical block updates `observed_tip_height` without halting, and a
-competing fork below settlement still parks as `reorg_window_exceeded`.
-Wallet-serving readers, Explorer readers, and mempool surfaces refuse traffic
-with `SERVICE_NOT_READY` (`readiness_cause=upstream_tip_regressed`), and open
-mempool streams end with the same typed status. On PostgreSQL, the writer
-persists the regression in `writer_freshness` (`state = AWAITING_REPLACEMENT`
-with `upstream_committed_height < store_metadata.visible_tip_height`) so
-restarted writers and readers keep refusing stale blocks until the node
-confirms the stored tip or the writer commits a replacement branch. A
-transient mid-fetch race where the node stays at or above the stored visible
-tip remains a retryable `upstream_view_changed` error.
+When the node returns to an older block of the stored chain and offers no
+replacement blocks, ingest keeps the stored tip and stops vouching for it.
+This also applies when that block is at or below the settled tip. Ingest
+continues polling. Each further rewind updates the reported node height.
+A competing branch that would rewrite a settled block still parks the writer.
+
+The affected role reports `upstream_tip_regressed` on `/readyz`. For example,
+after `invalidateblock` moves the node from 255 to 252, `local_tip_height`
+stays at 255 and `observed_tip_height` and the role's `target_height` are 252.
+Wallet and Explorer readers refuse new requests, and open mempool streams
+end with `SERVICE_NOT_READY` and `readiness_cause=upstream_tip_regressed`.
+Clients can retry with backoff.
+
+For [Zallet requirement ZAL-15](https://github.com/ZcashFoundation/zinder/issues/843),
+the server signals a shrinking tip through this refusal. It publishes no
+rollback-only chain event. Wallets should suspend confirmation updates until
+reads resume. Ingest resumes serving once the node confirms the stored tip
+or ingest commits a valid replacement branch, even if the new chain is
+shorter. A tip change during a fetch alone remains a retryable
+`upstream_view_changed` error.
 
 A PostgreSQL deployment has no writer control API, so readers learn of the
 fork from the store. Before it releases its lease, the parked writer records
