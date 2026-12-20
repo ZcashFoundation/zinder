@@ -280,8 +280,100 @@ pub fn finish_encoded_frame(frame: Vec<u8>) -> Result<EncodedBlock, SettledSuppl
 ///
 /// Returns [`SettledSupplementSegmentError`] on envelope mismatches, payload
 /// corruption, or emission errors.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "Preserves the existing public by-value signature without a breaking change."
+)]
 pub fn splice_chunk_rows_ordered<P: AsRef<[u8]>>(
     params: SpliceChunkRowsParams<'_, P>,
+    scratch: &mut SpliceScratch,
+    emit: &mut dyn FnMut(EncodedBlock) -> Result<(), SettledSupplementSegmentError>,
+) -> Result<(), SettledSupplementSegmentError> {
+    if let Some(records) = params.decoded_chunk
+        && records.len() < params.row_range.len()
+    {
+        return Err(SettledSupplementSegmentError::InvalidFormat(
+            "supplement splice decoded_chunk length is shorter than row_range".to_owned(),
+        ));
+    }
+    splice_chunk_transparent_ordered(
+        &params,
+        |local_idx| {
+            params
+                .decoded_chunk
+                .and_then(|records| records.get(local_idx))
+                .map_or(&[][..], |record| record.transparent_transactions.as_slice())
+        },
+        scratch,
+        emit,
+    )
+}
+
+/// Parameters for [`splice_chunk_tag1_rows_ordered`], omitting Tag-2 metadata.
+pub struct SpliceChunkTag1RowsParams<'a, P> {
+    /// Segment header pinning envelope context.
+    pub header: &'a SupplementSegmentHeader,
+    /// Authenticated row index entries covering `row_range`.
+    pub verified_rows: VerifiedSupplementRowIndexSlice<'a>,
+    /// Contiguous segment row indices to splice.
+    pub row_range: Range<usize>,
+    /// First row index represented by `shielded_payloads[0]`.
+    pub first_row: usize,
+    /// Raw shielded `CompactBlock` protobuf payloads starting at `first_row`.
+    pub shielded_payloads: &'a [P],
+    /// Optional Tag-1 transparent transaction lists for `row_range`.
+    pub decoded_tag1_chunk: Option<&'a [Vec<CompactTransparentSupplementTx>]>,
+    /// Pool selection controlling spliced fields.
+    pub selection: CompactBlockSpliceSelection,
+    /// Output emission order.
+    pub order: HeightOrder,
+}
+
+/// Splices all rows in `params.row_range` from decoded Tag-1 transparent slices
+/// without requiring Tag-2 metadata decoding.
+///
+/// # Errors
+///
+/// Returns [`SettledSupplementSegmentError`] on envelope mismatches, payload
+/// corruption, or emission errors.
+pub fn splice_chunk_tag1_rows_ordered<P: AsRef<[u8]>>(
+    params: SpliceChunkTag1RowsParams<'_, P>,
+    scratch: &mut SpliceScratch,
+    emit: &mut dyn FnMut(EncodedBlock) -> Result<(), SettledSupplementSegmentError>,
+) -> Result<(), SettledSupplementSegmentError> {
+    if let Some(records) = params.decoded_tag1_chunk
+        && records.len() < params.row_range.len()
+    {
+        return Err(SettledSupplementSegmentError::InvalidFormat(
+            "supplement splice decoded_tag1_chunk length is shorter than row_range".to_owned(),
+        ));
+    }
+    let header_params = SpliceChunkRowsParams {
+        header: params.header,
+        verified_rows: params.verified_rows,
+        row_range: params.row_range,
+        first_row: params.first_row,
+        shielded_payloads: params.shielded_payloads,
+        decoded_chunk: None,
+        selection: params.selection,
+        order: params.order,
+    };
+    splice_chunk_transparent_ordered(
+        &header_params,
+        |local_idx| {
+            params
+                .decoded_tag1_chunk
+                .and_then(|records| records.get(local_idx))
+                .map_or(&[][..], Vec::as_slice)
+        },
+        scratch,
+        emit,
+    )
+}
+
+fn splice_chunk_transparent_ordered<'a, P: AsRef<[u8]>>(
+    params: &SpliceChunkRowsParams<'a, P>,
+    transparent_at: impl Fn(usize) -> &'a [CompactTransparentSupplementTx],
     scratch: &mut SpliceScratch,
     emit: &mut dyn FnMut(EncodedBlock) -> Result<(), SettledSupplementSegmentError>,
 ) -> Result<(), SettledSupplementSegmentError> {
@@ -306,13 +398,6 @@ pub fn splice_chunk_rows_ordered<P: AsRef<[u8]>>(
                 "supplement splice shielded_payloads slice does not cover row_range".to_owned(),
             ));
         }
-        if let Some(records) = params.decoded_chunk
-            && records.len() < params.row_range.len()
-        {
-            return Err(SettledSupplementSegmentError::InvalidFormat(
-                "supplement splice decoded_chunk length is shorter than row_range".to_owned(),
-            ));
-        }
     }
     let chunk_start_row = params.row_range.start;
     let mut emit_row = |row_idx: usize| -> Result<(), SettledSupplementSegmentError> {
@@ -324,10 +409,7 @@ pub fn splice_chunk_rows_ordered<P: AsRef<[u8]>>(
             row_idx,
             params.verified_rows,
         )?);
-        let transparent = params
-            .decoded_chunk
-            .and_then(|records| records.get(local_idx))
-            .map_or(&[][..], |record| record.transparent_transactions.as_slice());
+        let transparent = transparent_at(local_idx);
         let mut frame = Vec::with_capacity(FRAME_PREFIX_LEN + shielded_payload.len() + 64);
         splice_compact_block_wire_into(
             shielded_payload,
@@ -343,12 +425,12 @@ pub fn splice_chunk_rows_ordered<P: AsRef<[u8]>>(
     };
     match params.order {
         HeightOrder::Ascending => {
-            for row_idx in params.row_range {
+            for row_idx in params.row_range.clone() {
                 emit_row(row_idx)?;
             }
         }
         HeightOrder::Descending => {
-            for row_idx in params.row_range.rev() {
+            for row_idx in params.row_range.clone().rev() {
                 emit_row(row_idx)?;
             }
         }

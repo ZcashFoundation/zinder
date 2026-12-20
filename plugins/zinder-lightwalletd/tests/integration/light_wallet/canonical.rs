@@ -2692,3 +2692,156 @@ fn settled_tx_cache_serves_without_blocking_while_unsettled_validates_reorgs() -
             Ok(())
         })
 }
+
+async fn assert_unary_block_cache_hits_and_guards(
+    adapter: &LightwalletdGrpcAdapter<zinder_lightwalletd::NodeBackedLightWallet>,
+    settled_height: BlockHeight,
+    unsettled_height: BlockHeight,
+    warm_block: &lightwalletd::CompactBlock,
+    warm_nf: &lightwalletd::CompactBlock,
+) -> Result<()> {
+    let (occupied, entered_blocking_pool) = tokio::sync::oneshot::channel();
+    let (release, blocked) = tokio::sync::oneshot::channel();
+    let blocking_slot = tokio::task::spawn_blocking(move || {
+        let _ = occupied.send(());
+        let _ = blocked.blocking_recv();
+    });
+    entered_blocking_pool.await?;
+
+    let fast_block = tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.get_block(Request::new(lightwalletd::BlockId {
+            height: u64::from(settled_height.value()),
+            hash: Vec::new(),
+        })),
+    )
+    .await??
+    .into_inner();
+    assert_eq!(&fast_block, warm_block);
+
+    let fast_nf = tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.get_block_nullifiers(Request::new(lightwalletd::BlockId {
+            height: u64::from(settled_height.value()),
+            hash: Vec::new(),
+        })),
+    )
+    .await??
+    .into_inner();
+    assert_eq!(&fast_nf, warm_nf);
+
+    let wrong_hash = adapter
+        .get_block(Request::new(lightwalletd::BlockId {
+            height: u64::from(settled_height.value()),
+            hash: vec![0xee; 32],
+        }))
+        .await
+        .err()
+        .ok_or_else(|| eyre!("mismatched hash succeeded on cached block"))?;
+    assert_eq!(wrong_hash.code(), Code::NotFound);
+
+    let mut unsettled_call = Box::pin(adapter.get_block(Request::new(lightwalletd::BlockId {
+        height: u64::from(unsettled_height.value()),
+        hash: Vec::new(),
+    })));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut unsettled_call)
+            .await
+            .is_err(),
+        "unsettled GetBlock bypassed RocksDB validation"
+    );
+    drop(unsettled_call);
+
+    release
+        .send(())
+        .map_err(|()| eyre!("blocking pool gate closed early"))?;
+    blocking_slot.await?;
+    Ok(())
+}
+
+fn unary_block_req(height: BlockHeight, hash: Vec<u8>) -> Request<lightwalletd::BlockId> {
+    Request::new(lightwalletd::BlockId {
+        height: u64::from(height.value()),
+        hash,
+    })
+}
+
+#[test]
+fn settled_unary_block_and_nullifiers_hit_cache_without_blocking_pool() -> Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(async {
+            let mut chain = ChainFixture::new(Network::ZcashRegtest)
+                .with_raw_blob_retention(RawBlobRetention::None)
+                .extend_blocks(4);
+            let (settled_height, unsettled_height) = (BlockHeight::new(2), BlockHeight::new(4));
+            let block_two = chain.blocks()[1].clone();
+            let block_four = chain.blocks()[3].clone();
+            chain = chain.with_transaction_rows(zinder_testkit::FixtureTransactionRows::coinbase(
+                TransactionId::from_bytes([0x44; 32]),
+                block_four.height,
+                block_four.hash,
+                b"unary-reorg-coinbase".to_vec(),
+            ));
+            let mut writer = zinder_testkit::CanonicalWriterFixture::publish(
+                &zinder_testkit::CanonicalBaseline::new(&chain).with_settled_tip(settled_height),
+                &sample_regtest_upgrade_activations(),
+            )?;
+            let mut store = writer.serving_store_fixture()?;
+            let (mut canonical, _) = store.take_readers()?;
+            canonical.try_catch_up()?;
+            let node = JsonRpcTestServer::start([])?;
+            let source = ZebraJsonRpcSource::new(
+                Network::ZcashRegtest,
+                node.url(),
+                NodeAuth::None,
+                Duration::from_secs(2),
+            )?;
+            let slot = zinder_lightwalletd::CanonicalReaderSlot::new(Arc::new(
+                RocksDbCanonicalReader::new(canonical)?,
+            ));
+            let adapter = LightwalletdGrpcAdapter::for_light_wallet(
+                slot.clone(),
+                source,
+                zinder_query::DEFAULT_TREE_STATE_REPLAY_WAIT,
+                zinder_query::DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
+                zinder_query::ForwardedReadLimit::default(),
+            );
+            let warm_block = adapter
+                .get_block(unary_block_req(settled_height, Vec::new()))
+                .await?
+                .into_inner();
+            let warm_nf = adapter
+                .get_block_nullifiers(unary_block_req(settled_height, Vec::new()))
+                .await?
+                .into_inner();
+            assert_unary_block_cache_hits_and_guards(
+                &adapter,
+                settled_height,
+                unsettled_height,
+                &warm_block,
+                &warm_nf,
+            )
+            .await?;
+
+            let replacement = chain.fork_at(unsettled_height)?.extend_blocks(1);
+            let replaced_hash = replacement.blocks()[unsettled_height.value() as usize - 1].hash;
+            writer.replace_live_blocks(&replacement, unsettled_height)?;
+            let (reorg_canonical, _) = writer.serving_store_fixture()?.take_readers()?;
+            let _replaced = slot.publish(Arc::new(RocksDbCanonicalReader::new(reorg_canonical)?));
+            let reorg_req = unary_block_req(unsettled_height, Vec::new());
+            let reorg_block = adapter.get_block(reorg_req).await?.into_inner();
+            let expected_hash = zinder_core::wire::encode_internal_block_hash(replaced_hash);
+            assert_eq!(reorg_block.hash, expected_hash);
+            let settled_hash =
+                zinder_core::wire::encode_internal_block_hash(block_two.hash).to_vec();
+            let settled_after = adapter
+                .get_block(unary_block_req(settled_height, settled_hash))
+                .await?
+                .into_inner();
+            assert_eq!(settled_after, warm_block);
+            Ok(())
+        })
+}

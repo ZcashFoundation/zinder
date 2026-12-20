@@ -16,6 +16,7 @@
 //! encodes the messages to protobuf on the async runtime as it sends them.
 
 use std::{
+    collections::{BTreeMap, HashMap},
     num::NonZeroU32,
     sync::{
         Arc,
@@ -28,7 +29,8 @@ use prost::Message as _;
 use tokio::sync::OwnedSemaphorePermit;
 use tonic::{Code, Status};
 use zinder_core::{
-    BlockHash, BlockHeight, BlockHeightRange, ChainEpoch, CompactBlock, NetworkUpgradeActivations,
+    BlockHash, BlockHeight, BlockHeightRange, BlockId, CanonicalHistoryBounds, ChainEpoch,
+    ChainEpochId, CompactBlock, Network, NetworkUpgradeActivations,
     wire::{
         WireDecodeError, decode_internal_block_hash, encode_bip70_chain_name, encode_branch_id_hex,
         encode_internal_block_hash,
@@ -226,6 +228,12 @@ pub(crate) trait CompactBlockReads: Clone + Send + Sync + 'static {
     /// Returns the chain epoch `view` reads.
     fn view_chain_epoch(view: &Self::View) -> ChainEpoch;
 
+    /// Returns the retained history bounds of `view` when known, enabling the
+    /// settled unary block cache for heights at or below `settled_tip_height`.
+    fn view_history_bounds(&self, _view: &Self::View) -> Option<CanonicalHistoryBounds> {
+        None
+    }
+
     /// Returns the network-upgrade activations the canonical writer admitted
     /// with `view` or with a newer view.
     fn view_activations(
@@ -303,12 +311,140 @@ pub(crate) trait CompactBlockReads: Clone + Send + Sync + 'static {
 type UnixClock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 /// What the block methods of one adapter and its clones share.
+const SETTLED_UNARY_BLOCK_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const SETTLED_UNARY_BLOCK_CACHE_MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct UnaryBlockCacheLineage {
+    network: Network,
+    history_bounds: CanonicalHistoryBounds,
+    last_epoch_id: ChainEpochId,
+    settled_tip: BlockId,
+}
+
+#[derive(Default)]
+struct SettledUnaryBlockCacheState {
+    lineage: Option<UnaryBlockCacheLineage>,
+    entries: HashMap<(BlockHeight, u8), (u64, EncodedBlock)>,
+    lru: BTreeMap<u64, (BlockHeight, u8)>,
+    clock: u64,
+    bytes: usize,
+}
+
+impl SettledUnaryBlockCacheState {
+    fn reconcile_lineage(&mut self, epoch: &ChainEpoch, history_bounds: CanonicalHistoryBounds) {
+        let settled_tip = BlockId::new(epoch.settled_tip_height, epoch.settled_tip_hash);
+        let compatible = self.lineage.is_some_and(|lineage| {
+            lineage.network == epoch.network
+                && lineage.history_bounds == history_bounds
+                && epoch.id >= lineage.last_epoch_id
+                && settled_tip.height >= lineage.settled_tip.height
+                && (settled_tip.height > lineage.settled_tip.height
+                    || settled_tip.hash == lineage.settled_tip.hash)
+        });
+        if !compatible {
+            self.entries.clear();
+            self.lru.clear();
+            self.bytes = 0;
+        }
+        self.lineage = Some(UnaryBlockCacheLineage {
+            network: epoch.network,
+            history_bounds,
+            last_epoch_id: epoch.id,
+            settled_tip,
+        });
+    }
+}
+
+/// Byte-bounded LRU cache for settled unary `GetBlock` / `GetBlockNullifiers`
+/// encoded frames (`16 MiB` total, `2 MiB` max entry).
+#[derive(Clone, Default)]
+struct SettledUnaryBlockCache {
+    state: Arc<parking_lot::Mutex<SettledUnaryBlockCacheState>>,
+}
+
+impl SettledUnaryBlockCache {
+    const fn selection_key(selection: CompactBlockSpliceSelection) -> u8 {
+        (selection.include_transparent as u8)
+            | ((selection.include_pq_transparent as u8) << 1)
+            | ((selection.nullifiers_only as u8) << 2)
+            | ((selection.retain_all_transactions as u8) << 3)
+    }
+
+    fn get(
+        &self,
+        height: BlockHeight,
+        selection: CompactBlockSpliceSelection,
+        epoch: &ChainEpoch,
+        history_bounds: CanonicalHistoryBounds,
+    ) -> Option<EncodedBlock> {
+        let key = (height, Self::selection_key(selection));
+        let mut state = self.state.lock();
+        state.reconcile_lineage(epoch, history_bounds);
+        if height > epoch.settled_tip_height || history_bounds.intentionally_excludes(height) {
+            return None;
+        }
+        let (old_tick, encoded) = {
+            let (tick, encoded) = state.entries.get(&key)?;
+            (*tick, encoded.clone())
+        };
+        state.lru.remove(&old_tick);
+        state.clock = state.clock.wrapping_add(1);
+        let new_tick = state.clock;
+        if let Some((tick, _)) = state.entries.get_mut(&key) {
+            *tick = new_tick;
+        }
+        state.lru.insert(new_tick, key);
+        drop(state);
+        Some(encoded)
+    }
+
+    fn insert(
+        &self,
+        key: (BlockHeight, CompactBlockSpliceSelection),
+        encoded: &EncodedBlock,
+        epoch: &ChainEpoch,
+        history_bounds: CanonicalHistoryBounds,
+    ) {
+        let (height, selection) = key;
+        let size = encoded.as_length_prefixed().len();
+        if size > SETTLED_UNARY_BLOCK_CACHE_MAX_ENTRY_BYTES
+            || height > epoch.settled_tip_height
+            || history_bounds.intentionally_excludes(height)
+        {
+            return;
+        }
+        let key = (height, Self::selection_key(selection));
+        let mut state = self.state.lock();
+        state.reconcile_lineage(epoch, history_bounds);
+        if let Some((old_tick, prev)) = state.entries.remove(&key) {
+            state.lru.remove(&old_tick);
+            state.bytes -= prev.as_length_prefixed().len();
+        }
+        while state.bytes + size > SETTLED_UNARY_BLOCK_CACHE_MAX_BYTES {
+            let Some((&oldest_tick, &evicted_key)) = state.lru.iter().next() else {
+                break;
+            };
+            state.lru.remove(&oldest_tick);
+            if let Some((_, evicted)) = state.entries.remove(&evicted_key) {
+                state.bytes -= evicted.as_length_prefixed().len();
+            }
+        }
+        state.clock = state.clock.wrapping_add(1);
+        let tick = state.clock;
+        state.bytes += size;
+        state.entries.insert(key, (tick, encoded.clone()));
+        state.lru.insert(tick, key);
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct BlockMethods {
     block_range_streams: BlockRangeStreamLimit,
     /// How old the served tip may be before the tip calls refuse it.
     pub(crate) stale_tip_limit: StaleTipLimit,
     tip_block_times: TipBlockTimeCache,
+    settled_unary_blocks: SettledUnaryBlockCache,
     node_tip_witness: NodeTipWitness,
     unix_clock: UnixClock,
     tip_wait: TipWait,
@@ -341,6 +477,7 @@ impl Default for BlockMethods {
             ),
             stale_tip_limit: StaleTipLimit::DISABLED,
             tip_block_times: TipBlockTimeCache::default(),
+            settled_unary_blocks: SettledUnaryBlockCache::default(),
             node_tip_witness: NodeTipWitness::default(),
             unix_clock: Arc::new(unix_now_seconds),
             tip_wait: TipWait::disabled(),
@@ -475,7 +612,7 @@ impl BlockMethods {
         shape: CompactBlockShape,
     ) -> Result<UnaryCompactBlock, Status> {
         self.await_block_tip(reads, method, block_id).await?;
-        compact_block(reads, block_id, shape).await
+        compact_block(reads, block_id, shape, &self.settled_unary_blocks).await
     }
 
     /// Runs [`Self::await_tip`] for a block-range request at the highest
@@ -977,17 +1114,29 @@ async fn compact_block<Reads: CompactBlockReads>(
     reads: &Reads,
     block_id: &lightwalletd::BlockId,
     shape: CompactBlockShape,
+    settled_cache: &SettledUnaryBlockCache,
 ) -> Result<UnaryCompactBlock, Status> {
     let block = requested_block(block_id, decode_internal_block_hash)?;
     let view = reads.capture_view().await?;
+    let epoch = Reads::view_chain_epoch(&view);
     if let RequestedBlock::Height(height) = block {
-        reject_future_block_height(height, Reads::view_chain_epoch(&view).visible_tip_height)?;
+        reject_future_block_height(height, epoch.visible_tip_height)?;
     }
-    let compact_block = if let Some(selection) = shape.unary_splice_selection()
+    let selection = shape.unary_splice_selection();
+    let cache_bounds = reads.view_history_bounds(&view);
+    let compact_block = if let (RequestedBlock::Height(height), Some(selection), Some(bounds)) =
+        (block, selection, cache_bounds)
+        && let Some(encoded) = settled_cache.get(height, selection, &epoch, bounds)
+    {
+        UnaryCompactBlock::Encoded(encoded)
+    } else if let Some(selection) = selection
         && let Some(encoded) = reads
             .read_encoded_compact_block(&view, block, selection)
             .await?
     {
+        if let (RequestedBlock::Height(height), Some(bounds)) = (block, cache_bounds) {
+            settled_cache.insert((height, selection), &encoded, &epoch, bounds);
+        }
         UnaryCompactBlock::Encoded(encoded)
     } else {
         let compact_block = reads.read_compact_block(&view, block).await?;

@@ -737,6 +737,13 @@ where
         view.chain_epoch
     }
 
+    fn view_history_bounds(
+        &self,
+        _view: &WalletView,
+    ) -> Option<zinder_core::CanonicalHistoryBounds> {
+        self.canonical_history_bounds()
+    }
+
     async fn view_activations(
         &self,
         _view: &WalletView,
@@ -2084,6 +2091,32 @@ where
                 request.max_entries,
             )));
         }
+        let total = epoch.tip_metadata.completed_subtree_count(protocol);
+        let eager_cap = self
+            .response_limits
+            .max_subtree_roots
+            .min(MAX_SUBTREE_ROOT_PAGE_SIZE)
+            .get()
+            .min(EAGER_SUBTREE_ROOT_CACHE_MAX_ENTRIES);
+        if total > 0 && total <= eager_cap && request.start_index < total {
+            let roots = load_all_subtree_roots(
+                &self.query_api,
+                epoch,
+                protocol,
+                total,
+                self.response_limits.max_subtree_roots,
+            )
+            .await?;
+            if roots.len() == usize::try_from(total).unwrap_or(usize::MAX) {
+                self.subtree_roots_cache
+                    .insert(&epoch, protocol, Arc::clone(&roots));
+            }
+            return Ok(Response::new(inline_subtree_roots_stream(
+                roots,
+                request.start_index,
+                request.max_entries,
+            )));
+        }
         let source = SubtreeRootsStream::start(
             self.query_api.clone(),
             (epoch, protocol),
@@ -2663,6 +2696,48 @@ impl SubtreeRootsCache {
             },
         );
     }
+}
+
+/// Maximum completed subtree roots eagerly loaded to populate
+/// [`SubtreeRootsCache`] within one page read on a partial or offset request.
+const EAGER_SUBTREE_ROOT_CACHE_MAX_ENTRIES: u32 = MAX_SUBTREE_ROOT_PAGE_SIZE.get();
+
+async fn load_all_subtree_roots<QueryApi: SubtreeRootReads>(
+    query_api: &QueryApi,
+    epoch: ChainEpoch,
+    protocol: ShieldedProtocol,
+    total: u32,
+    page_limit: NonZeroU32,
+) -> Result<Arc<[lightwalletd::SubtreeRoot]>, Status> {
+    let page_limit = page_limit.min(MAX_SUBTREE_ROOT_PAGE_SIZE);
+    let mut collected = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
+    let mut next_index = 0_u32;
+    let mut remaining = total;
+    while let Some(count) = NonZeroU32::new(remaining) {
+        let page_entries = count.min(page_limit);
+        let response = query_api
+            .read_subtree_roots(
+                SubtreeRootRange::new(protocol, SubtreeRootIndex::new(next_index), page_entries),
+                epoch,
+            )
+            .await
+            .map_err(|error| subtree_roots_status(&error))?;
+        let received = u32::try_from(response.subtree_roots.len())
+            .map_err(|_| Status::internal("native subtree_roots page length exceeds u32"))?;
+        if received == 0 {
+            break;
+        }
+        collected.extend(lightwalletd_subtree_roots(&response));
+        remaining = remaining.saturating_sub(received);
+        let Some(advanced) = next_index.checked_add(received) else {
+            break;
+        };
+        if received < page_entries.get() {
+            break;
+        }
+        next_index = advanced;
+    }
+    Ok(Arc::from(collected))
 }
 
 fn inline_subtree_roots_stream(

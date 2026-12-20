@@ -365,3 +365,67 @@ fn warm_subtree_roots_cache_serves_inline_without_blocking_and_invalidates_on_re
             Ok(())
         })
 }
+
+#[test]
+fn partial_subtree_root_request_populates_cache_and_serves_inline() -> eyre::Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(async {
+            let initial_roots = 4_u32;
+            let (mut writer, _chain) = writer_with_sapling_subtree_roots(initial_roots)?;
+            let (_store, pair) = serving_pair(&mut writer)?;
+            let query =
+                WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(pair));
+            let adapter = LightwalletdGrpcAdapter::new(query);
+
+            // A partial request (max_entries = 2 < total = 4) must eagerly populate the cache.
+            let (first, status) = drain_subtree_roots(
+                adapter
+                    .get_subtree_roots(Request::new(sapling_subtree_roots_request(0, 2)))
+                    .await?
+                    .into_inner(),
+            )
+            .await;
+            assert!(status.is_none(), "cold partial call ended with {status:?}");
+            assert_eq!(first.len(), 2);
+
+            // Occupy the only blocking thread: subsequent partial and offset calls must hit inline.
+            let (occupied, entered_blocking_pool) = tokio::sync::oneshot::channel();
+            let (release, blocked) = tokio::sync::oneshot::channel();
+            let blocking_slot = tokio::task::spawn_blocking(move || {
+                let _ = occupied.send(());
+                let _ = blocked.blocking_recv();
+            });
+            entered_blocking_pool.await?;
+
+            for (start_index, max_entries, expected_len) in [(0, 2, 2), (2, 2, 2), (1, 1, 1)] {
+                let stream = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    adapter.get_subtree_roots(Request::new(sapling_subtree_roots_request(
+                        start_index,
+                        max_entries,
+                    ))),
+                )
+                .await??
+                .into_inner();
+                let (roots, status) = drain_subtree_roots(stream).await;
+                assert!(status.is_none(), "warm partial hit ended with {status:?}");
+                assert_eq!(roots.len(), expected_len);
+                for (offset, root) in roots.iter().enumerate() {
+                    let expected_index = start_index + u32::try_from(offset)?;
+                    assert_eq!(
+                        root.root_hash,
+                        fixture_subtree_root_hash(expected_index).as_bytes()
+                    );
+                }
+            }
+
+            release
+                .send(())
+                .map_err(|()| eyre!("blocking pool gate closed early"))?;
+            blocking_slot.await?;
+            Ok(())
+        })
+}

@@ -113,6 +113,13 @@ impl CompactBlockReads for CanonicalReaderSlot {
         view.chain_epoch()
     }
 
+    fn view_history_bounds(
+        &self,
+        view: &Arc<ServedCanonicalReader>,
+    ) -> Option<zinder_core::CanonicalHistoryBounds> {
+        Some(view.history_bounds())
+    }
+
     fn view_activations(
         &self,
         view: &Arc<ServedCanonicalReader>,
