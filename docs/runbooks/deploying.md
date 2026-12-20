@@ -70,6 +70,10 @@ Use a synced archive Zebra node with transparent address indexes. Install the [r
 
 This example connects over loopback. [Configure Zebra for Basic authentication](deploying-single-volume.md#connect-to-zebra) and export the matching password as `ZINDER_NODE__AUTH__PASSWORD` from your secret manager.
 
+On Linux, run `ulimit -Sn 65536` in the same shell before starting Zinder. Check the soft open-file limit with `ulimit -Sn`. A limit of 1,024 can cause Mainnet ingest to fail with `Too many open files` when it opens the finished index.
+
+If `ulimit -Hn` reports a hard limit below 65,536, ask your system administrator to raise it or use the supplied Compose or systemd deployment, which already sets the limit to 65,536.
+
 ```bash
 export ZINDER_NETWORK__NAME=zcash-mainnet
 export ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:8232
