@@ -1,0 +1,7 @@
+kind: fixed
+body: Gate PostgreSQL spent-output recording on `spent_output_recording_enabled` to match RocksDB, persist `tree_state_verification` completion times via `recorded_at` and at baseline construction, isolate synchronous Postgres bridges onto dedicated OS threads with a bounded channel in `wallet_store`, refresh standard fees on `ChainEpoch` watch updates, and supervise required `zinder-ingest` background workers.
+time: 2026-12-20T15:01:00Z
+custom:
+    Bump: patch
+    PR: "1491"
+    Upgrade: compatible

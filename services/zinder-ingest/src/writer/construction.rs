@@ -26,6 +26,7 @@ use thiserror::Error;
 use tokio::sync::{
     OwnedSemaphorePermit, Semaphore,
     mpsc::{self, error::TryRecvError},
+    oneshot,
 };
 use tokio_util::sync::CancellationToken;
 use zinder_core::{
@@ -642,25 +643,32 @@ where
     };
     let plan_for_loader = input.build_plan.clone();
     let loader_done = loader_stop.clone();
-    let loader_task = tokio::task::spawn_blocking(move || {
-        let loaded = build_block_receiver(
-            &plan_for_loader,
-            block_receiver,
-            tree_hashers,
-            receiver_config,
-        )
-        .and_then(|mut blocks| {
-            let tip = forward_block_batches(&mut blocks, &batch_tx)?;
-            Ok((tip, std::mem::take(&mut blocks.derived_subtree_roots)))
-        });
-        loader_done.cancel();
-        loaded
-    });
+    let (loader_tx, loader_rx) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("zinder-canonical-loader".to_owned())
+        .spawn(move || {
+            let loaded = build_block_receiver(
+                &plan_for_loader,
+                block_receiver,
+                tree_hashers,
+                receiver_config,
+            )
+            .and_then(|mut blocks| {
+                let tip = forward_block_batches(&mut blocks, &batch_tx)?;
+                Ok((tip, std::mem::take(&mut blocks.derived_subtree_roots)))
+            });
+            loader_done.cancel();
+            let _ = loader_tx.send(loaded);
+        })
+        .map_err(|source| CanonicalConstructionError::LoaderTaskFailed {
+            reason: format!("could not start canonical block loader thread: {source}"),
+        })
+        .map_err(crate::CanonicalWriterError::Construction)?;
     let forward_fut =
         loader_stop.run_until_cancelled(forward_prepared_blocks(prepared_blocks, block_sender));
     let sink_fut = stage_block_batches(state, on_batch, batch_rx, progress, loader_stop.clone());
     let (_, sink_outcome) = tokio::join!(forward_fut, sink_fut);
-    let loaded = loader_task.await;
+    let loaded = loader_rx.await;
     finish_construction_block_stream(input.build_plan, &cancel, sink_outcome, loaded, started_at)
 }
 
@@ -701,7 +709,7 @@ fn finish_construction_block_stream(
     build_plan: &zinder_store::CanonicalStoreBuildPlan,
     cancel: &CancellationToken,
     sink_outcome: Result<(), crate::CanonicalWriterError>,
-    loaded: Result<BlockLoaderTaskOutput, tokio::task::JoinError>,
+    loaded: Result<BlockLoaderTaskOutput, oneshot::error::RecvError>,
     started_at: Instant,
 ) -> Result<ConstructionStreamOutcome, crate::CanonicalWriterError> {
     if cancel.is_cancelled() {
@@ -1319,15 +1327,22 @@ where
         cancel: cancel.clone(),
         loader_stop: loader_stop.clone(),
     };
-    let loader_task = tokio::task::spawn_blocking(move || {
-        run_block_loader(
-            builder,
-            block_receiver,
-            tree_hashers,
-            receiver_config,
-            progress,
-        )
-    });
+    let (loader_tx, loader_rx) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("zinder-canonical-loader".to_owned())
+        .spawn(move || {
+            let outcome = run_block_loader(
+                builder,
+                block_receiver,
+                tree_hashers,
+                receiver_config,
+                progress,
+            );
+            let _ = loader_tx.send(outcome);
+        })
+        .map_err(|source| CanonicalConstructionError::LoaderTaskFailed {
+            reason: format!("could not start canonical block loader thread: {source}"),
+        })?;
 
     let forwarded = loader_stop
         .run_until_cancelled(forward_prepared_blocks(prepared_blocks, block_sender))
@@ -1335,8 +1350,9 @@ where
         .is_some();
     // A cancelled loader stops at its next block boundary, but SST
     // finalization after the last block runs to completion. Waiting for the
-    // task either way keeps `RocksDB` work from outliving the writer.
-    let loaded = loader_task.await;
+    // dedicated thread either way keeps `RocksDB` work from outliving the
+    // writer.
+    let loaded = loader_rx.await;
     if cancel.is_cancelled() {
         record_construction_cancelled(if forwarded {
             "block_finalize"

@@ -335,10 +335,11 @@ impl From<PostgresTreeStateVerificationRecord> for RecordedProgress {
             PostgresTreeStateVerificationRecord::Recorded {
                 next_height,
                 damage,
+                last_completed_at_unix_secs,
             } => Self::ThisStore {
                 next_height,
                 damage,
-                last_completed_at_unix_secs: None,
+                last_completed_at_unix_secs,
             },
         }
     }
@@ -420,6 +421,24 @@ pub(crate) fn record_construction_verification(
             event = "tree_state_verification_watermark_write_failed",
             reason = %reason,
             "could not record construction verification watermark, so verification will start immediately on restart"
+        );
+    }
+}
+
+/// Records the construction verification watermark for a PostgreSQL store.
+///
+/// A freshly constructed store has already verified all checkpoints written
+/// during construction, so restart waits one [`CYCLE_INTERVAL`] before
+/// beginning its first background verification sweep.
+pub(crate) async fn record_postgres_construction_verification(
+    verifier: &PostgresTreeStateVerifier,
+) {
+    if let Err(reason) = verifier.record(BlockHeight::new(0), None).await {
+        tracing::warn!(
+            target: "zinder::ingest",
+            event = "tree_state_verification_watermark_write_failed",
+            reason = %reason,
+            "could not record PostgreSQL construction verification watermark, so verification will start immediately on restart"
         );
     }
 }
@@ -985,7 +1004,10 @@ impl<Store: CheckpointStore> VerificationPass<Store> {
         record_watermark_metric(self.progress.next_from);
         if !now
             && (self.recorded == Some(self.progress.next_from)
-                || self.last_watermark_write.elapsed() < WATERMARK_WRITE_INTERVAL)
+                || self.last_watermark_write.elapsed() < WATERMARK_WRITE_INTERVAL
+                || (self.progress.next_from == BlockHeight::new(0)
+                    && self.recorded_damage.is_none()
+                    && self.last_completed_at_unix_secs.is_none()))
         {
             return;
         }
@@ -1355,5 +1377,36 @@ mod tests {
             Duration::ZERO
         );
         assert_eq!(remaining_cycle_delay(2_000, 1_500, interval), interval);
+    }
+
+    #[test]
+    fn postgres_recorded_progress_preserves_completion_timestamp() {
+        let completed = RecordedProgress::from(PostgresTreeStateVerificationRecord::Recorded {
+            next_height: BlockHeight::new(0),
+            damage: None,
+            last_completed_at_unix_secs: Some(1_700_000_000),
+        });
+        assert!(matches!(
+            completed,
+            RecordedProgress::ThisStore {
+                next_height,
+                damage: None,
+                last_completed_at_unix_secs: Some(1_700_000_000),
+            } if next_height == BlockHeight::new(0)
+        ));
+
+        let mid_cycle = RecordedProgress::from(PostgresTreeStateVerificationRecord::Recorded {
+            next_height: BlockHeight::new(42),
+            damage: None,
+            last_completed_at_unix_secs: None,
+        });
+        assert!(matches!(
+            mid_cycle,
+            RecordedProgress::ThisStore {
+                next_height,
+                damage: None,
+                last_completed_at_unix_secs: None,
+            } if next_height == BlockHeight::new(42)
+        ));
     }
 }

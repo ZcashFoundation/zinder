@@ -71,6 +71,10 @@ pub enum PostgresTreeStateVerificationRecord {
         next_height: BlockHeight,
         /// Damage the pass found, which readers refuse traffic over.
         damage: Option<CanonicalStoreDamage>,
+        /// Unix timestamp (seconds) of the last completed verification cycle,
+        /// derived from `recorded_at` when `next_height == 0` and `damage` is
+        /// absent.
+        last_completed_at_unix_secs: Option<u64>,
     },
 }
 
@@ -685,7 +689,8 @@ async fn read_verification_row(
     schema: &str,
 ) -> Result<Option<(i64, PostgresTreeStateVerificationRecord)>, PostgresStoreError> {
     let sql = format!(
-        "SELECT next_height, damage_site, damage_height, damage_pool, revision
+        "SELECT next_height, damage_site, damage_height, damage_pool, revision,
+                FLOOR(EXTRACT(EPOCH FROM recorded_at))::INT8
          FROM {schema}.tree_state_verification WHERE id = 1"
     );
     let row = txn
@@ -695,7 +700,7 @@ async fn read_verification_row(
     Ok(row.map(|row| {
         (
             row.get(4),
-            decode_verification_record(row.get(0), row.get(1), row.get(2), row.get(3)),
+            decode_verification_record(row.get(0), row.get(1), row.get(2), row.get(3), row.get(5)),
         )
     }))
 }
@@ -705,6 +710,7 @@ fn decode_verification_record(
     site: Option<&str>,
     damage_height: Option<i64>,
     pool: Option<&str>,
+    recorded_at_unix_secs: i64,
 ) -> PostgresTreeStateVerificationRecord {
     let Ok(next_height) = u32::try_from(next_height) else {
         return PostgresTreeStateVerificationRecord::Unreadable(format!(
@@ -741,9 +747,16 @@ fn decode_verification_record(
             ));
         }
     };
+    let damage = site.map(|site| CanonicalStoreDamage { site, pool });
+    let last_completed_at_unix_secs = if next_height == 0 && damage.is_none() {
+        u64::try_from(recorded_at_unix_secs).ok()
+    } else {
+        None
+    };
     PostgresTreeStateVerificationRecord::Recorded {
         next_height: BlockHeight::new(next_height),
-        damage: site.map(|site| CanonicalStoreDamage { site, pool }),
+        damage,
+        last_completed_at_unix_secs,
     }
 }
 
@@ -754,37 +767,69 @@ mod tests {
     #[test]
     fn a_record_keeps_each_damage_site_and_its_pool() {
         assert_eq!(
-            decode_verification_record(41, None, None, None),
+            decode_verification_record(41, None, None, None, 1_700_000_000),
             PostgresTreeStateVerificationRecord::Recorded {
                 next_height: BlockHeight::new(41),
                 damage: None,
+                last_completed_at_unix_secs: None,
             }
         );
         assert_eq!(
-            decode_verification_record(200, Some(DAMAGE_SITE_ROW), Some(200), Some("sapling")),
+            decode_verification_record(0, None, None, None, 1_700_000_000),
+            PostgresTreeStateVerificationRecord::Recorded {
+                next_height: BlockHeight::new(0),
+                damage: None,
+                last_completed_at_unix_secs: Some(1_700_000_000),
+            }
+        );
+        assert_eq!(
+            decode_verification_record(0, None, None, None, -1),
+            PostgresTreeStateVerificationRecord::Recorded {
+                next_height: BlockHeight::new(0),
+                damage: None,
+                last_completed_at_unix_secs: None,
+            }
+        );
+        assert_eq!(
+            decode_verification_record(
+                200,
+                Some(DAMAGE_SITE_ROW),
+                Some(200),
+                Some("sapling"),
+                1_700_000_000,
+            ),
             PostgresTreeStateVerificationRecord::Recorded {
                 next_height: BlockHeight::new(200),
                 damage: Some(CanonicalStoreDamage {
                     site: CanonicalStoreDamageSite::Row(BlockHeight::new(200)),
                     pool: Some(ShieldedProtocol::Sapling),
                 }),
+                last_completed_at_unix_secs: None,
             }
         );
         assert_eq!(
-            decode_verification_record(41, Some(DAMAGE_SITE_AT_OR_ABOVE), Some(41), None),
+            decode_verification_record(
+                41,
+                Some(DAMAGE_SITE_AT_OR_ABOVE),
+                Some(41),
+                None,
+                1_700_000_000,
+            ),
             PostgresTreeStateVerificationRecord::Recorded {
                 next_height: BlockHeight::new(41),
                 damage: Some(CanonicalStoreDamage {
                     site: CanonicalStoreDamageSite::AtOrAbove(BlockHeight::new(41)),
                     pool: None,
                 }),
+                last_completed_at_unix_secs: None,
             }
         );
         assert_eq!(
-            decode_verification_record(0, Some(DAMAGE_SITE_UNKNOWN), None, None),
+            decode_verification_record(0, Some(DAMAGE_SITE_UNKNOWN), None, None, 1_700_000_000),
             PostgresTreeStateVerificationRecord::Recorded {
                 next_height: BlockHeight::new(0),
                 damage: Some(CanonicalStoreDamage::UNKNOWN),
+                last_completed_at_unix_secs: None,
             }
         );
     }
@@ -797,7 +842,7 @@ mod tests {
             (Some(7), Some("sapling")),
         ] {
             assert!(matches!(
-                decode_verification_record(41, None, damage_height, pool),
+                decode_verification_record(41, None, damage_height, pool, 1_700_000_000),
                 PostgresTreeStateVerificationRecord::Unreadable(_)
             ));
         }
@@ -874,14 +919,26 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    decode_verification_record(next_height, site, damage_height, None),
+                    decode_verification_record(
+                        next_height,
+                        site,
+                        damage_height,
+                        None,
+                        1_700_000_000,
+                    ),
                     PostgresTreeStateVerificationRecord::Unreadable(_)
                 ),
                 "{next_height} {site:?} {damage_height:?}"
             );
         }
         assert!(matches!(
-            decode_verification_record(0, Some(DAMAGE_SITE_ROW), Some(1), Some("elsewhere")),
+            decode_verification_record(
+                0,
+                Some(DAMAGE_SITE_ROW),
+                Some(1),
+                Some("elsewhere"),
+                1_700_000_000,
+            ),
             PostgresTreeStateVerificationRecord::Unreadable(_)
         ));
     }
