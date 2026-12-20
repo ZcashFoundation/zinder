@@ -178,6 +178,157 @@ class FormatChanges(unittest.TestCase):
         self.write_lock(versions)
         self.check("wallet: preserve")
 
+    def set_cargo_version(self, version, commit_base=False):
+        Path("Cargo.toml").write_text(f'[workspace.package]\nversion = "{version}"\n')
+        if commit_base:
+            subprocess.run(["git", "add", "Cargo.toml", self.lock], check=True)
+            self.base = subprocess.check_output(["git", "write-tree"], text=True).strip()
+
+    def write_combined_postgres_base(self, version="0.44.0"):
+        self.write_lock({})
+        combined = dict(self.entries)
+        pg_files = {**combined["postgres"]["files"], **combined["postgres-wallet"]["files"]}
+        pg_files = dict(sorted(pg_files.items()))
+        checksums = "".join(f"{sha}  {path}\n" for path, sha in pg_files.items())
+        import hashlib
+
+        combined["postgres"] = {
+            "version": 1,
+            "sha256": hashlib.sha256(checksums.encode()).hexdigest(),
+            "files": pg_files,
+        }
+        del combined["postgres-wallet"]
+        self.lock.write_text(json.dumps(combined))
+        self.set_cargo_version(version, commit_base=True)
+        self.write_lock({})
+
+    def test_prebeta_pure_postgres_wallet_split_passes_without_fragment(self):
+        self.write_combined_postgres_base("0.44.0")
+        self.check()
+
+    def test_frozen_rejects_postgres_wallet_split(self):
+        self.write_combined_postgres_base("1.0.0-beta.0")
+        self.check("postgres: format changed, bump the version by one")
+
+    def test_prebeta_split_with_changed_bytes_requires_matching_fragment(self):
+        self.write_combined_postgres_base("0.44.0")
+        wallet_sql = self.formats["FIXTURES"] / "v1/postgres-wallet.sql"
+        wallet_sql.write_bytes(b"updated wallet schema")
+        self.write_lock({})
+        self.check("postgres-wallet: declare projection-rebuild")
+        self.declare_rebuild("wallet")
+        self.check()
+
+        canonical_sql = self.formats["FIXTURES"] / "v1/postgres.sql"
+        canonical_sql.write_bytes(b"updated canonical schema")
+        self.write_lock({})
+        self.check("postgres: pre-beta v1 format changed, declare canonical-rebuild")
+        self.declare_rebuild("canonical", upgrade="canonical-rebuild")
+        # Wallet still needs projection-rebuild too; add a second fragment.
+        wallet_frag = Path(".changes/unreleased/changed-124.yaml")
+        wallet_frag.write_text(
+            "kind: changed\ntime: 2026-07-21T13:04:22Z\n"
+            "body: |\n  Rebuild wallet.\n"
+            'custom:\n  Bump: minor\n  PR: "124"\n  Upgrade: projection-rebuild\n'
+        )
+        subprocess.run(["git", "add", wallet_frag], check=True)
+        self.check()
+
+    def test_prebeta_canonical_and_artifact_v1_change_requires_canonical_rebuild(self):
+        self.set_cargo_version("0.44.0", commit_base=True)
+        for store in (
+            "canonical",
+            "postgres",
+            "store-headers",
+            "state-bundle",
+            "recovery-archive",
+            "edge-snapshot",
+        ):
+            with self.subTest(store=store):
+                path = Path(next(iter(self.entries[store]["files"])))
+                saved = path.read_bytes()
+                path.write_bytes(b"prebeta v1 change")
+                self.write_lock({})
+                self.check(f"{store}: pre-beta v1 format changed, declare canonical-rebuild")
+                self.declare_rebuild(store, upgrade="canonical-rebuild")
+                self.check()
+                # Clean up fragment and restore fixture for next subtest.
+                frag = Path(".changes/unreleased/changed-123.yaml")
+                subprocess.run(["git", "rm", "-f", "-q", frag], check=True)
+                path.write_bytes(saved)
+                self.write_lock({})
+
+    def test_prebeta_postgres_wallet_v1_change_requires_wallet_projection_rebuild(self):
+        self.set_cargo_version("0.44.0", commit_base=True)
+        wallet_sql = self.formats["FIXTURES"] / "v1/postgres-wallet.sql"
+        wallet_sql.write_bytes(b"prebeta wallet change")
+        self.write_lock({})
+        self.check("postgres-wallet: declare projection-rebuild")
+        self.declare_rebuild("Explorer")
+        self.check("postgres-wallet: declare projection-rebuild")
+        self.declare_rebuild("PostgreSQL wallet")
+        self.check()
+
+    def test_prebeta_rejects_v2_bump_and_upgrade_metadata_changes(self):
+        self.set_cargo_version("0.44.0", commit_base=True)
+        self.capture(2)
+        self.write_lock({"postgres": 2})
+        self.check("postgres: pre-beta baseline must stay at v1")
+        self.write_lock({})
+        self.entries["state-bundle"]["upgrade"] = "rebuild"
+        self.lock.write_text(json.dumps(self.entries))
+        self.check("state-bundle: do not change upgrade metadata")
+
+    def test_release_prep_0_44_to_1_0_beta_is_frozen(self):
+        self.set_cargo_version("0.44.0", commit_base=True)
+        self.set_cargo_version("1.0.0-beta.0", commit_base=False)
+        path = self.formats["FIXTURES"] / "v1/canonical.json"
+        path.write_bytes(b"changed")
+        self.write_lock({})
+        self.declare_rebuild("canonical", upgrade="canonical-rebuild")
+        self.check("canonical: format changed, bump the version by one")
+
+    def test_post_freeze_1_0_beta_to_1_0_beta_is_frozen(self):
+        self.set_cargo_version("1.0.0-beta.0", commit_base=True)
+        path = self.formats["FIXTURES"] / "v1/postgres-wallet.sql"
+        path.write_bytes(b"changed")
+        self.write_lock({})
+        self.declare_rebuild("wallet")
+        self.check("postgres-wallet: format changed, bump the version by one")
+
+    def test_v1_git_tag_freezes_0_x_baseline(self):
+        self.set_cargo_version("0.44.0", commit_base=True)
+        commit = subprocess.check_output(
+            ["git", "commit-tree", self.base, "-m", "base"],
+            env={
+                **os.environ,
+                "GIT_AUTHOR_NAME": "test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            },
+            text=True,
+        ).strip()
+        subprocess.run(["git", "update-ref", "refs/tags/v1.0.0-beta.0", commit], check=True)
+        path = self.formats["FIXTURES"] / "v1/postgres.sql"
+        path.write_bytes(b"changed")
+        self.write_lock({})
+        self.declare_rebuild("postgres", upgrade="canonical-rebuild")
+        self.check("postgres: format changed, bump the version by one")
+
+    def test_frozen_postgres_wallet_v1_to_v2_independent_of_postgres(self):
+        self.set_cargo_version("1.0.0-beta.0", commit_base=True)
+        self.capture(2)
+        self.write_lock({"postgres-wallet": 2})
+        self.check("postgres-wallet: declare projection-rebuild")
+        self.declare_rebuild("Explorer")
+        self.check("postgres-wallet: declare projection-rebuild")
+        self.declare_rebuild("PostgreSQL wallet")
+        self.check()
+        (self.formats["FIXTURES"] / "v1/postgres-wallet.sql").write_bytes(b"rewritten")
+        self.write_lock({"postgres-wallet": 2})
+        self.check("postgres-wallet: preserve")
+
 
 if __name__ == "__main__":
     unittest.main()

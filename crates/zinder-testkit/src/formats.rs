@@ -437,7 +437,7 @@ pub fn vector(store: &str, version: u16, file: &str, encoded: &[u8]) -> Result<V
     }
     let path = fixtures(version).join(file);
     // PostgreSQL dumps and blobs are the migration source, like the RocksDB checkpoints.
-    if writing() && (store != "postgres" || !path.try_exists()?) {
+    if writing() && (!matches!(store, "postgres" | "postgres-wallet") || !path.try_exists()?) {
         fs::create_dir_all(fixtures(version))?;
         fs::write(&path, encoded)?;
     }

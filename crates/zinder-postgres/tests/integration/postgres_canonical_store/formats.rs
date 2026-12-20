@@ -508,14 +508,14 @@ async fn dump_and_verify_wallet(
     let wallet_ddl = pg_dump(url, wallet_schema, &["--schema-only"])?
         .replace(canonical_schema, "@canonical_schema@");
     formats::vector(
-        "postgres",
+        "postgres-wallet",
         wallet_version,
         "postgres-wallet.sql",
         wallet_ddl.as_bytes(),
     )?;
     let wallet_rows = pg_dump(url, wallet_schema, &["--data-only", "--column-inserts"])?;
     formats::vector(
-        "postgres",
+        "postgres-wallet",
         wallet_version,
         "postgres-wallet-rows.sql",
         wallet_rows.as_bytes(),
