@@ -88,6 +88,7 @@ pub use unix_seconds::{UNIX_SECONDS_KEY_LEN, decode_unix_seconds, encode_unix_se
 pub use utxo_set_commitment::{
     UTXO_SET_COMMITMENT_ENCODING_VERSION, UTXO_SET_COMMITMENT_PERSONAL, UtxoSetCommitmentElement,
     UtxoSetCommitmentLock, encode_utxo_set_commitment_element,
+    encode_utxo_set_commitment_element_into,
 };
 pub use version_group_id::encode_version_group_id_hex;
 pub use wtxid::{

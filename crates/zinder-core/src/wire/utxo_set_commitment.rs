@@ -120,34 +120,49 @@ pub struct UtxoSetCommitmentElement<'a> {
 /// projected first.
 #[must_use]
 pub fn encode_utxo_set_commitment_element(element: &UtxoSetCommitmentElement<'_>) -> Vec<u8> {
+    let mut preimage = Vec::with_capacity(54 + element.lock.encoded_len());
+    encode_utxo_set_commitment_element_into(element, &mut preimage);
+    preimage
+}
+
+/// Serializes one transparent output into its canonical commitment preimage,
+/// reusing `out` to avoid per-element heap allocations.
+///
+/// Clears `out` before writing so callers can pass a scratch buffer across
+/// elements. Produces bytes identical to
+/// [`encode_utxo_set_commitment_element`].
+pub fn encode_utxo_set_commitment_element_into(
+    element: &UtxoSetCommitmentElement<'_>,
+    out: &mut Vec<u8>,
+) {
     let txid: [u8; 32] = encode_internal_commitment_transaction_id(element.outpoint.transaction_id);
 
-    let mut preimage = Vec::with_capacity(54 + element.lock.encoded_len());
-    preimage.extend_from_slice(&element.network_id.to_le_bytes());
-    preimage.push(UTXO_SET_COMMITMENT_ENCODING_VERSION);
-    preimage.extend_from_slice(&txid);
-    preimage.extend_from_slice(&element.outpoint.output_index.to_le_bytes());
-    preimage.extend_from_slice(&element.value_zat.to_le_bytes());
+    out.clear();
+    out.reserve(54 + element.lock.encoded_len());
+    out.extend_from_slice(&element.network_id.to_le_bytes());
+    out.push(UTXO_SET_COMMITMENT_ENCODING_VERSION);
+    out.extend_from_slice(&txid);
+    out.extend_from_slice(&element.outpoint.output_index.to_le_bytes());
+    out.extend_from_slice(&element.value_zat.to_le_bytes());
     match element.lock {
         UtxoSetCommitmentLock::Script(script_pub_key) => {
             let script_len = u32::try_from(script_pub_key.len()).unwrap_or(u32::MAX);
-            preimage.push(SCRIPT_LOCK_TAG);
-            preimage.extend_from_slice(&script_len.to_le_bytes());
-            preimage.extend_from_slice(script_pub_key);
+            out.push(SCRIPT_LOCK_TAG);
+            out.extend_from_slice(&script_len.to_le_bytes());
+            out.extend_from_slice(script_pub_key);
         }
         UtxoSetCommitmentLock::PostQuantum {
             format,
             scheme,
             commitment,
         } => {
-            preimage.push(POST_QUANTUM_LOCK_TAG);
-            preimage.push(format);
-            preimage.push(scheme);
-            preimage.extend_from_slice(commitment);
+            out.push(POST_QUANTUM_LOCK_TAG);
+            out.push(format);
+            out.push(scheme);
+            out.extend_from_slice(commitment);
         }
     }
-    preimage.extend_from_slice(&element.block_height.value().to_le_bytes());
-    preimage
+    out.extend_from_slice(&element.block_height.value().to_le_bytes());
 }
 
 /// Returns the internal-order transaction-id bytes the commitment preimage
@@ -264,5 +279,34 @@ mod tests {
             encode_utxo_set_commitment_element(&post_quantum),
             encode_utxo_set_commitment_element(&script)
         );
+    }
+
+    #[test]
+    fn encode_into_reuses_scratch_buffer_without_reallocation() {
+        let script = vec![0x76; 25];
+        let element = UtxoSetCommitmentElement {
+            network_id: 1,
+            outpoint: sample_outpoint(),
+            value_zat: 50_000,
+            lock: UtxoSetCommitmentLock::Script(&script),
+            block_height: BlockHeight::new(419_200),
+        };
+        let expected = encode_utxo_set_commitment_element(&element);
+        let mut scratch = Vec::with_capacity(128);
+        let ptr_before = scratch.as_ptr();
+        let cap_before = scratch.capacity();
+
+        for height in 1..=32u32 {
+            let current = UtxoSetCommitmentElement {
+                block_height: BlockHeight::new(height),
+                ..element
+            };
+            encode_utxo_set_commitment_element_into(&current, &mut scratch);
+            assert_eq!(scratch, encode_utxo_set_commitment_element(&current));
+        }
+        encode_utxo_set_commitment_element_into(&element, &mut scratch);
+        assert_eq!(scratch, expected);
+        assert_eq!(scratch.as_ptr(), ptr_before);
+        assert_eq!(scratch.capacity(), cap_before);
     }
 }

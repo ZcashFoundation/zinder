@@ -1535,15 +1535,16 @@ fn decompress_zstd_raw_payload(
     payload: &[u8],
     expected_len: usize,
 ) -> Result<Vec<u8>, SettledRawBlockSegmentError> {
-    let decompressed = zstd::bulk::decompress(payload, expected_len).map_err(|err| {
-        SettledRawBlockSegmentError::PayloadIntegrity(format!(
-            "raw block zstd decompression failed: {err}"
-        ))
-    })?;
-    if decompressed.len() != expected_len {
+    let mut decompressed = vec![0_u8; expected_len];
+    let written =
+        crate::zstd_codec::decompress_to_buffer(payload, &mut decompressed).map_err(|err| {
+            SettledRawBlockSegmentError::PayloadIntegrity(format!(
+                "raw block zstd decompression failed: {err}"
+            ))
+        })?;
+    if written != expected_len {
         return Err(SettledRawBlockSegmentError::PayloadIntegrity(format!(
-            "decompressed block length {} differs from expected {expected_len}",
-            decompressed.len()
+            "decompressed block length {written} differs from expected {expected_len}"
         )));
     }
     Ok(decompressed)

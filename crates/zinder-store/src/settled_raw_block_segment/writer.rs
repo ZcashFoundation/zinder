@@ -386,7 +386,8 @@ fn encode_block_payload(
     match codec {
         RawBlockCodec::None => Ok(Cow::Borrowed(raw_block_bytes)),
         RawBlockCodec::Zstd => {
-            let compressed = zstd::bulk::compress(raw_block_bytes, ZSTD_COMPRESSION_LEVEL)?;
+            let compressed =
+                zinder_segments::zstd_codec::compress(raw_block_bytes, ZSTD_COMPRESSION_LEVEL)?;
             Ok(Cow::Owned(compressed))
         }
         other => Err(SettledRawBlockSegmentError::InvalidFormat(format!(

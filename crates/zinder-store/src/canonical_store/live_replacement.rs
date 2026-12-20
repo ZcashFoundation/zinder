@@ -8,9 +8,10 @@ use zinder_canonical_facts::{
     CanonicalBlockReplayFormatVersion, encode_canonical_block_replay,
 };
 use zinder_core::{
-    BlockFinalNoteCommitmentRoots, BlockHeight, BlockHeightRange, BlockId, ChainEpochId,
-    CommitmentTreeAccumulator, CommitmentTreeCheckpoint, NetworkUpgradeActivations,
-    SubtreeRootArtifact, SubtreeRootHash, UnixTimestampMillis,
+    BlockCommitmentBatchInput, BlockFinalNoteCommitmentRoots, BlockHeight, BlockHeightRange,
+    BlockId, ChainEpochId, CommitmentTreeAccumulator, CommitmentTreeCheckpoint,
+    CommitmentTreeSnapshot, NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootHash,
+    UnixTimestampMillis,
     history::HistoryTree,
     wire::{encode_internal_block_hash, encode_internal_transaction_id},
 };
@@ -44,7 +45,6 @@ use super::{
     settled_segments::store_access,
     stored_set::required_subtree_root_ranges,
     subtree_load::encode_subtree_root_key,
-    tree_state_replay::append_compact_block_commitments,
 };
 
 /// One replacement block and the caller-authenticated roots of the subtrees it completes.
@@ -505,6 +505,7 @@ fn validate_replacement_blocks(
         ))
     })?;
     let mut expected_parent = parent_id;
+    let mut extracted = Vec::with_capacity(blocks.len());
     for replacement in blocks {
         validate_live_block(&store.stored_set, &replacement.block)?;
         let header = &replacement.block.facts.block_header;
@@ -517,37 +518,115 @@ fn validate_replacement_blocks(
                 header.height.value()
             )));
         }
-        append_compact_block_commitments(&mut accumulator, &replacement.block.compact_block)
-            .map_err(|source| CanonicalStoreError::live_commit(source.to_string()))?;
-        let checkpoint = replacement
-            .block
-            .tree_state_checkpoint
-            .as_ref()
-            .ok_or_else(|| {
-                CanonicalStoreError::live_commit(
-                    "replacement block has no exact transition tree checkpoint",
-                )
-            })?;
-        let derived_frontiers = accumulator.validated_frontiers().map_err(|source| {
-            CanonicalStoreError::live_commit(format!(
-                "replacement commitment frontiers cannot be authenticated: {source}"
-            ))
-        })?;
-        let block_id = BlockId::new(header.height, header.block_hash);
-        if checkpoint.block_id != block_id
-            || checkpoint.tip_metadata() != replacement.block.tip_metadata
-            || checkpoint.frontiers != derived_frontiers
-            || accumulator.tip_metadata() != replacement.block.tip_metadata
-        {
+        if replacement.block.tree_state_checkpoint.is_none() {
             return Err(CanonicalStoreError::live_commit(
-                "replacement checkpoint is not derived from its admitted parent frontier",
+                "replacement block has no exact transition tree checkpoint",
             ));
         }
-        expected_parent = block_id;
+        extracted.push(super::tree_state_replay::extract_compact_block_commitments(
+            &replacement.block.compact_block,
+        ));
+        expected_parent = BlockId::new(header.height, header.block_hash);
     }
+    verify_replacement_commitments(&mut accumulator, blocks, &extracted)?;
     if expected_parent.height < settled_tip.height {
         return Err(CanonicalStoreError::live_commit(
             "replacement visible tip precedes the settled anchor",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_replacement_commitments(
+    accumulator: &mut CommitmentTreeAccumulator,
+    blocks: &[CanonicalReplacementBlock],
+    extracted: &[super::tree_state_replay::ExtractedCompactBlockCommitments],
+) -> Result<(), CanonicalStoreError> {
+    match (blocks, extracted) {
+        ([], _) => Ok(()),
+        ([replacement], [single]) => {
+            accumulator
+                .append_block_commitments(
+                    single.block_id.height,
+                    &single.sapling,
+                    &single.orchard,
+                    &single.ironwood,
+                )
+                .map_err(|source| CanonicalStoreError::live_commit(source.to_string()))?;
+            let derived_frontiers = accumulator.validated_frontiers().map_err(|source| {
+                CanonicalStoreError::live_commit(format!(
+                    "replacement commitment frontiers cannot be authenticated: {source}"
+                ))
+            })?;
+            require_replacement_checkpoint_matches(
+                replacement,
+                single.block_id,
+                &derived_frontiers,
+                accumulator.tip_metadata(),
+            )
+        }
+        (many_blocks, many_extracted) => {
+            let inputs: Vec<BlockCommitmentBatchInput<'_>> = many_extracted
+                .iter()
+                .map(|block| BlockCommitmentBatchInput {
+                    block_height: block.block_id.height,
+                    sapling_cmus: &block.sapling,
+                    orchard_cmxs: &block.orchard,
+                    ironwood_cmxs: &block.ironwood,
+                })
+                .collect();
+            let outcome = accumulator
+                .append_block_batch_in_parallel(&inputs)
+                .map_err(|source| CanonicalStoreError::live_commit(source.to_string()))?;
+            let snapshots: Vec<&CommitmentTreeSnapshot> =
+                outcome.blocks.iter().map(|block| &block.snapshot).collect();
+            let derived_frontiers = CommitmentTreeSnapshot::cross_checked_frontiers_batch(
+                &snapshots,
+            )
+            .map_err(|(_, source)| {
+                CanonicalStoreError::live_commit(format!(
+                    "replacement commitment frontiers cannot be authenticated: {source}"
+                ))
+            })?;
+            for ((replacement, extracted_block), (appended, frontiers)) in many_blocks
+                .iter()
+                .zip(many_extracted)
+                .zip(outcome.blocks.iter().zip(derived_frontiers))
+            {
+                require_replacement_checkpoint_matches(
+                    replacement,
+                    extracted_block.block_id,
+                    &frontiers,
+                    appended.snapshot.tip_metadata(),
+                )?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn require_replacement_checkpoint_matches(
+    replacement: &CanonicalReplacementBlock,
+    block_id: BlockId,
+    derived_frontiers: &zinder_core::CommitmentTreeFrontiers,
+    derived_tip_metadata: zinder_core::ChainTipMetadata,
+) -> Result<(), CanonicalStoreError> {
+    let checkpoint = replacement
+        .block
+        .tree_state_checkpoint
+        .as_ref()
+        .ok_or_else(|| {
+            CanonicalStoreError::live_commit(
+                "replacement block has no exact transition tree checkpoint",
+            )
+        })?;
+    if checkpoint.block_id != block_id
+        || checkpoint.tip_metadata() != replacement.block.tip_metadata
+        || &checkpoint.frontiers != derived_frontiers
+        || derived_tip_metadata != replacement.block.tip_metadata
+    {
+        return Err(CanonicalStoreError::live_commit(
+            "replacement checkpoint is not derived from its admitted parent frontier",
         ));
     }
     Ok(())

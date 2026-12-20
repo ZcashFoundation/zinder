@@ -20,6 +20,8 @@ pub mod catalog;
 pub mod raw_block;
 pub mod shielded;
 pub mod supplement;
+#[cfg(feature = "zstd")]
+pub mod zstd_codec;
 
 pub use catalog::{
     CatalogSequenceCheckpoint, RAW_BLOCK_SEGMENT_DIR, RAW_BLOCK_SEGMENT_EXT,

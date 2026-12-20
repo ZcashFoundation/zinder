@@ -24,7 +24,8 @@ pub use control::{
 };
 pub use digest::{
     WALLET_PROJECTION_ACCUMULATOR_LEN, WALLET_PROJECTION_ACCUMULATOR_VERSION,
-    WalletProjectionAccumulator, WalletProjectionDigestBuilder, WalletProjectionRowFamily,
+    WalletProjectionAccumulator, WalletProjectionDigestBatcher, WalletProjectionDigestBuilder,
+    WalletProjectionRowFamily,
 };
 pub use lthash16::{
     LTHASH16_EXPANSION_LEN, expand_lthash16_element, expand_lthash16_elements,
@@ -48,8 +49,9 @@ pub use transition::{
     validate_transition_logical_byte_limit,
 };
 pub use utxo_set_commitment::{
-    TransparentUtxoSetCommitment, UTXO_SET_COMMITMENT_DIGEST_LEN, UTXO_SET_COMMITMENT_LEN,
-    UtxoSetCommitmentScheme, UtxoSetCommitmentSchemeMismatch,
+    TransparentUtxoSetCommitment, TransparentUtxoSetCommitmentBatcher,
+    UTXO_SET_COMMITMENT_DIGEST_LEN, UTXO_SET_COMMITMENT_LEN, UtxoSetCommitmentScheme,
+    UtxoSetCommitmentSchemeMismatch,
 };
 
 /// Physical wallet schema version under the clean `wallet` identity.

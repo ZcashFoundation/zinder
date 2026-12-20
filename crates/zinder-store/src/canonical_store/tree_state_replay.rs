@@ -11,10 +11,17 @@
 //! [`TREE_STATE_CHECKPOINT_STRIDE`] blocks or fails as store damage.
 
 use zinder_core::{
-    BlockHeight, BlockHeightRange, BlockId, ChainEpochId, ChainTipMetadata,
-    CommitmentTreeAccumulator, CommitmentTreeAccumulatorError, CommitmentTreeCheckpoint,
-    CompactBlock, NetworkUpgradeActivations,
+    BlockCommitmentBatchInput, BlockHeight, BlockHeightRange, BlockId, ChainEpochId,
+    ChainTipMetadata, CommitmentTreeAccumulator, CommitmentTreeAccumulatorError,
+    CommitmentTreeCheckpoint, CompactBlock, NetworkUpgradeActivations,
 };
+
+/// Compact blocks accumulated per parallel tree-hashing batch during replay.
+///
+/// Bounds per-batch memory and keeps cancellation checks responsive while
+/// letting [`CommitmentTreeAccumulator::append_block_batch_in_parallel`] fan
+/// out across rayon's current pool.
+const REPLAY_PARALLEL_BATCH_BLOCKS: usize = 64;
 
 use super::{
     CanonicalStoreError, CanonicalStoreReadyEvidence, TREE_STATE_CHECKPOINT_STRIDE,
@@ -153,7 +160,7 @@ pub(super) fn read_tree_state_checkpoint_at(
             decode_stored_tree_state_checkpoint(store, height, &encoded).map(Some)
         }
         Some(TreeStateSource::Seed(seed)) => {
-            replay_compact_blocks(store, &seed, height, activations, |_| Ok(()))?
+            replay_compact_blocks_batched(store, &seed, height, activations, || Ok(()))?
                 .checkpoint(store)
                 .map(Some)
         }
@@ -288,7 +295,7 @@ pub(super) fn replay_until_cancelled(
         }
     };
     let mut trees =
-        replay_compact_blocks(store, &replay.seed, replay.height, activations, |_| check())?;
+        replay_compact_blocks_batched(store, &replay.seed, replay.height, activations, check)?;
     let block_time_seconds = trees.canonical_block_time(store)?;
     let tree_state = ServedTreeState::from_replayed_accumulator(
         trees.tip,
@@ -329,6 +336,105 @@ pub(super) fn refuse_unadmitted_activations(
 fn required_seed_height(height: BlockHeight, history_predecessor: BlockHeight) -> BlockHeight {
     let cadence_height = height.value() - height.value() % TREE_STATE_CHECKPOINT_STRIDE;
     BlockHeight::new(cadence_height.max(history_predecessor.value()))
+}
+
+/// Seeds the trees from `seed` and replays compact blocks through `height` in
+/// bounded parallel batches.
+///
+/// Uses [`CommitmentTreeAccumulator::append_block_batch_in_parallel`] and
+/// checks `check` before each block and batch.
+fn replay_compact_blocks_batched(
+    store: &impl CanonicalServingRead,
+    seed: &CommitmentTreeCheckpoint,
+    height: BlockHeight,
+    activations: &NetworkUpgradeActivations,
+    mut check: impl FnMut() -> Result<(), CanonicalStoreError>,
+) -> Result<ReplayedTrees, CanonicalStoreError> {
+    let mut trees = ReplayedTrees::seed(seed, activations)?;
+    let Some(first_height) = trees.tip.height.next() else {
+        return Err(CanonicalStoreError::publication(
+            "tree-state reconstruction height exceeds u32::MAX",
+        ));
+    };
+    let mut expected_prev = trees.tip.hash;
+    let mut batch: Vec<ExtractedCompactBlockCommitments> =
+        Vec::with_capacity(REPLAY_PARALLEL_BATCH_BLOCKS);
+    visit_compact_blocks_in_range(
+        store,
+        BlockHeightRange::inclusive(first_height, height),
+        |compact_block| {
+            check()?;
+            let block_height = compact_block.height();
+            if compact_block.previous_block_hash() != expected_prev {
+                return Err(CanonicalStoreError::publication(format!(
+                    "compact block at height {} does not extend the block below it",
+                    block_height.value()
+                )));
+            }
+            let block_hash = compact_block.block_hash();
+            expected_prev = block_hash;
+            batch.push(extract_compact_block_commitments(&compact_block));
+            if batch.len() >= REPLAY_PARALLEL_BATCH_BLOCKS {
+                trees.append_extracted_batch(&batch)?;
+                batch.clear();
+            }
+            Ok(())
+        },
+    )?;
+    if !batch.is_empty() {
+        check()?;
+        trees.append_extracted_batch(&batch)?;
+    }
+    Ok(trees)
+}
+
+/// Extracted note commitments and metadata for one compact block during
+/// batched tree-state replay or suffix replacement validation.
+pub(super) struct ExtractedCompactBlockCommitments {
+    pub(super) block_id: BlockId,
+    pub(super) tree_sizes: ChainTipMetadata,
+    pub(super) sapling: Vec<[u8; 32]>,
+    pub(super) orchard: Vec<[u8; 32]>,
+    pub(super) ironwood: Vec<[u8; 32]>,
+}
+
+/// Extracts a compact block's note commitments in wire order.
+pub(super) fn extract_compact_block_commitments(
+    compact_block: &CompactBlock,
+) -> ExtractedCompactBlockCommitments {
+    let mut sapling = Vec::new();
+    let mut orchard = Vec::new();
+    let mut ironwood = Vec::new();
+    for transaction in compact_block.transactions() {
+        sapling.extend(
+            transaction
+                .data
+                .sapling_outputs
+                .iter()
+                .map(|output| output.commitment),
+        );
+        orchard.extend(
+            transaction
+                .data
+                .orchard_actions
+                .iter()
+                .map(|action| action.commitment),
+        );
+        ironwood.extend(
+            transaction
+                .data
+                .ironwood_actions
+                .iter()
+                .map(|action| action.commitment),
+        );
+    }
+    ExtractedCompactBlockCommitments {
+        block_id: BlockId::new(compact_block.height(), compact_block.block_hash()),
+        tree_sizes: recorded_tree_sizes(compact_block),
+        sapling,
+        orchard,
+        ironwood,
+    }
 }
 
 /// Seeds the trees from `seed` and appends each stored compact block through
@@ -417,6 +523,70 @@ impl ReplayedTrees {
         Ok(())
     }
 
+    /// Appends a pre-linked batch of extracted compact blocks using
+    /// [`CommitmentTreeAccumulator::append_block_batch_in_parallel`] when
+    /// multiple blocks are present, verifying each block's recorded tree sizes.
+    fn append_extracted_batch(
+        &mut self,
+        blocks: &[ExtractedCompactBlockCommitments],
+    ) -> Result<(), CanonicalStoreError> {
+        match blocks {
+            [] => Ok(()),
+            [single] => {
+                self.accumulator
+                    .append_block_commitments(
+                        single.block_id.height,
+                        &single.sapling,
+                        &single.orchard,
+                        &single.ironwood,
+                    )
+                    .map_err(|source| replay_refused(single.block_id.height, &source))?;
+                if self.accumulator.tip_metadata() != single.tree_sizes {
+                    return Err(CanonicalStoreError::publication(format!(
+                        "compact block at height {} records tree sizes its note commitments do not reach",
+                        single.block_id.height.value()
+                    )));
+                }
+                self.tip = single.block_id;
+                self.canonical_tip_time = None;
+                Ok(())
+            }
+            many => {
+                let inputs: Vec<BlockCommitmentBatchInput<'_>> = many
+                    .iter()
+                    .map(|block| BlockCommitmentBatchInput {
+                        block_height: block.block_id.height,
+                        sapling_cmus: &block.sapling,
+                        orchard_cmxs: &block.orchard,
+                        ironwood_cmxs: &block.ironwood,
+                    })
+                    .collect();
+                let outcome = self
+                    .accumulator
+                    .append_block_batch_in_parallel(&inputs)
+                    .map_err(|source| {
+                        let first_height = many
+                            .first()
+                            .map_or(self.tip.height, |block| block.block_id.height);
+                        replay_refused(first_height, &source)
+                    })?;
+                for (block, appended) in many.iter().zip(&outcome.blocks) {
+                    if appended.snapshot.tip_metadata() != block.tree_sizes {
+                        return Err(CanonicalStoreError::publication(format!(
+                            "compact block at height {} records tree sizes its note commitments do not reach",
+                            block.block_id.height.value()
+                        )));
+                    }
+                }
+                if let Some(last) = many.last() {
+                    self.tip = last.block_id;
+                    self.canonical_tip_time = None;
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Returns the block the trees end at.
     pub(super) const fn tip(&self) -> BlockId {
         self.tip
@@ -494,33 +664,13 @@ pub(super) fn append_compact_block_commitments(
     accumulator: &mut CommitmentTreeAccumulator,
     compact_block: &CompactBlock,
 ) -> Result<(), CommitmentTreeAccumulatorError> {
-    let mut sapling = Vec::new();
-    let mut orchard = Vec::new();
-    let mut ironwood = Vec::new();
-    for transaction in compact_block.transactions() {
-        sapling.extend(
-            transaction
-                .data
-                .sapling_outputs
-                .iter()
-                .map(|output| output.commitment),
-        );
-        orchard.extend(
-            transaction
-                .data
-                .orchard_actions
-                .iter()
-                .map(|action| action.commitment),
-        );
-        ironwood.extend(
-            transaction
-                .data
-                .ironwood_actions
-                .iter()
-                .map(|action| action.commitment),
-        );
-    }
-    accumulator.append_block_commitments(compact_block.height(), &sapling, &orchard, &ironwood)
+    let extracted = extract_compact_block_commitments(compact_block);
+    accumulator.append_block_commitments(
+        extracted.block_id.height,
+        &extracted.sapling,
+        &extracted.orchard,
+        &extracted.ironwood,
+    )
 }
 
 fn replay_refused(
