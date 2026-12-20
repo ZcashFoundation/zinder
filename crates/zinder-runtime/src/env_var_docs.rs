@@ -982,6 +982,27 @@ const QUERY_DOCS: &[EnvVarDoc] = &[
                       [Response compression](#response-compression).",
     },
     EnvVarDoc {
+        name: "ZINDER_QUERY__PUBLIC_STATUS",
+        toml_path: "query.public_status",
+        used_by: &["zinder-query"],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Whether the native query listener also answers `GET /status` with the same \
+                      JSON as the operational endpoint, over HTTP/1.1 and HTTP/2, for a platform \
+                      that exposes one port. No other operational route becomes public. Defaults \
+                      to false. See [Public status and reflection](#public-status-and-reflection).",
+    },
+    EnvVarDoc {
+        name: "ZINDER_QUERY__GRPC_REFLECTION",
+        toml_path: "query.grpc_reflection",
+        used_by: &["zinder-query"],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Whether the native query listener serves gRPC reflection v1. Defaults to \
+                      `true`; set `false` to stop clients from discovering the schema through \
+                      the listener. See [Public status and reflection](#public-status-and-reflection).",
+    },
+    EnvVarDoc {
         name: "ZINDER_QUERY__REORG_WINDOW_BLOCKS",
         toml_path: "query.reorg_window_blocks",
         used_by: &["zinder-query"],
@@ -2980,6 +3001,8 @@ mod tests {
                 "ZINDER_QUERY__GRPC_WEB",
                 "ZINDER_QUERY__CORS_ORIGINS",
                 "ZINDER_QUERY__RESPONSE_COMPRESSION",
+                "ZINDER_QUERY__PUBLIC_STATUS",
+                "ZINDER_QUERY__GRPC_REFLECTION",
                 "ZINDER_QUERY__REORG_WINDOW_BLOCKS",
                 "ZINDER_QUERY__PAIR_CONVERGENCE_ATTEMPTS",
                 "ZINDER_QUERY__EPOCH_PIN_RETENTION_SECONDS",

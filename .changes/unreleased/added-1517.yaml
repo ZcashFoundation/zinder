@@ -1,0 +1,7 @@
+kind: added
+body: Add `query.public_status` (`ZINDER_QUERY__PUBLIC_STATUS`, default `false`) and `query.grpc_reflection` (`ZINDER_QUERY__GRPC_REFLECTION`, default `true`) to `zinder-query`, matching the light-wallet listener settings. When `query.public_status` is enabled, the native query listener answers `GET /status` over HTTP/1.1 and HTTP/2 with the same JSON payload as the operational endpoint while keeping other operational routes private. Existing configurations, wire contracts, and stored data require no changes.
+time: 2026-12-20T23:12:30Z
+custom:
+    Bump: minor
+    PR: "1517"
+    Upgrade: compatible

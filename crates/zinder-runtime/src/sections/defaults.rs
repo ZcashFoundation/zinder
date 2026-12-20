@@ -11,8 +11,8 @@ pub const DEFAULT_CANONICAL_PATH: &str = "/var/lib/zinder/canonical";
 /// public gRPC listeners accept gRPC-Web framing unless an operator opts out.
 pub const DEFAULT_GRPC_WEB: bool = true;
 
-/// Default for `lightwalletd.grpc_reflection`: the listener serves gRPC reflection,
-/// as reference lightwalletd does, unless an operator turns it off.
+/// Default for `query.grpc_reflection` and `lightwalletd.grpc_reflection`:
+/// the listener serves gRPC reflection unless an operator turns it off.
 pub const DEFAULT_GRPC_REFLECTION: bool = true;
 
 /// Default ingest-control writer listen address.

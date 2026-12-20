@@ -420,6 +420,12 @@ pub struct QuerySection {
     /// Response encodings the listener may send (`"none"`, the default, sends identity).
     #[serde(default, skip_serializing_if = "ResponseCompression::is_disabled")]
     pub response_compression: ResponseCompression,
+    /// Whether the listener also answers `GET /status` (default `false`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_status: Option<bool>,
+    /// Whether the listener serves gRPC reflection (default `true`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grpc_reflection: Option<bool>,
     /// Expected canonical store reorg window in blocks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reorg_window_blocks: Option<u32>,
@@ -483,6 +489,8 @@ impl QuerySection {
             && self.grpc_web.is_none()
             && self.cors_origins.is_empty()
             && self.response_compression.is_disabled()
+            && self.public_status.is_none()
+            && self.grpc_reflection.is_none()
             && self.reorg_window_blocks.is_none()
             && self.pair_convergence_attempts.is_none()
             && self.epoch_pin_retention_seconds.is_none()
