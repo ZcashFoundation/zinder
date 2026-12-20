@@ -683,7 +683,7 @@ async fn settled_cache_promotes_anchor_across_settled_tip_advance_with_one_heade
     assert!(
         limit
             .settled
-            .read()
+            .lock()
             .cached_at_anchor(key.settled_anchor(), height)
             .is_none()
     );
@@ -736,7 +736,7 @@ async fn settled_cache_clears_when_settled_tip_extension_is_on_a_fork() -> eyre:
             .await?
             .is_none()
     );
-    assert_eq!(limit.settled.read().len(), 0);
+    assert_eq!(limit.settled.lock().len(), 0);
     Ok(())
 }
 
@@ -1340,7 +1340,7 @@ async fn predecessor_frontier_mismatch_isolates_replacement_store_on_same_anchor
             .await?
             .is_none()
     );
-    assert_eq!(limit_same.settled.read().len(), 0);
+    assert_eq!(limit_same.settled.lock().len(), 0);
     let state_b_same = replay_and_cache(&limit_same, &reader_b_same, height).await?;
     assert_ne!(state_a, state_b_same);
 
@@ -1355,7 +1355,7 @@ async fn predecessor_frontier_mismatch_isolates_replacement_store_on_same_anchor
             .await?
             .is_none()
     );
-    assert_eq!(limit_ext.settled.read().len(), 0);
+    assert_eq!(limit_ext.settled.lock().len(), 0);
     let state_b_ext = replay_and_cache(&limit_ext, &reader_b_ext, height).await?;
     assert_ne!(state_a, state_b_ext);
     Ok(())
@@ -1664,7 +1664,7 @@ async fn settled_stored_checkpoint_is_cached_on_first_read_and_reused_without_st
     assert!(matches!(first, ReadyState::Stored(_)));
     let expected = first.serve();
     assert_eq!(reader.reads(), 1);
-    assert_eq!(limit.settled.read().len(), 1);
+    assert_eq!(limit.settled.lock().len(), 1);
 
     let second = limit
         .ready_state(&key, &generation, &dyn_reader, limit.deadline())
@@ -1713,7 +1713,7 @@ async fn unsettled_stored_checkpoint_is_not_cached_in_settled_states() -> eyre::
     assert!(matches!(first, ReadyState::Stored(_)));
     let expected = first.serve();
     assert_eq!(reader.reads(), 1);
-    assert_eq!(limit.settled.read().len(), 0);
+    assert_eq!(limit.settled.lock().len(), 0);
 
     let second = limit
         .ready_state(&key, &generation, &dyn_reader, limit.deadline())
@@ -1721,7 +1721,7 @@ async fn unsettled_stored_checkpoint_is_not_cached_in_settled_states() -> eyre::
         .ok_or_else(|| eyre::eyre!("missing second unsettled stored checkpoint"))?;
     assert!(matches!(second, ReadyState::Stored(ref state) if state == &expected));
     assert_eq!(reader.reads(), 2);
-    assert_eq!(limit.settled.read().len(), 0);
+    assert_eq!(limit.settled.lock().len(), 0);
     let visible_tip = reader.chain_epoch().visible_tip_height;
     assert!(
         limit
@@ -1755,7 +1755,7 @@ async fn stale_generation_does_not_populate_or_overwrite_settled_cache_for_store
             .await?,
         Some(ReadyState::Stored(_))
     ));
-    assert_eq!(empty_limit.settled.read().len(), 0);
+    assert_eq!(empty_limit.settled.lock().len(), 0);
 
     let limit = TreeStateReplayLimit::new(NonZeroU32::MIN, Duration::ZERO);
     let current_gen = ReaderGeneration::static_for_test(&Arc::downgrade(&reader), true);
@@ -1765,7 +1765,7 @@ async fn stale_generation_does_not_populate_or_overwrite_settled_cache_for_store
         .ok_or_else(|| eyre::eyre!("missing settled stored checkpoint"))?
         .serve();
     let reads_after_populate = reader.reads();
-    assert_eq!(limit.settled.read().len(), 1);
+    assert_eq!(limit.settled.lock().len(), 1);
 
     let height_three = BlockHeight::new(3);
     let key_three = ReplayKey::new(height_three, reader.as_ref());
@@ -1775,7 +1775,7 @@ async fn stale_generation_does_not_populate_or_overwrite_settled_cache_for_store
             .await?,
         Some(ReadyState::Stored(_))
     ));
-    assert_eq!(limit.settled.read().len(), 1);
+    assert_eq!(limit.settled.lock().len(), 1);
     let visible_tip = reader.chain_epoch().visible_tip_height;
     assert!(
         limit
@@ -1792,7 +1792,7 @@ async fn stale_generation_does_not_populate_or_overwrite_settled_cache_for_store
         .ok_or_else(|| eyre::eyre!("missing fork stored checkpoint"))?
         .serve();
     assert_ne!(fork_served, expected_two);
-    assert_eq!(limit.settled.read().len(), 1);
+    assert_eq!(limit.settled.lock().len(), 1);
     let reads_before_cached_lookup = reader.reads();
     assert_eq!(reads_before_cached_lookup, reads_after_populate + 1);
     assert!(matches!(
@@ -1851,7 +1851,7 @@ async fn settled_stored_checkpoint_survives_settled_tip_advance() -> eyre::Resul
         .ok_or_else(|| eyre::eyre!("missing newly settled checkpoint"))?
         .serve();
     assert_eq!(extended.reads(), 2);
-    assert_eq!(limit.settled.read().len(), 2);
+    assert_eq!(limit.settled.lock().len(), 2);
     assert!(matches!(
         limit.cached_for_reader(height_three, ext_tip, &extended),
         Some(ReadyState::Cached(ref cached)) if cached.state() == &expected_three
@@ -1889,7 +1889,7 @@ async fn settled_stored_checkpoint_clears_and_replaces_on_fork() -> eyre::Result
         .await?
         .ok_or_else(|| eyre::eyre!("missing settled checkpoint at height 2"))?
         .serve();
-    assert_eq!(limit.settled.read().len(), 2);
+    assert_eq!(limit.settled.lock().len(), 2);
 
     let fork_key_two = ReplayKey::new(height_two, forked.as_ref());
     let fork_gen = ReaderGeneration::static_for_test(&Arc::downgrade(&forked), true);
@@ -1901,7 +1901,7 @@ async fn settled_stored_checkpoint_clears_and_replaces_on_fork() -> eyre::Result
     assert!(matches!(fork_two, ReadyState::Stored(_)));
     let fork_two_state = fork_two.serve();
     assert_ne!(fork_two_state, expected_two);
-    assert_eq!(limit.settled.read().len(), 1);
+    assert_eq!(limit.settled.lock().len(), 1);
     assert_eq!(forked.reads(), 2);
 
     assert!(matches!(
