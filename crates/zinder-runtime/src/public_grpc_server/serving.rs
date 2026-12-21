@@ -635,6 +635,18 @@ impl AsyncWrite for GrpcSocket {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.io).poll_shutdown(cx)
     }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
+    }
 }
 
 /// Serves one connection until it closes, starting a graceful shutdown once
@@ -745,3 +757,173 @@ where
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod vectored_write_tests {
+    use std::{future::poll_fn, io::IoSlice};
+
+    use eyre::{Result, ensure};
+    use rcgen::generate_simple_self_signed;
+    use rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs};
+    use tokio::io::AsyncReadExt as _;
+    use tokio_rustls::TlsConnector;
+
+    use super::*;
+    use crate::{ClientAddressSource, QueryTlsSection, SecretInput};
+
+    async fn loopback_pair(write_stall_timeout: Duration) -> Result<(GrpcSocket, TcpStream)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (accepted, client) = tokio::try_join!(listener.accept(), TcpStream::connect(addr))?;
+        let (server_stream, peer) = accepted;
+        let connect_info = TcpConnectInfo {
+            local_addr: server_stream.local_addr().ok(),
+            remote_addr: Some(peer),
+        };
+        let socket = GrpcSocket {
+            io: TokioIo::new(ConnectionIo::new(
+                TokioIo::new(server_stream),
+                write_stall_timeout,
+                None,
+            )),
+            connect_info,
+        };
+        Ok((socket, client))
+    }
+
+    #[tokio::test]
+    async fn grpc_socket_reports_and_coalesces_vectored_writes() -> Result<()> {
+        let (mut socket, mut client) = loopback_pair(Duration::from_secs(5)).await?;
+        assert!(AsyncWrite::is_write_vectored(&socket));
+
+        let first = b"first-slice-";
+        let second = b"second-slice-";
+        let third = b"third-slice";
+        let expected = [first.as_slice(), second.as_slice(), third.as_slice()].concat();
+        let written = poll_fn(|cx| {
+            Pin::new(&mut socket).poll_write_vectored(
+                cx,
+                &[
+                    IoSlice::new(first),
+                    IoSlice::new(second),
+                    IoSlice::new(third),
+                ],
+            )
+        })
+        .await?;
+        assert_eq!(written, expected.len());
+
+        let mut received = vec![0_u8; expected.len()];
+        client.read_exact(&mut received).await?;
+        assert_eq!(received, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tls_stream_over_grpc_socket_forwards_vectored_writes() -> Result<()> {
+        let (socket, client_tcp) = loopback_pair(Duration::from_secs(5)).await?;
+        let certified = generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
+        let tls_settings = PublicGrpcTls::resolve(
+            "query",
+            QueryTlsSection {
+                cert_pem: Some(SecretInput::new(certified.cert.pem()).map_err(|e| eyre::eyre!(e))?),
+                key_pem: Some(
+                    SecretInput::new(certified.signing_key.serialize_pem())
+                        .map_err(|e| eyre::eyre!(e))?,
+                ),
+                ..QueryTlsSection::default()
+            },
+            ClientAddressSource::Connection,
+        )?;
+        let drain = CancellationToken::new();
+        let listener_tls = ListenerTls::start(tls_settings, false, drain.clone());
+
+        let mut roots = RootCertStore::empty();
+        roots.add(certified.cert.der().clone())?;
+        let mut client_config =
+            ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13])?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        client_config.alpn_protocols = vec![HTTP2_ALPN.to_vec()];
+        let connector = TlsConnector::from(Arc::new(client_config));
+
+        let (server_tls, client_tls) = tokio::join!(
+            listener_tls.accept(socket, &drain),
+            connector.connect("127.0.0.1".try_into()?, client_tcp),
+        );
+        let mut server_tls = server_tls.ok_or_else(|| eyre::eyre!("TLS handshake failed"))?;
+        let mut client_tls = client_tls?;
+        assert!(AsyncWrite::is_write_vectored(server_tls.get_ref().0));
+
+        let part_a = vec![0xA1_u8; 4096];
+        let part_b = vec![0xB2_u8; 8192];
+        let part_c = vec![0xC3_u8; 2048];
+        let mut expected = Vec::with_capacity(part_a.len() + part_b.len() + part_c.len());
+        expected.extend_from_slice(&part_a);
+        expected.extend_from_slice(&part_b);
+        expected.extend_from_slice(&part_c);
+
+        let server_task = tokio::spawn(async move {
+            let written = poll_fn(|cx| {
+                Pin::new(&mut server_tls).poll_write_vectored(
+                    cx,
+                    &[
+                        IoSlice::new(&part_a),
+                        IoSlice::new(&part_b),
+                        IoSlice::new(&part_c),
+                    ],
+                )
+            })
+            .await?;
+            poll_fn(|cx| Pin::new(&mut server_tls).poll_flush(cx)).await?;
+            Ok::<_, eyre::Report>(written)
+        });
+
+        let mut received = vec![0_u8; expected.len()];
+        client_tls.read_exact(&mut received).await?;
+        let written = server_task.await??;
+        assert_eq!(written, expected.len());
+        assert_eq!(received, expected);
+        drain.cancel();
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn vectored_write_preserves_connection_write_stall_bound() -> Result<()> {
+        let stall = Duration::from_secs(1);
+        let (mut socket, _client) = loopback_pair(stall).await?;
+        let chunk_a = vec![0x11_u8; 32 * 1024];
+        let chunk_b = vec![0x22_u8; 32 * 1024];
+        let slices = [IoSlice::new(&chunk_a), IoSlice::new(&chunk_b)];
+
+        let mut blocked = false;
+        for _ in 0..4096 {
+            let outcome =
+                poll_fn(
+                    |cx| match Pin::new(&mut socket).poll_write_vectored(cx, &slices) {
+                        Poll::Ready(result) => Poll::Ready(Some(result)),
+                        Poll::Pending => Poll::Ready(None),
+                    },
+                )
+                .await;
+            match outcome {
+                Some(Ok(_)) => {}
+                Some(Err(error)) => return Err(error.into()),
+                None => {
+                    blocked = true;
+                    break;
+                }
+            }
+        }
+        ensure!(blocked, "loopback TCP buffer never saturated");
+
+        tokio::time::advance(stall).await;
+        let result = poll_fn(|cx| Pin::new(&mut socket).poll_write_vectored(cx, &slices)).await;
+        let error = result
+            .err()
+            .ok_or_else(|| eyre::eyre!("expected write stall timeout"))?;
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        Ok(())
+    }
+}
