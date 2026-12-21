@@ -1,5 +1,5 @@
 kind: changed
-body: Zinder resets every stored, segment, cursor, materialized-view, and state-bundle format version to 1 and versions its baseline header identifiers (`store-header.v1.bin` with magic `ZNDRSH01` on RocksDB; `store_header_v1` and `schema_migrations_v1` on PostgreSQL). Both RocksDB and PostgreSQL refuse v0.44.0 stores, state bundles, edge snapshots, and recovery archives before decoding any row or payload without modifying them. Upgrade by building a fresh canonical store and rebuilding wallet projections and materialized views from it, and keep the previous stores or matching backup for rollback.
+body: The 1.0 beta starts at store schema version 1 on RocksDB (`store-header.v1.bin`, magic `ZNDRSH01`) and PostgreSQL (`store_header_v1` and `schema_migrations_v1`). Zinder refuses v0.44.0 stores, state bundles, edge snapshots, and recovery archives without modifying them. Build a fresh canonical store alongside the running deployment, rebuild wallet projections and materialized views, and export new snapshots and recovery archives. Switch traffic only after verifying readiness, and keep the previous binary and stores or a matching backup for rollback.
 time: 2026-12-18T20:00:00Z
 custom:
     Bump: major
