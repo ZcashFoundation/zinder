@@ -1,0 +1,7 @@
+kind: changed
+body: Local uncached opening `GetBlockRange` reads now transfer the stream slot and sparse/opening read permit directly into `spawn_blocking` instead of spawning an intermediate Tokio task via `BlockRangeStreamSlot::hold_during`. Cancelled opening reads keep both resources occupied until the blocking read finishes and drops its chunk, while PostgreSQL and external readers keep the async `hold_during` guard.
+time: 2026-12-21T18:05:00Z
+custom:
+    Bump: patch
+    Upgrade: compatible
+    PR: "1523"

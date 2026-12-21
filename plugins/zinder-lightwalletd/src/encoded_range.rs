@@ -22,7 +22,7 @@ use crate::block_methods::{
     ChunkMessages, ChunkRead, ChunkReadFailure, ChunkReadOutcome, CompactBlockReads,
     EncodedChunkReadOutcome, RangeChunk, RangeSource,
 };
-use crate::block_range::BlockRangeStreamLimit;
+use crate::block_range::{BlockRangeStreamLimit, FirstChunkHold};
 use crate::compact_block_messages::CompactBlockShape;
 
 enum EncodedChunkPayload {
@@ -171,6 +171,7 @@ impl<Reads: CompactBlockReads> RangeSource<Reads> for EncodedRangeRead {
         reads: &Reads,
         read: ChunkRead<Reads::View>,
         convert: Convert,
+        hold: Option<FirstChunkHold>,
     ) -> impl Future<Output = ChunkReadOutcome<Output>> + Send
     where
         Output: Send + 'static,
@@ -181,7 +182,7 @@ impl<Reads: CompactBlockReads> RangeSource<Reads> for EncodedRangeRead {
             batched_frames: false,
             opening_frame: false,
         }
-        .read_chunk(reads, read, convert)
+        .read_chunk(reads, read, convert, hold)
     }
 }
 
@@ -267,6 +268,7 @@ impl<Reads: CompactBlockReads> RangeSource<Reads> for EncodedFrameRangeRead {
         reads: &Reads,
         read: ChunkRead<Reads::View>,
         convert: Convert,
+        hold: Option<FirstChunkHold>,
     ) -> impl Future<Output = ChunkReadOutcome<Output>> + Send
     where
         Output: Send + 'static,
@@ -277,7 +279,7 @@ impl<Reads: CompactBlockReads> RangeSource<Reads> for EncodedFrameRangeRead {
             batched_frames: true,
             opening_frame: self.is_opening.load(Ordering::Acquire),
         }
-        .read_chunk(reads, read, convert)
+        .read_chunk(reads, read, convert, hold)
     }
 }
 
@@ -337,6 +339,7 @@ impl CanonicalEncodedMode {
         reads: &Reads,
         read: ChunkRead<Reads::View>,
         convert: Convert,
+        hold: Option<FirstChunkHold>,
     ) -> ChunkReadOutcome<Output>
     where
         Reads: CompactBlockReads,
@@ -346,11 +349,13 @@ impl CanonicalEncodedMode {
         if read.cancel.load(Ordering::Acquire) {
             return cancelled_outcome(None);
         }
-        let Some(range_selection) = self.shape.encoded_range_selection() else {
+        let Some(request) = self.request(read.chunk, read.order, read.max_bytes) else {
             return reads
-                .read_compact_block_chunk(read, move |epoch, blocks| {
-                    convert(epoch, EncodedRangeChunk::fallback(blocks))
-                })
+                .read_compact_block_chunk_holding(
+                    read,
+                    move |epoch, blocks| convert(epoch, EncodedRangeChunk::fallback(blocks)),
+                    hold,
+                )
                 .await;
         };
         let ChunkRead {
@@ -360,38 +365,22 @@ impl CanonicalEncodedMode {
             view,
             cancel,
         } = read;
-        let output = if self.batched_frames {
-            EncodedCompactBlockOutput::BatchedFrames {
-                opening_frame: self.opening_frame,
-            }
-        } else {
-            EncodedCompactBlockOutput::Blocks
-        };
-        let request = EncodedCompactBlockRangeRequest {
-            range: chunk,
-            order,
-            selection: range_selection.shielded,
-            include_transparent: range_selection.include_transparent,
-            include_pq_transparent: range_selection.include_pq_transparent,
-            output,
-            max_bytes,
-            enforce_wire_fee_limit: true,
-        };
-        let outcome = reads
-            .read_encoded_compact_block_chunk(view, request, Arc::clone(&cancel))
+        let (outcome, hold) = reads
+            .read_encoded_compact_block_chunk_holding(view, request, Arc::clone(&cancel), hold)
             .await;
-        match outcome {
+        let chunk_outcome = match outcome {
             EncodedChunkReadOutcome::Direct {
                 read_at,
                 range,
                 read_duration,
             } => {
                 if cancel.load(Ordering::Acquire) {
-                    return cancelled_outcome(Some(read_duration));
-                }
-                ChunkReadOutcome {
-                    read_duration: Some(read_duration),
-                    converted: Ok(convert(read_at, EncodedRangeChunk::direct(range))),
+                    cancelled_outcome(Some(read_duration))
+                } else {
+                    ChunkReadOutcome {
+                        read_duration: Some(read_duration),
+                        converted: Ok(convert(read_at, EncodedRangeChunk::direct(range))),
+                    }
                 }
             }
             EncodedChunkReadOutcome::Fallback(fallback_view) => {
@@ -402,11 +391,13 @@ impl CanonicalEncodedMode {
                     view: fallback_view,
                     cancel,
                 };
-                reads
-                    .read_compact_block_chunk(fallback_read, move |epoch, blocks| {
-                        convert(epoch, EncodedRangeChunk::fallback(blocks))
-                    })
-                    .await
+                return reads
+                    .read_compact_block_chunk_holding(
+                        fallback_read,
+                        move |epoch, blocks| convert(epoch, EncodedRangeChunk::fallback(blocks)),
+                        hold,
+                    )
+                    .await;
             }
             EncodedChunkReadOutcome::Failed {
                 read_duration,
@@ -415,7 +406,9 @@ impl CanonicalEncodedMode {
                 read_duration,
                 converted: Err(failure),
             },
-        }
+        };
+        drop(hold);
+        chunk_outcome
     }
 }
 

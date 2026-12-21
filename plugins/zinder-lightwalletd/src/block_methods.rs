@@ -49,7 +49,7 @@ use zinder_store::{
 use crate::block_range::{
     BLOCK_RANGE_CHUNK_MAX_BYTES, BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES, BlockRangeChunks,
     BlockRangeContinuity, BlockRangeResponse, BlockRangeSink, BlockRangeStage,
-    BlockRangeStreamLimit, DEFAULT_MAX_CONCURRENT_BLOCK_RANGE_STREAMS,
+    BlockRangeStreamLimit, DEFAULT_MAX_CONCURRENT_BLOCK_RANGE_STREAMS, FirstChunkHold,
     LOCAL_BLOCK_RANGE_CHUNK_MAX_BYTES, LOCAL_BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES, LocalReadLane,
     RangeBlock, RangeReadBackend, classify_local_read_lane,
 };
@@ -278,6 +278,13 @@ pub(crate) trait CompactBlockReads: Clone + Send + Sync + 'static {
         None
     }
 
+    /// Returns whether this reader moves a [`FirstChunkHold`] directly into
+    /// `spawn_blocking` for `view` so an opening read stays accounted for
+    /// across cancellation without an extra `tokio::spawn`.
+    fn retains_first_chunk_hold_on_blocking_read(&self, _view: &Self::View) -> bool {
+        false
+    }
+
     /// Streams encoded compact-block wire payloads directly from `ZSHRNG01`
     /// settled segments and `live_tail_block`, or defers to
     /// [`Self::read_compact_block_chunk`] when falling back.
@@ -289,6 +296,24 @@ pub(crate) trait CompactBlockReads: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = EncodedChunkReadOutcome<Self::View>> + Send {
         let _ = (request, cancel);
         std::future::ready(EncodedChunkReadOutcome::Fallback(view))
+    }
+
+    /// Variant of [`Self::read_encoded_compact_block_chunk`] that carries
+    /// `hold` across a blocking read and returns it for reuse on fallback.
+    fn read_encoded_compact_block_chunk_holding(
+        &self,
+        view: ChunkView<Self::View>,
+        request: EncodedCompactBlockRangeRequest,
+        cancel: Arc<AtomicBool>,
+        hold: Option<FirstChunkHold>,
+    ) -> impl Future<Output = (EncodedChunkReadOutcome<Self::View>, Option<FirstChunkHold>)> + Send
+    {
+        async move {
+            let outcome = self
+                .read_encoded_compact_block_chunk(view, request, cancel)
+                .await;
+            (outcome, hold)
+        }
     }
 
     /// Reads the blocks of `read.chunk` that fit `read.max_bytes`, from the
@@ -307,6 +332,26 @@ pub(crate) trait CompactBlockReads: Clone + Send + Sync + 'static {
     where
         Output: Send + 'static,
         Convert: FnOnce(ChainEpoch, Vec<CompactBlock>) -> Output + Send + 'static;
+
+    /// Variant of [`Self::read_compact_block_chunk`] that carries `hold`
+    /// across a blocking read so the slot and read permit stay occupied until
+    /// the read finishes and drops its output.
+    fn read_compact_block_chunk_holding<Output, Convert>(
+        &self,
+        read: ChunkRead<Self::View>,
+        convert: Convert,
+        hold: Option<FirstChunkHold>,
+    ) -> impl Future<Output = ChunkReadOutcome<Output>> + Send
+    where
+        Output: Send + 'static,
+        Convert: FnOnce(ChainEpoch, Vec<CompactBlock>) -> Output + Send + 'static,
+    {
+        async move {
+            let outcome = self.read_compact_block_chunk(read, convert).await;
+            drop(hold);
+            outcome
+        }
+    }
 }
 
 /// The Unix time in seconds that tip calls judge a tip's age at.
@@ -1065,19 +1110,28 @@ async fn read_uncached_first_chunk<Reads: CompactBlockReads, Source: RangeSource
         first_chunk_view(reads, block_range.end, encoded_limit, tip_checked).await?;
     let first_cancel = Arc::new(AtomicBool::new(false));
     let _cancel_on_drop = CancelOnDrop(Arc::clone(&first_cancel));
+    if reads.retains_first_chunk_hold_on_blocking_read(&view) {
+        let hold = FirstChunkHold::new(stream_slot.clone(), read_permit);
+        return read_first_chunk(
+            reads.clone(),
+            view,
+            chunks,
+            (conversion, first_max_bytes, first_cancel),
+            Some(hold),
+        )
+        .await;
+    }
     let first_read = read_first_chunk(
         reads.clone(),
         view,
         chunks,
         (conversion, first_max_bytes, first_cancel),
+        None,
     );
-    stream_slot
-        .hold_during(async move {
-            let outcome = first_read.await;
-            drop(read_permit);
-            outcome
-        })
-        .await
+    let (outcome, _read_permit) = stream_slot
+        .hold_during(async move { Ok((first_read.await, read_permit)) })
+        .await?;
+    outcome
 }
 
 async fn stream_range<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
@@ -1441,6 +1495,7 @@ pub(crate) trait RangeSource<Reads: CompactBlockReads>:
         reads: &Reads,
         read: ChunkRead<Reads::View>,
         convert: Convert,
+        hold: Option<FirstChunkHold>,
     ) -> impl Future<Output = ChunkReadOutcome<Output>> + Send
     where
         Output: Send + 'static,
@@ -1460,12 +1515,13 @@ impl<Reads: CompactBlockReads> RangeSource<Reads> for ChunkConversion {
         reads: &Reads,
         read: ChunkRead<Reads::View>,
         convert: Convert,
+        hold: Option<FirstChunkHold>,
     ) -> impl Future<Output = ChunkReadOutcome<Output>> + Send
     where
         Output: Send + 'static,
         Convert: FnOnce(ChainEpoch, Self::Chunk) -> Output + Send + 'static,
     {
-        reads.read_compact_block_chunk(read, convert)
+        reads.read_compact_block_chunk_holding(read, convert, hold)
     }
 
     /// Converts a chunk's blocks, in ascending height order, to the messages
@@ -1528,10 +1584,10 @@ impl ChunkTimings {
 /// up to 1,000, against retained history.
 ///
 /// When heights remain after the blocks the read kept, also returns the plan
-/// and the continuity that later chunks must follow. The caller runs this
-/// under [`crate::block_range::BlockRangeStreamSlot::hold_during`], because
-/// the read and its conversion finish on the blocking pool even when the
-/// client cancels the request.
+/// and the continuity that later chunks must follow. Local blocking reads
+/// carry `hold` directly into `spawn_blocking`, while async reads run under
+/// [`crate::block_range::BlockRangeStreamSlot::hold_during`], so a cancelled
+/// caller keeps the slot and permit occupied until the read finishes.
 fn offered_height_count(chunk: BlockHeightRange) -> usize {
     usize::try_from(
         chunk
@@ -1573,6 +1629,7 @@ async fn read_first_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
     view: Reads::View,
     mut chunks: BlockRangeChunks,
     (conversion, max_bytes, cancel): (Source, usize, Arc<AtomicBool>),
+    hold: Option<FirstChunkHold>,
 ) -> Result<(ChunkMessages<Source::Message>, LaterChunks), Status> {
     let Some(chunk) = chunks.next_chunk() else {
         return Ok((Vec::new(), None));
@@ -1589,6 +1646,7 @@ async fn read_first_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
         &reads,
         conversion.clone(),
         read,
+        hold,
         move |read_at, blocks, timings| {
             finalize_first_chunk(
                 &conversion,
@@ -1811,6 +1869,7 @@ async fn read_later_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
         reads,
         conversion.clone(),
         read,
+        None,
         move |read_at, blocks, timings| {
             let link = sent.link(chunk, read_at.id, blocks.endpoints());
             let kept_blocks = blocks.kept_blocks();
@@ -1848,6 +1907,7 @@ async fn read_chunk<Reads, Source, Output>(
     reads: &Reads,
     source: Source,
     read: ChunkRead<Reads::View>,
+    hold: Option<FirstChunkHold>,
     convert: impl FnOnce(ChainEpoch, Source::Chunk, &mut ChunkTimings) -> Result<Output, Status>
     + Send
     + 'static,
@@ -1858,11 +1918,16 @@ where
     Output: Send + 'static,
 {
     let outcome = source
-        .read(reads, read, move |read_at, blocks| {
-            let mut timings = ChunkTimings::default();
-            let output = convert(read_at, blocks, &mut timings);
-            (output, timings.convert)
-        })
+        .read(
+            reads,
+            read,
+            move |read_at, blocks| {
+                let mut timings = ChunkTimings::default();
+                let output = convert(read_at, blocks, &mut timings);
+                (output, timings.convert)
+            },
+            hold,
+        )
         .await;
     let mut timings = ChunkTimings {
         read: outcome.read_duration,
@@ -1883,7 +1948,7 @@ mod tests {
         num::NonZeroU32,
         sync::{
             Arc,
-            atomic::{AtomicI64, AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
         },
         time::Duration,
     };
@@ -2594,6 +2659,661 @@ mod tests {
             cache.get(BlockHeight::new(20), sel, &epoch_reorg, bounds),
             None
         );
+        Ok(())
+    }
+
+    #[derive(Clone, Copy)]
+    enum EncodedStubMode {
+        Fallback,
+    }
+
+    #[derive(Clone)]
+    struct GatedFirstChunkReads {
+        epoch: ChainEpoch,
+        retain_hold_on_blocking_read: bool,
+        encoded_mode: Option<EncodedStubMode>,
+        encoded_entered_tx:
+            Arc<parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<Arc<AtomicBool>>>>>,
+        encoded_release_rx: Arc<parking_lot::Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+        chunk_entered_tx:
+            Arc<parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<Arc<AtomicBool>>>>>,
+        chunk_release_rx: Arc<parking_lot::Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+        async_release_rx: Arc<parking_lot::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+        read_thread_is_not_caller: Arc<AtomicBool>,
+    }
+
+    struct BlockingReadControls {
+        reads: GatedFirstChunkReads,
+        encoded_entered: tokio::sync::oneshot::Receiver<Arc<AtomicBool>>,
+        encoded_release: std::sync::mpsc::Sender<()>,
+        chunk_entered: tokio::sync::oneshot::Receiver<Arc<AtomicBool>>,
+        chunk_release: std::sync::mpsc::Sender<()>,
+    }
+
+    impl GatedFirstChunkReads {
+        fn blocking(encoded_mode: Option<EncodedStubMode>) -> BlockingReadControls {
+            let (enc_entered_tx, enc_entered_rx) = tokio::sync::oneshot::channel();
+            let (enc_release_tx, enc_release_rx) = std::sync::mpsc::channel();
+            let (chunk_entered_tx, chunk_entered_rx) = tokio::sync::oneshot::channel();
+            let (chunk_release_tx, chunk_release_rx) = std::sync::mpsc::channel();
+            let reads = Self {
+                epoch: test_settled_epoch(1, 20, 0x20),
+                retain_hold_on_blocking_read: true,
+                encoded_mode,
+                encoded_entered_tx: Arc::new(parking_lot::Mutex::new(Some(enc_entered_tx))),
+                encoded_release_rx: Arc::new(parking_lot::Mutex::new(Some(enc_release_rx))),
+                chunk_entered_tx: Arc::new(parking_lot::Mutex::new(Some(chunk_entered_tx))),
+                chunk_release_rx: Arc::new(parking_lot::Mutex::new(Some(chunk_release_rx))),
+                async_release_rx: Arc::new(parking_lot::Mutex::new(None)),
+                read_thread_is_not_caller: Arc::new(AtomicBool::new(false)),
+            };
+            BlockingReadControls {
+                reads,
+                encoded_entered: enc_entered_rx,
+                encoded_release: enc_release_tx,
+                chunk_entered: chunk_entered_rx,
+                chunk_release: chunk_release_tx,
+            }
+        }
+
+        fn async_fallback() -> (
+            Self,
+            tokio::sync::oneshot::Receiver<Arc<AtomicBool>>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            let (chunk_entered_tx, chunk_entered_rx) = tokio::sync::oneshot::channel();
+            let (async_release_tx, async_release_rx) = tokio::sync::oneshot::channel();
+            let reads = Self {
+                epoch: test_settled_epoch(1, 20, 0x20),
+                retain_hold_on_blocking_read: false,
+                encoded_mode: None,
+                encoded_entered_tx: Arc::new(parking_lot::Mutex::new(None)),
+                encoded_release_rx: Arc::new(parking_lot::Mutex::new(None)),
+                chunk_entered_tx: Arc::new(parking_lot::Mutex::new(Some(chunk_entered_tx))),
+                chunk_release_rx: Arc::new(parking_lot::Mutex::new(None)),
+                async_release_rx: Arc::new(parking_lot::Mutex::new(Some(async_release_rx))),
+                read_thread_is_not_caller: Arc::new(AtomicBool::new(false)),
+            };
+            (reads, chunk_entered_rx, async_release_tx)
+        }
+    }
+
+    impl CompactBlockReads for GatedFirstChunkReads {
+        type View = ChainEpoch;
+
+        fn capture_view(&self) -> impl Future<Output = Result<Self::View, Status>> + Send {
+            std::future::ready(Ok(self.epoch))
+        }
+
+        fn view_chain_epoch(view: &Self::View) -> ChainEpoch {
+            *view
+        }
+
+        fn view_activations(
+            &self,
+            _view: &Self::View,
+        ) -> impl Future<Output = Result<NetworkUpgradeActivations, Status>> + Send {
+            std::future::ready(Ok(zinder_testkit::sample_regtest_upgrade_activations()))
+        }
+
+        fn tip_block_time(
+            &self,
+            _view: &Self::View,
+        ) -> impl Future<Output = Result<i64, Status>> + Send {
+            std::future::ready(Ok(0))
+        }
+
+        fn read_compact_block(
+            &self,
+            _view: &Self::View,
+            _block: RequestedBlock,
+        ) -> impl Future<Output = Result<CompactBlock, Status>> + Send {
+            std::future::ready(Err(Status::unimplemented("unused")))
+        }
+
+        fn retains_first_chunk_hold_on_blocking_read(&self, _view: &Self::View) -> bool {
+            self.retain_hold_on_blocking_read
+        }
+
+        async fn read_encoded_compact_block_chunk_holding(
+            &self,
+            view: super::ChunkView<Self::View>,
+            _request: zinder_store::EncodedCompactBlockRangeRequest,
+            cancel: Arc<AtomicBool>,
+            hold: Option<super::FirstChunkHold>,
+        ) -> (
+            super::EncodedChunkReadOutcome<Self::View>,
+            Option<super::FirstChunkHold>,
+        ) {
+            let Some(EncodedStubMode::Fallback) = self.encoded_mode else {
+                return (super::EncodedChunkReadOutcome::Fallback(view), hold);
+            };
+            let caller_thread = std::thread::current().id();
+            let entered_tx = self.encoded_entered_tx.lock().take();
+            let release_rx = self.encoded_release_rx.lock().take();
+            let thread_flag = Arc::clone(&self.read_thread_is_not_caller);
+            tokio::task::spawn_blocking(move || {
+                thread_flag.store(
+                    std::thread::current().id() != caller_thread,
+                    Ordering::Release,
+                );
+                if let Some(tx) = entered_tx {
+                    let _ = tx.send(cancel);
+                }
+                if let Some(rx) = release_rx {
+                    let _ = rx.recv();
+                }
+                (super::EncodedChunkReadOutcome::Fallback(view), hold)
+            })
+            .await
+            .unwrap_or_else(|error| {
+                (
+                    super::EncodedChunkReadOutcome::Failed {
+                        read_duration: None,
+                        failure: ChunkReadFailure::Failed(Status::internal(error.to_string())),
+                    },
+                    None,
+                )
+            })
+        }
+
+        fn read_compact_block_chunk<Output, Convert>(
+            &self,
+            read: ChunkRead<Self::View>,
+            convert: Convert,
+        ) -> impl Future<Output = ChunkReadOutcome<Output>> + Send
+        where
+            Output: Send + 'static,
+            Convert: FnOnce(ChainEpoch, Vec<CompactBlock>) -> Output + Send + 'static,
+        {
+            let epoch = self.epoch;
+            let entered_tx = self.chunk_entered_tx.lock().take();
+            let async_rx = self.async_release_rx.lock().take();
+            async move {
+                if let Some(tx) = entered_tx {
+                    let _ = tx.send(read.cancel);
+                }
+                if let Some(rx) = async_rx {
+                    let _ = rx.await;
+                }
+                ChunkReadOutcome {
+                    read_duration: Some(Duration::ZERO),
+                    converted: Ok(convert(epoch, vec![test_compact_block(1)])),
+                }
+            }
+        }
+
+        async fn read_compact_block_chunk_holding<Output, Convert>(
+            &self,
+            read: ChunkRead<Self::View>,
+            convert: Convert,
+            hold: Option<super::FirstChunkHold>,
+        ) -> ChunkReadOutcome<Output>
+        where
+            Output: Send + 'static,
+            Convert: FnOnce(ChainEpoch, Vec<CompactBlock>) -> Output + Send + 'static,
+        {
+            if !self.retain_hold_on_blocking_read {
+                let outcome = self.read_compact_block_chunk(read, convert).await;
+                drop(hold);
+                return outcome;
+            }
+            let epoch = self.epoch;
+            let caller_thread = std::thread::current().id();
+            let entered_tx = self.chunk_entered_tx.lock().take();
+            let release_rx = self.chunk_release_rx.lock().take();
+            let thread_flag = Arc::clone(&self.read_thread_is_not_caller);
+            let (outcome, hold) = tokio::task::spawn_blocking(move || {
+                thread_flag.store(
+                    std::thread::current().id() != caller_thread,
+                    Ordering::Release,
+                );
+                if let Some(tx) = entered_tx {
+                    let _ = tx.send(read.cancel);
+                }
+                if let Some(rx) = release_rx {
+                    let _ = rx.recv();
+                }
+                let outcome = ChunkReadOutcome {
+                    read_duration: Some(Duration::ZERO),
+                    converted: Ok(convert(epoch, vec![test_compact_block(1)])),
+                };
+                (outcome, hold)
+            })
+            .await
+            .unwrap_or_else(|error| {
+                (
+                    ChunkReadOutcome::unread(ChunkReadFailure::Failed(Status::internal(
+                        error.to_string(),
+                    ))),
+                    None,
+                )
+            });
+            drop(hold);
+            outcome
+        }
+    }
+
+    fn test_compact_block(height: u32) -> CompactBlock {
+        CompactBlock::empty(
+            zinder_core::BlockId::new(BlockHeight::new(height), BlockHash::from_bytes([1; 32])),
+            BlockHash::from_bytes([0; 32]),
+            0,
+            zinder_core::CompactChainMetadata {
+                sapling_commitment_tree_size: 0,
+                orchard_commitment_tree_size: 0,
+                ironwood_commitment_tree_size: 0,
+            },
+        )
+    }
+
+    struct DropOrderSentinel {
+        limit: crate::block_range::BlockRangeStreamLimit,
+        slot_held_on_drop: Arc<AtomicBool>,
+        permit_held_on_drop: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for DropOrderSentinel {
+        fn drop(&mut self) {
+            self.slot_held_on_drop
+                .store(self.limit.has_no_free_slots(), Ordering::Release);
+            self.permit_held_on_drop.store(
+                self.limit
+                    .try_encoded_range_read_permit_for(
+                        crate::block_range::RangeReadBackend::Local,
+                        crate::block_range::LocalReadLane::SparseOrOpening,
+                    )
+                    .is_none(),
+                Ordering::Release,
+            );
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+
+    #[derive(Clone)]
+    struct DropTrackedSource {
+        limit: crate::block_range::BlockRangeStreamLimit,
+        slot_held_on_drop: Arc<AtomicBool>,
+        permit_held_on_drop: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+        use_encoded_path: bool,
+    }
+
+    impl super::RangeSource<GatedFirstChunkReads> for DropTrackedSource {
+        type Chunk = Vec<CompactBlock>;
+        type Message = DropOrderSentinel;
+
+        fn encoded_range_read_limit(
+            &self,
+            _chunk: zinder_core::BlockHeightRange,
+            _retry: Option<zinder_core::BlockHeightRange>,
+        ) -> Option<&crate::block_range::BlockRangeStreamLimit> {
+            Some(&self.limit)
+        }
+
+        fn messages(
+            &self,
+            _blocks: Self::Chunk,
+        ) -> Result<super::ChunkMessages<Self::Message>, Status> {
+            Ok(vec![Ok(DropOrderSentinel {
+                limit: self.limit.clone(),
+                slot_held_on_drop: Arc::clone(&self.slot_held_on_drop),
+                permit_held_on_drop: Arc::clone(&self.permit_held_on_drop),
+                dropped: Arc::clone(&self.dropped),
+            })])
+        }
+
+        fn read<Output, Convert>(
+            &self,
+            reads: &GatedFirstChunkReads,
+            read: ChunkRead<ChainEpoch>,
+            convert: Convert,
+            hold: Option<super::FirstChunkHold>,
+        ) -> impl Future<Output = ChunkReadOutcome<Output>> + Send
+        where
+            Output: Send + 'static,
+            Convert: FnOnce(ChainEpoch, Self::Chunk) -> Output + Send + 'static,
+        {
+            let use_encoded = self.use_encoded_path;
+            async move {
+                if !use_encoded {
+                    return reads
+                        .read_compact_block_chunk_holding(read, convert, hold)
+                        .await;
+                }
+                let request = zinder_store::EncodedCompactBlockRangeRequest {
+                    range: read.chunk,
+                    order: read.order,
+                    selection: zinder_store::ShieldedProjectionSelection::DEFAULT_SHIELDED,
+                    include_transparent: false,
+                    include_pq_transparent: false,
+                    output: zinder_store::EncodedCompactBlockOutput::Blocks,
+                    max_bytes: read.max_bytes,
+                    enforce_wire_fee_limit: true,
+                };
+                let (outcome, hold) = reads
+                    .read_encoded_compact_block_chunk_holding(
+                        read.view,
+                        request,
+                        Arc::clone(&read.cancel),
+                        hold,
+                    )
+                    .await;
+                match outcome {
+                    super::EncodedChunkReadOutcome::Fallback(fallback_view) => {
+                        let fallback_read = ChunkRead {
+                            chunk: read.chunk,
+                            order: read.order,
+                            max_bytes: read.max_bytes,
+                            view: fallback_view,
+                            cancel: read.cancel,
+                        };
+                        reads
+                            .read_compact_block_chunk_holding(fallback_read, convert, hold)
+                            .await
+                    }
+                    super::EncodedChunkReadOutcome::Failed {
+                        read_duration,
+                        failure,
+                    } => {
+                        drop(hold);
+                        ChunkReadOutcome {
+                            read_duration,
+                            converted: Err(failure),
+                        }
+                    }
+                    super::EncodedChunkReadOutcome::Direct { read_duration, .. } => {
+                        drop(hold);
+                        ChunkReadOutcome {
+                            read_duration: Some(read_duration),
+                            converted: Err(ChunkReadFailure::Failed(Status::internal(
+                                "unexpected direct outcome",
+                            ))),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn wait_for_release(
+        limit: &crate::block_range::BlockRangeStreamLimit,
+    ) -> Result<(), Status> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if !limit.has_no_free_slots()
+                    && limit
+                        .try_encoded_range_read_permit_for(
+                            crate::block_range::RangeReadBackend::Local,
+                            crate::block_range::LocalReadLane::SparseOrOpening,
+                        )
+                        .is_some()
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .map_err(|_| Status::deadline_exceeded("slot or permit was not released promptly"))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocking_first_chunk_cancel_keeps_slot_and_permit_until_output_drops()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let one_stream = NonZeroU32::new(1).ok_or("zero streams")?;
+        let limit = crate::block_range::BlockRangeStreamLimit::new(one_stream)
+            .with_max_wait(Duration::ZERO);
+        let mut held_permits = limit.hold_free_encoded_range_read_permits();
+        drop(held_permits.pop());
+        let stream_slot = limit.open().await?;
+
+        let BlockingReadControls {
+            reads,
+            chunk_entered,
+            chunk_release,
+            ..
+        } = GatedFirstChunkReads::blocking(None);
+        let slot_held_on_drop = Arc::new(AtomicBool::new(false));
+        let permit_held_on_drop = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let source = DropTrackedSource {
+            limit: limit.clone(),
+            slot_held_on_drop: Arc::clone(&slot_held_on_drop),
+            permit_held_on_drop: Arc::clone(&permit_held_on_drop),
+            dropped: Arc::clone(&dropped),
+            use_encoded_path: false,
+        };
+        let range =
+            zinder_core::BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(5));
+        let chunks = crate::block_range::BlockRangeChunks::new(range, false);
+        let mut opening = Box::pin(super::read_uncached_first_chunk(
+            &reads,
+            range,
+            chunks,
+            (Some(&limit), 1024, false),
+            (&stream_slot, source),
+        ));
+
+        let cancel_flag = tokio::select! {
+            res = chunk_entered => res?,
+            _ = &mut opening => return Err("opening read returned before blocking".into()),
+        };
+        assert!(
+            reads.read_thread_is_not_caller.load(Ordering::Acquire),
+            "local blocking read must run on spawn_blocking"
+        );
+        assert!(!cancel_flag.load(Ordering::Acquire));
+
+        // Cancel the opening future and drop the caller's stream slot while
+        // the blocking read is still blocked.
+        drop(opening);
+        drop(stream_slot);
+        assert!(cancel_flag.load(Ordering::Acquire));
+        assert!(limit.has_no_free_slots());
+        assert!(
+            limit
+                .try_encoded_range_read_permit_for(
+                    crate::block_range::RangeReadBackend::Local,
+                    crate::block_range::LocalReadLane::SparseOrOpening,
+                )
+                .is_none()
+        );
+
+        // Unblock the read and verify output dropped strictly before releasing
+        // the slot and lane permit, and both release promptly afterward.
+        chunk_release.send(())?;
+        wait_for_release(&limit).await?;
+        assert!(dropped.load(Ordering::Acquire));
+        assert!(
+            slot_held_on_drop.load(Ordering::Acquire),
+            "slot must remain occupied until the cancelled blocking output is dropped"
+        );
+        assert!(
+            permit_held_on_drop.load(Ordering::Acquire),
+            "lane permit must remain occupied until the cancelled blocking output is dropped"
+        );
+        drop(held_permits);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocking_encoded_first_chunk_cancel_keeps_slot_and_permit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let one_stream = NonZeroU32::new(1).ok_or("zero streams")?;
+        let limit = crate::block_range::BlockRangeStreamLimit::new(one_stream)
+            .with_max_wait(Duration::ZERO);
+        let mut held_permits = limit.hold_free_encoded_range_read_permits();
+        drop(held_permits.pop());
+        let stream_slot = limit.open().await?;
+
+        let BlockingReadControls {
+            reads,
+            encoded_entered,
+            encoded_release,
+            ..
+        } = GatedFirstChunkReads::blocking(Some(EncodedStubMode::Fallback));
+        let source = DropTrackedSource {
+            limit: limit.clone(),
+            slot_held_on_drop: Arc::new(AtomicBool::new(false)),
+            permit_held_on_drop: Arc::new(AtomicBool::new(false)),
+            dropped: Arc::new(AtomicBool::new(false)),
+            use_encoded_path: true,
+        };
+        let range =
+            zinder_core::BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(5));
+        let chunks = crate::block_range::BlockRangeChunks::new(range, false);
+        let mut opening = Box::pin(super::read_uncached_first_chunk(
+            &reads,
+            range,
+            chunks,
+            (Some(&limit), 1024, false),
+            (&stream_slot, source),
+        ));
+        let cancel_flag = tokio::select! {
+            res = encoded_entered => res?,
+            _ = &mut opening => return Err("encoded opening read returned before blocking".into()),
+        };
+        drop(opening);
+        drop(stream_slot);
+        assert!(cancel_flag.load(Ordering::Acquire));
+        assert!(limit.has_no_free_slots());
+        assert!(
+            limit
+                .try_encoded_range_read_permit_for(
+                    crate::block_range::RangeReadBackend::Local,
+                    crate::block_range::LocalReadLane::SparseOrOpening,
+                )
+                .is_none()
+        );
+        encoded_release.send(())?;
+        wait_for_release(&limit).await?;
+        drop(held_permits);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocking_encoded_first_chunk_fallback_cancel_keeps_slot_and_permit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let one_stream = NonZeroU32::new(1).ok_or("zero streams")?;
+        let limit = crate::block_range::BlockRangeStreamLimit::new(one_stream)
+            .with_max_wait(Duration::ZERO);
+        let mut held_permits = limit.hold_free_encoded_range_read_permits();
+        drop(held_permits.pop());
+        let stream_slot = limit.open().await?;
+        let BlockingReadControls {
+            reads,
+            encoded_entered,
+            encoded_release,
+            chunk_entered,
+            chunk_release,
+        } = GatedFirstChunkReads::blocking(Some(EncodedStubMode::Fallback));
+        let slot_held_on_drop = Arc::new(AtomicBool::new(false));
+        let permit_held_on_drop = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let source = DropTrackedSource {
+            limit: limit.clone(),
+            slot_held_on_drop: Arc::clone(&slot_held_on_drop),
+            permit_held_on_drop: Arc::clone(&permit_held_on_drop),
+            dropped: Arc::clone(&dropped),
+            use_encoded_path: true,
+        };
+        let range =
+            zinder_core::BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(5));
+        let chunks = crate::block_range::BlockRangeChunks::new(range, false);
+        let mut opening = Box::pin(super::read_uncached_first_chunk(
+            &reads,
+            range,
+            chunks,
+            (Some(&limit), 1024, false),
+            (&stream_slot, source),
+        ));
+        let _enc_cancel = tokio::select! {
+            res = encoded_entered => res?,
+            _ = &mut opening => return Err("encoded read returned before blocking".into()),
+        };
+        encoded_release.send(())?;
+        let fallback_cancel = tokio::select! {
+            res = chunk_entered => res?,
+            _ = &mut opening => return Err("fallback read returned before blocking".into()),
+        };
+        drop(opening);
+        drop(stream_slot);
+        assert!(fallback_cancel.load(Ordering::Acquire));
+        assert!(limit.has_no_free_slots());
+        assert!(
+            limit
+                .try_encoded_range_read_permit_for(
+                    crate::block_range::RangeReadBackend::Local,
+                    crate::block_range::LocalReadLane::SparseOrOpening,
+                )
+                .is_none()
+        );
+        chunk_release.send(())?;
+        wait_for_release(&limit).await?;
+        assert!(dropped.load(Ordering::Acquire));
+        assert!(slot_held_on_drop.load(Ordering::Acquire));
+        assert!(permit_held_on_drop.load(Ordering::Acquire));
+        drop(held_permits);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn async_first_chunk_cancel_keeps_slot_and_permit_via_hold_during()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let one_stream = NonZeroU32::new(1).ok_or("zero streams")?;
+        let limit = crate::block_range::BlockRangeStreamLimit::new(one_stream)
+            .with_max_wait(Duration::ZERO);
+        let mut held_permits = limit.hold_free_encoded_range_read_permits();
+        drop(held_permits.pop());
+        let stream_slot = limit.open().await?;
+
+        let (reads, chunk_entered, async_release) = GatedFirstChunkReads::async_fallback();
+        let slot_held_on_drop = Arc::new(AtomicBool::new(false));
+        let permit_held_on_drop = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let source = DropTrackedSource {
+            limit: limit.clone(),
+            slot_held_on_drop: Arc::clone(&slot_held_on_drop),
+            permit_held_on_drop: Arc::clone(&permit_held_on_drop),
+            dropped: Arc::clone(&dropped),
+            use_encoded_path: false,
+        };
+        let range =
+            zinder_core::BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(5));
+        let chunks = crate::block_range::BlockRangeChunks::new(range, false);
+        let mut opening = Box::pin(super::read_uncached_first_chunk(
+            &reads,
+            range,
+            chunks,
+            (Some(&limit), 1024, false),
+            (&stream_slot, source),
+        ));
+        let cancel_flag = tokio::select! {
+            res = chunk_entered => res?,
+            _ = &mut opening => return Err("async opening read returned before blocking".into()),
+        };
+
+        drop(opening);
+        drop(stream_slot);
+        assert!(cancel_flag.load(Ordering::Acquire));
+        assert!(limit.has_no_free_slots());
+        assert!(
+            limit
+                .try_encoded_range_read_permit_for(
+                    crate::block_range::RangeReadBackend::Local,
+                    crate::block_range::LocalReadLane::SparseOrOpening,
+                )
+                .is_none()
+        );
+
+        let _ = async_release.send(());
+        wait_for_release(&limit).await?;
+        assert!(dropped.load(Ordering::Acquire));
+        assert!(slot_held_on_drop.load(Ordering::Acquire));
+        assert!(permit_held_on_drop.load(Ordering::Acquire));
+        drop(held_permits);
         Ok(())
     }
 }
