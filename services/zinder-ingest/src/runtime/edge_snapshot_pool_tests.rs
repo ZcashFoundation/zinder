@@ -24,6 +24,7 @@ use zinder_core::{
     BlockHeight, BlockId, CommitmentTreeCheckpoint, CommitmentTreeFrontiers, Network,
     NetworkUpgradeActivations, UnixTimestampMillis,
 };
+use zinder_segment_store::ResumableDownloadOptions;
 use zinder_segments::{
     AvailabilityEnvelopeV1, AvailabilityRecordV1, AvailabilityStatus,
     DEFAULT_AVAILABILITY_TTL_SECONDS, PoolCatalogV1, pool_track_availability_relative_path,
@@ -42,7 +43,8 @@ use zinder_testkit::MockNodeSource;
 
 use super::{
     BootstrapArgs, ExportPoolArgs, PublishAvailabilityArgs, SignAvailabilityArgs,
-    bootstrap_from_pool, run_export_pool_snapshot, run_publish_availability, run_sign_availability,
+    bootstrap_from_pool, load_resume_etags, record_resume_etag, run_export_pool_snapshot,
+    run_publish_availability, run_sign_availability,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -255,7 +257,7 @@ fn sign_withdrawn_envelope(
 #[derive(Clone)]
 enum ObjectFaultMode {
     Normal,
-    DropHalfThen206,
+    DropHalfThen206 { drops: usize },
     DropHalfThen200NewEtag,
     WeakEtagDropHalf,
     DropHalfThen412,
@@ -456,8 +458,8 @@ async fn serve_object_with_fault(
     let half = (body.len() / 2).max(1);
     match fault_mode {
         ObjectFaultMode::Normal => write_full_200(stream, body, "\"seg-strong-v1\"").await,
-        ObjectFaultMode::DropHalfThen206 => {
-            if hit == 0 {
+        ObjectFaultMode::DropHalfThen206 { drops } => {
+            if hit < *drops {
                 return write_truncated_200(stream, body, half, "\"seg-strong-v1\"").await;
             }
             if let Some(range_hdr) = headers.get("range")
@@ -595,7 +597,8 @@ async fn pool_https_interrupted_206_resume_and_direct_to_stage() -> TestResult {
     )?;
     publish_envelope_locally(&pool_dir, &env_bytes)?;
 
-    let server = MockHttpsPool::start(pool_dir, ObjectFaultMode::DropHalfThen206).await?;
+    let server =
+        MockHttpsPool::start(pool_dir, ObjectFaultMode::DropHalfThen206 { drops: 1 }).await?;
     let target = root.path().join("canonical");
     let args = pool_bootstrap_args(server.availability_url(), vec![pub_key], Some(1));
     bootstrap_from_pool(
@@ -628,6 +631,78 @@ async fn pool_https_interrupted_206_resume_and_direct_to_stage() -> TestResult {
             .all(|hdr| hdr == "identity")
     );
     drop(telemetry);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pool_https_rerun_resumes_a_partial_file() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let validator = PoolValidator::fixture()?;
+    let mut store = validator.build_store(&root.path().join("src"))?;
+    let pool_dir = root.path().join("pool");
+    let summary = export_pool_snapshot(&mut store, &pool_dir)?;
+    let (key_path, pub_key) = generate_key(root.path(), "key.pk8")?;
+    let env_bytes = sign_active_envelope(
+        &summary,
+        1,
+        FIXED_NOW,
+        FIXED_NOW + DEFAULT_AVAILABILITY_TTL_SECONDS,
+        &[&key_path],
+    )?;
+    publish_envelope_locally(&pool_dir, &env_bytes)?;
+
+    let drops = usize::try_from(ResumableDownloadOptions::default().max_attempts)?;
+    let server = MockHttpsPool::start(pool_dir, ObjectFaultMode::DropHalfThen206 { drops }).await?;
+    let url = server.availability_url();
+    let args = pool_bootstrap_args(url.clone(), vec![pub_key], None);
+    let target = root.path().join("canonical");
+    let node = validator.node();
+    let policy = CanonicalReorgPolicy::new(1)?;
+    let interrupted = bootstrap_from_pool(
+        &args,
+        &url,
+        &target,
+        validator.config(false)?,
+        &node,
+        policy,
+        &server.client,
+        FIXED_NOW + 60,
+    )
+    .await;
+    assert!(interrupted.is_err());
+    server.telemetry.lock().observed_if_ranges.clear();
+
+    bootstrap_from_pool(
+        &args,
+        &url,
+        &target,
+        validator.config(false)?,
+        &node,
+        policy,
+        &server.client,
+        FIXED_NOW + 120,
+    )
+    .await?;
+    assert!(target.exists());
+    assert_eq!(
+        server.telemetry.lock().observed_if_ranges,
+        ["\"seg-strong-v1\""]
+    );
+    Ok(())
+}
+
+#[test]
+fn resume_etags_forget_a_file_restarted_without_a_strong_etag() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("resume-etags.json");
+    let mut etags = BTreeMap::new();
+    record_resume_etag(&mut etags, &path, "a.zseg", Some("\"v1\""));
+    record_resume_etag(&mut etags, &path, "b.zseg", Some("\"v1\""));
+    record_resume_etag(&mut etags, &path, "a.zseg", None);
+    assert_eq!(
+        load_resume_etags(&path),
+        BTreeMap::from([("b.zseg".to_owned(), "\"v1\"".to_owned())])
+    );
     Ok(())
 }
 
