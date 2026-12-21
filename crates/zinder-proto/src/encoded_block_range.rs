@@ -195,13 +195,6 @@ impl<'a> ServerStreamingService<BlockRange> for &'a (dyn EncodedBlockRangeNullif
 pub struct EncodedBlock {
     message: Bytes,
     /// Bytes of the allocation `message` keeps alive, when known.
-    #[cfg_attr(
-        not(feature = "grpc"),
-        allow(
-            dead_code,
-            reason = "Allocation length is inspected when streaming zero-copy gRPC chunks."
-        )
-    )]
     allocation_len: Option<usize>,
 }
 
@@ -325,7 +318,6 @@ impl EncodedBlock {
     /// transport may retain without copying: at most
     /// [`BoundedChunkRetention::MAX_ALLOCATION_BYTES`], and at most twice the
     /// message, so a slice never pins much more than it carries.
-    #[cfg(feature = "grpc")]
     fn may_be_sliced(&self) -> bool {
         self.allocation_len
             .is_some_and(|len| fits_chunk_retention(self.message.len(), len))
