@@ -1549,6 +1549,7 @@ EOF
     || ! grep -Fq 'tar --list --verbose --numeric-owner --file "$smoke_filesystem" \' "$image_packager" \
     || ! grep -Fq '[[ "$image_binary_listing" == "${archive_binary_listing_mode} 0/0" ]]' "$image_packager" \
     || ! grep -Fq -- '--entrypoint "$binary_name" "$smoke_image" --version' "$image_packager" \
+    || ! grep -Fq 'require_release_binary_version "$binary_name" "${release_tag#v}" "$commit" \' "$image_packager" \
     || ! grep -Fq -- '--entrypoint "$binary_name" "$smoke_image" healthcheck --addr 127.0.0.1:1 \' "$image_packager" \
     || ! grep -Fq '[[ "$healthcheck_status" -eq 1 ]]' "$image_packager" \
     || ! grep -Fq -- '--entrypoint "$binary_name" "$smoke_image" dev darkside --help >/dev/null' "$image_packager" \
@@ -1581,7 +1582,8 @@ compare every image binary with the archive byte for byte and by mode before
 publishing it, label each image with its catalog description and the commit
 timestamp, build with max-mode provenance and an SBOM, push only in push
 mode, and in check mode verify each installed binary's mode and owner from the
-image filesystem and run its version, help, and healthcheck inside the image.
+image filesystem and run its version, help, and healthcheck inside the image,
+requiring the version output to name the release version and full commit.
 EOF
     exit 1
   fi

@@ -593,6 +593,9 @@ jobs:
       - name: Test release binary archive policy
         run: scripts/test-release-binary-archive.sh
 
+      - name: Test release binary version and image smoke policy
+        run: scripts/test-release-binary-version.sh
+
       - name: Test release SBOM and image evidence policy
         run: scripts/test-release-sbom.sh
 

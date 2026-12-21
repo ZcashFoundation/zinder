@@ -250,6 +250,7 @@ class Selection(unittest.TestCase):
             ("scripts/test-buildkit-cargo-cache-key.sh", {"policy"}),
             (".github/workflows/binary-archives.yml", code | {"packaging"}),
             ("scripts/release-binary-platform.sh", code | {"packaging", "nodes"}),
+            ("scripts/release-binary-version.sh", code | {"packaging"}),
             ("scripts/build-release-binary-archive.sh", code | {"packaging", "nodes"}),
             ("Cargo.lock", ALL),
             ("rust-toolchain.toml", ALL),
