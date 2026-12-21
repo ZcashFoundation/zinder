@@ -1,0 +1,7 @@
+kind: fixed
+body: 'Upstream health polling now reaches a Zebra `/ready` endpoint given as an IPv6 literal in `node.health.addr`, such as `http://[::1]:8080/ready`, instead of always falling back to `getblockchaininfo`.'
+time: 2026-12-21T13:32:25Z
+custom:
+    Bump: patch
+    PR: "1520"
+    Upgrade: compatible
