@@ -12,8 +12,12 @@ For example, with a trusted block at height 3,500,000, you can verify blocks 3,4
 
 ## Choose a check
 
-- **Starting a restore at a known height?** [Verify the tree state](../architecture/wallet-data-plane.md#verify-a-historical-tree-state) to check where the scan begins. Use a wallet checkpoint for the starting tree sizes.
-- **Checking the payments themselves?** Verify the starting state and the shielded scan data for each block. This requires a native `ChainIndex` server [configured for proofs and full blocks](../runbooks/deploying.md#wallet-verification). The public lightwalletd endpoints don’t provide this API.
+Proofs are off by default. Call [`ChainIndex.ServerInfo`](public-endpoints.md#check-the-native-api) and look in `info.common.capabilities` for the proof data your wallet needs.
+
+- **Check the starting point of a restore.** Look for `chain.read.history_proof_v1` to [verify the tree state](../architecture/wallet-data-plane.md#verify-a-historical-tree-state). Compare the tree sizes with your wallet checkpoint.
+- **Check payments and spends in each block.** An authenticated scan also needs `chain.read.compact_block_witnesses_v1` to verify the shielded data the server returns.
+
+If you run the server, [enable proofs before indexing from genesis](../runbooks/deploying.md#wallet-verification). To support authenticated scans, also retain full blocks with `--full-blocks`.
 
 ## Which blocks can you verify?
 
@@ -23,9 +27,11 @@ After the NU8 upgrade, **a block with both shielded activity and a version 7 tra
 
 ## Verify a range in Rust
 
-Enable `history-proofs` on `zinder-client` in the [Rust quickstart](integration-surfaces.md#quickstart). The client checks the [server’s capabilities](capabilities.md#native-index-capabilities) before requesting proofs. A server can offer proofs without covering every block. If any proof is missing, the call fails and returns no partial scan.
+Enable `history-proofs` on `zinder-client` in the [Rust quickstart](integration-surfaces.md#quickstart). The client checks the [required capabilities](capabilities.md#native-index-capabilities) before requesting proofs. If the server lacks a capability or a block can’t be verified, the call fails without returning a partial scan.
 
-Request up to 1,000 consecutive blocks in ascending order. The block before the range must be at or after Heartwood. For the Mainnet example above, supply the independently trusted hash of block 3,500,000.
+Request up to 1,000 consecutive blocks in ascending order. The block before the range must be at or after Heartwood.
+
+For the Mainnet example above, supply the independently trusted hash of block 3,500,000.
 
 ```rust
 use zinder_client::{
@@ -54,7 +60,7 @@ On success, call `into_parts()` on the returned scan to get `(prior, blocks, end
 
 ## If verification fails
 
-Keep your last verified checkpoint. If you get `IndexerError::AuthenticatedScanTooLarge`, retry with fewer blocks from the same starting height. A shorter range can’t fix an unsupported transaction. Don’t skip the block or save unverified progress.
+Keep your last verified checkpoint. If you get `IndexerError::AuthenticatedScanTooLarge`, [retry with fewer blocks](../architecture/wallet-data-plane.md#range-limits-and-recovery) from the same starting height. A shorter range can’t fix an unsupported transaction. Don’t skip the block or save unverified progress.
 
 ## What remains unchecked?
 

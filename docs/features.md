@@ -5,7 +5,7 @@
 
 A wallet, a payment tracker, and a block explorer can share one Zcash index. When a customer asks about a deposit, your app can check the transaction and its block against the same snapshot, even as the chain advances.
 
-[Connect a wallet](reference/public-endpoints.md) to use the public lightwalletd servers. Run Zinder yourself for native queries, proofs, or explorer analytics.
+The Zcash Foundation runs [public servers for wallets and apps](reference/public-endpoints.md). Use lightwalletd to sync an existing wallet or the native API to track deposits. [Run your own server](runbooks/deploying.md) for explorer analytics or to control where your requests go.
 
 ## Track payments as the chain changes
 
@@ -34,21 +34,30 @@ A wallet can [scan for post-quantum payments](reference/post-quantum.md) without
 
 [On one host](runbooks/deploying.md), RocksDB keeps the index on local disk. To [share the index across hosts](runbooks/shared-index.md), use PostgreSQL and object storage. The APIs available with each preset depend on the storage engine.
 
-| Preset | RocksDB | PostgreSQL |
-| --- | --- | --- |
-| `light-wallet` | Lightwalletd with transparent lookups forwarded to the node | Lightwalletd and the native chain API |
-| `wallet` (default) | Lightwalletd, native chain and wallet APIs, and local transparent history | Native chain and wallet APIs only |
-| `explorer` | Everything in `wallet` plus explorer queries, analytics, and Cipherscan | A [subset of explorer queries](reference/integration-surfaces.md#explorer-and-analytics-backends) only |
+| Preset | APIs you can serve |
+| --- | --- |
+| `light-wallet` | Lightwalletd on either engine. PostgreSQL also serves `ChainIndex`. |
+| `wallet` (default) | Lightwalletd, `ChainIndex`, and `WalletIndex` on both engines. |
+| `explorer` | RocksDB adds explorer queries, analytics, and Cipherscan to the `wallet` APIs. PostgreSQL serves only [selected explorer queries](reference/integration-surfaces.md#explorer-and-analytics-backends). |
 
-**Use RocksDB for `WalletIndex` in production.** The PostgreSQL wallet index still needs performance testing. For a [shared lightwalletd service](runbooks/shared-index.md), choose `light-wallet`.
+With `light-wallet`, Zinder asks the node for transparent address history. With `wallet`, it indexes that history itself. To serve [post-quantum address lookups](reference/post-quantum.md#choose-a-server-setup) over lightwalletd, use RocksDB.
+
+For production workloads that need the wallet index, use RocksDB while [PostgreSQL performance testing](runbooks/shared-index.md#choose-a-preset) continues.
+
+To start a new RocksDB server, you can [download a signed snapshot](runbooks/private-backups.md#bootstrap-from-a-public-snapshot-pool) and check it against your node. If the download stops, Zinder can reuse the files it already verified.
 
 <a id="built-for-reliability-and-verification"></a>
 
-## What if the node goes offline?
+<a id="what-if-the-node-goes-offline"></a>
 
-While the writer runs, wallets can still fetch indexed blocks. A [verified standby](runbooks/deploying.md#node-failover) can supply new blocks and accept broadcasts with the `wallet` preset. The `light-wallet` preset accepts one node.
+## What happens during an outage?
 
-Without a working node, broadcasts and forwarded lookups stop. If the node can no longer confirm the latest block, [lightwalletd tip requests fail](reference/lightwalletd-compatibility.md#stale-tip) once that block is too old.
+Wallets can still fetch indexed blocks while the node restarts. Broadcasts and forwarded lookups need a working node. If the node can no longer confirm the latest block, [lightwalletd tip requests fail](reference/lightwalletd-compatibility.md#stale-tip) once that block is too old.
+
+| What stopped | What can take over |
+| --- | --- |
+| The node that supplies blocks | A [standby node](runbooks/deploying.md#node-failover) can supply blocks and accept broadcasts with `wallet`. The `light-wallet` preset uses one node. |
+| The process that writes the shared index | A [standby writer](runbooks/shared-index.md#add-a-standby-writer) can take over when the active writer releases its PostgreSQL lease or the lease expires. |
 
 [Compare how other indexers handle an outage](reference/indexer-comparison.md#when-the-validator-is-down).
 

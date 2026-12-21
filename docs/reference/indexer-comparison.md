@@ -25,7 +25,7 @@ All five servers can store compact blocks and serve lightwalletd clients. To cho
 
 | Server | What you can run |
 | --- | --- |
-| <a id="zinder"></a>[Zinder](../features.md) | Serve wallets, track deposits, and run an explorer on one RocksDB host. Across hosts, [share PostgreSQL and object storage](../runbooks/shared-index.md) among `light-wallet` readers. |
+| <a id="zinder"></a>[Zinder](../features.md) | Serve wallets, track deposits, and run an explorer on one RocksDB host. Across hosts, [share a chain or wallet index](../runbooks/shared-index.md#choose-a-preset) through PostgreSQL and object storage. |
 | <a id="go-lightwalletd"></a>[Go lightwalletd](https://github.com/zcash/lightwalletd/blob/v0.7.0/README.md#block-cache) | Add a wallet server to a node that already indexes addresses. Keep a compact block cache on disk between restarts. |
 | <a id="zaino"></a>[Zaino](https://github.com/umbriel-sys/zaino/blob/zainod-0.12.0/docs/architecture.md#indexes) | Choose which indexes to build. Serve wallet gRPC and a [subset of Zcash JSON-RPC](https://github.com/umbriel-sys/zaino/blob/zainod-0.12.0/docs/rpc_api.md#json-rpc) together. |
 | <a id="zingod"></a>[Zingod](https://github.com/zingolabs/zingod/blob/v1.3.0/book/src/operators/configuration.md#overview) | Choose individual indexes and connect several trusted validators. The project [advises against production Mainnet use](https://github.com/zingolabs/zingod/blob/v1.3.0/packages/zingod/src/daemon.rs#L80). |
@@ -64,7 +64,7 @@ A wallet can scan for a post-quantum payment without revealing an address. Askin
 
 | Server | Compact scan | Direct address lookup |
 | --- | --- | --- |
-| [Zinder](post-quantum.md#choose-a-server-setup) | Yes | On RocksDB, `wallet` and `explorer` answer locally. `light-wallet` needs a compatible node. PostgreSQL readers offer scans only. |
+| [Zinder](post-quantum.md#choose-a-server-setup) | Yes | RocksDB `wallet` and `explorer` answer locally. RocksDB `light-wallet` needs a compatible node. Both PostgreSQL presets offer scans only. |
 | [Go lightwalletd](https://github.com/zcash/lightwalletd/releases/tag/v0.7.0) | Yes | Depends on the node’s address support. |
 | [Zaino](https://github.com/umbriel-sys/zaino/blob/zainod-0.12.0/docs/rpc_api.md#nu8-v7-transactions-and-pq-transparent-coins) | Yes | Yes |
 | [Zingod](https://github.com/zingolabs/zingod/blob/v1.3.0/book/src/wallets/methods.md#transparent-addresses) | With the compact block index | With the address index, for ZIP 273 format 0. |
@@ -89,7 +89,7 @@ Consider a wallet that first asks for a transparent balance and then opens a min
 
 | Server | Transparent balance | Mined transaction bytes |
 | --- | --- | --- |
-| [Zinder](lightwalletd-compatibility.md#node-forwarded-reads) | Local on RocksDB with `wallet` or `explorer`. The `light-wallet` preset asks the node. | Local with [full blocks](../runbooks/deploying.md#retained-transaction-bodies). Otherwise, the node supplies the bytes. |
+| [Zinder](lightwalletd-compatibility.md#node-forwarded-reads) | Indexed by `wallet` on either engine and `explorer` on RocksDB. The `light-wallet` preset asks the node. | Local with [full blocks](../runbooks/deploying.md#retained-transaction-bodies). Otherwise, the node supplies the bytes. |
 | [Go lightwalletd](https://github.com/zcash/lightwalletd/blob/v0.7.0/frontend/service.go#L670-L717) | [Node](https://github.com/zcash/lightwalletd/blob/v0.7.0/frontend/service.go#L864-L946) | Node |
 | [Zaino](https://github.com/umbriel-sys/zaino/blob/zainod-0.12.0/docs/rpc_api.md#L7-L31) | The default [`lightclient` set](https://github.com/umbriel-sys/zaino/blob/zainod-0.12.0/docs/example_configs/zainod.toml#L75-L92) asks the node. Enable address history for local answers once coverage is complete. | Node |
 | [Zingod](https://github.com/zingolabs/zingod/blob/v1.3.0/book/src/wallets/methods.md#transactions) | Local with the address index. Without it, the method is unavailable. | Validators first. Peer fallback needs peer support and the transaction location index. |
@@ -111,7 +111,9 @@ A wallet asks `GetLatestBlock` to decide whether it has caught up. A server can 
 | [Zingod](https://github.com/zingolabs/zingod/blob/v1.3.0/packages/zingod-grpc/src/routes/blocks.rs#L25-L29) | The tip its indexes can serve, without an age check. | [Readiness](https://github.com/zingolabs/zingod/blob/v1.3.0/book/src/operators/monitoring.md#states) can still return HTTP 200 with a recent tip and peer support enabled. Peer support defaults to off. |
 | [ztreamer](https://github.com/zcashlabs/ztreamer/blob/v0.3.1/crates/service/src/compact/mod.rs#L169-L176) | The last visible tip, then `UNAVAILABLE`. | By default the tip expires [30 seconds after the last successful poll](https://github.com/zcashlabs/ztreamer/blob/v0.3.1/crates/sync/src/head/follower.rs#L22-L31). |
 
-For automatic failover, [Zingod](https://github.com/zingolabs/zingod/blob/v1.3.0/book/src/operators/configuration.md#overview) accepts multiple trusted validators. [Zinder](../architecture/chain-ingestion.md#node-endpoint-failover) can switch to a verified standby while building or updating the index and for broadcasts and fee requests with `wallet`. Its `light-wallet` preset accepts one node, and Explorer requests that need a node use the primary.
+For automatic node failover, [Zingod](https://github.com/zingolabs/zingod/blob/v1.3.0/book/src/operators/configuration.md#overview) accepts multiple trusted validators. [Zinder](../architecture/chain-ingestion.md#node-endpoint-failover) can switch to a verified standby while building or updating the index and for broadcasts and fee requests with `wallet`. Its `light-wallet` preset accepts one node, and Explorer requests that need a node use the primary.
+
+If the indexing process itself stops, Zinder can [hand off writes to a standby](../runbooks/shared-index.md#add-a-standby-writer) on PostgreSQL.
 
 <a id="validator-requirements"></a>
 <a id="zebra"></a>
@@ -127,7 +129,7 @@ A new indexer needs history from a node or an import. When can a wallet start us
 
 | Server | First start |
 | --- | --- |
-| [Zinder](../runbooks/initial-sync.md) | Build from an archive node and wait for `/readyz`. On RocksDB, a [signed snapshot](../runbooks/private-backups.md#verified-edge-snapshot-bootstrap-adr-0024) can save work, but the node must still supply historical blocks for verification. |
+| [Zinder](../runbooks/initial-sync.md) | Build from an archive node and wait for `/readyz`. On RocksDB, a [signed snapshot pool](../runbooks/private-backups.md#bootstrap-from-a-public-snapshot-pool) supports resumable downloads. Your node must still supply historical blocks for verification. |
 | [Go lightwalletd](https://github.com/zcash/lightwalletd/blob/v0.7.0/cmd/root.go#L374-L407) | The cache fills from height 0 in the background. [Uncached reads](https://github.com/zcash/lightwalletd/blob/v0.7.0/common/common.go#L638-L663) go to the node. |
 | [Zaino](https://github.com/umbriel-sys/zaino/blob/zainod-0.12.0/docs/architecture.md#where-an-answer-comes-from) | Once recent blocks are available, the node fills gaps while Zaino builds the historical index. |
 | [Zingod](https://github.com/zingolabs/zingod/blob/v1.3.0/book/src/operators/first-sync.md) | Can import index snapshots. During sync, wallets can use the height all enabled indexes have reached, even while readiness fails. |

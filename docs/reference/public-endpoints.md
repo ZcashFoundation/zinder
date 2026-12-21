@@ -1,16 +1,22 @@
 <a id="public-endpoints"></a>
 
-# Connect a wallet
+<a id="connect-a-wallet"></a>
 
-<!-- description: Connect a wallet to the Zcash Foundation’s Mainnet or Testnet server. Get the server address and check that it’s ready to sync. -->
+# Connect a wallet or app
 
-If your wallet lets you choose a lightwalletd server, you can connect to the Zcash Foundation’s public Zinder servers without running a node.
+<!-- description: Choose the Zcash Foundation’s public lightwalletd or native Zinder API on Mainnet or Testnet and check the connection. -->
+
+The Zcash Foundation runs two public APIs on Mainnet and Testnet. Use the [lightwalletd address](#hosts) for a wallet’s custom server setting. If you’re building an app with `zinder-client` or calling `ChainIndex` or `WalletIndex`, use the [native address](#native-hosts) instead.
+
+With either API, your keys stay on your device. A direct connection reveals your IP address and any transparent addresses you request. [See what PIR and OHTTP can hide](wallet-privacy.md).
 
 <a id="hosts"></a>
 
 <a id="choose-your-network"></a>
 
-## Wallet server addresses
+<a id="wallet-server-addresses"></a>
+
+## Lightwalletd addresses
 
 Paste the address for your network into your wallet’s custom server field.
 
@@ -26,9 +32,11 @@ If your wallet asks for a host and port, omit `https://`, use port `443`, and en
 
 <a id="native-hosts"></a>
 
-### Native API (`ChainIndex` and `WalletIndex`)
+<a id="native-api-chainindex-and-walletindex"></a>
 
-Apps and backends that use `zinder-client` or the native gRPC API can connect directly to the Foundation’s public native endpoints on port `443` with TLS.
+## Native API addresses
+
+Connect over TLS on port `443`. Use `ChainIndex` for blocks and events or `WalletIndex` for transparent address history. [Try a native request on Testnet](#check-the-native-api).
 
 **Mainnet**
 
@@ -38,11 +46,11 @@ Apps and backends that use `zinder-client` or the native gRPC API can connect di
 
 <pre data-copy-label="Copy Testnet native address"><code class="language-text">https://testnet.wallet.zfnd.org</code></pre>
 
-Your keys stay in your wallet. When you connect directly, the server sees your IP address and any transparent addresses you look up. [See what PIR and OHTTP can hide](wallet-privacy.md).
-
 <a id="confirm-what-a-host-runs"></a>
 
-## Check server status
+<a id="check-server-status"></a>
+
+## Check lightwalletd status
 
 Open [Testnet status](https://testnet.lwd.zfnd.org/status) in your browser or run this command.
 
@@ -54,9 +62,9 @@ Check the JSON response for `network` set to `zcash-testnet` and `status` set to
 
 [Mainnet status](https://lwd.zfnd.org/status) reports `zcash-mainnet`. See [status fields](readiness.md#public-status) to check the version and block height.
 
-## Read the latest block on Testnet
+### Read the latest block on Testnet
 
-Install [grpcurl](https://github.com/fullstorydev/grpcurl#installation) and run this command from the root of a [Zinder checkout](https://github.com/ZcashFoundation/zinder). The command supplies the protocol files because the public servers disable gRPC reflection.
+Install [grpcurl](https://github.com/fullstorydev/grpcurl#installation) and run this command from the root of a [Zinder checkout](https://github.com/ZcashFoundation/zinder). The command supplies the protocol files because the public lightwalletd servers disable gRPC reflection.
 
 ```sh
 grpcurl -import-path crates/zinder-proto/proto/compat/lightwalletd \
@@ -68,27 +76,29 @@ The reply contains a block `height` and `hash`. The height may have advanced sin
 
 If `grpcurl` cannot find `service.proto`, check your working directory. You can also use the [protocol archive from a release](generating-bindings.md) and set `-import-path proto/compat/lightwalletd` from its extracted root.
 
-On the native Testnet endpoint, gRPC reflection is enabled, so you can call `ServerInfo` without local protocol files.
+## Check the native API
+
+The native Testnet server supports gRPC reflection, so [grpcurl](https://github.com/fullstorydev/grpcurl#installation) can discover the API without local protocol files.
 
 ```sh
 grpcurl -d '{}' testnet.wallet.zfnd.org:443 \
   zinder.v1.chain.ChainIndex/ServerInfo
 ```
 
-Look for `network` set to `zcash-testnet` and `serviceName` set to `query`.
+In `info.common`, look for `network` set to `zcash-testnet` and `serviceName` set to `query`. Check `capabilities` before relying on an optional feature. For example, `chain.events.resume_point_v1` lets an app [import deposits without missing new blocks](../architecture/chain-events.md#start-from-a-snapshot).
+
+Next, [fetch ten blocks](integration-surfaces.md#native-grpc-clients) or [read the tip in Rust](integration-surfaces.md#quickstart).
 
 <a id="transports"></a>
 
 ## Supported connections
 
-Both `lwd.zfnd.org` and `testnet.lwd.zfnd.org` serve `CompactTxStreamer` over gRPC and [gRPC-Web](integration-surfaces.md#browser-wallets). Both `wallet.zfnd.org` and `testnet.wallet.zfnd.org` serve `ChainIndex` and `WalletIndex` over gRPC and [gRPC-Web](integration-surfaces.md#browser-clients-for-the-native-apis). All four hosts allow cross-origin gRPC-Web requests from any browser origin. Use HTTP/2 unless the host advertises HTTP/3 with `Alt-Svc`.
+All four hosts accept gRPC and gRPC-Web over HTTPS on port `443`. Browser apps can connect from any origin. See [lightwalletd in the browser](integration-surfaces.md#browser-wallets) or [native gRPC-Web clients](integration-surfaces.md#browser-clients-for-the-native-apis). Use HTTP/2 unless the host advertises HTTP/3 with `Alt-Svc`.
 
-For an explorer, [run your own server](integration-surfaces.md#choose-a-protocol).
-
-For [post-quantum payments](post-quantum.md), check `pqCompactSupport` before scanning blocks. Check `pqTransparentSupport` separately before sharing an address.
+For explorer queries, analytics, or Cipherscan, [run your own server](integration-surfaces.md#explorer-and-analytics-backends).
 
 ## Client guidance
 
 - **Retry reads with backoff.** Wallets that share a public IP address also share rate limits. After `UNAVAILABLE`, increase the delay between attempts and [respect any minimum delay](error-vocabulary.md#retry-pushback) in `grpc-retry-pushback-ms`.
 - **Check a transaction before resending it.** If `SendTransaction` fails or the connection closes, check the mempool and the chain before sending it again. A lost reply does not tell you whether the transaction went through.
-- **Check what the server supports.** `GetLightdInfo` reports the chain and the lightwalletd protocol version. See [what every client must handle](integration-surfaces.md#what-every-client-must-handle).
+- **Check the lightwalletd server before sending an address.** For [post-quantum payments](post-quantum.md), `GetLightdInfo` reports support for compact scans (`pqCompactSupport`) and address lookups (`pqTransparentSupport`) separately. See [what every client must handle](integration-surfaces.md#what-every-client-must-handle).

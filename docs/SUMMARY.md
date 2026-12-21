@@ -4,7 +4,7 @@
 
 # Use Zinder
 
-- [Connect a wallet](reference/public-endpoints.md)
+- [Connect a wallet or app](reference/public-endpoints.md)
 - [Why choose Zinder?](features.md)
 - [Compare indexers](reference/indexer-comparison.md)
 
@@ -43,7 +43,7 @@
 - [Check readiness and status](reference/readiness.md)
   - [Metrics and logs](reference/metrics.md)
   - [Service operations](architecture/service-operations.md)
-- [Backups and edge snapshots](runbooks/private-backups.md)
+- [Backups and snapshots](runbooks/private-backups.md)
 - [Upgrade Zinder](runbooks/upgrading-zinder.md)
 - [Upgrade the node](runbooks/upgrading-the-node.md)
 

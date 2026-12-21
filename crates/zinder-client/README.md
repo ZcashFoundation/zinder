@@ -4,14 +4,13 @@
 `WalletIndex` consumers. It keeps generated protobuf messages and transport status values
 behind `ChainIndex`, `ChainSnapshot`, `ServerInfo`, and `IndexerError`.
 
-The [quickstart](https://github.com/ZcashFoundation/zinder/blob/main/docs/reference/integration-surfaces.md#quickstart)
-builds a complete program with this crate: the `Cargo.toml` dependencies, a
-`main` function, the endpoint and network to pass, and the output to expect.
-The SDK speaks Zinder's native `ChainIndex` and `WalletIndex` protocol, so it needs a
-`zinder-query` endpoint, not a lightwalletd one.
+The [Rust quickstart](https://github.com/ZcashFoundation/zinder/blob/main/docs/reference/integration-surfaces.md#quickstart)
+reads the tip from the public Testnet server. Use a
+[native API address](https://github.com/ZcashFoundation/zinder/blob/main/docs/reference/public-endpoints.md#native-hosts)
+for this client. The lightwalletd address serves a different protocol.
 
-Connect to a native query endpoint and pin related reads to one chain
-epoch:
+For Mainnet, pass `https://wallet.zfnd.org` to the function below. Read related
+values through the same snapshot so they agree even as new blocks arrive.
 
 ```no_run
 use zinder_client::{

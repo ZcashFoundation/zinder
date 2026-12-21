@@ -4,17 +4,19 @@ Zinder ships as a single non-root distroless OCI image (`ghcr.io/zcashfoundation
 
 ## Presets and modes
 
-Pass `--preset <preset>` (`light-wallet`, `wallet` default, or `explorer`) or set `ZINDER_DEPLOYMENT__PRESET`:
+Pass `--preset` or set `ZINDER_DEPLOYMENT__PRESET`. The following table shows the roles and Mainnet ports for a RocksDB deployment.
 
 | Preset | Roles started | Ports |
 | --- | --- | --- |
-| `light-wallet` | `ingest`, `lightwalletd`, and `query` on PostgreSQL storage | `9067` (lightwalletd), `9102` (query, PostgreSQL), `9105`/`9108` (ops) |
-| `wallet` | `ingest`, `wallet-projector`, `query`, `lightwalletd` | `9067` (lightwalletd), `9102` (query), `9105`/`9108` (ops) |
+| `light-wallet` | `ingest` and `lightwalletd` | `9067` (lightwalletd), `9105`/`9108` (ops) |
+| `wallet` (default) | `ingest`, `wallet-projector`, `query`, `lightwalletd` | `9067` (lightwalletd), `9102` (query), `9105`/`9108` (ops) |
 | `explorer` | `wallet` roles + `explorer-materializer`, `explorer-query`, `cipherscan` | `9067`, `9068` (explorer-query), `9070` (cipherscan), `9102`, `9105`/`9108` |
 
 Single-container deployments run `zinder serve --preset <preset>` (writer + readers supervised together). Two-container Compose deployments split writer lock ownership (`zinder index`) from readers (`zinder serve --readers-only`) over one shared `data` volume. `--readers-only` skips the writer roles: `ingest`, `wallet-projector`, and, under `explorer`, `explorer-materializer`.
 
-With `storage.engine = "postgres"`, one `zinder index` writer and any number of stateless `zinder serve --readers-only` readers share managed PostgreSQL and an S3-compatible segment store instead of a volume. That topology serves the `light-wallet` preset; [Stateless readers on PostgreSQL](../docs/runbooks/deploying.md#stateless-readers-on-postgresql) describes it.
+With `storage.engine = "postgres"`, writers and readers share PostgreSQL and an S3-compatible bucket. Both `light-wallet` and `wallet` serve lightwalletd and `ChainIndex`. The `wallet` preset adds `WalletIndex`. The `explorer` preset serves a subset of explorer queries.
+
+For production workloads that need the wallet index, [use RocksDB](../docs/features.md#deployment-profiles) while [PostgreSQL performance testing](../docs/runbooks/shared-index.md#choose-a-preset) continues.
 
 ## Personal-node Compose
 

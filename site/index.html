@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Zinder | Zcash indexer for wallets and explorers</title>
-  <meta name="description" content="Sync a Zcash wallet with a public server or run Zinder to verify shielded scans, track deposits, and power an explorer from one index.">
+  <meta name="description" content="Sync a wallet or track Zcash deposits with the public APIs. Run Zinder to serve wallets, apps, and a block explorer from one index.">
   <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
   <link rel="preload" href="/assets/fonts/SpaceGrotesk-Variable.woff2" as="font" type="font/woff2" crossorigin>
@@ -40,7 +40,7 @@
     <div class="wrap hero">
       <div>
         <h1>One index for Zcash</h1>
-        <p class="lead">Run Zinder to serve wallets, track deposits, and power a block explorer from one index. To try it with a lightwalletd wallet, connect to a public server below.</p>
+        <p class="lead">Zinder serves wallets, payment apps, and block explorers from one Zcash index. Connect a lightwalletd wallet below or <a href="/docs/reference/public-endpoints.html#native-hosts">try the native API</a>.</p>
 
         <section id="connect" aria-labelledby="connect-title">
           <div class="server">
@@ -85,7 +85,7 @@
 
           <section aria-labelledby="payments-title">
             <h2 id="payments-title">Keep deposits in sync</h2>
-            <p>Import past payments, then pick up the blocks that arrived during the import. If a fork replaces a block, Zinder tells your app which changes to undo.</p>
+            <p>Your app can import past payments and pick up every block that arrived during the import. If a fork replaces a block, Zinder tells your app where to rewind.</p>
             <a class="guide" href="/docs/use-cases.html#payment-and-deposit-tracking">Track payments</a>
           </section>
         </div>
@@ -113,7 +113,7 @@
 
           <section aria-labelledby="regions-title">
             <h2 id="regions-title">Serve wallets across regions</h2>
-            <p>Add servers closer to your users without rebuilding the index in each region. One writer keeps recent blocks in PostgreSQL and publishes settled history to a private bucket.</p>
+            <p>Add wallet servers closer to your users without rebuilding the index in each region. They share PostgreSQL and a private bucket. A standby writer can take over if the active writer stops.</p>
             <a class="guide" href="/docs/runbooks/shared-index.html">Share an index across hosts</a>
           </section>
         </section>

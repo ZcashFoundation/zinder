@@ -3,6 +3,8 @@
 Zinder can terminate TLS on its lightwalletd-compatible, [native query](../reference/integration-surfaces.md#match-your-client-to-the-server), and `ExplorerQuery` gRPC listeners. Use the [NGINX reference](#production-proxy-setup) for a public wallet edge with per-client limits. Keep ops, control, and
 observability ports private. [Security boundary](../architecture/service-operations.md#security-boundary).
 
+If your host exposes one port, [configure status and reflection](../reference/configuration.md#public-status-and-reflection) on the public listener. Use the private `/readyz` endpoint to decide when to route traffic.
+
 ## Choose a certificate trusted by wallets
 
 For either built-in TLS or an edge proxy, obtain a certificate for the DNS name

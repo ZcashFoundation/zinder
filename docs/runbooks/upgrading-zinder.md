@@ -12,7 +12,9 @@ If Zebra still issues a cookie, update every client that uses it when you switch
 
 ## Check the upgrade plan
 
-Keep the current binary, configuration, and matching stores together for rollback. Check your [role names and settings](../reference/configuration.md#sections-by-runtime), systemd units, [monitoring queries](../reference/metrics.md), and [native clients](../reference/integration-surfaces.md#match-your-client-to-the-server) separately from the stored data.
+Run `zinder --version` on the current and replacement binaries. Record the Git commit when available so you can identify the exact build on each host. Keep the current binary, configuration, and matching stores together for rollback.
+
+Check your [role names and settings](../reference/configuration.md#sections-by-runtime), systemd units, [monitoring queries](../reference/metrics.md), and [native clients](../reference/integration-surfaces.md#match-your-client-to-the-server) separately from the stored data.
 
 On RocksDB, use the writer’s settings and paths. If you use a TOML file, pass `--config` to both commands. This example assumes a local Mainnet node and the `wallet` preset.
 
@@ -23,7 +25,9 @@ zinder config validate --preset wallet --data-dir /var/lib/zinder
 zinder migrate plan --preset wallet --data-dir /var/lib/zinder
 ```
 
-On PostgreSQL, use the reader configuration and the writer’s preset. For a [shared lightwalletd service](shared-index.md), run `zinder config validate --readers-only --preset light-wallet`, then `zinder migrate plan --preset light-wallet`.
+**PostgreSQL deployments with table-specific grants** need `SELECT` on `writer_freshness` in the chain schema for the wallet projector and wallet reader roles. Verify this before replacing processes. Readers use the table to [detect a node rewind](../reference/readiness.md#when-the-node-rewinds). The [example grants](shared-index.md#grant-access-to-the-index) include this permission.
+
+On PostgreSQL, use the reader configuration and the writer’s preset. For a [shared index](shared-index.md), set the same `ZINDER_DEPLOYMENT__PRESET` on every host. Run `zinder config validate --readers-only` and then `zinder migrate plan` on the reader.
 
 ### Read the plan
 

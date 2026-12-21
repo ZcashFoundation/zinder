@@ -4,7 +4,7 @@
 
 <!-- description: Try lightwalletd on Testnet, read a snapshot in Rust, or query a block explorer. Choose a protocol and endpoint for your application. -->
 
-For an existing lightwalletd client, [read the latest Testnet block](public-endpoints.md#read-the-latest-block-on-testnet) on a public server. To track deposits or query an explorer, connect to a [self-hosted server](../runbooks/deploying.md).
+Try a public Testnet server before running your own. A lightwalletd wallet can [read the latest block](public-endpoints.md#read-the-latest-block-on-testnet). An app that tracks deposits can [query the native API](#native-grpc-clients) and [follow chain events](../architecture/chain-events.md).
 
 <a id="choose-a-path"></a>
 
@@ -21,7 +21,9 @@ Browsers can use [lightwalletd](#browser-wallets) and [native APIs](#browser-cli
 
 <a id="endpoints"></a>
 
-The ports above are local to the [two-container Compose deployment](../runbooks/deploying.md#processes-and-canonical-ports). Add 10000 on Testnet or 20000 on Regtest. The Foundation’s [public servers](public-endpoints.md#hosts) offer both lightwalletd (`lwd.zfnd.org` and `testnet.lwd.zfnd.org`) and native `ChainIndex` and `WalletIndex` ([`wallet.zfnd.org` and `testnet.wallet.zfnd.org`](public-endpoints.md#native-hosts)). The personal wallet server offers lightwalletd only. For a native client, [try the Rust quickstart](#quickstart) or [send two requests with grpcurl](#native-grpc-clients).
+The [public wallet APIs](public-endpoints.md) use separate hostnames on port `443`. For explorer queries or Cipherscan, run the `explorer` preset yourself.
+
+The table shows local [two-container Compose ports](../runbooks/deploying.md#processes-and-canonical-ports). Add 10000 on Testnet or 20000 on Regtest. The personal Compose file exposes only lightwalletd to wallets.
 
 <a id="choose-a-network"></a>
 
@@ -35,7 +37,7 @@ Use the Rust SDK or [generate bindings](generating-bindings.md) from the same re
 
 ## Lightwalletd clients
 
-On a local Zinder with default gRPC reflection, ask the server which network it serves. The public servers have reflection turned off. To call one, [pass the local protocol files to `grpcurl`](public-endpoints.md#read-the-latest-block-on-testnet).
+On a local Zinder with default gRPC reflection, ask the server which network it serves. The public lightwalletd servers have reflection turned off. To call one, [pass the local protocol files to `grpcurl`](public-endpoints.md#read-the-latest-block-on-testnet).
 
 ```bash
 grpcurl -plaintext -d '{}' 127.0.0.1:9067 \
@@ -61,18 +63,16 @@ WebZjs requests binary gRPC-Web by default. If your SDK supports binary server s
 
 Use `ChainIndex` for blocks, events, mempool queries, and broadcasts. Use `WalletIndex` for transparent address history and to find out which transaction spent an output. The `wallet` preset serves both APIs on either storage engine. [Use RocksDB for production `WalletIndex` traffic](../features.md#deployment-profiles). On PostgreSQL, `light-wallet` serves only `ChainIndex` on the native port.
 
-With a local native server, check the network and request ten compact blocks.
+[Check the Testnet server](public-endpoints.md#check-the-native-api), then request the first ten blocks after genesis.
 
 ```bash
-grpcurl -plaintext -d '{}' 127.0.0.1:9102 \
-  zinder.v1.chain.ChainIndex/ServerInfo
-grpcurl -plaintext -d '{"start_height": 1, "end_height": 10}' 127.0.0.1:9102 \
+grpcurl -d '{"start_height": 1, "end_height": 10}' testnet.wallet.zfnd.org:443 \
   zinder.v1.chain.ChainIndex/CompactBlocksInRange
 ```
 
-Check `info.common.network` and `info.common.contractRevision` in the first reply. The second call returns one header for the snapshot, then ten items at heights 1 through 10.
+The first message is a header that identifies the snapshot. The next ten messages each contain one block, from height 1 through 10. A successful stream ends with gRPC status `OK`.
 
-The native listener also serves [gRPC health](readiness.md#grpc-health) and lists its available services through gRPC reflection.
+To use a local Mainnet server with default settings, replace the host with `127.0.0.1:9102` and add `-plaintext` before `-d`. If the operator disables [gRPC reflection](configuration.md#public-status-and-reflection), supply the [protocol files](generating-bindings.md) yourself.
 
 ## Rust applications
 
@@ -80,9 +80,7 @@ The `zinder-client` crate gives you typed access to [native queries](#native-grp
 
 ### Quickstart
 
-This program checks the server’s network and prints the chain tip from one snapshot. You need Rust 1.100 or later and a native server such as the [public native endpoints](public-endpoints.md#native-hosts) or a server built from the same checkout. The personal Compose file exposes only lightwalletd.
-
-Start in the directory containing your `zinder` checkout. Use the local client so the example and server share the same protocol.
+Read the chain tip on public Testnet with Rust 1.100 or later. Start in the parent directory of your [Zinder checkout](https://github.com/ZcashFoundation/zinder) so the new project sits beside the `zinder` directory.
 
 1. Create a project and add the client and an async runtime.
 
@@ -135,16 +133,16 @@ Start in the directory containing your `zinder` checkout. Use the local client s
    }
    ```
 
-3. Pass the address of your native listener and the network you expect. For a local `wallet` server on the [Testnet Compose ports](../runbooks/deploying.md#processes-and-canonical-ports), run this command.
+3. Pass the native endpoint and the network you expect.
 
    ```bash
-   cargo run -- http://127.0.0.1:19102 testnet
+   cargo run -- https://testnet.wallet.zfnd.org testnet
    ```
 
-   Check the network and contract revision in the first line. The epoch ID and both heights come from one snapshot.
+   Check the network in the first line. The visible tip is the latest block in the snapshot. The settled tip is the last block outside the server’s reorg window.
 
    ```text
-   query <version> on ZcashTestnet, contract revision 1
+   query <version> on ZcashTestnet, contract revision <revision>
    chain epoch <epoch>
    visible tip height <visible-tip>
    settled tip height <settled-tip>
@@ -152,10 +150,12 @@ Start in the directory containing your `zinder` checkout. Use the local client s
 
 ### Endpoint and network
 
-The endpoint and the network are separate arguments, and the client checks that they agree. Pass the network the endpoint serves. When they differ, the first call fails before your program reads any chain data:
+For your own `wallet` server on the [Testnet Compose ports](../runbooks/deploying.md#processes-and-canonical-ports), run `cargo run -- http://127.0.0.1:19102 testnet`.
+
+The client checks the network before reading chain data. For example, passing `mainnet` with the public Testnet address gives this error.
 
 ```text
-Error: NetworkMismatch { expected: ZcashTestnet, actual: "zcash-mainnet" }
+Error: NetworkMismatch { expected: ZcashMainnet, actual: "zcash-testnet" }
 ```
 
 ### TLS

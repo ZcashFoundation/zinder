@@ -83,14 +83,14 @@ A payment service can miss a deposit if it finishes a scan and then subscribes t
 3. Subscribe to `ChainEvents` with `start.after_cursor` set to `resume_cursor`. If you imported through block 12 and block 13 arrived during the import, the stream includes block 13.
 
 <details>
-<summary>Try it on a local server with grpcurl and jq</summary>
+<summary>Try it on public Testnet with grpcurl and jq</summary>
 
-Use the `wallet` preset with reflection enabled. These commands watch the visible chain without changing it.
+Use the [native Testnet server](../reference/public-endpoints.md#check-the-native-api) to get a snapshot and cursor for the visible chain. Keep both commands in the same shell.
 
 ```bash
-server=127.0.0.1:9102
+server=testnet.wallet.zfnd.org:443
 api=zinder.v1.chain.ChainIndex
-position=$(grpcurl -plaintext -d '{}' "$server" "$api/ChainEventsResumePoint")
+position=$(grpcurl -d '{}' "$server" "$api/ChainEventsResumePoint")
 printf '%s\n' "$position" | jq '.throughBlock.height'
 ```
 
@@ -98,7 +98,7 @@ Read the height, then start the stream. Any blocks that arrived in the meantime 
 
 ```bash
 printf '%s\n' "$position" | jq '{start:{afterCursor:.resumeCursor}}' |
-  grpcurl -plaintext -d @ "$server" "$api/ChainEvents"
+  grpcurl -d @ "$server" "$api/ChainEvents"
 ```
 
 </details>
