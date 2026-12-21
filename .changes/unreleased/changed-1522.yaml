@@ -1,0 +1,7 @@
+kind: changed
+body: The default `wallet` preset now serves warm live-tail `GetBlockRange` chunks and settled `GetTransaction` responses inline without blocking-pool hops, reuses a single serving-pair capture in `GetLightdInfo`, avoids registering unused epoch holds in `GetSubtreeRoots`, and eagerly caches partial Sapling `GetSubtreeRoots` requests above 1,000 roots.
+time: 2026-12-21T18:05:00.000000000Z
+custom:
+    Bump: patch
+    Upgrade: compatible
+    PR: "1522"

@@ -3,8 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     convert::Infallible,
-    mem::size_of,
-    num::{NonZeroU32, NonZeroUsize},
+    num::NonZeroU32,
     pin::Pin,
     sync::{
         Arc,
@@ -21,7 +20,6 @@ use futures_util::{
     stream::try_unfold,
 };
 use http_body::{Body as HttpBody, Frame, SizeHint};
-use lru::LruCache;
 use tokio::{
     sync::{Semaphore, mpsc},
     time::{Instant, timeout_at},
@@ -31,9 +29,9 @@ use tonic::{Request, Response, Status, body::Body, server::NamedService, service
 use tower::{Service, util::MapResponseLayer};
 use tracing::Instrument as _;
 use zinder_core::{
-    BlockHeight, BlockHeightRange, BlockId, CanonicalHistoryBounds, ChainEpoch,
-    RawTransactionBytes, SubtreeRootRange, TransactionBroadcastOutcome, TransactionId,
-    TransactionLocation, TransparentOutPoint, wire::decode_internal_transaction_id,
+    BlockHeight, BlockHeightRange, BlockId, ChainEpoch, RawTransactionBytes, SubtreeRootRange,
+    TransactionBroadcastOutcome, TransactionId, TransactionLocation, TransparentOutPoint,
+    wire::decode_internal_transaction_id,
 };
 use zinder_proto::{
     compat::lightwalletd, status_for_reason, v1::ops::ErrorReason,
@@ -58,15 +56,15 @@ use zinder_store::{ArtifactFamily, BlockHashLookup};
 
 use super::{
     AddressUtxoResponseBudget, AdmittedUtxoRequest, CanonicalTransactionMiss,
-    CanonicalTransactionRead, CompatBackend, GrpcStream, LightwalletdGrpcAdapter, SubtreeRootReads,
-    address_utxo_height_limit_exceeded, lightwalletd_tree_state_from_hex, long_address_list_slot,
-    parse_compat_receivable_address, post_quantum_history_bounds, reject_future_tree_state_height,
-    reject_genesis_tree_state, require_post_quantum_support, script_history_bounds,
-    standard_fee_response, streamed_addresses, tree_state_block_lookup_status, tree_state_status,
-    u32_to_usize, wire_decode_error_to_status,
+    CanonicalTransactionRead, CompatBackend, GrpcStream, LightwalletdGrpcAdapter,
+    SettledTransactionCache, SubtreeRootReads, address_utxo_height_limit_exceeded,
+    lightwalletd_tree_state_from_hex, long_address_list_slot, parse_compat_receivable_address,
+    post_quantum_history_bounds, reject_future_tree_state_height, reject_genesis_tree_state,
+    require_post_quantum_support, script_history_bounds, standard_fee_response, streamed_addresses,
+    tree_state_block_lookup_status, tree_state_status, u32_to_usize, wire_decode_error_to_status,
 };
 use crate::CanonicalReaderSlot;
-use crate::block_methods::{LineageDisposition, RequestedBlock, SettledCacheLineage};
+use crate::block_methods::RequestedBlock;
 use crate::tip_wait::{TipWait, TipWaitProgress};
 
 /// The canonical reader and node-backed methods for light-wallet serving.
@@ -75,143 +73,12 @@ pub struct NodeBackedLightWallet {
     slot: CanonicalReaderSlot,
     query: LightWalletNodeQuery,
     reads: ForwardedReadLimit,
-    settled_transactions: SettledTransactionCache,
     fees: FeeReads,
     /// The node the post-quantum support probe asks.
     node: ZebraJsonRpcSource,
     /// Whether the node answered the last conclusive support probe with a
     /// balance. False until one does.
     node_serves_post_quantum: Arc<AtomicBool>,
-}
-
-const SETTLED_TRANSACTION_CACHE_MAX_ENTRIES: NonZeroUsize =
-    NonZeroUsize::MIN.saturating_add(16_383);
-const SETTLED_TRANSACTION_CACHE_ENTRY_OVERHEAD: usize =
-    size_of::<TransactionId>() + size_of::<(usize, TransactionLocation, Arc<[u8]>)>() + 64;
-
-struct SettledTransactionCacheState {
-    lineage: Option<SettledCacheLineage>,
-    entries: LruCache<TransactionId, (usize, TransactionLocation, Arc<[u8]>)>,
-    max_entries: NonZeroUsize,
-    bytes: usize,
-}
-
-impl SettledTransactionCacheState {
-    fn new(max_entries: NonZeroUsize) -> Self {
-        Self {
-            lineage: None,
-            entries: LruCache::new(max_entries),
-            max_entries,
-            bytes: 0,
-        }
-    }
-
-    fn reconcile_lineage(
-        &mut self,
-        epoch: &ChainEpoch,
-        history_bounds: CanonicalHistoryBounds,
-    ) -> LineageDisposition {
-        let entries = &mut self.entries;
-        let bytes = &mut self.bytes;
-        SettledCacheLineage::reconcile(&mut self.lineage, epoch, history_bounds, || {
-            entries.clear();
-            *bytes = 0;
-        })
-    }
-}
-
-/// Entry- and byte-bounded LRU cache mapping settled `TransactionId`s to
-/// `(TransactionLocation, Bytes)`.
-///
-/// Only transactions at or below `epoch.settled_tip_height` and within the
-/// store's retained history bounds are cached, so unsettled heights remain
-/// strictly validated against `RocksDB` on every request.
-#[derive(Clone)]
-struct SettledTransactionCache {
-    state: Arc<parking_lot::Mutex<SettledTransactionCacheState>>,
-    capacity: usize,
-}
-
-impl SettledTransactionCache {
-    fn new(capacity: usize) -> Self {
-        Self::with_limits(SETTLED_TRANSACTION_CACHE_MAX_ENTRIES, capacity)
-    }
-
-    fn with_limits(max_entries: NonZeroUsize, capacity: usize) -> Self {
-        Self {
-            state: Arc::new(parking_lot::Mutex::new(SettledTransactionCacheState::new(
-                max_entries,
-            ))),
-            capacity,
-        }
-    }
-
-    fn get(
-        &self,
-        id: TransactionId,
-        epoch: &ChainEpoch,
-        history_bounds: CanonicalHistoryBounds,
-    ) -> Option<(TransactionLocation, Arc<[u8]>)> {
-        if self.capacity == 0 {
-            return None;
-        }
-        let mut state = self.state.lock();
-        let readable_through = match state.reconcile_lineage(epoch, history_bounds) {
-            LineageDisposition::Current => epoch.settled_tip_height,
-            LineageDisposition::StaleReadOnly { readable_through } => readable_through,
-            LineageDisposition::Bypass => return None,
-        };
-        let found = state.entries.get(&id).and_then(|(_, location, bytes)| {
-            if location.block_height > readable_through
-                || history_bounds.intentionally_excludes(location.block_height)
-            {
-                return None;
-            }
-            Some((*location, Arc::clone(bytes)))
-        });
-        drop(state);
-        found
-    }
-
-    fn insert(
-        &self,
-        id: TransactionId,
-        location: TransactionLocation,
-        bytes: Arc<[u8]>,
-        lineage: (&ChainEpoch, CanonicalHistoryBounds),
-    ) {
-        let (epoch, history_bounds) = lineage;
-        let height = location.block_height;
-        let entry_bytes = bytes
-            .len()
-            .saturating_add(SETTLED_TRANSACTION_CACHE_ENTRY_OVERHEAD);
-        if self.capacity == 0
-            || bytes.is_empty()
-            || entry_bytes > self.capacity
-            || height > epoch.settled_tip_height
-            || history_bounds.intentionally_excludes(height)
-        {
-            return;
-        }
-        let mut state = self.state.lock();
-        if state.reconcile_lineage(epoch, history_bounds) != LineageDisposition::Current {
-            return;
-        }
-        if let Some((old_bytes, _, _)) = state.entries.pop(&id) {
-            state.bytes = state.bytes.saturating_sub(old_bytes);
-        }
-        let max_entries = state.max_entries.get();
-        while state.entries.len() >= max_entries
-            || state.bytes.saturating_add(entry_bytes) > self.capacity
-        {
-            let Some((_, (evicted_bytes, _, _))) = state.entries.pop_lru() else {
-                break;
-            };
-            state.bytes = state.bytes.saturating_sub(evicted_bytes);
-        }
-        state.bytes = state.bytes.saturating_add(entry_bytes);
-        let _ = state.entries.put(id, (entry_bytes, location, bytes));
-    }
 }
 
 /// How often light-wallet serving asks its node whether it answers
@@ -285,15 +152,16 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
         let settled_transactions = SettledTransactionCache::new(
             usize::try_from(reads.config().transaction_cache_bytes()).unwrap_or(usize::MAX),
         );
-        Self::new(NodeBackedLightWallet {
+        let mut adapter = Self::new(NodeBackedLightWallet {
             slot,
             query,
             reads,
-            settled_transactions,
             fees: FeeReads::default(),
             node,
             node_serves_post_quantum: Arc::default(),
-        })
+        });
+        adapter.settled_transactions = settled_transactions;
+        adapter
     }
 
     /// Asks the node at once, and then every `interval`, whether it answers
@@ -417,6 +285,16 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
         if !reader.raw_blob_retention().retains_transaction_blobs() {
             return self.forwarded_transaction(reader, id, deadline).await;
         }
+        let epoch = reader.chain_epoch();
+        let history_bounds = reader.history_bounds();
+        if let Some((location, bytes)) = self.settled_transactions.get(id, &epoch, history_bounds) {
+            return Ok(Some(CanonicalTransactionRead::Found(
+                lightwalletd::RawTransaction {
+                    height: u64::from(location.block_height.value()),
+                    data: bytes.to_vec(),
+                },
+            )));
+        }
         let Ok(lookup) = timeout_at(deadline, reader.mined_transaction(id)).await else {
             return Ok(None);
         };
@@ -428,6 +306,14 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
                         key: ArtifactKey::TransactionId(id),
                     })
                 })?;
+                if mined.location.block_height <= epoch.settled_tip_height {
+                    self.settled_transactions.insert(
+                        id,
+                        mined.location,
+                        Arc::from(blob.raw_transaction_bytes.as_slice()),
+                        (&epoch, history_bounds),
+                    );
+                }
                 return Ok(Some(CanonicalTransactionRead::Found(
                     lightwalletd::RawTransaction {
                         height: u64::from(mined.location.block_height.value()),
@@ -436,7 +322,7 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
                 )));
             }
             Ok(None) => CanonicalTransactionMiss::NotInChain {
-                at_epoch_id: reader.chain_epoch().id,
+                at_epoch_id: epoch.id,
             },
             Err(error @ StorageReadError::CanonicalHistoryUnavailable { .. }) => {
                 CanonicalTransactionMiss::BelowHistoryFloor(storage_status(error))
@@ -456,11 +342,7 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
         let view = served_view(&reader)?;
         let epoch = reader.chain_epoch();
         let history_bounds = reader.history_bounds();
-        if let Some((location, bytes)) =
-            self.query_api
-                .settled_transactions
-                .get(id, &epoch, history_bounds)
-        {
+        if let Some((location, bytes)) = self.settled_transactions.get(id, &epoch, history_bounds) {
             metrics::counter!(
                 "zinder_forwarded_transaction_cache_lookups_total",
                 "outcome" => "hit"
@@ -516,7 +398,7 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
                 .map_err(|_| {
                     super::forwarded_read_status(&QueryError::TransactionBodyReadTimedOut)
                 })??;
-                self.query_api.settled_transactions.insert(
+                self.settled_transactions.insert(
                     id,
                     mined.location,
                     Arc::clone(&bytes),
@@ -805,6 +687,7 @@ impl NodeBackedLightWallet {
         &self,
         reader: Arc<ServedCanonicalReader>,
         filter: lightwalletd::TransparentAddressBlockFilter,
+        settled_transactions: SettledTransactionCache,
     ) -> Result<GrpcStream<lightwalletd::RawTransaction>, Status> {
         let epoch = reader.chain_epoch();
         let receiver = parse_compat_receivable_address(&filter.address, epoch.network)?;
@@ -861,7 +744,7 @@ impl NodeBackedLightWallet {
                 query: self.query.clone(),
                 reads: self.reads.clone(),
                 slot: self.slot.clone(),
-                settled_transactions: self.settled_transactions.clone(),
+                settled_transactions,
                 lookup,
                 pending: vec![range],
                 served: view.tip,
@@ -1872,7 +1755,13 @@ impl CompatBackend for NodeBackedLightWallet {
         filter: lightwalletd::TransparentAddressBlockFilter,
     ) -> Result<GrpcStream<lightwalletd::RawTransaction>, Status> {
         let backend = &adapter.query_api;
-        backend.history(backend.slot.capture(), filter).await
+        backend
+            .history(
+                backend.slot.capture(),
+                filter,
+                adapter.settled_transactions.clone(),
+            )
+            .await
     }
 
     async fn transparent_balance(
@@ -2238,6 +2127,7 @@ mod tests {
                             pool_types: Vec::new(),
                         }),
                     },
+                    refresh.adapter.settled_transactions.clone(),
                 )
                 .await
                 .err()
@@ -2645,67 +2535,5 @@ mod tests {
             .parse::<i32>()?;
         assert!((500..=1500).contains(&delay_ms));
         Ok(())
-    }
-
-    #[test]
-    fn settled_transaction_cache_advances_monotonically_and_evicts_lru_with_overhead() {
-        let make_epoch = |id: u64, settled_height: u32, settled_hash_byte: u8| ChainEpoch {
-            id: zinder_core::ChainEpochId::new(id),
-            network: zinder_core::Network::ZcashRegtest,
-            visible_tip_height: BlockHeight::new(settled_height + 5),
-            visible_tip_hash: zinder_core::BlockHash::from_bytes(
-                [settled_hash_byte.wrapping_add(1); 32],
-            ),
-            settled_tip_height: BlockHeight::new(settled_height),
-            settled_tip_hash: zinder_core::BlockHash::from_bytes([settled_hash_byte; 32]),
-            artifact_schema_version: zinder_core::ArtifactSchemaVersion::new(1),
-            tip_metadata: zinder_core::ChainTipMetadata::empty(),
-            created_at: zinder_core::UnixTimestampMillis::new(0),
-        };
-        let bounds = CanonicalHistoryBounds::complete();
-        let payload = |byte: u8| Arc::<[u8]>::from(vec![byte; 32]);
-        let location = |height: u32, byte: u8| TransactionLocation {
-            transaction_id: TransactionId::from_bytes([byte; 32]),
-            block_height: BlockHeight::new(height),
-            block_hash: zinder_core::BlockHash::from_bytes([byte; 32]),
-            tx_index_in_block: 0,
-            serialized_bytes_sha256: None,
-        };
-
-        let entry_cost = 32_usize.saturating_add(SETTLED_TRANSACTION_CACHE_ENTRY_OVERHEAD);
-        let cache = SettledTransactionCache::with_limits(
-            NonZeroUsize::MIN.saturating_add(1),
-            entry_cost * 2,
-        );
-
-        let epoch_old = make_epoch(1, 10, 0x10);
-        let epoch_new = make_epoch(2, 20, 0x20);
-        let epoch_next = make_epoch(3, 25, 0x25);
-        let epoch_reorg = make_epoch(4, 25, 0x99);
-
-        let tx_a = TransactionId::from_bytes([1; 32]);
-        let tx_b = TransactionId::from_bytes([2; 32]);
-        let tx_c = TransactionId::from_bytes([3; 32]);
-        let tx_stale = TransactionId::from_bytes([4; 32]);
-
-        cache.insert(tx_a, location(10, 1), payload(1), (&epoch_new, bounds));
-        cache.insert(tx_b, location(20, 2), payload(2), (&epoch_new, bounds));
-
-        // Concurrent stale reader reads below min(settled_tip) without wiping
-        // or regressing the cache, and its inserts are skipped.
-        assert!(cache.get(tx_a, &epoch_old, bounds).is_some());
-        assert!(cache.get(tx_b, &epoch_old, bounds).is_none());
-        cache.insert(tx_stale, location(5, 4), payload(4), (&epoch_old, bounds));
-        assert!(cache.get(tx_stale, &epoch_new, bounds).is_none());
-        assert!(cache.get(tx_b, &epoch_new, bounds).is_some());
-
-        // Forward advance preserves entries and LRU evicts tx_a (tx_b was promoted).
-        cache.insert(tx_c, location(25, 3), payload(3), (&epoch_next, bounds));
-        assert!(cache.get(tx_a, &epoch_next, bounds).is_none());
-        assert!(cache.get(tx_b, &epoch_next, bounds).is_some());
-        assert!(cache.get(tx_c, &epoch_next, bounds).is_some());
-
-        // Reorg at epoch.id >= last_epoch_id invalidates the cache.
-        assert!(cache.get(tx_b, &epoch_reorg, bounds).is_none());
     }
 }

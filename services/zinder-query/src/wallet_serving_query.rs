@@ -1393,6 +1393,48 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
         .await
     }
 
+    async fn read_served_tip_snapshot<Extra>(
+        slot: &WalletServingPairSlot,
+        extra: impl FnOnce(&WalletServingReadPair) -> Extra + Send,
+    ) -> Result<(ServedTipSnapshot, Extra), QueryError>
+    where
+        Extra: Default + Send,
+    {
+        serving_read::record("visible_tip_block", None, async {
+            if let Some(answer) = slot.with_ephemeral(|pair| {
+                (!pair.has_missing_table_file())
+                    .then(|| pair.cached_tip_block_time())
+                    .flatten()
+                    .map(|block_time_unix_seconds| {
+                        (
+                            ServedTipSnapshot {
+                                chain_epoch: pair.chain_epoch(),
+                                block_time_unix_seconds,
+                            },
+                            extra(pair),
+                        )
+                    })
+            }) {
+                return Ok(answer);
+            }
+            let pair = slot.capture_ephemeral();
+            serving_read::read_ephemeral_pair(slot, pair, |pair| async move {
+                Self::confirm_cached_epoch(&pair, None).await?;
+                Ok((
+                    ServedTipSnapshot {
+                        chain_epoch: pair.chain_epoch(),
+                        block_time_unix_seconds: pair.visible_tip_block_time().await?,
+                    },
+                    // The header read may have overlapped a pair refresh, so
+                    // callers resolve post-read metadata from the current pair.
+                    Extra::default(),
+                ))
+            })
+            .await
+        })
+        .await
+    }
+
     /// Confirms that `pair` still serves its epoch before a read answers
     /// from what the pair cached rather than from storage.
     ///
@@ -1737,27 +1779,19 @@ where
     }
 
     async fn served_tip_snapshot(&self) -> Result<ServedTipSnapshot, QueryError> {
-        serving_read::record("visible_tip_block", None, async {
-            if let Some(snapshot) = self.serving_pair_slot.with_ephemeral(|pair| {
-                (!pair.has_missing_table_file())
-                    .then(|| pair.cached_tip_block_time())
-                    .flatten()
-                    .map(|block_time_unix_seconds| ServedTipSnapshot {
-                        chain_epoch: pair.chain_epoch(),
-                        block_time_unix_seconds,
-                    })
-            }) {
-                return Ok(snapshot);
-            }
-            let pair = self.serving_pair_slot.capture_ephemeral();
-            serving_read::read_ephemeral_pair(&self.serving_pair_slot, pair, |pair| async move {
-                Self::confirm_cached_epoch(&pair, None).await?;
-                Ok(ServedTipSnapshot {
-                    chain_epoch: pair.chain_epoch(),
-                    block_time_unix_seconds: pair.visible_tip_block_time().await?,
-                })
-            })
+        Self::read_served_tip_snapshot(&self.serving_pair_slot, |_| ())
             .await
+            .map(|(s, ())| s)
+    }
+
+    async fn served_tip_and_network_upgrades(
+        &self,
+    ) -> Result<(ServedTipSnapshot, Option<ServedNetworkUpgrades>), QueryError> {
+        Self::read_served_tip_snapshot(&self.serving_pair_slot, |pair| {
+            Some(ServedNetworkUpgrades {
+                activations: pair.network_upgrade_activations().clone(),
+                serves_post_quantum_addresses: pair.serves_post_quantum_addresses(),
+            })
         })
         .await
     }
@@ -2049,6 +2083,32 @@ where
             .await
         })
         .await
+    }
+
+    fn try_read_cached_encoded_compact_block_range(
+        &self,
+        request: EncodedCompactBlockRangeRequest,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Option<EncodedCompactBlockRangeRead> {
+        if request.range.start > request.range.end {
+            return None;
+        }
+        self.serving_pair_slot.with_ephemeral(|pair| {
+            if pair.has_missing_table_file() {
+                return None;
+            }
+            let chain_epoch = pair.chain_epoch();
+            if at_epoch_id.is_some_and(|id| id != chain_epoch.id)
+                || chain_epoch.visible_tip_height < request.range.end
+            {
+                return None;
+            }
+            let range = pair
+                .canonical()
+                .try_read_cached_encoded_compact_block_range(request)?
+                .ok()?;
+            Some(EncodedCompactBlockRangeRead::Read { chain_epoch, range })
+        })
     }
 
     async fn encoded_compact_block_range_up_to(

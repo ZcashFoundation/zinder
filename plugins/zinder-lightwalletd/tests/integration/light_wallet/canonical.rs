@@ -2964,3 +2964,151 @@ fn warm_settled_taddress_txids_reuses_locations_without_blocking_pool() -> Resul
             warm_and_verify_inline_taddress_txids(&adapter, &settled_bytes).await
         })
 }
+
+async fn assert_warm_settled_get_transaction_inline<Backend>(
+    adapter: &LightwalletdGrpcAdapter<Backend>,
+    settled_tx_id: TransactionId,
+    settled_height: BlockHeight,
+    settled_bytes: &[u8],
+    unsettled_tx_id: TransactionId,
+) -> Result<()>
+where
+    LightwalletdGrpcAdapter<Backend>: lightwalletd::compact_tx_streamer_server::CompactTxStreamer,
+{
+    let tx_req = |id: TransactionId| {
+        Request::new(lightwalletd::TxFilter {
+            hash: zinder_core::wire::encode_internal_transaction_id(id).to_vec(),
+            ..Default::default()
+        })
+    };
+
+    let warm = adapter
+        .get_transaction(tx_req(settled_tx_id))
+        .await?
+        .into_inner();
+    assert_eq!(warm.height, u64::from(settled_height.value()));
+    assert_eq!(warm.data, settled_bytes);
+
+    // Also request the unsettled transaction to prove it is never cached.
+    let _unsettled = adapter
+        .get_transaction(tx_req(unsettled_tx_id))
+        .await?
+        .into_inner();
+
+    // Occupy the sole blocking thread: warm settled hits must return inline.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let blocking_slot = tokio::task::spawn_blocking(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.blocking_recv();
+    });
+    entered_rx.await?;
+
+    let hot = tokio::time::timeout(
+        Duration::from_secs(2),
+        adapter.get_transaction(tx_req(settled_tx_id)),
+    )
+    .await
+    .map_err(|_| eyre!("warm settled GetTransaction stalled on blocking pool"))??
+    .into_inner();
+    assert_eq!(hot, warm);
+
+    // Unsettled transactions must still validate against storage (blocking pool).
+    let unsettled_blocked = tokio::time::timeout(
+        Duration::from_millis(100),
+        adapter.get_transaction(tx_req(unsettled_tx_id)),
+    )
+    .await;
+    assert!(
+        unsettled_blocked.is_err(),
+        "unsettled GetTransaction unexpectedly hit the settled cache"
+    );
+
+    release_tx
+        .send(())
+        .map_err(|()| eyre!("blocking pool gate closed early"))?;
+    blocking_slot.await?;
+    Ok(())
+}
+
+#[test]
+fn warm_settled_get_transaction_completes_without_blocking_pool_for_both_presets() -> Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(async {
+            let mut chain = ChainFixture::new(Network::ZcashRegtest)
+                .with_raw_blob_retention(RawBlobRetention::All)
+                .extend_blocks(4);
+            let block_one = chain.blocks()[0].clone();
+            let block_two = chain.blocks()[1].clone();
+            let block_four = chain.blocks()[3].clone();
+            let settled_tx_id = TransactionId::from_bytes([0x71; 32]);
+            let settled_bytes = b"settled-tx-body-parity".to_vec();
+            let unsettled_tx_id = TransactionId::from_bytes([0x72; 32]);
+            let unsettled_bytes = b"unsettled-tx-body-parity".to_vec();
+            chain = chain
+                .with_transaction_rows(FixtureTransactionRows::coinbase(
+                    settled_tx_id,
+                    block_one.height,
+                    block_one.hash,
+                    settled_bytes.clone(),
+                ))
+                .with_transaction_rows(FixtureTransactionRows::coinbase(
+                    unsettled_tx_id,
+                    block_four.height,
+                    block_four.hash,
+                    unsettled_bytes,
+                ));
+            let activations = sample_regtest_upgrade_activations();
+            let writer = zinder_testkit::CanonicalWriterFixture::publish(
+                &zinder_testkit::CanonicalBaseline::new(&chain).with_settled_tip(block_two.height),
+                &activations,
+            )?;
+            let mut store = writer.into_serving_store_fixture()?;
+            let (mut canonical, wallet) = store.take_readers()?;
+            canonical.try_catch_up()?;
+            let canonical_reader = Arc::new(RocksDbCanonicalReader::new(canonical)?);
+            let wallet_reader = Arc::new(zinder_query::RocksDbWalletReader::new(wallet));
+            let pair = Arc::new(zinder_query::WalletServingReadPair::new(
+                canonical_reader.clone(),
+                wallet_reader,
+            )?);
+            let query = zinder_query::WalletServingQuery::from_serving_pair_slot(
+                zinder_query::WalletServingPairSlot::new(pair),
+            );
+            let wallet_adapter = LightwalletdGrpcAdapter::new(query);
+            assert_warm_settled_get_transaction_inline(
+                &wallet_adapter,
+                settled_tx_id,
+                block_one.height,
+                &settled_bytes,
+                unsettled_tx_id,
+            )
+            .await?;
+
+            let node = JsonRpcTestServer::start([])?;
+            let source = ZebraJsonRpcSource::new(
+                Network::ZcashRegtest,
+                node.url(),
+                NodeAuth::None,
+                Duration::from_secs(2),
+            )?;
+            let light_wallet_adapter = LightwalletdGrpcAdapter::for_light_wallet(
+                zinder_lightwalletd::CanonicalReaderSlot::new(canonical_reader),
+                source,
+                zinder_query::DEFAULT_TREE_STATE_REPLAY_WAIT,
+                zinder_query::DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
+                zinder_query::ForwardedReadLimit::default(),
+            );
+            assert_warm_settled_get_transaction_inline(
+                &light_wallet_adapter,
+                settled_tx_id,
+                block_one.height,
+                &settled_bytes,
+                unsettled_tx_id,
+            )
+            .await
+        })
+}

@@ -1449,3 +1449,61 @@ fn warm_live_tail_range_completes_without_blocking_pool_hops() -> eyre::Result<(
             Ok(())
         })
 }
+
+#[test]
+fn wallet_warm_live_tail_range_completes_without_blocking_pool_hops() -> eyre::Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(async {
+            let chain = ChainFixture::new(NETWORK)
+                .with_raw_blob_retention(RawBlobRetention::None)
+                .extend_blocks(12);
+            let schedule = sample_regtest_upgrade_activations();
+            let writer = CanonicalWriterFixture::publish(
+                &CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(6)),
+                &schedule,
+            )?;
+            let fixture = ReaderFixture::new(writer.into_serving_store_fixture()?)?;
+            let adapter = LightwalletdGrpcAdapter::new(fixture.query);
+            let mut endpoint =
+                Endpoint::start(Server::builder().add_service(adapter.into_server())).await?;
+
+            // Warm the live-tail cache for blocks 1..=12 (no sealed segment yet).
+            let warm = drain_slowly(
+                endpoint
+                    .client
+                    .get_block_range(block_range_request(1, 12))
+                    .await?
+                    .into_inner(),
+            )
+            .await;
+            assert!(warm.ending.is_none());
+            assert_one_linked_chain(&warm.blocks, 1, 12);
+
+            // Occupy the only blocking thread; a warm live-tail hit must finish inline.
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            });
+            entered_rx.await?;
+            let hot = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                let stream = endpoint
+                    .client
+                    .get_block_range(block_range_request(1, 12))
+                    .await?
+                    .into_inner();
+                Ok::<_, tonic::Status>(drain_slowly(stream).await)
+            })
+            .await
+            .map_err(|_| eyre!("wallet warm live-tail GetBlockRange stalled on blocking pool"))??;
+            let _ = release_tx.send(());
+            blocker.await?;
+            assert!(hot.ending.is_none());
+            assert_eq!(hot.blocks, warm.blocks);
+            Ok(())
+        })
+}

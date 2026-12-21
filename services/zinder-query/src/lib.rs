@@ -330,6 +330,18 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         })
     }
 
+    /// Reads the visible tip, its block time, and the current serving pair's
+    /// network-upgrade metadata from one pair when available.
+    ///
+    /// The caller must not read again by the returned epoch. The default
+    /// delegates to [`Self::served_tip_snapshot`] and returns `None` for the
+    /// network-upgrade metadata.
+    async fn served_tip_and_network_upgrades(
+        &self,
+    ) -> Result<(ServedTipSnapshot, Option<ServedNetworkUpgrades>), QueryError> {
+        Ok((self.served_tip_snapshot().await?, None))
+    }
+
     /// Reads the block at the chain epoch's settled finality watermark.
     /// Mirrors `visible_tip_block` but resolves to
     /// `chain_epoch.settled_tip_height` rather than `chain_epoch.visible_tip_height`.
@@ -477,6 +489,21 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         self.compact_blocks_in_range_up_to(block_range, order, max_bytes, None)
             .await
             .map(CompactBlockRangeRead::Read)
+    }
+
+    /// Synchronously serves `request` from an in-memory live-tail frame cache
+    /// without blocking I/O when the entire bounded chunk hits the cache.
+    ///
+    /// When `at_epoch_id` is `Some(id)`, the read answers only if that epoch
+    /// is currently served without pinning it. Returns `None` on any miss,
+    /// when the range exceeds the served epoch's visible tip, or when the
+    /// implementation has no synchronous in-memory cache.
+    fn try_read_cached_encoded_compact_block_range(
+        &self,
+        _request: EncodedCompactBlockRangeRequest,
+        _at_epoch_id: Option<ChainEpochId>,
+    ) -> Option<EncodedCompactBlockRangeRead> {
+        None
     }
 
     /// Reads pre-encoded lightwalletd compact-block wire payloads or batched frames
