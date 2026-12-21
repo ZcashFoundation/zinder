@@ -1,0 +1,7 @@
+kind: added
+body: 'PostgreSQL ingest and supervised zinder index deployments now support active-passive standby writer failover. When another active owner holds canonical_writer_fence, a starting standby zinder-ingest waits with exponential backoff while reporting syncing readiness, then promotes automatically once the active lease expires (30 seconds by default). The verified canonical writer also takes over mempool_writer_state by incrementing writer_term, preventing a stale mempool heartbeat from blocking failover.'
+time: 2026-12-21T05:18:04Z
+custom:
+    Bump: minor
+    PR: "1518"
+    Upgrade: compatible
