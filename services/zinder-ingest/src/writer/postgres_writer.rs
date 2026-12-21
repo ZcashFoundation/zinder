@@ -210,17 +210,21 @@ pub(crate) struct PostgresRunParams<'a> {
     pub(crate) verification: (HistoricalWorkGate, CanonicalStoreDamageSignal),
 }
 
+const INITIAL_FENCE_WAIT_BACKOFF: Duration = Duration::from_millis(100);
+const MAX_FENCE_WAIT_BACKOFF: Duration = Duration::from_secs(1);
+
 pub(crate) async fn run_postgres_ingest(
     mut params: PostgresRunParams<'_>,
 ) -> (Result<(), CanonicalWriterError>, Option<JoinHandle<()>>) {
-    let pg_writer_cfg = match resolve_postgres_writer_config(params.command_config) {
-        Ok(cfg) if params.writer_config.light_client_proofs => {
-            cfg.with_light_client_proofs(&params.activations)
+    let (pg_writer_cfg, owner_id) = match resolve_postgres_writer_config(params.command_config) {
+        Ok((cfg, owner_id)) if params.writer_config.light_client_proofs => {
+            (cfg.with_light_client_proofs(&params.activations), owner_id)
         }
-        Ok(cfg) => cfg,
+        Ok(pair) => pair,
         Err(error) => return (Err(error), None),
     };
     let mut monitor_handle = None;
+    let mut fence_wait = CanonicalFenceWait::default();
     let outcome = loop {
         let admission = admit_or_construct_postgres_writer(
             params.nodes,
@@ -232,6 +236,7 @@ pub(crate) async fn run_postgres_ingest(
         .await;
         let error = match admission {
             Ok(mut writer) => {
+                fence_wait = CanonicalFenceWait::default();
                 if let Some(monitor) = params.endpoint_monitor.take() {
                     monitor_handle = Some(spawn_node_endpoint_monitor(
                         monitor,
@@ -250,6 +255,15 @@ pub(crate) async fn run_postgres_ingest(
                 }
             }
             Err(CanonicalWriterError::Cancelled) => break Ok(()),
+            Err(error) if canonical_fence_is_held(&error) => {
+                if !fence_wait
+                    .pause(&owner_id, params.readiness, params.cancel)
+                    .await
+                {
+                    break Ok(());
+                }
+                continue;
+            }
             Err(error) if admission_can_retry(&error) => error,
             Err(error) => break Err(error),
         };
@@ -263,6 +277,62 @@ pub(crate) async fn run_postgres_ingest(
         }
     };
     (outcome, monitor_handle)
+}
+
+fn canonical_fence_is_held(error: &CanonicalWriterError) -> bool {
+    matches!(
+        error,
+        CanonicalWriterError::PostgresStore(source) if source.is_active_canonical_fence_held()
+    )
+}
+
+struct CanonicalFenceWait {
+    delay: Duration,
+    logged: bool,
+}
+
+impl Default for CanonicalFenceWait {
+    fn default() -> Self {
+        Self {
+            delay: INITIAL_FENCE_WAIT_BACKOFF,
+            logged: false,
+        }
+    }
+}
+
+impl CanonicalFenceWait {
+    async fn pause(
+        &mut self,
+        owner_id: &str,
+        readiness: &ComposedReadiness,
+        cancel: &CancellationToken,
+    ) -> bool {
+        if self.logged {
+            tracing::debug!(
+                target: "zinder::ingest",
+                event = "postgres_canonical_fence_held_retrying",
+                owner_id,
+                delay_ms = self.delay.as_millis(),
+                "canonical_writer_fence still held by another active owner; retrying"
+            );
+        } else {
+            tracing::info!(
+                target: "zinder::ingest",
+                event = "postgres_canonical_fence_held_waiting",
+                owner_id,
+                "canonical_writer_fence is held by another active owner; waiting with backoff"
+            );
+            self.logged = true;
+        }
+        readiness.publish_admission(ReadinessState::syncing(None, None, None));
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return false,
+            () = tokio::time::sleep(self.delay) => {}
+        }
+        self.delay = (self.delay * 2).min(MAX_FENCE_WAIT_BACKOFF);
+        true
+    }
 }
 
 fn connection_failed(error: &CanonicalWriterError) -> bool {
@@ -315,13 +385,16 @@ async fn release_postgres_writer(writer: PostgresCanonicalWriter) {
 
 fn resolve_postgres_writer_config(
     command_config: &IngestCommandConfig,
-) -> Result<PostgresWriterConfig, CanonicalWriterError> {
+) -> Result<(PostgresWriterConfig, String), CanonicalWriterError> {
     let (pool_cfg, blob_store) = resolve_postgres_store_settings(command_config)?;
     let owner_id = match &command_config.storage_postgres.writer_id {
         Some(id) => id.clone(),
         None => random_writer_id()?,
     };
-    Ok(PostgresWriterConfig::new(pool_cfg, blob_store, owner_id))
+    Ok((
+        PostgresWriterConfig::new(pool_cfg, blob_store, owner_id.clone()),
+        owner_id,
+    ))
 }
 
 fn random_writer_id() -> Result<String, PostgresStoreError> {

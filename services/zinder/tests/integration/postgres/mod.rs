@@ -5,6 +5,8 @@
 //! store.
 
 mod migrate;
+#[cfg(unix)]
+mod standby;
 
 use std::{
     collections::BTreeSet,
