@@ -2413,8 +2413,11 @@ const POSTGRES_DOCS: &[EnvVarDoc] = &[
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Stable slot name for one writer across restarts. A new process with the same \
-                      name takes over immediately. Omit for a random ID per process. Use a nonempty \
-                      name without control characters or surrounding whitespace.",
+                      name takes over immediately; a process with a different or random ID waits \
+                      in standby with backoff until the active lease expires (30 s default), \
+                      enabling active-passive writer failover without split-brain commits. Omit \
+                      for a random ID per process. Use a nonempty name without control characters \
+                      or surrounding whitespace.",
     },
     EnvVarDoc {
         name: "ZINDER_STORAGE__POSTGRES__SCHEMA",
