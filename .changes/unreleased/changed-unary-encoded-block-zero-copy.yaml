@@ -1,0 +1,6 @@
+kind: changed
+body: Bypass tonic's 8 KiB encode buffer copy on uncompressed `GetBlock` and `GetBlockNullifiers` calls served through `EncodedUnaryBlocks`, emitting the pre-framed `EncodedBlock` buffer directly and attaching `BoundedChunkRetention` only when its known allocation fits the retention bound. Compressed requests and negotiated compressed responses continue to delegate to `tonic::server::Grpc::unary`.
+time: 2026-12-21T18:55:00Z
+custom:
+    Bump: patch
+    Upgrade: compatible

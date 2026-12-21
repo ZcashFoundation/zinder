@@ -11,11 +11,12 @@ use tonic::codec::{EncodeBody, SingleMessageCompressionOverride};
 use tonic::codegen::tokio_stream::Stream;
 
 use super::{
-    BATCH_BYTES, BlockRange, BoundedChunkRetention, Bytes, COPIED_PIECE_BYTES, CompactBlock,
-    EnabledCompressionEncodings, EncodedBlock, EncodedBlockBatcher, EncodedBlockBody,
+    BATCH_BYTES, BlockId, BlockRange, BoundedChunkRetention, Bytes, COPIED_PIECE_BYTES,
+    CompactBlock, EnabledCompressionEncodings, EncodedBlock, EncodedBlockBatcher, EncodedBlockBody,
     EncodedBlockCodec, EncodedBlockFrame, EncodedBlockFrameStream, EncodedBlockRange,
-    EncodedBlockRangeStream, EncodedFrameBody, FIRST_BATCH_BYTES, Grpc, InvalidEncodedBlock,
-    Request, Response, Status, http, server_streaming,
+    EncodedBlockRangeStream, EncodedFrameBody, EncodedUnaryBlock, EncodedUnaryBlockCodec,
+    EncodedUnaryBlocks, FIRST_BATCH_BYTES, Grpc, InvalidEncodedBlock, Request, Response, Status,
+    UnaryBlockConfig, UnaryBlockMethod, http, server_streaming, unary_block,
 };
 
 /// A message stream that reports `Pending` once wherever the script has `None`.
@@ -919,5 +920,444 @@ fn push_block_emits_due_sliceable_sub_batch_block_zero_copy() -> eyre::Result<()
         grpc_status(&refused).map(|status| status.code()),
         Some(tonic::Code::OutOfRange)
     );
+    Ok(())
+}
+
+struct ScriptedUnaryBlocks {
+    full: Option<EncodedBlock>,
+    nullifiers: Option<EncodedBlock>,
+    error: Option<Status>,
+    response_header: Option<(&'static str, &'static str)>,
+    required_request_header: Option<(&'static str, &'static str)>,
+}
+
+impl ScriptedUnaryBlocks {
+    fn respond(
+        &self,
+        request: &Request<BlockId>,
+        block: Option<&EncodedBlock>,
+    ) -> Result<Response<EncodedBlock>, Status> {
+        if let Some((name, expected)) = self.required_request_header {
+            let actual = request.metadata().get(name).and_then(|v| v.to_str().ok());
+            if actual != Some(expected) {
+                return Err(Status::invalid_argument(format!(
+                    "expected request header {name}={expected}, got {actual:?}"
+                )));
+            }
+        }
+        if let Some(status) = &self.error {
+            return Err(status.clone());
+        }
+        let block = block
+            .cloned()
+            .ok_or_else(|| Status::not_found("missing block"))?;
+        let mut response = Response::new(block);
+        if let Some((name, header_value)) = self.response_header {
+            let header = tonic::metadata::MetadataValue::from_static(header_value);
+            response.metadata_mut().insert(name, header);
+        }
+        Ok(response)
+    }
+}
+
+#[tonic::async_trait]
+impl EncodedUnaryBlocks for ScriptedUnaryBlocks {
+    async fn get_encoded_block(
+        &self,
+        request: Request<BlockId>,
+    ) -> Result<Response<EncodedBlock>, Status> {
+        self.respond(&request, self.full.as_ref())
+    }
+
+    async fn get_encoded_block_nullifiers(
+        &self,
+        request: Request<BlockId>,
+    ) -> Result<Response<EncodedBlock>, Status> {
+        self.respond(&request, self.nullifiers.as_ref())
+    }
+}
+
+fn unary_request(
+    block_id: &BlockId,
+    headers: &[(&str, &str)],
+) -> eyre::Result<http::Request<OneMessage>> {
+    let encoded = block_id.encode_to_vec();
+    let mut message = vec![0];
+    message.extend_from_slice(&u32::try_from(encoded.len())?.to_be_bytes());
+    message.extend_from_slice(&encoded);
+    let mut builder =
+        http::Request::builder().header(http::header::CONTENT_TYPE, "application/grpc");
+    for (name, header_value) in headers {
+        builder = builder.header(*name, *header_value);
+    }
+    Ok(builder.body(OneMessage(Some(message.into())))?)
+}
+
+fn serve_unary(
+    service: &dyn EncodedUnaryBlocks,
+    method: UnaryBlockMethod,
+    request: http::Request<OneMessage>,
+    accept_compression: EnabledCompressionEncodings,
+    config: UnaryBlockConfig,
+) -> eyre::Result<http::Response<tonic::body::Body>> {
+    let mut grpc = Grpc::new(EncodedUnaryBlockCodec)
+        .apply_compression_config(accept_compression, config.send_compression)
+        .apply_max_message_size_config(
+            config.max_decoding_message_size,
+            config.max_encoding_message_size,
+        );
+    let mut call = pin!(unary_block(&mut grpc, service, method, request, config));
+    match call.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(response) => Ok(response),
+        Poll::Pending => Err(eyre!("unary call did not complete")),
+    }
+}
+
+fn default_unary_config() -> UnaryBlockConfig {
+    UnaryBlockConfig {
+        send_compression: EnabledCompressionEncodings::default(),
+        max_decoding_message_size: None,
+        max_encoding_message_size: None,
+    }
+}
+
+#[test]
+fn unary_block_uncompressed_emits_zero_copy_bytes_and_metadata() -> eyre::Result<()> {
+    let full = framed(&payload(12_345, 7))?;
+    let service = ScriptedUnaryBlocks {
+        full: Some(full.clone()),
+        nullifiers: None,
+        error: None,
+        response_header: Some(("x-zinder-test", "ok")),
+        required_request_header: Some(("x-req-trace", "abc123")),
+    };
+
+    // Client advertises gzip while server compression is disabled (#733/#836).
+    let req = unary_request(
+        &BlockId {
+            height: 42,
+            hash: Vec::new(),
+        },
+        &[
+            ("x-req-trace", "abc123"),
+            ("grpc-accept-encoding", "gzip,identity"),
+            ("grpc-encoding", "identity"),
+        ],
+    )?;
+    let response = serve_unary(
+        &service,
+        UnaryBlockMethod::Full,
+        req,
+        EnabledCompressionEncodings::default(),
+        default_unary_config(),
+    )?;
+    assert_eq!(
+        response.headers().get(http::header::CONTENT_TYPE),
+        Some(&tonic::metadata::GRPC_CONTENT_TYPE)
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get("x-zinder-test")
+            .and_then(|v| v.to_str().ok()),
+        Some("ok")
+    );
+    assert!(response.headers().get("grpc-encoding").is_none());
+    assert!(
+        response
+            .extensions()
+            .get::<BoundedChunkRetention>()
+            .is_some()
+    );
+    let sent = drain(response.into_body())?;
+    assert_eq!(sent.frames.len(), 1);
+    assert_eq!(sent.frames[0].as_ptr(), full.as_length_prefixed().as_ptr());
+    assert_eq!(sent.bytes(), full.as_length_prefixed().as_ref());
+    assert_eq!(
+        grpc_status(&sent).map(|status| status.code()),
+        Some(tonic::Code::Ok)
+    );
+    Ok(())
+}
+
+#[test]
+fn unary_block_routes_nullifiers_and_propagates_status_errors() -> eyre::Result<()> {
+    let nullifiers = framed(&payload(1_024, 9))?;
+    let service = ScriptedUnaryBlocks {
+        full: None,
+        nullifiers: Some(nullifiers.clone()),
+        error: None,
+        response_header: None,
+        required_request_header: Some(("x-req-trace", "abc123")),
+    };
+    let req = unary_request(&BlockId::default(), &[("x-req-trace", "abc123")])?;
+    let response = serve_unary(
+        &service,
+        UnaryBlockMethod::Nullifiers,
+        req,
+        EnabledCompressionEncodings::default(),
+        default_unary_config(),
+    )?;
+    let sent = drain(response.into_body())?;
+    assert_eq!(
+        sent.frames[0].as_ptr(),
+        nullifiers.as_length_prefixed().as_ptr()
+    );
+    assert_eq!(sent.bytes(), nullifiers.as_length_prefixed().as_ref());
+    assert_eq!(
+        grpc_status(&sent).map(|status| status.code()),
+        Some(tonic::Code::Ok)
+    );
+
+    let failing = ScriptedUnaryBlocks {
+        full: None,
+        nullifiers: None,
+        error: Some(Status::not_found("block not found")),
+        response_header: None,
+        required_request_header: None,
+    };
+    let response = serve_unary(
+        &failing,
+        UnaryBlockMethod::Full,
+        unary_request(&BlockId::default(), &[])?,
+        EnabledCompressionEncodings::default(),
+        default_unary_config(),
+    )?;
+    assert!(
+        response
+            .extensions()
+            .get::<BoundedChunkRetention>()
+            .is_none()
+    );
+    let status = Status::from_header_map(response.headers())
+        .ok_or_else(|| eyre!("missing error grpc-status header"))?;
+    assert_eq!(status.code(), tonic::Code::NotFound);
+    assert_eq!(status.message(), "block not found");
+    Ok(())
+}
+
+#[test]
+fn unary_block_retention_marker_matches_allocation_bounds() -> eyre::Result<()> {
+    let at_cap = in_allocation(&payload(CAP / 2, 1), CAP)?;
+    let at_twice = in_allocation(&payload(40_000, 2), 2 * (40_000 + EncodedBlock::PREFIX_LEN))?;
+    let over_cap = in_allocation(&payload(CAP / 2, 3), CAP + 1)?;
+    let over_slack = in_allocation(
+        &payload(40_000, 4),
+        2 * (40_000 + EncodedBlock::PREFIX_LEN) + 1,
+    )?;
+    let unknown = EncodedBlock::from_length_prefixed(at_twice.as_length_prefixed().clone())?;
+
+    for (block, expect_marked) in [
+        (at_cap, true),
+        (at_twice, true),
+        (over_cap, false),
+        (over_slack, false),
+        (unknown, false),
+    ] {
+        let service = ScriptedUnaryBlocks {
+            full: Some(block.clone()),
+            nullifiers: None,
+            error: None,
+            response_header: None,
+            required_request_header: None,
+        };
+        let response = serve_unary(
+            &service,
+            UnaryBlockMethod::Full,
+            unary_request(&BlockId::default(), &[])?,
+            EnabledCompressionEncodings::default(),
+            default_unary_config(),
+        )?;
+        assert_eq!(
+            response
+                .extensions()
+                .get::<BoundedChunkRetention>()
+                .is_some(),
+            expect_marked
+        );
+        let sent = drain(response.into_body())?;
+        assert_eq!(sent.frames.len(), 1);
+        assert_eq!(sent.frames[0].as_ptr(), block.as_length_prefixed().as_ptr());
+        assert_eq!(
+            grpc_status(&sent).map(|status| status.code()),
+            Some(tonic::Code::Ok)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn unary_block_enforces_message_size_limits() -> eyre::Result<()> {
+    let limit = 4_096;
+    let at_limit = framed(&payload(limit, 1))?;
+    let over_limit = framed(&payload(limit + 1, 2))?;
+    let encode_cfg = || UnaryBlockConfig {
+        max_encoding_message_size: Some(limit),
+        ..default_unary_config()
+    };
+    let ok_service = ScriptedUnaryBlocks {
+        full: Some(at_limit.clone()),
+        nullifiers: None,
+        error: None,
+        response_header: None,
+        required_request_header: None,
+    };
+    let ok_response = serve_unary(
+        &ok_service,
+        UnaryBlockMethod::Full,
+        unary_request(&BlockId::default(), &[])?,
+        EnabledCompressionEncodings::default(),
+        encode_cfg(),
+    )?;
+    assert!(
+        ok_response
+            .extensions()
+            .get::<BoundedChunkRetention>()
+            .is_some()
+    );
+    let ok_sent = drain(ok_response.into_body())?;
+    assert_eq!(ok_sent.bytes(), at_limit.as_length_prefixed().as_ref());
+    assert_eq!(
+        grpc_status(&ok_sent).map(|status| status.code()),
+        Some(tonic::Code::Ok)
+    );
+
+    let big_service = ScriptedUnaryBlocks {
+        full: Some(over_limit),
+        ..ScriptedUnaryBlocks {
+            full: None,
+            nullifiers: None,
+            error: None,
+            response_header: None,
+            required_request_header: None,
+        }
+    };
+    let refused = serve_unary(
+        &big_service,
+        UnaryBlockMethod::Full,
+        unary_request(&BlockId::default(), &[])?,
+        EnabledCompressionEncodings::default(),
+        encode_cfg(),
+    )?;
+    assert!(
+        refused
+            .extensions()
+            .get::<BoundedChunkRetention>()
+            .is_none()
+    );
+    let refused_sent = drain(refused.into_body())?;
+    assert_eq!(refused_sent.frames, Vec::<Bytes>::new());
+    assert_eq!(
+        grpc_status(&refused_sent).map(|status| status.code()),
+        Some(tonic::Code::OutOfRange)
+    );
+    Ok(())
+}
+
+#[test]
+fn unary_block_enforces_decoding_message_size_limit() -> eyre::Result<()> {
+    let service = ScriptedUnaryBlocks {
+        full: Some(framed(&payload(32, 1))?),
+        nullifiers: None,
+        error: None,
+        response_header: None,
+        required_request_header: None,
+    };
+    let large_request = unary_request(
+        &BlockId {
+            height: 1,
+            hash: vec![0xAB; 64],
+        },
+        &[],
+    )?;
+    let decode_refused = serve_unary(
+        &service,
+        UnaryBlockMethod::Full,
+        large_request,
+        EnabledCompressionEncodings::default(),
+        UnaryBlockConfig {
+            max_decoding_message_size: Some(16),
+            ..default_unary_config()
+        },
+    )?;
+    let status = Status::from_header_map(decode_refused.headers())
+        .ok_or_else(|| eyre!("missing decode error grpc-status header"))?;
+    assert_eq!(status.code(), tonic::Code::OutOfRange);
+    Ok(())
+}
+
+#[test]
+fn unary_block_delegates_gzip_negotiation_and_request_compression() -> eyre::Result<()> {
+    let block = framed(&payload(8_192, 5))?;
+    let service = ScriptedUnaryBlocks {
+        full: Some(block),
+        nullifiers: None,
+        error: None,
+        response_header: None,
+        required_request_header: None,
+    };
+    let mut gzip = EnabledCompressionEncodings::default();
+    gzip.enable(tonic::codec::CompressionEncoding::Gzip);
+
+    let req = unary_request(&BlockId::default(), &[("grpc-accept-encoding", "gzip")])?;
+    let actual = serve_unary(
+        &service,
+        UnaryBlockMethod::Full,
+        req,
+        EnabledCompressionEncodings::default(),
+        UnaryBlockConfig {
+            send_compression: gzip,
+            ..default_unary_config()
+        },
+    )?;
+    let mut grpc = Grpc::new(EncodedUnaryBlockCodec)
+        .apply_compression_config(EnabledCompressionEncodings::default(), gzip);
+    let mut expected_call = pin!(grpc.unary(
+        EncodedUnaryBlock(&service, UnaryBlockMethod::Full),
+        unary_request(&BlockId::default(), &[("grpc-accept-encoding", "gzip")])?,
+    ));
+    let Poll::Ready(expected) = expected_call
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    else {
+        return Err(eyre!("tonic unary call did not complete"));
+    };
+
+    assert_eq!(
+        actual
+            .headers()
+            .get("grpc-encoding")
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    assert!(actual.extensions().get::<BoundedChunkRetention>().is_none());
+    let actual_sent = drain(actual.into_body())?;
+    let expected_sent = drain(expected.into_body())?;
+    assert_eq!(actual_sent.bytes(), expected_sent.bytes());
+    assert_eq!(actual_sent.bytes().first(), Some(&1));
+    assert_eq!(actual_sent.bytes().get(5..7), Some(&[0x1f, 0x8b][..]));
+    assert_eq!(
+        grpc_status(&actual_sent).map(|status| status.code()),
+        Some(tonic::Code::Ok)
+    );
+
+    // Unsupported request compression delegates to `grpc.unary`.
+    let req = unary_request(&BlockId::default(), &[("grpc-encoding", "gzip")])?;
+    let response = serve_unary(
+        &service,
+        UnaryBlockMethod::Full,
+        req,
+        EnabledCompressionEncodings::default(),
+        default_unary_config(),
+    )?;
+    assert!(
+        response
+            .extensions()
+            .get::<BoundedChunkRetention>()
+            .is_none()
+    );
+    let status = Status::from_header_map(response.headers())
+        .ok_or_else(|| eyre!("missing unimplemented grpc-status header"))?;
+    assert_eq!(status.code(), tonic::Code::Unimplemented);
     Ok(())
 }

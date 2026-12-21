@@ -1847,7 +1847,7 @@ pub mod compact_tx_streamer_server {
                                     max_decoding_message_size,
                                     max_encoding_message_size,
                                 );
-                            return Ok(grpc.unary(crate::encoded_block_range::EncodedUnaryBlock(encoded, crate::encoded_block_range::UnaryBlockMethod::Full), req).await);
+                            return Ok(crate::encoded_block_range::unary_block(&mut grpc, encoded, crate::encoded_block_range::UnaryBlockMethod::Full, req, crate::encoded_block_range::UnaryBlockConfig { send_compression: send_compression_encodings, max_decoding_message_size, max_encoding_message_size }).await);
                         }
                         let method = GetBlockSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
@@ -1909,7 +1909,7 @@ pub mod compact_tx_streamer_server {
                                     max_decoding_message_size,
                                     max_encoding_message_size,
                                 );
-                            return Ok(grpc.unary(crate::encoded_block_range::EncodedUnaryBlock(encoded, crate::encoded_block_range::UnaryBlockMethod::Nullifiers), req).await);
+                            return Ok(crate::encoded_block_range::unary_block(&mut grpc, encoded, crate::encoded_block_range::UnaryBlockMethod::Nullifiers, req, crate::encoded_block_range::UnaryBlockConfig { send_compression: send_compression_encodings, max_decoding_message_size, max_encoding_message_size }).await);
                         }
                         let method = GetBlockNullifiersSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();

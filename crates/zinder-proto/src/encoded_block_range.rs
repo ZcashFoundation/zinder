@@ -472,6 +472,177 @@ where
     finish_encoded_body(response, taken, max_message_size)
 }
 
+/// Per-call configuration passed from the generated unary block handler.
+#[cfg(feature = "grpc")]
+pub(crate) struct UnaryBlockConfig {
+    pub(crate) send_compression: EnabledCompressionEncodings,
+    pub(crate) max_decoding_message_size: Option<usize>,
+    pub(crate) max_encoding_message_size: Option<usize>,
+}
+
+/// Handles one `GetBlock` or `GetBlockNullifiers` call for the generated server.
+///
+/// When neither request nor response compression is negotiated, the request is
+/// decoded directly and the pre-framed [`EncodedBlock`] buffer is emitted
+/// without tonic's encode buffer copy. [`BoundedChunkRetention`] is attached
+/// only when the buffer's known allocation satisfies the retention bound.
+/// Otherwise the call delegates to `grpc.unary`.
+#[cfg(feature = "grpc")]
+pub(crate) async fn unary_block<B>(
+    grpc: &mut Grpc<EncodedUnaryBlockCodec>,
+    service: &dyn EncodedUnaryBlocks,
+    method: UnaryBlockMethod,
+    request: http::Request<B>,
+    config: UnaryBlockConfig,
+) -> http::Response<Body>
+where
+    B: http_body::Body + Send + 'static,
+    B::Error: Into<StdError> + Send,
+{
+    if has_request_compression(request.headers())
+        || negotiates_compression(request.headers(), config.send_compression)
+    {
+        return grpc
+            .unary(EncodedUnaryBlock(service, method), request)
+            .await;
+    }
+    let request = match decode_unary_block_id(request, config.max_decoding_message_size).await {
+        Ok(request) => request,
+        Err(status) => return status.into_http(),
+    };
+    let response = match method {
+        UnaryBlockMethod::Full => service.get_encoded_block(request).await,
+        UnaryBlockMethod::Nullifiers => service.get_encoded_block_nullifiers(request).await,
+    };
+    let response = match response {
+        Ok(response) => response,
+        Err(status) => return status.into_http(),
+    };
+    finish_unary_encoded_body(response, config.max_encoding_message_size)
+}
+
+/// Decodes a single uncompressed `BlockId` request, matching tonic's unary
+/// message count checks without merging HTTP request trailers into metadata.
+#[cfg(feature = "grpc")]
+async fn decode_unary_block_id<B>(
+    request: http::Request<B>,
+    max_decoding_message_size: Option<usize>,
+) -> Result<Request<BlockId>, Status>
+where
+    B: http_body::Body + Send + 'static,
+    B::Error: Into<StdError> + Send,
+{
+    let (parts, body) = request.into_parts();
+    let mut stream = tonic::codec::Streaming::new_request(
+        ProstDecoder::<BlockId>::default(),
+        body,
+        None,
+        max_decoding_message_size,
+    );
+    let Some(message) = stream.message().await? else {
+        return Err(Status::internal("Missing request message."));
+    };
+    if stream.message().await?.is_some() {
+        return Err(Status::internal("More than one request message."));
+    }
+    Ok(Request::from_http(http::Request::from_parts(
+        parts, message,
+    )))
+}
+
+#[cfg(feature = "grpc")]
+fn finish_unary_encoded_body(
+    response: Response<EncodedBlock>,
+    max_encoding_message_size: Option<usize>,
+) -> http::Response<Body> {
+    let (metadata, block, extensions) = response.into_parts();
+    let mut headers = metadata.into_headers();
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        tonic::metadata::GRPC_CONTENT_TYPE,
+    );
+    let (mut parts, ()) = http::Response::new(()).into_parts();
+    parts.headers = headers;
+    parts.extensions = extensions;
+
+    let body = if let Some(limit) = max_encoding_message_size
+        && block.payload_len() > limit
+    {
+        SingleEncodedBlockBody::error(oversized_message_status(block.payload_len(), limit))
+    } else {
+        if block.may_be_sliced() {
+            parts.extensions.insert(BoundedChunkRetention(()));
+        }
+        SingleEncodedBlockBody::data(block.message)
+    };
+    http::Response::from_parts(parts, Body::new(body))
+}
+
+#[cfg(feature = "grpc")]
+struct SingleEncodedBlockBody {
+    data: Option<Bytes>,
+    status: Option<Status>,
+    is_end_stream: bool,
+}
+
+#[cfg(feature = "grpc")]
+impl SingleEncodedBlockBody {
+    fn data(bytes: Bytes) -> Self {
+        Self {
+            data: Some(bytes),
+            status: Some(Status::ok("")),
+            is_end_stream: false,
+        }
+    }
+
+    fn error(status: Status) -> Self {
+        Self {
+            data: None,
+            status: Some(status),
+            is_end_stream: false,
+        }
+    }
+}
+
+#[cfg(feature = "grpc")]
+impl http_body::Body for SingleEncodedBlockBody {
+    type Data = Bytes;
+    type Error = Status;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
+        let this = self.get_mut();
+        if this.is_end_stream {
+            return Poll::Ready(None);
+        }
+        if let Some(frame_bytes) = this.data.take() {
+            return Poll::Ready(Some(Ok(Frame::data(frame_bytes))));
+        }
+        let status = this.status.take().unwrap_or_else(|| Status::ok(""));
+        this.is_end_stream = true;
+        let mut trailers = http::HeaderMap::new();
+        if let Err(err) = status.add_header(&mut trailers) {
+            return Poll::Ready(Some(Err(err)));
+        }
+        Poll::Ready(Some(Ok(Frame::trailers(trailers))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.is_end_stream
+    }
+}
+
+// Match tonic's grpc-encoding header check so compressed or unsupported
+// requests delegate to `grpc.unary`.
+#[cfg(feature = "grpc")]
+fn has_request_compression(headers: &http::HeaderMap) -> bool {
+    headers
+        .get("grpc-encoding")
+        .is_some_and(|header| header.as_bytes() != b"identity")
+}
+
 // Keep the fast-path check aligned with tonic's grpc-accept-encoding parser.
 #[cfg(feature = "grpc")]
 fn negotiates_compression(
