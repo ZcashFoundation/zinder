@@ -9,7 +9,10 @@ use zinder_core::{
 };
 use zinder_ingest::runtime::{
     IngestConfigOverrides,
-    edge_snapshot::{BootstrapArgs, ExportArgs, SnapshotCommand},
+    edge_snapshot::{
+        BootstrapArgs, ExportArgs, ExportPoolArgs, PublishAvailabilityArgs, SignAvailabilityArgs,
+        SnapshotCommand,
+    },
 };
 use zinder_runtime::DeploymentProfile;
 use zinder_wallet_projector::{
@@ -314,6 +317,9 @@ impl SnapshotArgs {
     pub fn into_parts(self) -> (SnapshotCommand, Option<PathBuf>, IngestConfigOverrides) {
         let command = match self.action {
             SnapshotAction::ExportEdgeSnapshot(args) => SnapshotCommand::ExportEdgeSnapshot(args),
+            SnapshotAction::ExportPoolSnapshot(args) => SnapshotCommand::ExportPoolSnapshot(args),
+            SnapshotAction::SignAvailability(args) => SnapshotCommand::SignAvailability(args),
+            SnapshotAction::PublishAvailability(args) => SnapshotCommand::PublishAvailability(args),
             SnapshotAction::BootstrapFromSnapshot(args) => {
                 SnapshotCommand::BootstrapFromSnapshot(args)
             }
@@ -336,15 +342,24 @@ impl SnapshotArgs {
     }
 }
 
-/// Edge-snapshot management operations under `zinder snapshot`.
+/// Edge-snapshot and public settled-segment pool operations under `zinder snapshot`.
 #[derive(Debug, Subcommand)]
 pub enum SnapshotAction {
     /// Export a signed canonical edge-snapshot bundle.
     #[command(name = "export-edge-snapshot")]
     ExportEdgeSnapshot(ExportArgs),
-    /// Bootstrap and verify a canonical store from a signed edge snapshot.
+    /// Export a settled canonical store into the public v1 pool layout.
+    #[command(name = "export-pool-snapshot")]
+    ExportPoolSnapshot(Box<ExportPoolArgs>),
+    /// Prepare, sign, or assemble a v1 availability envelope (supports KMS/offline keys).
+    #[command(name = "sign-availability")]
+    SignAvailability(Box<SignAvailabilityArgs>),
+    /// Publish a signed availability envelope to a local pool directory or S3/R2 bucket.
+    #[command(name = "publish-availability")]
+    PublishAvailability(Box<PublishAvailabilityArgs>),
+    /// Bootstrap and verify a canonical store from a signed snapshot or pool availability URL.
     #[command(name = "bootstrap-from-snapshot")]
-    BootstrapFromSnapshot(BootstrapArgs),
+    BootstrapFromSnapshot(Box<BootstrapArgs>),
 }
 
 /// CLI options for `zinder backup`.

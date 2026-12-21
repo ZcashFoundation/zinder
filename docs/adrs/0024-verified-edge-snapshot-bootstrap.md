@@ -97,19 +97,23 @@ for the accuracy of historical rows outside those checks.
 ### Shared HTTPS settled-segment pool
 
 The shipped `zinder-edge-snapshot.v1` path above retrieves whole files. The
-ratified distribution contract uses one public, versioned catalog and
-content-addressed object layout on static HTTPS. Published objects are
-immutable settled segments (`ZSHRNG01`, `ZSTSUP01`, `ZSBLKB01`).
-Within the versioned layout, the catalog and objects have immutable
-addresses derived from their SHA-256 digests. Each segment entry binds
-its format, height interval, byte length, and whole-segment SHA-256 digest.
-For `ZSHRNG01`, this digest covers all bytes preceding the trailer and
-is recorded in the trailer itself. The signed catalog also binds each
-`ZSHRNG01` entry's `index_sha256` pin. A partial HTTPS `Range` reader
-checks the trailer against the whole-segment digest and authenticates the
-header, raw row index, and trailer against `index_sha256` before reading
-row slices. The authenticated index supplies the row digests, so a reader
-can verify those slices without fetching the entire object.
+Option A public pool distribution contract (`#478`) uses one public, versioned
+catalog (`zinder-pool-catalog.v1`) and content-addressed object layout on
+static HTTPS:
+
+- `v1/objects/<sha256[..2]>/<content_sha256>.zseg` (`Cache-Control: public, max-age=31536000, immutable`) for settled `ZSHRNG01`, `ZSTSUP01`, and `ZSBLKB01` segments.
+- `v1/catalogs/<sha256[..2]>/<sha256>.json` (immutable) for `PoolCatalogV1`.
+- `v1/checkpoints/<sha256[..2]>/<sha256>/<relative-file>` (immutable) for `PoolCheckpointManifestV1` (`checkpoint.v1.json`) and RocksDB checkpoint files.
+- `v1/tracks/<track_id>/availability.v1.json` (`Cache-Control: no-store, no-cache, max-age=0, must-revalidate`) for the atomic signed availability envelope.
+
+Each `PoolCatalogV1` segment pin separates `content_sha256` (the full object
+digest and object key), `file_sha256` (the pre-trailer digest recorded in the
+32-byte trailer), `index_sha256` (the digest over header, raw index tables,
+and trailer), and `byte_len`. Optional `ZSBLKB01` segments live in decoupled
+`raw_block_entries` aligned to the same `history_floor` and `settled_tip`
+bounds. A partial HTTPS `Range` reader checks the trailer against
+`file_sha256` and authenticates the header, raw row index, and trailer against
+`index_sha256` before reading row slices.
 
 The catalog is a public distribution contract separate from the store's
 internal `segments-manifest.json`. Track the RocksDB checkpoint and indexes
@@ -117,26 +121,40 @@ separately by network, canonical identity, replay contract version, and
 stored set. Regional seed hosts reuse the same pool and run their own
 single writer under
 [ADR-0004](0004-storage-and-deployment-topologies.md).
-[#478](https://github.com/ZcashFoundation/zinder/issues/478) and
-[#714](https://github.com/ZcashFoundation/zinder/issues/714).
+Delta recovery (`#714`) and public signed wallet checkpoint tracks are
+deferred; validator catch-up covers short outages while preserving store
+lineage, and `.zseg`-only replay is never used to rebuild
+`light_client_proofs` or `block_header` rows.
 
-An expiring, domain-separated Ed25519-signed availability record binds the
-current catalog digest and revision for each track. Verify it against an
-explicit `--public-key` allowlist. For routine rotation, overlap the old and
-new public keys, then remove the retired key. Revalidate availability against
-the HTTPS origin before selecting a catalog and again before publication.
-Reject expired, withdrawn, or superseded records and revisions older than one
-already accepted for the track. Withdrawing the current record blocks new
-admission at once. Expiration bounds the lifetime of a previously signed
-record.
+An atomic, expiring, domain-separated Ed25519-signed JSON envelope
+(`zinder-pool-availability-envelope.v1`, at most 64 KiB) carries
+`payload_b64` and `signatures` (`[{ key_id, ed25519_sig_hex }]`) signing
+`b"zinder-pool-availability.v1\0" || payload_bytes`. The payload
+(`zinder-pool-availability.v1`) binds `track_id`, `network`, `status`
+(`active` or `withdrawn`), monotonic `revision`, `issued_at_unix_s`, and
+`expires_at_unix_s` (`0 < lifetime <= 30 days`, `issued_at <= now + 5 min`,
+default publication TTL 86,400 seconds). Verify it against an explicit
+`--public-key` allowlist. For routine rotation, dual-sign with both the old
+and new keys during overlap, then remove the retired key. Revalidate
+availability against the HTTPS origin twice: before selecting a catalog and
+immediately before atomic publication after validator RPC attestation. Persist
+`(track_id, max_revision, payload_sha256)` outside disposable staging in
+`canonical.pool-trust.v1.json` and reject expired, withdrawn, regressed, or
+equivocating revisions. Withdrawing the current record blocks new admission
+at once, and expiration bounds the lifetime of a previously signed record.
 
-Stream directly into private staging. Resume a partial object with
-`Range` and `If-Range` using its strong `ETag`. Append only a matching
-`206 Partial Content` response whose `Content-Range` starts at the staged
-offset and agrees with the expected length. If the origin does not support
-`206` or the representation changes, retain verified complete files and
-restart the partial file from byte zero. Verify signed length and digest
-before admitting each completed object.
+Stream directly into `<target>.bootstrap.staging/` with no separate
+`.bootstrap.download/` directory. Enforce HTTPS-only by default (with a
+test-only `--allow-insecure-http` flag), `Accept-Encoding: identity`, and
+redirects disabled. Resume a partial object with `Range` and opaque
+strong-only `If-Range: "<etag>"` (rejecting weak `W/` tags and never trusting
+`ETag` as a content digest), re-hashing the local prefix on restart. Append
+only a matching `206 Partial Content` response whose `Content-Range` starts at
+the staged offset and agrees with the expected length. On `200`, `412`, `416`,
+or a weak or missing `ETag`, retain verified complete files and truncate and
+restart only the partial file from byte zero. Verify signed length and SHA-256
+digest before admitting each completed object, and refuse any checkpoint
+missing required `light_client_proofs`.
 [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html#section-14).
 
 Physical checkpoint admission, readback, and validator RPC attestation still

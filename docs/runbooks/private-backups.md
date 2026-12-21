@@ -9,7 +9,7 @@ Use this runbook for two distinct recovery and bootstrap workflows:
 | **Coherent private backup** (`zinder backup` / `zinder-wallet-projector`) | Canonical + wallet RocksDB stores together | Private disaster recovery or replacing an existing wallet-serving host without rebuilding | Generates a fresh `cursor_auth_key` (new store lineage) and clears leases/mempool on restore; requires matching schemas and private archive/pin storage |
 | **Verified edge snapshot** ([ADR-0024](../adrs/0024-verified-edge-snapshot-bootstrap.md); `zinder snapshot` / `zinder-ingest`) | Canonical store at a settled height divisible by 4,096 | Initializing a new independent single-host `rocksdb` writer from a publisher checkpoint | Publisher-signed (Ed25519) + validator-attested; generates a fresh `cursor_auth_key` and clears leases/mempool |
 
-Explorer views rebuild separately from the canonical store in both workflows. Never copy live RocksDB directories with `cp` or `rsync` — copies taken across non-quiesced files or different timestamps are inconsistent.
+Explorer views rebuild separately from the canonical store in both workflows. Never copy live RocksDB directories with `cp` or `rsync`, because copies taken across non-quiesced files or different timestamps are inconsistent.
 
 ## Coherent private backups (`zinder backup`)
 
@@ -151,3 +151,66 @@ zinder snapshot bootstrap-from-snapshot \
 - Before writing or downloading payloads, bootstrap verifies the manifest signature, store config (`network`, `raw_blob_policy`, `reorg_window_blocks`, `checkpoint_height`), and file lengths/SHA-256 digests. After cold admission, it attests genesis, network-upgrade schedule, validator tip (at least `reorg_window_blocks` ahead of the snapshot), commitment roots, terminal subtrees, and spot-checked blocks against your validator, generates a fresh `cursor_auth_key`, and atomically publishes `storage.path`.
 
 After bootstrap succeeds, start `zinder serve` / `zinder index` (or `zinder run ingest` + `zinder run wallet-projector` for `wallet` and `explorer` presets) normally to follow from the snapshot tip. If `bootstrap-from-snapshot` is interrupted, confirm no snapshot process is running and inspect `<storage.path>` before retrying: if `<storage.path>` was already published, preserve it rather than re-running bootstrap; otherwise remove `<storage.path>.bootstrap.staging` and `<storage.path>.bootstrap.download` so the retry does not fail with `snapshot destination is occupied`.
+
+## Public settled-segment pool bootstrap (`#478`, `ADR-0024`)
+
+The Option A public pool separates immutable settled segments (`v1/objects/<sha256[..2]>/<content_sha256>.zseg`), catalogs (`v1/catalogs/<sha256[..2]>/<sha256>.json`), and checkpoints (`v1/checkpoints/<sha256[..2]>/<sha256>/`) from a short-lived, signed availability envelope (`v1/tracks/<track_id>/availability.v1.json`, `Cache-Control: no-store, no-cache, max-age=0, must-revalidate`).
+
+### Export, sign, and publish a pool track (publisher)
+
+Export a quiesced READY canonical store at a height divisible by `4,096` into the v1 pool layout and emit an unsigned canonical availability payload:
+
+```bash
+zinder snapshot export-pool-snapshot \
+  --output-dir /srv/zinder-pool/export \
+  --track-id mainnet-wallet-v1 \
+  --revision 1 \
+  --ttl-seconds 86400 \
+  --availability-payload-out /srv/zinder-pool/payload-rev1.json
+```
+
+Sign locally (repeating `--signing-key` for dual-signing key rotation overlap) or split preparation and assembly for an offline HSM or KMS (`--prepare-out` followed by `--external-signature <key_id>:<128-hex-chars>`):
+
+```bash
+zinder snapshot sign-availability \
+  --payload /srv/zinder-pool/payload-rev1.json \
+  --signing-key /etc/zinder/pool-key-old.pk8 \
+  --signing-key /etc/zinder/pool-key-new.pk8 \
+  --output /srv/zinder-pool/availability-rev1.json
+```
+
+To withdraw a track immediately, sign a higher revision with `--withdraw` and publish it:
+
+```bash
+zinder snapshot sign-availability \
+  --track-id mainnet-wallet-v1 \
+  --network zcash-mainnet \
+  --revision 2 \
+  --withdraw \
+  --withdrawal-reason "superseded" \
+  --signing-key /etc/zinder/pool-key-new.pk8 \
+  --output /srv/zinder-pool/availability-rev2-withdrawn.json
+```
+
+Publish the signed envelope to a local pool directory (`--pool-dir`) or an S3/R2 bucket (`--s3-endpoint`, `--s3-bucket`, `--s3-access-key-id`, `--s3-secret-access-key-env`):
+
+```bash
+zinder snapshot publish-availability \
+  --envelope /srv/zinder-pool/availability-rev1.json \
+  --pool-dir /srv/zinder-pool/export
+```
+
+### Bootstrap from a public pool track (receiver)
+
+Run `zinder snapshot bootstrap-from-snapshot` with `--availability-url` (HTTPS-only) and one or more `--public-key` allowlist entries:
+
+```bash
+zinder snapshot bootstrap-from-snapshot \
+  --availability-url https://mainnet-segments.zfnd.org/v1/tracks/mainnet-wallet-v1/availability.v1.json \
+  --public-key "$PUBLISHER_PUBKEY_HEX" \
+  --min-revision 1
+```
+
+- Pool bootstrap streams directly into `<storage.path>.bootstrap.staging/` (no `.bootstrap.download/` directory), resumes partial files using RFC 9110 `Range` and opaque strong `If-Range: "<etag>"`, preserves verified complete files on retry, and falls back to truncating and restarting only the partial file on `200`, `412`, `416`, or weak/missing `ETag`.
+- Availability is revalidated from the HTTPS origin twice: before selecting a catalog and immediately before atomic publication after validator RPC attestation.
+- Accepted track revisions are recorded outside disposable staging in `canonical.pool-trust.v1.json` to block rollback and same-revision equivocation. Pool mode never silently falls back to legacy `zinder-edge-snapshot.v1`.

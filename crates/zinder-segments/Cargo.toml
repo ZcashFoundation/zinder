@@ -16,6 +16,7 @@ default = ["zstd"]
 zstd = ["dep:zstd"]
 
 [dependencies]
+base64.workspace = true
 bytes.workspace = true
 hex.workspace = true
 hmac.workspace = true

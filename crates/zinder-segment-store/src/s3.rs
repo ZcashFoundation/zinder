@@ -20,8 +20,8 @@ use crate::sigv4::{
     canonicalize_url_base_segments, sign_request, validate_and_split_prefix,
 };
 use crate::{
-    IMMUTABLE_SEGMENT_CACHE_CONTROL, SEGMENT_BLOB_EXTENSION, SegmentBlobError, SegmentBlobKey,
-    SegmentBlobStore, SegmentBlobStoreUsage, verify_put_digest,
+    IMMUTABLE_SEGMENT_CACHE_CONTROL, MUTABLE_NO_STORE_CACHE_CONTROL, SEGMENT_BLOB_EXTENSION,
+    SegmentBlobError, SegmentBlobKey, SegmentBlobStore, SegmentBlobStoreUsage, verify_put_digest,
 };
 
 const DEFAULT_MAX_ATTEMPTS: u32 = 4;
@@ -304,6 +304,130 @@ impl S3SegmentBlobStore {
             return Ok(());
         }
         Err(map_status_error(status, "PUT", key, &self.location_label()))
+    }
+
+    fn relative_object_url(&self, relative_path: &str) -> Result<Url, SegmentBlobError> {
+        let mut target = self.endpoint.clone();
+        if self.addressing == S3AddressingStyle::VirtualHosted {
+            let endpoint_host = target
+                .host_str()
+                .ok_or_else(|| SegmentBlobError::config("endpoint host missing"))?
+                .to_owned();
+            target
+                .set_host(Some(&format!("{}.{endpoint_host}", self.bucket)))
+                .map_err(|err| {
+                    SegmentBlobError::config(format!("virtual-hosted URL invalid: {err}"))
+                })?;
+        }
+        let segments = validate_and_split_prefix(relative_path)?;
+        if segments.is_empty() {
+            return Err(SegmentBlobError::config(
+                "relative S3 object path must not be empty",
+            ));
+        }
+        let mut encoded_segments = Vec::new();
+        for seg in &self.endpoint_base_segments {
+            encoded_segments.push(seg.clone());
+        }
+        if self.addressing == S3AddressingStyle::PathStyle {
+            encoded_segments.push(aws_uri_encode_segment(&self.bucket));
+        }
+        for seg in &self.prefix_segments {
+            encoded_segments.push(aws_uri_encode_segment(seg));
+        }
+        for seg in &segments {
+            encoded_segments.push(aws_uri_encode_segment(seg));
+        }
+        target.set_path(&format!("/{}", encoded_segments.join("/")));
+        Ok(target)
+    }
+
+    /// Uploads a mutable object (such as `v1/tracks/<track_id>/availability.v1.json`)
+    /// with `Cache-Control: no-store, no-cache, max-age=0, must-revalidate`.
+    pub async fn put_mutable_no_store(
+        &self,
+        relative_path: &str,
+        content_type: &str,
+        content: Bytes,
+    ) -> Result<(), SegmentBlobError> {
+        self.put_relative_with_cache_control(
+            relative_path,
+            content_type,
+            MUTABLE_NO_STORE_CACHE_CONTROL,
+            content,
+        )
+        .await
+    }
+
+    /// Uploads an immutable content-addressed object (such as `v1/catalogs/...` or
+    /// `v1/checkpoints/...`) with `Cache-Control: public, max-age=31536000, immutable`.
+    pub async fn put_immutable_object(
+        &self,
+        relative_path: &str,
+        content_type: &str,
+        content: Bytes,
+    ) -> Result<(), SegmentBlobError> {
+        self.put_relative_with_cache_control(
+            relative_path,
+            content_type,
+            IMMUTABLE_SEGMENT_CACHE_CONTROL,
+            content,
+        )
+        .await
+    }
+
+    async fn put_relative_with_cache_control(
+        &self,
+        relative_path: &str,
+        content_type: &str,
+        cache_control: &'static str,
+        content: Bytes,
+    ) -> Result<(), SegmentBlobError> {
+        let url = self.relative_object_url(relative_path)?;
+        let content_key = SegmentBlobKey::of_content(&content);
+        let payload_sha256_hex = content_key.to_hex();
+        let content_type_owned = content_type.to_owned();
+        RetryPolicy {
+            max_attempts: self.max_attempts,
+        }
+        .run(|| {
+            let url = url.clone();
+            let payload_sha256_hex = payload_sha256_hex.clone();
+            let content = content.clone();
+            let content_type = content_type_owned.clone();
+            async move {
+                let extra = [
+                    ("cache-control", cache_control),
+                    ("content-type", content_type.as_str()),
+                ];
+                let mut headers = self.signed_headers("PUT", &url, &extra, &payload_sha256_hex)?;
+                headers.insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
+                headers.insert(
+                    CONTENT_TYPE,
+                    parse_header_value("content-type", &content_type)?,
+                );
+                let response = self
+                    .client
+                    .request(Method::PUT, url)
+                    .headers(headers)
+                    .timeout(self.transfer_timeout)
+                    .body(content)
+                    .send()
+                    .await
+                    .map_err(|err| map_reqwest_error("PUT", err))?;
+                let status = response.status();
+                if status.is_success() {
+                    return Ok(());
+                }
+                Err(map_status_error(
+                    status,
+                    "PUT",
+                    content_key,
+                    &self.location_label(),
+                ))
+            }
+        })
+        .await
     }
 }
 

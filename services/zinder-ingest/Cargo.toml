@@ -13,6 +13,7 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+bytes.workspace = true
 clap = { workspace = true, features = ["derive"] }
 futures-util.workspace = true
 getrandom.workspace = true
@@ -39,6 +40,7 @@ zinder-postgres.workspace = true
 zinder-proto.workspace = true
 zinder-runtime.workspace = true
 zinder-segment-store.workspace = true
+zinder-segments.workspace = true
 zinder-source.workspace = true
 zinder-store.workspace = true
 
@@ -54,12 +56,15 @@ hex.workspace = true
 metrics-exporter-prometheus.workspace = true
 proptest.workspace = true
 prost.workspace = true
+rcgen.workspace = true
 rust-rocksdb.workspace = true
+rustls.workspace = true
 secrecy.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "test-util", "time"] }
 tokio-postgres.workspace = true
+tokio-rustls.workspace = true
 tokio-stream.workspace = true
 tokio-util.workspace = true
 tonic.workspace = true
