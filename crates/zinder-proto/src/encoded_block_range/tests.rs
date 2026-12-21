@@ -806,3 +806,118 @@ fn push_preframed_batch_is_zero_copy_within_retention_and_copies_when_slack_exce
     );
     Ok(())
 }
+
+#[test]
+fn batcher_post_opening_frame_avoids_secondary_copy() -> eyre::Result<()> {
+    let first_payload = payload(24_000, 1);
+    let second_payload = payload(8_800, 2);
+    let mut batcher = EncodedBlockBatcher::new(true);
+    batcher.push_payload(&first_payload)?;
+    batcher.push_payload(&second_payload)?;
+    let frames = batcher.finish();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].as_bytes().len(), 24_005);
+    assert_eq!(frames[1].as_bytes().len(), 8_805);
+
+    // If `reserve_staged` over-allocated `BATCH_BYTES + 4 KiB` (36 KiB),
+    // `flush_staged` would copy the 8,805-byte frame into an exact allocation.
+    let mut frames_iter = frames.into_iter();
+    let _first = frames_iter.next();
+    let second = frames_iter
+        .next()
+        .ok_or_else(|| eyre!("expected a second frame"))?;
+    let super::FrameKind::Batch {
+        bytes: second_bytes,
+        ..
+    } = second.kind
+    else {
+        return Err(eyre!("expected a batched second frame"));
+    };
+    let owned = second_bytes
+        .try_into_mut()
+        .map_err(|_| eyre!("batcher kept an extra handle on the second frame"))?;
+    assert!(owned.capacity() > 8_805);
+    assert!(owned.capacity() <= 8_805 * 2);
+
+    let script = [
+        Some(Ok(framed(&first_payload)?)),
+        Some(Ok(framed(&second_payload)?)),
+        None,
+    ];
+    let (encoded, tonic) = both(&script, None)?;
+    assert_eq!(encoded.bytes(), tonic.bytes());
+    Ok(())
+}
+
+#[test]
+fn push_preframed_batch_slack_violation_stages_without_premature_flush() -> eyre::Result<()> {
+    let prefix = payload(3_000, 1);
+    let middle_raw = payload(4_096, 2);
+    let middle_block = framed(&middle_raw)?;
+    let suffix = payload(2_000, 3);
+    let mut backing = Vec::with_capacity(CAP);
+    backing.extend_from_slice(middle_block.as_length_prefixed());
+    let backing_cap = backing.capacity();
+    let middle_slice = Bytes::from(backing).slice(0..middle_block.as_length_prefixed().len());
+
+    let mut batcher = EncodedBlockBatcher::new(true);
+    batcher.push_payload(&prefix)?;
+    batcher.push_preframed_batch(middle_slice.clone(), backing_cap, middle_raw.len())?;
+    assert!(batcher.is_opening_frame());
+    assert!(batcher.has_staged_bytes());
+
+    batcher.push_payload(&suffix)?;
+    let frames = batcher.finish();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(
+        frames[0].as_bytes().len(),
+        3_005 + middle_slice.len() + 2_005
+    );
+    assert_ne!(frames[0].as_bytes().as_ptr(), middle_slice.as_ptr());
+
+    let mut limited = EncodedBlockBatcher::new(true);
+    limited.push_payload(&prefix)?;
+    limited.push_preframed_batch(middle_slice, backing_cap, middle_raw.len())?;
+    limited.push_payload(&suffix)?;
+    let refused = drain_frames(limited.finish(), Some(4_095))?;
+    assert_eq!(refused.frames, Vec::<Bytes>::new());
+    assert_eq!(
+        grpc_status(&refused).map(|status| status.code()),
+        Some(tonic::Code::OutOfRange)
+    );
+    Ok(())
+}
+
+#[test]
+fn push_block_emits_due_sliceable_sub_batch_block_zero_copy() -> eyre::Result<()> {
+    let opening = in_allocation(&payload(10_000, 1), 15_000)?;
+    let opening_ptr = opening.as_length_prefixed().as_ptr();
+    let second = in_allocation(&payload(23_000, 2), 30_000)?;
+    let second_ptr = second.as_length_prefixed().as_ptr();
+
+    let mut batcher = EncodedBlockBatcher::new(true);
+    batcher.push_block(opening.clone());
+    batcher.push_block(second.clone());
+    let frames = batcher.finish();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].as_bytes().as_ptr(), opening_ptr);
+    assert_eq!(frames[1].as_bytes().as_ptr(), second_ptr);
+
+    let script = [Some(Ok(opening)), Some(Ok(second.clone())), None];
+    let (encoded, tonic) = both(&script, None)?;
+    assert_eq!(
+        [frames[0].as_bytes().as_ref(), frames[1].as_bytes().as_ref()].concat(),
+        tonic.bytes()
+    );
+    assert_eq!(encoded.bytes(), tonic.bytes());
+
+    let mut limited = EncodedBlockBatcher::new(true);
+    limited.push_block(second);
+    let refused = drain_frames(limited.finish(), Some(22_999))?;
+    assert_eq!(refused.frames, Vec::<Bytes>::new());
+    assert_eq!(
+        grpc_status(&refused).map(|status| status.code()),
+        Some(tonic::Code::OutOfRange)
+    );
+    Ok(())
+}

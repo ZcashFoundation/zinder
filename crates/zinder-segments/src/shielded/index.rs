@@ -8,7 +8,9 @@ use sha2::{Digest, Sha256};
 use zinder_core::{
     BlockHash, BlockHeight, BlockHeightRange, BlockId, wire::decode_internal_block_hash,
 };
-use zinder_proto::compat::lightwalletd::{EncodedBlock, EncodedBlockBatcher};
+use zinder_proto::compat::lightwalletd::{
+    BoundedChunkRetention, EncodedBlock, EncodedBlockBatcher,
+};
 
 use crate::{ByteRange, HeightOrder, IndexPageIntegrity};
 
@@ -1954,8 +1956,16 @@ fn emit_verified_slab_rows(
     let mut emit_row = |row_idx: usize| -> Result<(), SettledShieldedSegmentError> {
         let (rel, frame_len) = frame_span(&index.rows, index.slab_len, row_idx)?;
         let (local_start, local_end) = frame_bounds(rel, first_rel, frame_len)?;
-        let raw_payload = &slab_bytes[local_start + FRAME_PREFIX_LEN..local_end];
         let passthrough = can_pass_through_zero_copy(index.rows[row_idx].pool_presence, selection);
+        if passthrough && let StepOutputSink::Batcher(batcher) = buffers.sink {
+            return emit_passthrough_row_to_batcher(
+                &slab_bytes,
+                alloc_len,
+                local_start..local_end,
+                batcher,
+            );
+        }
+        let raw_payload = &slab_bytes[local_start + FRAME_PREFIX_LEN..local_end];
         emit_short_or_projected_row(
             ShortOrProjectedRow {
                 passthrough,
@@ -1997,6 +2007,39 @@ fn max_payload_len_in_rows(
         max_payload_len = max_payload_len.max(payload_len);
     }
     Ok(max_payload_len)
+}
+
+const fn fits_chunk_retention(byte_len: usize, alloc_len: usize) -> bool {
+    alloc_len <= BoundedChunkRetention::MAX_ALLOCATION_BYTES
+        && alloc_len <= byte_len.saturating_mul(2)
+}
+
+fn emit_passthrough_row_to_batcher(
+    slab_bytes: &Bytes,
+    alloc_len: usize,
+    local_range: Range<usize>,
+    batcher: &mut EncodedBlockBatcher,
+) -> Result<(), SettledShieldedSegmentError> {
+    let frame_len = local_range.end - local_range.start;
+    if frame_len >= EncodedBlockBatcher::FIRST_BATCH_BYTES
+        && fits_chunk_retention(frame_len, alloc_len)
+    {
+        let block = EncodedBlock::from_length_prefixed_in(slab_bytes.slice(local_range), alloc_len)
+            .map_err(|_| {
+                SettledShieldedSegmentError::InvalidFormat(
+                    "shielded frame is not valid gRPC message".to_owned(),
+                )
+            })?;
+        batcher.push_block(block);
+        return Ok(());
+    }
+    batcher
+        .push_payload(&slab_bytes[local_range.start + FRAME_PREFIX_LEN..local_range.end])
+        .map_err(|_| {
+            SettledShieldedSegmentError::InvalidFormat(
+                "shielded frame is not valid gRPC message".to_owned(),
+            )
+        })
 }
 
 fn push_preframed_slab_slice(
@@ -2093,13 +2136,7 @@ fn emit_opening_passthrough_slab(
     for row_idx in step.row_range.clone() {
         let (rel, frame_len) = frame_span(&index.rows, index.slab_len, row_idx)?;
         let (local_start, local_end) = frame_bounds(rel, first_rel, frame_len)?;
-        batcher
-            .push_payload(&slab_bytes[local_start + FRAME_PREFIX_LEN..local_end])
-            .map_err(|_| {
-                SettledShieldedSegmentError::InvalidFormat(
-                    "shielded frame is not valid gRPC message".to_owned(),
-                )
-            })?;
+        emit_passthrough_row_to_batcher(slab_bytes, alloc_len, local_start..local_end, batcher)?;
         next_row = row_idx + 1;
         rest_offset = local_end;
         if !batcher.is_opening_frame() {
@@ -2424,5 +2461,226 @@ mod tests {
             !can_skip_slab(&row, selection, false),
             "invalid rows must never skip slab reads"
         );
+    }
+
+    fn framed_payload(len: usize, tag: u8) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(FRAME_PREFIX_LEN + len);
+        frame.push(0);
+        let len_u32 = u32::try_from(len).unwrap_or(0);
+        frame.extend_from_slice(&len_u32.to_be_bytes());
+        frame.resize(FRAME_PREFIX_LEN + len, tag);
+        frame
+    }
+
+    fn valid_row(slab_rel_offset: u32, native_bytes: u32) -> CompactShieldedRow {
+        CompactShieldedRow {
+            slab_rel_offset,
+            native_bytes,
+            pool_presence: PoolPresenceMask::EMPTY,
+            row_flags: 0,
+            validation_state: AtomicU8::new(VALIDATION_VALID),
+        }
+    }
+
+    fn test_segment_index(frames: &[Vec<u8>]) -> (SettledShieldedSegmentIndex, Bytes, usize) {
+        let mut rows = Vec::with_capacity(frames.len());
+        let mut slab = Vec::new();
+        for frame in frames {
+            let offset = u32::try_from(slab.len()).unwrap_or(0);
+            let len = u32::try_from(frame.len()).unwrap_or(0);
+            rows.push(valid_row(offset, len));
+            slab.extend_from_slice(frame);
+        }
+        let slab_len = u32::try_from(slab.len()).unwrap_or(0);
+        let alloc_len = slab.capacity();
+        let last_height = BlockHeight::new(u32::try_from(frames.len()).unwrap_or(1));
+        let index = SettledShieldedSegmentIndex {
+            identity: ShieldedSegmentIdentity {
+                network: zinder_core::Network::ZcashMainnet,
+                artifact_schema_version: 1,
+                start_height: BlockHeight::new(1),
+                end_block: BlockId::new(last_height, BlockHash::from_bytes([1_u8; 32])),
+                sha256: [7_u8; 32],
+                index_sha256: [8_u8; 32],
+            },
+            integrity: IndexPageIntegrity::ExternallyAuthenticated,
+            reverify_payloads: false,
+            payload_verification: PayloadVerificationState::AdmittedKernelVerified,
+            latch_failed_rows: false,
+            slab_offset: 0,
+            slab_len,
+            index_offset: 0,
+            first_prev_hash_wire: [0_u8; 32],
+            first_block_hash_wire: [1_u8; 32],
+            last_prev_hash_wire: [0_u8; 32],
+            last_block_hash_wire: [1_u8; 32],
+            rows: rows.into_boxed_slice(),
+            index_page_digests: None,
+            frame_check_timer: None,
+        };
+        (index, Bytes::from(slab), alloc_len)
+    }
+
+    #[test]
+    fn descending_passthrough_slab_slices_retention_fitting_rows_zero_copy()
+    -> Result<(), SettledShieldedSegmentError> {
+        let row0 = framed_payload(260_000, 0xA1);
+        let row1 = framed_payload(100_000, 0xB2);
+        let (index, slab_bytes, alloc_len) = test_segment_index(&[row0.clone(), row1.clone()]);
+        let row0_ptr = slab_bytes.as_ptr();
+        let row1_ptr = slab_bytes[row0.len()..].as_ptr();
+
+        let step = ShieldedReadStep {
+            segment_sha256: index.identity.sha256,
+            row_range: 0..2,
+            slab_byte_range: Some(ByteRange {
+                offset: 0,
+                len: slab_bytes.len(),
+            }),
+            index_byte_range: None,
+            isolated_large_row: false,
+        };
+        let mut scratch = ShieldedReadScratch::default();
+        let mut batcher = EncodedBlockBatcher::new(true);
+        index.verify_and_decode_shared_slab_into_batcher(
+            ShieldedSlabDecodeRequest {
+                step: &step,
+                fetched: ShieldedFetchedSlab {
+                    slab_bytes: Some(slab_bytes),
+                    verified_index: None,
+                },
+                selection: ShieldedProjectionSelection::new(true, true, true, false),
+                order: HeightOrder::Descending,
+            },
+            alloc_len,
+            &mut scratch,
+            &mut batcher,
+        )?;
+        let frames = batcher.finish();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].as_bytes().as_ref(), row1.as_slice());
+        assert_ne!(
+            frames[0].as_bytes().as_ptr(),
+            row1_ptr,
+            "row 1 is under half the slab allocation and must copy"
+        );
+        assert_eq!(frames[1].as_bytes().as_ref(), row0.as_slice());
+        assert_eq!(
+            frames[1].as_bytes().as_ptr(),
+            row0_ptr,
+            "row 0 satisfies BoundedChunkRetention and must slice zero-copy"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn descending_and_opening_passthrough_rows_preserve_framing_and_zero_copy()
+    -> Result<(), SettledShieldedSegmentError> {
+        let single = framed_payload(12_000, 0xC3);
+        let (single_index, single_slab, single_alloc) =
+            test_segment_index(std::slice::from_ref(&single));
+        let single_ptr = single_slab.as_ptr();
+        let single_step = ShieldedReadStep {
+            segment_sha256: single_index.identity.sha256,
+            row_range: 0..1,
+            slab_byte_range: Some(ByteRange {
+                offset: 0,
+                len: single_slab.len(),
+            }),
+            index_byte_range: None,
+            isolated_large_row: false,
+        };
+        let selection = ShieldedProjectionSelection::new(true, true, true, false);
+        let mut scratch = ShieldedReadScratch::default();
+
+        // Opening descending 12 KiB row passes through zero-copy.
+        let mut opening = EncodedBlockBatcher::new(true);
+        single_index.verify_and_decode_shared_slab_into_batcher(
+            ShieldedSlabDecodeRequest {
+                step: &single_step,
+                fetched: ShieldedFetchedSlab {
+                    slab_bytes: Some(single_slab.clone()),
+                    verified_index: None,
+                },
+                selection,
+                order: HeightOrder::Descending,
+            },
+            single_alloc,
+            &mut scratch,
+            &mut opening,
+        )?;
+        let opening_frames = opening.finish();
+        assert_eq!(opening_frames.len(), 1);
+        assert_eq!(opening_frames[0].as_bytes().as_ptr(), single_ptr);
+
+        // Steady-state descending 12 KiB row stays staged until 32 KiB rather
+        // than flushing early.
+        let mut steady = EncodedBlockBatcher::new(false);
+        single_index.verify_and_decode_shared_slab_into_batcher(
+            ShieldedSlabDecodeRequest {
+                step: &single_step,
+                fetched: ShieldedFetchedSlab {
+                    slab_bytes: Some(single_slab),
+                    verified_index: None,
+                },
+                selection,
+                order: HeightOrder::Descending,
+            },
+            single_alloc,
+            &mut scratch,
+            &mut steady,
+        )?;
+        assert!(steady.has_staged_bytes());
+        let steady_frames = steady.finish();
+        assert_eq!(steady_frames.len(), 1);
+        assert_eq!(steady_frames[0].as_bytes().as_ref(), single.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn ascending_opening_slab_with_staged_bytes_slices_large_first_row_zero_copy()
+    -> Result<(), SettledShieldedSegmentError> {
+        let selection = ShieldedProjectionSelection::new(true, true, true, false);
+        let mut scratch = ShieldedReadScratch::default();
+        let row0 = framed_payload(260_000, 0xD4);
+        let row1 = framed_payload(100_000, 0xE5);
+        let (asc_index, asc_slab, asc_alloc) = test_segment_index(&[row0.clone(), row1.clone()]);
+        let asc_row0_ptr = asc_slab.as_ptr();
+        let asc_row1_ptr = asc_slab[row0.len()..].as_ptr();
+        let asc_step = ShieldedReadStep {
+            segment_sha256: asc_index.identity.sha256,
+            row_range: 0..2,
+            slab_byte_range: Some(ByteRange {
+                offset: 0,
+                len: asc_slab.len(),
+            }),
+            index_byte_range: None,
+            isolated_large_row: false,
+        };
+        let mut staged_opening = EncodedBlockBatcher::new(true);
+        let prefix_payload = vec![0x55_u8; 2_000];
+        let _ = staged_opening.push_payload(&prefix_payload);
+        asc_index.verify_and_decode_shared_slab_into_batcher(
+            ShieldedSlabDecodeRequest {
+                step: &asc_step,
+                fetched: ShieldedFetchedSlab {
+                    slab_bytes: Some(asc_slab),
+                    verified_index: None,
+                },
+                selection,
+                order: HeightOrder::Ascending,
+            },
+            asc_alloc,
+            &mut scratch,
+            &mut staged_opening,
+        )?;
+        let asc_frames = staged_opening.finish();
+        assert_eq!(asc_frames.len(), 3);
+        assert_eq!(asc_frames[0].as_bytes().len(), FRAME_PREFIX_LEN + 2_000);
+        assert_eq!(asc_frames[1].as_bytes().as_ref(), row0.as_slice());
+        assert_eq!(asc_frames[1].as_bytes().as_ptr(), asc_row0_ptr);
+        assert_eq!(asc_frames[2].as_bytes().as_ref(), row1.as_slice());
+        assert_ne!(asc_frames[2].as_bytes().as_ptr(), asc_row1_ptr);
+        Ok(())
     }
 }
