@@ -1206,7 +1206,7 @@ mod tests {
 
     use super::{
         FramedDigest, OracleFile, OracleJob, RawRangeProbeArgs, difference, parse_range,
-        parse_status_kib, process_ticks, run_raw_range_probe, sample_server,
+        parse_status_kib, process_ticks, run_raw_range_probe,
     };
     use crate::wallet_load::mock_streamer::{MockStreamer, RangeEnding, serve, tip_hash};
 
@@ -1316,7 +1316,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn samples_this_process() -> Result<(), Box<dyn Error>> {
-        let sample = sample_server(std::process::id())?;
+        let sample = super::sample_server(std::process::id())?;
         assert!(sample.hwm_kib >= sample.rss_kib && sample.rss_kib > 0);
         Ok(())
     }
