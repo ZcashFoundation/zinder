@@ -18,7 +18,7 @@ On a single host, [choose a preset](../runbooks/deploying.md#step-1-choose-a-pre
 | On one host with `rocksdb` | The writers and readers share a disk or a Kubernetes `ReadWriteOnce` volume. All three presets work here. |
 | Across hosts with `postgres` | One writer updates PostgreSQL and puts settled blocks in object storage. New readers can start in other regions without building another index. |
 
-For a shared lightwalletd service, [deploy `light-wallet` readers](../runbooks/shared-index.md). For production `WalletIndex` queries, use [`wallet` on RocksDB](../features.md#deployment-profiles).
+Both [PostgreSQL wallet presets](../runbooks/shared-index.md#choose-a-preset) serve lightwalletd and `ChainIndex`. The `wallet` preset adds `WalletIndex` and a separate address index. For production workloads that need that index, [use RocksDB](../features.md#deployment-profiles).
 
 See [deployment examples](../../deploy/README.md), [host sizing](../runbooks/deploying.md#step-3-size-your-host), and [the storage decision](../adrs/0004-storage-and-deployment-topologies.md).
 
@@ -62,7 +62,7 @@ Each RocksDB store has one writer. Other roles read it through a read-only secon
 | `wallet-projector` | Updates the wallet index as chain events arrive | Wallet store | On RocksDB, the chain index and ingest control API. On PostgreSQL, the chain index and segment store. | `wallet` on either engine and `explorer` on RocksDB |
 | `explorer-materializer` | Builds and follows the Explorer views from canonical blocks and chain events | Materialized-view store | Canonical store, ingest control for the writer's phase | `explorer` on RocksDB |
 | `query` | Serves `ChainIndex` and, with a wallet store, `WalletIndex` | Nothing | Canonical and optional wallet stores, mempool, and node for broadcasts | `wallet` on either engine, `explorer` on RocksDB, `light-wallet` on PostgreSQL |
-| `lightwalletd` | Serves `CompactTxStreamer` | Nothing | Compact blocks and either the local address index or the node | All on RocksDB, `light-wallet` on PostgreSQL |
+| `lightwalletd` | Serves `CompactTxStreamer` | Nothing | Compact blocks and either the local address index or the node | All on RocksDB, `light-wallet` and `wallet` on PostgreSQL |
 | `explorer-query` | Serves `ExplorerQuery` for block explorers | Nothing | Canonical secondary store, optional materialized-view store, optional `ChainIndex`, optional `[node]` for tip observation | `explorer` (or standalone) |
 | `cipherscan` | Serves Cipherscan-compatible REST and WebSocket endpoints | Nothing | `ExplorerQuery` and `ChainIndex` | `explorer` on RocksDB (or standalone) |
 

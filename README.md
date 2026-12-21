@@ -6,14 +6,14 @@ Zinder is the Zcash Foundation’s open-source indexer for [Zebra](https://githu
 
 ## Connect a wallet
 
-The Foundation’s public servers offer lightwalletd only. In your wallet’s custom server field, paste the address for your network. If the wallet asks for a host and port separately, omit `https://`, use port `443`, and enable TLS.
+Paste the lightwalletd address into your wallet’s custom server field. If it asks for a host and port separately, omit `https://`, use port `443`, and enable TLS. For `zinder-client` or native gRPC calls, use the native API address.
 
-| Network | Wallet server |
-| --- | --- |
-| Testnet | `https://testnet.lwd.zfnd.org` |
-| Mainnet | `https://lwd.zfnd.org` |
+| Network | Lightwalletd | Native API |
+| --- | --- | --- |
+| Testnet | `https://testnet.lwd.zfnd.org` | `https://testnet.wallet.zfnd.org` |
+| Mainnet | `https://lwd.zfnd.org` | `https://wallet.zfnd.org` |
 
-To check Testnet without a wallet, run the following command.
+To check the Testnet lightwalletd server without a wallet, run the following command.
 
 ```sh
 curl -fsS https://testnet.lwd.zfnd.org/status
@@ -35,14 +35,14 @@ The `zinder` binary and [container image](deploy/README.md) both offer three pre
 | A backend that tracks payments or reads a consistent chain snapshot | `wallet` adds local transparent indexes and native queries. This is the default on RocksDB. |
 | Block search, network statistics, or a Cipherscan frontend | `explorer` adds explorer queries, views, and the Cipherscan adapter on RocksDB. |
 
-[Run your own server](docs/runbooks/deploying.md) for native or explorer APIs. If you need full blocks and transaction bodies locally, choose `--full-blocks` before the first sync to avoid rebuilding the index later.
+[Compare the presets on PostgreSQL](docs/features.md#deployment-profiles) if you plan to run readers on several hosts. If you need full blocks and transaction bodies locally, choose `--full-blocks` before the first sync to avoid rebuilding the index later.
 
 > [!WARNING]
 > Pin an exact release. Before upgrading, check the [release notes](https://github.com/ZcashFoundation/zinder/releases) for client changes and [inspect your stores](docs/runbooks/upgrading-zinder.md) with the new binary.
 
 ## Build with Zinder
 
-Use [`ChainIndex` for blocks and events and `WalletIndex` for transparent address queries](docs/reference/integration-surfaces.md#match-your-client-to-the-server).
+[Read the Testnet tip in Rust](docs/reference/integration-surfaces.md#quickstart) without running a node. Use `ChainIndex` for blocks and events and `WalletIndex` for transparent address queries.
 
 - [Connect a client](docs/reference/integration-surfaces.md) using lightwalletd, gRPC-Web, the Rust client, or the [release protocol files](docs/reference/generating-bindings.md).
 - [Verify shielded scans](docs/reference/verified-scans.md) against an independent checkpoint or [scan for post-quantum payments](docs/reference/post-quantum.md).

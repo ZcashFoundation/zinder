@@ -1,6 +1,14 @@
 # Configuration
 
-Run `zinder serve --print-config` to check the settings before you start the server. You can [look up a setting by name](#environment-variables) or [check which value takes precedence](#how-configuration-is-loaded).
+[Find a setting by name](#environment-variables) or [check which value takes precedence](#how-configuration-is-loaded). To inspect the settings without starting Zinder, use the command for the process you plan to run.
+
+| Process | Show settings |
+| --- | --- |
+| One server on RocksDB | `zinder serve --print-config` |
+| Writer | `zinder index --print-config` |
+| Reader | `zinder config print --readers-only` |
+
+A [shared PostgreSQL index](../runbooks/shared-index.md) requires separate writer and reader processes. Check each with its own credentials.
 
 ## Settings for a first deployment
 
@@ -10,7 +18,7 @@ Run `zinder serve --print-config` to check the settings before you start the ser
 | Where will the index live? | Use [RocksDB on one host](../runbooks/deploying.md#choose-a-preset) or [PostgreSQL and object storage](../runbooks/shared-index.md) for shared readers. |
 | How will Zinder connect to the node? | Set the [node address](#primary-node). Use [Basic authentication](../runbooks/deploying-single-volume.md#connect-to-zebra) for Zebra and Zinder containers that restart independently. |
 | What must you decide before indexing? | Choose whether to [retain full blocks](#retain-full-blocks) and [serve wallet proofs](#serve-wallet-proofs). Changing either setting requires a rebuild. |
-| Who can reach the server? | Keep the operations port private. Set up [TLS](#public-grpc-tls) and [request limits](#listener-and-request-limits) before accepting public traffic. |
+| Who can reach the server? | Keep the operations port private. Choose whether to expose [status and reflection](#public-status-and-reflection). Set up [TLS](#public-grpc-tls) and [request limits](#listener-and-request-limits) before accepting public traffic. |
 
 Standalone listeners bind to loopback by default. The two-container Compose setup binds to `[::]` inside each container and publishes ports only on the host’s [loopback interface](../architecture/service-operations.md#security-boundary).
 
@@ -690,23 +698,18 @@ for the response headers used by browser clients.
 
 ### Public status and reflection
 
-A platform that exposes a single container port, such as Google Cloud Run,
-cannot route a public request to the private `ops.listen_addr`. Set
-`query.public_status = true` or `lightwalletd.public_status = true` to have the
-corresponding listener answer `GET /status` itself, with the same JSON and
-HTTP 200 as the operational endpoint's [public status](readiness.md#public-status).
-It reports that runtime's own status, so it omits `mode` and `preset` even under
-`zinder serve`. The listener answers it over HTTP/1.1 and HTTP/2 before any gRPC
-handling, and also accepts HTTP/1.1 connections for it when `grpc_web` is
-`false`; every other HTTP/1.1 request on such a listener still receives HTTP
-415. `/healthz`, `/readyz`, and `/metrics` stay on the operational endpoint
-only. Both settings default to `false`.
+You can serve gRPC and [public status](readiness.md#public-status) on the same port. Use the `query` section for the native API and `lightwalletd` for wallet clients.
 
-`query.grpc_reflection` and `lightwalletd.grpc_reflection` default to `true`, so
-`grpcurl` and similar tools can discover the listener's services through gRPC
-reflection (`v1` on the native query listener, `v1` and `v1alpha` on
-`CompactTxStreamer`). Set either setting to `false` to remove reflection from
-that listener; a reflection call then receives `UNIMPLEMENTED`.
+| Setting | Default behavior |
+| --- | --- |
+| `public_status` | Off. Enable it to serve `GET /status` on the public listener. |
+| `grpc_reflection` | On. Tools such as `grpcurl` can discover services and messages. |
+
+For example, set `query.public_status = true` to let clients check the native API over HTTP/1.1 or HTTP/2. Check the JSON `status` field because both ready and unready servers return HTTP 200. Each listener reports its own state and omits `mode` and `preset`. Keep `/healthz`, `/readyz`, and `/metrics` on the private operations port.
+
+The status route also works with `grpc_web = false`. Other HTTP/1.1 requests then receive HTTP 415.
+
+Native queries support reflection v1. Lightwalletd supports v1 and v1alpha. Setting `lightwalletd.grpc_reflection = false` makes reflection requests to that listener return `UNIMPLEMENTED`. Clients with [compiled bindings](generating-bindings.md) can still call the API.
 
 ### Response compression
 

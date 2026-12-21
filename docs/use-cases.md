@@ -2,13 +2,13 @@
 
 <!-- description: Find the Zinder API for syncing a wallet, tracking a payment, or building a block explorer. Check which features you can use today. -->
 
-For a wallet that already speaks lightwalletd, start with a server address. For an app that needs a consistent view of the chain across requests, use the native APIs on a server you run.
+Use [lightwalletd](reference/public-endpoints.md#hosts) to sync an existing wallet. If your app needs several answers from the same point in the chain, try the [public native API](reference/public-endpoints.md#native-hosts).
 
 <a id="at-a-glance"></a>
 
 ## Light wallets
 
-[Connect to a public server](reference/public-endpoints.md#hosts) or [run your own](runbooks/deploying.md#personal-node-compose). To serve transparent address history locally over lightwalletd, choose [`wallet` on RocksDB](features.md#deployment-profiles).
+[Connect to a public server](reference/public-endpoints.md#hosts) or [run your own](runbooks/deploying.md#personal-node-compose). To answer transparent address queries from your own index in production, [use `wallet` on RocksDB](features.md#deployment-profiles).
 
 If you need to find [post-quantum payments](reference/post-quantum.md), decide whether to scan blocks locally or [share an address with the server](reference/wallet-privacy.md).
 
@@ -18,7 +18,7 @@ Configure your browser SDK to fetch block ranges over [binary gRPC-Web](referenc
 
 ## Native wallets and backends
 
-The [Rust quickstart](reference/integration-surfaces.md#quickstart) uses the `wallet` preset on RocksDB and the native `ChainIndex` API.
+The [Rust quickstart](reference/integration-surfaces.md#quickstart) reads the Testnet tip with `ChainIndex`. When you add more queries, keep them consistent across blocks.
 
 1. Check the network and [available history](architecture/wallet-data-plane.md#data-coverage).
 2. Read blocks, trees, and addresses from one snapshot to keep the results consistent as new blocks arrive. Check [how current it is](architecture/wallet-data-plane.md#chain-freshness) before showing a balance.
@@ -42,6 +42,8 @@ If a fork replaces the block containing a deposit, [undo the credit and check th
 
 If the cursor [expires](architecture/chain-events.md#resume-with-a-cursor) or the server returns [`STORE_REPLACED`](runbooks/private-backups.md#resume-clients-after-a-restore), rebuild your payment history from a fresh snapshot and its matching cursor.
 
+If the node reports an [earlier tip](reference/readiness.md#when-the-node-rewinds) without replacement blocks, pause confirmation updates. Retry with backoff until Zinder can confirm the chain again.
+
 For transparent deposits, [check unspent outputs](architecture/wallet-data-plane.md#transparent-address-data) or [find which transaction spent an output](architecture/wallet-data-plane.md#outpoint-spend-status). For shielded deposits, scan compact blocks with your own viewing keys.
 
 ## Faucets and transaction senders
@@ -56,4 +58,4 @@ The [Rust `ExplorerIndex` client](reference/integration-surfaces.md#explorer-and
 
 ## Multi-product operators
 
-One RocksDB host can serve wallets, a payment tracker, and an explorer from the same index. To serve lightwalletd across hosts, use [stateless PostgreSQL readers](runbooks/shared-index.md).
+One RocksDB host can serve wallets, a payment tracker, and an explorer from the same index. To share an index across hosts, [compare the PostgreSQL presets](runbooks/shared-index.md#choose-a-preset). Both serve lightwalletd and `ChainIndex`. The `wallet` preset adds `WalletIndex`, but performance testing for that preset is still underway.

@@ -36,12 +36,14 @@ If the wallet and server agree on the network, check that both support the activ
 
 ## Choose how to serve lightwalletd
 
-On RocksDB, choose `wallet` or `light-wallet`. On PostgreSQL, [choose `light-wallet`](../runbooks/shared-index.md) to start the lightwalletd listener. For a standalone compatibility process, set `lightwalletd.serving`, `ZINDER_LIGHTWALLETD__SERVING`, or `--serving`. The default without a profile is `wallet`.
+Both `wallet` and `light-wallet` start the lightwalletd listener on RocksDB and [PostgreSQL](../runbooks/shared-index.md#choose-a-preset). On RocksDB, `explorer` includes the `wallet` listener.
+
+For a standalone compatibility process, set `lightwalletd.serving`, `ZINDER_LIGHTWALLETD__SERVING`, or `--serving`. The default without a profile is `wallet`.
 
 For which serving mode, history, and retention each named wallet needs, see [Which wallets an endpoint can serve](../runbooks/deploying.md#which-wallets-an-endpoint-can-serve).
 
-- `wallet` serves every method in the table below. It reads the canonical store and the wallet store as one consistent pair. It requires retained full blocks (`storage.raw_blob_policy = "all"`) or a verified primary node byte source. Balance, UTXOs, and transparent history selection use the local wallet projection. In lean wallet mode, `GetTransaction` and the raw bodies in compatibility history responses use digest-verified mined bytes from the node or its in-memory cache. Mempool methods use ingest control.
-- `light-wallet` serves the wallet methods from the canonical store, ingest control, and one configured node. The node handles transparent address reads, supplies omitted transaction bodies, accepts broadcasts, and provides the recommended fee. See [During a node outage](readiness.md#during-a-node-outage) for the behavior of the listener and its dependencies.
+- `wallet` serves every method in the table below. It reads the canonical store and the wallet store as one consistent pair. It requires retained full blocks (`storage.raw_blob_policy = "all"`) or a verified primary node byte source. Balance, UTXOs, and transparent history selection use the local wallet projection. In lean wallet mode, `GetTransaction` and the raw bodies in compatibility history responses use digest-verified mined bytes from the node or its in-memory cache. Mempool methods use ingest control on RocksDB and read the mempool tables on PostgreSQL.
+- `light-wallet` serves the wallet methods from the chain index, the mempool, and one configured node. The node handles transparent address reads, supplies omitted transaction bodies, accepts broadcasts, and provides the recommended fee. See [During a node outage](readiness.md#during-a-node-outage) for the behavior of the listener and its dependencies.
 
 By default, `Ping` is refused with `FAILED_PRECONDITION`, as reference lightwalletd refuses it. Enable it only on a server under load test. Set `lightwalletd.ping_very_insecure = true` (`ZINDER_LIGHTWALLETD__PING_VERY_INSECURE`, or `--ping-very-insecure`). The response's `entry` and `exit` report the calls in flight, and the call sleeps `interval_us` microseconds, wrapping on overflow as Go's `time.Duration` does. If the sleep is still in progress when the [unary response budget](#rpc-wait-budgets) expires, the listener returns `UNAVAILABLE` with retry pushback. A call still sleeping at shutdown ends with `UNAVAILABLE`.
 
@@ -79,16 +81,16 @@ Some methods read data the store does not hold from the configured `[node]`. Whi
 | Method | `wallet` with retained bodies | `wallet` without bodies | `light-wallet` without bodies |
 | --- | --- | --- | --- |
 | `GetLatestBlock`, `GetLightdInfo`, `GetBlock`, `GetBlockNullifiers`, `GetBlockRange`, `GetBlockRangeNullifiers`, `GetTreeState`, `GetLatestTreeState`, `GetSubtreeRoots` | Local | Local | Local |
-| `GetMempoolTx`, `GetMempoolStream` | Ingest control | Ingest control | Ingest control |
+| `GetMempoolTx`, `GetMempoolStream` | Mempool | Mempool | Mempool |
 | `GetTransaction` for a mined transaction | Local | Forwarded body | Forwarded body |
 | `GetTaddressTxids`, `GetTaddressTransactions` | Local | Local rows, forwarded bodies | Forwarded IDs and bodies |
 | `GetTaddressBalance`, `GetTaddressBalanceStream`, `GetAddressUtxos`, `GetAddressUtxosStream` | Local | Local | Forwarded |
 | `SendTransaction` | Node | Node | Node |
 | `GetStandardFee` | Published fee or node | Published fee or node | Published fee or node |
 
-A `light-wallet` store that retains transaction bodies serves mined `GetTransaction` locally and forwards only the address methods.
+RocksDB readers fetch mempool data through ingest control. PostgreSQL readers use the shared mempool tables. A `light-wallet` store that retains transaction bodies serves mined `GetTransaction` locally but still forwards address lookups.
 
-Post-quantum addresses follow the same table on RocksDB: `wallet` answers them locally, and `light-wallet` forwards them while its node supports them. PostgreSQL `light-wallet` serving forwards script addresses only. See [Post-quantum addresses](#post-quantum-addresses).
+For post-quantum addresses on RocksDB, `wallet` answers locally and `light-wallet` forwards lookups while its node supports them. On PostgreSQL, both presets support compact scans but exclude post-quantum address lookups. See [Post-quantum addresses](#post-quantum-addresses).
 
 ### Admission
 
@@ -243,6 +245,8 @@ These methods wait when they select a height:
 - `GetTreeState` by height, in the serving modes that answer it: wallet and light-wallet serving.
 
 In light-wallet serving, forwarded `GetAddressUtxos`, `GetAddressUtxosStream`, `GetTaddressBalance`, and `GetTaddressBalanceStream` calls also wait when the node answers at a tip height above the served tip. A waiting call drops any held forwarded-read permits first, waits up to the shorter of `lightwalletd.tip_wait_ms` and the request's remaining forwarded-read wait budget, then recaptures the served view and retries the node lookup at most once. Multi-page UTXO disagreement at the same tip and non-advancing forks fail at once without waiting.
+
+For the unary `GetAddressUtxos` and `GetTaddressBalance` calls, Zinder shortens queue and tip waits to leave time for a retryable response before the [unary deadline](#rpc-wait-budgets).
 
 A hash-only selector never waits and keeps its immediate `NOT_FOUND`. `GetLatestBlock`, `GetLightdInfo`, `GetLatestTreeState`, `SendTransaction`, the mempool methods, `GetTaddressTxids`, `GetTaddressTransactions`, wallet-serving transparent-address reads, `GetSubtreeRoots`, and native `ChainIndex` and `WalletIndex` reads never wait.
 
@@ -675,7 +679,7 @@ The same decision sets the flag and admits each lookup:
 | --- | --- |
 | RocksDB `wallet` and `explorer` | The admitted schedule includes NU8, the wallet projection is READY at the served tip, and history starts at or below the NU8 activation height. The index then covers every post-quantum coin. |
 | RocksDB `light-wallet` | The admitted schedule includes NU8 and the node answered the last support probe with a balance. Zinder forwards the lookups to that node. |
-| PostgreSQL | Never. Zinder does not forward these lookups from a PostgreSQL deployment, whatever its node supports. |
+| PostgreSQL `light-wallet` and `wallet` | Never. The first forwards only ordinary transparent addresses. The second indexes ordinary addresses but cannot answer post-quantum lookups. |
 
 One `GetLightdInfo` reply takes the schedule and the wallet index behind
 `pqTransparentSupport` from the same served state, so a change during the call

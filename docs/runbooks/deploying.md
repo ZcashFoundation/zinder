@@ -31,6 +31,8 @@ Choose a preset that serves [`ChainIndex`](../reference/configuration.md#deploym
 
 To build the index from the first block, use an archive node on the same network as Zinder. For Zakura, build without fast sync so the node can supply the commitment trees from before the last checkpoint.
 
+To [start from a signed snapshot](private-backups.md#bootstrap-from-a-public-snapshot-pool), keep the archive node available for verification. A snapshot seeds the RocksDB chain index. Zinder still builds the wallet index if your preset needs it.
+
 Check [how far your node can follow Mainnet](upgrading-the-node.md#check-mainnet-support) or [verify its Testnet block hashes](upgrading-the-node.md#public-testnet-after-nu8). A node that has stopped following the chain can still answer requests for older blocks.
 
 <a id="personal-node-compose"></a>
@@ -107,7 +109,7 @@ Set `ZINDER_LIGHTWALLETD__CORS_ORIGINS` to the wallet’s exact origin, includin
 | Use an existing Zebra or Zakura node | [Testnet with Docker Compose](#quickstart-with-docker-compose) or [a Linux VM with systemd](deploying-on-a-vm.md) |
 | Run one container with a persistent disk | [Single-volume container](deploying-single-volume.md) or [Kubernetes StatefulSet](deploying-single-volume.md#kubernetes-statefulset) |
 | Run on Linux or Apple Silicon without Docker | [Standalone binary](deploying-on-a-vm.md#run-the-release-binary-without-docker) |
-| Scale lightwalletd readers across hosts | [PostgreSQL and object storage](shared-index.md) |
+| Serve lightwalletd or native wallet queries across hosts | [PostgreSQL and object storage](shared-index.md#choose-a-preset) |
 
 <a id="cloud-and-serverless-boundaries"></a>
 <a id="stateless-readers-on-postgresql"></a>

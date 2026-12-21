@@ -187,10 +187,7 @@ Connecting and receiving the reply share a three-second deadline. For a
 client configured with the server CA and any required query client certificate.
 `zinder healthcheck` continues to probe the separate operational HTTP endpoint.
 
-The health service and gRPC reflection stay reachable while the runtime
-refuses wallet or Explorer calls with `SERVICE_NOT_READY`. Both accept calls
-without an Explorer bearer token. Reflection describes `grpc.health.v1.Health`,
-so `grpcurl` needs no proto files to call it.
+The health service remains available when the runtime refuses wallet or Explorer calls with `SERVICE_NOT_READY`. If [reflection is enabled](configuration.md#public-status-and-reflection), `grpcurl` can discover `grpc.health.v1.Health` without local protocol files. Neither service requires an Explorer bearer token.
 
 `Watch` sends the current status at once and again on every change, as soon
 as readiness publishes it. Changes that land before the stream can send them
@@ -477,6 +474,12 @@ unreachable, and otherwise stays `ready` (reporting `upgrade_not_decodable` if
 `ChainIndex` holds, polled every 5 s, or `wallet_query_tip` under `degraded`
 on `canonical_tip_unconfirmed`). Upstream failures return HTTP 503 with
 `upstream_unavailable`; holds return HTTP 503 with `upgrade_not_decodable`.
+
+## When the node rewinds
+
+If a node drops blocks without offering a replacement branch, Zinder pauses reads so wallets don’t count confirmations on those blocks. On `/readyz`, look for `upstream_tip_regressed` and compare `local_tip_height` with the lower `observed_tip_height`.
+
+Pause confirmation updates and retry with backoff. Zinder keeps polling and resumes when the node confirms the stored tip or Zinder commits a valid replacement branch. [A fork beyond the reorg window](error-vocabulary.md#failed_precondition) requires operator intervention.
 
 ## During a node outage
 
