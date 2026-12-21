@@ -23,6 +23,7 @@ use crate::block_methods::{
     ChunkRead, ChunkReadFailure, ChunkReadOutcome, ChunkView, CompactBlockReads,
     EncodedChunkReadOutcome, RequestedBlock, view_reaches,
 };
+use crate::block_range::FirstChunkHold;
 
 /// The canonical reader light-wallet serving answers from, which its owner
 /// replaces with the reader of each newer generation.
@@ -226,36 +227,67 @@ impl CompactBlockReads for CanonicalReaderSlot {
         })
     }
 
+    fn retains_first_chunk_hold_on_blocking_read(&self, view: &Self::View) -> bool {
+        !view.is_postgres()
+    }
+
     async fn read_encoded_compact_block_chunk(
         &self,
         view: ChunkView<Self::View>,
         request: EncodedCompactBlockRangeRequest,
         cancel: Arc<AtomicBool>,
     ) -> EncodedChunkReadOutcome<Self::View> {
+        self.read_encoded_compact_block_chunk_holding(view, request, cancel, None)
+            .await
+            .0
+    }
+
+    async fn read_encoded_compact_block_chunk_holding(
+        &self,
+        view: ChunkView<Self::View>,
+        request: EncodedCompactBlockRangeRequest,
+        cancel: Arc<AtomicBool>,
+        hold: Option<FirstChunkHold>,
+    ) -> (EncodedChunkReadOutcome<Self::View>, Option<FirstChunkHold>) {
         if cancel.load(Ordering::Acquire) {
-            return EncodedChunkReadOutcome::Failed {
-                read_duration: None,
-                failure: ChunkReadFailure::Failed(Status::cancelled(
-                    "block-range stream cancelled",
-                )),
-            };
+            return (
+                EncodedChunkReadOutcome::Failed {
+                    read_duration: None,
+                    failure: ChunkReadFailure::Failed(Status::cancelled(
+                        "block-range stream cancelled",
+                    )),
+                },
+                hold,
+            );
         }
         if self.is_postgres_view(&view) {
-            return read_encoded_chunk_async(self, view, request, &cancel).await;
+            return (
+                read_encoded_chunk_async(self, view, request, &cancel).await,
+                hold,
+            );
         }
         let slot = self.clone();
         let span = tracing::Span::current();
         tokio::task::spawn_blocking(move || {
-            span.in_scope(|| read_encoded_chunk_on_this_thread(&slot, view, request, &cancel))
+            let outcome =
+                span.in_scope(|| read_encoded_chunk_on_this_thread(&slot, view, request, &cancel));
+            // Keep `hold` after `outcome` in the return tuple so a cancelled
+            // caller drops the chunk before releasing the slot and permit.
+            (outcome, hold)
         })
         .await
-        .unwrap_or_else(|error| EncodedChunkReadOutcome::Failed {
-            read_duration: None,
-            failure: ChunkReadFailure::Failed(status_from_query_error(
-                &QueryError::BlockingTaskFailed {
-                    reason: error.to_string(),
+        .unwrap_or_else(|error| {
+            (
+                EncodedChunkReadOutcome::Failed {
+                    read_duration: None,
+                    failure: ChunkReadFailure::Failed(status_from_query_error(
+                        &QueryError::BlockingTaskFailed {
+                            reason: error.to_string(),
+                        },
+                    )),
                 },
-            )),
+                None,
+            )
         })
     }
 
@@ -268,22 +300,46 @@ impl CompactBlockReads for CanonicalReaderSlot {
         Output: Send + 'static,
         Convert: FnOnce(ChainEpoch, Vec<CompactBlock>) -> Output + Send + 'static,
     {
+        self.read_compact_block_chunk_holding(read, convert, None)
+            .await
+    }
+
+    async fn read_compact_block_chunk_holding<Output, Convert>(
+        &self,
+        read: ChunkRead<Arc<ServedCanonicalReader>>,
+        convert: Convert,
+        hold: Option<FirstChunkHold>,
+    ) -> ChunkReadOutcome<Output>
+    where
+        Output: Send + 'static,
+        Convert: FnOnce(ChainEpoch, Vec<CompactBlock>) -> Output + Send + 'static,
+    {
         if self.is_postgres_view(&read.view) {
-            return read_chunk_async(self, read, convert).await;
+            let outcome = read_chunk_async(self, read, convert).await;
+            drop(hold);
+            return outcome;
         }
         let slot = self.clone();
         let span = tracing::Span::current();
-        tokio::task::spawn_blocking(move || {
-            span.in_scope(|| read_chunk_on_this_thread(&slot, read, convert))
+        let (outcome, hold) = tokio::task::spawn_blocking(move || {
+            let outcome = span.in_scope(|| read_chunk_on_this_thread(&slot, read, convert));
+            // Keep `hold` after `outcome` in the return tuple so a cancelled
+            // caller drops the chunk before releasing the slot and permit.
+            (outcome, hold)
         })
         .await
         .unwrap_or_else(|error| {
-            ChunkReadOutcome::unread(ChunkReadFailure::Failed(status_from_query_error(
-                &QueryError::BlockingTaskFailed {
-                    reason: error.to_string(),
-                },
-            )))
-        })
+            (
+                ChunkReadOutcome::unread(ChunkReadFailure::Failed(status_from_query_error(
+                    &QueryError::BlockingTaskFailed {
+                        reason: error.to_string(),
+                    },
+                ))),
+                None,
+            )
+        });
+        drop(hold);
+        outcome
     }
 }
 
@@ -672,5 +728,65 @@ mod tests {
                 .ok();
         assert!(offloaded_thread.is_some());
         assert_ne!(offloaded_thread, Some(caller_thread));
+    }
+
+    #[tokio::test]
+    async fn local_canonical_reader_slot_retains_first_chunk_hold_on_blocking_read()
+    -> eyre::Result<()> {
+        use crate::block_methods::CompactBlockReads as _;
+        use crate::block_range::{
+            BlockRangeStreamLimit, FirstChunkHold, LocalReadLane, RangeReadBackend,
+        };
+        use std::{num::NonZeroU32, sync::Arc, time::Duration};
+
+        let chain = zinder_testkit::ChainFixture::new(Network::ZcashRegtest).extend_blocks(2);
+        let activations = zinder_testkit::sample_regtest_upgrade_activations();
+        let mut fixture =
+            zinder_testkit::WalletServingStoreFixture::from_chain(&chain, &activations)?;
+        let (canonical, wallet) = fixture.take_readers()?;
+        drop(wallet);
+        let slot = super::CanonicalReaderSlot::new(Arc::new(
+            zinder_query::RocksDbCanonicalReader::new(canonical)?,
+        ));
+        let view = slot.capture();
+        assert!(slot.retains_first_chunk_hold_on_blocking_read(&view));
+
+        let limit = BlockRangeStreamLimit::new(NonZeroU32::MIN).with_max_wait(Duration::ZERO);
+        let mut held_permits = limit.hold_free_encoded_range_read_permits();
+        let hold = FirstChunkHold::new(limit.open().await?, held_permits.pop());
+        let range =
+            zinder_core::BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(2));
+        let request = zinder_store::EncodedCompactBlockRangeRequest {
+            range,
+            order: zinder_store::HeightOrder::Ascending,
+            selection: zinder_store::ShieldedProjectionSelection::DEFAULT_SHIELDED,
+            include_transparent: false,
+            include_pq_transparent: false,
+            output: zinder_store::EncodedCompactBlockOutput::Blocks,
+            max_bytes: 1024 * 1024,
+            enforce_wire_fee_limit: true,
+        };
+        let (_outcome, hold) = slot
+            .read_encoded_compact_block_chunk_holding(
+                crate::block_methods::ChunkView::Captured(view),
+                request,
+                Arc::default(),
+                Some(hold),
+            )
+            .await;
+        assert!(hold.is_some());
+        assert!(limit.has_no_free_slots());
+        drop(hold);
+        assert!(!limit.has_no_free_slots());
+        assert!(
+            limit
+                .try_encoded_range_read_permit_for(
+                    RangeReadBackend::Local,
+                    LocalReadLane::SparseOrOpening,
+                )
+                .is_some()
+        );
+        drop(held_permits);
+        Ok(())
     }
 }

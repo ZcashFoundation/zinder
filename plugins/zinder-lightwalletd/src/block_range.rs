@@ -459,6 +459,12 @@ impl BlockRangeStreamLimit {
         Some(permit)
     }
 
+    /// Returns whether every stream slot is currently occupied.
+    #[cfg(test)]
+    pub(crate) fn has_no_free_slots(&self) -> bool {
+        self.slots.available_permits() == 0
+    }
+
     /// Takes every free local opening encoded range reader permit without
     /// recording any.
     #[cfg(test)]
@@ -784,12 +790,37 @@ pub(crate) type BlockRangeResponse<Message> = Pin<Box<dyn Stream<Item = Message>
 ///
 /// The slot returns to the limit once every holder has dropped it: the
 /// response, the [`BlockRangeSink`] of the stream's reader for a stream of
-/// more than one chunk, and a read run with [`Self::hold_during`] that has
+/// more than one chunk, and either a [`FirstChunkHold`] moved into a local
+/// blocking read or an async read run with [`Self::hold_during`] that has
 /// not finished. A reader drops its sink once it has no chunk left to read
 /// or its response is gone and its read in flight has finished.
 #[derive(Clone, Debug)]
 pub(crate) struct BlockRangeStreamSlot {
     _open_stream: Arc<OpenStream>,
+}
+
+/// Holds a stream's slot and optional encoded-range read permit for one
+/// opening block-range read until the read finishes and drops its chunk.
+///
+/// Fields drop in declaration order (permit before slot). When returned as the
+/// second element of an `(outcome, hold)` tuple from `spawn_blocking`, a
+/// cancelled caller drops `outcome` first, then the permit, and then the slot.
+#[derive(Debug)]
+pub(crate) struct FirstChunkHold {
+    _read_permit: Option<OwnedSemaphorePermit>,
+    _stream_slot: BlockRangeStreamSlot,
+}
+
+impl FirstChunkHold {
+    pub(crate) const fn new(
+        stream_slot: BlockRangeStreamSlot,
+        read_permit: Option<OwnedSemaphorePermit>,
+    ) -> Self {
+        Self {
+            _read_permit: read_permit,
+            _stream_slot: stream_slot,
+        }
+    }
 }
 
 impl BlockRangeStreamSlot {
@@ -802,10 +833,11 @@ impl BlockRangeStreamSlot {
     /// Runs `read` on a task of its own that holds this slot until `read`
     /// has finished and its output is dropped, and returns that output.
     ///
-    /// A store read runs on the blocking pool, which finishes it even after
-    /// its caller is cancelled. A client that cancels its request during
-    /// `read` therefore cannot return the slot while `read` still holds the
-    /// chunk it reads.
+    /// Used for opening reads that do not transfer a [`FirstChunkHold`]
+    /// directly into `spawn_blocking` (such as PostgreSQL or external
+    /// `CompactBlockReads` implementations). A client that cancels its
+    /// request during `read` therefore cannot return the slot while `read`
+    /// still holds the chunk it reads.
     ///
     /// # Errors
     ///
