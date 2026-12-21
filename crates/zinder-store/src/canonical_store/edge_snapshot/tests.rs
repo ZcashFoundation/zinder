@@ -972,7 +972,6 @@ fn export_refuses_source_overlapping_staging_path() -> TestResult {
 ///
 /// The build seals only strides that end a reorg window below the tip, and
 /// an export needs a tip aligned to 4096 blocks.
-#[cfg(target_os = "linux")]
 fn sealed_source() -> TestResult<(CanonicalWriterFixture, RocksDbCanonicalStore, Vec<PathBuf>)> {
     let activations =
         crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?;
@@ -1006,7 +1005,6 @@ fn sealed_source() -> TestResult<(CanonicalWriterFixture, RocksDbCanonicalStore,
     Ok((fixture, store, segments))
 }
 
-#[cfg(target_os = "linux")]
 fn segment_files(dir: &Path) -> TestResult<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(dir)? {

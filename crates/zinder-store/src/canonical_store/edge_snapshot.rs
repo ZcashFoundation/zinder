@@ -1239,7 +1239,8 @@ fn open_directory(parent_dir: impl rustix::fd::AsFd, name: &OsStr) -> io::Result
 
 #[allow(
     clippy::unnecessary_cast,
-    reason = "the types of stat device and inode fields vary across Unix targets"
+    clippy::cast_sign_loss,
+    reason = "stat field types vary across Unix targets, and the casts match std's MetadataExt::dev and ino so identities from both agree"
 )]
 fn directory_stat_identity(stat: &rustix::fs::Stat) -> io::Result<DirectoryIdentity> {
     if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Directory {

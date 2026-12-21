@@ -121,6 +121,10 @@ pub(crate) fn protect_new_segment(
 
 /// No-op `fs-verity` enablement on non-Linux hosts.
 #[cfg(not(target_os = "linux"))]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "callers share the fallible Linux signature"
+)]
 pub(crate) fn protect_new_segment(
     _file: &File,
     _expected: Option<[u8; 32]>,
@@ -208,6 +212,10 @@ pub(crate) mod simulated {
 
 /// Returns `Ok(None)` for `fs-verity` measurement on non-Linux hosts.
 #[cfg(not(target_os = "linux"))]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "callers share the fallible Linux signature"
+)]
 pub(crate) fn measure(_file: &File) -> io::Result<Option<[u8; 32]>> {
     Ok(None)
 }
