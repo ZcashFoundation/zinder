@@ -59,7 +59,7 @@ class BenchmarkCampaignTests(unittest.TestCase):
         self.assertTrue(all(pair["mismatched_fields"] == [] for pair in summary))
         self.assertEqual(self.read_json("range/round-1/after/report.json"), {"arm": "after", "blocks": [10]})
         provenance = self.read_json("provenance.json")
-        self.assertIn(str(self.root / "heights.txt"), provenance["inputs_sha256"])
+        self.assertIn(str((self.root / "heights.txt").resolve()), provenance["inputs_sha256"])
         self.assertIn(str(Path(sys.executable).absolute()), provenance["executables_sha256"])
 
     def test_failures_keep_reports_and_run_later_pairs(self):
