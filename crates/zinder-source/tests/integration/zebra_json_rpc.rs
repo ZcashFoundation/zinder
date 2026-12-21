@@ -2893,6 +2893,16 @@ async fn a_failed_ready_probe_logs_the_health_address_without_credentials() -> e
 
 #[tokio::test]
 async fn poll_upstream_health_uses_ready_endpoint_when_configured() -> eyre::Result<()> {
+    assert_ready_endpoint_is_polled("127.0.0.1:0").await
+}
+
+/// An IPv6 literal keeps its brackets in the URI host; the probe must still connect.
+#[tokio::test]
+async fn poll_upstream_health_uses_an_ipv6_ready_endpoint() -> eyre::Result<()> {
+    assert_ready_endpoint_is_polled("[::1]:0").await
+}
+
+async fn assert_ready_endpoint_is_polled(bind: &str) -> eyre::Result<()> {
     use std::net::SocketAddr;
 
     use tokio::{
@@ -2900,7 +2910,7 @@ async fn poll_upstream_health_uses_ready_endpoint_when_configured() -> eyre::Res
         net::TcpListener,
     };
 
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let listener = TcpListener::bind(bind).await?;
     let bound: SocketAddr = listener.local_addr()?;
     let accept_handle = tokio::spawn(async move {
         let (mut stream, _) = listener
