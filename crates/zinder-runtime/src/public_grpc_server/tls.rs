@@ -12,7 +12,7 @@ use std::{
 use arc_swap::ArcSwap;
 use rustls::{
     RootCertStore, ServerConfig,
-    crypto::ring,
+    crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs},
     server::{ClientHello, ParsedCertificate, ResolvesServerCert, WebPkiClientVerifier},
     sign::CertifiedKey,
 };
@@ -29,6 +29,26 @@ pub(super) const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const HTTP2_ALPN: &[u8] = b"h2";
 pub(super) const HTTP1_ALPN: &[u8] = b"http/1.1";
 const RELOAD_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Key-exchange groups a public gRPC TLS listener accepts, most preferred
+/// first.
+///
+/// Matches the outbound indexer policy in `zinder-source`: the hybrid
+/// post-quantum group `X25519MLKEM768` leads, followed by classical groups so
+/// clients without post-quantum support still negotiate `X25519`.
+static PUBLIC_GRPC_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
+    aws_lc_rs::kx_group::X25519MLKEM768,
+    aws_lc_rs::kx_group::X25519,
+    aws_lc_rs::kx_group::SECP256R1,
+    aws_lc_rs::kx_group::SECP384R1,
+];
+
+fn public_grpc_crypto_provider() -> CryptoProvider {
+    CryptoProvider {
+        kx_groups: PUBLIC_GRPC_KX_GROUPS.to_vec(),
+        ..aws_lc_rs::default_provider()
+    }
+}
 
 /// PEM settings for a lightwalletd compatibility or Explorer gRPC listener.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -288,11 +308,7 @@ fn build_server_config(role: &str, section: &QueryTlsSection) -> Result<ServerCo
             format!("or {role}.tls.key_pem is required"),
         )
     })?;
-    #[allow(
-        deprecated,
-        reason = "rustls 0.23.48 deprecates the ring provider for lacking post-quantum key exchange; the workspace keeps ring until a provider change is decided."
-    )]
-    let provider = Arc::new(ring::default_provider());
+    let provider = Arc::new(public_grpc_crypto_provider());
     let chain = parse_certificates(&cert.bytes).map_err(|error| cert.error(role, error))?;
     for certificate in &chain {
         ParsedCertificate::try_from(certificate).map_err(|error| cert.error(role, error))?;
@@ -462,4 +478,111 @@ fn log_reload_error(role: &str, error: &dyn std::fmt::Display) {
         %error,
         "keeping the current public gRPC TLS configuration"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use eyre::Result;
+    use rcgen::generate_simple_self_signed;
+    use rustls::{
+        ClientConfig, NamedGroup,
+        crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs},
+    };
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_rustls::TlsConnector;
+
+    use super::*;
+
+    #[test]
+    fn crypto_provider_prefers_hybrid_post_quantum_then_classical_groups() {
+        let provider = public_grpc_crypto_provider();
+        let groups: Vec<NamedGroup> = provider
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert_eq!(
+            groups,
+            vec![
+                NamedGroup::X25519MLKEM768,
+                NamedGroup::X25519,
+                NamedGroup::secp256r1,
+                NamedGroup::secp384r1,
+            ]
+        );
+    }
+
+    async fn negotiate_group(
+        server_tls: &PublicGrpcTls,
+        client_groups: Vec<&'static dyn SupportedKxGroup>,
+        cert_der: rustls::pki_types::CertificateDer<'static>,
+    ) -> Result<Option<NamedGroup>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server_config = Arc::new(with_alpn((*server_tls.initial).clone(), false));
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await?;
+            let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+            let stream = acceptor.accept(socket).await?;
+            Ok::<_, eyre::Report>(
+                stream
+                    .get_ref()
+                    .1
+                    .negotiated_key_exchange_group()
+                    .map(SupportedKxGroup::name),
+            )
+        });
+
+        let mut roots = RootCertStore::empty();
+        roots.add(cert_der)?;
+        let provider = CryptoProvider {
+            kx_groups: client_groups,
+            ..aws_lc_rs::default_provider()
+        };
+        let mut client_config = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client_config.alpn_protocols = vec![HTTP2_ALPN.to_vec()];
+        let client_stream = TcpStream::connect(addr).await?;
+        let _client_tls = TlsConnector::from(Arc::new(client_config))
+            .connect("127.0.0.1".try_into()?, client_stream)
+            .await?;
+
+        server.await?
+    }
+
+    #[tokio::test]
+    async fn server_negotiates_x25519mlkem768_and_falls_back_to_x25519() -> Result<()> {
+        let certified = generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
+        let section = QueryTlsSection {
+            cert_pem: Some(SecretInput::new(certified.cert.pem()).map_err(|e| eyre::eyre!(e))?),
+            key_pem: Some(
+                SecretInput::new(certified.signing_key.serialize_pem())
+                    .map_err(|e| eyre::eyre!(e))?,
+            ),
+            ..QueryTlsSection::default()
+        };
+        let tls = PublicGrpcTls::resolve("query", section, ClientAddressSource::Connection)?;
+
+        let hybrid = negotiate_group(
+            &tls,
+            vec![
+                aws_lc_rs::kx_group::X25519MLKEM768,
+                aws_lc_rs::kx_group::X25519,
+            ],
+            certified.cert.der().clone(),
+        )
+        .await?;
+        assert_eq!(hybrid, Some(NamedGroup::X25519MLKEM768));
+
+        let classical = negotiate_group(
+            &tls,
+            vec![aws_lc_rs::kx_group::X25519],
+            certified.cert.der().clone(),
+        )
+        .await?;
+        assert_eq!(classical, Some(NamedGroup::X25519));
+        Ok(())
+    }
 }

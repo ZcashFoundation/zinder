@@ -595,7 +595,7 @@ mod tests {
     use tonic::{Status, body::Body};
 
     use super::{
-        BoundedChunkRetention, Pieces, RESPONSE_PIECE_BYTES, ResponseCancellation,
+        BoundedChunkRetention, ChunkedBody, Pieces, RESPONSE_PIECE_BYTES, ResponseCancellation,
         SendStallBoundBody,
     };
 
@@ -827,6 +827,105 @@ mod tests {
             .body(())
             .unwrap_or_default();
         assert_eq!(Pieces::for_response(&response), Pieces::Copied);
+    }
+
+    #[tokio::test]
+    async fn chunked_body_copies_unmarked_small_slice_of_oversized_buffer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (freed_sender, freed) = oneshot::channel();
+        let backing = Bytes::from_owner(TrackedChunk {
+            bytes: vec![0x5A; 4 * 1024 * 1024],
+            _freed: freed_sender,
+        });
+        let small_slice = backing.slice(..1024);
+        let small_ptr = small_slice.as_ptr();
+        drop(backing);
+        assert!(small_slice.len() <= RESPONSE_PIECE_BYTES);
+
+        let handler_body = Body::new(StreamBody::new(
+            tokio_stream::once(Ok::<_, Status>(Frame::data(small_slice)))
+                .chain(tokio_stream::pending()),
+        ));
+        let mut body = ChunkedBody::new(handler_body, Pieces::Copied);
+        let held_piece = body
+            .frame()
+            .await
+            .ok_or("the response ended before its first piece")??
+            .into_data()
+            .map_err(|_| "the first frame carried no data")?;
+        assert_eq!(held_piece.len(), 1024);
+        assert_ne!(held_piece.as_ptr(), small_ptr);
+
+        drop(body);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), freed)
+                .await
+                .is_ok(),
+            "an unmarked small slice pinned its oversized backing buffer"
+        );
+        assert_eq!(held_piece.len(), 1024);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn chunked_body_slices_marked_chunk_within_bound_and_copies_larger()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let bound = BoundedChunkRetention::MAX_ALLOCATION_BYTES;
+
+        // Within bound: zero-copy slice shares the backing pointer and pins it.
+        let (freed_sender, mut freed) = oneshot::channel();
+        let bounded = Bytes::from_owner(TrackedChunk {
+            bytes: vec![0x3C; bound],
+            _freed: freed_sender,
+        });
+        let bounded_ptr = bounded.as_ptr();
+        let handler_body = Body::new(StreamBody::new(
+            tokio_stream::once(Ok::<_, Status>(Frame::data(bounded)))
+                .chain(tokio_stream::pending()),
+        ));
+        let mut body = ChunkedBody::new(handler_body, Pieces::Sliced);
+        let first = body
+            .frame()
+            .await
+            .ok_or("the response ended before its first piece")??
+            .into_data()
+            .map_err(|_| "the first frame carried no data")?;
+        assert_eq!(first.len(), RESPONSE_PIECE_BYTES);
+        assert_eq!(first.as_ptr(), bounded_ptr);
+        drop(body);
+        assert_eq!(freed.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        drop(first);
+        assert_eq!(freed.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+
+        // Over bound: copied so the held piece does not pin the oversized buffer.
+        let (freed_sender, freed) = oneshot::channel();
+        let oversized = Bytes::from_owner(TrackedChunk {
+            bytes: vec![0x7E; bound + 1],
+            _freed: freed_sender,
+        });
+        let oversized_ptr = oversized.as_ptr();
+        let handler_body = Body::new(StreamBody::new(
+            tokio_stream::once(Ok::<_, Status>(Frame::data(oversized)))
+                .chain(tokio_stream::pending()),
+        ));
+        let mut body = ChunkedBody::new(handler_body, Pieces::Sliced);
+        let first = body
+            .frame()
+            .await
+            .ok_or("the response ended before its first piece")??
+            .into_data()
+            .map_err(|_| "the first frame carried no data")?;
+        assert_eq!(first.len(), RESPONSE_PIECE_BYTES);
+        assert_ne!(first.as_ptr(), oversized_ptr);
+        drop(body);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), freed)
+                .await
+                .is_ok(),
+            "an oversized chunk under Pieces::Sliced pinned its backing buffer"
+        );
+        drop(first);
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]

@@ -1,0 +1,7 @@
+kind: changed
+body: Public gRPC listeners now forward vectored writes (`is_write_vectored` and `poll_write_vectored`) through `GrpcSocket` while preserving the connection write-stall bound, and migrate their rustls crypto provider from `ring` to `aws_lc_rs` with the same key-exchange group preference as outbound indexer clients (`X25519MLKEM768`, `X25519`, `SECP256R1`, and `SECP384R1`). No configuration fields, PEM validation errors, ALPN rules, or mTLS behaviors change.
+time: 2026-12-21T18:05:00Z
+custom:
+    Bump: patch
+    Upgrade: compatible
+    PR: "1521"

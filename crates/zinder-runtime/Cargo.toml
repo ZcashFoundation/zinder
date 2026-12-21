@@ -31,7 +31,7 @@ opentelemetry_sdk.workspace = true
 opentelemetry-otlp.workspace = true
 parking_lot.workspace = true
 pasta_curves.workspace = true
-rustls.workspace = true
+rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
 rustls-native-certs.workspace = true
 secrecy.workspace = true
 serde = { workspace = true, features = ["derive"] }
