@@ -88,6 +88,11 @@ async fn send_ready_probe(addr: &str) -> Result<UpstreamHealthSnapshot, ZebraRea
     let host = uri.host().ok_or_else(|| ZebraReadyProbeError::InvalidUri {
         reason: "ready probe URI is missing a host".to_owned(),
     })?;
+    // A URI host keeps the brackets around an IPv6 literal; connect takes the bare address.
+    let host = host
+        .strip_prefix('[')
+        .and_then(|bracketed| bracketed.strip_suffix(']'))
+        .unwrap_or(host);
     if uri.scheme() == Some(&Scheme::HTTPS) {
         return Err(ZebraReadyProbeError::InvalidUri {
             reason: "ready probe URI uses https; only http is supported".to_owned(),
