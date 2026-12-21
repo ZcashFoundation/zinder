@@ -37,6 +37,7 @@ PACKAGING = (
     ".github/workflows/binary-archives.yml", ".github/workflows/release.yml",
     "scripts/build-release-binary-archive.sh", "scripts/release-binary-platform.sh",
     "scripts/check-release-binary-archive.sh", "scripts/test-release-binary-archive.sh",
+    "scripts/release-binary-version.sh", "scripts/test-release-binary-version.sh",
     "scripts/*release-sbom.sh", "scripts/test-runtime-images.sh",
 )
 PACKAGED_SOURCE = re.compile(

@@ -305,9 +305,11 @@ usable while their artifacts are available.
      also packages the image without pushing, with
      `scripts/package-release-images.sh check`. Each image binary must match
      its archive binary byte for byte and be a root-owned file with mode
-     `0755`. It must run `--version` and
-     `--help` as UID 10001, and its `healthcheck` subcommand must exit 1
-     against a port with no listener. `compare independent release builds`
+     `0755`. It must run `--version` and `--help` as UID 10001, and its
+     `healthcheck` subcommand must exit 1 against a port with no listener.
+     The `--version` output must be exactly `zinder <version> (<commit>)`
+     with the full release commit, the same check
+     `scripts/check-release-binary-archive.sh` applies to the archive. `compare independent release builds`
      then requires identical archive and binary hashes.
    - `verify release commit checks` confirms the [CI and node results](#confirm-both-node-runtimes)
      after comparison. It has read-only access and names any missing workflow.
@@ -438,7 +440,7 @@ tags from the same commit.
 | Failure | Action |
 | --- | --- |
 | A transient failure, such as a lost runner | Rerun the failed jobs. A rerun after approval does not ask again. |
-| A build, reproduction, or packaging failure that is not transient | Merge the fix and release it as the next version. To reproduce a packaging failure locally, build an archive with `scripts/build-release-binary-archive.sh` and run `scripts/package-release-images.sh check` against it. |
+| A build, reproduction, or packaging failure that is not transient | Merge the fix and release it as the next version. To reproduce a packaging failure locally, build the binaries with `ZINDER_BUILD_GIT_SHA` set to the full release commit, build an archive with `scripts/build-release-binary-archive.sh`, and run `scripts/package-release-images.sh check` against it. |
 | `publish public SDK crates` times out on registry propagation | Rerun the job. It reobserves crates.io and skips verified versions. |
 | A crate version exists but was published from another commit | Stop and investigate. Never yank or replace a version to let the release continue. |
 | Exact and commit image tags do not converge in GHCR | Inspect both tags in GHCR before you retry. Do not bypass the topology check. |

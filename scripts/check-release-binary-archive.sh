@@ -46,6 +46,8 @@ case "$pasta_asm" in
 esac
 # shellcheck source=scripts/release-binary-platform.sh
 source "$repository_root/scripts/release-binary-platform.sh"
+# shellcheck source=scripts/release-binary-version.sh
+source "$repository_root/scripts/release-binary-version.sh"
 resolve_release_binary_platform "$rust_target" "$requested_cpu_baseline" "$pasta_asm"
 
 archive_root="zinder-${version}-${release_platform}"
@@ -233,10 +235,8 @@ while IFS= read -r binary_name; do
       exit 1
     }
   fi
-  version_output="$("$binary_path" --version)"
-  [[ "$version_output" == "$binary_name $version" \
-    || "$version_output" == "$binary_name $version ($commit)" \
-    || "$version_output" == "$binary_name $version (${commit:0:12})" ]]
+  require_release_binary_version "$binary_name" "$version" "$commit" \
+    "$("$binary_path" --version)" "archive binary $binary_name"
   "$binary_path" --help >/dev/null
   # PostgreSQL operators upgrade a store with this command.
   if [[ "$binary_name" == zinder ]]; then

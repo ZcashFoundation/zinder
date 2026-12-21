@@ -95,10 +95,12 @@ See [Publish the documentation](publishing-the-docs-site.md) for a local preview
 | [package-release-images.sh](package-release-images.sh) | Packages and manifests `ghcr.io/zcashfoundation/zinder` OCI release images |
 | [prepare-changelog-release.sh](prepare-changelog-release.sh) | Rolls pending `.changes/unreleased/*.yaml` fragments into `CHANGELOG.md` for a release |
 | [release-binary-platform.sh](release-binary-platform.sh) | Resolves release platform names, CPU baselines, and native library metadata for the archive scripts |
+| [release-binary-version.sh](release-binary-version.sh) | Requires a release binary's `--version` output to name the release version and full commit, for the archive and image checks |
 | [render-personal-compose.sh](render-personal-compose.sh) | Renders the release Compose asset with both images pinned by digest |
 | [resolve-release-image-manifest.sh](resolve-release-image-manifest.sh) | Resolves `deploy/release-images.json` into concrete image build matrix entries |
 | [test-github-release-lookup.sh](test-github-release-lookup.sh) | Unit-tests `find-github-release.sh` |
 | [test-release-binary-archive.sh](test-release-binary-archive.sh) | Unit-tests `build-release-binary-archive.sh` and `check-release-binary-archive.sh` |
+| [test-release-binary-version.sh](test-release-binary-version.sh) | Runs the archive check and `package-release-images.sh check` against a Docker stand-in to test the shared version and commit check |
 | [test-release-image-publication.sh](test-release-image-publication.sh) | Tests release image publication manifest resolution and verification logic |
 | [test-release-sbom.sh](test-release-sbom.sh) | Unit-tests release SBOM generation and checks |
 | [test-release-tag.sh](test-release-tag.sh) | Unit-tests `validate-release-tag.sh` |

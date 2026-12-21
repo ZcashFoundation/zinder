@@ -1151,6 +1151,16 @@ expect_rejected_because \
   --release-workflow "$repository_root/.github/workflows/release.yml" \
   --image-packager "$unchecked_installed_mode_packager"
 
+unversioned_image_packager="$temporary_directory/unversioned-image-packager.sh"
+# shellcheck disable=SC2016
+mutate_image_packager "$unversioned_image_packager" \
+  sed '/require_release_binary_version "\$binary_name"/d'
+expect_rejected_because \
+  "an image packager that does not check the release version and commit" \
+  'release admission rejected: the release image packager must' \
+  --release-workflow "$repository_root/.github/workflows/release.yml" \
+  --image-packager "$unversioned_image_packager"
+
 unchecked_healthcheck_packager="$temporary_directory/unchecked-healthcheck-packager.sh"
 # shellcheck disable=SC2016
 mutate_image_packager "$unchecked_healthcheck_packager" \

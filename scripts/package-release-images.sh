@@ -70,6 +70,8 @@ case "$mode" in
 esac
 
 repository_root="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
+# shellcheck source=scripts/release-binary-version.sh
+source "$repository_root/scripts/release-binary-version.sh"
 archive_path="$(realpath -- "$archive_path")"
 binary_hashes="$(realpath -- "$binary_hashes")"
 archive_root="$(basename -- "$archive_path" .tar.gz)"
@@ -248,10 +250,8 @@ while IFS= read -r image_name; do
       docker run --rm --platform "$platform" --user 10001:10001 \
         --entrypoint "$binary_name" "$smoke_image" --version
     )"
-    [[ "$image_binary_version" == "${binary_name} ${release_tag#v}" ]] || {
-      echo >&2 "${image_name} reports '${image_binary_version}' for ${binary_name}, expected '${binary_name} ${release_tag#v}'"
-      exit 1
-    }
+    require_release_binary_version "$binary_name" "${release_tag#v}" "$commit" \
+      "$image_binary_version" "${image_name} binary ${binary_name}"
     docker run --rm --platform "$platform" --user 10001:10001 \
       --entrypoint "$binary_name" "$smoke_image" --help >/dev/null
     # Port 1 has no listener, so the healthcheck must report unhealthy (1),

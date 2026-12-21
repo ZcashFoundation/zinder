@@ -17,7 +17,7 @@ mkdir -p "$fixture_binaries"
 cat > "$fixture_binaries/zinder" <<'FIXTURE'
 #!/usr/bin/env bash
 # 0123456789abcdef0123456789abcdef01234567
-printf '%s 0.5.0-rc.1\n' "$(basename "$0")"
+printf '%s 0.5.0-rc.1 (0123456789abcdef0123456789abcdef01234567)\n' "$(basename "$0")"
 FIXTURE
 chmod 755 "$fixture_binaries/zinder"
 
