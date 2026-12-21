@@ -1,5 +1,5 @@
 kind: changed
-body: Replace RocksDB greedy `256 MiB` rollover and PostgreSQL recursive `128 MiB` halving with one deterministic sans-I/O `128 MiB` pre-compression greedy rollover splitter (`crates/zinder-segments/src/splitter.rs`) snapped to `aligned_segment_end_height` on both engines, decouple `ZSBLKB01` raw-block intervals into `SegmentCatalog.raw_block_entries` and `settled_raw_block_segment_catalog`, and bump `SEGMENT_CATALOG_BINARY_FORMAT_VERSION` from `1` to `2`. Pre-beta canonical stores must rebuild into fresh destinations, and operators must regenerate portable segment catalog exports from rebuilt stores; retain previous stores or a matching backup for rollback.
+body: RocksDB and PostgreSQL now split settled segments at the same default limit of 128 MiB before compression. Raw blocks have their own segment boundaries, recorded in `SegmentCatalog.raw_block_entries` and, on PostgreSQL, in `settled_raw_block_segment_catalog`. The catalog schema remains at version 1, but its binary encoding is now version 2. After rebuilding pre-beta stores, regenerate portable segment catalogs and keep the old catalogs with their matching stores for rollback.
 time: 2026-12-20T20:52:37Z
 custom:
     Bump: minor
