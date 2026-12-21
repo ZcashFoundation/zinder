@@ -507,6 +507,7 @@ async fn snapshot_at_epoch_matches_real_wallet_source_and_preserves_sealed_check
 
     // E_3: append block 5 (settled = 4 -> seals segment 3..=4 from the 2-block sealed checkpoint).
     let _ = append_block_with_settled_height(&mut writer, &activations, 5, 4, 9).await?;
+    writer.flush_background_sealer().await?;
     assert_eq!(writer.sealed_tip_height(), BlockHeight::new(4));
     assert_eq!(writer.sequence_digest(), e2_full_digest);
     assert_eq!(

@@ -787,20 +787,14 @@ async fn insert_settled_raw_block_bundles(
     Ok(())
 }
 
-/// Reads `[start_height, end_height]` blocks from `live_tail_block`, seals segments, uploads blobs,
-/// and returns prepared `(SealedSegmentBatches, next_sequence_digest)`.
-pub(crate) async fn seal_live_tail_range(
+/// Reads contiguous `[start_height, end_height]` blocks from `live_tail_block` for settlement.
+pub(crate) async fn read_contiguous_live_tail_blocks(
     pool: &crate::connection::PostgresClientPool,
-    blob_store: &std::sync::Arc<dyn zinder_segment_store::SegmentBlobStore>,
-    seal_params: SealBatchParams,
     start_height: BlockHeight,
     end_height: BlockHeight,
-) -> Result<(SealedSegmentBatches, CanonicalBlockFactsSequenceDigest), PostgresStoreError> {
+) -> Result<Vec<SettledSegmentBlock>, PostgresStoreError> {
     if end_height < start_height {
-        return Ok((
-            SealedSegmentBatches::default(),
-            seal_params.preceding_sequence_digest,
-        ));
+        return Ok(Vec::new());
     }
     let schema = pool.schema_name();
     let sql = format!(
@@ -820,8 +814,25 @@ pub(crate) async fn seal_live_tail_range(
         )
         .await?;
 
-    let settled_blocks =
-        extract_and_decode_live_tail_rows(rows, Some((start_height, end_height))).await?;
+    extract_and_decode_live_tail_rows(rows, Some((start_height, end_height))).await
+}
+
+/// Reads `[start_height, end_height]` blocks from `live_tail_block`, seals segments, uploads blobs,
+/// and returns prepared `(SealedSegmentBatches, next_sequence_digest)`.
+pub(crate) async fn seal_live_tail_range(
+    pool: &crate::connection::PostgresClientPool,
+    blob_store: &std::sync::Arc<dyn zinder_segment_store::SegmentBlobStore>,
+    seal_params: SealBatchParams,
+    start_height: BlockHeight,
+    end_height: BlockHeight,
+) -> Result<(SealedSegmentBatches, CanonicalBlockFactsSequenceDigest), PostgresStoreError> {
+    if end_height < start_height {
+        return Ok((
+            SealedSegmentBatches::default(),
+            seal_params.preceding_sequence_digest,
+        ));
+    }
+    let settled_blocks = read_contiguous_live_tail_blocks(pool, start_height, end_height).await?;
 
     let (bundles, next_digest) = seal_settled_segments(seal_params, settled_blocks).await?;
     upload_sealed_bundles(blob_store, &bundles).await?;

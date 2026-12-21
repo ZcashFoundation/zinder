@@ -43,6 +43,7 @@ use zinder_store::{
 };
 use zinder_testkit::sample_regtest_upgrade_activations;
 
+mod async_sealer;
 mod chain_event_retention;
 mod fee_commit_proxy;
 mod formats;
@@ -3963,6 +3964,7 @@ async fn live_append_buffers_settled_blocks_until_full_segment_chunk() -> Result
             &activations,
         )
         .await?;
+    reopened.flush_background_sealer().await?;
     assert_eq!(reopened.sealed_tip_height(), BlockHeight::new(6));
     assert_eq!(reopened.sequence_digest().block_count(), 6);
     assert_buffered_settled_state(&env, network, 2, 4, 7).await?;
@@ -4182,7 +4184,7 @@ async fn append_prune_test_block(
     settled_tip: BlockId,
     block: CanonicalBuildBlock,
 ) -> Result<BlockId> {
-    Ok(writer
+    let tip = writer
         .commit_live_append(
             LiveAppendCommit {
                 block,
@@ -4193,7 +4195,9 @@ async fn append_prune_test_block(
             activations,
         )
         .await?
-        .visible_tip())
+        .visible_tip();
+    writer.flush_background_sealer().await?;
+    Ok(tip)
 }
 
 async fn assert_overlap_pruned_and_falls_back(
@@ -4336,6 +4340,7 @@ async fn advance_overlap_with_blocked_prune(
             .await?;
         settled = next;
     }
+    writer.flush_background_sealer().await?;
     assert_eq!(writer.sealed_tip_height(), BlockHeight::new(9));
     let network = activations.network();
     assert_buffered_settled_state(env, network, 3, 6, 11).await?;
@@ -4358,6 +4363,7 @@ async fn advance_overlap_with_blocked_prune(
             activations,
         )
         .await?;
+    writer.flush_background_sealer().await?;
     assert_overlap_pruned_and_falls_back(env, network).await
 }
 
@@ -4748,6 +4754,7 @@ async fn check_suffix_change(slug: &str, shape: PageShape, change: SuffixChange)
     for (block, settled) in later.by_ref().take(3) {
         append_live(&mut writer, &activations, block, settled).await?;
     }
+    writer.flush_background_sealer().await?;
     assert_buffered_settled_state(&env, network, 2, 4, 6).await?;
 
     let store = hold_first_segment(&env).await?;
@@ -4769,6 +4776,7 @@ async fn check_suffix_change(slug: &str, shape: PageShape, change: SuffixChange)
             for (block, settled) in later {
                 append_live(&mut writer, &activations, block, settled).await?;
             }
+            writer.flush_background_sealer().await?;
         }
         SuffixChange::ReplaceTip => {
             let fork = build_synthetic_block(6, 9, ids[4].hash, false)?;
@@ -4786,6 +4794,7 @@ async fn check_suffix_change(slug: &str, shape: PageShape, change: SuffixChange)
     let page = page.await;
     match change {
         SuffixChange::Seal => {
+            writer.flush_background_sealer().await?;
             assert_eq!(writer.sealed_tip_height(), BlockHeight::new(9));
             assert_eq!(
                 env.count_query("SELECT COUNT(*) FROM {schema}.live_tail_block WHERE height < 7")
