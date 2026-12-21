@@ -172,13 +172,13 @@ jobs:
         with:
           commit: ${{ github.sha }}
 
-      # Linux lint jobs never compile the code paths gated off Linux.
-      - name: Lint the store on Apple Silicon
+      - name: Lint the store and benchmarks on Apple Silicon
         if: runner.os == 'macOS'
         run: |
+          rustup component add clippy
           LIBCLANG_PATH="$DEVELOPER_DIR/Toolchains/XcodeDefault.xctoolchain/usr/lib"
           export LIBCLANG_PATH
-          cargo clippy --locked -p zinder-store --all-targets -- -D warnings
+          cargo clippy --locked -p zinder-store -p zinder-bench --all-targets -- -D warnings
 
       # `docker buildx build --cache-from/--cache-to type=gha` and the cache
       # action read the Actions cache service from ACTIONS_* variables, which
