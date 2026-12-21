@@ -327,10 +327,8 @@ impl EncodedBlock {
     /// message, so a slice never pins much more than it carries.
     #[cfg(feature = "grpc")]
     fn may_be_sliced(&self) -> bool {
-        self.allocation_len.is_some_and(|len| {
-            len <= BoundedChunkRetention::MAX_ALLOCATION_BYTES
-                && len <= self.message.len().saturating_mul(2)
-        })
+        self.allocation_len
+            .is_some_and(|len| fits_chunk_retention(self.message.len(), len))
     }
 
     /// Returns the whole message, gRPC prefix included.
@@ -350,6 +348,11 @@ impl EncodedBlock {
     pub fn payload_len(&self) -> usize {
         self.message.len() - Self::PREFIX_LEN
     }
+}
+
+const fn fits_chunk_retention(byte_len: usize, allocation_len: usize) -> bool {
+    allocation_len <= BoundedChunkRetention::MAX_ALLOCATION_BYTES
+        && allocation_len <= byte_len.saturating_mul(2)
 }
 
 fn message_prefix(
@@ -956,11 +959,17 @@ impl EncodedBlockBatcher {
         if bytes.is_empty() {
             return Ok(());
         }
+        let len = bytes.len();
+        let fits_retention = fits_chunk_retention(len, allocation_len);
+        if !fits_retention && len < BATCH_BYTES {
+            self.reserve_staged(len);
+            self.staged.extend_from_slice(&bytes);
+            self.max_payload_len = self.max_payload_len.max(max_payload_len);
+            self.flush_if_due();
+            return Ok(());
+        }
         self.flush_staged(false);
         let was_opening = !self.sent_data;
-        let len = bytes.len();
-        let fits_retention = allocation_len <= BoundedChunkRetention::MAX_ALLOCATION_BYTES
-            && allocation_len <= len.saturating_mul(2);
         let owned = if fits_retention {
             bytes
         } else {
@@ -1021,7 +1030,8 @@ impl EncodedBlockBatcher {
     /// keeping large messages zero-copy when their allocation fits
     /// [`BoundedChunkRetention`].
     pub fn push_block(&mut self, block: EncodedBlock) {
-        if block.message.len() >= BATCH_BYTES {
+        let len = block.message.len();
+        if len >= BATCH_BYTES {
             self.flush_staged(true);
             self.sent_data = true;
             self.sent_of_batch = 0;
@@ -1030,8 +1040,25 @@ impl EncodedBlockBatcher {
             });
             return;
         }
+        if self.staged.is_empty() && block.may_be_sliced() {
+            let opening_due = !self.sent_data && len >= FIRST_BATCH_BYTES;
+            let steady_due = self.sent_data && len + self.sent_of_batch >= BATCH_BYTES;
+            if opening_due || steady_due {
+                let max_payload_len = block.payload_len();
+                self.sent_data = true;
+                self.sent_of_batch = if opening_due { len } else { 0 };
+                self.frames.push(EncodedBlockFrame {
+                    kind: FrameKind::Batch {
+                        bytes: block.message,
+                        max_payload_len,
+                        open_batch: false,
+                    },
+                });
+                return;
+            }
+        }
         let payload_len = block.payload_len();
-        self.reserve_staged(block.message.len());
+        self.reserve_staged(len);
         self.staged.extend_from_slice(&block.message);
         self.max_payload_len = self.max_payload_len.max(payload_len);
         self.flush_if_due();
@@ -1046,11 +1073,13 @@ impl EncodedBlockBatcher {
 
     fn reserve_staged(&mut self, incoming_len: usize) {
         if self.staged.capacity() == 0 {
-            let target = if self.sent_data {
-                BATCH_BYTES + 4 * 1024
+            let (remaining, slack) = if self.sent_data {
+                let remaining = BATCH_BYTES.saturating_sub(self.sent_of_batch);
+                (remaining, remaining.min(4 * 1024))
             } else {
-                FIRST_BATCH_BYTES + 1024
+                (FIRST_BATCH_BYTES, 1024)
             };
+            let target = remaining.saturating_add(slack);
             self.staged.reserve_exact(target.max(incoming_len));
         }
     }
@@ -1074,9 +1103,7 @@ impl EncodedBlockBatcher {
         self.sent_data = true;
         self.sent_of_batch = 0;
         let max_payload_len = mem::replace(&mut self.max_payload_len, 0);
-        let bytes = if self.staged.capacity() <= BoundedChunkRetention::MAX_ALLOCATION_BYTES
-            && self.staged.capacity() <= self.staged.len().saturating_mul(2)
-        {
+        let bytes = if fits_chunk_retention(self.staged.len(), self.staged.capacity()) {
             Bytes::from(mem::take(&mut self.staged))
         } else {
             let copied = Bytes::copy_from_slice(&self.staged);

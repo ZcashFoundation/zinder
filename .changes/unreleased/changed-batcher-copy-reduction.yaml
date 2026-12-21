@@ -1,0 +1,6 @@
+kind: changed
+body: Reduce secondary byte copies in `EncodedBlockBatcher` by sizing post-opening staging buffers to the remaining batch bytes, staging sub-batch preframed slices whose backing slack exceeds `BoundedChunkRetention` instead of flushing early, and emitting due sliceable `EncodedBlock` messages without staging copies. Descending and mixed shielded segment passthrough reads now zero-copy slice individual rows of at least 8 KiB when their backing allocation satisfies `BoundedChunkRetention` while preserving exact wire order and 8 KiB opening / 32 KiB steady-state framing.
+time: 2026-12-21T18:05:00Z
+custom:
+    Bump: patch
+    Upgrade: compatible
