@@ -118,8 +118,13 @@ fn inject_unary(path: &Path) -> Result<(), Box<dyn Error>> {
         source = format!(
             "{before}{indent}if let Some(encoded) = inner.encoded_unary_blocks() {{\n\
              {encoded_setup}\
-             {indent}    return Ok(grpc.unary(crate::encoded_block_range::EncodedUnaryBlock(encoded, \
-             crate::encoded_block_range::UnaryBlockMethod::{variant}), req).await);\n\
+             {indent}    return Ok(crate::encoded_block_range::unary_block(\
+             &mut grpc, encoded, crate::encoded_block_range::UnaryBlockMethod::{variant}, req, \
+             crate::encoded_block_range::UnaryBlockConfig {{ \
+             send_compression: send_compression_encodings, \
+             max_decoding_message_size, \
+             max_encoding_message_size \
+             }}).await);\n\
              {indent}}}\n{marker}{rest}",
         );
     }
