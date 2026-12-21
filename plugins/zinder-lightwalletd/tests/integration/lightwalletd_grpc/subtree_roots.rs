@@ -532,3 +532,110 @@ fn settled_subtree_roots_above_one_page_survive_tip_advances_without_blocking() 
             Ok(())
         })
 }
+
+async fn assert_partial_sapling_subtrees_warm_cache_inline<Backend>(
+    adapter: &LightwalletdGrpcAdapter<Backend>,
+) -> eyre::Result<()>
+where
+    LightwalletdGrpcAdapter<Backend>: CompactTxStreamer,
+    <LightwalletdGrpcAdapter<Backend> as CompactTxStreamer>::GetSubtreeRootsStream: Unpin,
+{
+    let (first, status) = drain_subtree_roots(
+        adapter
+            .get_subtree_roots(Request::new(sapling_subtree_roots_request(0, 10)))
+            .await?
+            .into_inner(),
+    )
+    .await;
+    assert!(status.is_none(), "cold partial call ended with {status:?}");
+    assert_eq!(first.len(), 10);
+
+    let (occupied, entered_blocking_pool) = tokio::sync::oneshot::channel();
+    let (release, blocked) = tokio::sync::oneshot::channel();
+    let blocking_slot = tokio::task::spawn_blocking(move || {
+        let _ = occupied.send(());
+        let _ = blocked.blocking_recv();
+    });
+    entered_blocking_pool.await?;
+
+    for (start_index, max_entries, expected_len) in [
+        (0, 10, 10),
+        (1_000, 30, 30),
+        (0, 0, OPENING_SAPLING_ROOTS as usize),
+    ] {
+        let stream = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            adapter.get_subtree_roots(Request::new(sapling_subtree_roots_request(
+                start_index,
+                max_entries,
+            ))),
+        )
+        .await??
+        .into_inner();
+        let (roots, status) = drain_subtree_roots(stream).await;
+        assert!(status.is_none(), "warm partial hit ended with {status:?}");
+        assert_eq!(roots.len(), expected_len);
+        for (offset, root) in roots.iter().enumerate() {
+            let expected_index = start_index + u32::try_from(offset)?;
+            assert_eq!(
+                root.root_hash,
+                fixture_subtree_root_hash(expected_index).as_bytes()
+            );
+        }
+    }
+
+    release
+        .send(())
+        .map_err(|()| eyre!("blocking pool gate closed early"))?;
+    blocking_slot.await?;
+    Ok(())
+}
+
+#[test]
+fn wallet_partial_sapling_subtree_roots_above_default_page_warms_cache_inline() -> eyre::Result<()>
+{
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(async {
+            let (mut writer, _chain) = writer_with_sapling_subtree_roots(OPENING_SAPLING_ROOTS)?;
+            let (_store, pair) = serving_pair(&mut writer)?;
+            let query =
+                WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(pair));
+            let adapter = LightwalletdGrpcAdapter::new(query);
+            assert_partial_sapling_subtrees_warm_cache_inline(&adapter).await
+        })
+}
+
+#[test]
+fn light_wallet_partial_sapling_subtree_roots_above_default_page_warms_cache_inline()
+-> eyre::Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(async {
+            let (mut writer, _chain) = writer_with_sapling_subtree_roots(OPENING_SAPLING_ROOTS)?;
+            let mut store = writer.serving_store_fixture()?;
+            let (mut canonical, _) = store.take_readers()?;
+            canonical.try_catch_up()?;
+            let reader = Arc::new(RocksDbCanonicalReader::new(canonical)?);
+            let slot = zinder_lightwalletd::CanonicalReaderSlot::new(reader);
+            let node = zinder_testkit::JsonRpcTestServer::start([])?;
+            let source = zinder_source::ZebraJsonRpcSource::new(
+                zinder_core::Network::ZcashRegtest,
+                node.url(),
+                zinder_source::NodeAuth::None,
+                std::time::Duration::from_secs(2),
+            )?;
+            let adapter = LightwalletdGrpcAdapter::for_light_wallet(
+                slot,
+                source,
+                zinder_query::DEFAULT_TREE_STATE_REPLAY_WAIT,
+                zinder_query::DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
+                zinder_query::ForwardedReadLimit::default(),
+            );
+            assert_partial_sapling_subtrees_warm_cache_inline(&adapter).await
+        })
+}

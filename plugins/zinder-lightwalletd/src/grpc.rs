@@ -10,10 +10,13 @@ use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap, HashSet, binary_heap::PeekMut},
     future::Future,
-    num::{NonZeroU16, NonZeroU32},
+    mem::size_of,
+    num::{NonZeroU16, NonZeroU32, NonZeroUsize},
     pin::Pin,
     time::{Duration, Instant},
 };
+
+use lru::LruCache;
 
 use prost::Message as _;
 use thiserror::Error;
@@ -26,10 +29,11 @@ use tonic_types::{ErrorDetails, StatusExt as _};
 use zinder_core::wire::WireDecodeError;
 use zinder_core::{
     BlockHeight, BlockId, BlockSelector, BroadcastAccepted, BroadcastDuplicate,
-    BroadcastInvalidEncoding, BroadcastQueued, BroadcastRejected, BroadcastUnknown, ChainEpoch,
-    ChainEpochId, CompactBlock, CompactTransaction, MAX_SUBTREE_ROOTS_PER_REQUEST,
-    MinedTransaction, Network, NetworkUpgradeActivations, RawTransactionBytes, ShieldedProtocol,
-    SubtreeRootIndex, SubtreeRootRange, TransactionBroadcastOutcome, TransactionId,
+    BroadcastInvalidEncoding, BroadcastQueued, BroadcastRejected, BroadcastUnknown,
+    CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CompactBlock, CompactTransaction,
+    MAX_SUBTREE_ROOTS_PER_REQUEST, MinedTransaction, Network, NetworkUpgradeActivations,
+    RawTransactionBytes, ShieldedProtocol, SubtreeRootIndex, SubtreeRootRange,
+    TransactionBroadcastOutcome, TransactionId, TransactionLocation,
     TransparentAddressTxIndexArtifact, TransparentLockHash, TransparentUnspentOutput, TxStatus,
     VisibleTipPin,
     wire::{
@@ -61,7 +65,8 @@ use zinder_store::{
 
 use crate::block_methods::{
     BlockMethods, ChunkRead, ChunkReadFailure, ChunkReadOutcome, ChunkView, CompactBlockReads,
-    EncodedChunkReadOutcome, RequestedBlock, TipCapture, requested_block,
+    EncodedChunkReadOutcome, LineageDisposition, RequestedBlock, SettledCacheLineage, TipCapture,
+    requested_block, view_reaches,
 };
 use crate::compact_block_messages::CompactBlockShape;
 use crate::mempool::{
@@ -187,6 +192,7 @@ pub struct LightwalletdGrpcAdapter<QueryApi> {
     address_list_slots: Arc<Semaphore>,
     block_methods: BlockMethods,
     subtree_roots_cache: SubtreeRootsCache,
+    settled_transactions: SettledTransactionCache,
     // Set only by admission of a local wallet projection and its raw transaction source.
     wallet_address_index: bool,
     mempool_surface: Option<SharedMempoolSurface>,
@@ -267,6 +273,7 @@ impl<QueryApi> LightwalletdGrpcAdapter<QueryApi> {
             address_list_slots: Arc::new(Semaphore::new(MAX_LONG_ADDRESS_LISTS)),
             block_methods: BlockMethods::default(),
             subtree_roots_cache: SubtreeRootsCache::default(),
+            settled_transactions: SettledTransactionCache::default(),
             wallet_address_index: false,
             mempool_surface: None,
             tip_change_watcher: None,
@@ -659,13 +666,22 @@ impl<QueryApi: Sync> LightwalletdGrpcAdapter<QueryApi> {
 /// dropped, and a view taken for a probe holds nothing.
 pub(crate) struct WalletView {
     chain_epoch: ChainEpoch,
+    served_network_upgrades: Option<ServedNetworkUpgrades>,
     _hold: ChainEpochHold,
 }
 
 impl WalletView {
     fn unheld(chain_epoch: ChainEpoch) -> Self {
+        Self::unheld_with_upgrades(chain_epoch, None)
+    }
+
+    fn unheld_with_upgrades(
+        chain_epoch: ChainEpoch,
+        served_network_upgrades: Option<ServedNetworkUpgrades>,
+    ) -> Self {
         Self {
             chain_epoch,
+            served_network_upgrades,
             _hold: ChainEpochHold::default(),
         }
     }
@@ -718,16 +734,20 @@ where
             .await
             .map(|(visible_tip_block, hold)| WalletView {
                 chain_epoch: visible_tip_block.chain_epoch,
+                served_network_upgrades: None,
                 _hold: hold,
             })
             .map_err(|error| status_from_query_error(&error))
     }
 
     async fn capture_tip(&self) -> Result<TipCapture<WalletView>, Status> {
-        self.served_tip_snapshot()
+        self.served_tip_and_network_upgrades()
             .await
-            .map(|snapshot| TipCapture {
-                view: WalletView::unheld(snapshot.chain_epoch),
+            .map(|(snapshot, served_network_upgrades)| TipCapture {
+                view: WalletView::unheld_with_upgrades(
+                    snapshot.chain_epoch,
+                    served_network_upgrades,
+                ),
                 block_time_unix_seconds: Some(snapshot.block_time_unix_seconds),
             })
             .map_err(|error| status_from_query_error(&error))
@@ -790,6 +810,29 @@ where
             .await
             .map(|encoded| encoded.map(|response| response.compact_block))
             .map_err(|error| status_from_query_error(&error))
+    }
+
+    fn try_read_cached_encoded_compact_block_chunk(
+        &self,
+        view: Option<&Self::View>,
+        request: EncodedCompactBlockRangeRequest,
+    ) -> Option<EncodedChunkReadOutcome<Self::View>> {
+        let at_epoch_id = view.map(|view| view.id);
+        let started_at = Instant::now();
+        let outcome = self.try_read_cached_encoded_compact_block_range(request, at_epoch_id)?;
+        let read_duration = started_at.elapsed();
+        match outcome {
+            EncodedCompactBlockRangeRead::Read {
+                chain_epoch: read_at,
+                range,
+            } if view_reaches(&read_at, request.range) => Some(EncodedChunkReadOutcome::Direct {
+                read_at,
+                range,
+                read_duration,
+            }),
+            EncodedCompactBlockRangeRead::Read { .. }
+            | EncodedCompactBlockRangeRead::TipBelowRange { .. } => None,
+        }
     }
 
     async fn read_encoded_compact_block_chunk(
@@ -1236,7 +1279,17 @@ where
     ) -> Result<lightwalletd::Balance, Status> {
         // The network is fixed for the runtime, so this read pins no epoch
         // for the duration of a client's input stream.
-        let network = self.compat_visible_tip_block().await?.chain_epoch.network;
+        let network = match self.query_api.current_chain_epoch() {
+            Some(epoch) => epoch.network,
+            None => {
+                self.query_api
+                    .visible_tip_block(None)
+                    .await
+                    .map_err(|error| status_from_query_error(&error))?
+                    .chain_epoch
+                    .network
+            }
+        };
         let mut distinct = DistinctBalanceAddresses::default();
         let mut post_quantum = false;
         while let Some(address) = addresses.next().await {
@@ -1274,13 +1327,6 @@ where
             .map_err(|error| status_from_query_error(&error))?;
         let value_zat = lightwalletd_balance_value_zat(balance)?;
         Ok(lightwalletd::Balance { value_zat })
-    }
-
-    async fn compat_visible_tip_block(&self) -> Result<zinder_query::VisibleTipBlock, Status> {
-        self.query_api
-            .visible_tip_block(None)
-            .await
-            .map_err(|error| status_from_query_error(&error))
     }
 
     async fn tree_state_hex_for_height(
@@ -1587,8 +1633,12 @@ where
     async fn served_network_upgrades(
         &self,
         adapter_support: bool,
-        _view: WalletView,
+        view: WalletView,
     ) -> Result<ServedNetworkUpgrades, Status> {
+        if let Some(mut served) = view.served_network_upgrades {
+            served.serves_post_quantum_addresses &= adapter_support;
+            return Ok(served);
+        }
         admitted_network_upgrades(self, adapter_support).await
     }
 
@@ -1597,35 +1647,34 @@ where
         request: Request<lightwalletd::TxFilter>,
     ) -> Result<lightwalletd::RawTransaction, Status> {
         let deadline = UnaryResponseDeadline::work_deadline(&request);
-        // The view holds its epoch for the lookups below.
-        let view = timeout_at(deadline, adapter.query_api.capture_view())
-            .await
-            .map_err(|_| canonical_transaction_timeout())??;
-        let at_epoch_id = view.id;
         let filter = request.into_inner();
-
         if filter.hash.is_empty() {
             return Err(Status::invalid_argument("GetTransaction: specify a txid"));
         }
         let transaction_id = decode_internal_transaction_id(&filter.hash)
             .map_err(|error| wire_decode_error_to_status(&error))?;
-        let lookup = match adapter
-            .query_api
-            .transaction(transaction_id, Some(at_epoch_id), Some(deadline))
-            .await
+        if let (Some(epoch), Some(history_bounds)) = (
+            adapter.query_api.current_chain_epoch(),
+            adapter.query_api.canonical_history_bounds(),
+        ) && let Some((location, bytes)) =
+            adapter
+                .settled_transactions
+                .get(transaction_id, &epoch, history_bounds)
         {
-            Err(QueryError::CanonicalTransactionReadTimedOut) => {
-                return Err(canonical_transaction_timeout());
-            }
-            other => other,
+            return Ok(lightwalletd::RawTransaction {
+                data: bytes.to_vec(),
+                height: u64::from(location.block_height.value()),
+            });
+        }
+        let Some(first_read) =
+            read_wallet_transaction_at_view(adapter, transaction_id, deadline).await?
+        else {
+            return Err(canonical_transaction_timeout());
         };
-        let canonical_miss = match wallet_canonical_transaction(lookup, at_epoch_id)? {
+        let canonical_miss = match first_read {
             CanonicalTransactionRead::Found(transaction) => return Ok(transaction),
             CanonicalTransactionRead::Missing(miss) => miss,
         };
-        // No later read is pinned to this view, so it stops holding the epoch
-        // while the mempool answers.
-        drop(view);
         // A transaction the store does not hold may be in the mempool or in
         // a block above the held one, so no answer is current.
         adapter
@@ -1637,24 +1686,7 @@ where
                     &adapter.query_api,
                     writer_epoch,
                     deadline,
-                    |deadline| async move {
-                        let Ok(epoch) =
-                            timeout_at(deadline, adapter.query_api.capture_view()).await
-                        else {
-                            return Ok(None);
-                        };
-                        let view = epoch?;
-                        let at_epoch_id = view.id;
-                        let lookup = match adapter
-                            .query_api
-                            .transaction(transaction_id, Some(at_epoch_id), Some(deadline))
-                            .await
-                        {
-                            Err(QueryError::CanonicalTransactionReadTimedOut) => return Ok(None),
-                            other => other,
-                        };
-                        wallet_canonical_transaction(lookup, at_epoch_id).map(Some)
-                    },
+                    |deadline| read_wallet_transaction_at_view(adapter, transaction_id, deadline),
                 )
             })
             .await
@@ -1723,7 +1755,9 @@ where
     }
 
     async fn capture_subtree_epoch(&self) -> Result<ChainEpoch, Status> {
-        self.capture_view().await.map(|view| view.chain_epoch)
+        self.capture_ephemeral_view()
+            .await
+            .map(|view| view.chain_epoch)
     }
 
     async fn address_utxos(
@@ -2092,13 +2126,20 @@ where
             )));
         }
         let total = epoch.tip_metadata.completed_subtree_count(protocol);
-        let one_page_eager_cap = self
-            .response_limits
-            .max_subtree_roots
-            .min(MAX_SUBTREE_ROOT_PAGE_SIZE)
-            .get()
-            .min(EAGER_SUBTREE_ROOT_CACHE_MAX_ENTRIES);
-        if total > 0 && total <= one_page_eager_cap && request.start_index < total {
+        // Partial requests (max_entries > 0) eagerly warm the cache up to
+        // EAGER_SUBTREE_ROOT_CACHE_MAX_ENTRIES across bounded pages so Mainnet
+        // Sapling (> 1,000 roots) serves subsequent requests inline. Unbounded
+        // offset reads (start_index > 0, max_entries == 0) stay streamed to
+        // preserve single-page completion and mid-stream epoch-loss behavior.
+        let eager_cache_cap = if request.max_entries > 0 {
+            EAGER_SUBTREE_ROOT_CACHE_MAX_ENTRIES
+        } else {
+            self.response_limits
+                .max_subtree_roots
+                .get()
+                .min(EAGER_SUBTREE_ROOT_CACHE_MAX_ENTRIES)
+        };
+        if total > 0 && total <= eager_cache_cap && request.start_index < total {
             let roots = load_all_subtree_roots(
                 &self.query_api,
                 epoch,
@@ -2792,6 +2833,146 @@ impl SubtreeRootsCache {
 /// Maximum completed subtree roots retained in [`SubtreeRootsCache`] per
 /// shielded protocol, sized above Mainnet Sapling's subtree count.
 const EAGER_SUBTREE_ROOT_CACHE_MAX_ENTRIES: u32 = 16_384;
+
+/// Default byte budget for [`SettledTransactionCache`], matching
+/// `SETTLED_UNARY_BLOCK_CACHE_MAX_BYTES`.
+const SETTLED_TRANSACTION_CACHE_DEFAULT_BYTES: usize = 16 * 1024 * 1024;
+const SETTLED_TRANSACTION_CACHE_MAX_ENTRIES: NonZeroUsize =
+    NonZeroUsize::MIN.saturating_add(16_383);
+const SETTLED_TRANSACTION_CACHE_ENTRY_OVERHEAD: usize =
+    size_of::<TransactionId>() + size_of::<(usize, TransactionLocation, Arc<[u8]>)>() + 64;
+
+struct SettledTransactionCacheState {
+    lineage: Option<SettledCacheLineage>,
+    entries: LruCache<TransactionId, (usize, TransactionLocation, Arc<[u8]>)>,
+    max_entries: NonZeroUsize,
+    bytes: usize,
+}
+
+impl SettledTransactionCacheState {
+    fn new(max_entries: NonZeroUsize) -> Self {
+        Self {
+            lineage: None,
+            entries: LruCache::new(max_entries),
+            max_entries,
+            bytes: 0,
+        }
+    }
+
+    fn reconcile_lineage(
+        &mut self,
+        epoch: &ChainEpoch,
+        history_bounds: CanonicalHistoryBounds,
+    ) -> LineageDisposition {
+        let entries = &mut self.entries;
+        let bytes = &mut self.bytes;
+        SettledCacheLineage::reconcile(&mut self.lineage, epoch, history_bounds, || {
+            entries.clear();
+            *bytes = 0;
+        })
+    }
+}
+
+/// Entry- and byte-bounded LRU cache mapping settled `TransactionId`s to
+/// `(TransactionLocation, Arc<[u8]>)`, shared across both `wallet` and
+/// `light-wallet` adapters on [`LightwalletdGrpcAdapter`].
+///
+/// Only transactions at or below `epoch.settled_tip_height` and within the
+/// store's retained history bounds are cached, so unsettled heights remain
+/// strictly validated on every request.
+#[derive(Clone)]
+pub(crate) struct SettledTransactionCache {
+    state: Arc<parking_lot::Mutex<SettledTransactionCacheState>>,
+    capacity: usize,
+}
+
+impl Default for SettledTransactionCache {
+    fn default() -> Self {
+        Self::new(SETTLED_TRANSACTION_CACHE_DEFAULT_BYTES)
+    }
+}
+
+impl SettledTransactionCache {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self::with_limits(SETTLED_TRANSACTION_CACHE_MAX_ENTRIES, capacity)
+    }
+
+    fn with_limits(max_entries: NonZeroUsize, capacity: usize) -> Self {
+        Self {
+            state: Arc::new(parking_lot::Mutex::new(SettledTransactionCacheState::new(
+                max_entries,
+            ))),
+            capacity,
+        }
+    }
+
+    pub(crate) fn get(
+        &self,
+        id: TransactionId,
+        epoch: &ChainEpoch,
+        history_bounds: CanonicalHistoryBounds,
+    ) -> Option<(TransactionLocation, Arc<[u8]>)> {
+        if self.capacity == 0 {
+            return None;
+        }
+        let mut state = self.state.lock();
+        let readable_through = match state.reconcile_lineage(epoch, history_bounds) {
+            LineageDisposition::Current => epoch.settled_tip_height,
+            LineageDisposition::StaleReadOnly { readable_through } => readable_through,
+            LineageDisposition::Bypass => return None,
+        };
+        let found = state.entries.get(&id).and_then(|(_, location, bytes)| {
+            if location.block_height > readable_through
+                || history_bounds.intentionally_excludes(location.block_height)
+            {
+                return None;
+            }
+            Some((*location, Arc::clone(bytes)))
+        });
+        drop(state);
+        found
+    }
+
+    pub(crate) fn insert(
+        &self,
+        id: TransactionId,
+        location: TransactionLocation,
+        bytes: Arc<[u8]>,
+        lineage: (&ChainEpoch, CanonicalHistoryBounds),
+    ) {
+        let (epoch, history_bounds) = lineage;
+        let height = location.block_height;
+        let entry_bytes = bytes
+            .len()
+            .saturating_add(SETTLED_TRANSACTION_CACHE_ENTRY_OVERHEAD);
+        if self.capacity == 0
+            || bytes.is_empty()
+            || entry_bytes > self.capacity
+            || height > epoch.settled_tip_height
+            || history_bounds.intentionally_excludes(height)
+        {
+            return;
+        }
+        let mut state = self.state.lock();
+        if state.reconcile_lineage(epoch, history_bounds) != LineageDisposition::Current {
+            return;
+        }
+        if let Some((old_bytes, _, _)) = state.entries.pop(&id) {
+            state.bytes = state.bytes.saturating_sub(old_bytes);
+        }
+        let max_entries = state.max_entries.get();
+        while state.entries.len() >= max_entries
+            || state.bytes.saturating_add(entry_bytes) > self.capacity
+        {
+            let Some((_, (evicted_bytes, _, _))) = state.entries.pop_lru() else {
+                break;
+            };
+            state.bytes = state.bytes.saturating_sub(evicted_bytes);
+        }
+        state.bytes = state.bytes.saturating_add(entry_bytes);
+        let _ = state.entries.put(id, (entry_bytes, location, bytes));
+    }
+}
 
 async fn load_all_subtree_roots<QueryApi: SubtreeRootReads>(
     query_api: &QueryApi,
@@ -4104,10 +4285,68 @@ enum CanonicalTransactionRead {
     Missing(CanonicalTransactionMiss),
 }
 
+enum WalletTransactionLookup {
+    Mined {
+        location: TransactionLocation,
+        transaction: lightwalletd::RawTransaction,
+    },
+    Mempool(lightwalletd::RawTransaction),
+    Missing(CanonicalTransactionMiss),
+}
+
+async fn read_wallet_transaction_at_view<QueryApi>(
+    adapter: &LightwalletdGrpcAdapter<QueryApi>,
+    transaction_id: TransactionId,
+    deadline: TokioInstant,
+) -> Result<Option<CanonicalTransactionRead>, Status>
+where
+    QueryApi: WalletQueryApi + Clone + Send + Sync + 'static,
+{
+    let Ok(epoch) = timeout_at(deadline, adapter.query_api.capture_view()).await else {
+        return Ok(None);
+    };
+    let view = epoch?;
+    let at_epoch = view.chain_epoch;
+    let at_epoch_id = at_epoch.id;
+    let history_bounds = adapter.query_api.canonical_history_bounds();
+    let lookup = match adapter
+        .query_api
+        .transaction(transaction_id, Some(at_epoch_id), Some(deadline))
+        .await
+    {
+        Err(QueryError::CanonicalTransactionReadTimedOut) => return Ok(None),
+        other => other,
+    };
+    // Release the epoch hold before returning to any mempool fallback.
+    drop(view);
+    match wallet_canonical_transaction(lookup, at_epoch_id)? {
+        WalletTransactionLookup::Mined {
+            location,
+            transaction,
+        } => {
+            if let Some(history_bounds) = history_bounds
+                && location.block_height <= at_epoch.settled_tip_height
+            {
+                adapter.settled_transactions.insert(
+                    transaction_id,
+                    location,
+                    Arc::from(transaction.data.as_slice()),
+                    (&at_epoch, history_bounds),
+                );
+            }
+            Ok(Some(CanonicalTransactionRead::Found(transaction)))
+        }
+        WalletTransactionLookup::Mempool(transaction) => {
+            Ok(Some(CanonicalTransactionRead::Found(transaction)))
+        }
+        WalletTransactionLookup::Missing(miss) => Ok(Some(CanonicalTransactionRead::Missing(miss))),
+    }
+}
+
 fn wallet_canonical_transaction(
     lookup: Result<TransactionStatus, QueryError>,
     at_epoch_id: ChainEpochId,
-) -> Result<CanonicalTransactionRead, Status> {
+) -> Result<WalletTransactionLookup, Status> {
     #[allow(
         clippy::wildcard_enum_match_arm,
         reason = "TxStatus is non-exhaustive; future statuses fall back to the mempool like NotFound."
@@ -4115,12 +4354,14 @@ fn wallet_canonical_transaction(
     let miss = match lookup {
         Ok(response) => match response.status {
             TxStatus::Mined(mined) => {
-                return Ok(CanonicalTransactionRead::Found(raw_transaction_from_mined(
-                    mined,
-                )?));
+                let location = mined.location;
+                return Ok(WalletTransactionLookup::Mined {
+                    location,
+                    transaction: raw_transaction_from_mined(mined)?,
+                });
             }
             TxStatus::InMempool(entry) => {
-                return Ok(CanonicalTransactionRead::Found(mempool_raw_transaction(
+                return Ok(WalletTransactionLookup::Mempool(mempool_raw_transaction(
                     &entry,
                 )));
             }
@@ -4131,7 +4372,7 @@ fn wallet_canonical_transaction(
         }
         Err(error) => return Err(forwarded_read_status(&error)),
     };
-    Ok(CanonicalTransactionRead::Missing(miss))
+    Ok(WalletTransactionLookup::Missing(miss))
 }
 
 /// A `GetTransaction` canonical read that did not find the transaction.
@@ -5351,5 +5592,371 @@ mod tests {
             assert!(txids.next().await.is_none());
         }
         Ok(())
+    }
+
+    #[test]
+    fn settled_transaction_cache_advances_monotonically_and_evicts_lru_with_overhead() {
+        let make_epoch = |id: u64, settled_height: u32, settled_hash_byte: u8| ChainEpoch {
+            id: ChainEpochId::new(id),
+            network: Network::ZcashRegtest,
+            visible_tip_height: BlockHeight::new(settled_height + 5),
+            visible_tip_hash: BlockHash::from_bytes([settled_hash_byte.wrapping_add(1); 32]),
+            settled_tip_height: BlockHeight::new(settled_height),
+            settled_tip_hash: BlockHash::from_bytes([settled_hash_byte; 32]),
+            artifact_schema_version: ArtifactSchemaVersion::new(1),
+            tip_metadata: ChainTipMetadata::empty(),
+            created_at: UnixTimestampMillis::new(0),
+        };
+        let bounds = CanonicalHistoryBounds::complete();
+        let payload = |byte: u8| Arc::<[u8]>::from(vec![byte; 32]);
+        let location = |height: u32, byte: u8| TransactionLocation {
+            transaction_id: TransactionId::from_bytes([byte; 32]),
+            block_height: BlockHeight::new(height),
+            block_hash: BlockHash::from_bytes([byte; 32]),
+            tx_index_in_block: 0,
+            serialized_bytes_sha256: None,
+        };
+
+        let entry_cost = 32_usize.saturating_add(SETTLED_TRANSACTION_CACHE_ENTRY_OVERHEAD);
+        let cache = SettledTransactionCache::with_limits(
+            NonZeroUsize::MIN.saturating_add(1),
+            entry_cost * 2,
+        );
+
+        let epoch_old = make_epoch(1, 10, 0x10);
+        let epoch_new = make_epoch(2, 20, 0x20);
+        let epoch_next = make_epoch(3, 25, 0x25);
+        let epoch_reorg = make_epoch(4, 25, 0x99);
+
+        let tx_a = TransactionId::from_bytes([1; 32]);
+        let tx_b = TransactionId::from_bytes([2; 32]);
+        let tx_c = TransactionId::from_bytes([3; 32]);
+        let tx_stale = TransactionId::from_bytes([4; 32]);
+
+        cache.insert(tx_a, location(10, 1), payload(1), (&epoch_new, bounds));
+        cache.insert(tx_b, location(20, 2), payload(2), (&epoch_new, bounds));
+
+        // Concurrent stale reader reads below min(settled_tip) without wiping
+        // or regressing the cache, and its inserts are skipped.
+        assert!(cache.get(tx_a, &epoch_old, bounds).is_some());
+        assert!(cache.get(tx_b, &epoch_old, bounds).is_none());
+        cache.insert(tx_stale, location(5, 4), payload(4), (&epoch_old, bounds));
+        assert!(cache.get(tx_stale, &epoch_new, bounds).is_none());
+        assert!(cache.get(tx_b, &epoch_new, bounds).is_some());
+
+        // Forward advance preserves entries and LRU evicts tx_a (tx_b was promoted).
+        cache.insert(tx_c, location(25, 3), payload(3), (&epoch_next, bounds));
+        assert!(cache.get(tx_a, &epoch_next, bounds).is_none());
+        assert!(cache.get(tx_b, &epoch_next, bounds).is_some());
+        assert!(cache.get(tx_c, &epoch_next, bounds).is_some());
+
+        // Reorg at epoch.id >= last_epoch_id invalidates the cache.
+        assert!(cache.get(tx_b, &epoch_reorg, bounds).is_none());
+    }
+
+    #[tokio::test]
+    async fn lightd_info_and_subtree_epoch_avoid_redundant_captures_and_holds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use zinder_proto::compat::lightwalletd::compact_tx_streamer_server::CompactTxStreamer;
+
+        let inner = make_pq_coverage_adapter(2)?.query_api.0;
+        let holds = Arc::new(AtomicUsize::new(0));
+        let served_upgrade_calls = Arc::new(AtomicUsize::new(0));
+        let query = CountingCaptureQuery {
+            inner,
+            holds: Arc::clone(&holds),
+            served_upgrade_calls: Arc::clone(&served_upgrade_calls),
+        };
+        let adapter = LightwalletdGrpcAdapter::new(query.clone());
+
+        // Cold call reads the tip header (which caches tip_block_time) and
+        // resolves upgrades from the post-read pair in case a refresh ran.
+        let _cold = adapter
+            .get_lightd_info(Request::new(lightwalletd::Empty {}))
+            .await?;
+        assert_eq!(holds.load(Ordering::SeqCst), 0);
+        served_upgrade_calls.store(0, Ordering::SeqCst);
+
+        // Warm call reuses upgrades captured alongside the cached tip snapshot.
+        let _warm = adapter
+            .get_lightd_info(Request::new(lightwalletd::Empty {}))
+            .await?;
+        let _epoch = query.capture_subtree_epoch().await?;
+
+        assert_eq!(
+            holds.load(Ordering::SeqCst),
+            0,
+            "single-shot tip and subtree epoch reads must not register epoch holds"
+        );
+        assert_eq!(
+            served_upgrade_calls.load(Ordering::SeqCst),
+            0,
+            "warm GetLightdInfo must reuse upgrades captured with the tip snapshot"
+        );
+        Ok(())
+    }
+
+    #[derive(Clone)]
+    struct CountingCaptureQuery {
+        inner: WalletServingQuery<()>,
+        holds: Arc<AtomicUsize>,
+        served_upgrade_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl WalletQueryApi for CountingCaptureQuery {
+        fn current_chain_epoch(&self) -> Option<ChainEpoch> {
+            self.inner.current_chain_epoch()
+        }
+
+        fn native_endpoint_capabilities(&self) -> &zinder_query::NativeWalletEndpointCapabilities {
+            self.inner.native_endpoint_capabilities()
+        }
+
+        fn upstream_node_capabilities(&self) -> Option<zinder_query::UpstreamNodeCapabilities> {
+            self.inner.upstream_node_capabilities()
+        }
+
+        async fn network_upgrade_schedule(
+            &self,
+        ) -> Result<zinder_query::NetworkUpgradeSchedule, QueryError> {
+            self.inner.network_upgrade_schedule().await
+        }
+
+        async fn network_upgrade_activations(
+            &self,
+        ) -> Result<NetworkUpgradeActivations, QueryError> {
+            self.inner.network_upgrade_activations().await
+        }
+
+        async fn served_network_upgrades(&self) -> Result<ServedNetworkUpgrades, QueryError> {
+            self.served_upgrade_calls.fetch_add(1, Ordering::SeqCst);
+            WalletQueryApi::served_network_upgrades(&self.inner).await
+        }
+
+        async fn served_tip_and_network_upgrades(
+            &self,
+        ) -> Result<
+            (
+                zinder_query::ServedTipSnapshot,
+                Option<ServedNetworkUpgrades>,
+            ),
+            QueryError,
+        > {
+            self.inner.served_tip_and_network_upgrades().await
+        }
+
+        async fn visible_tip_block(
+            &self,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<zinder_query::VisibleTipBlock, QueryError> {
+            self.inner.visible_tip_block(at_epoch_id).await
+        }
+
+        async fn hold_visible_tip_block(
+            &self,
+        ) -> Result<(zinder_query::VisibleTipBlock, ChainEpochHold), QueryError> {
+            self.holds.fetch_add(1, Ordering::SeqCst);
+            self.inner.hold_visible_tip_block().await
+        }
+
+        async fn settled_tip_block(
+            &self,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<zinder_query::SettledTipBlock, QueryError> {
+            self.inner.settled_tip_block(at_epoch_id).await
+        }
+
+        async fn block_id_by_selector(
+            &self,
+            selector: BlockSelector,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<zinder_query::BlockIdAtEpoch, QueryError> {
+            self.inner.block_id_by_selector(selector, at_epoch_id).await
+        }
+
+        async fn block_header_by_selector(
+            &self,
+            selector: BlockSelector,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<zinder_query::BlockHeaderAtEpoch, QueryError> {
+            self.inner
+                .block_header_by_selector(selector, at_epoch_id)
+                .await
+        }
+
+        async fn compact_block_at(
+            &self,
+            height: BlockHeight,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<zinder_query::CompactBlockAtEpoch, QueryError> {
+            self.inner.compact_block_at(height, at_epoch_id).await
+        }
+
+        async fn compact_blocks_in_range_up_to(
+            &self,
+            block_range: zinder_core::BlockHeightRange,
+            order: zinder_store::HeightOrder,
+            max_bytes: usize,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<zinder_query::CompactBlockRange, QueryError> {
+            self.inner
+                .compact_blocks_in_range_up_to(block_range, order, max_bytes, at_epoch_id)
+                .await
+        }
+
+        async fn full_block_at(
+            &self,
+            height: BlockHeight,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<zinder_query::FullBlock, QueryError> {
+            self.inner.full_block_at(height, at_epoch_id).await
+        }
+
+        async fn full_blocks_in_range(
+            &self,
+            block_range: zinder_core::BlockHeightRange,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<zinder_query::FullBlockStream, QueryError> {
+            self.inner
+                .full_blocks_in_range(block_range, at_epoch_id)
+                .await
+        }
+
+        async fn transaction(
+            &self,
+            transaction_id: TransactionId,
+            at_epoch_id: Option<ChainEpochId>,
+            deadline: Option<TokioInstant>,
+        ) -> Result<TransactionStatus, QueryError> {
+            self.inner
+                .transaction(transaction_id, at_epoch_id, deadline)
+                .await
+        }
+
+        async fn transparent_addresses_unspent_outputs(
+            &self,
+            addresses: Vec<TransparentLockHash>,
+            start_height: BlockHeight,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<TransparentAddressUnspentOutputs, QueryError> {
+            self.inner
+                .transparent_addresses_unspent_outputs(addresses, start_height, at_epoch_id)
+                .await
+        }
+
+        async fn transparent_address_unspent_outputs_on_demand(
+            &self,
+            request: TransparentAddressUnspentOutputsRequest,
+            first_page_size: NonZeroU16,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<TransparentAddressUnspentOutputs, QueryError> {
+            self.inner
+                .transparent_address_unspent_outputs_on_demand(
+                    request,
+                    first_page_size,
+                    at_epoch_id,
+                )
+                .await
+        }
+
+        async fn transparent_address_tx_ids_in_range(
+            &self,
+            request: TransparentAddressTxIdsInRangeRequest,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<zinder_query::TransparentAddressTxIds, QueryError> {
+            self.inner
+                .transparent_address_tx_ids_in_range(request, at_epoch_id)
+                .await
+        }
+
+        async fn transparent_outpoint_spend_status(
+            &self,
+            outpoints: Vec<zinder_core::TransparentOutPoint>,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<zinder_query::TransparentOutpointSpendStatuses, QueryError> {
+            self.inner
+                .transparent_outpoint_spend_status(outpoints, at_epoch_id)
+                .await
+        }
+
+        async fn transparent_address_balance(
+            &self,
+            addresses: Vec<TransparentLockHash>,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<zinder_core::TransparentAddressBalance, QueryError> {
+            self.inner
+                .transparent_address_balance(addresses, at_epoch_id)
+                .await
+        }
+
+        async fn tree_state_at(
+            &self,
+            height: BlockHeight,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<zinder_query::TreeState, QueryError> {
+            self.inner.tree_state_at(height, at_epoch_id).await
+        }
+
+        async fn tree_state_hex_at(
+            &self,
+            height: BlockHeight,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<zinder_query::ServedTreeStateHex, QueryError> {
+            self.inner.tree_state_hex_at(height, at_epoch_id).await
+        }
+
+        async fn latest_tree_state_checkpoint(
+            &self,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<zinder_query::TreeState, QueryError> {
+            self.inner.latest_tree_state_checkpoint(at_epoch_id).await
+        }
+
+        async fn latest_tree_state_checkpoint_hex(
+            &self,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<zinder_query::ServedTreeStateHex, QueryError> {
+            self.inner
+                .latest_tree_state_checkpoint_hex(at_epoch_id)
+                .await
+        }
+
+        async fn subtree_roots(
+            &self,
+            range: SubtreeRootRange,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<SubtreeRoots, QueryError> {
+            self.inner.subtree_roots(range, at_epoch_id).await
+        }
+
+        async fn chain_events(
+            &self,
+            from_cursor: Option<zinder_store::StreamCursorTokenV1>,
+            family: zinder_store::ChainEventStreamFamily,
+        ) -> Result<zinder_query::ChainEvents, QueryError> {
+            self.inner.chain_events(from_cursor, family).await
+        }
+
+        async fn resolve_chain_events_start(
+            &self,
+            start: zinder_store::EventStreamStartPosition,
+            requested_family: zinder_store::ChainEventStreamFamily,
+        ) -> Result<zinder_store::ChainEventStreamResume, QueryError> {
+            self.inner
+                .resolve_chain_events_start(start, requested_family)
+                .await
+        }
+
+        async fn broadcast_transaction(
+            &self,
+            raw_transaction: RawTransactionBytes,
+        ) -> Result<TransactionBroadcastOutcome, QueryError> {
+            WalletQueryApi::broadcast_transaction(&self.inner, raw_transaction).await
+        }
+
+        async fn standard_fee(&self) -> Result<zinder_core::StandardFee, QueryError> {
+            WalletQueryApi::standard_fee(&self.inner).await
+        }
     }
 }
