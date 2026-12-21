@@ -100,7 +100,12 @@ pub fn decode_rpc_wtxid_hex(input: &str) -> Result<Wtxid, WireDecodeError> {
             actual: input.len(),
         });
     }
-    let (txid_half, auth_half) = input.split_at(HALF_HEX_LEN);
+    let (txid_half, auth_half) =
+        input
+            .split_at_checked(HALF_HEX_LEN)
+            .ok_or_else(|| WireDecodeError::InvalidHex {
+                reason: "a character spans the txid and auth digest halves".to_owned(),
+            })?;
     let txid = decode_rpc_transaction_id_hex(txid_half)?;
     let auth_digest = decode_rpc_auth_digest_hex(auth_half)?;
     let mut buffer = [0u8; 64];
@@ -216,6 +221,18 @@ mod tests {
         let invalid = "z".repeat(WTXID_HEX_LEN);
         assert!(matches!(
             decode_rpc_wtxid_hex(&invalid),
+            Err(WireDecodeError::InvalidHex { .. })
+        ));
+    }
+
+    #[test]
+    fn rpc_hex_rejects_a_character_across_the_two_halves() {
+        // 63 hex digits, a two-byte character at bytes 63 and 64, then 63
+        // more: 128 bytes, with the split point inside the character.
+        let input = format!("{}é{}", "0".repeat(63), "0".repeat(63));
+        assert_eq!(input.len(), WTXID_HEX_LEN);
+        assert!(matches!(
+            decode_rpc_wtxid_hex(&input),
             Err(WireDecodeError::InvalidHex { .. })
         ));
     }

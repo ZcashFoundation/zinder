@@ -1,0 +1,7 @@
+kind: fixed
+body: 'In `zinder-core`, `decode_rpc_wtxid_hex` now returns `InvalidHex` instead of panicking when a multi-byte character spans the middle of its 128-character input.'
+time: 2026-12-20T12:52:24Z
+custom:
+    Bump: patch
+    PR: "1486"
+    Upgrade: compatible
