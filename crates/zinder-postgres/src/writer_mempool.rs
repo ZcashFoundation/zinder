@@ -129,6 +129,10 @@ impl PostgresMempoolWriter {
                 crate::writer::verify_and_renew_fence_txn(
                     &txn, &schema, &owner_for_txn, canonical_term, lease_ttl,
                 ).await?;
+                // `verify_and_renew_fence_txn` already holds canonical_writer_fence
+                // for this owner and term, and incrementing writer_term fences
+                // out any previous mempool writer even if its independent
+                // heartbeat TTL slightly outlived canonical_writer_fence.
                 let sql = format!(
                     "INSERT INTO {schema}.mempool_writer_state \
                      (id, writer_term, writer_identity, snapshot_epoch, latest_sequence, oldest_retained_sequence, heartbeat_expires_at, network, updated_at) \
@@ -140,8 +144,6 @@ impl PostgresMempoolWriter {
                          certification_lost_at = clock_timestamp(), \
                          heartbeat_expires_at = clock_timestamp() + make_interval(secs => $2), \
                          updated_at = clock_timestamp() \
-                     WHERE {schema}.mempool_writer_state.writer_identity = EXCLUDED.writer_identity \
-                        OR {schema}.mempool_writer_state.heartbeat_expires_at < clock_timestamp() \
                      RETURNING writer_term, snapshot_epoch, latest_sequence, oldest_retained_sequence, network"
                 );
                 let row = txn

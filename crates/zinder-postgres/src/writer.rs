@@ -2929,30 +2929,61 @@ impl WriterInstance {
     /// the lease term, and observes the term that transaction committed. An
     /// observation taken before such a commit would make the claim fail as
     /// if another writer held the fence.
+    /// Reads and locks `canonical_writer_fence` row 1, returning whether a
+    /// different owner currently holds an unexpired lease.
+    async fn observe_fence_row(
+        &mut self,
+        txn: &Transaction<'_>,
+        schema: &str,
+        owner: &str,
+    ) -> Result<bool, PostgresStoreError> {
+        let row = txn
+            .query_typed_opt(
+                &format!(
+                    "SELECT lease_term, instance_id::text, owner_id, \
+                     (lease_expires_at >= clock_timestamp()) AS active \
+                     FROM {schema}.canonical_writer_fence WHERE id = 1 FOR UPDATE"
+                ),
+                &[],
+            )
+            .await
+            .map_err(|err| PostgresStoreError::sql("observing writer fence", &err))?;
+        let mut active_other_owner = false;
+        self.claim = row.map_or(FenceClaim::Vacant, |row| {
+            let observed_owner: String = row.get(2);
+            let observed_active: bool = row.get(3);
+            active_other_owner = observed_active && observed_owner != owner;
+            FenceClaim::Observed {
+                term: row.get(0),
+                instance_id: row.get(1),
+            }
+        });
+        Ok(active_other_owner)
+    }
+
+    /// Claims the fence in `txn`.
+    ///
+    /// The first observation locks the fence row `FOR UPDATE`, so it waits
+    /// for a transaction that holds the row, such as a schema owner ending
+    /// the lease term, and observes the term that transaction committed. An
+    /// observation taken before such a commit would make the claim fail as
+    /// if another writer held the fence.
     async fn claim_fence(
         &mut self,
         txn: &Transaction<'_>,
         schema: &str,
         (owner, ttl_secs): (&str, f64),
     ) -> Result<u64, PostgresStoreError> {
+        // Save the comparison before sending any write. Even RETURNING can be lost.
+        let active_other_owner = if matches!(self.claim, FenceClaim::Initial) {
+            self.observe_fence_row(txn, schema, owner).await?
+        } else {
+            false
+        };
         let id: &String = match &mut self.id {
             Some(id) => id,
             None => self.id.insert(new_instance_id()?),
         };
-        // Save the comparison before sending any write. Even RETURNING can be lost.
-        if matches!(self.claim, FenceClaim::Initial) {
-            let row = txn
-                .query_typed_opt(
-                    &format!("SELECT lease_term, instance_id::text FROM {schema}.canonical_writer_fence WHERE id = 1 FOR UPDATE"),
-                    &[],
-                )
-                .await
-                .map_err(|err| PostgresStoreError::sql("observing writer fence", &err))?;
-            self.claim = row.map_or(FenceClaim::Vacant, |row| FenceClaim::Observed {
-                term: row.get(0),
-                instance_id: row.get(1),
-            });
-        }
         if matches!(self.claim, FenceClaim::Vacant)
             && let Some(row) = txn
                 .query_typed_opt(
@@ -2998,9 +3029,16 @@ impl WriterInstance {
             )
             .await
             .map_err(|err| PostgresStoreError::sql("acquiring writer fence", &err))?
-            .ok_or_else(|| PostgresStoreError::WriterFenceLost {
-                expected_term: 0,
-                reason: "canonical writer fence changed or is held by another owner".to_owned(),
+            .ok_or_else(|| {
+                let reason = if active_other_owner {
+                    crate::error::ACTIVE_CANONICAL_FENCE_HELD_REASON
+                } else {
+                    "canonical writer fence changed or is held by another owner"
+                };
+                PostgresStoreError::WriterFenceLost {
+                    expected_term: 0,
+                    reason: reason.to_owned(),
+                }
             })?;
         i64_to_u64(row.get(0), ArtifactFamily::BlockHeader, "lease_term")
     }

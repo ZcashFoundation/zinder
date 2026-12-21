@@ -406,6 +406,9 @@ impl From<zinder_store::CanonicalStoreError> for PostgresStoreError {
     }
 }
 
+pub(crate) const ACTIVE_CANONICAL_FENCE_HELD_REASON: &str =
+    "canonical_writer_fence is held by another active owner";
+
 pub(crate) const ACTIVE_WALLET_FENCE_HELD_REASON: &str =
     "wallet_writer_fence is held by another active owner";
 
@@ -559,6 +562,19 @@ impl PostgresStoreError {
                 | Self::WriterFenceLost { .. }
                 | Self::ArtifactCorrupt { .. }
                 | Self::WalletProjectionCorrupt { .. }
+        )
+    }
+
+    /// Returns whether initial canonical writer fence acquisition failed solely
+    /// because another active owner currently holds the lease.
+    #[must_use]
+    pub fn is_active_canonical_fence_held(&self) -> bool {
+        matches!(
+            self,
+            Self::WriterFenceLost {
+                expected_term: 0,
+                reason,
+            } if reason == ACTIVE_CANONICAL_FENCE_HELD_REASON
         )
     }
 

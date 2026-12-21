@@ -255,6 +255,12 @@ rocksdb-tip-replay = { max-threads = 2 }
 node-mutating = { max-threads = 1 }
 
 [[profile.ci-postgres.overrides]]
+# The SIGSTOP standby failover tests exercise the shipped 30s default
+# lease TTL and assert promotion and commit complete within 60s.
+filter = "(package(=zinder-ingest) & test(=runtime::postgres_ingest_tests::lease_recovery::standby_writer_promotes_within_sixty_seconds_after_primary_sigstop)) | (package(=zinder) & test(=integration::postgres::standby::postgres_index_standby_promotes_within_sixty_seconds_after_primary_sigstop))"
+slow-timeout = { period = "60s", terminate-after = 3 }
+
+[[profile.ci-postgres.overrides]]
 # These tests use ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL. Two pause the
 # shared standby's WAL replay, and all wait for replay to reach the primary.
 # Other tests drop their schemas on the same primary, and replaying that
