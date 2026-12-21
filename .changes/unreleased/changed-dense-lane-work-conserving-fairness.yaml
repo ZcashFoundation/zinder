@@ -1,0 +1,6 @@
+kind: changed
+body: Local `GetBlockRange` and `GetBlockRangeNullifiers` encoded-range reads now share a 16-permit work-conserving, FIFO-fair pool alongside 16 sparse-reserved and 8 dense-reserved permits, keeping the 40-permit total cap while allowing up to 24 concurrent dense reads (up from 8) without stalling sparse or opening chunks.
+time: 2026-12-21T18:52:00Z
+custom:
+    Bump: patch
+    Upgrade: compatible

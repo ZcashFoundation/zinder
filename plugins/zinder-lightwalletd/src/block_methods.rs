@@ -28,7 +28,6 @@ use std::{
 use lru::LruCache;
 
 use prost::Message as _;
-use tokio::sync::OwnedSemaphorePermit;
 use tonic::{Code, Status};
 use zinder_core::{
     BlockHash, BlockHeight, BlockHeightRange, BlockId, CanonicalHistoryBounds, ChainEpoch,
@@ -49,9 +48,9 @@ use zinder_store::{
 use crate::block_range::{
     BLOCK_RANGE_CHUNK_MAX_BYTES, BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES, BlockRangeChunks,
     BlockRangeContinuity, BlockRangeResponse, BlockRangeSink, BlockRangeStage,
-    BlockRangeStreamLimit, DEFAULT_MAX_CONCURRENT_BLOCK_RANGE_STREAMS, FirstChunkHold,
-    LOCAL_BLOCK_RANGE_CHUNK_MAX_BYTES, LOCAL_BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES, LocalReadLane,
-    RangeBlock, RangeReadBackend, classify_local_read_lane,
+    BlockRangeStreamLimit, DEFAULT_MAX_CONCURRENT_BLOCK_RANGE_STREAMS, EncodedRangeReadPermit,
+    FirstChunkHold, LOCAL_BLOCK_RANGE_CHUNK_MAX_BYTES, LOCAL_BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES,
+    LocalReadLane, RangeBlock, RangeReadBackend, classify_local_read_lane,
 };
 use crate::compact_block_messages::{CompactBlockShape, ironwood_active_at_or_below};
 use crate::encoded_range::{EncodedFrameRangeRead, EncodedRangeRead};
@@ -1008,7 +1007,7 @@ async fn encoded_range_read_permit(
     limit: Option<&BlockRangeStreamLimit>,
     backend: RangeReadBackend,
     lane: LocalReadLane,
-) -> Result<Option<OwnedSemaphorePermit>, Status> {
+) -> Result<Option<EncodedRangeReadPermit>, Status> {
     match limit {
         Some(limit) => limit
             .encoded_range_read_permit_for(backend, lane)
@@ -1065,7 +1064,7 @@ async fn first_chunk_view<Reads: CompactBlockReads>(
     end: BlockHeight,
     encoded_limit: Option<&BlockRangeStreamLimit>,
     tip_checked: bool,
-) -> Result<(Reads::View, Option<OwnedSemaphorePermit>), Status> {
+) -> Result<(Reads::View, Option<EncodedRangeReadPermit>), Status> {
     let Some(limit) = encoded_limit else {
         return Ok((checked_first_view(reads, end).await?, None));
     };

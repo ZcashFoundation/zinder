@@ -34,6 +34,7 @@
 //! as lightwalletd does.
 
 use std::{
+    collections::VecDeque,
     num::NonZeroU32,
     pin::Pin,
     sync::{
@@ -44,7 +45,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio_stream::Stream;
 use tonic::Status;
 use tracing::Instrument as _;
@@ -334,10 +335,11 @@ pub(crate) enum BlockRangeStage {
     /// the chunks after the first have this stage, because the first chunk
     /// is part of the response itself.
     Send,
-    /// Waiting for one of the process's 16 encoded range reader permits
-    /// before the chunk is read. Only chunks read as encoded frames take a
-    /// permit, so this stage counts those chunks. A first chunk that finds a
-    /// permit free takes it without waiting and records zero.
+    /// Waiting for an encoded range reader permit (16 on PostgreSQL, or 40
+    /// work-conserving permits locally: 16 sparse-reserved, 8 dense-reserved,
+    /// and 16 shared) before the chunk is read. Only chunks read as encoded
+    /// frames take a permit, so this stage counts those chunks. A first chunk
+    /// that finds a permit free takes it without waiting and records zero.
     ReaderWait,
 }
 
@@ -373,6 +375,231 @@ impl BlockRangeStage {
     }
 }
 
+/// Held permit for one encoded block-range read on either PostgreSQL or the
+/// local work-conserving range permit pool.
+#[derive(Debug)]
+pub(crate) struct EncodedRangeReadPermit {
+    _kind: EncodedRangeReadPermitKind,
+}
+
+#[derive(Debug)]
+enum EncodedRangeReadPermitKind {
+    Postgres(
+        #[expect(dead_code, reason = "Held for its Drop release semantics.")] OwnedSemaphorePermit,
+    ),
+    Local(#[expect(dead_code, reason = "Held for its Drop release semantics.")] LocalRangePermit),
+}
+
+impl EncodedRangeReadPermit {
+    const fn postgres(permit: OwnedSemaphorePermit) -> Self {
+        Self {
+            _kind: EncodedRangeReadPermitKind::Postgres(permit),
+        }
+    }
+
+    const fn local(permit: LocalRangePermit) -> Self {
+        Self {
+            _kind: EncodedRangeReadPermitKind::Local(permit),
+        }
+    }
+}
+
+/// Held permit from [`LocalRangePermitPool`]. Returns its slot on drop.
+#[derive(Debug)]
+struct LocalRangePermit {
+    pool: Option<Arc<LocalRangePermitPool>>,
+    lane: LocalReadLane,
+}
+
+impl LocalRangePermit {
+    const fn new(pool: Arc<LocalRangePermitPool>, lane: LocalReadLane) -> Self {
+        Self {
+            pool: Some(pool),
+            lane,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.pool = None;
+    }
+}
+
+impl Drop for LocalRangePermit {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            pool.release(self.lane);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct LocalRangeWaiter {
+    id: u64,
+    lane: LocalReadLane,
+    tx: oneshot::Sender<LocalRangePermit>,
+}
+
+#[derive(Debug, Default)]
+struct LocalRangePermitState {
+    sparse_active: usize,
+    dense_active: usize,
+    next_waiter_id: u64,
+    waiters: VecDeque<LocalRangeWaiter>,
+}
+
+impl LocalRangePermitState {
+    const fn shared_used(&self) -> usize {
+        self.sparse_active
+            .saturating_sub(LOCAL_SPARSE_RESERVED_READERS)
+            + self
+                .dense_active
+                .saturating_sub(LOCAL_DENSE_RESERVED_READERS)
+    }
+
+    const fn can_admit(&self, lane: LocalReadLane) -> bool {
+        match lane {
+            LocalReadLane::SparseOrOpening => {
+                self.sparse_active < LOCAL_SPARSE_RESERVED_READERS
+                    || self.shared_used() < LOCAL_SHARED_RANGE_READERS
+            }
+            LocalReadLane::Dense => {
+                self.dense_active < LOCAL_DENSE_RESERVED_READERS
+                    || self.shared_used() < LOCAL_SHARED_RANGE_READERS
+            }
+        }
+    }
+
+    const fn increment(&mut self, lane: LocalReadLane) {
+        match lane {
+            LocalReadLane::SparseOrOpening => self.sparse_active += 1,
+            LocalReadLane::Dense => self.dense_active += 1,
+        }
+    }
+
+    const fn decrement(&mut self, lane: LocalReadLane) {
+        match lane {
+            LocalReadLane::SparseOrOpening => {
+                self.sparse_active = self.sparse_active.saturating_sub(1);
+            }
+            LocalReadLane::Dense => {
+                self.dense_active = self.dense_active.saturating_sub(1);
+            }
+        }
+    }
+
+    fn dispatch_waiters(&mut self, pool: &Arc<LocalRangePermitPool>) {
+        while let Some(index) = self
+            .waiters
+            .iter()
+            .position(|waiter| self.can_admit(waiter.lane))
+        {
+            let Some(waiter) = self.waiters.remove(index) else {
+                break;
+            };
+            self.increment(waiter.lane);
+            let permit = LocalRangePermit::new(Arc::clone(pool), waiter.lane);
+            if let Err(mut rejected) = waiter.tx.send(permit) {
+                rejected.disarm();
+                self.decrement(waiter.lane);
+            }
+        }
+    }
+}
+
+struct LocalRangeWaiterGuard {
+    pool: Arc<LocalRangePermitPool>,
+    id: u64,
+    resolved: bool,
+}
+
+impl Drop for LocalRangeWaiterGuard {
+    fn drop(&mut self) {
+        if self.resolved {
+            return;
+        }
+        // Drop the removed waiter outside the lock.
+        let removed = {
+            let mut state = self.pool.state.lock();
+            state
+                .waiters
+                .iter()
+                .position(|waiter| waiter.id == self.id)
+                .and_then(|index| state.waiters.remove(index))
+        };
+        drop(removed);
+    }
+}
+
+/// Work-conserving, FIFO-fair permit pool for local encoded block-range reads.
+///
+/// Reserves 16 permits for [`LocalReadLane::SparseOrOpening`] and 8 permits for
+/// [`LocalReadLane::Dense`], plus 16 shared permits usable by either lane (up
+/// to 32 sparse, 24 dense, and 40 total active reads).
+#[derive(Debug, Default)]
+struct LocalRangePermitPool {
+    state: parking_lot::Mutex<LocalRangePermitState>,
+}
+
+impl LocalRangePermitPool {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn try_acquire(self: &Arc<Self>, lane: LocalReadLane) -> Option<LocalRangePermit> {
+        let mut state = self.state.lock();
+        if !state.can_admit(lane) {
+            return None;
+        }
+        state.increment(lane);
+        drop(state);
+        Some(LocalRangePermit::new(Arc::clone(self), lane))
+    }
+
+    async fn acquire(self: &Arc<Self>, lane: LocalReadLane) -> Result<LocalRangePermit, Status> {
+        let (id, mut rx) = {
+            let mut state = self.state.lock();
+            if state.can_admit(lane) {
+                state.increment(lane);
+                drop(state);
+                return Ok(LocalRangePermit::new(Arc::clone(self), lane));
+            }
+            let id = state.next_waiter_id;
+            state.next_waiter_id = state.next_waiter_id.wrapping_add(1);
+            let (tx, rx) = oneshot::channel();
+            state.waiters.push_back(LocalRangeWaiter { id, lane, tx });
+            drop(state);
+            (id, rx)
+        };
+        // Declare `guard` after `rx` so cancellation removes the waiter while
+        // unlocked before dropping `rx`, returning any in-flight permit cleanly.
+        let mut guard = LocalRangeWaiterGuard {
+            pool: Arc::clone(self),
+            id,
+            resolved: false,
+        };
+        let permit = (&mut rx).await;
+        guard.resolved = true;
+        permit.map_err(|_| Status::unavailable("encoded range reader closed"))
+    }
+
+    fn release(self: &Arc<Self>, lane: LocalReadLane) {
+        let mut state = self.state.lock();
+        state.decrement(lane);
+        state.dispatch_waiters(self);
+    }
+
+    #[cfg(test)]
+    fn snapshot(&self) -> (usize, usize, usize, usize) {
+        let state = self.state.lock();
+        (
+            state.sparse_active,
+            state.dense_active,
+            state.shared_used(),
+            state.waiters.len(),
+        )
+    }
+}
+
 /// Process-wide limit on concurrent `GetBlockRange` and
 /// `GetBlockRangeNullifiers` streams.
 ///
@@ -387,8 +614,7 @@ impl BlockRangeStage {
 #[derive(Clone, Debug)]
 pub(crate) struct BlockRangeStreamLimit {
     encoded_range_reads: Arc<Semaphore>,
-    local_sparse_range_reads: Arc<Semaphore>,
-    local_dense_range_reads: Arc<Semaphore>,
+    local_range_reads: Arc<LocalRangePermitPool>,
     /// The `reader_wait` stage histogram, bound once so a chunk records its
     /// wait without a registry lookup.
     reader_wait: metrics::Histogram,
@@ -401,8 +627,15 @@ pub(crate) struct BlockRangeStreamLimit {
 const ENCODED_RANGE_READERS: usize = 16;
 const ENCODED_RANGE_CHUNK_MIN_BYTES: usize = 512 * 1024;
 const LOCAL_ENCODED_RANGE_CHUNK_MIN_BYTES: usize = 512 * 1024;
-const LOCAL_SPARSE_ENCODED_RANGE_READERS: usize = 32;
-const LOCAL_DENSE_ENCODED_RANGE_READERS: usize = 8;
+const LOCAL_SPARSE_RESERVED_READERS: usize = 16;
+const LOCAL_DENSE_RESERVED_READERS: usize = 8;
+const LOCAL_SHARED_RANGE_READERS: usize = 16;
+const LOCAL_SPARSE_MAX_READERS: usize = LOCAL_SPARSE_RESERVED_READERS + LOCAL_SHARED_RANGE_READERS;
+#[cfg(test)]
+const LOCAL_DENSE_MAX_READERS: usize = LOCAL_DENSE_RESERVED_READERS + LOCAL_SHARED_RANGE_READERS;
+#[cfg(test)]
+const LOCAL_TOTAL_RANGE_READERS: usize =
+    LOCAL_SPARSE_RESERVED_READERS + LOCAL_DENSE_RESERVED_READERS + LOCAL_SHARED_RANGE_READERS;
 
 impl BlockRangeStreamLimit {
     /// Returns the byte budget for one encoded-range chunk on `backend`.
@@ -410,8 +643,9 @@ impl BlockRangeStreamLimit {
     /// PostgreSQL preserves its `512 KiB` to `2 MiB` SQL amortization floor.
     /// Local `RocksDB` and settled-segment storage scales from `1 MiB` down to
     /// a `512 KiB` floor (one full `ZSHRNG01` slab) under high concurrency
-    /// while capping dense reads at 8 permits and honoring `256 KiB` opening
-    /// chunks.
+    /// while sharing 16 work-conserving permits between 16 sparse-reserved and
+    /// 8 dense-reserved permits (up to 32 sparse, 24 dense, and 40 total) and
+    /// honoring `256 KiB` opening chunks.
     pub(crate) fn encoded_range_chunk_budget_for(
         &self,
         backend: RangeReadBackend,
@@ -426,20 +660,10 @@ impl BlockRangeStreamLimit {
                 .max(ENCODED_RANGE_CHUNK_MIN_BYTES),
             ),
             RangeReadBackend::Local => offered.min(
-                ((LOCAL_SPARSE_ENCODED_RANGE_READERS * LOCAL_BLOCK_RANGE_CHUNK_MAX_BYTES)
-                    / active.max(LOCAL_SPARSE_ENCODED_RANGE_READERS))
+                ((LOCAL_SPARSE_MAX_READERS * LOCAL_BLOCK_RANGE_CHUNK_MAX_BYTES)
+                    / active.max(LOCAL_SPARSE_MAX_READERS))
                 .max(LOCAL_ENCODED_RANGE_CHUNK_MIN_BYTES),
             ),
-        }
-    }
-
-    fn semaphore_for(&self, backend: RangeReadBackend, lane: LocalReadLane) -> &Arc<Semaphore> {
-        match (backend, lane) {
-            (RangeReadBackend::Postgres, _) => &self.encoded_range_reads,
-            (RangeReadBackend::Local, LocalReadLane::SparseOrOpening) => {
-                &self.local_sparse_range_reads
-            }
-            (RangeReadBackend::Local, LocalReadLane::Dense) => &self.local_dense_range_reads,
         }
     }
 
@@ -449,12 +673,19 @@ impl BlockRangeStreamLimit {
         &self,
         backend: RangeReadBackend,
         lane: LocalReadLane,
-    ) -> Option<OwnedSemaphorePermit> {
-        let permit = self
-            .semaphore_for(backend, lane)
-            .clone()
-            .try_acquire_owned()
-            .ok()?;
+    ) -> Option<EncodedRangeReadPermit> {
+        let permit = match backend {
+            RangeReadBackend::Postgres => self
+                .encoded_range_reads
+                .clone()
+                .try_acquire_owned()
+                .ok()
+                .map(EncodedRangeReadPermit::postgres)?,
+            RangeReadBackend::Local => self
+                .local_range_reads
+                .try_acquire(lane)
+                .map(EncodedRangeReadPermit::local)?,
+        };
         self.reader_wait.record(Duration::ZERO);
         Some(permit)
     }
@@ -468,7 +699,7 @@ impl BlockRangeStreamLimit {
     /// Takes every free local opening encoded range reader permit without
     /// recording any.
     #[cfg(test)]
-    pub(crate) fn hold_free_encoded_range_read_permits(&self) -> Vec<OwnedSemaphorePermit> {
+    pub(crate) fn hold_free_encoded_range_read_permits(&self) -> Vec<EncodedRangeReadPermit> {
         self.hold_free_encoded_range_read_permits_for(
             RangeReadBackend::Local,
             LocalReadLane::SparseOrOpening,
@@ -482,9 +713,19 @@ impl BlockRangeStreamLimit {
         &self,
         backend: RangeReadBackend,
         lane: LocalReadLane,
-    ) -> Vec<OwnedSemaphorePermit> {
-        let semaphore = self.semaphore_for(backend, lane);
-        std::iter::from_fn(|| semaphore.clone().try_acquire_owned().ok()).collect()
+    ) -> Vec<EncodedRangeReadPermit> {
+        match backend {
+            RangeReadBackend::Postgres => {
+                std::iter::from_fn(|| self.encoded_range_reads.clone().try_acquire_owned().ok())
+                    .map(EncodedRangeReadPermit::postgres)
+                    .collect()
+            }
+            RangeReadBackend::Local => {
+                std::iter::from_fn(|| self.local_range_reads.try_acquire(lane))
+                    .map(EncodedRangeReadPermit::local)
+                    .collect()
+            }
+        }
     }
 
     /// Waits for an encoded range reader permit for `backend` and `lane` and
@@ -493,16 +734,25 @@ impl BlockRangeStreamLimit {
         &self,
         backend: RangeReadBackend,
         lane: LocalReadLane,
-    ) -> Result<OwnedSemaphorePermit, Status> {
+    ) -> Result<EncodedRangeReadPermit, Status> {
         let started_at = Instant::now();
-        let permit = self
-            .semaphore_for(backend, lane)
-            .clone()
-            .acquire_owned()
-            .await;
+        let permit = match backend {
+            RangeReadBackend::Postgres => self
+                .encoded_range_reads
+                .clone()
+                .acquire_owned()
+                .await
+                .map(EncodedRangeReadPermit::postgres)
+                .map_err(|_| Status::unavailable("encoded range reader closed")),
+            RangeReadBackend::Local => self
+                .local_range_reads
+                .acquire(lane)
+                .await
+                .map(EncodedRangeReadPermit::local),
+        };
         let waited = started_at.elapsed();
         self.reader_wait.record(waited);
-        permit.map_err(|_| Status::unavailable("encoded range reader closed"))
+        permit
     }
 
     /// Creates a limit that admits at most `max_streams` streams at once and
@@ -518,8 +768,7 @@ impl BlockRangeStreamLimit {
         register_refusal_counter();
         Self {
             encoded_range_reads: Arc::new(Semaphore::new(ENCODED_RANGE_READERS)),
-            local_sparse_range_reads: Arc::new(Semaphore::new(LOCAL_SPARSE_ENCODED_RANGE_READERS)),
-            local_dense_range_reads: Arc::new(Semaphore::new(LOCAL_DENSE_ENCODED_RANGE_READERS)),
+            local_range_reads: Arc::new(LocalRangePermitPool::new()),
             reader_wait: BlockRangeStage::ReaderWait.histogram(),
             slots: Arc::new(Semaphore::new(permits)),
             waiters: Arc::new(AtomicUsize::new(0)),
@@ -807,14 +1056,14 @@ pub(crate) struct BlockRangeStreamSlot {
 /// cancelled caller drops `outcome` first, then the permit, and then the slot.
 #[derive(Debug)]
 pub(crate) struct FirstChunkHold {
-    _read_permit: Option<OwnedSemaphorePermit>,
+    _read_permit: Option<EncodedRangeReadPermit>,
     _stream_slot: BlockRangeStreamSlot,
 }
 
 impl FirstChunkHold {
     pub(crate) const fn new(
         stream_slot: BlockRangeStreamSlot,
-        read_permit: Option<OwnedSemaphorePermit>,
+        read_permit: Option<EncodedRangeReadPermit>,
     ) -> Self {
         Self {
             _read_permit: read_permit,
@@ -1538,6 +1787,264 @@ mod tests {
             super::classify_local_read_lane(1_000, 1_000, 128 * 1024),
             super::LocalReadLane::SparseOrOpening
         );
+        Ok(())
+    }
+
+    #[test]
+    fn local_pool_admits_32_sparse_when_dense_is_idle() {
+        let pool = Arc::new(super::LocalRangePermitPool::new());
+        let sparse: Vec<_> =
+            std::iter::from_fn(|| pool.try_acquire(super::LocalReadLane::SparseOrOpening))
+                .collect();
+        assert_eq!(sparse.len(), super::LOCAL_SPARSE_MAX_READERS);
+        assert_eq!(sparse.len(), 32);
+        assert!(
+            pool.try_acquire(super::LocalReadLane::SparseOrOpening)
+                .is_none()
+        );
+        assert_eq!(pool.snapshot(), (32, 0, 16, 0));
+        drop(sparse);
+        assert_eq!(pool.snapshot(), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn local_pool_admits_24_dense_when_sparse_is_idle() {
+        let pool = Arc::new(super::LocalRangePermitPool::new());
+        let dense: Vec<_> =
+            std::iter::from_fn(|| pool.try_acquire(super::LocalReadLane::Dense)).collect();
+        assert_eq!(dense.len(), super::LOCAL_DENSE_MAX_READERS);
+        assert_eq!(dense.len(), 24);
+        assert!(pool.try_acquire(super::LocalReadLane::Dense).is_none());
+        assert_eq!(pool.snapshot(), (0, 24, 16, 0));
+        drop(dense);
+        assert_eq!(pool.snapshot(), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn local_pool_admits_16_sparse_immediately_while_24_dense_are_held() {
+        let pool = Arc::new(super::LocalRangePermitPool::new());
+        let dense: Vec<_> =
+            std::iter::from_fn(|| pool.try_acquire(super::LocalReadLane::Dense)).collect();
+        assert_eq!(dense.len(), 24);
+
+        let sparse: Vec<_> =
+            std::iter::from_fn(|| pool.try_acquire(super::LocalReadLane::SparseOrOpening))
+                .collect();
+        assert_eq!(sparse.len(), super::LOCAL_SPARSE_RESERVED_READERS);
+        assert_eq!(sparse.len(), 16);
+        assert!(
+            pool.try_acquire(super::LocalReadLane::SparseOrOpening)
+                .is_none()
+        );
+        assert_eq!(pool.snapshot(), (16, 24, 16, 0));
+        drop((sparse, dense));
+        assert_eq!(pool.snapshot(), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn local_pool_admits_8_dense_immediately_while_32_sparse_are_held() {
+        let pool = Arc::new(super::LocalRangePermitPool::new());
+        let sparse: Vec<_> =
+            std::iter::from_fn(|| pool.try_acquire(super::LocalReadLane::SparseOrOpening))
+                .collect();
+        assert_eq!(sparse.len(), 32);
+
+        let dense: Vec<_> =
+            std::iter::from_fn(|| pool.try_acquire(super::LocalReadLane::Dense)).collect();
+        assert_eq!(dense.len(), super::LOCAL_DENSE_RESERVED_READERS);
+        assert_eq!(dense.len(), 8);
+        assert!(pool.try_acquire(super::LocalReadLane::Dense).is_none());
+        assert_eq!(pool.snapshot(), (32, 8, 16, 0));
+        drop((dense, sparse));
+        assert_eq!(pool.snapshot(), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn local_pool_never_exceeds_40_active_permits_across_mixed_lanes() {
+        let pool = Arc::new(super::LocalRangePermitPool::new());
+        for sparse_target in 0..=super::LOCAL_TOTAL_RANGE_READERS {
+            let mut sparse = Vec::new();
+            let mut dense = Vec::new();
+            for _ in 0..sparse_target {
+                if let Some(permit) = pool.try_acquire(super::LocalReadLane::SparseOrOpening) {
+                    sparse.push(permit);
+                }
+            }
+            while let Some(permit) = pool.try_acquire(super::LocalReadLane::Dense) {
+                dense.push(permit);
+            }
+            while let Some(permit) = pool.try_acquire(super::LocalReadLane::SparseOrOpening) {
+                sparse.push(permit);
+            }
+            let (s, d, shared, waiters) = pool.snapshot();
+            assert_eq!(s, sparse.len());
+            assert_eq!(d, dense.len());
+            assert!(s <= super::LOCAL_SPARSE_MAX_READERS);
+            assert!(d <= super::LOCAL_DENSE_MAX_READERS);
+            assert!(shared <= super::LOCAL_SHARED_RANGE_READERS);
+            assert_eq!(s + d, super::LOCAL_TOTAL_RANGE_READERS);
+            assert_eq!(waiters, 0);
+            drop((sparse, dense));
+        }
+        assert_eq!(pool.snapshot(), (0, 0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn local_pool_wakes_waiting_dense_immediately_when_shared_permit_drops()
+    -> Result<(), Status> {
+        let pool = Arc::new(super::LocalRangePermitPool::new());
+        let mut sparse: Vec<_> = (0..20)
+            .filter_map(|_| pool.try_acquire(super::LocalReadLane::SparseOrOpening))
+            .collect();
+        let mut dense: Vec<_> = (0..20)
+            .filter_map(|_| pool.try_acquire(super::LocalReadLane::Dense))
+            .collect();
+        assert_eq!(pool.snapshot(), (20, 20, 16, 0));
+
+        // Waiting dense request wakes when a sparse permit holding shared capacity drops.
+        let waiter_from_sparse = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move { pool.acquire(super::LocalReadLane::Dense).await }
+        });
+        while pool.snapshot().3 != 1 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!waiter_from_sparse.is_finished());
+
+        drop(sparse.pop());
+        let granted_from_sparse = tokio::time::timeout(Duration::from_secs(1), waiter_from_sparse)
+            .await
+            .map_err(|_| Status::deadline_exceeded("dense waiter did not wake"))?
+            .map_err(|error| join_failed(&error))??;
+        assert_eq!(pool.snapshot(), (19, 21, 16, 0));
+
+        // Waiting dense request also wakes when another dense permit drops.
+        let waiter_from_dense = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move { pool.acquire(super::LocalReadLane::Dense).await }
+        });
+        while pool.snapshot().3 != 1 {
+            tokio::task::yield_now().await;
+        }
+        drop(dense.pop());
+        let granted_from_dense = tokio::time::timeout(Duration::from_secs(1), waiter_from_dense)
+            .await
+            .map_err(|_| Status::deadline_exceeded("dense waiter did not wake"))?
+            .map_err(|error| join_failed(&error))??;
+        assert_eq!(pool.snapshot(), (19, 21, 16, 0));
+
+        // Dropping a sparse permit when sparse holds all 16 shared slots also
+        // immediately admits a waiting dense request without bucket stranding.
+        drop((granted_from_sparse, granted_from_dense, dense, sparse));
+        let mut sparse_full: Vec<_> =
+            std::iter::from_fn(|| pool.try_acquire(super::LocalReadLane::SparseOrOpening))
+                .collect();
+        let dense_reserved: Vec<_> =
+            std::iter::from_fn(|| pool.try_acquire(super::LocalReadLane::Dense)).collect();
+        assert_eq!(pool.snapshot(), (32, 8, 16, 0));
+        let waiter_rebalanced = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move { pool.acquire(super::LocalReadLane::Dense).await }
+        });
+        while pool.snapshot().3 != 1 {
+            tokio::task::yield_now().await;
+        }
+        drop(sparse_full.pop());
+        let granted_rebalanced = tokio::time::timeout(Duration::from_secs(1), waiter_rebalanced)
+            .await
+            .map_err(|_| Status::deadline_exceeded("rebalanced dense waiter did not wake"))?
+            .map_err(|error| join_failed(&error))??;
+        assert_eq!(pool.snapshot(), (31, 9, 16, 0));
+        drop((granted_rebalanced, dense_reserved, sparse_full));
+        assert_eq!(pool.snapshot(), (0, 0, 0, 0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_pool_cancelled_waiters_never_leak_permits_or_break_fifo() -> Result<(), Status> {
+        let pool = Arc::new(super::LocalRangePermitPool::new());
+        let mut sparse: Vec<_> = (0..20)
+            .filter_map(|_| pool.try_acquire(super::LocalReadLane::SparseOrOpening))
+            .collect();
+        let mut dense: Vec<_> = (0..20)
+            .filter_map(|_| pool.try_acquire(super::LocalReadLane::Dense))
+            .collect();
+        assert_eq!(pool.snapshot(), (20, 20, 16, 0));
+
+        // Enqueue W1 (dense), W2 (sparse, cancelled before dispatch), W3 (dense), W4 (sparse).
+        let order = Arc::new(parking_lot::Mutex::new(Vec::<&'static str>::new()));
+        let spawn_waiter = |label: &'static str, lane: super::LocalReadLane| {
+            let pool = Arc::clone(&pool);
+            let order = Arc::clone(&order);
+            async move {
+                let permit = pool.acquire(lane).await?;
+                order.lock().push(label);
+                Ok::<_, Status>(permit)
+            }
+        };
+
+        let mut w1 = Box::pin(spawn_waiter("w1", super::LocalReadLane::Dense));
+        let mut w2 = Box::pin(spawn_waiter("w2", super::LocalReadLane::SparseOrOpening));
+        let mut w3 = Box::pin(spawn_waiter("w3", super::LocalReadLane::Dense));
+        let mut w4 = Box::pin(spawn_waiter("w4", super::LocalReadLane::SparseOrOpening));
+
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(w1.as_mut().poll(&mut cx).is_pending());
+        assert!(w2.as_mut().poll(&mut cx).is_pending());
+        assert!(w3.as_mut().poll(&mut cx).is_pending());
+        assert!(w4.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(pool.snapshot().3, 4);
+
+        // Cancel W2 before any permit is released.
+        drop(w2);
+        assert_eq!(pool.snapshot().3, 3);
+
+        // Release one permit for W1.
+        drop(dense.pop());
+        assert_eq!(pool.snapshot(), (20, 20, 16, 2));
+        let p1 = match w1.as_mut().poll(&mut cx) {
+            Poll::Ready(res) => res?,
+            Poll::Pending => return Err(Status::internal("w1 should be ready")),
+        };
+        assert!(w3.as_mut().poll(&mut cx).is_pending());
+        assert!(w4.as_mut().poll(&mut cx).is_pending());
+
+        // Dispatch a permit to W3, then cancel W3 BEFORE polling it.
+        // Its in-flight permit must immediately release and dispatch to W4.
+        drop(sparse.pop());
+        assert_eq!(pool.snapshot(), (19, 21, 16, 1));
+        drop(w3);
+        assert_eq!(pool.snapshot(), (20, 20, 16, 0));
+        let p4 = match w4.as_mut().poll(&mut cx) {
+            Poll::Ready(res) => res?,
+            Poll::Pending => return Err(Status::internal("w4 should inherit cancelled w3 permit")),
+        };
+
+        assert_eq!(*order.lock(), vec!["w1", "w4"]);
+        drop((p1, p4, dense, sparse));
+        assert_eq!(pool.snapshot(), (0, 0, 0, 0));
+
+        // Reserved sparse permits remain immediately available even while a dense
+        // waiter is queued at the head of the queue.
+        let mut dense_full: Vec<_> =
+            std::iter::from_fn(|| pool.try_acquire(super::LocalReadLane::Dense)).collect();
+        let mut dense_waiter = Box::pin(pool.acquire(super::LocalReadLane::Dense));
+        assert!(dense_waiter.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(pool.snapshot(), (0, 24, 16, 1));
+        let sparse_reserved: Vec<_> =
+            std::iter::from_fn(|| pool.try_acquire(super::LocalReadLane::SparseOrOpening))
+                .collect();
+        assert_eq!(sparse_reserved.len(), 16);
+        assert_eq!(pool.snapshot(), (16, 24, 16, 1));
+
+        drop(dense_full.pop());
+        let p_dense = match dense_waiter.as_mut().poll(&mut cx) {
+            Poll::Ready(res) => res?,
+            Poll::Pending => return Err(Status::internal("dense waiter should wake")),
+        };
+        drop((p_dense, sparse_reserved, dense_full));
+        assert_eq!(pool.snapshot(), (0, 0, 0, 0));
         Ok(())
     }
 
