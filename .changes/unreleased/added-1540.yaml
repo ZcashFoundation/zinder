@@ -1,0 +1,7 @@
+kind: added
+body: Add `try_read_encoded_compact_block_range_without_waiting` on canonical stores and secondaries to serve shielded compact-block ranges from already-open `ZSHRNG01` readers (via Linux `preadv2` with `RWF_NOWAIT`, caching `EOPNOTSUPP` and `ENOSYS` per file) and cached `live_tail_block` rows without opening files, waiting on in-flight loads, latching rows invalid on misses, or re-verifying more than `256 KiB` of portable payload bytes.
+time: 2026-12-22T16:15:00Z
+custom:
+    Bump: minor
+    PR: "1540"
+    Upgrade: compatible

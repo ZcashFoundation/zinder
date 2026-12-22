@@ -980,6 +980,37 @@ impl SettledSegmentReaderCache {
         guard.clear_resident_readers(&self.metrics);
     }
 
+    /// Returns the already-open `ZSHRNG01` shielded segment reader without
+    /// opening files or waiting on an in-flight load.
+    #[must_use]
+    pub(crate) fn get_resident_shielded(
+        &self,
+        entry: &SettledSegmentIndexEntry,
+    ) -> Option<Arc<SettledShieldedSegmentReader>> {
+        self.get_resident_module(entry, SettledSegmentKind::Shielded)
+            .and_then(|reader| match reader {
+                LoadedModuleReader::Shielded(inner) => Some(inner),
+                LoadedModuleReader::Supplement(_) => None,
+            })
+    }
+
+    fn get_resident_module(
+        &self,
+        entry: &SettledSegmentIndexEntry,
+        kind: SettledSegmentKind,
+    ) -> Option<LoadedModuleReader> {
+        let mut guard = self.inner.lock();
+        let slot = guard.slots.peek(&entry.start_height)?;
+        if slot.pin != *entry {
+            return None;
+        }
+        let reader = slot.module(kind)?;
+        guard.slots.promote(&entry.start_height);
+        drop(guard);
+        self.metrics.for_kind(kind).hits.increment(1);
+        Some(reader)
+    }
+
     /// Lazily opens (or returns cached) ONLY the `ZSHRNG01` shielded segment reader.
     ///
     /// Never opens or hashes `ZSTSUP01` supplement or `ZSBLKB01` raw-block files.

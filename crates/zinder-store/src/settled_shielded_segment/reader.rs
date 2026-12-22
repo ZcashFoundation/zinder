@@ -31,7 +31,10 @@ use crate::{
         index_page_integrity, open_and_admit_file, open_and_admit_path, open_and_admit_source,
         read_range_or_latch, verify_opened_full_payload, verify_whole_segment_sha256,
     },
-    positional_source::{ByteRange, PositionalByteSource, ScanDropBehind, SegmentSource},
+    positional_source::{
+        ByteRange, MAX_RESIDENT_REVERIFY_PAYLOAD_BYTES, PositionalByteSource, ScanDropBehind,
+        SegmentReadMode, SegmentSource,
+    },
     settled_segment_metrics::{SettledSegmentIntegrity, SettledShieldedFrameCheckMetrics},
 };
 
@@ -45,6 +48,82 @@ use super::{
 
 /// Authenticated `(BlockId, previous_block_hash)` boundary pair from a shielded segment index.
 pub(crate) type ShieldedBlockLink = (BlockId, BlockHash);
+
+type BoundedBlocksWithLinks = (Vec<EncodedBlock>, (ShieldedBlockLink, ShieldedBlockLink));
+
+#[derive(Clone, Copy)]
+struct PlanWalkParams<'a> {
+    order: HeightOrder,
+    cancel: Option<&'a AtomicBool>,
+    mode: SegmentReadMode,
+}
+
+/// Sums every step's planned slab payload length, returning `None` on overflow.
+pub(crate) fn planned_payload_bytes(plan: &ShieldedRangePlan) -> Option<usize> {
+    plan.steps()
+        .iter()
+        .filter_map(ShieldedReadStep::slab_byte_range)
+        .try_fold(0_usize, |total, range| total.checked_add(range.len))
+}
+
+struct FetchedSlabBytes {
+    bytes: Bytes,
+    backing_bytes: usize,
+}
+
+fn read_bytes_with_mode<S: PositionalByteSource>(
+    source: &SegmentSource<S>,
+    offset: u64,
+    len: usize,
+    mode: SegmentReadMode,
+) -> std::io::Result<Option<Bytes>> {
+    match mode {
+        SegmentReadMode::Waiting => source
+            .read_vec_at(offset, len)
+            .map(|vec| Some(Bytes::from(vec))),
+        SegmentReadMode::ResidentOnly => Ok(source.try_read_resident_at(offset, len)),
+    }
+}
+
+fn read_slab_with_mode<S: PositionalByteSource>(
+    source: &SegmentSource<S>,
+    range: ByteRange,
+    mode: SegmentReadMode,
+    latch: impl FnOnce(),
+) -> std::io::Result<Option<FetchedSlabBytes>> {
+    match mode {
+        SegmentReadMode::Waiting => read_range_or_latch(source, range, latch).map(|vec| {
+            let backing_bytes = vec.capacity();
+            Some(FetchedSlabBytes {
+                bytes: Bytes::from(vec),
+                backing_bytes,
+            })
+        }),
+        SegmentReadMode::ResidentOnly => Ok(source
+            .try_read_resident_at(range.offset, range.len)
+            .map(|bytes| {
+                let backing_bytes = bytes.len();
+                FetchedSlabBytes {
+                    bytes,
+                    backing_bytes,
+                }
+            })),
+    }
+}
+
+fn read_index_with_mode<S: PositionalByteSource>(
+    source: &SegmentSource<S>,
+    range: ByteRange,
+    mode: SegmentReadMode,
+    latch: impl FnOnce(),
+) -> std::io::Result<Option<Bytes>> {
+    match mode {
+        SegmentReadMode::Waiting => {
+            read_range_or_latch(source, range, latch).map(|vec| Some(Bytes::from(vec)))
+        }
+        SegmentReadMode::ResidentOnly => Ok(source.try_read_resident_at(range.offset, range.len)),
+    }
+}
 
 /// Admission options when opening a [`SettledShieldedSegmentReader`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -111,6 +190,11 @@ impl SettledShieldedSegmentIndex {
     #[must_use]
     pub const fn kernel_verified(&self) -> bool {
         self.kernel_verified
+    }
+
+    /// Sums every step's planned slab payload length, returning `None` on overflow.
+    pub(crate) fn planned_payload_bytes(plan: &ShieldedRangePlan) -> Option<usize> {
+        planned_payload_bytes(plan)
     }
 
     /// Returns the authenticated segment identity including any `fs-verity` pin.
@@ -557,11 +641,27 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
         &self,
         height: BlockHeight,
     ) -> Result<(BlockId, BlockHash), SettledShieldedSegmentError> {
+        self.block_link_at_with_mode(height, SegmentReadMode::Waiting)?
+            .ok_or_else(|| {
+                SettledShieldedSegmentError::InvalidFormat(
+                    "waiting block link read unexpectedly returned None".to_owned(),
+                )
+            })
+    }
+
+    pub(crate) fn block_link_at_with_mode(
+        &self,
+        height: BlockHeight,
+        mode: SegmentReadMode,
+    ) -> Result<Option<ShieldedBlockLink>, SettledShieldedSegmentError> {
         if let Some(link) = self.index.cached_endpoint_link(height)? {
-            return Ok(link);
+            return Ok(Some(link));
         }
         let prev_height = BlockHeight::new(height.value().saturating_sub(1));
-        let hashes = self.block_hashes_coalesced(&[prev_height, height])?;
+        let Some(hashes) = self.block_hashes_coalesced_with_mode(&[prev_height, height], mode)?
+        else {
+            return Ok(None);
+        };
         let mut iter = hashes.into_iter();
         let previous_block_hash = iter.next().ok_or_else(|| {
             SettledShieldedSegmentError::InvalidFormat("missing previous block hash".to_owned())
@@ -569,7 +669,10 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
         let block_hash = iter.next().ok_or_else(|| {
             SettledShieldedSegmentError::InvalidFormat("missing block hash".to_owned())
         })?;
-        Ok((BlockId::new(height, block_hash), previous_block_hash))
+        Ok(Some((
+            BlockId::new(height, block_hash),
+            previous_block_hash,
+        )))
     }
 
     /// Returns the authenticated `(BlockId, previous_block_hash)` pairs for both
@@ -614,7 +717,14 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
         }
         heights.push(high);
 
-        let mut hashes = self.block_hashes_coalesced(&heights)?.into_iter();
+        let mut hashes = self
+            .block_hashes_coalesced_with_mode(&heights, SegmentReadMode::Waiting)?
+            .ok_or_else(|| {
+                SettledShieldedSegmentError::InvalidFormat(
+                    "waiting block hash read unexpectedly returned None".to_owned(),
+                )
+            })?
+            .into_iter();
         let mut next_hash = || {
             hashes.next().ok_or_else(|| {
                 SettledShieldedSegmentError::InvalidFormat(
@@ -640,25 +750,27 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
         ))
     }
 
-    fn block_hashes_coalesced(
+    fn block_hashes_coalesced_with_mode(
         &self,
         heights: &[BlockHeight],
-    ) -> Result<Vec<BlockHash>, SettledShieldedSegmentError> {
+        mode: SegmentReadMode,
+    ) -> Result<Option<Vec<BlockHash>>, SettledShieldedSegmentError> {
         let mut resolved = Vec::with_capacity(heights.len());
         for &height in heights {
             resolved.push((height, self.index.block_hash_byte_range(height)?));
         }
         if self.index.as_portable().externally_authenticated() {
-            self.read_external_block_hashes_coalesced(&resolved)
+            self.read_external_block_hashes_coalesced_with_mode(&resolved, mode)
         } else {
-            self.read_portable_block_hashes_coalesced(&resolved)
+            self.read_portable_block_hashes_coalesced_with_mode(&resolved, mode)
         }
     }
 
-    fn read_portable_block_hashes_coalesced(
+    fn read_portable_block_hashes_coalesced_with_mode(
         &self,
         resolved: &[(BlockHeight, ByteRange)],
-    ) -> Result<Vec<BlockHash>, SettledShieldedSegmentError> {
+        mode: SegmentReadMode,
+    ) -> Result<Option<Vec<BlockHash>>, SettledShieldedSegmentError> {
         let mut out = Vec::with_capacity(resolved.len());
         let mut idx = 0;
         while idx < resolved.len() {
@@ -667,7 +779,11 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
             while end < resolved.len() && resolved[end].1 == page_range {
                 end += 1;
             }
-            let bytes = self.source.read_vec_at(page_range.offset, page_range.len)?;
+            let Some(bytes) =
+                read_bytes_with_mode(&self.source, page_range.offset, page_range.len, mode)?
+            else {
+                return Ok(None);
+            };
             let verified = self
                 .index
                 .authenticate_index_slice(ShieldedIndexSlice::new(page_range.offset, &bytes))?;
@@ -680,13 +796,14 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
             }
             idx = end;
         }
-        Ok(out)
+        Ok(Some(out))
     }
 
-    fn read_external_block_hashes_coalesced(
+    fn read_external_block_hashes_coalesced_with_mode(
         &self,
         resolved: &[(BlockHeight, ByteRange)],
-    ) -> Result<Vec<BlockHash>, SettledShieldedSegmentError> {
+        mode: SegmentReadMode,
+    ) -> Result<Option<Vec<BlockHash>>, SettledShieldedSegmentError> {
         let mut out = Vec::with_capacity(resolved.len());
         let mut idx = 0;
         while idx < resolved.len() {
@@ -709,14 +826,17 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
                     "index span length exceeds usize".to_owned(),
                 )
             })?;
-            let bytes = self.source.read_vec_at(start_offset, span_len)?;
+            let Some(bytes) = read_bytes_with_mode(&self.source, start_offset, span_len, mode)?
+            else {
+                return Ok(None);
+            };
             let slice = ShieldedIndexSlice::new(start_offset, &bytes);
             for &(height, _) in &resolved[idx..end] {
                 out.push(self.index.decode_block_hash_from_slice(height, slice)?);
             }
             idx = end;
         }
-        Ok(out)
+        Ok(Some(out))
     }
 
     pub(crate) fn read_all_block_hashes(
@@ -966,20 +1086,37 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
         (Vec<EncodedBlock>, (ShieldedBlockLink, ShieldedBlockLink)),
         SettledShieldedSegmentError,
     > {
+        self.read_bounded_projected_blocks_for_plan_with_links_mode(
+            plan,
+            (execution, SegmentReadMode::Waiting),
+            scratch,
+        )?
+        .ok_or_else(|| {
+            SettledShieldedSegmentError::InvalidFormat(
+                "waiting bounded block read unexpectedly returned None".to_owned(),
+            )
+        })
+    }
+
+    pub(crate) fn read_bounded_projected_blocks_for_plan_with_links_mode(
+        &self,
+        plan: &BoundedShieldedRangePlan,
+        (execution, mode): (ShieldedPlanExecution<'_>, SegmentReadMode),
+        scratch: &mut ShieldedReadScratch,
+    ) -> Result<Option<BoundedBlocksWithLinks>, SettledShieldedSegmentError> {
         let mut tracker = BoundaryLinkTracker::new(&self.index, plan)?;
         let mut accumulator = ShieldedBlocksAccumulator::with_capacity(plan.kept_blocks);
-        self.walk_plan_steps(
+        let completed = self.walk_plan_steps(
             &plan.plan,
-            execution.order,
-            execution.cancel,
+            PlanWalkParams {
+                order: execution.order,
+                cancel: execution.cancel,
+                mode,
+            },
             |step, verified_index, slab| {
-                let (shared_slab, backing_bytes) = slab.map_or_else(
-                    || (None, 0),
-                    |vec| {
-                        let capacity = vec.capacity();
-                        (Some(Bytes::from(vec)), capacity)
-                    },
-                );
+                let (shared_slab, backing_bytes) = slab.map_or((None, 0), |fetched| {
+                    (Some(fetched.bytes), fetched.backing_bytes)
+                });
                 self.index
                     .as_portable()
                     .verify_and_decode_shared_slab_into_blocks(
@@ -1005,9 +1142,12 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
                 Ok(())
             },
         )?;
+        if !completed {
+            return Ok(None);
+        }
         let blocks = accumulator.finish()?;
         let links = tracker.finish()?;
-        Ok((blocks, links))
+        Ok(Some((blocks, links)))
     }
 
     /// Appends projected wire frames for a precomputed `plan` directly into
@@ -1026,34 +1166,25 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
         self.stream_plan_into_batcher(&plan.plan, execution, scratch, batcher)
     }
 
-    /// Appends projected wire frames for a precomputed `plan` directly into
-    /// `batcher` and extracts the authenticated `(low_link, high_link)`
-    /// boundary pairs from cached segment endpoints or the already-fetched slab
-    /// bytes without extra index `pread`s.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SettledShieldedSegmentError`] on I/O, integrity, or cancellation.
-    pub(crate) fn append_bounded_projected_frames_for_plan_with_links(
+    pub(crate) fn append_bounded_projected_frames_for_plan_with_links_mode(
         &self,
         plan: &BoundedShieldedRangePlan,
-        execution: ShieldedPlanExecution<'_>,
+        (execution, mode): (ShieldedPlanExecution<'_>, SegmentReadMode),
         scratch: &mut ShieldedReadScratch,
         batcher: &mut EncodedBlockBatcher,
-    ) -> Result<(ShieldedBlockLink, ShieldedBlockLink), SettledShieldedSegmentError> {
+    ) -> Result<Option<(ShieldedBlockLink, ShieldedBlockLink)>, SettledShieldedSegmentError> {
         let mut tracker = BoundaryLinkTracker::new(&self.index, plan)?;
-        self.walk_plan_steps(
+        let completed = self.walk_plan_steps(
             &plan.plan,
-            execution.order,
-            execution.cancel,
+            PlanWalkParams {
+                order: execution.order,
+                cancel: execution.cancel,
+                mode,
+            },
             |step, verified_index, slab| {
-                let (shared_slab, backing_bytes) = slab.map_or_else(
-                    || (None, 0),
-                    |vec| {
-                        let capacity = vec.capacity();
-                        (Some(Bytes::from(vec)), capacity)
-                    },
-                );
+                let (shared_slab, backing_bytes) = slab.map_or((None, 0), |fetched| {
+                    (Some(fetched.bytes), fetched.backing_bytes)
+                });
                 self.index
                     .as_portable()
                     .verify_and_decode_shared_slab_into_batcher(
@@ -1079,7 +1210,10 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
                 Ok(())
             },
         )?;
-        tracker.finish()
+        if !completed {
+            return Ok(None);
+        }
+        tracker.finish().map(Some)
     }
 
     fn collect_blocks_for_plan(
@@ -1090,20 +1224,27 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
         scratch: &mut ShieldedReadScratch,
     ) -> Result<Vec<EncodedBlock>, SettledShieldedSegmentError> {
         let mut accumulator = ShieldedBlocksAccumulator::with_capacity(capacity);
-        self.walk_plan_steps(
+        let _ = self.walk_plan_steps(
             plan,
-            execution.order,
-            execution.cancel,
-            |step, verified_index, slab_bytes| {
+            PlanWalkParams {
+                order: execution.order,
+                cancel: execution.cancel,
+                mode: SegmentReadMode::Waiting,
+            },
+            |step, verified_index, slab| {
+                let (shared_slab, backing_bytes) = slab.map_or((None, 0), |fetched| {
+                    (Some(fetched.bytes), fetched.backing_bytes)
+                });
                 self.index
                     .as_portable()
-                    .verify_and_decode_slab_into_blocks(
+                    .verify_and_decode_shared_slab_into_blocks(
                         ShieldedSlabDecodeRequest {
                             step,
-                            fetched: ShieldedFetchedSlab::new(slab_bytes, verified_index),
+                            fetched: ShieldedFetchedSlab::from_shared(shared_slab, verified_index),
                             selection: execution.selection,
                             order: execution.order,
                         },
+                        backing_bytes,
                         scratch,
                         &mut accumulator,
                     )?;
@@ -1120,44 +1261,71 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
         scratch: &mut ShieldedReadScratch,
         batcher: &mut EncodedBlockBatcher,
     ) -> Result<(), SettledShieldedSegmentError> {
-        self.walk_plan_steps(
+        let _ = self.walk_plan_steps(
             plan,
-            execution.order,
-            execution.cancel,
-            |step, verified_index, slab_bytes| {
-                self.index.verify_and_decode_slab_into_batcher(
-                    ShieldedSlabDecodeRequest {
-                        step,
-                        fetched: ShieldedFetchedSlab::new(slab_bytes, verified_index),
-                        selection: execution.selection,
-                        order: execution.order,
-                    },
-                    scratch,
-                    batcher,
-                )
+            PlanWalkParams {
+                order: execution.order,
+                cancel: execution.cancel,
+                mode: SegmentReadMode::Waiting,
             },
-        )
+            |step, verified_index, slab| {
+                let (shared_slab, backing_bytes) = slab.map_or((None, 0), |fetched| {
+                    (Some(fetched.bytes), fetched.backing_bytes)
+                });
+                self.index
+                    .as_portable()
+                    .verify_and_decode_shared_slab_into_batcher(
+                        ShieldedSlabDecodeRequest {
+                            step,
+                            fetched: ShieldedFetchedSlab::from_shared(shared_slab, verified_index),
+                            selection: execution.selection,
+                            order: execution.order,
+                        },
+                        backing_bytes,
+                        scratch,
+                        batcher,
+                    )?;
+                Ok(())
+            },
+        )?;
+        Ok(())
     }
 
     fn walk_plan_steps(
         &self,
         plan: &ShieldedRangePlan,
-        order: HeightOrder,
-        cancel: Option<&AtomicBool>,
+        params: PlanWalkParams<'_>,
         mut on_step: impl FnMut(
             &ShieldedReadStep,
             Option<VerifiedShieldedIndexSlice<'_>>,
-            Option<Vec<u8>>,
+            Option<FetchedSlabBytes>,
         ) -> Result<(), SettledShieldedSegmentError>,
-    ) -> Result<(), SettledShieldedSegmentError> {
-        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+    ) -> Result<bool, SettledShieldedSegmentError> {
+        if params
+            .cancel
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
             return Err(SettledShieldedSegmentError::Cancelled);
+        }
+        if params.mode == SegmentReadMode::ResidentOnly
+            && !self.kernel_verified()
+            && planned_payload_bytes(plan)
+                .is_none_or(|bytes| bytes > MAX_RESIDENT_REVERIFY_PAYLOAD_BYTES)
+        {
+            return Ok(false);
         }
         let needed_range = plan.needed_index_byte_range();
         let fetched_index = match needed_range {
-            Some(byte_range) => Some(read_range_or_latch(&self.source, byte_range, || {
-                self.index.mark_plan_invalid(plan);
-            })?),
+            Some(byte_range) => {
+                let Some(bytes) =
+                    read_index_with_mode(&self.source, byte_range, params.mode, || {
+                        self.index.mark_plan_invalid(plan);
+                    })?
+                else {
+                    return Ok(false);
+                };
+                Some(bytes)
+            }
             None => None,
         };
         let verified_index = match (needed_range, fetched_index.as_deref()) {
@@ -1168,22 +1336,32 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
             _ => None,
         };
         let mut steps = plan.steps().iter();
-        while let Some(step) = match order {
+        while let Some(step) = match params.order {
             HeightOrder::Ascending => steps.next(),
             HeightOrder::Descending => steps.next_back(),
         } {
-            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            if params
+                .cancel
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            {
                 return Err(SettledShieldedSegmentError::Cancelled);
             }
             let slab_bytes = match step.slab_byte_range() {
-                Some(byte_range) => Some(read_range_or_latch(&self.source, byte_range, || {
-                    self.index.mark_step_invalid(step);
-                })?),
+                Some(byte_range) => {
+                    let Some(bytes) =
+                        read_slab_with_mode(&self.source, byte_range, params.mode, || {
+                            self.index.mark_step_invalid(step);
+                        })?
+                    else {
+                        return Ok(false);
+                    };
+                    Some(bytes)
+                }
                 None => None,
             };
             on_step(step, verified_index, slab_bytes)?;
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -1379,4 +1557,292 @@ fn extract_step_row_link(
         .as_portable()
         .extract_block_link_from_verified_index(row_idx, verified)
         .map_err(Into::into)
+}
+
+#[cfg(test)]
+mod resident_read_tests {
+    use std::{
+        fs, io,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+    };
+
+    use bytes::Bytes;
+    use tempfile::{NamedTempFile, TempDir};
+    use zinder_core::{
+        BlockHash, BlockHeight, BlockHeightRange, BlockId, CompactBlock, CompactChainMetadata,
+        CompactShieldedAction, CompactTransaction, CompactTransactionData, Network, TransactionId,
+    };
+
+    use super::{
+        MAX_RESIDENT_REVERIFY_PAYLOAD_BYTES, SegmentReadMode, SettledShieldedSegmentOpenOptions,
+        SettledShieldedSegmentReader, ShieldedPlanExecution, ShieldedProjectionSelection,
+        ShieldedRangeByteBudget, ShieldedReadScratch,
+    };
+    use crate::{
+        HeightOrder,
+        positional_source::PositionalByteSource,
+        settled_shielded_segment::{SettledShieldedSegmentWriter, ShieldedSegmentIdentity},
+    };
+
+    type TestOutcome<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    struct ControlledResidentSource {
+        data: Bytes,
+        allow_resident: AtomicBool,
+        resident_calls: AtomicUsize,
+        waiting_calls: AtomicUsize,
+    }
+
+    impl ControlledResidentSource {
+        fn new(data: Vec<u8>, allow_resident: bool) -> Arc<Self> {
+            Arc::new(Self {
+                data: Bytes::from(data),
+                allow_resident: AtomicBool::new(allow_resident),
+                resident_calls: AtomicUsize::new(0),
+                waiting_calls: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl PositionalByteSource for ControlledResidentSource {
+        fn total_len(&self) -> io::Result<u64> {
+            self.data.total_len()
+        }
+
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            self.waiting_calls.fetch_add(1, Ordering::Relaxed);
+            self.data.read_exact_at(offset, buf)
+        }
+
+        fn read_vec_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+            self.waiting_calls.fetch_add(1, Ordering::Relaxed);
+            self.data.read_vec_at(offset, len)
+        }
+
+        fn try_read_resident_at(&self, offset: u64, len: usize) -> Option<Bytes> {
+            self.resident_calls.fetch_add(1, Ordering::Relaxed);
+            if !self.allow_resident.load(Ordering::Relaxed) {
+                return None;
+            }
+            self.data.try_read_resident_at(offset, len)
+        }
+    }
+
+    fn test_hash(seed: u32) -> BlockHash {
+        let mut raw = [0_u8; 32];
+        raw[..4].copy_from_slice(&seed.to_le_bytes());
+        raw[31] = 0x5a;
+        BlockHash::from_bytes(raw)
+    }
+
+    fn build_segment_bytes(
+        block_count: u32,
+        actions_per_block: usize,
+    ) -> TestOutcome<(Vec<u8>, ShieldedSegmentIdentity)> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("segment.zshrng");
+        let staged = NamedTempFile::new_in(dir.path())?;
+        let span = ShieldedSegmentIdentity {
+            network: Network::ZcashRegtest,
+            artifact_schema_version: 1,
+            start_height: BlockHeight::new(1),
+            end_block: BlockId::new(BlockHeight::new(block_count), test_hash(block_count)),
+            sha256: [0_u8; 32],
+            index_sha256: [0_u8; 32],
+            fs_verity_sha256: None,
+        };
+        let mut writer = SettledShieldedSegmentWriter::create(&path, staged, span)?;
+        let actions: Vec<_> = (0..actions_per_block)
+            .map(|idx| {
+                let byte = u8::try_from(idx % 251).unwrap_or(1);
+                CompactShieldedAction {
+                    nullifier: [byte; 32],
+                    commitment: [byte.wrapping_add(1); 32],
+                    ephemeral_key: [byte.wrapping_add(2); 32],
+                    ciphertext: [byte.wrapping_add(3); 52],
+                }
+            })
+            .collect();
+        let meta = CompactChainMetadata {
+            sapling_commitment_tree_size: 10,
+            orchard_commitment_tree_size: 20,
+            ironwood_commitment_tree_size: 0,
+        };
+        let mut prev = test_hash(0);
+        for height in 1..=block_count {
+            let tx = CompactTransaction {
+                index: 1,
+                transaction_id: TransactionId::from_bytes(
+                    [u8::try_from(height % 251).unwrap_or(1); 32],
+                ),
+                data: CompactTransactionData {
+                    fee_zat: Some(1_000),
+                    orchard_actions: actions.clone(),
+                    ..CompactTransactionData::default()
+                },
+            };
+            let compact = CompactBlock::new(
+                BlockId::new(BlockHeight::new(height), test_hash(height)),
+                prev,
+                1_730_000_000 + height,
+                vec![tx],
+                meta,
+            )?;
+            prev = compact.block_hash();
+            writer.push(&compact, 256)?;
+        }
+        let identity = writer.finish()?;
+        Ok((fs::read(&path)?, identity))
+    }
+
+    #[test]
+    fn resident_miss_returns_none_without_latching_rows_invalid() -> TestOutcome {
+        let (bytes, identity) = build_segment_bytes(4, 2)?;
+        let source = ControlledResidentSource::new(bytes, false);
+        let reader = SettledShieldedSegmentReader::open_source(
+            Arc::clone(&source),
+            &identity,
+            SettledShieldedSegmentOpenOptions::default(),
+        )?;
+        let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(4));
+        let bounded = reader
+            .index()
+            .plan_bounded_block_range(
+                range,
+                HeightOrder::Ascending,
+                ShieldedRangeByteBudget {
+                    max_bytes: usize::MAX,
+                    allow_oversized_first: true,
+                    enforce_wire_fee_limit: true,
+                },
+                ShieldedProjectionSelection::DEFAULT_SHIELDED,
+            )?
+            .ok_or("expected bounded plan")?;
+        let mut scratch = ShieldedReadScratch::default();
+        let execution = ShieldedPlanExecution {
+            order: HeightOrder::Ascending,
+            selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
+            cancel: None,
+        };
+
+        // Cold/short/unsupported/IO-error resident reads all report None via
+        // try_read_resident_at and must neither error nor latch rows invalid.
+        let waiting_before = source.waiting_calls.load(Ordering::Relaxed);
+        assert!(
+            reader
+                .read_bounded_projected_blocks_for_plan_with_links_mode(
+                    &bounded,
+                    (execution, SegmentReadMode::ResidentOnly),
+                    &mut scratch,
+                )?
+                .is_none()
+        );
+        assert!(
+            reader
+                .block_link_at_with_mode(BlockHeight::new(2), SegmentReadMode::ResidentOnly)?
+                .is_none()
+        );
+        assert_eq!(source.waiting_calls.load(Ordering::Relaxed), waiting_before);
+        reader.index().ensure_all_rows_valid()?;
+
+        // A follow-up waiting read still succeeds because no row was latched.
+        let (waiting_blocks, _) = reader.read_bounded_projected_blocks_for_plan_with_links(
+            &bounded,
+            execution,
+            &mut scratch,
+        )?;
+        assert_eq!(waiting_blocks.len(), 4);
+
+        // Once resident, ResidentOnly returns identical bytes without waiting.
+        source.allow_resident.store(true, Ordering::Relaxed);
+        let waiting_after = source.waiting_calls.load(Ordering::Relaxed);
+        let (resident_blocks, _) = reader
+            .read_bounded_projected_blocks_for_plan_with_links_mode(
+                &bounded,
+                (execution, SegmentReadMode::ResidentOnly),
+                &mut scratch,
+            )?
+            .ok_or("expected resident blocks")?;
+        assert_eq!(source.waiting_calls.load(Ordering::Relaxed), waiting_after);
+        assert_eq!(resident_blocks.len(), waiting_blocks.len());
+        for (res, wait) in resident_blocks.iter().zip(&waiting_blocks) {
+            assert_eq!(res.payload(), wait.payload());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reverify_payload_cap_refuses_over_256kib_before_reading_payloads() -> TestOutcome {
+        // Each action is ~154 bytes, so 160 actions/block * 12 blocks is > 280 KiB.
+        let (bytes, identity) = build_segment_bytes(12, 160)?;
+        let source = ControlledResidentSource::new(bytes, true);
+        let portable_reader = SettledShieldedSegmentReader::open_source(
+            Arc::clone(&source),
+            &identity,
+            SettledShieldedSegmentOpenOptions::default(),
+        )?;
+        assert!(!portable_reader.kernel_verified());
+
+        let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(12));
+        let bounded = portable_reader
+            .index()
+            .plan_bounded_block_range(
+                range,
+                HeightOrder::Ascending,
+                ShieldedRangeByteBudget {
+                    max_bytes: usize::MAX,
+                    allow_oversized_first: true,
+                    enforce_wire_fee_limit: true,
+                },
+                ShieldedProjectionSelection::DEFAULT_SHIELDED,
+            )?
+            .ok_or("expected bounded plan")?;
+        let planned = super::planned_payload_bytes(&bounded.plan).ok_or("overflow")?;
+        assert!(
+            planned > MAX_RESIDENT_REVERIFY_PAYLOAD_BYTES,
+            "fixture must exceed 256 KiB cap (got {planned})"
+        );
+
+        let resident_before = source.resident_calls.load(Ordering::Relaxed);
+        let mut scratch = ShieldedReadScratch::default();
+        let execution = ShieldedPlanExecution {
+            order: HeightOrder::Ascending,
+            selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
+            cancel: None,
+        };
+        assert!(
+            portable_reader
+                .read_bounded_projected_blocks_for_plan_with_links_mode(
+                    &bounded,
+                    (execution, SegmentReadMode::ResidentOnly),
+                    &mut scratch,
+                )?
+                .is_none()
+        );
+        assert_eq!(
+            source.resident_calls.load(Ordering::Relaxed),
+            resident_before,
+            "must refuse over-256-KiB portable verification before calling try_read_resident_at"
+        );
+
+        // Externally authenticated (kernel-verified) readers skip the reverify cap.
+        let kernel_reader =
+            SettledShieldedSegmentReader::open_externally_authenticated_source_for_test(
+                Arc::clone(&source),
+                &identity,
+            )?;
+        assert!(kernel_reader.kernel_verified());
+        let (blocks, _) = kernel_reader
+            .read_bounded_projected_blocks_for_plan_with_links_mode(
+                &bounded,
+                (execution, SegmentReadMode::ResidentOnly),
+                &mut scratch,
+            )?
+            .ok_or("kernel-verified reader should succeed past 256 KiB")?;
+        assert_eq!(blocks.len(), 12);
+        Ok(())
+    }
 }
