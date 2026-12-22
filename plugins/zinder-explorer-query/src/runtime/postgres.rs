@@ -27,7 +27,8 @@ use zinder_runtime::{
 };
 
 use super::{
-    ExplorerConfig, ExplorerConfigError, build_grpc_adapter, spawn_upstream_observation_probe,
+    ExplorerConfig, ExplorerConfigError, bind_unless_supplied, build_grpc_adapter,
+    spawn_upstream_observation_probe,
 };
 use crate::{
     ExplorerQueryGrpcAdapter, describe_request_metrics,
@@ -126,6 +127,7 @@ pub(super) async fn serve_postgres_explorer(
         fatal_tx,
     );
     let advertised_capabilities = grpc_adapter.advertised_capabilities();
+    let listener = bind_unless_supplied(listener, explorer_config.listen_addr).await?;
     let ops_handle = spawn_ops_endpoint_for(
         crate::runtime::SERVICE.name,
         explorer_config.ops_listen_addr,
@@ -175,7 +177,7 @@ async fn serve_and_supervise_postgres_explorer(
     explorer_config: &ExplorerConfig,
     grpc_adapter: ExplorerQueryGrpcAdapter,
     (readiness, composed_readiness): (&Readiness, &ComposedReadiness),
-    (tasks, listener): (SupervisedTasks, Option<TcpListener>),
+    (tasks, listener): (SupervisedTasks, TcpListener),
 ) -> Result<(), ExplorerConfigError> {
     let router = runtime.public_grpc_router_with_transport(
         (
@@ -195,14 +197,7 @@ async fn serve_and_supervise_postgres_explorer(
         },
     )?;
     let shutdown = runtime.grpc_server_shutdown();
-    let listen_addr = explorer_config.listen_addr;
-    let grpc_server = async move {
-        if let Some(bound) = listener {
-            router.serve_with_incoming_shutdown(bound, shutdown).await
-        } else {
-            router.serve_with_shutdown(listen_addr, shutdown).await
-        }
-    };
+    let grpc_server = router.serve_with_incoming_shutdown(listener, shutdown);
     runtime
         .supervise(grpc_server, tasks, || {
             composed_readiness.publish_shutting_down();
@@ -760,6 +755,8 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod bind_order_tests;
 #[cfg(test)]
 mod expired_lease_tests;
 #[cfg(test)]
