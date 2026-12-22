@@ -4,3 +4,4 @@ time: 2026-12-22T16:25:00Z
 custom:
     Bump: minor
     Upgrade: compatible
+    PR: "1541"
