@@ -202,6 +202,7 @@ test(/^integration::(history_proof::)?postgres::/)
 | test(=runtime::postgres_serving::tests::postgres_reorg_halt_refuses_the_listener_until_the_writer_clears_it)
 | test(=runtime::postgres_serving::tests::postgres_upstream_tip_regression_refuses_listener_and_ends_stream_across_restart)
 | test(/^integration::light_wallet::postgres_compact_pq::/)
+| test(/^integration::light_wallet::postgres_reorg::/)
 | test(/^integration::light_wallet::postgres_tree_state::/)
 | (package(=zinder-query) & test(/^integration::read_conformance::postgres::/))
 | (package(=zinder-postgres) & (

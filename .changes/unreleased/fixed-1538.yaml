@@ -1,0 +1,7 @@
+kind: fixed
+body: Lightwalletd reads over PostgreSQL no longer fail just because a reorg replaces the chain tip while they run. Tree-state, block, transaction, and chain-info calls, and block-range and subtree-root streams that have not sent a message yet, wait up to `lightwalletd.tip_wait_ms` for the new tip and run once more. Settled heights keep their answer, and replaced heights follow the new chain. On both storage engines, light-wallet unspent-output and balance calls also run once more when the served tip changed during the call. Wallet-mode `GetAddressUtxos` and `GetAddressUtxosStream`, and the address-history streams, still return a retryable error. The new `zinder_lightwalletd_served_tip_recaptures_total` metric counts these repeats by method and outcome.
+time: 2026-12-22T10:44:52.335057708Z
+custom:
+    Bump: patch
+    PR: "1538"
+    Upgrade: compatible

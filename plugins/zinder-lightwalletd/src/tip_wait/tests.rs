@@ -5,7 +5,7 @@ use std::{
     num::NonZeroU32,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -20,6 +20,7 @@ use zinder_core::{
     CompactBlock, Network, NetworkUpgradeActivations, UnixTimestampMillis,
 };
 use zinder_proto::compat::lightwalletd;
+use zinder_query::QueryError;
 
 use super::{TipWait, TipWaitProgress};
 use crate::{
@@ -28,6 +29,7 @@ use crate::{
         RequestedBlock,
     },
     compact_block_messages::CompactBlockShape,
+    recapture::captured_read_status,
 };
 
 const METHOD: &str = "GetBlock";
@@ -49,6 +51,7 @@ impl Drop for CountedView {
 #[derive(Clone)]
 struct FakeReads {
     tip: Arc<AtomicU32>,
+    epoch: Arc<AtomicU64>,
     publisher: Arc<watch::Sender<()>>,
     subscriptions: Arc<AtomicUsize>,
     live_views: Arc<AtomicUsize>,
@@ -59,6 +62,7 @@ impl FakeReads {
     fn at_tip(tip: u32) -> Self {
         Self {
             tip: Arc::new(AtomicU32::new(tip)),
+            epoch: Arc::new(AtomicU64::new(1)),
             publisher: Arc::new(watch::channel(()).0),
             subscriptions: Arc::new(AtomicUsize::new(0)),
             live_views: Arc::new(AtomicUsize::new(0)),
@@ -73,6 +77,13 @@ impl FakeReads {
     /// Moves the tip and publishes the new view.
     fn publish_tip(&self, tip: u32) {
         self.tip.store(tip, Ordering::SeqCst);
+        self.publisher.send_replace(());
+    }
+
+    /// Publishes a view of the next epoch at the same height, as a reorg of
+    /// the tip does.
+    fn publish_next_epoch(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         self.publisher.send_replace(());
     }
 
@@ -97,7 +108,7 @@ impl CompactBlockReads for FakeReads {
             let tip = BlockHeight::new(self.tip.load(Ordering::SeqCst));
             Ok(CountedView {
                 epoch: ChainEpoch {
-                    id: ChainEpochId::new(1),
+                    id: ChainEpochId::new(self.epoch.load(Ordering::SeqCst)),
                     network: Network::ZcashRegtest,
                     visible_tip_height: tip,
                     visible_tip_hash: BlockHash::from_bytes([1; 32]),
@@ -272,12 +283,7 @@ async fn an_expired_wait_returns_after_the_cap_and_the_method_answers_out_of_ran
 
     let elapsed = spawn_wait(&wait, &reads, 10).await??;
     let status = BlockMethods::default()
-        .unary_block(
-            &reads,
-            METHOD,
-            &height_id(10),
-            CompactBlockShape::FULL_BLOCK,
-        )
+        .unary_block(&reads, &height_id(10), CompactBlockShape::FULL_BLOCK)
         .await
         .err()
         .ok_or_else(|| eyre!("the method must refuse a height past the tip"))?;
@@ -722,5 +728,128 @@ async fn fast_path_at_or_below_tip_and_beyond_window_skips_publication_subscript
     assert_eq!(reads.subscriptions(), 1);
     reads.publish_tip(10);
     waiting.await??;
+    Ok(())
+}
+
+/// A read that loses the epoch it captured on its first `losses` runs.
+fn losing_read(
+    reads: &FakeReads,
+    losses: usize,
+) -> (
+    Arc<AtomicUsize>,
+    impl FnMut() -> std::future::Ready<Result<u64, Status>> + Send,
+) {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (counted, epoch) = (Arc::clone(&runs), Arc::clone(&reads.epoch));
+    let read = move || {
+        let captured = epoch.load(Ordering::SeqCst);
+        std::future::ready(if counted.fetch_add(1, Ordering::SeqCst) < losses {
+            Err(captured_read_status(
+                &QueryError::ChainEpochPinUnavailable {
+                    chain_epoch_id: ChainEpochId::new(captured),
+                },
+            ))
+        } else {
+            Ok(captured)
+        })
+    };
+    (runs, read)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_that_loses_its_epoch_runs_once_more_at_the_next_one() -> Result<()> {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let wait = tip_wait(2, 8)?;
+    for (losses, answer) in [(1, Some(2)), (2, None)] {
+        let reads = FakeReads::at_tip(5);
+        let (runs, read) = losing_read(&reads, losses);
+        let (repeated, ()) = tokio::join!(wait.recapture_once(&reads, METHOD, None, read), async {
+            assert_eq!(
+                runs.load(Ordering::SeqCst),
+                1,
+                "repeated before a new epoch"
+            );
+            reads.publish_next_epoch();
+        });
+        assert_eq!(repeated.ok(), answer);
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+    let rendered = recorder.handle().render();
+    for outcome in ["answered", "failed"] {
+        let line = format!(
+            "zinder_lightwalletd_served_tip_recaptures_total{{method=\"{METHOD}\",outcome=\"{outcome}\"}} 1"
+        );
+        assert!(rendered.contains(&line), "{rendered}");
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_epoch_without_a_successor_fails_within_the_tip_wait_and_deadline() -> Result<()> {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let short = Duration::from_secs(1);
+    for (max_wait, deadline, expected) in [
+        (CAP, None, CAP),
+        (CAP, Some(short), short),
+        (Duration::ZERO, None, Duration::ZERO),
+    ] {
+        let reads = FakeReads::at_tip(5);
+        let (runs, read) = losing_read(&reads, 1);
+        let started = Instant::now();
+        let refused = TipWait::new(max_wait, nonzero(2)?, nonzero(8)?)
+            .recapture_once(&reads, METHOD, deadline.map(|limit| started + limit), read)
+            .await;
+        assert_eq!(
+            refused.err().map(|status| status.code()),
+            Some(Code::FailedPrecondition)
+        );
+        assert_eq!(started.elapsed(), expected);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+    let rendered = recorder.handle().render();
+    assert!(
+        rendered.contains("outcome=\"not_published\"} 3"),
+        "{rendered}"
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_that_used_its_whole_deadline_is_not_repeated() -> Result<()> {
+    let reads = FakeReads::at_tip(5);
+    let (runs, mut read) = losing_read(&reads, 1);
+    let limit = Duration::from_secs(1);
+    let refused = tip_wait(2, 8)?
+        .recapture_once(&reads, METHOD, Some(Instant::now() + limit), || {
+            let lost = read();
+            reads.publish_next_epoch();
+            async move {
+                tokio::time::sleep(limit).await;
+                lost.await
+            }
+        })
+        .await;
+    assert!(refused.is_err());
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failure_that_lost_no_epoch_is_not_repeated() -> Result<()> {
+    let reads = FakeReads::at_tip(5);
+    let runs = AtomicUsize::new(0);
+    let refused = tip_wait(2, 8)?
+        .recapture_once(&reads, METHOD, None, || {
+            runs.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Err::<(), _>(captured_read_status(
+                &QueryError::BlockNotInBestChain,
+            )))
+        })
+        .await;
+    assert!(refused.is_err());
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert_eq!(reads.subscriptions(), 0);
     Ok(())
 }

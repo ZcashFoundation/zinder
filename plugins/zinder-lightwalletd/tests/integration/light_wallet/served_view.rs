@@ -656,10 +656,14 @@ async fn history_after_a_rollback_the_node_recovers_from_is_unavailable() -> Res
     Ok(())
 }
 
+/// Runs once, before the node's next `getaddressutxos` reply is sent.
+type BeforeReply = Arc<parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
 fn catch_up_node_stubs(
     node_tip: &Arc<parking_lot::Mutex<BlockId>>,
     utxo_replies: &Arc<AtomicUsize>,
     utxo_reply_notify: &Arc<Notify>,
+    before_utxo_reply: &BeforeReply,
 ) -> Result<[JsonRpcStub; 2]> {
     let script = hex::encode(
         ADDRESS
@@ -671,6 +675,7 @@ fn catch_up_node_stubs(
     let tips_for_utxos = Arc::clone(node_tip);
     let replies = Arc::clone(utxo_replies);
     let notify = Arc::clone(utxo_reply_notify);
+    let before_reply = Arc::clone(before_utxo_reply);
     Ok([
         method("getbestblockheightandhash").reply_with(move |_| {
             let tip = *tips_for_best.lock();
@@ -691,6 +696,10 @@ fn catch_up_node_stubs(
                 ));
             }
             let reply = utxos_at(tip, &json!(rows));
+            let hook = before_reply.lock().take();
+            if let Some(hook) = hook {
+                hook();
+            }
             replies.fetch_add(1, Ordering::Release);
             notify.notify_waiters();
             reply
@@ -707,6 +716,7 @@ struct CatchUpFixture {
     node_tip: Arc<parking_lot::Mutex<BlockId>>,
     utxo_replies: Arc<AtomicUsize>,
     utxo_reply_notify: Arc<Notify>,
+    before_utxo_reply: BeforeReply,
     block2: BlockId,
     block3: BlockId,
     block4: BlockId,
@@ -718,25 +728,17 @@ impl CatchUpFixture {
     fn new(tip_wait: TipWait, reads: ForwardedReadLimit) -> Result<Self> {
         let schedule = one_upgrade_per_height()?;
         let base_chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(3);
-        let first = base_chain
-            .blocks()
-            .first()
-            .map(|block| (block.height, block.hash))
-            .ok_or_else(|| eyre!("missing block 1"))?;
-        let block2 = base_chain
-            .blocks()
-            .get(1)
-            .map(|block| BlockId::new(block.height, block.hash))
-            .ok_or_else(|| eyre!("missing block 2"))?;
-        let block3 = base_chain
-            .blocks()
-            .get(2)
-            .map(|block| BlockId::new(block.height, block.hash))
-            .ok_or_else(|| eyre!("missing block 3"))?;
+        let block_at = |height| {
+            base_chain
+                .block_at(BlockHeight::new(height))
+                .map(|block| BlockId::new(block.height, block.hash))
+                .ok_or_else(|| eyre!("missing block {height}"))
+        };
+        let (first, block2, block3) = (block_at(1)?, block_at(2)?, block_at(3)?);
         let chain = base_chain.with_transaction_rows(FixtureTransactionRows::coinbase(
             SERVED,
-            first.0,
-            first.1,
+            first.height,
+            first.hash,
             vec![0x55],
         ));
         let block4 = BlockId::new(BlockHeight::new(4), BlockHash::from_bytes([0x44; 32]));
@@ -758,10 +760,16 @@ impl CatchUpFixture {
         let node_tip = Arc::new(parking_lot::Mutex::new(block3));
         let utxo_replies = Arc::new(AtomicUsize::new(0));
         let utxo_reply_notify = Arc::new(Notify::new());
+        let before_utxo_reply = BeforeReply::default();
         let node = verifiable_node(
             &schedule,
             block2.hash,
-            catch_up_node_stubs(&node_tip, &utxo_replies, &utxo_reply_notify)?,
+            catch_up_node_stubs(
+                &node_tip,
+                &utxo_replies,
+                &utxo_reply_notify,
+                &before_utxo_reply,
+            )?,
         )?;
         let source = ZebraJsonRpcSource::new(
             Network::ZcashRegtest,
@@ -787,6 +795,7 @@ impl CatchUpFixture {
             node_tip,
             utxo_replies,
             utxo_reply_notify,
+            before_utxo_reply,
             block2,
             block3,
             block4,
@@ -1016,6 +1025,59 @@ async fn utxo_and_balance_catch_up_within_tip_wait_and_retry_once() -> Result<()
             }
         }
         assert_eq!(fixture.utxo_calls()? - before_calls, 2);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn utxo_and_balance_repeat_when_a_reorg_replaces_the_served_tip_mid_call() -> Result<()> {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let fixture = CatchUpFixture::new(
+        default_tip_wait(Duration::from_secs(3)),
+        ForwardedReadLimit::default(),
+    )?;
+    let chain = ChainFixture::new(Network::ZcashRegtest)
+        .extend_blocks(2)
+        .fork_at(BlockHeight::new(2))?
+        .extend_blocks(1);
+    let sibling = chain
+        .blocks()
+        .last()
+        .map(|block| BlockId::new(block.height, block.hash))
+        .ok_or_else(|| eyre!("missing sibling block"))?;
+    assert_eq!(sibling.height, fixture.block2.height);
+    assert_ne!(sibling.hash, fixture.block2.hash);
+    let mut store = WalletServingStoreFixture::from_chain(&chain, &one_upgrade_per_height()?)?;
+    let (canonical, _) = store.take_readers()?;
+    let reorged = Arc::new(RocksDbCanonicalReader::new(canonical)?);
+    for forwarded_method in ALL_FORWARDED_METHODS {
+        fixture.reset_to_block2();
+        *fixture.node_tip.lock() = sibling;
+        let before_calls = fixture.utxo_calls()?;
+        let (slot, replacement) = (fixture.slot.clone(), Arc::clone(&reorged));
+        *fixture.before_utxo_reply.lock() = Some(Box::new(move || drop(slot.publish(replacement))));
+        let answer = with_served_view_client(fixture.adapter.clone(), async |mut client| {
+            Ok(call_forwarded_method(&mut client, forwarded_method).await?)
+        })
+        .await?;
+        let expected = match forwarded_method {
+            ForwardedMethod::AddressUtxos | ForwardedMethod::AddressUtxosStream => {
+                ForwardedAnswer::UtxoHeights(vec![1])
+            }
+            ForwardedMethod::TaddressBalance | ForwardedMethod::TaddressBalanceStream => {
+                ForwardedAnswer::Balance(1)
+            }
+        };
+        assert_eq!(answer, expected);
+        assert_eq!(fixture.utxo_calls()? - before_calls, 2);
+    }
+    let rendered = recorder.handle().render();
+    for method in ["get_address_utxos", "get_address_utxos_stream"] {
+        let line = format!(
+            "zinder_lightwalletd_served_tip_recaptures_total{{method=\"{method}\",outcome=\"answered\"}} 1"
+        );
+        assert!(rendered.contains(&line), "{rendered}");
     }
     Ok(())
 }

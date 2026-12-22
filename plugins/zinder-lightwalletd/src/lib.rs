@@ -19,6 +19,7 @@ mod mempool;
 mod network_tip_estimate;
 mod node_tip_witness;
 mod ping;
+mod recapture;
 mod request_limits;
 pub mod runtime;
 mod stale_tip;

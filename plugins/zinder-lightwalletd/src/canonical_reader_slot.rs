@@ -24,6 +24,7 @@ use crate::block_methods::{
     EncodedChunkReadOutcome, RequestedBlock, view_reaches,
 };
 use crate::block_range::FirstChunkHold;
+use crate::recapture::captured_read_status;
 
 /// The canonical reader light-wallet serving answers from, which its owner
 /// replaces with the reader of each newer generation.
@@ -651,7 +652,7 @@ fn finalize_encoded_chunk_outcome(
 }
 
 fn storage_status(error: StorageReadError) -> Status {
-    status_from_query_error(&QueryError::canonical_read(error))
+    captured_read_status(&QueryError::canonical_read(error))
 }
 
 #[cfg(test)]
