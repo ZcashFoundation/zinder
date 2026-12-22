@@ -180,6 +180,11 @@ default-filter = "test(/^perf::/)"
 slow-timeout = { period = "5m", terminate-after = 1 }
 junit = { path = "target/nextest/perf.xml" }
 
+[[profile.ci-perf.overrides]]
+# Keep other benchmarks off the CPUs while the two-worker server handles 24 dense streams.
+filter = "package(=zinder-lightwalletd) & test(=perf::canonical_range_concurrency::two_worker_sparse_block_range_p50_stays_fair_under_concurrent_dense_load)"
+threads-required = "num-test-threads"
+
 # PostgreSQL integration and connection tests require a disposable database.
 # CI supplies it and runs this profile with --run-ignored=all.
 [profile.ci-postgres]
