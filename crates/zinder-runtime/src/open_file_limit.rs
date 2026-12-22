@@ -9,15 +9,22 @@ use crate::{MergedConfig, NetworkSection, StorageEngine, StorageSection};
 /// The soft limit every deployment manifest under `deploy/` sets.
 const TARGET_OPEN_FILES: u64 = 65_536;
 
-/// Largest soft limit macOS accepts whatever the kernel's per-process limit.
-const MACOS_OPEN_FILES: u64 = 10_240;
+/// The soft limits to try, highest first.
+///
+/// macOS rejects a limit above its kernel's per-process maximum, which varies
+/// by machine and is at least 10,240.
+const SOFT_LIMITS: &[u64] = if cfg!(target_os = "macos") {
+    &[TARGET_OPEN_FILES, 32_768, 10_240]
+} else {
+    &[TARGET_OPEN_FILES]
+};
 
 /// Open files that a role over a synced public-network `RocksDB` store can need.
 ///
-/// A wallet reader needs the most. On Mainnet it can hold about 2,800 segment
-/// files and 4 secondary generations of about 250 canonical and up to 1,024
-/// wallet table files each. The rest leaves room for client connections.
-const PUBLIC_NETWORK_OPEN_FILES: u64 = 10_240;
+/// A wallet reader needs the most. Its default caps allow 3,072 segment files
+/// and 4 secondary generations of 2,048 canonical and 1,024 wallet table files
+/// each, 15,360 in total. The rest leaves room for client connections.
+const PUBLIC_NETWORK_OPEN_FILES: u64 = 16_384;
 
 /// Raises this process's soft open-file limit to 65,536, or to the hard limit
 /// when that is lower.
@@ -27,14 +34,13 @@ const PUBLIC_NETWORK_OPEN_FILES: u64 = 10_240;
 /// warning at startup if the limit is too low for a public-network store.
 pub fn raise_open_file_limit() {
     let limit = getrlimit(Resource::Nofile);
-    let Some(target) = raised_soft_limit(limit, TARGET_OPEN_FILES) else {
-        return;
-    };
-    if set_soft_limit(limit, target).is_err()
-        && cfg!(target_os = "macos")
-        && let Some(fallback) = raised_soft_limit(limit, MACOS_OPEN_FILES)
-    {
-        let _ = set_soft_limit(limit, fallback);
+    for wanted in SOFT_LIMITS {
+        let Some(target) = raised_soft_limit(limit, *wanted) else {
+            return;
+        };
+        if set_soft_limit(limit, target).is_ok() {
+            return;
+        }
     }
 }
 
@@ -64,8 +70,9 @@ struct StoreSettings {
 
 /// Warns when the open-file limit is too low for the store `merged` selects.
 ///
-/// This cannot refuse to start: a store built from a recent checkpoint has few
-/// segment files and works under a low limit.
+/// Call this only for a role that opens a store. It cannot refuse to start: a
+/// store built from a recent checkpoint has few segment files and works under a
+/// low limit.
 pub(crate) fn warn_if_open_file_limit_is_low(merged: &MergedConfig) {
     // The role's own configuration loader reports settings that do not parse.
     let Ok(settings) = merged.deserialize::<StoreSettings>() else {
@@ -86,13 +93,15 @@ pub(crate) fn warn_if_open_file_limit_is_low(merged: &MergedConfig) {
 }
 
 /// The soft limit, when it is below what the selected store can need.
+///
+/// A network that only a command-line flag names is absent here and counts as
+/// public.
 fn insufficient_soft_limit(limit: Rlimit, settings: StoreSettings) -> Option<u64> {
-    let opens_public_store = !settings.storage.is_empty()
-        && settings.storage.engine.unwrap_or_default() == StorageEngine::Rocksdb
-        && settings
+    let opens_public_store = settings.storage.engine.unwrap_or_default() == StorageEngine::Rocksdb
+        && !settings
             .network
             .resolve()
-            .is_ok_and(|network| network != Network::ZcashRegtest);
+            .is_ok_and(|network| network == Network::ZcashRegtest);
     limit
         .current
         .filter(|open_files| opens_public_store && *open_files < PUBLIC_NETWORK_OPEN_FILES)
@@ -147,11 +156,10 @@ mod tests {
         );
         let postgres = settings(Network::ZcashMainnet, Some(StorageEngine::Postgres));
         assert_eq!(insufficient_soft_limit(low, postgres), None);
-        let storeless = StoreSettings {
-            network: NetworkSection::from_network(Network::ZcashMainnet),
-            storage: StorageSection::default(),
-        };
-        assert_eq!(insufficient_soft_limit(low, storeless), None);
+        assert_eq!(
+            insufficient_soft_limit(low, StoreSettings::default()),
+            Some(1_024)
+        );
         for enough in [Some(PUBLIC_NETWORK_OPEN_FILES), None] {
             assert_eq!(
                 insufficient_soft_limit(limit(enough, None), settings(Network::ZcashMainnet, None)),

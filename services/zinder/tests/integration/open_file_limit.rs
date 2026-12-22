@@ -125,10 +125,54 @@ async fn a_low_hard_limit_on_mainnet_warns_and_keeps_running() -> eyre::Result<(
     outcome
 }
 
+/// Runs one role on Mainnet under a limit of 1,024 and returns what it logs
+/// before it rejects its listen address.
+fn log_of_role_with_invalid_listen_addr(
+    role: &str,
+    environment: &[(&str, &str)],
+) -> eyre::Result<String> {
+    let output = Command::new("/bin/sh")
+        .env_clear()
+        .arg("-c")
+        .arg("ulimit -n 1024 && exec \"$0\" \"$@\"")
+        .arg(zinder_testkit::bin_exe!("zinder"))
+        .args(["run", role])
+        .env("ZINDER_NETWORK__NAME", "zcash-mainnet")
+        .envs(environment.iter().copied())
+        .output()?;
+    let log = String::from_utf8(output.stderr)?;
+    eyre::ensure!(!output.status.success(), "{role} started: {log}");
+    eyre::ensure!(log.contains("load_config"), "{role} loaded nothing: {log}");
+    Ok(log)
+}
+
+#[test]
+fn a_store_role_warns_on_the_default_storage_path() -> eyre::Result<()> {
+    let log =
+        log_of_role_with_invalid_listen_addr("query", &[("ZINDER_QUERY__LISTEN_ADDR", "invalid")])?;
+
+    assert!(log.contains("open_file_limit_low"), "{log}");
+    Ok(())
+}
+
+#[test]
+fn a_role_without_a_store_never_warns() -> eyre::Result<()> {
+    let log = log_of_role_with_invalid_listen_addr(
+        "cipherscan",
+        &[
+            ("ZINDER_CIPHERSCAN__LISTEN_ADDR", "invalid"),
+            ("ZINDER_STORAGE__DATA_DIR", "/var/lib/zinder"),
+        ],
+    )?;
+
+    assert!(!log.contains("open_file_limit_low"), "{log}");
+    Ok(())
+}
+
 async fn wait_for_warning(log: &Path) -> eyre::Result<()> {
     for _ in 0..300 {
         let logged = fs::read_to_string(log)?;
-        if logged.contains("the open-file limit is 1024") && logged.contains("store can need 10240")
+        if logged.contains("the open-file limit is 1024") && logged.contains("store can need 16384")
         {
             return Ok(());
         }
