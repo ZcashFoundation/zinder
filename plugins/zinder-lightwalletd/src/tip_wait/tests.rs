@@ -283,12 +283,7 @@ async fn an_expired_wait_returns_after_the_cap_and_the_method_answers_out_of_ran
 
     let elapsed = spawn_wait(&wait, &reads, 10).await??;
     let status = BlockMethods::default()
-        .unary_block(
-            &reads,
-            METHOD,
-            &height_id(10),
-            CompactBlockShape::FULL_BLOCK,
-        )
+        .unary_block(&reads, &height_id(10), CompactBlockShape::FULL_BLOCK)
         .await
         .err()
         .ok_or_else(|| eyre!("the method must refuse a height past the tip"))?;
@@ -818,6 +813,26 @@ async fn a_lost_epoch_without_a_successor_fails_within_the_tip_wait_and_deadline
         rendered.contains("outcome=\"not_published\"} 3"),
         "{rendered}"
     );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_that_used_its_whole_deadline_is_not_repeated() -> Result<()> {
+    let reads = FakeReads::at_tip(5);
+    let (runs, mut read) = losing_read(&reads, 1);
+    let limit = Duration::from_secs(1);
+    let refused = tip_wait(2, 8)?
+        .recapture_once(&reads, METHOD, Some(Instant::now() + limit), || {
+            let lost = read();
+            reads.publish_next_epoch();
+            async move {
+                tokio::time::sleep(limit).await;
+                lost.await
+            }
+        })
+        .await;
+    assert!(refused.is_err());
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
     Ok(())
 }
 

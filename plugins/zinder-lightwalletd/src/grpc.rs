@@ -1062,9 +1062,12 @@ impl<Backend> LightwalletdGrpcAdapter<Backend> {
     {
         let deadline = UnaryResponseDeadline::work_deadline(request);
         let reads = self.query_api.block_reads();
+        self.block_methods
+            .await_block_tip(reads, method, request.get_ref())
+            .await?;
         self.recapture_once(method, Some(deadline), || {
             self.block_methods
-                .unary_block(reads, method, request.get_ref(), shape)
+                .unary_block(reads, request.get_ref(), shape)
         })
         .await
     }
@@ -1452,9 +1455,6 @@ where
     where
         QueryApi: Clone,
     {
-        self.block_methods
-            .await_tip(&self.query_api, "get_tree_state", height)
-            .await?;
         let view = self.query_api.capture_ephemeral_view().await?;
         reject_future_tree_state_height(height, view.visible_tip_height)?;
         match self.query_api.tree_state_hex_at(height, None).await {
@@ -2236,6 +2236,11 @@ where
     ) -> Result<Response<lightwalletd::TreeState>, Status> {
         let deadline = UnaryResponseDeadline::work_deadline(&request);
         let block = requested_block(&request.into_inner(), decode_rpc_block_hash_bytes)?;
+        if let RequestedBlock::Height(height) = block {
+            self.block_methods
+                .await_tip(self.query_api.block_reads(), "get_tree_state", height)
+                .await?;
+        }
         self.recapture_once("get_tree_state", Some(deadline), || {
             Backend::tree_state(self, block)
         })

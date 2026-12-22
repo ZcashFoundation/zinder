@@ -105,9 +105,11 @@ impl TipWait {
         let configured = Instant::now() + self.max_wait();
         let wait_deadline = deadline.map_or(configured, |limit| configured.min(limit));
         let newer = ChainEpochId::new(replaced.value().saturating_add(1));
-        if !timeout_at(wait_deadline, self.await_epoch(reads, newer))
-            .await
-            .unwrap_or(Ok(false))?
+        let is_expired = deadline.is_some_and(|limit| limit <= Instant::now());
+        if is_expired
+            || !timeout_at(wait_deadline, self.await_epoch(reads, newer))
+                .await
+                .unwrap_or(Ok(false))?
         {
             RecaptureOutcome::NotPublished.record(method);
             return Err(lost);

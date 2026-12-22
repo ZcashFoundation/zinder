@@ -734,6 +734,7 @@ pub(super) fn sparse_blocks(
         &CommitmentTreeFrontiers::default(),
         schedule,
     )?;
+    let tip_height = chain.tip_height();
     let mut blocks = Vec::new();
     for fixture in chain.blocks() {
         let mut header = fixture.block_header_artifact();
@@ -768,15 +769,16 @@ pub(super) fn sparse_blocks(
         };
         accumulator.append_block_commitments(id.height, &[], orchard, &[])?;
         let tip_metadata = accumulator.tip_metadata();
-        let checkpoint = if matches!(id.height.value(), TREE_STATE_CHECKPOINT_STRIDE | TIP_HEIGHT) {
-            Some(CommitmentTreeCheckpoint::new(
-                id,
-                fixture.block_time_seconds,
-                accumulator.cross_checked_frontiers()?,
-            ))
-        } else {
-            None
-        };
+        let checkpoint =
+            if id.height.value() == TREE_STATE_CHECKPOINT_STRIDE || Some(id.height) == tip_height {
+                Some(CommitmentTreeCheckpoint::new(
+                    id,
+                    fixture.block_time_seconds,
+                    accumulator.cross_checked_frontiers()?,
+                ))
+            } else {
+                None
+            };
         blocks.push(CanonicalBuildBlock {
             proof_input: None,
             compact_block: CompactBlock::new(

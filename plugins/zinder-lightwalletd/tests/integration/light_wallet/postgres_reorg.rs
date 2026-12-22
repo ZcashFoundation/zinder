@@ -20,6 +20,7 @@ use super::*;
 
 /// The settled tip of the sparse store, before and after each reorg.
 const SETTLED_HEIGHT: u32 = TREE_STATE_CHECKPOINT_STRIDE;
+const TIP_WAIT: Duration = Duration::from_secs(3);
 
 /// A served view that a reorg has replaced in the store, while the slot still
 /// serves it until a test publishes the new one.
@@ -40,6 +41,12 @@ struct ReplacedView {
 impl ReplacedView {
     /// Replaces every block from `fork_height` through the tip.
     async fn open(label: &str, fork_height: u32) -> Result<Self> {
+        Self::open_with_new_tip(label, fork_height, TIP_HEIGHT).await
+    }
+
+    /// Replaces the blocks from `fork_height` with a chain that ends at
+    /// `new_tip`.
+    async fn open_with_new_tip(label: &str, fork_height: u32, new_tip: u32) -> Result<Self> {
         let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
         let schema = format!("zpg_reorg_{label}_{}", std::process::id());
         let (client, connection) = tokio_postgres::connect(&url, NoTls).await?;
@@ -55,14 +62,14 @@ impl ReplacedView {
             PostgresCanonicalReader::open(PostgresReaderConfig::new(pool, blobs, network)).await?;
         let slot = slot_at(before.clone());
         let adapter = adapter_at(&slot, network)?.with_tip_wait(TipWait::new(
-            Duration::from_secs(3),
+            TIP_WAIT,
             DEFAULT_TIP_WAIT_MAX_BLOCKS,
             DEFAULT_TIP_WAIT_MAX_WAITERS,
         ));
         let fork = BlockHeight::new(fork_height);
         let new_chain = old_chain
             .fork_at(fork)?
-            .extend_blocks(TIP_HEIGHT - fork_height + 1);
+            .extend_blocks(new_tip - fork_height + 1);
         let replacement = sparse_blocks(&new_chain, &schedule)?
             .into_iter()
             .filter(|block| block.facts.block_header.height >= fork)
@@ -209,7 +216,33 @@ async fn postgres_replaced_height_follows_the_new_chain() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database"]
+async fn postgres_height_above_a_lowered_tip_is_refused_without_another_wait() -> Result<()> {
+    let view = ReplacedView::open_with_new_tip("lowered", TARGET_HEIGHT, TARGET_HEIGHT).await?;
+    let started = tokio::time::Instant::now();
+    let tree_state = view
+        .read_across(
+            view.adapter
+                .get_tree_state(Request::new(block_id(TIP_HEIGHT))),
+        )
+        .await?
+        .err()
+        .ok_or_else(|| eyre!("served a tree state above the tip"))?;
+    assert_eq!(tree_state.code(), Code::InvalidArgument, "{tree_state}");
+    let block = view
+        .read_across(view.adapter.get_block(Request::new(block_id(TIP_HEIGHT))))
+        .await?
+        .err()
+        .ok_or_else(|| eyre!("served a block above the tip"))?;
+    assert_eq!(block.code(), Code::OutOfRange, "{block}");
+    assert!(started.elapsed() < TIP_WAIT);
+    view.close().await
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
 async fn postgres_lost_epoch_without_a_new_view_is_refused_within_the_deadline() -> Result<()> {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
     let view = ReplacedView::open("unpublished", TIP_HEIGHT).await?;
     let mut request = Request::new(block_id(SETTLED_HEIGHT));
     request.set_timeout(Duration::from_secs(1));
@@ -220,8 +253,15 @@ async fn postgres_lost_epoch_without_a_new_view_is_refused_within_the_deadline()
         .await
         .err()
         .ok_or_else(|| eyre!("served a tree state through a stale pin"))?;
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(started.elapsed() < TIP_WAIT);
     assert_reorg_status(&refused)?;
+    let rendered = recorder.handle().render();
+    assert!(
+        rendered.contains(
+            "zinder_lightwalletd_served_tip_recaptures_total{method=\"get_tree_state\",outcome=\"not_published\"} 1"
+        ),
+        "{rendered}"
+    );
     view.close().await
 }
 

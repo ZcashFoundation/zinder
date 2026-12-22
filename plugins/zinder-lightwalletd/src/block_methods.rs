@@ -716,8 +716,9 @@ impl BlockMethods {
     /// Waits, within the configured tip wait, for the visible tip to reach
     /// `requested` before the method `method` reads it.
     ///
-    /// Call it after the request is parsed and before any slot, permit, or
-    /// view is taken. It fails only with the status a tip capture failed with.
+    /// Call it after the request is parsed, before any slot, permit, or view is
+    /// taken, and outside [`TipWait::recapture_once`], so a call waits for its
+    /// height at most once. It fails only with the status a tip capture failed with.
     pub(crate) async fn await_tip<Reads: CompactBlockReads>(
         &self,
         reads: &Reads,
@@ -747,11 +748,9 @@ impl BlockMethods {
     pub(crate) async fn unary_block<Reads: CompactBlockReads>(
         &self,
         reads: &Reads,
-        method: &'static str,
         block_id: &lightwalletd::BlockId,
         shape: CompactBlockShape,
     ) -> Result<UnaryCompactBlock, Status> {
-        self.await_block_tip(reads, method, block_id).await?;
         compact_block(reads, block_id, shape, &self.settled_unary_blocks).await
     }
 

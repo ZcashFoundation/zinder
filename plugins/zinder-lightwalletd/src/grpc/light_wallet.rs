@@ -1818,17 +1818,7 @@ impl CompatBackend for NodeBackedLightWallet {
         adapter: &LightwalletdGrpcAdapter<Self>,
         block: RequestedBlock,
     ) -> Result<lightwalletd::TreeState, Status> {
-        let mut reader = adapter.query_api.slot.capture();
-        if let RequestedBlock::Height(height) = block
-            && height > reader.chain_epoch().visible_tip_height
-        {
-            drop(reader);
-            adapter
-                .block_methods
-                .await_tip(&adapter.query_api.slot, "get_tree_state", height)
-                .await?;
-            reader = adapter.query_api.slot.capture();
-        }
+        let reader = adapter.query_api.slot.capture();
         reject_genesis_tree_state(block, reader.network())?;
         let height = match block {
             RequestedBlock::Height(height) => height,
