@@ -36,10 +36,10 @@
 //! never merged with later data.
 //!
 //! The probe depends on hyper waiting for capacity before it sends a chunk it
-//! holds (`proto::h2::PipeToSendStream` in hyper 1.12), and on h2 keeping a
+//! holds (`proto::h2::PipeToSendStream` in hyper 1.13.1), and on h2 keeping a
 //! DATA frame's `Bytes` owner alive until every byte of that frame has been
 //! charged to flow control and encoded (`proto::streams::Prioritize` and
-//! `codec::FramedWrite` in h2 0.4.20). The listener's tests fail if an upgrade
+//! `codec::FramedWrite` in h2 0.4.21). The listener's tests fail if an upgrade
 //! changes either.
 //!
 //! The gate records each piece the transport takes and each time the
@@ -65,9 +65,7 @@ use futures_util::task::AtomicWaker;
 use http_body::{Body as _, Frame, SizeHint};
 use tonic::{Status, body::Body};
 
-use super::{
-    RELEASE_PROBES_METRIC, stream_reset::TransportReset, wallet_rpc_metrics::RpcCompletion,
-};
+use super::{stream_reset::TransportReset, wallet_rpc_metrics::RpcCompletion};
 
 tokio::task_local! {
     /// Present while the gate is looking ahead past a DATA frame; records
@@ -96,6 +94,8 @@ pub(super) struct ReleaseGate {
     /// releases only after a probe.
     pub(super) probe_window: bool,
     pub(super) observer: GateObserver,
+    /// Per-listener counter handle bound once at listener startup.
+    pub(super) release_probes: metrics::Counter,
 }
 
 /// Lets a test see when a response starts waiting for h2 to encode its
@@ -190,15 +190,17 @@ impl Departure {
 /// Maximum frame size sent whole as a single departure probe instead of
 /// splitting off its final byte.
 ///
-/// Small unary responses (such as `GetTreeState`, `GetLatestTreeState`,
-/// `GetLatestBlock`, and `GetLightdInfo`) and small trailing stream chunks sit
-/// well below HTTP/2's 16 KiB `max_frame_size`. h2 advances the `Bytes` cursor
-/// without dropping [`ProbeChunk`] if the peer's window covers only part of the
-/// chunk, and drops [`ProbeChunk`] once the entire frame is charged to flow
-/// control and flushed. Probing the frame whole avoids a second HTTP/2 DATA
-/// frame, an extra `h2::SendStream::send_data` call, and an extra `poll_frame`
-/// turn while preserving send-stall resets and shutdown status replacement.
-const WHOLE_FRAME_PROBE_MAX_BYTES: usize = 4 * 1024;
+/// Matches HTTP/2's default 16 KiB `max_frame_size`. Small unary responses
+/// (such as `GetTreeState`, `GetLatestTreeState`, `GetLatestBlock`, and
+/// `GetLightdInfo`) and sparse `GetBlockRange` responses (~12 KiB) fit in a
+/// single DATA frame instead of splitting off a trailing 1-byte probe, keeping
+/// worst-case slow-client window shortfalls near 80 KiB (a 64 KiB queued piece
+/// plus up to 16 KiB, rather than 128 KiB at a 64 KiB probe limit) and leaving
+/// messages larger than 16 KiB on the split-probe path. h2 advances the `Bytes`
+/// cursor without dropping [`ProbeChunk`] if the peer's window covers only part
+/// of the chunk, and drops [`ProbeChunk`] once the entire frame is charged to
+/// flow control and encoded.
+const WHOLE_FRAME_PROBE_MAX_BYTES: usize = 16 * 1024;
 
 /// A small data chunk handed out whole as its own departure probe.
 struct ProbeChunk {
@@ -299,7 +301,7 @@ impl ReleaseGatedBody {
     /// Wraps a small chunk whole as a single departure probe without splitting
     /// off its last byte.
     fn probe_whole_chunk(&mut self, chunk: Bytes) -> Bytes {
-        metrics::counter!(RELEASE_PROBES_METRIC).increment(1);
+        self.gate.release_probes.increment(1);
         let departure = Arc::new(Departure::default());
         let probed = Bytes::from_owner(ProbeChunk {
             chunk,
@@ -312,7 +314,7 @@ impl ReleaseGatedBody {
     /// Splits off the last byte of `chunk` as the probe and returns the rest,
     /// which is empty for a one-byte chunk.
     fn hold_back_probe(&mut self, mut chunk: Bytes) -> Bytes {
-        metrics::counter!(RELEASE_PROBES_METRIC).increment(1);
+        self.gate.release_probes.increment(1);
         let last = chunk.len().saturating_sub(1);
         // Its own allocation, so the probe pins none of the bytes before it,
         // and its drop shows when h2 has encoded it.
@@ -510,6 +512,7 @@ mod tests {
                 let mut body = ReleaseGate {
                     probe_window: true,
                     observer: GateObserver::default(),
+                    release_probes: metrics::Counter::noop(),
                 }
                 .apply(http::Response::new(inner))
                 .into_body();
@@ -578,6 +581,7 @@ mod tests {
                 let mut body = ReleaseGate {
                     probe_window: true,
                     observer: GateObserver::default(),
+                    release_probes: metrics::Counter::noop(),
                 }
                 .apply(http::Response::new(inner))
                 .into_body();
@@ -615,6 +619,67 @@ mod tests {
             "expected whole-frame probed DATA(len), trailers, None without Pending reschedule"
         );
         assert_eq!(inner_polls.load(Ordering::Relaxed), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn whole_frame_probe_boundary_is_16_kib() -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::AtomicU64;
+
+        struct CountingCounter(AtomicU64);
+
+        impl metrics::CounterFn for CountingCounter {
+            fn increment(&self, value: u64) {
+                self.0.fetch_add(value, Ordering::Relaxed);
+            }
+
+            fn absolute(&self, value: u64) {
+                self.0.store(value, Ordering::Relaxed);
+            }
+        }
+
+        async fn collect_lengths(
+            len: usize,
+        ) -> Result<(Vec<usize>, u64), Box<dyn std::error::Error>> {
+            let counter_handle = Arc::new(CountingCounter(AtomicU64::new(0)));
+            let counter_fn =
+                Arc::clone(&counter_handle) as Arc<dyn metrics::CounterFn + Send + Sync>;
+            let counter = metrics::Counter::from_arc(counter_fn);
+            let inner = Body::new(StreamBody::new(tokio_stream::once(Ok::<_, Status>(
+                Frame::data(Bytes::from(vec![0x5A_u8; len])),
+            ))));
+            let lengths = resettable(
+                async move {
+                    let mut body = ReleaseGate {
+                        probe_window: true,
+                        observer: GateObserver::default(),
+                        release_probes: counter,
+                    }
+                    .apply(http::Response::new(inner))
+                    .into_body();
+                    let mut lengths = Vec::new();
+                    while let Some(frame) = body.frame().await {
+                        if let Ok(chunk) = frame?.into_data() {
+                            lengths.push(chunk.len());
+                        }
+                    }
+                    Ok::<_, Status>(lengths)
+                },
+                Duration::from_secs(60),
+            )
+            .await
+            .ok_or("the transport was reset")??;
+            Ok((lengths, counter_handle.0.load(Ordering::Relaxed)))
+        }
+
+        let (at_limit, at_limit_probes) = collect_lengths(WHOLE_FRAME_PROBE_MAX_BYTES).await?;
+        assert_eq!(at_limit, vec![16 * 1024]);
+        assert_eq!(at_limit_probes, 1);
+
+        let (over_limit, over_limit_probes) =
+            collect_lengths(WHOLE_FRAME_PROBE_MAX_BYTES + 1).await?;
+        assert_eq!(over_limit, vec![16 * 1024, 1]);
+        assert_eq!(over_limit_probes, 1);
         Ok(())
     }
 }

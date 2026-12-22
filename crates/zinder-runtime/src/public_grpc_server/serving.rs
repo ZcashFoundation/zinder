@@ -51,7 +51,7 @@ use tower::{
 use super::{
     GrpcDeadline, GrpcProxyProtocol, HTTP2_KEEPALIVE_INTERVAL, HTTP2_KEEPALIVE_TIMEOUT,
     HTTP2_MAX_LOCAL_ERROR_RESETS, HTTP2_MAX_SEND_BUF_SIZE, MAX_CONCURRENT_STREAMS_PER_CONNECTION,
-    grpc_timeout, proxy_protocol,
+    RELEASE_PROBES_METRIC, grpc_timeout, proxy_protocol,
     public_status_route::PublicStatusRoute,
     release_gate::{GateObserver, ReleaseGate},
     stream_reset::{ResettableStreams, resettable},
@@ -360,11 +360,21 @@ where
             pending_proxy_headers: Arc::new(Semaphore::new(MAX_PENDING_PROXY_HEADERS)),
             proxy_protocol: self.server.proxy_protocol,
             tls,
-            gate_observer: self.server.gate_observer,
+            gate_state: GateState {
+                observer: self.server.gate_observer,
+                release_probes: metrics::counter!(RELEASE_PROBES_METRIC),
+            },
         };
         connections.serve(listener, service, signal, drain).await;
         Ok(())
     }
+}
+
+/// Shared release-gate state cloned for every connection and request of one listener.
+#[derive(Clone)]
+struct GateState {
+    observer: GateObserver,
+    release_probes: metrics::Counter,
 }
 
 /// How the listener serves each connection it accepts.
@@ -375,7 +385,7 @@ struct Connections {
     pending_proxy_headers: Arc<Semaphore>,
     tls: Option<Arc<ListenerTls>>,
     proxy_protocol: GrpcProxyProtocol,
-    gate_observer: GateObserver,
+    gate_state: GateState,
 }
 
 impl Connections {
@@ -457,7 +467,7 @@ impl Connections {
         disable_nagle(&stream);
         let connection_drain = drain.clone();
         let builder = self.builder.clone();
-        let gate_observer = self.gate_observer.clone();
+        let gate_state = self.gate_state.clone();
         let write_stall_timeout = self.write_stall_timeout;
         tracker.spawn(resettable(
             async move {
@@ -490,7 +500,7 @@ impl Connections {
                                 builder,
                                 stream,
                                 service,
-                                gate_observer,
+                                gate_state,
                                 connection_drain,
                             )
                             .await;
@@ -500,7 +510,7 @@ impl Connections {
                         serve_connection(
                             builder,
                             ConnectionIo::new(TokioIo::new(stream), write_stall_timeout, None),
-                            connection_service(service, connect_info, gate_observer),
+                            connection_service(service, connect_info, gate_state),
                             connection_drain,
                         )
                         .await;
@@ -569,7 +579,7 @@ async fn serve_tls_connection<S, ResponseBody>(
     builder: auto::Builder<ResettableStreams>,
     stream: TlsStream<GrpcSocket>,
     service: S,
-    gate_observer: GateObserver,
+    gate_state: GateState,
     drain: CancellationToken,
 ) where
     S: Service<http::Request<Body>, Response = http::Response<ResponseBody>>
@@ -590,7 +600,7 @@ async fn serve_tls_connection<S, ResponseBody>(
     serve_connection(
         builder,
         TokioIo::new(stream),
-        connection_service(service, connect_info, gate_observer),
+        connection_service(service, connect_info, gate_state),
         drain,
     )
     .await;
@@ -721,7 +731,7 @@ fn connection_builder(
 fn connection_service<S, ResponseBody, C>(
     service: S,
     connect_info: C,
-    gate_observer: GateObserver,
+    gate_state: GateState,
 ) -> impl hyper::service::Service<
     http::Request<Incoming>,
     Response = http::Response<Body>,
@@ -744,7 +754,8 @@ where
         request.extensions_mut().insert(connect_info.clone());
         let gate = ReleaseGate {
             probe_window: request.version() == http::Version::HTTP_2,
-            observer: gate_observer.clone(),
+            observer: gate_state.observer.clone(),
+            release_probes: gate_state.release_probes.clone(),
         };
         let mut service = service.clone();
         async move {

@@ -1,0 +1,6 @@
+kind: changed
+body: Raise the HTTP/2 release-gate whole-frame departure probe limit from 4 KiB to 16 KiB (matching HTTP/2's default max_frame_size) so sparse GetBlockRange responses around 12 KiB go out in a single DATA frame, and bind the release-probe counter handle once per listener instead of looking it up on each probe.
+time: 2026-12-22T16:10:11Z
+custom:
+    Bump: patch
+    Upgrade: compatible

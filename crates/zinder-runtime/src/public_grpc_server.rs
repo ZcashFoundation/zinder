@@ -509,7 +509,7 @@ fn describe_limit_metrics() {
         RELEASE_PROBES_METRIC,
         metrics::Unit::Count,
         "Departure-probe chunks a public gRPC listener sent before ending or pausing an HTTP/2 \
-         response (either a chunk of at most 4 KiB sent whole or a larger chunk's held-back \
+         response (either a chunk of at most 16 KiB sent whole or a larger chunk's held-back \
          final byte), to confirm the client's flow-control window covers the data."
     );
 }

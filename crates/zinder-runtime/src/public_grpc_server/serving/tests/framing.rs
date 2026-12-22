@@ -21,6 +21,9 @@ use crate::{
 const ROWS: usize = 1000;
 const ROW_BYTES: usize = 400;
 const FIRST_BATCH: usize = 32;
+/// Batch size whose framed length (19,584 bytes) exceeds the 16 KiB
+/// whole-frame probe threshold, exercising split 1-byte departure probes.
+const LARGE_BATCH: usize = 48;
 const ROWS_PATH: &str = "/zinder.test.v1.Rows/Range";
 /// Producer pauses in a paced range, one before each batch after the first.
 const PAUSES: usize = 200;
@@ -220,8 +223,8 @@ async fn the_first_batch_arrives_before_the_producer_emits_the_next() -> Result<
         .map_err(|_| eyre!("the ungated range sent no data first"))?;
     ungated_release.notify_one();
 
-    // With it, the same batch arrives, minus the probe byte and then that
-    // byte, while the producer still waits.
+    // With it, the same 13,056-byte batch arrives whole as a single
+    // ProbeChunk frame while the producer still waits.
     let mut first_batch = Vec::new();
     while first_batch.iter().sum::<usize>() < ungated_first.len() {
         let frame = within_wait_limit(gated.frame())
@@ -233,7 +236,7 @@ async fn the_first_batch_arrives_before_the_producer_emits_the_next() -> Result<
     }
     assert_eq!(
         first_batch,
-        [ungated_first.len() - 1, 1],
+        [ungated_first.len()],
         "the first batch was {first_batch:?}"
     );
     release.notify_one();
@@ -321,6 +324,35 @@ async fn pause_probes_cannot_exhaust_an_unread_minimum_data_frame_budget() -> Re
         .map_err(|closed| eyre!("the client closed its connection: {closed:?}"))?;
 
     let range_bytes = (PAUSES + 1) * paced_batch_bytes(FIRST_BATCH, ROW_BYTES);
+    assert_eq!(sizes.iter().sum::<usize>(), range_bytes);
+    // The 13,056-byte batch fits within the 16 KiB whole-frame probe limit, so
+    // it emits no 1-byte probe frames.
+    let probes = sizes.iter().filter(|&&size| size == 1).count();
+    assert_eq!(probes, 0, "unexpected 1-byte pause probes in {sizes:?}");
+    let mut charged = 0_usize;
+    let mut most_charged = 0;
+    for size in sizes {
+        charged = if size < SMALL_DATA_FRAME {
+            charged + (SMALL_DATA_FRAME - size)
+        } else {
+            charged.saturating_sub(size - SMALL_DATA_FRAME)
+        };
+        most_charged = most_charged.max(charged);
+    }
+    assert_eq!(most_charged, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn large_batch_pause_probes_cannot_exhaust_an_unread_minimum_data_frame_budget() -> Result<()>
+{
+    let batch_bytes = paced_batch_bytes(LARGE_BATCH, ROW_BYTES);
+    assert!(batch_bytes > 16 * 1024);
+    let sizes = read_once_buffered(LARGE_BATCH, ROW_BYTES)
+        .await?
+        .map_err(|closed| eyre!("the client closed its connection: {closed:?}"))?;
+
+    let range_bytes = (PAUSES + 1) * batch_bytes;
     assert_eq!(sizes.iter().sum::<usize>(), range_bytes);
     let probes = sizes.iter().filter(|&&size| size == 1).count();
     assert!(probes >= PAUSES, "only {probes} pause probes in {sizes:?}");
