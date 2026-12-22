@@ -3,5 +3,5 @@ body: Add `try_read_encoded_compact_block_range_without_waiting` on canonical st
 time: 2026-12-22T16:15:00Z
 custom:
     Bump: minor
-    PR: "1"
+    PR: "1540"
     Upgrade: compatible
