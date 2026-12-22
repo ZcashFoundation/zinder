@@ -10,6 +10,8 @@ mod ingest_cli;
 #[cfg(unix)]
 mod interrupted_wallet_build;
 mod migrate_cli;
+#[cfg(target_os = "linux")]
+mod open_file_limit;
 mod ops_and_supervision;
 mod postgres;
 mod projector_cli;

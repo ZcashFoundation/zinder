@@ -140,6 +140,8 @@ where
                     Ok(pair) => pair,
                     Err(error) => return emit_tracing_subscriber_error(binary_name, &error),
                 };
+            #[cfg(unix)]
+            crate::open_file_limit::warn_if_open_file_limit_is_low(&merged);
             let exit = if host_cpu_meets_runtime_baseline() {
                 match R::serve(cli, merged).await {
                     Ok(()) => ExitCode::SUCCESS,
