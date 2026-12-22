@@ -9,7 +9,7 @@
 //! `WriterStatus` from ingest control, which reports the node's committed tip
 //! while the writer reaches its node, omits it while the node is unreachable,
 //! and carries `upstream_not_ready` while the node reports itself behind.
-//! With PostgreSQL, the light-wallet node probe supplies the tip and health
+//! With PostgreSQL, the reader's own node probe supplies the tip and health
 //! together. Both paths apply the same peer-health rule.
 
 use std::{sync::Arc, time::Duration};

@@ -847,6 +847,21 @@ impl<NativeIngest>
         poll_interval: std::time::Duration,
         cancel: tokio_util::sync::CancellationToken,
     ) -> tokio::task::JoinHandle<()> {
+        self.spawn_node_readiness_probe_with_tip(readiness, poll_interval, cancel, |_| {})
+    }
+
+    /// Reports the tip and health from each node observation to a tip-dependent
+    /// caller, or `None` if the observation fails.
+    #[must_use]
+    pub fn spawn_node_readiness_probe_with_tip(
+        &self,
+        readiness: crate::WalletServingReadiness,
+        poll_interval: std::time::Duration,
+        cancel: tokio_util::sync::CancellationToken,
+        observe_tip: impl FnMut(Option<(BlockHeight, &zinder_source::UpstreamHealthSnapshot)>)
+        + Send
+        + 'static,
+    ) -> tokio::task::JoinHandle<()> {
         use crate::wallet_serving_pair_publisher::{WalletNodeProbe, spawn_wallet_node_probe};
 
         let probe = self.broadcaster.as_ref().map(|nodes| {
@@ -857,7 +872,7 @@ impl<NativeIngest>
                 self.has_verified_cold_tx_source(),
             )
         });
-        let node_probe = spawn_wallet_node_probe(probe, readiness, cancel.clone());
+        let node_probe = spawn_wallet_node_probe(probe, readiness, cancel.clone(), observe_tip);
         let Some(cold_transactions) = self.cold_transactions.clone() else {
             return node_probe;
         };

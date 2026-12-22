@@ -443,10 +443,14 @@ impl IngestControlObserver {
 
 /// Starts the verification and liveness probe for the node endpoints a
 /// wallet query broadcasts through.
+///
+/// `observe_tip` receives the tip and health from each liveness observation,
+/// or `None` if it fails.
 pub(crate) fn spawn_wallet_node_probe<Source>(
     probe: Option<WalletNodeProbe<Source>>,
     readiness: WalletServingReadiness,
     cancel: CancellationToken,
+    observe_tip: impl FnMut(Option<(BlockHeight, &UpstreamHealthSnapshot)>) + Send + 'static,
 ) -> JoinHandle<()>
 where
     Source: NodeSource + BroadcastNodeProbe,
@@ -464,7 +468,10 @@ where
         );
         tokio::select! {
             () = cancel.cancelled() => {}
-            _ = futures_util::future::join(verification, probe.observe_liveness(&readiness)) => {}
+            _ = futures_util::future::join(
+                verification,
+                probe.observe_liveness(&readiness, observe_tip),
+            ) => {}
         }
     })
 }
@@ -555,12 +562,26 @@ where
 
     /// Publishes the node dependency every `poll_interval` and whenever an
     /// endpoint's verification outcome changes.
-    async fn observe_liveness(&self, readiness: &WalletServingReadiness) {
+    async fn observe_liveness(
+        &self,
+        readiness: &WalletServingReadiness,
+        mut observe_tip: impl FnMut(Option<(BlockHeight, &UpstreamHealthSnapshot)>),
+    ) {
         let mut outage = None;
         let mut outcomes = self.outcomes.subscribe();
         loop {
             if let Some(observation) = self.observe().await {
-                publish_wallet_node_observation(readiness, observation, &mut outage);
+                observe_tip(
+                    observation
+                        .as_ref()
+                        .ok()
+                        .map(|(height, health)| (*height, health)),
+                );
+                publish_wallet_node_observation(
+                    readiness,
+                    observation.map(|(_, health)| health),
+                    &mut outage,
+                );
             }
             tokio::select! {
                 () = tokio::time::sleep(self.poll_interval) => {}
@@ -575,7 +596,7 @@ where
     ///
     /// Returns `None` while no endpoint is verified and no verification has
     /// ended yet.
-    async fn observe(&self) -> Option<Result<UpstreamHealthSnapshot, NodeFailure>> {
+    async fn observe(&self) -> Option<Result<(BlockHeight, UpstreamHealthSnapshot), NodeFailure>> {
         let mut unreachable = None;
         for (position, source) in self
             .nodes
@@ -595,11 +616,7 @@ where
                     if unreachable.is_some() {
                         self.nodes.prefer_after_unreachable(position);
                     }
-                    return Some(
-                        observation
-                            .map(|(_, health)| health)
-                            .map_err(|error| NodeFailure::from(&error)),
-                    );
+                    return Some(observation.map_err(|error| NodeFailure::from(&error)));
                 }
             }
         }
@@ -2736,7 +2753,7 @@ mod tests {
     {
         let probe =
             nodes.map(|nodes| WalletNodeProbe::new(nodes, serving_pair_slot, poll_interval, false));
-        spawn_wallet_node_probe(probe, readiness, cancel)
+        spawn_wallet_node_probe(probe, readiness, cancel, |_| {})
     }
 
     fn degraded_inputs(runtime: &zinder_runtime::Readiness) -> Vec<zinder_runtime::ReadinessInput> {
@@ -2978,9 +2995,18 @@ mod tests {
         readiness.publish_ingest_control_cause(zinder_runtime::ReadinessCause::Ready);
         let cancel = CancellationToken::new();
         let probe = super::WalletNodeProbe::new(nodes, slot, Duration::from_millis(5), true);
-        let handle = super::spawn_wallet_node_probe(Some(probe), readiness, cancel.clone());
+        let (tip_tx, tip_rx) = tokio::sync::watch::channel(None);
+        let handle = super::spawn_wallet_node_probe(
+            Some(probe),
+            readiness,
+            cancel.clone(),
+            move |reading| {
+                tip_tx.send_replace(reading.map(|(height, _)| height));
+            },
+        );
 
         wait_for_report(&runtime, |report| report.degraded.is_empty()).await?;
+        assert_eq!(*tip_rx.borrow(), Some(BlockHeight::new(1)));
         set_node_available(&primary, false);
         query
             .broadcast_transaction(zinder_core::RawTransactionBytes::new(vec![0x05; 32]))
@@ -2996,6 +3022,7 @@ mod tests {
             )
         })
         .await?;
+        assert_eq!(*tip_rx.borrow(), None);
         let mut gate = zinder_runtime::TrafficReadinessInterceptor::new(runtime.clone());
         assert!(gate.call(Request::new(())).is_ok());
 

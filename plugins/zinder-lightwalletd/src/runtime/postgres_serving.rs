@@ -135,6 +135,8 @@ fn build_wallet_server_and_tasks(
             serving_slot: pair_updater,
         },
     );
+    let poll_interval = node_poll_interval(config);
+    let node_tip_witness = NodeTipWitness::for_poll_interval(poll_interval);
     let wallet_query = WalletServingQuery::from_serving_pair_slot(pair_slot.clone())
         .with_node_broadcast(node_broadcast)
         .with_verified_cold_transactions(forwarded_reads.clone())
@@ -149,11 +151,17 @@ fn build_wallet_server_and_tasks(
         .with_ping(configured_ping(config, &cancel))
         .with_response_compression(config.response_compression)
         .with_mempool_surface(Arc::new(mempool))
+        .with_node_tip_witness(node_tip_witness.clone())
         .with_tip_change_watcher(Arc::new(PairSlotTipChangeWatcher::new(pair_slot)));
-    let node_probe = wallet_query.spawn_node_readiness_probe(
+    let node_probe = wallet_query.spawn_node_readiness_probe_with_tip(
         serving_readiness.clone(),
-        node_poll_interval(config),
+        poll_interval,
         cancel,
+        move |reading| {
+            node_tip_witness.observe(crate::node_tip_witness::node_tip_from_direct_reading(
+                reading,
+            ));
+        },
     );
     drop(wallet_query);
     let server = listener::serve(runtime, adapter.into_server(), incoming, config, readiness)?;
@@ -1688,6 +1696,105 @@ mod tests {
         ])
     }
 
+    /// The wallet role answers tip calls for an old tip its node still reports.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires a disposable PostgreSQL database"]
+    async fn postgres_wallet_tip_calls_answer_on_a_quiet_chain() -> eyre::Result<()> {
+        let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+        let schema = format!("zpg_quiet_chain_{}", std::process::id());
+        let wallet_schema = format!("{schema}_wallet");
+        let pool = zinder_postgres::PostgresPoolConfig::new(url.clone().into(), &schema);
+        let wallet_pool =
+            zinder_postgres::PostgresPoolConfig::new(url.clone().into(), &wallet_schema);
+        let segments = tempfile::tempdir()?;
+        let blobs: Arc<dyn zinder_segment_store::SegmentBlobStore> = Arc::new(
+            zinder_segment_store::FsSegmentBlobStore::open(segments.path())?,
+        );
+        let schedule = zinder_testkit::sample_regtest_upgrade_activations();
+        let writer = build_slot_store(
+            zinder_postgres::PostgresWriterConfig::new(
+                pool.clone(),
+                Arc::clone(&blobs),
+                "quiet-chain",
+            ),
+            &schedule,
+        )
+        .await?;
+        zinder_postgres::upgrade_wallet_schema(&wallet_pool, &schema, schedule.network()).await?;
+        zinder_wallet_projector::postgres_build::build_postgres_wallet_from_canonical(
+            zinder_wallet_projector::postgres_build::PostgresWalletBuildOptions::new(
+                PostgresReaderConfig::new(pool, blobs, schedule.network()),
+                wallet_pool,
+                "quiet-chain",
+                1,
+            ),
+        )
+        .await?;
+        let node = peer_health_node(&schedule, writer.event_fence().visible_tip())?;
+        let mut config = listener_config(
+            &[
+                ("ZINDER_DEPLOYMENT__PRESET", "wallet"),
+                ("ZINDER_WALLET__POSTGRES__READ_URL", &url),
+                ("ZINDER_WALLET__POSTGRES__SCHEMA", &wallet_schema),
+            ],
+            &url,
+            &schema,
+            segments.path(),
+            &node.url(),
+        )?;
+        config.canonical_reorg_policy = zinder_store::CanonicalReorgPolicy::new(1)?;
+        let checked = check_wallet_tip_calls_answer(&config).await;
+        let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+        let driver = tokio::spawn(conn);
+        client
+            .batch_execute(&format!(
+                "DROP SCHEMA {wallet_schema} CASCADE; DROP SCHEMA {schema} CASCADE"
+            ))
+            .await?;
+        driver.abort();
+        checked
+    }
+
+    async fn check_wallet_tip_calls_answer(config: &LightwalletdConfig) -> eyre::Result<()> {
+        use zinder_proto::compat::lightwalletd::{ChainSpec, Empty};
+
+        let runtime = SupervisedRuntime::new(crate::runtime::SERVICE.name);
+        let readiness = Readiness::default();
+        let serving_readiness = WalletServingReadiness::for_postgres(readiness.clone());
+        let opened = open_initial_postgres_wallet_pair(config, &serving_readiness).await?;
+        let incoming = TcpListener::bind("127.0.0.1:0").await?;
+        let address = incoming.local_addr()?;
+        let (server, tasks, _forwarded_read_warnings) = build_wallet_server_and_tasks(
+            config,
+            (&runtime, &readiness, &serving_readiness, incoming),
+            opened,
+            build_node_broadcast(config.broadcaster.as_ref(), &config.node_fallbacks)?,
+            (None, runtime.stopping()),
+        )?;
+        let shutdown = runtime.shutdown_request();
+        let supervised = tokio::spawn(runtime.supervise(server, tasks, move || {
+            serving_readiness.publish_shutting_down();
+        }));
+        let mut client = LightwalletdClient::connect(format!("http://{address}")).await?;
+        let mut refusal = None;
+        let answered = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let latest = client.get_latest_block(ChainSpec {}).await;
+                let info = client.get_lightd_info(Empty {}).await;
+                match latest.and(info) {
+                    Ok(_) => break,
+                    Err(status) => refusal = Some(status),
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        shutdown.request();
+        drop(client);
+        supervised.await??;
+        answered.map_err(|_| eyre::eyre!("tip calls kept refusing: {refusal:?}"))
+    }
+
     /// The halt a writer of the one-block reorg window records.
     const REORG_HALT: zinder_postgres::PostgresWriterReorgHalt =
         zinder_postgres::PostgresWriterReorgHalt {
@@ -1936,11 +2043,27 @@ mod tests {
         segments: &std::path::Path,
         node_url: &str,
     ) -> eyre::Result<LightwalletdConfig> {
+        listener_config(
+            &[("ZINDER_DEPLOYMENT__PRESET", "light-wallet")],
+            url,
+            schema,
+            segments,
+            node_url,
+        )
+    }
+
+    /// Serving configuration for the role `role_settings` select.
+    fn listener_config(
+        role_settings: &[(&str, &str)],
+        url: &str,
+        schema: &str,
+        segments: &std::path::Path,
+        node_url: &str,
+    ) -> eyre::Result<LightwalletdConfig> {
         let segments = segments
             .to_str()
             .ok_or_else(|| eyre::eyre!("the segment directory path is not UTF-8"))?;
         let environment = [
-            ("ZINDER_DEPLOYMENT__PRESET", "light-wallet"),
             ("ZINDER_NETWORK__NAME", "zcash-regtest"),
             ("ZINDER_NODE__JSON_RPC_ADDR", node_url),
             ("ZINDER_STORAGE__ENGINE", "postgres"),
@@ -1950,7 +2073,10 @@ mod tests {
             ("ZINDER_STORAGE__SEGMENT_STORE__BACKEND", "fs"),
             ("ZINDER_STORAGE__SEGMENT_STORE__PATH", segments),
         ]
-        .map(|(key, setting)| (key.to_owned(), setting.to_owned()));
+        .iter()
+        .chain(role_settings)
+        .map(|(key, setting)| ((*key).to_owned(), (*setting).to_owned()))
+        .collect::<Vec<_>>();
         Ok(super::super::load_lightwalletd_config_with_env(
             None,
             super::super::LightwalletdConfigOverrides::default(),
