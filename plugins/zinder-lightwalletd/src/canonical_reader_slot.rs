@@ -95,6 +95,10 @@ impl CanonicalReaderSlot {
 impl CompactBlockReads for CanonicalReaderSlot {
     type View = Arc<ServedCanonicalReader>;
 
+    fn is_postgres(&self) -> bool {
+        self.current.load().is_postgres()
+    }
+
     fn capture_view(
         &self,
     ) -> impl Future<Output = Result<Arc<ServedCanonicalReader>, Status>> + Send {

@@ -1597,6 +1597,11 @@ where
     Broadcaster: TransactionBroadcaster + Clone,
     NativeIngest: Send + Sync + 'static,
 {
+    fn is_postgres(&self) -> bool {
+        self.serving_pair_slot
+            .with_ephemeral(|pair| pair.canonical().is_postgres())
+    }
+
     fn subscribe_publications(&self) -> Option<tokio::sync::watch::Receiver<()>> {
         Some(self.serving_pair_slot.subscribe_publications())
     }
@@ -5838,21 +5843,30 @@ mod broadcast_byte_budget_tests {
 
 #[cfg(test)]
 mod pin_policy_routing_tests {
-    use std::{error::Error, sync::Arc};
+    use std::{
+        error::Error,
+        num::NonZeroU32,
+        sync::{Arc, atomic::AtomicBool},
+    };
 
-    use zinder_core::{BlockHeight, BlockHeightRange, Network};
+    use async_trait::async_trait;
+    use zinder_core::{
+        BlockBlobArtifact, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
+        ChainEpoch, CompactBlock, Network, SubtreeRootArtifact, SubtreeRootRange, TransactionId,
+    };
     use zinder_store::{
-        EncodedCompactBlockOutput, EncodedCompactBlockRangeRequest, HeightOrder,
-        ShieldedProjectionSelection,
+        ChainEventEnvelope, ChainEventStreamFamily, ChainEventStreamResume, ChainEventsResumePoint,
+        EncodedCompactBlockOutput, EncodedCompactBlockRangeRequest, EventStreamStartPosition,
+        HeightOrder, RawBlobRetention, ShieldedProjectionSelection, StreamCursorTokenV1,
     };
     use zinder_testkit::{
         ChainFixture, WalletServingStoreFixture, sample_regtest_upgrade_activations,
     };
 
     use crate::{
-        RocksDbCanonicalReader, RocksDbWalletReader, WalletQueryApi, WalletServingPairSlot,
-        WalletServingQuery, WalletServingReadPair,
-        observed_canonical_reader::ObservedCanonicalReader,
+        CanonicalReader, IndexedTransaction, RocksDbCanonicalReader, RocksDbWalletReader,
+        StorageReadError, WalletQueryApi, WalletServingPairSlot, WalletServingQuery,
+        WalletServingReadPair, observed_canonical_reader::ObservedCanonicalReader,
     };
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5920,6 +5934,206 @@ mod pin_policy_routing_tests {
             let _ = block?;
         }
         assert_eq!(observed.range_read_counts(), (4, 3));
+        Ok(())
+    }
+
+    struct FakePostgresCanonicalReader(Arc<RocksDbCanonicalReader>);
+
+    #[async_trait]
+    impl CanonicalReader for FakePostgresCanonicalReader {
+        fn network(&self) -> Network {
+            self.0.network()
+        }
+
+        fn network_upgrade_schedule(&self) -> Option<&zinder_store::CanonicalActivationSchedule> {
+            self.0.network_upgrade_schedule()
+        }
+
+        fn is_postgres(&self) -> bool {
+            true
+        }
+
+        fn raw_blob_retention(&self) -> RawBlobRetention {
+            self.0.raw_blob_retention()
+        }
+
+        fn event_fence(&self) -> zinder_store::CanonicalEventFence {
+            self.0.event_fence()
+        }
+
+        fn chain_epoch(&self) -> ChainEpoch {
+            self.0.chain_epoch()
+        }
+
+        fn history_bounds(&self) -> zinder_core::CanonicalHistoryBounds {
+            self.0.history_bounds()
+        }
+
+        fn sealed_tip_at_or_below(&self, height: BlockHeight) -> Option<BlockId> {
+            self.0.sealed_tip_at_or_below(height)
+        }
+
+        fn oldest_retained_event_sequence(&self) -> u64 {
+            self.0.oldest_retained_event_sequence()
+        }
+
+        async fn block_header_at(
+            &self,
+            height: BlockHeight,
+        ) -> Result<Option<BlockHeaderArtifact>, StorageReadError> {
+            self.0.block_header_at(height).await
+        }
+
+        async fn block_hash_lookup(
+            &self,
+            block_hash: BlockHash,
+        ) -> Result<zinder_store::BlockHashLookup, StorageReadError> {
+            self.0.block_hash_lookup(block_hash).await
+        }
+
+        async fn block_header_by_hash(
+            &self,
+            block_hash: BlockHash,
+        ) -> Result<Option<BlockHeaderArtifact>, StorageReadError> {
+            self.0.block_header_by_hash(block_hash).await
+        }
+
+        async fn compact_block_by_hash(
+            &self,
+            block_hash: BlockHash,
+        ) -> Result<Option<CompactBlock>, StorageReadError> {
+            self.0.compact_block_by_hash(block_hash).await
+        }
+
+        async fn compact_block_at(
+            &self,
+            height: BlockHeight,
+        ) -> Result<Option<CompactBlock>, StorageReadError> {
+            self.0.compact_block_at(height).await
+        }
+
+        async fn compact_blocks_in_range(
+            &self,
+            range: BlockHeightRange,
+        ) -> Result<Vec<CompactBlock>, StorageReadError> {
+            self.0.compact_blocks_in_range(range).await
+        }
+
+        async fn compact_blocks_in_range_up_to(
+            &self,
+            range: BlockHeightRange,
+            order: HeightOrder,
+            max_bytes: usize,
+        ) -> Result<Vec<CompactBlock>, StorageReadError> {
+            self.0
+                .compact_blocks_in_range_up_to(range, order, max_bytes)
+                .await
+        }
+
+        async fn block_blob_at(
+            &self,
+            height: BlockHeight,
+        ) -> Result<Option<BlockBlobArtifact>, StorageReadError> {
+            self.0.block_blob_at(height).await
+        }
+
+        async fn block_blobs_in_range(
+            &self,
+            range: BlockHeightRange,
+        ) -> Result<Vec<Option<BlockBlobArtifact>>, StorageReadError> {
+            self.0.block_blobs_in_range(range).await
+        }
+
+        async fn mined_transaction(
+            &self,
+            transaction_id: TransactionId,
+        ) -> Result<Option<IndexedTransaction>, StorageReadError> {
+            self.0.mined_transaction(transaction_id).await
+        }
+
+        async fn tree_state_checkpoint_at_or_before(
+            &self,
+            height: BlockHeight,
+        ) -> Result<Option<zinder_store::ServedTreeState>, StorageReadError> {
+            self.0.tree_state_checkpoint_at_or_before(height).await
+        }
+
+        async fn tree_state_lookup(
+            &self,
+            height: BlockHeight,
+            cancel: Option<Arc<AtomicBool>>,
+        ) -> Result<Option<zinder_store::TreeStateLookup>, StorageReadError> {
+            self.0.tree_state_lookup(height, cancel).await
+        }
+
+        async fn replay_tree_state(
+            &self,
+            replay: zinder_store::TreeStateReplay,
+            cancel: Option<Arc<AtomicBool>>,
+        ) -> Result<Option<zinder_store::TreeStateReplayOutcome>, StorageReadError> {
+            self.0.replay_tree_state(replay, cancel).await
+        }
+
+        async fn subtree_roots(
+            &self,
+            range: SubtreeRootRange,
+        ) -> Result<Vec<SubtreeRootArtifact>, StorageReadError> {
+            self.0.subtree_roots(range).await
+        }
+
+        async fn wallet_chain_event_history(
+            &self,
+            from_cursor: Option<StreamCursorTokenV1>,
+            family: ChainEventStreamFamily,
+            max_events: NonZeroU32,
+        ) -> Result<Vec<ChainEventEnvelope>, StorageReadError> {
+            self.0
+                .wallet_chain_event_history(from_cursor, family, max_events)
+                .await
+        }
+
+        async fn resolve_wallet_chain_event_stream_start(
+            &self,
+            start: EventStreamStartPosition,
+            requested_family: ChainEventStreamFamily,
+        ) -> Result<ChainEventStreamResume, StorageReadError> {
+            self.0
+                .resolve_wallet_chain_event_stream_start(start, requested_family)
+                .await
+        }
+
+        async fn wallet_chain_event_resume_point(
+            &self,
+            family: ChainEventStreamFamily,
+        ) -> Result<ChainEventsResumePoint, StorageReadError> {
+            self.0.wallet_chain_event_resume_point(family).await
+        }
+    }
+
+    #[test]
+    fn wallet_serving_query_reports_is_postgres_from_canonical_reader() -> Result<(), Box<dyn Error>>
+    {
+        let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(2);
+        let mut fixture =
+            WalletServingStoreFixture::from_chain(&chain, &sample_regtest_upgrade_activations())?;
+        let (canonical, wallet) = fixture.take_readers()?;
+        let rocks_reader: Arc<RocksDbCanonicalReader> =
+            Arc::new(RocksDbCanonicalReader::new(canonical)?);
+        let rocks_pair = Arc::new(WalletServingReadPair::new(
+            Arc::clone(&rocks_reader) as Arc<dyn CanonicalReader>,
+            Arc::new(RocksDbWalletReader::new(wallet)),
+        )?);
+        let rocks_query =
+            WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(rocks_pair));
+        assert!(!rocks_query.is_postgres());
+
+        let fake_pg: Arc<dyn CanonicalReader> = Arc::new(FakePostgresCanonicalReader(rocks_reader));
+        assert!(fake_pg.is_postgres());
+
+        let pg_pair = Arc::new(WalletServingReadPair::canonical_only(fake_pg)?);
+        let pg_query =
+            WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(pg_pair));
+        assert!(pg_query.is_postgres());
         Ok(())
     }
 }

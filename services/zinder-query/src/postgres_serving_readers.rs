@@ -178,6 +178,10 @@ impl CanonicalReader for PostgresSnapshotReader {
             .map_err(map_postgres_store_error)
     }
 
+    fn is_postgres(&self) -> bool {
+        true
+    }
+
     fn raw_blob_retention(&self) -> RawBlobRetention {
         self.snapshot.raw_blob_retention()
     }
