@@ -72,9 +72,6 @@ For a personal wallet server, [start Zebra and Zinder together with Docker Compo
 
 Before the first sync, [compare presets](https://zinder.zfnd.org/docs/features.html#deployment-profiles) and decide whether to [keep full blocks or serve wallet proofs](https://zinder.zfnd.org/docs/reference/configuration.html#retain-full-blocks). Changing either setting later requires a rebuild.
 
-> [!WARNING]
-> Pin an exact release. For a new server, [use v1.0.0-beta.0](https://zinder.zfnd.org/docs/runbooks/deploying.html#choose-a-release), not v0.44.0, which GitHub still marks as latest. Before upgrading, check the [release notes](https://github.com/ZcashFoundation/zinder/releases) for client changes and [inspect your stores](https://zinder.zfnd.org/docs/runbooks/upgrading-zinder.html) with the new binary.
-
 ## Contributing
 
 Start with the [development instructions](CLAUDE.md), [testing guide](docs/runbooks/testing.md), and [release note requirements](.changes/README.md). To test a wallet SDK against a scripted chain, [run Darkside](docs/runbooks/testing.md#run-darkside-in-wallet-sdk-ci) with `zinder dev darkside`.

@@ -29,8 +29,6 @@ Choose a preset that serves [`ChainIndex`](../reference/configuration.md#deploym
 
 ## Choose a release
 
-For a new server, use [v1.0.0-beta.0](https://github.com/ZcashFoundation/zinder/releases/tag/v1.0.0-beta.0). This handbook describes that version. It is a pre-release, so GitHub still marks v0.44.0 as the latest release.
-
 Avoid starting a new server on v0.44.0:
 
 - You can't upgrade its index to 1.0. Moving later means building the index again.
