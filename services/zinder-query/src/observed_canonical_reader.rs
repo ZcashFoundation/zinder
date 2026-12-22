@@ -231,6 +231,10 @@ impl CanonicalReader for ObservedCanonicalReader {
         self.count().chain_epoch_at(epoch_id).await
     }
 
+    fn is_postgres(&self) -> bool {
+        self.inner.is_postgres()
+    }
+
     fn raw_blob_retention(&self) -> RawBlobRetention {
         self.inner.raw_blob_retention()
     }

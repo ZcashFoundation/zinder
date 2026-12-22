@@ -161,6 +161,12 @@ pub use zinder_store::{
 /// instead of accepting a pin.
 #[async_trait]
 pub trait WalletQueryApi: Send + Sync + 'static {
+    /// Returns whether this query serves from `PostgreSQL` rather than local
+    /// `RocksDB` and settled-segment storage.
+    fn is_postgres(&self) -> bool {
+        false
+    }
+
     /// Subscribes to replacements of the serving data this query reads, so a
     /// caller can wait for a newer visible tip without polling.
     ///

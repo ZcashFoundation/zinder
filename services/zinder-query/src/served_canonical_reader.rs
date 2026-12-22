@@ -236,6 +236,10 @@ impl CanonicalReader for ServedCanonicalReader {
         delegate_served_reader!(self, validate_snapshot()).await
     }
 
+    fn is_postgres(&self) -> bool {
+        Self::is_postgres(self)
+    }
+
     fn raw_blob_retention(&self) -> RawBlobRetention {
         delegate_served_reader!(self, raw_blob_retention())
     }

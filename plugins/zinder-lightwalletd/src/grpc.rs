@@ -710,6 +710,10 @@ where
 {
     type View = WalletView;
 
+    fn is_postgres(&self) -> bool {
+        WalletQueryApi::is_postgres(self)
+    }
+
     fn subscribe_publications(&self) -> Option<tokio::sync::watch::Receiver<()>> {
         WalletQueryApi::subscribe_publications(self)
     }
@@ -5770,6 +5774,7 @@ mod tests {
             inner,
             holds: Arc::clone(&holds),
             served_upgrade_calls: Arc::clone(&served_upgrade_calls),
+            postgres: false,
         };
         let adapter = LightwalletdGrpcAdapter::new(query.clone());
 
@@ -5805,10 +5810,15 @@ mod tests {
         inner: WalletServingQuery<()>,
         holds: Arc<AtomicUsize>,
         served_upgrade_calls: Arc<AtomicUsize>,
+        postgres: bool,
     }
 
     #[async_trait::async_trait]
     impl WalletQueryApi for CountingCaptureQuery {
+        fn is_postgres(&self) -> bool {
+            self.postgres
+        }
+
         fn current_chain_epoch(&self) -> Option<ChainEpoch> {
             self.inner.current_chain_epoch()
         }
@@ -6062,5 +6072,28 @@ mod tests {
         async fn standard_fee(&self) -> Result<zinder_core::StandardFee, QueryError> {
             WalletQueryApi::standard_fee(&self.inner).await
         }
+    }
+
+    #[test]
+    fn wallet_query_compact_block_reads_forwards_is_postgres()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let inner = make_pq_coverage_adapter(2)?.query_api.0;
+        assert!(!CompactBlockReads::is_postgres(&inner));
+
+        let pg = CountingCaptureQuery {
+            inner: inner.clone(),
+            holds: Arc::new(AtomicUsize::new(0)),
+            served_upgrade_calls: Arc::new(AtomicUsize::new(0)),
+            postgres: true,
+        };
+        let local = CountingCaptureQuery {
+            inner,
+            holds: Arc::new(AtomicUsize::new(0)),
+            served_upgrade_calls: Arc::new(AtomicUsize::new(0)),
+            postgres: false,
+        };
+        assert!(CompactBlockReads::is_postgres(&pg));
+        assert!(!CompactBlockReads::is_postgres(&local));
+        Ok(())
     }
 }

@@ -124,6 +124,12 @@ pub trait CanonicalReader: Send + Sync + 'static {
         None
     }
 
+    /// Returns whether this reader serves from `PostgreSQL` rather than local
+    /// `RocksDB` and settled-segment storage.
+    fn is_postgres(&self) -> bool {
+        false
+    }
+
     /// Returns the raw-blob retention the store was built with.
     fn raw_blob_retention(&self) -> RawBlobRetention;
 

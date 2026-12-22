@@ -1,0 +1,7 @@
+kind: fixed
+body: Detect PostgreSQL-backed wallet mode via `CanonicalReader::is_postgres` and `WalletQueryApi::is_postgres` so `CompactBlockReads::is_postgres` no longer relies on a `dyn Any` downcast for `CanonicalReaderSlot` or misclassifies PostgreSQL wallet serving as local storage with local chunk budgets and permits.
+time: 2026-12-22T16:48:00Z
+custom:
+    Bump: patch
+    Upgrade: compatible
+    PR: "1543"

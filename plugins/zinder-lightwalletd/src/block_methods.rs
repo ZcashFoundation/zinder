@@ -171,9 +171,7 @@ pub(crate) trait CompactBlockReads: Clone + Send + Sync + 'static {
     /// Returns whether this reader serves block ranges from remote PostgreSQL
     /// SQL queries rather than local `RocksDB` and settled-segment storage.
     fn is_postgres(&self) -> bool {
-        (self as &dyn std::any::Any)
-            .downcast_ref::<crate::canonical_reader_slot::CanonicalReaderSlot>()
-            .is_some_and(|slot| slot.capture().is_postgres())
+        false
     }
 
     /// Captures the chain view current now for a probe that exposes no epoch
@@ -3315,5 +3313,72 @@ mod tests {
         assert!(permit_held_on_drop.load(Ordering::Acquire));
         drop(held_permits);
         Ok(())
+    }
+
+    #[derive(Clone, Copy)]
+    struct BackendFlagReads(bool);
+
+    impl CompactBlockReads for BackendFlagReads {
+        type View = ChainEpoch;
+
+        fn is_postgres(&self) -> bool {
+            self.0
+        }
+
+        fn capture_view(&self) -> impl Future<Output = Result<Self::View, Status>> + Send {
+            std::future::ready(Err(Status::unimplemented("unused")))
+        }
+
+        fn view_chain_epoch(view: &Self::View) -> ChainEpoch {
+            *view
+        }
+
+        fn view_activations(
+            &self,
+            _view: &Self::View,
+        ) -> impl Future<Output = Result<NetworkUpgradeActivations, Status>> + Send {
+            std::future::ready(Err(Status::unimplemented("unused")))
+        }
+
+        fn tip_block_time(
+            &self,
+            _view: &Self::View,
+        ) -> impl Future<Output = Result<i64, Status>> + Send {
+            std::future::ready(Err(Status::unimplemented("unused")))
+        }
+
+        fn read_compact_block(
+            &self,
+            _view: &Self::View,
+            _block: RequestedBlock,
+        ) -> impl Future<Output = Result<CompactBlock, Status>> + Send {
+            std::future::ready(Err(Status::unimplemented("unused")))
+        }
+
+        fn read_compact_block_chunk<Output, Convert>(
+            &self,
+            _read: ChunkRead<Self::View>,
+            _convert: Convert,
+        ) -> impl Future<Output = ChunkReadOutcome<Output>> + Send
+        where
+            Output: Send + 'static,
+            Convert: FnOnce(ChainEpoch, Vec<CompactBlock>) -> Output + Send + 'static,
+        {
+            std::future::ready(ChunkReadOutcome::unread(ChunkReadFailure::Failed(
+                Status::unimplemented("unused"),
+            )))
+        }
+    }
+
+    #[test]
+    fn range_read_backend_follows_compact_block_reads_is_postgres() {
+        assert_eq!(
+            super::range_read_backend(&BackendFlagReads(true)),
+            crate::block_range::RangeReadBackend::Postgres
+        );
+        assert_eq!(
+            super::range_read_backend(&BackendFlagReads(false)),
+            crate::block_range::RangeReadBackend::Local
+        );
     }
 }
