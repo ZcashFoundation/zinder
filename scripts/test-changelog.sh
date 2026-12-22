@@ -964,6 +964,7 @@ write_baseline_changelog \
   "$repository_root/.changes/v0.27.0.md"
 cp "$preparer" "$prepare_repository/scripts/prepare-changelog-release.sh"
 cp "$validator" "$prepare_repository/scripts/validate-changelog.sh"
+cp "$extractor" "$repository_root/scripts/render-release-notes.py" "$prepare_repository/scripts/"
 cp "$repository_root/scripts/validate-release-tag.sh" \
   "$prepare_repository/scripts/validate-release-tag.sh"
 cp "$repository_root/scripts/check-sdk-package-policy.sh" \
@@ -1035,7 +1036,23 @@ git -C "$prepare_repository" config user.email "changelog-policy@example.invalid
 git -C "$prepare_repository" config user.name "Changelog Policy Test"
 git -C "$prepare_repository" add .
 git -C "$prepare_repository" commit -qm "baseline 0.27.0"
+git -C "$prepare_repository" tag --no-sign v0.27.0
 prep_base_commit="$(git -C "$prepare_repository" rev-parse HEAD)"
+
+preview_notes() (
+  cd "$prepare_repository"
+  CHANGIE_BIN="$changie_bin" python3 scripts/render-release-notes.py "$@"
+)
+
+write_patch_notes() {
+  local tag="$1"
+  {
+    printf 'Wallets can resume a sync after a node restart.\n\n'
+    printf '**Upgrade** Replace the binary or image and restart.\n\n'
+    printf '## Changes by area\n\n### Wallet sync\n\n'
+    grep '^- ' "$prepare_repository/.changes/$tag.md"
+  } > "$prepare_repository/.github/release-notes/$tag.md"
+}
 
 # Partly-waived release: commit 1 is an internal change using the exact waiver.
 printf '// internal comment\n' >> "$prepare_repository/crates/zinder-core/src/lib.rs"
@@ -1132,11 +1149,31 @@ grep -Fqx "$expected_compatible_line" "$rc1_extracted" \
   || fail "RC1 extracted notes omitted expected compatible Upgrade class line"
 
 rc1_digest="$(sha256sum "$prepare_repository/CHANGELOG.md")"
+rc1_notes="$prepare_repository/.github/release-notes/v0.28.0-rc.1.md"
+grep -Fq '([#24](https://github.com/ZcashFoundation/zinder/pull/24))' "$rc1_notes" \
+  || fail "draft does not carry the source PR"
+grep -Fq 'ghcr.io/zcashfoundation/zinder:v0.28.0-rc.1' "$rc1_notes"
+expect_rejected "unfinished operator draft" preview_notes v0.28.0-rc.1
+write_patch_notes v0.28.0-rc.1
+notes_digest="$(sha256sum "$rc1_notes")"
 env CHANGIE_BIN="$changie_bin" \
   bash "$prepare_repository/scripts/prepare-changelog-release.sh" \
     0.28.0-rc.1 >/dev/null
 [[ "$(sha256sum "$prepare_repository/CHANGELOG.md")" == "$rc1_digest" ]] \
   || fail "repeated RC1 preparation changed CHANGELOG.md"
+[[ "$(sha256sum "$rc1_notes")" == "$notes_digest" ]] \
+  || fail "repeated preparation overwrote edited operator notes"
+preview_notes v0.28.0-rc.1 > "$rc1_extracted"
+grep -Fqx "$expected_compatible_line" "$rc1_extracted"
+grep -Fq '/blob/v0.28.0-rc.1/.changes/v0.28.0-rc.1.md' "$rc1_extracted"
+grep -Fq '/compare/v0.27.0...v0.28.0-rc.1' "$rc1_extracted"
+grep -Fq '/blob/v0.28.0-rc.1/docs/runbooks/upgrading-zinder.md' "$rc1_extracted"
+grep -Fqx '<summary><strong>Wallet sync (1)</strong></summary>' "$rc1_extracted"
+grep -Fqx '</details>' "$rc1_extracted"
+if grep -Eq 'Impact by role|Notable changes|WARNING' "$rc1_extracted"; then
+  fail "a routine patch acquired empty sections"
+fi
+expect_rejected "notes for another tag" preview_notes v0.28.0-rc.2
 
 # Prerelease mismatch between CHANGELOG.md / archive and retained fragments must fail.
 cp "$prepare_repository/CHANGELOG.md" "$temporary_directory/rc1-changelog.bak"
@@ -1299,6 +1336,60 @@ MARKDOWN
 cmp "$stable_expected" "$stable_extracted" \
   || fail "extracted v0.28.0 release notes did not match expected canonical-rebuild output"
 
+(
+  cd "$prepare_repository"
+  notes=.github/release-notes/v0.28.0.md
+  write_patch_notes v0.28.0
+  expect_rejected "rebuild with only restart advice" preview_notes
+  cat > "$notes" <<'MARKDOWN'
+The wallet index can catch up while other servers answer reads.
+
+> [!WARNING]
+> Build fresh stores before cutting over.
+
+## Impact by role
+
+| Setup | Replace and restart? | Summary |
+| --- | --- | --- |
+| RocksDB | No | Use a new directory. |
+
+## What you need to do
+
+### Change setup first
+
+1. Build the chain index, then the wallet index. Check readiness.
+
+**To roll back**, restore the old binary and matching stores together.
+
+## Notable changes
+
+- Readers can share a wallet index.
+
+## Changes by area
+
+### Storage & recovery
+
+- Use fresh stores. ([#33](https://github.com/ZcashFoundation/zinder/pull/33), [#32](https://github.com/ZcashFoundation/zinder/pull/32))
+- Keep a backup. ([#31](https://github.com/ZcashFoundation/zinder/pull/31), [#34](https://github.com/ZcashFoundation/zinder/pull/34))
+
+### Wallets
+
+- Sync resumes after a restart. ([#24](https://github.com/ZcashFoundation/zinder/pull/24))
+MARKDOWN
+  preview_notes v0.28.0 > "$stable_extracted"
+  grep -Fqx "$expected_canonical_line" "$stable_extracted"
+  grep -Fqx '<summary><strong>Storage &amp; recovery (2)</strong></summary>' "$stable_extracted"
+  [[ "$(grep -c '^<details>$' "$stable_extracted")" == 2 ]] || fail "missing area"
+  cp "$notes" "$temporary_directory/reviewed.md"
+  for change in '/WARNING/d' '/To roll back/d' '/Replace and restart/d' '/^1[.]/d' \
+    '/^| RocksDB/d' 's/| No |/|  |/' '/Keep a backup/d' 's/pull\/24/pull\/42/' 's/24/33/g' 's/24/42/g' \
+    '/^## What you need to do/d'; do
+    sed "$change" "$temporary_directory/reviewed.md" > "$notes"
+    expect_rejected "edited operator notes ($change)" preview_notes
+  done
+  cp "$temporary_directory/reviewed.md" "$notes"
+)
+
 stable_digest="$(sha256sum "$prepare_repository/CHANGELOG.md")"
 env CHANGIE_BIN="$changie_bin" \
   bash "$prepare_repository/scripts/prepare-changelog-release.sh" 0.28.0 >/dev/null
@@ -1314,10 +1405,12 @@ env CHANGIE_BIN="$changie_bin" \
   }
   prepare_notes() {
     CHANGIE_BIN="$changie_bin" bash scripts/prepare-changelog-release.sh "$1" >/dev/null
+    write_patch_notes "v$1"
     commit_fixture "prepare v$1"
   }
   validate_hotfix() {
-    run_validator pr "${1:-$hotfix_base}" "${2:-HEAD}" "$empty_body" "$prepare_repository"
+    run_validator pr "${1:-$hotfix_base}" "${2:-HEAD}" "$empty_body" "$prepare_repository" \
+      > "$temporary_directory/preview.md"
   }
   reject_amendment() {
     git add -A
@@ -1341,6 +1434,7 @@ YAML
   }
 
   commit_fixture "prepare v0.28.0"
+  git tag --no-sign v0.28.0
   hotfix_base="$(git rev-parse HEAD)"
   add_fix 0.28.1
   parent="$(git rev-parse HEAD)"
@@ -1354,6 +1448,20 @@ YAML
   CHANGIE_CONFIG_PATH="$pinned_date_cfg" prepare_notes 0.28.1
   prepared="$(git rev-parse HEAD)"
   validate_hotfix
+  preview_notes v0.28.1 > "$temporary_directory/release.md"
+  cmp "$temporary_directory/preview.md" "$temporary_directory/release.md"
+  run_validator pr "$hotfix_base" HEAD "$exact_no_note_body" "$prepare_repository" \
+    > "$temporary_directory/preview.md"
+  cmp "$temporary_directory/preview.md" "$temporary_directory/release.md"
+
+  git rm -q .github/release-notes/v0.28.1.md
+  git commit --amend -q --no-edit
+  expect_rejected "missing operator notes with waiver" \
+    run_validator pr "$hotfix_base" HEAD "$exact_no_note_body" "$prepare_repository"
+  expect_rejected "missing operator notes in a hotfix" validate_hotfix
+  git checkout -q --detach "$prepared"
+  touch .github/release-notes/v0.28.2.md
+  reject_amendment "extra operator notes"
 
   sed -i 's/Fix a wallet/Change a wallet/' .changes/v0.28.1.md
   reject_amendment "edited hotfix archive"
@@ -1385,7 +1493,7 @@ YAML
       changed-history) printf 'edit\n' >> .changes/v0.28.0.md ;;
     esac
     commit_fixture "$change"
-    git checkout "$prepared" -- CHANGELOG.md .changes/v0.28.1.md
+    git checkout "$prepared" -- CHANGELOG.md .changes/v0.28.1.md .github/release-notes/v0.28.1.md
     git rm -q --ignore-unmatch .changes/unreleased/fixed-hotfix.yaml
     commit_fixture "batch hotfix notes"
     if [[ "$change" == historical-script ]]; then

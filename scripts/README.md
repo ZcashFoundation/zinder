@@ -88,12 +88,13 @@ See [Publish the documentation](publishing-the-docs-site.md) for a local preview
 | [check-release-binary-archive.sh](check-release-binary-archive.sh) | Verifies release binary archive layout, checksums, and binary execution checks |
 | [check-release-image-evidence.sh](check-release-image-evidence.sh) | Validates container image manifest, digest, and admission evidence |
 | [check-release-sbom.sh](check-release-sbom.sh) | Validates generated SPDX/CycloneDX SBOM artifacts for releases |
-| [extract-release-notes.sh](extract-release-notes.sh) | Extracts section release notes for a tag from `CHANGELOG.md` |
+| [extract-release-notes.sh](extract-release-notes.sh) | Extracts a tag's full Changie section from `CHANGELOG.md` |
 | [find-github-release.sh](find-github-release.sh) | Looks up existing GitHub releases and asset metadata by tag |
 | [generate-release-sbom.sh](generate-release-sbom.sh) | Generates release SBOM artifacts for binaries and container images |
 | [install-release-gh.sh](install-release-gh.sh) | Installs pinned `gh` CLI tooling for release workflows |
 | [package-release-images.sh](package-release-images.sh) | Packages and manifests `ghcr.io/zcashfoundation/zinder` OCI release images |
-| [prepare-changelog-release.sh](prepare-changelog-release.sh) | Rolls pending `.changes/unreleased/*.yaml` fragments into `CHANGELOG.md` for a release |
+| [prepare-changelog-release.sh](prepare-changelog-release.sh) | Batches pending fragments and starts an editable draft of the operator notes |
+| [render-release-notes.py](render-release-notes.py) | Checks the [operator notes](../docs/runbooks/releasing.md#write-the-operator-notes) against the archive and renders the GitHub release |
 | [release-binary-platform.sh](release-binary-platform.sh) | Resolves release platform names, CPU baselines, and native library metadata for the archive scripts |
 | [release-binary-version.sh](release-binary-version.sh) | Requires a release binary's `--version` output to name the release version and full commit, for the archive and image checks |
 | [render-personal-compose.sh](render-personal-compose.sh) | Renders the release Compose asset with both images pinned by digest |

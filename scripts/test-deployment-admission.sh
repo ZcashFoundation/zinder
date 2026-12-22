@@ -110,6 +110,12 @@ sed 's|run: bash scripts/validate-deployment-admission.sh|run: scripts/validate-
 expect_rejected_because "non-executable topology validator" "invoke release topology validation with bash" \
   --release-workflow "$temporary_directory/no-topology-shell.yml"
 
+for pattern in 'scripts/render-release-notes.py' 'notes-file release-notes/release-notes.md'; do
+  grep -Fv "$pattern" "$repository_root/.github/workflows/release.yml" > "$temporary_directory/no-operator-notes.yml"
+  expect_rejected_because "release without $pattern" "render operator notes" \
+    --release-workflow "$temporary_directory/no-operator-notes.yml"
+done
+
 for pattern in '      - qualification' '      actions: read' 'scripts/check-release-qualification.py'; do
   grep -Fv "$pattern" "$repository_root/.github/workflows/release.yml" > "$temporary_directory/no-qualification.yml"
   expect_rejected_because "approval without $pattern" "approval must require successful CI and node checks" \

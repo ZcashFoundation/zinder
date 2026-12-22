@@ -77,7 +77,7 @@ jobs:
         if: github.event_name == 'pull_request' && !github.event.pull_request.draft
         uses: ./.github/actions/read-pr-declaration
 
-      - name: Require release note fragment or waiver
+      - name: Check release notes and preview any prepared release
         id: validate
         if: github.event_name == 'pull_request' && !github.event.pull_request.draft
         env:
@@ -90,7 +90,7 @@ jobs:
             exit 1
           fi
           scripts/validate-changelog.sh \
-            pr "$BASE_COMMIT" "$HEAD_COMMIT" "$PR_BODY_FILE"
+            pr "$BASE_COMMIT" "$HEAD_COMMIT" "$PR_BODY_FILE" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Select checks from the complete diff
         id: scope

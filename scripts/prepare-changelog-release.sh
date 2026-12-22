@@ -24,6 +24,12 @@ normalize_changelog_end() {
   done
 }
 
+prepare_notes() (
+  cd "$repository_root"
+  normalize_changelog_end
+  CHANGIE_BIN="$changie_bin" python3 scripts/render-release-notes.py --prepare "v$release_version"
+)
+
 stable_version="${release_version%%-*}"
 prerelease=false
 [[ "$release_version" == "$stable_version" ]] || prerelease=true
@@ -43,8 +49,7 @@ section_heading_pattern="^## \\[${escaped_release_version}\\] - [0-9]{4}-[0-9]{2
 section_count="$(grep -Ec -- "$section_heading_pattern" "$repository_root/CHANGELOG.md" || true)"
 
 if [[ "$section_count" -ne 0 ]]; then
-  normalize_changelog_end
-  CHANGIE_BIN="$changie_bin" bash "$validator" release "v${release_version}" "$repository_root"
+  prepare_notes
   echo "changelog v${release_version} is already prepared"
   exit 0
 fi
@@ -146,6 +151,5 @@ fi
 
   "$changie_bin" merge --include-unreleased '## [Unreleased]'
 )
-normalize_changelog_end
-CHANGIE_BIN="$changie_bin" bash "$validator" release "v${release_version}" "$repository_root"
+prepare_notes
 echo "prepared changelog v${release_version}"

@@ -143,7 +143,7 @@ def release_prep(repo, base, head, changes):
     for path, status in changes.items():
         if path in (*MANIFESTS, "Cargo.lock", "CHANGELOG.md") and status == "M":
             continue
-        if path == notes:
+        if path == notes or (path == f".github/release-notes/v{new}.md" and status == "A"):
             continue
         if status != "D" or not (
             re.fullmatch(r"\.changes/unreleased/[^/]+\.yaml", path)

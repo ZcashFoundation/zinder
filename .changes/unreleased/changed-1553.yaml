@@ -1,0 +1,7 @@
+kind: changed
+body: GitHub releases now explain when a restart is enough, which setups need changes, and how to roll back a migration or rebuild. Expand a section to see the related changes and pull requests.
+time: 2026-12-22T22:05:42.081361642Z
+custom:
+    Bump: patch
+    PR: "1553"
+    Upgrade: compatible
