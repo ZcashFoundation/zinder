@@ -27,6 +27,17 @@ A wallet can check a [historical tree state](../architecture/wallet-data-plane.m
 
 Choose a preset that serves [`ChainIndex`](../reference/configuration.md#deployment-profiles). Changing either storage setting requires a rebuild.
 
+## Choose a release
+
+For a new server, use [v1.0.0-beta.0](https://github.com/ZcashFoundation/zinder/releases/tag/v1.0.0-beta.0). This handbook describes that version. It is a pre-release, so GitHub still marks v0.44.0 as the latest release.
+
+Avoid starting a new server on v0.44.0:
+
+- You can't upgrade its index to 1.0. Moving later means building the index again.
+- Its personal Compose file starts Zebra 7.3.0, which can't follow Mainnet past block 3,676,768.
+
+If you already run a 0.x release, [plan the upgrade](upgrading-zinder.md) before you change versions.
+
 ## Check your node
 
 To build the index from the first block, use an archive node on the same network as Zinder. For Zakura, build without fast sync so the node can supply the commitment trees from before the last checkpoint.
