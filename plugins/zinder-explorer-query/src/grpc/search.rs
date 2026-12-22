@@ -37,7 +37,9 @@ use zinder_proto::v1::explorer::{
     UnifiedAddressReceiver, UnifiedAddressReceiverKind, ViewingKeyMatch, search_candidate,
     unified_address_receiver,
 };
-use zinder_proto::wire::{post_quantum_lock_message, upgrade_not_decodable_refusal};
+use zinder_proto::wire::{
+    TransactionAbsence, post_quantum_lock_message, upgrade_not_decodable_refusal,
+};
 use zinder_runtime::AuthenticatedChannel;
 
 use super::chain_epoch::resolve_chain_epoch;
@@ -198,10 +200,12 @@ async fn probe_hash_candidate(
     }
     let transaction_match = match resolve_transaction_by_hash(chain_client, rpc_hex.clone()).await {
         Ok(transaction_match) => transaction_match,
-        // A hash that names a block names no transaction, so the refusal of
-        // the mempool fallback while the canonical writer holds hides nothing.
+        // A hash that names a block names no transaction, so a lookup that
+        // cannot rule one out hides nothing.
         Err(refusal)
-            if !candidates.is_empty() && upgrade_not_decodable_refusal(&refusal).is_some() =>
+            if !candidates.is_empty()
+                && (refusal.code() == tonic::Code::NotFound
+                    || upgrade_not_decodable_refusal(&refusal).is_some()) =>
         {
             None
         }
@@ -260,7 +264,7 @@ async fn resolve_transaction_by_hash(
             .location
             .and_then(|location| location.location)
             .and_then(|location| build_transaction_match(rpc_hex, location))),
-        Err(status) if status.code() == tonic::Code::NotFound => Ok(None),
+        Err(status) if matches!(TransactionAbsence::from_status(&status), Ok(Some(_))) => Ok(None),
         Err(status) => Err(status),
     }
 }
