@@ -4,3 +4,4 @@ time: 2026-12-22T16:48:00Z
 custom:
     Bump: patch
     Upgrade: compatible
+    PR: "1543"
