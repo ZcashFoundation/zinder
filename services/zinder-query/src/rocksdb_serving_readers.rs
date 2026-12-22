@@ -203,7 +203,7 @@ impl RocksDbCanonicalReader {
         request: EncodedCompactBlockRangeRequest,
     ) -> Option<Result<EncodedCompactBlockRange, StorageReadError>> {
         self.secondary
-            .try_read_cached_encoded_compact_block_range(request)
+            .try_read_encoded_compact_block_range_without_waiting(request)
             .map(|outcome| outcome.map_err(canonical_read_error))
     }
 }

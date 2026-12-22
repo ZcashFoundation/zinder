@@ -224,8 +224,14 @@ listener's address source.
   off the async runtime. A method answers one serving question, so a request
   that needs several lookups makes one read. Light-wallet mode, whose
   generation lifecycle is `RocksDB` code, reads its range chunks through
-  `CanonicalReader`, driving each read with `read_on_blocking_thread` on the
-  blocking thread that holds the generation.
+  `CanonicalReader`, driving blocking reads with `read_on_blocking_thread` on
+  the blocking thread that holds the generation. For settled, resident
+  `GetBlockRange` chunks (and cached live-tail ranges, including ranges
+  crossing the sealed tip), both light-wallet and wallet modes may serve reads
+  inline on the async worker via non-waiting `preadv2(RWF_NOWAIT)` reads and
+  fall back to blocking storage work on cold, unsupported, or error outcomes.
+  Inline hits skip `zinder_query_request_*` metrics (matching live-tail inline
+  hits), while listener RPC metrics still count them.
   [Storage backend](storage-backend.md#read-interfaces) describes them and
   their error vocabulary.
 - Library crates expose per-boundary `thiserror` enums. Public domain crates

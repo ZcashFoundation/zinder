@@ -158,8 +158,9 @@ pub(crate) enum RequestedBlock {
 /// The canonical reads the block methods make, as one serving mode answers
 /// them.
 ///
-/// Each read fails with the status its request fails with. A read that
-/// touches storage keeps that work off the async runtime.
+/// Each read fails with the status its request fails with. Reads that wait on
+/// storage keep that work off the async runtime; non-waiting resident
+/// compact-block range reads may run inline and fall back on a miss.
 pub(crate) trait CompactBlockReads: Clone + Send + Sync + 'static {
     /// One captured chain view, which every read of one request answers at.
     type View: Send + Sync + 'static;
@@ -266,9 +267,10 @@ pub(crate) trait CompactBlockReads: Clone + Send + Sync + 'static {
         std::future::ready(Ok(None))
     }
 
-    /// Synchronously serves `request` from an in-memory live-tail frame cache
-    /// when available, returning `None` on any miss or when blocking I/O is
-    /// required.
+    /// Synchronously serves `request` without waiting on storage I/O from
+    /// already-open resident segment pages and the in-memory live-tail frame
+    /// cache when available, returning `None` on any miss, non-resident page,
+    /// or when blocking I/O is required.
     fn try_read_cached_encoded_compact_block_chunk(
         &self,
         _view: Option<&Self::View>,

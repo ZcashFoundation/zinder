@@ -491,13 +491,15 @@ pub trait WalletQueryApi: Send + Sync + 'static {
             .map(CompactBlockRangeRead::Read)
     }
 
-    /// Synchronously serves `request` from an in-memory live-tail frame cache
-    /// without blocking I/O when the entire bounded chunk hits the cache.
+    /// Synchronously serves `request` without waiting on storage I/O from
+    /// already-open resident segment pages and the in-memory live-tail frame
+    /// cache, including ranges crossing the sealed tip.
     ///
     /// When `at_epoch_id` is `Some(id)`, the read answers only if that epoch
     /// is currently served without pinning it. Returns `None` on any miss,
-    /// when the range exceeds the served epoch's visible tip, or when the
-    /// implementation has no synchronous in-memory cache.
+    /// non-resident page, error, range exceeding the served epoch's visible
+    /// tip, or when the implementation has no synchronous non-waiting read
+    /// path.
     fn try_read_cached_encoded_compact_block_range(
         &self,
         _request: EncodedCompactBlockRangeRequest,

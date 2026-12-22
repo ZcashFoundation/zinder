@@ -1,0 +1,6 @@
+kind: changed
+body: Route inline `GetBlockRange` reads in `zinder-query` and `zinder-lightwalletd` through `try_read_encoded_compact_block_range_without_waiting` so settled, resident segment chunks and ranges crossing the sealed tip serve without waiting on the blocking pool, falling back to blocking reads on cold, unsupported, or error outcomes. PostgreSQL readers continue to use the async path. Inline hits skip `zinder_query_request_*` metrics, matching live-tail inline hits, while listener RPC metrics still count them. Remove the superseded `try_read_cached_encoded_compact_block_range` method from `zinder-store`.
+time: 2026-12-22T16:25:00Z
+custom:
+    Bump: minor
+    Upgrade: compatible
