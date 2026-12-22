@@ -1,0 +1,7 @@
+kind: fixed
+body: '`zinder` now raises its soft open-file limit to 65,536 at startup, or to the hard limit when that is lower. `zinder serve` no longer stops with `Too many open files` on Mainnet when it starts from a shell with a soft limit of 1,024 and a higher hard limit. If the limit is still below 10,240, roles that use a RocksDB store on Mainnet or Testnet log a warning that states the current limit and the limit they can need.'
+time: 2026-12-22T10:34:22.293540976Z
+custom:
+    Bump: patch
+    PR: "1536"
+    Upgrade: compatible
