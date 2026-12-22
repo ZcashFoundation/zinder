@@ -7,12 +7,36 @@
 //! and HTTP `Range` fetches.
 
 use std::{
-    collections::VecDeque, fs::File, io, num::NonZeroU64, ops::Range, sync::Arc, time::Instant,
+    collections::VecDeque,
+    fs::File,
+    io,
+    num::NonZeroU64,
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
 };
 
 use bytes::Bytes;
 use parking_lot::Mutex;
 pub use zinder_segments::ByteRange;
+
+/// Maximum planned slab payload bytes verified synchronously on a non-waiting
+/// resident read when the reader must re-verify payload digests on every read.
+pub(crate) const MAX_RESIDENT_REVERIFY_PAYLOAD_BYTES: usize = 256 * 1024;
+
+/// Whether a positional segment read may wait on storage I/O or must only
+/// succeed from bytes already resident in memory or the page cache.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SegmentReadMode {
+    /// Perform normal blocking positional reads, latching rows on failure.
+    Waiting,
+    /// Attempt non-waiting resident reads only; return `None` instead of
+    /// waiting, opening files, or latching rows on any miss or error.
+    ResidentOnly,
+}
 
 type DiscardScanPages<S> = fn(&S, u64, NonZeroU64);
 
@@ -194,6 +218,18 @@ pub trait PositionalByteSource: Send + Sync {
     /// The hint never fails and never changes what a later read returns.
     /// Sources that cannot fetch ahead ignore it.
     fn prefetch(&self, _range: ByteRange) {}
+
+    /// Attempts to read `len` bytes starting at `offset` without waiting on
+    /// disk I/O or blocking locks.
+    ///
+    /// Returns `None` when the source cannot guarantee a non-waiting read, the
+    /// requested range is not resident, the read returns fewer than `len` bytes
+    /// (including zero bytes), or an underlying call fails. Callers must treat
+    /// `None` as "would wait" and fall back to a waiting read without marking
+    /// the target rows invalid.
+    fn try_read_resident_at(&self, _offset: u64, _len: usize) -> Option<Bytes> {
+        None
+    }
 }
 
 impl PositionalByteSource for File {
@@ -212,6 +248,81 @@ impl PositionalByteSource for File {
     fn prefetch(&self, range: ByteRange) {
         prefetch_file_range(self, range);
     }
+
+    fn try_read_resident_at(&self, offset: u64, len: usize) -> Option<Bytes> {
+        try_read_resident_file_at(self, offset, len, None)
+    }
+}
+
+type TryReadResident<S> = fn(&S, u64, usize, &AtomicBool) -> Option<Bytes>;
+
+fn try_read_resident_via_trait<S: PositionalByteSource>(
+    source: &S,
+    offset: u64,
+    len: usize,
+    _unsupported: &AtomicBool,
+) -> Option<Bytes> {
+    source.try_read_resident_at(offset, len)
+}
+
+#[cfg(target_os = "linux")]
+fn try_read_resident_file_at_cached(
+    file: &File,
+    offset: u64,
+    len: usize,
+    unsupported: &AtomicBool,
+) -> Option<Bytes> {
+    try_read_resident_file_at(file, offset, len, Some(unsupported))
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn try_read_resident_file_at_cached(
+    _file: &File,
+    _offset: u64,
+    _len: usize,
+    _unsupported: &AtomicBool,
+) -> Option<Bytes> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn try_read_resident_file_at(
+    file: &File,
+    offset: u64,
+    len: usize,
+    unsupported: Option<&AtomicBool>,
+) -> Option<Bytes> {
+    if len == 0 || unsupported.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return None;
+    }
+    let mut owned = vec![0_u8; len];
+    let mut bufs = [io::IoSliceMut::new(&mut owned)];
+    match rustix::io::retry_on_intr(|| {
+        rustix::io::preadv2(file, &mut bufs, offset, rustix::io::ReadWriteFlags::NOWAIT)
+    }) {
+        Ok(read) if read == len => Some(Bytes::from(owned)),
+        Ok(_) => None,
+        Err(errno) => {
+            if matches!(
+                errno,
+                rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS
+            ) && let Some(flag) = unsupported
+            {
+                flag.store(true, Ordering::Relaxed);
+            }
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn try_read_resident_file_at(
+    _file: &File,
+    _offset: u64,
+    _len: usize,
+    _unsupported: Option<&AtomicBool>,
+) -> Option<Bytes> {
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -234,6 +345,8 @@ pub(crate) struct SegmentSource<S> {
     source: S,
     scan_pages: Option<Box<TrackedScanPages<S>>>,
     metrics: Option<(metrics::Counter, metrics::Histogram)>,
+    try_read_resident: TryReadResident<S>,
+    nowait_unsupported: AtomicBool,
 }
 
 impl SegmentSource<File> {
@@ -245,19 +358,25 @@ impl SegmentSource<File> {
                 metrics::counter!("zinder_store_settled_segment_pread_bytes_total", "kind" => kind),
                 metrics::histogram!("zinder_store_settled_segment_pread_duration_seconds", "kind" => kind),
             )),
+            try_read_resident: try_read_resident_file_at_cached,
+            nowait_unsupported: AtomicBool::new(false),
         }
     }
 }
 
-impl<S> SegmentSource<S> {
+impl<S: PositionalByteSource> SegmentSource<S> {
     pub(crate) const fn unmeasured(source: S) -> Self {
         Self {
             source,
             scan_pages: None,
             metrics: None,
+            try_read_resident: try_read_resident_via_trait,
+            nowait_unsupported: AtomicBool::new(false),
         }
     }
+}
 
+impl<S> SegmentSource<S> {
     /// Releases consumed pages of a one-pass read under the constrained policy.
     ///
     /// Served range reads must not use it. Wallets reread their ranges, and
@@ -298,6 +417,22 @@ impl<S: PositionalByteSource> PositionalByteSource for SegmentSource<S> {
     fn prefetch(&self, range: ByteRange) {
         self.source.prefetch(range);
     }
+
+    fn try_read_resident_at(&self, offset: u64, len: usize) -> Option<Bytes> {
+        if len == 0 || self.nowait_unsupported.load(Ordering::Relaxed) {
+            return None;
+        }
+        let Some((bytes, duration)) = self.metrics.as_ref() else {
+            return (self.try_read_resident)(&self.source, offset, len, &self.nowait_unsupported);
+        };
+        let start = Instant::now();
+        let outcome = (self.try_read_resident)(&self.source, offset, len, &self.nowait_unsupported);
+        if outcome.is_some() {
+            duration.record(start.elapsed().as_secs_f64());
+            bytes.increment(len as u64);
+        }
+        outcome
+    }
 }
 
 impl PositionalByteSource for Bytes {
@@ -331,6 +466,18 @@ impl PositionalByteSource for Bytes {
             .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
         Ok(slice.to_vec())
     }
+
+    fn try_read_resident_at(&self, offset: u64, len: usize) -> Option<Bytes> {
+        if len == 0 {
+            return None;
+        }
+        let start = usize::try_from(offset).ok()?;
+        let end = start.checked_add(len)?;
+        if end > self.len() {
+            return None;
+        }
+        Some(self.slice(start..end))
+    }
 }
 
 impl<S: PositionalByteSource + ?Sized> PositionalByteSource for Arc<S> {
@@ -348,6 +495,10 @@ impl<S: PositionalByteSource + ?Sized> PositionalByteSource for Arc<S> {
 
     fn prefetch(&self, range: ByteRange) {
         (**self).prefetch(range);
+    }
+
+    fn try_read_resident_at(&self, offset: u64, len: usize) -> Option<Bytes> {
+        (**self).try_read_resident_at(offset, len)
     }
 }
 
@@ -505,5 +656,109 @@ mod tests {
             Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof
         ));
         Ok(())
+    }
+
+    #[test]
+    fn try_read_resident_at_handles_bytes_file_and_default_impl() -> TestOutcome {
+        struct DefaultOnlySource;
+        impl PositionalByteSource for DefaultOnlySource {
+            fn total_len(&self) -> std::io::Result<u64> {
+                Ok(0)
+            }
+            fn read_exact_at(&self, _offset: u64, _buf: &mut [u8]) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::UnexpectedEof.into())
+            }
+        }
+        assert_eq!(DefaultOnlySource.try_read_resident_at(0, 4), None);
+
+        let payload = b"zinder-resident-bytes";
+        let bytes_source = Bytes::from_static(payload);
+        assert_eq!(
+            bytes_source.try_read_resident_at(7, 8).as_deref(),
+            Some(&b"resident"[..])
+        );
+        assert_eq!(bytes_source.try_read_resident_at(0, 0), None);
+        assert_eq!(
+            bytes_source.try_read_resident_at(u64::try_from(payload.len())?, 1),
+            None
+        );
+
+        let dir = TempDir::new()?;
+        let path = dir.path().join("resident.bin");
+        fs::write(&path, payload)?;
+        let file = fs::File::open(&path)?;
+        assert_eq!(file.try_read_resident_at(0, 0), None);
+        assert_eq!(
+            file.try_read_resident_at(u64::try_from(payload.len())?, 4),
+            None
+        );
+        #[cfg(target_os = "linux")]
+        {
+            // On tmpfs (EOPNOTSUPP) preadv2(NOWAIT) returns None; on ext4/xfs/etc.
+            // the freshly written page is resident and returns exact bytes.
+            if let Some(read) = file.try_read_resident_at(7, 8) {
+                assert_eq!(read.as_ref(), b"resident");
+            }
+            let shared_file = Arc::new(file);
+            if let Some(read) = shared_file.try_read_resident_at(0, 6) {
+                assert_eq!(read.as_ref(), b"zinder");
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(file.try_read_resident_at(0, 6), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn segment_source_caches_unsupported_nowait_after_first_probe() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use super::SegmentSource;
+
+        struct ProbeCounter {
+            probes: AtomicUsize,
+        }
+
+        impl PositionalByteSource for ProbeCounter {
+            fn total_len(&self) -> std::io::Result<u64> {
+                Ok(16)
+            }
+
+            fn read_exact_at(&self, _offset: u64, _buf: &mut [u8]) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::UnexpectedEof.into())
+            }
+        }
+
+        fn simulate_opnotsupp(
+            source: &ProbeCounter,
+            _offset: u64,
+            _len: usize,
+            unsupported: &AtomicBool,
+        ) -> Option<Bytes> {
+            source.probes.fetch_add(1, Ordering::Relaxed);
+            unsupported.store(true, Ordering::Relaxed);
+            None
+        }
+
+        let wrapped = SegmentSource {
+            source: ProbeCounter {
+                probes: AtomicUsize::new(0),
+            },
+            scan_pages: None,
+            metrics: None,
+            try_read_resident: simulate_opnotsupp,
+            nowait_unsupported: AtomicBool::new(false),
+        };
+        assert_eq!(wrapped.try_read_resident_at(0, 8), None);
+        assert_eq!(wrapped.source.probes.load(Ordering::Relaxed), 1);
+        assert_eq!(wrapped.try_read_resident_at(0, 8), None);
+        assert_eq!(wrapped.try_read_resident_at(8, 8), None);
+        assert_eq!(
+            wrapped.source.probes.load(Ordering::Relaxed),
+            1,
+            "subsequent resident reads must skip probing once unsupported is cached"
+        );
     }
 }

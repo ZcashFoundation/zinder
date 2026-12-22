@@ -17,11 +17,13 @@ use zinder_proto::compat::lightwalletd::{EncodedBlock, EncodedBlockBatcher, Enco
 
 use crate::{
     ArtifactFamily, HeightOrder,
+    positional_source::{MAX_RESIDENT_REVERIFY_PAYLOAD_BYTES, SegmentReadMode},
     settled_segment_metrics::{UnaryReadPhase, UnaryReadPhaseMetrics},
     settled_shielded_segment::{
-        BoundedShieldedRangePlan, SettledShieldedSegmentReader, ShieldedPlanExecution,
-        ShieldedProjectionSelection, ShieldedRangeByteBudget, ShieldedReadScratch,
-        project_shielded_block_wire_with_scratch, synthesize_empty_nullifier_payload,
+        BoundedShieldedRangePlan, SettledShieldedSegmentIndex, SettledShieldedSegmentReader,
+        ShieldedPlanExecution, ShieldedProjectionSelection, ShieldedRangeByteBudget,
+        ShieldedReadScratch, project_shielded_block_wire_with_scratch,
+        synthesize_empty_nullifier_payload,
     },
     settled_supplement_segment::{
         CompactBlockSpliceSelection, SettledSupplementSegmentReader, SupplementSplicePlan,
@@ -369,7 +371,7 @@ pub(super) fn try_read_cached_encoded_compact_block_range(
         return None;
     }
     let cache = store.serving_live_tail_cache()?;
-    let mut acc = RangeAccumulator::new(request);
+    let mut acc = RangeAccumulator::new(request, SegmentReadMode::Waiting);
     acc.live_tail_cache = Some(cache);
     let mut unread = request.range.start.value()..=request.range.end.value();
     let stopped = cache
@@ -394,6 +396,29 @@ pub(super) fn try_read_cached_encoded_compact_block_range(
     None
 }
 
+pub(super) fn try_read_encoded_compact_block_range_without_waiting(
+    store: &impl CanonicalServingRead,
+    request: EncodedCompactBlockRangeRequest,
+) -> Option<Result<EncodedCompactBlockRange, CanonicalStoreError>> {
+    if request.range.start > request.range.end {
+        return None;
+    }
+    if require_retained_compact_blocks(store, request.range).is_err() {
+        return None;
+    }
+    match read_encoded_range(
+        store.serving_context(),
+        request,
+        None,
+        store.serving_live_tail_cache(),
+        SegmentReadMode::ResidentOnly,
+    ) {
+        Ok(Some(range)) => Some(Ok(range)),
+        Ok(None) => None,
+        Err(error) => Some(Err(error)),
+    }
+}
+
 pub(super) fn encoded_compact_block_range_up_to(
     store: &impl CanonicalServingRead,
     request: EncodedCompactBlockRangeRequest,
@@ -409,6 +434,7 @@ pub(super) fn encoded_compact_block_range_up_to(
         request,
         cancel,
         store.serving_live_tail_cache(),
+        SegmentReadMode::Waiting,
     )
 }
 
@@ -417,22 +443,43 @@ fn read_encoded_range(
     request: EncodedCompactBlockRangeRequest,
     cancel: Option<&AtomicBool>,
     cache: Option<&LiveTailShieldedCache>,
+    mode: SegmentReadMode,
 ) -> Result<Option<EncodedCompactBlockRange>, CanonicalStoreError> {
     check_cancelled(cancel)?;
     if request.range.start > request.range.end {
         return Ok(None);
     }
+    if mode == SegmentReadMode::ResidentOnly
+        && (ctx.sealed_segments.is_none()
+            || (request.includes_any_transparent() && !request.selection.nullifiers_only))
+    {
+        return Ok(None);
+    }
 
-    let mut acc = RangeAccumulator::new(request);
+    let mut acc = RangeAccumulator::new(request, mode);
     if !request.includes_any_transparent() || request.selection.nullifiers_only {
         acc.live_tail_cache = cache;
     }
-    match request.order {
+    let completed = match request.order {
         HeightOrder::Ascending => stream_ascending(ctx, request, cancel, &mut acc)?,
         HeightOrder::Descending => stream_descending(ctx, request, cancel, &mut acc)?,
+    };
+    if !completed {
+        return Ok(None);
     }
     check_cancelled(cancel)?;
     Ok(acc.finish())
+}
+
+enum SegmentStepOutcome {
+    Completed,
+    BudgetStopped,
+    WouldWait,
+}
+
+enum LiveTailOutcome {
+    Done(bool),
+    WouldWait,
 }
 
 fn stream_ascending(
@@ -440,7 +487,7 @@ fn stream_ascending(
     request: EncodedCompactBlockRangeRequest,
     cancel: Option<&AtomicBool>,
     acc: &mut RangeAccumulator<'_>,
-) -> Result<(), CanonicalStoreError> {
+) -> Result<bool, CanonicalStoreError> {
     let sealed_tip = sealed_tip(ctx)?;
     let mut cursor = request.range.start;
     while cursor <= request.range.end && !acc.is_budget_spent() {
@@ -450,18 +497,20 @@ fn stream_ascending(
         {
             let seg_end = request.range.end.min(entry.end_block.height);
             let sub_range = BlockHeightRange::inclusive(cursor, seg_end);
-            let complete = read_settled_segment_step(
+            match read_settled_segment_step(
                 ctx,
                 &entry,
                 SegmentStepParams {
                     sub_range,
                     request,
                     cancel,
+                    mode: acc.mode,
                 },
                 acc,
-            )?;
-            if !complete {
-                break;
+            )? {
+                SegmentStepOutcome::Completed => {}
+                SegmentStepOutcome::BudgetStopped => break,
+                SegmentStepOutcome::WouldWait => return Ok(false),
             }
             let Some(next) = seg_end.next() else {
                 break;
@@ -474,11 +523,13 @@ fn stream_ascending(
                 return Err(missing_compact_block_row(cursor));
             }
             let live_span = BlockHeightRange::inclusive(cursor, request.range.end);
-            let _ = read_live_tail_span(ctx, live_span, request, cancel, acc)?;
-            break;
+            match read_live_tail_span(ctx, live_span, request, cancel, acc)? {
+                LiveTailOutcome::Done(_) => break,
+                LiveTailOutcome::WouldWait => return Ok(false),
+            }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn stream_descending(
@@ -486,16 +537,19 @@ fn stream_descending(
     request: EncodedCompactBlockRangeRequest,
     cancel: Option<&AtomicBool>,
     acc: &mut RangeAccumulator<'_>,
-) -> Result<(), CanonicalStoreError> {
+) -> Result<bool, CanonicalStoreError> {
     let sealed_tip = sealed_tip(ctx)?;
     let mut cursor = Some(request.range.end);
     if let Some(live_start) = descending_live_tail_start(request.range, sealed_tip)
         && let Some(high) = cursor
     {
         let live_span = BlockHeightRange::inclusive(live_start, high);
-        let complete = read_live_tail_span(ctx, live_span, request, cancel, acc)?;
+        let complete = match read_live_tail_span(ctx, live_span, request, cancel, acc)? {
+            LiveTailOutcome::Done(complete) => complete,
+            LiveTailOutcome::WouldWait => return Ok(false),
+        };
         if !complete || acc.is_budget_spent() {
-            return Ok(());
+            return Ok(true);
         }
         cursor = prev_height_in_range(live_start, request.range.start);
     }
@@ -510,22 +564,24 @@ fn stream_descending(
         };
         let sub_start = request.range.start.max(entry.start_height);
         let sub_range = BlockHeightRange::inclusive(sub_start, high);
-        let complete = read_settled_segment_step(
+        match read_settled_segment_step(
             ctx,
             &entry,
             SegmentStepParams {
                 sub_range,
                 request,
                 cancel,
+                mode: acc.mode,
             },
             acc,
-        )?;
-        if !complete {
-            break;
+        )? {
+            SegmentStepOutcome::Completed => {}
+            SegmentStepOutcome::BudgetStopped => break,
+            SegmentStepOutcome::WouldWait => return Ok(false),
         }
         cursor = prev_height_in_range(sub_start, request.range.start);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Last block the sealed segments cover, read once per range.
@@ -565,6 +621,48 @@ struct SegmentStepParams<'a> {
     sub_range: BlockHeightRange,
     request: EncodedCompactBlockRangeRequest,
     cancel: Option<&'a AtomicBool>,
+    mode: SegmentReadMode,
+}
+
+fn resolve_shielded_reader(
+    ctx: SegmentStoreContext<'_>,
+    entry: &SettledSegmentIndexEntry,
+    mode: SegmentReadMode,
+) -> Result<Option<Arc<SettledShieldedSegmentReader>>, CanonicalStoreError> {
+    match mode {
+        SegmentReadMode::Waiting => open_shielded_segment_reader(ctx, entry).map(Some),
+        SegmentReadMode::ResidentOnly => Ok(ctx
+            .segment_cache
+            .and_then(|cache| cache.get_resident_shielded(entry))),
+    }
+}
+
+fn verify_step_first_link(
+    reader: &SettledShieldedSegmentReader,
+    bounded: &BoundedShieldedRangePlan,
+    params: SegmentStepParams<'_>,
+    prev: EncodedCompactBlockLink,
+) -> Result<bool, CanonicalStoreError> {
+    let first_height = match params.request.order {
+        HeightOrder::Ascending => bounded.lowest_height,
+        HeightOrder::Descending => bounded.highest_height,
+    };
+    let first_pair = match reader
+        .index()
+        .cached_endpoint_link(first_height)
+        .map_err(map_shielded_read_error)?
+    {
+        Some(pair) => pair,
+        None => match reader
+            .block_link_at_with_mode(first_height, params.mode)
+            .map_err(map_shielded_read_error)?
+        {
+            Some(pair) => pair,
+            None => return Ok(false),
+        },
+    };
+    verify_step_linkage(params.request.order, prev, link_from_pair(first_pair))?;
+    Ok(true)
 }
 
 fn read_settled_segment_step(
@@ -572,8 +670,10 @@ fn read_settled_segment_step(
     entry: &SettledSegmentIndexEntry,
     params: SegmentStepParams<'_>,
     acc: &mut RangeAccumulator<'_>,
-) -> Result<bool, CanonicalStoreError> {
-    let reader = open_shielded_segment_reader(ctx, entry)?;
+) -> Result<SegmentStepOutcome, CanonicalStoreError> {
+    let Some(reader) = resolve_shielded_reader(ctx, entry, params.mode)? else {
+        return Ok(SegmentStepOutcome::WouldWait);
+    };
     let budget = ShieldedRangeByteBudget {
         max_bytes: acc.remaining_output_bytes(),
         allow_oversized_first: acc.block_count == 0,
@@ -589,40 +689,45 @@ fn read_settled_segment_step(
         )
         .map_err(map_shielded_read_error)?
     else {
-        return Ok(false);
+        return Ok(SegmentStepOutcome::BudgetStopped);
     };
-    if let Some(prev) = acc.last_link {
-        let first_height = match params.request.order {
-            HeightOrder::Ascending => bounded.lowest_height,
-            HeightOrder::Descending => bounded.highest_height,
-        };
-        let first_pair = match reader
-            .index()
-            .cached_endpoint_link(first_height)
-            .map_err(map_shielded_read_error)?
-        {
-            Some(pair) => pair,
-            None => reader
-                .block_link_at(first_height)
-                .map_err(map_shielded_read_error)?,
-        };
-        verify_step_linkage(params.request.order, prev, link_from_pair(first_pair))?;
+    if params.mode == SegmentReadMode::ResidentOnly
+        && !reader.kernel_verified()
+        && !acc.try_charge_resident_reverify(&bounded.plan)
+    {
+        return Ok(SegmentStepOutcome::WouldWait);
     }
-    let sup_plan =
-        if params.request.includes_any_transparent() && !params.request.selection.nullifiers_only {
-            open_needed_supplement_for_span(
-                ctx,
-                entry,
-                &bounded,
-                params.request.range_splice_selection(),
-            )?
-        } else {
-            None
-        };
-    let (low_link, high_link) = if let Some(resolved_sup) = sup_plan {
-        emit_settled_spliced_step(&reader, &resolved_sup, &bounded, params, acc)?
+    if let Some(prev) = acc.last_link
+        && !verify_step_first_link(&reader, &bounded, params, prev)?
+    {
+        return Ok(SegmentStepOutcome::WouldWait);
+    }
+    let sup_plan = if params.mode == SegmentReadMode::Waiting
+        && params.request.includes_any_transparent()
+        && !params.request.selection.nullifiers_only
+    {
+        open_needed_supplement_for_span(
+            ctx,
+            entry,
+            &bounded,
+            params.request.range_splice_selection(),
+        )?
+    } else {
+        None
+    };
+    let links = if let Some(resolved_sup) = sup_plan {
+        Some(emit_settled_spliced_step(
+            &reader,
+            &resolved_sup,
+            &bounded,
+            params,
+            acc,
+        )?)
     } else {
         emit_settled_shielded_step(&reader, &bounded, params, acc)?
+    };
+    let Some((low_link, high_link)) = links else {
+        return Ok(SegmentStepOutcome::WouldWait);
     };
     let (step_first, step_last) = match params.request.order {
         HeightOrder::Ascending => (low_link, high_link),
@@ -638,7 +743,11 @@ fn read_settled_segment_step(
         HeightOrder::Ascending => bounded.highest_height == params.sub_range.end,
         HeightOrder::Descending => bounded.lowest_height == params.sub_range.start,
     };
-    Ok(completed_sub_range)
+    Ok(if completed_sub_range {
+        SegmentStepOutcome::Completed
+    } else {
+        SegmentStepOutcome::BudgetStopped
+    })
 }
 
 struct ResolvedSupplementSplice {
@@ -669,34 +778,43 @@ fn emit_settled_shielded_step(
     bounded: &BoundedShieldedRangePlan,
     params: SegmentStepParams<'_>,
     acc: &mut RangeAccumulator<'_>,
-) -> Result<(EncodedCompactBlockLink, EncodedCompactBlockLink), CanonicalStoreError> {
+) -> Result<Option<(EncodedCompactBlockLink, EncodedCompactBlockLink)>, CanonicalStoreError> {
     let execution = ShieldedPlanExecution {
         order: params.request.order,
         selection: params.request.selection,
         cancel: params.cancel,
     };
-    let (low, high) = match &mut acc.output {
+    let links = match &mut acc.output {
         AccumulatorOutput::Blocks(out) => {
-            let (blocks, links) = reader
-                .read_bounded_projected_blocks_for_plan_with_links(
+            let Some((blocks, links)) = reader
+                .read_bounded_projected_blocks_for_plan_with_links_mode(
                     bounded,
-                    execution,
+                    (execution, params.mode),
                     &mut acc.scratch,
                 )
-                .map_err(map_shielded_read_error)?;
+                .map_err(map_shielded_read_error)?
+            else {
+                return Ok(None);
+            };
             out.extend(blocks);
             links
         }
-        AccumulatorOutput::Batcher(batcher) => reader
-            .append_bounded_projected_frames_for_plan_with_links(
-                bounded,
-                execution,
-                &mut acc.scratch,
-                batcher,
-            )
-            .map_err(map_shielded_read_error)?,
+        AccumulatorOutput::Batcher(batcher) => {
+            let Some(links) = reader
+                .append_bounded_projected_frames_for_plan_with_links_mode(
+                    bounded,
+                    (execution, params.mode),
+                    &mut acc.scratch,
+                    batcher,
+                )
+                .map_err(map_shielded_read_error)?
+            else {
+                return Ok(None);
+            };
+            links
+        }
     };
-    Ok((link_from_pair(low), link_from_pair(high)))
+    Ok(Some((link_from_pair(links.0), link_from_pair(links.1))))
 }
 
 fn emit_settled_spliced_step(
@@ -785,14 +903,17 @@ fn read_live_tail_span(
     request: EncodedCompactBlockRangeRequest,
     cancel: Option<&AtomicBool>,
     acc: &mut RangeAccumulator<'_>,
-) -> Result<bool, CanonicalStoreError> {
+) -> Result<LiveTailOutcome, CanonicalStoreError> {
     let mut unread = span.start.value()..=span.end.value();
     let splice_transparent =
         request.includes_any_transparent() && !request.selection.nullifiers_only;
     while !acc.is_budget_spent() {
         check_cancelled(cancel)?;
         if let Some(done) = drain_cached_live_tail_prefix(&mut unread, request, cancel, acc)? {
-            return Ok(done);
+            return Ok(LiveTailOutcome::Done(done));
+        }
+        if acc.mode == SegmentReadMode::ResidentOnly {
+            return Ok(LiveTailOutcome::WouldWait);
         }
         let next_batch_len = acc.next_live_tail_batch_len();
         let heights = std::iter::from_fn(|| {
@@ -805,7 +926,7 @@ fn read_live_tail_span(
         .take(next_batch_len)
         .collect::<Vec<_>>();
         if heights.is_empty() {
-            return Ok(true);
+            return Ok(LiveTailOutcome::Done(true));
         }
         let cached = acc
             .live_tail_cache
@@ -856,11 +977,11 @@ fn read_live_tail_span(
                 )?
             };
             if !appended {
-                return Ok(false);
+                return Ok(LiveTailOutcome::Done(false));
             }
         }
     }
-    Ok(false)
+    Ok(LiveTailOutcome::Done(false))
 }
 
 fn append_live_tail_raw_row(
@@ -1113,6 +1234,7 @@ enum AccumulatorOutput {
 
 struct RangeAccumulator<'a> {
     live_tail_cache: Option<&'a LiveTailShieldedCache>,
+    mode: SegmentReadMode,
     order: HeightOrder,
     max_bytes: usize,
     max_live_read_bytes: usize,
@@ -1123,6 +1245,7 @@ struct RangeAccumulator<'a> {
     first_link: Option<EncodedCompactBlockLink>,
     last_link: Option<EncodedCompactBlockLink>,
     block_count: usize,
+    resident_reverify_bytes: usize,
     output: AccumulatorOutput,
     scratch: ShieldedReadScratch,
     wire_scratch: Vec<u8>,
@@ -1130,7 +1253,7 @@ struct RangeAccumulator<'a> {
 }
 
 impl RangeAccumulator<'_> {
-    fn new(request: EncodedCompactBlockRangeRequest) -> Self {
+    fn new(request: EncodedCompactBlockRangeRequest, mode: SegmentReadMode) -> Self {
         let output = match request.output {
             EncodedCompactBlockOutput::Blocks => AccumulatorOutput::Blocks(Vec::new()),
             EncodedCompactBlockOutput::BatchedFrames { opening_frame } => {
@@ -1139,6 +1262,7 @@ impl RangeAccumulator<'_> {
         };
         Self {
             live_tail_cache: None,
+            mode,
             order: request.order,
             max_bytes: request.max_bytes,
             max_live_read_bytes: request
@@ -1151,11 +1275,29 @@ impl RangeAccumulator<'_> {
             first_link: None,
             last_link: None,
             block_count: 0,
+            resident_reverify_bytes: 0,
             output,
             scratch: ShieldedReadScratch::default(),
             wire_scratch: Vec::new(),
             tx_scratch: Vec::new(),
         }
+    }
+
+    fn try_charge_resident_reverify(
+        &mut self,
+        plan: &crate::settled_shielded_segment::ShieldedRangePlan,
+    ) -> bool {
+        let Some(added) = SettledShieldedSegmentIndex::planned_payload_bytes(plan) else {
+            return false;
+        };
+        let Some(total) = self.resident_reverify_bytes.checked_add(added) else {
+            return false;
+        };
+        if total > MAX_RESIDENT_REVERIFY_PAYLOAD_BYTES {
+            return false;
+        }
+        self.resident_reverify_bytes = total;
+        true
     }
 
     const fn remaining_output_bytes(&self) -> usize {
@@ -1369,7 +1511,7 @@ mod tests {
         request: EncodedCompactBlockRangeRequest,
         cancel: Option<&AtomicBool>,
     ) -> Result<Option<EncodedCompactBlockRange>, CanonicalStoreError> {
-        read_encoded_range(ctx, request, cancel, None)
+        read_encoded_range(ctx, request, cancel, None, SegmentReadMode::Waiting)
     }
 
     fn hash_with_tag(tag: u32) -> BlockHash {
@@ -1685,7 +1827,7 @@ mod tests {
             max_bytes: tip_bytes + 1,
             ..request
         };
-        let mut acc = RangeAccumulator::new(bounded);
+        let mut acc = RangeAccumulator::new(bounded, SegmentReadMode::Waiting);
         // Isolate the output limit from the cost of reading the full live rows.
         acc.max_live_read_bytes = usize::MAX;
         stream_descending(ctx, bounded, None, &mut acc)?;
@@ -2538,7 +2680,7 @@ mod tests {
             max_bytes: 16 * 1024,
             enforce_wire_fee_limit: true,
         };
-        let mut live_acc = RangeAccumulator::new(transparent_req);
+        let mut live_acc = RangeAccumulator::new(transparent_req, SegmentReadMode::Waiting);
         live_acc.record_live_tail_row(link1, 80, 16 * 1024);
         assert_eq!(live_acc.remaining_live_read_bytes(), 48 * 1024);
         assert_eq!(live_acc.largest_live_row_bytes, 16 * 1024);
@@ -2548,11 +2690,11 @@ mod tests {
             max_bytes: 64 * 1024,
             ..transparent_req
         };
-        let mut shielded_acc = RangeAccumulator::new(shielded_req);
+        let mut shielded_acc = RangeAccumulator::new(shielded_req, SegmentReadMode::Waiting);
         shielded_acc.record_live_tail_row(link1, 40 * 1024, 41 * 1024);
         assert_eq!(shielded_acc.next_live_tail_batch_len(), 1);
 
-        let mut settled_acc = RangeAccumulator::new(shielded_req);
+        let mut settled_acc = RangeAccumulator::new(shielded_req, SegmentReadMode::Waiting);
         settled_acc.record_settled_span(link1, link1, 4, 1_024);
         assert_eq!(settled_acc.largest_live_row_bytes, 0);
         assert_eq!(settled_acc.next_live_tail_batch_len(), 16);
@@ -3545,7 +3687,7 @@ mod tests {
         };
 
         // Warm-up pass admits all 1,000 x ~8 KiB blocks into the 24 MiB cache.
-        let warm = read_encoded_range(ctx, request, None, Some(&cache))?
+        let warm = read_encoded_range(ctx, request, None, Some(&cache), SegmentReadMode::Waiting)?
             .ok_or("expected warm live-tail range")?;
         assert_eq!(warm.block_count, usize::try_from(BLOCK_COUNT)?);
         assert_eq!(cache.cached_heights().len(), usize::try_from(BLOCK_COUNT)?);
@@ -3560,8 +3702,9 @@ mod tests {
         }
         drop(live_cf);
 
-        let served = read_encoded_range(ctx, request, None, Some(&cache))?
-            .ok_or("expected cache-hit live-tail range with zero MultiGet fallbacks")?;
+        let served =
+            read_encoded_range(ctx, request, None, Some(&cache), SegmentReadMode::Waiting)?
+                .ok_or("expected cache-hit live-tail range with zero MultiGet fallbacks")?;
         assert_eq!(served.block_count, usize::try_from(BLOCK_COUNT)?);
         assert_eq!(served.covered, request.range);
         Ok(())
@@ -3597,5 +3740,234 @@ mod tests {
         );
         assert!(sup_reader.chunk_is_unvalidated_at(BlockHeight::new(1))?);
         Ok(())
+    }
+
+    fn payload_bytes(range: &EncodedCompactBlockRange) -> Vec<u8> {
+        let mut out = Vec::new();
+        match &range.payload {
+            EncodedCompactBlockPayload::Blocks(blocks) => {
+                for block in blocks {
+                    out.extend_from_slice(&block.payload());
+                }
+            }
+            EncodedCompactBlockPayload::BatchedFrames(frames) => {
+                for frame in frames {
+                    out.extend_from_slice(frame.as_bytes());
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn resident_only_range_refuses_cold_segment_transparent_and_missing_sealed_segments()
+    -> TestOutcome {
+        use crate::canonical_store::settled_segments::cache::SettledSegmentReaderCache;
+
+        let dir = TempDir::new()?;
+        let (db, _artifacts, entry) = seed_spliced_settled_and_live_store(dir.path(), None)?;
+        let cache = SettledSegmentReaderCache::with_default_capacity(dir.path(), false)?;
+        let ctx = SegmentStoreContext {
+            db: &db,
+            segment_cache: Some(&cache),
+            sealed_segments: Some(std::slice::from_ref(&entry)),
+            sealed_raw_block_segments: None,
+        };
+        let shielded_request = EncodedCompactBlockRangeRequest {
+            range: BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(10)),
+            order: HeightOrder::Ascending,
+            selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
+            include_transparent: false,
+            include_pq_transparent: false,
+            output: EncodedCompactBlockOutput::Blocks,
+            max_bytes: 1024 * 1024,
+            enforce_wire_fee_limit: true,
+        };
+
+        // Cold segment cache must return None and open zero files.
+        assert!(
+            read_encoded_range(
+                ctx,
+                shielded_request,
+                None,
+                None,
+                SegmentReadMode::ResidentOnly
+            )?
+            .is_none()
+        );
+        assert_eq!(cache.open_count(SettledSegmentKind::Shielded), 0);
+        assert_eq!(cache.open_count(SettledSegmentKind::Supplement), 0);
+
+        // Warm the shielded reader so remaining checks isolate the other gates.
+        let _ = cache.get_or_open_shielded(&entry)?;
+
+        // Missing sealed_segments returns None.
+        let ctx_no_sealed = SegmentStoreContext {
+            sealed_segments: None,
+            ..ctx
+        };
+        assert!(
+            read_encoded_range(
+                ctx_no_sealed,
+                shielded_request,
+                None,
+                None,
+                SegmentReadMode::ResidentOnly,
+            )?
+            .is_none()
+        );
+
+        // Transparent/supplement selections return None.
+        let transparent_request = EncodedCompactBlockRangeRequest {
+            include_transparent: true,
+            ..shielded_request
+        };
+        assert!(
+            read_encoded_range(
+                ctx,
+                transparent_request,
+                None,
+                None,
+                SegmentReadMode::ResidentOnly,
+            )?
+            .is_none()
+        );
+        Ok(())
+    }
+
+    fn assert_resident_matches_waiting(
+        ctx: SegmentStoreContext<'_>,
+        live_cache: &LiveTailShieldedCache,
+        base_request: EncodedCompactBlockRangeRequest,
+    ) -> TestOutcome {
+        let cases = [
+            (
+                HeightOrder::Ascending,
+                EncodedCompactBlockOutput::Blocks,
+                1024 * 1024,
+            ),
+            (
+                HeightOrder::Descending,
+                EncodedCompactBlockOutput::Blocks,
+                1024 * 1024,
+            ),
+            (
+                HeightOrder::Ascending,
+                EncodedCompactBlockOutput::BatchedFrames {
+                    opening_frame: true,
+                },
+                1_500,
+            ),
+            (
+                HeightOrder::Descending,
+                EncodedCompactBlockOutput::BatchedFrames {
+                    opening_frame: false,
+                },
+                1_500,
+            ),
+        ];
+        for (order, output, max_bytes) in cases {
+            let req = EncodedCompactBlockRangeRequest {
+                order,
+                output,
+                max_bytes,
+                ..base_request
+            };
+            let expected =
+                read_encoded_range(ctx, req, None, Some(live_cache), SegmentReadMode::Waiting)?
+                    .ok_or("expected waiting range")?;
+            let actual = read_encoded_range(
+                ctx,
+                req,
+                None,
+                Some(live_cache),
+                SegmentReadMode::ResidentOnly,
+            )?
+            .ok_or("expected resident range")?;
+            assert_eq!(actual.covered, expected.covered);
+            assert_eq!(actual.block_count, expected.block_count);
+            assert_eq!(actual.first_link, expected.first_link);
+            assert_eq!(actual.last_link, expected.last_link);
+            assert_eq!(payload_bytes(&actual), payload_bytes(&expected));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resident_only_range_matches_blocking_across_orders_budgets_and_sealed_tip() -> TestOutcome {
+        use crate::canonical_store::{
+            live_tail_cache::LiveTailCacheBounds,
+            settled_segments::cache::SettledSegmentReaderCache,
+        };
+
+        let dir = TempDir::new()?;
+        let (db, artifacts, entry) = seed_spliced_settled_and_live_store(dir.path(), None)?;
+        let tip_height = artifacts.last().ok_or("expected fixture blocks")?.height();
+        let cache = SettledSegmentReaderCache::with_default_capacity(dir.path(), false)?;
+        let live_cache = LiveTailShieldedCache::new(LiveTailCacheBounds {
+            sealed: Some(entry.end_block.height),
+            settled: entry.end_block.height,
+            visible: tip_height,
+        });
+        let ctx = SegmentStoreContext {
+            db: &db,
+            segment_cache: Some(&cache),
+            sealed_segments: Some(std::slice::from_ref(&entry)),
+            sealed_raw_block_segments: None,
+        };
+
+        let _ = cache.get_or_open_shielded(&entry)?;
+        let crossing_request = EncodedCompactBlockRangeRequest {
+            range: BlockHeightRange::inclusive(BlockHeight::new(15), tip_height),
+            order: HeightOrder::Ascending,
+            selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
+            include_transparent: false,
+            include_pq_transparent: false,
+            output: EncodedCompactBlockOutput::Blocks,
+            max_bytes: 1024 * 1024,
+            enforce_wire_fee_limit: true,
+        };
+
+        // Uncached live tail crossing the sealed tip returns None and discards partial settled hits.
+        assert!(
+            read_encoded_range(
+                ctx,
+                crossing_request,
+                None,
+                Some(&live_cache),
+                SegmentReadMode::ResidentOnly,
+            )?
+            .is_none()
+        );
+
+        let waiting_asc = read_encoded_range(
+            ctx,
+            crossing_request,
+            None,
+            Some(&live_cache),
+            SegmentReadMode::Waiting,
+        )?
+        .ok_or("expected waiting ascending range")?;
+        assert_eq!(waiting_asc.covered, crossing_request.range);
+
+        let seg_reader = cache.get_or_open_shielded(&entry)?;
+        let nowait_supported = seg_reader
+            .block_link_at_with_mode(BlockHeight::new(15), SegmentReadMode::ResidentOnly)?
+            .is_some();
+        if !nowait_supported {
+            assert!(
+                read_encoded_range(
+                    ctx,
+                    crossing_request,
+                    None,
+                    Some(&live_cache),
+                    SegmentReadMode::ResidentOnly,
+                )?
+                .is_none()
+            );
+            return Ok(());
+        }
+
+        assert_resident_matches_waiting(ctx, &live_cache, crossing_request)
     }
 }

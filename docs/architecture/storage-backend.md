@@ -820,13 +820,22 @@ same visible chain, is replayed from the seed it names.
 over admitted secondaries. They run each read on the blocking pool inside the
 caller's tracing span, because a direct-I/O cache miss is a synchronous
 `pread`. A caller that already holds a blocking thread drives a read with
-`read_on_blocking_thread`, and the reader then reads on that thread. Opening,
-catching up, and retiring secondaries stays engine-specific: the
-wallet-serving pair publisher and the two-generation light-wallet canonical
-refresh own it. A light-wallet range chunk therefore reads through
-`CanonicalReader` on a blocking thread that captures the current generation
-itself, drives the read there, and releases the generation before encoding
-the chunk, so a chunk holds a generation only during its storage read.
+`read_on_blocking_thread`, and the reader then reads on that thread. For
+shielded compact-block ranges, `try_read_encoded_compact_block_range_without_waiting`
+shares the range planner with `encoded_compact_block_range_up_to` and reads
+only already-open `ZSHRNG01` readers (via Linux `preadv2` with `RWF_NOWAIT`,
+caching `EOPNOTSUPP` and `ENOSYS` per file) and cached `live_tail_block` rows,
+never opening files, waiting on in-flight loads, or latching rows invalid on a
+miss. It returns `None` whenever `sealed_segments` is absent, transparent or
+supplement data is requested, the live tail is not fully cached across the
+sealed tip, a segment reader or page is not resident, or portable payload
+re-verification would exceed `256 KiB` of planned payload bytes, so the caller
+falls back to the blocking read. Opening, catching up, and retiring secondaries
+stays engine-specific: the wallet-serving pair publisher and the two-generation
+light-wallet canonical refresh own it. A light-wallet range chunk therefore
+reads through `CanonicalReader` on a blocking thread that captures the current
+generation itself, drives the read there, and releases the generation before
+encoding the chunk, so a chunk holds a generation only during its storage read.
 
 A storage read can outlive the request that started it. A tree-state rebuild
 therefore runs in a task of its own that holds its rebuild slot until the

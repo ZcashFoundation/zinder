@@ -26,6 +26,7 @@ use super::{
     encoded_compact_range::{
         EncodedCompactBlockRange, EncodedCompactBlockRangeRequest, encoded_compact_block_at,
         encoded_compact_block_range_up_to, try_read_cached_encoded_compact_block_range,
+        try_read_encoded_compact_block_range_without_waiting,
     },
     live_tail::LiveTailBlockRecord,
     pool_presence_mismatch,
@@ -363,6 +364,30 @@ macro_rules! impl_canonical_typed_reads {
                 request: EncodedCompactBlockRangeRequest,
             ) -> Option<Result<EncodedCompactBlockRange, CanonicalStoreError>> {
                 try_read_cached_encoded_compact_block_range(self, request)
+            }
+
+            /// Reads `request` without waiting on storage I/O, opening segment
+            /// files, or blocking on in-flight segment loads.
+            ///
+            /// Serves ranges from already-open `ZSHRNG01` readers via
+            /// non-waiting resident page-cache reads and from the generation's
+            /// `LiveTailShieldedCache`, including ranges that cross the sealed
+            /// tip when the live tail is cached in full.
+            ///
+            /// Returns `Some(Err(error))` on a data or linkage error observed
+            /// in already-resident bytes, and `None` when `request` is empty,
+            /// lies outside retained history, or would wait (missing
+            /// `sealed_segments`, transparent or supplement selections,
+            /// uncached live-tail blocks, non-resident segment readers,
+            /// non-resident pages, or portable payload verification exceeding
+            /// `256 KiB`) so the caller falls back to
+            /// [`Self::encoded_compact_block_range_up_to`].
+            #[must_use]
+            pub fn try_read_encoded_compact_block_range_without_waiting(
+                &self,
+                request: EncodedCompactBlockRangeRequest,
+            ) -> Option<Result<EncodedCompactBlockRange, CanonicalStoreError>> {
+                try_read_encoded_compact_block_range_without_waiting(self, request)
             }
 
             /// Reads one encoded lightwalletd `CompactBlock` wire message at `height`
