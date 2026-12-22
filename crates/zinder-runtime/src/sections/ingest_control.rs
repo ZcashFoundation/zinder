@@ -217,7 +217,7 @@ pub fn resolve_ingest_control_reader(
     );
     crate::transport::validate_zinder_grpc_endpoint(&addr).map_err(|source| {
         ConfigError::invalid(format!(
-            "ingest_control.addr {addr} is not a valid endpoint: {source}"
+            "ingest_control.addr is not a valid endpoint: {source}"
         ))
     })?;
     let bearer_token_path = validate_optional_path(
@@ -341,5 +341,22 @@ mod tests {
             ..IngestControlSection::default()
         });
         assert!(outcome.is_err());
+    }
+
+    #[test]
+    fn a_rejected_reader_url_is_not_repeated_in_the_error() -> Result<(), ConfigError> {
+        for url in [
+            "http://operator:hunter^2@127.0.0.1:9100",
+            "http:/operator:hunter2@127.0.0.1:9100",
+        ] {
+            let refused = resolve_ingest_control_reader(IngestControlSection {
+                addr: Some(RedactedUrl::new(url).map_err(ConfigError::invalid)?),
+                ..IngestControlSection::default()
+            });
+            let message = refused.map_or_else(|error| error.to_string(), |_| String::new());
+            assert!(message.contains("ingest_control.addr"), "{message}");
+            assert!(!message.contains("hunter"), "{message}");
+        }
+        Ok(())
     }
 }
