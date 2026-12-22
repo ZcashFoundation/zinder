@@ -12,7 +12,8 @@ use zinder_core::{
     wire::{decode_rpc_block_hash_hex, encode_internal_block_hash, encode_rpc_block_hash_bytes},
 };
 use zinder_postgres::{
-    PostgresCanonicalBuilder, PostgresPoolConfig, PostgresReaderConfig, PostgresWriterConfig,
+    PostgresCanonicalBuilder, PostgresCanonicalReader, PostgresCanonicalSnapshot,
+    PostgresCanonicalWriter, PostgresPoolConfig, PostgresReaderConfig, PostgresWriterConfig,
 };
 use zinder_proto::compat::lightwalletd::compact_tx_streamer_client::CompactTxStreamerClient;
 use zinder_segment_store::{FsSegmentBlobStore, SegmentBlobStore};
@@ -23,8 +24,8 @@ use zinder_store::{
 
 use super::*;
 
-const TARGET_HEIGHT: u32 = TREE_STATE_CHECKPOINT_STRIDE + 1;
-const TIP_HEIGHT: u32 = TARGET_HEIGHT + 1;
+pub(super) const TARGET_HEIGHT: u32 = TREE_STATE_CHECKPOINT_STRIDE + 1;
+pub(super) const TIP_HEIGHT: u32 = TARGET_HEIGHT + 1;
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database"]
@@ -372,7 +373,7 @@ fn assert_missing_settled_block(ending: Result<(), Status>, missing: u64) -> Res
     Ok(())
 }
 
-fn tree_state_request_by_hash(hash: BlockHash) -> Request<lightwalletd::BlockId> {
+pub(super) fn tree_state_request_by_hash(hash: BlockHash) -> Request<lightwalletd::BlockId> {
     Request::new(lightwalletd::BlockId {
         height: 0,
         hash: encode_rpc_block_hash_bytes(hash).to_vec(),
@@ -450,7 +451,7 @@ async fn rejected_tree_state_after_pin_change(
         .ok_or_else(|| eyre!("served tree state after losing its replay pin"))
 }
 
-fn assert_reorg_status(status: &Status) -> Result<()> {
+pub(super) fn assert_reorg_status(status: &Status) -> Result<()> {
     assert_eq!(status.code(), Code::Unavailable, "{status}");
     assert_eq!(
         status
@@ -540,14 +541,23 @@ async fn open_adapter(
     blobs: Arc<dyn SegmentBlobStore>,
     network: Network,
 ) -> Result<LightwalletdGrpcAdapter<NodeBackedLightWallet>> {
-    let (_, snapshot, _) = zinder_postgres::PostgresCanonicalReader::open(
-        PostgresReaderConfig::new(pool, blobs, network),
-    )
-    .await?;
+    let (_, snapshot, _) =
+        PostgresCanonicalReader::open(PostgresReaderConfig::new(pool, blobs, network)).await?;
+    adapter_at(&slot_at(snapshot), network)
+}
+
+pub(super) fn slot_at(snapshot: PostgresCanonicalSnapshot) -> CanonicalReaderSlot {
+    CanonicalReaderSlot::new(Arc::new(zinder_query::PostgresSnapshotReader::new(
+        snapshot,
+    )))
+}
+
+pub(super) fn adapter_at(
+    slot: &CanonicalReaderSlot,
+    network: Network,
+) -> Result<LightwalletdGrpcAdapter<NodeBackedLightWallet>> {
     Ok(LightwalletdGrpcAdapter::for_light_wallet(
-        CanonicalReaderSlot::new(Arc::new(zinder_query::PostgresSnapshotReader::new(
-            snapshot,
-        ))),
+        slot.clone(),
         ZebraJsonRpcSource::new(
             network,
             "http://127.0.0.1:1",
@@ -676,6 +686,14 @@ async fn build_sparse_store(
     config: PostgresWriterConfig,
     schedule: &zinder_core::NetworkUpgradeActivations,
 ) -> Result<ChainFixture> {
+    let (chain, _) = open_sparse_store(config, schedule).await?;
+    Ok(chain)
+}
+
+pub(super) async fn open_sparse_store(
+    config: PostgresWriterConfig,
+    schedule: &zinder_core::NetworkUpgradeActivations,
+) -> Result<(ChainFixture, PostgresCanonicalWriter)> {
     let network = schedule.network();
     let chain = ChainFixture::new(network).extend_blocks(TIP_HEIGHT);
     let blocks = sparse_blocks(&chain, schedule)?;
@@ -700,13 +718,13 @@ async fn build_sparse_store(
     let mut builder =
         PostgresCanonicalBuilder::begin_construction(config, plan, [0x42; 32]).await?;
     builder.bulk_load_blocks(blocks, Vec::new()).await?;
-    builder
+    let (writer, _) = builder
         .finish_baseline(settled_tip, UnixTimestampMillis::new(1), schedule)
         .await?;
-    Ok(chain)
+    Ok((chain, writer))
 }
 
-fn sparse_blocks(
+pub(super) fn sparse_blocks(
     chain: &ChainFixture,
     schedule: &zinder_core::NetworkUpgradeActivations,
 ) -> Result<Vec<CanonicalBuildBlock>> {

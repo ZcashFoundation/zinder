@@ -65,6 +65,7 @@ use super::{
 };
 use crate::CanonicalReaderSlot;
 use crate::block_methods::RequestedBlock;
+use crate::recapture::{RecaptureOutcome, captured_read_status};
 use crate::tip_wait::{TipWait, TipWaitProgress};
 
 /// The canonical reader and node-backed methods for light-wallet serving.
@@ -256,10 +257,12 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
         }
         let id = decode_internal_transaction_id(&filter.hash)
             .map_err(|e| wire_decode_error_to_status(&e))?;
-        let miss = match self
-            .light_wallet_canonical_transaction(id, deadline)
-            .await?
-        {
+        let canonical = self
+            .recapture_once("get_transaction", Some(deadline), || {
+                self.light_wallet_canonical_transaction(id, deadline)
+            })
+            .await?;
+        let miss = match canonical {
             Some(CanonicalTransactionRead::Found(transaction)) => return Ok(transaction),
             Some(CanonicalTransactionRead::Missing(miss)) => miss,
             None => return Err(super::canonical_transaction_timeout()),
@@ -630,8 +633,10 @@ impl NodeBackedLightWallet {
         Ok(Some((replies, response_permit)))
     }
 
-    /// Runs `attempt`, and once more after a bounded wait when the node
-    /// answered at a tip this reader has not served yet.
+    /// Runs `attempt`, and once more when the node answered at another tip
+    /// than the one served. A node ahead of the served tip is given a bounded
+    /// wait for that tip. Any other mismatch is repeated only when the served
+    /// tip has already changed, and is refused at once otherwise.
     ///
     /// `attempt` keeps the request's lookup through the wait, after the first
     /// run has returned its response slot. A long list therefore takes a list
@@ -650,36 +655,38 @@ impl NodeBackedLightWallet {
         let deadline = wait
             .request_deadline
             .map_or(configured, |limit| configured.min(limit));
-        match attempt(deadline).await {
-            Ok(answer) => Ok(answer),
+        let (served_tip, answered_tip) = match attempt(deadline).await {
+            Ok(answer) => return Ok(answer),
             Err(UtxoAttemptError::TipMismatch {
                 served_tip,
                 answered_tip,
-            }) if answered_tip.height > served_tip.height => {
-                let list_slot = long_list
-                    .map(|(slots, address_count)| long_address_list_slot(slots, address_count))
-                    .transpose()?;
-                let progress = wait
-                    .tip_wait
-                    .await_height_until(
-                        &self.slot,
-                        wait.method,
-                        answered_tip.height,
-                        Some(deadline),
-                    )
-                    .await?;
-                if progress != TipWaitProgress::Reached {
-                    return Err(served_tip_mismatch(TIP_MISMATCH_MESSAGE));
-                }
-                // The second run takes a response slot or a waiting place
-                // without an await in between.
-                drop(list_slot);
-                attempt(deadline)
-                    .await
-                    .map_err(UtxoAttemptError::into_status)
-            }
-            Err(error) => Err(error.into_status()),
+            }) => (served_tip, answered_tip),
+            Err(error) => return Err(error.into_status()),
+        };
+        let mut list_slot = None;
+        let is_replaced = if answered_tip.height > served_tip.height {
+            list_slot = long_list
+                .map(|(slots, address_count)| long_address_list_slot(slots, address_count))
+                .transpose()?
+                .flatten();
+            wait.tip_wait
+                .await_height_until(&self.slot, wait.method, answered_tip.height, Some(deadline))
+                .await?
+                == TipWaitProgress::Reached
+        } else {
+            let epoch = self.slot.capture().chain_epoch();
+            served_tip != BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash)
+        };
+        if !is_replaced {
+            RecaptureOutcome::NotPublished.record(wait.method);
+            return Err(served_tip_mismatch(TIP_MISMATCH_MESSAGE));
         }
+        // The second run takes a response slot or a waiting place without an
+        // await in between.
+        drop(list_slot);
+        let repeated = attempt(deadline).await;
+        RecaptureOutcome::of(&repeated).record(wait.method);
+        repeated.map_err(UtxoAttemptError::into_status)
     }
 
     /// Forwards a history lookup admitted and bound by `reader`.
@@ -1694,7 +1701,7 @@ fn node_status(error: SourceError) -> Status {
 }
 
 fn storage_status(error: StorageReadError) -> Status {
-    status_from_query_error(&QueryError::canonical_read(error))
+    captured_read_status(&QueryError::canonical_read(error))
 }
 
 impl SubtreeRootReads for NodeBackedLightWallet {

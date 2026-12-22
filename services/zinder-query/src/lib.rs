@@ -1877,6 +1877,19 @@ impl QueryError {
         )
     }
 
+    /// Returns the epoch this read could not answer at because the reader no
+    /// longer serves it, such as after a reorg.
+    ///
+    /// Repeating the whole read at a newer epoch can answer it. Only a caller
+    /// that was not asked for this epoch may do so.
+    #[must_use]
+    pub fn replaced_epoch(&self) -> Option<ChainEpochId> {
+        if let Self::ChainEpochPinUnavailable { chain_epoch_id } = self {
+            return Some(*chain_epoch_id);
+        }
+        self.postgres_pin_lost_to_reorg()
+    }
+
     /// Returns the epoch of a `PostgreSQL` snapshot whose read failed because
     /// a reorg replaced or lowered its pinned tip, which no later snapshot
     /// serves.

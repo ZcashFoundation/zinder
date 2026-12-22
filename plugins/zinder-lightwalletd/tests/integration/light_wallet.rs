@@ -41,6 +41,7 @@ mod canonical;
 mod history_burst;
 mod post_quantum_support;
 mod postgres_compact_pq;
+mod postgres_reorg;
 mod postgres_standard_fee;
 mod postgres_tree_state;
 mod served_view;

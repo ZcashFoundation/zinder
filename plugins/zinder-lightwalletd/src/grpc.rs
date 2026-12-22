@@ -66,7 +66,7 @@ use zinder_store::{
 use crate::block_methods::{
     BlockMethods, ChunkRead, ChunkReadFailure, ChunkReadOutcome, ChunkView, CompactBlockReads,
     EncodedChunkReadOutcome, LineageDisposition, RequestedBlock, SettledCacheLineage, TipCapture,
-    requested_block, view_reaches,
+    UnaryCompactBlock, requested_block, view_reaches,
 };
 use crate::compact_block_messages::CompactBlockShape;
 use crate::mempool::{
@@ -75,6 +75,7 @@ use crate::mempool::{
 };
 use crate::node_tip_witness::NodeTipWitness;
 use crate::ping::LightwalletdPing;
+use crate::recapture::{captured_read_status, mark_replaced_epoch};
 use crate::request_limits::COMPACT_TX_STREAMER_FIELD_LIMITS;
 use crate::runtime::UnaryResponseDeadline;
 use crate::stale_tip::StaleTipLimit;
@@ -358,7 +359,8 @@ impl<QueryApi> LightwalletdGrpcAdapter<QueryApi> {
     /// adapter serves it, `GetTreeState`, when they select by height. In
     /// light-wallet serving, it also bounds the wait when forwarded UTXO and
     /// transparent balance reads observe a node tip ahead of the served tip.
-    /// It also bounds the wait for a newer writer epoch in `GetTransaction`.
+    /// It also bounds the wait for a newer writer epoch in `GetTransaction`, and
+    /// the wait for a newer served epoch after a reorg replaces a read's tip.
     /// The adapter defaults to [`TipWait::disabled`]; the
     /// `zinder-lightwalletd` binary sets the configured wait.
     #[must_use]
@@ -780,7 +782,7 @@ where
         )
         .await
         .map(|tip_header| tip_header.block_header.block_time)
-        .map_err(|error| status_from_query_error(&error))
+        .map_err(|error| captured_read_status(&error))
     }
 
     async fn read_compact_block(
@@ -790,11 +792,11 @@ where
     ) -> Result<CompactBlock, Status> {
         let height = resolve_block_height(self, view, block)
             .await
-            .map_err(|error| status_from_query_error(&error))?;
+            .map_err(|error| captured_read_status(&error))?;
         self.compact_block_at(height, Some(view.id))
             .await
             .map(|compact_block| compact_block.compact_block)
-            .map_err(|error| status_from_query_error(&error))
+            .map_err(|error| captured_read_status(&error))
     }
 
     async fn read_encoded_compact_block(
@@ -805,11 +807,11 @@ where
     ) -> Result<Option<EncodedBlock>, Status> {
         let height = resolve_block_height(self, view, block)
             .await
-            .map_err(|error| status_from_query_error(&error))?;
+            .map_err(|error| captured_read_status(&error))?;
         self.encoded_compact_block_at(height, selection, Some(view.id))
             .await
             .map(|encoded| encoded.map(|response| response.compact_block))
-            .map_err(|error| status_from_query_error(&error))
+            .map_err(|error| captured_read_status(&error))
     }
 
     fn try_read_cached_encoded_compact_block_chunk(
@@ -897,7 +899,7 @@ where
                 ) {
                     Status::cancelled("block-range stream cancelled")
                 } else {
-                    status_from_query_error(&error)
+                    captured_read_status(&error)
                 };
                 EncodedChunkReadOutcome::Failed {
                     read_duration: Some(read_duration),
@@ -952,7 +954,7 @@ where
             Err(error) => {
                 return ChunkReadOutcome {
                     read_duration,
-                    converted: Err(ChunkReadFailure::Failed(status_from_query_error(&error))),
+                    converted: Err(ChunkReadFailure::Failed(captured_read_status(&error))),
                 };
             }
         };
@@ -983,7 +985,7 @@ where
         })
         .await
         .unwrap_or_else(|error| {
-            Err(ChunkReadFailure::Failed(status_from_query_error(
+            Err(ChunkReadFailure::Failed(captured_read_status(
                 &QueryError::BlockingTaskFailed {
                     reason: error.to_string(),
                 },
@@ -1029,6 +1031,113 @@ fn tree_state_block_lookup_status(error: &QueryError) -> Status {
         return Status::invalid_argument("block hash is not in the best chain");
     }
     tree_state_status(error)
+}
+
+impl<Backend> LightwalletdGrpcAdapter<Backend> {
+    /// [`TipWait::recapture_once`] over this adapter's served views.
+    async fn recapture_once<Output, Attempt>(
+        &self,
+        method: &'static str,
+        deadline: Option<TokioInstant>,
+        attempt: impl FnMut() -> Attempt + Send,
+    ) -> Result<Output, Status>
+    where
+        Backend: CompatBackend,
+        Attempt: Future<Output = Result<Output, Status>> + Send,
+    {
+        self.block_methods
+            .tip_wait()
+            .recapture_once(self.query_api.block_reads(), method, deadline, attempt)
+            .await
+    }
+
+    async fn unary_block(
+        &self,
+        method: &'static str,
+        request: &Request<lightwalletd::BlockId>,
+        shape: CompactBlockShape,
+    ) -> Result<UnaryCompactBlock, Status>
+    where
+        Backend: CompatBackend,
+    {
+        let deadline = UnaryResponseDeadline::work_deadline(request);
+        let reads = self.query_api.block_reads();
+        self.recapture_once(method, Some(deadline), || {
+            self.block_methods
+                .unary_block(reads, method, request.get_ref(), shape)
+        })
+        .await
+    }
+
+    /// Opens a subtree-root stream at the tip served now and reads its first
+    /// page, so a request that cannot be served fails before any root is sent.
+    async fn open_subtree_roots(
+        &self,
+        request: &lightwalletd::GetSubtreeRootsArg,
+    ) -> Result<GrpcStream<lightwalletd::SubtreeRoot>, Status>
+    where
+        Backend: CompatBackend,
+    {
+        let epoch = self.query_api.capture_subtree_epoch().await?;
+        let protocol = shielded_protocol_from_request(request.shielded_protocol)?;
+        if let Some(cached) = self.subtree_roots_cache.get(&epoch, protocol) {
+            return Ok(inline_subtree_roots_stream(
+                cached,
+                request.start_index,
+                request.max_entries,
+            ));
+        }
+        let total = epoch.tip_metadata.completed_subtree_count(protocol);
+        // Partial requests (max_entries > 0) eagerly warm the cache up to
+        // EAGER_SUBTREE_ROOT_CACHE_MAX_ENTRIES across bounded pages so Mainnet
+        // Sapling (> 1,000 roots) serves subsequent requests inline. Unbounded
+        // offset reads (start_index > 0, max_entries == 0) stay streamed to
+        // preserve single-page completion and mid-stream epoch-loss behavior.
+        let eager_cache_cap = if request.max_entries > 0 {
+            EAGER_SUBTREE_ROOT_CACHE_MAX_ENTRIES
+        } else {
+            self.response_limits
+                .max_subtree_roots
+                .get()
+                .min(EAGER_SUBTREE_ROOT_CACHE_MAX_ENTRIES)
+        };
+        if total > 0 && total <= eager_cache_cap && request.start_index < total {
+            let roots = load_all_subtree_roots(
+                &self.query_api,
+                epoch,
+                protocol,
+                total,
+                self.response_limits.max_subtree_roots,
+            )
+            .await?;
+            if roots.len() == usize::try_from(total).unwrap_or(usize::MAX) {
+                self.subtree_roots_cache
+                    .insert(&epoch, protocol, Arc::clone(&roots));
+            }
+            return Ok(inline_subtree_roots_stream(
+                roots,
+                request.start_index,
+                request.max_entries,
+            ));
+        }
+        let source = SubtreeRootsStream::start(
+            self.query_api.clone(),
+            (epoch, protocol),
+            request,
+            self.response_limits.max_subtree_roots,
+            self.subtree_roots_cache.clone(),
+        )
+        .await?;
+
+        if source.next_index.is_none() {
+            return Ok(Box::pin(stream::iter(source.page.map(Ok))));
+        }
+
+        Ok(spawn_response_stream(
+            source,
+            SUBTREE_ROOT_STREAM_CHANNEL_CAPACITY,
+        ))
+    }
 }
 
 impl<QueryApi> LightwalletdGrpcAdapter<QueryApi>
@@ -1276,7 +1385,11 @@ where
     async fn compat_balance(
         &self,
         mut addresses: impl stream::Stream<Item = Result<String, Status>> + Unpin,
-    ) -> Result<lightwalletd::Balance, Status> {
+        (method, deadline): (&'static str, Option<TokioInstant>),
+    ) -> Result<lightwalletd::Balance, Status>
+    where
+        QueryApi: Clone,
+    {
         // The network is fixed for the runtime, so this read pins no epoch
         // for the duration of a client's input stream.
         let network = match self.query_api.current_chain_epoch() {
@@ -1309,22 +1422,25 @@ where
         if distinct.lock_hashes.is_empty() {
             return Err(Status::invalid_argument(EMPTY_BALANCE_ADDRESSES));
         }
-        let (visible_tip_block, _hold) = self
-            .query_api
-            .hold_visible_tip_block()
-            .await
-            .map_err(|error| status_from_query_error(&error))?;
-        if post_quantum {
-            self.admit_post_quantum_lookup().await?;
-        }
         let balance = self
-            .query_api
-            .transparent_address_balance(
-                distinct.lock_hashes,
-                Some(visible_tip_block.chain_epoch.id),
-            )
-            .await
-            .map_err(|error| status_from_query_error(&error))?;
+            .recapture_once(method, deadline, || async {
+                let (visible_tip_block, _hold) = self
+                    .query_api
+                    .hold_visible_tip_block()
+                    .await
+                    .map_err(|error| status_from_query_error(&error))?;
+                if post_quantum {
+                    self.admit_post_quantum_lookup().await?;
+                }
+                self.query_api
+                    .transparent_address_balance(
+                        distinct.lock_hashes.clone(),
+                        Some(visible_tip_block.chain_epoch.id),
+                    )
+                    .await
+                    .map_err(|error| captured_read_status(&error))
+            })
+            .await?;
         let value_zat = lightwalletd_balance_value_zat(balance)?;
         Ok(lightwalletd::Balance { value_zat })
     }
@@ -1666,8 +1782,11 @@ where
                 height: u64::from(location.block_height.value()),
             });
         }
-        let Some(first_read) =
-            read_wallet_transaction_at_view(adapter, transaction_id, deadline).await?
+        let Some(first_read) = adapter
+            .recapture_once("get_transaction", Some(deadline), || {
+                read_wallet_transaction_at_view(adapter, transaction_id, deadline)
+            })
+            .await?
         else {
             return Err(canonical_transaction_timeout());
         };
@@ -1710,9 +1829,13 @@ where
         adapter: &LightwalletdGrpcAdapter<Self>,
         request: Request<lightwalletd::AddressList>,
     ) -> Result<lightwalletd::Balance, Status> {
+        let deadline = UnaryResponseDeadline::work_deadline(&request);
         let addresses = request.into_inner().addresses;
         adapter
-            .compat_balance(stream::iter(addresses.into_iter().map(Ok)))
+            .compat_balance(
+                stream::iter(addresses.into_iter().map(Ok)),
+                ("get_taddress_balance", Some(deadline)),
+            )
             .await
     }
 
@@ -1720,7 +1843,12 @@ where
         adapter: &LightwalletdGrpcAdapter<Self>,
         stream: tonic::Streaming<lightwalletd::Address>,
     ) -> Result<lightwalletd::Balance, Status> {
-        adapter.compat_balance(streamed_addresses(stream)).await
+        adapter
+            .compat_balance(
+                streamed_addresses(stream),
+                ("get_taddress_balance_stream", None),
+            )
+            .await
     }
 
     async fn tree_state(
@@ -1813,10 +1941,12 @@ where
         self.block_methods
             .await_range_tip(reads, "get_encoded_block_range", &request)
             .await?;
-        self.block_methods
-            .encoded_block_range(reads, &request, CompactBlockShape::for_range)
-            .await
-            .map(Response::new)
+        self.recapture_once("get_encoded_block_range", None, || {
+            self.block_methods
+                .encoded_block_range(reads, &request, CompactBlockShape::for_range)
+        })
+        .await
+        .map(Response::new)
     }
 
     fn supports_encoded_frames(&self) -> bool {
@@ -1832,10 +1962,15 @@ where
         self.block_methods
             .await_range_tip(reads, "get_encoded_block_range", &request)
             .await?;
-        self.block_methods
-            .encoded_block_range_frames(reads, &request, CompactBlockShape::for_range)
-            .await
-            .map(Response::new)
+        self.recapture_once("get_encoded_block_range", None, || {
+            self.block_methods.encoded_block_range_frames(
+                reads,
+                &request,
+                CompactBlockShape::for_range,
+            )
+        })
+        .await
+        .map(Response::new)
     }
 }
 
@@ -1853,10 +1988,15 @@ where
         self.block_methods
             .await_range_tip(reads, "get_encoded_block_range_nullifiers", &request)
             .await?;
-        self.block_methods
-            .encoded_block_range(reads, &request, CompactBlockShape::for_nullifier_range)
-            .await
-            .map(Response::new)
+        self.recapture_once("get_encoded_block_range_nullifiers", None, || {
+            self.block_methods.encoded_block_range(
+                reads,
+                &request,
+                CompactBlockShape::for_nullifier_range,
+            )
+        })
+        .await
+        .map(Response::new)
     }
 
     fn supports_encoded_frames(&self) -> bool {
@@ -1872,10 +2012,15 @@ where
         self.block_methods
             .await_range_tip(reads, "get_encoded_block_range_nullifiers", &request)
             .await?;
-        self.block_methods
-            .encoded_block_range_frames(reads, &request, CompactBlockShape::for_nullifier_range)
-            .await
-            .map(Response::new)
+        self.recapture_once("get_encoded_block_range_nullifiers", None, || {
+            self.block_methods.encoded_block_range_frames(
+                reads,
+                &request,
+                CompactBlockShape::for_nullifier_range,
+            )
+        })
+        .await
+        .map(Response::new)
     }
 }
 
@@ -1888,13 +2033,7 @@ where
         &self,
         request: Request<lightwalletd::BlockId>,
     ) -> Result<Response<EncodedBlock>, Status> {
-        self.block_methods
-            .unary_block(
-                self.query_api.block_reads(),
-                "get_block",
-                request.get_ref(),
-                CompactBlockShape::FULL_BLOCK,
-            )
+        self.unary_block("get_block", &request, CompactBlockShape::FULL_BLOCK)
             .await?
             .into_encoded()
             .map(Response::new)
@@ -1904,16 +2043,14 @@ where
         &self,
         request: Request<lightwalletd::BlockId>,
     ) -> Result<Response<EncodedBlock>, Status> {
-        self.block_methods
-            .unary_block(
-                self.query_api.block_reads(),
-                "get_block_nullifiers",
-                request.get_ref(),
-                CompactBlockShape::BLOCK_NULLIFIERS,
-            )
-            .await?
-            .into_encoded()
-            .map(Response::new)
+        self.unary_block(
+            "get_block_nullifiers",
+            &request,
+            CompactBlockShape::BLOCK_NULLIFIERS,
+        )
+        .await?
+        .into_encoded()
+        .map(Response::new)
     }
 }
 
@@ -1938,25 +2075,22 @@ where
 
     async fn get_latest_block(
         &self,
-        _request: Request<lightwalletd::ChainSpec>,
+        request: Request<lightwalletd::ChainSpec>,
     ) -> Result<Response<lightwalletd::BlockId>, Status> {
-        self.block_methods
-            .latest_block(self.query_api.block_reads())
-            .await
-            .map(Response::new)
+        let deadline = UnaryResponseDeadline::work_deadline(&request);
+        let reads = self.query_api.block_reads();
+        self.recapture_once("get_latest_block", Some(deadline), || {
+            self.block_methods.latest_block(reads)
+        })
+        .await
+        .map(Response::new)
     }
 
     async fn get_block(
         &self,
         request: Request<lightwalletd::BlockId>,
     ) -> Result<Response<lightwalletd::CompactBlock>, Status> {
-        self.block_methods
-            .unary_block(
-                self.query_api.block_reads(),
-                "get_block",
-                request.get_ref(),
-                CompactBlockShape::FULL_BLOCK,
-            )
+        self.unary_block("get_block", &request, CompactBlockShape::FULL_BLOCK)
             .await?
             .into_message()
             .map(Response::new)
@@ -1966,16 +2100,14 @@ where
         &self,
         request: Request<lightwalletd::BlockId>,
     ) -> Result<Response<lightwalletd::CompactBlock>, Status> {
-        self.block_methods
-            .unary_block(
-                self.query_api.block_reads(),
-                "get_block_nullifiers",
-                request.get_ref(),
-                CompactBlockShape::BLOCK_NULLIFIERS,
-            )
-            .await?
-            .into_message()
-            .map(Response::new)
+        self.unary_block(
+            "get_block_nullifiers",
+            &request,
+            CompactBlockShape::BLOCK_NULLIFIERS,
+        )
+        .await?
+        .into_message()
+        .map(Response::new)
     }
 
     type GetBlockRangeStream = GrpcStream<lightwalletd::CompactBlock>;
@@ -1989,10 +2121,12 @@ where
         self.block_methods
             .await_range_tip(reads, "get_block_range", &request)
             .await?;
-        self.block_methods
-            .block_range(reads, &request, CompactBlockShape::for_range)
-            .await
-            .map(Response::new)
+        self.recapture_once("get_block_range", None, || {
+            self.block_methods
+                .block_range(reads, &request, CompactBlockShape::for_range)
+        })
+        .await
+        .map(Response::new)
     }
 
     type GetBlockRangeNullifiersStream = GrpcStream<lightwalletd::CompactBlock>;
@@ -2006,10 +2140,12 @@ where
         self.block_methods
             .await_range_tip(reads, "get_block_range_nullifiers", &request)
             .await?;
-        self.block_methods
-            .block_range(reads, &request, CompactBlockShape::for_nullifier_range)
-            .await
-            .map(Response::new)
+        self.recapture_once("get_block_range_nullifiers", None, || {
+            self.block_methods
+                .block_range(reads, &request, CompactBlockShape::for_nullifier_range)
+        })
+        .await
+        .map(Response::new)
     }
 
     async fn get_transaction(
@@ -2098,15 +2234,25 @@ where
         &self,
         request: Request<lightwalletd::BlockId>,
     ) -> Result<Response<lightwalletd::TreeState>, Status> {
+        let deadline = UnaryResponseDeadline::work_deadline(&request);
         let block = requested_block(&request.into_inner(), decode_rpc_block_hash_bytes)?;
-        Backend::tree_state(self, block).await.map(Response::new)
+        self.recapture_once("get_tree_state", Some(deadline), || {
+            Backend::tree_state(self, block)
+        })
+        .await
+        .map(Response::new)
     }
 
     async fn get_latest_tree_state(
         &self,
-        _request: Request<lightwalletd::Empty>,
+        request: Request<lightwalletd::Empty>,
     ) -> Result<Response<lightwalletd::TreeState>, Status> {
-        self.query_api.latest_tree_state().await.map(Response::new)
+        let deadline = UnaryResponseDeadline::work_deadline(&request);
+        self.recapture_once("get_latest_tree_state", Some(deadline), || {
+            self.query_api.latest_tree_state()
+        })
+        .await
+        .map(Response::new)
     }
 
     type GetSubtreeRootsStream = GrpcStream<lightwalletd::SubtreeRoot>;
@@ -2115,66 +2261,12 @@ where
         &self,
         request: Request<lightwalletd::GetSubtreeRootsArg>,
     ) -> Result<Response<Self::GetSubtreeRootsStream>, Status> {
-        let epoch = self.query_api.capture_subtree_epoch().await?;
         let request = request.into_inner();
-        let protocol = shielded_protocol_from_request(request.shielded_protocol)?;
-        if let Some(cached) = self.subtree_roots_cache.get(&epoch, protocol) {
-            return Ok(Response::new(inline_subtree_roots_stream(
-                cached,
-                request.start_index,
-                request.max_entries,
-            )));
-        }
-        let total = epoch.tip_metadata.completed_subtree_count(protocol);
-        // Partial requests (max_entries > 0) eagerly warm the cache up to
-        // EAGER_SUBTREE_ROOT_CACHE_MAX_ENTRIES across bounded pages so Mainnet
-        // Sapling (> 1,000 roots) serves subsequent requests inline. Unbounded
-        // offset reads (start_index > 0, max_entries == 0) stay streamed to
-        // preserve single-page completion and mid-stream epoch-loss behavior.
-        let eager_cache_cap = if request.max_entries > 0 {
-            EAGER_SUBTREE_ROOT_CACHE_MAX_ENTRIES
-        } else {
-            self.response_limits
-                .max_subtree_roots
-                .get()
-                .min(EAGER_SUBTREE_ROOT_CACHE_MAX_ENTRIES)
-        };
-        if total > 0 && total <= eager_cache_cap && request.start_index < total {
-            let roots = load_all_subtree_roots(
-                &self.query_api,
-                epoch,
-                protocol,
-                total,
-                self.response_limits.max_subtree_roots,
-            )
-            .await?;
-            if roots.len() == usize::try_from(total).unwrap_or(usize::MAX) {
-                self.subtree_roots_cache
-                    .insert(&epoch, protocol, Arc::clone(&roots));
-            }
-            return Ok(Response::new(inline_subtree_roots_stream(
-                roots,
-                request.start_index,
-                request.max_entries,
-            )));
-        }
-        let source = SubtreeRootsStream::start(
-            self.query_api.clone(),
-            (epoch, protocol),
-            &request,
-            self.response_limits.max_subtree_roots,
-            self.subtree_roots_cache.clone(),
-        )
-        .await?;
-
-        if source.next_index.is_none() {
-            return Ok(Response::new(Box::pin(stream::iter(source.page.map(Ok)))));
-        }
-
-        Ok(Response::new(spawn_response_stream(
-            source,
-            SUBTREE_ROOT_STREAM_CHANNEL_CAPACITY,
-        )))
+        self.recapture_once("get_subtree_roots", None, || {
+            self.open_subtree_roots(&request)
+        })
+        .await
+        .map(Response::new)
     }
 
     async fn get_address_utxos(
@@ -2197,16 +2289,20 @@ where
 
     async fn get_lightd_info(
         &self,
-        _request: Request<lightwalletd::Empty>,
+        request: Request<lightwalletd::Empty>,
     ) -> Result<Response<lightwalletd::LightdInfo>, Status> {
+        let deadline = UnaryResponseDeadline::work_deadline(&request);
+        let reads = self.query_api.block_reads();
         let taddr_support = self
             .query_api
             .advertises_transparent_address_support(self.wallet_address_index);
         let mut lightd_info = self
-            .block_methods
-            .lightd_info(self.query_api.block_reads(), taddr_support, |view| {
-                self.query_api
-                    .served_network_upgrades(self.wallet_address_index, view)
+            .recapture_once("get_lightd_info", Some(deadline), || {
+                self.block_methods
+                    .lightd_info(reads, taddr_support, |view| {
+                        self.query_api
+                            .served_network_upgrades(self.wallet_address_index, view)
+                    })
             })
             .await?;
         if let Some(node) = self.query_api.upstream_node_identity() {
@@ -3684,10 +3780,11 @@ fn standard_fee_response(
 /// reason.
 fn tree_state_status(error: &QueryError) -> Status {
     if matches!(error, QueryError::ChainEpochPinUnavailable { .. }) {
-        return RetryPushback::Backoff.apply(zinder_proto::status_for_reason(
+        let status = zinder_proto::status_for_reason(
             zinder_proto::v1::ops::ErrorReason::ServedTipMismatch,
             format!("{error}; retry shortly"),
-        ));
+        );
+        return mark_replaced_epoch(error, RetryPushback::Backoff.apply(status));
     }
     if matches!(error, QueryError::TreeStateReplayLimitReached { .. }) {
         return RetryPushback::Backoff
@@ -3720,10 +3817,10 @@ fn forwarded_read_status(error: &QueryError) -> Status {
 /// A page whose opening tip can no longer be served fails with `UNAVAILABLE`.
 fn subtree_roots_status(error: &QueryError) -> Status {
     if matches!(error, QueryError::ChainEpochPinUnavailable { .. }) {
-        return RetryPushback::Backoff
-            .apply(Status::unavailable(format!("{error}; retry shortly")));
+        let status = Status::unavailable(format!("{error}; retry shortly"));
+        return mark_replaced_epoch(error, RetryPushback::Backoff.apply(status));
     }
-    status_from_query_error(error)
+    captured_read_status(error)
 }
 
 fn pre_sapling_tree_state() -> Status {
@@ -4370,7 +4467,9 @@ fn wallet_canonical_transaction(
         Err(error @ QueryError::CanonicalHistoryUnavailable { .. }) => {
             CanonicalTransactionMiss::BelowHistoryFloor(status_from_query_error(&error))
         }
-        Err(error) => return Err(forwarded_read_status(&error)),
+        Err(error) => {
+            return Err(mark_replaced_epoch(&error, forwarded_read_status(&error)));
+        }
     };
     Ok(WalletTransactionLookup::Missing(miss))
 }
