@@ -1,0 +1,7 @@
+kind: fixed
+body: '`zinder run explorer` now binds its gRPC listener before `/readyz` can answer 200, on both RocksDB and PostgreSQL, so a client or load balancer that connects as soon as the explorer role reports ready no longer gets `connection refused`. A listener that cannot bind still stops the role with the same error.'
+time: 2026-12-22T02:36:53Z
+custom:
+    Bump: patch
+    PR: "1531"
+    Upgrade: compatible
