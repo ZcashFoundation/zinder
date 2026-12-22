@@ -1,0 +1,7 @@
+kind: fixed
+body: 'Ingest over PostgreSQL now switches to a fallback node after the active node has reported not ready for 300 seconds, as it already did over RocksDB.'
+time: 2026-12-22T19:04:06Z
+custom:
+    Bump: patch
+    PR: "1547"
+    Upgrade: compatible
