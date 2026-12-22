@@ -19,6 +19,10 @@ use super::{CanonicalSecondarySlot, ProjectorError};
 /// convergence timeouts.
 pub(super) const WALLET_STALL_LIMIT: Duration = Duration::from_mins(1);
 
+/// Longest time between two retries of one stall. After a longer gap, such as a
+/// writer that stopped answering, the retries that follow start a new stall.
+const RETRY_GAP_LIMIT: Duration = Duration::from_secs(30);
+
 /// Ceiling for the wait between reopens, which doubles after each reopen that
 /// did not let the wallet advance.
 const MAX_REOPEN_INTERVAL: Duration = Duration::from_mins(16);
@@ -51,12 +55,13 @@ impl StalledPath {
 /// How long the wallet has stayed at one height behind the writer.
 ///
 /// Only a retry that follows an answer from the writer may call
-/// [`Self::outlasts_limit`], so a writer that is busy or does not answer
-/// never leads to a reopen.
+/// [`Self::outlasts_limit`], so time the writer spends busy or silent does not
+/// lead to a reopen.
 #[derive(Debug)]
 pub(super) struct WalletStall {
     wallet_height: u32,
     started_at: Option<Instant>,
+    retried_at: Option<Instant>,
     reopened_at: Option<Instant>,
     reopen_interval: Duration,
 }
@@ -67,6 +72,7 @@ impl WalletStall {
         Self {
             wallet_height,
             started_at: None,
+            retried_at: None,
             reopened_at: None,
             reopen_interval: WALLET_STALL_LIMIT,
         }
@@ -76,8 +82,16 @@ impl WalletStall {
     /// secondary is due to be opened again.
     pub(super) fn outlasts_limit(&mut self) -> bool {
         let now = Instant::now();
-        let started_at = *self.started_at.get_or_insert(now);
-        now.duration_since(self.reopened_at.unwrap_or(started_at)) >= self.reopen_interval
+        let continues = self
+            .retried_at
+            .replace(now)
+            .is_some_and(|retried_at| now.duration_since(retried_at) <= RETRY_GAP_LIMIT);
+        let started_at = self.started_at.filter(|_| continues).unwrap_or(now);
+        self.started_at = Some(started_at);
+        let waiting_since = self
+            .reopened_at
+            .map_or(started_at, |reopened_at| reopened_at.max(started_at));
+        now.duration_since(waiting_since) >= self.reopen_interval
     }
 
     /// Opens the canonical secondary again and doubles the wait before the
@@ -85,7 +99,8 @@ impl WalletStall {
     ///
     /// The fresh handle must continue the previous fence. The writer attests
     /// it like any other secondary on the next convergence round, before the
-    /// wallet applies anything from it. A failed reopen ends following.
+    /// wallet applies anything from it. The current handle may be healthy, so a
+    /// failed reopen keeps it. The caller must catch up before it reads.
     pub(super) async fn reopen_secondary(
         &mut self,
         canonical: &mut CanonicalSecondarySlot,
@@ -110,7 +125,15 @@ impl WalletStall {
         })
         .await?;
         canonical.restore(secondary);
-        reopened?;
+        if let Err(error) = reopened {
+            tracing::warn!(
+                target: "zinder::projector",
+                event = "stalled_secondary_reopen_failed",
+                path = path.as_str(),
+                error = %zinder_runtime::ErrorChain(&error),
+                "could not open the canonical secondary again; keeping the current one"
+            );
+        }
         self.reopen_interval = self
             .reopen_interval
             .saturating_mul(2)
@@ -129,17 +152,31 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_persistent_stall_spaces_out_its_reopens() {
         let mut stall = WalletStall::at(7);
-        assert!(!stall.outlasts_limit());
-        tokio::time::advance(WALLET_STALL_LIMIT.saturating_sub(Duration::from_millis(1))).await;
-        assert!(!stall.outlasts_limit());
-        tokio::time::advance(Duration::from_millis(1)).await;
-        assert!(stall.outlasts_limit());
+        assert_eq!(retry_until_due(&mut stall).await, WALLET_STALL_LIMIT);
 
         stall.reopened_at = Some(Instant::now());
         stall.reopen_interval = MAX_REOPEN_INTERVAL;
-        tokio::time::advance(MAX_REOPEN_INTERVAL.saturating_sub(Duration::from_millis(1))).await;
+        assert_eq!(retry_until_due(&mut stall).await, MAX_REOPEN_INTERVAL);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_gap_between_retries_starts_a_new_stall() {
+        let mut stall = WalletStall::at(7);
         assert!(!stall.outlasts_limit());
-        tokio::time::advance(Duration::from_millis(1)).await;
-        assert!(stall.outlasts_limit());
+        tokio::time::advance(WALLET_STALL_LIMIT * 5).await;
+        assert_eq!(retry_until_due(&mut stall).await, WALLET_STALL_LIMIT);
+
+        stall.reopened_at = Some(Instant::now());
+        tokio::time::advance(WALLET_STALL_LIMIT * 5).await;
+        assert_eq!(retry_until_due(&mut stall).await, WALLET_STALL_LIMIT);
+    }
+
+    /// Retries every second and returns how long the reopen took to fall due.
+    async fn retry_until_due(stall: &mut WalletStall) -> Duration {
+        let started_at = Instant::now();
+        while !stall.outlasts_limit() {
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        started_at.elapsed()
     }
 }

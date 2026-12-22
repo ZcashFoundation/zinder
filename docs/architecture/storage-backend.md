@@ -773,10 +773,13 @@ A secondary handle can also stop revealing the writer's events while its
 catch-ups succeed. When the writer answers that it is ahead and the wallet has
 not advanced for one minute, the projector opens the secondary again under the
 same READY and fence checks, then converges on the writer as usual. The wait
-before the next reopen doubles, up to 16 minutes, until the wallet advances. A
-busy or silent writer, and a [parked transition](../reference/readiness.md#projector),
-never cause a reopen. If the reopen fails, the projector stops. PostgreSQL
-following has no secondary: it reads a new snapshot on every step.
+before the next reopen doubles, up to 16 minutes, until the wallet advances.
+The minute starts over when the writer is busy or silent for more than
+30 seconds. A [parked transition](../reference/readiness.md#projector) never
+causes a reopen.
+If the reopen fails, the projector logs `stalled_secondary_reopen_failed` and
+keeps following on the current secondary. PostgreSQL following has no secondary:
+it reads a new snapshot on every step.
 
 ## Read interfaces
 

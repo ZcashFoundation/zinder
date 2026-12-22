@@ -1930,9 +1930,6 @@ impl CanonicalFenceProbe for LiveWriterFenceProbe<'_> {
                     lag.writer_visible_tip_height,
                 )
                 .await?;
-            return Ok(Some(expected_writer_fence(
-                self.canonical.get()?.event_fence(),
-            )));
         }
         let mut secondary = self.canonical.take()?;
         let (secondary, caught_up) = tokio::task::spawn_blocking(move || {

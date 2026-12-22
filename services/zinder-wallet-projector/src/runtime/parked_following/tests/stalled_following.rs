@@ -1,6 +1,8 @@
 //! Following whose wallet stops advancing while the writer commits, against a
 //! real canonical writer, secondary, and wallet store.
 
+use std::path::PathBuf;
+
 use zinder_testkit::LogCapture;
 
 use super::super::super::wallet_stall::WALLET_STALL_LIMIT;
@@ -23,6 +25,7 @@ struct StallScenario {
     control: RecordingCanonicalControl,
     readiness: Readiness,
     capture: LogCapture,
+    secondary_path: PathBuf,
 }
 
 impl StallScenario {
@@ -142,6 +145,7 @@ async fn follow_while(
         control,
         readiness: Readiness::default(),
         capture: LogCapture::install_for_target("zinder::projector"),
+        secondary_path: config.canonical_secondary_path.clone(),
     };
     let mut following = Box::pin(run_continuous_wallet_following(
         &config,
@@ -197,6 +201,31 @@ async fn a_secondary_that_stops_revealing_blocks_is_opened_again() -> TestResult
         )
     );
     Ok(())
+}
+
+/// A reopen that fails keeps following on the current secondary, and a later
+/// one still recovers the wallet.
+#[tokio::test(start_paused = true)]
+async fn a_failed_reopen_keeps_following_and_is_tried_again() -> TestResult {
+    follow_while(true, async |scenario| {
+        let set_aside = scenario.secondary_path.with_extension("aside");
+        std::fs::rename(&scenario.secondary_path, &set_aside)?;
+        scenario.append(3)?;
+        tokio::time::sleep(WALLET_STALL_LIMIT * 2).await;
+        assert_eq!(scenario.reopens().len(), 1);
+        assert!(
+            scenario
+                .capture
+                .events()
+                .iter()
+                .any(|event| event.field("event") == Some("stalled_secondary_reopen_failed"))
+        );
+        std::fs::rename(&set_aside, &scenario.secondary_path)?;
+        scenario.wait_for_height(3).await?;
+        assert_eq!(scenario.reopens().len(), 2);
+        Ok(())
+    })
+    .await
 }
 
 /// Event pages that never cover the secondary share the stall limit, and

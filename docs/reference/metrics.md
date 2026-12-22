@@ -786,6 +786,7 @@ the full set.
 | `tree_state_verification_recorded_damage_reported`, `tree_state_verification_recorded_damage_cleared`, `tree_state_verification_recorded_damage_discarded` | ingest | Previously recorded damage reported, cleared on recheck, or discarded as belonging to another store. |
 | `canonical_secondary_behind_writer` | projector | Convergence attempt timed out. `writer_height` and `lag_chain_epochs` come from the last status the writer answered. When `writer_answered_last_round` is `false`, the attempt ended waiting for the writer, and the secondary may have caught up since. |
 | `wallet_projection_stalled` | projector | Wallet did not advance while the writer was ahead, so the canonical secondary is opened again (`path`, `wallet_height`, `secondary_height`, `target_height`, `stalled_seconds`). |
+| `stalled_secondary_reopen_failed` | projector | Opening the canonical secondary again failed, so the projector keeps the current one and tries again after a longer wait (`path`, `error`). |
 | `projector_waiting_for_reorg_window_raise` | projector | Canonical store reorg window is smaller than projector's. |
 | `canonical_secondary_live_tail_reopen` | projector | Missing live-tail row triggered a canonical-secondary reopen. |
 | `wallet_serving_pair_publisher_published` | query, compatibility | Reader published a fence (for the [census](../runbooks/serving-census.md#measure-publication-delay)). |
