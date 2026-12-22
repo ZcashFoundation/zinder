@@ -371,10 +371,12 @@ pub trait CanonicalReader: Send + Sync + 'static {
             .await
     }
 
-    /// Synchronously serves `request` from an in-memory live-tail frame cache
-    /// without blocking I/O when the entire bounded chunk hits the cache.
+    /// Synchronously serves `request` without waiting on storage I/O from
+    /// already-open resident segment pages and the in-memory live-tail frame
+    /// cache, including ranges crossing the sealed tip.
     ///
-    /// Returns `None` on any miss or when the reader has no in-memory cache.
+    /// Returns `None` on any miss, non-resident page, or when the reader has
+    /// no synchronous non-waiting read path.
     fn try_read_cached_encoded_compact_block_range(
         &self,
         _request: EncodedCompactBlockRangeRequest,

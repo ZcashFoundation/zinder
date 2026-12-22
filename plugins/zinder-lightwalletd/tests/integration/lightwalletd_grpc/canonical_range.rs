@@ -1450,6 +1450,402 @@ fn warm_live_tail_range_completes_without_blocking_pool_hops() -> eyre::Result<(
         })
 }
 
+fn blocking_encoded_payloads(
+    canonical: &zinder_store::RocksDbCanonicalSecondary,
+    first: u32,
+    last: u32,
+) -> eyre::Result<Vec<Vec<u8>>> {
+    let (range, order) = if first <= last {
+        (
+            BlockHeightRange::inclusive(BlockHeight::new(first), BlockHeight::new(last)),
+            zinder_store::HeightOrder::Ascending,
+        )
+    } else {
+        (
+            BlockHeightRange::inclusive(BlockHeight::new(last), BlockHeight::new(first)),
+            zinder_store::HeightOrder::Descending,
+        )
+    };
+    let request = zinder_store::EncodedCompactBlockRangeRequest {
+        range,
+        order,
+        selection: zinder_store::ShieldedProjectionSelection::DEFAULT_SHIELDED,
+        include_transparent: false,
+        include_pq_transparent: false,
+        output: zinder_store::EncodedCompactBlockOutput::Blocks,
+        max_bytes: usize::MAX,
+        enforce_wire_fee_limit: true,
+    };
+    let encoded = canonical
+        .encoded_compact_block_range_up_to(request, None)?
+        .ok_or_else(|| eyre!("expected non-empty blocking range for {first}..={last}"))?;
+    match encoded.payload {
+        zinder_store::EncodedCompactBlockPayload::Blocks(blocks) => {
+            Ok(blocks.into_iter().map(|b| b.payload().to_vec()).collect())
+        }
+        zinder_store::EncodedCompactBlockPayload::BatchedFrames(_) => {
+            Err(eyre!("unexpected batched frames for unbatched request"))
+        }
+    }
+}
+
+async fn assert_inline_ranges_match_blocking(
+    endpoint: &mut Endpoint,
+    blocking_canonical: &zinder_store::RocksDbCanonicalSecondary,
+    ranges: &[(u32, u32)],
+) -> eyre::Result<()> {
+    let mut expected = Vec::with_capacity(ranges.len());
+    for &(first, last) in ranges {
+        let blocking = blocking_encoded_payloads(blocking_canonical, first, last)?;
+        let warm = drain_slowly(
+            endpoint
+                .client
+                .get_block_range(block_range_request(u64::from(first), u64::from(last)))
+                .await?
+                .into_inner(),
+        )
+        .await;
+        assert!(warm.ending.is_none(), "{first}..={last}: {:?}", warm.ending);
+        let warm_bytes: Vec<Vec<u8>> = warm.blocks.iter().map(Message::encode_to_vec).collect();
+        assert_eq!(warm_bytes, blocking, "warm mismatch for {first}..={last}");
+        expected.push(blocking);
+    }
+
+    // Occupy the sole blocking thread so every range read must succeed inline.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let blocker = tokio::task::spawn_blocking(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    });
+    entered_rx.await?;
+    let inline_result = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut results = Vec::with_capacity(ranges.len());
+        for &(first, last) in ranges {
+            let stream = endpoint
+                .client
+                .get_block_range(block_range_request(u64::from(first), u64::from(last)))
+                .await?
+                .into_inner();
+            results.push(drain_slowly(stream).await);
+        }
+        Ok::<_, tonic::Status>(results)
+    })
+    .await
+    .map_err(|_| eyre!("resident sealed/crossing GetBlockRange stalled on blocking pool"))??;
+    let _ = release_tx.send(());
+    blocker.await?;
+
+    for ((&(first, last), hot), blocking) in ranges.iter().zip(inline_result).zip(expected) {
+        assert!(hot.ending.is_none(), "{first}..={last}: {:?}", hot.ending);
+        let hot_bytes: Vec<Vec<u8>> = hot.blocks.iter().map(Message::encode_to_vec).collect();
+        assert_eq!(hot_bytes, blocking, "inline mismatch for {first}..={last}");
+    }
+    Ok(())
+}
+
+const RESIDENT_RANGES: [(u32, u32); 4] = [(1, 1_500), (1_500, 1), (3_500, 4_120), (4_120, 3_500)];
+
+#[test]
+fn resident_sealed_and_crossing_range_matches_blocking_inline_on_light_wallet() -> eyre::Result<()>
+{
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(async {
+            let chain = ChainFixture::new(NETWORK).extend_blocks(4_120);
+            let schedule = sample_regtest_upgrade_activations();
+            let mut writer = CanonicalWriterFixture::publish(
+                &CanonicalBaseline::new(&chain)
+                    .with_settled_tip(BlockHeight::new(4_096))
+                    .with_reorg_policy(zinder_store::CanonicalReorgPolicy::new(24)?),
+                &schedule,
+            )?;
+            let segment = writer
+                .canonical_primary_path()
+                .join("segments/shielded/0000000001-0000004096.zshrng01");
+            eyre::ensure!(segment.is_file(), "missing settled ZSHRNG01 segment");
+            let mut blocking_store = writer.serving_store_fixture()?;
+            let (mut blocking_canonical, _) = blocking_store.take_readers()?;
+            blocking_canonical.try_catch_up()?;
+            let mut store = writer.into_serving_store_fixture()?;
+            let (mut canonical, _) = store.take_readers()?;
+            canonical.try_catch_up()?;
+            let reader = Arc::new(RocksDbCanonicalReader::new(canonical)?);
+            let slot = CanonicalReaderSlot::new(reader);
+            let node = zinder_testkit::JsonRpcTestServer::start([])?;
+            let source = zinder_source::ZebraJsonRpcSource::new(
+                NETWORK,
+                node.url(),
+                zinder_source::NodeAuth::None,
+                Duration::from_secs(2),
+            )?;
+            let adapter = LightwalletdGrpcAdapter::for_light_wallet(
+                slot,
+                source,
+                zinder_query::DEFAULT_TREE_STATE_REPLAY_WAIT,
+                zinder_query::DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
+                zinder_query::ForwardedReadLimit::default(),
+            );
+            let mut endpoint =
+                Endpoint::start(Server::builder().add_service(adapter.into_server())).await?;
+            assert_inline_ranges_match_blocking(
+                &mut endpoint,
+                &blocking_canonical,
+                &RESIDENT_RANGES,
+            )
+            .await
+        })
+}
+
+#[test]
+fn resident_sealed_and_crossing_range_matches_blocking_inline_on_wallet() -> eyre::Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(async {
+            let chain = ChainFixture::new(NETWORK).extend_blocks(4_120);
+            let schedule = sample_regtest_upgrade_activations();
+            let mut writer = CanonicalWriterFixture::publish(
+                &CanonicalBaseline::new(&chain)
+                    .with_settled_tip(BlockHeight::new(4_096))
+                    .with_reorg_policy(zinder_store::CanonicalReorgPolicy::new(24)?),
+                &schedule,
+            )?;
+            let segment = writer
+                .canonical_primary_path()
+                .join("segments/shielded/0000000001-0000004096.zshrng01");
+            eyre::ensure!(segment.is_file(), "missing settled ZSHRNG01 segment");
+            let mut blocking_store = writer.serving_store_fixture()?;
+            let (mut blocking_canonical, _) = blocking_store.take_readers()?;
+            blocking_canonical.try_catch_up()?;
+            let fixture = ReaderFixture::new(writer.into_serving_store_fixture()?)?;
+            let adapter = LightwalletdGrpcAdapter::new(fixture.query);
+            let mut endpoint =
+                Endpoint::start(Server::builder().add_service(adapter.into_server())).await?;
+            assert_inline_ranges_match_blocking(
+                &mut endpoint,
+                &blocking_canonical,
+                &RESIDENT_RANGES,
+            )
+            .await
+        })
+}
+
+fn open_light_wallet_reader(
+    store: &mut WalletServingStoreFixture,
+) -> eyre::Result<Arc<RocksDbCanonicalReader>> {
+    let (mut canonical, _) = store.take_readers()?;
+    canonical.try_catch_up()?;
+    Ok(Arc::new(RocksDbCanonicalReader::new(canonical)?))
+}
+
+fn encode_grpc_frame(message: &impl Message) -> Bytes {
+    let payload = message.encode_to_vec();
+    let mut frame = Vec::with_capacity(5 + payload.len());
+    frame.push(0);
+    frame.extend_from_slice(&(u32::try_from(payload.len()).unwrap_or(u32::MAX)).to_be_bytes());
+    frame.extend_from_slice(&payload);
+    Bytes::from(frame)
+}
+
+fn decode_grpc_frames(mut bytes: &[u8]) -> eyre::Result<Vec<Vec<u8>>> {
+    let mut messages = Vec::new();
+    while !bytes.is_empty() {
+        eyre::ensure!(bytes.len() >= 5, "truncated gRPC frame header");
+        eyre::ensure!(bytes[0] == 0, "unexpected compressed gRPC frame");
+        let len = usize::try_from(u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]))?;
+        bytes = &bytes[5..];
+        eyre::ensure!(bytes.len() >= len, "truncated gRPC frame payload");
+        messages.push(bytes[..len].to_vec());
+        bytes = &bytes[len..];
+    }
+    Ok(messages)
+}
+
+async fn call_encoded_get_block_range<S>(server: &mut S, frame: &Bytes) -> eyre::Result<Body>
+where
+    S: tonic::codegen::Service<
+            http::Request<Body>,
+            Response = http::Response<Body>,
+            Error = std::convert::Infallible,
+        >,
+{
+    let request = http::Request::post("/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlockRange")
+        .header("content-type", "application/grpc")
+        .body(Body::new(http_body_util::Full::new(frame.clone())))?;
+    let response = server.call(request).await?;
+    Ok(response.into_body())
+}
+
+async fn collect_grpc_body(body: Body) -> eyre::Result<(Vec<Vec<u8>>, Option<String>)> {
+    let collected = body.collect().await?;
+    let status = collected
+        .trailers()
+        .and_then(|trailers| trailers.get("grpc-status"))
+        .and_then(|header| header.to_str().ok())
+        .map(str::to_owned);
+    let payloads = decode_grpc_frames(&collected.to_bytes())?;
+    Ok((payloads, status))
+}
+
+async fn warm_and_swap_inline_range(
+    before_reader: Arc<RocksDbCanonicalReader>,
+    after_reader: Arc<RocksDbCanonicalReader>,
+    first: u64,
+    last: u64,
+) -> eyre::Result<(Vec<Vec<u8>>, Option<String>)> {
+    let node = zinder_testkit::JsonRpcTestServer::start([])?;
+    let source = zinder_source::ZebraJsonRpcSource::new(
+        NETWORK,
+        node.url(),
+        zinder_source::NodeAuth::None,
+        Duration::from_secs(2),
+    )?;
+    let slot = CanonicalReaderSlot::new(Arc::clone(&after_reader));
+    let mut server = LightwalletdGrpcAdapter::for_light_wallet(
+        slot.clone(),
+        source,
+        zinder_query::DEFAULT_TREE_STATE_REPLAY_WAIT,
+        zinder_query::DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
+        zinder_query::ForwardedReadLimit::default(),
+    )
+    .into_server();
+    let frame = encode_grpc_frame(&block_range_request(first, last));
+
+    // Warm both generations so chunk reads can run inline without waiting.
+    let body = call_encoded_get_block_range(&mut server, &frame).await?;
+    let _ = collect_grpc_body(body).await?;
+    let _ = slot.publish(before_reader);
+    let body = call_encoded_get_block_range(&mut server, &frame).await?;
+    let _ = collect_grpc_body(body).await?;
+
+    // Occupy the sole blocking thread before opening the stream and swapping to `after`.
+    // Calling the encoded tower service directly avoids HTTP/2 buffering draining chunk 2
+    // before the swap, so chunk 3 is guaranteed to read from `after`.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let blocker = tokio::task::spawn_blocking(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    });
+    entered_rx.await?;
+    let body = tokio::time::timeout(
+        Duration::from_secs(5),
+        call_encoded_get_block_range(&mut server, &frame),
+    )
+    .await
+    .map_err(|_| eyre!("inline reorg opening stalled on blocking pool"))??;
+    let _ = slot.publish(after_reader);
+    let drained = tokio::time::timeout(Duration::from_secs(5), collect_grpc_body(body))
+        .await
+        .map_err(|_| eyre!("inline reorg tail stalled on blocking pool"))??;
+    let _ = release_tx.send(());
+    blocker.await?;
+    Ok(drained)
+}
+
+fn fixture_chain_with_coinbases(first: u32, last: u32) -> eyre::Result<ChainFixture> {
+    let mut chain = ChainFixture::new(NETWORK).extend_blocks(last);
+    for height in first..=last {
+        let block = fixture_block(&chain, BlockHeight::new(height))?;
+        let mut txid = [0x91; 32];
+        txid[..4].copy_from_slice(&height.to_le_bytes());
+        chain = chain.with_transaction_rows(FixtureTransactionRows::coinbase(
+            TransactionId::from_bytes(txid),
+            block.height,
+            block.hash,
+            height.to_le_bytes(),
+        ));
+    }
+    Ok(chain)
+}
+
+#[test]
+fn inline_unsent_reorg_above_sealed_prefix_matches_blocking() -> eyre::Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(async {
+            let schedule = sample_regtest_upgrade_activations();
+            let original = fixture_chain_with_coinbases(4_097, 4_108)?;
+            let replacement = original.fork_at(BlockHeight::new(4_097))?.extend_blocks(12);
+            let mut writer = CanonicalWriterFixture::publish(
+                &CanonicalBaseline::new(&original)
+                    .with_settled_tip(BlockHeight::new(4_096))
+                    .with_reorg_policy(zinder_store::CanonicalReorgPolicy::new(12)?),
+                &schedule,
+            )?;
+            let segment = writer
+                .canonical_primary_path()
+                .join("segments/shielded/0000000001-0000004096.zshrng01");
+            eyre::ensure!(segment.is_file(), "missing settled ZSHRNG01 segment");
+            let mut before_store = writer.serving_store_fixture()?;
+            let before_reader = open_light_wallet_reader(&mut before_store)?;
+            writer.replace_live_blocks(&replacement, BlockHeight::new(4_097))?;
+            let mut after_store = writer.serving_store_fixture()?;
+            let after_reader = open_light_wallet_reader(&mut after_store)?;
+            let mut blocking_after_store = writer.into_serving_store_fixture()?;
+            let (mut blocking_after_canonical, _) = blocking_after_store.take_readers()?;
+            blocking_after_canonical.try_catch_up()?;
+
+            let (actual, status) =
+                warm_and_swap_inline_range(before_reader, after_reader, 2_097, 4_108).await?;
+            assert_eq!(status.as_deref(), Some("0"));
+            let expected = blocking_encoded_payloads(&blocking_after_canonical, 2_097, 4_108)?;
+            assert_eq!(actual, expected);
+            Ok(())
+        })
+}
+
+#[test]
+fn inline_reorg_replacing_sent_block_aborts_with_exact_prefix() -> eyre::Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(async {
+            let schedule = sample_regtest_upgrade_activations();
+            let original = fixture_chain_with_coinbases(500, 2_005)?;
+            let replacement = original
+                .fork_at(BlockHeight::new(500))?
+                .extend_blocks(1_506);
+            let mut writer = CanonicalWriterFixture::publish(
+                &CanonicalBaseline::new(&original)
+                    .with_settled_tip(BlockHeight::new(1))
+                    .with_reorg_policy(zinder_store::CanonicalReorgPolicy::new(2_005)?),
+                &schedule,
+            )?;
+            let mut before_store = writer.serving_store_fixture()?;
+            let before_reader = open_light_wallet_reader(&mut before_store)?;
+            let mut blocking_store = writer.serving_store_fixture()?;
+            let (mut blocking_canonical, _) = blocking_store.take_readers()?;
+            blocking_canonical.try_catch_up()?;
+            writer.replace_live_blocks(&replacement, BlockHeight::new(500))?;
+            let mut after_store = writer.into_serving_store_fixture()?;
+            let after_reader = open_light_wallet_reader(&mut after_store)?;
+
+            let (actual, status) =
+                warm_and_swap_inline_range(before_reader, after_reader, 2, 2_005).await?;
+            assert_eq!(status.as_deref(), Some("10"), "expected Code::Aborted (10)");
+            let last_block = actual
+                .last()
+                .ok_or_else(|| eyre!("missing prefix before inline reorg abort"))?;
+            let delivered_end =
+                u32::try_from(lightwalletd::CompactBlock::decode(last_block.as_slice())?.height)?;
+            assert!(
+                delivered_end == 1_001 || delivered_end == 2_001,
+                "unexpected abort boundary {delivered_end}"
+            );
+            let expected = blocking_encoded_payloads(&blocking_canonical, 2, delivered_end)?;
+            assert_eq!(actual, expected);
+            Ok(())
+        })
+}
+
 #[test]
 fn wallet_warm_live_tail_range_completes_without_blocking_pool_hops() -> eyre::Result<()> {
     tokio::runtime::Builder::new_current_thread()

@@ -244,3 +244,57 @@ async fn assert_first_page_fails(
     }
     endpoint.shut_down().await
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn served_postgres_reader_skips_inline_hook_and_serves_encoded_range() -> eyre::Result<()> {
+    let activations = sample_regtest_upgrade_activations();
+    let chain = chain(RawBlobRetention::None);
+    let baseline = CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(2));
+    let mut harness = PostgresReaderHarness::publish(&baseline, &activations)?;
+    let reader = harness.canonical_reader()?;
+    let served = zinder_query::ServedCanonicalReader::Postgres(std::sync::Arc::new(reader));
+    let direct = harness.canonical_reader()?;
+    for order in BOTH_ORDERS {
+        for request in encoded_requests((1, 4), order, usize::MAX) {
+            assert!(
+                served
+                    .try_read_cached_encoded_compact_block_range(request)
+                    .is_none(),
+                "PostgreSQL served reader must not answer inline"
+            );
+            let async_page = served
+                .encoded_compact_block_range_up_to(request, None)
+                .await?
+                .ok_or_else(|| eyre!("expected async encoded range for {order:?}"))?;
+            let direct_page = direct
+                .encoded_compact_block_range_up_to(request, None)
+                .await?
+                .ok_or_else(|| eyre!("expected direct encoded range for {order:?}"))?;
+            assert_eq!(async_page.block_count, 4);
+            match (async_page.payload, direct_page.payload) {
+                (
+                    zinder_store::EncodedCompactBlockPayload::Blocks(actual),
+                    zinder_store::EncodedCompactBlockPayload::Blocks(expected),
+                ) => assert_eq!(actual, expected),
+                (
+                    zinder_store::EncodedCompactBlockPayload::BatchedFrames(actual),
+                    zinder_store::EncodedCompactBlockPayload::BatchedFrames(expected),
+                ) => assert_eq!(
+                    actual
+                        .into_iter()
+                        .map(|f| f.as_bytes().to_vec())
+                        .collect::<Vec<_>>(),
+                    expected
+                        .into_iter()
+                        .map(|f| f.as_bytes().to_vec())
+                        .collect::<Vec<_>>(),
+                ),
+                (actual, expected) => {
+                    eyre::bail!("payload kind mismatch: {actual:?} vs {expected:?}")
+                }
+            }
+        }
+    }
+    Ok(())
+}
