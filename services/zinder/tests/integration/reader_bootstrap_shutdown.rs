@@ -1,5 +1,6 @@
 //! Subprocess tests for wallet-serving and light-wallet readers that stop
-//! while they wait for their first serving pair or generation.
+//! while they wait for their first serving pair or generation, or for their
+//! PostgreSQL store.
 
 use std::{fs::File, net::TcpListener, path::Path, time::Duration};
 
@@ -15,6 +16,7 @@ use crate::common::zinder_role_tokio_command;
 
 const WAITING_EVENT: &str = "wallet_serving_pair_publisher_bootstrap_waiting";
 const LIGHT_WALLET_WAITING_EVENT: &str = "light_wallet_serving_bootstrap_waiting";
+const POSTGRES_WAITING_MESSAGE: &str = "waiting for PostgreSQL canonical construction";
 
 /// A wallet-serving reader that waits for its first serving pair stops on
 /// `SIGTERM`.
@@ -176,6 +178,61 @@ async fn a_light_wallet_reader_the_store_refuses_exits_without_waiting() -> Resu
         "a refused reader waited or failed for another reason: {log}"
     );
     control.shutdown().await
+}
+
+/// Both lightwalletd readers over PostgreSQL stop on `SIGTERM` while the
+/// database gives no answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn postgres_lightwalletd_readers_waiting_for_their_store_stop_on_sigterm() -> Result<()> {
+    let silent_database = TcpListener::bind("127.0.0.1:0")?;
+    let read_url = format!(
+        "postgresql://zinder@{}/zinder",
+        silent_database.local_addr()?
+    );
+    let files = tempfile::tempdir()?;
+
+    for serving in ["light-wallet", "wallet"] {
+        let log_path = files.path().join(format!("{serving}.stderr"));
+        let mut command = zinder_role_tokio_command("lightwalletd");
+        command
+            .env("ZINDER_NETWORK__NAME", "zcash-regtest")
+            .env("ZINDER_NODE__JSON_RPC_ADDR", "http://127.0.0.1:1")
+            .env("ZINDER_LIGHTWALLETD__SERVING", serving)
+            .env("ZINDER_LIGHTWALLETD__LISTEN_ADDR", "127.0.0.1:0")
+            .env("ZINDER_OPS__LISTEN_ADDR", "127.0.0.1:0")
+            .env("ZINDER_STORAGE__ENGINE", "postgres")
+            .env("ZINDER_STORAGE__POSTGRES__READ_URL", &read_url)
+            .env("ZINDER_STORAGE__POSTGRES__SCHEMA", "canonical")
+            .env("ZINDER_STORAGE__POSTGRES__SSL_MODE", "disable")
+            .env("ZINDER_STORAGE__POSTGRES__STATEMENT_TIMEOUT_MS", "500")
+            .env("ZINDER_STORAGE__SEGMENT_STORE__BACKEND", "fs")
+            .env("ZINDER_STORAGE__SEGMENT_STORE__PATH", files.path())
+            .kill_on_drop(true)
+            .stderr(File::create(&log_path)?);
+        if serving == "wallet" {
+            command
+                .env("ZINDER_WALLET__POSTGRES__READ_URL", &read_url)
+                .env("ZINDER_WALLET__POSTGRES__SCHEMA", "wallet");
+        }
+        let mut child = command.spawn()?;
+
+        wait_for_log(&mut child, &log_path, POSTGRES_WAITING_MESSAGE).await?;
+        let pid = child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .and_then(rustix::process::Pid::from_raw)
+            .ok_or_else(|| eyre!("{serving} lightwalletd has no process id"))?;
+        rustix::process::kill_process(pid, rustix::process::Signal::TERM)?;
+        let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .map_err(|_| eyre!("{serving} lightwalletd kept waiting for its store"))??;
+        assert!(
+            status.success(),
+            "{serving} lightwalletd exited with {status} after SIGTERM: {}",
+            std::fs::read_to_string(&log_path)?
+        );
+    }
+    Ok(())
 }
 
 /// Builds `zinder run lightwalletd` in the light-wallet profile over
