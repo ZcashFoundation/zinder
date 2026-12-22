@@ -65,7 +65,10 @@ pub(super) async fn http_get(addr: SocketAddr, path: &str) -> eyre::Result<(u16,
     Ok((code, body))
 }
 
-async fn wait_for_healthz(addr: SocketAddr, child: &mut std::process::Child) -> eyre::Result<()> {
+pub(super) async fn wait_for_healthz(
+    addr: SocketAddr,
+    child: &mut std::process::Child,
+) -> eyre::Result<()> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         if let Some(status) = child.try_wait()? {

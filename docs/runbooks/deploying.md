@@ -91,6 +91,8 @@ export ZINDER_NODE__AUTH__USERNAME=zinder
 zinder serve --preset light-wallet --data-dir "$HOME/zinder-mainnet"
 ```
 
+Zinder raises its own soft open-file limit to 65,536, or to the hard limit if that is lower. If `ulimit -Hn` reports less than 65,536, raise the hard limit for the account that runs Zinder, sign in again, and restart. Below 16,384, Zinder logs a warning at startup because it can stop with `Too many open files` on Mainnet or Testnet. On macOS, the kernel can set a lower maximum even when `ulimit -Hn` reports `unlimited`. Check it with `sysctl kern.maxfilesperproc`.
+
 Leave `zinder serve` running and open another terminal for the check below. To stop the server later, press Ctrl+C in the first terminal. Use the same settings and directory to restart it.
 
 ### Check when wallets can connect

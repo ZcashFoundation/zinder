@@ -68,6 +68,9 @@ pub trait RoleProcess: Sized {
     /// The service this role runs as.
     const SERVICE: ServiceIdentity;
 
+    /// Whether the serving role opens a canonical, wallet, or view store.
+    const OPENS_STORE: bool = true;
+
     /// Classifies the parsed CLI into a healthcheck, `--print-config`,
     /// subcommand, or serving action.
     fn classify(cli: Self::Cli) -> RoleCommand<Self::Cli, Self::Subcommand>;
@@ -140,6 +143,10 @@ where
                     Ok(pair) => pair,
                     Err(error) => return emit_tracing_subscriber_error(binary_name, &error),
                 };
+            #[cfg(unix)]
+            if R::OPENS_STORE {
+                crate::open_file_limit::warn_if_open_file_limit_is_low(&merged);
+            }
             let exit = if host_cpu_meets_runtime_baseline() {
                 match R::serve(cli, merged).await {
                     Ok(()) => ExitCode::SUCCESS,

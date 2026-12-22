@@ -86,6 +86,8 @@ impl RoleProcess for CompatCipherscanRole {
 
     const SERVICE: ServiceIdentity = SERVICE;
 
+    const OPENS_STORE: bool = false;
+
     fn classify(cli: Cli) -> RoleCommand<Cli> {
         if cli.print_config {
             return RoleCommand::PrintConfig(cli);
