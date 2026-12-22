@@ -284,6 +284,18 @@ async fn shutdown_replaces_a_small_unary_status_before_grpc_web_encodes_it() -> 
     shutdown_while_sending("application/grpc-web-text+proto", true, 1_653).await
 }
 
+#[tokio::test]
+async fn shutdown_replaces_a_twelve_kib_status_before_grpc_web_encodes_it() -> Result<()> {
+    // 12 KiB proto frame (12,296 bytes) fits within the 16 KiB whole-frame
+    // probe limit.
+    shutdown_while_sending("application/grpc-web+proto", false, 12 * 1024).await?;
+    // Base64-encoded 12 KiB - 16 payload (16,376 bytes) also stays on the
+    // whole-frame probe path; 12 KiB base64 (16,396 bytes) exercises the
+    // split-probe path.
+    shutdown_while_sending("application/grpc-web-text+proto", true, 12 * 1024 - 16).await?;
+    shutdown_while_sending("application/grpc-web-text+proto", true, 12 * 1024).await
+}
+
 #[expect(
     clippy::future_not_send,
     reason = "the recorder guard stays on the current-thread test runtime"
@@ -357,7 +369,24 @@ async fn shutdown_while_sending(
         assert_shutdown_status(&decode_web_trailers(terminal, text)?)?;
     }
 
-    assert_shutdown_completion(&metrics.render())?;
+    let rendered = metrics.render();
+    assert_shutdown_completion(&rendered)?;
+    // Native gRPC probes once for the message DATA frame; gRPC-Web also sends
+    // its encoded trailer block as a DATA frame, producing a second probe.
+    let expected_probes = if content_type == "application/grpc" {
+        1
+    } else {
+        2
+    };
+    let expected_line = format!("zinder_grpc_response_release_probes_total {expected_probes}");
+    assert!(
+        rendered.lines().any(|line| line == expected_line),
+        "{rendered}"
+    );
+    wait_until("the terminated stream's data is freed", || {
+        server.all_freed(1)
+    })
+    .await?;
     within_wait_limit(server.server).await???;
     Ok(())
 }
@@ -845,7 +874,7 @@ async fn a_partial_window_on_a_small_unary_response_completes_once_remaining_win
     Ok(())
 }
 
-/// A multi-frame stream whose trailing `<= 4 KiB` chunk stalls mid-frame behind
+/// A multi-frame stream whose trailing `<= 16 KiB` chunk stalls mid-frame behind
 /// a partial window still resets and frees every chunk.
 #[tokio::test]
 async fn a_stream_with_a_small_trailing_chunk_resets_when_partial_window_stalls_its_tail()
@@ -884,5 +913,148 @@ async fn a_stream_with_a_small_trailing_chunk_resets_when_partial_window_stalls_
     };
     assert_eq!(ended_with, Some(h2::Reason::CANCEL));
     wait_until("both stream chunks are freed", || server.all_freed(2)).await?;
+    Ok(())
+}
+
+/// A 12 KiB response with a partial 4 KiB window (above h2's 256-byte chain
+/// threshold) advances the `Bytes` cursor while keeping `ProbeChunk` alive,
+/// and completes once the remaining window arrives.
+#[tokio::test]
+async fn a_partial_window_on_a_twelve_kib_response_keeps_probe_alive_and_completes() -> Result<()> {
+    const PARTIAL_WINDOW: u32 = 4 * 1024;
+    const PAYLOAD_BYTES: usize = 12 * 1024;
+    let mut server = serve(Bounds {
+        send_stall: WINDOW_CHANGE_STALL,
+        ..Bounds::default()
+    })?;
+    let client = H2Client::connect(server.address, PARTIAL_WINDOW).await?;
+    let mut body = client.open_stream().await?;
+    let mut script = server.next_script().await?;
+    let expected = message_frame(PAYLOAD_BYTES, 0);
+    assert!(expected.len() <= 16 * 1024);
+    script.send_message(PAYLOAD_BYTES).await?;
+    script.finish().await?;
+
+    let prefix_len = usize::try_from(PARTIAL_WINDOW)?;
+    let mut received =
+        read_partial_window_prefix(&server, &mut body, &expected[..prefix_len]).await?;
+    // Allow h2's reclaim_written_frame path to finish for the flushed 4 KiB
+    // DATA frame before confirming ProbeChunk is still retained.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        !body.is_end_stream(),
+        "END_STREAM arrived while 12 KiB ProbeChunk remainder waited for window"
+    );
+    assert!(
+        !server.all_freed(1),
+        "reclaim_written_frame dropped 12 KiB ProbeChunk before the remainder was sent"
+    );
+
+    body.flow_control().release_capacity(prefix_len)?;
+    assert!(client.set_stream_window(64 * 1024).await?);
+
+    while let Some(chunk) = within_wait_limit(body.data()).await? {
+        let chunk = chunk?;
+        body.flow_control().release_capacity(chunk.len())?;
+        received.extend_from_slice(&chunk);
+    }
+    assert_eq!(received, expected);
+    let trailers = within_wait_limit(body.trailers()).await??;
+    let status = trailers
+        .as_ref()
+        .and_then(|trailers| trailers.get("grpc-status"));
+    assert_eq!(
+        status.map(http::HeaderValue::as_bytes),
+        Some(b"0".as_slice())
+    );
+    wait_until("the completed 12 KiB whole-probed chunk is freed", || {
+        server.all_freed(1)
+    })
+    .await?;
+    Ok(())
+}
+
+/// A 12 KiB response probed whole on a backpressured connection resets at the
+/// send-stall deadline and frees its slot when the client retracts window via
+/// `SETTINGS`.
+#[tokio::test]
+async fn a_window_taken_back_on_a_backpressured_connection_resets_a_twelve_kib_stream() -> Result<()>
+{
+    const PAYLOAD_BYTES: usize = 12 * 1024;
+    let mut server = serve(Bounds {
+        send_stall: WINDOW_CHANGE_STALL,
+        send_buffer: Some(4096),
+        ..Bounds::default()
+    })?;
+    let proxy = spawn_pausable_proxy(server.address).await?;
+    let client = H2Client::connect(proxy.address, 1024 * 1024).await?;
+    let mut filler_body = client.open_stream().await?;
+    let mut filler_script = server.next_script().await?;
+    let mut body = client.open_stream().await?;
+    let mut script = server.next_script().await?;
+    let expected = message_frame(PAYLOAD_BYTES, 0);
+    assert!(expected.len() <= 16 * 1024);
+
+    proxy.flowing.send(false)?;
+    let filler_dropped = filler_script.frames.clone();
+    let body_dropped = script.frames.clone();
+    // Fill the small socket send buffer so the 12 KiB ProbeChunk stays queued
+    // in h2 until the window retraction arrives.
+    filler_script.send_message(380 * 1024).await?;
+    filler_script.finish().await?;
+    script.send_message(PAYLOAD_BYTES).await?;
+    script.finish().await?;
+
+    let mut departure_waits = server.departure_waits.clone();
+    let ended_early = within_wait_limit(async {
+        tokio::select! {
+            waited = departure_waits.wait_for(|waits| *waits >= 2) => waited.map(|_| false),
+            () = filler_dropped.closed() => Ok(true),
+            () = body_dropped.closed() => Ok(true),
+        }
+    })
+    .await??;
+    ensure!(
+        !ended_early,
+        "a 12 KiB response bypassed probe gating on a backpressured connection"
+    );
+
+    ensure!(
+        client.set_stream_window(0).await?,
+        "the window change was refused"
+    );
+    proxy.flowing.send(true)?;
+    wait_until_async("the server acknowledges the window change", || {
+        client.set_stream_window(0)
+    })
+    .await?;
+
+    within_wait_limit(filler_dropped.closed()).await?;
+    within_wait_limit(body_dropped.closed()).await?;
+    wait_until("both stranded streams' data is freed", || {
+        server.all_freed(2)
+    })
+    .await?;
+    for stream in [&mut filler_body, &mut body] {
+        let ended_with = loop {
+            match within_wait_limit(stream.data()).await? {
+                Some(Ok(_)) => {}
+                Some(Err(error)) => break error.reason(),
+                None => break None,
+            }
+        };
+        assert_eq!(ended_with, Some(h2::Reason::CANCEL));
+    }
+
+    let streams = usize::try_from(MAX_CONCURRENT_STREAMS_PER_CONNECTION)?;
+    let opened = within_wait_limit(futures_util::future::try_join_all(
+        (0..streams).map(|_| client.open_stream()),
+    ))
+    .await??;
+    for _ in 0..streams {
+        server.next_script().await?;
+    }
+    assert_eq!(opened.len(), streams);
+    drop(proxy);
     Ok(())
 }

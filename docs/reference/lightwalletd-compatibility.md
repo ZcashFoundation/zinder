@@ -392,10 +392,10 @@ default to a 25,600-byte budget for small DATA frames whatever the window
 size, so clients on those versions should request identity encoding for long
 ranges.
 
-When a range's producer pauses, the listener sends the last byte of a held
-batch over 4 KiB as a DATA frame of its own, so that it can wait for HTTP/2 to
-encode the data ahead of that byte (see
-[Public gRPC listeners](configuration.md#public-grpc-listeners)).
+When a range's producer pauses, the listener probes the stream's window before
+waiting for more data: chunks of at most 16 KiB go out whole as a single
+departure probe, and larger chunks send their last byte as a DATA frame of its
+own (see [Public gRPC listeners](configuration.md#public-grpc-listeners)).
 Every h2 release with the small-frame guard credits the larger frame before
 that byte against the budget, so on a connection carrying one range, these
 1-byte frames cannot accumulate however long the client leaves them unread.

@@ -246,7 +246,7 @@ async fn a_reader_whose_window_updates_come_after_the_timeout_is_reset() -> Resu
     Ok(())
 }
 
-/// A small single-frame unary response probed whole (<= 4 KiB) still resets
+/// A small single-frame unary response probed whole (<= 16 KiB) still resets
 /// and frees its data when the client withholds flow-control window.
 #[tokio::test]
 async fn a_small_unary_response_probed_whole_is_reset_when_window_is_withheld() -> Result<()> {
