@@ -10,10 +10,10 @@
 use prost::Message as _;
 use tonic::{Request, Response, Status};
 use zinder_core::wire::{
-    decode_height_key_ascending, decode_transparent_lock_hash, encode_rpc_transaction_id_hex,
-    encode_transparent_lock_hash,
+    decode_height_key_ascending, decode_transparent_lock_hash, encode_height_key_ascending,
+    encode_rpc_transaction_id_hex, encode_transparent_lock_hash,
 };
-use zinder_core::{Network, TransparentLockHash};
+use zinder_core::{BlockHeight, Network, TransparentLockHash};
 use zinder_proto::capabilities::EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V1;
 use zinder_proto::v1::chain::chain_index_client::ChainIndexClient;
 use zinder_proto::v1::explorer::{
@@ -114,7 +114,7 @@ fn scan_address_deltas(
         start_key,
         end_key,
         resume_cursor,
-    } = build_scan_keys(prefix, parameters.from_cursor)?;
+    } = build_scan_keys(prefix, parameters.start_height, parameters.from_cursor)?;
 
     let scan_cap =
         (parameters.max_entries as usize).saturating_add(usize::from(resume_cursor.is_some()));
@@ -143,8 +143,8 @@ fn scan_address_deltas(
             break;
         }
         let height = decode_row_height(&key_array)?;
-        if height < parameters.start_height || height > parameters.end_height {
-            continue;
+        if height > parameters.end_height {
+            break;
         }
         let kind = decode_transparent_delta_kind(key_array[KIND_OFFSET])
             .map_err(|error| ExplorerError::internal(error.to_string()))?;
@@ -186,9 +186,15 @@ struct ScanKeys {
     resume_cursor: Option<RowKey>,
 }
 
-fn build_scan_keys(prefix: [u8; ADDRESS_HASH_LEN], from_cursor: &[u8]) -> Result<ScanKeys, Status> {
+fn build_scan_keys(
+    prefix: [u8; ADDRESS_HASH_LEN],
+    start_height: u32,
+    from_cursor: &[u8],
+) -> Result<ScanKeys, Status> {
     let mut start_key = [0u8; DELTAS_KEY_LEN];
     start_key[0..ADDRESS_HASH_LEN].copy_from_slice(&prefix);
+    start_key[HEIGHT_KEY_OFFSET..HEIGHT_KEY_END]
+        .copy_from_slice(&encode_height_key_ascending(BlockHeight::new(start_height)));
     let mut end_key = [0xFFu8; DELTAS_KEY_LEN];
     end_key[0..ADDRESS_HASH_LEN].copy_from_slice(&prefix);
     if from_cursor.is_empty() {
@@ -207,9 +213,8 @@ fn build_scan_keys(prefix: [u8; ADDRESS_HASH_LEN], from_cursor: &[u8]) -> Result
         )
         .into());
     }
-    start_key = bytes;
     Ok(ScanKeys {
-        start_key,
+        start_key: start_key.max(bytes),
         end_key,
         resume_cursor: Some(bytes),
     })
@@ -220,7 +225,7 @@ fn decode_row_height(key: &RowKey) -> Result<u32, Status> {
         .try_into()
         .map_err(|_| ExplorerError::internal("height segment not 4 bytes"))?;
     decode_height_key_ascending(&height_bytes)
-        .map(zinder_core::BlockHeight::value)
+        .map(BlockHeight::value)
         .map_err(|error| ExplorerError::internal(error.to_string()).into())
 }
 
