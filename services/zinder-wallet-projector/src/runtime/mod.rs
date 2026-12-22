@@ -7,6 +7,7 @@ mod parked_following;
 mod postgres;
 mod projector_control;
 pub mod recovery;
+mod wallet_stall;
 
 use std::{
     ffi::OsString,
@@ -65,6 +66,7 @@ use parked_following::{ParkedFollowing, RefusedTransition, park_on_refused_trans
 use projector_control::{
     ProjectorControlCommand, ProjectorControlGrpcAdapter, projector_control_channel,
 };
+use wallet_stall::{StalledPath, WalletStall};
 
 pub use config::{
     ProjectorBuildConfig, ProjectorConfig, ProjectorConfigOverrides, ProjectorError,
@@ -397,23 +399,22 @@ async fn project_rocksdb_wallet(
     let resumable_source = resumable_wallet
         .as_ref()
         .map(|wallet| WalletCanonicalSourceIdentity::from_ready_evidence(wallet.ready_evidence()));
-    let mut startup_readiness = resumable_source.map_or_else(
+    let resumable_height =
+        resumable_source.map(|wallet_source| wallet_source.source_position().tip.height.value());
+    let mut startup_readiness = resumable_height.map_or_else(
         || FollowingReadiness::new(readiness),
-        |wallet_source| {
-            FollowingReadiness::for_wallet(
-                readiness,
-                wallet_source.source_position().tip.height.value(),
-            )
-        },
+        |wallet_height| FollowingReadiness::for_wallet(readiness, wallet_height),
     );
     // Following authenticates every event past a resumed wallet against the
     // writer's page, so only a fresh build needs the writer's exact fence.
     let mut canonical = CanonicalSecondarySlot(Some(canonical));
+    let mut startup_stall = resumable_height.map(WalletStall::at);
     let Some(writer_fence) = converge_on_writer_fence(
         &mut canonical,
         &mut canonical_control,
         &mut startup_readiness,
         resumable_source.map(|wallet_source| wallet_source.source_position().event_sequence),
+        startup_stall.as_mut(),
         &cancel,
         config.fence_convergence_timeout,
     )
@@ -540,14 +541,13 @@ async fn run_continuous_wallet_following(
         &config.wallet_path,
     ));
     wallet.record_resource_gauges();
-    let mut following_readiness = FollowingReadiness::for_wallet(
-        readiness,
-        WalletCanonicalSourceIdentity::from_ready_evidence(wallet.ready_evidence())
-            .source_position()
-            .tip
-            .height
-            .value(),
-    );
+    let wallet_height = WalletCanonicalSourceIdentity::from_ready_evidence(wallet.ready_evidence())
+        .source_position()
+        .tip
+        .height
+        .value();
+    let mut following_readiness = FollowingReadiness::for_wallet(readiness, wallet_height);
+    let mut stall = WalletStall::at(wallet_height);
     let visibility = ChainTipVisibilityStage::ProjectorApplied.observe_from_now();
     loop {
         control.require_running(&cancel)?;
@@ -570,6 +570,7 @@ async fn run_continuous_wallet_following(
                 &mut canonical_control,
                 &mut following_readiness,
                 Some(wallet_event_sequence),
+                Some(&mut stall),
                 &cancel,
                 config.fence_convergence_timeout,
             ),
@@ -584,7 +585,9 @@ async fn run_continuous_wallet_following(
         // an attested fence can equal the wallet's.
         if wallet_source == target_source {
             wallet.record_resource_gauges();
-            following_readiness.caught_up(wallet_source.source_position().tip.height.value());
+            let wallet_height = wallet_source.source_position().tip.height.value();
+            following_readiness.caught_up(wallet_height);
+            stall = WalletStall::at(wallet_height);
             if let Some(command) = control.next_command_or_poll(&cancel).await? {
                 apply_projector_control_command(
                     config,
@@ -624,6 +627,15 @@ async fn run_continuous_wallet_following(
         .await
         {
             Ok(RetainedEventPageValidation::Reconverge) => {
+                if stall.outlasts_limit() {
+                    stall
+                        .reopen_secondary(
+                            &mut canonical,
+                            StalledPath::EventPage,
+                            writer_fence.writer_tip_height(),
+                        )
+                        .await?;
+                }
                 if wait_for_follow_poll(&cancel).await {
                     return Ok(());
                 }
@@ -670,6 +682,15 @@ async fn run_continuous_wallet_following(
             }
             WalletTransitionOutcome::Cancelled => return Ok(()),
             WalletTransitionOutcome::Reconverge => {
+                if stall.outlasts_limit() {
+                    stall
+                        .reopen_secondary(
+                            &mut canonical,
+                            StalledPath::Apply,
+                            writer_fence.writer_tip_height(),
+                        )
+                        .await?;
+                }
                 if wait_for_follow_poll(&cancel).await {
                     return Ok(());
                 }
@@ -691,11 +712,16 @@ async fn run_continuous_wallet_following(
                 .await?
                 {
                     ParkedFollowing::Cancelled => return Ok(()),
-                    ParkedFollowing::TransitionChanged => continue,
+                    ParkedFollowing::TransitionChanged => {
+                        stall = WalletStall::at(wallet_source.source_position().tip.height.value());
+                        continue;
+                    }
                 }
             }
         };
-        following_readiness.wallet_advanced(reconciled_source.source_position().tip.height.value());
+        let wallet_height = reconciled_source.source_position().tip.height.value();
+        following_readiness.wallet_advanced(wallet_height);
+        stall = WalletStall::at(wallet_height);
     }
 }
 
@@ -1747,15 +1773,19 @@ fn open_canonical_secondary(
 /// so a burst of blocks cannot keep the wallet from advancing. Without it the
 /// writer must attest the secondary's exact fence. A deadline that passes
 /// reports the secondary as stale and starts another attempt.
+///
+/// With `stall`, a secondary that keeps trailing a writer that answers is
+/// opened again once the stall outlasts its limit.
 #[allow(
     clippy::too_many_arguments,
-    reason = "convergence keeps the secondary, writer client, readiness owner, wallet position, cancellation, and deadline explicit"
+    reason = "convergence keeps the secondary, writer client, readiness owner, wallet position, stall, cancellation, and deadline explicit"
 )]
 async fn converge_on_writer_fence(
     canonical: &mut CanonicalSecondarySlot,
     control: &mut CanonicalWriterControlClient,
     readiness: &mut FollowingReadiness,
     wallet_event_sequence: Option<u64>,
+    stall: Option<&mut WalletStall>,
     cancel: &CancellationToken,
     timeout: Duration,
 ) -> Result<Option<WriterFence>, ProjectorError> {
@@ -1765,8 +1795,10 @@ async fn converge_on_writer_fence(
         control,
         readiness,
         wallet_event_sequence,
+        stall,
         timeout,
         last_lag: None,
+        last_round_lag: None,
     };
     let outcome = converge_without_deadline_exit(
         &mut probe,
@@ -1848,10 +1880,14 @@ struct LiveWriterFenceProbe<'a> {
     /// Event sequence of the wallet the secondary feeds, when convergence may
     /// end on a secondary that trails the writer.
     wallet_event_sequence: Option<u64>,
+    /// Stall of that wallet, when convergence may open the secondary again.
+    stall: Option<&'a mut WalletStall>,
     timeout: Duration,
     /// Lag of the last round in this attempt whose secondary trailed the
     /// writer.
     last_lag: Option<CanonicalFenceLag>,
+    /// Lag of the latest round, or `None` when the writer did not answer it.
+    last_round_lag: Option<CanonicalFenceLag>,
 }
 
 impl FollowingFenceProbe for LiveWriterFenceProbe<'_> {
@@ -1868,6 +1904,7 @@ impl LiveWriterFenceProbe<'_> {
             secondary_height = self.canonical.get()?.event_fence().visible_tip().height.value(),
             writer_height = ?self.last_lag.map(|lag| lag.writer_visible_tip_height),
             lag_chain_epochs = ?self.last_lag.map(|lag| lag.lag_chain_epochs),
+            writer_answered_last_round = self.last_round_lag.is_some(),
             timeout_seconds = self.timeout.as_secs(),
             "canonical secondary did not reach the writer fence within the convergence timeout; retrying"
         );
@@ -1882,6 +1919,21 @@ impl CanonicalFenceProbe for LiveWriterFenceProbe<'_> {
     async fn catch_up(
         &mut self,
     ) -> Result<Option<zinder_proto::v1::ingest::CanonicalWriterFence>, ProjectorError> {
+        if let Some(lag) = self.last_round_lag.take()
+            && let Some(stall) = self.stall.as_deref_mut()
+            && stall.outlasts_limit()
+        {
+            stall
+                .reopen_secondary(
+                    self.canonical,
+                    StalledPath::Converge,
+                    lag.writer_visible_tip_height,
+                )
+                .await?;
+            return Ok(Some(expected_writer_fence(
+                self.canonical.get()?.event_fence(),
+            )));
+        }
         let mut secondary = self.canonical.take()?;
         let (secondary, caught_up) = tokio::task::spawn_blocking(move || {
             let caught_up = secondary.try_catch_up_following();
@@ -1917,6 +1969,7 @@ impl CanonicalFenceProbe for LiveWriterFenceProbe<'_> {
 
     fn secondary_behind(&mut self, lag: CanonicalFenceLag, elapsed: Duration) {
         self.last_lag = Some(lag);
+        self.last_round_lag = Some(lag);
         report_writer_fence_lag(self.readiness, lag, elapsed);
     }
 

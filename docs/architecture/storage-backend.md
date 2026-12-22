@@ -769,6 +769,15 @@ previous fence. The projector checks the writer's fence and network upgrade
 schedule before it applies replay. If recovery fails, it stops without
 publishing the transition.
 
+A secondary handle can also stop revealing the writer's events while its
+catch-ups succeed. When the writer answers that it is ahead and the wallet has
+not advanced for one minute, the projector opens the secondary again under the
+same READY and fence checks, then converges on the writer as usual. The wait
+before the next reopen doubles, up to 16 minutes, until the wallet advances. A
+busy or silent writer, and a [parked transition](../reference/readiness.md#projector),
+never cause a reopen. If the reopen fails, the projector stops. PostgreSQL
+following has no secondary: it reads a new snapshot on every step.
+
 ## Read interfaces
 
 `zinder-query` and `zinder-lightwalletd` read stored data only through

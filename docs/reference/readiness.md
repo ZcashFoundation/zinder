@@ -336,7 +336,10 @@ if it applies a block at least every 30 seconds and has trailed for under
 2 minutes; otherwise it reports `syncing`. On PostgreSQL,
 `postgres_wallet_schema_waiting` under `storage_unavailable` waits for owner
 provisioning with `--preset wallet`. `replica_lagging` and
-`writer_status_unavailable` retry without exiting.
+`writer_status_unavailable` retry without exiting. If a RocksDB wallet has not
+advanced for one minute while the writer answers that it is ahead, the
+projector logs `wallet_projection_stalled` and
+[opens its canonical secondary again](../architecture/storage-backend.md#how-readers-pin-a-consistent-view).
 `wallet_transition_limit_exceeded` parks the projector until restart with a
 higher limit (or a reorg that changes the update); it still follows a damaged
 canonical store so only readers withdraw.

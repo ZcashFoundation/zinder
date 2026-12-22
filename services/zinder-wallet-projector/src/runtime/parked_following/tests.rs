@@ -68,6 +68,8 @@ use super::super::{
     wallet_transition_outcome,
 };
 
+mod stalled_following;
+
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const REORG_WINDOW_BLOCKS: u32 = 16;
@@ -1125,6 +1127,23 @@ struct RecordingCanonicalControl {
     writer: Arc<Mutex<Option<RocksDbCanonicalStore>>>,
     calls: Arc<RecordedCalls>,
     stalled_recovery_rpc: Option<(StalledRecoveryRpc, Arc<Notify>)>,
+    fault: Arc<Mutex<Option<ControlFault>>>,
+}
+
+/// How the fixture writer misbehaves while a test sets it.
+#[derive(Clone, Copy, Debug)]
+enum ControlFault {
+    /// Writer status never answers.
+    StatusUnanswered,
+    /// The writer commits block three while it answers the next writer status,
+    /// then never answers another.
+    SilentAfterCommit,
+    /// Writer status is refused because the command queue is full.
+    StatusBusy,
+    /// Event pages are bounded by this fence, whatever the writer committed.
+    PageBoundedAt(CanonicalEventFence),
+    /// Every event page takes this long.
+    SlowPages(Duration),
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -1138,6 +1157,7 @@ impl RecordingCanonicalControl {
             writer: Arc::new(Mutex::new(Some(writer))),
             calls: Arc::new(RecordedCalls::default()),
             stalled_recovery_rpc: None,
+            fault: Arc::default(),
         }
     }
 
@@ -1299,6 +1319,22 @@ impl CanonicalControl for RecordingCanonicalControl {
         _request: Request<CanonicalWriterStatusRequest>,
     ) -> Result<Response<CanonicalWriterStatusResponse>, Status> {
         self.calls.writer_statuses.fetch_add(1, Ordering::SeqCst);
+        let fault = *self.fault.lock();
+        match fault {
+            Some(ControlFault::StatusUnanswered) => std::future::pending::<()>().await,
+            Some(ControlFault::StatusBusy) => {
+                return Err(Status::resource_exhausted(
+                    "canonical writer command queue is full",
+                ));
+            }
+            Some(ControlFault::SilentAfterCommit) => {
+                *self.fault.lock() = Some(ControlFault::StatusUnanswered);
+                empty_canonical_block(3, [0x22; 32], [0x43; 32])
+                    .and_then(|block| self.append(block))
+                    .map_err(|error| Status::internal(error.to_string()))?;
+            }
+            Some(ControlFault::PageBoundedAt(_) | ControlFault::SlowPages(_)) | None => {}
+        }
         self.with_writer(|writer| {
             Ok(CanonicalWriterStatusResponse {
                 network_name: zinder_core::wire::encode_zinder_native_chain_name(
@@ -1329,10 +1365,19 @@ impl CanonicalControl for RecordingCanonicalControl {
     ) -> Result<Response<CanonicalEventPageResponse>, Status> {
         self.calls.event_pages.fetch_add(1, Ordering::SeqCst);
         self.stall_recovery_rpc(StalledRecoveryRpc::EventPage).await;
+        let fault = *self.fault.lock();
+        if let Some(ControlFault::SlowPages(delay)) = fault {
+            tokio::time::sleep(delay).await;
+        }
         let request = request.into_inner();
         let max_events = NonZeroU32::new(request.max_events)
             .ok_or_else(|| Status::invalid_argument("the page limit must be nonzero"))?;
         self.with_writer(|writer| {
+            let writer_fence = if let Some(ControlFault::PageBoundedAt(fence)) = fault {
+                fence
+            } else {
+                writer.event_fence()
+            };
             Ok(CanonicalEventPageResponse {
                 events: writer
                     .canonical_event_history(CanonicalEventHistoryRequest::new(
@@ -1342,7 +1387,7 @@ impl CanonicalControl for RecordingCanonicalControl {
                     .into_iter()
                     .map(writer_retained_event)
                     .collect(),
-                writer_fence: Some(expected_writer_fence(writer.event_fence())),
+                writer_fence: Some(expected_writer_fence(writer_fence)),
                 oldest_retained_event_sequence: writer.canonical_event_retention_floor()?,
             })
         })

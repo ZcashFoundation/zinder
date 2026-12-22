@@ -415,6 +415,20 @@ impl RocksDbCanonicalSecondary {
         Ok(())
     }
 
+    /// Reopens a live follower whose catch-ups stopped revealing events the
+    /// writer has published.
+    ///
+    /// The fresh handle meets the same requirements as after
+    /// [`Self::reopen_after_missing_live_tail`]. After an error the previous
+    /// handle stays in place without an admitted view, so the caller must
+    /// catch up again before it reads.
+    pub fn reopen_after_stalled_catch_up(&mut self) -> Result<(), CanonicalStoreError> {
+        self.read_caches.live_tail = None;
+        let observed_ready = self.ready_evidence;
+        *self = self.open_continuation(&observed_ready, StoreRole::CanonicalSecondary)?;
+        Ok(())
+    }
+
     fn open_live_tail_recovery(
         &mut self,
         height: BlockHeight,
@@ -438,9 +452,19 @@ impl RocksDbCanonicalSecondary {
             "reopening canonical secondary after an admitted live-tail replay row was missing"
         );
         metrics::counter!("zinder_store_canonical_secondary_live_tail_reopens_total").increment(1);
+        self.open_continuation(observed_ready, role)
+    }
 
+    /// Opens a fresh handle that continues this one's fence and reaches at
+    /// least `observed_ready`.
+    fn open_continuation(
+        &self,
+        observed_ready: &CanonicalStoreReadyEvidence,
+        role: StoreRole,
+    ) -> Result<Self, CanonicalStoreError> {
+        let before = self.event_fence();
         let directory = tempfile::Builder::new()
-            .prefix("live-tail-recovery-")
+            .prefix("secondary-reopen-")
             .tempdir_in(&self.open_settings.secondary_path)
             .map_err(|source| CanonicalStoreError::PathUnavailable {
                 path: self.open_settings.secondary_path.clone(),
@@ -459,7 +483,7 @@ impl RocksDbCanonicalSecondary {
         {
             return Err(CanonicalStoreError::admission(
                 self.primary_path(),
-                "reopened secondary did not reach the READY fence observed during replay",
+                "reopened secondary did not reach the READY fence observed before the reopen",
             ));
         }
         admission.mark(AdmissionPhase::ReadyPublication);
