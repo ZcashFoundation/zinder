@@ -93,7 +93,7 @@ Install the repository-pinned Changie version and run `changie new` to create a
 fragment:
 
 ```bash
-go install github.com/miniscruff/changie@v1.26.0
+go install github.com/miniscruff/changie@v1.27.0
 changie new
 ```
 
@@ -113,7 +113,9 @@ and every pending note on the current base. Simply deleting a fragment fails.
 Do not edit `CHANGELOG.md` for an ordinary pull request. Release preparation is
 the only workflow that batches fragments into the changelog; follow the
 [release runbook](docs/runbooks/releasing.md) and use
-`scripts/prepare-changelog-release.sh` for that change.
+`scripts/prepare-changelog-release.sh` for that change. For each stable release,
+prerelease, or hotfix, [write and preview the operator notes](docs/runbooks/releasing.md#write-the-operator-notes)
+in the same PR.
 
 ## Live Node Tests (T3)
 

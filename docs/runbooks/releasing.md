@@ -2,11 +2,10 @@
 
 <!-- description: Prepare the changelog, tag a Zinder release, verify the published files, and recover if a release fails. -->
 
-This runbook is for maintainers who cut a Zinder release. It covers preparing
-the version and changelog, tagging, approving publication, verifying the
-result, and recovering when a release fails. Why the artifacts are built and
-signed this way is recorded in
-[ADR-0022](../adrs/0022-release-artifacts.md).
+Use this runbook to prepare the changelog and operator notes, tag a release,
+approve publication, verify the artifacts, and recover from a failed release.
+[ADR-0022](../adrs/0022-release-artifacts.md) explains how Zinder builds and
+signs the artifacts.
 
 ## What a release publishes
 
@@ -40,7 +39,7 @@ characters. Each variant also receives a commit tag, `sha-<commit>` or
   `ZcashFoundation/zinder`, workflow `release.yml`, and environment `release`.
   Do not add a `CARGO_REGISTRY_TOKEN` secret; the workflow gets a short-lived
   token through OIDC.
-- Changie v1.27.0, GitHub CLI 2.94 or newer, and Cosign are installed.
+- Changie v1.27.0, Python 3.11 or newer, GitHub CLI 2.94 or newer, and Cosign are installed.
 - Each user-visible change has a [release note fragment](../../.changes/README.md).
   For an urgent fix, you can [prepare a stable hotfix in one pull request](#prepare-a-stable-hotfix-in-one-pull-request).
 
@@ -158,21 +157,29 @@ same `exp-*` tags.
 ## Prepare the release
 
 For a planned release, merge the changes first. Keep the preparation PR to
-first-party versions and generated notes. Review `Cargo.lock` for unexpected
-dependency updates. A change to a third-party package or dependency graph
-runs the full packaging, node, and Darkside checks.
+first-party versions, the generated changelog, and the operator notes. Review
+`Cargo.lock` for unexpected dependency updates. A change to a third-party
+package or dependency graph runs the full packaging, node, and Darkside checks.
 
-1. Ask Changie for the version that the pending fragments imply:
+1. Fetch the product tags with `git fetch origin --tags`. If the last release
+   was stable, ask Changie which version the pending fragments imply.
 
    ```console
    next_version="$(changie next auto)"
    printf '%s\n' "$next_version"
    ```
 
+   For a prerelease, set `next_version` to the chosen tag, including the
+   suffix. When continuing a series or publishing its stable version, set
+   it explicitly. After `v1.0.0-beta.0`, for example, use `v1.0.0-beta.1`
+   for the next beta or `v1.0.0` for the stable release. On a candidate,
+   `changie next auto` counts the retained changes again. The
+   preparation script checks the stable version against all changes since
+   the last stable tag.
+
 2. Set `[workspace.package].version` in `Cargo.toml` to that version without
-   the `v`. Set the same version in every `version = "..."` requirement on
-   `zinder-core`, `zinder-proto`, and `zinder-client`: the root `Cargo.toml`
-   and the `zinder-proto` and `zinder-client` manifests.
+   the `v`. Update every versioned first-party path dependency in the root,
+   `zinder-proto`, and `zinder-client` manifests, including `zinder-segments`.
 
 3. Batch the fragments into `CHANGELOG.md` and check the result:
 
@@ -194,8 +201,59 @@ runs the full packaging, node, and Darkside checks.
    section. For a stable version, it removes the prerelease sections and
    consumes the fragments. Rerunning it for the same version changes nothing.
 
-4. Open a pull request with this change and check `No release note required`
-   in its template. Merge it to `main` once the required checks pass.
+4. [Write the operator notes](#write-the-operator-notes) in the draft the
+   script creates at `.github/release-notes/v<version>.md`. Preview the
+   GitHub release from the repository root.
+
+   ```bash
+   python3 scripts/render-release-notes.py "$next_version"
+   ```
+
+5. Include the edited draft in the preparation PR. Select the
+   `No release note required` checkbox. This waives a new fragment for the
+   version bump. The `changes` job still checks the notes and shows the rendered
+   release in its summary. Review it before merging to `main`.
+
+### Write the operator notes
+
+Start with what someone can do after upgrading or the failure they will
+stop seeing. The [first 1.0 beta](https://github.com/ZcashFoundation/zinder/releases/tag/v1.0.0-beta.0)
+shows the format for a large release. Use only the sections that help a
+reader decide what to do.
+
+- **Check the starting version.** Compare the final code, shipped defaults,
+  and upgrade guide with the last release. For a series of candidates, cover
+  the path from the previous stable release and call out what changed since
+  the last candidate. Resolve conflicting instructions from earlier PRs.
+  For a prerelease, give the exact image tag and explain that `latest` stays
+  on the stable version. Link to documentation at the release tag. Only
+  include deadlines, node versions, or resource estimates you can verify.
+- **Answer the restart question.** If the same advice applies to everyone,
+  one paragraph starting with `**Upgrade**` can be enough. Verify storage,
+  configuration, node versions, and clients before recommending a restart.
+  A `compatible` store alone says nothing about those other requirements.
+  When setups differ, keep **Impact by role** and give each setup a decision
+  and the reason in the table.
+- **Keep required actions visible.** Put a `> [!WARNING]` alert immediately
+  after the opening paragraph for a canonical rebuild or a critical deadline.
+  Under **What you need to do**, put ordered deployment steps and a readiness
+  check in **Change setup first**. For migrations and rebuilds, state what
+  to save and how to recover in a paragraph starting with `**To roll back**`.
+  Use **Update integrations** for affected clients, APIs, and monitoring.
+- **Explain notable changes.** Pick the features, fixes, and architectural
+  changes that matter most. Say who benefits and where support ends. Leave
+  out empty sections, internal details, and unmeasured performance claims.
+- **Group the evidence.** Under **Changes by area**, replace the draft's
+  categories with `###` headings that name the affected features. Combine
+  related changes into short bullets and keep each distinct changelog PR
+  link once. Move upgrade steps above the groups so readers see them without
+  expanding anything.
+
+The renderer adds the versioned changelog, commit comparison, upgrade guide,
+and storage upgrade class. It turns each area into an expandable section and
+counts its bullets. Rerunning preparation preserves edits. If the set of
+changes moves, review the advice again and reconcile the links with the new
+archive. Keep the generated changelog intact.
 
 ### Prepare a stable hotfix in one pull request
 
@@ -206,12 +264,14 @@ runs the full packaging, node, and Darkside checks.
    to refresh `Cargo.lock`. Commit the fix, tests, versions, lockfile, and
    new fragment before batching. The release includes all pending changes,
    so their combined impact determines the version and upgrade class.
-3. Run step 3 above. Make a separate final commit containing only the
-   generated `CHANGELOG.md` and `.changes/` changes. Select the fragment
-   checkbox in the PR. Keep both commits until CI validates the PR head.
+3. Follow steps 3 and 4 above. Make a separate final commit containing only
+   the generated `CHANGELOG.md` and `.changes/` changes and the edited
+   `.github/release-notes/v<version>.md`. Select the fragment checkbox in the
+   PR. Keep both commits until CI validates the PR head.
 
-CI regenerates the notes from the final commit's parent and compares the
-entire result, including deleted fragments and superseded prereleases. If
+CI regenerates the changelog from the final commit's parent and compares the
+entire result, including deleted fragments and superseded prereleases. It
+checks the operator notes against that archive separately. If
 `main` advances, rebase the fix, check the version again, and regenerate
 the final commit. A fix that changes runtime code still runs the affected
 platform and node checks. After merge, tag the landed commit as usual.
@@ -221,7 +281,7 @@ platform and node checks. After merge, tag the landed commit as usual.
 Every release section carries one `**Upgrade class:**` line derived from its
 fragments in strict precedence order
 (`compatible < additive-schema < store-migration < projection-rebuild < canonical-rebuild`).
-`scripts/extract-release-notes.sh` copies it unchanged into the GitHub Release
+`scripts/render-release-notes.py` copies it unchanged into the GitHub Release
 notes. The classes and their rollback contracts are defined in
 [Upgrade classes](../../.changes/README.md#upgrade-classes). Published 0.x
 sections keep their original `projection-layout` and `canonical-layout` lines.
@@ -294,7 +354,9 @@ usable while their artifacts are available.
      one valid `**Upgrade class:**` line immediately under the version heading.
      A stable tag must have no pending fragments. A prerelease tag must keep
      them and match their derived upgrade class in both `CHANGELOG.md` and
-     `.changes/v<version>.md`.
+     `.changes/v<version>.md`. The job renders the operator notes again and
+     saves that exact Markdown for publication. Check the preview in the job
+     summary before approving.
    - `build API release artifacts` builds the API bundle. `verify public SDK packages`
      checks the publication plan against the current registry. Missing crate
      versions are expected in that dry run. The hermetic package and consumer

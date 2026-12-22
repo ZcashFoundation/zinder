@@ -10,12 +10,12 @@ may batch it in a separate final commit. CI checks the fragment in the
 parent commit and reproduces the release notes from all pending fragments.
 Select the fragment checkbox for this case.
 
-Zinder uses Changie v1.26.0 to keep each pull request's note independent until
+Zinder uses Changie v1.27.0 to keep each pull request's note independent until
 release preparation. Install that version, then create a fragment from the
 repository root:
 
 ```console
-go install github.com/miniscruff/changie@v1.26.0
+go install github.com/miniscruff/changie@v1.27.0
 changie new
 ```
 
@@ -23,7 +23,9 @@ Choose the category (`kind`), the SemVer impact (`Bump`), and the upgrade class
 (`Upgrade`) independently. Write the body for a Zinder user or operator: state
 the behavior that changed and omit implementation details that do not affect
 them. The pull request number links the final changelog entry back to its review
-context.
+context. If a restart alone is insufficient, name the affected setup and say
+what to do first. Release authors use these details to [write the operator
+notes](../docs/runbooks/releasing.md#write-the-operator-notes).
 
 ## Upgrade classes
 

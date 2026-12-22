@@ -136,7 +136,7 @@ jobs:
           latest=$(<"$PR_BODY_FILE")
           if [[ "$PROPOSED" != draft && "$latest" != "$PR_BODY" ]]; then
             # A later prose edit can preserve a waiver that still needs a build.
-            if scripts/validate-changelog.sh pr "$BASE_COMMIT" "$HEAD_COMMIT" "$PR_BODY_FILE"; then
+            if scripts/validate-changelog.sh pr "$BASE_COMMIT" "$HEAD_COMMIT" "$PR_BODY_FILE" >/dev/null; then
               [[ "$PROPOSED" == valid ]] || exit 0
             else
               [[ "$PROPOSED" == invalid ]] || exit 0

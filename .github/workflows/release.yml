@@ -106,14 +106,13 @@ jobs:
             }
           fi
 
-      - name: Verify and extract release changelog
+      - name: Verify the changelog and render operator release notes
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           mkdir -p dist
-          bash scripts/validate-changelog.sh release "$RELEASE_TAG"
-          bash scripts/extract-release-notes.sh "$RELEASE_TAG" \
-            > dist/release-notes.md
+          python3 scripts/render-release-notes.py "$RELEASE_TAG" > dist/release-notes.md
+          cat dist/release-notes.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload release notes
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

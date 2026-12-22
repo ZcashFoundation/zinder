@@ -260,7 +260,7 @@ if [[ -n "$ci_pr_workflow" ]]; then
     || ! grep -Fxq '          PR_DRAFT: ${{ github.event.pull_request.draft }}' <<< "$ci_changes" \
     || ! grep -Fq "github.event.pull_request.draft && 'draft checks' || 'ci gate'" <<< "$ci_gate" \
     || ! grep -Fxq "          scripts/validate-changelog.sh \\" <<< "$ci_changes" \
-    || ! grep -Fxq '            pr "$BASE_COMMIT" "$HEAD_COMMIT" "$PR_BODY_FILE"' <<< "$ci_changes" \
+    || ! grep -Fxq '            pr "$BASE_COMMIT" "$HEAD_COMMIT" "$PR_BODY_FILE" >> "$GITHUB_STEP_SUMMARY"' <<< "$ci_changes" \
     || ! grep -Fxq "          scripts/test-mutations.sh \\" "$ci_pr_workflow" \
     || ! grep -Fq 'uses: ./.github/actions/extract-nextest' "$ci_pr_workflow" \
     || [[ "$(grep -Fc "    if: needs.changes.outputs.cpu_needed == 'true'" "$ci_pr_workflow")" -ne 2 ]]; then
@@ -1334,6 +1334,12 @@ EOF
   image_job="$(release_job_body images)"
   binary_archive_job="$(release_job_body binary-archives)"
   prepare_release_job="$(release_job_body prepare-release)"
+  # shellcheck disable=SC2016
+  if ! grep -Fq 'python3 scripts/render-release-notes.py "$RELEASE_TAG" > dist/release-notes.md' <<< "$(release_job_body validate)" \
+    || [[ "$(grep -Fc -- '--notes-file release-notes/release-notes.md' <<< "$prepare_release_job")" -ne 2 ]]; then
+    echo "release admission rejected: render operator notes before approval and use them for both new and existing drafts" >&2
+    exit 1
+  fi
   publish_release_job="$(release_job_body publish-release)"
   assemble_release_job="$(release_job_body assemble-and-sign)"
   merge_job="$(release_job_body merge)"

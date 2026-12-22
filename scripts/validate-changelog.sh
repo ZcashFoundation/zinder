@@ -433,12 +433,12 @@ validate_hotfix_release_pr() (
   added="$(git -C "$repo" diff --no-renames --name-only --diff-filter=A "$base" "$parent" -- '.changes/unreleased/*.yaml')"
   grep -Eq '^\.changes/unreleased/[^/]+\.yaml$' <<< "$added" \
     || fail "commit a new fragment before preparing the hotfix"
-  git -C "$repo" diff --quiet "$parent" "$head" -- . ':!.changes' ':!CHANGELOG.md' \
-    || fail "the final commit must contain only generated release notes"
   archive="$(git -C "$repo" diff --no-renames --name-only --diff-filter=A "$parent" "$head" -- '.changes/v*.md')"
   [[ "$archive" =~ ^\.changes/v([0-9]+\.[0-9]+\.[0-9]+)\.md$ ]] \
     || fail "the final commit must add one stable release archive"
   version="${BASH_REMATCH[1]}"
+  git -C "$repo" diff --quiet "$parent" "$head" -- . ':!.changes' ':!CHANGELOG.md' ":!.github/release-notes/v$version.md" \
+    || fail "the final commit must contain only the changelog and this release's operator notes"
   heading="$(git -C "$repo" show "$head:$archive" | sed -n '1p')"
   release_date="${heading##* }"
   [[ "$heading" == "## [$version] - $release_date" && "$release_date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] \
@@ -447,7 +447,7 @@ validate_hotfix_release_pr() (
     || fail "invalid release heading in $archive"
 
   for rev in "$parent" "$head"; do
-    [[ "$(git -C "$repo" ls-tree -r "$rev" -- .changes .changie.yaml CHANGELOG.md | cut -d' ' -f1 | sort -u)" == 100644 ]] \
+    [[ "$(git -C "$repo" ls-tree -r "$rev" -- .changes .changie.yaml CHANGELOG.md .github/release-notes | cut -d' ' -f1 | sort -u)" == 100644 ]] \
       || fail "release notes and configuration must be regular files"
   done
   scratch="$(mktemp -d)"
@@ -457,6 +457,7 @@ validate_hotfix_release_pr() (
   git -C "$repo" archive "$parent" -- . ':!scripts' | tar -xf - -C "$work"
   mkdir "$work/scripts"
   cp "$script_dir"/{prepare-changelog-release,validate-changelog,validate-release-tag,check-sdk-package-policy,check-sdk-dependency-requirement}.sh "$work/scripts/"
+  cp "$script_dir"/{render-release-notes.py,extract-release-notes.sh} "$work/scripts/"
   sed '/^versionFormat:/s/{{\.Time\.Format "2006-01-02"}}/'"$release_date"'/' \
     "$work/.changie.yaml" > "$scratch/changie.yaml"
   CHANGIE_BIN="$changie_bin" CHANGIE_CONFIG_PATH="$scratch/changie.yaml" \
@@ -498,18 +499,21 @@ validate_pr() {
   )
 
   local waiver='- [x] No release note required'
-  if [[ "$changed_fragment" == true ]] \
-    || grep -Fqx -e "$waiver" -e "$waiver"$'\r' "$pr_body_file"
+  if [[ "$changed_fragment" == false ]] \
+    && ! grep -Fqx -e "$waiver" -e "$waiver"$'\r' "$pr_body_file"
   then
-    return 0
-  fi
-
-  if ! git -C "$repository_root" diff --quiet "$base_commit...$head_commit" -- CHANGELOG.md; then
+    if git -C "$repository_root" diff --quiet "$base_commit...$head_commit" -- CHANGELOG.md; then
+      fail "PR must change a present .changes/unreleased/*.yaml file, prepare a stable hotfix release from a parent commit with its fragment, or contain the exact checked declaration '- [x] No release note required'"
+    fi
     validate_hotfix_release_pr "$base_commit" "$head_commit" "$repository_root"
-    return 0
   fi
 
-  fail "PR must change a present .changes/unreleased/*.yaml file, prepare a stable hotfix release from a parent commit with its fragment, or contain the exact checked declaration '- [x] No release note required'"
+  # A release PR waives a new fragment, never the operator notes for its tag.
+  if ! git -C "$repository_root" diff --quiet "$base_commit...$head_commit" -- \
+    CHANGELOG.md '.changes/v*.md' .github/release-notes
+  then
+    (cd "$repository_root" && python3 "$script_dir/render-release-notes.py")
+  fi
 }
 
 validate_release() {

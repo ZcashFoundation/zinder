@@ -114,6 +114,7 @@ def prepare(version="0.40.1"):
     return changes | {
         ".changes/unreleased/changed.yaml": None,
         f".changes/v{version}.md": f"## [{version}] - 2026-12-13\n",
+        f".github/release-notes/v{version}.md": "Wallets can resume a sync.\n",
         "CHANGELOG.md": f"# Changelog\n## [{version}] - 2026-12-13\n",
     }
 
@@ -188,6 +189,7 @@ class Selection(unittest.TestCase):
             ("Cargo.toml", "[workspace"),
             ("crates/zinder-client/Cargo.toml", prep["crates/zinder-client/Cargo.toml"] + "serde = '1'"),
             (".changes/unreleased/added.yaml", "kind: added"),
+            (".github/release-notes/v0.40.0.md", "unrelated release"),
             ("crates/zinder-core/tests/integration/wire.rs", "fn altered() {}"),
             ("crates/zinder-core/src/lib.rs", "fn fix() {}"),
             ("CHANGELOG.md", BASE["CHANGELOG.md"]),
@@ -500,6 +502,7 @@ class Gate(unittest.TestCase):
                 subprocess.run(
                     ["bash", "-e", "-c", script], cwd=SCRIPT.parents[1], check=True,
                     env=dict(os.environ, GITHUB_OUTPUT=str(output), RUNNER_TEMP=scratch,
+                             GITHUB_STEP_SUMMARY=str(Path(scratch) / "summary.md"),
                              BASE_COMMIT="HEAD", HEAD_COMMIT="HEAD", BASE_REF="main", PR_NUMBER="42",
                              GITHUB_REPOSITORY="owner/repo", PR_DRAFT="false", **env), capture_output=True,
                 )
