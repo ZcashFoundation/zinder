@@ -1,0 +1,7 @@
+kind: fixed
+body: '`TransparentAddressDeltas` now returns the rows of the requested height range for an address with a lot of earlier activity. It could answer with an empty page and no cursor.'
+time: 2026-12-22T19:08:19Z
+custom:
+    Bump: patch
+    PR: "1548"
+    Upgrade: compatible
