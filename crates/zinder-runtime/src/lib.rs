@@ -35,6 +35,8 @@
 //!   together.
 //! - The process allocator every binary entry point installs
 //!   ([`RuntimeAllocator`]).
+//! - The process open-file limit, raised once by the binary entry point
+//!   (`raise_open_file_limit`, on Unix).
 //! - The process-wide Prometheus metrics recorder
 //!   ([`install_metrics_recorder`], [`install_metrics_recorder_for_service`]).
 //! - Canonical secondary attestation against `CanonicalControl.WriterStatus`
@@ -66,6 +68,8 @@ mod logging;
 mod memory_budget;
 mod memory_pressure;
 mod metrics;
+#[cfg(unix)]
+mod open_file_limit;
 mod ops_endpoint;
 mod ops_healthcheck;
 #[cfg(test)]
@@ -142,6 +146,8 @@ pub use metrics::{
     MetricsHandle, MetricsInstallError, install_metrics_recorder,
     install_metrics_recorder_for_service,
 };
+#[cfg(unix)]
+pub use open_file_limit::raise_open_file_limit;
 pub use ops_endpoint::{
     OpsEndpointHandle, OpsServer, OpsServerError, OpsStatus, PublicStatus, ServedChainStatus,
     serve_ops_endpoint, spawn_ops_endpoint, spawn_ops_endpoint_for,

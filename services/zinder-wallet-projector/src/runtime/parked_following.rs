@@ -167,6 +167,7 @@ pub(super) async fn park_on_refused_transition(
             canonical_control,
             &mut convergence_readiness,
             Some(wallet_position.event_sequence),
+            None,
             cancel,
             config.fence_convergence_timeout,
         )
