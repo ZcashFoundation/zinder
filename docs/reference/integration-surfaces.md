@@ -80,16 +80,18 @@ The `zinder-client` crate gives you typed access to [native queries](#native-grp
 
 ### Quickstart
 
-Read the chain tip on public Testnet with Rust 1.100 or later. Start in the parent directory of your [Zinder checkout](https://github.com/ZcashFoundation/zinder) so the new project sits beside the `zinder` directory.
+Read the chain tip on public Testnet with Rust 1.100 or later.
 
 1. Create a project and add the client and an async runtime.
 
    ```bash
    cargo new zinder-quickstart
    cd zinder-quickstart
-   cargo add zinder-client --path ../zinder/crates/zinder-client
+   cargo add zinder-client@1.0.0-beta.0
    cargo add tokio --features macros,rt-multi-thread
    ```
+
+   Keep the version in the command. Without it, Cargo skips pre-releases and installs 0.44.0, which can't connect to the public servers.
 
 2. Replace `src/main.rs` with this program.
 
