@@ -1,0 +1,7 @@
+kind: changed
+body: Pulling the `latest` or `latest-portable` image now gives you the newest 1.0 beta. The 0.x releases were alpha builds, and their indexes can't be upgraded, so pin your current image tag if you still run one and aren't ready to build a new index.
+time: 2026-12-23T09:12:00.896018699Z
+custom:
+    Bump: patch
+    PR: "1557"
+    Upgrade: compatible
