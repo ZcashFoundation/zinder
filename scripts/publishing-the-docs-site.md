@@ -48,7 +48,7 @@ Add the page to the contents. The build lists it in `/sitemap.xml` and publishes
 
 Agents start from [llms.txt](../site/llms.txt), which you edit by hand. Update it when a public host, the install command, or the best guide for a common job changes.
 
-Link to the Markdown copies with paths that start with `/docs/`. For a `README.md`, link to `index.md` in the same folder. The build adds the hostname, and the link check fails if a page or heading is missing.
+In `llms.txt`, link to Markdown copies with paths that start with `/docs/`. For a `README.md`, link to `index.md` in the same folder. The build adds the hostname, and the link check fails if a page or heading is missing.
 
 Don’t set `Content-Type` in [the response headers](../site/_headers). The host chooses it from the file extension. A rule for `/*.md` would also label HTML 404 pages as Markdown.
 

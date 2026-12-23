@@ -2,7 +2,7 @@
 
 > Zinder is a Zcash indexer. It serves wallets, payment apps, and block explorers from one index over gRPC. Use the public Zcash Foundation servers without an account, or run your own.
 
-For an existing wallet, use a lightwalletd host. For a new app, use a native host.
+If your wallet or SDK uses lightwalletd, choose a lightwalletd host. For other apps, choose a native host. Explorer queries need your own server.
 
 | Host | Network | API |
 | --- | --- | --- |
@@ -47,7 +47,7 @@ cargo add zinder-client
 - [Configuration](/docs/reference/configuration.md): Settings and environment variables
 - [Check readiness and status](/docs/reference/readiness.md): When a server can take traffic
 - [Upgrade Zinder](/docs/runbooks/upgrading-zinder.md): Plan and run an upgrade
-- [Explorer queries](/docs/reference/integration-surfaces.md#explorer-and-analytics-backends): Available only on your own server
+- [Explorer queries](/docs/reference/integration-surfaces.md#explorer-and-analytics-backends): Block pages, search, and analytics
 
 ## Optional
 
