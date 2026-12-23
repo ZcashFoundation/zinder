@@ -37,17 +37,17 @@ three times the reorg depth below the fork, and a resume rejects a saved
 height above the visible tip before it searches ancestors
 ([#819](https://github.com/ZcashFoundation/zinder/issues/819)).
 
-The canonical store keeps each output's full script or post-quantum lock at
-the block that created it, and nothing at the block that spends it. The
-wallet store keeps an output's value and lock only while the output is
-unspent. A plugin that needs the value and lock of each spent output must
-therefore either resolve each input itself or keep its own copy of every
-unspent output.
+Before this decision, the canonical store kept each output's full script or
+post-quantum lock at the block that created it, and nothing at the block that
+spent it. The wallet store kept an output's value and lock only while the
+output was unspent. Until the read in Decision 9 ships, a plugin that needs the
+value and lock of each spent output must resolve each input itself or keep its
+own copy of every unspent output.
 
-The native `WalletQuery` service mixes reads that need only the canonical
-store with reads that need the wallet projection. A deployment without a
-wallet projection, such as PostgreSQL, cannot serve the first kind on the
-native contract, although it holds every fact they read.
+The former `WalletQuery` service mixed reads that need only the canonical store
+with reads that need the wallet projection. A deployment without a wallet
+projection could not serve the first kind on the native contract, although it
+held every fact they read.
 
 ## Decision
 
@@ -110,7 +110,7 @@ native contract, although it holds every fact they read.
 
    | Service | Serves | Requires |
    | --- | --- | --- |
-   | `zinder.v1.chain.ChainIndex` | Epochs and pins, blocks, compact and full block ranges, `FollowBlocks`, `BlockFactsInRange`, unfiltered chain events, tree states, the mempool, broadcast, and discovery | The canonical store and the node |
+   | `zinder.v1.chain.ChainIndex` | Epochs and pins, blocks, compact and full block ranges, `FollowBlocks`, unfiltered chain events, tree states, the mempool, broadcast, and discovery | The canonical store and the node |
    | `zinder.v1.wallet.WalletIndex` | Address balances, unspent outputs, address history, outpoint spend status, and filtered notifications | The wallet projection store |
 
    - Reads that span both services share one visible-tip pin, or the server
@@ -176,8 +176,22 @@ native contract, although it holds every fact they read.
    [ADR-0016](0016-wallet-serving-readiness.md) decision 8 applies the same
    vouching rule to native responses.
 9. **Block facts come from spent outputs persisted at write time.**
-   `ChainIndex.BlockFactsInRange` returns, for every block in the range,
-   including blocks with no transparent activity:
+   A canonical derived family records each block's spent outputs (value, script
+   or lock, and producing block) once, off the commit path. The live commit
+   stays block-local. The family follows the same live and settled availability
+   rule as the exact fee facts of
+   [#816](https://github.com/ZcashFoundation/zinder/issues/816).
+
+   The record serves those fee facts and the Explorer materializer, whose own
+   previous-output cache it replaces
+   ([ADR-0020](0020-materialized-views.md) decision 2). Compact block payloads
+   stay unchanged, so wallet sync pays no random read per input.
+
+   **Planned:** plugins cannot read this record yet.
+   [#1201](https://github.com/ZcashFoundation/zinder/issues/1201) adds
+   `BlockFactsInRange` to `ChainIndex`. Until then, the native contract does not
+   have the method and no server advertises it. For every block in the range,
+   including blocks with no transparent activity, it will return:
    - each transaction's position and whether it is a coinbase;
    - for each transparent and post-quantum input, the value, full script or
      lock, and lock hash of the output it spends;
@@ -185,18 +199,10 @@ native contract, although it holds every fact they read.
    - each transaction's shielded value balances and its fee, using the one
      derivation in [ADR-0018](0018-transaction-facts-status-and-broadcast.md).
 
-   It covers the version 7 post-quantum data that compact blocks omit.
-   Compact block payloads stay unchanged, so wallet sync pays no random read
-   per input. A canonical derived family records each block's spent outputs
-   (value, script or lock, and producing block) once, off the commit path.
-   The live commit stays block-local, and the family follows the same live
-   and settled availability rule as the exact fee facts of
-   [#816](https://github.com/ZcashFoundation/zinder/issues/816). The same
-   record serves those fee facts, `BlockFactsInRange`, and the Explorer
-   materializer, whose own previous-output cache it replaces
-   ([ADR-0020](0020-materialized-views.md) decision 2). When a block in the
-   range spends an output whose producing block lies below the retained
-   floor, the range fails completeness before any checkpoint advances.
+   It will cover the version 7 post-quantum data that compact blocks omit. When
+   a block in the range spends an output whose producing block lies below the
+   retained floor, the range will fail completeness before any checkpoint
+   advances.
 10. **Coverage is stated in discovery and in each read.**
     - Discovery states the data classes the deployment supports and its
       policy: retention, full-block storage, and which classes each method
@@ -260,7 +266,8 @@ native contract, although it holds every fact they read.
     `ExplorerQuery` client stays public as low-level access to the wire
     contract ([ADR-0019](0019-explorer-plane.md)).
 16. **Public names follow the consumer's need, not storage vocabulary.**
-    - The native wire contract uses `zinder.v1.chain.ChainIndex` and `zinder.v1.wallet.WalletIndex` (Decision 6), `CompactBlock`, `follow_blocks` over `FollowBlocks`/`FollowStep` (Decision 7), `materialized_tip`/`MaterializedTip`, `VisibleTipPin`, `BlockFactsInRange` (Decision 9), `confirm_current` (Decision 13), `ExplorerIndex` (Decision 15), and `TransparentOutpointSpentBy`.
+    - The wire services are `zinder.v1.chain.ChainIndex` and `zinder.v1.wallet.WalletIndex` (Decision 6). `FollowBlocks` streams `FollowBlocksStep` messages (Decision 7). Other wire names include `CompactBlock`, `materialized_tip`, `MaterializedTip`, and `TransparentOutpointSpentBy`. The planned method in Decision 9 is named `BlockFactsInRange`.
+    - The Rust client uses `follow_blocks` and `FollowStep` (Decision 7), `VisibleTipPin`, `confirm_current` (Decision 13), and `ExplorerIndex` (Decision 15).
     - Roles are `ingest`, `wallet-projector`, `query`, `lightwalletd`, `cipherscan`, `explorer-query`, and `explorer-materializer` (entry point in `zinder-explorer-views`). Each configuration section and `ZINDER_*` prefix matches its role name with underscores (for example `[wallet_projector]`, `ZINDER_WALLET_PROJECTOR__*`). Unknown keys fail closed with no legacy aliases.
     - Presets are `light-wallet`, `wallet`, and `explorer` (`deployment.preset` or `--preset`, [ADR-0023](0023-deployment-profiles.md)).
     - Workspace layout: `zinder`, `zinder-ingest`, `zinder-wallet-projector`, and `zinder-query` under `services/`; `zinder-lightwalletd`, `zinder-cipherscan`, `zinder-explorer-query`, and `zinder-explorer-views` under `plugins/`; `zinder-bench` and `zinder-proto-codegen` under `tools/`.
@@ -360,8 +367,8 @@ Compiled, consumer-facing examples for following blocks, reading snapshots, and 
 - The canonical store gains a derived spent-output family. Its storage and
   write cost on Mainnet are acceptance criteria of
   [#1201](https://github.com/ZcashFoundation/zinder/issues/1201).
-- PostgreSQL deployments serve native `ChainIndex`. `WalletIndex` stays on
-  RocksDB until a PostgreSQL wallet projection exists.
+- On PostgreSQL, the `light-wallet` and `wallet` presets serve native
+  `ChainIndex`. The `wallet` preset also serves `WalletIndex`.
 - Operators deploy and supervise external plugins themselves, starting from
   the shipped examples.
 - Zinder keeps the scripted endpoint of the `testing` feature in step with the

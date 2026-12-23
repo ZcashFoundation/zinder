@@ -50,6 +50,7 @@ jobs:
           DOCS_SITE_HOSTNAME: ${{ vars.DOCS_SITE_HOSTNAME }}
         run: |
           scripts/check-docs-nav.sh
+          scripts/check-docs-names.sh
           scripts/build-docs-site.sh dist
           scripts/check-docs-links.sh dist
       - name: Name the checked bundle

@@ -27,8 +27,8 @@ The three event types:
   chain. The blocks in `committed` replace them and may extend past them.
 - **`CursorAdvanced`** carries no range. A Settled stream sends it when it
   read transitions that left the settled tip in place and had nothing else to
-  deliver. Store its cursor; no block changed. It keeps a quiet consumer's
-  cursor inside retention. A Visible stream never sends it.
+  deliver. Save its cursor. You have no blocks to apply. A Visible stream
+  never sends it.
 
 Every range is inclusive and non-empty. There is no rollback event without a
 replacement range.
@@ -51,7 +51,7 @@ your application's policy, at any depth between those two tips.
 | Start | Delivers |
 | --- | --- |
 | `after_cursor` | Changes since the saved position. Use it to resume. |
-| `earliest_retained` | Every event still retained, from the oldest. Use it to build state from scratch. |
+| `earliest_retained` | Every event still retained, from the oldest. Use it only if [those events cover the state you need](#retention). |
 | `live_tail` | Only events committed after the subscription opens. |
 
 `ChainEventsRequest.family` selects which events the stream carries:
@@ -78,8 +78,10 @@ For a Settled stream, check for `zinder-chain-event-family: settled` in the init
 
 A payment service can miss a deposit if it finishes a scan and then subscribes to new events. A block might arrive between those two steps. Use `ChainIndex.ChainEventsResumePoint` to get the snapshot and the cursor together.
 
+A cursor works only with the store that issued it. If a load balancer sends you to servers with separate stores, keep the import, the subscription, and reconnects on one of them.
+
 1. Choose the [event family](#start-a-stream) you will follow. Look for `chain.events.resume_point_v1` in the server’s capabilities. In Rust, call `RemoteChainIndex::chain_events_resume_point`.
-2. Pin the initial reads to `chain_view.chain_epoch`. Import through `through_block`, the visible or settled tip for that family. Save the result, `store_lineage_id`, and `resume_cursor` together.
+2. Import through `through_block`, the visible or settled tip for that family. Pin the reads that accept a pin to `chain_view.chain_epoch`. For transparent addresses, [set these bounds](#read-addresses-at-a-resume-point). Save the result, `store_lineage_id`, and `resume_cursor` together.
 3. Subscribe to `ChainEvents` with `start.after_cursor` set to `resume_cursor`. If you imported through block 12 and block 13 arrived during the import, the stream includes block 13.
 
 <details>
@@ -102,6 +104,35 @@ printf '%s\n' "$position" | jq '{start:{afterCursor:.resumeCursor}}' |
 ```
 
 </details>
+
+### Read addresses at a resume point
+
+On a Visible stream, you can start from history, balances, or unspent outputs.
+On a Settled stream, use only history.
+
+| To read | Set | On a Settled stream |
+| --- | --- | --- |
+| History: `TransparentAddressTxIdsInRange` | `end_height` to `through_block.height` | Stops at the settled tip |
+| Balances and unspent outputs: `TransparentAddressBalances`, `TransparentAddressUnspentOutputs`, and `TransparentAddressesUnspentOutputs` | `at_visible_tip` to `chain_view.chain_epoch.visible_tip` | Includes blocks that have not settled |
+
+**On a Settled stream, a balance or unspent output list from the server can give
+you the wrong amount.** Suppose the settled tip is block 42 and the visible tip
+is block 45. A payment received in block 44 is already in the balance. An
+output spent in block 44 is already missing from both answers, and filtering by
+height can't bring it back. If a fork replaces block 44, a Settled stream won't
+tell you.
+
+If a pinned read fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`, get a new resume point
+and read every address again. A newer tip alone won't match your cursor.
+
+History requests don't accept a pin, so a server on another fork could answer.
+[Read every page](wallet-data-plane.md#transaction-history) and check its header:
+
+- If the visible tip is below `through_block`, read again from the first page. If
+  it stays below, get a new resume point and start again.
+- Otherwise, call `BlockIdBySelector` at the height of `through_block`, with
+  `at_visible_tip` set to that visible tip. If the hash differs from
+  `through_block`, get a new resume point and start again.
 
 ## Resume with a cursor
 
@@ -176,14 +207,16 @@ quiet blocks, not a per-address feed:
 - A `ChainReorged` always passes, because a client must invalidate cached data
   after any reorg.
 - A `CursorAdvanced` always passes. The filtered stream does not add its own
-  for the commits it skips.
+  for the commits it skips. If your addresses stay quiet,
+  [renew your saved cursor](#keep-a-cursor-inside-retention) before it expires.
 
 While your subscription is open, the server scans past every examined event,
 including a full page of quiet blocks. Delivered events keep their original
 cursors, so you can reconnect with a different filter, or resume the same
 position on unfiltered `ChainEvents`.
 
-After a hint, refresh the address through the transparent address methods.
+After a hint, refresh the address through the transparent address methods. On a
+Settled stream, [use only history](#read-addresses-at-a-resume-point).
 If you also scan for post-quantum coins, leave the pool filter empty on
 [native compact ranges](wallet-data-plane.md#compact-blocks). Over lightwalletd,
 [request `PQ_TRANSPARENT` explicitly](../reference/post-quantum.md#scan-without-sending-an-address).
@@ -196,20 +229,47 @@ rest. `0` disables pruning. Events that a running projector build has leased
 are kept. See [Configuration](../reference/configuration.md).
 
 If the server cannot recover a cursor after pruning, the client gets
-`CHAIN_EVENT_CURSOR_EXPIRED`. It must rebuild its state, either from a new
-[resume point](#start-from-a-snapshot) or by replaying the stream from
-`earliest_retained`. A consumer that keeps reading does not expire while
-quiet, because `CursorAdvanced` moves its cursor.
+`CHAIN_EVENT_CURSOR_EXPIRED`. It must rebuild its state from a new
+[resume point](#start-from-a-snapshot). On `ChainEvents`, it can replay from
+`earliest_retained` only if the retained events cover all the state it needs.
 
 A slow client never delays a commit. The stream reads retained history, so a
 slow client only falls behind, and its cursor can expire.
+
+If you keep up on `ChainEvents` and save every cursor, including those from
+`CursorAdvanced`, yours won't expire.
+
+<a id="keep-a-cursor-inside-retention"></a>
+
+### Renew the cursor on a filtered stream
+
+If you follow specific addresses, reconnecting can fail after seven quiet days.
+`TransparentAddressChainEvents` sends nothing for a commit that touches none of
+your addresses, so your saved cursor can expire. The open stream keeps working,
+and you get `CHAIN_EVENT_CURSOR_EXPIRED` only when you reconnect.
+
+Renew the cursor if you haven't saved a new one for half the retention period,
+three and a half days by default. Do the same if a reconnect fails with that
+error.
+
+1. Call `ChainIndex.ChainEventsResumePoint` with the same family.
+2. [Read your addresses again](#read-addresses-at-a-resume-point) at that
+   resume point.
+3. Save the result, `store_lineage_id`, and `resume_cursor` together.
+4. Open a new filtered stream with `start.after_cursor` set to `resume_cursor`.
+   Then close the old stream.
+
+**Don't restart a filtered stream from `earliest_retained`.** You can miss
+payments from before the oldest retained event. `zinder-client` reports
+`RestartFromEarliestRetained` for this error on every chain-event stream. Ignore
+that policy on a filtered stream.
 
 ## Errors
 
 | Status and reason | Cause | What the client does |
 | --- | --- | --- |
 | `INVALID_ARGUMENT`, `CHAIN_EVENT_CURSOR_INVALID` | The cursor fails authentication, belongs to another network or family, names a sequence outside the event history, or has an unsupported cursor schema version | Do not retry with this cursor. Restart from a known position. |
-| `FAILED_PRECONDITION`, `CHAIN_EVENT_CURSOR_EXPIRED` | The cursor is older than retention, or its chain cannot be matched to the current chain | Rebuild state from a new resume point, or replay from `earliest_retained`. The error detail names the oldest retained sequence. |
+| `FAILED_PRECONDITION`, `CHAIN_EVENT_CURSOR_EXPIRED` | The cursor is older than retention, or its chain cannot be matched to the current chain | Rebuild state from a new resume point. On `ChainEvents`, you can replay from `earliest_retained` instead if the retained events cover the state you need. The error detail names the oldest retained sequence. |
 | `FAILED_PRECONDITION`, `STORE_REPLACED` | Another store issued the cursor, or the event it names committed a different block in this store's history | Discard the state built from the stream, take a new resume point, and follow from its cursor. `zinder-client` reports `IndexerError::StoreReplaced` with policy `Resnapshot`. |
 | `FAILED_PRECONDITION`, `REORG_WINDOW_EXCEEDED` | Ingest found a reorg deeper than its window and stopped following | The server ends every open stream with this status. Reconnect after an operator resolves it. |
 | `INVALID_ARGUMENT`, `INVALID_ADDRESS` | A `TransparentAddressChainEvents` address is invalid, or the request has no addresses or more than 256 | Fix the request. |

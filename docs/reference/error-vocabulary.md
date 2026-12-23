@@ -62,8 +62,8 @@ than the wire disposition:
 | --- | --- |
 | `RetryWithBackoff` | Retry with exponential backoff. |
 | `RefreshChainEpoch` | Read the current epoch again and restart the whole epoch-bound operation. Retrying the same pinned request fails again, or, while the server still retains that epoch, can serve a branch a reorg replaced. |
-| `RestartFromEarliestRetained` | Resubscribe to chain events from the earliest retained event and rebuild derived state from there. |
-| `RefreshMempoolSnapshot` | Discard the expired cursor and any partial snapshot. Start a new mempool snapshot and subscribe from its events resume cursor. |
+| `RestartFromEarliestRetained` | Rebuild from a new `ChainEventsResumePoint`. On `ChainEvents`, you can [replay retained events](../architecture/chain-events.md#keep-a-cursor-inside-retention) instead if they cover the state you need. |
+| `RefreshMempoolSnapshot` | Discard the expired cursor and any partial snapshot. Read a complete new mempool snapshot and subscribe from its `events_resume_cursor`, or from `EarliestRetained` if it has none. |
 | `OperatorActionRequired` | Alert an operator. Do not retry until the deployment changes. |
 | `ClientError` | Fix the request. |
 | `Resnapshot` | Discard the state built from the stream, rebuild it from a fresh snapshot, and follow again from the snapshot's position. `IndexerError::ResnapshotRequired` reports it for `FollowBlocks`, and `IndexerError::StoreReplaced` for chain events. |
@@ -129,7 +129,7 @@ with a `type` and `subject`.
 
 | Reason | Meaning |
 | --- | --- |
-| `CHAIN_EVENT_CURSOR_EXPIRED` | The cursor is older than retained chain events. A consumer that cannot replay the retained window rebuilds from a new `ChainEventsResumePoint` instead. Client policy: `RestartFromEarliestRetained`. |
+| `CHAIN_EVENT_CURSOR_EXPIRED` | The cursor is older than retained chain events. Rebuild from a new `ChainEventsResumePoint`. On `ChainEvents`, you can replay the retained events instead if they cover the state you need. On `TransparentAddressChainEvents`, [always rebuild](../architecture/chain-events.md#keep-a-cursor-inside-retention), because a replay can miss payments. Client policy, for both streams: `RestartFromEarliestRetained`. |
 | `STORE_REPLACED` | A chain-event cursor was issued by another store, such as one the operator rebuilt, restored from a private backup, or bootstrapped from a snapshot, or the event it names committed a different block in this store's history. The server refuses it when the stream opens or as a later item, and never resumes it from the earliest retained event. Discard the state built from the stream, rebuild it from a new `ChainEventsResumePoint`, and follow from its cursor. Violation type `STORE_REPLACED`, subject `cursor`. Client policy: `Resnapshot`. |
 | `RESNAPSHOT_REQUIRED` | A `FollowBlocks` stream has no trusted point that reaches the caller's last block, for example after a reorg deeper than the displaced-block archive, or a settled block that left the chain. The stream fails with it at open or sends it as its last item, and no step was applied for it. Discard the followed state, rebuild it from a fresh snapshot, and follow again from the snapshot's height. Violation type `RESNAPSHOT_REQUIRED`, subject `checkpoint`. Client policy: `Resnapshot`. |
 | `MEMPOOL_EVENT_CURSOR_EXPIRED` | The event cursor is older than retained mempool events. The client reports `RefreshMempoolSnapshot`. |

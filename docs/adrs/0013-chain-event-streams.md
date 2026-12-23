@@ -41,7 +41,7 @@ Some changes revise what an existing RPC means without changing its name or fiel
 - A monitoring probe can follow the tail without replaying retained history.
 - A snapshot followed by a subscription is a gapless bootstrap, and `GetMempoolStream` is composed from exactly that. Consumers must apply mempool events idempotently.
 - Consumers check `contract_revision` against the semantics they were built for.
-- A consumer must accept `CursorAdvanced` on a Settled stream. An event stream can no longer go silent for longer than retention while its consumer keeps reading.
+- A consumer must accept `CursorAdvanced` on a Settled stream. A `ChainEvents` consumer that keeps up and saves each cursor does not reach the retention limit. An address-filtered stream skips commits that don't touch its addresses, so a saved cursor can expire while they are quiet. Its consumer [renews the cursor](../architecture/chain-events.md#keep-a-cursor-inside-retention).
 - Rebuilding a store, restoring a private backup, or bootstrapping from a snapshot invalidates every chain-event cursor its consumers hold, and each consumer rebuilds instead of resuming silently.
 
 ## Alternatives rejected

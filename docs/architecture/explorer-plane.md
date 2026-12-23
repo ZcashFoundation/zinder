@@ -49,7 +49,7 @@ Plan disk, build time, and memory for the Explorer. [Deploying Zinder](../runboo
 
 `zinder-explorer-query` owns no primary store. It reads four sources:
 
-- The canonical store at `storage.path`, opened read-only as a RocksDB secondary under `<storage.secondary_path>/canonical` and caught up continuously on `storage.secondary_catchup_interval` whenever the canonical primary is READY.
+- The canonical store at `storage.path`, opened read-only as a RocksDB secondary under `<storage.secondary_path>/canonical` and caught up continuously on `storage.secondary_catchup_interval_ms` whenever the canonical primary is READY.
 - The view store at `<storage.path>/materialized-views`, opened as a RocksDB secondary under `<storage.secondary_path>/materialized-views` and caught up on the same cadence.
 - `ChainIndex` on `zinder-query`, for transaction status, tips, the mempool, chain value pools, and the network-upgrade table. Each wallet read is pinned to one chain epoch, the consistent chain snapshot the wallet reader serves ([Wallet data plane](wallet-data-plane.md)).
 - Optionally, the node in `[node]`, polled in the background for the upstream tip. It never supplies a chain fact.
