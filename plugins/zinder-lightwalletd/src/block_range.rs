@@ -932,6 +932,26 @@ impl BlockRangeStreamLimit {
         self
     }
 
+    /// Overrides the detected container memory budget used to size local
+    /// encoded block-range reader permits while keeping `max_streams` and
+    /// `max_wait`.
+    #[must_use]
+    pub(crate) fn with_local_range_memory_budget(mut self, budget_bytes: Option<u64>) -> Self {
+        let local_limits = LocalRangePermitLimits::for_memory_budget(budget_bytes);
+        self.local_range_reads = Arc::new(LocalRangePermitPool::with_limits(local_limits));
+        self
+    }
+
+    /// Rebuilds the local permit pool with the same limits as `other`,
+    /// preserving explicit overrides when `max_streams` changes.
+    #[must_use]
+    pub(crate) fn with_local_range_limits_from(mut self, other: &Self) -> Self {
+        self.local_range_reads = Arc::new(LocalRangePermitPool::with_limits(
+            other.local_range_reads.limits,
+        ));
+        self
+    }
+
     /// Returns the most streams this limit admits at once.
     #[must_use]
     pub(crate) const fn max_streams(&self) -> NonZeroU32 {

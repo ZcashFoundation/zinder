@@ -28,6 +28,7 @@ type Adapter = LightwalletdGrpcAdapter<EpochPinRecorder<WalletServingQuery<()>>>
 fn gated_adapter(
     store: &ReaderFixture,
     later_views: Vec<WalletServingQuery<()>>,
+    local_memory_budget: Option<u64>,
 ) -> (Adapter, mpsc::UnboundedReceiver<GatedChunkRead>) {
     let (gates, reads) = mpsc::unbounded_channel();
     let mut recorder = EpochPinRecorder::new(store.query.clone()).with_later_views(later_views);
@@ -36,7 +37,9 @@ fn gated_adapter(
     // Keep requests eligible for direct canonical reads. A failed initial block hash
     // check sends them to the observable canonical fallback read after admission.
     recorder.refuse_block_header_reads = true;
-    (LightwalletdGrpcAdapter::new(recorder), reads)
+    let adapter =
+        LightwalletdGrpcAdapter::new(recorder).with_local_range_memory_budget(local_memory_budget);
+    (adapter, reads)
 }
 
 fn gated_range(start: u64, end: u64) -> Request<lightwalletd::BlockRange> {
@@ -80,7 +83,7 @@ async fn canonical_encoded_reads_keep_fifo_order_and_capacity_across_cancellatio
         &sample_regtest_upgrade_activations(),
     )?;
     let shorter = ReaderFixture::new(shorter.into_serving_store_fixture()?)?;
-    let (adapter, mut reads) = gated_adapter(&store, vec![shorter.query.clone()]);
+    let (adapter, mut reads) = gated_adapter(&store, vec![shorter.query.clone()], None);
     tokio::time::timeout(
         Duration::from_secs(10),
         check_read_admission(&adapter, &mut reads),
@@ -165,7 +168,7 @@ async fn check_read_admission(
 async fn canonical_encoded_first_and_later_reads_share_the_byte_budget_across_open_streams()
 -> Result<()> {
     let store = ReaderFixture::new(writer(&wallet_chain(10_000)?)?.into_serving_store_fixture()?)?;
-    let (adapter, mut reads) = gated_adapter(&store, Vec::new());
+    let (adapter, mut reads) = gated_adapter(&store, Vec::new(), None);
     let mut held = Vec::new();
     for (streams, later_budget) in [(32, 1024 * 1024), (64, 512 * 1024)] {
         while held.len() < streams - 1 {
@@ -204,4 +207,71 @@ async fn canonical_encoded_first_and_later_reads_share_the_byte_budget_across_op
         .await??;
     }
     Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn canonical_encoded_reads_enforce_constrained_memory_limits() -> Result<()> {
+    const CONSTRAINED_BUDGET_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+    let store = ReaderFixture::new(writer(&wallet_chain(10_000)?)?.into_serving_store_fixture()?)?;
+    let (adapter, mut reads) = gated_adapter(&store, Vec::new(), Some(CONSTRAINED_BUDGET_BYTES));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        // Under the <= 8 GiB policy, the opening lane holds at most 12 permits.
+        let mut running = Vec::new();
+        for _ in 0..12 {
+            let mut call = adapter.get_encoded_block_range(gated_range(1, 1));
+            assert!(poll_once(&mut call).is_pending());
+            running.push((call, next_read(&mut reads).await?));
+        }
+
+        let mut queued = adapter.get_encoded_block_range(gated_range(1, 1));
+        let mut admission = queue(&mut queued);
+        assert!(poll_once(&mut admission).is_pending());
+
+        let (call, blocked) = running.pop().ok_or_else(|| eyre!("no active read"))?;
+        drop(call);
+        assert!(blocked.release.send(()).is_ok());
+        admission.await;
+        assert!(poll_once(&mut queued).is_pending());
+        assert!(next_read(&mut reads).await?.release.send(()).is_ok());
+        drop(queued.await?);
+        for (call, read) in running {
+            assert!(read.release.send(()).is_ok());
+            drop(call.await?);
+        }
+
+        // The continuation budget scales from 1 MiB at 12 streams down to the
+        // 512 KiB floor at 24 and 32 streams.
+        let mut held = Vec::new();
+        for (streams, later_budget) in [(12, 1024 * 1024), (24, 512 * 1024), (32, 512 * 1024)] {
+            while held.len() < streams - 1 {
+                let mut call = adapter.get_encoded_block_range(gated_range(1, 1));
+                assert!(poll_once(&mut call).is_pending());
+                assert!(next_read(&mut reads).await?.release.send(()).is_ok());
+                held.push(call.await?);
+            }
+            let mut call = adapter.get_encoded_block_range(gated_range(1, 3));
+            assert!(poll_once(&mut call).is_pending());
+            let first = next_read(&mut reads).await?;
+            assert_eq!(first.max_bytes, 256 * 1024);
+            assert!(first.release.send(()).is_ok());
+            let mut stream = call.await?.into_inner();
+            stream
+                .next()
+                .await
+                .ok_or_else(|| eyre!("range ended early"))??;
+            let mut second = std::pin::pin!(stream.next());
+            assert!(poll_once(&mut second).is_pending());
+            let later = next_read(&mut reads).await?;
+            assert_eq!(later.max_bytes, later_budget);
+            assert!(later.release.send(()).is_ok());
+            second.await.ok_or_else(|| eyre!("range ended early"))??;
+            stream
+                .next()
+                .await
+                .ok_or_else(|| eyre!("range ended early"))??;
+            assert!(stream.next().await.is_none());
+        }
+        Ok::<_, eyre::Report>(())
+    })
+    .await?
 }
