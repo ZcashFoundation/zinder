@@ -2,54 +2,56 @@
 
 > Zinder is a Zcash indexer. It serves wallets, payment apps, and block explorers from one index over gRPC. Use the public Zcash Foundation servers without an account, or run your own.
 
-All four public hosts use TLS on port 443 and accept gRPC and gRPC-Web.
+For an existing wallet, use a lightwalletd host. For a new app, use a native host.
 
 | Host | Network | API |
 | --- | --- | --- |
-| `wallet.zfnd.org:443` | Mainnet | Native: `ChainIndex` and `WalletIndex` |
-| `testnet.wallet.zfnd.org:443` | Testnet | Native: `ChainIndex` and `WalletIndex` |
 | `lwd.zfnd.org:443` | Mainnet | lightwalletd: `CompactTxStreamer` |
 | `testnet.lwd.zfnd.org:443` | Testnet | lightwalletd: `CompactTxStreamer` |
+| `wallet.zfnd.org:443` | Mainnet | Native: `ChainIndex` and `WalletIndex` |
+| `testnet.wallet.zfnd.org:443` | Testnet | Native: `ChainIndex` and `WalletIndex` |
 
-Add the Rust client to a project with Rust 1.100 or later:
+All four accept gRPC and gRPC-Web over TLS. The server sees your IP address and any transparent addresses you look up. [See what a wallet can hide](/docs/reference/wallet-privacy.md).
 
-```sh
-cargo add zinder-client
-```
-
-Call the native API from any language with gRPC. The native hosts support reflection:
+Check the native Testnet API with `grpcurl`:
 
 ```sh
 grpcurl -d '{}' testnet.wallet.zfnd.org:443 zinder.v1.chain.ChainIndex/ServerInfo
 ```
 
-Explorer queries are not on the public hosts. Run your own server to use them.
+In the reply, `info.common.network` is `zcash-testnet`.
+
+For Rust apps, add the client. It needs Rust 1.100 or later:
+
+```sh
+cargo add zinder-client
+```
 
 ## Connect and read data
 
 - [Connect a wallet or app](/docs/reference/public-endpoints.md): Addresses, connection checks, and retry guidance
 - [Choose a client API](/docs/reference/integration-surfaces.md): lightwalletd, native gRPC, Rust, and browser clients
 - [Read blocks with gRPC](/docs/reference/integration-surfaces.md#native-grpc-clients): Fetch ten Testnet blocks
-- [Read the chain tip in Rust](/docs/reference/integration-surfaces.md#quickstart): A complete program for the public Testnet server
+- [Read the chain tip in Rust](/docs/reference/integration-surfaces.md#quickstart): A complete Testnet program
 - [Native wallet queries](/docs/architecture/wallet-data-plane.md): Blocks, transactions, transparent addresses, and broadcast
-- [Track deposits](/docs/use-cases.md#payment-and-deposit-tracking): Import past payments, follow new blocks, and undo a fork
-- [Follow chain events](/docs/architecture/chain-events.md): Snapshots, cursors, and reorg events
-- [Generate client bindings](/docs/reference/generating-bindings.md): Download and verify the protocol files for a release
-- [Handle errors](/docs/reference/error-vocabulary.md): Error reasons, status codes, and retry rules
-- [Check server capabilities](/docs/reference/capabilities.md): Find out which optional features a server offers
+- [Track deposits](/docs/use-cases.md#payment-and-deposit-tracking): Import past payments, follow new blocks, and undo credits after a fork
+- [Follow chain events](/docs/architecture/chain-events.md): New blocks, forks, and how to resume
+- [Generate client bindings](/docs/reference/generating-bindings.md): Download and verify the protocol files
+- [Handle errors](/docs/reference/error-vocabulary.md): What each error means and when to retry
+- [Check server capabilities](/docs/reference/capabilities.md): Optional features a server offers
 
 ## Run a server
 
 - [Deploy on one host](/docs/runbooks/deploying.md): Docker Compose or an existing node
 - [Initial sync](/docs/runbooks/initial-sync.md): Full sync or a signed snapshot
 - [Configuration](/docs/reference/configuration.md): Settings and environment variables
-- [Check readiness and status](/docs/reference/readiness.md): Tell when a server can take traffic
+- [Check readiness and status](/docs/reference/readiness.md): When a server can take traffic
 - [Upgrade Zinder](/docs/runbooks/upgrading-zinder.md): Plan and run an upgrade
+- [Explorer queries](/docs/reference/integration-surfaces.md#explorer-and-analytics-backends): Available only on your own server
 
 ## Optional
 
-- [All guides](/docs/index.md): Start page for the documentation
+- [All guides](/docs/index.md)
 - [Lightwalletd compatibility](/docs/reference/lightwalletd-compatibility.md): Supported methods and differences from Go lightwalletd
-- [Wallet privacy](/docs/reference/wallet-privacy.md): What a server can see
 - [How Zinder works](/docs/architecture/overview.md): Processes, storage, and data flow
 - [Source code](https://github.com/ZcashFoundation/zinder)

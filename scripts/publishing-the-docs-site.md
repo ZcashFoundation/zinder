@@ -24,7 +24,7 @@ DOCS_SITE_ALLOW_DIRTY=1 scripts/build-docs-site.sh .tmp/docs-site
 scripts/check-docs-links.sh .tmp/docs-site
 ```
 
-The builder reads tracked files from the working tree. Use `git add -N` for new files you want to preview. Local investigations, plans, file includes, and symlinks are excluded from publication. Links to files outside the book point to GitHub in the published copy. The link check covers local pages, fragments, and links to the site’s own hostname. Check changed external URLs separately.
+The builder reads tracked files from the working tree. Use `git add -N` for new files you want to preview. Local investigations, plans, file includes, and symlinks are excluded from publication. Links to files outside the book point to GitHub in the published copy. The link check covers local pages and fragments, including links that use the site’s own hostname. Check changed external URLs separately.
 
 Run [Wrangler](https://developers.cloudflare.com/workers/wrangler/) locally to serve the book at `/docs/` and use the same 404 behavior as the hosted site. This command needs Node.js and npm. It reads the [local preview configuration](../book-assets/preview.toml).
 
@@ -44,11 +44,13 @@ Set `DOCS_SITE_HOSTNAME` before building for a public host. Check the page sourc
 
 ## Help agents and search engines find a page
 
-Add a page to the contents and the build does the rest. It lists the page in `/sitemap.xml` at its canonical URL and publishes a Markdown copy beside it. For example, `/docs/use-cases` has a copy at `/docs/use-cases.md`. A `README.md` becomes `index.md` in its folder.
+Add the page to the contents. The build lists it in `/sitemap.xml` and publishes a Markdown copy. For example, the copy of `/docs/use-cases` is `/docs/use-cases.md`.
 
-Edit [llms.txt](../site/llms.txt) when a public host, the install command, or the best page for a common job changes. Keep it short, and link to Markdown copies with paths that start with `/docs/`. The build adds the hostname to those links and to the sitemap address in [robots.txt](../site/robots.txt). The link check fails if a page or heading named in `llms.txt` is missing.
+Agents start from [llms.txt](../site/llms.txt), which you edit by hand. Update it when a public host, the install command, or the best guide for a common job changes.
 
-Leave `Content-Type` out of [the response headers](../site/_headers). The host sets it from the file extension. A rule for `/*.md` would also label HTML 404 pages as Markdown.
+Link to the Markdown copies with paths that start with `/docs/`. For a `README.md`, link to `index.md` in the same folder. The build adds the hostname, and the link check fails if a page or heading is missing.
+
+Don’t set `Content-Type` in [the response headers](../site/_headers). The host chooses it from the file extension. A rule for `/*.md` would also label HTML 404 pages as Markdown.
 
 ## Keep the site consistent
 

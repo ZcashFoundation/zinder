@@ -73,9 +73,9 @@ See [Publish the documentation](publishing-the-docs-site.md) for a local preview
 | --- | --- |
 | [check-docs-nav.sh](check-docs-nav.sh) | Checks that the book lists every tracked chapter. mdBook reads the contents and the 404 page separately. |
 | [build-docs-site.sh](build-docs-site.sh) | Builds the landing page and mdBook in a temporary directory, then checks the output paths |
-| [stage-docs-site.py](stage-docs-site.py) | Copies public, tracked sources, writes a Markdown copy of each page, and resolves links to repository files |
-| [docs-site-cards/index.mjs](docs-site-cards/index.mjs) | Builds a share image, description, and social tags for each public page, then writes the sitemap |
-| [check-docs-links.sh](check-docs-links.sh) | Checks local links and fragments in the rendered site, its Markdown copies, `llms.txt`, and the sitemap with lychee |
+| [stage-docs-site.py](stage-docs-site.py) | Copies public, tracked sources, adds a Markdown copy of each page, and resolves links to repository files |
+| [docs-site-cards/index.mjs](docs-site-cards/index.mjs) | Builds the sitemap, plus a share image, description, and social tags for each public page |
+| [check-docs-links.sh](check-docs-links.sh) | Checks local links and fragments in the built site with lychee, including Markdown copies, `llms.txt`, and the sitemap |
 | [test-docs-site.sh](test-docs-site.sh) | Exercises the build, private file exclusions, and manifest in a temporary checkout |
 | [docs-site-manifest.py](docs-site-manifest.py) | Records the source run, destination, and digest of each asset for publication |
 | [verify-docs-deploy.sh](verify-docs-deploy.sh) | Checks the landing page, book, Markdown copies, `llms.txt`, sitemap, link previews, deep links, response headers, and 404 page over HTTP |
