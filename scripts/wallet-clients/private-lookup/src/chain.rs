@@ -6,6 +6,7 @@ use zakura_pir_publisher::transparent::filter::BlockHash;
 use zinder_private_wallet_regtest::{
     MAX_TIP, START,
     dataset::{Dataset, TESTNET_END, TESTNET_HASH},
+    is_shielded_only_block,
 };
 use zinder_proto::compat::lightwalletd::{BlockId, BlockRange, ChainSpec, CompactBlock, PoolType};
 
@@ -111,10 +112,7 @@ impl Chain {
         let mut hashes = vec![BlockHash::from_display_hex(parent)?];
         for block in &blocks {
             ensure!(
-                block
-                    .vtx
-                    .iter()
-                    .all(|tx| tx.vin.is_empty() && tx.vout.is_empty()),
+                is_shielded_only_block(block),
                 "wallet received transparent fields outside PIR"
             );
             ensure!(
@@ -141,6 +139,27 @@ impl Chain {
 mod tests {
     use super::*;
     use zinder_proto::compat::lightwalletd::CompactTx;
+
+    fn transparent_field_variants() -> [CompactTx; 4] {
+        [
+            CompactTx {
+                vin: vec![Default::default()],
+                ..Default::default()
+            },
+            CompactTx {
+                vout: vec![Default::default()],
+                ..Default::default()
+            },
+            CompactTx {
+                pq_vin: vec![Default::default()],
+                ..Default::default()
+            },
+            CompactTx {
+                pq_vout: vec![Default::default()],
+                ..Default::default()
+            },
+        ]
+    }
 
     #[test]
     fn regtest_wallet_checks_its_parent_and_rejects_transparent_data() -> Result<()> {
@@ -170,15 +189,15 @@ mod tests {
         blocks[0].prev_hash.reverse();
         assert!(Chain::validate(dataset, tip.clone(), blocks.clone()).is_err());
         blocks[0].prev_hash.reverse();
-        blocks
-            .last_mut()
-            .context("missing compact block")?
-            .vtx
-            .push(CompactTx {
-                vout: vec![Default::default()],
-                ..Default::default()
-            });
-        assert!(Chain::validate(dataset, tip, blocks).is_err());
+        for tx in transparent_field_variants() {
+            let mut candidate = blocks.clone();
+            candidate
+                .last_mut()
+                .context("missing compact block")?
+                .vtx
+                .push(tx);
+            assert!(Chain::validate(dataset, tip.clone(), candidate).is_err());
+        }
         Ok(())
     }
 
@@ -204,11 +223,11 @@ mod tests {
         block.prev_hash.reverse();
         assert!(Chain::validate(dataset, tip.clone(), vec![block.clone()]).is_err());
         block.prev_hash.reverse();
-        block.vtx.push(CompactTx {
-            vout: vec![Default::default()],
-            ..Default::default()
-        });
-        assert!(Chain::validate(dataset, tip, vec![block]).is_err());
+        for tx in transparent_field_variants() {
+            let mut candidate = block.clone();
+            candidate.vtx.push(tx);
+            assert!(Chain::validate(dataset, tip.clone(), vec![candidate]).is_err());
+        }
         Ok(())
     }
 
