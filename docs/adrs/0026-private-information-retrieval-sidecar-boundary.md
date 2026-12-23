@@ -20,8 +20,10 @@ protocol. [#708](https://github.com/ZcashFoundation/zinder/issues/708).
    registry contains Explorer views that the `explorer-materializer` role
    writes
    ([ADR-0020](0020-materialized-views.md)).
-2. **Export Zinder facts through the settled tip.** The exporter reads block
-   facts through `BlockFactsInRange` up to `settled_tip`. It publishes a
+2. **Export Zinder facts through the settled tip.** The exporter will read
+   block facts up to `settled_tip` through `BlockFactsInRange`, which is
+   planned and not in the native contract yet
+   ([ADR-0027](0027-plugin-architecture.md) decision 9). It publishes a
    dataset only after `confirm_current` confirms the dataset's tip
    ([ADR-0027](0027-plugin-architecture.md) decision 13). Dataset coverage
    excludes the unsettled live tail and the mempool. Published sealed
