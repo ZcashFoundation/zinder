@@ -338,6 +338,9 @@ impl StartupGate {
 
 /// Runs the supervisor lifecycle: T=0 ops endpoint, phased child startup, readiness polling, and bounded shutdown.
 pub async fn run_supervision(plan: SupervisionPlan) -> Result<(), SupervisorError> {
+    if plan.single_process {
+        return Box::pin(crate::single_process::run_single_process(plan)).await;
+    }
     let runtime_dir = TempDir::new()?;
     let ops_ports = reserve_loopback_ports(plan.roles.len())?;
     let initial_snaps: Vec<RoleOpsSnapshot> = plan
@@ -2104,7 +2107,7 @@ mod tests {
         use zinder_proto::capabilities::CHAIN_READ_VISIBLE_TIP_BLOCK_V1;
 
         let sandbox = TempDir::new()?;
-        let plan = serve_plan(sandbox.path(), crate::cli::Preset::Wallet)?;
+        let plan = serve_plan(sandbox.path(), crate::cli::Preset::Explorer)?;
         let spec = plan
             .roles
             .iter()
@@ -2222,7 +2225,18 @@ mod tests {
     async fn lightwalletd_holds_readiness_while_it_restarts_and_stops_the_deployment_at_the_limit()
     -> eyre::Result<()> {
         let sandbox = TempDir::new()?;
-        let plan = wallet_serve_plan(sandbox.path())?;
+        let _ = wallet_serve_plan(sandbox.path())?;
+        let scope = crate::config::ConfigScope::serve(crate::cli::ConfigScopeArgs {
+            preset: Some(crate::cli::Preset::Wallet),
+            readers_only: true,
+            full_blocks: false,
+            data_dir: None,
+            config_path: Some(sandbox.path().join("zinder.toml")),
+        });
+        let plan = crate::config::prepare_supervision_plan_with_env(
+            &scope,
+            std::iter::empty::<(String, String)>(),
+        )?;
         let spec = plan
             .roles
             .iter()

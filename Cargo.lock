@@ -6333,6 +6333,7 @@ dependencies = [
 name = "zinder"
 version = "1.0.0-beta.1"
 dependencies = [
+ "async-trait",
  "axum",
  "base64 0.23.1",
  "clap",

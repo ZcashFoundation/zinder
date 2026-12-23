@@ -12,6 +12,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 axum.workspace = true
 clap = { workspace = true, features = ["derive"] }
 futures-util.workspace = true

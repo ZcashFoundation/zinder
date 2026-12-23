@@ -92,6 +92,31 @@ pub(crate) fn warn_if_open_file_limit_is_low(merged: &MergedConfig) {
     }
 }
 
+/// Warns when the process open-file limit is too low for a public-network
+/// `RocksDB` store opened directly by single-process `zinder serve`.
+#[cfg(unix)]
+pub fn warn_if_open_file_limit_is_low_for(network: Network, engine: StorageEngine) {
+    let settings = StoreSettings {
+        network: NetworkSection::from_network(network),
+        storage: StorageSection {
+            engine: Some(engine),
+            ..StorageSection::default()
+        },
+    };
+    let limit = getrlimit(Resource::Nofile);
+    if let Some(open_files) = insufficient_soft_limit(limit, settings) {
+        tracing::warn!(
+            target: "zinder::runtime",
+            event = "open_file_limit_low",
+            open_file_limit = open_files,
+            required_open_files = PUBLIC_NETWORK_OPEN_FILES,
+            "the open-file limit is {open_files}, but a synced Mainnet or Testnet store can need \
+             {PUBLIC_NETWORK_OPEN_FILES}; Zinder can stop with `Too many open files`. Raise the \
+             hard open-file limit to {TARGET_OPEN_FILES} and restart"
+        );
+    }
+}
+
 /// The soft limit, when it is below what the selected store can need.
 ///
 /// A network that only a command-line flag names is absent here and counts as

@@ -9,6 +9,7 @@ mod migrate;
 pub mod ops;
 mod pir;
 pub mod roles;
+pub mod single_process;
 pub mod supervisor;
 
 use std::{ffi::OsString, process::ExitCode};

@@ -179,14 +179,21 @@ pub(crate) fn query(
     config: &mut ZinderConfig,
     wiring: &RoleWiring,
 ) -> Result<(), UnifiedConfigError> {
+    fit_wallet_reader(config, wiring, ServiceRole::Query.label())?;
     if wiring.profile == DeploymentProfile::LightWallet {
         config.wallet = WalletSection::default();
         config.query.reorg_window_blocks = config
             .query
             .reorg_window_blocks
             .or(wiring.compat_reorg_window_blocks);
+        // Clear the preset marker only on single-process RocksDB light-wallet so
+        // zinder-query admits an explicit canonical-only native listener without
+        // affecting PostgreSQL profiles.
+        if wiring.storage_engine == StorageEngine::Rocksdb {
+            config.deployment.preset = None;
+        }
     }
-    fit_wallet_reader(config, wiring, ServiceRole::Query.label())
+    Ok(())
 }
 
 /// The lightwalletd-compatible reader, which reads no wallet store in the

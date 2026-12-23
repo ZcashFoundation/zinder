@@ -1,0 +1,6 @@
+kind: changed
+body: "Single-host RocksDB `zinder serve` runs the `light-wallet` and `wallet` presets in one OS process with zero secondary RocksDB instances, a unified block cache, and direct in-process epoch publication. It no longer spawns a default loopback `zinder-query` listener on `127.0.0.1:9102` unless `query.listen_addr` is explicitly configured, and omits loopback `IngestControl` unless control listeners are explicitly configured (preserving online backup listeners). Standalone `zinder run <role>`, `zinder index`, `zinder serve --readers-only`, PostgreSQL fleets, and the `explorer` preset remain multi-process."
+time: 2026-12-23T14:55:00.000000000Z
+custom:
+    Bump: minor
+    Upgrade: compatible

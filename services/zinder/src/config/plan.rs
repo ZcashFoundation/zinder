@@ -31,6 +31,10 @@ const DEFAULT_INGEST_CONTROL_ADDR: &str = "127.0.0.1:9100";
 const DEFAULT_QUERY_ADDR: &str = "127.0.0.1:9102";
 const DEFAULT_EXPLORER_ADDR: &str = "127.0.0.1:9068";
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "keeps topology resolution, single-process gating, retention checks, and role wiring auditable in one function"
+)]
 pub(super) fn build_supervision_plan(
     scope: &ConfigScope,
     env_entries: &[(String, String)],
@@ -45,28 +49,53 @@ pub(super) fn build_supervision_plan(
     let profile = resolve_deployment_profile(scope, &base_config);
     let storage_engine = base_config.storage.engine.unwrap_or_default();
     validate_storage_engine_topology(scope, profile, storage_engine)?;
-    let active_roles = active_roles_for(
+    let explicit_control_listener =
+        matches!(base_config.ingest_control.listen_addr, Toggle::Enabled(_))
+            || matches!(
+                base_config.projector_control.listen_addr,
+                Toggle::Enabled(_)
+            );
+    let single_process = scope.mode == SupervisorMode::Serve
+        && !scope.readers_only
+        && storage_engine == StorageEngine::Rocksdb
+        && !explicit_control_listener
+        && matches!(
+            profile,
+            DeploymentProfile::LightWallet | DeploymentProfile::Wallet
+        );
+    let query_disabled = query_listen_disabled(&base_config);
+    let query_listen_addr_explicit = base_config.query.listen_addr.is_some() && !query_disabled;
+    let mut active_roles = active_roles_for(
         scope.mode,
         profile,
         scope.readers_only,
         storage_engine,
-        query_listen_disabled(&base_config),
+        query_disabled,
     )?;
+    if single_process && profile == DeploymentProfile::Wallet && !query_listen_addr_explicit {
+        // Eliminate the loopback zinder-query daemon and hop unless explicitly requested.
+        active_roles.retain(|role| *role != ServiceRole::Query);
+    } else if single_process
+        && profile == DeploymentProfile::LightWallet
+        && query_listen_addr_explicit
+    {
+        // Keep a canonical-only Query config role when explicitly requested on light-wallet.
+        active_roles.push(ServiceRole::Query);
+    }
     validate_combined_query_listener(&base_config, &active_roles)?;
+    let epoch_pin_retention_seconds = base_config
+        .query
+        .epoch_pin_retention_seconds
+        .unwrap_or(zinder_runtime::DEFAULT_EPOCH_PIN_RETENTION_SECONDS);
+    let serving_pair_staleness_ceiling = base_config
+        .storage
+        .resolve_serving_pair_staleness_ceiling()?;
     if active_roles.contains(&ServiceRole::Ingest) {
         let retention = zinder_runtime::resolve_retention(base_config.retention)?;
-        let staleness_ceiling = base_config
-            .storage
-            .resolve_serving_pair_staleness_ceiling()?;
-        let epoch_pin_retention = std::time::Duration::from_secs(
-            base_config
-                .query
-                .epoch_pin_retention_seconds
-                .unwrap_or(zinder_runtime::DEFAULT_EPOCH_PIN_RETENTION_SECONDS),
-        );
+        let epoch_pin_retention = std::time::Duration::from_secs(epoch_pin_retention_seconds);
         zinder_runtime::validate_chain_event_retention_covers_serving_window(
             retention,
-            staleness_ceiling,
+            serving_pair_staleness_ceiling,
             epoch_pin_retention,
         )?;
     }
@@ -74,13 +103,22 @@ pub(super) fn build_supervision_plan(
         scope,
         &base_config,
         profile,
-        effective_data_dir,
+        effective_data_dir.clone(),
         &active_roles,
     )?;
 
-    let mut roles = Vec::with_capacity(active_roles.len());
-    for &role in &active_roles {
-        roles.push(build_role_spec(role, &active_roles, &base_config, &wiring)?);
+    let roles = active_roles
+        .iter()
+        .map(|&role| build_role_spec(role, &active_roles, &base_config, &wiring))
+        .collect::<Result<Vec<_>, _>>()?;
+    if single_process && profile == DeploymentProfile::Wallet && !query_listen_addr_explicit {
+        validate_omitted_query_section(
+            scope,
+            &base_config,
+            profile,
+            effective_data_dir,
+            &active_roles,
+        )?;
     }
 
     Ok(SupervisionPlan {
@@ -98,9 +136,48 @@ pub(super) fn build_supervision_plan(
         query_listen_addr: wiring.query_listen_addr,
         explorer_listen_addr: wiring.explorer_listen_addr,
         roles,
+        single_process,
+        query_listen_addr_explicit,
+        epoch_pin_retention_seconds,
+        serving_pair_staleness_ceiling,
         readers_only: scope.readers_only,
         redacted_sections: ValidatedRoleRenderings::default(),
     })
+}
+
+/// Validates explicit `[query]` / `[query.tls]` fields even when single-process
+/// `wallet` omits the default loopback `zinder-query` daemon.
+fn validate_omitted_query_section(
+    scope: &ConfigScope,
+    base_config: &ZinderConfig,
+    profile: DeploymentProfile,
+    effective_data_dir: Option<PathBuf>,
+    active_roles: &[ServiceRole],
+) -> Result<(), UnifiedConfigError> {
+    if base_config.query == zinder_runtime::QuerySection::default() {
+        return Ok(());
+    }
+    let mut validation_roles = active_roles.to_vec();
+    validation_roles.push(ServiceRole::Query);
+    let validation_wiring = derive_wiring(
+        scope,
+        base_config,
+        profile,
+        effective_data_dir,
+        &validation_roles,
+    )?;
+    let spec = build_role_spec(
+        ServiceRole::Query,
+        &validation_roles,
+        base_config,
+        &validation_wiring,
+    )?;
+    let validate = spec.role.definition().config.validate;
+    validate(spec.validation_config).map_err(|detail| UnifiedConfigError::RoleValidation {
+        role: spec.role.label(),
+        detail,
+    })?;
+    Ok(())
 }
 
 /// Whether the plan launches a role that serves `endpoint` and another that
