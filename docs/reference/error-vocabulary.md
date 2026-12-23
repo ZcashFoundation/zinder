@@ -62,7 +62,7 @@ than the wire disposition:
 | --- | --- |
 | `RetryWithBackoff` | Retry with exponential backoff. |
 | `RefreshChainEpoch` | Read the current epoch again and restart the whole epoch-bound operation. Retrying the same pinned request fails again, or, while the server still retains that epoch, can serve a branch a reorg replaced. |
-| `RestartFromEarliestRetained` | Resubscribe to chain events from the earliest retained event and rebuild derived state from there. |
+| `RestartFromEarliestRetained` | Rebuild from a new `ChainEventsResumePoint`. On `ChainEvents`, you can [replay retained events](../architecture/chain-events.md#keep-a-cursor-inside-retention) instead if they cover the state you need. |
 | `RefreshMempoolSnapshot` | Discard the expired cursor and any partial snapshot. Start a new mempool snapshot and subscribe from its events resume cursor. |
 | `OperatorActionRequired` | Alert an operator. Do not retry until the deployment changes. |
 | `ClientError` | Fix the request. |

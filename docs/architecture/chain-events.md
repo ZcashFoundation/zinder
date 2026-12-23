@@ -51,7 +51,7 @@ your application's policy, at any depth between those two tips.
 | Start | Delivers |
 | --- | --- |
 | `after_cursor` | Changes since the saved position. Use it to resume. |
-| `earliest_retained` | Every event still retained, from the oldest. Use it to build state from scratch. |
+| `earliest_retained` | Every event still retained, from the oldest. Use it only if [those events cover the state you need](#retention). |
 | `live_tail` | Only events committed after the subscription opens. |
 
 `ChainEventsRequest.family` selects which events the stream carries:
@@ -79,7 +79,7 @@ For a Settled stream, check for `zinder-chain-event-family: settled` in the init
 A payment service can miss a deposit if it finishes a scan and then subscribes to new events. A block might arrive between those two steps. Use `ChainIndex.ChainEventsResumePoint` to get the snapshot and the cursor together.
 
 1. Choose the [event family](#start-a-stream) you will follow. Look for `chain.events.resume_point_v1` in the server’s capabilities. In Rust, call `RemoteChainIndex::chain_events_resume_point`.
-2. Pin the initial reads to `chain_view.chain_epoch`. Import through `through_block`, the visible or settled tip for that family. For transparent addresses, [set these bounds](#read-addresses-at-a-resume-point). Save the result, `store_lineage_id`, and `resume_cursor` together.
+2. Import through `through_block`, the visible or settled tip for that family. Pin the reads that accept a pin to `chain_view.chain_epoch`. For transparent addresses, [set these bounds](#read-addresses-at-a-resume-point). Save the result, `store_lineage_id`, and `resume_cursor` together.
 3. Subscribe to `ChainEvents` with `start.after_cursor` set to `resume_cursor`. If you imported through block 12 and block 13 arrived during the import, the stream includes block 13.
 
 <details>
@@ -123,7 +123,11 @@ tell you.
 If a pinned read fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`, get a new resume point
 and read every address again. A newer tip alone won't match your cursor.
 
-History has no epoch pin. [Read it in pages](wallet-data-plane.md#transaction-history).
+History requests don't accept a pin, so a server on another fork could answer.
+[Read every page](wallet-data-plane.md#transaction-history), then call
+`BlockIdBySelector` at the height of `through_block`, pinned to the visible tip
+in the page's header. If the hash differs from `through_block`, get a new resume
+point and start again.
 
 ## Resume with a cursor
 

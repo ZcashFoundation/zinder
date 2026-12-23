@@ -37,17 +37,17 @@ three times the reorg depth below the fork, and a resume rejects a saved
 height above the visible tip before it searches ancestors
 ([#819](https://github.com/ZcashFoundation/zinder/issues/819)).
 
-The canonical store keeps each output's full script or post-quantum lock at
-the block that created it, and nothing at the block that spends it. The
-wallet store keeps an output's value and lock only while the output is
-unspent. A plugin that needs the value and lock of each spent output must
-therefore either resolve each input itself or keep its own copy of every
-unspent output.
+Before this decision, the canonical store kept each output's full script or
+post-quantum lock at the block that created it, and nothing at the block that
+spent it. The wallet store kept an output's value and lock only while the
+output was unspent. Until the read in Decision 9 ships, a plugin that needs the
+value and lock of each spent output must resolve each input itself or keep its
+own copy of every unspent output.
 
-The native `WalletQuery` service mixes reads that need only the canonical
-store with reads that need the wallet projection. A deployment without a
-wallet projection, such as PostgreSQL, cannot serve the first kind on the
-native contract, although it holds every fact they read.
+The former `WalletQuery` service mixed reads that need only the canonical store
+with reads that need the wallet projection. A deployment without a wallet
+projection could not serve the first kind on the native contract, although it
+held every fact they read.
 
 ## Decision
 
@@ -266,7 +266,8 @@ native contract, although it holds every fact they read.
     `ExplorerQuery` client stays public as low-level access to the wire
     contract ([ADR-0019](0019-explorer-plane.md)).
 16. **Public names follow the consumer's need, not storage vocabulary.**
-    - The native wire contract uses `zinder.v1.chain.ChainIndex` and `zinder.v1.wallet.WalletIndex` (Decision 6), `CompactBlock`, `follow_blocks` over `FollowBlocks`/`FollowStep` (Decision 7), `materialized_tip`/`MaterializedTip`, `VisibleTipPin`, `confirm_current` (Decision 13), `ExplorerIndex` (Decision 15), and `TransparentOutpointSpentBy`. The planned method in Decision 9 is named `BlockFactsInRange`.
+    - The wire services are `zinder.v1.chain.ChainIndex` and `zinder.v1.wallet.WalletIndex` (Decision 6). `FollowBlocks` streams `FollowBlocksStep` messages (Decision 7). Other wire names include `CompactBlock`, `materialized_tip`, `MaterializedTip`, and `TransparentOutpointSpentBy`. The planned method in Decision 9 is named `BlockFactsInRange`.
+    - The Rust client uses `follow_blocks` and `FollowStep` (Decision 7), `VisibleTipPin`, `confirm_current` (Decision 13), and `ExplorerIndex` (Decision 15).
     - Roles are `ingest`, `wallet-projector`, `query`, `lightwalletd`, `cipherscan`, `explorer-query`, and `explorer-materializer` (entry point in `zinder-explorer-views`). Each configuration section and `ZINDER_*` prefix matches its role name with underscores (for example `[wallet_projector]`, `ZINDER_WALLET_PROJECTOR__*`). Unknown keys fail closed with no legacy aliases.
     - Presets are `light-wallet`, `wallet`, and `explorer` (`deployment.preset` or `--preset`, [ADR-0023](0023-deployment-profiles.md)).
     - Workspace layout: `zinder`, `zinder-ingest`, `zinder-wallet-projector`, and `zinder-query` under `services/`; `zinder-lightwalletd`, `zinder-cipherscan`, `zinder-explorer-query`, and `zinder-explorer-views` under `plugins/`; `zinder-bench` and `zinder-proto-codegen` under `tools/`.
