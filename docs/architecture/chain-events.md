@@ -120,6 +120,9 @@ output spent in block 44 is already missing from both answers, and filtering by
 height can't bring it back. If a fork replaces block 44, a Settled stream won't
 tell you.
 
+If a pinned read fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`, get a new resume point
+and read every address again. A newer tip alone won't match your cursor.
+
 History has no epoch pin. [Read it in pages](wallet-data-plane.md#transaction-history).
 
 ## Resume with a cursor
@@ -218,8 +221,8 @@ are kept. See [Configuration](../reference/configuration.md).
 
 If the server cannot recover a cursor after pruning, the client gets
 `CHAIN_EVENT_CURSOR_EXPIRED`. It must rebuild its state from a new
-[resume point](#start-from-a-snapshot). On `ChainEvents`, it can replay the
-stream from `earliest_retained` instead.
+[resume point](#start-from-a-snapshot). On `ChainEvents`, it can replay from
+`earliest_retained` only if the retained events cover all the state it needs.
 
 A slow client never delays a commit. The stream reads retained history, so a
 slow client only falls behind, and its cursor can expire.
@@ -257,7 +260,7 @@ that policy on a filtered stream.
 | Status and reason | Cause | What the client does |
 | --- | --- | --- |
 | `INVALID_ARGUMENT`, `CHAIN_EVENT_CURSOR_INVALID` | The cursor fails authentication, belongs to another network or family, names a sequence outside the event history, or has an unsupported cursor schema version | Do not retry with this cursor. Restart from a known position. |
-| `FAILED_PRECONDITION`, `CHAIN_EVENT_CURSOR_EXPIRED` | The cursor is older than retention, or its chain cannot be matched to the current chain | Rebuild state from a new resume point. On `ChainEvents`, you can replay from `earliest_retained` instead. The error detail names the oldest retained sequence. |
+| `FAILED_PRECONDITION`, `CHAIN_EVENT_CURSOR_EXPIRED` | The cursor is older than retention, or its chain cannot be matched to the current chain | Rebuild state from a new resume point. On `ChainEvents`, you can replay from `earliest_retained` instead if the retained events cover the state you need. The error detail names the oldest retained sequence. |
 | `FAILED_PRECONDITION`, `STORE_REPLACED` | Another store issued the cursor, or the event it names committed a different block in this store's history | Discard the state built from the stream, take a new resume point, and follow from its cursor. `zinder-client` reports `IndexerError::StoreReplaced` with policy `Resnapshot`. |
 | `FAILED_PRECONDITION`, `REORG_WINDOW_EXCEEDED` | Ingest found a reorg deeper than its window and stopped following | The server ends every open stream with this status. Reconnect after an operator resolves it. |
 | `INVALID_ARGUMENT`, `INVALID_ADDRESS` | A `TransparentAddressChainEvents` address is invalid, or the request has no addresses or more than 256 | Fix the request. |
