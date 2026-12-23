@@ -24,7 +24,7 @@ DOCS_SITE_ALLOW_DIRTY=1 scripts/build-docs-site.sh .tmp/docs-site
 scripts/check-docs-links.sh .tmp/docs-site
 ```
 
-The builder reads tracked files from the working tree. Use `git add -N` for new files you want to preview. Local investigations, plans, file includes, and symlinks are excluded from publication. Links to files outside the book point to GitHub in the published copy. The link check covers local pages and fragments. Check changed external URLs separately.
+The builder reads tracked files from the working tree. Use `git add -N` for new files you want to preview. Local investigations, plans, file includes, and symlinks are excluded from publication. Links to files outside the book point to GitHub in the published copy. The link check covers local pages and fragments, including links that use the site’s own hostname. Check changed external URLs separately.
 
 Run [Wrangler](https://developers.cloudflare.com/workers/wrangler/) locally to serve the book at `/docs/` and use the same 404 behavior as the hosted site. This command needs Node.js and npm. It reads the [local preview configuration](../book-assets/preview.toml).
 
@@ -41,6 +41,16 @@ Share the page URL. The build generates a 1200 × 630 PNG and [Open Graph](https
 The heading becomes the image headline. Keep the first paragraph short enough to work as a caption. If the opening needs more context, put a comment such as `<!-- description: Check which wallet queries each server can answer locally. -->` below the heading. Decision records use the short title from the contents and the decision from the full heading when those differ.
 
 Set `DOCS_SITE_HOSTNAME` before building for a public host. Check the page source for `og:image` and open that URL without signing in. A local build without a hostname uses paths relative to the site root. Sections on the same page share one preview. A changed image gets a new URL, but social apps may cache a previous preview of the page.
+
+## Help agents and search engines find a page
+
+Add the page to the contents. The build lists it in `/sitemap.xml` and publishes a Markdown copy. For example, the copy of `/docs/use-cases` is `/docs/use-cases.md`.
+
+Agents start from [llms.txt](../site/llms.txt), which you edit by hand. Update it when a public host, the install command, or the best guide for a common job changes.
+
+In `llms.txt`, link to Markdown copies with paths that start with `/docs/`. For a `README.md`, link to `index.md` in the same folder. The build adds the hostname, and the link check fails if a page or heading is missing.
+
+Don’t set `Content-Type` in [the response headers](../site/_headers). The host chooses it from the file extension. A rule for `/*.md` would also label HTML 404 pages as Markdown.
 
 ## Keep the site consistent
 
@@ -66,7 +76,7 @@ The [site workflow](../.github/workflows/docs-site.yml) builds and checks the si
 
 1. Register the source repository and its numeric ID, `.github/workflows/docs-site.yml` on `refs/heads/main`, a public hostname, and the `dist` asset root with the Foundation’s platform team. Use static 404 handling.
 2. Have the platform team grant its source reader access and provide `PUBLISH_DISPATCH_APP_ID` and `PUBLISH_DISPATCH_APP_PRIVATE_KEY` as Actions secrets. Keep Cloudflare credentials out of this repository.
-3. Set the repository variable `DOCS_SITE_HOSTNAME` to the enrolled hostname without a scheme or path. The build uses it for canonical URLs and link previews. Run the workflow on `main`.
+3. Set the repository variable `DOCS_SITE_HOSTNAME` to the enrolled hostname without a scheme or path. The build uses it for canonical URLs, link previews, `llms.txt`, and the sitemap. Run the workflow on `main`.
 4. Confirm the platform verified the attestation and deployed the Worker. For the first release, have the DNS owner bind the approved hostname to that Worker. Keep the wallet servers and performance dashboard on their own hostnames.
 5. Run `scripts/verify-docs-deploy.sh "https://$DOCS_SITE_HOSTNAME"` with the hostname exported locally. Check a changed page as well.
 

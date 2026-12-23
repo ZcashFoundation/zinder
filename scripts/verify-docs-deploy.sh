@@ -66,6 +66,11 @@ done
 check /assets/index.svg 200 'id="index"'
 check /assets/icons.svg 200 'id="copy"'
 check /assets/copy.js 200 'clipboard.writeText'
+check /robots.txt 200 'sitemap.xml'
+check /llms.txt 200 '/docs/reference/public-endpoints.md'
+check /sitemap.xml 200 '/docs/reference/public-endpoints</loc>'
+check /docs/reference/public-endpoints.md 200 '# Connect a wallet or app'
+grep -Fqi 'content-type: text/markdown' "$scratch/headers" || { echo >&2 "Markdown copy has the wrong content type"; exit 1; }
 check /docs-site-missing-page 404 'Page not found'
 check /docs/docs-site-missing-page 404 'Guide not found'
 echo "verified $base"
