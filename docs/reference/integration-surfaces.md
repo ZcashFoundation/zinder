@@ -121,7 +121,7 @@ grpcurl -emit-defaults -d '{"height": 4773502}' testnet.wallet.zfnd.org:443 \
 
 You see two outputs. The first has this address’s script, `qRRDxxQaYN+W0FjspSh+jsniCa+q2oc=`. It paid the address 5,227,500 zatoshis (0.052275 TAZ). The second paid another address.
 
-Now list what the address can still spend.
+Now list the outputs that the address hasn’t spent. Newly mined coins can appear here before they can be spent.
 
 ```bash
 grpcurl -emit-defaults -d '{"address": {"address": "t2CjBjd9K4grZfCzBusLyjsvPs1pGgSVvNp"}}' \
@@ -136,9 +136,27 @@ At block 4776350, this printed nothing because the address had already spent tha
 - **Post-quantum addresses.** Look in `postQuantumOutputs` instead. Their output indexes continue after the last entry in `transparentOutputs`.
 - **Long histories.** If the last transaction in a reply has a `cursor`, send it as `from_cursor` to [read the next page](../architecture/wallet-data-plane.md#transaction-history).
 
-### Follow new deposits
+### Record every deposit
 
-Watch a transparent address and learn which blocks to check for deposits. The two commands below only show events. They don’t find past deposits, record amounts, or undo a deposit after a fork. Before you credit customers, follow [the full steps](#record-every-deposit).
+Credit each payment to a transparent address once, after it has the confirmations you require. This works by reading only blocks that already have those confirmations, so an ordinary fork never undoes a credit.
+
+**Don’t look for deposits in the unspent list.** A deposit leaves that list as soon as it’s spent.
+
+Choose your confirmations, and a starting block from before the address was first used. In your database, save that block’s height and hash as the last block you scanned. Then repeat these steps, for example once a minute:
+
+1. **Choose where to stop.** Call `VisibleTipBlock` for the latest height. With 10 confirmations and a latest height of 1,000, stop at block 991. If you’ve already scanned that block, wait.
+2. **Read the address history.** [Ask for every transaction](#look-up-a-transparent-address) from the block after your last one through the stopping block. Read every page, and remove the `jq` filter so you can see each reply’s `header`. If its `visibleTip` is lower than the height from step 1, that server is behind, so start this pass again.
+3. **Check for a deep fork.** Call `BlockIdBySelector` for your last scanned block and for the stopping block. In both calls, set `at_visible_tip` to the `visibleTip` from the header. The first hash must match the one you saved. Keep the second for step 5.
+4. **Read the amounts.** Call `CompactBlock` for each block in the history. If a `blockHash` differs from the one in the history, start this pass again. Otherwise, find the outputs that pay your address.
+5. **Save everything together.** In one database transaction, credit the deposits and save the stopping block’s height and hash. Identify a deposit by its transaction ID and output index, and make that pair unique so you can’t credit it twice.
+
+If any call fails, start the pass again. You save nothing until step 5, so you won’t miss a deposit or count one twice. For a long history, scan a smaller range of blocks in each pass.
+
+**If the first hash in step 3 doesn’t match, stop crediting.** A fork has replaced blocks that you already scanned. Find the last block that you and the server agree on, remove the deposits after it, reverse their credits, and scan again from there.
+
+### Watch an address
+
+Get a message when something happens to a transparent address, for example to show a payment before it has enough confirmations. These events don’t include amounts, and a fork can undo them. To credit customers, [record every deposit](#record-every-deposit) instead.
 
 The server learns which address you watch. First, save your starting point.
 
@@ -157,34 +175,7 @@ jq '{start: {after_cursor: .resumeCursor},
     zinder.v1.wallet.WalletIndex/TransparentAddressChainEvents
 ```
 
-The command prints nothing until something happens. `chainCommitted` means that new blocks include a transaction for the address. `chainReorged` means that a fork replaced blocks. Press Ctrl+C to stop.
-
-#### Record every deposit
-
-**Don’t look for deposits in the unspent list.** A deposit leaves that list as soon as it’s spent. Build your records from the address history.
-
-1. Call `ChainEventsResumePoint`. Keep its `throughBlock` and `resumeCursor`.
-2. [Read the address history](#look-up-a-transparent-address) from block 1 through that block, including every page. Remove the `jq` filter so you can see each reply’s `header`.
-3. Check that each reply comes from the same chain as `throughBlock`. A server on another fork can leave out a deposit.
-   - If `header.chainEpoch.visibleTip` is lower than `throughBlock`, the server is behind. Read again.
-   - Otherwise, call `BlockIdBySelector` for the height of `throughBlock`, with `at_visible_tip` set to that `visibleTip`. If the hash differs from `throughBlock`, start again.
-4. Call `CompactBlock` for each transaction’s block, with the same `at_visible_tip`. If its hash differs from the one in the history, start again. Record every output that pays your address, with its transaction ID, output index, amount, block height, and block hash. The ID and index together identify one deposit.
-5. Save the deposits and the cursor in one database transaction.
-6. Call `TransparentAddressChainEvents` with the saved cursor. For each event:
-   - On `chainReorged`, first remove the deposits at or above `reverted.startHeight` and undo their credits.
-   - Repeat steps 2 through 4 for the blocks from `committed.startHeight` through `committed.endHeight`. This time, compare with the event’s `committed.chainEpoch.visibleTip` instead of `throughBlock`.
-   - Save the changes and the event’s `cursor` in one database transaction.
-7. Before you credit a deposit, call `Transaction` with `status_only` set to `true`. Check that it’s still mined in the block you recorded and has the `confirmations` you require. Credit each deposit once.
-
-If the connection drops, repeat step 6 with your last saved cursor.
-
-If a server refuses `at_visible_tip` with `CHAIN_EPOCH_PIN_UNAVAILABLE`, start again from step 1.
-
-**A saved cursor can expire.** The server keeps events for [seven days by default](../architecture/chain-events.md#retention). A quiet address can go longer than that without a new cursor. If you’ve saved no new cursor for half that time, start again from step 1.
-
-Also start again if the server refuses your cursor with `CHAIN_EVENT_CURSOR_EXPIRED` or `STORE_REPLACED`. In code, match the [error reason](../architecture/chain-events.md#errors), not the message.
-
-When you start again, build a new deposit list. Compare it with the credits you already gave, so you don’t credit a deposit twice or keep a credit for one that’s gone.
+The command prints nothing until something happens. `chainCommitted` means that new blocks include a transaction for the address. `chainReorged` means that a fork replaced blocks. Press Ctrl+C to stop. To save your place and resume later, [read how cursors work](../architecture/chain-events.md#resume-with-a-cursor).
 
 ## Rust applications
 
@@ -262,7 +253,7 @@ Read the chain tip on public Testnet with Rust 1.100 or later.
 
 ### Endpoint and network
 
-To use your own [Testnet `wallet` server](../runbooks/deploying.md#processes-and-canonical-ports), run the quickstart with `cargo run -- http://127.0.0.1:19102 testnet`.
+To use your own Testnet server from the [Testnet Compose profile](../runbooks/deploying.md#processes-and-canonical-ports), run the quickstart with `cargo run -- http://127.0.0.1:19102 testnet`. Without Compose, the default port is `9102`.
 
 The client checks the network before reading chain data. For example, passing `mainnet` with the public Testnet address gives this error.
 
@@ -357,7 +348,9 @@ Find the payments that a public Testnet address received up to block 4,773,502, 
    5227500 zatoshis in block 4773502, output e43aa9ee698b97d044bd6e551caff7d8a36c57b1223810499741031009847fd2:0
    ```
 
-To read the next page, pass the `cursor` of the last entry as `from_cursor`. The program drops it when it takes `artifact`, so save it first. To keep up with new payments, call `chain_events_resume_point` before you read the history, then follow [Record every deposit](#record-every-deposit) with `chain_events_with_filter`.
+To read the next page, pass the `cursor` of the last entry as `from_cursor`. The program drops it when it takes `artifact`, so save it first.
+
+To credit deposits, follow [Record every deposit](#record-every-deposit) and take one `index.snapshot()` for each pass. Every read from a snapshot comes from the same chain, so you don’t need to check headers. Use `block_id_by_selector` on that snapshot for step 3.
 
 ### TLS
 
