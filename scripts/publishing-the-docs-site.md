@@ -24,7 +24,7 @@ DOCS_SITE_ALLOW_DIRTY=1 scripts/build-docs-site.sh .tmp/docs-site
 scripts/check-docs-links.sh .tmp/docs-site
 ```
 
-The builder reads tracked files from the working tree. Use `git add -N` for new files you want to preview. Local investigations, plans, file includes, and symlinks are excluded from publication. Links to files outside the book point to GitHub in the published copy. The link check covers local pages and fragments. Check changed external URLs separately.
+The builder reads tracked files from the working tree. Use `git add -N` for new files you want to preview. Local investigations, plans, file includes, and symlinks are excluded from publication. Links to files outside the book point to GitHub in the published copy. The link check covers local pages, fragments, and links to the site’s own hostname. Check changed external URLs separately.
 
 Run [Wrangler](https://developers.cloudflare.com/workers/wrangler/) locally to serve the book at `/docs/` and use the same 404 behavior as the hosted site. This command needs Node.js and npm. It reads the [local preview configuration](../book-assets/preview.toml).
 
@@ -41,6 +41,14 @@ Share the page URL. The build generates a 1200 × 630 PNG and [Open Graph](https
 The heading becomes the image headline. Keep the first paragraph short enough to work as a caption. If the opening needs more context, put a comment such as `<!-- description: Check which wallet queries each server can answer locally. -->` below the heading. Decision records use the short title from the contents and the decision from the full heading when those differ.
 
 Set `DOCS_SITE_HOSTNAME` before building for a public host. Check the page source for `og:image` and open that URL without signing in. A local build without a hostname uses paths relative to the site root. Sections on the same page share one preview. A changed image gets a new URL, but social apps may cache a previous preview of the page.
+
+## Help agents and search engines find a page
+
+Add a page to the contents and the build does the rest. It lists the page in `/sitemap.xml` at its canonical URL and publishes a Markdown copy beside it. For example, `/docs/use-cases` has a copy at `/docs/use-cases.md`. A `README.md` becomes `index.md` in its folder.
+
+Edit [llms.txt](../site/llms.txt) when a public host, the install command, or the best page for a common job changes. Keep it short, and link to Markdown copies with paths that start with `/docs/`. The build adds the hostname to those links and to the sitemap address in [robots.txt](../site/robots.txt). The link check fails if a page or heading named in `llms.txt` is missing.
+
+Leave `Content-Type` out of [the response headers](../site/_headers). The host sets it from the file extension. A rule for `/*.md` would also label HTML 404 pages as Markdown.
 
 ## Keep the site consistent
 
@@ -66,7 +74,7 @@ The [site workflow](../.github/workflows/docs-site.yml) builds and checks the si
 
 1. Register the source repository and its numeric ID, `.github/workflows/docs-site.yml` on `refs/heads/main`, a public hostname, and the `dist` asset root with the Foundation’s platform team. Use static 404 handling.
 2. Have the platform team grant its source reader access and provide `PUBLISH_DISPATCH_APP_ID` and `PUBLISH_DISPATCH_APP_PRIVATE_KEY` as Actions secrets. Keep Cloudflare credentials out of this repository.
-3. Set the repository variable `DOCS_SITE_HOSTNAME` to the enrolled hostname without a scheme or path. The build uses it for canonical URLs and link previews. Run the workflow on `main`.
+3. Set the repository variable `DOCS_SITE_HOSTNAME` to the enrolled hostname without a scheme or path. The build uses it for canonical URLs, link previews, `llms.txt`, and the sitemap. Run the workflow on `main`.
 4. Confirm the platform verified the attestation and deployed the Worker. For the first release, have the DNS owner bind the approved hostname to that Worker. Keep the wallet servers and performance dashboard on their own hostnames.
 5. Run `scripts/verify-docs-deploy.sh "https://$DOCS_SITE_HOSTNAME"` with the hostname exported locally. Check a changed page as well.
 
