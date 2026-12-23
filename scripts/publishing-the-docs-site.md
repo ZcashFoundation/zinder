@@ -20,6 +20,7 @@ scripts/install-ci-tool.sh lychee
 npm ci --prefix scripts/docs-site-cards --ignore-scripts
 npm run --prefix scripts/docs-site-cards install-browser
 scripts/check-docs-nav.sh
+scripts/check-docs-names.sh
 DOCS_SITE_ALLOW_DIRTY=1 scripts/build-docs-site.sh .tmp/docs-site
 scripts/check-docs-links.sh .tmp/docs-site
 ```
