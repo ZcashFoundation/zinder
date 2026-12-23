@@ -225,6 +225,7 @@ where
         let Some(call) = self.calls.admit::<S::Future>() else {
             return refused();
         };
+        let defer_body = super::release_gate::can_defer_native_http2();
         let request = if CLIENT_STREAMING_METHOD_PATHS.contains(&request.uri().path()) {
             call.track_request(request)
         } else {
@@ -236,6 +237,7 @@ where
         GrpcCallTerminationFuture(Either::Right(TerminableCall {
             call,
             responded: false,
+            defer_body,
         }))
     }
 }
@@ -451,6 +453,10 @@ struct TerminableCall<F> {
     /// Whether the call has produced its response, which leaves the future
     /// nothing to drop.
     responded: bool,
+    /// Whether the enclosing listener accepts the call handle directly in its
+    /// unboxed [`super::release_gate::ReleaseGatedBody`] instead of allocating
+    /// `Body::new(TerminableBody)`.
+    defer_body: bool,
 }
 
 impl<F, E> Future for TerminableCall<F>
@@ -477,10 +483,14 @@ where
                     *state = CallState::Streaming { body, waker: None };
                     drop(state);
                     this.responded = true;
-                    let body = Body::new(TerminableBody {
-                        call: Arc::clone(&this.call) as Arc<dyn CallBody>,
-                        ended: false,
-                    });
+                    let call = Arc::clone(&this.call) as Arc<dyn CallBody>;
+                    let body = if this.defer_body
+                        && super::release_gate::try_defer_call_body(Arc::clone(&call))
+                    {
+                        Body::empty()
+                    } else {
+                        Body::new(TerminableBody { call, ended: false })
+                    };
                     Poll::Ready(Ok(http::Response::from_parts(parts, body)))
                 }
                 Poll::Ready(Err(error)) => {
@@ -519,7 +529,7 @@ impl<F> Drop for TerminableCall<F> {
 }
 
 /// The body side of a tracked call, with the handler's future type erased.
-trait CallBody: Send + Sync {
+pub(super) trait CallBody: Send + Sync {
     fn poll_frame(&self, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Status>>>;
     fn is_end_stream(&self) -> bool;
     fn size_hint(&self) -> SizeHint;

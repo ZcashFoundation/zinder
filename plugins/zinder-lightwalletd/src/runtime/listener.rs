@@ -112,11 +112,39 @@ where
         + 'static,
     S::Future: Send + 'static,
 {
+    let service_tuple = (
+        wallet_service,
+        zinder_proto::LIGHTWALLETD_COMPAT_FILE_DESCRIPTOR_SET,
+    );
+    // Native-only listeners (`grpc_web = false`) keep `BrowserMode::Disabled`
+    // so HTTP/2 `application/grpc-web` requests still receive HTTP 415 while
+    // skipping `UnsupportedBrowserCall` and leaving HTTP/1.1 off when
+    // `public_status` is absent.
+    if !listener.grpc_web {
+        let router = runtime.public_grpc_router_with_transport(
+            service_tuple,
+            listener.client_address,
+            readiness,
+            |server| {
+                server
+                    .with_tls(listener.tls.cloned())
+                    .with_proxy_protocol(listener.proxy_protocol.clone())
+                    .with_public_status(listener.public_status.clone())
+                    .with_reflection(listener.reflection)
+                    .with_grpc_web_transport(false, listener.cors_origins, &[SERVICE_NAME])
+                    .layer(native_wallet_layers(
+                        listener.range_admission.clone(),
+                        listener.client_address,
+                    ))
+            },
+        )?;
+        return Ok(Box::pin(router.serve_with_incoming_shutdown(
+            incoming,
+            runtime.grpc_server_shutdown(),
+        )));
+    }
     let router = runtime.public_grpc_router_with_transport(
-        (
-            wallet_service,
-            zinder_proto::LIGHTWALLETD_COMPAT_FILE_DESCRIPTOR_SET,
-        ),
+        service_tuple,
         listener.client_address,
         readiness,
         |server| {
@@ -125,7 +153,7 @@ where
                 .with_proxy_protocol(listener.proxy_protocol.clone())
                 .with_public_status(listener.public_status.clone())
                 .with_reflection(listener.reflection)
-                .with_grpc_web_transport(listener.grpc_web, listener.cors_origins, &[SERVICE_NAME])
+                .with_grpc_web_transport(true, listener.cors_origins, &[SERVICE_NAME])
                 .layer(wallet_layers(
                     listener.range_admission.clone(),
                     listener.client_address,
@@ -136,6 +164,32 @@ where
         incoming,
         runtime.grpc_server_shutdown(),
     )))
+}
+
+fn native_wallet_layers<S>(
+    policy: RangeAdmissionPolicy,
+    source: ClientAddressSource,
+) -> impl Layer<
+    S,
+    Service: Service<
+        Request<Body>,
+        Response = Response<Body>,
+        Error = S::Error,
+        Future: Send + 'static,
+    > + Clone
+                 + Send
+                 + 'static,
+> + Clone
++ use<S>
+where
+    S: Service<Request<Body>, Response = Response<Body>> + Clone + Send + 'static,
+    S::Error: 'static,
+    S::Future: Send + 'static,
+{
+    ServiceBuilder::new()
+        .layer(WalletRpcMetricsLayer::Lightwalletd.with_range_admission(policy, source))
+        .layer(tower::layer::layer_fn(unary_deadline::UnaryDeadline))
+        .into_inner()
 }
 
 fn wallet_layers<S>(

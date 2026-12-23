@@ -747,6 +747,11 @@ fn client_address<B>(
     request: &http::Request<B>,
     source: ClientAddressSource,
 ) -> Option<ClientFairnessKey> {
+    if let Some(peer) = serving::current_connection_peer()
+        && peer.is_tls
+    {
+        return peer.remote_addr.map(ClientFairnessKey::Connection);
+    }
     if let Some(tls) = request.extensions().get::<TlsConnectInfo<TcpConnectInfo>>() {
         return tls
             .get_ref()
@@ -828,9 +833,12 @@ fn proxy_named_client(headers: &http::HeaderMap) -> Result<ClientFairnessKey, Pr
         .map_err(|_| ProxyHeaderFallback::Invalid)
 }
 
-/// The remote address of the connection a request arrived on, which tonic
-/// records in the request extensions before any user layer runs.
+/// The remote address of the connection a request arrived on, preferring the
+/// listener's task-local peer metadata over request extensions.
 fn remote_address<B>(request: &http::Request<B>) -> Option<SocketAddr> {
+    if let Some(peer) = serving::current_connection_peer() {
+        return peer.remote_addr;
+    }
     let extensions = request.extensions();
     extensions
         .get::<TcpConnectInfo>()

@@ -296,6 +296,11 @@ async fn shutdown_replaces_a_twelve_kib_status_before_grpc_web_encodes_it() -> R
     shutdown_while_sending("application/grpc-web-text+proto", true, 12 * 1024).await
 }
 
+fn shutdown_budget_for(content_type: &str, payload: usize) -> usize {
+    usize::from(payload > 16 * 1024 && content_type == "application/grpc")
+        * DEFAULT_ENDED_STREAM_BUDGET_BYTES
+}
+
 #[expect(
     clippy::future_not_send,
     reason = "the recorder guard stays on the current-thread test runtime"
@@ -313,6 +318,7 @@ async fn shutdown_while_sending(
     let mut server = serve(Bounds {
         send_stall: NEVER,
         shutdown: Some((Arc::clone(&calls), shutdown.clone())),
+        ended_stream_budget: shutdown_budget_for(content_type, payload),
         ..Bounds::default()
     })?;
     let message = message_frame(payload, 0);
@@ -516,7 +522,8 @@ async fn a_window_taken_back_before_the_end_resets_the_stream() -> Result<()> {
     Ok(())
 }
 
-/// A small unary response on a backpressured connection stays probe-gated.
+/// A small unary response on a backpressured connection stays probe-gated
+/// when the ended-stream budget is exhausted.
 ///
 /// Withdrawing window with `SETTINGS` then resets the stream and frees its slot
 /// instead of stranding queued data in h2.
@@ -526,6 +533,7 @@ async fn a_window_taken_back_on_a_backpressured_connection_resets_a_small_unary_
     let mut server = serve(Bounds {
         send_stall: WINDOW_CHANGE_STALL,
         send_buffer: Some(4096),
+        ended_stream_budget: 0,
         ..Bounds::default()
     })?;
     let proxy = spawn_pausable_proxy(server.address).await?;
@@ -787,15 +795,19 @@ async fn read_partial_window_prefix(
     Ok(received)
 }
 
-/// A partial initial window below h2's 256-byte chain threshold advances into
-/// `ProbeChunk` without dropping it; withholding the rest resets the stream and
-/// frees both the buffer and the stream slot.
+/// A partial initial window advances into `ProbeChunk` without dropping it.
+///
+/// Withholding the rest resets the stream and frees both the buffer and the
+/// stream slot when the ended-stream budget is exhausted.
 #[tokio::test]
 async fn a_partial_window_on_a_small_unary_response_holds_back_the_end_and_resets_when_stalled()
 -> Result<()> {
     const PARTIAL_WINDOW: u32 = 100;
     const TREE_STATE_PAYLOAD: usize = 1_500;
-    let mut server = serve(Bounds::default())?;
+    let mut server = serve(Bounds {
+        ended_stream_budget: 0,
+        ..Bounds::default()
+    })?;
     let client = H2Client::connect(server.address, PARTIAL_WINDOW).await?;
     let mut body = client.open_stream().await?;
     let mut script = server.next_script().await?;
@@ -875,7 +887,8 @@ async fn a_partial_window_on_a_small_unary_response_completes_once_remaining_win
 }
 
 /// A multi-frame stream whose trailing `<= 16 KiB` chunk stalls mid-frame behind
-/// a partial window still resets and frees every chunk.
+/// a partial window still resets and frees every chunk when the ended-stream
+/// budget is exhausted.
 #[tokio::test]
 async fn a_stream_with_a_small_trailing_chunk_resets_when_partial_window_stalls_its_tail()
 -> Result<()> {
@@ -885,7 +898,10 @@ async fn a_stream_with_a_small_trailing_chunk_resets_when_partial_window_stalls_
     let first = message_frame(FIRST_PAYLOAD, 0);
     let tail = message_frame(TRAILING_PAYLOAD, 1);
     let window = u32::try_from(first.len() + TAIL_PREFIX)?;
-    let mut server = serve(Bounds::default())?;
+    let mut server = serve(Bounds {
+        ended_stream_budget: 0,
+        ..Bounds::default()
+    })?;
     let client = H2Client::connect(server.address, window).await?;
     let mut body = client.open_stream().await?;
     let mut script = server.next_script().await?;
@@ -976,7 +992,7 @@ async fn a_partial_window_on_a_twelve_kib_response_keeps_probe_alive_and_complet
 
 /// A 12 KiB response probed whole on a backpressured connection resets at the
 /// send-stall deadline and frees its slot when the client retracts window via
-/// `SETTINGS`.
+/// `SETTINGS` and the ended-stream budget is exhausted.
 #[tokio::test]
 async fn a_window_taken_back_on_a_backpressured_connection_resets_a_twelve_kib_stream() -> Result<()>
 {
@@ -984,6 +1000,7 @@ async fn a_window_taken_back_on_a_backpressured_connection_resets_a_twelve_kib_s
     let mut server = serve(Bounds {
         send_stall: WINDOW_CHANGE_STALL,
         send_buffer: Some(4096),
+        ended_stream_budget: 0,
         ..Bounds::default()
     })?;
     let proxy = spawn_pausable_proxy(server.address).await?;

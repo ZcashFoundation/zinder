@@ -52,7 +52,7 @@ use zinder_proto::compat::lightwalletd::BoundedChunkRetention;
 use super::{SEND_STALLS_METRIC, stream_reset::TransportReset};
 
 /// Largest piece of a response data chunk handed to the transport at once.
-const RESPONSE_PIECE_BYTES: usize = 64 * 1024;
+pub(super) const RESPONSE_PIECE_BYTES: usize = 64 * 1024;
 
 /// How a request's receive side tells [`GrpcSendStall`] to end its
 /// response.
@@ -146,11 +146,14 @@ where
     type Response = http::Response<Body>;
     type Error = S::Error;
     type Future = Either<
-        Map<
-            S::Future,
-            fn(Result<Self::Response, Self::Error>) -> Result<Self::Response, Self::Error>,
+        S::Future,
+        Either<
+            Map<
+                S::Future,
+                fn(Result<Self::Response, Self::Error>) -> Result<Self::Response, Self::Error>,
+            >,
+            BoxFuture<'static, Result<Self::Response, Self::Error>>,
         >,
-        BoxFuture<'static, Result<Self::Response, Self::Error>>,
     >;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
@@ -159,19 +162,26 @@ where
 
     fn call(&mut self, request: http::Request<Body>) -> Self::Future {
         let cancellation = request.extensions().get::<ResponseCancellation>().cloned();
+        // Public native HTTP/2 listeners fold piece chunking directly into
+        // `ReleaseGatedBody`, avoiding a separate boxed `ChunkedBody` and
+        // `Map` future on every unary and server-streaming RPC.
+        if cancellation.is_none() && super::release_gate::can_defer_native_http2() {
+            super::release_gate::mark_defer_chunking();
+            return Either::Left(self.inner.call(request));
+        }
         // Public listeners run every request inside a resettable transport
         // task, so unary and server-streaming responses without a client-stream
         // cancellation never start a watchdog and only need bounded piece
         // chunking without mutex or timer overhead.
         if cancellation.is_none() && TransportReset::current().is_some() {
-            return Either::Left(
+            return Either::Right(Either::Left(
                 self.inner
                     .call(request)
                     .map(wrap_chunked_response::<S::Error>),
-            );
+            ));
         }
         let send_stall_timeout = self.send_stall_timeout;
-        Either::Right(
+        Either::Right(Either::Right(
             self.inner
                 .call(request)
                 .map_ok(move |response| {
@@ -193,7 +203,7 @@ where
                     })
                 })
                 .boxed(),
-        )
+        ))
     }
 }
 
@@ -275,7 +285,7 @@ impl http_body::Body for ChunkedBody {
 
 /// How the layer hands a response's data chunks to the transport.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Pieces {
+pub(super) enum Pieces {
     /// Copies, so a held piece pins only itself.
     Copied,
     /// Slices of the handler's chunks, each of which pins at most
@@ -290,7 +300,7 @@ impl Pieces {
     /// Layers outside this one, such as gRPC-Web, see the slices: binary
     /// gRPC-Web passes them on unchanged, and base64 gRPC-Web re-encodes each
     /// into a buffer of its own and drops it.
-    fn for_response<B>(response: &http::Response<B>) -> Self {
+    pub(super) fn for_response<B>(response: &http::Response<B>) -> Self {
         if response
             .extensions()
             .get::<BoundedChunkRetention>()
