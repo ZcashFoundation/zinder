@@ -78,7 +78,7 @@ If `grpcurl` cannot find `service.proto`, check your working directory. You can 
 
 ## Check the native API
 
-The native servers support gRPC reflection, so tools such as [grpcurl](https://github.com/fullstorydev/grpcurl#installation) can discover the API without local protocol files. If your tool reports reflection as unimplemented, give it the [protocol files](generating-bindings.md).
+The native servers support gRPC reflection, so tools such as [grpcurl](https://github.com/fullstorydev/grpcurl#installation) can discover the API without local protocol files. If your tool says that reflection is unimplemented, give it the [protocol files](generating-bindings.md).
 
 ```sh
 grpcurl -d '{}' testnet.wallet.zfnd.org:443 \
@@ -89,16 +89,16 @@ In `info.common`, look for `network` set to `zcash-testnet` and `serviceName` se
 
 ### Check the server’s release
 
-Print the Zinder release a native server runs.
+The same reply names the Zinder release in `serviceVersion`. Print it alone with `jq`.
 
 ```sh
 grpcurl -d '{}' testnet.wallet.zfnd.org:443 \
   zinder.v1.chain.ChainIndex/ServerInfo | jq -r '.info.common.serviceVersion'
 ```
 
-Add a `v` in front to get the release tag, then [generate bindings](generating-bindings.md) from that tag.
+Add a `v` in front to get the release tag for [generating bindings](generating-bindings.md).
 
-Next, [read the last ten blocks](integration-surfaces.md#read-the-last-ten-blocks), [look up a transparent address](integration-surfaces.md#look-up-a-transparent-address), or build a client in [Rust](integration-surfaces.md#quickstart) or [Python](generating-bindings.md#read-blocks-in-python).
+Next, [read the last ten blocks](integration-surfaces.md#read-the-last-ten-blocks) or [look up a transparent address](integration-surfaces.md#look-up-a-transparent-address). To write a client, start with [Rust](integration-surfaces.md#quickstart) or [Python](generating-bindings.md#read-blocks-in-python).
 
 <a id="transports"></a>
 

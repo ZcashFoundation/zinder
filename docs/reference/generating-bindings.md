@@ -6,33 +6,45 @@ Use the same Zinder release as your server. Record its tag and your generator ve
 
 ## Download the protocol files
 
-Each release publishes `zinder-api-docs-<tag>.tar.gz` and a signed checksum
-manifest. The commands below ask the public Testnet server for its release and
-download the matching files. For another server, change the address or set `tag`
-yourself. Run them with Bash in an empty directory. You need `grpcurl`, `jq`,
-`curl`, `sha256sum`, and [Cosign](https://docs.sigstore.dev/cosign/system_config/installation/).
+You need `curl`, `sha256sum`, and [Cosign](https://docs.sigstore.dev/cosign/system_config/installation/). Run these steps in one shell, in an empty directory.
 
-```bash
-tag="v$(grpcurl -d '{}' testnet.wallet.zfnd.org:443 \
-  zinder.v1.chain.ChainIndex/ServerInfo | jq -r '.info.common.serviceVersion')"
-archive="zinder-api-docs-${tag}.tar.gz"
-release="https://github.com/ZcashFoundation/zinder/releases/download/${tag}"
-curl -fsSL --remote-name-all "$release/$archive" "$release/SHA256SUMS" \
-  "$release/SHA256SUMS.sigstore.json"
-cosign verify-blob --bundle SHA256SUMS.sigstore.json \
-  --certificate-identity "https://github.com/ZcashFoundation/zinder/.github/workflows/release.yml@refs/tags/${tag}" \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  SHA256SUMS &&
-  awk -v asset="$archive" '$2 == asset' SHA256SUMS | sha256sum --check --strict
-```
+1. Set `tag` to your server’s release. If you don’t know it, [ask the server](public-endpoints.md#check-the-servers-release).
 
-After you see `Verified OK` and the archive name followed by `OK`, extract it.
+   ```bash
+   tag=v1.0.0-beta.1
+   ```
 
-```bash
-mkdir contract
-tar -xzf "$archive" -C contract
-cd contract
-```
+2. Download the files and their signed checksums.
+
+   ```bash
+   archive="zinder-api-docs-$tag.tar.gz"
+   release="https://github.com/ZcashFoundation/zinder/releases/download/$tag"
+   curl -fsSL --remote-name-all "$release/$archive" "$release/SHA256SUMS" \
+     "$release/SHA256SUMS.sigstore.json"
+   ```
+
+3. Check the signature. You should see `Verified OK`.
+
+   ```bash
+   cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+     --certificate-identity "https://github.com/ZcashFoundation/zinder/.github/workflows/release.yml@refs/tags/$tag" \
+     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+     SHA256SUMS
+   ```
+
+4. Check the archive. You should see its name followed by `OK`.
+
+   ```bash
+   sha256sum --check --ignore-missing SHA256SUMS
+   ```
+
+5. If both checks passed, extract the files.
+
+   ```bash
+   mkdir contract
+   tar -xzf "$archive" -C contract
+   cd contract
+   ```
 
 ## Read blocks in Python
 
@@ -85,37 +97,43 @@ Run these steps in the extracted `contract` directory with Python 3.10 or later.
    It prints the latest block, then the height, hash, and transaction count of
    ten blocks. The last of the ten matches the latest block.
 
-For address history and deposits, send the requests in
-[Look up a transparent address](integration-surfaces.md#look-up-a-transparent-address)
+To look up an address, send the [`WalletIndex` requests](integration-surfaces.md#look-up-a-transparent-address)
 through `wallet_pb2_grpc.WalletIndexStub`.
 
 ## Generate clients for other languages
 
-Run Buf from the root of the extracted archive. The included generation
-template uses the `protoc` on your `PATH` to generate Python message bindings
-for all schemas. Zinder CI uses Buf 1.76.0 and protoc 37.1.
+Run these commands in the extracted `contract` directory. They read the files in
+`proto/`. The `openapi/` files are for reference only: the native servers answer
+JSON requests with HTTP 415.
+
+### With Buf
+
+Write a [Buf template](https://buf.build/docs/configuration/v2/buf-gen-yaml/) that
+pins the Protobuf and gRPC plugins for your language. If you name it
+`client.gen.yaml`, this command generates the native Zinder clients.
 
 ```bash
-buf build
-buf generate
+buf generate --template client.gen.yaml --path proto/zinder
 ```
 
-For other languages, pin the Protobuf and gRPC plugins in your own template
-and pass it to `buf generate --template`. Use `--path proto/zinder` to limit
-generation to native Zinder. With `protoc`, use `-I proto` for native Zinder,
-`-I proto/compat/lightwalletd` for lightwalletd, `-I proto/compat/darkside` for
-Darkside, and `-I proto/external/zebra` for Zebra. When compiling multiple
-schema families together, list the vendored include paths before `-I proto`.
+Leave out `--path proto/zinder` to include the lightwalletd, Darkside, and Zebra
+files. Zinder CI uses Buf 1.76.0 and protoc 37.1.
 
-`darkside.proto` is a commit-pinned schema for wallet test drivers. It shares
-lightwalletd's `cash.z.wallet.sdk.rpc` package and imports its `service.proto`,
-so pass both compatibility include paths when generating Darkside bindings.
-Keep `LICENSE`, `UPSTREAM.md`, and `COMMIT` alongside any vendored schemas you
-redistribute, plus `VERSION` for lightwalletd and Zebra.
+### With protoc
 
-The `openapi/` files in the archive list the methods and message fields for
-reference. You can’t call the API with them. The native servers accept gRPC and
-gRPC-Web, and they answer a JSON request to one of the listed paths with HTTP 415.
+Pass the include paths for the API you call.
+
+| API | Include paths |
+| --- | --- |
+| Native Zinder | `-I proto` |
+| lightwalletd | `-I proto/compat/lightwalletd` |
+| Darkside, for wallet tests | `-I proto/compat/darkside -I proto/compat/lightwalletd` |
+| Zebra | `-I proto/external/zebra` |
+
+To compile several together, put `-I proto` last.
+
+If you redistribute the lightwalletd, Darkside, or Zebra files, keep the `LICENSE`,
+`UPSTREAM.md`, `COMMIT`, and `VERSION` files that come with them.
 
 ## Check for breaking changes
 
