@@ -1,13 +1,6 @@
-//! Typed Rust client surface for Zinder chain-index consumers.
-//!
-//! `zinder-client` is the public Rust API that wallet daemons and application
-//! code import. It keeps `RocksDB`, `tonic`, and generated protobuf types behind
-//! typed domain methods so downstream consumers do not need to couple to
-//! Zinder service internals.
-//!
-//! This crate is the external consumer SDK; Zinder's own services do not use
-//! it for service-to-service calls, which go through each service's own
-//! authenticated channel setup instead.
+//! Typed Rust client for Zinder servers.
+#![cfg_attr(feature = "remote", doc = "")]
+#![cfg_attr(feature = "remote", doc = include_str!("../README.md"))]
 
 mod capability;
 mod chain_index;
@@ -60,6 +53,7 @@ pub use zinder_core::history::HistoryProof;
 pub use zinder_core::history::MAX_AUTHENTICATED_SCAN_BLOCKS;
 #[cfg(feature = "history-proofs")]
 pub use zinder_core::history::{HistoryVerificationError, VerifiedHistoryBlock};
+pub use zinder_core::wire::TransparentAddressError;
 pub use zinder_core::{
     ArtifactSchemaVersion, BlockBlobArtifact, BlockHash, BlockHeader, BlockHeight,
     BlockHeightRange, BlockId, BlockSelector, BroadcastAccepted, BroadcastDuplicate,
@@ -78,15 +72,4 @@ pub use zinder_core::{
     TransparentOutpointSpendStatus, TransparentUnspentOutput, TreeStateArtifact, TxStatus,
     UpstreamHeights, VisibleTipPin,
 };
-/// The server-side wallet recipe, compiled as a doctest so its worked skeleton
-/// cannot drift from the real `connect` and stream API.
-#[cfg(feature = "remote")]
-#[allow(
-    clippy::doc_markdown,
-    reason = "Reader-facing recipe prose names product and crate identifiers without backticks by design."
-)]
-#[doc = include_str!("../README.md")]
-mod server_side_wallet_recipe {}
-
-pub use zinder_core::wire::TransparentAddressError;
 pub use zinder_proto::{BOUNDED_RANGE_MAX_BLOCKS, MAX_HISTORY_PROOF_LEAVES};
