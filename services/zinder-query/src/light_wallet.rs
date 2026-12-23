@@ -695,7 +695,7 @@ async fn latest_checkpoint(reader: &ServedCanonicalReader) -> Result<LatestCheck
             .latest_tree_state_checkpoint()
             .await
             .map(LatestCheckpoint::Cached),
-        ServedCanonicalReader::Postgres(_) => {
+        ServedCanonicalReader::RocksDbPrimary(_) | ServedCanonicalReader::Postgres(_) => {
             canonical_latest_tree_state_checkpoint(reader, reader.chain_epoch().visible_tip_height)
                 .await
                 .map(LatestCheckpoint::Owned)

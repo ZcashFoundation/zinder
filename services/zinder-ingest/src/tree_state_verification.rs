@@ -114,7 +114,7 @@ impl Default for TreeStateVerificationConfig {
 }
 
 /// Returns the readiness cause that reports `damage`.
-const fn damage_readiness_cause(damage: CanonicalStoreDamage) -> ReadinessCause {
+pub(crate) const fn damage_readiness_cause(damage: CanonicalStoreDamage) -> ReadinessCause {
     ReadinessCause::canonical_store_damaged(damage.height(), damage.pool)
 }
 
@@ -180,7 +180,7 @@ impl CanonicalStoreDamageSignal {
         *self.damage.lock() = Some(damage);
     }
 
-    fn clear(&self) {
+    pub(crate) fn clear(&self) {
         *self.damage.lock() = None;
     }
 }
@@ -1146,7 +1146,7 @@ fn record_watermark_metric(height: BlockHeight) {
 /// It records the store's construction manifest digest, so a rebuilt store
 /// starts a new cycle instead of trusting it.
 #[derive(Clone)]
-struct WatermarkFile {
+pub(crate) struct WatermarkFile {
     path: PathBuf,
     construction_manifest_sha256: String,
 }
@@ -1288,7 +1288,10 @@ enum RecordedProgress {
 }
 
 impl WatermarkFile {
-    fn new(canonical_primary_path: &Path, construction_manifest_sha256: [u8; 32]) -> Self {
+    pub(crate) fn new(
+        canonical_primary_path: &Path,
+        construction_manifest_sha256: [u8; 32],
+    ) -> Self {
         Self {
             path: canonical_primary_path.join(TREE_STATE_VERIFICATION_WATERMARK_FILE),
             construction_manifest_sha256: hex::encode(construction_manifest_sha256),
@@ -1313,7 +1316,7 @@ impl WatermarkFile {
         }
     }
 
-    fn write(
+    pub(crate) fn write(
         &self,
         next_height: BlockHeight,
         damage: Option<CanonicalStoreDamage>,

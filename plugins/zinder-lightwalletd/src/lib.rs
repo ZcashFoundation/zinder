@@ -37,10 +37,11 @@ pub use grpc::{
     address_utxo_height_limit_exceeded,
 };
 pub use mempool::{
-    IngestControlMempoolSurface, MempoolEventEnvelopeStream, MempoolExclusions,
-    MempoolExclusionsError, MempoolSnapshotPage, MempoolSurface, MempoolSurfaceError,
-    MempoolTransactionLookup, SharedMempoolSurface, SharedTipChangeWatcher, TipChangeWatcher,
-    TipChangeWatcherError, WatchTipChangeWatcher, spawn_ingest_control_tip_change_publisher,
+    InProcessMempoolBackend, InProcessMempoolSurface, IngestControlMempoolSurface,
+    MempoolEventEnvelopeStream, MempoolExclusions, MempoolExclusionsError, MempoolSnapshotPage,
+    MempoolSurface, MempoolSurfaceError, MempoolTransactionLookup, SharedMempoolSurface,
+    SharedTipChangeWatcher, TipChangeWatcher, TipChangeWatcherError, WatchTipChangeWatcher,
+    spawn_ingest_control_tip_change_publisher,
 };
 pub use network_tip_estimate::estimated_network_height;
 pub use node_tip_witness::{

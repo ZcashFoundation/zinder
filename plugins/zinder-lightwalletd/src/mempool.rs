@@ -5,12 +5,14 @@
 //! private `IngestControl` gRPC endpoint.
 
 mod exclusions;
+mod in_process;
 mod ingest_control;
 mod postgres;
 mod surface;
 
 pub(crate) use exclusions::MAX_EXCLUDED_TXID_SUFFIXES_PER_REQUEST;
 pub use exclusions::{MempoolExclusions, MempoolExclusionsError};
+pub use in_process::{InProcessMempoolBackend, InProcessMempoolSurface};
 pub(crate) use ingest_control::spawn_ingest_control_tip_change_feed;
 #[cfg(test)]
 pub(crate) use ingest_control::tests::announced_chain_event_wake;

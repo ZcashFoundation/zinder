@@ -41,6 +41,7 @@ mod data_coverage;
 mod forwarded_read;
 mod grpc;
 mod history_reads;
+pub mod in_process;
 mod ingest_control;
 mod light_wallet;
 mod native_wallet_endpoint_capabilities;
@@ -86,12 +87,17 @@ pub use forwarded_read::{
     MAX_FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT,
 };
 pub use grpc::{
-    CHAIN_INDEX_FIELD_LIMITS, DEFAULT_MAX_CONCURRENT_COMPACT_BLOCK_STREAMS, NativeIndexGrpcAdapter,
+    CHAIN_INDEX_FIELD_LIMITS, DEFAULT_MAX_CONCURRENT_COMPACT_BLOCK_STREAMS,
+    InProcessMempoolEventStream, InProcessWriter, InProcessWriterBackend, NativeIndexGrpcAdapter,
     NativeIndexServers, PostgresLiveMempool, WALLET_INDEX_FIELD_LIMITS, WalletEndpointMetadata,
     address_lookup_to_lock_hash, compact_blocks_in_range_header, compact_blocks_in_range_item,
     parse_transparent_lock, parse_transparent_lookup, status_from_query_error,
 };
 pub use history_reads::HistoryReadMode;
+pub use in_process::{
+    RocksDbCanonicalPrimaryReader, RocksDbWalletPrimaryReader, initial_in_process_pair_slot,
+    run_in_process_pair_publisher,
+};
 pub use ingest_control::{
     AdmittedIngestControl, IngestControlAdmissionError, WALLET_INGEST_CONTROL_REQUEST_TIMEOUT,
     wallet_ingest_control_request, wallet_mempool_events_request,

@@ -510,7 +510,7 @@ impl fmt::Debug for WalletServingReadPair {
     }
 }
 
-fn pair_admission_query_error(error: &WalletServingAdmissionError) -> QueryError {
+pub(crate) fn pair_admission_query_error(error: &WalletServingAdmissionError) -> QueryError {
     QueryError::WalletProjectionRead {
         source: Box::new(io::Error::other(error.to_string())),
     }

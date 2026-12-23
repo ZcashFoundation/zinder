@@ -336,6 +336,18 @@ pub enum ProjectorError {
         maximum_events: u32,
     },
 
+    /// In-process shared `RocksDB` block cache capacity disagreed with the
+    /// configured wallet block-cache budget.
+    #[error(
+        "shared block cache capacity ({actual} bytes) does not match wallet block cache budget ({expected} bytes)"
+    )]
+    SharedBlockCacheCapacityMismatch {
+        /// Configured `wallet_rocksdb_budget.block_cache_bytes`.
+        expected: u64,
+        /// Capacity of the supplied `SharedBlockCache`.
+        actual: u64,
+    },
+
     /// Reconciliation replay suffix exceeded the bounded block ceiling.
     #[error(
         "wallet reconciliation replay suffix has {requested_blocks} blocks, exceeding the bounded maximum {maximum_blocks}"

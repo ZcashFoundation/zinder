@@ -165,12 +165,18 @@ fn mined_block(event: &MempoolEvent) -> Option<BlockId> {
 
 /// Snapshot page read under the same gate as durable event append and index mutation.
 #[derive(Clone, Debug)]
-pub(crate) struct LiveMempoolSnapshotPage {
-    pub(crate) source_tip: BlockId,
-    pub(crate) entries: Vec<chain::MempoolEntry>,
-    pub(crate) events_resume_cursor: Vec<u8>,
-    pub(crate) snapshot_age_millis: u64,
-    pub(crate) next_cursor: Vec<u8>,
+/// One bounded snapshot page served directly from [`LiveMempoolOwner`].
+pub struct LiveMempoolSnapshotPage {
+    /// Canonical tip certified by this snapshot page.
+    pub source_tip: BlockId,
+    /// Protobuf-encoded mempool entries included in this page.
+    pub entries: Vec<chain::MempoolEntry>,
+    /// Opaque durable events-resume cursor anchored at the walk start.
+    pub events_resume_cursor: Vec<u8>,
+    /// Snapshot age in milliseconds since source certification.
+    pub snapshot_age_millis: u64,
+    /// Continuation cursor for the next page, empty when exhausted.
+    pub next_cursor: Vec<u8>,
 }
 
 /// Live mempool ownership state visible to the private control surface.
@@ -327,6 +333,13 @@ pub struct LiveMempoolOwner {
 }
 
 impl LiveMempoolOwner {
+    /// Subscribes to status transitions and withdrawal counts so an open
+    /// in-process mempool stream can detect withdrawal and recertification.
+    #[must_use]
+    pub fn subscribe_status_changes(&self) -> watch::Receiver<u64> {
+        self.status_changes.subscribe()
+    }
+
     /// Creates an empty live index backed by the configured canonical writer.
     #[must_use]
     pub fn new() -> Self {
@@ -502,9 +515,9 @@ impl LiveMempoolOwner {
     /// current chain epoch, and that epoch.
     ///
     /// A read that arrives while canonical ingest and the live index are
-    /// moving to a new tip waits up to [`MEMPOOL_TIP_TRANSITION_READ_WAIT`] for
+    /// moving to a new tip waits up to `MEMPOOL_TIP_TRANSITION_READ_WAIT` for
     /// both to agree.
-    pub(crate) async fn entry_at_canonical_tip(
+    pub async fn entry_at_canonical_tip(
         &self,
         canonical: &CanonicalControlHandle,
         transaction_id: TransactionId,
@@ -520,7 +533,7 @@ impl LiveMempoolOwner {
     ///
     /// Like [`Self::entry_at_canonical_tip`], a read during a tip transition
     /// waits for canonical ingest and the live index to agree.
-    pub(crate) async fn snapshot_page_at_canonical_tip(
+    pub async fn snapshot_page_at_canonical_tip(
         &self,
         canonical: &CanonicalControlHandle,
         max_entries: u32,
@@ -706,7 +719,7 @@ impl LiveMempoolOwner {
 
     /// Resolves a durable mempool stream start and live head subscription while
     /// excluding a concurrent index transition.
-    pub(crate) async fn resolve_event_start(
+    pub async fn resolve_event_start(
         &self,
         canonical: &CanonicalControlHandle,
         start: EventStreamStartPosition,
@@ -723,7 +736,29 @@ impl LiveMempoolOwner {
     /// observation: a hydrating or rebuilding owner refuses with
     /// `NODE_UNAVAILABLE` instead, because silence would read as an unchanged
     /// mempool while the owner no longer follows its source.
-    pub(crate) async fn event_page(
+    /// Reads one durable mempool event page as typed envelopes.
+    pub async fn event_envelope_page(
+        &self,
+        canonical: &CanonicalControlHandle,
+        after_cursor: Option<StreamCursorTokenV1>,
+    ) -> Result<Vec<zinder_store::MempoolEventEnvelope>, Status> {
+        let _mutation_guard = self.mutation_gate.lock().await;
+        self.require_not_halted()?;
+        let events = canonical
+            .mempool_event_page(
+                after_cursor.map(|cursor| cursor.as_bytes().to_vec()),
+                std::num::NonZeroU32::new(MEMPOOL_EVENT_PAGE_SIZE)
+                    .ok_or_else(|| Status::internal("mempool event page size must be nonzero"))?,
+            )
+            .await?;
+        if events.is_empty() {
+            self.require_serving()?;
+        }
+        Ok(events)
+    }
+
+    /// Reads one durable mempool event page encoded as protobuf messages.
+    pub async fn event_page(
         &self,
         canonical: &CanonicalControlHandle,
         after_cursor: Option<StreamCursorTokenV1>,

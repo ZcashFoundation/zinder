@@ -31,12 +31,14 @@ use crate::{
     PostgresSnapshotReader, RocksDbCanonicalReader, StorageReadError,
 };
 
-/// Canonical reader enum unifying `RocksDB` secondary and `PostgreSQL`
-/// snapshot readers behind [`CanonicalReader`].
+/// Canonical reader enum unifying `RocksDB` secondary, single-process primary
+/// snapshot, and `PostgreSQL` snapshot readers behind [`CanonicalReader`].
 #[derive(Clone)]
 pub enum ServedCanonicalReader {
     /// Local `RocksDB` secondary reader.
     RocksDb(Arc<RocksDbCanonicalReader>),
+    /// Direct single-process `RocksDB` primary snapshot reader.
+    RocksDbPrimary(Arc<crate::RocksDbCanonicalPrimaryReader>),
     /// Shared `PostgreSQL` snapshot + object-store reader.
     Postgres(Arc<PostgresSnapshotReader>),
 }
@@ -66,6 +68,18 @@ impl IntoArcServedReader for Arc<RocksDbCanonicalReader> {
     }
 }
 
+impl IntoArcServedReader for Arc<crate::RocksDbCanonicalPrimaryReader> {
+    fn into_arc_served_reader(self) -> Arc<ServedCanonicalReader> {
+        Arc::new(ServedCanonicalReader::RocksDbPrimary(self))
+    }
+}
+
+impl From<Arc<crate::RocksDbCanonicalPrimaryReader>> for ServedCanonicalReader {
+    fn from(reader: Arc<crate::RocksDbCanonicalPrimaryReader>) -> Self {
+        Self::RocksDbPrimary(reader)
+    }
+}
+
 impl IntoArcServedReader for Arc<PostgresSnapshotReader> {
     fn into_arc_served_reader(self) -> Arc<ServedCanonicalReader> {
         Arc::new(ServedCanonicalReader::Postgres(self))
@@ -88,6 +102,7 @@ macro_rules! delegate_served_reader {
     ($self:expr, $method:ident ( $($arg:expr),* )) => {
         match $self {
             Self::RocksDb(reader) => reader.$method($($arg),*),
+            Self::RocksDbPrimary(reader) => reader.$method($($arg),*),
             Self::Postgres(reader) => reader.$method($($arg),*),
         }
     };
@@ -100,6 +115,7 @@ impl ServedCanonicalReader {
     pub(crate) fn generation_addr(&self) -> usize {
         match self {
             Self::RocksDb(reader) => Arc::as_ptr(reader).addr(),
+            Self::RocksDbPrimary(reader) => Arc::as_ptr(reader).addr(),
             Self::Postgres(reader) => Arc::as_ptr(reader).addr(),
         }
     }
@@ -115,6 +131,10 @@ impl ServedCanonicalReader {
                 let weak = Arc::downgrade(reader);
                 crate::tree_state_replay_limit::ReaderGeneration::live(&weak, is_current)
             }
+            Self::RocksDbPrimary(reader) => {
+                let weak = Arc::downgrade(reader);
+                crate::tree_state_replay_limit::ReaderGeneration::live(&weak, is_current)
+            }
             Self::Postgres(reader) => {
                 let weak = Arc::downgrade(reader);
                 crate::tree_state_replay_limit::ReaderGeneration::live(&weak, is_current)
@@ -127,6 +147,9 @@ impl ServedCanonicalReader {
     pub(crate) fn downgrade_generation(&self) -> WeakServedReader {
         match self {
             Self::RocksDb(reader) => WeakServedReader::RocksDb(Arc::downgrade(reader)),
+            Self::RocksDbPrimary(reader) => {
+                WeakServedReader::RocksDbPrimary(Arc::downgrade(reader))
+            }
             Self::Postgres(reader) => WeakServedReader::Postgres(Arc::downgrade(reader)),
         }
     }
@@ -137,8 +160,9 @@ impl ServedCanonicalReader {
     pub fn same_generation(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::RocksDb(lhs), Self::RocksDb(rhs)) => Arc::ptr_eq(lhs, rhs),
+            (Self::RocksDbPrimary(lhs), Self::RocksDbPrimary(rhs)) => Arc::ptr_eq(lhs, rhs),
             (Self::Postgres(lhs), Self::Postgres(rhs)) => Arc::ptr_eq(lhs, rhs),
-            (Self::RocksDb(_), Self::Postgres(_)) | (Self::Postgres(_), Self::RocksDb(_)) => false,
+            _ => false,
         }
     }
 
@@ -148,7 +172,7 @@ impl ServedCanonicalReader {
     pub fn as_rocksdb(&self) -> Option<&RocksDbCanonicalReader> {
         match self {
             Self::RocksDb(reader) => Some(reader.as_ref()),
-            Self::Postgres(_) => None,
+            Self::RocksDbPrimary(_) | Self::Postgres(_) => None,
         }
     }
 
@@ -157,7 +181,7 @@ impl ServedCanonicalReader {
     #[must_use]
     pub fn as_postgres(&self) -> Option<&PostgresSnapshotReader> {
         match self {
-            Self::RocksDb(_) => None,
+            Self::RocksDb(_) | Self::RocksDbPrimary(_) => None,
             Self::Postgres(reader) => Some(reader.as_ref()),
         }
     }
@@ -181,6 +205,7 @@ impl ServedCanonicalReader {
     ) -> Result<Option<TransactionLocation>, StorageReadError> {
         match self {
             Self::RocksDb(reader) => reader.mined_transaction_location(transaction_id).await,
+            Self::RocksDbPrimary(reader) => reader.mined_transaction_location(transaction_id).await,
             Self::Postgres(reader) => reader.mined_transaction_location(transaction_id).await,
         }
     }
@@ -190,6 +215,7 @@ impl ServedCanonicalReader {
 #[derive(Clone)]
 pub(crate) enum WeakServedReader {
     RocksDb(std::sync::Weak<RocksDbCanonicalReader>),
+    RocksDbPrimary(std::sync::Weak<crate::RocksDbCanonicalPrimaryReader>),
     Postgres(std::sync::Weak<PostgresSnapshotReader>),
 }
 
@@ -199,11 +225,13 @@ impl WeakServedReader {
             (Self::RocksDb(weak), ServedCanonicalReader::RocksDb(arc)) => {
                 std::sync::Weak::ptr_eq(weak, &Arc::downgrade(arc))
             }
+            (Self::RocksDbPrimary(weak), ServedCanonicalReader::RocksDbPrimary(arc)) => {
+                std::sync::Weak::ptr_eq(weak, &Arc::downgrade(arc))
+            }
             (Self::Postgres(weak), ServedCanonicalReader::Postgres(arc)) => {
                 std::sync::Weak::ptr_eq(weak, &Arc::downgrade(arc))
             }
-            (Self::RocksDb(_), ServedCanonicalReader::Postgres(_))
-            | (Self::Postgres(_), ServedCanonicalReader::RocksDb(_)) => false,
+            _ => false,
         }
     }
 }
@@ -213,7 +241,7 @@ impl CanonicalReader for ServedCanonicalReader {
     async fn published_standard_fee(&self) -> Option<zinder_core::StandardFee> {
         match self {
             Self::Postgres(reader) => reader.published_standard_fee().await,
-            Self::RocksDb(_) => None,
+            Self::RocksDb(_) | Self::RocksDbPrimary(_) => None,
         }
     }
 
@@ -421,6 +449,9 @@ impl CanonicalReader for ServedCanonicalReader {
     ) -> Option<Result<EncodedCompactBlockRange, StorageReadError>> {
         match self {
             Self::RocksDb(reader) => reader.try_read_cached_encoded_compact_block_range(request),
+            Self::RocksDbPrimary(reader) => {
+                reader.try_read_cached_encoded_compact_block_range(request)
+            }
             Self::Postgres(_) => None,
         }
     }

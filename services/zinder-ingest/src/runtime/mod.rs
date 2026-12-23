@@ -3,6 +3,7 @@
 mod cli;
 pub mod config;
 pub mod edge_snapshot;
+pub mod in_process;
 
 use std::{
     ffi::OsString, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc, time::Duration,

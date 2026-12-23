@@ -17,7 +17,8 @@ pub use index::{MempoolApplyOutcome, MempoolIndex, MempoolSnapshotPage};
 pub(crate) use live_owner::MAX_PINNED_SNAPSHOT_WALKS;
 pub use live_owner::{
     DEFAULT_RECONCILIATION_BATCH_TARGET_RAW_TRANSACTION_BYTES, LiveMempoolOwner,
-    MempoolRetentionSettings, run_live_mempool_owner, run_mempool_retention,
+    LiveMempoolSnapshotPage, MempoolRetentionSettings, run_live_mempool_owner,
+    run_mempool_retention,
 };
 pub use ready_gate::{
     MempoolReadyGate, MempoolReadySignal, ObservedNodeEndpoint, mempool_ready_channel,
