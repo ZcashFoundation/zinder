@@ -142,17 +142,17 @@ Credit each payment to a transparent address once, after it has the confirmation
 
 **Don’t look for deposits in the unspent list.** A deposit leaves that list as soon as it’s spent.
 
-Choose your confirmations, and a starting block from before the address was first used. In your database, save that block’s height and hash as the last block you scanned. Then repeat these steps, for example once a minute:
+Choose your confirmations, and a starting block from before the address was first used, at height 1 or later. Keep a list of scanned blocks in your database, and add that block’s height and hash. Then repeat these steps, for example once a minute. Run only one pass at a time for each address, and send its calls to one server if you can.
 
 1. **Choose where to stop.** Call `VisibleTipBlock` for the latest height. With 10 confirmations and a latest height of 1,000, stop at block 991. If you’ve already scanned that block, wait.
-2. **Read the address history.** [Ask for every transaction](#look-up-a-transparent-address) from the block after your last one through the stopping block. Read every page, and remove the `jq` filter so you can see each reply’s `header`. If its `visibleTip` is lower than the height from step 1, that server is behind, so start this pass again.
-3. **Check for a deep fork.** Call `BlockIdBySelector` for your last scanned block and for the stopping block. In both calls, set `at_visible_tip` to the `visibleTip` from the header. The first hash must match the one you saved. Keep the second for step 5.
+2. **Read the address history.** [Ask for every transaction](#look-up-a-transparent-address) from the block after your last one through the stopping block. Read every page, and remove the `jq` filter so you can see each reply’s `header`. If its `visibleTip` is lower than the latest height from step 1 (1,000 in the example), that server is behind, so start this pass again.
+3. **Check for a deep fork.** Call `BlockIdBySelector` with the height of your last scanned block, then with the height of the stopping block. In both calls, set `at_visible_tip` to the `visibleTip` from the header. The first hash must match the one you saved. Keep the second for step 5.
 4. **Read the amounts.** Call `CompactBlock` for each block in the history. If a `blockHash` differs from the one in the history, start this pass again. Otherwise, find the outputs that pay your address.
-5. **Save everything together.** In one database transaction, credit the deposits and save the stopping block’s height and hash. Identify a deposit by its transaction ID and output index, and make that pair unique so you can’t credit it twice.
+5. **Save everything together.** In one database transaction, credit the deposits, save each one’s block height, and add the stopping block’s height and hash to your list. Identify a deposit by its transaction ID and output index, and make that pair unique so you can’t credit it twice.
 
-If any call fails, start the pass again. You save nothing until step 5, so you won’t miss a deposit or count one twice. For a long history, scan a smaller range of blocks in each pass.
+If a call fails, start the pass again. You save nothing until step 5, so you won’t miss a deposit or count one twice. If it keeps failing, [look up the error](error-vocabulary.md#retry-dispositions). For a long history, scan a smaller range of blocks in each pass.
 
-**If the first hash in step 3 doesn’t match, stop crediting.** A fork has replaced blocks that you already scanned. Find the last block that you and the server agree on, remove the deposits after it, reverse their credits, and scan again from there.
+**If the first hash in step 3 doesn’t match, stop crediting.** A fork has replaced blocks that you already scanned. Go back through your list, repeating that check, until a hash matches. Then, in one database transaction, reverse the credits after that block, and remove those deposits and the later blocks from your list. Start again from step 1.
 
 ### Watch an address
 
