@@ -175,7 +175,7 @@ The command prints nothing until something happens. `chainCommitted` means that 
 
 If the connection drops, repeat step 5 with your last saved cursor.
 
-**The cursor of a quiet address expires.** The server keeps events for [seven days by default](../architecture/chain-events.md#retention), and the stream sends no new cursor while nothing happens. If you’ve saved no new cursor for three days, start again from step 1.
+**The cursor of a quiet address expires.** The server keeps events for [seven days by default](../architecture/chain-events.md#retention), and the stream sends no new cursor while nothing happens. If you’ve saved no new cursor for half that time, start again from step 1.
 
 Also start again if the server refuses your cursor with `CHAIN_EVENT_CURSOR_EXPIRED` or `STORE_REPLACED`. In code, match the [error reason](../architecture/chain-events.md#errors), not the message.
 
