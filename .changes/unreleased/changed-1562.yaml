@@ -1,0 +1,7 @@
+kind: changed
+body: 'Add live-follow canonical RocksDB defaults (`canonical_live_follow_defaults()`: 64 MiB block cache, 64 MiB WAL, and 32 MiB memtable), release idle maintenance secondary readers on both RocksDB and PostgreSQL with `fill_cache(false)` on scans, move settled-segment resident lookup to a wait-free `ArcSwap` directory, and accept opt-in `query.listen_addr = "none"` in unified serving plans to omit the standalone query listener when unused.'
+time: 2026-12-23T10:19:00Z
+custom:
+    Bump: minor
+    Upgrade: compatible
+    PR: "1562"
