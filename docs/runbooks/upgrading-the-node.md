@@ -22,7 +22,7 @@ Two nodes can report the same height while following different forks. Check your
 | 4,726,000 (NU8 activation) | `0000192b58c1243a6fc53a41732593296ceee18de4923a0c354697acbad04b6d` |
 | 4,727,361 | `000007071846b5cbd27de23f0cffe446fcbe360731accd8361f7a3c0651e6dfa` |
 
-Once your node has synced, ask it for both hashes. This example signs in as `zinder` with the password in `ZINDER_NODE__AUTH__PASSWORD`. Change the address if your node listens elsewhere.
+Once your node has synced, ask it for both hashes. Change the address if your node listens elsewhere. The example signs in as `zinder` with the password in `ZINDER_NODE__AUTH__PASSWORD`. If your node uses a cookie file, as in Zinder’s Zakura profiles, replace the `--user` value with `"$(cat /path/to/.cookie)"`.
 
 ```bash
 for height in 4726000 4727361; do

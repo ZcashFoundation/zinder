@@ -45,7 +45,7 @@ Check [how far your node can follow Mainnet](upgrading-the-node.md#check-mainnet
 
 ## Run a personal wallet server
 
-Both options use the `light-wallet` preset. On Mainnet, allow at least [45 GB for Zinder](#mainnet-disk), plus space for an archive node.
+Both options use the `light-wallet` preset. On Mainnet, allow at least [45 GB for Zinder](#mainnet-disk), plus [about 300 GB for Zebra](https://zebra.zfnd.org/user/requirements.html#disk-requirements).
 
 ### Start Zebra and Zinder together
 
@@ -78,7 +78,7 @@ If you already have volumes from this setup, [back up the node](upgrading-the-no
    sha256sum --check --ignore-missing SHA256SUMS && mv "$file" compose.yaml
    ```
 
-   You should see the file name followed by `OK`. The file is then saved as `compose.yaml`.
+   You should see the file name followed by `OK`. The file is now named `compose.yaml`.
 
    <details>
    <summary>Check the release signature with Cosign</summary>
@@ -125,13 +125,17 @@ If you already have volumes from this setup, [back up the node](upgrading-the-no
 curl -i http://127.0.0.1:9108/readyz
 ```
 
-Check that `network` is `zcash-mainnet` or `zcash-testnet`, as you chose. HTTP 503 is normal during the first sync. Run the command again and look for a higher `current_height`.
+Check that `network` matches the one you chose. HTTP 503 is normal during the first sync. Run the command again and look for a higher `current_height`.
 
-**HTTP 200 isn’t enough to connect a wallet.** Zinder can report `ready` while Zebra is still syncing. Also compare `current_height` with `served_visible_tip_height` on the public [Mainnet](https://lwd.zfnd.org/status) or [Testnet](https://testnet.lwd.zfnd.org/status) server. When the two are close, connect your wallet to `127.0.0.1:9067` without TLS.
+Leave both services running until the first sync finishes. [Stopping early can discard the unfinished index](initial-sync.md#restarts-during-the-first-sync).
+
+**HTTP 200 isn’t enough to connect a wallet.** Zinder can report `ready` while Zebra is still syncing. Compare `current_height` with `served_visible_tip_height` on the public [Mainnet](https://lwd.zfnd.org/status) or [Testnet](https://testnet.lwd.zfnd.org/status) server.
+
+When the two are close, connect a wallet on this computer to `127.0.0.1:9067` without TLS. To connect another device, [set up TLS](exposing-over-tls.md) first.
 
 #### Manage the server
 
-Run these commands from the directory you created.
+Run these commands from the directory you created. Wait for the first sync to finish before you stop the server or change the password.
 
 - To follow the logs, run `docker compose logs -f`.
 - To stop both services and keep their data, run `docker compose down`.
@@ -141,9 +145,15 @@ Run these commands from the directory you created.
 
 To run unreleased code, use the Compose file in the repository.
 
-**Back up both volumes first if you’ve run the release.** Stop the release before you copy them. Both setups share the same volumes, and the release may not be able to open data that a [newer build has changed](upgrading-zinder.md#decide-what-to-do).
+**If you’ve run the release on the same network, stop it and back up both volumes first.** Both setups share them, and the release may not be able to open data that a [newer build has changed](upgrading-zinder.md#decide-what-to-do). To find the volumes, run `docker volume ls --filter name=zinder-personal`.
 
-Run these commands from the repository root.
+Run the commands below from the repository root. They use Mainnet. For Testnet, run this first:
+
+```bash
+export ZEBRA_NETWORK__NETWORK=Testnet ZINDER_NETWORK__NAME=zcash-testnet
+```
+
+Then build the image and start both services:
 
 ```bash
 mkdir -p "$HOME/.config/zinder"
@@ -160,7 +170,7 @@ docker compose -f deploy/personal/compose.yaml up -d
 
 Follow both services with `docker compose -f deploy/personal/compose.yaml logs -f`, then [wait for the sync](#wait-for-the-sync-before-connecting-a-wallet). To stop both services and keep their data, run `docker compose -f deploy/personal/compose.yaml down`.
 
-In a new shell, load the same password and image settings before running Compose commands. Ordinary container restarts reuse the configured credentials. To rotate the password, update the file, reload the variable, and recreate both containers with `up -d --force-recreate`.
+In a new shell, load the same password, image, and network settings before running Compose commands. Ordinary container restarts reuse the configured credentials. To rotate the password, update the file, reload the variable, and recreate both containers with `up -d --force-recreate`.
 
 ### Start Zinder with an existing node
 
