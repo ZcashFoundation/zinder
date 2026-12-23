@@ -12,7 +12,18 @@ use zinder_proto::wire::{
     upgrade_not_decodable_refusal,
 };
 
-use crate::{CoverageError, ErrorReason};
+use crate::{CoverageError, ErrorReason, MIN_SUPPORTED_CONTRACT_REVISION};
+
+/// Completes a sentence whose subject is a server older than this client
+/// supports.
+pub(crate) fn contract_revision_refusal(revision: u32) -> String {
+    format!(
+        "speaks native contract revision {revision}, but zinder-client {} requires revision \
+         {MIN_SUPPORTED_CONTRACT_REVISION} or later; upgrade the server, or use the zinder-client \
+         release that matches it",
+        env!("CARGO_PKG_VERSION")
+    )
+}
 
 /// Renders [`IndexerError::IncompatibleServer`] with every unmet requirement.
 fn incompatible_server_message(
@@ -29,9 +40,7 @@ fn incompatible_server_message(
         unmet.push(format!("does not advertise {names}"));
     }
     if let Some(revision) = unsupported_contract_revision {
-        unmet.push(format!(
-            "speaks native contract revision {revision}, older than this client supports"
-        ));
+        unmet.push(contract_revision_refusal(revision));
     }
     format!("incompatible server: it {}", unmet.join(" and "))
 }

@@ -50,7 +50,7 @@ use zinder_proto::wire::{
     transparent_unspent_output_from_message, visible_tip_pin_message,
 };
 
-use crate::error::ZINDER_ERROR_DOMAIN;
+use crate::error::{ZINDER_ERROR_DOMAIN, contract_revision_refusal};
 use crate::proxy::Socks5Proxy;
 use crate::retry::{MAX_READ_ATTEMPTS, ReadBackoff, ReadRetry};
 use crate::tls::{self, TlsRoots};
@@ -65,10 +65,10 @@ use crate::{
     BlockId, Capability, CapabilityDescriptor, ChainEpochCommitted, ChainEvent, ChainEventCursor,
     ChainEventEnvelope, ChainEventStream, ChainEventStreamFamily, ChainIndex, ChainRangeReverted,
     CompactRangeQuery, DataCoverage, DataCoveragePolicy, EventStreamStart, IndexStream,
-    IndexerError, MempoolEvent, MempoolEventCursor, MempoolEventEnvelope, MempoolEventStream,
-    MempoolSnapshotCursor, MempoolSnapshotRequest, MempoolSnapshotView, MethodOmission,
-    NetworkUpgradeSchedule, NodeServerInfo, RetryPolicy, ServerInfo,
-    TransparentAddressTransactionChunk, TransparentAddressTxIdsQuery,
+    IndexerError, MIN_SUPPORTED_CONTRACT_REVISION, MempoolEvent, MempoolEventCursor,
+    MempoolEventEnvelope, MempoolEventStream, MempoolSnapshotCursor, MempoolSnapshotRequest,
+    MempoolSnapshotView, MethodOmission, NetworkUpgradeSchedule, NodeServerInfo, RetryPolicy,
+    ServerInfo, TransparentAddressTransactionChunk, TransparentAddressTxIdsQuery,
     TransparentAddressTxIdsStream, TransparentAddressUnspentOutputsQuery,
     TransparentAddressUnspentOutputsStream, TransparentHistoryCursor,
     TransparentOutpointSpendStatuses, TransparentUnspentOutputChunk,
@@ -345,13 +345,6 @@ const HTTP2_INITIAL_CONNECTION_WINDOW: u32 = 16 * 1024 * 1024;
 /// raising this from hyper's 16 KiB default lets the server send 64 KiB frames
 /// and reduces per-frame overhead over a WAN round trip.
 const HTTP2_MAX_FRAME_SIZE: u32 = 64 * 1024;
-
-/// Oldest native contract revision this client can safely consume.
-///
-/// Revision 1 is the first native contract, so every server that reports a
-/// revision meets the floor. Raise this when a later revision becomes
-/// required.
-pub const MIN_SUPPORTED_CONTRACT_REVISION: u32 = 1;
 
 /// Builds the tonic [`Endpoint`] for a native query endpoint, with the
 /// WAN HTTP/2 flow-control and framing settings the remote index relies on.
@@ -2410,11 +2403,22 @@ fn has_zinder_error_info(status: &tonic::Status) -> bool {
         .is_some_and(|error_info| error_info.domain == ZINDER_ERROR_DOMAIN)
 }
 
-fn ensure_supported_contract_revision(contract_revision: u32) -> Result<(), IndexerError> {
+fn ensure_supported_contract_revision(
+    contract_revision: u32,
+    service_version: &str,
+    network: Network,
+) -> Result<(), IndexerError> {
     if contract_revision < MIN_SUPPORTED_CONTRACT_REVISION {
         return Err(IndexerError::FailedPrecondition {
             reason: format!(
-                "native contract revision {contract_revision} is older than required revision {MIN_SUPPORTED_CONTRACT_REVISION}"
+                "the server (version {}, network {}) {}",
+                if service_version.is_empty() {
+                    "unknown"
+                } else {
+                    service_version
+                },
+                encode_zinder_native_chain_name(network),
+                contract_revision_refusal(contract_revision)
             ),
         });
     }
@@ -2506,7 +2510,11 @@ fn ensure_compatible(
     required: Option<&[Capability]>,
 ) -> Result<(), IndexerError> {
     let Some(required) = required else {
-        return ensure_supported_contract_revision(server_info.contract_revision);
+        return ensure_supported_contract_revision(
+            server_info.contract_revision,
+            &server_info.service_version,
+            server_info.network,
+        );
     };
     let missing_capabilities: Vec<Capability> = required
         .iter()
@@ -2742,6 +2750,58 @@ mod server_info_conversion_tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn an_older_server_is_refused_with_both_versions_and_the_action() -> Result<(), IndexerError> {
+        assert_eq!(MIN_SUPPORTED_CONTRACT_REVISION, 1);
+        for (service_version, named_version) in [("0.5.0", "0.5.0"), ("", "unknown")] {
+            let mut message = wallet_server_info(1);
+            let common = message
+                .common
+                .as_mut()
+                .ok_or_else(|| IndexerError::malformed("info.common", "test field is missing"))?;
+            common.contract_revision = 0;
+            service_version.clone_into(&mut common.service_version);
+
+            let refusal = server_info_from_message(Network::ZcashRegtest, message, None);
+
+            assert!(
+                matches!(
+                    &refusal,
+                    Err(IndexerError::FailedPrecondition { reason })
+                        if *reason == format!(
+                            "the server (version {named_version}, network zcash-regtest) speaks \
+                             native contract revision 0, but zinder-client {} requires revision 1 \
+                             or later; upgrade the server, or use the zinder-client release that \
+                             matches it",
+                            env!("CARGO_PKG_VERSION")
+                        )
+                ),
+                "{refusal:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_newer_server_is_accepted() -> Result<(), IndexerError> {
+        for required in [None, Some([].as_slice())] {
+            let mut message = wallet_server_info(1);
+            let common = message
+                .common
+                .as_mut()
+                .ok_or_else(|| IndexerError::malformed("info.common", "test field is missing"))?;
+            common.contract_revision = zinder_proto::CONTRACT_REVISION + 1;
+
+            let server_info = server_info_from_message(Network::ZcashRegtest, message, required)?;
+
+            assert_eq!(
+                server_info.contract_revision,
+                zinder_proto::CONTRACT_REVISION + 1
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -4931,16 +4991,6 @@ mod tests {
             pre_header_error(reported),
             IndexerError::ChainEpochPinUnavailable
         ));
-    }
-
-    #[test]
-    fn contract_revision_one_is_the_minimum() {
-        assert!(matches!(
-            ensure_supported_contract_revision(MIN_SUPPORTED_CONTRACT_REVISION - 1),
-            Err(IndexerError::FailedPrecondition { .. })
-        ));
-        assert!(ensure_supported_contract_revision(MIN_SUPPORTED_CONTRACT_REVISION).is_ok());
-        assert_eq!(MIN_SUPPORTED_CONTRACT_REVISION, 1);
     }
 
     #[test]

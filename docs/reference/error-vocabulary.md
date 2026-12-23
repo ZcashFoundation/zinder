@@ -70,7 +70,12 @@ than the wire disposition:
 
 A `FollowBlocks` stream resolves forks on the server, so a reorg arrives as a `Rewind` step rather than an error. A stream that drops or fails with `RetryWithBackoff` resumes from the last checkpoint the caller saved. `RESNAPSHOT_REQUIRED` is the one error that discards followed state.
 
-`IndexerError::IncompatibleServer` has no wire reason. A handle from `RemoteChainIndex::connect_and_preflight` raises it when the server, or a replacement channel's server, lacks a required capability or speaks a contract revision older than the client supports. It lists every shortfall at once, and its policy is `OperatorActionRequired`.
+If the server's contract revision is too old, upgrade the server or use the `zinder-client` release that matches it. Newer revisions are accepted. The error depends on how you connected:
+
+- After `RemoteChainIndex::connect`, call `server_info()` before you read. It fails with `IndexerError::FailedPrecondition` if the server is too old. Other calls, such as `snapshot()`, can succeed without reporting it.
+- `RemoteChainIndex::connect_and_preflight` checks the server before it returns, and again whenever it opens a new connection. It fails with `IndexerError::IncompatibleServer`, which lists every missing capability and any unsupported revision.
+
+The client raises both errors itself, so neither has a wire reason. Their policy is `OperatorActionRequired`.
 
 For `RetryPolicy` dispatch examples in Rust, see
 [`crates/zinder-client/README.md`](../../crates/zinder-client/README.md) and

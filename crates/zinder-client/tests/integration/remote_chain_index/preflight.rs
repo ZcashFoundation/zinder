@@ -116,6 +116,17 @@ async fn preflight_reports_an_old_contract_revision_with_the_missing_capabilitie
     .ok_or_else(|| eyre!("preflight accepted an unsupported contract revision"))?;
 
     assert_incompatible(&refusal, &[Capability::StandardFee], Some(old_revision));
+    assert_eq!(
+        refusal.to_string(),
+        format!(
+            "incompatible server: it does not advertise {} and speaks native contract revision \
+             {old_revision}, but zinder-client {} requires revision \
+             {MIN_SUPPORTED_CONTRACT_REVISION} or later; upgrade the server, or use the \
+             zinder-client release that matches it",
+            Capability::StandardFee.as_str(),
+            env!("CARGO_PKG_VERSION")
+        )
+    );
     Ok(())
 }
 

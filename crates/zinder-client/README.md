@@ -1,36 +1,56 @@
 # zinder-client
 
-`zinder-client` is the remote-first typed Rust SDK for Zinder `ChainIndex` and
-`WalletIndex` consumers. It keeps generated protobuf messages and transport status values
-behind `ChainIndex`, `ChainSnapshot`, `ServerInfo`, and `IndexerError`.
+Read Zcash chain and wallet data from a Zinder server with typed Rust values.
+You need Rust 1.100 or later. The example below uses the public Testnet
+server, so you don't need a node or an API key.
 
-The [Rust quickstart](https://github.com/ZcashFoundation/zinder/blob/main/docs/reference/integration-surfaces.md#quickstart)
-reads the tip from the public Testnet server. Use a
-[native API address](https://github.com/ZcashFoundation/zinder/blob/main/docs/reference/public-endpoints.md#native-hosts)
-for this client. The lightwalletd address serves a different protocol.
+## Quickstart
 
-For Mainnet, pass `https://wallet.zfnd.org` to the function below. Read related
-values through the same snapshot so they agree even as new blocks arrive.
+Create a project, then add the client and an async runtime:
 
-```no_run
-use zinder_client::{
-    ChainIndex, IndexerError, Network, RemoteChainIndex, RemoteOpenOptions,
-};
+```bash
+cargo new zinder-tip
+cd zinder-tip
+cargo add zinder-client
+cargo add tokio --features macros,rt-multi-thread
+```
 
-async fn read_visible_tip(endpoint: String) -> Result<(), IndexerError> {
+Replace `src/main.rs` with this program:
+
+```rust,no_run
+use zinder_client::{ChainIndex, IndexerError, Network, RemoteChainIndex, RemoteOpenOptions};
+
+#[tokio::main]
+async fn main() -> Result<(), IndexerError> {
     let index = RemoteChainIndex::connect(RemoteOpenOptions {
-        endpoint,
-        network: Network::ZcashMainnet,
+        endpoint: "https://testnet.wallet.zfnd.org".to_owned(),
+        network: Network::ZcashTestnet,
     })?;
+
+    let info = index.server_info().await?;
+    println!("server version {}", info.service_version);
+
+    // Every read through `snapshot` comes from the same view of the chain.
     let snapshot = index.snapshot().await?;
-    let visible_tip = snapshot.visible_tip_block().await?;
-    let _ = visible_tip;
+    let tip = snapshot.visible_tip_block().await?;
+    println!("Testnet tip height {}", tip.height.value());
     Ok(())
 }
 ```
 
-`snapshot()` calls `current_epoch()`, which sends a `VisibleTipBlock` RPC.
-The example then reads the tip in the captured epoch.
+Run it with `cargo run`. It prints the server version and the height of the
+latest Testnet block.
+
+For Mainnet, use `https://wallet.zfnd.org` with `Network::ZcashMainnet`. The
+client needs a
+[native API address](https://github.com/ZcashFoundation/zinder/blob/main/docs/reference/public-endpoints.md#native-hosts).
+The lightwalletd address serves a different protocol.
+
+To use your own server, set `endpoint` to its native API address and `network`
+to the network it serves. On the Testnet Compose ports, the address is
+`http://127.0.0.1:19102`. Use a client release that [matches the server](https://github.com/ZcashFoundation/zinder/blob/main/docs/reference/integration-surfaces.md#match-your-client-to-the-server).
+
+## Connect through a private CA or proxy
 
 For a server behind a private CA and a SOCKS5 proxy, supply the connection
 settings when opening the client:
@@ -59,6 +79,8 @@ async fn read_private_tip(ca_pem: Vec<u8>, spki_sha256: [u8; 32]) -> Result<(), 
 
 See the [remote client settings](https://github.com/ZcashFoundation/zinder/blob/main/docs/reference/integration-surfaces.md#remote-client-settings)
 for trust, proxy, retry, and WebAssembly behavior.
+
+## Follow blocks through reorgs
 
 Use [`RemoteChainIndex::follow_blocks`](https://docs.rs/zinder-client/latest/zinder_client/struct.RemoteChainIndex.html#method.follow_blocks)
 to keep a wallet's or plugin's state in step with the chain. The server
@@ -121,6 +143,8 @@ followed state and rebuild it from a fresh snapshot.
 `FollowFamily::Settled` delivers only blocks below the server's settled
 watermark and never rewinds.
 
+## Check compatibility and confirm a tip
+
 A plugin can check every capability it needs when it connects.
 `RemoteChainIndex::connect_and_preflight` fails with one
 `IndexerError::IncompatibleServer` that lists each missing capability and an
@@ -154,6 +178,8 @@ async fn publish_through(options: RemoteOpenOptions, tip: BlockId) -> Result<(),
     Ok(())
 }
 ```
+
+## Scan compact blocks
 
 Use `snapshot.compact_blocks_in_range(range)` when tree states or other reads
 must share exactly one epoch with the blocks. To inspect the endpoint's per-call
