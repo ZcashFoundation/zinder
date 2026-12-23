@@ -1,0 +1,7 @@
+kind: added
+body: 'Authenticated scans now verify blocks that contain version 7 transactions. `CompactBlockWitnesses` returns openings that let the wallet rebuild each ZIP 248 transaction ID, so after NU8 `ChainIndex::authenticated_scan` no longer stops at a shielded block with a version 7 coinbase. Update both the server and the `zinder-client` crate: an older client rejects the new openings, and an older server still refuses the block. Indexing still stops below a block with an effect bundle that this release does not decode.'
+time: 2026-12-23T07:49:05Z
+custom:
+    Bump: minor
+    PR: "1556"
+    Upgrade: compatible
