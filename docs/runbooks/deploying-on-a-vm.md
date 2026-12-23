@@ -1,7 +1,7 @@
 # Deploying on a VM
 
 Deploy Zinder on a Linux VM with Docker Compose or [native systemd services](#run-the-release-binary-without-docker).
-Read [Deploying Zinder](deploying.md) first for presets, host sizing, and ports. For a personal server without an existing node, [start Zebra and Zinder together](deploying.md#personal-node-compose).
+Read [Deploying Zinder](deploying.md) first for presets, host sizing, and ports. If you don’t have a node yet, [start Zebra and Zinder together](deploying.md#start-zebra-and-zinder-together) instead.
 
 ## Before you start
 

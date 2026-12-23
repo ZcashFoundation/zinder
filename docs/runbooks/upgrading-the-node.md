@@ -15,14 +15,14 @@ Mainnet activated NU8 at block **3,685,000**. A node that stopped before activat
 
 ## Public Testnet after NU8
 
-Use the certified Zebra 8.0.1 or Zakura 1.10.2. Two nodes can report the same height while following different forks, so compare these two block hashes.
+Two nodes can report the same height while following different forks. Check your node’s block hashes before you index Testnet. Use Zebra 8.0.1 or Zakura 1.10.2.
 
 | Testnet height | Expected block hash |
 | --- | --- |
 | 4,726,000 (NU8 activation) | `0000192b58c1243a6fc53a41732593296ceee18de4923a0c354697acbad04b6d` |
 | 4,727,361 | `000007071846b5cbd27de23f0cffe446fcbe360731accd8361f7a3c0651e6dfa` |
 
-Ask your synced node for both hashes. This example uses Basic authentication with the username `zinder` and the password in `ZINDER_NODE__AUTH__PASSWORD`. Change the address if your node listens elsewhere.
+Once your node has synced, ask it for both hashes. This example signs in as `zinder` with the password in `ZINDER_NODE__AUTH__PASSWORD`. Change the address if your node listens elsewhere.
 
 ```bash
 for height in 4726000 4727361; do
@@ -34,7 +34,14 @@ for height in 4726000 4727361; do
 done
 ```
 
-Each `result` must match the table. To see the same hashes from the [public Testnet server](../reference/public-endpoints.md#native-hosts), use [grpcurl](https://github.com/fullstorydev/grpcurl#installation) and look for `blockId.blockHash`.
+**Each `result` must match the table.** If one differs, keep Zinder offline and check which chain your node follows.
+
+If your node finalized blocks on the wrong chain, follow the node’s recovery instructions first. For Zebra, see the [8.0.0 release notes](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0). Keep the old index separate. If the upgrade table changed at or below Zinder’s stored tip, [build a fresh index](initial-sync.md) from the corrected node.
+
+<details>
+<summary>Compare with the public Testnet server</summary>
+
+Use [grpcurl](https://github.com/fullstorydev/grpcurl#installation) to ask the [public server](../reference/public-endpoints.md#native-hosts) for the same blocks. Look for `blockId.blockHash` in each reply.
 
 ```bash
 for height in 4726000 4727361; do
@@ -44,7 +51,7 @@ for height in 4726000 4727361; do
 done
 ```
 
-If your node finalized blocks on the wrong chain, follow the node’s recovery instructions first, such as those for [Zebra](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0). Keep the old index separate. If the upgrade table changed at or below Zinder’s stored tip, [build a fresh index](initial-sync.md) from the corrected node.
+</details>
 
 The [NU8 Regtest checks](testing.md#nu8-regtest-verification) use the certified Zebra 8.0.1. Qualify your Zinder and node versions together before switching a public Testnet deployment. For wallet development, you can [use the public Testnet server](../reference/public-endpoints.md#hosts).
 
