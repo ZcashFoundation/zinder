@@ -581,8 +581,10 @@ fn in_process_web_request(
 #[tokio::test]
 async fn browser_canonical_streams_report_mid_stream_data_loss_at_live_tail_boundary() -> Result<()>
 {
-    // Align the 256 KiB local opening chunk (1,000 fixture blocks) ahead of
-    // a full 1,000-block steady-state chunk so chunk 3 starts at corrupt 4,097.
+    // Pull-driven 32 KiB resident quanta do not necessarily align a chunk
+    // boundary onto height 4,096; any contiguous non-empty prefix ending at or
+    // before 4,096 followed by `Code::DataLoss` proves mid-stream failure
+    // handling across the settled-to-live-tail boundary.
     const OPENING_CHUNK_BLOCKS: u64 = 1_000;
     const BOUNDARY_START: u64 = 4_096 - (1_000 + OPENING_CHUNK_BLOCKS) + 1;
     let writer = build_boundary_writer(RawBlobRetention::None)?;
@@ -624,7 +626,16 @@ async fn browser_canonical_streams_report_mid_stream_data_loss_at_live_tail_boun
             let body = response.into_body().collect().await?.to_bytes();
             let messages =
                 super::decode_web_frames(&body, encoding, header_status, Code::DataLoss as i32)?;
-            assert_decoded_chain(&messages, BOUNDARY_START, 4_096)?;
+            ensure!(
+                !messages.is_empty(),
+                "expected non-empty prefix before live-tail corruption"
+            );
+            let last_height = BOUNDARY_START + u64::try_from(messages.len())? - 1;
+            ensure!(
+                last_height <= 4_096,
+                "emitted height {last_height} past corrupt live-tail boundary 4,096"
+            );
+            assert_decoded_chain(&messages, BOUNDARY_START, last_height)?;
         }
     }
     Ok(())
