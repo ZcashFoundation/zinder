@@ -215,7 +215,7 @@ A node counts as behind the network when Zebra's `/ready` reports `syncing`, `in
 
 With RocksDB, the process reads the writer's status from ingest control every `storage.secondary_catchup_interval_ms`, 1 second by default. A writer that reaches its node reports the node's committed tip there and reports none while the node is unreachable.
 
-With PostgreSQL, the light-wallet reader probes its own node every `node.health.poll_interval_ms`. The same probe reads the node's committed tip and checks its health through `/ready` or the JSON-RPC fallback. A tip RPC alone cannot renew the reading while the node reports that it is behind its peers.
+With PostgreSQL, the light-wallet and wallet readers probe their own node every `node.health.poll_interval_ms`. The same probe reads the node's committed tip and checks its health through `/ready` or the JSON-RPC fallback. A tip RPC alone cannot renew the reading while the node reports that it is behind its peers. A wallet reader without `[node]` has no reading, so it refuses an old tip.
 
 A reading vouches for 30 seconds or three reading intervals, whichever is longer. If readings fail, report no tip, or show the node behind its peers, the previous reading stops vouching after 5 seconds or two reading intervals, whichever is longer, up to one minute. A node that has never supplied an eligible reading cannot vouch during this delay.
 

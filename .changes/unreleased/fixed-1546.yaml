@@ -1,0 +1,7 @@
+kind: fixed
+body: 'The PostgreSQL `wallet` lightwalletd reader now keeps answering `GetLatestBlock` and `GetLightdInfo` when no block has arrived for 25 minutes and its node still reports the served tip.'
+time: 2026-12-22T18:58:43Z
+custom:
+    Bump: patch
+    PR: "1546"
+    Upgrade: compatible
