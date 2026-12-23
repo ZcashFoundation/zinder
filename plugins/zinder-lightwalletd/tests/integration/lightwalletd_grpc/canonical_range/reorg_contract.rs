@@ -7,10 +7,10 @@ use eyre::{Result, eyre};
 use tokio::sync::Semaphore;
 use tonic::{Code, transport::Server};
 use zinder_core::{
-    BlockHeight, BlockId, CommitmentTreeAccumulator, CommitmentTreeFrontier,
-    CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata, CompactSaplingOutput,
-    CompactTransaction, CompactTransactionData, SUBTREE_LEAF_COUNT, ShieldedProtocol,
-    SubtreeRootHash, SubtreeRootIndex, TransactionId,
+    BlockHash, BlockHeight, BlockHeightRange, BlockId, ChainEpochId, CommitmentTreeAccumulator,
+    CommitmentTreeFrontier, CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata,
+    CompactSaplingOutput, CompactSaplingSpend, CompactTransaction, CompactTransactionData,
+    SUBTREE_LEAF_COUNT, ShieldedProtocol, SubtreeRootHash, SubtreeRootIndex, TransactionId,
     wire::{encode_internal_block_hash, encode_rpc_block_hash_bytes, encode_rpc_block_hash_hex},
 };
 use zinder_lightwalletd::{LightwalletdGrpcAdapter, StaleTipLimit};
@@ -664,4 +664,287 @@ async fn interleaved_tree_range_and_subtree_answers_link_across_a_sealed_prefix(
 #[tokio::test]
 async fn interleaved_tree_range_and_subtree_answers_link_across_an_unsealed_prefix() -> Result<()> {
     assert_interleaved_reorg(CHUNK_END).await
+}
+
+fn densify_blocks(
+    mut chain: ChainFixture,
+    first: u32,
+    last: u32,
+    salt: u8,
+) -> Result<ChainFixture> {
+    for height in first..=last {
+        let block = fixture_block(&chain, BlockHeight::new(height))?;
+        let byte = u8::try_from(height)?;
+        let mut tx_bytes = [byte; 32];
+        tx_bytes[0] ^= salt;
+        let txid = TransactionId::from_bytes(tx_bytes);
+        let mut rows =
+            FixtureTransactionRows::coinbase(txid, block.height, block.hash, [byte, salt]);
+        rows.facts.public_facts.counts.sapling_spend_count = 2048;
+        let compact = CompactBlock::new(
+            BlockId::new(block.height, block.hash),
+            block.parent_hash,
+            block.block_time_seconds,
+            vec![CompactTransaction {
+                index: 0,
+                transaction_id: txid,
+                data: CompactTransactionData {
+                    sapling_spends: vec![
+                        CompactSaplingSpend {
+                            nullifier: tx_bytes
+                        };
+                        2048
+                    ],
+                    ..Default::default()
+                },
+            }],
+            CompactChainMetadata {
+                sapling_commitment_tree_size: 0,
+                orchard_commitment_tree_size: 0,
+                ironwood_commitment_tree_size: 0,
+            },
+        )?;
+        chain = chain
+            .with_transaction_rows(rows)
+            .with_compact_block_artifact(compact);
+    }
+    Ok(chain)
+}
+
+async fn read_chunk_blocks(
+    stream: &mut tonic::Streaming<lightwalletd::CompactBlock>,
+    covered: BlockHeightRange,
+) -> Result<Vec<lightwalletd::CompactBlock>> {
+    let mut blocks = Vec::new();
+    for height in covered {
+        let block = stream
+            .message()
+            .await?
+            .ok_or_else(|| eyre!("range ended before height {}", height.value()))?;
+        blocks.push(block);
+    }
+    Ok(blocks)
+}
+
+async fn next_gated_chunk(
+    gates: &mut tokio::sync::mpsc::UnboundedReceiver<
+        crate::integration::lightwalletd_grpc::GatedChunkRead,
+    >,
+) -> Result<crate::integration::lightwalletd_grpc::GatedChunkRead> {
+    tokio::time::timeout(std::time::Duration::from_secs(10), gates.recv())
+        .await?
+        .ok_or_else(|| eyre!("chunk gate channel closed before next handoff"))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ObservedRangeView {
+    epoch_id: ChainEpochId,
+    tip_height: BlockHeight,
+    tip_hash: BlockHash,
+}
+
+async fn observe_view(query: &WalletServingQuery<()>) -> Result<ObservedRangeView> {
+    let epoch = query.visible_tip_block(None).await?.chain_epoch;
+    Ok(ObservedRangeView {
+        epoch_id: epoch.id,
+        tip_height: epoch.visible_tip_height,
+        tip_hash: epoch.visible_tip_hash,
+    })
+}
+
+fn assert_blocks_differ_from_branch(
+    blocks: &[lightwalletd::CompactBlock],
+    other: &ChainFixture,
+) -> Result<()> {
+    for block in blocks {
+        let other_block = fixture_block(other, BlockHeight::new(u32::try_from(block.height)?))?;
+        assert_ne!(
+            block.hash,
+            encode_internal_block_hash(other_block.hash),
+            "height {} matched the replaced branch",
+            block.height
+        );
+    }
+    Ok(())
+}
+
+async fn open_gated_range(
+    endpoint: &Endpoint,
+    gates: &mut tokio::sync::mpsc::UnboundedReceiver<
+        crate::integration::lightwalletd_grpc::GatedChunkRead,
+    >,
+    initial_query: &WalletServingQuery<()>,
+    tip: BlockHeight,
+) -> Result<(
+    tonic::Streaming<lightwalletd::CompactBlock>,
+    ObservedRangeView,
+)> {
+    let mut opening_client = endpoint.client.clone();
+    let opening = tokio::spawn(async move {
+        opening_client
+            .get_block_range(block_range_request(2, u64::from(tip.value())))
+            .await
+    });
+    let chunk_one_gate = next_gated_chunk(gates).await?;
+    let observed = observe_view(initial_query).await?;
+    chunk_one_gate
+        .release
+        .send(())
+        .map_err(|()| eyre!("chunk 1 gate closed"))?;
+    Ok((opening.await??.into_inner(), observed))
+}
+
+async fn publish_replacement_and_release(
+    writer: &mut CanonicalWriterFixture,
+    recorder: &EpochPinRecorder<WalletServingQuery<()>>,
+    branch: &ChainFixture,
+    fork: BlockHeight,
+    gate: crate::integration::lightwalletd_grpc::GatedChunkRead,
+) -> Result<(ReaderFixture, ObservedRangeView)> {
+    writer.replace_live_blocks(branch, fork)?;
+    let reader = ReaderFixture::new(writer.serving_store_fixture()?)?;
+    let observed = observe_view(&reader.query).await?;
+    *recorder.published_view.lock() = Some(reader.query.clone());
+    gate.release
+        .send(())
+        .map_err(|()| eyre!("chunk handoff gate closed"))?;
+    Ok((reader, observed))
+}
+
+struct GatedDenseEndpoint {
+    chain_a: ChainFixture,
+    tip: BlockHeight,
+    writer: CanonicalWriterFixture,
+    view_a: ReaderFixture,
+    recorder: EpochPinRecorder<WalletServingQuery<()>>,
+    endpoint: Endpoint,
+    gates:
+        tokio::sync::mpsc::UnboundedReceiver<crate::integration::lightwalletd_grpc::GatedChunkRead>,
+}
+
+async fn start_gated_dense_endpoint() -> Result<GatedDenseEndpoint> {
+    let chain_a = densify_blocks(
+        ChainFixture::new(NETWORK)
+            .with_raw_blob_retention(RawBlobRetention::None)
+            .extend_blocks(40),
+        2,
+        40,
+        0,
+    )?;
+    let tip = chain_a
+        .tip_height()
+        .ok_or_else(|| eyre!("dense fixture is empty"))?;
+    let mut writer = CanonicalWriterFixture::publish(
+        &CanonicalBaseline::new(&chain_a)
+            .with_settled_tip(BlockHeight::new(1))
+            .with_reorg_policy(CanonicalReorgPolicy::new(tip.value())?),
+        &sample_regtest_upgrade_activations(),
+    )?;
+    let view_a = ReaderFixture::new(writer.serving_store_fixture()?)?;
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "EpochPinRecorder::gated_chunk_reads uses an unbounded mpsc sender for test handoff gates."
+    )]
+    let (gate_tx, gates) = tokio::sync::mpsc::unbounded_channel();
+    let mut recorder = direct_recorder(view_a.query.clone());
+    recorder.gated_chunk_reads = Some(gate_tx);
+    let endpoint = Endpoint::start(
+        Server::builder().add_service(LightwalletdGrpcAdapter::new(recorder.clone()).into_server()),
+    )
+    .await?;
+    Ok(GatedDenseEndpoint {
+        chain_a,
+        tip,
+        writer,
+        view_a,
+        recorder,
+        endpoint,
+        gates,
+    })
+}
+
+#[tokio::test]
+async fn range_aborts_after_return_to_original_branch() -> Result<()> {
+    let mut fixture = start_gated_dense_endpoint().await?;
+    let tip = fixture.tip;
+    let (mut stream, observed_a) = open_gated_range(
+        &fixture.endpoint,
+        &mut fixture.gates,
+        &fixture.view_a.query,
+        tip,
+    )
+    .await?;
+    let chunk_two_gate = next_gated_chunk(&mut fixture.gates).await?;
+    let chunk_one_range = fixture.recorder.recorded_encoded_ranges.lock()[0];
+    assert_eq!(chunk_one_range.start, BlockHeight::new(2));
+    let chunk_one_end = chunk_one_range.end.value();
+    assert!(chunk_one_end < tip.value());
+    let mut emitted = read_chunk_blocks(&mut stream, chunk_one_range).await?;
+    assert_branch(&emitted, &fixture.chain_a, 2, chunk_one_end)?;
+
+    let fork = chunk_one_end + 1;
+    let chain_b = densify_blocks(
+        fixture
+            .chain_a
+            .fork_at(BlockHeight::new(fork))?
+            .extend_blocks(tip.value() - fork + 1),
+        fork,
+        tip.value(),
+        0x5a,
+    )?;
+    let (_view_b, observed_b) = publish_replacement_and_release(
+        &mut fixture.writer,
+        &fixture.recorder,
+        &chain_b,
+        BlockHeight::new(fork),
+        chunk_two_gate,
+    )
+    .await?;
+    assert_eq!(observed_b.tip_height, tip);
+    assert_ne!(observed_b.tip_hash, observed_a.tip_hash);
+
+    let chunk_three_gate = next_gated_chunk(&mut fixture.gates).await?;
+    let chunk_two_range = fixture.recorder.recorded_encoded_ranges.lock()[1];
+    assert_eq!(chunk_two_range.start, BlockHeight::new(fork));
+    let chunk_two_end = chunk_two_range.end.value();
+    assert!((fork..tip.value()).contains(&chunk_two_end));
+    let b_only_blocks = read_chunk_blocks(&mut stream, chunk_two_range).await?;
+    assert_ne!(b_only_blocks.len(), 0);
+    assert_branch(&b_only_blocks, &chain_b, fork, chunk_two_end)?;
+    assert_blocks_differ_from_branch(&b_only_blocks, &fixture.chain_a)?;
+    emitted.extend(b_only_blocks);
+
+    let (_view_a_restored, observed_a_restored) = publish_replacement_and_release(
+        &mut fixture.writer,
+        &fixture.recorder,
+        &fixture.chain_a,
+        BlockHeight::new(fork),
+        chunk_three_gate,
+    )
+    .await?;
+    assert_eq!(observed_a_restored.tip_height, tip);
+    assert_eq!(observed_a_restored.tip_hash, observed_a.tip_hash);
+    assert_ne!(observed_a_restored.epoch_id, observed_b.epoch_id);
+
+    let tail = drain_slowly(stream).await;
+    assert_eq!(tail.blocks, [] as [lightwalletd::CompactBlock; 0]);
+    assert_stream_ended_with(tail.ending.as_ref(), Code::Aborted);
+    assert_branch(&emitted, &chain_b, 2, chunk_two_end)?;
+    assert_eq!(fixture.recorder.recorded_encoded_ranges.lock().len(), 3);
+    let observed_views = [observed_a, observed_b, observed_a_restored];
+    assert_eq!(
+        observed_views.map(|view| view.tip_hash),
+        [
+            observed_a.tip_hash,
+            observed_b.tip_hash,
+            observed_a.tip_hash
+        ]
+    );
+
+    drop(fixture.gates);
+    let retried = fixture
+        .endpoint
+        .blocks(block_range_request(2, u64::from(tip.value())))
+        .await?;
+    assert_branch(&retried, &fixture.chain_a, 2, tip.value())
 }

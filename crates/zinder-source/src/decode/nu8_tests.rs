@@ -1962,3 +1962,456 @@ fn v7_outer_envelope_preserves_newer_protocol_refusal_before_payload_parse()
     }
     Ok(())
 }
+
+/// ZIP 244 `hashAuthDataRoot`: Merkle tree over ordered authorizing data
+/// digests, padded with zero leaves to a power of two.
+fn zip244_auth_data_root(digests: &[[u8; 32]]) -> [u8; 32] {
+    let mut layer = digests.to_vec();
+    let padded = layer.len().next_power_of_two();
+    layer.resize(padded, [0; 32]);
+    for depth in (0..padded.ilog2()).rev() {
+        for index in 0..(1_usize << depth) {
+            layer[index] = zip244_blake2b_256(
+                b"ZcashAuthDatHash",
+                &[&layer[2 * index], &layer[2 * index + 1]],
+            );
+        }
+    }
+    layer.first().copied().unwrap_or([0; 32])
+}
+
+/// ZIP 244 `hashBlockCommitments` from NU5 onward, matching
+/// `zinder_core::history::writer::block::block_commitments`.
+fn zip244_block_commitments(history_root: &[u8; 32], auth_data_root: &[u8; 32]) -> [u8; 32] {
+    zip244_blake2b_256(
+        b"ZcashBlockCommit",
+        &[history_root, auth_data_root, &[0; 32]],
+    )
+}
+
+fn zip244_blake2b_256(personalization: &[u8; 16], parts: &[&[u8; 32]]) -> [u8; 32] {
+    let mut state = blake2b_simd::Params::new()
+        .hash_length(32)
+        .personal(personalization)
+        .to_state();
+    for part in parts {
+        state.update(*part);
+    }
+    let mut digest = [0; 32];
+    digest.copy_from_slice(state.finalize().as_bytes());
+    digest
+}
+
+/// ZIP 221 v3 node fields for reconstructing a post-activation NU8 history
+/// tree root over a small sequence of leaves (3,685,000..=3,685,002).
+#[derive(Clone)]
+struct Zip221V3Node {
+    commitment: [u8; 32],
+    start_time: u32,
+    end_time: u32,
+    start_target: u32,
+    end_target: u32,
+    start_sapling: [u8; 32],
+    end_sapling: [u8; 32],
+    work: [u8; 32],
+    start_height: u64,
+    end_height: u64,
+    sapling_tx: u64,
+    start_orchard: [u8; 32],
+    end_orchard: [u8; 32],
+    orchard_tx: u64,
+    start_ironwood: [u8; 32],
+    end_ironwood: [u8; 32],
+    ironwood_tx: u64,
+}
+
+impl Zip221V3Node {
+    fn from_leaf(leaf: &zinder_testkit::Nu8MainnetHistoryLeaf) -> Result<Self, Box<dyn Error>> {
+        let mut sapling_root = leaf.final_sapling_root_rpc;
+        sapling_root.reverse();
+        let height = u64::from(leaf.height.value());
+        Ok(Self {
+            commitment: zinder_core::wire::encode_internal_block_hash(leaf.block_hash),
+            start_time: leaf.time,
+            end_time: leaf.time,
+            start_target: leaf.bits,
+            end_target: leaf.bits,
+            start_sapling: sapling_root,
+            end_sapling: sapling_root,
+            work: compact_bits_to_work_le(leaf.bits)?,
+            start_height: height,
+            end_height: height,
+            sapling_tx: leaf.sapling_tx_count,
+            start_orchard: leaf.final_orchard_root,
+            end_orchard: leaf.final_orchard_root,
+            orchard_tx: leaf.orchard_tx_count,
+            start_ironwood: leaf.final_ironwood_root,
+            end_ironwood: leaf.final_ironwood_root,
+            ironwood_tx: leaf.ironwood_tx_count,
+        })
+    }
+
+    fn encode(&self) -> Result<Vec<u8>, Box<dyn Error>> {
+        let mut encoded = Vec::with_capacity(280);
+        encoded.extend_from_slice(&self.commitment);
+        encoded.extend_from_slice(&self.start_time.to_le_bytes());
+        encoded.extend_from_slice(&self.end_time.to_le_bytes());
+        encoded.extend_from_slice(&self.start_target.to_le_bytes());
+        encoded.extend_from_slice(&self.end_target.to_le_bytes());
+        encoded.extend_from_slice(&self.start_sapling);
+        encoded.extend_from_slice(&self.end_sapling);
+        encoded.extend_from_slice(&self.work);
+        encoded.extend_from_slice(&compact_size(usize::try_from(self.start_height)?)?);
+        encoded.extend_from_slice(&compact_size(usize::try_from(self.end_height)?)?);
+        encoded.extend_from_slice(&compact_size(usize::try_from(self.sapling_tx)?)?);
+        encoded.extend_from_slice(&self.start_orchard);
+        encoded.extend_from_slice(&self.end_orchard);
+        encoded.extend_from_slice(&compact_size(usize::try_from(self.orchard_tx)?)?);
+        encoded.extend_from_slice(&self.start_ironwood);
+        encoded.extend_from_slice(&self.end_ironwood);
+        encoded.extend_from_slice(&compact_size(usize::try_from(self.ironwood_tx)?)?);
+        Ok(encoded)
+    }
+
+    fn hash(&self, branch_id: u32) -> Result<[u8; 32], Box<dyn Error>> {
+        let encoded = self.encode()?;
+        Ok(zip221_hash(branch_id, &[&encoded]))
+    }
+
+    fn combine(left: &Self, right: &Self, branch_id: u32) -> Result<Self, Box<dyn Error>> {
+        let left_bytes = left.encode()?;
+        let right_bytes = right.encode()?;
+        Ok(Self {
+            commitment: zip221_hash(branch_id, &[&left_bytes, &right_bytes]),
+            start_time: left.start_time,
+            end_time: right.end_time,
+            start_target: left.start_target,
+            end_target: right.end_target,
+            start_sapling: left.start_sapling,
+            end_sapling: right.end_sapling,
+            work: add_u256_le(left.work, right.work)?,
+            start_height: left.start_height,
+            end_height: right.end_height,
+            sapling_tx: left.sapling_tx + right.sapling_tx,
+            start_orchard: left.start_orchard,
+            end_orchard: right.end_orchard,
+            orchard_tx: left.orchard_tx + right.orchard_tx,
+            start_ironwood: left.start_ironwood,
+            end_ironwood: right.end_ironwood,
+            ironwood_tx: left.ironwood_tx + right.ironwood_tx,
+        })
+    }
+}
+
+fn zip221_hash(branch_id: u32, slices: &[&[u8]]) -> [u8; 32] {
+    let mut pers = [0_u8; 16];
+    pers[..12].copy_from_slice(b"ZcashHistory");
+    pers[12..].copy_from_slice(&branch_id.to_le_bytes());
+    let mut state = blake2b_simd::Params::new()
+        .hash_length(32)
+        .personal(&pers)
+        .to_state();
+    for slice in slices {
+        state.update(slice);
+    }
+    let mut digest = [0; 32];
+    digest.copy_from_slice(state.finalize().as_bytes());
+    digest
+}
+
+/// Computes `floor(2^256 / (target + 1))` in 32-byte little-endian form using
+/// `zebra_chain::work::difficulty::CompactDifficulty` so we match consensus
+/// work rules without extra dependencies.
+fn compact_bits_to_work_le(bits: u32) -> Result<[u8; 32], Box<dyn Error>> {
+    let compact = zebra_chain::work::difficulty::CompactDifficulty::from_bytes_in_display_order(
+        &bits.to_be_bytes(),
+    )
+    .map_err(|err| -> Box<dyn Error> { err })?;
+    let work = compact
+        .to_work()
+        .ok_or("invalid compact difficulty bits")?
+        .as_u128();
+    let mut bytes = [0_u8; 32];
+    bytes[..16].copy_from_slice(&work.to_le_bytes());
+    Ok(bytes)
+}
+
+fn add_u256_le(left: [u8; 32], right: [u8; 32]) -> Result<[u8; 32], Box<dyn Error>> {
+    let mut sum = [0_u8; 32];
+    let mut carry = 0_u16;
+    for index in 0..32 {
+        let total = u16::from(left[index]) + u16::from(right[index]) + carry;
+        sum[index] = u8::try_from(total & 0xff)?;
+        carry = total >> 8;
+    }
+    if carry != 0 {
+        return Err("u256 work addition overflowed".into());
+    }
+    Ok(sum)
+}
+
+/// Offline verification for an independently captured Mainnet NU8 fixture.
+///
+/// Checks exact round-trip, header identity, ordered transaction facts,
+/// independent compact scan fields, authorizing data root, header commitment,
+/// and authenticated-scan separation.
+fn assert_mainnet_nu8_fixture(
+    fixture: &zinder_testkit::Nu8MainnetBlockFixture,
+    schedule: &NetworkUpgradeActivations,
+) -> Result<(), Box<dyn Error>> {
+    let block = decode_block(&fixture.raw_block_bytes)?;
+    assert_eq!(
+        block.serialize_to_vec()?,
+        fixture.raw_block_bytes,
+        "Mainnet block {} must round-trip byte-for-byte",
+        fixture.height.value()
+    );
+    let header = block.header();
+    assert_eq!(header.block_hash(), fixture.block_hash);
+    assert_eq!(header.previous_block_hash(), fixture.previous_block_hash);
+    assert_eq!(header.version(), fixture.version);
+    assert_eq!(header.time(), fixture.time);
+    assert_eq!(header.bits(), fixture.bits);
+    assert_eq!(header.merkle_root(), fixture.merkle_root);
+    assert_eq!(header.block_commitments(), fixture.block_commitments);
+    assert_eq!(block.coinbase_height(), Some(fixture.height));
+    assert_eq!(block.transactions().len(), fixture.transactions.len());
+
+    let mut auth_digests = Vec::with_capacity(fixture.transactions.len());
+    for (decoded, oracle) in block.transactions().iter().zip(&fixture.transactions) {
+        assert_mainnet_nu8_transaction(
+            &fixture.raw_block_bytes,
+            fixture.height,
+            schedule,
+            decoded,
+            oracle,
+        )?;
+        auth_digests.push(
+            decoded
+                .auth_digest()
+                .ok_or("NU8 Mainnet transaction lacks auth_digest")?
+                .as_bytes(),
+        );
+    }
+
+    let recomputed_auth_root = zip244_auth_data_root(&auth_digests);
+    assert_eq!(recomputed_auth_root, fixture.auth_data_root);
+    let recomputed_commitment =
+        zip244_block_commitments(&fixture.chain_history_root, &recomputed_auth_root);
+    assert_eq!(recomputed_commitment, fixture.block_commitments);
+    assert_eq!(recomputed_commitment, header.block_commitments());
+
+    // A conflicting history root must disagree with the header commitment.
+    let mut conflicting_history_root = fixture.chain_history_root;
+    conflicting_history_root[0] ^= 0x01;
+    assert_ne!(
+        zip244_block_commitments(&conflicting_history_root, &recomputed_auth_root),
+        header.block_commitments()
+    );
+
+    // Authenticated scans stay distinct from ordinary compact sync: on this
+    // base, any block carrying a v7 transaction refuses compact openings
+    // rather than downgrading verification.
+    assert_eq!(
+        crate::decode::compact_transaction_openings(&fixture.raw_block_bytes),
+        Err(zinder_core::history::HistoryError::UnsupportedUpgrade)
+    );
+    Ok(())
+}
+
+fn assert_mainnet_nu8_transaction(
+    raw_block: &[u8],
+    height: BlockHeight,
+    schedule: &NetworkUpgradeActivations,
+    decoded: &DecodedTransaction,
+    oracle: &zinder_testkit::Nu8MainnetTransactionOracle,
+) -> Result<(), Box<dyn Error>> {
+    let raw_tx = raw_block
+        .get(decoded.byte_range())
+        .ok_or("decoded transaction byte range leaves the block")?;
+    assert_eq!(decoded.transaction_id(), oracle.transaction_id);
+    assert_eq!(decoded.auth_digest(), Some(oracle.auth_digest));
+    assert_eq!(decoded.version().effective_version(), oracle.version);
+    assert_eq!(decoded.serialized_size(), oracle.size);
+    assert_eq!(raw_tx.len(), oracle.size);
+    assert_eq!(decoded.is_coinbase(), oracle.is_coinbase);
+    assert_eq!(decoded.coinbase_height(), oracle.coinbase_height);
+    assert_eq!(decoded.stated_fee_zat()?, oracle.explicit_fee_zat);
+
+    let standalone = decode_transaction(raw_tx)?;
+    assert_eq!(standalone.transaction_id(), oracle.transaction_id);
+    assert_eq!(standalone.auth_digest(), Some(oracle.auth_digest));
+
+    let fact_set = decoded.public_fact_set(Some(height), schedule)?;
+    assert_eq!(fact_set.lockbox_deposits, oracle.lockbox_deposits);
+    assert_eq!(
+        fact_set
+            .transparent_inputs
+            .iter()
+            .map(|input| input.spent_outpoint)
+            .collect::<Vec<_>>(),
+        oracle.script_inputs
+    );
+    assert_eq!(
+        fact_set
+            .post_quantum_inputs
+            .iter()
+            .map(|input| input.spent_outpoint)
+            .collect::<Vec<_>>(),
+        oracle.post_quantum_inputs
+    );
+    assert_eq!(
+        fact_set.transparent_outputs.len(),
+        oracle.script_outputs.len() + oracle.post_quantum_outputs.len()
+    );
+    for (fact, expected) in fact_set
+        .transparent_outputs
+        .iter()
+        .zip(&oracle.script_outputs)
+    {
+        assert_eq!(fact.output_index, expected.0);
+        assert_eq!(fact.value_zat, expected.1);
+        assert_eq!(fact.script_pub_key(), Some(expected.2.as_slice()));
+    }
+    for expected in &oracle.post_quantum_outputs {
+        let fact = fact_set
+            .transparent_outputs
+            .get(usize::try_from(expected.output_index)?)
+            .ok_or("post-quantum output index out of range")?;
+        assert_eq!(fact.output_index, expected.output_index);
+        assert_eq!(fact.value_zat, expected.value_zat);
+        assert_eq!(
+            fact.lock,
+            TransparentLock::PostQuantum {
+                format: expected.format,
+                scheme: expected.scheme,
+                commitment: expected.commitment,
+            }
+        );
+    }
+
+    assert_mainnet_nu8_compact(decoded, oracle)
+}
+
+fn assert_mainnet_nu8_compact(
+    decoded: &DecodedTransaction,
+    oracle: &zinder_testkit::Nu8MainnetTransactionOracle,
+) -> Result<(), Box<dyn Error>> {
+    let compact = decoded.compact_transaction_data()?;
+    assert_eq!(compact.sapling_spends.len(), 0);
+    assert_eq!(compact.sapling_outputs.len(), 0);
+    assert_eq!(compact.orchard_actions.len(), 0);
+    assert_eq!(compact.ironwood_actions, oracle.ironwood_actions);
+    assert_eq!(
+        compact.transparent_inputs,
+        oracle.compact_transparent_inputs()
+    );
+    assert_eq!(
+        compact.transparent_outputs,
+        oracle.compact_transparent_outputs()
+    );
+    assert_eq!(
+        compact.post_quantum_inputs,
+        oracle.compact_post_quantum_inputs()
+    );
+    assert_eq!(
+        compact.post_quantum_outputs,
+        oracle.compact_post_quantum_outputs()
+    );
+    Ok(())
+}
+
+/// Mainnet NU8 activation block 3,685,000.
+///
+/// Checks versions `[7, 5, 7, 7, 7, 6]`, eight Ironwood actions across
+/// positions `2..=5`, and one post-quantum output at index 0 in each of
+/// positions `2..=4`. `chainhistoryroot` is recorded as a trusted input
+/// closing the preceding NU7 tree.
+#[test]
+fn nu8_mainnet_activation() -> Result<(), Box<dyn Error>> {
+    let schedule = zinder_testkit::mainnet_upgrade_activations()?;
+    let fixture = zinder_testkit::Nu8MainnetBlockFixture::load_activation_3685000()?;
+    assert_eq!(fixture.height, BlockHeight::new(3_685_000));
+    assert_eq!(
+        fixture.history_root_status,
+        zinder_testkit::Nu8MainnetHistoryRootStatus::TrustedInput
+    );
+    let active = schedule
+        .active_at(fixture.height)
+        .ok_or("Mainnet schedule lacks active upgrade at 3,685,000")?;
+    assert_eq!(active.name, "NU8");
+    assert_eq!(
+        active.branch_id,
+        zinder_core::ConsensusBranchId::new(0x42E1_3092)
+    );
+    assert_eq!(active.activation_height, fixture.height);
+
+    let versions: Vec<u32> = fixture.transactions.iter().map(|tx| tx.version).collect();
+    assert_eq!(versions, vec![7, 5, 7, 7, 7, 6]);
+    let ironwood_by_pos: Vec<usize> = fixture
+        .transactions
+        .iter()
+        .map(|tx| tx.ironwood_actions.len())
+        .collect();
+    assert_eq!(ironwood_by_pos, vec![0, 0, 2, 2, 2, 2]);
+    assert_eq!(ironwood_by_pos.iter().sum::<usize>(), 8);
+    let pq_indices_by_pos: Vec<Vec<u32>> = fixture
+        .transactions
+        .iter()
+        .map(|tx| {
+            tx.post_quantum_outputs
+                .iter()
+                .map(|output| output.output_index)
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        pq_indices_by_pos,
+        vec![vec![], vec![], vec![0], vec![0], vec![0], vec![]]
+    );
+
+    assert_mainnet_nu8_fixture(&fixture, &schedule)
+}
+
+/// Mainnet NU8 coinbase-only block 3,685,003.
+///
+/// Checks one version-7 coinbase, zero Ironwood actions, and zero post-quantum
+/// outputs. Its `chainhistoryroot` is independently reconstructed from NU8
+/// leaves `3,685,000..=3,685,002` and checked against the block header
+/// commitment.
+#[test]
+fn nu8_mainnet_coinbase_only() -> Result<(), Box<dyn Error>> {
+    let schedule = zinder_testkit::mainnet_upgrade_activations()?;
+    let fixture = zinder_testkit::Nu8MainnetBlockFixture::load_coinbase_only_3685003()?;
+    assert_eq!(fixture.height, BlockHeight::new(3_685_003));
+    assert_eq!(
+        fixture.history_root_status,
+        zinder_testkit::Nu8MainnetHistoryRootStatus::VerifiedFromNu8Leaves
+    );
+    let active = schedule
+        .active_at(fixture.height)
+        .ok_or("Mainnet schedule lacks active upgrade at 3,685,003")?;
+    assert_eq!(active.name, "NU8");
+    assert_eq!(
+        active.branch_id,
+        zinder_core::ConsensusBranchId::new(0x42E1_3092)
+    );
+
+    let versions: Vec<u32> = fixture.transactions.iter().map(|tx| tx.version).collect();
+    assert_eq!(versions, vec![7]);
+    assert_eq!(fixture.transactions[0].ironwood_actions.len(), 0);
+    assert_eq!(fixture.transactions[0].post_quantum_outputs.len(), 0);
+
+    // Independently reconstruct 3,685,003's parent NU8 history tree root from
+    // leaves 3,685,000, 3,685,001, and 3,685,002 (peaks: [combine(0, 1), leaf(2)]).
+    assert_eq!(fixture.nu8_history_leaves.len(), 3);
+    let branch_id = active.branch_id.value();
+    let leaf_0 = Zip221V3Node::from_leaf(&fixture.nu8_history_leaves[0])?;
+    let leaf_1 = Zip221V3Node::from_leaf(&fixture.nu8_history_leaves[1])?;
+    let leaf_2 = Zip221V3Node::from_leaf(&fixture.nu8_history_leaves[2])?;
+    let subtree_01 = Zip221V3Node::combine(&leaf_0, &leaf_1, branch_id)?;
+    let root_012 = Zip221V3Node::combine(&subtree_01, &leaf_2, branch_id)?.hash(branch_id)?;
+    assert_eq!(root_012, fixture.chain_history_root);
+
+    assert_mainnet_nu8_fixture(&fixture, &schedule)
+}

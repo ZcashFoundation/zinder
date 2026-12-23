@@ -47,6 +47,22 @@ pub const ZAKURA_REGTEST_NU7_BLOCK_162: &str =
 pub const ZEBRA_REGTEST_NU7_BLOCK_159: &str =
     include_str!("../fixtures/zebra-7.0.0-regtest-nu7-block-159.json");
 
+/// Mainnet NU8 activation block 3,685,000.
+///
+/// Holds version-7, version-5, and version-6 transactions, eight Ironwood
+/// actions, and three post-quantum outputs. Kept out of [`BLOCK_FIXTURES`],
+/// whose consumers assume pre-NU8 versions.
+pub const ZCASH_MAINNET_NU8_ACTIVATION_BLOCK_3685000: &str =
+    include_str!("../fixtures/zcash-mainnet-nu8-block-3685000.json");
+
+/// Mainnet NU8 coinbase-only block 3,685,003.
+///
+/// Holds one version-7 coinbase transaction and no Ironwood actions or
+/// post-quantum outputs. Kept out of [`BLOCK_FIXTURES`], whose consumers
+/// assume pre-NU8 versions.
+pub const ZCASH_MAINNET_NU8_COINBASE_ONLY_BLOCK_3685003: &str =
+    include_str!("../fixtures/zcash-mainnet-nu8-block-3685003.json");
+
 /// Every single-block fixture: Sprout, Sapling (v4), NU5 and NU6.2 (v5),
 /// and Ironwood and NU7 (v6) transactions, each block with its coinbase.
 pub const BLOCK_FIXTURES: [&str; 10] = [
