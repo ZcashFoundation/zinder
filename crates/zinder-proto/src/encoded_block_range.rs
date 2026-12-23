@@ -783,16 +783,11 @@ const COPIED_PIECE_BYTES: usize = 64 * 1024;
 
 /// The first batch is sent once it holds at least this many bytes.
 ///
-/// A client behind a gateway that forwards whole HTTP/2 frames can decode the
-/// first block only after the first DATA frame arrives, and after an idle
-/// second a connection sends about 10 segments before waiting a round trip.
-/// With segments of at least 1,340 bytes, as on tunnelled paths, that flight
-/// carries about 13.4 KB. It also carries the response HEADERS frame, the
-/// DATA frame header, any `SETTINGS` or `WINDOW_UPDATE` frames, and the gateway's
-/// TLS records of about 1.2 KB with 22 bytes of overhead each, about 0.6 KB in
-/// all. The first frame holds this cap plus at most one message, so 8 KiB
-/// leaves room for a first-crossing message of about 4.6 KB.
-const FIRST_BATCH_BYTES: usize = 8 * 1024;
+/// Aligning this opening threshold with HTTP/2's default `16 KiB`
+/// `max_frame_size` and the listener's `WHOLE_FRAME_PROBE_MAX_BYTES` cap keeps
+/// sparse range responses (for example `~11.4 KiB`) in a single DATA frame
+/// instead of splitting them into two batches.
+const FIRST_BATCH_BYTES: usize = 16 * 1024;
 
 /// An uncompressed gRPC server response body over encoded messages.
 ///
@@ -1047,7 +1042,7 @@ enum FrameKind {
 /// [`EncodedBlockFrame`] pieces before handing a chunk to the HTTP/2 response
 /// task.
 ///
-/// The first frame of a stream's first chunk flushes at `8 KiB` and later
+/// The first frame of a stream's first chunk flushes at `16 KiB` and later
 /// frames flush at `32 KiB`, while messages of at least
 /// [`EncodedBlock::LARGE_MESSAGE_MIN_BYTES`] (`32 KiB`) leave as their own
 /// buffer. Every emitted buffer satisfies [`BoundedChunkRetention`].
@@ -1061,7 +1056,7 @@ pub struct EncodedBlockBatcher {
 }
 
 impl EncodedBlockBatcher {
-    /// Target byte threshold for flushing the opening frame of a stream (`8 KiB`).
+    /// Target byte threshold for flushing the opening frame of a stream (`16 KiB`).
     pub const FIRST_BATCH_BYTES: usize = FIRST_BATCH_BYTES;
 
     /// Target byte threshold for flushing subsequent frames (`32 KiB`).
@@ -1070,7 +1065,7 @@ impl EncodedBlockBatcher {
     /// Starts batching one chunk of a range stream.
     ///
     /// Pass `is_first_chunk = true` for the stream's opening chunk so its
-    /// initial frame flushes at `8 KiB`.
+    /// initial frame flushes at `16 KiB`.
     #[must_use]
     pub const fn new(is_first_chunk: bool) -> Self {
         Self {

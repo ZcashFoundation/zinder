@@ -45,7 +45,13 @@ pub(super) fn build_supervision_plan(
     let profile = resolve_deployment_profile(scope, &base_config);
     let storage_engine = base_config.storage.engine.unwrap_or_default();
     validate_storage_engine_topology(scope, profile, storage_engine)?;
-    let active_roles = active_roles_for(scope.mode, profile, scope.readers_only, storage_engine)?;
+    let active_roles = active_roles_for(
+        scope.mode,
+        profile,
+        scope.readers_only,
+        storage_engine,
+        query_listen_disabled(&base_config),
+    )?;
     validate_combined_query_listener(&base_config, &active_roles)?;
     if active_roles.contains(&ServiceRole::Ingest) {
         let retention = zinder_runtime::resolve_retention(base_config.retention)?;
@@ -207,30 +213,59 @@ fn validate_storage_engine_topology(
     Ok(())
 }
 
+fn query_listen_disabled(config: &ZinderConfig) -> bool {
+    config
+        .query
+        .listen_addr
+        .as_deref()
+        .is_some_and(|raw| raw.eq_ignore_ascii_case("none"))
+}
+
+fn postgres_active_roles_for(
+    mode: SupervisorMode,
+    profile: DeploymentProfile,
+    disable_query_listener: bool,
+) -> Result<Vec<ServiceRole>, UnifiedConfigError> {
+    match (mode, profile) {
+        (SupervisorMode::Index, DeploymentProfile::LightWallet | DeploymentProfile::Explorer) => {
+            Ok(vec![ServiceRole::Ingest])
+        }
+        (SupervisorMode::Index, DeploymentProfile::Wallet) => {
+            Ok(vec![ServiceRole::Ingest, ServiceRole::Projector])
+        }
+        (SupervisorMode::Serve, DeploymentProfile::LightWallet | DeploymentProfile::Wallet) => {
+            if disable_query_listener {
+                Ok(vec![ServiceRole::CompatLightwalletd])
+            } else {
+                Ok(vec![ServiceRole::Query, ServiceRole::CompatLightwalletd])
+            }
+        }
+        (SupervisorMode::Serve, DeploymentProfile::Explorer) => Ok(vec![ServiceRole::Explorer]),
+        _ => Err(UnifiedConfigError::Invalid(format!(
+            "storage.engine = \"postgres\" does not support preset `{}` in this mode",
+            profile.as_str()
+        ))),
+    }
+}
+
 fn active_roles_for(
     mode: SupervisorMode,
     profile: DeploymentProfile,
     readers_only: bool,
     storage_engine: StorageEngine,
+    disable_query_listener: bool,
 ) -> Result<Vec<ServiceRole>, UnifiedConfigError> {
+    if disable_query_listener
+        && profile == DeploymentProfile::Explorer
+        && mode == SupervisorMode::Serve
+    {
+        return Err(UnifiedConfigError::Invalid(
+            "query.listen_addr cannot be disabled (`none`) in the explorer preset because explorer and cipherscan require the native wallet query listener"
+                .to_owned(),
+        ));
+    }
     if storage_engine == StorageEngine::Postgres {
-        return match (mode, profile) {
-            (
-                SupervisorMode::Index,
-                DeploymentProfile::LightWallet | DeploymentProfile::Explorer,
-            ) => Ok(vec![ServiceRole::Ingest]),
-            (SupervisorMode::Index, DeploymentProfile::Wallet) => {
-                Ok(vec![ServiceRole::Ingest, ServiceRole::Projector])
-            }
-            (SupervisorMode::Serve, DeploymentProfile::LightWallet | DeploymentProfile::Wallet) => {
-                Ok(vec![ServiceRole::Query, ServiceRole::CompatLightwalletd])
-            }
-            (SupervisorMode::Serve, DeploymentProfile::Explorer) => Ok(vec![ServiceRole::Explorer]),
-            _ => Err(UnifiedConfigError::Invalid(format!(
-                "storage.engine = \"postgres\" does not support preset `{}` in this mode",
-                profile.as_str()
-            ))),
-        };
+        return postgres_active_roles_for(mode, profile, disable_query_listener);
     }
     if mode == SupervisorMode::Index {
         return match profile {
@@ -260,7 +295,9 @@ fn active_roles_for(
                 roles.push(ServiceRole::Ingest);
                 roles.push(ServiceRole::Projector);
             }
-            roles.push(ServiceRole::Query);
+            if !disable_query_listener {
+                roles.push(ServiceRole::Query);
+            }
             roles.push(ServiceRole::CompatLightwalletd);
         }
         DeploymentProfile::Explorer => {
@@ -608,6 +645,7 @@ mod tests {
             DeploymentProfile::Wallet,
             false,
             StorageEngine::Postgres,
+            false,
         )?;
         assert_eq!(
             index_roles,
@@ -619,11 +657,80 @@ mod tests {
             DeploymentProfile::Wallet,
             true,
             StorageEngine::Postgres,
+            false,
         )?;
         assert_eq!(
             serve_roles,
             vec![ServiceRole::Query, ServiceRole::CompatLightwalletd]
         );
         Ok(())
+    }
+
+    #[test]
+    fn query_listener_none_omits_query_role_only_outside_explorer() -> Result<(), UnifiedConfigError>
+    {
+        let wallet_default = active_roles_for(
+            SupervisorMode::Serve,
+            DeploymentProfile::Wallet,
+            false,
+            StorageEngine::Rocksdb,
+            false,
+        )?;
+        assert_eq!(
+            wallet_default,
+            vec![
+                ServiceRole::Ingest,
+                ServiceRole::Projector,
+                ServiceRole::Query,
+                ServiceRole::CompatLightwalletd,
+            ]
+        );
+
+        let wallet_disabled = active_roles_for(
+            SupervisorMode::Serve,
+            DeploymentProfile::Wallet,
+            false,
+            StorageEngine::Rocksdb,
+            true,
+        )?;
+        assert_eq!(
+            wallet_disabled,
+            vec![
+                ServiceRole::Ingest,
+                ServiceRole::Projector,
+                ServiceRole::CompatLightwalletd,
+            ]
+        );
+
+        let postgres_disabled = active_roles_for(
+            SupervisorMode::Serve,
+            DeploymentProfile::Wallet,
+            true,
+            StorageEngine::Postgres,
+            true,
+        )?;
+        assert_eq!(postgres_disabled, vec![ServiceRole::CompatLightwalletd]);
+
+        let explorer_refused = active_roles_for(
+            SupervisorMode::Serve,
+            DeploymentProfile::Explorer,
+            false,
+            StorageEngine::Rocksdb,
+            true,
+        );
+        assert!(explorer_refused.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn query_listen_disabled_recognizes_none_case_insensitively() {
+        let mut config = ZinderConfig::default();
+        assert!(!query_listen_disabled(&config));
+        config.query.listen_addr = Some("127.0.0.1:9102".to_owned());
+        assert!(!query_listen_disabled(&config));
+        config.query.listen_addr = Some("none".to_owned());
+        assert!(query_listen_disabled(&config));
+        config.query.listen_addr = Some("NONE".to_owned());
+        assert!(query_listen_disabled(&config));
     }
 }

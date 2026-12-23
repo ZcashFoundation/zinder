@@ -325,6 +325,7 @@ async fn run_ingest(
         event = "ingest_started",
         "starting ingest"
     );
+    let rocksdb_overrides = CanonicalRocksDbOverrides::from_merged(&merged);
     let command_config =
         load_role_config(|| config::load_ingest_config_from_merged(merged, overrides))?;
     let readiness = Readiness::default();
@@ -348,8 +349,67 @@ async fn run_ingest(
         readiness,
         termination,
         ops_handle,
+        rocksdb_overrides,
     ))
     .await
+}
+
+/// Which canonical writer `RocksDB` fields the operator explicitly set via
+/// TOML or environment variables, so live-follow downsizing never overrides an
+/// explicit operator tuning choice.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct CanonicalRocksDbOverrides(u8);
+
+impl CanonicalRocksDbOverrides {
+    const BLOCK_CACHE_BYTES: u8 = 1 << 0;
+    const MAX_WAL_BYTES: u8 = 1 << 1;
+    const WRITE_BUFFER_BYTES: u8 = 1 << 2;
+    const MEMTABLE_BUDGET_BYTES: u8 = 1 << 3;
+
+    fn from_merged(merged: &MergedConfig) -> Self {
+        let Ok(raw) = merged.deserialize::<zinder_runtime::ZinderConfig>() else {
+            return Self::default();
+        };
+        let section = &raw.storage.canonical.rocksdb;
+        let mut mask = 0_u8;
+        if section.block_cache_bytes.is_some() {
+            mask |= Self::BLOCK_CACHE_BYTES;
+        }
+        if section.max_wal_bytes.is_some() {
+            mask |= Self::MAX_WAL_BYTES;
+        }
+        if section.write_buffer_bytes.is_some() {
+            mask |= Self::WRITE_BUFFER_BYTES;
+        }
+        if section.memtable_budget_bytes.is_some() {
+            mask |= Self::MEMTABLE_BUDGET_BYTES;
+        }
+        Self(mask)
+    }
+
+    const fn has(self, flag: u8) -> bool {
+        (self.0 & flag) != 0
+    }
+
+    fn resolve_live_follow_budget(self, base: RocksDbResourceBudget) -> RocksDbResourceBudget {
+        let defaults = RocksDbResourceBudget::canonical_live_follow_defaults();
+        let mut live = base;
+        if !self.has(Self::BLOCK_CACHE_BYTES) {
+            live.block_cache_bytes = base.block_cache_bytes.min(defaults.block_cache_bytes);
+        }
+        if !self.has(Self::MAX_WAL_BYTES) {
+            live.max_wal_bytes = base.max_wal_bytes.min(defaults.max_wal_bytes);
+        }
+        if !self.has(Self::WRITE_BUFFER_BYTES) {
+            live.write_buffer_bytes = base.write_buffer_bytes.min(defaults.write_buffer_bytes);
+        }
+        if !self.has(Self::MEMTABLE_BUDGET_BYTES) {
+            live.memtable_budget_bytes = base
+                .memtable_budget_bytes
+                .min(defaults.memtable_budget_bytes);
+        }
+        live
+    }
 }
 
 #[allow(
@@ -361,6 +421,7 @@ async fn execute_ingest(
     readiness: Readiness,
     termination: CancellationToken,
     ops_handle: Option<OpsEndpointHandle>,
+    rocksdb_overrides: CanonicalRocksDbOverrides,
 ) -> Result<(), IngestConfigError> {
     let writer_readiness = writer_readiness_for(
         readiness.clone(),
@@ -552,11 +613,18 @@ async fn execute_ingest(
         )
         .into());
     };
+    let construction_budget = writer_config.resource_budget;
+    let live_follow_budget = rocksdb_overrides.resolve_live_follow_budget(construction_budget);
+    let reopening_existing_store = std::fs::symlink_metadata(&writer_config.storage_path).is_ok();
+    if reopening_existing_store {
+        writer_config.resource_budget = live_follow_budget;
+    }
+    let admission_activations = Arc::clone(&network_upgrade_activations);
     let admission = Box::pin(supervise_ingest_workers(
         supervise_canonical_writer(
             crate::writer::admit_canonical_store_with_lock(
                 &nodes,
-                network_upgrade_activations,
+                admission_activations,
                 &writer_config,
                 &writer_readiness,
                 &worker_cancel,
@@ -571,41 +639,64 @@ async fn execute_ingest(
     .await;
     let writer_outcome = match admission {
         Ok(store) => {
-            canonical_control_tasks.start_mempool_tasks(&worker_cancel);
-            worker_tasks.node_endpoint_monitor = node_endpoint_monitor.and_then(|monitor| {
-                store.network_upgrade_activations().map(|admitted| {
-                    spawn_node_endpoint_monitor(
-                        monitor,
-                        Arc::new(admitted.clone()),
-                        worker_cancel.clone(),
-                    )
-                })
-            });
-            let control_commands = canonical_control_tasks.commands.take();
-            let source_tip_subscription = start_source_tip_wake(
-                &command_config.runtime_config.node,
-                &mut writer_config.follow,
-                &worker_cancel,
-            );
-            let writer = follow_admitted_canonical_store(
+            match reopen_before_follow(
                 store,
-                &nodes,
-                writer_config.follow,
-                &writer_readiness,
-                &worker_cancel,
-                control_commands,
-            );
-            let followed = Box::pin(supervise_ingest_workers(
-                supervise_canonical_writer(writer, &worker_cancel, &mut canonical_control_tasks),
-                &worker_cancel,
-                &mut worker_tasks,
-            ))
+                writer_config.resource_budget != live_follow_budget,
+                |store| {
+                    reopen_with_live_follow_budget(
+                        store,
+                        &writer_config,
+                        &network_upgrade_activations,
+                        live_follow_budget,
+                    )
+                },
+            )
             .await
-            .map(drop);
-            if let Some(subscription) = source_tip_subscription {
-                subscription.abort();
+            {
+                Ok(store) => {
+                    canonical_control_tasks.start_mempool_tasks(&worker_cancel);
+                    worker_tasks.node_endpoint_monitor =
+                        node_endpoint_monitor.and_then(|monitor| {
+                            store.network_upgrade_activations().map(|admitted| {
+                                spawn_node_endpoint_monitor(
+                                    monitor,
+                                    Arc::new(admitted.clone()),
+                                    worker_cancel.clone(),
+                                )
+                            })
+                        });
+                    let control_commands = canonical_control_tasks.commands.take();
+                    let source_tip_subscription = start_source_tip_wake(
+                        &command_config.runtime_config.node,
+                        &mut writer_config.follow,
+                        &worker_cancel,
+                    );
+                    let writer = follow_admitted_canonical_store(
+                        store,
+                        &nodes,
+                        writer_config.follow,
+                        &writer_readiness,
+                        &worker_cancel,
+                        control_commands,
+                    );
+                    let followed = Box::pin(supervise_ingest_workers(
+                        supervise_canonical_writer(
+                            writer,
+                            &worker_cancel,
+                            &mut canonical_control_tasks,
+                        ),
+                        &worker_cancel,
+                        &mut worker_tasks,
+                    ))
+                    .await
+                    .map(drop);
+                    if let Some(subscription) = source_tip_subscription {
+                        subscription.abort();
+                    }
+                    followed
+                }
+                Err(error) => Err(error),
             }
-            followed
         }
         Err(crate::CanonicalWriterError::Cancelled) => Ok(()),
         Err(error) => Err(error),
@@ -1087,11 +1178,86 @@ const SPENT_OUTPUT_RECORDING_SECONDARY_PATH_SUFFIX: &str = ".spent-output-record
 const TREE_STATE_PASS_BLOCK_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
 fn tree_state_pass_secondary_budget(canonical: RocksDbResourceBudget) -> RocksDbResourceBudget {
+    let reader_defaults = RocksDbResourceBudget::canonical_reader_defaults();
     let mut budget = canonical;
     budget.block_cache_bytes = canonical
         .block_cache_bytes
         .min(TREE_STATE_PASS_BLOCK_CACHE_BYTES);
+    budget.write_buffer_bytes = canonical
+        .write_buffer_bytes
+        .min(reader_defaults.write_buffer_bytes);
+    budget.memtable_budget_bytes = canonical
+        .memtable_budget_bytes
+        .min(reader_defaults.memtable_budget_bytes);
     budget
+}
+
+/// Reopens the admitted canonical store under the live-follow budget when
+/// needed, returning errors so the caller routes them through lifecycle cleanup.
+async fn reopen_before_follow<Store, ReopenFut>(
+    store: Store,
+    needs_reopen: bool,
+    reopen: impl FnOnce(Store) -> ReopenFut,
+) -> Result<Store, crate::CanonicalWriterError>
+where
+    ReopenFut: std::future::Future<Output = Result<Store, crate::CanonicalWriterError>>,
+{
+    if needs_reopen {
+        reopen(store).await
+    } else {
+        Ok(store)
+    }
+}
+
+/// Drops the construction-sized canonical primary handle and reopens it under
+/// `live_follow_budget` while the caller continues holding the build lock.
+async fn reopen_with_live_follow_budget(
+    store: zinder_store::RocksDbCanonicalStore,
+    writer_config: &CanonicalWriterConfig,
+    network_upgrade_activations: &Arc<NetworkUpgradeActivations>,
+    live_follow_budget: RocksDbResourceBudget,
+) -> Result<zinder_store::RocksDbCanonicalStore, crate::CanonicalWriterError> {
+    let expected_fence = store.event_fence();
+    let previous_block_cache_bytes = writer_config.resource_budget.block_cache_bytes;
+    let storage_path = writer_config.storage_path.clone();
+    let raw_blob_retention = writer_config.raw_blob_retention;
+    let reorg_policy = CanonicalReorgPolicy::new(writer_config.reorg_window_blocks)?;
+    let light_client_proofs = writer_config.light_client_proofs;
+    let activations = Arc::clone(network_upgrade_activations);
+    let reopened = tokio::task::spawn_blocking(move || {
+        drop(store);
+        let mut reopened = zinder_store::RocksDbCanonicalStore::open_ready_for_writer(
+            &storage_path,
+            &activations,
+            raw_blob_retention,
+            reorg_policy,
+            live_follow_budget,
+            light_client_proofs,
+        )?;
+        if reopened.event_fence() != expected_fence {
+            return Err(crate::CanonicalWriterError::InstalledFenceMismatch);
+        }
+        reopened.accept_admission();
+        Ok::<_, crate::CanonicalWriterError>(reopened)
+    })
+    .await
+    .map_err(|error| {
+        crate::CanonicalWriterError::Store(zinder_store::CanonicalStoreError::PathUnavailable {
+            path: writer_config.storage_path.clone(),
+            source: std::io::Error::other(format!(
+                "live-follow canonical reopen task failed: {error}"
+            )),
+        })
+    })??;
+    tracing::info!(
+        target: "zinder::ingest",
+        event = "canonical_writer_budget_downsized",
+        previous_block_cache_bytes,
+        live_follow_block_cache_bytes = live_follow_budget.block_cache_bytes,
+        live_follow_memtable_budget_bytes = live_follow_budget.memtable_budget_bytes,
+        "reopened canonical writer with lean live-follow RocksDB resource budget"
+    );
+    Ok(reopened)
 }
 
 /// Returns the canonical store path with `suffix` appended, the path of a
@@ -3129,6 +3295,7 @@ enabled = {enabled}
             readiness,
             termination.clone(),
             None,
+            super::CanonicalRocksDbOverrides::default(),
         ));
 
         // 1. Lock is held during startup inspection / node admission.
@@ -3168,6 +3335,7 @@ enabled = {enabled}
             super::Readiness::default(),
             CancellationToken::new(),
             None,
+            super::CanonicalRocksDbOverrides::default(),
         )
         .await
         .err()
@@ -3188,5 +3356,132 @@ enabled = {enabled}
         let reacquired = super::CanonicalBuildLock::acquire(&storage_path)?;
         assert_eq!(reacquired.lock_path(), expected_lock);
         Ok(())
+    }
+
+    #[test]
+    fn live_follow_budget_downs_defaults_without_overriding_explicit_fields() {
+        let defaults = super::RocksDbResourceBudget::canonical_writer_defaults();
+        let live_defaults = super::RocksDbResourceBudget::canonical_live_follow_defaults();
+        assert_eq!(
+            super::CanonicalRocksDbOverrides::default().resolve_live_follow_budget(defaults),
+            live_defaults
+        );
+
+        let overrides = super::CanonicalRocksDbOverrides(
+            super::CanonicalRocksDbOverrides::BLOCK_CACHE_BYTES
+                | super::CanonicalRocksDbOverrides::MEMTABLE_BUDGET_BYTES,
+        );
+        let resolved = overrides.resolve_live_follow_budget(defaults);
+        assert_eq!(resolved.block_cache_bytes, defaults.block_cache_bytes);
+        assert_eq!(resolved.max_wal_bytes, live_defaults.max_wal_bytes);
+        assert_eq!(
+            resolved.write_buffer_bytes,
+            live_defaults.write_buffer_bytes
+        );
+        assert_eq!(
+            resolved.memtable_budget_bytes,
+            defaults.memtable_budget_bytes
+        );
+
+        let local_test = super::RocksDbResourceBudget::for_local_tests();
+        assert_eq!(
+            super::CanonicalRocksDbOverrides::default().resolve_live_follow_budget(local_test),
+            local_test
+        );
+    }
+
+    #[test]
+    fn maintenance_secondary_budget_caps_cache_and_memtables_without_raising_small_budgets() {
+        let construction = super::RocksDbResourceBudget::canonical_writer_defaults();
+        let reader_defaults = super::RocksDbResourceBudget::canonical_reader_defaults();
+        let secondary = super::tree_state_pass_secondary_budget(construction);
+        assert_eq!(
+            secondary.block_cache_bytes,
+            super::TREE_STATE_PASS_BLOCK_CACHE_BYTES
+        );
+        assert_eq!(
+            secondary.write_buffer_bytes,
+            reader_defaults.write_buffer_bytes
+        );
+        assert_eq!(
+            secondary.memtable_budget_bytes,
+            reader_defaults.memtable_budget_bytes
+        );
+
+        let local_test = super::RocksDbResourceBudget::for_local_tests();
+        assert_eq!(
+            super::tree_state_pass_secondary_budget(local_test),
+            local_test
+        );
+    }
+
+    #[tokio::test]
+    async fn live_follow_reopen_failure_runs_lifecycle_cleanup() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let worker_cancel = CancellationToken::new();
+        let control_server_cancel = CancellationToken::new();
+        let termination = CancellationToken::new();
+        let (_readiness, composed) = writer_readiness();
+        let worker_joined = Arc::new(AtomicBool::new(false));
+        let control_stopped = Arc::new(AtomicBool::new(false));
+
+        let worker_joined_flag = Arc::clone(&worker_joined);
+        let worker_token = worker_cancel.clone();
+        let worker_handle = tokio::spawn(async move {
+            worker_token.cancelled().await;
+            worker_joined_flag.store(true, Ordering::Release);
+        });
+
+        let control_stopped_flag = Arc::clone(&control_stopped);
+        let control_token = control_server_cancel.clone();
+        let control_handle = tokio::spawn(async move {
+            control_token.cancelled().await;
+            control_stopped_flag.store(true, Ordering::Release);
+            Ok(())
+        });
+
+        let mut control_tasks = super::control_tasks_without_listener(false, false);
+        control_tasks.server = Some(control_handle);
+        let worker_tasks = super::IngestWorkerTaskHandles {
+            memory_metrics: None,
+            upstream_health_probe: None,
+            node_endpoint_monitor: None,
+            tree_state_densification: Some(worker_handle),
+            tree_state_verification: None,
+            spent_output_recording: None,
+        };
+
+        let writer_outcome = super::reopen_before_follow((), true, |()| async {
+            Err(crate::CanonicalWriterError::InstalledFenceMismatch)
+        })
+        .await;
+        let control_server = control_tasks
+            .server
+            .take()
+            .filter(|_| !control_tasks.server_completed);
+
+        let result = super::coordinate_canonical_writer_lifecycle(
+            writer_outcome,
+            &termination,
+            &composed,
+            super::shutdown_ingest_worker_tasks(&worker_cancel, control_tasks, worker_tasks),
+            async move {
+                control_server_cancel.cancel();
+                super::await_canonical_control_server_shutdown(control_server).await;
+                Ok(())
+            },
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(super::IngestConfigError::CanonicalWriter(
+                crate::CanonicalWriterError::InstalledFenceMismatch
+            ))
+        ));
+        assert!(worker_cancel.is_cancelled());
+        assert!(worker_joined.load(Ordering::Acquire));
+        assert!(control_stopped.load(Ordering::Acquire));
     }
 }

@@ -45,7 +45,9 @@ def draft(tag, upgrade, changes):
     parts = ["TODO Lead with who benefits and what changes for them."]
     if upgrade == "canonical-rebuild":
         parts.append(f"{WARNING}\n> TODO Explain which stores cannot be upgraded in place.")
-    if "-" in tag:
+    if tag.startswith("v1.0.0-"):
+        parts.append(f"Pin `ghcr.io/zcashfoundation/zinder:{tag}`. `latest` points to this release.")
+    elif "-" in tag:
         parts.append(
             f"To try this prerelease, pin `ghcr.io/zcashfoundation/zinder:{tag}`. "
             "`latest` stays on the stable release."

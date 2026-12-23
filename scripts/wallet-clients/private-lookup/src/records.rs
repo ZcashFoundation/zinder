@@ -8,10 +8,8 @@ use zakura_pir_publisher::transparent::{
     filter::ScriptBytes,
     txid::{DisplayEntry, DisplayFacts, DisplayOutput},
 };
-use zinder_client::{BlockHeight, CompactBlock, Network, TransactionId};
-use zinder_core::{
-    CompactTransaction, CompactTransactionData, NetworkUpgradeActivations, transaction_fee_zat,
-};
+use zinder_client::{BlockHeight, CompactBlock, TransactionId};
+use zinder_core::{CompactTransaction, CompactTransactionData, transaction_fee_zat};
 use zinder_source::decode::decode_transaction;
 
 /// Bodies for the public block range, fetched by the publisher before any wallet request.
@@ -51,13 +49,7 @@ fn candidate(tx: &CompactTransaction, spent_zat: u64) -> Result<bool> {
         .is_none_or(|fee| paid.checked_add(fee) == Some(spent_zat)))
 }
 
-fn mined_fee(
-    tx: &CompactTransaction,
-    height: BlockHeight,
-    network: Network,
-    raw: &[u8],
-    spent: &[DisplayOutput],
-) -> Result<Option<u64>> {
+fn mined_fee(tx: &CompactTransaction, raw: &[u8], spent: &[DisplayOutput]) -> Result<Option<u64>> {
     let decoded = decode_transaction(raw)?;
     let mut compact = decoded.compact_transaction_data()?;
     compact.fee_zat = tx.data.fee_zat;
@@ -69,8 +61,7 @@ fn mined_fee(
     if !pq.outputs.is_empty() || !pq.spent_outpoints.is_empty() {
         return Ok(None);
     }
-    let facts =
-        decoded.public_fact_set(Some(height), &NetworkUpgradeActivations::empty(network))?;
+    let facts = decoded.unmined_public_fact_set()?;
     ensure!(
         !facts.public_facts.is_coinbase
             && facts.post_quantum_inputs.is_empty()
@@ -392,14 +383,7 @@ impl Records {
                     *at == block.block_id.height,
                     "mismatched transaction height"
                 );
-                let Some(fee) = mined_fee(
-                    tx,
-                    block.block_id.height,
-                    self.dataset.network(),
-                    raw,
-                    &spent,
-                )?
-                else {
+                let Some(fee) = mined_fee(tx, raw, &spent)? else {
                     ensure!(live, "unsupported post-quantum payment");
                     continue;
                 };
@@ -562,6 +546,7 @@ mod tests {
                 .map_err(|err| anyhow::Error::from_boxed(err.into()))?;
             let block = decode_block(&wire)?;
             let height = block.coinbase_height().context("missing height")?;
+            let _ = height;
             let mined = &block.transactions()[1];
             let raw = &wire[mined.byte_range()];
             let mut tx = CompactTransaction {
@@ -577,7 +562,7 @@ mod tests {
                 })
                 .collect();
             let fee = |tx: &CompactTransaction, raw: &[u8], spent: &[DisplayOutput]| {
-                mined_fee(tx, height, Network::ZcashTestnet, raw, spent)
+                mined_fee(tx, raw, spent)
             };
             assert!(needs_body(&tx));
             assert!(tx.data.transparent_outputs.is_empty());

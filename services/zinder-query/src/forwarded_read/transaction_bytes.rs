@@ -29,6 +29,11 @@ pub(super) enum Lookup {
     Fetch(Fetch),
 }
 
+enum BatchPending {
+    Resolved(Lookup),
+    Miss(usize),
+}
+
 pub(super) struct TransactionBytes {
     state: Arc<Mutex<State>>,
     cache_populated: Arc<Notify>,
@@ -142,6 +147,167 @@ impl TransactionBytes {
         drop(state);
         record_lookup("miss");
         Lookup::Fetch(shared)
+    }
+
+    /// Resolves `mined_transactions` against the cache and in-flight single-flight
+    /// entries, starting one shared batch fetch for all distinct cold misses.
+    pub(super) fn lookup_batch<Run, Started>(
+        &self,
+        mined_transactions: &[MinedTransactionDigest],
+        kind: ForwardedReadKind,
+        fetch_batch: Run,
+    ) -> Vec<Lookup>
+    where
+        Run: FnOnce(Vec<MinedTransactionDigest>) -> Started,
+        Started: Future<Output = Vec<FetchOutcome>> + Send + 'static,
+    {
+        let mut misses = Vec::new();
+        let mut miss_positions: HashMap<CacheKey, usize> = HashMap::new();
+        let mut hit_count = 0_u64;
+        let mut coalesced_count = 0_u64;
+        let mut pending = Vec::with_capacity(mined_transactions.len());
+
+        let mut state = self.state.lock();
+        state
+            .flights
+            .retain(|_, (_, weak)| weak.upgrade().is_some());
+
+        for &mined in mined_transactions {
+            let cache_key = key_of(&mined);
+            if let Some(bytes) = state.cache.get(cache_key) {
+                hit_count += 1;
+                pending.push(BatchPending::Resolved(Lookup::Cached(bytes)));
+                continue;
+            }
+            let flight_key = (cache_key.0, cache_key.1, kind);
+            if let Some(running) = state
+                .flights
+                .get(&flight_key)
+                .and_then(|(_, weak)| weak.upgrade())
+            {
+                coalesced_count += 1;
+                pending.push(BatchPending::Resolved(Lookup::Fetch(running)));
+                continue;
+            }
+            if let Some(&miss_index) = miss_positions.get(&cache_key) {
+                coalesced_count += 1;
+                pending.push(BatchPending::Miss(miss_index));
+                continue;
+            }
+            let miss_index = misses.len();
+            miss_positions.insert(cache_key, miss_index);
+            misses.push(mined);
+            pending.push(BatchPending::Miss(miss_index));
+        }
+
+        let miss_count = u64::try_from(misses.len()).unwrap_or(u64::MAX);
+        let miss_handles = if misses.is_empty() {
+            Vec::new()
+        } else {
+            self.register_batch_flights(&mut state, misses, kind, fetch_batch)
+        };
+        drop(state);
+
+        if hit_count > 0 {
+            metrics::counter!(CACHE_LOOKUPS_COUNTER, "outcome" => "hit").increment(hit_count);
+        }
+        if coalesced_count > 0 {
+            metrics::counter!(CACHE_LOOKUPS_COUNTER, "outcome" => "coalesced")
+                .increment(coalesced_count);
+        }
+        if miss_count > 0 {
+            metrics::counter!(CACHE_LOOKUPS_COUNTER, "outcome" => "miss").increment(miss_count);
+        }
+
+        pending
+            .into_iter()
+            .map(|entry| match entry {
+                BatchPending::Resolved(lookup) => lookup,
+                BatchPending::Miss(miss_index) => Lookup::Fetch(miss_handles[miss_index].clone()),
+            })
+            .collect()
+    }
+
+    fn register_batch_flights<Run, Started>(
+        &self,
+        state: &mut State,
+        misses: Vec<MinedTransactionDigest>,
+        kind: ForwardedReadKind,
+        fetch_batch: Run,
+    ) -> Vec<Fetch>
+    where
+        Run: FnOnce(Vec<MinedTransactionDigest>) -> Started,
+        Started: Future<Output = Vec<FetchOutcome>> + Send + 'static,
+    {
+        let flight_entries: Vec<(CacheKey, FlightKey, u64)> = misses
+            .iter()
+            .map(|mined| {
+                let cache_key = key_of(mined);
+                let flight = state.next_flight;
+                state.next_flight += 1;
+                (cache_key, (cache_key.0, cache_key.1, kind), flight)
+            })
+            .collect();
+        let registry = Arc::clone(&self.state);
+        let cache_notify = Arc::clone(&self.cache_populated);
+        let capacity = self.capacity;
+        let entries_for_cleanup = flight_entries.clone();
+        let started = fetch_batch(misses);
+        let shared_batch = async move {
+            let batch_outcomes = started.await;
+            let inserted_any = {
+                let mut state = registry.lock();
+                let mut inserted = false;
+                for ((cache_key, flight_key, flight), outcome) in
+                    entries_for_cleanup.into_iter().zip(&batch_outcomes)
+                {
+                    if let Ok(bytes) = outcome {
+                        state.cache.insert(cache_key, Arc::clone(bytes), capacity);
+                        if capacity > 0 && bytes.len() <= capacity {
+                            inserted = true;
+                        }
+                    }
+                    if state
+                        .flights
+                        .get(&flight_key)
+                        .is_some_and(|(running, _)| *running == flight)
+                    {
+                        state.flights.remove(&flight_key);
+                    }
+                }
+                inserted
+            };
+            if inserted_any {
+                cache_notify.notify_waiters();
+            }
+            Arc::new(batch_outcomes)
+        }
+        .boxed()
+        .shared();
+
+        flight_entries
+            .into_iter()
+            .enumerate()
+            .map(|(index, (_, flight_key, flight))| {
+                let batch_handle = shared_batch.clone();
+                let item_future = async move {
+                    let batch_outcomes = batch_handle.await;
+                    batch_outcomes.get(index).cloned().unwrap_or_else(|| {
+                        Err(ForwardedTransactionError::Node(Arc::new(
+                            zinder_source::SourceError::SourceProtocolMismatch {
+                                reason: "batched transaction lookup omitted a requested entry",
+                            },
+                        )))
+                    })
+                }
+                .boxed()
+                .shared();
+                if let Some(weak) = item_future.downgrade() {
+                    state.flights.insert(flight_key, (flight, weak));
+                }
+                item_future
+            })
+            .collect()
     }
 
     #[cfg(test)]

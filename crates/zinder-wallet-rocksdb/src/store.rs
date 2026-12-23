@@ -1096,6 +1096,116 @@ impl RocksDbWalletStore {
         })
     }
 
+    /// Returns the first bounded page of current outputs at or above
+    /// `start_height` for each address in `lock_hashes`, in request order.
+    ///
+    /// Walks each address's bounded prefix index first, then reads every
+    /// collected primary output across the batch in one `RocksDB` multi-get.
+    pub fn addresses_unspent_outputs_first_pages_from_height(
+        &self,
+        lock_hashes: &[TransparentLockHash],
+        start_height: BlockHeight,
+        page_size: NonZeroU16,
+    ) -> Result<Vec<WalletAddressUnspentOutputsPage>, RocksDbWalletError> {
+        if lock_hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut per_address = Vec::with_capacity(lock_hashes.len());
+        let mut flat_entries = Vec::new();
+        for &lock_hash in lock_hashes {
+            let (index_keys, more_rows) =
+                self.address_unspent_index_page(lock_hash, start_height, None, page_size)?;
+            let next_page_after = if more_rows {
+                index_keys.last().copied()
+            } else {
+                None
+            };
+            per_address.push((index_keys.len(), next_page_after));
+            for index_key in index_keys {
+                flat_entries.push((lock_hash, index_key));
+            }
+        }
+        let mut flat_outputs = self
+            .unspent_outputs_for_batched_index_keys(&flat_entries)?
+            .into_iter();
+        let mut pages = Vec::with_capacity(lock_hashes.len());
+        for (output_count, next_page_after) in per_address {
+            let mut outputs = Vec::with_capacity(output_count);
+            for _ in 0..output_count {
+                if let Some(output) = flat_outputs.next() {
+                    outputs.push(output);
+                }
+            }
+            pages.push(WalletAddressUnspentOutputsPage {
+                outputs,
+                next_page_after,
+            });
+        }
+        Ok(pages)
+    }
+
+    /// Reads the primary output each `(lock_hash, index_key)` pair names in
+    /// one batched `RocksDB` multi-get.
+    #[allow(
+        clippy::significant_drop_tightening,
+        reason = "holds one shared block-hash read lock across the chunk batch to avoid relocking per output"
+    )]
+    fn unspent_outputs_for_batched_index_keys(
+        &self,
+        entries: &[(TransparentLockHash, WalletAddressUnspentOutputKey)],
+    ) -> Result<Vec<WalletUnspentOutput>, RocksDbWalletError> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let family = column_family(&self.bounded_open, TRANSPARENT_UNSPENT_OUTPUT_COLUMN_FAMILY)?;
+        let outpoint_keys: Vec<WalletOutpointKey> = entries
+            .iter()
+            .map(|(_, key)| WalletOutpointKey::new(key.outpoint()))
+            .collect();
+        let rows = self.bounded_open.db.batched_multi_get_cf(
+            &family,
+            outpoint_keys.iter().map(WalletOutpointKey::as_bytes),
+            false,
+        );
+        let mut outputs = Vec::with_capacity(entries.len());
+        let mut unresolved = Vec::new();
+        {
+            let mut cache_guard = self.block_hash_cache.state.lock();
+            for (((lock_hash, index_key), outpoint_key), row) in
+                entries.iter().zip(&outpoint_keys).zip(rows)
+            {
+                let encoded = row
+                    .map_err(|source| {
+                        RocksDbWalletError::rocksdb("address unspent batch primary read", source)
+                    })?
+                    .ok_or(RocksDbWalletError::AdmissionChanged {
+                        reason: "address unspent index references a missing primary output",
+                    })?;
+                let output = StoredWalletUnspentOutput::decode_value(*outpoint_key, &encoded)?;
+                if output.lock_hash() != *lock_hash
+                    || output.created_at.block_height != index_key.creation_height()
+                {
+                    return Err(RocksDbWalletError::AdmissionChanged {
+                        reason: "address unspent index does not match its primary output",
+                    });
+                }
+                let height = output.created_at.block_height;
+                let block_hash =
+                    lookup_cached_block_hash(&mut cache_guard, height).unwrap_or_else(|| {
+                        unresolved.push((outputs.len(), height));
+                        BlockHash::from_bytes([0_u8; 32])
+                    });
+                outputs.push(output.into_unspent(block_hash));
+            }
+        }
+        if !unresolved.is_empty() {
+            self.resolve_missing_block_hashes(&mut unresolved, |index, hash| {
+                outputs[index].created_at.block.hash = hash;
+            })?;
+        }
+        Ok(outputs)
+    }
+
     /// Returns up to `page_size` address-index keys after `after`, and whether
     /// the address has more rows beyond them.
     fn address_unspent_index_page(
@@ -7137,5 +7247,142 @@ mod tests {
             })
         ));
         Ok(())
+    }
+
+    #[test]
+    fn addresses_unspent_outputs_first_pages_matches_single_address_reads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let wallet_path = temporary.path().join("wallet-batched-first-pages");
+        publish_minimal_ready_wallet(&wallet_path)?;
+        let store = RocksDbWalletStore::open_ready(
+            &wallet_path,
+            Network::ZcashRegtest,
+            source_identity(),
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+        let (empty_addr, single_addr, multi_addr, other_addr) =
+            seed_batched_first_pages_fixture(&store)?;
+        assert_eq!(
+            store.addresses_unspent_outputs_first_pages_from_height(
+                &[],
+                BlockHeight::new(0),
+                NonZeroU16::MIN,
+            )?,
+            Vec::new(),
+        );
+        let selectors = [
+            empty_addr,
+            single_addr,
+            multi_addr,
+            multi_addr,
+            other_addr,
+            single_addr,
+        ];
+        for start in [0_u32, 1, 2, 3, 4] {
+            let start_height = BlockHeight::new(start);
+            for raw_page_size in [1_u16, 2, 3, 10] {
+                let page_size = NonZeroU16::new(raw_page_size).ok_or("non-zero page size")?;
+                let batched = store.addresses_unspent_outputs_first_pages_from_height(
+                    &selectors,
+                    start_height,
+                    page_size,
+                )?;
+                let mut expected = Vec::with_capacity(selectors.len());
+                for lock_hash in selectors {
+                    expected.push(store.address_unspent_outputs_page_from_height(
+                        lock_hash,
+                        start_height,
+                        None,
+                        page_size,
+                    )?);
+                }
+                assert_eq!(batched, expected);
+            }
+        }
+        Ok(())
+    }
+
+    fn seed_batched_first_pages_fixture(
+        store: &RocksDbWalletStore,
+    ) -> Result<
+        (
+            TransparentLockHash,
+            TransparentLockHash,
+            TransparentLockHash,
+            TransparentLockHash,
+        ),
+        Box<dyn std::error::Error>,
+    > {
+        use zinder_core::{TransactionId, TransparentLock};
+        use zinder_wallet_projection::WalletStoredTransactionPosition;
+
+        let hash_cf = column_family(&store.bounded_open, BLOCK_HASH_BY_HEIGHT_COLUMN_FAMILY)?;
+        for height in 1_u32..=3 {
+            let mut hash_bytes = [0_u8; 32];
+            hash_bytes[0] = u8::try_from(height)?;
+            store
+                .bounded_open
+                .db
+                .put_cf(&hash_cf, height.to_be_bytes(), hash_bytes)?;
+        }
+        let primary_cf = column_family(
+            &store.bounded_open,
+            TRANSPARENT_UNSPENT_OUTPUT_COLUMN_FAMILY,
+        )?;
+        let index_cf = column_family(
+            &store.bounded_open,
+            TRANSPARENT_UNSPENT_OUTPUT_BY_ADDRESS_COLUMN_FAMILY,
+        )?;
+        let empty_addr = TransparentLockHash::of_script_pub_key(&[0x51, 0x00]);
+        let single_script = vec![0x51, 0x01];
+        let multi_script = vec![0x51, 0x02];
+        let other_script = vec![0x51, 0x03];
+        let entries: &[(&[u8], u32, u8, u32, u64)] = &[
+            (&single_script, 1, 0x11, 0, 1_000),
+            (&single_script, 2, 0x12, 0, 2_000),
+            (&multi_script, 1, 0x21, 0, 3_000),
+            (&multi_script, 1, 0x21, 1, 4_000),
+            (&multi_script, 2, 0x22, 0, 5_000),
+            (&multi_script, 3, 0x23, 0, 6_000),
+            (&multi_script, 3, 0x24, 0, 7_000),
+            (&other_script, 2, 0x31, 0, 8_000),
+            (&other_script, 3, 0x32, 0, 9_000),
+        ];
+        for &(script, height, tx_tag, output_index, zatoshis) in entries {
+            let outpoint =
+                TransparentOutPoint::new(TransactionId::from_bytes([tx_tag; 32]), output_index);
+            let row = StoredWalletUnspentOutput {
+                outpoint,
+                lock: TransparentLock::script(script.to_vec()),
+                value_zat: zatoshis,
+                created_at: WalletStoredTransactionPosition {
+                    block_height: BlockHeight::new(height),
+                    transaction_id: TransactionId::from_bytes([tx_tag; 32]),
+                    tx_index_in_block: output_index,
+                },
+            };
+            let primary_key = WalletOutpointKey::new(outpoint);
+            store.bounded_open.db.put_cf(
+                &primary_cf,
+                primary_key.as_bytes(),
+                row.encode_value()?,
+            )?;
+            let index_key = WalletAddressUnspentOutputKey::from_parts(
+                row.lock_hash(),
+                BlockHeight::new(height),
+                outpoint,
+            );
+            store
+                .bounded_open
+                .db
+                .put_cf(&index_cf, index_key.as_bytes(), [])?;
+        }
+        Ok((
+            empty_addr,
+            TransparentLockHash::of_script_pub_key(&single_script),
+            TransparentLockHash::of_script_pub_key(&multi_script),
+            TransparentLockHash::of_script_pub_key(&other_script),
+        ))
     }
 }

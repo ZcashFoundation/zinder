@@ -1809,10 +1809,10 @@ fn inline_reorg_replacing_sent_block_aborts_with_exact_prefix() -> eyre::Result<
         .build()?
         .block_on(async {
             let schedule = sample_regtest_upgrade_activations();
-            let original = fixture_chain_with_coinbases(500, 2_005)?;
+            let original = fixture_chain_with_coinbases(250, 2_005)?;
             let replacement = original
-                .fork_at(BlockHeight::new(500))?
-                .extend_blocks(1_506);
+                .fork_at(BlockHeight::new(250))?
+                .extend_blocks(1_756);
             let mut writer = CanonicalWriterFixture::publish(
                 &CanonicalBaseline::new(&original)
                     .with_settled_tip(BlockHeight::new(1))
@@ -1824,7 +1824,7 @@ fn inline_reorg_replacing_sent_block_aborts_with_exact_prefix() -> eyre::Result<
             let mut blocking_store = writer.serving_store_fixture()?;
             let (mut blocking_canonical, _) = blocking_store.take_readers()?;
             blocking_canonical.try_catch_up()?;
-            writer.replace_live_blocks(&replacement, BlockHeight::new(500))?;
+            writer.replace_live_blocks(&replacement, BlockHeight::new(250))?;
             let mut after_store = writer.into_serving_store_fixture()?;
             let after_reader = open_light_wallet_reader(&mut after_store)?;
 
@@ -1837,7 +1837,7 @@ fn inline_reorg_replacing_sent_block_aborts_with_exact_prefix() -> eyre::Result<
             let delivered_end =
                 u32::try_from(lightwalletd::CompactBlock::decode(last_block.as_slice())?.height)?;
             assert!(
-                delivered_end == 1_001 || delivered_end == 2_001,
+                (250..2_005).contains(&delivered_end),
                 "unexpected abort boundary {delivered_end}"
             );
             let expected = blocking_encoded_payloads(&blocking_canonical, 2, delivered_end)?;

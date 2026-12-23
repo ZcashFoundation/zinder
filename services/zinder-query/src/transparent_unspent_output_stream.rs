@@ -27,7 +27,9 @@ use tokio_stream::Stream;
 use tracing::Instrument as _;
 use zinder_core::{BlockHeight, ChainEpoch, TransparentLockHash, TransparentUnspentOutput};
 use zinder_proto::capabilities;
-use zinder_wallet_projection::{WalletAddressUnspentOutputKey, WalletUnspentOutput};
+use zinder_wallet_projection::{
+    WalletAddressUnspentOutputKey, WalletAddressUnspentOutputsPage, WalletUnspentOutput,
+};
 
 use crate::{
     QueryError, TransparentAddressUnspentOutputsRequest, WalletServingPairSlot,
@@ -62,10 +64,20 @@ const BUFFERED_PAGES: usize = 1;
 pub struct TransparentAddressUnspentOutputs {
     /// Chain epoch every output is read at.
     pub chain_epoch: ChainEpoch,
-    pages: mpsc::Receiver<Result<UnspentOutputPage, QueryError>>,
+    pages: Option<mpsc::Receiver<Result<UnspentOutputPage, QueryError>>>,
     page: Option<std::vec::IntoIter<WalletUnspentOutput>>,
     finished: bool,
     on_demand: Option<OnDemandPages>,
+}
+
+/// Parameters for continuing an on-demand unspent-output stream whose first
+/// page was already preloaded in a batch.
+pub(crate) struct OnDemandAfterFirstPage {
+    pub(crate) request: TransparentAddressUnspentOutputsRequest,
+    pub(crate) chain_epoch: ChainEpoch,
+    pub(crate) first_page: WalletAddressUnspentOutputsPage,
+    pub(crate) next_page_size: NonZeroU16,
+    pub(crate) page_size_limit: NonZeroU16,
 }
 
 /// The read requests of an on-demand stream.
@@ -145,10 +157,71 @@ impl TransparentAddressUnspentOutputs {
         );
         Self {
             chain_epoch,
-            pages: receiver,
+            pages: Some(receiver),
             page: None,
             finished: false,
             on_demand: None,
+        }
+    }
+
+    /// Creates a completed stream preloaded with all `outputs` of an address
+    /// without spawning a background task, allocating channels, or holding a
+    /// [`WalletServingReadPair`].
+    pub(crate) fn preloaded_finished(
+        chain_epoch: ChainEpoch,
+        outputs: Vec<WalletUnspentOutput>,
+    ) -> Self {
+        Self {
+            chain_epoch,
+            pages: None,
+            page: Some(outputs.into_iter()),
+            finished: true,
+            on_demand: None,
+        }
+    }
+
+    /// Opens an on-demand stream preloaded with `continuation.first_page` and
+    /// spawns a background producer starting after `first_page.next_page_after`.
+    pub(crate) fn spawn_on_demand_after(
+        slot: WalletServingPairSlot,
+        pair: Arc<WalletServingReadPair>,
+        continuation: OnDemandAfterFirstPage,
+    ) -> Self {
+        let OnDemandAfterFirstPage {
+            request,
+            chain_epoch,
+            first_page,
+            next_page_size,
+            page_size_limit,
+        } = continuation;
+        let (pages, receiver) = mpsc::channel(BUFFERED_PAGES);
+        let (requests, request_receiver) = mpsc::channel(1);
+        let page_size_limit = page_size_limit.min(TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE);
+        let next_page_size = next_page_size.min(page_size_limit);
+        tokio::spawn(
+            produce_pages_from(
+                ProducerInput {
+                    slot,
+                    pair,
+                    selection: (&request).into(),
+                    initial_after: first_page.next_page_after,
+                },
+                Pacing::OnDemand(request_receiver),
+                pages,
+            )
+            .in_current_span(),
+        );
+        Self {
+            chain_epoch,
+            pages: Some(receiver),
+            page: Some(first_page.outputs.into_iter()),
+            finished: false,
+            on_demand: Some(OnDemandPages {
+                requests,
+                next_page_size,
+                page_size_limit,
+                requested: false,
+            }),
         }
     }
 
@@ -180,7 +253,7 @@ impl TransparentAddressUnspentOutputs {
         );
         Self {
             chain_epoch,
-            pages: receiver,
+            pages: Some(receiver),
             page: None,
             finished: false,
             on_demand: Some(OnDemandPages {
@@ -247,7 +320,11 @@ impl TransparentAddressUnspentOutputs {
                 let _ = on_demand.requests.try_send(on_demand.next_page_size);
                 on_demand.requested = true;
             }
-            match ready!(self.pages.poll_recv(context)) {
+            let Some(pages) = self.pages.as_mut() else {
+                self.finished = true;
+                return Poll::Ready(None);
+            };
+            match ready!(pages.poll_recv(context)) {
                 Some(Ok(page)) => {
                     self.finished = page.last;
                     self.page = Some(page.outputs.into_iter());
@@ -308,15 +385,48 @@ enum PageDelivery {
     ReadsRevoked,
 }
 
+/// Initial state handed to [`produce_pages_from`].
+struct ProducerInput {
+    slot: WalletServingPairSlot,
+    pair: Arc<WalletServingReadPair>,
+    selection: UnspentOutputSelection,
+    initial_after: Option<WalletAddressUnspentOutputKey>,
+}
+
 /// Reads and sends pages until the set is complete, the caller drops the
 /// stream, a read fails, or the publisher revokes reads on `pair`.
 async fn produce_pages(
     slot: WalletServingPairSlot,
-    mut pair: Arc<WalletServingReadPair>,
+    pair: Arc<WalletServingReadPair>,
     selection: UnspentOutputSelection,
+    pacing: Pacing,
+    pages: mpsc::Sender<Result<UnspentOutputPage, QueryError>>,
+) {
+    produce_pages_from(
+        ProducerInput {
+            slot,
+            pair,
+            selection,
+            initial_after: None,
+        },
+        pacing,
+        pages,
+    )
+    .await;
+}
+
+/// Reads and sends pages starting after `input.initial_after`.
+async fn produce_pages_from(
+    input: ProducerInput,
     mut pacing: Pacing,
     pages: mpsc::Sender<Result<UnspentOutputPage, QueryError>>,
 ) {
+    let ProducerInput {
+        slot,
+        mut pair,
+        selection,
+        initial_after,
+    } = input;
     let chain_epoch_id = pair.canonical_fence().chain_epoch_id();
     let UnspentOutputSelection {
         addresses,
@@ -326,7 +436,7 @@ async fn produce_pages(
     let Some(mut lock_hash) = addresses.next() else {
         return;
     };
-    let mut after = None;
+    let mut after = initial_after;
     loop {
         let page_size = match &mut pacing {
             Pacing::Eager(page_size) => *page_size,
@@ -1267,5 +1377,142 @@ mod tests {
         ) -> Result<Vec<TransparentOutpointSpendStatus>, StorageReadError> {
             self.inner.outpoint_spend_statuses(outpoints, end).await
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn batched_first_pages_release_pair_for_single_page_and_revoke_multi_page()
+    -> Result<(), Box<dyn Error>> {
+        let (pair, query, [empty_lock, single_lock, multi_lock], _store) =
+            build_batched_first_pages_fixture()?;
+        let two = NonZeroU16::MIN.saturating_add(1);
+        let four = NonZeroU16::MIN.saturating_add(3);
+
+        // Single-page and empty streams release `pair` immediately before draining.
+        let mut single_streams = query
+            .transparent_addresses_unspent_outputs_on_demand(
+                crate::TransparentAddressesUnspentOutputsBatchRequest {
+                    lock_hashes: vec![empty_lock, single_lock],
+                    start_height: BlockHeight::new(0),
+                    first_page_size: two,
+                    page_size_limit: four,
+                },
+                None,
+            )
+            .await?;
+        assert_eq!(Arc::strong_count(&pair), IDLE_PAIR_HOLDERS);
+        assert!(single_streams[0].next().await.is_none());
+        let mut drained = Vec::new();
+        while let Some(output) = single_streams[1].next().await {
+            drained.push(output?);
+        }
+        assert_eq!(drained.len(), 2);
+
+        // Cancellation: dropping a multi-page stream releases `pair`.
+        let cancelled = query
+            .transparent_addresses_unspent_outputs_on_demand(
+                crate::TransparentAddressesUnspentOutputsBatchRequest {
+                    lock_hashes: vec![multi_lock],
+                    start_height: BlockHeight::new(0),
+                    first_page_size: two,
+                    page_size_limit: four,
+                },
+                None,
+            )
+            .await?;
+        assert_eq!(Arc::strong_count(&pair), IDLE_PAIR_HOLDERS + 1);
+        drop(cancelled);
+        wait_for_idle_pair(&pair).await?;
+
+        // Revocation: multi-page stream yields preloaded first page then fails
+        // with ChainEpochPinUnavailable when `pair` is revoked.
+        let mut mixed = query
+            .transparent_addresses_unspent_outputs_on_demand(
+                crate::TransparentAddressesUnspentOutputsBatchRequest {
+                    lock_hashes: vec![single_lock, multi_lock],
+                    start_height: BlockHeight::new(0),
+                    first_page_size: two,
+                    page_size_limit: four,
+                },
+                None,
+            )
+            .await?;
+        assert_eq!(Arc::strong_count(&pair), IDLE_PAIR_HOLDERS + 1);
+        assert!(mixed[1].next().await.transpose()?.is_some());
+        assert!(mixed[1].next().await.transpose()?.is_some());
+        pair.revoke_reads();
+        let revoked_error = mixed[1]
+            .next()
+            .await
+            .ok_or("revoked stream must yield error")?;
+        assert!(matches!(
+            revoked_error,
+            Err(QueryError::ChainEpochPinUnavailable { .. })
+        ));
+        wait_for_idle_pair(&pair).await?;
+        Ok(())
+    }
+
+    #[allow(
+        clippy::type_complexity,
+        reason = "test fixture tuple returns the pair, query, three lock hashes, and store guard"
+    )]
+    fn build_batched_first_pages_fixture() -> Result<
+        (
+            Arc<WalletServingReadPair>,
+            WalletServingQuery<()>,
+            [TransparentLockHash; 3],
+            WalletServingStoreFixture,
+        ),
+        Box<dyn Error>,
+    > {
+        let mut chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(2);
+        let block = chain
+            .block_at(BlockHeight::new(1))
+            .cloned()
+            .ok_or("fixture must contain height 1")?;
+        let single_script = vec![0x51, 0x10];
+        let multi_script = vec![0x51, 0x20];
+        let empty_lock = TransparentLockHash::of_script_pub_key(&[0x51, 0x30]);
+        let single_lock = TransparentLockHash::of_script_pub_key(&single_script);
+        let multi_lock = TransparentLockHash::of_script_pub_key(&multi_script);
+        for output_index in 0_u32..2 {
+            chain = chain.with_address_output_index(TransparentUnspentOutput::new(
+                single_script.clone(),
+                TransparentOutPoint::new(TransactionId::from_bytes([0x41; 32]), output_index),
+                1_000,
+                block.height,
+                block.hash,
+            ));
+        }
+        for output_index in 0_u32..5 {
+            chain = chain.with_address_output_index(TransparentUnspentOutput::new(
+                multi_script.clone(),
+                TransparentOutPoint::new(TransactionId::from_bytes([0x42; 32]), output_index),
+                2_000,
+                block.height,
+                block.hash,
+            ));
+        }
+        let activations = sample_regtest_upgrade_activations();
+        let mut store = WalletServingStoreFixture::from_chain(&chain, &activations)?;
+        let (canonical, wallet) = store.take_readers()?;
+        let pair = Arc::new(WalletServingReadPair::new(
+            Arc::new(RocksDbCanonicalReader::new(canonical)?),
+            Arc::new(RocksDbWalletReader::new(wallet)),
+        )?);
+        let slot = WalletServingPairSlot::new(Arc::clone(&pair));
+        let query = WalletServingQuery::from_serving_pair_slot(slot);
+        Ok((pair, query, [empty_lock, single_lock, multi_lock], store))
+    }
+
+    async fn wait_for_idle_pair(pair: &Arc<WalletServingReadPair>) -> Result<(), Box<dyn Error>> {
+        let deadline = tokio::time::Instant::now() + WAIT_LIMIT;
+        while Arc::strong_count(pair) != IDLE_PAIR_HOLDERS {
+            if tokio::time::Instant::now() > deadline {
+                return Err("multi-page stream did not release pair".into());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Ok(())
     }
 }

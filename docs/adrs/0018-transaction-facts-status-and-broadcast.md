@@ -93,7 +93,7 @@ matched substrings of node messages broke whenever the wording changed.
    answering a mined status without bytes, because a client built against
    an older contract accepts an absent `raw_transaction_bytes` and would not
    fail closed. A caller that needs only the status sets `status_only` on
-   `TransactionRequest`, behind `wallet.read.transaction_status_v1`: the
+   `TransactionRequest`, behind `chain.read.transaction_status_v1`: the
    server answers a located transaction with its mined location and chain
    context and no bytes, never reads the body, and never returns
    `TRANSACTION_BODY_UNAVAILABLE` for it. The selector is on the request,

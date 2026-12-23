@@ -1,0 +1,7 @@
+kind: changed
+body: Add a 64 KiB per-connection ended-stream byte budget with a two-epoch stall deadline and per-epoch oldest reservation timestamps to `ReleaseGate` while keeping the window-gated `Departure` probe fallback for larger responses and paused streams. Flatten native HTTP/2 listener wrappers into an unboxed `ReleaseGatedBody`, retain `TcpConnectInfo` on plaintext connections for `request.remote_addr()` while scoping `ConnectionPeer` peer metadata to the stream task, and skip `tonic-web` and HTTP/1.1 detection on pure native HTTP/2 listeners while preserving HTTP 415 browser refusals.
+time: 2026-12-23T10:17:00Z
+custom:
+    Bump: patch
+    Upgrade: compatible
+    PR: "1560"

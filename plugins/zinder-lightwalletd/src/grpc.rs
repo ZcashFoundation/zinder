@@ -51,8 +51,9 @@ use zinder_query::{
     MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES, PendingTransaction, QueryError,
     ServedNetworkUpgrades, StorageReadError, SubtreeRoots, TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE,
     TransactionStatus, TransactionsInOrder, TransparentAddressTxIdsInRangeRequest,
-    TransparentAddressUnspentOutputs, TransparentAddressUnspentOutputsRequest, WalletQueryApi,
-    WalletServingQuery, parse_transparent_lock, parse_transparent_lookup, status_from_query_error,
+    TransparentAddressUnspentOutputs, TransparentAddressesUnspentOutputsBatchRequest,
+    WalletQueryApi, WalletServingQuery, parse_transparent_lock, parse_transparent_lookup,
+    status_from_query_error,
 };
 use zinder_runtime::{
     CanonicalWriterStatusClient, Readiness, RepeatedFieldGuard, ResponseCompression, RetryPushback,
@@ -314,6 +315,18 @@ impl<QueryApi> LightwalletdGrpcAdapter<QueryApi> {
     #[must_use]
     pub fn with_block_range_admission_wait(mut self, max_wait: Duration) -> Self {
         self.block_methods = self.block_methods.with_block_range_admission_wait(max_wait);
+        self
+    }
+
+    /// Overrides the detected container memory budget used to size local
+    /// encoded block-range reader permits (`None` selects the unconstrained
+    /// default pool; values in `1..=8 GiB` select the constrained pool).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_local_range_memory_budget(mut self, budget_bytes: Option<u64>) -> Self {
+        self.block_methods = self
+            .block_methods
+            .with_local_range_memory_budget(budget_bytes);
         self
     }
 
@@ -1215,21 +1228,22 @@ where
                 TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE,
             )
         };
-        for (address, lock_hash) in distinct_addresses {
-            let query_request = TransparentAddressUnspentOutputsRequest {
-                lock_hash,
-                start_height: BlockHeight::new(start_height),
-            };
-            let outputs = self
-                .query_api
-                .transparent_address_unspent_outputs_on_demand(
-                    query_request,
+        let (addresses, lock_hashes): (Vec<String>, Vec<TransparentLockHash>) =
+            distinct_addresses.into_iter().unzip();
+        let streams = self
+            .query_api
+            .transparent_addresses_unspent_outputs_on_demand(
+                TransparentAddressesUnspentOutputsBatchRequest {
+                    lock_hashes,
+                    start_height: BlockHeight::new(start_height),
                     first_page_size,
-                    Some(visible_tip_block.chain_epoch.id),
-                )
-                .await
-                .map_err(|error| status_from_query_error(&error))?
-                .with_on_demand_page_limit(page_size_limit);
+                    page_size_limit,
+                },
+                Some(visible_tip_block.chain_epoch.id),
+            )
+            .await
+            .map_err(|error| status_from_query_error(&error))?;
+        for (address, outputs) in addresses.into_iter().zip(streams) {
             merge.add_address(address, outputs);
         }
         merge.read_first_outputs().await?;
@@ -5467,7 +5481,7 @@ mod tests {
 
         async fn transparent_address_unspent_outputs_on_demand(
             &self,
-            request: TransparentAddressUnspentOutputsRequest,
+            request: zinder_query::TransparentAddressUnspentOutputsRequest,
             first_page_size: NonZeroU16,
             at_epoch_id: Option<ChainEpochId>,
         ) -> Result<TransparentAddressUnspentOutputs, QueryError> {
@@ -5477,6 +5491,16 @@ mod tests {
                     first_page_size,
                     at_epoch_id,
                 )
+                .await
+        }
+
+        async fn transparent_addresses_unspent_outputs_on_demand(
+            &self,
+            request: TransparentAddressesUnspentOutputsBatchRequest,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<Vec<TransparentAddressUnspentOutputs>, QueryError> {
+            self.0
+                .transparent_addresses_unspent_outputs_on_demand(request, at_epoch_id)
                 .await
         }
 
@@ -5961,7 +5985,7 @@ mod tests {
 
         async fn transparent_address_unspent_outputs_on_demand(
             &self,
-            request: TransparentAddressUnspentOutputsRequest,
+            request: zinder_query::TransparentAddressUnspentOutputsRequest,
             first_page_size: NonZeroU16,
             at_epoch_id: Option<ChainEpochId>,
         ) -> Result<TransparentAddressUnspentOutputs, QueryError> {
@@ -5971,6 +5995,16 @@ mod tests {
                     first_page_size,
                     at_epoch_id,
                 )
+                .await
+        }
+
+        async fn transparent_addresses_unspent_outputs_on_demand(
+            &self,
+            request: TransparentAddressesUnspentOutputsBatchRequest,
+            at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<Vec<TransparentAddressUnspentOutputs>, QueryError> {
+            self.inner
+                .transparent_addresses_unspent_outputs_on_demand(request, at_epoch_id)
                 .await
         }
 

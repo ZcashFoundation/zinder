@@ -116,3 +116,34 @@ Restart process IDs identify completed CLI invocation supervisors, each of which
 A partial gate remains partial. Preserve failed attempts, source identities, client logs, and the exact missing condition. Do not transfer evidence between engines, scanning variants, application platforms, transports, or server revisions.
 
 For coverage comparisons, `coverage.py` and `scripts/release-wallet-tests.py` use the machine-readable baseline in `coverage-v0.22.0.json` (run `python3 scripts/wallet-clients/coverage.py render` to format a Markdown summary on demand; the earlier v0.22.0 prose snapshot has been retired).
+
+## Partial-range same-store restart
+
+To test Zkool recovery across an interrupted compact-block stream and a Zinder restart on the same stores, run `interrupted-zkool.py` in `partial_range_same_store_restart` mode against a controlled fixture. Keep `reorg-zkool.py` as a separate Regtest rollback control. The pinned Zkool engine disables NU7 and must not be labeled NU8.
+
+```bash
+PYTHONPATH="$python_proto" "$client_venv/bin/python" -B scripts/wallet-clients/interrupted-zkool.py \
+  --case partial_range_same_store_restart \
+  --client "$zkool_target/release/examples/sync_eval" \
+  --client-sha256 "$engine_sha256" \
+  --revision "$release_sha" \
+  --endpoint "http://127.0.0.1:$compat_port" \
+  --fixture "$controlled_fixture_json" \
+  --store-dir "$zinder_store_dir" \
+  --restart-command docker compose -p "$fixture_project" restart zinder-query \
+  --output "$new_output"
+```
+
+## Operator endpoint comparison
+
+To compare two controlled loopback lightwalletd endpoints at a trusted positive-height network anchor and a different common historical target height, run `compare-lightwalletd-endpoints.py`. Because Testnet and Regtest share the BIP70 wire chain name `test`, supply each endpoint's independent fixture network identity and full expected 40-character Zinder build revision. Inspect the structured JSON `outcome` (`match`, `wrong_network`, `conflict`, or `inconclusive`) and `reason` fields rather than inferring agreement from exit status or equal tip heights.
+
+```bash
+"$client_venv/bin/python" -B scripts/wallet-clients/compare-lightwalletd-endpoints.py \
+  --proto-dir "$python_proto" \
+  --endpoint-a "http://127.0.0.1:$port_a" --revision-a "$revision_a" --fixture-network-a zcash-regtest \
+  --endpoint-b "http://127.0.0.1:$port_b" --revision-b "$revision_b" --fixture-network-b zcash-regtest \
+  --expected-network zcash-regtest \
+  --anchor-height "$anchor_height" --anchor-hash "$anchor_hash" \
+  --target-height "$target_height"
+```

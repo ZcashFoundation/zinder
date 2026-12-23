@@ -162,7 +162,7 @@ For [Mainnet](docs/runbooks/testing.md#mainnet), use the live test command with 
 
 Tests that did not opt in via `require_live_for(&[Network::ZcashMainnet])` still skip on mainnet; opt-in is per-test, not per-invocation.
 
-`ZINDER_TEST_*` is stripped from `zinder_runtime::zinder_environment_source` so test-only knobs never leak into production config. There is no `ZINDER_Z3_*` namespace; tests use the production schema directly.
+`ConfigLoader::with_zinder_env` in `zinder-runtime` strips `ZINDER_TEST_*`, so test-only knobs never leak into production config. There is no `ZINDER_Z3_*` namespace; tests use the production schema directly.
 
 Test functions under `tests/live/` use plain `snake_case_describing_behavior` names. Do not include `live`, `regtest`, `testnet`, `mainnet`, or `z3` in the function name; the directory and runtime parameterization handle that.
 
@@ -203,7 +203,7 @@ Practical effects:
 `zinder-proto` compiles from checked-in Rust modules and descriptor sets under
 `crates/zinder-proto/generated/`; package consumers do not need `protoc` or a
 build script. The private `zinder-proto-codegen` tool regenerates those files
-with Buf 1.75.0 and protoc 36.2. Run
+with the Buf and protoc versions pinned in `scripts/regenerate-zinder-proto.sh`. Run
 `PROTOC="$(command -v protoc)" scripts/regenerate-zinder-proto.sh --check` to
 detect drift or replace `--check` with `--write` after an intentional protocol
 change. Only repository maintainers run this tool; it is not part of the

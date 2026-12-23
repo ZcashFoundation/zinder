@@ -43,15 +43,17 @@ use crate::{
     FULL_BLOCK_STREAM_SUB_READ_BLOCKS, FullBlock, FullBlockStream, IndexedTransaction,
     NativeWalletEndpointCapabilities, NetworkUpgradeSchedule, OrderedBroadcaster,
     PostgresLiveMempool, QueryError, ServedNetworkUpgrades, ServedTipSnapshot, ServedTreeStateHex,
-    SettledTipBlock, SpendStatusReadEnd, SubtreeRoots, TransactionStatus, TransparentAddressTxIds,
-    TransparentAddressTxIdsInRangeRequest, TransparentAddressUnspentOutputs,
-    TransparentAddressUnspentOutputsRequest, TransparentOutpointSpendStatuses, TreeState,
-    TreeStateFrontiers, UpstreamNodeCapabilities, VisibleTipBlock, WalletQueryApi,
-    WalletServingPairSlot, WalletServingReadPair,
+    SettledTipBlock, SpendStatusReadEnd, SubtreeRoots, TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE,
+    TransactionStatus, TransparentAddressTxIds, TransparentAddressTxIdsInRangeRequest,
+    TransparentAddressUnspentOutputs, TransparentAddressUnspentOutputsRequest,
+    TransparentAddressesUnspentOutputsBatchRequest, TransparentOutpointSpendStatuses, TreeState,
+    TreeStateFrontiers, UpstreamNodeCapabilities, VisibleTipBlock, WalletProjectionReader,
+    WalletQueryApi, WalletServingPairSlot, WalletServingReadPair,
     broadcast_byte_budget::BroadcastByteBudget,
     compact_range_stream::{self, CompactRangeRead, CompactRangeRequest, RangeBinding},
     node_broadcast::{EndpointVerifications, NodeChainValuePools},
     serving_read,
+    transparent_unspent_output_stream::OnDemandAfterFirstPage,
     tree_state_replay_limit::{
         CachedTreeState, DEFAULT_TREE_STATE_REPLAY_WAIT, ReaderGeneration, ReadyState, ReplayKey,
         ReplayedState, Selection, TreeStateReplayLimit, read_missing_height,
@@ -2405,6 +2407,38 @@ where
         .await
     }
 
+    async fn transparent_addresses_unspent_outputs_on_demand(
+        &self,
+        request: TransparentAddressesUnspentOutputsBatchRequest,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<Vec<TransparentAddressUnspentOutputs>, QueryError> {
+        serving_read::record(
+            "transparent_addresses_unspent_outputs_on_demand",
+            None,
+            async {
+                let pair = self.serving_pair_slot.capture_at(at_epoch_id);
+                let chain_epoch = Self::chain_epoch(&pair, at_epoch_id)?;
+                if request.lock_hashes.is_empty() {
+                    return Ok(Vec::new());
+                }
+                if !pair
+                    .wallet()
+                    .is_some_and(WalletProjectionReader::prefers_batched_unspent_first_pages)
+                {
+                    return Ok(open_unbatched_on_demand_streams(
+                        &self.serving_pair_slot,
+                        &pair,
+                        &request,
+                        chain_epoch,
+                    ));
+                }
+                open_batched_on_demand_streams(&self.serving_pair_slot, pair, request, chain_epoch)
+                    .await
+            },
+        )
+        .await
+    }
+
     async fn transparent_address_tx_ids_in_range(
         &self,
         request: TransparentAddressTxIdsInRangeRequest,
@@ -3077,6 +3111,116 @@ impl ServedState {
             }
         }
     }
+}
+
+const ADDRESS_UTXO_FIRST_PAGE_BATCH_SIZE: usize = 256;
+const ADDRESS_UTXO_FIRST_PAGE_BATCH_CONCURRENCY: usize = 4;
+
+fn open_unbatched_on_demand_streams(
+    slot: &WalletServingPairSlot,
+    pair: &Arc<WalletServingReadPair>,
+    request: &TransparentAddressesUnspentOutputsBatchRequest,
+    chain_epoch: ChainEpoch,
+) -> Vec<TransparentAddressUnspentOutputs> {
+    request
+        .lock_hashes
+        .iter()
+        .map(|&lock_hash| {
+            TransparentAddressUnspentOutputs::spawn_on_demand(
+                slot.clone(),
+                Arc::clone(pair),
+                &TransparentAddressUnspentOutputsRequest {
+                    lock_hash,
+                    start_height: request.start_height,
+                },
+                chain_epoch,
+                request.first_page_size,
+            )
+            .with_on_demand_page_limit(request.page_size_limit)
+        })
+        .collect()
+}
+
+async fn open_batched_on_demand_streams(
+    slot: &WalletServingPairSlot,
+    pair: Arc<WalletServingReadPair>,
+    request: TransparentAddressesUnspentOutputsBatchRequest,
+    chain_epoch: ChainEpoch,
+) -> Result<Vec<TransparentAddressUnspentOutputs>, QueryError> {
+    let page_size_limit = request
+        .page_size_limit
+        .min(TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE);
+    let first_page_size = request.first_page_size.min(page_size_limit);
+    let next_page_size = first_page_size
+        .saturating_mul(NonZeroU16::MIN.saturating_add(1))
+        .min(page_size_limit);
+    let start_height = request.start_height;
+    let total_addresses = request.lock_hashes.len();
+    let chunk_reads: Vec<_> = request
+        .lock_hashes
+        .chunks(ADDRESS_UTXO_FIRST_PAGE_BATCH_SIZE)
+        .map(|chunk| {
+            let chunk_locks = chunk.to_vec();
+            let slot = slot.clone();
+            let pair = Arc::clone(&pair);
+            async move {
+                let locks_for_read = chunk_locks.clone();
+                let (read_pair, pages) = serving_read::read_pair(
+                    &slot,
+                    pair,
+                    Some(chain_epoch.id),
+                    move |read_pair| async move {
+                        let pages = read_pair
+                            .wallet_for(
+                                capabilities::WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V1,
+                            )?
+                            .addresses_unspent_outputs_first_pages_from_height(
+                                locks_for_read,
+                                start_height,
+                                first_page_size,
+                            )
+                            .await
+                            .map_err(QueryError::wallet_read)?;
+                        Ok((read_pair, pages))
+                    },
+                )
+                .await?;
+                Ok::<_, QueryError>((read_pair, chunk_locks, pages))
+            }
+        })
+        .collect();
+    let mut buffered = std::pin::pin!(futures_util::StreamExt::buffered(
+        futures_util::stream::iter(chunk_reads),
+        ADDRESS_UTXO_FIRST_PAGE_BATCH_CONCURRENCY,
+    ));
+    let mut streams = Vec::with_capacity(total_addresses);
+    while let Some(chunk_outcome) = futures_util::StreamExt::next(&mut buffered).await {
+        let (read_pair, chunk_locks, pages) = chunk_outcome?;
+        for (lock_hash, page) in chunk_locks.into_iter().zip(pages) {
+            if page.next_page_after.is_none() {
+                streams.push(TransparentAddressUnspentOutputs::preloaded_finished(
+                    chain_epoch,
+                    page.outputs,
+                ));
+            } else {
+                streams.push(TransparentAddressUnspentOutputs::spawn_on_demand_after(
+                    slot.clone(),
+                    Arc::clone(&read_pair),
+                    OnDemandAfterFirstPage {
+                        request: TransparentAddressUnspentOutputsRequest {
+                            lock_hash,
+                            start_height,
+                        },
+                        chain_epoch,
+                        first_page: page,
+                        next_page_size,
+                        page_size_limit,
+                    },
+                ));
+            }
+        }
+    }
+    Ok(streams)
 }
 
 pub(crate) fn tree_state_response(

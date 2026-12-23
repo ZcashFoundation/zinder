@@ -409,7 +409,7 @@ Each setting has an environment variable and a TOML field. The usage column show
 | `ZINDER_QUERY__CORS_ORIGINS`<br>`query.cors_origins` | Browser origins granted CORS access to gRPC-Web on the native query listener. Use comma-separated HTTP or HTTPS origins in the environment, or an array in TOML, or `*` alone for every origin. Omit or set to `"none"` (or `[]` in TOML) to grant no origin (the default); empty environment values are rejected. See [Browser access](#browser-access).<br><small>Optional · zinder-query</small> |
 | `ZINDER_QUERY__RESPONSE_COMPRESSION`<br>`query.response_compression` | Response encodings the native query listener may send to clients that accept them: `zstd`, `gzip`, or both. Use a comma-separated list in the environment, or an array in TOML. Omit or set to `"none"` (or `[]` in TOML) to send every response uncompressed (the default); empty environment values are rejected. Compression costs server CPU on every response. See [Response compression](#response-compression).<br><small>Optional · zinder-query</small> |
 | `ZINDER_QUERY__PUBLIC_STATUS`<br>`query.public_status` | Whether the native query listener also answers `GET /status` with the same JSON as the operational endpoint, over HTTP/1.1 and HTTP/2, for a platform that exposes one port. No other operational route becomes public. Defaults to false. See [Public status and reflection](#public-status-and-reflection).<br><small>Optional · zinder-query</small> |
-| `ZINDER_QUERY__GRPC_REFLECTION`<br>`query.grpc_reflection` | Whether the native query listener serves gRPC reflection v1. Defaults to `true`; set `false` to stop clients from discovering the schema through the listener. See [Public status and reflection](#public-status-and-reflection).<br><small>Optional · zinder-query</small> |
+| `ZINDER_QUERY__GRPC_REFLECTION`<br>`query.grpc_reflection` | Whether the native query listener serves gRPC reflection v1 and v1alpha. Defaults to `true`; set `false` to stop clients from discovering the schema through the listener. See [Public status and reflection](#public-status-and-reflection).<br><small>Optional · zinder-query</small> |
 | `ZINDER_QUERY__REORG_WINDOW_BLOCKS`<br>`query.reorg_window_blocks` | The native query reader requires a positive reorg window that exactly matches the canonical store on both RocksDB and PostgreSQL. `ServerInfo` reports the admitted window. The default is 1000. With the `light-wallet` profile, `zinder serve` inherits `lightwalletd.reorg_window_blocks` when you omit the query setting. A standalone `zinder run query` uses its own setting.<br><small>Optional · zinder-query</small> |
 | `ZINDER_QUERY__PAIR_CONVERGENCE_ATTEMPTS`<br>`query.pair_convergence_attempts` | Maximum bounded attempts to converge and admit native query's canonical and wallet secondary pair. Must be in 1..=64; defaults to 12.<br><small>Optional · zinder-query</small> |
 | `ZINDER_QUERY__EPOCH_PIN_RETENTION_SECONDS`<br>`query.epoch_pin_retention_seconds` | Seconds an exposed epoch can still answer pins after replacement. Must be in 60..=300. Defaults to 60. A longer window can delay publication when all four serving generation slots are occupied.<br><small>Optional · zinder-query</small> |
@@ -629,9 +629,34 @@ Each setting has an environment variable and a TOML field. The usage column show
 
 </div>
 
+### Block-range stream concurrency and local read fairness
+
+The shipped default of `lightwalletd.max_concurrent_block_range_streams = 100` protects memory-constrained deployments. On trusted high-concurrency endpoints or aggregators (for example when serving 256 concurrent streams), raise this setting (such as to 256 or higher, up to 2560) when memory allows and slot wait or refusal metrics rise. On local storage, resident streams pull-read up to 256 KiB inline and yield every 32 KiB emitted instead of eager 1 MiB producer buffering, and containers with 8 GiB or less memory automatically tighten concurrent local cold blocking reads from 40 to 16 (6 sparse, 4 dense, and 6 shared) to curb disk thrashing.
+
 ### Tree-state coverage by engine
 
 [Tree-state densification](../architecture/chain-ingestion.md#tree-state-densification) applies to RocksDB. On PostgreSQL, leave the section unset or set `enabled = false`. The PostgreSQL `light-wallet` preset writes a checkpoint at every height during construction.
+
+### Canonical RocksDB live-follow defaults
+
+During fresh construction, the canonical writer uses construction defaults (`512 MiB` block cache, `256 MiB` WAL, `16 MiB` write buffer, and `256 MiB` memtable budget). Once a store is ready for steady-state live following (either reopened at startup or reopened after fresh construction completes while holding the build lock), `zinder-ingest` applies leaner live-follow defaults:
+
+| Field | Construction default | Live-follow default |
+| --- | --- | --- |
+| `storage.canonical.rocksdb.block_cache_bytes` | 536870912 (512 MiB) | 67108864 (64 MiB) |
+| `storage.canonical.rocksdb.max_wal_bytes` | 268435456 (256 MiB) | 67108864 (64 MiB) |
+| `storage.canonical.rocksdb.write_buffer_bytes` | 16777216 (16 MiB) | 8388608 (8 MiB) |
+| `storage.canonical.rocksdb.memtable_budget_bytes` | 268435456 (256 MiB) | 33554432 (32 MiB) |
+
+Any of these four fields set explicitly via TOML or environment variables takes precedence over the live-follow default and is kept unchanged. Unset fields are capped at `min(base, live_follow_default)`, so smaller budgets are never raised.
+
+### Disabling the standalone native query listener
+
+In `zinder serve` (and `zinder serve --readers-only`), setting `query.listen_addr = "none"` (case-insensitive) omits the standalone `zinder-query` role when clients only need the compatibility endpoint:
+
+- On RocksDB, the `wallet` preset omits `query` and still runs `lightwalletd` (and `ingest` and `projector` unless `--readers-only` is set). The `light-wallet` preset already omits `query`.
+- On PostgreSQL, the `light-wallet` and `wallet` presets in `serve` mode omit `query` and run `lightwalletd`.
+- In `serve` mode, the `explorer` preset refuses `query.listen_addr = "none"` because Explorer and Cipherscan require the native wallet query listener.
 
 ### PostgreSQL statement timeout
 
@@ -709,7 +734,9 @@ For example, set `query.public_status = true` to let clients check the native AP
 
 The status route also works with `grpc_web = false`. Other HTTP/1.1 requests then receive HTTP 415.
 
-Native queries support reflection v1. Lightwalletd supports v1 and v1alpha. Setting `lightwalletd.grpc_reflection = false` makes reflection requests to that listener return `UNIMPLEMENTED`. Clients with [compiled bindings](generating-bindings.md) can still call the API.
+Tools can use gRPC reflection v1 or v1alpha. Reflection also lets `grpcurl` show the [error reason](error-vocabulary.md) as text when a failed call includes one.
+
+To turn reflection off, set `query.grpc_reflection = false` or `lightwalletd.grpc_reflection = false`. Reflection requests to that listener then return `UNIMPLEMENTED`. Clients with [compiled bindings](generating-bindings.md) can still call the API.
 
 ### Response compression
 

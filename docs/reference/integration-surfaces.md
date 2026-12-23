@@ -63,16 +63,119 @@ WebZjs requests binary gRPC-Web by default. If your SDK supports binary server s
 
 Use `ChainIndex` for blocks, events, mempool queries, and broadcasts. Use `WalletIndex` for transparent address history and to find out which transaction spent an output. The `wallet` preset serves both APIs on either storage engine. [Use RocksDB for production `WalletIndex` traffic](../features.md#deployment-profiles). On PostgreSQL, `light-wallet` serves only `ChainIndex` on the native port.
 
-[Check the Testnet server](public-endpoints.md#check-the-native-api), then request the first ten blocks after genesis.
+The examples below use public Testnet, [`grpcurl`](https://github.com/fullstorydev/grpcurl#installation), and `jq`. To read the last ten blocks from a local Mainnet server with default settings, replace `testnet.wallet.zfnd.org:443` with `127.0.0.1:9102` and add `-plaintext` before `-d`. The sample address works only on Testnet. If your server has [gRPC reflection](configuration.md#public-status-and-reflection) turned off, give `grpcurl` the [protocol files](generating-bindings.md).
+
+### Read the last ten blocks
+
+Read the latest block’s height and hash, and save them to `tip.json`.
 
 ```bash
-grpcurl -d '{"start_height": 1, "end_height": 10}' testnet.wallet.zfnd.org:443 \
-  zinder.v1.chain.ChainIndex/CompactBlocksInRange
+grpcurl -d '{}' testnet.wallet.zfnd.org:443 \
+  zinder.v1.chain.ChainIndex/VisibleTipBlock |
+  jq '.chainView.chainEpoch.visibleTip' | tee tip.json
 ```
 
-The first message is a header that identifies the snapshot. The next ten messages each contain one block, from height 1 through 10. A successful stream ends with gRPC status `OK`.
+Then read the ten blocks that end there. Sending the saved block as `at_visible_tip` keeps the reply on the same chain, even if a fork happens in between.
 
-To use a local Mainnet server with default settings, replace the host with `127.0.0.1:9102` and add `-plaintext` before `-d`. If the operator disables [gRPC reflection](configuration.md#public-status-and-reflection), supply the [protocol files](generating-bindings.md) yourself.
+```bash
+jq '{start_height: (.height - 9), end_height: .height, at_visible_tip: .}' tip.json |
+  grpcurl -d @ testnet.wallet.zfnd.org:443 \
+    zinder.v1.chain.ChainIndex/CompactBlocksInRange |
+  jq -c '.item // empty | {height, blockHash}'
+```
+
+You get ten lines. The last one matches `tip.json`. If the server answers `visible-tip pin is unavailable`, it no longer keeps that view of the chain. Run both commands again.
+
+### Look up a transparent address
+
+Find the payments an address received, including payments that were spent later. The server learns which address you ask about.
+
+List the transactions that involve the address, oldest first. This example stops at block 4,773,502, and a reply holds up to 1,000 transactions.
+
+```bash
+grpcurl -d '{"address": {"address": "t2CjBjd9K4grZfCzBusLyjsvPs1pGgSVvNp"},
+    "start_height": 1, "end_height": 4773502}' \
+  testnet.wallet.zfnd.org:443 \
+  zinder.v1.wallet.WalletIndex/TransparentAddressTxIdsInRange |
+  jq '.item // empty'
+```
+
+You get three transactions. The last one is:
+
+```json
+{
+  "transactionId": "e43aa9ee698b97d044bd6e551caff7d8a36c57b1223810499741031009847fd2",
+  "blockHeight": 4773502,
+  "txIndexInBlock": 1,
+  "blockHash": "000005110d0ced13525e23ca1939a1f74b5e35b391b443ab93ed075afc2b1d16"
+}
+```
+
+The history doesn’t show amounts, or whether a transaction paid the address or spent from it. Read the block to find out, and pick the transaction at `txIndexInBlock`.
+
+```bash
+grpcurl -emit-defaults -d '{"height": 4773502}' testnet.wallet.zfnd.org:443 \
+  zinder.v1.chain.ChainIndex/CompactBlock |
+  jq '.compactBlock.transactions[] | select(.index == "1") | .data.transparentOutputs'
+```
+
+You see two outputs. The first has this address’s script, `qRRDxxQaYN+W0FjspSh+jsniCa+q2oc=`. It paid the address 5,227,500 zatoshis (0.052275 TAZ). The second paid another address.
+
+Now list the outputs that the address hasn’t spent. Newly mined coins can appear here before they can be spent.
+
+```bash
+grpcurl -emit-defaults -d '{"address": {"address": "t2CjBjd9K4grZfCzBusLyjsvPs1pGgSVvNp"}}' \
+  testnet.wallet.zfnd.org:443 \
+  zinder.v1.wallet.WalletIndex/TransparentAddressUnspentOutputs |
+  jq -c '.item // empty | {outpoint, valueZat, blockHeight}'
+```
+
+At block 4776350, this printed nothing because the address had already spent that payment. **An empty list doesn’t mean the address was never paid.**
+
+- **Zero values.** `grpcurl` hides fields that are zero, such as the first output’s index. Add `-emit-defaults` to show them.
+- **Post-quantum addresses.** Look in `postQuantumOutputs` instead. Their output indexes continue after the last entry in `transparentOutputs`.
+- **Long histories.** If the last transaction in a reply has a `cursor`, send it as `from_cursor` to [read the next page](../architecture/wallet-data-plane.md#transaction-history).
+
+### Record every deposit
+
+Credit each payment to a transparent address once, after it has the confirmations you require. This works by reading only blocks that already have those confirmations, so an ordinary fork never undoes a credit.
+
+**Don’t look for deposits in the unspent list.** A deposit leaves that list as soon as it’s spent.
+
+Choose your confirmations, and a starting block from before the address was first used, at height 1 or later. Keep a list of scanned blocks in your database, and add that block’s height and hash. Then repeat these steps, for example once a minute. Run only one pass at a time for each address, and send its calls to one server if you can.
+
+1. **Choose where to stop.** Call `VisibleTipBlock` for the latest height. With 10 confirmations and a latest height of 1,000, stop at block 991. If you’ve already scanned that block, wait.
+2. **Read the address history.** [Ask for every transaction](#look-up-a-transparent-address) from the block after your last one through the stopping block. Read every page, and remove the `jq` filter so you can see each reply’s `header`. If its `visibleTip` is lower than the latest height from step 1 (1,000 in the example), that server is behind, so start this pass again.
+3. **Check for a deep fork.** Call `BlockIdBySelector` with the height of your last scanned block, then with the height of the stopping block. In both calls, set `at_visible_tip` to the `visibleTip` from the header. The first hash must match the one you saved. Keep the second for step 5.
+4. **Read the amounts.** Call `CompactBlock` for each block in the history. If a `blockHash` differs from the one in the history, start this pass again. Otherwise, find the outputs that pay your address.
+5. **Save everything together.** In one database transaction, credit the deposits, save each one’s block height, and add the stopping block’s height and hash to your list. Identify a deposit by its transaction ID and output index, and make that pair unique so you can’t credit it twice.
+
+If a call fails, start the pass again. You save nothing until step 5, so you won’t miss a deposit or count one twice. If it keeps failing, [look up the error](error-vocabulary.md#retry-dispositions). For a long history, scan a smaller range of blocks in each pass.
+
+**If the first hash in step 3 doesn’t match, stop crediting.** A fork has replaced blocks that you already scanned. Go back through your list, repeating that check, until a hash matches. Then, in one database transaction, reverse the credits after that block, and remove those deposits and the later blocks from your list. Start again from step 1.
+
+### Watch an address
+
+Get a message when something happens to a transparent address, for example to show a payment before it has enough confirmations. These events don’t include amounts, and a fork can undo them. To credit customers, [record every deposit](#record-every-deposit) instead.
+
+The server learns which address you watch. First, save your starting point.
+
+```bash
+grpcurl -d '{}' testnet.wallet.zfnd.org:443 \
+  zinder.v1.chain.ChainIndex/ChainEventsResumePoint |
+  jq '{throughBlock, resumeCursor}' | tee position.json
+```
+
+`throughBlock` is the latest block. `resumeCursor` marks that place in the chain. Send it back to receive the events that follow.
+
+```bash
+jq '{start: {after_cursor: .resumeCursor},
+    addresses: [{address: "t2CjBjd9K4grZfCzBusLyjsvPs1pGgSVvNp"}]}' position.json |
+  grpcurl -d @ testnet.wallet.zfnd.org:443 \
+    zinder.v1.wallet.WalletIndex/TransparentAddressChainEvents
+```
+
+The command prints nothing until something happens. `chainCommitted` means that new blocks include a transaction for the address. `chainReorged` means that a fork replaced blocks. Press Ctrl+C to stop. To save your place and resume later, [read how cursors work](../architecture/chain-events.md#resume-with-a-cursor).
 
 ## Rust applications
 
@@ -87,11 +190,9 @@ Read the chain tip on public Testnet with Rust 1.100 or later.
    ```bash
    cargo new zinder-quickstart
    cd zinder-quickstart
-   cargo add zinder-client@1.0.0-beta.0
+   cargo add zinder-client
    cargo add tokio --features macros,rt-multi-thread
    ```
-
-   Keep the version in the command. Without it, Cargo skips pre-releases and installs 0.44.0, which can't connect to the public servers.
 
 2. Replace `src/main.rs` with this program.
 
@@ -152,13 +253,104 @@ Read the chain tip on public Testnet with Rust 1.100 or later.
 
 ### Endpoint and network
 
-For your own `wallet` server on the [Testnet Compose ports](../runbooks/deploying.md#processes-and-canonical-ports), run `cargo run -- http://127.0.0.1:19102 testnet`.
+To use your own Testnet server from the [Testnet Compose profile](../runbooks/deploying.md#processes-and-canonical-ports), run the quickstart with `cargo run -- http://127.0.0.1:19102 testnet`. Without Compose, the default port is `9102`.
 
 The client checks the network before reading chain data. For example, passing `mainnet` with the public Testnet address gives this error.
 
 ```text
 Error: NetworkMismatch { expected: ZcashMainnet, actual: "zcash-testnet" }
 ```
+
+### Read an address in Rust
+
+Find the payments that a public Testnet address received up to block 4,773,502, including payments that were spent later. The program reads one page of the [address history](#look-up-a-transparent-address), up to 1,000 transactions, then reads the amounts from the blocks. The server learns which address you look up.
+
+1. Create a project with Rust 1.100 or later.
+
+   ```bash
+   cargo new zinder-address
+   cd zinder-address
+   cargo add zinder-client tokio-stream
+   cargo add tokio --features macros,rt-multi-thread
+   ```
+
+2. Replace `src/main.rs` with this program.
+
+   ```rust
+   use std::error::Error;
+
+   use tokio_stream::StreamExt as _;
+   use zinder_client::{
+       BlockHeight, ChainIndex, Network, RemoteChainIndex, RemoteOpenOptions,
+       TransparentAddressTxIdsQuery, TransparentLockHash,
+   };
+
+   const ADDRESS: &str = "t2CjBjd9K4grZfCzBusLyjsvPs1pGgSVvNp";
+
+   #[tokio::main]
+   async fn main() -> Result<(), Box<dyn Error>> {
+       let network = Network::ZcashTestnet;
+       let index = RemoteChainIndex::connect(RemoteOpenOptions {
+           endpoint: "https://testnet.wallet.zfnd.org".to_owned(),
+           network,
+       })?;
+       let lock_hash = TransparentLockHash::of_address(ADDRESS, network)?;
+
+       // Every read uses this snapshot, even with `at_epoch: None`.
+       let snapshot = index.snapshot().await?;
+       let mut history = snapshot
+           .transparent_address_tx_ids_in_range(TransparentAddressTxIdsQuery {
+               lock_hash,
+               start_height: BlockHeight::new(1),
+               end_height: BlockHeight::new(4_773_502),
+               max_entries: None,
+               from_cursor: None,
+               at_epoch: None,
+           })
+           .await?;
+
+       while let Some(entry) = history.next().await {
+           let entry = entry?.artifact;
+           // Block explorers show transaction IDs in the reverse of the stored byte order.
+           let transaction_id: String = entry
+               .transaction_id
+               .as_bytes()
+               .iter()
+               .rev()
+               .map(|byte| format!("{byte:02x}"))
+               .collect();
+
+           let block = snapshot.compact_block_at(entry.block_height).await?;
+           let transaction = block
+               .transactions()
+               .iter()
+               .find(|transaction| transaction.transaction_id == entry.transaction_id)
+               .ok_or("the block does not contain the transaction")?;
+
+           for (output_index, output) in transaction.data.transparent_outputs.iter().enumerate() {
+               if TransparentLockHash::of_script_pub_key(&output.script_pub_key) == lock_hash {
+                   println!(
+                       "{} zatoshis in block {}, output {transaction_id}:{output_index}",
+                       output.value_zat,
+                       entry.block_height.value()
+                   );
+               }
+           }
+       }
+       Ok(())
+   }
+   ```
+
+3. Run it with `cargo run`. It prints two payments.
+
+   ```text
+   5227500 zatoshis in block 4773463, output 7c263d32436702a7715e7996335ce797124500cf856efac6f1e5a1db8206014f:0
+   5227500 zatoshis in block 4773502, output e43aa9ee698b97d044bd6e551caff7d8a36c57b1223810499741031009847fd2:0
+   ```
+
+To read the next page, pass the `cursor` of the last entry as `from_cursor`. The program drops it when it takes `artifact`, so save it first.
+
+To credit deposits, follow [Record every deposit](#record-every-deposit) and take one `index.snapshot()` for each pass. Every read from a snapshot comes from the same chain, so you don’t need to check headers. Use `block_id_by_selector` on that snapshot for step 3.
 
 ### TLS
 
@@ -255,7 +447,7 @@ fn next_step(error: &IndexerError) -> &'static str {
         RetryPolicy::RetryWithBackoff => "wait, then retry the read",
         RetryPolicy::RefreshChainEpoch => "take a new snapshot and restart the operation",
         RetryPolicy::RefreshMempoolSnapshot => "read a new mempool snapshot, then resubscribe",
-        RetryPolicy::RestartFromEarliestRetained => "rebuild from the earliest retained event",
+        RetryPolicy::RestartFromEarliestRetained => "rebuild from a new resume point",
         RetryPolicy::Resnapshot => "rebuild followed state from a fresh snapshot",
         RetryPolicy::OperatorActionRequired | RetryPolicy::ClientError => "stop and report",
         _ => "report an unrecognized policy",

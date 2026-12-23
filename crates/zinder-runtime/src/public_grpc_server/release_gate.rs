@@ -50,7 +50,8 @@
 //! window, so the gate sends no probe there.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    future::Future,
     mem,
     pin::Pin,
     sync::{
@@ -58,20 +59,389 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll, ready},
+    time::Duration,
 };
 
-use bytes::Bytes;
+use bytes::{Buf as _, Bytes};
 use futures_util::task::AtomicWaker;
-use http_body::{Body as _, Frame, SizeHint};
-use tonic::{Status, body::Body};
+use http_body::{Frame, SizeHint};
+use parking_lot::Mutex;
+use tokio::time::{Instant, Sleep};
+use tonic::Status;
+#[cfg(test)]
+use tonic::body::Body;
+use zinder_proto::compat::lightwalletd::BoundedChunkRetention;
 
-use super::{stream_reset::TransportReset, wallet_rpc_metrics::RpcCompletion};
+use super::{
+    call_termination::CallBody,
+    message_boundaries::MessageBoundaries,
+    range_admission::RangePermit,
+    send_stall::{Pieces, RESPONSE_PIECE_BYTES},
+    stream_reset::TransportReset,
+    wallet_rpc_metrics::{ObservedRpc, RpcCompletion},
+};
+
+/// Default per-connection budget of ended-stream DATA bytes that may be
+/// released together with `TRAILERS` without waiting for a [`Departure`] probe.
+pub(super) const DEFAULT_ENDED_STREAM_BUDGET_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BudgetEpoch {
+    Zero,
+    One,
+}
+
+impl BudgetEpoch {
+    const fn other(self) -> Self {
+        match self {
+            Self::Zero => Self::One,
+            Self::One => Self::Zero,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct EpochSlot {
+    bytes: usize,
+    started_at: Option<Instant>,
+}
+
+#[derive(Debug)]
+struct BudgetState {
+    zero: EpochSlot,
+    one: EpochSlot,
+    active: BudgetEpoch,
+}
+
+impl Default for BudgetState {
+    fn default() -> Self {
+        Self {
+            zero: EpochSlot::default(),
+            one: EpochSlot::default(),
+            active: BudgetEpoch::Zero,
+        }
+    }
+}
+
+impl BudgetState {
+    const fn slot(&self, epoch: BudgetEpoch) -> &EpochSlot {
+        match epoch {
+            BudgetEpoch::Zero => &self.zero,
+            BudgetEpoch::One => &self.one,
+        }
+    }
+
+    const fn slot_mut(&mut self, epoch: BudgetEpoch) -> &mut EpochSlot {
+        match epoch {
+            BudgetEpoch::Zero => &mut self.zero,
+            BudgetEpoch::One => &mut self.one,
+        }
+    }
+}
+
+/// Tracks un-encoded ended-stream bytes for one HTTP/2 connection.
+///
+/// Two epoch counters, each recording the [`Instant`] of its oldest
+/// outstanding reservation, and an active epoch selector are guarded by a
+/// per-connection mutex. Sealing one epoch while healthy streams continue
+/// reserving into the other lets [`EndedStreamStallWatch`] bound every
+/// reservation from when its own epoch first became non-empty without
+/// sibling-stream starvation.
+#[derive(Debug)]
+pub(super) struct EndedStreamBudget {
+    limit: usize,
+    state: Mutex<BudgetState>,
+}
+
+impl Default for EndedStreamBudget {
+    fn default() -> Self {
+        Self::new(DEFAULT_ENDED_STREAM_BUDGET_BYTES)
+    }
+}
+
+impl EndedStreamBudget {
+    pub(super) fn new(limit_bytes: usize) -> Self {
+        Self {
+            limit: limit_bytes,
+            state: Mutex::new(BudgetState::default()),
+        }
+    }
+
+    fn try_reserve(self: &Arc<Self>, len: usize) -> Option<BudgetReservation> {
+        if self.limit == 0 || len == 0 || len > self.limit {
+            return None;
+        }
+        let epoch = {
+            let mut state = self.state.lock();
+            let total = state.zero.bytes.checked_add(state.one.bytes)?;
+            if total.checked_add(len)? > self.limit {
+                return None;
+            }
+            let epoch = state.active;
+            let slot = state.slot_mut(epoch);
+            if slot.bytes == 0 {
+                slot.started_at = Some(Instant::now());
+            }
+            slot.bytes += len;
+            drop(state);
+            epoch
+        };
+        Some(BudgetReservation {
+            budget: Arc::clone(self),
+            len,
+            epoch,
+        })
+    }
+
+    fn epoch_bytes(&self, epoch: BudgetEpoch) -> usize {
+        self.state.lock().slot(epoch).bytes
+    }
+
+    fn seal_non_empty_epoch(&self) -> Option<(BudgetEpoch, Instant)> {
+        let mut state = self.state.lock();
+        let active = state.active;
+        let other = active.other();
+        let epoch = if state.slot(other).bytes > 0 {
+            other
+        } else if state.slot(active).bytes > 0 {
+            state.active = other;
+            active
+        } else {
+            return None;
+        };
+        let since = state.slot(epoch).started_at.unwrap_or_else(Instant::now);
+        drop(state);
+        Some((epoch, since))
+    }
+
+    #[cfg(test)]
+    pub(super) fn in_flight_bytes(&self) -> usize {
+        let state = self.state.lock();
+        state.zero.bytes.saturating_add(state.one.bytes)
+    }
+}
+
+struct BudgetReservation {
+    budget: Arc<EndedStreamBudget>,
+    len: usize,
+    epoch: BudgetEpoch,
+}
+
+impl Drop for BudgetReservation {
+    fn drop(&mut self) {
+        let mut state = self.budget.state.lock();
+        let slot = state.slot_mut(self.epoch);
+        slot.bytes = slot.bytes.saturating_sub(self.len);
+        if slot.bytes == 0 {
+            slot.started_at = None;
+        }
+        drop(state);
+    }
+}
+
+/// Connection-level stall watch for budgeted ended-stream bytes.
+///
+/// While no bytes are reserved, no timer is armed and no clock is read. Once
+/// an epoch is sealed with non-zero bytes, it must drain to zero within
+/// `timeout` of its oldest outstanding reservation or the connection is closed.
+pub(super) struct EndedStreamStallWatch {
+    timeout: Duration,
+    draining: Option<(BudgetEpoch, Instant)>,
+    timer: Option<Pin<Box<Sleep>>>,
+}
+
+impl EndedStreamStallWatch {
+    pub(super) const fn new(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            draining: None,
+            timer: None,
+        }
+    }
+
+    pub(super) fn poll_stalled(
+        &mut self,
+        budget: &EndedStreamBudget,
+        cx: &mut Context<'_>,
+    ) -> bool {
+        if budget.limit == 0 {
+            return false;
+        }
+        loop {
+            let Some((epoch, since)) = self.draining else {
+                let Some(sealed) = budget.seal_non_empty_epoch() else {
+                    return false;
+                };
+                self.draining = Some(sealed);
+                continue;
+            };
+            if budget.epoch_bytes(epoch) == 0 {
+                self.draining = None;
+                continue;
+            }
+            let due = since + self.timeout;
+            let timer = self
+                .timer
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(due)));
+            if timer.deadline() != due {
+                timer.as_mut().reset(due);
+            }
+            while timer.as_mut().poll(cx).is_ready() {
+                if timer.deadline() >= due {
+                    if budget.epoch_bytes(epoch) == 0 {
+                        self.draining = None;
+                        break;
+                    }
+                    return true;
+                }
+                timer.as_mut().reset(due);
+            }
+            if self.draining.is_some() {
+                return false;
+            }
+        }
+    }
+}
+
+/// Drops a deferred call body if the enclosing poll exits before
+/// [`ReleaseGate::apply_with`] takes ownership of it.
+pub(super) struct DeferredCallBody {
+    call: Option<Arc<dyn CallBody>>,
+}
+
+impl DeferredCallBody {
+    fn new(call: Arc<dyn CallBody>) -> Self {
+        Self { call: Some(call) }
+    }
+
+    fn take(&mut self) -> Option<Arc<dyn CallBody>> {
+        self.call.take()
+    }
+}
+
+impl Drop for DeferredCallBody {
+    fn drop(&mut self) {
+        if let Some(call) = self.call.take() {
+            call.release();
+        }
+    }
+}
+
+/// Per-poll handoff slot shared between listener layers and
+/// [`ReleaseGatedBody`] so native HTTP/2 responses fold chunking, call
+/// termination, and wallet RPC observation without boxing intermediate bodies.
+#[derive(Default)]
+struct DeferredResponse {
+    call: Option<DeferredCallBody>,
+    observer: Option<ObservedRpc>,
+    chunk_in_gate: bool,
+    native_http2_grpc: bool,
+}
 
 tokio::task_local! {
     /// Present while the gate is looking ahead past a DATA frame; records
     /// whether an inner [`super::call_termination`] body held terminal trailers
     /// (or a shutdown termination) instead of returning them during look-ahead.
     static LOOKING_AHEAD: Cell<bool>;
+    /// Present only during a listener stream task's response poll so
+    /// [`super::call_termination`], [`super::send_stall`], and
+    /// [`super::wallet_rpc_metrics`] can hand state directly to
+    /// [`ReleaseGatedBody`] without allocating intermediate `Body::new` boxes
+    /// or `http::Extensions`.
+    static DEFERRED_RESPONSE: RefCell<DeferredResponse>;
+}
+
+/// Output captured from one [`scope_deferred_response`] poll.
+pub(super) struct DeferredHandoff {
+    pub(super) call: Option<Arc<dyn CallBody>>,
+    pub(super) observer: Option<ObservedRpc>,
+    pub(super) chunk_in_gate: bool,
+}
+
+/// Runs `poll` with the deferred handoff slot active and returns any call,
+/// observer, or chunking flag captured during that poll.
+pub(super) fn scope_deferred_response<T>(
+    native_http2_grpc: bool,
+    poll: impl FnOnce() -> T,
+) -> (T, DeferredHandoff) {
+    let initial = DeferredResponse {
+        native_http2_grpc,
+        ..DeferredResponse::default()
+    };
+    DEFERRED_RESPONSE.sync_scope(RefCell::new(initial), || {
+        let outcome = poll();
+        let handoff = DEFERRED_RESPONSE.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            DeferredHandoff {
+                call: guard.call.as_mut().and_then(DeferredCallBody::take),
+                observer: guard.observer.take(),
+                chunk_in_gate: guard.chunk_in_gate,
+            }
+        });
+        (outcome, handoff)
+    })
+}
+
+/// Reports whether the current poll runs inside a listener task serving an
+/// untranslated native HTTP/2 gRPC request, so chunking, call termination, and
+/// observation can fold directly into [`ReleaseGatedBody`].
+pub(super) fn can_defer_native_http2() -> bool {
+    DEFERRED_RESPONSE
+        .try_with(|slot| slot.borrow().native_http2_grpc)
+        .unwrap_or(false)
+}
+
+/// Marks that [`super::send_stall`] skipped `ChunkedBody` for the current
+/// native HTTP/2 response so [`ReleaseGatedBody`] chunks pieces inline.
+pub(super) fn mark_defer_chunking() {
+    let _ = DEFERRED_RESPONSE.try_with(|slot| {
+        slot.borrow_mut().chunk_in_gate = true;
+    });
+}
+
+/// Hands `call` to the enclosing [`ReleaseGatedBody`] without allocating a
+/// `TerminableBody` wrapper. Returns `false` when no handoff slot is active.
+pub(super) fn try_defer_call_body(call: Arc<dyn CallBody>) -> bool {
+    let mut call = Some(call);
+    DEFERRED_RESPONSE
+        .try_with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if guard.call.is_none()
+                && let Some(handle) = call.take()
+            {
+                guard.call = Some(DeferredCallBody::new(handle));
+                return true;
+            }
+            false
+        })
+        .unwrap_or(false)
+}
+
+/// Reports whether a deferred call body is waiting for [`ReleaseGatedBody`]
+/// and whether its underlying stream has already ended.
+pub(super) fn deferred_call_is_end_stream() -> Option<bool> {
+    DEFERRED_RESPONSE
+        .try_with(|slot| {
+            let guard = slot.borrow();
+            let deferred = guard.call.as_ref()?;
+            Some(deferred.call.as_ref()?.is_end_stream())
+        })
+        .ok()
+        .flatten()
+}
+
+/// Attaches a wallet RPC observer to the enclosing [`ReleaseGatedBody`]
+/// instead of allocating `Body::new(ObservedBody)`. Returns `Some(observer)`
+/// when no handoff slot is active or one is already registered.
+pub(super) fn try_defer_observer(observer: ObservedRpc) -> Option<ObservedRpc> {
+    let mut observer = Some(observer);
+    let _ = DEFERRED_RESPONSE.try_with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.observer.is_none() {
+            guard.observer = observer.take();
+        }
+    });
+    observer
 }
 
 /// Terminal trailers must stay in the tracked call until preceding DATA
@@ -91,11 +461,14 @@ pub(super) fn note_held_end() {
 #[derive(Clone, Debug)]
 pub(super) struct ReleaseGate {
     /// Whether the response travels on an HTTP/2 stream, whose end the gate
-    /// releases only after a probe.
+    /// releases only after a probe or within `ended_budget`.
     pub(super) probe_window: bool,
     pub(super) observer: GateObserver,
     /// Per-listener counter handle bound once at listener startup.
     pub(super) release_probes: metrics::Counter,
+    /// Per-connection budget for releasing ended small responses without a
+    /// [`Departure`] wait.
+    pub(super) ended_budget: Arc<EndedStreamBudget>,
 }
 
 /// Lets a test see when a response starts waiting for h2 to encode its
@@ -132,21 +505,116 @@ impl GateObserver {
 }
 
 impl ReleaseGate {
+    /// Gates `response` on the transport whose task is polling the caller,
+    /// folding chunking, call-termination, and observer handles into a single
+    /// unboxed [`ReleaseGatedBody`].
+    pub(super) fn apply_with<B>(
+        self,
+        response: http::Response<B>,
+        handoff: DeferredHandoff,
+    ) -> http::Response<ReleaseGatedBody<B>>
+    where
+        B: http_body::Body<Data = Bytes, Error = Status> + Unpin,
+    {
+        let transport = TransportReset::current();
+        let pieces = Pieces::for_response(&response);
+        let DeferredHandoff {
+            call,
+            observer,
+            chunk_in_gate,
+        } = handoff;
+        response.map(|body| {
+            let source = call.map_or_else(
+                || InnerSource::Body(body),
+                |call| InnerSource::Call { call, ended: false },
+            );
+            let chunk_mode = if chunk_in_gate {
+                ChunkMode::Inline(pieces)
+            } else {
+                ChunkMode::Passthrough
+            };
+            ReleaseGatedBody::new(source, self, transport, chunk_mode, observer)
+        })
+    }
+
     /// Gates `response` on the transport whose task is polling the caller.
     ///
     /// Outside a public listener's transport task there is nothing to reset,
     /// and the response is returned unchanged.
+    #[cfg(test)]
     pub(super) fn apply(self, response: http::Response<Body>) -> http::Response<Body> {
         let Some(transport) = TransportReset::current() else {
             return response;
         };
-        response.map(|inner| Body::new(ReleaseGatedBody::new(inner, self, transport)))
+        response.map(|inner| {
+            Body::new(ReleaseGatedBody::new(
+                InnerSource::Body(inner),
+                self,
+                Some(transport),
+                ChunkMode::Passthrough,
+                None,
+            ))
+        })
     }
 }
 
-/// A response body whose end waits for the client's window.
-struct ReleaseGatedBody {
-    inner: Body,
+enum InnerSource<B> {
+    Body(B),
+    Call {
+        call: Arc<dyn CallBody>,
+        ended: bool,
+    },
+}
+
+/// Whether `ReleaseGatedBody` chunks oversized frames inline and whether the
+/// current frame is the tail of a split chunk (which must remain probe-gated).
+#[derive(Clone, Copy)]
+enum ChunkMode {
+    Passthrough,
+    Inline(Pieces),
+    InlineSplit(Pieces),
+}
+
+impl ChunkMode {
+    const fn pieces(self) -> Option<Pieces> {
+        match self {
+            Self::Passthrough => None,
+            Self::Inline(pieces) | Self::InlineSplit(pieces) => Some(pieces),
+        }
+    }
+
+    const fn is_split(self) -> bool {
+        matches!(self, Self::InlineSplit(_))
+    }
+
+    const fn mark_split(self) -> Self {
+        match self {
+            Self::Inline(pieces) | Self::InlineSplit(pieces) => Self::InlineSplit(pieces),
+            Self::Passthrough => Self::Passthrough,
+        }
+    }
+
+    const fn clear_split(self) -> Self {
+        match self {
+            Self::InlineSplit(pieces) | Self::Inline(pieces) => Self::Inline(pieces),
+            Self::Passthrough => Self::Passthrough,
+        }
+    }
+}
+
+/// A response body that bounds stalled HTTP/2 ends.
+///
+/// Uses the per-connection ended-stream budget for small ended responses and
+/// falls back to probe gating otherwise, while folding chunking, call
+/// termination, and RPC observation inline on native HTTP/2 listeners.
+pub(super) struct ReleaseGatedBody<B> {
+    inner: InnerSource<B>,
+    /// Remainder of a chunk larger than [`RESPONSE_PIECE_BYTES`] when
+    /// `chunk_mode` is inline.
+    unsent: Bytes,
+    slice_unsent: bool,
+    chunk_mode: ChunkMode,
+    observer: Option<(ObservedRpc, MessageBoundaries)>,
     /// A data frame taken from `inner` that the transport has not taken.
     ahead: Option<Bytes>,
     /// The last byte of the data handed out, held back to probe the window.
@@ -157,7 +625,7 @@ struct ReleaseGatedBody {
     /// frame it holds in `ahead`.
     waited_for_producer: bool,
     gate: ReleaseGate,
-    transport: TransportReset,
+    transport: Option<TransportReset>,
     /// Reports when h2 has encoded the probe last handed out.
     departure: Option<Arc<Departure>>,
     rpc_completion: Option<RpcCompletion>,
@@ -221,6 +689,23 @@ impl Drop for ProbeChunk {
     }
 }
 
+/// An ended small data chunk whose bytes are reserved against the
+/// connection's [`EndedStreamBudget`] until h2 encodes or drops it.
+///
+/// Also retains any [`RangePermit`] so a client with a tiny flow-control
+/// window cannot bypass per-client range quotas before h2 encodes the bytes.
+struct BudgetedChunk {
+    chunk: Bytes,
+    _reservation: BudgetReservation,
+    _range_permit: Option<RangePermit>,
+}
+
+impl AsRef<[u8]> for BudgetedChunk {
+    fn as_ref(&self) -> &[u8] {
+        &self.chunk
+    }
+}
+
 /// The one byte of a probe, which reports when h2 drops it.
 struct ProbeByte {
     byte: [u8; 1],
@@ -260,10 +745,24 @@ enum Polled {
     Failed(Status),
 }
 
-impl ReleaseGatedBody {
-    fn new(inner: Body, gate: ReleaseGate, transport: TransportReset) -> Self {
+impl<B> ReleaseGatedBody<B>
+where
+    B: http_body::Body<Data = Bytes, Error = Status> + Unpin,
+{
+    fn new(
+        inner: InnerSource<B>,
+        gate: ReleaseGate,
+        transport: Option<TransportReset>,
+        chunk_mode: ChunkMode,
+        observer: Option<ObservedRpc>,
+    ) -> Self {
+        let observer = observer.map(|rpc| (rpc, MessageBoundaries::default()));
         Self {
             inner,
+            unsent: Bytes::new(),
+            slice_unsent: false,
+            chunk_mode,
+            observer,
             ahead: None,
             probe: None,
             next: Next::Unknown,
@@ -275,17 +774,70 @@ impl ReleaseGatedBody {
         }
     }
 
+    fn take_chunk(&mut self, chunk: Bytes) {
+        self.slice_unsent = self.chunk_mode.pieces() == Some(Pieces::Sliced)
+            && chunk.len() <= BoundedChunkRetention::MAX_ALLOCATION_BYTES;
+        self.chunk_mode = self.chunk_mode.mark_split();
+        self.unsent = chunk;
+    }
+
+    fn hand_out_piece(&mut self) -> Bytes {
+        let piece_len = self.unsent.len().min(RESPONSE_PIECE_BYTES);
+        if self.slice_unsent {
+            return self.unsent.split_to(piece_len);
+        }
+        let piece = Bytes::copy_from_slice(self.unsent.get(..piece_len).unwrap_or_default());
+        self.unsent.advance(piece_len);
+        if self.unsent.is_empty() {
+            self.unsent = Bytes::new();
+        }
+        piece
+    }
+
     /// The next non-empty data chunk, or the end, of `inner`.
     fn poll_inner(&mut self, cx: &mut Context<'_>) -> Poll<Polled> {
         loop {
-            let polled = match ready!(Pin::new(&mut self.inner).poll_frame(cx)) {
+            let next_frame = match &mut self.inner {
+                InnerSource::Body(body) => ready!(Pin::new(body).poll_frame(cx)),
+                InnerSource::Call { call, .. } => {
+                    if let Some((rpc, _)) = &self.observer
+                        && let Some(span) = rpc.span()
+                    {
+                        ready!(span.in_scope(|| call.poll_frame(cx)))
+                    } else {
+                        ready!(call.poll_frame(cx))
+                    }
+                }
+            };
+            if let Some((rpc, boundaries)) = &mut self.observer
+                && rpc.observe_ready_frame(boundaries, next_frame.as_ref())
+                && let Some((finished_rpc, _)) = self.observer.take()
+            {
+                finished_rpc.finish_from_frame(next_frame.as_ref());
+            }
+            let polled = match next_frame {
                 Some(Ok(frame)) => match frame.into_data() {
                     Ok(chunk) if chunk.is_empty() => continue,
                     Ok(chunk) => Polled::Data(chunk),
-                    Err(frame) => Polled::End(frame.into_trailers().ok()),
+                    Err(frame) => {
+                        if let InnerSource::Call { ended, .. } = &mut self.inner {
+                            *ended = true;
+                        }
+                        Polled::End(frame.into_trailers().ok())
+                    }
                 },
-                Some(Err(status)) => Polled::Failed(status),
-                None => Polled::End(None),
+                Some(Err(status)) => {
+                    if let InnerSource::Call { ended, .. } = &mut self.inner {
+                        *ended = true;
+                    }
+                    Polled::Failed(status)
+                }
+                None => {
+                    if let InnerSource::Call { ended, .. } = &mut self.inner {
+                        *ended = true;
+                    }
+                    Polled::End(None)
+                }
             };
             return Poll::Ready(polled);
         }
@@ -294,7 +846,9 @@ impl ReleaseGatedBody {
     /// Hands `chunk` to the transport, which times how long it holds it.
     fn hand_out(&mut self, chunk: Bytes) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
         self.waited_for_producer = false;
-        self.transport.took_piece();
+        if let Some(transport) = &self.transport {
+            transport.took_piece();
+        }
         Poll::Ready(Some(Ok(Frame::data(chunk))))
     }
 
@@ -309,6 +863,24 @@ impl ReleaseGatedBody {
         });
         self.departure = Some(departure);
         probed
+    }
+
+    /// Attempts to release an ended small chunk under the connection's
+    /// ended-stream budget without waiting for a [`Departure`] probe.
+    fn try_budget_ended_chunk(&mut self, chunk: &Bytes) -> Option<Bytes> {
+        if chunk.len() > WHOLE_FRAME_PROBE_MAX_BYTES {
+            return None;
+        }
+        let reservation = self.gate.ended_budget.try_reserve(chunk.len())?;
+        let range_permit = self
+            .observer
+            .as_mut()
+            .and_then(|(rpc, _)| rpc.take_range_permit());
+        Some(Bytes::from_owner(BudgetedChunk {
+            chunk: chunk.clone(),
+            _reservation: reservation,
+            _range_permit: range_permit,
+        }))
     }
 
     /// Splits off the last byte of `chunk` as the probe and returns the rest,
@@ -328,61 +900,18 @@ impl ReleaseGatedBody {
         chunk
     }
 
-    fn poll_window_gated(
+    fn hand_out_ended_or_probed(
         &mut self,
-        cx: &mut Context<'_>,
+        current: Bytes,
+        ended_stream: bool,
     ) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
-        if let Some(probe) = self.probe.take() {
-            return self.hand_out(probe);
+        if ended_stream
+            && !self.chunk_mode.is_split()
+            && let Some(budgeted) = self.try_budget_ended_chunk(&current)
+        {
+            return self.hand_out(budgeted);
         }
-        match mem::replace(&mut self.next, Next::Unknown) {
-            Next::End(trailers) => return self.release(trailers),
-            Next::Released => return self.release(None),
-            Next::Failed(status) => return Poll::Ready(Some(Err(status))),
-            Next::Unknown | Next::Paused => {}
-        }
-        let current = match self.ahead.take() {
-            Some(current) => current,
-            None => match ready!(self.poll_inner(cx)) {
-                Polled::Data(chunk) => chunk,
-                // Nothing the gate handed out is waiting: either it sent no
-                // data, or its last data was a probe the transport accepted.
-                Polled::End(trailers) => return self.release(trailers),
-                Polled::Failed(status) => return Poll::Ready(Some(Err(status))),
-            },
-        };
-        // Look at what follows `current` before handing it out.
-        let (lookahead, saw_held_end) = LOOKING_AHEAD.sync_scope(Cell::new(false), || {
-            let outcome = self.poll_inner(cx);
-            (outcome, LOOKING_AHEAD.with(Cell::get))
-        });
-        match lookahead {
-            Poll::Ready(Polled::Data(next)) => {
-                self.ahead = Some(next);
-                return self.hand_out(current);
-            }
-            Poll::Ready(Polled::End(trailers)) => self.next = Next::End(trailers),
-            // The data still goes first, as it would without the gate. hyper
-            // resets the stream at once on the error, which discards what is
-            // queued, so nothing waits for window and no probe is needed.
-            Poll::Ready(Polled::Failed(status)) => {
-                self.next = Next::Failed(status);
-                return self.hand_out(current);
-            }
-            // The inner tracked call already received terminal trailers (or a
-            // shutdown termination) and held them only because we were looking
-            // ahead. Skip the producer-yield reschedule and probe the window
-            // immediately.
-            Poll::Pending if saw_held_end => self.next = Next::Paused,
-            // A producer that only yielded is ready on the next turn.
-            Poll::Pending if !self.waited_for_producer => {
-                self.waited_for_producer = true;
-                self.ahead = Some(current);
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
-            }
-            Poll::Pending => self.next = Next::Paused,
-        }
+        self.chunk_mode = self.chunk_mode.clear_split();
         if current.len() <= WHOLE_FRAME_PROBE_MAX_BYTES {
             let probed = self.probe_whole_chunk(current);
             return self.hand_out(probed);
@@ -397,6 +926,78 @@ impl ReleaseGatedBody {
         }
     }
 
+    fn poll_window_gated(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
+        if let Some(probe) = self.probe.take() {
+            return self.hand_out(probe);
+        }
+        match mem::replace(&mut self.next, Next::Unknown) {
+            Next::End(trailers) => return self.release(trailers),
+            Next::Released => return self.release(None),
+            Next::Failed(status) => return Poll::Ready(Some(Err(status))),
+            Next::Unknown | Next::Paused => {}
+        }
+        let inline_chunking = self.chunk_mode.pieces().is_some();
+        let current = match self.ahead.take() {
+            Some(current) => current,
+            None if !self.unsent.is_empty() => self.hand_out_piece(),
+            None => match ready!(self.poll_inner(cx)) {
+                Polled::Data(chunk) if inline_chunking && chunk.len() > RESPONSE_PIECE_BYTES => {
+                    self.take_chunk(chunk);
+                    self.hand_out_piece()
+                }
+                Polled::Data(chunk) => {
+                    self.chunk_mode = self.chunk_mode.clear_split();
+                    chunk
+                }
+                Polled::End(trailers) => return self.release(trailers),
+                Polled::Failed(status) => return Poll::Ready(Some(Err(status))),
+            },
+        };
+        if !self.unsent.is_empty() {
+            return self.hand_out(current);
+        }
+        let (lookahead, saw_held_end) = LOOKING_AHEAD.sync_scope(Cell::new(false), || {
+            let outcome = self.poll_inner(cx);
+            (outcome, LOOKING_AHEAD.with(Cell::get))
+        });
+        let ended_stream = match lookahead {
+            Poll::Ready(Polled::Data(next)) => {
+                if inline_chunking && next.len() > RESPONSE_PIECE_BYTES {
+                    self.take_chunk(next);
+                } else {
+                    self.ahead = Some(next);
+                }
+                return self.hand_out(current);
+            }
+            Poll::Ready(Polled::End(trailers)) => {
+                self.next = Next::End(trailers);
+                true
+            }
+            Poll::Ready(Polled::Failed(status)) => {
+                self.next = Next::Failed(status);
+                return self.hand_out(current);
+            }
+            Poll::Pending if saw_held_end => {
+                self.next = Next::Paused;
+                true
+            }
+            Poll::Pending if !self.waited_for_producer => {
+                self.waited_for_producer = true;
+                self.ahead = Some(current);
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            Poll::Pending => {
+                self.next = Next::Paused;
+                false
+            }
+        };
+        self.hand_out_ended_or_probed(current, ended_stream)
+    }
+
     fn release(
         &mut self,
         trailers: Option<http::HeaderMap>,
@@ -409,17 +1010,67 @@ impl ReleaseGatedBody {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
-        let frame = ready!(Pin::new(&mut self.inner).poll_frame(cx));
-        if let Some(Ok(frame)) = &frame
-            && frame.data_ref().is_some_and(|chunk| !chunk.is_empty())
-        {
-            self.transport.took_piece();
+        if !self.unsent.is_empty() {
+            let piece = self.hand_out_piece();
+            if let Some(transport) = &self.transport {
+                transport.took_piece();
+            }
+            return Poll::Ready(Some(Ok(Frame::data(piece))));
         }
-        Poll::Ready(frame)
+        let next_frame = match &mut self.inner {
+            InnerSource::Body(body) => ready!(Pin::new(body).poll_frame(cx)),
+            InnerSource::Call { call, ended } => {
+                let polled = if let Some((rpc, _)) = &self.observer
+                    && let Some(span) = rpc.span()
+                {
+                    ready!(span.in_scope(|| call.poll_frame(cx)))
+                } else {
+                    ready!(call.poll_frame(cx))
+                };
+                if matches!(&polled, Some(Ok(frame)) if frame.is_trailers())
+                    || matches!(&polled, Some(Err(_)) | None)
+                {
+                    *ended = true;
+                }
+                polled
+            }
+        };
+        if let Some((rpc, boundaries)) = &mut self.observer
+            && rpc.observe_ready_frame(boundaries, next_frame.as_ref())
+            && let Some((finished_rpc, _)) = self.observer.take()
+        {
+            finished_rpc.finish_from_frame(next_frame.as_ref());
+        }
+        let Some(Ok(frame)) = next_frame else {
+            return Poll::Ready(next_frame);
+        };
+        match frame.into_data() {
+            Ok(chunk) if chunk.is_empty() => Poll::Ready(Some(Ok(Frame::data(chunk)))),
+            Ok(chunk)
+                if self.chunk_mode.pieces().is_some() && chunk.len() > RESPONSE_PIECE_BYTES =>
+            {
+                self.take_chunk(chunk);
+                let piece = self.hand_out_piece();
+                if let Some(transport) = &self.transport {
+                    transport.took_piece();
+                }
+                Poll::Ready(Some(Ok(Frame::data(piece))))
+            }
+            Ok(chunk) => {
+                if let Some(transport) = &self.transport {
+                    transport.took_piece();
+                }
+                Poll::Ready(Some(Ok(Frame::data(chunk))))
+            }
+            Err(frame) => Poll::Ready(Some(Ok(frame))),
+        }
     }
 }
 
-impl http_body::Body for ReleaseGatedBody {
+impl<B> http_body::Body for ReleaseGatedBody<B>
+where
+    B: http_body::Body<Data = Bytes, Error = Status> + Unpin,
+{
     type Data = Bytes;
     type Error = Status;
 
@@ -439,7 +1090,9 @@ impl http_body::Body for ReleaseGatedBody {
             }
             this.departure = None;
         }
-        this.transport.asked_for_next();
+        if let Some(transport) = &this.transport {
+            transport.asked_for_next();
+        }
         if this.gate.probe_window {
             let held = this.rpc_completion.take();
             let (frame, completion) = RpcCompletion::capture(held, || this.poll_window_gated(cx));
@@ -459,21 +1112,35 @@ impl http_body::Body for ReleaseGatedBody {
     }
 
     fn is_end_stream(&self) -> bool {
+        let inner_ended = || match &self.inner {
+            InnerSource::Body(body) => body.is_end_stream(),
+            InnerSource::Call { call, .. } => call.is_end_stream(),
+        };
         if !self.gate.probe_window {
-            return self.inner.is_end_stream();
+            return self.unsent.is_empty() && inner_ended();
         }
         match self.next {
             Next::Released => true,
             Next::End(_) | Next::Paused | Next::Failed(_) => false,
             Next::Unknown => {
-                self.probe.is_none() && self.ahead.is_none() && self.inner.is_end_stream()
+                self.unsent.is_empty()
+                    && self.probe.is_none()
+                    && self.ahead.is_none()
+                    && inner_ended()
             }
         }
     }
 
     fn size_hint(&self) -> SizeHint {
         match self.next {
-            Next::Unknown if self.probe.is_none() && self.ahead.is_none() => self.inner.size_hint(),
+            Next::Unknown
+                if self.unsent.is_empty() && self.probe.is_none() && self.ahead.is_none() =>
+            {
+                match &self.inner {
+                    InnerSource::Body(body) => body.size_hint(),
+                    InnerSource::Call { call, .. } => call.size_hint(),
+                }
+            }
             Next::Unknown | Next::Paused | Next::End(_) | Next::Failed(_) | Next::Released => {
                 SizeHint::default()
             }
@@ -481,12 +1148,17 @@ impl http_body::Body for ReleaseGatedBody {
     }
 }
 
-impl Drop for ReleaseGatedBody {
+impl<B> Drop for ReleaseGatedBody<B> {
     /// hyper drops an HTTP/1.1 body as soon as it reports its end, without
     /// asking for another frame, and the connection then carries the next
     /// response. Its last piece no longer belongs to this response.
     fn drop(&mut self) {
-        self.transport.asked_for_next();
+        if let InnerSource::Call { call, ended: false } = &self.inner {
+            call.release();
+        }
+        if let Some(transport) = &self.transport {
+            transport.asked_for_next();
+        }
     }
 }
 
@@ -494,6 +1166,7 @@ impl Drop for ReleaseGatedBody {
 mod tests {
     use std::time::Duration;
 
+    use http_body::Body as _;
     use http_body_util::{BodyExt as _, StreamBody};
     use tonic::Code;
 
@@ -513,6 +1186,7 @@ mod tests {
                     probe_window: true,
                     observer: GateObserver::default(),
                     release_probes: metrics::Counter::noop(),
+                    ended_budget: Arc::new(EndedStreamBudget::new(0)),
                 }
                 .apply(http::Response::new(inner))
                 .into_body();
@@ -582,6 +1256,7 @@ mod tests {
                     probe_window: true,
                     observer: GateObserver::default(),
                     release_probes: metrics::Counter::noop(),
+                    ended_budget: Arc::new(EndedStreamBudget::new(0)),
                 }
                 .apply(http::Response::new(inner))
                 .into_body();
@@ -654,6 +1329,7 @@ mod tests {
                         probe_window: true,
                         observer: GateObserver::default(),
                         release_probes: counter,
+                        ended_budget: Arc::new(EndedStreamBudget::new(0)),
                     }
                     .apply(http::Response::new(inner))
                     .into_body();
@@ -680,6 +1356,124 @@ mod tests {
             collect_lengths(WHOLE_FRAME_PROBE_MAX_BYTES + 1).await?;
         assert_eq!(over_limit, vec![16 * 1024, 1]);
         assert_eq!(over_limit_probes, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn ended_stream_budget_enforces_cap_and_releases_on_drop()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let budget = Arc::new(EndedStreamBudget::new(DEFAULT_ENDED_STREAM_BUDGET_BYTES));
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(
+                budget
+                    .try_reserve(16 * 1024)
+                    .ok_or("expected reservation within 64 KiB budget")?,
+            );
+        }
+        assert_eq!(budget.in_flight_bytes(), DEFAULT_ENDED_STREAM_BUDGET_BYTES);
+        assert!(
+            budget.try_reserve(1).is_none(),
+            "reservation exceeding budget must fall back"
+        );
+        held.pop();
+        assert_eq!(
+            budget.in_flight_bytes(),
+            DEFAULT_ENDED_STREAM_BUDGET_BYTES - 16 * 1024
+        );
+        let refilled = budget
+            .try_reserve(16 * 1024)
+            .ok_or("expected released capacity to be reusable")?;
+        drop((held, refilled));
+        assert_eq!(budget.in_flight_bytes(), 0);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ended_stream_stall_watch_fires_despite_healthy_sibling_reservations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let timeout = Duration::from_secs(1);
+        let budget = Arc::new(EndedStreamBudget::new(DEFAULT_ENDED_STREAM_BUDGET_BYTES));
+        let stalled_reservation = budget
+            .try_reserve(1_024)
+            .ok_or("expected stalled reservation")?;
+        let mut watch = EndedStreamStallWatch::new(timeout);
+        let started = tokio::time::Instant::now();
+
+        let stalled = std::future::poll_fn(|cx| {
+            if watch.poll_stalled(&budget, cx) {
+                Poll::Ready(true)
+            } else {
+                Poll::Pending
+            }
+        });
+        tokio::pin!(stalled);
+
+        // First poll seals epoch 0 containing the stalled reservation.
+        let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+        assert!(stalled.as_mut().poll(&mut cx).is_pending());
+
+        // Healthy sibling streams churn in epoch 1 within the deadline.
+        for _ in 0..5 {
+            tokio::time::sleep(timeout / 6).await;
+            let sibling = budget
+                .try_reserve(512)
+                .ok_or("expected sibling reservation in active epoch")?;
+            drop(sibling);
+        }
+
+        // The stalled reservation in the sealed epoch still fires at `timeout`.
+        assert!(stalled.await);
+        assert_eq!(started.elapsed(), timeout);
+        drop(stalled_reservation);
+        assert_eq!(budget.in_flight_bytes(), 0);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ended_stream_stall_watch_tracks_first_reservation_per_epoch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let timeout = Duration::from_secs(1);
+        let budget = Arc::new(EndedStreamBudget::new(DEFAULT_ENDED_STREAM_BUDGET_BYTES));
+        let mut watch = EndedStreamStallWatch::new(timeout);
+        let started = tokio::time::Instant::now();
+
+        let stalled = std::future::poll_fn(|cx| {
+            if watch.poll_stalled(&budget, cx) {
+                Poll::Ready(true)
+            } else {
+                Poll::Pending
+            }
+        });
+        tokio::pin!(stalled);
+
+        // Epoch 0 receives a reservation at t = 0 and is sealed on the first poll.
+        let epoch0 = budget
+            .try_reserve(1_024)
+            .ok_or("expected epoch-0 reservation")?;
+        let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+        assert!(stalled.as_mut().poll(&mut cx).is_pending());
+
+        // Epoch 1 receives its first reservation shortly after epoch 0 seals.
+        let epoch1_offset = Duration::from_millis(100);
+        tokio::time::sleep(epoch1_offset).await;
+        let epoch1 = budget
+            .try_reserve(1_024)
+            .ok_or("expected epoch-1 reservation")?;
+
+        // Epoch 0 drains just before its own timeout expires.
+        let before_timeout = timeout
+            .saturating_sub(epoch1_offset)
+            .saturating_sub(Duration::from_millis(10));
+        tokio::time::sleep(before_timeout).await;
+        drop(epoch0);
+
+        // Epoch 1 must trip at 1x timeout from its own first reservation, not
+        // 1x timeout from when epoch 0 drained (which would be ~2x).
+        assert!(stalled.await);
+        assert_eq!(started.elapsed(), epoch1_offset + timeout);
+        drop(epoch1);
+        assert_eq!(budget.in_flight_bytes(), 0);
         Ok(())
     }
 }

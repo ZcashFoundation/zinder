@@ -15,7 +15,7 @@ MAX_BYTES = 25 * 1024 * 1024
 
 
 def assets(root):
-    for name in ("index.html", "docs/index.html", "404.html", "_headers"):
+    for name in ("index.html", "docs/index.html", "404.html", "_headers", "llms.txt", "robots.txt", "sitemap.xml"):
         if not (root / name).is_file():
             sys.exit(f"missing required site file: {name}")
 

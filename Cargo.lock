@@ -7058,6 +7058,7 @@ dependencies = [
 name = "zinder-store"
 version = "1.0.0-beta.1"
 dependencies = [
+ "arc-swap",
  "base64 0.23.1",
  "bytes",
  "composefs-ioctls",

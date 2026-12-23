@@ -35,7 +35,7 @@ use zinder_store::{
 };
 
 use crate::{
-    background_pass::{BackgroundSecondary, write_progress_record},
+    background_pass::{BackgroundSecondary, SecondaryOpening, write_progress_record},
     runtime_config::{
         HistoricalWorkGate, sleep_or_cancel, wait_until_historical_work_or_cancelled,
     },
@@ -219,20 +219,22 @@ async fn run_tree_state_densification<Writer: TreeStateStrideWriter>(
     }
     let coverage_complete = metrics::gauge!(COVERAGE_COMPLETE_METRIC);
     coverage_complete.set(0.0);
-    let Some(secondary) = BackgroundSecondary {
+    let background = BackgroundSecondary {
         canonical_primary_path: &context.canonical_primary_path,
         secondary_path: &context.secondary_path,
         network_upgrade_activations: &context.network_upgrade_activations,
         raw_blob_retention: context.raw_blob_retention,
         reorg_policy: context.reorg_policy,
         resource_budget: context.resource_budget,
-    }
-    .open_when_published(
-        || context.gate.record_open_metric(),
-        &cancel,
-        "tree_state_densification_secondary_unavailable",
-    )
-    .await
+    };
+    let opening = background.secondary_opening();
+    let Some(secondary) = background
+        .open_when_published(
+            || context.gate.record_open_metric(),
+            &cancel,
+            "tree_state_densification_secondary_unavailable",
+        )
+        .await
     else {
         return;
     };
@@ -244,24 +246,28 @@ async fn run_tree_state_densification<Writer: TreeStateStrideWriter>(
         max_blocks_per_second = context.config.max_blocks_per_second.get(),
         "tree-state densification started"
     );
-    let mut pass = DensificationPass::resume(
-        Arc::new(RwLock::new(secondary)),
-        &context,
-        coverage_complete,
-    )
-    .await;
+    let mut pass = DensificationPass::resume(opening, secondary, &context, coverage_complete).await;
     loop {
+        if !context.gate.is_open() {
+            pass.release_idle_reader();
+        }
         if wait_until_historical_work_or_cancelled(&context.gate, &cancel).await {
+            pass.release_idle_reader();
             return;
         }
         let pause = match pass.step(&context.writer, &cancel).await {
             Ok(StepOutcome::Progressed) => continue,
-            Ok(StepOutcome::Cancelled) => return,
+            Ok(StepOutcome::Cancelled) => {
+                pass.release_idle_reader();
+                return;
+            }
             Ok(StepOutcome::CaughtUp(settled_tip)) => {
+                pass.release_idle_reader();
                 pass.record_coverage(settled_tip);
                 CAUGHT_UP_POLL_INTERVAL
             }
             Err(reason) => {
+                pass.release_idle_reader();
                 metrics::counter!("zinder_ingest_tree_state_densification_retries_total")
                     .increment(1);
                 tracing::warn!(
@@ -294,7 +300,9 @@ enum StepOutcome {
 /// stride skipped as an integrity failure holds the watermark below it, so the
 /// next run examines it again.
 struct DensificationPass {
-    secondary: Arc<RwLock<RocksDbCanonicalSecondary>>,
+    opening: SecondaryOpening,
+    expected_manifest: [u8; 32],
+    secondary: Option<Arc<RwLock<RocksDbCanonicalSecondary>>>,
     activations: Arc<NetworkUpgradeActivations>,
     config: TreeStateDensificationConfig,
     watermark_file: WatermarkFile,
@@ -319,22 +327,17 @@ struct DensificationPass {
 impl DensificationPass {
     /// Starts a run at the recorded watermark when the stored rows confirm it.
     async fn resume<Writer: TreeStateStrideWriter>(
-        secondary: Arc<RwLock<RocksDbCanonicalSecondary>>,
+        opening: SecondaryOpening,
+        secondary: RocksDbCanonicalSecondary,
         context: &TreeStateDensificationContext<Writer>,
         coverage_complete: metrics::Gauge,
     ) -> Self {
-        let predecessor_height = secondary
-            .read()
-            .build_plan()
-            .history_predecessor()
-            .block_id
-            .height;
+        let predecessor_height = secondary.build_plan().history_predecessor().block_id.height;
+        let expected_manifest = secondary.ready_evidence().construction_manifest_sha256;
+        let secondary = Arc::new(RwLock::new(secondary));
         let watermark_file = WatermarkFile::new(
             &context.canonical_primary_path,
-            secondary
-                .read()
-                .ready_evidence()
-                .construction_manifest_sha256,
+            expected_manifest,
             context.config.selection,
         );
         let watermark = {
@@ -360,7 +363,9 @@ impl DensificationPass {
                 .set(f64::from(watermark.through.value()));
         }
         Self {
-            secondary,
+            opening,
+            expected_manifest,
+            secondary: Some(secondary),
             activations: Arc::clone(&context.network_upgrade_activations),
             config: context.config,
             watermark_file,
@@ -374,6 +379,46 @@ impl DensificationPass {
             coverage_complete,
             coverage_confirmed: watermark.is_some_and(|watermark| watermark.complete),
         }
+    }
+
+    /// Drops the idle secondary handle so quiet periods retain no `RocksDB`
+    /// table readers or replay memory.
+    fn release_idle_reader(&mut self) {
+        self.secondary = None;
+    }
+
+    /// Returns the open secondary handle, opening and validating it on demand
+    /// when released while idle.
+    async fn ensure_secondary_caught_up(
+        &mut self,
+    ) -> Result<Arc<RwLock<RocksDbCanonicalSecondary>>, String> {
+        if let Some(existing) = &self.secondary {
+            let secondary = Arc::clone(existing);
+            tokio::task::spawn_blocking(move || secondary.write().try_catch_up().map(drop))
+                .await
+                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())?;
+            return Ok(Arc::clone(existing));
+        }
+        let opening = self.opening.clone();
+        let expected_manifest = self.expected_manifest;
+        let opened = tokio::task::spawn_blocking(move || {
+            let secondary = opening
+                .open_ready::<RocksDbCanonicalSecondary>()
+                .map_err(|error| error.to_string())?;
+            if secondary.ready_evidence().construction_manifest_sha256 != expected_manifest {
+                return Err(
+                    "canonical store construction manifest changed while tree-state densification was idle"
+                        .to_owned(),
+                );
+            }
+            Ok(secondary)
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        let shared = Arc::new(RwLock::new(opened));
+        self.secondary = Some(Arc::clone(&shared));
+        Ok(shared)
     }
 
     /// Densifies and commits up to one queued stride per worker, or scans one
@@ -456,12 +501,11 @@ impl DensificationPass {
     /// to [`SCAN_CHUNK_READS`] reads, on a blocking thread, returning the
     /// reads it made.
     async fn scan_chunk(&mut self) -> Result<u32, String> {
-        let secondary = Arc::clone(&self.secondary);
+        let secondary = self.ensure_secondary_caught_up().await?;
         let selection = self.config.selection;
         let from = self.scan_from;
         let read_budget = NonZeroU32::new(SCAN_CHUNK_READS).unwrap_or(NonZeroU32::MIN);
         let (scan, settled_tip) = tokio::task::spawn_blocking(move || {
-            secondary.write().try_catch_up()?;
             let admitted = secondary.read();
             let scan = admitted.scan_tree_state_strides(from, selection, read_budget)?;
             let settled_tip = admitted
@@ -492,23 +536,20 @@ impl DensificationPass {
     /// Catches the secondary up to the primary, so a long queue never reads
     /// files the primary has since compacted away, then replays `strides`.
     async fn catch_up_and_replay(
-        &self,
+        &mut self,
         strides: &[TreeStateStride],
     ) -> Result<Vec<Result<DensifiedTreeStateStride, CanonicalStoreError>>, String> {
-        let secondary = Arc::clone(&self.secondary);
-        tokio::task::spawn_blocking(move || secondary.write().try_catch_up().map(drop))
-            .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())?;
-        self.replay(strides).await
+        let secondary = self.ensure_secondary_caught_up().await?;
+        self.replay(&secondary, strides).await
     }
 
     async fn replay(
         &self,
+        secondary: &Arc<RwLock<RocksDbCanonicalSecondary>>,
         strides: &[TreeStateStride],
     ) -> Result<Vec<Result<DensifiedTreeStateStride, CanonicalStoreError>>, String> {
         let replays = strides.iter().map(|stride| {
-            let secondary = Arc::clone(&self.secondary);
+            let secondary = Arc::clone(secondary);
             let activations = Arc::clone(&self.activations);
             let selection = self.config.selection;
             let stride = *stride;

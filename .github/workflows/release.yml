@@ -10,7 +10,7 @@ name: release
 # publication, the first credentialed job, and every job that receives an OIDC
 # token or writes to a registry depends on it. Images package the proven
 # archive binaries without compiling again. Exact image tags and API assets are
-# prepared before the GitHub Release is published, and stable `latest` image
+# prepared before the GitHub Release is published, and `latest` image
 # tags move only after every required artifact succeeds.
 
 on:
@@ -38,8 +38,8 @@ jobs:
     outputs:
       base_commit: ${{ steps.identity.outputs.base_commit }}
       commit: ${{ steps.identity.outputs.commit }}
+      recommended: ${{ steps.identity.outputs.recommended }}
       release_images: ${{ steps.images.outputs.release_images }}
-      stable: ${{ steps.identity.outputs.stable }}
       version: ${{ steps.identity.outputs.version }}
     steps:
       - name: Checkout release tag
@@ -1180,7 +1180,7 @@ jobs:
       - name: Create or update draft release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_STABLE: ${{ needs.validate.outputs.stable }}
+          RELEASE_RECOMMENDED: ${{ needs.validate.outputs.recommended }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
@@ -1208,7 +1208,7 @@ jobs:
               --notes-file release-notes/release-notes.md
               --latest=false
             )
-            if [[ "$RELEASE_STABLE" != true ]]; then
+            if [[ "$RELEASE_RECOMMENDED" != true ]]; then
               release_args+=(--prerelease)
             fi
             gh "${release_args[@]}"
@@ -1228,14 +1228,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_STABLE: ${{ needs.validate.outputs.stable }}
+          RELEASE_RECOMMENDED: ${{ needs.validate.outputs.recommended }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
 
           publish_args=(release edit "$RELEASE_TAG" --draft=false)
-          if [[ "$RELEASE_STABLE" == true ]]; then
-            publish_args+=(--latest)
+          if [[ "$RELEASE_RECOMMENDED" == true ]]; then
+            publish_args+=(--prerelease=false --latest)
           else
             publish_args+=(--prerelease --latest=false)
           fi
@@ -1311,8 +1311,8 @@ jobs:
           [[ "$verified_count" -eq "$(jq '.assets | length' <<< "$release_json")" ]]
 
   promote-latest:
-    name: promote stable image tags
-    if: needs.validate.outputs.stable == 'true'
+    name: promote latest image tags
+    if: needs.validate.outputs.recommended == 'true'
     needs:
       - validate
       - verify-release

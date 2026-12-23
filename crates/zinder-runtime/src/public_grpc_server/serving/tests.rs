@@ -44,7 +44,7 @@ use tower::Service;
 use super::PublicGrpcServer;
 use crate::public_grpc_server::{
     call_termination::{GrpcCallTerminationLayer, OpenGrpcCalls},
-    release_gate::GateObserver,
+    release_gate::{DEFAULT_ENDED_STREAM_BUDGET_BYTES, GateObserver},
     wallet_rpc_metrics::WalletRpcMetricsLayer,
 };
 
@@ -257,6 +257,7 @@ struct Bounds {
     shutdown: Option<(Arc<OpenGrpcCalls>, CancellationToken)>,
     tls: Option<super::PublicGrpcTls>,
     proxy: crate::GrpcProxyProtocol,
+    ended_stream_budget: usize,
 }
 
 impl Default for Bounds {
@@ -270,6 +271,7 @@ impl Default for Bounds {
             shutdown: None,
             tls: None,
             proxy: crate::GrpcProxyProtocol::default(),
+            ended_stream_budget: DEFAULT_ENDED_STREAM_BUDGET_BYTES,
         }
     }
 }
@@ -298,6 +300,7 @@ fn serve(bounds: Bounds) -> Result<TestServer> {
     let (gate_observer, departure_waits) = GateObserver::new();
     let server = PublicGrpcServer::new(bounds.send_stall)
         .with_write_stall_timeout(bounds.write_stall)
+        .with_ended_stream_budget(bounds.ended_stream_budget)
         .with_gate_observer(gate_observer)
         .with_tls(bounds.tls)
         .with_proxy_protocol(bounds.proxy)

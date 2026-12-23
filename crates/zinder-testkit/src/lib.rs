@@ -87,6 +87,7 @@ pub mod mock_transaction_broadcaster;
 pub mod native_index_clients;
 pub mod network_upgrade_fixtures;
 pub mod note_commitment_chain;
+pub mod nu8_mainnet_fixtures;
 pub mod nu8_regtest_chain;
 #[cfg(feature = "nu8-serving-store")]
 pub mod nu8_serving_store;
@@ -103,7 +104,10 @@ pub mod transparent_signer;
 pub mod upgrade_park_fixture;
 pub mod wallet_serving_store_fixture;
 
-pub use block_fixtures::{BLOCK_FIXTURES, fixture_block_bytes};
+pub use block_fixtures::{
+    BLOCK_FIXTURES, ZCASH_MAINNET_NU8_ACTIVATION_BLOCK_3685000,
+    ZCASH_MAINNET_NU8_COINBASE_ONLY_BLOCK_3685003, fixture_block_bytes,
+};
 
 /// Post-quantum lookup-string vectors: ZIP 316 Revision 2 `tu` addresses
 /// with one post-quantum receiver, with and without metadata items, and
@@ -151,6 +155,10 @@ pub use network_upgrade_fixtures::{
     local_network_from_activations, sample_regtest_upgrade_activations,
 };
 pub use note_commitment_chain::{commitment_tree_checkpoints, with_note_commitments};
+pub use nu8_mainnet_fixtures::{
+    Nu8MainnetBlockFixture, Nu8MainnetHistoryLeaf, Nu8MainnetHistoryRootStatus,
+    Nu8MainnetTransactionOracle, mainnet_upgrade_activations,
+};
 pub use nu8_regtest_chain::{
     NU8_ACTIVATION_HEIGHT, Nu8AddressAnswer, Nu8AddressCapture, Nu8AddressUnspentOutput,
     Nu8ChainState, Nu8PostQuantumOutput, Nu8RegtestChain, Nu8TransactionOracle,

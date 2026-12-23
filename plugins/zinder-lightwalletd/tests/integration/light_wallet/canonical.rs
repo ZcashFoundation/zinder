@@ -1,5 +1,7 @@
 //! Light-wallet reads at the canonical and forwarding boundaries.
 
+mod lost_broadcast_reply;
+
 use std::{future::Future, sync::Arc, time::Duration};
 
 use eyre::{Result, eyre};
@@ -918,17 +920,7 @@ impl TransactionReaders {
         let requests = self.node.requests_for("sendrawtransaction")?;
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].params[0], json!(hex::encode(raw)));
-        let pending = MempoolEntry::new(
-            facts.transaction_id,
-            facts.auth_digest,
-            RawTransactionBytes::new(raw.to_vec()),
-            CompactTransactionData::default(),
-            MempoolObservation {
-                first_seen_chain_epoch: epoch,
-                first_seen_unix_millis: epoch.created_at,
-            },
-        )?;
-        control.set_mempool_entries(&[pending]);
+        publish_pending_mempool_entry(control, facts, epoch, raw)?;
         let pending = self
             .receiver
             .get_transaction(transaction(facts.transaction_id))
@@ -940,24 +932,47 @@ impl TransactionReaders {
     }
 }
 
-async fn transaction_readers(
+fn publish_pending_mempool_entry(
+    control: &IngestControlFixture,
+    facts: &zinder_core::TransactionPublicFacts,
+    epoch: zinder_core::ChainEpoch,
+    raw: &[u8],
+) -> Result<()> {
+    let pending = MempoolEntry::new(
+        facts.transaction_id,
+        facts.auth_digest,
+        RawTransactionBytes::new(raw.to_vec()),
+        CompactTransactionData::default(),
+        MempoolObservation {
+            first_seen_chain_epoch: epoch,
+            first_seen_unix_millis: epoch.created_at,
+        },
+    )?;
+    control.set_mempool_entries(&[pending]);
+    Ok(())
+}
+
+async fn transaction_readers_with_node(
     schedule: &zinder_core::NetworkUpgradeActivations,
     current: Arc<RocksDbCanonicalReader>,
     lagged: Arc<RocksDbCanonicalReader>,
     control: &IngestControlFixture,
-    id: TransactionId,
+    node_setup: (
+        zinder_testkit::JsonRpcStub,
+        zinder_source::ZebraJsonRpcSourceOptions,
+    ),
 ) -> Result<TransactionReaders> {
+    let (send_stub, options) = node_setup;
     let node = super::verifiable_node(
         schedule,
         current.chain_epoch().visible_tip_hash,
-        [method("sendrawtransaction")
-            .reply(RpcReply::result(json!(encode_rpc_transaction_id_hex(id))))],
+        [send_stub],
     )?;
-    let source = ZebraJsonRpcSource::new(
+    let source = ZebraJsonRpcSource::with_options(
         Network::ZcashRegtest,
         node.url(),
         NodeAuth::None,
-        Duration::from_secs(2),
+        options,
     )?;
     let reader_slot = super::CanonicalReaderSlot::new(lagged);
     let adapter = |slot| {
@@ -983,6 +998,22 @@ async fn transaction_readers(
         reader_slot,
         node,
     })
+}
+
+async fn transaction_readers(
+    schedule: &zinder_core::NetworkUpgradeActivations,
+    current: Arc<RocksDbCanonicalReader>,
+    lagged: Arc<RocksDbCanonicalReader>,
+    control: &IngestControlFixture,
+    id: TransactionId,
+) -> Result<TransactionReaders> {
+    let send_stub = method("sendrawtransaction")
+        .reply(RpcReply::result(json!(encode_rpc_transaction_id_hex(id))));
+    let options = zinder_source::ZebraJsonRpcSourceOptions {
+        request_timeout: Duration::from_secs(2),
+        ..Default::default()
+    };
+    transaction_readers_with_node(schedule, current, lagged, control, (send_stub, options)).await
 }
 
 async fn lookup_after_publication(

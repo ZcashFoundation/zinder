@@ -688,6 +688,13 @@ enum TxnReadCommand {
         page_size: NonZeroU16,
         reply: std_mpsc::SyncSender<Result<WalletAddressUnspentOutputsPage, PostgresStoreError>>,
     },
+    UnspentOutputsFirstPages {
+        lock_hashes: Vec<TransparentLockHash>,
+        start_height: BlockHeight,
+        page_size: NonZeroU16,
+        reply:
+            std_mpsc::SyncSender<Result<Vec<WalletAddressUnspentOutputsPage>, PostgresStoreError>>,
+    },
     AddressTransactionHistoryPage {
         lock_hash: TransparentLockHash,
         height_range: BlockHeightRange,
@@ -789,6 +796,26 @@ impl PostgresWalletAsyncReadTxn<'_> {
             page_size,
         };
         serving_read::read_unspent_outputs_page_from_height_in_txn(self.state.ctx, &fork, req).await
+    }
+
+    /// Reads the first unspent-output page at or above `start_height` for each
+    /// address in `lock_hashes`, returning one page per entry in request order
+    /// as of the pinned fork.
+    pub async fn addresses_unspent_outputs_first_pages_from_height(
+        &mut self,
+        lock_hashes: &[TransparentLockHash],
+        start_height: BlockHeight,
+        page_size: NonZeroU16,
+    ) -> Result<Vec<WalletAddressUnspentOutputsPage>, PostgresStoreError> {
+        let fork = self.state.ensure_fork().await?;
+        serving_read::read_unspent_outputs_first_pages_from_height_in_txn(
+            self.state.ctx,
+            &fork,
+            lock_hashes,
+            start_height,
+            page_size,
+        )
+        .await
     }
 
     /// Reads at most `page_size` transactions touching `lock_hash` within
@@ -993,6 +1020,9 @@ async fn dispatch_txn_command(state: &mut BridgedTxnState<'_>, cmd: TxnReadComma
         (Err(err), TxnReadCommand::UnspentOutputsPage { reply, .. }) => {
             let _ = reply.send(Err(err));
         }
+        (Err(err), TxnReadCommand::UnspentOutputsFirstPages { reply, .. }) => {
+            let _ = reply.send(Err(err));
+        }
         (Err(err), TxnReadCommand::AddressTransactionHistoryPage { reply, .. }) => {
             let _ = reply.send(Err(err));
         }
@@ -1062,6 +1092,22 @@ async fn dispatch_fork_validated_command(
         }
         TxnReadCommand::Control(reply) => {
             let _ = reply.send(read::read_control_in_txn(ctx, fq, control).await);
+        }
+        TxnReadCommand::UnspentOutputsFirstPages {
+            lock_hashes,
+            start_height,
+            page_size,
+            reply,
+        } => {
+            let outcome = serving_read::read_unspent_outputs_first_pages_from_height_in_txn(
+                ctx,
+                fork,
+                &lock_hashes,
+                start_height,
+                page_size,
+            )
+            .await;
+            let _ = reply.send(outcome);
         }
         cmd @ (TxnReadCommand::Encoded(..)
         | TxnReadCommand::ValidatePin { .. }
@@ -1135,7 +1181,8 @@ async fn dispatch_serving_read_command(
                 serving_read::read_outpoint_spend_statuses_in_txn(ctx, fork, &outpoints).await,
             );
         }
-        TxnReadCommand::UnspentOutput(..)
+        TxnReadCommand::UnspentOutputsFirstPages { .. }
+        | TxnReadCommand::UnspentOutput(..)
         | TxnReadCommand::UnspentOutputs(..)
         | TxnReadCommand::UnspentOutputByAddress(..)
         | TxnReadCommand::UnspentOutputsByAddress(..)
@@ -1231,6 +1278,29 @@ impl PostgresWalletReadTxn<'_> {
                 lock_hash,
                 start_height,
                 after,
+                page_size,
+                reply,
+            },
+            |msg| PostgresStoreError::Config {
+                reason: msg.to_owned(),
+            },
+        )
+    }
+
+    /// Reads the first unspent-output page at or above `start_height` for each
+    /// address in `lock_hashes`, returning one page per entry in request order
+    /// as of the pinned fork.
+    pub fn addresses_unspent_outputs_first_pages_from_height(
+        &self,
+        lock_hashes: Vec<TransparentLockHash>,
+        start_height: BlockHeight,
+        page_size: NonZeroU16,
+    ) -> Result<Vec<WalletAddressUnspentOutputsPage>, PostgresStoreError> {
+        send_txn_query(
+            &self.cmd_tx,
+            |reply| TxnReadCommand::UnspentOutputsFirstPages {
+                lock_hashes,
+                start_height,
                 page_size,
                 reply,
             },

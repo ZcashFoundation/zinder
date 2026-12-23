@@ -5,6 +5,7 @@ use std::{sync::Arc, time::Duration};
 use eyre::eyre;
 use tokio_stream::StreamExt as _;
 use tonic::Request;
+use tonic_types::StatusExt as _;
 use zinder_core::{
     BlockHeight, BlockId, Network, TransactionId, TransparentOutPoint, TransparentUnspentOutput,
 };
@@ -44,11 +45,12 @@ fn request(start: &EventStreamStartPosition) -> Request<chain::ChainEventsReques
 
 fn filtered_request(
     start: &EventStreamStartPosition,
+    family: chain::ChainEventStreamFamily,
     address: String,
 ) -> Request<wallet::TransparentAddressChainEventsRequest> {
     Request::new(wallet::TransparentAddressChainEventsRequest {
         start: Some(event_stream_start_message(start)),
-        family: chain::ChainEventStreamFamily::Visible as i32,
+        family: family as i32,
         addresses: vec![wallet::AddressLookup {
             selector: Some(wallet::address_lookup::Selector::Address(address)),
         }],
@@ -94,7 +96,11 @@ async fn filtered_subscription_crosses_a_quiet_page_and_resumes_its_delivered_cu
     );
     let tail = EventStreamStartPosition::LiveTail;
     let mut filtered = adapter
-        .transparent_address_chain_events(filtered_request(&tail, key.address_base58()))
+        .transparent_address_chain_events(filtered_request(
+            &tail,
+            chain::ChainEventStreamFamily::Visible,
+            key.address_base58(),
+        ))
         .await?
         .into_inner();
     let mut unfiltered = adapter.chain_events(request(&tail)).await?.into_inner();
@@ -110,7 +116,11 @@ async fn filtered_subscription_crosses_a_quiet_page_and_resumes_its_delivered_cu
     ));
     drop(filtered);
     let mut resumed = adapter
-        .transparent_address_chain_events(filtered_request(&resume, key.address_base58()))
+        .transparent_address_chain_events(filtered_request(
+            &resume,
+            chain::ChainEventStreamFamily::Visible,
+            key.address_base58(),
+        ))
         .await?
         .into_inner();
     let next_match = tokio::time::timeout(Duration::from_secs(5), resumed.next())
@@ -128,6 +138,95 @@ async fn filtered_subscription_crosses_a_quiet_page_and_resumes_its_delivered_cu
         } else if sequence == next_match.event_sequence {
             assert_eq!(raw, next_match);
         }
+    }
+    Ok(())
+}
+
+/// Blocks that skip the watched address send no event in either family, so a
+/// client's saved cursor ages out even while it keeps reading.
+#[tokio::test]
+async fn a_quiet_address_moves_no_cursor_in_either_family() -> eyre::Result<()> {
+    let key = TransparentTestKey::from_seed(&[42; 32])?;
+    let chain = credited_chain(&key, 5)?;
+    let mut writer = CanonicalWriterFixture::publish(
+        &CanonicalBaseline::new(&chain)
+            .through(BlockHeight::new(2))
+            .with_settled_tip(BlockHeight::new(1)),
+        &sample_regtest_upgrade_activations(),
+    )?;
+    let slot = WalletServingPairSlot::new(pair(&mut writer)?);
+    let control = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
+    let ingest =
+        AdmittedIngestControl::connect(control.endpoint(), None, Network::ZcashRegtest).await?;
+    let adapter = NativeIndexGrpcAdapter::new(
+        WalletServingQuery::from_admitted_native_serving_pair(slot.clone(), ingest),
+        WalletEndpointMetadata::default(),
+    );
+    let mut watchers = Vec::new();
+    // The credit at height 5 commits at event 4 and settles at event 5.
+    for (family, first_match) in [
+        (chain::ChainEventStreamFamily::Visible, 4),
+        (chain::ChainEventStreamFamily::Settled, 5),
+    ] {
+        let saved = adapter
+            .chain_events_resume_point(Request::new(chain::ChainEventsResumePointRequest {
+                family: family as i32,
+            }))
+            .await?
+            .into_inner()
+            .resume_cursor;
+        let resume = EventStreamStartPosition::AfterCursor(StreamCursorTokenV1::from_bytes(saved));
+        let stream = adapter
+            .transparent_address_chain_events(filtered_request(
+                &resume,
+                family,
+                key.address_base58(),
+            ))
+            .await?
+            .into_inner();
+        watchers.push((family, first_match, resume, stream));
+    }
+
+    for height in 3..=6 {
+        let settled = chain
+            .block_at(BlockHeight::new(height - 1))
+            .ok_or_else(|| eyre!("missing settled block"))?;
+        writer.append_live_block_with_settled_tip(
+            &chain,
+            BlockId::new(settled.height, settled.hash),
+        )?;
+    }
+    slot.publish_for_test(pair(&mut writer)?);
+    for (family, first_match, _, stream) in &mut watchers {
+        let first = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await?
+            .ok_or_else(|| eyre!("filtered stream ended before the credit"))??;
+        assert_eq!(first.event_sequence, *first_match, "{family:?}");
+    }
+
+    writer.prune_canonical_events_before(4)?;
+    slot.publish_for_test(pair(&mut writer)?);
+    for (family, _, resume, _) in &watchers {
+        let request = filtered_request(resume, *family, key.address_base58());
+        let status = match adapter.transparent_address_chain_events(request).await {
+            Err(status) => status,
+            Ok(response) => match response.into_inner().next().await {
+                Some(Err(status)) => status,
+                other => return Err(eyre!("expected cursor expiry, got {other:?}")),
+            },
+        };
+        assert!(
+            status
+                .get_error_details()
+                .precondition_failure()
+                .is_some_and(|failure| {
+                    failure
+                        .violations
+                        .iter()
+                        .any(|violation| violation.r#type == "CHAIN_EVENT_CURSOR_EXPIRED")
+                }),
+            "{family:?}: {status:?}"
+        );
     }
     Ok(())
 }

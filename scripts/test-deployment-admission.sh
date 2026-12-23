@@ -1686,13 +1686,13 @@ expect_rejected \
   "a release workflow without a registry-only SDK consumer check" \
   --release-workflow "$unverified_registry_consumer_workflow"
 
-stable_only_crate_workflow="$temporary_directory/stable-only-crate-release.yml"
-sed '/^  publish-sdk-crates:/a\    if: needs.validate.outputs.stable == '\''true'\''' \
+recommended_only_crate_workflow="$temporary_directory/recommended-only-crate-release.yml"
+sed '/^  publish-sdk-crates:/a\    if: needs.validate.outputs.recommended == '\''true'\''' \
   "$repository_root/.github/workflows/release.yml" \
-  > "$stable_only_crate_workflow"
+  > "$recommended_only_crate_workflow"
 expect_rejected \
   "a release workflow that omits prerelease crates" \
-  --release-workflow "$stable_only_crate_workflow"
+  --release-workflow "$recommended_only_crate_workflow"
 
 bypassed_manifest_dependency_workflow="$temporary_directory/bypassed-manifest-release.yml"
 sed '/^[[:space:]]*- images$/d' \
@@ -1956,8 +1956,8 @@ migrate_job_manifest="$repository_root/deploy/kubernetes/postgres-migrate-job.ya
 for mutation_spec in \
   'non-apply args:s/^            - apply$/            - plan/' \
   'wrong schema default:s/^  ZINDER_STORAGE__POSTGRES__SCHEMA: zinder_canonical$/  ZINDER_STORAGE__POSTGRES__SCHEMA: zinder/' \
-  'latest image tag:s/ghcr\.io\/zcashfoundation\/zinder:v1\.0\.0-beta\.0/ghcr.io\/zcashfoundation\/zinder:latest/' \
-  'pre-migrate v0.37.1 tag:s/ghcr\.io\/zcashfoundation\/zinder:v1\.0\.0-beta\.0/ghcr.io\/zcashfoundation\/zinder:v0.37.1/' \
+  'latest image tag:s/ghcr\.io\/zcashfoundation\/zinder:v[0-9][^[:space:]]*/ghcr.io\/zcashfoundation\/zinder:latest/' \
+  'pre-migrate v0.37.1 tag:s/ghcr\.io\/zcashfoundation\/zinder:v[0-9][^[:space:]]*/ghcr.io\/zcashfoundation\/zinder:v0.37.1/' \
   'root user:s/runAsUser: 10001/runAsUser: 0/' \
   'writable root filesystem:s/readOnlyRootFilesystem: true/readOnlyRootFilesystem: false/' \
   'retained capabilities:/- ALL/d'; do

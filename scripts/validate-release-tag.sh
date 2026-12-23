@@ -67,7 +67,12 @@ done < <(jq -r '.[].manifest_path' <<< "$first_party_packages")
 bash "$repository_root/scripts/check-sdk-package-policy.sh" <(printf '%s\n' "$metadata") \
   || fail "public SDK package policy is not release-ready"
 
-stable=true
-[[ -z "$prerelease" ]] || stable=false
+# 0.x releases were alpha builds, so the 1.0.0 betas are the recommended
+# version until 1.0.0 ships. Later prereleases never become the default.
+recommended=false
+base_version="${release_version%%-*}"
+if [[ "${base_version%%.*}" -ge 1 && ( -z "$prerelease" || "$base_version" == 1.0.0 ) ]]; then
+  recommended=true
+fi
 printf 'version=%s\n' "$release_version"
-printf 'stable=%s\n' "$stable"
+printf 'recommended=%s\n' "$recommended"

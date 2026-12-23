@@ -6,6 +6,13 @@ use zinder_core::{ArtifactSchemaVersion, Network};
 
 use crate::{Capability, CapabilityDescriptor, DataCoveragePolicy};
 
+/// Oldest native contract revision this client can safely consume.
+///
+/// Revision 1 is the first native contract, so every server that reports a
+/// revision meets the floor. Raise this when a later revision becomes
+/// required.
+pub const MIN_SUPPORTED_CONTRACT_REVISION: u32 = 1;
+
 /// Metadata of the node endpoint a query broadcasts transactions through.
 ///
 /// The query starts without contacting its nodes and verifies each configured

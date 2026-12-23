@@ -33,7 +33,78 @@ BEFORE = 10_009
 ARCHIVE_TIP = 13_289
 ORDINARY = ('GetTransaction', 'GetTaddressTxids', 'GetTaddressTransactions', 'GetTaddressBalance',
             'GetTaddressBalanceStream', 'GetAddressUtxos', 'GetAddressUtxosStream')
+CA_BUNDLE = '/etc/ssl/certs/ca-certificates.crt'
 LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def pir_check_command(isolated, *, bin_dir, image, runtime, network,
+                      lightwalletd='http://127.0.0.1:9067', server='http://127.0.0.1:19090'):
+    command = [*isolated, '--rm']
+    if bin_dir is not None:
+        command.extend([
+            '-v', f'{Path(bin_dir) / "zinder"}:/zinder:ro',
+            '-v', f'{CA_BUNDLE}:{CA_BUNDLE}:ro',
+            '--entrypoint', '/zinder',
+            runtime,
+        ])
+    else:
+        command.append(image)
+    command.extend([
+        'pir', 'check', '--json',
+        '--lightwalletd', lightwalletd,
+        '--server', server,
+        '--network', network,
+    ])
+    return command
+
+
+def evaluate_pir_check(network, exit_code, stdout, expected_height=None):
+    try:
+        payload = json.loads(stdout)
+    except json.JSONDecodeError as err:
+        raise RuntimeError(f'pir check {network}: invalid JSON output (exit {exit_code})') from err
+    require(isinstance(payload, dict), f'pir check {network}: expected JSON object')
+    if payload.get('error') == 'client_setup':
+        raise RuntimeError(f'pir check {network}: fixture failure (client_setup)')
+    if network == 'zcash-regtest':
+        require(exit_code == 0, f'pir check {network}: expected exit 0, got {exit_code}')
+        require(payload.get('network') == 'zcash-regtest', f'pir check {network}: wrong reported network')
+        if expected_height is not None:
+            require(payload.get('tip_height') == expected_height, f'pir check {network}: tip height mismatch')
+        require(payload.get('history', {}).get('status') == 'current'
+                and payload.get('display', {}).get('status') == 'current',
+                f'pir check {network}: expected both history and display current')
+    elif network == 'zcash-mainnet':
+        require(exit_code == 1, f'pir check {network}: expected exit 1, got {exit_code}')
+        require(payload.get('error') == 'wrong_network',
+                f'pir check {network}: expected top-level wrong_network error')
+    elif network == 'zcash-testnet':
+        require(exit_code == 1, f'pir check {network}: expected exit 1, got {exit_code}')
+        require(payload.get('network') == 'zcash-testnet', f'pir check {network}: wrong reported network')
+        require(payload.get('history', {}).get('status') == 'wrong_network'
+                and payload.get('display', {}).get('status') == 'wrong_network',
+                f'pir check {network}: expected both PIR statuses wrong_network')
+    else:
+        raise RuntimeError(f'unsupported pir check network: {network}')
+    return {'exit_code': exit_code, 'report': payload}
+
+
+def reconcile_wrong_network_counters(before_lwd, after_lwd, before_native, after_native):
+    require(after_lwd >= before_lwd, 'lightwalletd listener counters reset')
+    require(after_native >= before_native, 'native listener counters reset')
+    delta_lwd = after_lwd - before_lwd
+    delta_native = after_native - before_native
+    expected_lwd = Counter({('GetLightdInfo', 'ok'): 3, ('GetLatestBlock', 'ok'): 2})
+    require(not any(method in ORDINARY for (method, _) in delta_lwd),
+            'unexpected identifying wallet RPC during private_lookup_wrong_network')
+    require(delta_lwd == expected_lwd,
+            f'unexpected lightwalletd method/status counts during private_lookup_wrong_network: {dict(delta_lwd)}')
+    require(not any(delta_native.values()),
+            f'unexpected native listener traffic during private_lookup_wrong_network: {dict(delta_native)}')
+    return {
+        'lightwalletd': {f'{method}:{code}': count for (method, code), count in sorted(delta_lwd.items())},
+        'native_index': dict(delta_native),
+    }
 
 
 def require(ok, message):
@@ -329,6 +400,52 @@ class Fixture:
                 counts[method] += value
         return counts
 
+    def request_status_counters(self, surface='lightwalletd'):
+        with LOCAL.open(self.metrics, timeout=5) as response:
+            metrics = response.read().decode()
+        counts = Counter()
+        for line in metrics.splitlines():
+            if line.startswith('zinder_wallet_rpc_requests_total{'):
+                labels = dict(re.findall(r'(\w+)="([^"]*)"', line))
+                if labels.get('surface') == surface:
+                    require('method' in labels and 'grpc_code' in labels,
+                            'missing method or grpc_code label in listener metrics')
+                    counts[(labels['method'], labels['grpc_code'])] += int(float(line.rsplit(' ', 1)[1]))
+        return counts
+
+    def run_pir_check(self, network):
+        cmd = pir_check_command(
+            self.isolated,
+            bin_dir=self.bin_dir,
+            image=self.image,
+            runtime=self.runtime,
+            network=network,
+        )
+        completed = subprocess.run(
+            cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            check=False, timeout=60, cwd=ROOT,
+        )
+        return completed.returncode, completed.stdout.strip()
+
+    def check_wrong_network(self):
+        before_lwd = self.request_status_counters('lightwalletd')
+        before_native = self.native_ranges()
+        checks = {}
+        for network in ('zcash-regtest', 'zcash-mainnet', 'zcash-testnet'):
+            code, stdout = self.run_pir_check(network)
+            checks[network] = evaluate_pir_check(network, code, stdout, expected_height=self.anchor['height'])
+        after_lwd = self.request_status_counters('lightwalletd')
+        after_native = self.native_ranges()
+        reconciled = reconcile_wrong_network_counters(before_lwd, after_lwd, before_native, after_native)
+        self.report.setdefault('diagnostics', {})['private_lookup_wrong_network'] = {
+            'height': self.anchor['height'],
+            'hash': self.anchor['hash'],
+            'checks': checks,
+            'listener': reconciled,
+        }
+        print(f'private_lookup_wrong_network | passed | height {self.anchor["height"]}',
+              file=sys.stderr, flush=True)
+
     def native_ranges(self):
         totals = Counter()
         for metric, method, value in self.samples('native_index'):
@@ -590,6 +707,7 @@ class Fixture:
                        missing='absent_in_shard')
         self.report['expected'].update(after_spend=expected, display=display)
         self.published(10001)
+        self.check_wrong_network()
         with self.frozen(10001, 'omit-receive') as corrupt_count:
             partial, _ = self.sync('missing_receive', 'incomplete', 'unresolved', frozen=corrupt_count)
             require(partial['unresolved'] == 1, 'missing output did not leave an unresolved spend')

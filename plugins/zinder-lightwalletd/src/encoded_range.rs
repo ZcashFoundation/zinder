@@ -130,6 +130,10 @@ impl<Reads: CompactBlockReads> RangeSource<Reads> for EncodedRangeRead {
             .then_some(&self.read_limit)
     }
 
+    fn message_byte_len(message: &Self::Message) -> usize {
+        message.as_length_prefixed().len()
+    }
+
     fn messages(&self, chunk: Self::Chunk) -> Result<ChunkMessages<Self::Message>, Status> {
         match chunk.payload {
             EncodedChunkPayload::Direct(range) => match range.payload {
@@ -222,6 +226,10 @@ impl<Reads: CompactBlockReads> RangeSource<Reads> for EncodedFrameRangeRead {
         self.shape
             .uses_canonical_encoded_range()
             .then_some(&self.read_limit)
+    }
+
+    fn message_byte_len(message: &Self::Message) -> usize {
+        message.as_bytes().len()
     }
 
     fn messages(&self, chunk: Self::Chunk) -> Result<ChunkMessages<Self::Message>, Status> {

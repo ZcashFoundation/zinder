@@ -764,7 +764,7 @@ the full set.
 | `ingest_started` | ingest | Ingest entered runtime startup before loading configuration. |
 | `ingest_run_failed`, `projector_run_failed`, `materializer_run_failed`, `query_run_failed`, `compat_run_failed`, `explorer_run_failed`, `cipherscan_adapter_run_failed`, `runtime_task_failed` | All runtimes | A runtime stopped with an error, or one of its supervised tasks failed. The `error` field holds the error followed by each of its causes, separated by `: `, with credentials redacted as [Service operations](../architecture/service-operations.md#security-boundary) describes. |
 | `canonical_fresh_construction_ready` | ingest | Canonical baseline published, installed, and cold-reopened. |
-| `wallet_projector_started`, `wallet_projection_ready_published` | projector | Projector started or published its fresh wallet store as READY. |
+| `wallet_projector_started` | projector | Projector started. |
 | `wallet_projection_construction_complete` | projector | Fresh build finished; includes `height`, `build_seconds`, per-sorter peak temp bytes, and their sum `peak_temporary_file_bytes` (used in [Mainnet disk](../runbooks/deploying.md#mainnet-disk)). |
 | `spent_output_recording_started` | ingest | Spent-output pass started with `cache_max_outputs`. |
 | `spent_output_run_refused`, `spent_output_recording_retry` | ingest | Spent-output run refused or retried, with `reason`. |

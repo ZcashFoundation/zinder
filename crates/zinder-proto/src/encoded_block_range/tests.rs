@@ -218,18 +218,18 @@ fn a_refused_message_drops_the_unsent_batch_as_tonic_does() -> eyre::Result<()> 
 fn a_refused_message_after_the_capped_first_frame_keeps_only_that_frame() -> eyre::Result<()> {
     let limit = 1_000;
     let mut script = Vec::new();
-    for tag in 0..30_u8 {
+    for tag in 0..50_u8 {
         script.push(Some(Ok(framed(&payload(400, tag))?)));
     }
-    script.push(Some(Ok(framed(&payload(limit + 1, 30))?)));
+    script.push(Some(Ok(framed(&payload(limit + 1, 50))?)));
     let (encoded, tonic) = both(&script, Some(limit))?;
     // tonic drops its whole unsent batch; this body has already sent the
-    // first 21 messages and drops only the 9 after them.
+    // first 41 messages (16,605 bytes) and drops only the 9 after them.
     assert_eq!(tonic.frames, Vec::<Bytes>::new());
     assert_eq!(encoded.frames.len(), 1);
     assert_eq!(
         encoded.frames[0].len(),
-        21 * (400 + EncodedBlock::PREFIX_LEN)
+        41 * (400 + EncodedBlock::PREFIX_LEN)
     );
     assert_eq!(encoded.trailers, tonic.trailers);
     assert_eq!(
@@ -342,7 +342,7 @@ fn the_body_returns_small_messages_in_tonics_chunks_after_the_first_frame() -> e
 
 #[test]
 fn the_first_frame_holds_the_first_batch_cap_plus_at_most_one_message() -> eyre::Result<()> {
-    let message_len = 400 + EncodedBlock::PREFIX_LEN;
+    let message_len = 600 + EncodedBlock::PREFIX_LEN;
     // Whether or not the source pauses, as tokio-stream's iterator does every
     // 32 items without its `rt` feature.
     for pause_every in [None, Some(32)] {
@@ -351,7 +351,7 @@ fn the_first_frame_holds_the_first_batch_cap_plus_at_most_one_message() -> eyre:
             if pause_every.is_some_and(|every| tag > 0 && usize::from(tag) % every == 0) {
                 script.push(None);
             }
-            script.push(Some(Ok(framed(&payload(400, tag))?)));
+            script.push(Some(Ok(framed(&payload(600, tag))?)));
         }
         let (encoded, tonic) = both(&script, None)?;
         let first = encoded.frames[0].len();
@@ -373,17 +373,45 @@ fn a_first_message_over_the_cap_is_the_first_frame() -> eyre::Result<()> {
 
 #[test]
 fn a_pause_right_after_the_capped_first_frame_starts_a_full_batch() -> eyre::Result<()> {
-    // 21 messages of 405 framed bytes reach the cap exactly at the pause.
+    // 41 messages of 405 framed bytes reach the 16 KiB cap right at the pause.
     let mut script = Vec::new();
-    for tag in 0..21_u8 {
+    for tag in 0..41_u8 {
         script.push(Some(Ok(framed(&payload(400, tag))?)));
     }
     script.push(None);
-    for tag in 21..120_u8 {
+    for tag in 41..140_u8 {
         script.push(Some(Ok(framed(&payload(400, tag))?)));
     }
     let (encoded, tonic) = both(&script, None)?;
     assert_eq!(encoded, tonic);
+    Ok(())
+}
+
+#[test]
+fn sparse_range_under_sixteen_kib_emits_single_frame() -> eyre::Result<()> {
+    // 29 messages of 400-byte payload (405 framed bytes) total 11,745 bytes,
+    // representing a ~11.4 KiB sparse range response that must stay in one frame.
+    let count = 29_u8;
+    let expected_len = usize::from(count) * (400 + EncodedBlock::PREFIX_LEN);
+    assert!((11 * 1024..12 * 1024).contains(&expected_len));
+
+    let mut script = Vec::new();
+    let mut batcher = EncodedBlockBatcher::new(true);
+    for tag in 0..count {
+        let raw = payload(400, tag);
+        batcher.push_payload(&raw)?;
+        script.push(Some(Ok(framed(&raw)?)));
+    }
+
+    let (body_sent, tonic_sent) = both(&script, None)?;
+    assert_eq!(body_sent.frames.len(), 1);
+    assert_eq!(body_sent.frames[0].len(), expected_len);
+    assert_eq!(body_sent.bytes(), tonic_sent.bytes());
+
+    let batched_sent = drain_frames(batcher.finish(), None)?;
+    assert_eq!(batched_sent.frames.len(), 1);
+    assert_eq!(batched_sent.frames[0].len(), expected_len);
+    assert_eq!(batched_sent.bytes(), tonic_sent.bytes());
     Ok(())
 }
 
@@ -656,15 +684,15 @@ fn prebatched_frames_enforce_message_size_limits_across_open_and_closed_batches(
     );
 
     let mut after_first = EncodedBlockBatcher::new(true);
-    for tag in 0..30_u8 {
+    for tag in 0..50_u8 {
         after_first.push_payload(&payload(400, tag))?;
     }
-    after_first.push_payload(&payload(1_001, 30))?;
+    after_first.push_payload(&payload(1_001, 50))?;
     let kept_first = drain_frames(after_first.finish(), Some(1_000))?;
     assert_eq!(kept_first.frames.len(), 1);
     assert_eq!(
         kept_first.frames[0].len(),
-        21 * (400 + EncodedBlock::PREFIX_LEN)
+        41 * (400 + EncodedBlock::PREFIX_LEN)
     );
     assert_eq!(
         grpc_status(&kept_first).map(|status| status.code()),
@@ -891,9 +919,9 @@ fn push_preframed_batch_slack_violation_stages_without_premature_flush() -> eyre
 
 #[test]
 fn push_block_emits_due_sliceable_sub_batch_block_zero_copy() -> eyre::Result<()> {
-    let opening = in_allocation(&payload(10_000, 1), 15_000)?;
+    let opening = in_allocation(&payload(18_000, 1), 24_000)?;
     let opening_ptr = opening.as_length_prefixed().as_ptr();
-    let second = in_allocation(&payload(23_000, 2), 30_000)?;
+    let second = in_allocation(&payload(15_000, 2), 20_000)?;
     let second_ptr = second.as_length_prefixed().as_ptr();
 
     let mut batcher = EncodedBlockBatcher::new(true);
@@ -914,7 +942,7 @@ fn push_block_emits_due_sliceable_sub_batch_block_zero_copy() -> eyre::Result<()
 
     let mut limited = EncodedBlockBatcher::new(true);
     limited.push_block(second);
-    let refused = drain_frames(limited.finish(), Some(22_999))?;
+    let refused = drain_frames(limited.finish(), Some(14_999))?;
     assert_eq!(refused.frames, Vec::<Bytes>::new());
     assert_eq!(
         grpc_status(&refused).map(|status| status.code()),

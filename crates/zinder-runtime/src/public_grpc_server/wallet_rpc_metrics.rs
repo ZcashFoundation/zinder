@@ -486,7 +486,7 @@ fn unrecognized_method(path: &str) -> &'static str {
     }
 }
 
-struct ObservedRpc {
+pub(super) struct ObservedRpc {
     span: Option<tracing::Span>,
     method: WalletRpcMethod,
     shape: RpcShape,
@@ -562,6 +562,21 @@ impl ObservedRpc {
             self.outcome = outcome;
             return response;
         }
+        if let Some(deferred_ended) = super::release_gate::deferred_call_is_end_stream() {
+            if deferred_ended {
+                self.outcome = Outcome::plain(Code::Unknown);
+                return response;
+            }
+            if !matches!(self.shape, RpcShape::Unary | RpcShape::Upload) {
+                self.stream_opened = Some(Instant::now());
+                metrics::gauge!(OPEN_STREAMS, "surface" => self.method.surface, "method" => self.method.name)
+                    .increment(1);
+            }
+            match super::release_gate::try_defer_observer(self) {
+                None => return response,
+                Some(observer) => self = observer,
+            }
+        }
         if response.body().is_end_stream() {
             self.outcome = Outcome::plain(Code::Unknown);
             return response;
@@ -578,6 +593,45 @@ impl ObservedRpc {
                 boundaries: MessageBoundaries::default(),
             })
         })
+    }
+
+    pub(super) const fn span(&self) -> Option<&tracing::Span> {
+        self.span.as_ref()
+    }
+
+    pub(super) fn take_range_permit(&mut self) -> Option<RangePermit> {
+        self.range_permit.take()
+    }
+
+    /// Updates range message counts for DATA frames and returns `true` when
+    /// `frame` terminates the stream so the caller invokes
+    /// [`Self::finish_from_frame`].
+    pub(super) fn observe_ready_frame(
+        &mut self,
+        boundaries: &mut MessageBoundaries,
+        frame: Option<&Result<Frame<Bytes>, Status>>,
+    ) -> bool {
+        if let Some(Ok(next)) = frame
+            && let Some(chunk) = next.data_ref()
+        {
+            if self.is_range() {
+                self.range_messages += f64::from(boundaries.completed_messages(chunk));
+            }
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn finish_from_frame(self, frame: Option<&Result<Frame<Bytes>, Status>>) {
+        let outcome = match frame {
+            Some(Ok(next)) => next
+                .trailers_ref()
+                .and_then(Outcome::from_headers)
+                .unwrap_or_else(|| Outcome::plain(Code::Unknown)),
+            Some(Err(status)) => Outcome::from_status(status),
+            None => Outcome::plain(Code::Unknown),
+        };
+        RpcCompletion { rpc: self, outcome }.finish();
     }
 
     fn is_range(&self) -> bool {

@@ -338,7 +338,7 @@ waiver, and otherwise starts fresh checks.
 | Workflow | Runs on | What it checks |
 | --- | --- | --- |
 | `ci-pr` | Every pull request, pushes to `main`, and weekly | The selected Rust jobs below, dependency policy, and vendored protocol checks. On a ready PR, a missing release note or waiver stops the run before compilation. Coverage and mutation run weekly and by default on manual runs. Set `extended=false` for core CI alone. |
-| [`docs-site`](../../.github/workflows/docs-site.yml) | Every pull request, site changes on `main`, and manual runs | Builds the site, checks navigation and local links, and tests which files can be published. Only enrolled builds on `main` can request publication. |
+| [`docs-site`](../../.github/workflows/docs-site.yml) | Every pull request, site changes on `main`, and manual runs | Builds the site and checks its navigation and local links. Checks the capability and RPC names in Markdown, and tests which files can be published. Only enrolled builds on `main` can request publication. |
 | `protocol-contracts` | Pull requests that touch the protocol (including label changes), every push to `main`, and manual runs | On protocol pull requests and manual runs: checked-in generated code, standalone API archive verification, capability coverage, and the protobuf compatibility checks that [Protobuf breaking changes](#protobuf-breaking-changes) describes. On every push to `main`: only the fast `proto-break-audit` job. |
 | `live-tests` | Ready node-facing PRs, pushes to `main` changing `CHANGELOG.md`, nightly Regtest, weekly Testnet, and manual runs | Tests Zebra and Zakura on Regtest, including native systemd on Zebra, and runs the [NU8 Regtest verification](#nu8-regtest-verification) on Zebra |
 | `parity-compat` | The same PRs and changelog pushes, nightly, and manual runs | Builds Zinder and the benchmark tool, the nextest client archive, and the pinned CBB client in parallel. Four Regtest scenarios share the outputs, including the [differential parity suite](#differential-parity-suite) on the NU8 chain fixture. |
@@ -1133,17 +1133,8 @@ python3 scripts/test-check-formats.py
 python3 scripts/check-formats.py --base origin/main
 ```
 
-While the workspace version is `0.x` on both base and head with no `v1*` Git
-tag (before `1.0.0-beta.0`), `v1` baselines may be finalized in place without
-bumping to `v2`: changing `canonical`, `postgres`, `store-headers`,
-`state-bundle`, `recovery-archive`, or `edge-snapshot` requires a
-`canonical-rebuild` release fragment, and changing `wallet`, `postgres-wallet`,
-`views`, or `view:*` requires a `projection-rebuild` fragment naming the
-projection.
-
-Once `1.x` preparation begins or any `v1*` tag exists, the `v1` baseline
-freezes permanently. Any change to a pinned vector then fails until its format
-version increments by 1 alongside the preserved previous version, plus a
+The `v1` baseline is frozen. Any change to a pinned vector fails until its
+format version increments by 1 alongside the preserved previous version, plus a
 forward migration step (for `canonical` and `postgres`), a `projection-rebuild`
 release fragment naming the projection (for `wallet`, `postgres-wallet`,
 `views`, and `view:*`), or `"upgrade": "rebuild"` in `formats.lock` (for

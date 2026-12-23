@@ -22,10 +22,7 @@ fn anchors(mut wire: &[u8]) -> Result<Vec<([u8; 32], usize)>> {
                 && checkpoints
                     .last()
                     .is_some_and(|(hash, _)| block.prev_hash == *hash)
-                && block
-                    .vtx
-                    .iter()
-                    .all(|t| t.vin.is_empty() && t.vout.is_empty()),
+                && crate::is_shielded_only_block(&block),
             "invalid cached Testnet wallet scan"
         );
         checkpoints.push((block.hash.as_slice().try_into()?, size - wire.len()));
@@ -98,11 +95,28 @@ mod tests {
         block.prev_hash.reverse();
         assert!(anchors(&block.encode_length_delimited_to_vec()).is_err());
         block.prev_hash.reverse();
-        block.vtx.push(CompactTx {
-            vout: vec![Default::default()],
-            ..Default::default()
-        });
-        assert!(anchors(&block.encode_length_delimited_to_vec()).is_err());
+        for tx in [
+            CompactTx {
+                vin: vec![Default::default()],
+                ..Default::default()
+            },
+            CompactTx {
+                vout: vec![Default::default()],
+                ..Default::default()
+            },
+            CompactTx {
+                pq_vin: vec![Default::default()],
+                ..Default::default()
+            },
+            CompactTx {
+                pq_vout: vec![Default::default()],
+                ..Default::default()
+            },
+        ] {
+            let mut candidate = block.clone();
+            candidate.vtx.push(tx);
+            assert!(anchors(&candidate.encode_length_delimited_to_vec()).is_err());
+        }
         Ok(())
     }
 }

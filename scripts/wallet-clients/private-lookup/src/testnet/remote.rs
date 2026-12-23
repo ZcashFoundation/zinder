@@ -35,6 +35,20 @@ fn block(height: u64) -> Option<BlockId> {
     })
 }
 
+fn validate_chunk_block(b: &CompactBlock, height: u64, publisher: bool) -> Result<()> {
+    ensure!(
+        b.height == height && b.hash.len() == 32 && b.prev_hash.len() == 32,
+        "wrong Testnet height or hash"
+    );
+    if !publisher {
+        ensure!(
+            crate::is_shielded_only_block(b),
+            "transparent fields in the wallet scan"
+        );
+    }
+    Ok(())
+}
+
 impl Remote {
     pub async fn connect() -> Result<Self> {
         let channel = Endpoint::from_static(ENDPOINT)
@@ -123,16 +137,7 @@ impl Remote {
         let mut blocks = Vec::new();
         for height in start..=end {
             let b = stream.message().await?.context("short Testnet range")?;
-            ensure!(
-                b.height == height && b.hash.len() == 32 && b.prev_hash.len() == 32,
-                "wrong Testnet height or hash"
-            );
-            if !publisher {
-                ensure!(
-                    b.vtx.iter().all(|t| t.vin.is_empty() && t.vout.is_empty()),
-                    "transparent fields in the wallet scan"
-                );
-            }
+            validate_chunk_block(&b, height, publisher)?;
             blocks.push(b);
         }
         ensure!(stream.message().await?.is_none(), "extra Testnet block");
@@ -182,5 +187,45 @@ impl Remote {
             "wrong Testnet body"
         );
         Ok(raw)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zinder_proto::compat::lightwalletd::CompactTx;
+
+    #[test]
+    fn shielded_remote_scan_rejects_every_transparent_field() -> Result<()> {
+        let base = CompactBlock {
+            height: 100,
+            hash: vec![1; 32],
+            prev_hash: vec![2; 32],
+            ..Default::default()
+        };
+        validate_chunk_block(&base, 100, false)?;
+        for tx in [
+            CompactTx {
+                vin: vec![Default::default()],
+                ..Default::default()
+            },
+            CompactTx {
+                vout: vec![Default::default()],
+                ..Default::default()
+            },
+            CompactTx {
+                pq_vin: vec![Default::default()],
+                ..Default::default()
+            },
+            CompactTx {
+                pq_vout: vec![Default::default()],
+                ..Default::default()
+            },
+        ] {
+            let mut candidate = base.clone();
+            candidate.vtx.push(tx);
+            assert!(validate_chunk_block(&candidate, 100, false).is_err());
+        }
+        Ok(())
     }
 }

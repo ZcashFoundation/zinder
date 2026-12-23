@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise live Testnet publication rotation without network or Docker."""
+from collections import Counter
 import json
 from pathlib import Path
 import signal
@@ -11,6 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import follow
+import regtest
 
 TXID = "ab" * 32
 WATCH = {"script": "76a914" + "11" * 20 + "88ac", "events": [{"height": 100, "txid": TXID, "received": 5}],
@@ -366,6 +368,139 @@ class BranchTests(unittest.TestCase):
                 self.assertEqual([c.args[0] for c in runner.advance_scan.call_args_list],
                                  [100, final["publication"]["height"]])
                 runner.attempt.assert_called_once()
+
+
+class WrongNetworkDiagnosticTests(unittest.TestCase):
+    def test_pir_check_command_mounts_host_binary_and_ca_bundle_ro(self):
+        cmd = regtest.pir_check_command(
+            ["docker", "run", "--network", "container:idx"],
+            bin_dir=Path("/tmp/zinder-bin"),
+            image="unused-image",
+            runtime=regtest.RUNTIME,
+            network="zcash-regtest",
+        )
+        self.assertIn("/tmp/zinder-bin/zinder:/zinder:ro", cmd)
+        self.assertIn(f"{regtest.CA_BUNDLE}:{regtest.CA_BUNDLE}:ro", cmd)
+        self.assertIn("--entrypoint", cmd)
+        self.assertIn(regtest.RUNTIME, cmd)
+        self.assertEqual(
+            cmd[-9:],
+            ["pir", "check", "--json", "--lightwalletd", "http://127.0.0.1:9067",
+             "--server", "http://127.0.0.1:19090", "--network", "zcash-regtest"],
+        )
+
+    def test_pir_check_command_uses_image_directly_when_no_host_bin_dir(self):
+        cmd = regtest.pir_check_command(
+            ["docker", "run", "--network", "container:idx"],
+            bin_dir=None,
+            image="ghcr.io/zcashfoundation/zinder:test",
+            runtime=regtest.RUNTIME,
+            network="zcash-testnet",
+        )
+        self.assertIn("ghcr.io/zcashfoundation/zinder:test", cmd)
+        self.assertNotIn("--entrypoint", cmd)
+        self.assertNotIn(f"{regtest.CA_BUNDLE}:{regtest.CA_BUNDLE}:ro", cmd)
+        self.assertEqual(cmd[-2:], ["--network", "zcash-testnet"])
+
+    def test_evaluate_pir_check_accepts_expected_outcomes_and_rejects_client_setup(self):
+        regtest_ok = json.dumps({
+            "network": "zcash-regtest",
+            "tip_height": 10010,
+            "history": {"status": "current"},
+            "display": {"status": "current"},
+        })
+        res = regtest.evaluate_pir_check("zcash-regtest", 0, regtest_ok, expected_height=10010)
+        self.assertEqual(res["exit_code"], 0)
+        self.assertEqual(res["report"]["history"]["status"], "current")
+
+        mainnet_err = json.dumps({"error": "wrong_network", "message": "wrong chain"})
+        res = regtest.evaluate_pir_check("zcash-mainnet", 1, mainnet_err, expected_height=10010)
+        self.assertEqual(res["exit_code"], 1)
+        self.assertEqual(res["report"]["error"], "wrong_network")
+
+        testnet_err = json.dumps({
+            "network": "zcash-testnet",
+            "tip_height": 10010,
+            "history": {"status": "wrong_network"},
+            "display": {"status": "wrong_network"},
+        })
+        res = regtest.evaluate_pir_check("zcash-testnet", 1, testnet_err, expected_height=10010)
+        self.assertEqual(res["exit_code"], 1)
+        self.assertEqual(res["report"]["display"]["status"], "wrong_network")
+
+        client_setup = json.dumps({"error": "client_setup", "message": "CA bundle missing"})
+        for network in ("zcash-regtest", "zcash-mainnet", "zcash-testnet"):
+            with self.subTest(network=network), self.assertRaisesRegex(RuntimeError, "client_setup"):
+                regtest.evaluate_pir_check(network, 1, client_setup, expected_height=10010)
+
+        with self.assertRaisesRegex(RuntimeError, "expected both PIR statuses wrong_network"):
+            regtest.evaluate_pir_check("zcash-testnet", 1, json.dumps({
+                "network": "zcash-testnet",
+                "tip_height": 10010,
+                "history": {"status": "wrong_network"},
+                "display": {"status": "current"},
+            }))
+
+    def test_reconcile_wrong_network_counters(self):
+        before_lwd = Counter({("GetLatestBlock", "ok"): 5})
+        after_lwd = Counter({("GetLatestBlock", "ok"): 7, ("GetLightdInfo", "ok"): 3})
+        before_native = Counter({"calls": 2, "blocks": 100, "transactions": 0})
+        after_native = Counter(before_native)
+        summary = regtest.reconcile_wrong_network_counters(
+            before_lwd, after_lwd, before_native, after_native
+        )
+        self.assertEqual(
+            summary["lightwalletd"],
+            {"GetLatestBlock:ok": 2, "GetLightdInfo:ok": 3},
+        )
+        self.assertEqual(summary["native_index"], {})
+
+        # Counter reset is rejected.
+        with self.assertRaisesRegex(RuntimeError, "counters reset"):
+            regtest.reconcile_wrong_network_counters(
+                after_lwd, before_lwd, before_native, after_native
+            )
+
+        # Identifying fallback RPC is rejected.
+        bad_lwd = Counter(after_lwd)
+        bad_lwd[("GetTransaction", "ok")] += 1
+        with self.assertRaisesRegex(RuntimeError, "unexpected identifying wallet RPC"):
+            regtest.reconcile_wrong_network_counters(
+                before_lwd, bad_lwd, before_native, after_native
+            )
+
+        # Missing expected counter is rejected.
+        missing_lwd = Counter({("GetLatestBlock", "ok"): 6, ("GetLightdInfo", "ok"): 3})
+        with self.assertRaisesRegex(RuntimeError, "unexpected lightwalletd method/status counts"):
+            regtest.reconcile_wrong_network_counters(
+                before_lwd, missing_lwd, before_native, after_native
+            )
+
+        # Unexpected native listener traffic is rejected.
+        bad_native = Counter(after_native)
+        bad_native["calls"] += 1
+        with self.assertRaisesRegex(RuntimeError, "unexpected native listener traffic"):
+            regtest.reconcile_wrong_network_counters(
+                before_lwd, after_lwd, before_native, bad_native
+            )
+
+    def test_check_wrong_network_requires_passing_regtest_control_first(self):
+        fixture = SimpleNamespace(
+            anchor={"height": 10010, "hash": "ab" * 32},
+            report={"cases": {}},
+            request_status_counters=Mock(return_value=Counter()),
+            native_ranges=Mock(return_value=Counter()),
+            run_pir_check=Mock(return_value=(1, json.dumps({
+                "network": "zcash-regtest",
+                "tip_height": 10010,
+                "history": {"status": "behind"},
+                "display": {"status": "below_floor"},
+            }))),
+        )
+        with self.assertRaisesRegex(RuntimeError, "expected exit 0"):
+            regtest.Fixture.check_wrong_network(fixture)
+        fixture.run_pir_check.assert_called_once_with("zcash-regtest")
+        self.assertEqual(fixture.report["cases"], {})
 
 
 if __name__ == "__main__":

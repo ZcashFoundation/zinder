@@ -291,10 +291,19 @@ string sent to Zebra 7.1.0. The source reports it as
 it is classed `capability_missing`, because retrying the same node cannot
 succeed.
 
-For address history, `fetch_mined_transaction_bytes` reads the serialized bytes
-and mined block from one verbose `getrawtransaction` reply. It checks the
-returned transaction ID against the request. A missing, mempool, or side-chain
-transaction has no best-chain location.
+For address history and cold mined-transaction reads,
+`fetch_mined_transaction_bytes` reads the serialized bytes and mined block from
+one verbose `getrawtransaction` reply. It checks the returned transaction ID
+against the request. A missing, mempool, or side-chain transaction has no
+best-chain location. `fetch_mined_transaction_bytes_batch` sends up to 32
+transactions per JSON-RPC array batch using `Box<RawValue>` with 64 KiB
+decoded-size blocking offload, splits oversized batch replies recursively down
+to singletons, falls back to sequential calls on non-array replies, and reports
+each entry independently (including singleton errors). When eight or more
+distinct cold misses share a block, `ForwardedReadLimit` calls
+`fetch_block_transactions` to coalesce them into one verified `getblock` read
+and falls back to batched `getrawtransaction` on non-rate-limit failures or
+missing entries.
 
 ## Capabilities
 

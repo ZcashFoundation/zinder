@@ -1,0 +1,117 @@
+{
+  "provenance": {
+    "primary_source": "Blockchair Zcash raw block and raw transaction API (https://api.blockchair.com/zcash/raw/block/3685003 and https://api.blockchair.com/zcash/raw/transaction/<txid>)",
+    "primary_api_version": "2.0.95-ie",
+    "cross_check_source": "zcashexplorer.app (https://mainnet.zcashexplorer.app/blocks/3685003 and parent block height 3685002)",
+    "sovright_reference": null,
+    "capture_date": "2026-12-23",
+    "schedule_fixture": "zebra-8.0.1-mainnet-getblockchaininfo.json",
+    "procedure": "Fetched raw block and node decoded_raw_block for Mainnet height 3685003 from Blockchair raw/block, fetched each transaction's verbose decoded_raw_transaction from Blockchair raw/transaction, computed SHA-256 of the decoded raw block bytes, and cross-checked block hash, parent hash (height 3685002), and ordered transaction IDs against zcashexplorer.app with zero discrepancies.",
+    "history_root_status": "verified_from_nu8_leaves",
+    "history_root_note": "Block 3685003 commits to the NU8 history tree through height 3685002. chainhistoryroot is supplied by Blockchair decoded_raw_block.chainhistoryroot and independently reconstructed via ZIP 221 v3 history tree over NU8 leaves 3685000, 3685001, and 3685002 (final note commitment roots and pool tx counts captured from Blockchair raw/block and raw/transaction).",
+    "field_sources": {
+      "raw_block_hex": "Blockchair raw/block API (raw_block)",
+      "raw_sha256": "SHA-256 of hex-decoded raw_block_hex",
+      "hash": "Blockchair decoded_raw_block.hash, cross-checked with zcashexplorer.app",
+      "previousblockhash": "Blockchair decoded_raw_block.previousblockhash, cross-checked with zcashexplorer.app parent block",
+      "merkleroot": "Blockchair decoded_raw_block.merkleroot",
+      "blockcommitments": "Blockchair decoded_raw_block.blockcommitments (matches header bytes 68..100)",
+      "chainhistoryroot": "Blockchair decoded_raw_block.chainhistoryroot, independently verified by ZIP 221 v3 reconstruction from NU8 leaves 3685000..=3685002",
+      "authdataroot": "Blockchair decoded_raw_block.authdataroot (independently recomputed from ordered transaction authdigests)",
+      "final_roots_and_trees": "Blockchair decoded_raw_block (finalsaplingroot, finalorchardroot, finalironwoodroot, trees)",
+      "transactions_and_compact_fields": "Blockchair raw/transaction API (decoded_raw_transaction); ordered txids cross-checked with zcashexplorer.app"
+    }
+  },
+  "network": "zcash-mainnet",
+  "height": 3685003,
+  "hash": "00000000009cbfc1c876287db8e75240d46ca5427c7668b3b5856cc86745ab13",
+  "previousblockhash": "00000000012706938026867714fb1477e6bd21c2d413c282b16d4736ad4087be",
+  "nextblockhash": "00000000005b44560fcc698050eb8c73928594a301f743a7defcb2e6c92272be",
+  "version": 4,
+  "time": 1797478509,
+  "bits": "1c013b9e",
+  "merkleroot": "fa840f62395d469fb36fcd4fadb84d8278ca16b812d70f6e385e5088ef0c570f",
+  "blockcommitments": "024029f5794b441d6bb9d06a8c0405640fe957bac3e71dc6ea78f4a3d2934c29",
+  "chainhistoryroot": "11babf27818bfd23c60246a375f29123f29fa556fb4fc0ff57214dcbbabdeb00",
+  "authdataroot": "91220e8ae1fb8984cb269ffed543d3997e8fa7fd321bce1a1d0a8e3e681b89a5",
+  "finalsaplingroot": "018e6010ff67831f88592c2b2af7b0de71e6f43ebd931432eac2f4d6c53f73d3",
+  "finalorchardroot": "a53cb5ca0f71b244dfc903d05271866c084b2e723740cc13c1459c35ca67fd0a",
+  "finalironwoodroot": "409849a6677f981ef518bad2939c9dc5718bedb54dcb36444966ca08afe4812e",
+  "trees": {
+    "sapling": 74013661,
+    "orchard": 50490633,
+    "ironwood": 1656797
+  },
+  "raw_sha256": "e26bd98a99a73cb5e3d5894041766c0e29132645bbe2fb14d83710788992e62c",
+  "transactions": [
+    {
+      "txid": "fa840f62395d469fb36fcd4fadb84d8278ca16b812d70f6e385e5088ef0c570f",
+      "authdigest": "91220e8ae1fb8984cb269ffed543d3997e8fa7fd321bce1a1d0a8e3e681b89a5",
+      "version": 7,
+      "size": 120,
+      "is_coinbase": true,
+      "coinbase_height": 3685003,
+      "explicit_fee_zat": null,
+      "lockbox_deposits": [
+        {
+          "lockbox_id": 0,
+          "value_zat": 6249999
+        },
+        {
+          "lockbox_id": 1,
+          "value_zat": 4166666
+        }
+      ],
+      "script_inputs": [],
+      "script_outputs": [
+        {
+          "n": 0,
+          "value_zat": 41666668,
+          "script_pub_key_hex": "76a91425db9091e9786867e536f70089a5102523ab1d6a88ac"
+        }
+      ],
+      "post_quantum_inputs": [],
+      "post_quantum_outputs": [],
+      "ironwood_actions": []
+    }
+  ],
+  "raw_block_hex": "04000000be8740ad36476db182c213d4c221bde67714fb147786268093062701000000000f570cef88505e386e0fd712b816ca78824db8ad4fcd6fb39f465d39620f84fa294c93d2a3f478eac61de7c3ba57e90f6405048c6ad0b96b1d444b79f52940026d58236b9e3b011ce9dbda2700000000000000000000000000000500000000000000000000020ee2fd400500311a13da9b364bc43985d3f7bd361eb703f9555305017f180505464d874a87c8bbd56d3a6cfd5f5ce30807f5b859781bbfe375849b99c2501a68217b60821993fd2243ea88418e1492584ef5802232cab694d4056e17fbe786859eeac115960737e4a24d1dd7dad9119f67ad7b983848e90c29bf48541c22eb4359f17b067962cd99921d7902a9f0b0db7137d5c165d654ee0a385cdbf6482764af8ac67470ed4ba2d8b5bb16ce05f1fa4d6d8dba538cf773862327f57b1528fa6f453d802e7c1f21b481f205c4b7a1e268b6a6183d30190fee2b1a4a0c13e0adf0f73e54448fe271163fa7652c114ae9bbccd135fbd1359812b13a6a3e3ef4d2d007671240219e4c67e9fcb313fad70e61bceab28a5e171d78efc2744273aac6161573d22b862275fe179107a00348764967ccbe31537349c6cda51347b531f724885f3a03dd7d130059c54cc549fd1e1b7d9bf72b01ce1cb2e589734714361040b143ecc274cf79a04b17c4f254d3e59ad7832d08e60ec98e229e7a756629203875188ef50339bc7ad2e2012122e911436f357f68d92c06865f09f72f257b3b27db265f45821c89a2101c833c2cc8bfcc5e1e034d1fa4fe3e4ecb34498812db548fc2d317a95578d5ff65e51f460079f3520414d52d01dd256eb9720e5a2f08f916433df63b3155169ebcc4dace50cce4f9e3f52240dd71f262ba0264120a0d6e6e3251a5e2c7d31fc625df4e11c87b4ecd2d80b55dbb226763b04fc5b6623ff3ea0bae19372e2a0729b0589eeda5364476b4743b63fa1b6b93dcc34a43f4b8dda37d67eff89882f5e8470f589bbdec7a170321690f8f888b091bc380a3d35bd547287723151cd93b2b6191a500b2d62ba37de8b8c760297f76821b6b5c4f34088ff66aa61580e8d6b839e11233bd561f5439a2e721bc83ca1fa3f42f5313f144abd0bfb0022578138b5844a31732c21637926773e4db1fe36e0636b0f193c30a04baacf32132a09a0542e48b19830a3b95748fc81fb3f55995e1a3fc994e026abb1a571bef10e792ef9d47dea4336da342d86233b29cc52c050b7eb55e18c5cbae431340dd25e0e69b76361bcf35fe6cb3f3e110dd09cf23c31eb7f96107259e0fee095820b9a182eb514cda653d85c9ee3ecc523f676f19a530e0b5ea242fa4c229259bfc88e67619bb3248132d026e26a0031dcf5ac8346eca60f6ae765c483c249445dedbbda877f2f192768db1019cde08d4f2491b8d50f7d95207d9866725274961eebeab6076c43f2b1723fbf656c5f997d3b3e7c1c3f2459572560087167975b03c0f9ab73e12071f9cf04fa664651903f339b18bcbe4eb320d884c28908a5d549a9d539b53822d953abe7bcd251fb72893aa83f9b60af1e5f94a9656306ee875b342fdf014e68213ca4aaa582156c3cc02ba2205d063cf23da13628ec1e5a93e5e03b5a5791c9ee69d1e931150a7637201cfceda9280c6178003289ca50a3c602f4584f9f85bb8fd13faa67b5f70cc51b3ae5492161f1332e3452df1371eb9e9825b9522075fc869e0d68717ce9bc2598358e2a5b435b40cfd26e50c4bdbaa32d9eeaae6f786f94a7ec07f99fbe10b2023c23eedce5f772da49399d4d193124c7ee4821febb15452e67d776644d52b8bcbc3369793bb9d3404449622cc0a4a07d76ab8b6726b01e7772c1fd7ad0efe12b2a1dd9f270fe627e83ffd79021da795e84f0724814e649eb2ed0acc423399ec4e72dfa0da58090cfe95c5c84afa0561c5d1f9dfa99660b78fb90aa9072b266d1d4e2775f01931534c0db8ba4fe05782a81d19915f6f787d45cd91e45467ebfc1a89b11eae37149283d274df6f4ffb198378a4fe397cf2f88d81d51df6113d252b7ff9a14822ea5fdd16dacf399bdb6f010700008020a387879230e1428b3a3800020000943784fdffffffff01006cc87b02000000000200002600016cc87b02000000001976a91425db9091e9786867e536f70089a5102523ab1d6a88ac00000100258b3a380085ba1a030000000002000f5e5f0000000000010a943f000000000004f09f8cb80000",
+  "nu8_history_leaves": [
+    {
+      "height": 3685000,
+      "hash": "0000000000b7cbadd508a206f88840f5236549458080ddb3f5c2bfc07c1c210d",
+      "time": 1797478390,
+      "bits": "1c01367a",
+      "finalsaplingroot": "018e6010ff67831f88592c2b2af7b0de71e6f43ebd931432eac2f4d6c53f73d3",
+      "finalorchardroot": "a53cb5ca0f71b244dfc903d05271866c084b2e723740cc13c1459c35ca67fd0a",
+      "finalironwoodroot": "4f22e1389a1cc8613a4ce44e14903733b91af56805efedd6cbdf5f1233d44c17",
+      "sapling_tx_count": 0,
+      "orchard_tx_count": 0,
+      "ironwood_tx_count": 4
+    },
+    {
+      "height": 3685001,
+      "hash": "00000000010f38729ddebbfbffead479acab950b542c976b2b7f36ee7be85d0f",
+      "time": 1797478419,
+      "bits": "1c01371a",
+      "finalsaplingroot": "018e6010ff67831f88592c2b2af7b0de71e6f43ebd931432eac2f4d6c53f73d3",
+      "finalorchardroot": "a53cb5ca0f71b244dfc903d05271866c084b2e723740cc13c1459c35ca67fd0a",
+      "finalironwoodroot": "ee92e58e36aae44bf874f8fac3c802891a535623e8b802fa9ce56e99293e7f20",
+      "sapling_tx_count": 0,
+      "orchard_tx_count": 0,
+      "ironwood_tx_count": 3
+    },
+    {
+      "height": 3685002,
+      "hash": "00000000012706938026867714fb1477e6bd21c2d413c282b16d4736ad4087be",
+      "time": 1797478466,
+      "bits": "1c013a17",
+      "finalsaplingroot": "018e6010ff67831f88592c2b2af7b0de71e6f43ebd931432eac2f4d6c53f73d3",
+      "finalorchardroot": "a53cb5ca0f71b244dfc903d05271866c084b2e723740cc13c1459c35ca67fd0a",
+      "finalironwoodroot": "409849a6677f981ef518bad2939c9dc5718bedb54dcb36444966ca08afe4812e",
+      "sapling_tx_count": 0,
+      "orchard_tx_count": 0,
+      "ironwood_tx_count": 3
+    }
+  ]
+}

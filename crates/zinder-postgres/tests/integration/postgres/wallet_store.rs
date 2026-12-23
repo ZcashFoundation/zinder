@@ -3097,3 +3097,192 @@ async fn assert_chunk_counts(
     assert_eq!(counts, expected_counts);
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn addresses_unspent_outputs_first_pages_matches_single_address_reads() -> Result<()> {
+    let harness = PgStoreHarness::setup("utxo_first_pages").await?;
+    let (pg_store, selectors) = setup_first_pages_parity_store(&harness).await?;
+    let snap = pg_store.snapshot();
+    snap.read_transaction_async(move |txn| assert_first_pages_parity(txn, &selectors))
+        .await?;
+    let _ = pg_store;
+    harness.cleanup().await
+}
+
+async fn setup_first_pages_parity_store(
+    harness: &PgStoreHarness,
+) -> Result<(PostgresWalletStore, Vec<TransparentLockHash>)> {
+    let pool_cfg = harness.pool_config();
+    let fence =
+        PostgresWalletStore::claim_writer_fence(&pool_cfg, "projector-1", Duration::from_secs(60))
+            .await?;
+    let epoch_id = ChainEpochId::new(1);
+    let checkpoint = test_replay_block(100, [0x99; 32], [0xa0; 32], Vec::new());
+    let checkpoint_tip = replay_block_id(&checkpoint);
+    let checkpoint_seq = sequence_digest_of(&[&checkpoint])?;
+    let limits = transition_limits()?;
+
+    let mut ref_store =
+        ReferenceWalletStore::new_checkpointed(epoch_id, checkpoint_tip, checkpoint_seq, 8)?;
+    let mut pg_store =
+        PostgresWalletStore::initialize_checkpointed(pool_cfg, ref_store.read_control()?, fence)
+            .await?;
+
+    let (selectors, block_101, block_102, block_103) = build_first_pages_parity_blocks();
+    let settled_101 = replay_block_id(&block_101);
+    pg_store = run_transition_step(
+        pg_store,
+        &mut ref_store,
+        TransitionStep {
+            epoch_id,
+            rollback_range: None,
+            replay_range: BlockHeightRange::inclusive(BlockHeight::new(101), BlockHeight::new(101)),
+            blocks: vec![block_101.clone()],
+            prefix_for_digest: &[&checkpoint, &block_101],
+            settled_tip: settled_101,
+            source_gen: 2,
+            undo_suffix_check: zinder_wallet_projection::WalletUndoSuffixCheck::Incremental,
+            limits,
+        },
+    )
+    .await?;
+    pg_store = run_transition_step(
+        pg_store,
+        &mut ref_store,
+        TransitionStep {
+            epoch_id,
+            rollback_range: None,
+            replay_range: BlockHeightRange::inclusive(BlockHeight::new(102), BlockHeight::new(103)),
+            blocks: vec![block_102.clone(), block_103.clone()],
+            prefix_for_digest: &[&checkpoint, &block_101, &block_102, &block_103],
+            settled_tip: settled_101,
+            source_gen: 3,
+            undo_suffix_check: zinder_wallet_projection::WalletUndoSuffixCheck::Incremental,
+            limits,
+        },
+    )
+    .await?;
+    Ok((pg_store, selectors))
+}
+
+fn assert_first_pages_parity(
+    txn: &zinder_postgres::PostgresWalletReadTxn<'_>,
+    selectors: &[TransparentLockHash],
+) -> std::result::Result<(), PostgresStoreError> {
+    txn.validate_active_pin()?;
+    assert_eq!(
+        txn.addresses_unspent_outputs_first_pages_from_height(
+            Vec::new(),
+            BlockHeight::new(0),
+            std::num::NonZeroU16::MIN,
+        )?,
+        Vec::new(),
+    );
+    for start in [0_u32, 101, 102, 103, 104] {
+        let start_height = BlockHeight::new(start);
+        for raw_page_size in [1_u16, 2, 3, 10] {
+            let page_size =
+                std::num::NonZeroU16::new(raw_page_size).unwrap_or(std::num::NonZeroU16::MIN);
+            let batched = txn.addresses_unspent_outputs_first_pages_from_height(
+                selectors.to_vec(),
+                start_height,
+                page_size,
+            )?;
+            let mut expected = Vec::with_capacity(selectors.len());
+            for &lock_hash in selectors {
+                expected.push(txn.address_unspent_outputs_page_from_height(
+                    lock_hash,
+                    start_height,
+                    None,
+                    page_size,
+                )?);
+            }
+            assert_eq!(batched, expected);
+        }
+    }
+    Ok(())
+}
+
+fn build_first_pages_parity_blocks() -> (
+    Vec<TransparentLockHash>,
+    ValidatedCanonicalBlockReplay,
+    ValidatedCanonicalBlockReplay,
+    ValidatedCanonicalBlockReplay,
+) {
+    let scripts: Vec<Vec<u8>> = (0x50..=0x54).map(p2pkh_script).collect();
+    let tx_101_a = TransactionId::from_bytes([0x11; 32]);
+    let tx_101_b = TransactionId::from_bytes([0x12; 32]);
+    let tx_102_a = TransactionId::from_bytes([0x21; 32]);
+    let tx_103_a = TransactionId::from_bytes([0x31; 32]);
+    let block_101 = test_replay_block(
+        101,
+        [0xa0; 32],
+        [0xa1; 32],
+        vec![
+            test_tx(
+                tx_101_a,
+                true,
+                Vec::new(),
+                Vec::new(),
+                vec![
+                    TransparentOutputFact::script(0, 1_000, scripts[1].clone()),
+                    TransparentOutputFact::script(1, 2_000, scripts[2].clone()),
+                    TransparentOutputFact::script(2, 3_000, scripts[2].clone()),
+                ],
+            ),
+            test_tx(
+                tx_101_b,
+                false,
+                Vec::new(),
+                Vec::new(),
+                vec![
+                    TransparentOutputFact::script(0, 4_000, scripts[3].clone()),
+                    TransparentOutputFact::script(1, 5_000, scripts[3].clone()),
+                ],
+            ),
+        ],
+    );
+    let block_102 = test_replay_block(
+        102,
+        [0xa1; 32],
+        [0xa2; 32],
+        vec![test_tx(
+            tx_102_a,
+            false,
+            vec![TransparentInputFact::new(
+                0,
+                TransparentOutPoint::new(tx_101_b, 0),
+            )],
+            Vec::new(),
+            vec![
+                TransparentOutputFact::script(0, 6_000, scripts[2].clone()),
+                TransparentOutputFact::script(1, 7_000, scripts[4].clone()),
+                TransparentOutputFact::script(2, 8_000, scripts[4].clone()),
+            ],
+        )],
+    );
+    let block_103 = test_replay_block(
+        103,
+        [0xa2; 32],
+        [0xa3; 32],
+        vec![test_tx(
+            tx_103_a,
+            false,
+            vec![TransparentInputFact::new(
+                0,
+                TransparentOutPoint::new(tx_102_a, 1),
+            )],
+            Vec::new(),
+            vec![TransparentOutputFact::script(0, 9_000, scripts[2].clone())],
+        )],
+    );
+    let locks: Vec<TransparentLockHash> = scripts
+        .iter()
+        .map(|script| TransparentLockHash::of_script_pub_key(script))
+        .collect();
+    let selectors = vec![
+        locks[0], locks[1], locks[2], locks[3], locks[4], locks[2], locks[1],
+    ];
+    (selectors, block_101, block_102, block_103)
+}

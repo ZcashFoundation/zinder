@@ -693,7 +693,7 @@ or mempool). Retry `unknown` only after looking up the transaction, and
 `BAD_EXPIRY_HEIGHT`, `BAD_CONSENSUS_BRANCH`,
 `UNSUPPORTED_TRANSACTION_VERSION`, `EXCEEDS_BLOCK_ACTION_LIMIT`, or `UNKNOWN`;
 see `BroadcastRejectionReason` in
-`crates/zinder-proto/proto/zinder/v1/chain/chain_index.proto` and
+`crates/zinder-proto/proto/zinder/v1/chain/chain.proto` and
 [ADR-0018](../adrs/0018-transaction-facts-status-and-broadcast.md)).
 `BAD_CONSENSUS_BRANCH` tries the next verified endpoint before returning.
 
