@@ -21,6 +21,7 @@ type Hash = [u8; 32];
 const V4: &[u8; 8] = b"\x04\x00\x00\x80\x85\x20\x2f\x89";
 const V5: &[u8; 8] = b"\x05\x00\x00\x80\x0a\x27\xa7\x26";
 const V6: &[u8; 8] = b"\x06\x00\x00\x80\x98\xb6\x84\xd8";
+const V7: &[u8; 8] = b"\x07\x00\x00\x80\x20\xa3\x87\x87";
 const MAX_SLOTS: usize = 65_536;
 
 pub(super) fn sha256d(bytes: &[u8]) -> Hash {
@@ -46,11 +47,16 @@ fn digest(tag: &[u8; 16], pieces: &[&[u8]]) -> Hash {
 }
 
 fn sapling(reader: &mut Reader<'_>, fields: &Fields) -> Result<Hash, Malformed> {
-    let (spends, outputs) = (&fields.sapling_spends, &fields.sapling_outputs);
-    if spends.is_empty() && outputs.is_empty() {
+    if fields.sapling_spends.is_empty() && fields.sapling_outputs.is_empty() {
         return Ok(digest(b"ZTxIdSaplingHash", &[]));
     }
     let balance = reader.bytes(8)?;
+    let [spends, outputs] = sapling_children(reader, fields)?;
+    Ok(digest(b"ZTxIdSaplingHash", &[&spends, &outputs, balance]))
+}
+
+fn sapling_children(reader: &mut Reader<'_>, fields: &Fields) -> Result<[Hash; 2], Malformed> {
+    let (spends, outputs) = (&fields.sapling_spends, &fields.sapling_outputs);
     let mut spend = start(b"ZTxIdSSpendsHash");
     if !spends.is_empty() {
         let mut compact = start(b"ZTxIdSSpendCHash");
@@ -70,10 +76,7 @@ fn sapling(reader: &mut Reader<'_>, fields: &Fields) -> Result<Hash, Malformed> 
         }
         output.update(&finish(&compact)).update(reader.bytes(64)?);
     }
-    Ok(digest(
-        b"ZTxIdSaplingHash",
-        &[&finish(&spend), &finish(&output), balance],
-    ))
+    Ok([finish(&spend), finish(&output)])
 }
 
 fn actions(
@@ -92,6 +95,16 @@ fn actions(
     if actions.is_empty() {
         return Ok(digest(tag, &[]));
     }
+    Ok(digest(
+        tag,
+        &[
+            &compact_actions(actions, ironwood),
+            reader.bytes(if v6 { 73 } else { 105 })?,
+        ],
+    ))
+}
+
+fn compact_actions(actions: &[CompactShieldedAction], ironwood: bool) -> Hash {
     let mut compact = start(if ironwood {
         b"ZTxIdIrnActCH_v6"
     } else {
@@ -104,13 +117,65 @@ fn actions(
             .update(&a.ephemeral_key)
             .update(&a.ciphertext);
     }
+    finish(&compact)
+}
+
+/// Rebuilds a ZIP 248 transaction ID.
+///
+/// The opening can name only the transparent and coinbase bundles, which hold
+/// no scan fields. The compact fields decide which shielded bundles exist,
+/// because ZIP 248 forbids an empty bundle. A server therefore cannot replace a
+/// shielded bundle with a digest and hide it from the scan.
+fn v7_id(reader: &mut Reader<'_>, fields: &Fields, branch: u32) -> Result<Hash, Malformed> {
+    let head = reader.bytes(16)?;
+    if !head.starts_with(V7) || head[8..12] != branch.to_le_bytes() {
+        return Err(Malformed);
+    }
+    let deltas = reader.bytes(32)?;
+    let [unscanned] = reader.array()?;
+    if unscanned & !3 != 0 {
+        return Err(Malformed);
+    }
+    // Each entry is the CompactSize bundle type, variant zero, and a digest.
+    let mut bundles = start(b"ZTxIdEffBnd_Hash");
+    for kind in 0..2_u8 {
+        if unscanned & (1 << kind) != 0 {
+            bundles.update(&[kind, 0]).update(reader.bytes(32)?);
+        }
+    }
+    if !fields.sapling_spends.is_empty() || !fields.sapling_outputs.is_empty() {
+        let [spends, outputs] = sapling_children(reader, fields)?;
+        bundles
+            .update(&[2, 0])
+            .update(&digest(b"ZTxIdSaplingH_v7", &[&spends, &outputs]));
+    }
+    for (kind, tag, actions) in [
+        (3, b"ZTxIdOrchardH_v7", &fields.orchard_actions),
+        (4, b"ZTxIdIronwd_Hash", &fields.ironwood_actions),
+    ] {
+        if !actions.is_empty() {
+            bundles.update(&[kind, 0]).update(&digest(
+                tag,
+                &[&compact_actions(actions, kind == 4), reader.bytes(65)?],
+            ));
+        }
+    }
+    let mut domain = *b"ZcashTxHash_\0\0\0\0";
+    domain[12..].copy_from_slice(&branch.to_le_bytes());
     Ok(digest(
-        tag,
-        &[&finish(&compact), reader.bytes(if v6 { 73 } else { 105 })?],
+        &domain,
+        &[
+            &digest(b"ZTxIdHeadersH_v7", &[head]),
+            deltas,
+            &finish(&bundles),
+        ],
     ))
 }
 
 fn effects_id(reader: &mut Reader<'_>, fields: &Fields, branch: u32) -> Result<Hash, Malformed> {
+    if reader.remaining().starts_with(V7) {
+        return v7_id(reader, fields, branch);
+    }
     let head = reader.bytes(20)?;
     let v6 = head.starts_with(V6);
     if (!v6 && (!head.starts_with(V5) || !fields.ironwood_actions.is_empty()))
@@ -206,3 +271,6 @@ fn merkle_root(mut level: Vec<Hash>) -> Result<Hash, Malformed> {
     }
     level.pop().ok_or(Malformed)
 }
+
+#[cfg(test)]
+mod tests;

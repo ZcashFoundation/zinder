@@ -2209,13 +2209,16 @@ fn assert_mainnet_nu8_fixture(
         header.block_commitments()
     );
 
-    // Authenticated scans stay distinct from ordinary compact sync: on this
-    // base, any block carrying a v7 transaction refuses compact openings
-    // rather than downgrading verification.
-    assert_eq!(
-        crate::decode::compact_transaction_openings(&fixture.raw_block_bytes),
-        Err(zinder_core::history::HistoryError::UnsupportedUpgrade)
-    );
+    // Openings start with the header and transaction count, then hold data for
+    // every transaction, including version 7.
+    let first = block
+        .transactions()
+        .first()
+        .ok_or("block has no transactions")?;
+    let prefix = &fixture.raw_block_bytes[..first.byte_range().start];
+    let openings = crate::decode::compact_transaction_openings(&fixture.raw_block_bytes)?;
+    assert!(openings.len() > prefix.len());
+    assert!(openings.starts_with(prefix));
     Ok(())
 }
 

@@ -56,7 +56,7 @@ Start with a later block hash from a source you trust independently of the walle
 | Is the starting tree state correct? | Use Zinder’s native client to [verify a historical tree state](../architecture/wallet-data-plane.md#verify-a-historical-tree-state) before scanning. |
 | Can the wallet trust the shielded payment and spend data? | [Authenticate the scan](verified-scans.md) with Zinder’s Rust client. The server must retain proofs and full blocks. |
 
-Zinder exposes these checks through its native API. A lightwalletd connection alone can’t perform them. [A block with both shielded activity and a version 7 transaction](verified-scans.md#which-blocks-can-you-verify) stops an authenticated scan.
+Zinder exposes these checks through its native API. A lightwalletd connection alone can’t perform them. See [which blocks you can verify](verified-scans.md#which-blocks-can-you-verify).
 
 ## Post-quantum addresses
 

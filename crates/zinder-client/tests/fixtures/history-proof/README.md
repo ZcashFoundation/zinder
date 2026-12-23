@@ -98,3 +98,16 @@ byte for byte. Zebra's transaction ID for this v6 Sapling spend is
 `5f1982e7418b58e18d6539d3c2c0729e0745081b9f0ca26576ea99197dd21f5b`.
 The two transaction IDs from the original capture reproduce the Testnet
 header's Merkle root.
+
+## Version 7 transactions after NU8
+
+`mainnet-nu8-scan.bin` proves the leaves of 3,705,057, 3,705,058, and
+3,705,059 under Mainnet block 3,705,061. The proof and the note commitment
+trees in `mainnet-3705057.json` come from the public Zinder 0.44.0 endpoint
+at `https://wallet.zfnd.org`. The client checks both against the pinned hash
+of 3,705,061.
+
+The raw blocks at 3,705,058 and 3,705,059 come from the public Blockchair
+API. The SDK rebuilds the transaction IDs and the Merkle root of 3,705,059.
+Block 3,705,058 has no shielded activity. Block 3,705,059 opens with a
+version 7 coinbase that pays its reward to Ironwood.

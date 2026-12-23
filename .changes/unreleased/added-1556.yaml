@@ -1,0 +1,7 @@
+kind: added
+body: 'Authenticated scans now verify blocks that contain version 7 transactions. `CompactBlockWitnesses` returns openings that let the wallet rebuild each ZIP 248 transaction ID, so after NU8 `ChainIndex::authenticated_scan` no longer stops at a shielded block with a version 7 transaction. Update both the server and the `zinder-client` crate. After a server update, `zinder-client` 1.0.0-beta.0 and 1.0.0-beta.1 return `HistoryVerificationFailed` on these blocks. That error alone does not mean the server is dishonest: keep your last verified checkpoint, update the client, and retry the scan. An older server still refuses these blocks. Indexing still stops below a block with a bundle that this release does not decode.'
+time: 2026-12-23T07:49:05Z
+custom:
+    Bump: minor
+    PR: "1556"
+    Upgrade: compatible

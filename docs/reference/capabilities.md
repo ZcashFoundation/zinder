@@ -235,7 +235,7 @@ and broadcast is advertised as soon as `[node]` is configured (before
 verification; see
 [Node source boundary](../architecture/node-source-boundary.md#capabilities)).
 For `BlockHeaderBySelector`, `HistoryProof`, and `CompactBlockWitnesses`
-semantics (including version 7 limits), see
+semantics, see
 [Wallet data plane](../architecture/wallet-data-plane.md#verify-a-historical-tree-state)
 and [Verified scans](verified-scans.md#which-blocks-can-you-verify).
 
