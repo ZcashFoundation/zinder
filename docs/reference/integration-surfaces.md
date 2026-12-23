@@ -88,7 +88,7 @@ You get ten lines. The last one matches `tip.json`. If the server answers `visib
 
 ### Look up a transparent address
 
-Find every payment to an address, including payments that were spent later. The server learns which address you ask about. This example uses a public Testnet address, `grpcurl`, and `jq`.
+Find every payment to an address, including payments that were spent later. The server learns which address you ask about.
 
 List the transactions that involve the address, oldest first.
 
@@ -140,7 +140,7 @@ At block 4776350, this printed nothing because the address had already spent tha
 
 Watch a transparent address and learn which blocks to check for deposits. The two commands below only show events. They don’t find past deposits, record amounts, or undo a deposit after a fork. Before you credit customers, follow [the full steps](#record-every-deposit).
 
-The server learns which address you watch. First, save your starting point. You need `grpcurl` and `jq`.
+The server learns which address you watch. First, save your starting point.
 
 ```bash
 grpcurl -d '{}' testnet.wallet.zfnd.org:443 \
@@ -163,13 +163,13 @@ The command prints nothing until something happens. `chainCommitted` means that 
 
 **Don’t look for deposits in the unspent list.** A deposit leaves that list as soon as it’s spent. Build your records from the address history.
 
-1. Call `ChainEventsResumePoint`. Keep its `throughBlock` height and `resumeCursor`.
-2. [Read the address history](#look-up-a-transparent-address) from block 1 through that height, including every page. Check the `visibleTip` height in the reply’s `header`. If it’s below the height you asked for, the server hasn’t reached that block yet. Read again.
-3. Read each transaction’s block. Record every output that pays your address, with its transaction ID, output index, amount, and block height. The ID and index together identify one deposit.
+1. Call `ChainEventsResumePoint`. Keep its `throughBlock` and `resumeCursor`.
+2. [Read the address history](#look-up-a-transparent-address) from block 1 through that block, including every page. For each reply, compare the `visibleTip` in its `header` with `throughBlock`. Read again if the tip is lower, or if it has the same height but a different hash. That server is behind or on another fork.
+3. Read each transaction’s block. If its `blockHash` differs from the one in the history, repeat step 2. Record every output that pays your address, with its transaction ID, output index, amount, and block height. The ID and index together identify one deposit.
 4. Save the deposits and the cursor in one database transaction.
 5. Call `TransparentAddressChainEvents` with the saved cursor. For each event:
    - On `chainReorged`, first remove the deposits at or above `reverted.startHeight` and undo their credits.
-   - Repeat steps 2 and 3 for the blocks from `committed.startHeight` through `committed.endHeight`.
+   - Repeat steps 2 and 3 for the blocks from `committed.startHeight` through `committed.endHeight`. This time, compare the reply with the event’s `committed.chainEpoch.visibleTip`.
    - Save the changes and the event’s `cursor` in one database transaction.
 6. Credit each deposit once, when it has the confirmations you require. `VisibleTipBlock` gives the current height.
 
