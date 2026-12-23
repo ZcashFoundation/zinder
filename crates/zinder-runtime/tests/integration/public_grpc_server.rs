@@ -44,6 +44,8 @@ use zinder_runtime::{
 };
 use zinder_testkit::{ServerFrameTally, TappedConnection};
 
+use super::stand_in_wallet_service::StandInWalletService;
+
 const HEALTH_CHECK_PATH: &str = "/grpc.health.v1.Health/Check";
 const REFLECTION_INFO_PATH: &str = "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo";
 /// Bound on each wait in these tests; every expected outcome arrives well within it.
@@ -1528,11 +1530,8 @@ async fn one_client_behind_a_trusted_proxy_cannot_lock_other_clients_out() -> Re
 async fn a_supervised_wallet_listener_tells_clients_behind_a_trusted_proxy_apart() -> Result<()> {
     let runtime = SupervisedRuntime::new("zinder-query");
     let readiness = Readiness::new(ReadinessState::ready(Some(1)));
-    let stand_in_wallet_service = tonic_reflection::server::Builder::configure()
-        .register_encoded_file_descriptor_set(zinder_proto::ZINDER_V1_FILE_DESCRIPTOR_SET)
-        .build_v1alpha()?;
     let router = runtime.public_grpc_router(
-        stand_in_wallet_service,
+        StandInWalletService.into_server(),
         zinder_proto::ZINDER_V1_FILE_DESCRIPTOR_SET,
         ClientAddressSource::ProxyHeader,
         &readiness,

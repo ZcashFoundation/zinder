@@ -10,4 +10,5 @@ mod public_grpc_health;
 mod public_grpc_server;
 mod runtime_supervision;
 mod stalled_streams;
+mod stand_in_wallet_service;
 mod startup_phase;

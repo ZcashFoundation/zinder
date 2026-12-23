@@ -160,8 +160,8 @@ impl<L, T> PublicGrpcServer<L, T> {
         self
     }
 
-    /// Whether a supervised listener registers gRPC reflection v1, and
-    /// v1alpha for `CompactTxStreamer`. Enabled by default.
+    /// Whether a supervised listener registers gRPC reflection v1 and
+    /// v1alpha. Enabled by default.
     #[must_use]
     pub const fn with_reflection(mut self, reflection: bool) -> Self {
         self.reflection = reflection;

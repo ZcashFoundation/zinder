@@ -4,14 +4,20 @@
 
 use std::{net::SocketAddr, sync::Arc};
 
-use eyre::Result;
+use eyre::{OptionExt as _, Result, eyre};
+use http::uri::PathAndQuery;
+use prost::Message as _;
+use prost_types::FileDescriptorProto;
 use tokio::net::TcpListener;
-use tokio_stream::StreamExt as _;
-use tonic::{Code, Request};
+use tonic::{Code, Request, transport::Channel};
 use tonic_health::pb::health_check_response::ServingStatus;
-use tonic_reflection::pb::v1alpha::{
-    ServerReflectionRequest, server_reflection_client::ServerReflectionClient,
-    server_reflection_request::MessageRequest,
+use tonic_prost::ProstCodec;
+use tonic_reflection::pb::v1::{
+    ServerReflectionRequest, ServerReflectionResponse, server_reflection_request::MessageRequest,
+    server_reflection_response::MessageResponse,
+};
+use zinder_proto::v1::ingest::{
+    CreateStateBundleCaptureRequest, projector_control_client::ProjectorControlClient,
 };
 use zinder_runtime::{
     ClientAddressSource, OpsEndpointHandle, OpsServer, Readiness, ReadinessCause, ReadinessState,
@@ -19,9 +25,11 @@ use zinder_runtime::{
 };
 use zinder_testkit::{PublicListenerProbe, next_watch_status, watch_ends};
 
+use super::stand_in_wallet_service::StandInWalletService;
+
 /// The service the test listener serves behind the traffic gate, standing in
 /// for a wallet service.
-const GATED_SERVICE: &str = "grpc.reflection.v1alpha.ServerReflection";
+const GATED_SERVICE: &str = "zinder.v1.ingest.ProjectorControl";
 const HEALTH_SERVICE: &str = "grpc.health.v1.Health";
 const DESCRIBED_CHAIN_SERVICE: &str = "zinder.v1.chain.ChainIndex";
 
@@ -35,20 +43,11 @@ struct TestListener {
 impl TestListener {
     /// Calls the gated service and returns the code it fails with, if any.
     async fn gated_call_code(&self) -> Option<Code> {
-        let request = tokio_stream::once(ServerReflectionRequest {
-            host: String::new(),
-            message_request: Some(MessageRequest::ListServices(String::new())),
-        });
-        let mut client = ServerReflectionClient::new(self.probe.channel());
-        match client.server_reflection_info(Request::new(request)).await {
-            Ok(response) => response
-                .into_inner()
-                .next()
-                .await
-                .and_then(Result::err)
-                .map(|status| status.code()),
-            Err(status) => Some(status.code()),
-        }
+        ProjectorControlClient::new(self.probe.channel())
+            .create_state_bundle_capture(CreateStateBundleCaptureRequest::default())
+            .await
+            .err()
+            .map(|status| status.code())
     }
 }
 
@@ -60,11 +59,8 @@ impl TestListener {
 async fn serve(initial: ReadinessState) -> Result<TestListener> {
     let readiness = Readiness::new(initial);
     let runtime = SupervisedRuntime::new("zinder-query");
-    let gated = tonic_reflection::server::Builder::configure()
-        .register_encoded_file_descriptor_set(zinder_proto::ZINDER_V1_FILE_DESCRIPTOR_SET)
-        .build_v1alpha()?;
     let router = runtime.public_grpc_router(
-        gated,
+        StandInWalletService.into_server(),
         zinder_proto::ZINDER_V1_FILE_DESCRIPTOR_SET,
         ClientAddressSource::Connection,
         &readiness,
@@ -210,6 +206,76 @@ async fn reflection_and_health_answer_while_the_wallet_service_is_refused() -> R
 
     listener.readiness.set(ReadinessState::ready(Some(10)));
     assert_eq!(listener.gated_call_code().await, None);
+    Ok(())
+}
+
+/// Asks for one descriptor file at `path`. Both reflection versions share one
+/// message encoding, so the v1 types serve for v1alpha.
+async fn descriptor_file(
+    channel: Channel,
+    path: &'static str,
+    message_request: MessageRequest,
+) -> Result<FileDescriptorProto> {
+    let mut grpc = tonic::client::Grpc::new(channel);
+    grpc.ready().await?;
+    let mut replies = grpc
+        .streaming(
+            Request::new(tokio_stream::once(ServerReflectionRequest {
+                host: String::new(),
+                message_request: Some(message_request),
+            })),
+            PathAndQuery::from_static(path),
+            ProstCodec::<ServerReflectionRequest, ServerReflectionResponse>::default(),
+        )
+        .await?
+        .into_inner();
+    let reply = replies
+        .message()
+        .await?
+        .ok_or_eyre("reflection ended before answering")?;
+    let Some(MessageResponse::FileDescriptorResponse(files)) = reply.message_response else {
+        return Err(eyre!("expected a descriptor file, got {reply:?}"));
+    };
+    let file = files
+        .file_descriptor_proto
+        .first()
+        .ok_or_eyre("reflection returned no descriptor file")?;
+    Ok(FileDescriptorProto::decode(file.as_slice())?)
+}
+
+/// A client decodes the `ErrorInfo` detail of a refused call from the file
+/// that declares it and the files that one imports.
+#[tokio::test]
+async fn both_reflection_versions_resolve_error_info_and_its_imports() -> Result<()> {
+    let listener = serve(ReadinessState::ready(Some(10))).await?;
+    for path in [
+        "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo",
+        "/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo",
+    ] {
+        let declaring = descriptor_file(
+            listener.probe.channel(),
+            path,
+            MessageRequest::FileContainingSymbol("google.rpc.ErrorInfo".to_owned()),
+        )
+        .await?;
+        assert_eq!(declaring.package(), "google.rpc", "{path}");
+        assert!(
+            declaring
+                .message_type
+                .iter()
+                .any(|message| message.name() == "ErrorInfo"),
+            "{path}"
+        );
+        for import in declaring.dependency {
+            let imported = descriptor_file(
+                listener.probe.channel(),
+                path,
+                MessageRequest::FileByFilename(import.clone()),
+            )
+            .await?;
+            assert_eq!(imported.name(), import, "{path}");
+        }
+    }
     Ok(())
 }
 

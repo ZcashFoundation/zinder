@@ -1,5 +1,5 @@
 //! What the native query listener exposes on its public port: the optional
-//! `GET /status` and gRPC reflection v1.
+//! `GET /status` and gRPC reflection.
 
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -370,24 +370,62 @@ async fn public_status_without_grpc_web_opens_http1_only_for_status() -> Result<
     Ok(())
 }
 
+/// Lists services as a client that speaks only reflection v1alpha does.
+async fn list_services_v1alpha(listener: &PublicListener) -> Result<Vec<String>, tonic::Status> {
+    use tonic_reflection::pb::v1alpha::{
+        ServerReflectionRequest, server_reflection_client::ServerReflectionClient,
+        server_reflection_request::MessageRequest, server_reflection_response::MessageResponse,
+    };
+    let channel = listener
+        .channel()
+        .map_err(|error| tonic::Status::internal(error.to_string()))?;
+    let reply = ServerReflectionClient::new(channel)
+        .server_reflection_info(tokio_stream::once(ServerReflectionRequest {
+            message_request: Some(MessageRequest::ListServices(String::new())),
+            ..Default::default()
+        }))
+        .await?
+        .into_inner()
+        .message()
+        .await?
+        .ok_or_else(|| tonic::Status::internal("no service list"))?;
+    match reply.message_response {
+        Some(MessageResponse::ListServicesResponse(list)) => Ok(list
+            .service
+            .into_iter()
+            .map(|service| service.name)
+            .collect()),
+        _ => Err(tonic::Status::internal("expected a service list")),
+    }
+}
+
 #[tokio::test]
 async fn reflection_lists_chain_and_wallet_services_when_enabled() -> Result<()> {
     let listener = PublicListener::start(false, true).await?;
-    let services = list_services(&listener).await?;
-    ensure!(
-        services.iter().any(|name| name == CHAIN_SERVICE_NAME)
-            && services.iter().any(|name| name == WALLET_SERVICE_NAME),
-        "{services:?}"
-    );
+    for services in [
+        list_services(&listener).await?,
+        list_services_v1alpha(&listener).await?,
+    ] {
+        ensure!(
+            services.iter().any(|name| name == CHAIN_SERVICE_NAME)
+                && services.iter().any(|name| name == WALLET_SERVICE_NAME),
+            "{services:?}"
+        );
+    }
     Ok(())
 }
 
 #[tokio::test]
 async fn reflection_is_unimplemented_when_disabled() -> Result<()> {
     let listener = PublicListener::start(false, false).await?;
-    match list_services(&listener).await {
-        Err(status) if status.code() == tonic::Code::Unimplemented => {}
-        outcome => return Err(eyre!("reflection answered {outcome:?}")),
+    for outcome in [
+        list_services(&listener).await,
+        list_services_v1alpha(&listener).await,
+    ] {
+        match outcome {
+            Err(status) if status.code() == tonic::Code::Unimplemented => {}
+            outcome => return Err(eyre!("reflection answered {outcome:?}")),
+        }
     }
     let mut client = ChainIndexClient::new(listener.channel()?);
     let _server_info = client.server_info(ServerInfoRequest::default()).await?;

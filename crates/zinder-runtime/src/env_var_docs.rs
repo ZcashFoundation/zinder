@@ -998,8 +998,8 @@ const QUERY_DOCS: &[EnvVarDoc] = &[
         used_by: &["zinder-query"],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Whether the native query listener serves gRPC reflection v1. Defaults to \
-                      `true`; set `false` to stop clients from discovering the schema through \
+        description: "Whether the native query listener serves gRPC reflection v1 and v1alpha. Defaults \
+                      to `true`; set `false` to stop clients from discovering the schema through \
                       the listener. See [Public status and reflection](#public-status-and-reflection).",
     },
     EnvVarDoc {

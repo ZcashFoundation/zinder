@@ -32,7 +32,7 @@ pub(crate) struct QueryListener<'a> {
     pub(crate) range_admission: RangeAdmissionPolicy,
     /// The runtime status the listener answers `GET /status` with, if any.
     pub(crate) public_status: Option<PublicStatus>,
-    /// Whether the listener serves gRPC reflection v1.
+    /// Whether the listener serves gRPC reflection.
     pub(crate) reflection: bool,
 }
 

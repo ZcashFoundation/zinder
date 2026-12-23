@@ -24,6 +24,8 @@ use zinder_runtime::{
 };
 use zinder_testkit::{next_watch_status, watch_ends};
 
+use super::stand_in_wallet_service::StandInWalletService;
+
 /// Bound on each wait in these tests; every expected outcome arrives well within it.
 const WAIT_LIMIT: Duration = Duration::from_secs(5);
 const SHORT_DRAIN_TIMEOUT: Duration = Duration::from_millis(300);
@@ -56,11 +58,8 @@ fn serve_wallet_listener(
     readiness: &Readiness,
     listener: TcpListener,
 ) -> Result<impl Future<Output = Result<(), std::io::Error>> + use<>> {
-    let stand_in_wallet_service = tonic_reflection::server::Builder::configure()
-        .register_encoded_file_descriptor_set(zinder_proto::ZINDER_V1_FILE_DESCRIPTOR_SET)
-        .build_v1alpha()?;
     let router = runtime.public_grpc_router(
-        stand_in_wallet_service,
+        StandInWalletService.into_server(),
         zinder_proto::ZINDER_V1_FILE_DESCRIPTOR_SET,
         ClientAddressSource::Connection,
         readiness,

@@ -44,7 +44,7 @@ pub struct PublicRoutes {
     /// Whether the listener also answers `GET /status`, as the operational
     /// endpoint does (`query.public_status`).
     pub status: bool,
-    /// Whether the listener serves gRPC reflection v1 (`query.grpc_reflection`).
+    /// Whether the listener serves gRPC reflection (`query.grpc_reflection`).
     pub reflection: bool,
 }
 
