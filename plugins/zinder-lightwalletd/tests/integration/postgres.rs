@@ -4,6 +4,7 @@
 )]
 
 use std::{
+    collections::HashSet,
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
@@ -13,15 +14,20 @@ use std::{
 
 use eyre::{ensure, eyre};
 use tempfile::TempDir;
-use tokio_stream::StreamExt as _;
+use tokio::{net::TcpListener, sync::oneshot};
+use tokio_stream::{StreamExt as _, wrappers::TcpListenerStream};
 use tokio_util::sync::CancellationToken;
-use tonic::{Code, Request};
+use tonic::{
+    Code, Request,
+    transport::{Channel, Server},
+};
 use zebra_chain::{
     parameters::NetworkKind as ZebraNetworkKind, transparent::Address as ZebraTransparentAddress,
 };
 use zinder_core::{
     BlockHeight, BlockHeightRange, Network, NetworkUpgradeActivations, TransactionId,
-    TransparentLockHash, TransparentOutPoint, TransparentSpendFact, TransparentUnspentOutput,
+    TransparentLockHash, TransparentOutPoint, TransparentOutputFact, TransparentSpendFact,
+    TransparentUnspentOutput, wire::encode_internal_transaction_id,
 };
 use zinder_lightwalletd::LightwalletdGrpcAdapter;
 use zinder_postgres::{
@@ -29,8 +35,10 @@ use zinder_postgres::{
     PostgresSslMode, PostgresWriterConfig, upgrade_canonical_schema, upgrade_wallet_schema,
 };
 use zinder_proto::compat::lightwalletd::{
-    self, AddressList, BlockId as ProtoBlockId, BlockRange, Empty, GetAddressUtxosArg, PoolType,
-    TransparentAddressBlockFilter, compact_tx_streamer_server::CompactTxStreamer as _,
+    self, AddressList, BlockId as ProtoBlockId, BlockRange, Empty, GetAddressUtxosArg,
+    GetAddressUtxosReply, PoolType, TransparentAddressBlockFilter,
+    compact_tx_streamer_client::CompactTxStreamerClient,
+    compact_tx_streamer_server::CompactTxStreamer as _,
 };
 use zinder_query::{
     EpochPinRetention, OrderedBroadcaster, PostgresWalletFollowPolicy, PostgresWalletRefresh,
@@ -234,8 +242,12 @@ async fn seed_postgres_canonical(
     chain: &ChainFixture,
     activations: &NetworkUpgradeActivations,
 ) -> eyre::Result<PostgresCanonicalWriter> {
+    let tip_height = chain
+        .tip_height()
+        .map_or(SETTLED_HEIGHT, BlockHeight::value);
+    let settled_height = tip_height.saturating_sub(REORG_WINDOW).max(SETTLED_HEIGHT);
     let baseline = CanonicalBaseline::new(chain)
-        .with_settled_tip(BlockHeight::new(SETTLED_HEIGHT))
+        .with_settled_tip(BlockHeight::new(settled_height))
         .with_reorg_policy(CanonicalReorgPolicy::new(REORG_WINDOW)?);
     let inputs = baseline.writer_inputs(activations)?;
     let writer_cfg = PostgresWriterConfig::new(pool, blob_store, "lwd-pg-wallet-test-writer");
@@ -841,5 +853,366 @@ async fn postgres_wallet_lightwalletd_reconverges_transparent_state_across_live_
     cancel.cancel();
     refresh_handle.await??;
     drop(adapter);
+    pg_harness.cleanup().await
+}
+
+#[derive(Clone, Debug)]
+struct PgExpectedUtxoSpec {
+    address: String,
+    script: Vec<u8>,
+    txid: TransactionId,
+    tx_index: u32,
+    output_index: u32,
+    value_zat: u64,
+    height: u32,
+    spent: bool,
+}
+
+struct PgDeterministicUtxoDataset {
+    chain: ChainFixture,
+    busy_addresses: Vec<String>,
+    sparse_addresses: Vec<String>,
+    records: Vec<PgExpectedUtxoSpec>,
+}
+
+struct PgUtxoQueryCase<'a> {
+    label: &'a str,
+    addresses: Vec<String>,
+    start_height: u64,
+    max_entries: u32,
+}
+
+fn pg_seeded_address(seed: u32) -> ZebraTransparentAddress {
+    let mut hash = [0_u8; 20];
+    hash[..4].copy_from_slice(&seed.to_be_bytes());
+    hash[19] = 0xA5;
+    ZebraTransparentAddress::from_pub_key_hash(ZebraNetworkKind::Regtest, hash)
+}
+
+fn pg_seeded_txid(height: u32, tx_index: u32, tag: u8) -> TransactionId {
+    let mut bytes = [tag; 32];
+    bytes[..4].copy_from_slice(&height.to_be_bytes());
+    bytes[4..8].copy_from_slice(&tx_index.to_be_bytes());
+    TransactionId::from_bytes(bytes)
+}
+
+fn build_pg_deterministic_utxo_dataset() -> eyre::Result<PgDeterministicUtxoDataset> {
+    let busy: Vec<ZebraTransparentAddress> = (1..=4).map(pg_seeded_address).collect();
+    let sparse: Vec<ZebraTransparentAddress> = (101..=104).map(pg_seeded_address).collect();
+    let mut chain = ChainFixture::new(Network::ZcashRegtest)
+        .with_raw_blob_retention(RawBlobRetention::All)
+        .extend_blocks(5);
+    let mut records = Vec::new();
+
+    for height in 1..=5_u32 {
+        let block = fixture_block(&chain, height)?;
+        for tx_index in 0..2_u32 {
+            let tx_id = pg_seeded_txid(height, tx_index, 0x3C);
+            let raw = format!("pg-utxo-fixture-h{height}-t{tx_index}").into_bytes();
+            let mut tx_rows = FixtureTransactionRows::from_raw_transaction(
+                tx_id,
+                block.height,
+                block.hash,
+                tx_index,
+                raw,
+            );
+            let mut tx_outputs = Vec::new();
+            for output_index in 0..2_u32 {
+                let addr_idx = usize::try_from((height + tx_index + output_index) % 4)?;
+                let addr = busy[addr_idx];
+                let script = addr.script().as_raw_bytes().to_vec();
+                let zatoshis = u64::from(height) * 1_000
+                    + u64::from(tx_index) * 100
+                    + u64::from(output_index) * 10
+                    + 7;
+                tx_outputs.push(TransparentOutputFact::script(
+                    output_index,
+                    zatoshis,
+                    script.clone(),
+                ));
+                records.push(PgExpectedUtxoSpec {
+                    address: addr.to_string(),
+                    script,
+                    txid: tx_id,
+                    tx_index,
+                    output_index,
+                    value_zat: zatoshis,
+                    height,
+                    spent: false,
+                });
+            }
+            tx_rows.facts.public_facts.counts.transparent_output_count =
+                u32::try_from(tx_outputs.len())?;
+            tx_rows.facts.transparent_outputs = tx_outputs;
+            chain = chain.with_transaction_rows(tx_rows);
+        }
+    }
+
+    let chain = attach_pg_fixture_spends(chain, &mut records)?;
+    Ok(PgDeterministicUtxoDataset {
+        chain,
+        busy_addresses: busy.iter().map(ToString::to_string).collect(),
+        sparse_addresses: sparse.iter().map(ToString::to_string).collect(),
+        records,
+    })
+}
+
+fn attach_pg_fixture_spends(
+    mut chain: ChainFixture,
+    records: &mut [PgExpectedUtxoSpec],
+) -> eyre::Result<ChainFixture> {
+    let spend_block = fixture_block(&chain, 4)?;
+    let spender_txid = pg_seeded_txid(4, 2, 0x5E);
+    chain = chain.with_transaction_rows(FixtureTransactionRows::from_raw_transaction(
+        spender_txid,
+        spend_block.height,
+        spend_block.hash,
+        2,
+        b"pg-utxo-fixture-spender".to_vec(),
+    ));
+    for (input_index, record_idx) in [0_usize, 5_usize].into_iter().enumerate() {
+        let target = records
+            .get_mut(record_idx)
+            .ok_or_else(|| eyre!("missing record {record_idx}"))?;
+        let created_block = fixture_block(&chain, target.height)?;
+        target.spent = true;
+        chain = chain.with_transparent_spend_fact(TransparentSpendFact::new(
+            TransparentOutPoint::new(target.txid, target.output_index),
+            u32::try_from(input_index)?,
+            spender_txid,
+            2,
+            spend_block.height,
+            spend_block.hash,
+            target.value_zat,
+            TransparentLockHash::of_script_pub_key(&target.script),
+            created_block.height,
+            created_block.hash,
+        ));
+    }
+    Ok(chain)
+}
+
+fn pg_expected_replies_for(
+    records: &[PgExpectedUtxoSpec],
+    selectors: &[String],
+    start_height: u64,
+    max_entries: u32,
+) -> eyre::Result<Vec<GetAddressUtxosReply>> {
+    let selected: HashSet<&str> = selectors.iter().map(String::as_str).collect();
+    let mut matching: Vec<&PgExpectedUtxoSpec> = records
+        .iter()
+        .filter(|spec| {
+            !spec.spent
+                && selected.contains(spec.address.as_str())
+                && u64::from(spec.height) >= start_height
+        })
+        .collect();
+    matching.sort_by_key(|spec| (spec.height, spec.tx_index, spec.output_index));
+
+    let cap = usize::try_from(max_entries)?;
+    let mut kept = Vec::new();
+    let mut idx = 0_usize;
+    while idx < matching.len() {
+        let height = matching[idx].height;
+        let mut group_end = idx;
+        while group_end < matching.len() && matching[group_end].height == height {
+            group_end += 1;
+        }
+        let group_len = group_end - idx;
+        if cap > 0 && !kept.is_empty() && kept.len() + group_len > cap {
+            break;
+        }
+        for spec in &matching[idx..group_end] {
+            kept.push(GetAddressUtxosReply {
+                address: spec.address.clone(),
+                txid: encode_internal_transaction_id(spec.txid).to_vec(),
+                index: i32::try_from(spec.output_index)?,
+                script: spec.script.clone(),
+                value_zat: i64::try_from(spec.value_zat)?,
+                height: u64::from(spec.height),
+                pq: None,
+            });
+        }
+        if cap > 0 && kept.len() >= cap {
+            break;
+        }
+        idx = group_end;
+    }
+    Ok(kept)
+}
+
+fn pg_selectors_of_len(dataset: &PgDeterministicUtxoDataset, count: usize) -> Vec<String> {
+    let mut list = Vec::with_capacity(count);
+    let busy_count = dataset.busy_addresses.len();
+    for pos in 0..count {
+        if pos == 0 || pos == 15 || pos == 16 || pos == 255 || pos == 256 || pos + 1 == count {
+            list.push(dataset.busy_addresses[pos % busy_count].clone());
+        } else {
+            let seed = 10_000_u32.saturating_add(u32::try_from(pos).unwrap_or(u32::MAX));
+            list.push(pg_seeded_address(seed).to_string());
+        }
+    }
+    list
+}
+
+async fn assert_pg_unary_and_stream_match(
+    client: &mut CompactTxStreamerClient<Channel>,
+    records: &[PgExpectedUtxoSpec],
+    case: &PgUtxoQueryCase<'_>,
+) -> eyre::Result<()> {
+    let expected = pg_expected_replies_for(
+        records,
+        &case.addresses,
+        case.start_height,
+        case.max_entries,
+    )?;
+    let arg = GetAddressUtxosArg {
+        addresses: case.addresses.clone(),
+        start_height: case.start_height,
+        max_entries: case.max_entries,
+    };
+
+    let unary = client
+        .get_address_utxos(arg.clone())
+        .await
+        .map_err(|status| eyre!("pg unary {} failed: {status:?}", case.label))?
+        .into_inner()
+        .address_utxos;
+    assert_eq!(unary, expected, "pg unary mismatch for {}", case.label);
+
+    let mut stream = client
+        .get_address_utxos_stream(arg)
+        .await
+        .map_err(|status| eyre!("pg stream open {} failed: {status:?}", case.label))?
+        .into_inner();
+    let mut streamed = Vec::new();
+    while let Some(reply) = stream
+        .message()
+        .await
+        .map_err(|status| eyre!("pg stream item {} failed: {status:?}", case.label))?
+    {
+        streamed.push(reply);
+    }
+    assert_eq!(streamed, expected, "pg stream mismatch for {}", case.label);
+    Ok(())
+}
+
+async fn spawn_pg_loopback_listener(
+    adapter: StorageOnlyAdapter,
+) -> eyre::Result<(
+    CompactTxStreamerClient<Channel>,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<std::result::Result<(), tonic::transport::Error>>,
+)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let listen_addr = listener.local_addr()?;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let server_task = tokio::spawn(async move {
+        Server::builder()
+            .add_service(adapter.into_server())
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+    let client = CompactTxStreamerClient::connect(format!("http://{listen_addr}")).await?;
+    Ok((client, shutdown_tx, server_task))
+}
+
+fn pg_utxo_query_cases(dataset: &PgDeterministicUtxoDataset) -> Vec<PgUtxoQueryCase<'static>> {
+    vec![
+        PgUtxoQueryCase {
+            label: "duplicates-and-sparse",
+            addresses: vec![
+                dataset.busy_addresses[0].clone(),
+                dataset.sparse_addresses[0].clone(),
+                dataset.busy_addresses[0].clone(),
+                dataset.busy_addresses[1].clone(),
+                dataset.busy_addresses[0].clone(),
+            ],
+            start_height: 0,
+            max_entries: 0,
+        },
+        PgUtxoQueryCase {
+            label: "sparse-only",
+            addresses: dataset.sparse_addresses.clone(),
+            start_height: 0,
+            max_entries: 0,
+        },
+        PgUtxoQueryCase {
+            label: "start-height-3",
+            addresses: dataset.busy_addresses.clone(),
+            start_height: 3,
+            max_entries: 0,
+        },
+        PgUtxoQueryCase {
+            label: "start-height-tip",
+            addresses: dataset.busy_addresses.clone(),
+            start_height: 5,
+            max_entries: 0,
+        },
+        PgUtxoQueryCase {
+            label: "start-height-above-tip",
+            addresses: dataset.busy_addresses.clone(),
+            start_height: 6,
+            max_entries: 0,
+        },
+        PgUtxoQueryCase {
+            label: "max-entries-height-complete",
+            addresses: dataset.busy_addresses.clone(),
+            start_height: 1,
+            max_entries: 5,
+        },
+    ]
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn postgres_indexed_utxo_rows_match_fixture() -> eyre::Result<()> {
+    let dataset = build_pg_deterministic_utxo_dataset()?;
+    let pg_harness = PostgresWalletHarness::build(&dataset.chain).await?;
+
+    let readiness = WalletServingReadiness::for_postgres(Readiness::default());
+    let opened = open_postgres_wallet_serving_pair(
+        &pg_harness.reader_config(),
+        &pg_harness.wallet_pool(),
+        CanonicalReorgPolicy::new(REORG_WINDOW)?,
+        default_follow_policy(),
+        &readiness,
+    )
+    .await?;
+    let slot = WalletServingPairSlot::new(opened.pair);
+    let pg_query = WalletServingQuery::from_serving_pair_slot(slot);
+    let pg_adapter = LightwalletdGrpcAdapter::from_admitted_compatibility_query(pg_query)?;
+    let (mut client, shutdown_tx, server_task) = spawn_pg_loopback_listener(pg_adapter).await?;
+
+    let lightd = client.get_lightd_info(Empty {}).await?.into_inner();
+    ensure!(
+        lightd.taddr_support,
+        "PostgreSQL wallet listener must advertise taddr_support"
+    );
+    assert_eq!(lightd.block_height, 5);
+    assert_eq!(lightd.chain_name, "test");
+
+    for case in &pg_utxo_query_cases(&dataset) {
+        assert_pg_unary_and_stream_match(&mut client, &dataset.records, case).await?;
+    }
+
+    for count in [1_usize, 16, 17, 256, 257, 10_000] {
+        let label = format!("selector-count-{count}");
+        let case = PgUtxoQueryCase {
+            label: &label,
+            addresses: pg_selectors_of_len(&dataset, count),
+            start_height: 0,
+            max_entries: 0,
+        };
+        assert_pg_unary_and_stream_match(&mut client, &dataset.records, &case).await?;
+    }
+
+    drop(client);
+    let _ = shutdown_tx.send(());
+    server_task.await??;
+    drop(opened.canonical_reader);
+    drop(opened.wallet_snapshot);
     pg_harness.cleanup().await
 }

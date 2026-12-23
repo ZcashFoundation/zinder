@@ -6,6 +6,7 @@
 mod compact_post_quantum;
 mod post_quantum;
 mod retention;
+mod utxo_contract;
 
 use std::{
     collections::HashSet,

@@ -3,26 +3,42 @@
     reason = "Integration test names describe the pre-decode request bounds under test."
 )]
 
-use std::sync::Arc;
+use std::{
+    num::NonZeroU16,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use eyre::{Result, eyre};
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Code, Status, transport::Server};
-use zinder_core::Network;
+use zebra_chain::{
+    parameters::NetworkKind as ZebraNetworkKind, transparent::Address as ZebraTransparentAddress,
+};
+use zinder_core::{
+    BlockHeight, BlockHeightRange, Network, TransparentLockHash, TransparentOutPoint,
+    TransparentOutpointSpendStatus,
+};
 use zinder_lightwalletd::{COMPACT_TX_STREAMER_FIELD_LIMITS, LightwalletdGrpcAdapter};
 use zinder_proto::{
     LIGHTWALLETD_COMPAT_FILE_DESCRIPTOR_SET,
     compat::lightwalletd::{self, compact_tx_streamer_client::CompactTxStreamerClient},
 };
 use zinder_query::{
-    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
-    WalletServingReadPair,
+    RocksDbCanonicalReader, RocksDbWalletReader, SpendStatusReadEnd, StorageReadError,
+    WalletProjectionReader, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
 use zinder_runtime::{MAX_DECODING_MESSAGE_BYTES, RepeatedElementEncoding};
 use zinder_testkit::{
     ChainFixture, RepeatedRequestField, WalletServingStoreFixture, repeated_request_fields,
     sample_regtest_upgrade_activations,
+};
+use zinder_wallet_projection::{
+    WalletAddressTransactionHistoryPage, WalletAddressTransactionKey,
+    WalletAddressUnspentOutputKey, WalletAddressUnspentOutputsPage, WalletProjectionReadyEvidence,
 };
 
 const COMPACT_TX_STREAMER: &str = "cash.z.wallet.sdk.rpc.CompactTxStreamer";
@@ -287,4 +303,177 @@ async fn spawn_compat_server() -> Result<CompactTxStreamerClient<tonic::transpor
             .await
     });
     Ok(CompactTxStreamerClient::connect(format!("http://{server_addr}")).await?)
+}
+
+const UTXO_SELECTOR_LIMIT: usize = 10_000;
+
+struct CountingWalletReader {
+    inner: RocksDbWalletReader,
+    utxo_reads: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl WalletProjectionReader for CountingWalletReader {
+    fn network(&self) -> Network {
+        self.inner.network()
+    }
+
+    fn ready_evidence(&self) -> &WalletProjectionReadyEvidence {
+        self.inner.ready_evidence()
+    }
+
+    async fn address_unspent_outputs_page_from_height(
+        &self,
+        lock_hash: TransparentLockHash,
+        start_height: BlockHeight,
+        after: Option<WalletAddressUnspentOutputKey>,
+        page_size: NonZeroU16,
+    ) -> std::result::Result<WalletAddressUnspentOutputsPage, StorageReadError> {
+        self.utxo_reads.fetch_add(1, Ordering::SeqCst);
+        self.inner
+            .address_unspent_outputs_page_from_height(lock_hash, start_height, after, page_size)
+            .await
+    }
+
+    async fn address_transaction_history_range_page(
+        &self,
+        lock_hash: TransparentLockHash,
+        height_range: BlockHeightRange,
+        after: Option<WalletAddressTransactionKey>,
+        page_size: NonZeroU16,
+    ) -> std::result::Result<WalletAddressTransactionHistoryPage, StorageReadError> {
+        self.inner
+            .address_transaction_history_range_page(lock_hash, height_range, after, page_size)
+            .await
+    }
+
+    async fn total_address_balance(
+        &self,
+        addresses: Vec<TransparentLockHash>,
+    ) -> std::result::Result<u64, StorageReadError> {
+        self.inner.total_address_balance(addresses).await
+    }
+
+    async fn outpoint_spend_statuses(
+        &self,
+        outpoints: Vec<TransparentOutPoint>,
+        end: SpendStatusReadEnd,
+    ) -> std::result::Result<Vec<TransparentOutpointSpendStatus>, StorageReadError> {
+        self.inner.outpoint_spend_statuses(outpoints, end).await
+    }
+}
+
+fn valid_regtest_addresses(count: usize) -> Result<Vec<String>> {
+    (0..count)
+        .map(|seed| {
+            let mut hash = [0_u8; 20];
+            hash[..4].copy_from_slice(&u32::try_from(seed)?.to_be_bytes());
+            hash[19] = 0x5A;
+            Ok(
+                ZebraTransparentAddress::from_pub_key_hash(ZebraNetworkKind::Regtest, hash)
+                    .to_string(),
+            )
+        })
+        .collect()
+}
+
+async fn spawn_counting_compat_server() -> Result<(
+    CompactTxStreamerClient<tonic::transport::Channel>,
+    Arc<AtomicUsize>,
+)> {
+    let activations = Arc::new(sample_regtest_upgrade_activations());
+    let tip_height = u32::try_from(FIXTURE_TIP_HEIGHT)?;
+    let mut store_fixture = WalletServingStoreFixture::from_chain(
+        &ChainFixture::new(Network::ZcashRegtest).extend_blocks(tip_height),
+        &activations,
+    )?;
+    let (canonical, wallet) = store_fixture.take_readers()?;
+    let utxo_reads = Arc::new(AtomicUsize::new(0));
+    let counting_wallet = CountingWalletReader {
+        inner: RocksDbWalletReader::new(wallet),
+        utxo_reads: Arc::clone(&utxo_reads),
+    };
+    let wallet_query = WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(
+        Arc::new(WalletServingReadPair::new(
+            Arc::new(RocksDbCanonicalReader::new(canonical)?),
+            Arc::new(counting_wallet),
+        )?),
+    ));
+    let server = LightwalletdGrpcAdapter::new(wallet_query).into_server();
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let server_addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        let _store_fixture = store_fixture;
+        Server::builder()
+            .add_service(server)
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+    });
+    let client = CompactTxStreamerClient::connect(format!("http://{server_addr}")).await?;
+    Ok((client, utxo_reads))
+}
+
+#[tokio::test]
+async fn utxo_selector_limit_before_decode() -> Result<()> {
+    let (mut client, utxo_reads) = spawn_counting_compat_server().await?;
+    let at_limit = valid_regtest_addresses(UTXO_SELECTOR_LIMIT)?;
+    let mut over_limit = at_limit.clone();
+    over_limit.push(valid_regtest_addresses(UTXO_SELECTOR_LIMIT + 1)?[UTXO_SELECTOR_LIMIT].clone());
+
+    // 10,000 valid selectors reach the handler for unary GetAddressUtxos.
+    utxo_reads.store(0, Ordering::SeqCst);
+    let unary_ok = client
+        .get_address_utxos(lightwalletd::GetAddressUtxosArg {
+            addresses: at_limit.clone(),
+            start_height: 0,
+            max_entries: 0,
+        })
+        .await?
+        .into_inner();
+    assert_eq!(unary_ok.address_utxos, Vec::new());
+    assert_eq!(utxo_reads.load(Ordering::SeqCst), UTXO_SELECTOR_LIMIT);
+
+    // 10,001 valid selectors fail before decode and before any address reads.
+    utxo_reads.store(0, Ordering::SeqCst);
+    let unary_refusal = client
+        .get_address_utxos(lightwalletd::GetAddressUtxosArg {
+            addresses: over_limit.clone(),
+            start_height: 0,
+            max_entries: 0,
+        })
+        .await
+        .err();
+    assert_refused_before_decoding(unary_refusal.as_ref(), "GetAddressUtxos", "addresses")?;
+    assert_eq!(utxo_reads.load(Ordering::SeqCst), 0);
+
+    // 10,000 valid selectors reach the handler for streaming GetAddressUtxosStream.
+    utxo_reads.store(0, Ordering::SeqCst);
+    let mut stream = client
+        .get_address_utxos_stream(lightwalletd::GetAddressUtxosArg {
+            addresses: at_limit,
+            start_height: 0,
+            max_entries: 0,
+        })
+        .await?
+        .into_inner();
+    assert!(stream.message().await?.is_none());
+    assert_eq!(utxo_reads.load(Ordering::SeqCst), UTXO_SELECTOR_LIMIT);
+
+    // 10,001 valid selectors fail before decode and before any address reads.
+    utxo_reads.store(0, Ordering::SeqCst);
+    let stream_refusal = client
+        .get_address_utxos_stream(lightwalletd::GetAddressUtxosArg {
+            addresses: over_limit,
+            start_height: 0,
+            max_entries: 0,
+        })
+        .await
+        .err();
+    assert_refused_before_decoding(
+        stream_refusal.as_ref(),
+        "GetAddressUtxosStream",
+        "addresses",
+    )?;
+    assert_eq!(utxo_reads.load(Ordering::SeqCst), 0);
+    Ok(())
 }
