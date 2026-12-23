@@ -295,6 +295,9 @@ fn try_read_resident_file_at(
     if len == 0 || unsupported.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
         return None;
     }
+    // `rustix` 1.1.6's `preadv2` only takes `&mut [IoSliceMut<'_>]` (not `Buffer<u8>`
+    // like `pread`), and `std::io::BorrowedBuf` is unstable on Rust 1.100, so under
+    // `unsafe_code = "forbid"` we must allocate an initialized buffer.
     let mut owned = vec![0_u8; len];
     let mut bufs = [io::IoSliceMut::new(&mut owned)];
     match rustix::io::retry_on_intr(|| {

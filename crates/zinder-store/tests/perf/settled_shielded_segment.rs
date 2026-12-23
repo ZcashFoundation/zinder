@@ -443,7 +443,7 @@ fn assert_zero_copy_slab_batching(
     );
     assert_eq!(steady_frames[0].as_bytes().len(), slab_bytes.len());
 
-    // Opening-frame batcher splits an 8-32 KiB first frame and slices the remainder zero-copy.
+    // Opening-frame batcher splits a 16-32 KiB first frame and slices the remainder zero-copy.
     let mut opening_batcher = EncodedBlockBatcher::new(true);
     reader
         .index()
