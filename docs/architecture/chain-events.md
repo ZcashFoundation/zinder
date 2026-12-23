@@ -79,7 +79,7 @@ For a Settled stream, check for `zinder-chain-event-family: settled` in the init
 A payment service can miss a deposit if it finishes a scan and then subscribes to new events. A block might arrive between those two steps. Use `ChainIndex.ChainEventsResumePoint` to get the snapshot and the cursor together.
 
 1. Choose the [event family](#start-a-stream) you will follow. Look for `chain.events.resume_point_v1` in the server’s capabilities. In Rust, call `RemoteChainIndex::chain_events_resume_point`.
-2. Pin the initial reads to `chain_view.chain_epoch`. Import through `through_block`, the visible or settled tip for that family. Save the result, `store_lineage_id`, and `resume_cursor` together.
+2. Pin the initial reads to `chain_view.chain_epoch`. Import through `through_block`, the visible or settled tip for that family. For transparent addresses, use the bounds in [Read addresses at a resume point](#read-addresses-at-a-resume-point). Save the result, `store_lineage_id`, and `resume_cursor` together.
 3. Subscribe to `ChainEvents` with `start.after_cursor` set to `resume_cursor`. If you imported through block 12 and block 13 arrived during the import, the stream includes block 13.
 
 <details>
@@ -199,8 +199,8 @@ are kept. See [Configuration](../reference/configuration.md).
 
 If the server cannot recover a cursor after pruning, the client gets
 `CHAIN_EVENT_CURSOR_EXPIRED`. It must rebuild its state, either from a new
-[resume point](#start-from-a-snapshot) or by replaying the stream from
-`earliest_retained`.
+[resume point](#start-from-a-snapshot) or, on `ChainEvents`, by replaying the
+stream from `earliest_retained`.
 
 A slow client never delays a commit. The stream reads retained history, so a
 slow client only falls behind, and its cursor can expire.
@@ -225,14 +225,30 @@ If you have saved no new cursor for half the retention period, which is three
 and a half days by default:
 
 1. Call `ChainIndex.ChainEventsResumePoint` with the same family.
-2. Read your addresses again, pinned to `chain_view.chain_epoch`, through
-   `through_block`.
+2. [Read your addresses again](#read-addresses-at-a-resume-point) at that
+   resume point.
 3. Save the result and `resume_cursor` together, then open a new filtered
    stream with `start.after_cursor` set to that cursor. Close the old stream.
 
-Do the same if a reconnect fails with that error. Replaying
-from `earliest_retained` can miss activity from before the oldest retained
-event.
+Do the same if a reconnect fails with that error. `zinder-client` reports
+`RestartFromEarliestRetained` for it on every chain-event stream, but do not
+follow that policy on a filtered stream. Replaying from `earliest_retained` can
+miss activity from before the oldest retained event.
+
+### Read addresses at a resume point
+
+On a Settled stream, build your state from history. Balances and unspent
+outputs always answer at the visible tip, so they include blocks that have not
+settled.
+
+| Read | Set | Covers |
+| --- | --- | --- |
+| History: `TransparentAddressTxIdsInRange` | `end_height` to `through_block.height`. This method has no epoch pin. | Blocks through `through_block`, in either family |
+| Balances and unspent outputs: `TransparentAddressBalances`, `TransparentAddressUnspentOutputs`, and `TransparentAddressesUnspentOutputs` | `at_visible_tip` to `chain_view.chain_epoch.visible_tip`. These methods have no end height. | Blocks through the visible tip, which is `through_block` only on a Visible stream |
+
+If a Settled client reads unspent outputs anyway, treat every output mined above
+`through_block` as unsettled. The set also leaves out outputs that an unsettled
+block spends, and a balance cannot be split at `through_block`.
 
 ## Errors
 
