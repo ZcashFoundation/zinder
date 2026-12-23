@@ -7,10 +7,10 @@ mkdir -p .tmp
 fixture="$(mktemp -d "$PWD/.tmp/docs-fixture.XXXXXX")"
 trap 'rm -rf -- "$fixture"' EXIT
 mkdir -p "$fixture"/{scripts,site/assets,docs/investigations}
-cp scripts/{build-docs-site.sh,stage-docs-site.py,docs-site-manifest.py,check-docs-nav.sh} "$fixture/scripts/"
+cp scripts/{build-docs-site.sh,stage-docs-site.py,docs-site-manifest.py,check-docs-nav.sh,check-docs-links.sh} "$fixture/scripts/"
 ln -s "$PWD/scripts/docs-site-cards" "$fixture/scripts/docs-site-cards"
 cp -r book.toml book-assets "$fixture/"
-cp site/{index.html,404.html,_headers} "$fixture/site/"
+cp site/{index.html,404.html,_headers,robots.txt} "$fixture/site/"
 cp site/assets/{favicon.svg,zinder-icon-32.png,theme.js,copy.js,icons.svg,index.svg} "$fixture/site/assets/"
 cp site/assets/{brand.css,zinder-tokens.css,zinder-lockup-{light,dark}.svg} "$fixture/site/assets/"
 cp -r site/assets/fonts "$fixture/site/assets/"
@@ -20,13 +20,14 @@ printf '# Home\n\n[Source](../README.md#title)\n\n[Contents](SUMMARY.md)\n' > do
 printf '# Summary\n\n[Home](README.md)\n\n- [Example](architecture/block-index.md)\n' > docs/SUMMARY.md
 printf '# Missing guide\n' > docs/404.md
 printf '# Title\n' > README.md
+printf '# Zinder\n\n- [Example](/docs/architecture/block-index.md)\n' > site/llms.txt
 mkdir -p docs/architecture
 cat > docs/architecture/block-index.md <<'MARKDOWN'
 # Blocks & `<outputs>`
 
 <!-- description: Check "one" block & its outputs. -->
 
-This paragraph should not replace the description.
+This paragraph should not replace the description. [Home](../README.md#home)
 MARKDOWN
 printf '<svg xmlns="http://www.w3.org/2000/svg"></svg>\n' > docs/architecture/example.svg
 git add docs README.md site book.toml book-assets
@@ -55,6 +56,7 @@ if grep -Fq 'architecture/block-index.html' .tmp/out/docs/searchindex-*.js; then
   echo 'The search index includes a chapter excluded from search' >&2
   exit 1
 fi
+grep -Fxq 'Sitemap: /sitemap.xml' .tmp/out/robots.txt
 cp .tmp/out/docs/architecture/block-index.html original.html
 cp .tmp/out/assets/zinder-social-card-1200x630.png original.png
 sed -i 's/^# Blocks /# Transactions /' docs/architecture/block-index.md
@@ -126,6 +128,36 @@ assert previous not in images and not (root / previous).exists()
 for path in ("404.html", "docs/404.html", "docs/toc.html"):
     assert "og:image" not in Head(root / path).tags
 PY
+grep -Fxq 'Sitemap: https://docs.example.org/sitemap.xml' .tmp/out/robots.txt
+grep -Fq '](https://docs.example.org/docs/architecture/block-index.md)' .tmp/out/llms.txt
+diff <(sed -n 's|.*<loc>\(.*\)</loc>.*|\1|p' .tmp/out/sitemap.xml) - <<'URLS'
+https://docs.example.org/docs/architecture/block-index
+https://docs.example.org/docs/
+https://docs.example.org/
+URLS
+diff <(cd .tmp/out && find . -name '*.md' | sort) - <<'PAGES'
+./docs/architecture/block-index.md
+./docs/index.md
+PAGES
+grep -Fq '[Source](https://github.com/ZcashFoundation/zinder/blob/main/README.md#title)' .tmp/out/docs/index.md
+grep -Fq '[Home](../index.md#home)' .tmp/out/docs/architecture/block-index.md
+grep -Fq 'type="text/markdown" href="/docs/architecture/block-index.md"' .tmp/out/docs/architecture/block-index.html
+
+# A small site shows that llms.txt links are checked with and without a hostname.
+links=.tmp/links
+mkdir -p "$links/docs"
+cp .tmp/out/robots.txt "$links/"
+touch "$links/sitemap.xml"
+printf '# Guide\n' > "$links/docs/guide.md"
+for origin in https://docs.example.org ''; do
+  [[ -n "$origin" ]] || sed -i 's|https://docs.example.org||' "$links/robots.txt"
+  echo "[Guide]($origin/docs/guide.md#guide)" > "$links/llms.txt"
+  scripts/check-docs-links.sh "$links" >check.log 2>&1 || { cat check.log >&2; exit 1; }
+  echo "[Guide]($origin/docs/guide.md#moved)" > "$links/llms.txt"
+  reject 'Cannot find fragment' scripts/check-docs-links.sh "$links"
+  echo "[Guide]($origin/docs/moved.md)" > "$links/llms.txt"
+  reject 'docs/moved.md' scripts/check-docs-links.sh "$links"
+done
 for page in .tmp/out/{index,docs/index}.html; do
   grep -Fq 'href="/assets/zinder-tokens.css"' "$page"
   grep -Fq 'href="/assets/brand.css"' "$page"
@@ -169,6 +201,8 @@ assert bundle["publish"]["site"] == "docs.example.org"
 files = {item["path"]: item for item in bundle["artifacts"]}
 assert {"_headers", "index.html", "docs/index.html", "404.html", "docs/404.html"} <= set(files)
 assert {"assets/theme.js", "assets/copy.js", "assets/icons.svg", "assets/index.svg"} <= set(files)
+assert {"llms.txt", "robots.txt", "sitemap.xml"} <= set(files)
+assert files["docs/index.md"]["media_type"] == "text/markdown"
 assert not {"untracked.txt", "manifest.v1.json", ".docs-site-build", "docs/.nojekyll"} & set(files)
 for name, item in files.items():
     data = (root / name).read_bytes()

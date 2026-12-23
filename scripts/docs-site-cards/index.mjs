@@ -57,9 +57,13 @@ function escape(value) {
   return String(value).replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
 
+function pageUrl(path) {
+  return origin + "/" + path.replace(/(^|\/)index\.html$/, "$1").replace(/\.html$/, "").split("/").map(encodeURIComponent).join("/");
+}
+
 function head({ path, title, description, image, alt }) {
   const home = path === "index.html";
-  const url = origin + "/" + path.replace(/(^|\/)index\.html$/, "$1").replace(/\.html$/, "").split("/").map(encodeURIComponent).join("/");
+  const url = pageUrl(path);
   const shared = { title, description, image: origin + "/" + image, "image:alt": alt };
   const graph = {
     type: home ? "website" : "article", url, site_name: "Zinder", locale: "en_US", ...shared,
@@ -68,6 +72,7 @@ function head({ path, title, description, image, alt }) {
   const twitter = { card: "summary_large_image", site: "@ZcashFoundation", ...shared };
   const tags = ['<meta name="description" content="' + escape(description) + '">'];
   if (origin) tags.push('<link rel="canonical" href="' + escape(url) + '">');
+  if (!home) tags.push('<link rel="alternate" type="text/markdown" href="' + escape("/" + path.replace(/\.html$/, ".md")) + '">');
   for (const [prefix, attribute, data] of [["og", "property", graph], ["twitter", "name", twitter]]) {
     for (const [key, value] of Object.entries(data)) {
       tags.push('<meta ' + attribute + '="' + prefix + ':' + key + '" content="' + escape(value) + '">');
@@ -162,6 +167,14 @@ async function render(page, path, html) {
 const paths = (await readFile(sources, "utf8")).split("\n")
   .filter(path => path === "index.html" || (path.startsWith("docs/") && path.endsWith(".html") &&
     !["docs/404.html", "docs/SUMMARY.html", "docs/toc.html", "docs/print.html"].includes(path)));
+const sitemap = paths.map(path => "  <url><loc>" + escape(pageUrl(path)) + "</loc></url>\n").join("");
+await writeFile(join(site, "sitemap.xml"),
+  '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' + sitemap + "</urlset>\n");
+console.log("sitemap.xml");
+for (const [file, link] of [["llms.txt", /(?<=\]\()(?=\/)/g], ["robots.txt", /(?<=^Sitemap: )(?=\/)/m]]) {
+  const text = await readFile(join(site, file), "utf8");
+  await writeFile(join(site, file), text.replace(link, origin));
+}
 await mkdir(asset("social"));
 const browser = await chromium.launch();
 try {

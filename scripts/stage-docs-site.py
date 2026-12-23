@@ -19,7 +19,7 @@ def tracked_sources():
     return files
 
 
-def page_text(source, files):
+def page_text(source, files, index="index.html"):
     text = source.read_text(encoding="utf-8")
     if re.search(r"\{\{\s*#(?:include|rustdoc_include|playground|playpen)\b", text):
         sys.exit(f"{source}: file includes are not allowed in the public book")
@@ -34,7 +34,7 @@ def page_text(source, files):
         if target.parts[0] != "docs":
             return f"](https://github.com/ZcashFoundation/zinder/blob/main/{target.as_posix()}"
         if target.name == "README.md":
-            return "](" + href.removesuffix("README.md") + "index.html"
+            return "](" + href.removesuffix("README.md") + index
         if target.name == "SUMMARY.md":
             return "](" + href.removesuffix("SUMMARY.md") + "toc.html"
         return match[0]
@@ -56,6 +56,11 @@ def stage(destination):
                 sys.exit(f"{source}: outside the public book")
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(page_text(source, files), encoding="utf-8")
+            if source not in {Path("docs/SUMMARY.md"), Path("docs/404.md")}:
+                name = "index.md" if source.name == "README.md" else source.name
+                copy = destination / "site" / source.with_name(name)
+                copy.parent.mkdir(parents=True, exist_ok=True)
+                copy.write_text(page_text(source, files, "index.md"), encoding="utf-8")
         else:
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, target)
