@@ -115,6 +115,10 @@ impl fmt::Debug for RoleLaunchSpec {
 
 /// Complete validated supervision plan across all active preset roles.
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "plan flags represent distinct CLI and topology switches consumed directly by the supervisor"
+)]
 pub struct SupervisionPlan {
     /// Execution mode (`serve` or `index`).
     pub mode: SupervisorMode,
@@ -144,6 +148,15 @@ pub struct SupervisionPlan {
     pub explorer_listen_addr: Option<SocketAddr>,
     /// Ordered per-role prepared configurations matching active startup sequence.
     pub roles: Vec<RoleLaunchSpec>,
+    /// Whether single-host `RocksDB` `zinder serve` executes in one OS process
+    /// sharing primary store handles with zero secondary `RocksDB` instances.
+    pub single_process: bool,
+    /// Whether `query.listen_addr` was explicitly configured by the operator.
+    pub query_listen_addr_explicit: bool,
+    /// Shared chain-epoch pin retention window configured under `[query]`.
+    pub epoch_pin_retention_seconds: u64,
+    /// Staleness ceiling before a lagging serving pair withdraws readiness.
+    pub serving_pair_staleness_ceiling: std::time::Duration,
     pub(crate) readers_only: bool,
     pub(crate) redacted_sections: validate::ValidatedRoleRenderings,
 }

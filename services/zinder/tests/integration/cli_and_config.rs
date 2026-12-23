@@ -738,7 +738,7 @@ fn supervision_plan_splits_secrets_redacts_debug_and_rejects_printed_redacted() 
                 "[node]\njson_rpc_addr = \"http://rpcu:rpcpass-secret@127.0.0.1:18232/?tok=nodeq\"\n",
                 "[node.auth]\nmethod = \"basic\"\nusername = \"rpcu\"\npassword = \"pw-secret\"\n",
                 "[ingest_control]\nbearer_token = \"ic-secret\"\ncheckpoint_bearer_token = \"cp-secret\"\n",
-                "[query]\nproxy_protocol_trusted_cidrs = \"10.0.0.0/8\"\n",
+                "[query]\nlisten_addr = \"127.0.0.1:9102\"\nproxy_protocol_trusted_cidrs = \"10.0.0.0/8\"\n",
                 "[observability]\notlp_endpoint = \"https://private-collector.internal:4317\"\n",
             ),
             sandbox.path().display()

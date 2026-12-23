@@ -147,7 +147,15 @@ pub use metrics::{
     install_metrics_recorder_for_service,
 };
 #[cfg(unix)]
-pub use open_file_limit::raise_open_file_limit;
+pub use open_file_limit::{raise_open_file_limit, warn_if_open_file_limit_is_low_for};
+
+/// No-op on non-Unix platforms where `RLIMIT_NOFILE` is unavailable.
+#[cfg(not(unix))]
+pub const fn warn_if_open_file_limit_is_low_for(
+    _network: zinder_core::Network,
+    _engine: StorageEngine,
+) {
+}
 pub use ops_endpoint::{
     OpsEndpointHandle, OpsServer, OpsServerError, OpsStatus, PublicStatus, ServedChainStatus,
     serve_ops_endpoint, spawn_ops_endpoint, spawn_ops_endpoint_for,

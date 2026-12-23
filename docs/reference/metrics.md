@@ -101,6 +101,7 @@ topology). Readers can return 200 on `/readyz` during a node outage
 | `zinder_supervisor_role_ready` | gauge | `role`, `network` | 1 when the supervised role reports ready on its loopback `/readyz`, 0 otherwise. |
 | `zinder_supervisor_role_restarts_total` | counter | `role`, `network` | Times the supervisor has restarted a role that fails alone. |
 | `zinder_supervisor_role_last_exit_code` | gauge | `role`, `network` | The status the role last stopped with: its exit code, or 128 plus the signal that ended it, such as 137 for `SIGKILL`. Absent until the role stops; a restart that fails to start the process leaves it unchanged. |
+| `zinder_optional_capability_faults_total` | counter | `task` | Times an optional single-process capability task exited unexpectedly without gating wallet readiness. |
 | `zinder_startup_phase_duration_seconds` | histogram | `phase`, `outcome` | Duration of each [startup phase](../architecture/service-operations.md). |
 | `zinder_chain_tip_visibility_delay_seconds` | histogram | `stage` | How long a new tip took to reach one stage of becoming visible to wallets. See [Chain-tip visibility](#chain-tip-visibility). |
 

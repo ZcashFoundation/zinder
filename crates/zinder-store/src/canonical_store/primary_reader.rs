@@ -488,6 +488,12 @@ impl CanonicalPrimaryShare {
         self.publication.snapshot_tracker()
     }
 
+    /// Returns a handle to the shared block cache backing this primary canonical store.
+    #[must_use]
+    pub fn block_cache(&self) -> crate::SharedBlockCache {
+        crate::SharedBlockCache::from_cache(self.bounded_open.block_cache.clone())
+    }
+
     /// Returns the admitted network.
     #[must_use]
     pub const fn network(&self) -> Network {

@@ -20,6 +20,7 @@ use super::ops_and_supervision::{allocate_free_port, stop_supervisor, wait_for_h
 /// the node refuses connections, so keep the listener open while the test runs.
 fn start_serve_under_limit(
     sandbox: &Path,
+    preset: &str,
     network: &str,
     set_limit: &str,
 ) -> eyre::Result<(Child, SocketAddr, TcpListener)> {
@@ -32,7 +33,7 @@ fn start_serve_under_limit(
         .arg("-c")
         .arg(format!("{set_limit} && exec \"$0\" \"$@\""))
         .arg(zinder_testkit::bin_exe!("zinder"))
-        .args(["serve", "--preset", "light-wallet", "--data-dir"])
+        .args(["serve", "--preset", preset, "--data-dir"])
         .arg(sandbox.join("zinder-data"))
         .env("ZINDER_NETWORK__NAME", network)
         .env("ZINDER_OPS__LISTEN_ADDR", ops_addr.to_string())
@@ -89,8 +90,12 @@ async fn serve_and_its_roles_raise_a_low_soft_open_file_limit() -> eyre::Result<
         .map_or(65_536, |hard| hard.min(65_536));
     eyre::ensure!(expected > 1_024, "this test needs a hard limit above 1,024");
     let sandbox = TempDir::new()?;
-    let (mut child, ops_addr, _silent_node) =
-        start_serve_under_limit(sandbox.path(), "zcash-regtest", "ulimit -Sn 1024")?;
+    let (mut child, ops_addr, _silent_node) = start_serve_under_limit(
+        sandbox.path(),
+        "explorer",
+        "zcash-regtest",
+        "ulimit -Sn 1024",
+    )?;
 
     let outcome = async {
         wait_for_healthz(ops_addr, &mut child).await?;
@@ -109,8 +114,12 @@ async fn serve_and_its_roles_raise_a_low_soft_open_file_limit() -> eyre::Result<
 #[tokio::test]
 async fn a_low_hard_limit_on_mainnet_warns_and_keeps_running() -> eyre::Result<()> {
     let sandbox = TempDir::new()?;
-    let (mut child, ops_addr, _silent_node) =
-        start_serve_under_limit(sandbox.path(), "zcash-mainnet", "ulimit -n 1024")?;
+    let (mut child, ops_addr, _silent_node) = start_serve_under_limit(
+        sandbox.path(),
+        "light-wallet",
+        "zcash-mainnet",
+        "ulimit -n 1024",
+    )?;
 
     let outcome = async {
         wait_for_healthz(ops_addr, &mut child).await?;
