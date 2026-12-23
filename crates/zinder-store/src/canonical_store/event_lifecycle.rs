@@ -878,6 +878,9 @@ where
         }
         (request.on_before_chunk_write)(chunk_index)?;
         write_lifecycle_batch(request.store, &batch, "canonical event prune")?;
+        if let Some(publication) = request.store.primary_publication() {
+            publication.advance_oldest_retained_event_sequence(chunk_end);
+        }
         chunk_index = chunk_index.saturating_add(1);
         chunk_start = chunk_end;
     }
@@ -974,8 +977,38 @@ pub(super) fn canonical_event_history_from_db(
     current_event_sequence: u64,
     request: CanonicalEventHistoryRequest<'_>,
 ) -> Result<Vec<CanonicalRetainedEvent>, CanonicalStoreError> {
+    canonical_event_history_from_db_opt(
+        db,
+        &super::settled_segments::store_access::cached_read_options(),
+        current_event_sequence,
+        request,
+    )
+}
+
+pub(super) fn canonical_event_history_from_db_opt(
+    db: &rust_rocksdb::DB,
+    read_options: &rust_rocksdb::ReadOptions,
+    current_event_sequence: u64,
+    request: CanonicalEventHistoryRequest<'_>,
+) -> Result<Vec<CanonicalRetainedEvent>, CanonicalStoreError> {
+    canonical_event_history_from_db_opt_with_snapshot(
+        db,
+        read_options,
+        None,
+        current_event_sequence,
+        request,
+    )
+}
+
+pub(super) fn canonical_event_history_from_db_opt_with_snapshot(
+    db: &rust_rocksdb::DB,
+    read_options: &rust_rocksdb::ReadOptions,
+    snapshot: Option<&dyn crate::kv::SnapshotReadContext>,
+    current_event_sequence: u64,
+    request: CanonicalEventHistoryRequest<'_>,
+) -> Result<Vec<CanonicalRetainedEvent>, CanonicalStoreError> {
     let oldest_retained_sequence =
-        canonical_event_retention_floor_from_db(db, current_event_sequence)?;
+        canonical_event_retention_floor_from_db_opt(db, read_options, current_event_sequence)?;
     let start_sequence = match request.from_cursor {
         None => oldest_retained_sequence,
         Some(encoded_cursor) => {
@@ -1012,7 +1045,18 @@ pub(super) fn canonical_event_history_from_db(
     let mut events = Vec::with_capacity(max_events);
     let mut event_sequence = start_sequence;
     while event_sequence <= current_event_sequence && events.len() < max_events {
-        events.push(read_retained_event_from_db(db, event_sequence)?);
+        if let Some(snap) = snapshot {
+            snap.check_expired()
+                .map_err(|elapsed| CanonicalStoreError::SnapshotExpired {
+                    max_lifetime: snap.max_lifetime(),
+                    elapsed,
+                })?;
+        }
+        events.push(read_retained_event_from_db_opt(
+            db,
+            read_options,
+            event_sequence,
+        )?);
         event_sequence = event_sequence.checked_add(1).ok_or(
             CanonicalStoreError::CanonicalEventCursorMalformed {
                 reason: "event sequence cannot advance",
@@ -1026,12 +1070,61 @@ pub(super) fn canonical_event_retention_floor_from_db(
     db: &rust_rocksdb::DB,
     current_event_sequence: u64,
 ) -> Result<u64, CanonicalStoreError> {
-    let floor_bytes =
-        db.get(RETENTION_FLOOR_KEY)
-            .map_err(|source| CanonicalStoreError::RocksDbOperation {
-                operation: "canonical event retention floor read",
-                source,
-            })?;
+    canonical_event_retention_floor_from_db_opt(
+        db,
+        &super::uncached_read_options(),
+        current_event_sequence,
+    )
+}
+
+pub(super) fn canonical_event_retention_floor_for_logical_epoch_opt(
+    db: &rust_rocksdb::DB,
+    read_options: &rust_rocksdb::ReadOptions,
+    current_event_sequence: u64,
+) -> Result<u64, CanonicalStoreError> {
+    let floor_bytes = db
+        .get_opt(RETENTION_FLOOR_KEY, read_options)
+        .map_err(|source| CanonicalStoreError::RocksDbOperation {
+            operation: "canonical event retention floor read",
+            source,
+        })?;
+    let Some(floor_bytes) = floor_bytes else {
+        return Ok(1);
+    };
+    let encoded = <[u8; 8]>::try_from(floor_bytes.as_slice()).map_err(|_| {
+        CanonicalStoreError::CanonicalEventRecordMalformed {
+            event_sequence: current_event_sequence,
+            reason: "retention floor has the wrong byte length",
+        }
+    })?;
+    let floor = u64::from_be_bytes(encoded);
+    if floor == 0 {
+        return Err(CanonicalStoreError::CanonicalEventRecordMalformed {
+            event_sequence: current_event_sequence,
+            reason: "retention floor is outside canonical event history",
+        });
+    }
+    if floor > current_event_sequence {
+        return Err(CanonicalStoreError::ReaderInvalidated {
+            reason: format!(
+                "canonical event pruning advanced floor to {floor} past retained epoch event {current_event_sequence}"
+            ),
+        });
+    }
+    Ok(floor)
+}
+
+pub(super) fn canonical_event_retention_floor_from_db_opt(
+    db: &rust_rocksdb::DB,
+    read_options: &rust_rocksdb::ReadOptions,
+    current_event_sequence: u64,
+) -> Result<u64, CanonicalStoreError> {
+    let floor_bytes = db
+        .get_opt(RETENTION_FLOOR_KEY, read_options)
+        .map_err(|source| CanonicalStoreError::RocksDbOperation {
+            operation: "canonical event retention floor read",
+            source,
+        })?;
     let Some(floor_bytes) = floor_bytes else {
         return Ok(1);
     };
@@ -1055,9 +1148,21 @@ pub(super) fn read_retained_event_from_db(
     db: &rust_rocksdb::DB,
     event_sequence: u64,
 ) -> Result<CanonicalRetainedEvent, CanonicalStoreError> {
+    read_retained_event_from_db_opt(
+        db,
+        &super::settled_segments::store_access::cached_read_options(),
+        event_sequence,
+    )
+}
+
+pub(super) fn read_retained_event_from_db_opt(
+    db: &rust_rocksdb::DB,
+    read_options: &rust_rocksdb::ReadOptions,
+    event_sequence: u64,
+) -> Result<CanonicalRetainedEvent, CanonicalStoreError> {
     let family = column_family(db, CHAIN_EVENT_COLUMN_FAMILY)?;
     let encoded = db
-        .get_cf(&family, event_sequence.to_be_bytes())
+        .get_cf_opt(&family, event_sequence.to_be_bytes(), read_options)
         .map_err(|source| CanonicalStoreError::RocksDbOperation {
             operation: "canonical retained event read",
             source,

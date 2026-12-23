@@ -3187,6 +3187,7 @@ fn constrained_readers_keep_the_pages_of_served_reads() -> TestResult {
             segment_cache: Some(&served),
             sealed_segments: Some(entries),
             sealed_raw_block_segments: Some(raw_entries),
+            snapshot: None,
         };
         let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
         for _ in 0..2 {

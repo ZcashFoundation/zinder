@@ -642,6 +642,8 @@ within each process.
 | `zinder_store_rocksdb_io_mode` | gauge | `store_role`, `mode` | 1 for the I/O mode: `direct` or `buffered`. |
 | `zinder_store_rocksdb_property` | gauge | `store_role`, `cf`, `property` | RocksDB properties, such as pending compaction bytes and per-family live SST size (`rocksdb.live-sst-files-size`). |
 | `zinder_store_rocksdb_ticker` | gauge | `store_role`, `ticker` | RocksDB statistics tickers, when statistics are on. |
+| `zinder_rocksdb_active_read_snapshots` | gauge | | Active bounded RocksDB primary read snapshots tracked in process. |
+| `zinder_rocksdb_expired_read_snapshots_total` | counter | | Bounded RocksDB primary read snapshots that exceeded their maximum lifetime. |
 
 An open or growth above a corpus-to-budget ratio of 1 emits
 `settled_segment_corpus_exceeds_memory_budget` at WARN. On Linux, constrained

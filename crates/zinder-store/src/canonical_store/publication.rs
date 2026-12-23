@@ -312,6 +312,7 @@ impl PublicationContext {
             segment_cache: Some(&segment_cache),
             sealed_segments: Some(&sealed_segments),
             sealed_raw_block_segments: Some(&sealed_raw_block_segments),
+            snapshot: None,
         };
         validate_source_tip_checkpoint(
             &bounded_open.db,
@@ -384,6 +385,7 @@ impl PublicationContext {
             segment_cache: Some(&segment_cache),
             sealed_segments: Some(&sealed_segments),
             sealed_raw_block_segments: Some(&sealed_raw_block_segments),
+            snapshot: None,
         };
         let cold_validation = validate_cold_block_families(
             ctx,
@@ -804,6 +806,7 @@ impl ValidatedRocksDbCanonicalBuild {
             segment_cache: Some(&self.segment_cache),
             sealed_segments: Some(&self.sealed_segments),
             sealed_raw_block_segments: Some(&self.sealed_raw_block_segments),
+            snapshot: None,
         };
         let replay_tail = validate_exact_publication_readback(
             ctx,
@@ -3238,6 +3241,7 @@ mod tests {
                 segment_cache: None,
                 sealed_segments: Some(sealed_segments),
                 sealed_raw_block_segments: None,
+                snapshot: None,
             }
         }
 

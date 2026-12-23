@@ -20,7 +20,7 @@ use super::{
         layout::SettledSegmentIndexEntry,
         sealer::DEFAULT_SETTLED_SEGMENT_BLOCKS,
         store_access::{
-            self, SegmentStoreContext, open_replay_supplement_reader,
+            SegmentStoreContext, open_replay_supplement_reader,
             reconstruct_replay_range_from_segment, replay_step_from_validated,
         },
     },
@@ -121,9 +121,8 @@ fn visit_persisted_replay_steps(
 ) -> Result<(), CanonicalStoreError> {
     let mut next = Some(range.start);
     while let Some(start) = next.filter(|height| *height <= range.end) {
-        let Some(entry) =
-            store_access::resolve_settled_segment_for_height(ctx.db, ctx.sealed_segments, start)?
-        else {
+        ctx.check_snapshot_expired()?;
+        let Some(entry) = ctx.resolve_settled_segment_for_height(start)? else {
             visit(start, read_persisted_replay(ctx, start)?)?;
             next = start.next();
             continue;
@@ -137,12 +136,13 @@ fn visit_persisted_replay_steps(
         );
         let supplement = open_replay_supplement_reader(ctx, &entry)?;
         let rows = reconstruct_replay_range_from_segment(
-            ctx.db,
+            ctx,
             &supplement,
             BlockHeightRange::inclusive(start, batch_end),
         )?;
         let mut expected = Some(start);
         for (row_height, replay) in rows {
+            ctx.check_snapshot_expired()?;
             if Some(row_height) != expected {
                 return Err(CanonicalStoreError::block_replay_sequence(format!(
                     "settled segment batch skipped to height {}",

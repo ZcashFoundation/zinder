@@ -235,6 +235,10 @@ impl RocksDbCanonicalStore {
     /// prevout reads. The method consumes the admitted store so an uncertain or
     /// unverified write outcome cannot leave a reusable handle with a stale
     /// fence; only successful readback returns the next admitted store.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "epoch seqlock bracketing around the atomic write batch keeps publication and readback strictly paired"
+    )]
     pub fn commit_live_append(
         mut self,
         append: CanonicalLiveAppend,
@@ -269,6 +273,11 @@ impl RocksDbCanonicalStore {
         write_options.disable_wal(false);
         write_options.set_sync(true);
         super::crash_point("canonical.live_commit.before_atomic_write");
+        let epoch_write_guard = self
+            .primary_publication
+            .as_ref()
+            .map(super::CanonicalPrimaryPublication::begin_epoch_write)
+            .transpose()?;
         self.bounded_open
             .db
             .write_opt(&batch, &write_options)
@@ -289,6 +298,7 @@ impl RocksDbCanonicalStore {
             segment_cache: Some(&self.segment_cache),
             sealed_segments: Some(&candidate_sealed_segments),
             sealed_raw_block_segments: Some(&candidate_sealed_raw_segments),
+            snapshot: None,
         };
         validate_live_commit_readback(ctx, reorg_policy, &mut self.replay_tail, &prepared)
             .map_err(
@@ -314,6 +324,17 @@ impl RocksDbCanonicalStore {
                 )?;
             self.segment_cache
                 .admit_corpus_growth(growth, StoreRole::CanonicalPrimary);
+        }
+        if let (Some(publication), Some(guard)) =
+            (self.primary_publication.clone(), epoch_write_guard)
+        {
+            let next_epoch = self.build_published_epoch(0).map_err(|source| {
+                CanonicalStoreError::LiveCommitCompletedButUnverified {
+                    path: self.bounded_open.db.path().to_path_buf(),
+                    reason: format!("canonical primary epoch publication failed: {source}"),
+                }
+            })?;
+            publication.finish_epoch_append(guard, next_epoch);
         }
         Ok((self, prepared.outcome))
     }

@@ -110,6 +110,21 @@ pub enum RocksDbWalletError {
         #[source]
         source: rust_rocksdb::Error,
     },
+    /// An in-process primary read handle was invalidated by a concurrent epoch
+    /// write before its snapshot could be acquired.
+    #[error("wallet primary reader invalidated: {reason}")]
+    ReaderInvalidated {
+        /// Reason the reader must re-capture the published epoch.
+        reason: String,
+    },
+    /// A bounded `RocksDB` read snapshot exceeded its maximum allowed lifetime.
+    #[error("wallet read snapshot exceeded max lifetime ({elapsed:?} >= {max_lifetime:?})")]
+    SnapshotExpired {
+        /// Configured snapshot lifetime ceiling.
+        max_lifetime: std::time::Duration,
+        /// Elapsed duration held by the snapshot.
+        elapsed: std::time::Duration,
+    },
     /// The database does not contain exactly the wallet families.
     #[error(
         "wallet RocksDB column families are not the wallet store's families; expected {expected:?}, observed {observed:?}"

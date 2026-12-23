@@ -177,7 +177,7 @@ const POINT_LOOKUP_FILTER_BITS_PER_KEY: f64 = 10.0;
 /// Flushed and L0 files keep Bloom filters, which build faster; files below L0,
 /// including bulk-built ones, use Ribbon, which needs about 30% less memory.
 const POINT_LOOKUP_FILTER_BLOOM_BEFORE_LEVEL: i32 = 1;
-const ADDRESS_UNSPENT_KEY_BYTES: usize = 72;
+pub(crate) const ADDRESS_UNSPENT_KEY_BYTES: usize = 72;
 
 /// A fresh BUILDING wallet store that cannot be admitted by query processes.
 pub(crate) struct RocksDbWalletBuilder {
@@ -329,10 +329,11 @@ fn lookup_cached_block_hash(
 /// The private database handle prevents consumers from bypassing the wallet
 /// row codecs or mutating a store after admission.
 pub struct RocksDbWalletStore {
-    pub(crate) bounded_open: BoundedRocksDbOpen,
+    pub(crate) bounded_open: Arc<BoundedRocksDbOpen>,
+    pub(crate) io_mode: RocksDbIoMode,
     pub(crate) control: WalletStoreControlRecord,
     pub(crate) ready_evidence: WalletProjectionReadyEvidence,
-    pub(crate) block_hash_cache: BlockHashChunkCache,
+    pub(crate) block_hash_cache: Arc<BlockHashChunkCache>,
     /// Writer generation of the READY publication whose durable undo suffix
     /// this handle verified, by reading every retained row or by publishing an
     /// append planned on a verified suffix. `None` until the handle's first
@@ -345,6 +346,7 @@ pub struct RocksDbWalletStore {
     pub(crate) transition_sync_pending: bool,
     /// Header this handle was admitted with.
     pub(crate) admitted_schema: AdmittedSchema,
+    pub(crate) primary_publication: Option<crate::WalletPrimaryPublication>,
 }
 
 /// A cold-admitted READY wallet held only for canonical following.
@@ -354,7 +356,7 @@ pub struct RocksDbWalletStore {
 /// transitions, then requires an exact source match through
 /// [`Self::into_ready_store`] before it can become a query-serving store.
 pub struct RocksDbWalletFollowingStore {
-    store: RocksDbWalletStore,
+    pub(crate) store: RocksDbWalletStore,
 }
 
 /// What [`RocksDbWalletStore::open_resumable`] found at a wallet path.
@@ -736,14 +738,16 @@ impl ValidatedRocksDbWalletBuild {
         let admitted_schema = schema_open::admit(path, control.network, AdmissionRole::Writer)?;
         let block_hash_cache = BlockHashChunkCache::for_bounded_open(&self.bounded_open);
         Ok(RocksDbWalletStore {
-            bounded_open: self.bounded_open,
+            io_mode: self.bounded_open.io_mode,
+            bounded_open: Arc::new(self.bounded_open),
             control,
             ready_evidence,
-            block_hash_cache,
+            block_hash_cache: Arc::new(block_hash_cache),
             verified_undo_suffix_generation: None,
             transition_sync_pending: false,
             last_transition_footprint: None,
             admitted_schema,
+            primary_publication: None,
         })
     }
 }
@@ -780,7 +784,20 @@ impl RocksDbWalletStore {
         expected_network: Network,
         resource_budget: RocksDbResourceBudget,
     ) -> Result<RocksDbWalletFollowingStore, RocksDbWalletError> {
-        validate_resource_budget(resource_budget)?;
+        Self::open_ready_for_following_with_resources(path, expected_network, resource_budget)
+    }
+
+    /// Opens a READY wallet store for following using explicit open resources
+    /// (for example, a shared block cache in single-process `zinder serve`).
+    pub fn open_ready_for_following_with_resources(
+        path: impl AsRef<Path>,
+        expected_network: Network,
+        resources: impl Into<zinder_store::RocksDbOpenResources>,
+    ) -> Result<RocksDbWalletFollowingStore, RocksDbWalletError> {
+        let resources = resources.into();
+        resources
+            .validate()
+            .map_err(|reason| RocksDbWalletError::InvalidResourceBudget { reason })?;
         let path = path.as_ref();
         let store_path =
             fs::canonicalize(path).map_err(|source| RocksDbWalletError::PathUnavailable {
@@ -793,7 +810,7 @@ impl RocksDbWalletStore {
         require_exact_column_families(&store_path, schema)?;
         let bounded_open = open_bounded_rocksdb(
             RocksDbOpenRole::ExistingPrimary { path: &store_path },
-            resource_budget,
+            resources,
             wallet_column_family_descriptors_at(schema),
         )
         .map_err(|source| RocksDbWalletError::rocksdb("ready open", source))?;
@@ -809,14 +826,16 @@ impl RocksDbWalletStore {
         let block_hash_cache = BlockHashChunkCache::for_bounded_open(&bounded_open);
         Ok(RocksDbWalletFollowingStore {
             store: Self {
-                bounded_open,
+                io_mode: bounded_open.io_mode,
+                bounded_open: Arc::new(bounded_open),
                 ready_evidence,
                 control,
-                block_hash_cache,
+                block_hash_cache: Arc::new(block_hash_cache),
                 verified_undo_suffix_generation: None,
                 transition_sync_pending: false,
                 last_transition_footprint: None,
                 admitted_schema,
+                primary_publication: None,
             },
         })
     }
@@ -841,11 +860,23 @@ impl RocksDbWalletStore {
         expected_network: Network,
         resource_budget: RocksDbResourceBudget,
     ) -> Result<ResumableWallet, RocksDbWalletError> {
+        Self::open_resumable_with_resources(path, expected_network, resource_budget)
+    }
+
+    /// Opens the wallet at `path` using explicit open resources (for example,
+    /// a shared block cache in single-process `zinder serve`).
+    pub fn open_resumable_with_resources(
+        path: impl AsRef<Path>,
+        expected_network: Network,
+        resources: impl Into<zinder_store::RocksDbOpenResources>,
+    ) -> Result<ResumableWallet, RocksDbWalletError> {
+        let resources = resources.into();
+        let resource_budget = resources.budget();
         let path = path.as_ref();
         if !path.exists() {
             return Ok(ResumableWallet::Absent);
         }
-        match Self::open_ready_for_following(path, expected_network, resource_budget) {
+        match Self::open_ready_for_following_with_resources(path, expected_network, resources) {
             Ok(wallet) => Ok(ResumableWallet::Ready(Box::new(wallet))),
             Err(RocksDbWalletError::StoreNotReady { .. }) => {
                 RocksDbWalletBuildStore::open(path, expected_network, resource_budget)?
@@ -1402,7 +1433,7 @@ impl RocksDbWalletStore {
     /// Returns the bounded store I/O mode selected at open.
     #[must_use]
     pub const fn io_mode(&self) -> RocksDbIoMode {
-        self.bounded_open.io_mode
+        self.io_mode
     }
 
     fn read_optional<Row>(
@@ -2158,7 +2189,7 @@ fn set_address_prefix_extractor(options: &mut Options) {
 
 /// Read options for a scan that stays inside one address's key prefix: it
 /// may use the family's prefix filters, when they exist, to skip files.
-fn address_prefix_read_options() -> ReadOptions {
+pub(crate) fn address_prefix_read_options() -> ReadOptions {
     let mut options = ReadOptions::default();
     options.set_prefix_same_as_start(true);
     options
@@ -6888,7 +6919,7 @@ mod tests {
             source_identity(),
             RocksDbResourceBudget::for_local_tests(),
         )?;
-        store.block_hash_cache = BlockHashChunkCache::with_max_chunks(1);
+        store.block_hash_cache = std::sync::Arc::new(BlockHashChunkCache::with_max_chunks(1));
         let extra_row = WalletBlockHash::new(BlockId::new(
             BlockHeight::new(200),
             BlockHash::from_bytes([0x77; 32]),

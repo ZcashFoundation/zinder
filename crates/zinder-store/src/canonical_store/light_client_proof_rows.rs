@@ -135,17 +135,13 @@ pub(super) fn read_consensus_header_at(
         return Ok(None);
     }
     let db = &store.serving_open().db;
-    let header = read_rows(
-        db,
-        BLOCK_HEADER_COLUMN_FAMILY,
-        &[height],
-        &uncached_read_options(),
-    )?
-    .pop()
-    .and_then(|(_, row)| row)
-    .ok_or_else(|| absent(height, "canonical header"))?;
+    let uncached = store.serving_read_options(uncached_read_options());
+    let header = read_rows(db, BLOCK_HEADER_COLUMN_FAMILY, &[height], &uncached)?
+        .pop()
+        .and_then(|(_, row)| row)
+        .ok_or_else(|| absent(height, "canonical header"))?;
     let header = decode_block_header(height, &header)?;
-    let rows = read_proof_rows(db, &[height], &uncached_read_options())?;
+    let rows = read_proof_rows(db, &[height], &uncached)?;
     let bytes = checked_header_bytes(store, &header, &rows)?;
     Ok(Some((header, bytes)))
 }
@@ -163,7 +159,8 @@ pub(super) fn read_history_leaves(
         return Ok(None);
     }
     let heights = range.into_iter().collect::<Vec<_>>();
-    let rows = read_proof_rows(&store.serving_open().db, &heights, &uncached_read_options())?;
+    let uncached = store.serving_read_options(uncached_read_options());
+    let rows = read_proof_rows(&store.serving_open().db, &heights, &uncached)?;
     rows.into_iter()
         .map(|(height, row)| {
             crate::light_client_proofs::history_leaf(&row)
@@ -184,11 +181,12 @@ pub(super) fn read_history_proof(
         return Ok(None);
     }
     let db = &store.serving_open().db;
+    let uncached = store.serving_read_options(uncached_read_options());
     let headers = read_rows(
         db,
         BLOCK_HEADER_COLUMN_FAMILY,
         plan.committing_heights(),
-        &uncached_read_options(),
+        &uncached,
     )?
     .into_iter()
     .filter_map(|(height, row)| row.map(|row| (height, row)))
@@ -206,7 +204,7 @@ pub(super) fn read_history_proof(
             height,
         });
     }
-    let rows = read_path_rows(store.serving_open(), plan)?;
+    let rows = read_path_rows(store.serving_open(), plan, store.serving_context().snapshot)?;
     let consensus = consensus_headers(store, plan.committing_heights(), &headers, &rows)?;
     plan.assemble(&rows, &consensus)
         .map(Some)
@@ -260,15 +258,20 @@ fn checked_header_bytes(
 fn read_path_rows(
     open: &BoundedRocksDbOpen,
     plan: &HistoryProofPlan,
+    snapshot: Option<&dyn crate::kv::SnapshotReadContext>,
 ) -> Result<Rows, CanonicalStoreError> {
     // At most one height in 2,048 per upgrade. Fetch it first so the other
     // batch can reuse the same SST indexes without admitting random leaves.
     const MIN_SHARED_LEVEL: u32 = 11;
     const MIN_FREE_BYTES: usize = 16 * 1024 * 1024;
+    let bind = |options: ReadOptions| match snapshot {
+        Some(snap) => snap.bind_read_options(options),
+        None => options,
+    };
     let cache = &open.block_cache;
     let capacity = cache.get_capacity();
     let free = capacity.saturating_sub(cache.get_usage());
-    let uncached = uncached_read_options();
+    let uncached = bind(uncached_read_options());
     if free <= MIN_FREE_BYTES.max(capacity / 8) {
         return read_proof_rows(&open.db, plan.heights(), &uncached);
     }
@@ -276,7 +279,7 @@ fn read_path_rows(
     if shared.is_empty() {
         return read_proof_rows(&open.db, &other, &uncached);
     }
-    let mut rows = read_proof_rows(&open.db, &shared, &cached_read_options())?;
+    let mut rows = read_proof_rows(&open.db, &shared, &bind(cached_read_options()))?;
     rows.extend(read_proof_rows(&open.db, &other, &uncached)?);
     Ok(rows)
 }
@@ -381,7 +384,8 @@ mod tests {
                 anchor,
                 &[BlockHeight::new(1_031), BlockHeight::new(5_036)],
             )?;
-            let open = &mut store.bounded_open;
+            let open = std::sync::Arc::get_mut(&mut store.bounded_open)
+                .ok_or("expected exclusive bounded_open handle in test")?;
             if constrained {
                 open.block_cache.set_capacity(4 * 1024 * 1024);
             }
@@ -397,9 +401,9 @@ mod tests {
             }
             open.db.flush_cf(&cf)?;
             let hits = || open.statistics.get_ticker_count(Ticker::BlockCacheDataHit);
-            assert_eq!(read_path_rows(open, &plan)?, expected);
+            assert_eq!(read_path_rows(open, &plan, None)?, expected);
             let first = hits();
-            assert_eq!(read_path_rows(open, &plan)?, expected);
+            assert_eq!(read_path_rows(open, &plan, None)?, expected);
             let shared = plan.partition_rows(11).0;
             assert_ne!(shared.len(), 0);
             assert_eq!(

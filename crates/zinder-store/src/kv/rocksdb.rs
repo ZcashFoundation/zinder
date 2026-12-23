@@ -150,6 +150,13 @@ impl SharedBlockCache {
         }
     }
 
+    /// Wraps an existing `RocksDB` block cache handle so single-process
+    /// runtimes share one cache allocation across canonical and wallet stores.
+    #[must_use]
+    pub const fn from_cache(cache: Cache) -> Self {
+        Self { cache }
+    }
+
     /// Returns the capacity the cache evicts toward, in bytes.
     #[must_use]
     pub fn capacity_bytes(&self) -> u64 {

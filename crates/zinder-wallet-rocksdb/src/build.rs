@@ -14,9 +14,9 @@ use zinder_canonical_facts::{
 use zinder_core::{BlockHeight, BlockHeightRange, BlockId};
 use zinder_rocksdb_bulk_load::{VariableValueSortDurations, VariableValueSortEvidence};
 use zinder_store::{
-    CanonicalReplaySliceSource, CanonicalSequenceCheckpoint, CanonicalStoreError,
-    CanonicalStoreReadyEvidence, RocksDbCanonicalSecondary, RocksDbCanonicalStore,
-    RocksDbResourceBudget,
+    CanonicalPrimaryShare, CanonicalReplaySliceSource, CanonicalSequenceCheckpoint,
+    CanonicalStoreError, CanonicalStoreReadyEvidence, RocksDbCanonicalSecondary,
+    RocksDbCanonicalStore, RocksDbResourceBudget,
 };
 use zinder_wallet_projection::{
     WalletCanonicalSourceIdentity, WalletProjectionAccumulator, WalletProjectionBuildPlan,
@@ -29,8 +29,8 @@ use crate::{
     build_lock::WalletBuildLock,
     build_progress::BuildProgress,
     projection_load::{
-        DEFAULT_CANONICAL_SCAN_CHUNK_BLOCKS, PreparedWalletProjectionLoad,
-        WalletProjectionLoadConfig, write_projection_ssts_from_source,
+        DEFAULT_CANONICAL_SCAN_CHUNK_BLOCKS, PreparedWalletProjectionLoad, ReplaySliceProvider,
+        WalletProjectionLoadConfig, write_projection_ssts_from_provider,
     },
     store::{
         ColdRocksDbWalletBuild, MIN_ROWS_PER_SCAN_RANGE, RocksDbWalletBuilder,
@@ -521,6 +521,95 @@ pub struct RocksDbWalletBuildOutcome {
     pub report: RocksDbWalletBuildReport,
 }
 
+#[cfg(test)]
+pub(super) trait WalletBuildReplaySource: Sync {
+    fn build_network(&self) -> zinder_core::Network;
+    fn build_ready_evidence(&self) -> CanonicalStoreReadyEvidence;
+    fn build_slice_provider(&self) -> ReplaySliceProvider<'_>;
+    fn build_settled_prefix(
+        &self,
+        height: BlockHeight,
+    ) -> Result<CanonicalSequenceCheckpoint, RocksDbWalletError>;
+}
+
+#[cfg(not(test))]
+trait WalletBuildReplaySource: Sync {
+    fn build_network(&self) -> zinder_core::Network;
+    fn build_ready_evidence(&self) -> CanonicalStoreReadyEvidence;
+    fn build_slice_provider(&self) -> ReplaySliceProvider<'_>;
+    fn build_settled_prefix(
+        &self,
+        height: BlockHeight,
+    ) -> Result<CanonicalSequenceCheckpoint, RocksDbWalletError>;
+}
+
+struct DirectReplaySource<'a, Source: ?Sized>(&'a Source);
+
+impl<Source: WalletProjectionReplaySource + ?Sized> WalletBuildReplaySource
+    for DirectReplaySource<'_, Source>
+{
+    fn build_network(&self) -> zinder_core::Network {
+        self.0.wallet_projection_network()
+    }
+
+    fn build_ready_evidence(&self) -> CanonicalStoreReadyEvidence {
+        self.0.wallet_projection_ready_evidence()
+    }
+
+    fn build_slice_provider(&self) -> ReplaySliceProvider<'_> {
+        ReplaySliceProvider::Direct(Box::new(self.0.wallet_projection_slice_source()))
+    }
+
+    fn build_settled_prefix(
+        &self,
+        height: BlockHeight,
+    ) -> Result<CanonicalSequenceCheckpoint, RocksDbWalletError> {
+        self.0
+            .wallet_projection_settled_prefix(height)
+            .map_err(|source| RocksDbWalletError::CanonicalReplay { source })
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct PrimaryShareReplaySource<'a> {
+    pub(crate) share: &'a CanonicalPrimaryShare,
+    pub(crate) checkpoint: CanonicalSequenceCheckpoint,
+    pub(crate) ready: CanonicalStoreReadyEvidence,
+}
+
+#[cfg(not(test))]
+struct PrimaryShareReplaySource<'a> {
+    share: &'a CanonicalPrimaryShare,
+    checkpoint: CanonicalSequenceCheckpoint,
+    ready: CanonicalStoreReadyEvidence,
+}
+
+impl WalletBuildReplaySource for PrimaryShareReplaySource<'_> {
+    fn build_network(&self) -> zinder_core::Network {
+        self.share.network()
+    }
+
+    fn build_ready_evidence(&self) -> CanonicalStoreReadyEvidence {
+        self.ready
+    }
+
+    fn build_slice_provider(&self) -> ReplaySliceProvider<'_> {
+        ReplaySliceProvider::Primary(self.share, self.checkpoint)
+    }
+
+    fn build_settled_prefix(
+        &self,
+        height: BlockHeight,
+    ) -> Result<CanonicalSequenceCheckpoint, RocksDbWalletError> {
+        let snap = crate::projection_load::verify_primary_settled_checkpoint_with_retry(
+            self.share,
+            self.checkpoint,
+        )?;
+        snap.settled_prefix_checkpoint(height)
+            .map_err(|source| RocksDbWalletError::CanonicalReplay { source })
+    }
+}
+
 /// Bulk-loads the settled history, then atomically applies the live tail and
 /// publishes READY at the source's authenticated canonical position.
 pub fn build_wallet_from_canonical<Source>(
@@ -531,8 +620,9 @@ pub fn build_wallet_from_canonical<Source>(
 where
     Source: WalletProjectionReplaySource + ?Sized,
 {
-    prepare_settled_build(canonical, wallet_path.as_ref(), options, &|| false)?
-        .publish(canonical, &|| false)
+    let source = DirectReplaySource(canonical);
+    prepare_settled_build(&source, wallet_path.as_ref(), options, &|| false)?
+        .publish(&source, &|| false)
 }
 
 /// Builds from a pinned secondary, refreshing it before replaying the live tail.
@@ -545,14 +635,62 @@ pub fn build_wallet_from_canonical_secondary(
     options: RocksDbWalletBuildOptions,
     cancelled: impl Fn() -> bool + Sync,
 ) -> Result<RocksDbWalletBuildOutcome, RocksDbWalletError> {
-    let build = prepare_settled_build(canonical, wallet_path.as_ref(), options, &cancelled)?;
+    let build = {
+        let source = DirectReplaySource(&*canonical);
+        prepare_settled_build(&source, wallet_path.as_ref(), options, &cancelled)?
+    };
     check_cancelled(&cancelled)?;
     canonical
         .try_catch_up_following()
         .map_err(|source| RocksDbWalletError::CanonicalReplay { source })?;
-    build.publish(canonical, &cancelled)
+    let source = DirectReplaySource(&*canonical);
+    build.publish(&source, &cancelled)
 }
 
+/// Builds a fresh READY wallet store directly from an in-process
+/// [`CanonicalPrimaryShare`] without opening a canonical secondary or holding
+/// one long-lived `RocksDB` snapshot across the entire build.
+///
+/// Each replay slice acquires a fresh short-lived bounded snapshot, verifies
+/// that the authenticated settled prefix checkpoint is unchanged, retries
+/// boundedly on transient `ReaderInvalidated` during concurrent appends, and
+/// pages slices in bounded chunks below `MAX_CANONICAL_INCREMENTAL_REPLAY_BLOCKS`.
+pub fn build_wallet_from_canonical_primary(
+    canonical: &CanonicalPrimaryShare,
+    wallet_path: impl AsRef<Path>,
+    options: RocksDbWalletBuildOptions,
+    cancelled: impl Fn() -> bool + Sync,
+) -> Result<RocksDbWalletBuildOutcome, RocksDbWalletError> {
+    let initial_ready = canonical.current_snapshot().ready_evidence();
+    let initial = PrimaryShareReplaySource {
+        share: canonical,
+        checkpoint: initial_ready.sequence_checkpoint,
+        ready: initial_ready,
+    };
+    let build = prepare_settled_build(&initial, wallet_path.as_ref(), options, &cancelled)?;
+    check_cancelled(&cancelled)?;
+    let refreshed_snap = crate::projection_load::verify_primary_settled_checkpoint_with_retry(
+        canonical,
+        build.checkpoint,
+    )?;
+    let refreshed = PrimaryShareReplaySource {
+        share: canonical,
+        checkpoint: build.checkpoint,
+        ready: refreshed_snap.ready_evidence(),
+    };
+    build.publish(&refreshed, &cancelled)
+}
+
+#[cfg(test)]
+pub(crate) struct SettledBuild {
+    _lock: WalletBuildLock,
+    validated: ValidatedRocksDbWalletBuild,
+    report: RocksDbWalletBuildReport,
+    pub(crate) checkpoint: CanonicalSequenceCheckpoint,
+    started: Instant,
+}
+
+#[cfg(not(test))]
 struct SettledBuild {
     _lock: WalletBuildLock,
     validated: ValidatedRocksDbWalletBuild,
@@ -562,18 +700,16 @@ struct SettledBuild {
 }
 
 impl SettledBuild {
-    fn publish(
+    pub(super) fn publish(
         self,
-        canonical: &(impl WalletProjectionReplaySource + ?Sized),
+        canonical: &impl WalletBuildReplaySource,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<RocksDbWalletBuildOutcome, RocksDbWalletError> {
         check_cancelled(cancelled)?;
         let started = Instant::now();
-        let ready = canonical.wallet_projection_ready_evidence();
+        let ready = canonical.build_ready_evidence();
         let through = self.checkpoint.through();
-        let checkpoint = canonical
-            .wallet_projection_settled_prefix(through.height)
-            .map_err(|source| RocksDbWalletError::CanonicalReplay { source })?;
+        let checkpoint = canonical.build_settled_prefix(through.height)?;
         if checkpoint != self.checkpoint {
             return Err(RocksDbWalletError::CanonicalSourceFenceMismatch {
                 reason: "settled history changed during wallet construction",
@@ -591,23 +727,31 @@ impl SettledBuild {
                 )?;
                 BlockHeightRange::inclusive(start, ready.visible_tip.height)
             };
-        let slice = canonical.wallet_projection_slice_source();
+        let slice = canonical.build_slice_provider();
         let tail = if range.start <= range.end {
-            Some(
-                slice
-                    .scan_slice(range)
-                    .map_err(|source| RocksDbWalletError::CanonicalReplay { source })?,
-            )
+            Some(slice.scan_slice(range)?)
         } else {
             None
         };
+        let mut tail_error: Option<RocksDbWalletError> = None;
+        let tail_stream = tail.into_iter().flatten().map_while(|replay| match replay {
+            Ok(row) => Some(Ok(row)),
+            Err(err) => {
+                tail_error = Some(err);
+                None
+            }
+        });
         let mut report = self.report;
-        let (store, undo_bytes) = self.validated.publish_tail(
+        let published = self.validated.publish_tail(
             target,
-            (range, tail.into_iter().flatten()),
+            (range, tail_stream),
             report.max_accounted_reorg_undo_bytes,
             cancelled,
-        )?;
+        );
+        if let Some(err) = tail_error {
+            return Err(err);
+        }
+        let (store, undo_bytes) = published?;
         let evidence = store.ready_evidence();
         report.source_position = evidence.source_position;
         report.source_sequence_digest = evidence.source_sequence_digest;
@@ -625,8 +769,28 @@ impl SettledBuild {
     }
 }
 
+#[cfg(test)]
+pub(super) fn prepare_settled_build(
+    canonical: &impl WalletBuildReplaySource,
+    wallet_path: &Path,
+    options: RocksDbWalletBuildOptions,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<SettledBuild, RocksDbWalletError> {
+    prepare_settled_build_inner(canonical, wallet_path, options, cancelled)
+}
+
+#[cfg(not(test))]
 fn prepare_settled_build(
-    canonical: &(impl WalletProjectionReplaySource + ?Sized),
+    canonical: &impl WalletBuildReplaySource,
+    wallet_path: &Path,
+    options: RocksDbWalletBuildOptions,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<SettledBuild, RocksDbWalletError> {
+    prepare_settled_build_inner(canonical, wallet_path, options, cancelled)
+}
+
+fn prepare_settled_build_inner(
+    canonical: &impl WalletBuildReplaySource,
     wallet_path: &Path,
     options: RocksDbWalletBuildOptions,
     cancelled: &(dyn Fn() -> bool + Sync),
@@ -638,11 +802,11 @@ fn prepare_settled_build(
             maximum: MAX_ACCUMULATOR_HASHING_WORKERS,
         });
     }
-    let ready = canonical.wallet_projection_ready_evidence();
+    let ready = canonical.build_ready_evidence();
     validate_canonical_schema(&ready)?;
     check_cancelled(cancelled)?;
     let checkpoint = ready.sequence_checkpoint;
-    let network = canonical.wallet_projection_network();
+    let network = canonical.build_network();
     let lock = WalletBuildLock::acquire(wallet_path)?;
     remove_abandoned_build_paths(wallet_path, &lock)?;
     let staging = FreshWalletProjectionStaging::create(projection_staging_path(wallet_path))?;
@@ -737,15 +901,15 @@ fn validate_settled_rows(
 }
 
 fn load_settled_ssts(
-    canonical: &(impl WalletProjectionReplaySource + ?Sized),
+    canonical: &impl WalletBuildReplaySource,
     ready: &CanonicalStoreReadyEvidence,
     staging: &Path,
     builder: &RocksDbWalletBuilder,
     (options, progress): (RocksDbWalletBuildOptions, &BuildProgress<'_>),
 ) -> Result<PreparedWalletProjectionLoad, RocksDbWalletError> {
     let checkpoint = ready.sequence_checkpoint;
-    let network = canonical.wallet_projection_network();
-    write_projection_ssts_from_source(
+    let network = canonical.build_network();
+    write_projection_ssts_from_provider(
         WalletProjectionLoadConfig {
             staging_path: staging,
             options: &builder.column_family_options(),
@@ -763,7 +927,7 @@ fn load_settled_ssts(
             scan_chunk_blocks: DEFAULT_CANONICAL_SCAN_CHUNK_BLOCKS,
             progress: Some(progress),
         },
-        canonical,
+        &canonical.build_slice_provider(),
         checkpoint,
     )
 }
@@ -968,5 +1132,36 @@ mod tests {
             projection_staging_path(Path::new("/var/lib/zinder/wallet/")),
             Path::new("/var/lib/zinder/wallet.projection-load-staging")
         );
+    }
+
+    #[test]
+    fn build_wallet_from_canonical_primary_serial_exceeds_4096_blocks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let activations =
+            zinder_testkit::network_upgrade_fixtures::sample_regtest_upgrade_activations();
+        let chain = zinder_testkit::ChainFixture::new(zinder_core::Network::ZcashRegtest)
+            .extend_blocks(4_100);
+        let baseline = zinder_testkit::CanonicalBaseline::new(&chain)
+            .through(BlockHeight::new(4_100))
+            .with_settled_tip(BlockHeight::new(4_098));
+        let mut writer = zinder_testkit::CanonicalWriterFixture::publish(&baseline, &activations)?;
+        let mut store = writer.take_canonical_primary()?;
+        let share = store.enable_primary_publication(std::time::Duration::from_secs(30))?;
+
+        let dir = tempfile::TempDir::new()?;
+        let mut options = RocksDbWalletBuildOptions::for_local_tests();
+        options.accumulator_hashing_workers = NonZeroU32::MIN;
+        let outcome = build_wallet_from_canonical_primary(
+            &share,
+            dir.path().join("wallet-serial-4100"),
+            options,
+            || false,
+        )?;
+        assert_eq!(outcome.report.scanned_block_count, 4_098);
+        assert_eq!(
+            outcome.store.ready_evidence().source_position.tip.height,
+            BlockHeight::new(4_100)
+        );
+        Ok(())
     }
 }

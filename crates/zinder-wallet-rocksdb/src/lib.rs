@@ -46,6 +46,7 @@ mod build_progress;
 mod error;
 #[cfg(test)]
 mod format_gates_tests;
+mod primary_reader;
 mod projection_load;
 #[cfg(any(test, zinder_migration_rehearsal))]
 mod rehearsal_step;
@@ -63,9 +64,14 @@ pub use build::{
     RocksDbWalletBuildReport, WalletBuildPhaseDurations, WalletBuildStageDuration,
     WalletColdReopenPhaseDurations, WalletColdValidationPhaseDurations,
     WalletProjectionReplaySource, WalletSecondaryRowDerivationPhaseDurations,
-    WalletSstWriteDurations, build_wallet_from_canonical, build_wallet_from_canonical_secondary,
+    WalletSstWriteDurations, build_wallet_from_canonical, build_wallet_from_canonical_primary,
+    build_wallet_from_canonical_secondary,
 };
 pub use error::RocksDbWalletError;
+pub use primary_reader::{
+    RocksDbWalletPrimarySnapshot, WalletPrimaryPublication, WalletPrimaryShare,
+    WalletPublishedEpoch,
+};
 pub use projection_load::address_transaction_sort_memory_bytes;
 pub use secondary::{RocksDbWalletSecondary, WalletSecondaryCatchupOutcome};
 pub use store::{

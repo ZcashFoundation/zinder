@@ -378,7 +378,8 @@ struct PendingAdmission {
 /// Construction is owned exclusively by [`super::RocksDbCanonicalBuilder`].
 /// This serving type cannot represent or reopen an unpublished BUILDING store.
 pub struct RocksDbCanonicalStore {
-    pub(super) bounded_open: BoundedRocksDbOpen,
+    pub(super) bounded_open: Arc<BoundedRocksDbOpen>,
+    io_mode: RocksDbIoMode,
     pub(super) build_plan: super::CanonicalStoreBuildPlan,
     pub(super) cursor_auth_key: [u8; 32],
     pub(super) ready_evidence: CanonicalStoreReadyEvidence,
@@ -421,6 +422,7 @@ pub struct RocksDbCanonicalStore {
     pub(super) admitted_schema: AdmittedSchema,
     pending_admission: Option<Box<PendingAdmission>>,
     payload_scan: Option<DeferredPayloadScanHandle>,
+    pub(super) primary_publication: Option<super::CanonicalPrimaryPublication>,
 }
 
 impl Drop for RocksDbCanonicalStore {
@@ -476,7 +478,8 @@ impl RocksDbCanonicalStore {
         let stored_set = build_plan.admitted_stored_set(manifest_details.subtree_root_coverage);
         segment_cache.record_corpus_admission(StoreRole::CanonicalPrimary);
         Self {
-            bounded_open,
+            io_mode: bounded_open.io_mode,
+            bounded_open: Arc::new(bounded_open),
             build_plan,
             cursor_auth_key,
             ready_evidence: *ready_evidence,
@@ -501,6 +504,7 @@ impl RocksDbCanonicalStore {
             pending_admission: None,
             payload_scan: None,
             light_client_history: None,
+            primary_publication: None,
         }
     }
 
@@ -514,6 +518,7 @@ impl RocksDbCanonicalStore {
             segment_cache: Some(&self.segment_cache),
             sealed_segments: Some(&self.sealed_segments),
             sealed_raw_block_segments: Some(&self.sealed_raw_block_segments),
+            snapshot: None,
         }
     }
 
@@ -860,6 +865,11 @@ impl RocksDbCanonicalStore {
             ));
         }
         self.activation_schedule = Some(stored_schedule);
+        if let Some(publication) = self.primary_publication.clone() {
+            let guard = publication.begin_epoch_write()?;
+            let next_epoch = self.build_published_epoch(0)?;
+            publication.finish_epoch_append(guard, next_epoch);
+        }
         Ok(())
     }
 
@@ -1013,6 +1023,7 @@ impl RocksDbCanonicalStore {
             segment_cache: Some(&segment_cache),
             sealed_segments: Some(&sealed_segments),
             sealed_raw_block_segments: Some(&sealed_raw_block_segments),
+            snapshot: None,
         };
         let replay_tail =
             validate_ready_publication(ctx, &build_plan, reorg_policy, &opened_ready_evidence)?;
@@ -1020,7 +1031,8 @@ impl RocksDbCanonicalStore {
         let initial_mempool_event_sequence = read_initial_mempool_event_sequence(&bounded_open.db)?;
         admission.mark(AdmissionPhase::Control);
         Ok(Self {
-            bounded_open,
+            io_mode: bounded_open.io_mode,
+            bounded_open: Arc::new(bounded_open),
             build_plan,
             cursor_auth_key: opened_control.cursor_auth_key,
             ready_evidence: opened_ready_evidence,
@@ -1043,6 +1055,7 @@ impl RocksDbCanonicalStore {
             sealed_raw_block_segments,
             light_client_history: None,
             admitted_schema,
+            primary_publication: None,
             pending_admission: is_heal_primary.then(|| {
                 Box::new(PendingAdmission {
                     timing: admission,
@@ -1232,6 +1245,7 @@ impl RocksDbCanonicalStore {
             segment_cache: Some(&segment_cache),
             sealed_segments: Some(&sealed_segments),
             sealed_raw_block_segments: Some(&sealed_raw_block_segments),
+            snapshot: None,
         };
         validate_ready_publication(ctx, &control.build_plan, reorg_policy, &ready_evidence)?;
         let activation_schedule = read_admitted_schedule(&opened.db, target, &control)?;
@@ -1449,6 +1463,7 @@ impl RocksDbCanonicalStore {
             segment_cache: Some(&cache),
             sealed_segments: Some(&entries),
             sealed_raw_block_segments: Some(&raw_entries),
+            snapshot: None,
         };
         validate_ready_publication(ctx, &control.build_plan, policy, &ready)?;
         Ok(ready.visible_tip)
@@ -1642,7 +1657,7 @@ impl RocksDbCanonicalStore {
     /// Returns the filesystem I/O mode selected by the bounded `RocksDB` open.
     #[must_use]
     pub const fn io_mode(&self) -> RocksDbIoMode {
-        self.bounded_open.io_mode
+        self.io_mode
     }
 
     /// Returns one DB-wide `RocksDB` statistics ticker count for this canonical writer.

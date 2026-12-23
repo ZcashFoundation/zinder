@@ -41,8 +41,7 @@ use zinder_wallet_projection::{
 
 use crate::transition::spending_inputs;
 use crate::{
-    RocksDbWalletError, WalletProjectionReplaySource, WalletSecondaryRowDerivationPhaseDurations,
-    WalletSstWriteDurations,
+    RocksDbWalletError, WalletSecondaryRowDerivationPhaseDurations, WalletSstWriteDurations,
     accumulator_hashing::ConstructionAccumulators,
     build_progress::{
         BuildProgress, PROGRESS_RECORD_INTERVAL, bulk_load_progress, check_build_cancelled,
@@ -794,19 +793,183 @@ fn parallel_scan_worker_count(
     NonZeroU32::new(u32::try_from(workers).unwrap_or(1)).unwrap_or(NonZeroU32::MIN)
 }
 
+/// Maximum blocks requested per snapshot-bound primary replay slice.
+///
+/// Stays below `MAX_CANONICAL_INCREMENTAL_REPLAY_BLOCKS` (4,096) so serial
+/// settled scans and large tails page cleanly with bounded per-chunk memory.
+const MAX_PRIMARY_REPLAY_SLICE_BLOCKS: u32 = 1_024;
+
+/// Bounded retry budget when a transient append races with a primary replay slice.
+const MAX_PRIMARY_SLICE_RETRIES: usize = 8;
+
+/// Uniform replay-slice provider supporting both direct `RocksDB` slice
+/// sources (writer or secondary) and short-lived snapshot-bound primary reads.
+#[derive(Clone)]
+pub(crate) enum ReplaySliceProvider<'a> {
+    Direct(Box<CanonicalReplaySliceSource<'a>>),
+    Primary(
+        &'a zinder_store::CanonicalPrimaryShare,
+        CanonicalSequenceCheckpoint,
+    ),
+}
+
+pub(crate) enum ReplaySliceIter<'a> {
+    Direct(Box<zinder_store::CanonicalReplaySliceScan<'a>>),
+    Primary(Box<PrimaryReplaySliceIter<'a>>),
+}
+
+pub(crate) struct PrimaryReplaySliceIter<'a> {
+    share: &'a zinder_store::CanonicalPrimaryShare,
+    checkpoint: CanonicalSequenceCheckpoint,
+    next_height: Option<BlockHeight>,
+    end_height: BlockHeight,
+    buffered: std::vec::IntoIter<zinder_canonical_facts::ValidatedCanonicalBlockReplay>,
+    failed: bool,
+}
+
+pub(crate) fn verify_primary_settled_checkpoint_with_retry(
+    share: &zinder_store::CanonicalPrimaryShare,
+    expected: CanonicalSequenceCheckpoint,
+) -> Result<zinder_store::RocksDbCanonicalPrimarySnapshot, RocksDbWalletError> {
+    for attempt in 0..MAX_PRIMARY_SLICE_RETRIES {
+        let snap = share.current_snapshot();
+        if snap.ready_evidence().sequence_checkpoint == expected {
+            return Ok(snap);
+        }
+        match snap.settled_prefix_checkpoint(expected.through().height) {
+            Ok(observed) if observed == expected => return Ok(snap),
+            Ok(_) => {
+                return Err(RocksDbWalletError::CanonicalSourceFenceMismatch {
+                    reason: "settled history changed during wallet construction",
+                });
+            }
+            Err(CanonicalStoreError::ReaderInvalidated { .. })
+                if !share.publication().is_poisoned()
+                    && attempt + 1 < MAX_PRIMARY_SLICE_RETRIES =>
+            {
+                std::thread::yield_now();
+            }
+            Err(source) => return Err(RocksDbWalletError::CanonicalReplay { source }),
+        }
+    }
+    Err(RocksDbWalletError::CanonicalReplay {
+        source: CanonicalStoreError::ReaderInvalidated {
+            reason: "primary settled-prefix check repeatedly invalidated by concurrent writes"
+                .to_owned(),
+        },
+    })
+}
+
+fn collect_primary_replay_chunk_with_retry(
+    share: &zinder_store::CanonicalPrimaryShare,
+    expected_checkpoint: CanonicalSequenceCheckpoint,
+    range: BlockHeightRange,
+) -> Result<Vec<zinder_canonical_facts::ValidatedCanonicalBlockReplay>, RocksDbWalletError> {
+    for attempt in 0..MAX_PRIMARY_SLICE_RETRIES {
+        let snap = verify_primary_settled_checkpoint_with_retry(share, expected_checkpoint)?;
+        match snap.collect_canonical_replay_range(range) {
+            Ok(rows) => return Ok(rows),
+            Err(CanonicalStoreError::ReaderInvalidated { .. })
+                if !share.publication().is_poisoned()
+                    && attempt + 1 < MAX_PRIMARY_SLICE_RETRIES =>
+            {
+                std::thread::yield_now();
+            }
+            Err(source) => return Err(RocksDbWalletError::CanonicalReplay { source }),
+        }
+    }
+    Err(RocksDbWalletError::CanonicalReplay {
+        source: CanonicalStoreError::ReaderInvalidated {
+            reason: "primary replay chunk repeatedly invalidated by concurrent writes".to_owned(),
+        },
+    })
+}
+
+impl Iterator for ReplaySliceIter<'_> {
+    type Item = Result<zinder_canonical_facts::ValidatedCanonicalBlockReplay, RocksDbWalletError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Direct(scan) => scan
+                .next()
+                .map(|row| row.map_err(|source| RocksDbWalletError::CanonicalReplay { source })),
+            Self::Primary(iter) => {
+                if iter.failed {
+                    return None;
+                }
+                loop {
+                    if let Some(row) = iter.buffered.next() {
+                        return Some(Ok(row));
+                    }
+                    match iter.load_next_chunk() {
+                        Ok(true) => {}
+                        Ok(false) => return None,
+                        Err(err) => {
+                            iter.failed = true;
+                            return Some(Err(err));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl PrimaryReplaySliceIter<'_> {
+    fn load_next_chunk(&mut self) -> Result<bool, RocksDbWalletError> {
+        let Some(start) = self.next_height.filter(|height| *height <= self.end_height) else {
+            return Ok(false);
+        };
+        let chunk_end = BlockHeight::new(
+            start
+                .value()
+                .saturating_add(MAX_PRIMARY_REPLAY_SLICE_BLOCKS - 1)
+                .min(self.end_height.value()),
+        );
+        let chunk_range = BlockHeightRange::inclusive(start, chunk_end);
+        let rows =
+            collect_primary_replay_chunk_with_retry(self.share, self.checkpoint, chunk_range)?;
+        self.buffered = rows.into_iter();
+        self.next_height = chunk_end.next();
+        Ok(true)
+    }
+}
+
+impl<'a> ReplaySliceProvider<'a> {
+    pub(crate) fn scan_slice(
+        &self,
+        range: BlockHeightRange,
+    ) -> Result<ReplaySliceIter<'a>, RocksDbWalletError> {
+        match self {
+            Self::Direct(source) => source
+                .scan_slice(range)
+                .map(|scan| ReplaySliceIter::Direct(Box::new(scan)))
+                .map_err(|source| RocksDbWalletError::CanonicalReplay { source }),
+            Self::Primary(share, checkpoint) => {
+                let mut iter = PrimaryReplaySliceIter {
+                    share,
+                    checkpoint: *checkpoint,
+                    next_height: (range.start <= range.end).then_some(range.start),
+                    end_height: range.end,
+                    buffered: Vec::new().into_iter(),
+                    failed: false,
+                };
+                iter.load_next_chunk()?;
+                Ok(ReplaySliceIter::Primary(Box::new(iter)))
+            }
+        }
+    }
+}
+
 /// Writes all seven wallet families from the settled prefix `checkpoint`
 /// names, scanning it in parallel height chunks when more than one worker is
 /// active, and requires the replay to be exactly that prefix.
-pub(crate) fn write_projection_ssts_from_source<Source>(
+pub(crate) fn write_projection_ssts_from_provider(
     config: WalletProjectionLoadConfig<'_>,
-    canonical_store: &Source,
+    slice_source: &ReplaySliceProvider<'_>,
     checkpoint: CanonicalSequenceCheckpoint,
-) -> Result<PreparedWalletProjectionLoad, RocksDbWalletError>
-where
-    Source: WalletProjectionReplaySource + ?Sized,
-{
+) -> Result<PreparedWalletProjectionLoad, RocksDbWalletError> {
     let shard_plan = resolve_build_shard_plan(config);
-    let slice_source = canonical_store.wallet_projection_slice_source();
     let chunks = partition_settled_height_chunks(
         config.first_retained_block.height,
         config.settled_tip.height,
@@ -820,18 +983,16 @@ where
     let scanned = if workers.get() > 1 {
         scan_canonical_replay_parallel(
             config,
-            &slice_source,
+            slice_source,
             chunks,
             workers,
             shard_plan.outpoint_shards,
         )?
     } else {
-        let blocks = slice_source
-            .scan_slice(BlockHeightRange::inclusive(
-                config.first_retained_block.height,
-                checkpoint.through().height,
-            ))
-            .map_err(|source| RocksDbWalletError::CanonicalReplay { source })?;
+        let blocks = slice_source.scan_slice(BlockHeightRange::inclusive(
+            config.first_retained_block.height,
+            checkpoint.through().height,
+        ))?;
         scan_canonical_replay_serial(config, blocks, shard_plan.outpoint_shards)?
     };
     verify_settled_prefix_replay(
@@ -847,6 +1008,22 @@ where
     finish_projection_ssts_with_plan(config, scanned, shard_plan)
 }
 
+#[cfg(test)]
+pub(crate) fn write_projection_ssts_from_source<Source>(
+    config: WalletProjectionLoadConfig<'_>,
+    canonical_store: &Source,
+    checkpoint: CanonicalSequenceCheckpoint,
+) -> Result<PreparedWalletProjectionLoad, RocksDbWalletError>
+where
+    Source: crate::WalletProjectionReplaySource + ?Sized,
+{
+    write_projection_ssts_from_provider(
+        config,
+        &ReplaySliceProvider::Direct(Box::new(canonical_store.wallet_projection_slice_source())),
+        checkpoint,
+    )
+}
+
 /// Writes all seven wallet families from one validated replay that ends at
 /// the configured settled tip.
 #[cfg(test)]
@@ -855,13 +1032,19 @@ pub(crate) fn write_projection_ssts(
     blocks: impl IntoIterator<Item = Result<ValidatedCanonicalBlockReplay, CanonicalStoreError>>,
 ) -> Result<PreparedWalletProjectionLoad, RocksDbWalletError> {
     let shard_plan = resolve_build_shard_plan(config);
-    write_projection_ssts_with_plan(config, blocks, shard_plan)
+    write_projection_ssts_with_plan(
+        config,
+        blocks
+            .into_iter()
+            .map(|row| row.map_err(|source| RocksDbWalletError::CanonicalReplay { source })),
+        shard_plan,
+    )
 }
 
 #[cfg(test)]
 fn write_projection_ssts_with_plan(
     config: WalletProjectionLoadConfig<'_>,
-    blocks: impl IntoIterator<Item = Result<ValidatedCanonicalBlockReplay, CanonicalStoreError>>,
+    blocks: impl IntoIterator<Item = Result<ValidatedCanonicalBlockReplay, RocksDbWalletError>>,
     shard_plan: BuildShardPlan,
 ) -> Result<PreparedWalletProjectionLoad, RocksDbWalletError> {
     let scanned = scan_canonical_replay_serial(config, blocks, shard_plan.outpoint_shards)?;
@@ -917,7 +1100,7 @@ fn finish_canonical_scan(
 
 fn scan_canonical_replay_serial(
     config: WalletProjectionLoadConfig<'_>,
-    blocks: impl IntoIterator<Item = Result<ValidatedCanonicalBlockReplay, CanonicalStoreError>>,
+    blocks: impl IntoIterator<Item = Result<ValidatedCanonicalBlockReplay, RocksDbWalletError>>,
     outpoint_shards: NonZeroU32,
 ) -> Result<CompletedCanonicalScan, RocksDbWalletError> {
     let scan_started = Instant::now();
@@ -939,7 +1122,7 @@ fn scan_canonical_replay_serial(
 
     for replay in blocks {
         check_build_cancelled(config.progress)?;
-        let replay = replay.map_err(|source| RocksDbWalletError::CanonicalReplay { source })?;
+        let replay = replay?;
         let reference_digest = replay.reference_digest();
         let facts = replay.into_facts();
         let block = BlockId::new(facts.block_header.height, facts.block_header.block_hash);
@@ -986,7 +1169,7 @@ struct ParallelSettledScan {
 
 fn scan_canonical_replay_parallel(
     config: WalletProjectionLoadConfig<'_>,
-    slice_source: &CanonicalReplaySliceSource<'_>,
+    slice_source: &ReplaySliceProvider<'_>,
     chunks: Vec<BlockHeightRange>,
     worker_count: NonZeroU32,
     outpoint_shards: NonZeroU32,
@@ -1043,7 +1226,7 @@ fn scan_canonical_replay_parallel(
 fn run_parallel_settled_chunks(
     config: WalletProjectionLoadConfig<'_>,
     outpoint_sorter: &ShardedKeyPrefixSorter<'_, OUTPOINT_EVENT_KEY_BYTES>,
-    slice_source: &CanonicalReplaySliceSource<'_>,
+    slice_source: &ReplaySliceProvider<'_>,
     (chunks, worker_count): (Vec<BlockHeightRange>, NonZeroU32),
     sequence_digest: &mut CanonicalBlockFactsSequenceDigestBuilder,
     block_hash_sink: &mut BlockHashStageSink<'_>,
@@ -1126,7 +1309,7 @@ fn run_parallel_settled_chunks(
 }
 
 fn scan_worker_chunks(
-    slice_source: &CanonicalReplaySliceSource<'_>,
+    slice_source: &ReplaySliceProvider<'_>,
     window: &ChunkWindow<'_>,
     staging_path: &Path,
     mut writer: ShardedKeyPrefixWriter<'_, OUTPOINT_EVENT_KEY_BYTES>,
@@ -1155,7 +1338,7 @@ fn scan_worker_chunks(
 }
 
 fn scan_one_settled_chunk(
-    slice_source: &CanonicalReplaySliceSource<'_>,
+    slice_source: &ReplaySliceProvider<'_>,
     window: &ChunkWindow<'_>,
     staging_path: &Path,
     chunk: (usize, BlockHeightRange),
@@ -1179,15 +1362,13 @@ fn scan_one_settled_chunk(
     })?;
     let block_hashes_file = TempChunkBlockHashesFile::new_armed(chunk_hashes_path);
     let mut hashes_writer = BufWriter::new(hashes_file);
-    let scan = slice_source
-        .scan_slice(range)
-        .map_err(|source| RocksDbWalletError::CanonicalReplay { source })?;
+    let scan = slice_source.scan_slice(range)?;
     for replay in scan {
         check_build_cancelled(window.progress)?;
         if window.is_stopped() {
             return Err(RocksDbWalletError::CanonicalScanWorkerStopped);
         }
-        let replay = replay.map_err(|source| RocksDbWalletError::CanonicalReplay { source })?;
+        let replay = replay?;
         let reference_digest = replay.reference_digest();
         let facts = replay.into_facts();
         let block = BlockId::new(facts.block_header.height, facts.block_header.block_hash);
@@ -3808,7 +3989,7 @@ mod tests {
             TEST_TEMPORARY_FILE_BYTES,
         )?;
         let chunk = scan_one_settled_chunk(
-            &canonical.canonical_replay_slice_source(),
+            &ReplaySliceProvider::Direct(Box::new(canonical.canonical_replay_slice_source())),
             &window,
             staging.path(),
             (0, range),
@@ -4512,7 +4693,8 @@ mod tests {
         serial_cfg.supported_reorg_depth = 5;
         let serial = write_projection_ssts_with_plan(
             serial_cfg,
-            canonical_scan(validated_replays(&blocks)?),
+            canonical_scan(validated_replays(&blocks)?)
+                .map(|row| row.map_err(|source| RocksDbWalletError::CanonicalReplay { source })),
             resolve_build_shard_plan_for(
                 NonZeroU32::MIN,
                 serial_cfg.max_outpoint_sort_memory_bytes,
@@ -4537,7 +4719,9 @@ mod tests {
                 NonZeroU32::new(4).ok_or("nonzero workers")?;
             let sharded = write_projection_ssts_with_plan(
                 sharded_cfg,
-                canonical_scan(validated_replays(&blocks)?),
+                canonical_scan(validated_replays(&blocks)?).map(|row| {
+                    row.map_err(|source| RocksDbWalletError::CanonicalReplay { source })
+                }),
                 forced_shard_plan(forced),
             )?;
             assert_prepared_load_ingests_match_serial(&serial, &sharded, shard_target)?;
@@ -4726,8 +4910,14 @@ mod tests {
             fs::create_dir_all(&dir)?;
             let mut cfg = test_config_with_bounds(&dir, &options, limits, first, settled_tip);
             cfg.accumulator_hashing_workers = workers;
-            write_projection_ssts_with_plan(cfg, canonical_scan(validated_replays(&blocks)?), plan)
-                .map_err(|err| Box::new(err) as Box<dyn Error>)
+            write_projection_ssts_with_plan(
+                cfg,
+                canonical_scan(validated_replays(&blocks)?).map(|row| {
+                    row.map_err(|source| RocksDbWalletError::CanonicalReplay { source })
+                }),
+                plan,
+            )
+            .map_err(|err| Box::new(err) as Box<dyn Error>)
         };
 
         let serial_plan =
@@ -4793,7 +4983,8 @@ mod tests {
 
         let scanned = scan_canonical_replay_serial(
             config,
-            canonical_scan(validated_replays(&blocks)?),
+            canonical_scan(validated_replays(&blocks)?)
+                .map(|row| row.map_err(|source| RocksDbWalletError::CanonicalReplay { source })),
             NonZeroU32::MIN,
         )?;
         assert_ne!(scanned.block_hash_files.paths, [] as [PathBuf; 0]);

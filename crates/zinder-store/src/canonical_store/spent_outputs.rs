@@ -207,8 +207,13 @@ impl<S: CanonicalServingRead> SpentOutputSource for ServingSource<'_, S> {
         visit: &mut dyn FnMut(CanonicalBlockFacts) -> ControlFlow<()>,
     ) -> Result<(), CanonicalStoreError> {
         let ready = self.0.serving_ready_evidence();
-        let scan = CanonicalReplayRangeScan::new(self.0.serving_context(), &ready, range)?
-            .with_settled_batch_blocks(SPENT_OUTPUT_READ_BATCH_BLOCKS);
+        let scan = CanonicalReplayRangeScan::new_with_snapshot(
+            self.0.serving_context(),
+            &ready,
+            range,
+            self.0.serving_snapshot(),
+        )?
+        .with_settled_batch_blocks(SPENT_OUTPUT_READ_BATCH_BLOCKS);
         for replay in scan {
             if visit(replay?.into_facts()).is_break() {
                 break;
@@ -234,11 +239,14 @@ impl<S: CanonicalServingRead> SpentOutputSource for ServingSource<'_, S> {
         visit: &mut SpentOutputBlockVisitor<'_>,
     ) -> Result<(), CanonicalStoreError> {
         let ready = self.0.serving_ready_evidence();
+        let header_reads = self
+            .0
+            .serving_read_options(store_access::cached_read_options());
         visit_replay_facts_at_heights_with_cache(
             self.0.serving_context(),
             &ready,
             heights,
-            &store_access::cached_read_options(),
+            &header_reads,
             |index, block| visit(index, block.as_ref()),
         )
     }
@@ -1595,15 +1603,17 @@ fn locate_locks<C: AsRef<[u8]>, T>(
 }
 
 /// Reads a store's script chunks by height and chunk index.
-struct ScriptChunkReader<'db> {
+struct ScriptChunkReader<'db, S> {
+    store: &'db S,
     db: &'db DB,
     family: Arc<BoundColumnFamily<'db>>,
 }
 
-impl<'db> ScriptChunkReader<'db> {
-    fn open(store: &'db impl CanonicalServingRead) -> Result<Self, CanonicalStoreError> {
+impl<'db, S: CanonicalServingRead> ScriptChunkReader<'db, S> {
+    fn open(store: &'db S) -> Result<Self, CanonicalStoreError> {
         let db = &store.serving_open().db;
         Ok(Self {
+            store,
             db,
             family: column_family(db, BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY)?,
         })
@@ -1614,8 +1624,11 @@ impl<'db> ScriptChunkReader<'db> {
         height: BlockHeight,
         index: u32,
     ) -> Result<Option<DBPinnableSlice<'db>>, CanonicalStoreError> {
+        let read_options = self
+            .store
+            .serving_read_options(store_access::cached_read_options());
         self.db
-            .get_pinned_cf(&self.family, script_chunk_key(height, index))
+            .get_pinned_cf_opt(&self.family, script_chunk_key(height, index), &read_options)
             .map_err(|source| CanonicalStoreError::RocksDbOperation {
                 operation: "spent-output script chunk read",
                 source,
@@ -1633,8 +1646,9 @@ pub(super) fn read_recorded_through(
 ) -> Result<Option<BlockHeight>, CanonicalStoreError> {
     let db = &store.serving_open().db;
     let family = column_family(db, BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY)?;
+    let read_options = store.serving_read_options(store_access::uncached_read_options());
     // A raw iterator reads the last key without copying its row.
-    let mut rows = db.raw_iterator_cf(&family);
+    let mut rows = db.raw_iterator_cf_opt(&family, read_options);
     rows.seek_to_last();
     rows.status()
         .map_err(|source| CanonicalStoreError::RocksDbOperation {
@@ -1644,12 +1658,18 @@ pub(super) fn read_recorded_through(
     let Some(key) = rows.key() else {
         return Ok(None);
     };
-    decode_height_key_ascending(key).map(Some).map_err(|_| {
+    let recorded = decode_height_key_ascending(key).map_err(|_| {
         CanonicalStoreError::SpentOutputRecordInvalid {
             height: BlockHeight::new(0),
             reason: "a spent-output key is not a height".to_owned(),
         }
-    })
+    })?;
+    if let Some(tip) = store.serving_visible_tip_limit()
+        && recorded > tip
+    {
+        return Ok(Some(tip));
+    }
+    Ok(Some(recorded))
 }
 
 /// Returns the next run of visible blocks above the recorded heights, at
@@ -1719,18 +1739,24 @@ fn read_rows(
         .copied()
         .map(encode_block_position)
         .collect::<Vec<_>>();
-    db.batched_multi_get_cf_slice(&family, keys.iter().map(<[u8; 4]>::as_slice), false)
-        .into_iter()
-        .zip(heights)
-        .map(|(row, height)| {
-            row.map_err(|source| CanonicalStoreError::RocksDbOperation {
-                operation: "spent-output row read",
-                source,
-            })?
-            .map(|row| decode_row(*height, &row))
-            .transpose()
-        })
-        .collect()
+    let read_options = store.serving_read_options(store_access::cached_read_options());
+    db.batched_multi_get_cf_slice_opt(
+        &family,
+        keys.iter().map(<[u8; 4]>::as_slice),
+        false,
+        &read_options,
+    )
+    .into_iter()
+    .zip(heights)
+    .map(|(row, height)| {
+        row.map_err(|source| CanonicalStoreError::RocksDbOperation {
+            operation: "spent-output row read",
+            source,
+        })?
+        .map(|row| decode_row(*height, &row))
+        .transpose()
+    })
+    .collect()
 }
 
 /// Returns the keys of the script chunks recorded for `height`, for a
@@ -1795,8 +1821,13 @@ pub(super) fn visit_resolved_block_facts_in_range<E: From<CanonicalStoreError>>(
     mut visitor: impl FnMut(ResolvedBlockFacts) -> Result<(), E>,
 ) -> Result<(), E> {
     let ready = store.serving_ready_evidence();
-    let scan = CanonicalReplayRangeScan::new(store.serving_context(), &ready, range)?
-        .with_settled_batch_blocks(SPENT_OUTPUT_READ_BATCH_BLOCKS);
+    let scan = CanonicalReplayRangeScan::new_with_snapshot(
+        store.serving_context(),
+        &ready,
+        range,
+        store.serving_snapshot(),
+    )?
+    .with_settled_batch_blocks(SPENT_OUTPUT_READ_BATCH_BLOCKS);
     for replay in scan {
         let block = replay?.into_facts();
         let height = block.block_header.height;

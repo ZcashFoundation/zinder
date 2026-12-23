@@ -3,7 +3,7 @@
 use std::{mem::size_of, sync::atomic::AtomicBool};
 
 use crate::{BlockHashLookup, BoundedRocksDbOpen};
-use rust_rocksdb::{DB, Direction, IteratorMode};
+use rust_rocksdb::{Direction, IteratorMode};
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
     BlockHeightRange, BlockId, ChainEpoch, ChainTipMetadata, CommitmentTreeCheckpoint,
@@ -41,7 +41,6 @@ use super::{
         open_replay_segment_readers, populate_raw_transaction_blobs_batch,
         read_compact_block_split, read_raw_block_split, read_raw_blocks_in_range_split,
         read_raw_transaction_split, reconstruct_segment_compact_range,
-        resolve_settled_segment_for_height,
     },
     subtree_load::{decode_subtree_root, encode_subtree_root_position},
     tree_state_replay::{
@@ -73,6 +72,28 @@ pub(super) trait CanonicalServingRead {
         activations: &NetworkUpgradeActivations,
         height: BlockHeight,
     ) -> bool;
+    fn serving_snapshot(&self) -> Option<&rust_rocksdb::Snapshot<'_>> {
+        None
+    }
+    fn serving_read_options(
+        &self,
+        mut options: rust_rocksdb::ReadOptions,
+    ) -> rust_rocksdb::ReadOptions {
+        if let Some(snapshot) = self.serving_snapshot() {
+            options.set_snapshot(snapshot);
+        }
+        options
+    }
+    /// Optional logical upper bound on visible block heights when reading
+    /// through an older retained snapshot against a newer physical DB state.
+    fn serving_visible_tip_limit(&self) -> Option<BlockHeight> {
+        None
+    }
+    /// Optional logical upper bound on visible event sequences when reading
+    /// through an older retained snapshot against a newer physical DB state.
+    fn serving_visible_event_sequence_limit(&self) -> Option<u64> {
+        None
+    }
 }
 
 impl CanonicalServingRead for RocksDbCanonicalStore {
@@ -167,9 +188,13 @@ impl CanonicalServingRead for RocksDbCanonicalSecondary {
 
 macro_rules! impl_canonical_typed_reads {
     ($store:ty) => {
+        impl_canonical_typed_reads!(pub, $store);
+    };
+    ($vis:vis, $store:ty $(, $(#[$attr:meta])*)?) => {
+        $($(#[$attr])*)?
         impl $store {
             /// Reads the exact visible epoch admitted by this READY store.
-            pub fn chain_epoch(&self) -> Result<ChainEpoch, CanonicalStoreError> {
+            $vis fn chain_epoch(&self) -> Result<ChainEpoch, CanonicalStoreError> {
                 read_chain_epoch(self)
             }
 
@@ -179,7 +204,7 @@ macro_rules! impl_canonical_typed_reads {
             /// `ChainView` that resulted from an event, rather than projecting a
             /// later visible epoch onto historical events. The method does not
             /// open another store or mutate the primary.
-            pub fn chain_epoch_at(
+            $vis fn chain_epoch_at(
                 &self,
                 epoch_id: zinder_core::ChainEpochId,
             ) -> Result<ChainEpoch, CanonicalStoreError> {
@@ -187,7 +212,7 @@ macro_rules! impl_canonical_typed_reads {
             }
 
             /// Reads one canonical block header by height.
-            pub fn block_header_at(
+            $vis fn block_header_at(
                 &self,
                 height: BlockHeight,
             ) -> Result<Option<BlockHeaderArtifact>, CanonicalStoreError> {
@@ -199,7 +224,7 @@ macro_rules! impl_canonical_typed_reads {
             /// Each entry matches [`Self::block_header_at`] for its height.
             /// Lookups run in height order with duplicates collapsed so
             /// transactions sharing a block read its header once.
-            pub fn block_headers_at(
+            $vis fn block_headers_at(
                 &self,
                 heights: &[BlockHeight],
             ) -> Result<Vec<Option<BlockHeaderArtifact>>, CanonicalStoreError> {
@@ -213,7 +238,7 @@ macro_rules! impl_canonical_typed_reads {
             /// [`Self::consensus_header_at`] and [`Self::history_proof`]
             /// return `Ok(None)`.
             #[must_use]
-            pub fn light_client_proofs(&self) -> bool {
+            $vis fn light_client_proofs(&self) -> bool {
                 self.serving_stored_set().light_client_proofs()
             }
 
@@ -223,7 +248,7 @@ macro_rules! impl_canonical_typed_reads {
             /// Returns `Ok(None)` when the store does not retain light-client
             /// proofs or `height` is outside retained history through the
             /// visible tip.
-            pub fn consensus_header_at(
+            $vis fn consensus_header_at(
                 &self,
                 height: BlockHeight,
             ) -> Result<Option<(BlockHeaderArtifact, Vec<u8>)>, CanonicalStoreError> {
@@ -237,7 +262,7 @@ macro_rules! impl_canonical_typed_reads {
             /// or is not the canonical block at its height. Once the anchor
             /// matches, a missing or malformed row is store damage and fails.
             /// Each column family is read in one cache-bypassing batch.
-            pub fn history_proof(
+            $vis fn history_proof(
                 &self,
                 plan: &crate::light_client_proofs::HistoryProofPlan,
             ) -> Result<Option<zinder_core::history::HistoryProof>, CanonicalStoreError> {
@@ -246,7 +271,7 @@ macro_rules! impl_canonical_typed_reads {
 
             /// Reads the ordered history leaves for one bounded witness page.
             /// Returns no page for an unsupported or unretained range.
-            pub fn history_leaves(
+            $vis fn history_leaves(
                 &self,
                 range: BlockHeightRange,
             ) -> Result<Option<Vec<Vec<u8>>>, CanonicalStoreError> {
@@ -254,7 +279,7 @@ macro_rules! impl_canonical_typed_reads {
             }
 
             /// Resolves a block hash through the canonical best-chain index.
-            pub fn block_hash_lookup(
+            $vis fn block_hash_lookup(
                 &self,
                 block_hash: BlockHash,
             ) -> Result<BlockHashLookup, CanonicalStoreError> {
@@ -262,7 +287,7 @@ macro_rules! impl_canonical_typed_reads {
             }
 
             /// Reads one retained raw block by height.
-            pub fn block_blob_at(
+            $vis fn block_blob_at(
                 &self,
                 height: BlockHeight,
             ) -> Result<Option<BlockBlobArtifact>, CanonicalStoreError> {
@@ -274,7 +299,7 @@ macro_rules! impl_canonical_typed_reads {
             /// The output preserves range order and contains one entry per
             /// requested height. `None` means this store did not retain that
             /// height's raw block bytes.
-            pub fn block_blobs_in_range(
+            $vis fn block_blobs_in_range(
                 &self,
                 range: BlockHeightRange,
             ) -> Result<Vec<Option<BlockBlobArtifact>>, CanonicalStoreError> {
@@ -282,10 +307,16 @@ macro_rules! impl_canonical_typed_reads {
             }
 
             /// Reads one compact block by height.
-            pub fn compact_block_at(
+            $vis fn compact_block_at(
                 &self,
                 height: BlockHeight,
             ) -> Result<Option<CompactBlock>, CanonicalStoreError> {
+                if self
+                    .serving_visible_tip_limit()
+                    .is_some_and(|tip| height > tip)
+                {
+                    return Ok(None);
+                }
                 read_compact_block_at(self.serving_context(), height)
             }
 
@@ -298,7 +329,7 @@ macro_rules! impl_canonical_typed_reads {
             /// such height, even where a row is stored for it. A missing row
             /// inside that span is store damage and fails as
             /// [`CanonicalStoreError::PublicationRefused`].
-            pub fn compact_blocks_in_range(
+            $vis fn compact_blocks_in_range(
                 &self,
                 range: zinder_core::BlockHeightRange,
             ) -> Result<Vec<CompactBlock>, CanonicalStoreError> {
@@ -326,7 +357,7 @@ macro_rules! impl_canonical_typed_reads {
             /// block alone is larger, the read reaches the row after the last
             /// block it keeps, which it looks at to learn whether that row
             /// fits.
-            pub fn compact_blocks_in_range_up_to(
+            $vis fn compact_blocks_in_range_up_to(
                 &self,
                 range: zinder_core::BlockHeightRange,
                 order: HeightOrder,
@@ -342,7 +373,7 @@ macro_rules! impl_canonical_typed_reads {
             /// Returns `Ok(None)` when `request.range` is empty (`start > end`), or
             /// [`CanonicalStoreError::ArtifactUnavailable`] if any height in `request.range`
             /// lies outside retained history.
-            pub fn encoded_compact_block_range_up_to(
+            $vis fn encoded_compact_block_range_up_to(
                 &self,
                 request: EncodedCompactBlockRangeRequest,
                 cancel: Option<&AtomicBool>,
@@ -367,7 +398,7 @@ macro_rules! impl_canonical_typed_reads {
             /// `256 KiB`) so the caller falls back to
             /// [`Self::encoded_compact_block_range_up_to`].
             #[must_use]
-            pub fn try_read_encoded_compact_block_range_without_waiting(
+            $vis fn try_read_encoded_compact_block_range_without_waiting(
                 &self,
                 request: EncodedCompactBlockRangeRequest,
             ) -> Option<Result<EncodedCompactBlockRange, CanonicalStoreError>> {
@@ -382,7 +413,7 @@ macro_rules! impl_canonical_typed_reads {
             /// [`CanonicalStoreError::ArtifactUnavailable`] if a retained `live_tail_block`
             /// row is absent, or [`CanonicalStoreError::PublicationRefused`] if a settled
             /// segment is missing that block.
-            pub fn encoded_compact_block_at(
+            $vis fn encoded_compact_block_at(
                 &self,
                 height: BlockHeight,
                 selection: crate::CompactBlockSpliceSelection,
@@ -391,7 +422,7 @@ macro_rules! impl_canonical_typed_reads {
             }
 
             /// Reads the canonical location of one transaction.
-            pub fn transaction_location(
+            $vis fn transaction_location(
                 &self,
                 transaction_id: TransactionId,
             ) -> Result<Option<TransactionLocation>, CanonicalStoreError> {
@@ -405,7 +436,7 @@ macro_rules! impl_canonical_typed_reads {
             /// `None` exactly when [`Self::transaction_location`] would return
             /// `None`. The lookups run in key order, so ids whose rows share a
             /// data block cost one block read.
-            pub fn transaction_locations(
+            $vis fn transaction_locations(
                 &self,
                 transaction_ids: &[TransactionId],
             ) -> Result<Vec<Option<TransactionLocation>>, CanonicalStoreError> {
@@ -421,7 +452,7 @@ macro_rules! impl_canonical_typed_reads {
             /// with [`CanonicalStoreError::CanonicalHistoryUnavailable`]
             /// instead, because the transaction may be mined at a height the
             /// store never retained.
-            pub fn transaction_location_or_proven_absence(
+            $vis fn transaction_location_or_proven_absence(
                 &self,
                 transaction_id: TransactionId,
             ) -> Result<Option<TransactionLocation>, CanonicalStoreError> {
@@ -434,7 +465,7 @@ macro_rules! impl_canonical_typed_reads {
             /// location row for its transaction, and answers `None` when that
             /// row is missing or differs in any field. A location saved before
             /// later commits still returns bytes while the row is unchanged.
-            pub fn transaction_blob(
+            $vis fn transaction_blob(
                 &self,
                 location: TransactionLocation,
             ) -> Result<Option<TransactionBlobArtifact>, CanonicalStoreError> {
@@ -448,7 +479,7 @@ macro_rules! impl_canonical_typed_reads {
             /// does. Otherwise returns that location with what
             /// [`Self::transaction_blob`] returns for it: `None` when this
             /// store does not retain the transaction's bytes.
-            pub fn transaction_location_and_blob(
+            $vis fn transaction_location_and_blob(
                 &self,
                 transaction_id: TransactionId,
             ) -> Result<
@@ -465,7 +496,7 @@ macro_rules! impl_canonical_typed_reads {
             /// [`Self::transaction_location_and_blob`] returns for that id.
             /// Both column families are read in key order, and the blob family
             /// is skipped when this store does not retain transaction bodies.
-            pub fn transaction_locations_and_blobs(
+            $vis fn transaction_locations_and_blobs(
                 &self,
                 transaction_ids: &[TransactionId],
             ) -> Result<Vec<Option<LocatedTransactionBlob>>, CanonicalStoreError> {
@@ -479,7 +510,7 @@ macro_rules! impl_canonical_typed_reads {
             /// except that a miss in a store whose retained history starts
             /// after a checkpoint fails as
             /// [`Self::transaction_location_or_proven_absence`] does.
-            pub fn transaction_location_and_blob_or_proven_absence(
+            $vis fn transaction_location_and_blob_or_proven_absence(
                 &self,
                 transaction_id: TransactionId,
             ) -> Result<
@@ -501,7 +532,7 @@ macro_rules! impl_canonical_typed_reads {
             /// `RocksDB` block checksums detect corruption at rest. Tree state
             /// that seeds further tree state comes from
             /// [`Self::tree_state_checkpoint_at`] instead.
-            pub fn tree_state_checkpoint_at_or_before(
+            $vis fn tree_state_checkpoint_at_or_before(
                 &self,
                 height: BlockHeight,
             ) -> Result<Option<ServedTreeState>, CanonicalStoreError> {
@@ -511,7 +542,7 @@ macro_rules! impl_canonical_typed_reads {
             }
 
             /// Reads the wallet checkpoint stored at exactly `height` without loading a replay seed.
-            pub fn stored_tree_state_at(
+            $vis fn stored_tree_state_at(
                 &self,
                 height: BlockHeight,
             ) -> Result<Option<ServedTreeState>, CanonicalStoreError> {
@@ -558,7 +589,7 @@ macro_rules! impl_canonical_typed_reads {
             /// [`CanonicalStoreError::AdmissionRefused`]. Returns `Ok(None)`
             /// for a height below the history predecessor or above the
             /// visible tip.
-            pub fn tree_state_checkpoint_at(
+            $vis fn tree_state_checkpoint_at(
                 &self,
                 height: BlockHeight,
                 network_upgrade_activations: &zinder_core::NetworkUpgradeActivations,
@@ -582,7 +613,7 @@ macro_rules! impl_canonical_typed_reads {
             /// replay's seed is checked in full. Pass a
             /// [`TreeStateLookup::Replay`] to [`Self::replay_tree_state`] to
             /// reconstruct it without reading the seed again.
-            pub fn tree_state_lookup(
+            $vis fn tree_state_lookup(
                 &self,
                 height: BlockHeight,
                 network_upgrade_activations: &zinder_core::NetworkUpgradeActivations,
@@ -596,7 +627,7 @@ macro_rules! impl_canonical_typed_reads {
 
             /// Looks up a wallet checkpoint while the caller still needs its validated seed.
             /// Checks cancellation before reading the row and again before decoding it.
-            pub fn tree_state_lookup_until_cancelled(
+            $vis fn tree_state_lookup_until_cancelled(
                 &self,
                 height: BlockHeight,
                 network_upgrade_activations: &zinder_core::NetworkUpgradeActivations,
@@ -623,7 +654,7 @@ macro_rules! impl_canonical_typed_reads {
             /// `Ok(None)`, and answers from the checkpoint it stores there or
             /// by a replay from the seed it reads itself, which the outcome
             /// names.
-            pub fn replay_tree_state(
+            $vis fn replay_tree_state(
                 &self,
                 replay: &TreeStateReplay,
                 network_upgrade_activations: &zinder_core::NetworkUpgradeActivations,
@@ -637,7 +668,7 @@ macro_rules! impl_canonical_typed_reads {
 
             /// Reconstructs a frontier while a caller still needs it. Checks for
             /// cancellation before starting and after each replayed block.
-            pub fn replay_tree_state_until_cancelled(
+            $vis fn replay_tree_state_until_cancelled(
                 &self,
                 replay: &TreeStateReplay,
                 activations: &zinder_core::NetworkUpgradeActivations,
@@ -670,7 +701,7 @@ macro_rules! impl_canonical_typed_reads {
             /// store admits through `range.end`; otherwise the read fails with
             /// [`CanonicalStoreError::AdmissionRefused`]. The returned roots carry
             /// no frontier bytes and cannot seed a commitment-tree accumulator.
-            pub fn stored_final_note_commitment_roots_in_range(
+            $vis fn stored_final_note_commitment_roots_in_range(
                 &self,
                 range: BlockHeightRange,
                 network_upgrade_activations: &NetworkUpgradeActivations,
@@ -689,7 +720,7 @@ macro_rules! impl_canonical_typed_reads {
             /// with [`CanonicalStoreError::SubtreeRootUnavailable`]. Any other
             /// absent root, including every root of a complete-prefix store,
             /// is a publication refusal.
-            pub fn subtree_roots(
+            $vis fn subtree_roots(
                 &self,
                 range: SubtreeRootRange,
             ) -> Result<Vec<SubtreeRootArtifact>, CanonicalStoreError> {
@@ -702,7 +733,7 @@ macro_rules! impl_canonical_typed_reads {
             /// The recorded heights always run without a gap from the first
             /// retained block through this height, which never exceeds the
             /// visible tip.
-            pub fn spent_outputs_recorded_through(
+            $vis fn spent_outputs_recorded_through(
                 &self,
             ) -> Result<Option<BlockHeight>, CanonicalStoreError> {
                 super::spent_outputs::read_recorded_through(self)
@@ -712,7 +743,7 @@ macro_rules! impl_canonical_typed_reads {
             /// not recorded yet, at most
             /// [`MAX_SPENT_OUTPUT_RUN_BLOCKS`](super::MAX_SPENT_OUTPUT_RUN_BLOCKS)
             /// blocks long, or `None` when every visible block is recorded.
-            pub fn next_unrecorded_spent_output_range(
+            $vis fn next_unrecorded_spent_output_range(
                 &self,
             ) -> Result<Option<BlockHeightRange>, CanonicalStoreError> {
                 super::spent_outputs::next_unrecorded_range(self)
@@ -726,7 +757,7 @@ macro_rules! impl_canonical_typed_reads {
             /// [`CanonicalStoreError::SpentOutputsNotRecorded`], and a block
             /// that spends an output created below the retained history fails
             /// with [`CanonicalStoreError::SpentOutputBelowRetainedFloor`].
-            pub fn resolved_block_facts_in_range(
+            $vis fn resolved_block_facts_in_range(
                 &self,
                 range: BlockHeightRange,
             ) -> Result<Vec<zinder_canonical_facts::ResolvedBlockFacts>, CanonicalStoreError> {
@@ -742,7 +773,7 @@ macro_rules! impl_canonical_typed_reads {
             /// one block's spent outputs at a time, so a caller that keeps
             /// only part of each block, such as values instead of scripts,
             /// bounds its memory by what it keeps.
-            pub fn visit_resolved_block_facts_in_range<E: From<CanonicalStoreError>>(
+            $vis fn visit_resolved_block_facts_in_range<E: From<CanonicalStoreError>>(
                 &self,
                 range: BlockHeightRange,
                 visitor: impl FnMut(zinder_canonical_facts::ResolvedBlockFacts) -> Result<(), E>,
@@ -758,7 +789,7 @@ macro_rules! impl_canonical_typed_reads {
             /// created below the retained history reads as `None`. A record
             /// that names another block than the store holds at its height
             /// fails with [`CanonicalStoreError::SpentOutputRecordInvalid`].
-            pub fn block_spent_outputs_at_heights(
+            $vis fn block_spent_outputs_at_heights(
                 &self,
                 heights: &[BlockHeight],
             ) -> Result<Vec<Option<zinder_canonical_facts::BlockSpentOutputs>>, CanonicalStoreError>
@@ -775,7 +806,7 @@ macro_rules! impl_canonical_typed_reads {
             /// fails as
             /// [`block_spent_outputs_at_heights`](Self::block_spent_outputs_at_heights)
             /// reads it.
-            pub fn block_spent_outputs_within_budget(
+            $vis fn block_spent_outputs_within_budget(
                 &self,
                 height: BlockHeight,
                 max_script_bytes: u64,
@@ -796,7 +827,7 @@ macro_rules! impl_canonical_typed_reads {
             /// Heights read and fail as
             /// [`block_spent_outputs_at_heights`](Self::block_spent_outputs_at_heights)
             /// reads them.
-            pub fn block_spent_output_values_at_heights(
+            $vis fn block_spent_output_values_at_heights(
                 &self,
                 heights: &[BlockHeight],
             ) -> Result<
@@ -815,7 +846,7 @@ macro_rules! impl_canonical_typed_reads {
             /// to bound spending inputs and bytes or stop on cancellation.
             /// The primary records the returned run with
             /// [`RocksDbCanonicalStore::commit_spent_outputs`].
-            pub fn resolve_spent_outputs(
+            $vis fn resolve_spent_outputs(
                 &self,
                 resolver: &mut super::SpentOutputResolver,
                 range: BlockHeightRange,
@@ -828,15 +859,33 @@ macro_rules! impl_canonical_typed_reads {
 
 impl_canonical_typed_reads!(RocksDbCanonicalStore);
 impl_canonical_typed_reads!(RocksDbCanonicalSecondary);
+impl_canonical_typed_reads!(
+    pub(super),
+    super::primary_reader::SnapshotBoundCanonicalRead<'_>,
+    #[allow(
+        dead_code,
+        reason = "reuses the canonical typed-read macro; SnapshotBoundCanonicalRead exposes the serving subset"
+    )]
+);
 
-fn read_chain_epoch(store: &impl CanonicalServingRead) -> Result<ChainEpoch, CanonicalStoreError> {
+pub(super) fn read_chain_epoch(
+    store: &impl CanonicalServingRead,
+) -> Result<ChainEpoch, CanonicalStoreError> {
     read_chain_epoch_at(store, store.serving_ready_evidence().visible_epoch)
 }
 
-fn read_chain_epoch_at(
+pub(super) fn read_chain_epoch_at(
     store: &impl CanonicalServingRead,
     epoch_id: zinder_core::ChainEpochId,
 ) -> Result<ChainEpoch, CanonicalStoreError> {
+    if store
+        .serving_visible_event_sequence_limit()
+        .is_some_and(|limit| epoch_id.value() > limit)
+    {
+        return Err(CanonicalStoreError::CanonicalEpochNotRetained {
+            epoch_id: epoch_id.value(),
+        });
+    }
     let encoded = read_optional(
         store,
         CHAIN_EPOCH_COLUMN_FAMILY,
@@ -853,6 +902,12 @@ pub(super) fn read_block_header_at(
     store: &impl CanonicalServingRead,
     height: BlockHeight,
 ) -> Result<Option<BlockHeaderArtifact>, CanonicalStoreError> {
+    if store
+        .serving_visible_tip_limit()
+        .is_some_and(|tip| height > tip)
+    {
+        return Ok(None);
+    }
     read_optional(
         store,
         BLOCK_HEADER_COLUMN_FAMILY,
@@ -870,19 +925,29 @@ pub(super) fn read_block_headers_at(
     if heights.is_empty() {
         return Ok(Vec::new());
     }
-    let mut unique_heights = heights.to_vec();
+    let tip_limit = store.serving_visible_tip_limit();
+    let mut unique_heights = heights
+        .iter()
+        .copied()
+        .filter(|height| tip_limit.is_none_or(|tip| *height <= tip))
+        .collect::<Vec<_>>();
     unique_heights.sort_unstable();
     unique_heights.dedup();
+    if unique_heights.is_empty() {
+        return Ok(vec![None; heights.len()]);
+    }
     let family = column_family(&store.serving_open().db, BLOCK_HEADER_COLUMN_FAMILY)?;
     let keys = unique_heights
         .iter()
         .copied()
         .map(encode_block_position)
         .collect::<Vec<_>>();
-    let rows = store.serving_open().db.batched_multi_get_cf_slice(
+    let read_options = store.serving_read_options(store_access::cached_read_options());
+    let rows = store.serving_open().db.batched_multi_get_cf_slice_opt(
         &family,
         keys.iter().map(<[u8; 4]>::as_slice),
         true,
+        &read_options,
     );
     let mut by_height = Vec::with_capacity(unique_heights.len());
     for (height, row) in unique_heights.into_iter().zip(rows) {
@@ -926,6 +991,12 @@ fn read_block_hash_lookup(
         ));
     }
     let height = BlockHeight::new(read_u32_be(&encoded_height, 0)?);
+    if store
+        .serving_visible_tip_limit()
+        .is_some_and(|tip| height > tip)
+    {
+        return Ok(BlockHashLookup::NotIndexed);
+    }
     if height > read_chain_epoch(store)?.visible_tip_height {
         return Ok(BlockHashLookup::NotInBestChain);
     }
@@ -1021,7 +1092,9 @@ fn read_compact_blocks_up_to<Row>(
         blocks: Vec::new(),
         project: &project,
     };
+    let ctx = store.serving_context();
     while !state.is_budget_spent() {
+        ctx.check_snapshot_expired()?;
         // An exact-fit artifact prefix must not depend on later SSTs that a
         // secondary's primary may have compacted away.
         let batch_len = if state.largest_row_bytes == 0 {
@@ -1035,7 +1108,7 @@ fn read_compact_blocks_up_to<Row>(
         if batch.is_empty() {
             break;
         }
-        if !append_bounded_compact_batch(store.serving_context(), order, &batch, &mut state)? {
+        if !append_bounded_compact_batch(ctx, order, &batch, &mut state)? {
             break;
         }
     }
@@ -1068,8 +1141,9 @@ where
 {
     let mut cursor = 0;
     while cursor < heights.len() && !state.is_budget_spent() {
+        ctx.check_snapshot_expired()?;
         let start = heights[cursor];
-        let segment = resolve_settled_segment_for_height(ctx.db, ctx.sealed_segments, start)?;
+        let segment = ctx.resolve_settled_segment_for_height(start)?;
         let mut run_end = cursor + 1;
         if let Some(entry) = segment {
             while run_end < heights.len()
@@ -1080,7 +1154,13 @@ where
                 run_end += 1;
             }
             let readers = open_replay_segment_readers(ctx.db, ctx.segment_cache, &entry)?;
-            if !append_settled_compact_bounded(&readers, order, &heights[cursor..run_end], state)? {
+            if !append_settled_compact_bounded(
+                ctx,
+                &readers,
+                order,
+                &heights[cursor..run_end],
+                state,
+            )? {
                 return Ok(false);
             }
         } else {
@@ -1089,7 +1169,12 @@ where
                 let in_settled = match ctx.sealed_segments {
                     Some(entries) => find_sealed_segment_in_slice(entries, next_height).is_some(),
                     None => {
-                        resolve_settled_segment_for_height(ctx.db, None, next_height)?.is_some()
+                        super::settled_segments::store_access::find_settled_segment_for_height_opt(
+                            ctx.db,
+                            next_height,
+                            ctx.snapshot,
+                        )?
+                        .is_some()
                     }
                 };
                 if in_settled {
@@ -1097,7 +1182,7 @@ where
                 }
                 run_end += 1;
             }
-            if !append_live_tail_compact_bounded(ctx.db, order, &heights[cursor..run_end], state)? {
+            if !append_live_tail_compact_bounded(ctx, order, &heights[cursor..run_end], state)? {
                 return Ok(false);
             }
         }
@@ -1107,6 +1192,7 @@ where
 }
 
 fn append_settled_compact_bounded<Row, F>(
+    ctx: SegmentStoreContext<'_>,
     readers: &store_access::SegmentReplayReaders,
     order: HeightOrder,
     heights: &[BlockHeight],
@@ -1119,6 +1205,7 @@ where
     // one at a time so an overestimate cannot exclude a block that fits.
     if readers.supplement.is_none() {
         for &height in heights {
+            ctx.check_snapshot_expired()?;
             let range = BlockHeightRange::inclusive(height, height);
             for block in reconstruct_segment_compact_range(readers, range)? {
                 #[cfg(test)]
@@ -1171,7 +1258,7 @@ where
 }
 
 fn append_live_tail_compact_bounded<Row, F>(
-    db: &DB,
+    ctx: SegmentStoreContext<'_>,
     order: HeightOrder,
     run_heights: &[BlockHeight],
     state: &mut BoundedCompactReadState<'_, Row, F>,
@@ -1184,15 +1271,16 @@ where
         HeightOrder::Descending => run_heights.iter().copied().rev().collect(),
     };
     let rows = store_access::fetch_live_tail_batch_pinned(
-        db,
+        ctx.db,
         &asc_heights,
-        &store_access::cached_read_options(),
+        &ctx.cached_read_options(),
     )?;
     let mut pairs: Vec<_> = asc_heights.into_iter().zip(rows).collect();
     if order == HeightOrder::Descending {
         pairs.reverse();
     }
     for (height, row) in pairs {
+        ctx.check_snapshot_expired()?;
         if state.is_budget_spent() {
             return Ok(false);
         }
@@ -1234,6 +1322,16 @@ pub(super) fn visit_compact_blocks_in_range(
     visit_compact_block_batches(store, range, BOUNDED_COMPACT_BLOCK_BATCH_SIZE, visit)
 }
 
+#[cfg(test)]
+pub(super) fn visit_compact_block_batches_for_test(
+    store: &impl CanonicalServingRead,
+    range: BlockHeightRange,
+    batch_len: usize,
+    visit: impl FnMut(CompactBlock) -> Result<(), CanonicalStoreError>,
+) -> Result<(), CanonicalStoreError> {
+    visit_compact_block_batches(store, range, batch_len, visit)
+}
+
 /// Passes each compact block of `range` to `visit` in ascending height order,
 /// reading rows in multi-get batches of at most `batch_len`.
 ///
@@ -1247,14 +1345,17 @@ fn visit_compact_block_batches(
     mut visit: impl FnMut(CompactBlock) -> Result<(), CanonicalStoreError>,
 ) -> Result<(), CanonicalStoreError> {
     require_retained_compact_blocks(store, range)?;
+    let ctx = store.serving_context();
     let mut heights = range.into_iter();
     loop {
+        ctx.check_snapshot_expired()?;
         let batch = heights.by_ref().take(batch_len).collect::<Vec<_>>();
         if batch.is_empty() {
             return Ok(());
         }
-        let rows = fetch_compact_blocks(store.serving_context(), &batch)?;
+        let rows = fetch_compact_blocks(ctx, &batch)?;
         for compact_block in rows {
+            ctx.check_snapshot_expired()?;
             visit(compact_block)?;
         }
     }
@@ -1334,7 +1435,7 @@ fn fetch_compact_blocks(
     let mut cursor = 0;
     while cursor < asc_heights.len() {
         let start = asc_heights[cursor];
-        let segment = resolve_settled_segment_for_height(ctx.db, ctx.sealed_segments, start)?;
+        let segment = ctx.resolve_settled_segment_for_height(start)?;
         let mut run_end = cursor + 1;
         if let Some(entry) = segment {
             while run_end < asc_heights.len()
@@ -1352,7 +1453,12 @@ fn fetch_compact_blocks(
                 let in_settled = match ctx.sealed_segments {
                     Some(entries) => find_sealed_segment_in_slice(entries, next_height).is_some(),
                     None => {
-                        resolve_settled_segment_for_height(ctx.db, None, next_height)?.is_some()
+                        super::settled_segments::store_access::find_settled_segment_for_height_opt(
+                            ctx.db,
+                            next_height,
+                            ctx.snapshot,
+                        )?
+                        .is_some()
                     }
                 };
                 if in_settled {
@@ -1360,7 +1466,7 @@ fn fetch_compact_blocks(
                 }
                 run_end += 1;
             }
-            fetch_live_tail_compact_run(ctx.db, &asc_heights[cursor..run_end], &mut out)?;
+            fetch_live_tail_compact_run(ctx, &asc_heights[cursor..run_end], &mut out)?;
         }
         cursor = run_end;
     }
@@ -1368,16 +1474,14 @@ fn fetch_compact_blocks(
 }
 
 fn fetch_live_tail_compact_run(
-    db: &DB,
+    ctx: SegmentStoreContext<'_>,
     heights: &[BlockHeight],
     out: &mut Vec<CompactBlock>,
 ) -> Result<(), CanonicalStoreError> {
-    let rows = store_access::fetch_live_tail_batch_pinned(
-        db,
-        heights,
-        &store_access::cached_read_options(),
-    )?;
+    let rows =
+        store_access::fetch_live_tail_batch_pinned(ctx.db, heights, &ctx.cached_read_options())?;
     for (height, row) in heights.iter().copied().zip(rows) {
+        ctx.check_snapshot_expired()?;
         let slice = row?.ok_or_else(|| missing_compact_block_row(height))?;
         let (compact_block, _) = LiveTailBlockRecord::decode_compact_block_v1(&slice, height)
             .map_err(store_access::map_settled_segments_read_error)?;
@@ -1403,20 +1507,26 @@ fn read_transaction_location(
     store: &impl CanonicalServingRead,
     transaction_id: TransactionId,
 ) -> Result<Option<TransactionLocation>, CanonicalStoreError> {
-    read_optional(
+    let location = read_optional(
         store,
         TRANSACTION_LOCATION_COLUMN_FAMILY,
         &encode_internal_transaction_id(transaction_id),
         "transaction location read",
     )?
     .map(|encoded| decode_transaction_location(transaction_id, &encoded))
-    .transpose()
+    .transpose()?;
+    Ok(location.filter(|loc| {
+        store
+            .serving_visible_tip_limit()
+            .is_none_or(|tip| loc.block_height <= tip)
+    }))
 }
 
 pub(super) fn read_transaction_locations(
     store: &impl CanonicalServingRead,
     transaction_ids: &[TransactionId],
 ) -> Result<Vec<Option<TransactionLocation>>, CanonicalStoreError> {
+    let tip_limit = store.serving_visible_tip_limit();
     let mut ordered = transaction_ids
         .iter()
         .enumerate()
@@ -1424,10 +1534,12 @@ pub(super) fn read_transaction_locations(
         .collect::<Vec<_>>();
     ordered.sort_unstable();
     let family = column_family(&store.serving_open().db, TRANSACTION_LOCATION_COLUMN_FAMILY)?;
-    let rows = store.serving_open().db.batched_multi_get_cf_slice(
+    let read_options = store.serving_read_options(store_access::cached_read_options());
+    let rows = store.serving_open().db.batched_multi_get_cf_slice_opt(
         &family,
         ordered.iter().map(|(key, _)| key.as_slice()),
         true,
+        &read_options,
     );
     let mut locations = vec![None; transaction_ids.len()];
     for ((_, index), row) in ordered.iter().zip(rows) {
@@ -1440,7 +1552,10 @@ pub(super) fn read_transaction_locations(
             transaction_ids.get(*index),
             locations.get_mut(*index),
         ) {
-            *slot = Some(decode_transaction_location(*transaction_id, &encoded)?);
+            let decoded = decode_transaction_location(*transaction_id, &encoded)?;
+            if tip_limit.is_none_or(|tip| decoded.block_height <= tip) {
+                *slot = Some(decoded);
+            }
         }
     }
     Ok(locations)
@@ -1508,6 +1623,12 @@ fn read_transaction_blob(
     store: &impl CanonicalServingRead,
     location: TransactionLocation,
 ) -> Result<Option<TransactionBlobArtifact>, CanonicalStoreError> {
+    if store
+        .serving_visible_tip_limit()
+        .is_some_and(|tip| location.block_height > tip)
+    {
+        return Ok(None);
+    }
     let Some(stored) = read_transaction_location(store, location.transaction_id)? else {
         return Ok(None);
     };
@@ -1542,6 +1663,12 @@ fn read_block_blob_at(
     store: &impl CanonicalServingRead,
     height: BlockHeight,
 ) -> Result<Option<BlockBlobArtifact>, CanonicalStoreError> {
+    if store
+        .serving_visible_tip_limit()
+        .is_some_and(|tip| height > tip)
+    {
+        return Ok(None);
+    }
     let Some(raw_block_bytes) =
         read_raw_block_split(store.serving_context(), store.serving_stored_set(), height)?
     else {
@@ -1568,23 +1695,34 @@ fn read_block_blobs_in_range(
     if range.start > range.end {
         return Ok(Vec::new());
     }
-    let raw_blocks =
-        read_raw_blocks_in_range_split(store.serving_context(), store.serving_stored_set(), range)?;
-    let present_heights = range
+    let clamped_end = store
+        .serving_visible_tip_limit()
+        .map_or(range.end, |tip| range.end.min(tip));
+    if range.start > clamped_end {
+        return Ok(vec![None; range.into_iter().len()]);
+    }
+    let query_range = BlockHeightRange::inclusive(range.start, clamped_end);
+    let raw_blocks = read_raw_blocks_in_range_split(
+        store.serving_context(),
+        store.serving_stored_set(),
+        query_range,
+    )?;
+    let trailing_none = range.into_iter().len().saturating_sub(raw_blocks.len());
+    let present_heights = query_range
         .into_iter()
         .zip(&raw_blocks)
         .filter_map(|(height, maybe_bytes)| maybe_bytes.as_ref().map(|_| height))
         .collect::<Vec<_>>();
     if present_heights.is_empty() {
-        return Ok(vec![None; raw_blocks.len()]);
+        return Ok(vec![None; range.into_iter().len()]);
     }
     let mut present_headers = Vec::with_capacity(present_heights.len());
     for chunk in present_heights.chunks(BLOCK_HEADER_BATCH_SIZE) {
         present_headers.extend(read_block_headers_at(store, chunk)?);
     }
     let mut header_iter = present_headers.into_iter();
-    let mut out = Vec::with_capacity(raw_blocks.len());
-    for (height, maybe_bytes) in range.into_iter().zip(raw_blocks) {
+    let mut out = Vec::with_capacity(range.into_iter().len());
+    for (height, maybe_bytes) in query_range.into_iter().zip(raw_blocks) {
         let Some(raw_block_bytes) = maybe_bytes else {
             out.push(None);
             continue;
@@ -1602,6 +1740,7 @@ fn read_block_blobs_in_range(
             raw_block_bytes,
         )));
     }
+    out.resize_with(out.len() + trailing_none, || None);
     Ok(out)
 }
 
@@ -1620,6 +1759,12 @@ fn read_tree_state_row_at(
     store: &impl CanonicalServingRead,
     height: BlockHeight,
 ) -> Result<Option<Vec<u8>>, CanonicalStoreError> {
+    if store
+        .serving_visible_tip_limit()
+        .is_some_and(|tip| height > tip)
+    {
+        return Ok(None);
+    }
     read_optional(
         store,
         TREE_STATE_CHECKPOINT_COLUMN_FAMILY,
@@ -1641,6 +1786,9 @@ pub(super) fn read_tree_state_checkpoint_row_at_or_before(
     store: &impl CanonicalServingRead,
     height: BlockHeight,
 ) -> Result<Option<TreeStateCheckpointRow>, CanonicalStoreError> {
+    let height = store
+        .serving_visible_tip_limit()
+        .map_or(height, |tip| height.min(tip));
     if let Some(encoded) = read_tree_state_row_at(store, height)? {
         return Ok(Some(TreeStateCheckpointRow {
             height,
@@ -1653,10 +1801,12 @@ pub(super) fn read_tree_state_checkpoint_row_at_or_before(
         TREE_STATE_CHECKPOINT_COLUMN_FAMILY,
     )?;
     let start = encode_block_position(height);
-    let mut rows = store
-        .serving_open()
-        .db
-        .iterator_cf(&family, IteratorMode::From(&start, Direction::Reverse));
+    let read_options = store.serving_read_options(store_access::cached_read_options());
+    let mut rows = store.serving_open().db.iterator_cf_opt(
+        &family,
+        read_options,
+        IteratorMode::From(&start, Direction::Reverse),
+    );
     let Some(row) = rows.next() else {
         return Ok(None);
     };
@@ -1750,8 +1900,10 @@ fn read_stored_final_note_commitment_roots_in_range(
     if overlap_start > overlap_end {
         return Ok(roots);
     }
+    let ctx = store.serving_context();
     let mut heights = BlockHeightRange::inclusive(overlap_start, overlap_end).into_iter();
     loop {
+        ctx.check_snapshot_expired()?;
         let batch = heights
             .by_ref()
             .take(TREE_STATE_ROOTS_MULTI_GET_BATCH_SIZE)
@@ -1760,6 +1912,7 @@ fn read_stored_final_note_commitment_roots_in_range(
             break;
         }
         for block_roots in read_stored_roots_batch(store, &batch, network_upgrade_activations)? {
+            ctx.check_snapshot_expired()?;
             let offset = usize::try_from(block_roots.height.value() - range.start.value())
                 .map_err(|_| {
                     CanonicalStoreError::publication("block height offset exceeds usize")
@@ -1785,10 +1938,12 @@ fn read_stored_roots_batch(
         .copied()
         .map(encode_block_position)
         .collect::<Vec<_>>();
-    let checkpoint_rows = db.batched_multi_get_cf_slice(
+    let read_options = store.serving_read_options(store_access::cached_read_options());
+    let checkpoint_rows = db.batched_multi_get_cf_slice_opt(
         &checkpoint_family,
         keys.iter().map(<[u8; 4]>::as_slice),
         true,
+        &read_options,
     );
     let mut decoded = Vec::new();
     for (height, row) in heights.iter().copied().zip(checkpoint_rows) {
@@ -1843,10 +1998,12 @@ fn resolve_stored_roots_headers(
         .iter()
         .map(|(height, _)| encode_block_position(*height))
         .collect::<Vec<_>>();
-    let header_rows = db.batched_multi_get_cf_slice(
+    let read_options = store.serving_read_options(store_access::cached_read_options());
+    let header_rows = db.batched_multi_get_cf_slice_opt(
         &header_family,
         header_keys.iter().map(<[u8; 4]>::as_slice),
         true,
+        &read_options,
     );
     let mut resolved = Vec::with_capacity(decoded.len());
     for ((height, stored), header_row) in decoded.iter().copied().zip(header_rows) {
@@ -1882,18 +2039,27 @@ fn read_subtree_roots(
     let db = &store.serving_open().db;
     let family = column_family(db, SUBTREE_ROOT_COLUMN_FAMILY)?;
     let coverage_start = store.serving_first_subtree_root_index(range.protocol);
+    let tip_limit = store.serving_visible_tip_limit();
+    let ctx = store.serving_context();
     let mut indices = range.into_iter();
     let mut roots = Vec::with_capacity(indices.len().min(SUBTREE_ROOT_PAGE_SIZE));
+    let read_options = store.serving_read_options(store_access::cached_read_options());
     let read_point = |index| {
         let key = encode_subtree_root_position(range.protocol, index);
-        let row = db.get_cf(&family, key);
+        let row = db.get_cf_opt(&family, key, &read_options);
         decode_subtree_root_row(range.protocol, index, coverage_start, &key, row)
     };
     // Stop at the first unavailable history row before fetching a complete page.
     for (_, index) in (range.start_index.value()..coverage_start).zip(indices.by_ref()) {
-        roots.push(read_point(index)?);
+        ctx.check_snapshot_expired()?;
+        let artifact = read_point(index)?;
+        if tip_limit.is_some_and(|tip| artifact.completing_block_height > tip) {
+            return Ok(roots);
+        }
+        roots.push(artifact);
     }
     while indices.len() > 1 {
+        ctx.check_snapshot_expired()?;
         let batch_len = indices.len().min(SUBTREE_ROOT_PAGE_SIZE);
         let mut keys = Vec::with_capacity(batch_len);
         keys.extend(
@@ -1903,19 +2069,28 @@ fn read_subtree_roots(
                 .map(|index| (index, encode_subtree_root_position(range.protocol, index))),
         );
         // Within a pool, big-endian indices are in the column family's bytewise order.
-        let rows = db.batched_multi_get_cf_slice(&family, keys.iter().map(|(_, key)| key), true);
+        let rows = db.batched_multi_get_cf_slice_opt(
+            &family,
+            keys.iter().map(|(_, key)| key),
+            true,
+            &read_options,
+        );
         for ((index, key), row) in keys.into_iter().zip(rows) {
-            roots.push(decode_subtree_root_row(
-                range.protocol,
-                index,
-                coverage_start,
-                &key,
-                row,
-            )?);
+            ctx.check_snapshot_expired()?;
+            let artifact =
+                decode_subtree_root_row(range.protocol, index, coverage_start, &key, row)?;
+            if tip_limit.is_some_and(|tip| artifact.completing_block_height > tip) {
+                return Ok(roots);
+            }
+            roots.push(artifact);
         }
     }
     if let Some(index) = indices.next() {
-        roots.push(read_point(index)?);
+        ctx.check_snapshot_expired()?;
+        let artifact = read_point(index)?;
+        if tip_limit.is_none_or(|tip| artifact.completing_block_height <= tip) {
+            roots.push(artifact);
+        }
     }
     Ok(roots)
 }
@@ -1955,10 +2130,11 @@ fn read_optional(
     operation: &'static str,
 ) -> Result<Option<Vec<u8>>, CanonicalStoreError> {
     let family = column_family(&store.serving_open().db, family_name)?;
+    let read_options = store.serving_read_options(store_access::cached_read_options());
     store
         .serving_open()
         .db
-        .get_cf(&family, key)
+        .get_cf_opt(&family, key, &read_options)
         .map_err(|source| CanonicalStoreError::RocksDbOperation { operation, source })
 }
 

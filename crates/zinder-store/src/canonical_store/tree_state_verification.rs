@@ -20,7 +20,7 @@
 
 use std::{num::NonZeroU32, path::Path};
 
-use rust_rocksdb::{Direction, ErrorKind, IteratorMode, ReadOptions};
+use rust_rocksdb::{Direction, ErrorKind, IteratorMode};
 use thiserror::Error;
 use zinder_core::{
     BlockHeight, CommitmentTreeFrontier, CommitmentTreeFrontiers, FinalNoteCommitmentRoot,
@@ -233,32 +233,45 @@ impl RocksDbTreeStateVerifier {
         height: BlockHeight,
         network_upgrade_activations: &NetworkUpgradeActivations,
     ) -> Result<TreeStateCheckpointRowVerification, CanonicalStoreError> {
-        let store = &self.secondary;
-        require_admitted_activations(store, network_upgrade_activations)?;
-        match read_checksummed(store, TREE_STATE_CHECKPOINT_COLUMN_FAMILY, height)? {
-            ChecksummedRead::Absent => Ok(TreeStateCheckpointRowVerification::Absent),
-            ChecksummedRead::Stored(encoded) => {
-                verify_row(store, network_upgrade_activations, height, &encoded, || {
-                    read_checksummed(store, BLOCK_HEADER_COLUMN_FAMILY, height)
-                })
-                .map(|mismatch| {
-                    mismatch.map_or(
-                        TreeStateCheckpointRowVerification::Intact,
-                        TreeStateCheckpointRowVerification::Mismatch,
-                    )
-                })
-            }
-            ChecksummedRead::Corrupt(source) => Ok(TreeStateCheckpointRowVerification::Mismatch(
-                TreeStateCheckpointMismatch {
-                    height,
-                    kind: TreeStateCheckpointMismatchKind::Row,
-                    pool: None,
-                    reason: format!(
-                        "the stored tree_state_checkpoint block holding this height is corrupt: {source}"
-                    ),
-                },
-            )),
+        verify_tree_state_checkpoint_at(&self.secondary, height, network_upgrade_activations)
+    }
+}
+
+pub(super) fn verify_tree_state_checkpoint_at(
+    store: &impl CanonicalServingRead,
+    height: BlockHeight,
+    network_upgrade_activations: &NetworkUpgradeActivations,
+) -> Result<TreeStateCheckpointRowVerification, CanonicalStoreError> {
+    require_admitted_activations(store, network_upgrade_activations)?;
+    if store
+        .serving_visible_tip_limit()
+        .is_some_and(|tip| height > tip)
+    {
+        return Ok(TreeStateCheckpointRowVerification::Absent);
+    }
+    match read_checksummed(store, TREE_STATE_CHECKPOINT_COLUMN_FAMILY, height)? {
+        ChecksummedRead::Absent => Ok(TreeStateCheckpointRowVerification::Absent),
+        ChecksummedRead::Stored(encoded) => {
+            verify_row(store, network_upgrade_activations, height, &encoded, || {
+                read_checksummed(store, BLOCK_HEADER_COLUMN_FAMILY, height)
+            })
+            .map(|mismatch| {
+                mismatch.map_or(
+                    TreeStateCheckpointRowVerification::Intact,
+                    TreeStateCheckpointRowVerification::Mismatch,
+                )
+            })
         }
+        ChecksummedRead::Corrupt(source) => Ok(TreeStateCheckpointRowVerification::Mismatch(
+            TreeStateCheckpointMismatch {
+                height,
+                kind: TreeStateCheckpointMismatchKind::Row,
+                pool: None,
+                reason: format!(
+                    "the stored tree_state_checkpoint block holding this height is corrupt: {source}"
+                ),
+            },
+        )),
     }
 }
 
@@ -282,7 +295,18 @@ fn require_admitted_activations(
     ))
 }
 
-fn verify_tree_state_checkpoints(
+fn clamped_settled_height(store: &impl CanonicalServingRead) -> BlockHeight {
+    let settled = store
+        .serving_ready_evidence()
+        .sequence_checkpoint
+        .through()
+        .height;
+    store
+        .serving_visible_tip_limit()
+        .map_or(settled, |tip| settled.min(tip))
+}
+
+pub(super) fn verify_tree_state_checkpoints(
     store: &impl CanonicalServingRead,
     from: BlockHeight,
     max_rows: NonZeroU32,
@@ -302,21 +326,18 @@ fn verify_tree_state_checkpoints(
         };
     require_admitted_activations(store, network_upgrade_activations)
         .map_err(|source| interrupted(&verification, source))?;
-    let settled_height = store
-        .serving_ready_evidence()
-        .sequence_checkpoint
-        .through()
-        .height;
+    let upper_bound = clamped_settled_height(store);
     let db = &store.serving_open().db;
     let checkpoint_family = column_family(db, TREE_STATE_CHECKPOINT_COLUMN_FAMILY)
         .map_err(|source| interrupted(&verification, source))?;
     let header_family = column_family(db, BLOCK_HEADER_COLUMN_FAMILY)
         .map_err(|source| interrupted(&verification, source))?;
-    let mut checkpoint_read_options = super::uncached_read_options();
+    let mut checkpoint_read_options = store.serving_read_options(super::uncached_read_options());
+    checkpoint_read_options.set_verify_checksums(true);
     // A scan of heights through the settled tip ends where a scan from the
     // height above it starts, so it never reads an entry above settlement,
     // a key that extends the settled tip's key included.
-    if let Some(above_settled) = settled_height.next() {
+    if let Some(above_settled) = upper_bound.next() {
         checkpoint_read_options
             .set_iterate_upper_bound(ascending_height_key_scan_start(above_settled));
     }
@@ -330,7 +351,10 @@ fn verify_tree_state_checkpoints(
         .map(scanned_entry)
         .peekable();
     let mut batch = Vec::with_capacity(HEADER_READ_BATCH_SIZE);
+    let ctx = store.serving_context();
     while verification.verified_rows < max_rows.get() {
+        ctx.check_snapshot_expired()
+            .map_err(|source| interrupted(&verification, source))?;
         let remaining = max_rows.get() - verification.verified_rows;
         read_checkpoint_batch(&mut entries, remaining, &mut batch);
         if batch.is_empty() {
@@ -405,7 +429,8 @@ fn verify_checkpoint_batch(
         .filter(|(height, _)| *height != predecessor.block_id.height)
         .map(|(height, _)| encode_block_position(*height))
         .collect();
-    let options = super::uncached_read_options();
+    let mut options = store.serving_read_options(super::uncached_read_options());
+    options.set_verify_checksums(true);
     let mut headers = store
         .serving_open()
         .db
@@ -753,7 +778,7 @@ fn read_checksummed(
 ) -> Result<ChecksummedRead<Vec<u8>>, CanonicalStoreError> {
     let db = &store.serving_open().db;
     let family = column_family(db, family_name)?;
-    let mut read_options = ReadOptions::default();
+    let mut read_options = store.serving_read_options(super::uncached_read_options());
     read_options.set_verify_checksums(true);
     classify_checksummed_read(db.get_cf_opt(&family, encode_block_position(height), &read_options))
 }
