@@ -1,7 +1,7 @@
 //! gRPC routes for canonical and node-backed light-wallet serving.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     convert::Infallible,
     num::NonZeroU32,
     pin::Pin,
@@ -1219,19 +1219,106 @@ fn utxo_reply(
 }
 
 const HISTORY_LOCATION_BATCH_SIZE: usize = 32;
+const MAX_HISTORY_PREFETCH_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Default)]
+struct HistoryPrefetch {
+    buffered: IntoIter<lightwalletd::RawTransaction>,
+    overflow: VecDeque<MinedTransactionDigest>,
+    deferred_error: Option<Status>,
+    yielded_any: bool,
+    recent_max_tx_bytes: usize,
+}
+
+impl HistoryPrefetch {
+    fn batch_size(&self) -> usize {
+        if !self.yielded_any {
+            // Fetch the first row alone to minimize TTFB and avoid eager
+            // batching when a caller cancels after row 1.
+            return 1;
+        }
+        (MAX_HISTORY_PREFETCH_BYTES / self.recent_max_tx_bytes.max(1))
+            .clamp(1, HISTORY_LOCATION_BATCH_SIZE)
+    }
+
+    fn take_overflow_batch(&mut self) -> Vec<MinedTransactionDigest> {
+        let count = self.batch_size().min(self.overflow.len());
+        self.overflow.drain(..count).collect()
+    }
+
+    #[cfg(test)]
+    fn buffered_bytes(&self) -> usize {
+        self.buffered
+            .as_slice()
+            .iter()
+            .map(|row| row.data.len())
+            .sum()
+    }
+
+    fn buffer_outcomes<F>(
+        &mut self,
+        batch: Vec<MinedTransactionDigest>,
+        outcomes: Vec<Result<Arc<[u8]>, ForwardedTransactionError>>,
+        mut on_verified: F,
+    ) where
+        F: FnMut(&MinedTransactionDigest, &Arc<[u8]>),
+    {
+        let mut rows = Vec::new();
+        let mut capped_overflow = Vec::new();
+        let mut buffered_bytes = 0_usize;
+        let mut capped = false;
+        let mut first_error = None;
+        for (mined, outcome) in batch.into_iter().zip(outcomes) {
+            match outcome {
+                Ok(bytes) => {
+                    on_verified(&mined, &bytes);
+                    self.recent_max_tx_bytes = self.recent_max_tx_bytes.max(bytes.len());
+                    if first_error.is_none() {
+                        if !capped
+                            && (rows.is_empty()
+                                || buffered_bytes.saturating_add(bytes.len())
+                                    <= MAX_HISTORY_PREFETCH_BYTES)
+                        {
+                            buffered_bytes = buffered_bytes.saturating_add(bytes.len());
+                            rows.push(lightwalletd::RawTransaction {
+                                data: bytes.to_vec(),
+                                height: u64::from(mined.location.block_height.value()),
+                            });
+                        } else {
+                            capped = true;
+                            capped_overflow.push(mined);
+                        }
+                    }
+                }
+                Err(error) => {
+                    if capped {
+                        capped_overflow.push(mined);
+                    } else {
+                        first_error.get_or_insert_with(|| history_transaction_status(error));
+                    }
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            self.overflow.clear();
+            self.deferred_error = Some(error);
+        } else if !capped_overflow.is_empty() {
+            for mined in capped_overflow.into_iter().rev() {
+                self.overflow.push_front(mined);
+            }
+        }
+        if !rows.is_empty() {
+            self.yielded_any = true;
+        }
+        self.buffered = rows.into_iter();
+    }
+}
 
 /// A forwarded address-history stream bound to the served tip it started at.
 ///
 /// Every page request proves the node holds that tip, and every row must be a
 /// served transaction, in canonical position order, whose node bytes match the
 /// digest ingest committed.
-#[derive(Default)]
-struct HistoryPrefetch {
-    buffered: IntoIter<lightwalletd::RawTransaction>,
-    deferred_error: Option<Status>,
-    yielded_any: bool,
-}
-
 struct NodeAddressHistory {
     node: ZebraJsonRpcSource,
     query: LightWalletNodeQuery,
@@ -1451,23 +1538,9 @@ impl NodeAddressHistory {
         Ok(())
     }
 
-    /// Returns the next row: the served location and digest of the next
-    /// listed transaction, checked against the page range and canonical
-    /// order, with its bytes from the verified cache or the node.
-    ///
-    /// Each page is bracketed by its own tip checks and every row binds to the
-    /// served view through its local location and committed digest, so rows
-    /// need no tip check of their own; the stream checks the tip once more
-    /// at its end.
     fn take_validated_batch(&mut self) -> Vec<MinedTransactionDigest> {
-        let max_take = if self.prefetch.yielded_any {
-            self.locations.len()
-        } else {
-            // Fetch the first row alone to minimize TTFB and avoid eager
-            // batching when a caller cancels after row 1.
-            1
-        };
-        let mut batch = Vec::with_capacity(max_take);
+        let max_take = self.prefetch.batch_size();
+        let mut batch = Vec::with_capacity(max_take.min(self.locations.len()));
         for _ in 0..max_take {
             let Some(location) = self.locations.next() else {
                 break;
@@ -1518,38 +1591,25 @@ impl NodeAddressHistory {
         let reader = self.slot.capture();
         let epoch = reader.chain_epoch();
         let bounds = reader.history_bounds();
-        let mut rows = Vec::with_capacity(batch.len());
-        let mut first_error = None;
-        for (mined, outcome) in batch.into_iter().zip(outcomes) {
-            match outcome {
-                Ok(bytes) => {
-                    self.settled_transactions.insert(
-                        mined.location.transaction_id,
-                        mined.location,
-                        Arc::clone(&bytes),
-                        (&epoch, bounds),
-                    );
-                    if first_error.is_none() {
-                        rows.push(lightwalletd::RawTransaction {
-                            data: bytes.to_vec(),
-                            height: u64::from(mined.location.block_height.value()),
-                        });
-                    }
-                }
-                Err(error) => {
-                    first_error.get_or_insert_with(|| history_transaction_status(error));
-                }
-            }
-        }
-        if let Some(error) = first_error {
-            self.prefetch.deferred_error = Some(error);
-        }
-        if !rows.is_empty() {
-            self.prefetch.yielded_any = true;
-        }
-        self.prefetch.buffered = rows.into_iter();
+        self.prefetch
+            .buffer_outcomes(batch, outcomes, |mined, bytes| {
+                self.settled_transactions.insert(
+                    mined.location.transaction_id,
+                    mined.location,
+                    Arc::clone(bytes),
+                    (&epoch, bounds),
+                );
+            });
     }
 
+    /// Returns the next row: the served location and digest of the next
+    /// listed transaction, checked against the page range and canonical
+    /// order, with its bytes from the verified cache or the node.
+    ///
+    /// Each page is bracketed by its own tip checks and every row binds to the
+    /// served view through its local location and committed digest, so rows
+    /// need no tip check of their own; the stream checks the tip once more
+    /// at its end.
     async fn next(
         &mut self,
         admission: &HistoryAdmission,
@@ -1557,6 +1617,11 @@ impl NodeAddressHistory {
         loop {
             if let Some(row) = self.prefetch.buffered.next() {
                 return Ok(Some(row));
+            }
+            if !self.prefetch.overflow.is_empty() {
+                let batch = self.prefetch.take_overflow_batch();
+                self.prefetch_batch(batch).await;
+                continue;
             }
             if let Some(error) = self.prefetch.deferred_error.take() {
                 return Err(error);
@@ -2603,5 +2668,105 @@ mod tests {
             .parse::<i32>()?;
         assert!((500..=1500).contains(&delay_ms));
         Ok(())
+    }
+
+    fn test_mined_digest(index: u8) -> MinedTransactionDigest {
+        MinedTransactionDigest {
+            location: TransactionLocation::new(
+                TransactionId::from_bytes([index; 32]),
+                BlockHeight::new(1),
+                zinder_core::BlockHash::from_bytes([0x42; 32]),
+                u32::from(index),
+            ),
+            serialized_bytes_digest: zinder_canonical_facts::SerializedBytesDigest::from_bytes(
+                [index; 32],
+            ),
+        }
+    }
+
+    #[test]
+    fn history_prefetch_adapts_batch_size_and_bounds_buffered_bytes() {
+        let mut prefetch = HistoryPrefetch::default();
+        assert_eq!(prefetch.batch_size(), 1);
+
+        // Small rows keep the full 32-transaction batch size.
+        prefetch.buffer_outcomes(
+            vec![test_mined_digest(0)],
+            vec![Ok(Arc::from(vec![0xaa; 256]))],
+            |_, _| {},
+        );
+        assert_eq!(prefetch.batch_size(), HISTORY_LOCATION_BATCH_SIZE);
+        assert_eq!(
+            prefetch.buffered.next().map(|row| row.data.len()),
+            Some(256)
+        );
+
+        // Unexpected 1 MiB rows inside a 32-row batch cap buffered memory at 2 MiB
+        // and defer the remaining digests in exact order.
+        let one_mib = 1024 * 1024;
+        let large_batch: Vec<_> = (1..=6).map(test_mined_digest).collect();
+        let large_outcomes: Vec<_> = (1..=6).map(|i| Ok(Arc::from(vec![i; one_mib]))).collect();
+        prefetch.buffer_outcomes(large_batch, large_outcomes, |_, _| {});
+        assert_eq!(prefetch.buffered_bytes(), 2 * one_mib);
+        assert_eq!(prefetch.batch_size(), 2);
+        let first_two: Vec<_> = prefetch.buffered.by_ref().map(|row| row.data[0]).collect();
+        assert_eq!(first_two, vec![1, 2]);
+        assert_eq!(prefetch.overflow.len(), 4);
+
+        // Next overflow batch takes at most 2 rows and preserves FIFO order.
+        let next = prefetch.take_overflow_batch();
+        assert_eq!(next.len(), 2);
+        assert_eq!(next[0].location.tx_index_in_block, 3);
+        assert_eq!(next[1].location.tx_index_in_block, 4);
+
+        // A single transaction larger than 2 MiB shrinks batch_size to 1 while
+        // still yielding that row for forward progress.
+        let oversized = MAX_HISTORY_PREFETCH_BYTES + 1;
+        prefetch.buffer_outcomes(
+            vec![test_mined_digest(9), test_mined_digest(10)],
+            vec![
+                Ok(Arc::from(vec![9; oversized])),
+                Ok(Arc::from(vec![10; oversized])),
+            ],
+            |_, _| {},
+        );
+        assert_eq!(prefetch.batch_size(), 1);
+        assert_eq!(prefetch.buffered_bytes(), oversized);
+        assert_eq!(
+            prefetch
+                .overflow
+                .front()
+                .map(|m| m.location.tx_index_in_block),
+            Some(10)
+        );
+    }
+
+    #[test]
+    fn history_prefetch_preserves_overflow_order_across_capped_and_error_batches() {
+        let mut prefetch = HistoryPrefetch::default();
+        let one_mib = 1024 * 1024;
+        prefetch.buffer_outcomes(
+            (0..4).map(test_mined_digest).collect(),
+            (0..4).map(|i| Ok(Arc::from(vec![i; one_mib]))).collect(),
+            |_, _| {},
+        );
+        assert_eq!(prefetch.overflow.len(), 2);
+        let buffered_ids: Vec<_> = prefetch.buffered.by_ref().map(|row| row.data[0]).collect();
+        assert_eq!(buffered_ids, vec![0, 1]);
+
+        // Drain 2 remaining items; error on index 3 clears overflow and records deferred_error.
+        let next = prefetch.take_overflow_batch();
+        assert_eq!(next.len(), 2);
+        prefetch.buffer_outcomes(
+            next,
+            vec![
+                Ok(Arc::from(vec![2; one_mib])),
+                Err(ForwardedTransactionError::DigestMismatch),
+            ],
+            |_, _| {},
+        );
+        assert!(prefetch.overflow.is_empty());
+        assert_eq!(prefetch.buffered.next().map(|row| row.data[0]), Some(2));
+        assert!(prefetch.deferred_error.is_some());
     }
 }

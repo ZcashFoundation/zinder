@@ -1693,3 +1693,114 @@ async fn mined_transaction_bytes_batch_coalesces_with_concurrent_point_lookup() 
     assert_eq!(node.server.requests_for("getrawtransaction")?.len(), 2);
     Ok(())
 }
+
+#[tokio::test]
+async fn queued_batch_routes_resolve_from_cross_kind_cache_without_calling_node() -> Result<()> {
+    let block_hash = BlockHash::from_bytes([0x42; 32]);
+    let server = JsonRpcTestServer::start([
+        method("getblock").reply(RpcReply::error_with_code(-1, "should not call getblock")),
+        method("getrawtransaction").reply_with(move |params| {
+            RpcReply::result(json!({
+                "txid": params[0],
+                "hex": "55",
+                "height": TIP_HEIGHT,
+                "blockhash": encode_rpc_block_hash_hex(block_hash),
+            }))
+        }),
+    ])?;
+    let source = ZebraJsonRpcSource::new(
+        zinder_core::Network::ZcashRegtest,
+        server.url(),
+        NodeAuth::None,
+        Duration::from_secs(5),
+    )?;
+
+    // Route 1: batched `getrawtransaction` (< SAME_BLOCK_GETBLOCK_MIN_TXS).
+    let raw_txs = vec![mined(0x91, &[0x55]), mined(0x92, &[0x55])];
+    assert_batch_route_resolves_from_cross_kind_cache(&source, &server, &raw_txs, 0, 2).await?;
+
+    // Route 2: same-block `getblock` coalescing (>= SAME_BLOCK_GETBLOCK_MIN_TXS).
+    let block_txs: Vec<_> = (0..SAME_BLOCK_GETBLOCK_MIN_TXS)
+        .map(|i| mined(0xa0 + u8::try_from(i).unwrap_or(0), &[0x55]))
+        .collect();
+    assert_batch_route_resolves_from_cross_kind_cache(
+        &source,
+        &server,
+        &block_txs,
+        0,
+        2 + SAME_BLOCK_GETBLOCK_MIN_TXS,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn assert_batch_route_resolves_from_cross_kind_cache(
+    source: &ZebraJsonRpcSource,
+    server: &JsonRpcTestServer,
+    txs: &[MinedTransactionDigest],
+    expected_getblock_calls: usize,
+    expected_raw_calls: usize,
+) -> Result<()> {
+    let limit = ForwardedReadLimit::new(ForwardedReadConfig::resolve(
+        Some(4),
+        Some(5_000),
+        Some(4),
+        None,
+    )?);
+    let held_a = limit
+        .node_call_slot(ForwardedReadKind::History, limit.deadline())
+        .await?;
+    let held_b = limit
+        .node_call_slot(ForwardedReadKind::History, limit.deadline())
+        .await?;
+
+    let queued_history = tokio::spawn({
+        let (limit, source, txs) = (limit.clone(), source.clone(), txs.to_vec());
+        async move {
+            limit
+                .mined_transaction_bytes_batch(
+                    &source,
+                    &txs,
+                    ForwardedReadKind::History,
+                    Instant::now() + Duration::from_secs(5),
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while limit.node_call_counts(ForwardedReadKind::History) != (2, 1) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+
+    // Populate every requested txid via Transaction lookups, which keep reserved slots.
+    for &tx in txs {
+        let bytes = limit
+            .mined_transaction_bytes(
+                source,
+                tx,
+                ForwardedReadKind::Transaction,
+                Instant::now() + Duration::from_secs(2),
+            )
+            .await?;
+        assert_eq!(bytes.as_ref(), [0x55]);
+    }
+
+    let history_results = tokio::time::timeout(Duration::from_secs(2), queued_history).await??;
+    assert_eq!(history_results.len(), txs.len());
+    for result in history_results {
+        assert_eq!(result?.as_ref(), [0x55]);
+    }
+    assert_eq!(limit.node_call_counts(ForwardedReadKind::History), (2, 0));
+    assert_eq!(
+        server.requests_for("getblock")?.len(),
+        expected_getblock_calls
+    );
+    assert_eq!(
+        server.requests_for("getrawtransaction")?.len(),
+        expected_raw_calls
+    );
+    drop((held_a, held_b));
+    Ok(())
+}

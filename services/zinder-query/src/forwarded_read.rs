@@ -996,10 +996,10 @@ impl ForwardedReadLimit {
     /// Cache hits and in-flight single-flight entries of the same `kind` are
     /// resolved without new node calls. Distinct cold misses share bounded
     /// JSON-RPC array batches ([`MAX_MINED_TRANSACTION_BATCH_SIZE`]), and when
-    /// at least [`SAME_BLOCK_GETBLOCK_MIN_TXS`] distinct cold misses belong to
-    /// the same block they are coalesced into a single verified `getblock`
-    /// request (falling back to batched `getrawtransaction` on non-rate-limit
-    /// failures or missing entries).
+    /// eight or more distinct cold misses belong to the same block they are
+    /// coalesced into a single verified `getblock` request (falling back to
+    /// batched `getrawtransaction` on non-rate-limit failures or missing
+    /// entries).
     pub async fn mined_transaction_bytes_batch(
         &self,
         node: &ZebraJsonRpcSource,
@@ -1246,14 +1246,63 @@ struct BatchFetchContext<'a> {
 }
 
 impl BatchFetchContext<'_> {
+    /// Acquires a node-call slot for `active` batch miss indices, resolving
+    /// any entries populated in cache while waiting. Returns `Ok(None)` when
+    /// every entry in `active` was satisfied from cache without a node call.
+    async fn acquire_slot(
+        &self,
+        active: &mut Vec<usize>,
+        outcomes: &mut [Option<BatchOutcome>],
+    ) -> Result<Option<PoolSlot>, ForwardedReadRefused> {
+        let resolve_cached = |active: &mut Vec<usize>, outcomes: &mut [Option<BatchOutcome>]| {
+            active.retain(|&index| {
+                self.limit
+                    .inner
+                    .transactions
+                    .cached_without_metric(&self.misses[index])
+                    .is_none_or(|bytes| {
+                        outcomes[index] = Some(Ok(bytes));
+                        false
+                    })
+            });
+        };
+
+        resolve_cached(active, outcomes);
+        if active.is_empty() {
+            return Ok(None);
+        }
+
+        let slot_future = self.limit.node_call_slot(self.kind, self.deadline);
+        tokio::pin!(slot_future);
+        loop {
+            let notified = self.limit.inner.transactions.cache_populated().notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            resolve_cached(active, outcomes);
+            if active.is_empty() {
+                return Ok(None);
+            }
+            tokio::select! {
+                slot = &mut slot_future => {
+                    resolve_cached(active, outcomes);
+                    if active.is_empty() {
+                        return Ok(None);
+                    }
+                    return Ok(Some(slot?));
+                }
+                () = &mut notified => {}
+            }
+        }
+    }
+
     async fn fetch_block_group(
         &self,
         block_id: zinder_core::BlockId,
-        indices: Vec<usize>,
+        mut indices: Vec<usize>,
         outcomes: &mut [Option<BatchOutcome>],
         remaining_indices: &mut Vec<usize>,
     ) {
-        let slot = match self.limit.node_call_slot(self.kind, self.deadline).await {
+        let Some(slot) = (match self.acquire_slot(&mut indices, outcomes).await {
             Ok(slot) => slot,
             Err(refused) => {
                 for index in indices {
@@ -1261,7 +1310,14 @@ impl BatchFetchContext<'_> {
                 }
                 return;
             }
+        }) else {
+            return;
         };
+        if indices.len() < SAME_BLOCK_GETBLOCK_MIN_TXS {
+            drop(slot);
+            remaining_indices.extend(indices);
+            return;
+        }
         let txids: Vec<_> = indices
             .iter()
             .map(|&index| self.misses[index].location.transaction_id)
@@ -1295,23 +1351,8 @@ impl BatchFetchContext<'_> {
     }
 
     async fn fetch_raw_chunk(&self, chunk: &[usize], outcomes: &mut [Option<BatchOutcome>]) {
-        let mut active = Vec::with_capacity(chunk.len());
-        for &index in chunk {
-            if let Some(cached) = self
-                .limit
-                .inner
-                .transactions
-                .cached_without_metric(&self.misses[index])
-            {
-                outcomes[index] = Some(Ok(cached));
-            } else {
-                active.push(index);
-            }
-        }
-        if active.is_empty() {
-            return;
-        }
-        let slot = match self.limit.node_call_slot(self.kind, self.deadline).await {
+        let mut active = chunk.to_vec();
+        let Some(slot) = (match self.acquire_slot(&mut active, outcomes).await {
             Ok(slot) => slot,
             Err(refused) => {
                 for index in active {
@@ -1319,6 +1360,8 @@ impl BatchFetchContext<'_> {
                 }
                 return;
             }
+        }) else {
+            return;
         };
         let txids: Vec<_> = active
             .iter()

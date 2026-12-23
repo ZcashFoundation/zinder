@@ -1055,8 +1055,9 @@ impl ZebraJsonRpcSource {
     /// # Errors
     ///
     /// Returns a batch-level [`SourceError`] if admission, transport, or
-    /// request encoding fails, or if a single transaction still exceeds the
-    /// configured response limit.
+    /// request encoding fails. When the input has one transaction or a batch
+    /// splits down to a singleton, that call's outcome (including an
+    /// oversized-response error) is returned as a per-entry `Err` inside `Ok`.
     pub async fn fetch_mined_transaction_bytes_batch(
         &self,
         transaction_ids: &[TransactionId],
