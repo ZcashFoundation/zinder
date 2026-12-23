@@ -61,8 +61,8 @@ use super::{
     tls::{HTTP1_ALPN, HTTP2_ALPN, ListenerTls, PublicGrpcTls, TLS_HANDSHAKE_TIMEOUT},
 };
 
-/// Peer address metadata scoped to a stream task so plaintext connections
-/// avoid cloning `TcpConnectInfo` and allocating `http::Extensions` on every RPC.
+/// Peer address metadata scoped to a stream task alongside request-extension
+/// `TcpConnectInfo` on plaintext connections.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ConnectionPeer {
     pub(super) remote_addr: Option<SocketAddr>,
@@ -845,10 +845,10 @@ fn connection_builder(
 
 /// Adapts `service` to one connection.
 ///
-/// Plaintext connections scope `peer` via task-local inside [`GateFuture`]
-/// rather than cloning `TcpConnectInfo` into `http::Extensions` on every RPC.
-/// TLS connections retain `TlsConnectInfo` in request extensions. Each
-/// response is returned unboxed inside [`ReleaseGatedBody`].
+/// Plaintext connections retain `TcpConnectInfo` in request extensions for
+/// `request.remote_addr()` and scope `peer` via task-local inside
+/// [`GateFuture`]. TLS connections retain `TlsConnectInfo` in request
+/// extensions. Each response is returned unboxed inside [`ReleaseGatedBody`].
 fn connection_service<S, ResponseBody, C>(
     service: S,
     peer: ConnectionPeer,
@@ -893,6 +893,7 @@ where
             peer,
             probe_window,
             native_http2_grpc,
+            chunk_in_gate: false,
             conn_gate: Arc::clone(&conn_gate),
         }
     })
@@ -914,6 +915,7 @@ struct GateFuture<S: Service<http::Request<Body>>> {
     peer: ConnectionPeer,
     probe_window: bool,
     native_http2_grpc: bool,
+    chunk_in_gate: bool,
     conn_gate: Arc<ConnectionReleaseGate>,
 }
 
@@ -972,6 +974,7 @@ where
                 }
             })
         });
+        this.chunk_in_gate |= handoff.chunk_in_gate;
         match polled {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(response)) => {
@@ -980,6 +983,10 @@ where
                     observer: this.conn_gate.state.observer.clone(),
                     release_probes: this.conn_gate.state.release_probes.clone(),
                     ended_budget: Arc::clone(&this.conn_gate.ended_budget),
+                };
+                let handoff = super::release_gate::DeferredHandoff {
+                    chunk_in_gate: this.chunk_in_gate,
+                    ..handoff
                 };
                 Poll::Ready(Ok(gate.apply_with(response, handoff)))
             }

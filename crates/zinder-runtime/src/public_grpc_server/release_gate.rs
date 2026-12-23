@@ -56,7 +56,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll, ready},
     time::Duration,
@@ -65,6 +65,7 @@ use std::{
 use bytes::{Buf as _, Bytes};
 use futures_util::task::AtomicWaker;
 use http_body::{Frame, SizeHint};
+use parking_lot::Mutex;
 use tokio::time::{Instant, Sleep};
 use tonic::Status;
 #[cfg(test)]
@@ -84,24 +85,72 @@ use super::{
 /// released together with `TRAILERS` without waiting for a [`Departure`] probe.
 pub(super) const DEFAULT_ENDED_STREAM_BUDGET_BYTES: usize = 64 * 1024;
 
-const BUDGET_SLOT_BITS: u32 = 31;
-const BUDGET_SLOT_MASK: u64 = (1_u64 << BUDGET_SLOT_BITS) - 1;
-const BUDGET_ACTIVE_EPOCH_BIT: u64 = 1_u64 << (BUDGET_SLOT_BITS * 2);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BudgetEpoch {
+    Zero,
+    One,
+}
+
+impl BudgetEpoch {
+    const fn other(self) -> Self {
+        match self {
+            Self::Zero => Self::One,
+            Self::One => Self::Zero,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct EpochSlot {
+    bytes: usize,
+    started_at: Option<Instant>,
+}
+
+#[derive(Debug)]
+struct BudgetState {
+    zero: EpochSlot,
+    one: EpochSlot,
+    active: BudgetEpoch,
+}
+
+impl Default for BudgetState {
+    fn default() -> Self {
+        Self {
+            zero: EpochSlot::default(),
+            one: EpochSlot::default(),
+            active: BudgetEpoch::Zero,
+        }
+    }
+}
+
+impl BudgetState {
+    const fn slot(&self, epoch: BudgetEpoch) -> &EpochSlot {
+        match epoch {
+            BudgetEpoch::Zero => &self.zero,
+            BudgetEpoch::One => &self.one,
+        }
+    }
+
+    const fn slot_mut(&mut self, epoch: BudgetEpoch) -> &mut EpochSlot {
+        match epoch {
+            BudgetEpoch::Zero => &mut self.zero,
+            BudgetEpoch::One => &mut self.one,
+        }
+    }
+}
 
 /// Tracks un-encoded ended-stream bytes for one HTTP/2 connection.
 ///
-/// Two 31-bit epoch counters and an active-epoch bit are packed into a single
-/// `AtomicU64` so reservations and releases are lock-free and exact. Sealing
-/// one epoch while healthy streams continue reserving into the other lets
-/// [`EndedStreamStallWatch`] bound any stalled reservation at the connection
-/// deadline without sibling-stream starvation.
+/// Two epoch counters, each recording the [`Instant`] of its oldest
+/// outstanding reservation, and an active epoch selector are guarded by a
+/// per-connection mutex. Sealing one epoch while healthy streams continue
+/// reserving into the other lets [`EndedStreamStallWatch`] bound every
+/// reservation from when its own epoch first became non-empty without
+/// sibling-stream starvation.
 #[derive(Debug)]
 pub(super) struct EndedStreamBudget {
-    limit: u64,
-    /// Bits `0..31`: epoch-0 reserved bytes.
-    /// Bits `31..62`: epoch-1 reserved bytes.
-    /// Bit `62`: active epoch (`0` or `1`) receiving new reservations.
-    state: AtomicU64,
+    limit: usize,
+    state: Mutex<BudgetState>,
 }
 
 impl Default for EndedStreamBudget {
@@ -112,89 +161,81 @@ impl Default for EndedStreamBudget {
 
 impl EndedStreamBudget {
     pub(super) fn new(limit_bytes: usize) -> Self {
-        let capped = u64::try_from(limit_bytes)
-            .unwrap_or(BUDGET_SLOT_MASK)
-            .min(BUDGET_SLOT_MASK);
         Self {
-            limit: capped,
-            state: AtomicU64::new(0),
+            limit: limit_bytes,
+            state: Mutex::new(BudgetState::default()),
         }
     }
 
     fn try_reserve(self: &Arc<Self>, len: usize) -> Option<BudgetReservation> {
-        let add = u64::try_from(len).ok()?;
-        if self.limit == 0 || add == 0 || add > self.limit {
+        if self.limit == 0 || len == 0 || len > self.limit {
             return None;
         }
-        let mut current = self.state.load(Ordering::Acquire);
-        loop {
-            let slot0 = current & BUDGET_SLOT_MASK;
-            let slot1 = (current >> BUDGET_SLOT_BITS) & BUDGET_SLOT_MASK;
-            let total = slot0.checked_add(slot1)?;
-            if total.checked_add(add)? > self.limit {
+        let epoch = {
+            let mut state = self.state.lock();
+            let total = state.zero.bytes.checked_add(state.one.bytes)?;
+            if total.checked_add(len)? > self.limit {
                 return None;
             }
-            let epoch = u8::from((current & BUDGET_ACTIVE_EPOCH_BIT) != 0);
-            let next = current + (add << (u32::from(epoch) * BUDGET_SLOT_BITS));
-            match self.state.compare_exchange_weak(
-                current,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Some(BudgetReservation {
-                        budget: Arc::clone(self),
-                        len: add,
-                        epoch,
-                    });
-                }
-                Err(observed) => current = observed,
+            let epoch = state.active;
+            let slot = state.slot_mut(epoch);
+            if slot.bytes == 0 {
+                slot.started_at = Some(Instant::now());
             }
-        }
+            slot.bytes += len;
+            drop(state);
+            epoch
+        };
+        Some(BudgetReservation {
+            budget: Arc::clone(self),
+            len,
+            epoch,
+        })
     }
 
-    fn total_in_flight(&self) -> u64 {
-        let state = self.state.load(Ordering::Acquire);
-        (state & BUDGET_SLOT_MASK) + ((state >> BUDGET_SLOT_BITS) & BUDGET_SLOT_MASK)
+    fn epoch_bytes(&self, epoch: BudgetEpoch) -> usize {
+        self.state.lock().slot(epoch).bytes
     }
 
-    fn epoch_bytes(&self, epoch: u8) -> u64 {
-        let state = self.state.load(Ordering::Acquire);
-        Self::extract_epoch(state, epoch)
-    }
-
-    fn flip_epoch(&self) -> (u8, u64) {
-        let previous = self
-            .state
-            .fetch_xor(BUDGET_ACTIVE_EPOCH_BIT, Ordering::AcqRel);
-        let old_epoch = u8::from((previous & BUDGET_ACTIVE_EPOCH_BIT) != 0);
-        (old_epoch, Self::extract_epoch(previous, old_epoch))
-    }
-
-    const fn extract_epoch(state: u64, epoch: u8) -> u64 {
-        let shift = if epoch == 0 { 0 } else { BUDGET_SLOT_BITS };
-        (state >> shift) & BUDGET_SLOT_MASK
+    fn seal_non_empty_epoch(&self) -> Option<(BudgetEpoch, Instant)> {
+        let mut state = self.state.lock();
+        let active = state.active;
+        let other = active.other();
+        let epoch = if state.slot(other).bytes > 0 {
+            other
+        } else if state.slot(active).bytes > 0 {
+            state.active = other;
+            active
+        } else {
+            return None;
+        };
+        let since = state.slot(epoch).started_at.unwrap_or_else(Instant::now);
+        drop(state);
+        Some((epoch, since))
     }
 
     #[cfg(test)]
     pub(super) fn in_flight_bytes(&self) -> usize {
-        usize::try_from(self.total_in_flight()).unwrap_or(usize::MAX)
+        let state = self.state.lock();
+        state.zero.bytes.saturating_add(state.one.bytes)
     }
 }
 
 struct BudgetReservation {
     budget: Arc<EndedStreamBudget>,
-    len: u64,
-    epoch: u8,
+    len: usize,
+    epoch: BudgetEpoch,
 }
 
 impl Drop for BudgetReservation {
     fn drop(&mut self) {
-        let shift = u32::from(self.epoch) * BUDGET_SLOT_BITS;
-        self.budget
-            .state
-            .fetch_sub(self.len << shift, Ordering::AcqRel);
+        let mut state = self.budget.state.lock();
+        let slot = state.slot_mut(self.epoch);
+        slot.bytes = slot.bytes.saturating_sub(self.len);
+        if slot.bytes == 0 {
+            slot.started_at = None;
+        }
+        drop(state);
     }
 }
 
@@ -202,10 +243,10 @@ impl Drop for BudgetReservation {
 ///
 /// While no bytes are reserved, no timer is armed and no clock is read. Once
 /// an epoch is sealed with non-zero bytes, it must drain to zero within
-/// `timeout` or the connection is closed.
+/// `timeout` of its oldest outstanding reservation or the connection is closed.
 pub(super) struct EndedStreamStallWatch {
     timeout: Duration,
-    draining: Option<(u8, Instant)>,
+    draining: Option<(BudgetEpoch, Instant)>,
     timer: Option<Pin<Box<Sleep>>>,
 }
 
@@ -228,20 +269,11 @@ impl EndedStreamStallWatch {
         }
         loop {
             let Some((epoch, since)) = self.draining else {
-                if budget.total_in_flight() == 0 {
+                let Some(sealed) = budget.seal_non_empty_epoch() else {
                     return false;
-                }
-                let (old_epoch, old_bytes) = budget.flip_epoch();
-                if old_bytes > 0 {
-                    self.draining = Some((old_epoch, Instant::now()));
-                    continue;
-                }
-                let (new_epoch, new_bytes) = budget.flip_epoch();
-                if new_bytes > 0 {
-                    self.draining = Some((new_epoch, Instant::now()));
-                    continue;
-                }
-                return false;
+                };
+                self.draining = Some(sealed);
+                continue;
             };
             if budget.epoch_bytes(epoch) == 0 {
                 self.draining = None;
@@ -251,6 +283,9 @@ impl EndedStreamStallWatch {
             let timer = self
                 .timer
                 .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(due)));
+            if timer.deadline() != due {
+                timer.as_mut().reset(due);
+            }
             while timer.as_mut().poll(cx).is_ready() {
                 if timer.deadline() >= due {
                     if budget.epoch_bytes(epoch) == 0 {
@@ -1391,6 +1426,53 @@ mod tests {
         assert!(stalled.await);
         assert_eq!(started.elapsed(), timeout);
         drop(stalled_reservation);
+        assert_eq!(budget.in_flight_bytes(), 0);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ended_stream_stall_watch_tracks_first_reservation_per_epoch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let timeout = Duration::from_secs(1);
+        let budget = Arc::new(EndedStreamBudget::new(DEFAULT_ENDED_STREAM_BUDGET_BYTES));
+        let mut watch = EndedStreamStallWatch::new(timeout);
+        let started = tokio::time::Instant::now();
+
+        let stalled = std::future::poll_fn(|cx| {
+            if watch.poll_stalled(&budget, cx) {
+                Poll::Ready(true)
+            } else {
+                Poll::Pending
+            }
+        });
+        tokio::pin!(stalled);
+
+        // Epoch 0 receives a reservation at t = 0 and is sealed on the first poll.
+        let epoch0 = budget
+            .try_reserve(1_024)
+            .ok_or("expected epoch-0 reservation")?;
+        let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+        assert!(stalled.as_mut().poll(&mut cx).is_pending());
+
+        // Epoch 1 receives its first reservation shortly after epoch 0 seals.
+        let epoch1_offset = Duration::from_millis(100);
+        tokio::time::sleep(epoch1_offset).await;
+        let epoch1 = budget
+            .try_reserve(1_024)
+            .ok_or("expected epoch-1 reservation")?;
+
+        // Epoch 0 drains just before its own timeout expires.
+        let before_timeout = timeout
+            .saturating_sub(epoch1_offset)
+            .saturating_sub(Duration::from_millis(10));
+        tokio::time::sleep(before_timeout).await;
+        drop(epoch0);
+
+        // Epoch 1 must trip at 1x timeout from its own first reservation, not
+        // 1x timeout from when epoch 0 drained (which would be ~2x).
+        assert!(stalled.await);
+        assert_eq!(started.elapsed(), epoch1_offset + timeout);
+        drop(epoch1);
         assert_eq!(budget.in_flight_bytes(), 0);
         Ok(())
     }
