@@ -84,11 +84,37 @@ pub const BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES: usize = 256 * 1024;
 pub(crate) const LOCAL_BLOCK_RANGE_CHUNK_MAX_BYTES: usize = 1024 * 1024;
 
 /// Stored compact-block bytes the opening chunk of a local canonical
-/// block-range stream keeps at most.
+/// block-range stream keeps at most on a cold blocking read.
 ///
-/// Matches [`BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES`] so sparse and small dense
-/// requests complete in a single read without spawning a continuation task.
+/// Matches [`BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES`] so cold sparse and small dense
+/// requests complete in a single read without excessive IOPS.
 pub(crate) const LOCAL_BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES: usize = 256 * 1024;
+
+/// Steady-state byte quantum for pull-driven inline `RWF_NOWAIT` resident
+/// reads and per-poll transport yields on local canonical encoded-range
+/// streams.
+///
+/// Keeping resident reads and per-poll transport yields at `32 KiB` prevents
+/// eager multi-hundred-kilobyte buffering under high concurrency (`c=256`) and
+/// lets short streams finish promptly while cold blocking reads keep their
+/// larger sequential physical I/O budget (`512 KiB` to `1 MiB`).
+pub(crate) const LOCAL_RESIDENT_STEADY_QUANTUM_BYTES: usize = 32 * 1024;
+
+/// Byte ceiling for the opening inline `RWF_NOWAIT` resident probe of a local
+/// canonical encoded-range stream.
+///
+/// Sparse 100-block requests (~11 KiB) still complete in one read, while dense
+/// concurrent opens avoid materializing `256 KiB` before sending the first
+/// frame. Opening frame sizing (`EncodedBlockBatcher::FIRST_BATCH_BYTES`) is
+/// still applied by the batcher.
+pub(crate) const LOCAL_RESIDENT_OPENING_CHUNK_MAX_BYTES: usize = 32 * 1024;
+
+/// Maximum consecutive inline `RWF_NOWAIT` resident chunks a pull-driven
+/// stream reads before yielding once while cold blocking reads are waiting.
+///
+/// Keeps warm resident bursts from starving cold streams under constrained
+/// memory (`4G` Hyperdisk).
+pub(crate) const MAX_CONSECUTIVE_RESIDENT_WHEN_COLD_WAITING: usize = 4;
 
 /// Storage backend characteristics that govern block-range chunk sizing and
 /// concurrent encoded-range read scheduling.
@@ -439,6 +465,65 @@ struct LocalRangeWaiter {
     tx: oneshot::Sender<LocalRangePermit>,
 }
 
+/// Container memory ceiling (`8 GiB`) for tightening local blocking readers.
+///
+/// Deployments at or below this limit (such as `4G` containers) use
+/// [`LocalRangePermitLimits::CONSTRAINED`] to curb disk thrashing and
+/// page-cache churn.
+const CONSTRAINED_MEMORY_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// Lane reservations and shared capacity for [`LocalRangePermitPool`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct LocalRangePermitLimits {
+    sparse_reserved: usize,
+    dense_reserved: usize,
+    shared: usize,
+}
+
+impl LocalRangePermitLimits {
+    /// Default limits for unconstrained hosts (`16` sparse, `8` dense, and
+    /// `16` shared: up to `32` sparse, `24` dense, and `40` total active reads).
+    pub(crate) const DEFAULT: Self = Self {
+        sparse_reserved: LOCAL_SPARSE_RESERVED_READERS,
+        dense_reserved: LOCAL_DENSE_RESERVED_READERS,
+        shared: LOCAL_SHARED_RANGE_READERS,
+    };
+
+    /// Tightened limits for memory-constrained containers (`<= 8 GiB`):
+    /// `6` sparse, `4` dense, and `6` shared (up to `12` sparse, `10` dense,
+    /// and `16` total active reads).
+    pub(crate) const CONSTRAINED: Self = Self {
+        sparse_reserved: 6,
+        dense_reserved: 4,
+        shared: 6,
+    };
+
+    /// Selects permit limits for a detected container memory budget.
+    #[must_use]
+    pub(crate) const fn for_memory_budget(budget_bytes: Option<u64>) -> Self {
+        match budget_bytes {
+            Some(bytes) if bytes > 0 && bytes <= CONSTRAINED_MEMORY_THRESHOLD_BYTES => {
+                Self::CONSTRAINED
+            }
+            _ => Self::DEFAULT,
+        }
+    }
+
+    pub(crate) const fn sparse_max(self) -> usize {
+        self.sparse_reserved + self.shared
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn dense_max(self) -> usize {
+        self.dense_reserved + self.shared
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn total(self) -> usize {
+        self.sparse_reserved + self.dense_reserved + self.shared
+    }
+}
+
 #[derive(Debug, Default)]
 struct LocalRangePermitState {
     sparse_active: usize,
@@ -448,23 +533,20 @@ struct LocalRangePermitState {
 }
 
 impl LocalRangePermitState {
-    const fn shared_used(&self) -> usize {
-        self.sparse_active
-            .saturating_sub(LOCAL_SPARSE_RESERVED_READERS)
-            + self
-                .dense_active
-                .saturating_sub(LOCAL_DENSE_RESERVED_READERS)
+    const fn shared_used(&self, limits: LocalRangePermitLimits) -> usize {
+        self.sparse_active.saturating_sub(limits.sparse_reserved)
+            + self.dense_active.saturating_sub(limits.dense_reserved)
     }
 
-    const fn can_admit(&self, lane: LocalReadLane) -> bool {
+    const fn can_admit(&self, lane: LocalReadLane, limits: LocalRangePermitLimits) -> bool {
         match lane {
             LocalReadLane::SparseOrOpening => {
-                self.sparse_active < LOCAL_SPARSE_RESERVED_READERS
-                    || self.shared_used() < LOCAL_SHARED_RANGE_READERS
+                self.sparse_active < limits.sparse_reserved
+                    || self.shared_used(limits) < limits.shared
             }
             LocalReadLane::Dense => {
-                self.dense_active < LOCAL_DENSE_RESERVED_READERS
-                    || self.shared_used() < LOCAL_SHARED_RANGE_READERS
+                self.dense_active < limits.dense_reserved
+                    || self.shared_used(limits) < limits.shared
             }
         }
     }
@@ -488,10 +570,11 @@ impl LocalRangePermitState {
     }
 
     fn dispatch_waiters(&mut self, pool: &Arc<LocalRangePermitPool>) {
+        let limits = pool.limits;
         while let Some(index) = self
             .waiters
             .iter()
-            .position(|waiter| self.can_admit(waiter.lane))
+            .position(|waiter| self.can_admit(waiter.lane, limits))
         {
             let Some(waiter) = self.waiters.remove(index) else {
                 break;
@@ -532,22 +615,38 @@ impl Drop for LocalRangeWaiterGuard {
 
 /// Work-conserving, FIFO-fair permit pool for local encoded block-range reads.
 ///
-/// Reserves 16 permits for [`LocalReadLane::SparseOrOpening`] and 8 permits for
-/// [`LocalReadLane::Dense`], plus 16 shared permits usable by either lane (up
-/// to 32 sparse, 24 dense, and 40 total active reads).
-#[derive(Debug, Default)]
+/// Uses [`LocalRangePermitLimits::DEFAULT`] on unconstrained hosts (`16`
+/// sparse, `8` dense, and `16` shared: `40` total) and
+/// [`LocalRangePermitLimits::CONSTRAINED`] on containers with `<= 8 GiB`
+/// memory (`6` sparse, `4` dense, and `6` shared: `16` total).
+#[derive(Debug)]
 struct LocalRangePermitPool {
+    limits: LocalRangePermitLimits,
     state: parking_lot::Mutex<LocalRangePermitState>,
 }
 
+impl Default for LocalRangePermitPool {
+    fn default() -> Self {
+        Self::with_limits(LocalRangePermitLimits::DEFAULT)
+    }
+}
+
 impl LocalRangePermitPool {
+    #[cfg(test)]
     fn new() -> Self {
         Self::default()
     }
 
+    fn with_limits(limits: LocalRangePermitLimits) -> Self {
+        Self {
+            limits,
+            state: parking_lot::Mutex::new(LocalRangePermitState::default()),
+        }
+    }
+
     fn try_acquire(self: &Arc<Self>, lane: LocalReadLane) -> Option<LocalRangePermit> {
         let mut state = self.state.lock();
-        if !state.can_admit(lane) {
+        if !state.can_admit(lane, self.limits) {
             return None;
         }
         state.increment(lane);
@@ -558,7 +657,7 @@ impl LocalRangePermitPool {
     async fn acquire(self: &Arc<Self>, lane: LocalReadLane) -> Result<LocalRangePermit, Status> {
         let (id, mut rx) = {
             let mut state = self.state.lock();
-            if state.can_admit(lane) {
+            if state.can_admit(lane, self.limits) {
                 state.increment(lane);
                 drop(state);
                 return Ok(LocalRangePermit::new(Arc::clone(self), lane));
@@ -594,9 +693,21 @@ impl LocalRangePermitPool {
         (
             state.sparse_active,
             state.dense_active,
-            state.shared_used(),
+            state.shared_used(self.limits),
             state.waiters.len(),
         )
+    }
+}
+
+/// RAII marker tracking one active or permit-waiting cold blocking read.
+#[derive(Debug)]
+pub(crate) struct ColdReadGuard {
+    waiting_cold_readers: Arc<AtomicUsize>,
+}
+
+impl Drop for ColdReadGuard {
+    fn drop(&mut self) {
+        self.waiting_cold_readers.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -615,6 +726,10 @@ impl LocalRangePermitPool {
 pub(crate) struct BlockRangeStreamLimit {
     encoded_range_reads: Arc<Semaphore>,
     local_range_reads: Arc<LocalRangePermitPool>,
+    /// Number of local cold blocking reads currently queued for a permit or
+    /// executing storage I/O. Warm resident streams check this counter to cap
+    /// consecutive inline `RWF_NOWAIT` bursts and avoid starving cold readers.
+    waiting_cold_readers: Arc<AtomicUsize>,
     /// The `reader_wait` stage histogram, bound once so a chunk records its
     /// wait without a registry lookup.
     reader_wait: metrics::Histogram,
@@ -630,6 +745,7 @@ const LOCAL_ENCODED_RANGE_CHUNK_MIN_BYTES: usize = 512 * 1024;
 const LOCAL_SPARSE_RESERVED_READERS: usize = 16;
 const LOCAL_DENSE_RESERVED_READERS: usize = 8;
 const LOCAL_SHARED_RANGE_READERS: usize = 16;
+#[cfg(test)]
 const LOCAL_SPARSE_MAX_READERS: usize = LOCAL_SPARSE_RESERVED_READERS + LOCAL_SHARED_RANGE_READERS;
 #[cfg(test)]
 const LOCAL_DENSE_MAX_READERS: usize = LOCAL_DENSE_RESERVED_READERS + LOCAL_SHARED_RANGE_READERS;
@@ -638,14 +754,31 @@ const LOCAL_TOTAL_RANGE_READERS: usize =
     LOCAL_SPARSE_RESERVED_READERS + LOCAL_DENSE_RESERVED_READERS + LOCAL_SHARED_RANGE_READERS;
 
 impl BlockRangeStreamLimit {
+    /// Registers a cold blocking read in flight or waiting for a permit so
+    /// inline resident streams yield after a bounded burst.
+    #[must_use]
+    pub(crate) fn enter_cold_read(&self) -> ColdReadGuard {
+        self.waiting_cold_readers.fetch_add(1, Ordering::AcqRel);
+        ColdReadGuard {
+            waiting_cold_readers: Arc::clone(&self.waiting_cold_readers),
+        }
+    }
+
+    /// Returns how many local cold blocking reads are waiting or in flight.
+    #[must_use]
+    pub(crate) fn cold_readers_waiting(&self) -> usize {
+        self.waiting_cold_readers.load(Ordering::Acquire)
+    }
+
     /// Returns the byte budget for one encoded-range chunk on `backend`.
     ///
     /// PostgreSQL preserves its `512 KiB` to `2 MiB` SQL amortization floor.
     /// Local `RocksDB` and settled-segment storage scales from `1 MiB` down to
     /// a `512 KiB` floor (one full `ZSHRNG01` slab) under high concurrency
-    /// while sharing 16 work-conserving permits between 16 sparse-reserved and
-    /// 8 dense-reserved permits (up to 32 sparse, 24 dense, and 40 total) and
-    /// honoring `256 KiB` opening chunks.
+    /// while sharing work-conserving permits across sparse-reserved and
+    /// dense-reserved lanes (`40` total on unconstrained hosts, `16` total on
+    /// containers with `<= 8 GiB` memory) and honoring `256 KiB` cold opening
+    /// chunks.
     pub(crate) fn encoded_range_chunk_budget_for(
         &self,
         backend: RangeReadBackend,
@@ -659,11 +792,13 @@ impl BlockRangeStreamLimit {
                     / active.max(ENCODED_RANGE_READERS))
                 .max(ENCODED_RANGE_CHUNK_MIN_BYTES),
             ),
-            RangeReadBackend::Local => offered.min(
-                ((LOCAL_SPARSE_MAX_READERS * LOCAL_BLOCK_RANGE_CHUNK_MAX_BYTES)
-                    / active.max(LOCAL_SPARSE_MAX_READERS))
-                .max(LOCAL_ENCODED_RANGE_CHUNK_MIN_BYTES),
-            ),
+            RangeReadBackend::Local => {
+                let sparse_max = self.local_range_reads.limits.sparse_max();
+                offered.min(
+                    ((sparse_max * LOCAL_BLOCK_RANGE_CHUNK_MAX_BYTES) / active.max(sparse_max))
+                        .max(LOCAL_ENCODED_RANGE_CHUNK_MIN_BYTES),
+                )
+            }
         }
     }
 
@@ -766,9 +901,13 @@ impl BlockRangeStreamLimit {
         // zero would discard the slots that other limits in the process hold.
         metrics::gauge!(OPEN_STREAMS_GAUGE).increment(0.0);
         register_refusal_counter();
+        let local_limits = LocalRangePermitLimits::for_memory_budget(
+            zinder_runtime::container_memory_budget_bytes(),
+        );
         Self {
             encoded_range_reads: Arc::new(Semaphore::new(ENCODED_RANGE_READERS)),
-            local_range_reads: Arc::new(LocalRangePermitPool::new()),
+            local_range_reads: Arc::new(LocalRangePermitPool::with_limits(local_limits)),
+            waiting_cold_readers: Arc::new(AtomicUsize::new(0)),
             reader_wait: BlockRangeStage::ReaderWait.histogram(),
             slots: Arc::new(Semaphore::new(permits)),
             waiters: Arc::new(AtomicUsize::new(0)),
@@ -1154,7 +1293,7 @@ impl BlockRangeStreamSlot {
         }))
     }
 
-    fn hold_for_stream<Message>(
+    pub(crate) fn hold_for_stream<Message>(
         self,
         stream: BlockRangeResponse<Message>,
     ) -> BlockRangeResponse<Message>
@@ -1233,7 +1372,7 @@ impl<Message> ChunkRoom<'_, Message> {
 /// reschedule every 32 blocks. 768 items covers two full 32 KiB frames of
 /// minimum-size blocks (current + `ReleaseGate` lookahead) while still yielding
 /// inside a 1,000-block typed chunk.
-const CHUNK_YIELD_EVERY: usize = 768;
+pub(crate) const CHUNK_YIELD_EVERY: usize = 768;
 
 struct ChunkIter<Message> {
     messages: std::vec::IntoIter<Message>,
@@ -1788,6 +1927,63 @@ mod tests {
             super::LocalReadLane::SparseOrOpening
         );
         Ok(())
+    }
+
+    #[test]
+    fn local_permit_limits_tighten_under_constrained_memory() {
+        use super::LocalRangePermitLimits;
+
+        assert_eq!(
+            LocalRangePermitLimits::for_memory_budget(None),
+            LocalRangePermitLimits::DEFAULT
+        );
+        assert_eq!(
+            LocalRangePermitLimits::for_memory_budget(Some(0)),
+            LocalRangePermitLimits::DEFAULT
+        );
+        assert_eq!(
+            LocalRangePermitLimits::for_memory_budget(Some(4 * 1024 * 1024 * 1024)),
+            LocalRangePermitLimits::CONSTRAINED
+        );
+        assert_eq!(
+            LocalRangePermitLimits::for_memory_budget(Some(8 * 1024 * 1024 * 1024)),
+            LocalRangePermitLimits::CONSTRAINED
+        );
+        assert_eq!(
+            LocalRangePermitLimits::for_memory_budget(Some(16 * 1024 * 1024 * 1024)),
+            LocalRangePermitLimits::DEFAULT
+        );
+        assert_eq!(LocalRangePermitLimits::CONSTRAINED.total(), 16);
+        assert_eq!(LocalRangePermitLimits::CONSTRAINED.sparse_max(), 12);
+        assert_eq!(LocalRangePermitLimits::CONSTRAINED.dense_max(), 10);
+
+        let pool = Arc::new(super::LocalRangePermitPool::with_limits(
+            LocalRangePermitLimits::CONSTRAINED,
+        ));
+        let sparse: Vec<_> =
+            std::iter::from_fn(|| pool.try_acquire(super::LocalReadLane::SparseOrOpening))
+                .collect();
+        assert_eq!(sparse.len(), 12);
+        assert_eq!(pool.snapshot(), (12, 0, 6, 0));
+        let dense: Vec<_> =
+            std::iter::from_fn(|| pool.try_acquire(super::LocalReadLane::Dense)).collect();
+        assert_eq!(dense.len(), 4);
+        assert_eq!(pool.snapshot(), (12, 4, 6, 0));
+        drop((sparse, dense));
+        assert_eq!(pool.snapshot(), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn cold_read_guard_tracks_waiting_cold_readers() {
+        let limit = BlockRangeStreamLimit::new(NonZeroU32::MIN);
+        assert_eq!(limit.cold_readers_waiting(), 0);
+        let first = limit.enter_cold_read();
+        let second = limit.enter_cold_read();
+        assert_eq!(limit.cold_readers_waiting(), 2);
+        drop(first);
+        assert_eq!(limit.cold_readers_waiting(), 1);
+        drop(second);
+        assert_eq!(limit.cold_readers_waiting(), 0);
     }
 
     #[test]

@@ -134,11 +134,14 @@ async fn check_read_admission(
     let first = next_read(reads).await?;
     assert_eq!((first.range.start.value(), first.range.end.value()), (1, 3));
     assert!(first.release.send(()).is_ok());
-    let stream = oldest.await?;
+    let mut stream = oldest.await?.into_inner();
 
-    // `oldest` kept only block 1 against the 256 KiB opening budget, so its
-    // dense later chunk `(2, 3)` runs in the local dense lane without blocking
-    // `youngest` on the opening lane.
+    // `oldest` kept only block 1 against the opening budget. Pull past block 1
+    // so its dense later chunk `(2, 3)` starts in the local dense lane without
+    // blocking `youngest` on the opening lane.
+    assert!(stream.next().await.is_some());
+    let mut second = std::pin::pin!(stream.next());
+    assert!(poll_once(&mut second).is_pending());
     let later = next_read(reads).await?;
     assert_eq!((later.range.start.value(), later.range.end.value()), (2, 3));
     assert!(poll_once(&mut youngest).is_pending());
@@ -178,17 +181,23 @@ async fn canonical_encoded_first_and_later_reads_share_the_byte_budget_across_op
             assert_eq!(first.max_bytes, 256 * 1024);
             assert!(first.release.send(()).is_ok());
             let mut stream = call.await?.into_inner();
+            // Drain block 1 and poll once more to start the pull-driven later chunk.
+            stream
+                .next()
+                .await
+                .ok_or_else(|| eyre!("range ended early"))??;
+            let mut second = std::pin::pin!(stream.next());
+            assert!(poll_once(&mut second).is_pending());
             let later = next_read(&mut reads).await?;
             assert_eq!(later.max_bytes, later_budget);
             assert!(later.release.send(()).is_ok());
             // Block 2 (~340 KiB) and block 3 (~100 B) both fit inside both
             // 1 MiB (32 streams) and 512 KiB (64 streams) budgets.
-            for _ in 1..=3 {
-                stream
-                    .next()
-                    .await
-                    .ok_or_else(|| eyre!("range ended early"))??;
-            }
+            second.await.ok_or_else(|| eyre!("range ended early"))??;
+            stream
+                .next()
+                .await
+                .ok_or_else(|| eyre!("range ended early"))??;
             assert!(stream.next().await.is_none());
             Ok::<_, eyre::Report>(())
         })
